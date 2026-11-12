@@ -60,7 +60,7 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
                 carrier, record,
                 [{"id": "request:" + request_ref, "value": request}]):
             return False
-        carrier.check("execute")
+        carrier._check("execute")
         secret = resolve_secret(carrier.provider, carrier)
         check_execution(carrier)
         if expired(record.get("deadlineAt")):
@@ -69,10 +69,10 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         request_ref, request = await compact_before_dispatch(
             carrier, source, entry, record, (request_ref, request), secret,
             history)
-        if session.input_settled(record["requestId"]):
+        if session._input_settled(record["requestId"]):
             return False
     except TimeoutError as error:
-        if not carrier.record_attempt(
+        if not carrier._record_attempt(
                 record["requestId"], request_ref,
                 failed_attempt("deadline", started_at(attempt), error)):
             return False
@@ -80,7 +80,7 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         return False
     except ModelError as error:
         if request_ref is not None:
-            if not carrier.record_attempt(
+            if not carrier._record_attempt(
                     record["requestId"], request_ref,
                     failed_attempt(error.code, started_at(attempt), error)):
                 return False
@@ -116,11 +116,11 @@ async def run_frozen_round(carrier, record, request_ref, request, handle,
     """
     session = getattr(carrier, "session", carrier)
     try:
-        if session.input_settled(record["requestId"]):
+        if session._input_settled(record["requestId"]):
             return False
         check_execution(carrier)
         secret = resolve_secret(carrier.provider, carrier)
-        carrier.check("execute")
+        carrier._check("execute")
         check_execution(carrier)
         if expired(record.get("deadlineAt")):
             fail("deadline")
@@ -178,7 +178,7 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
     attempt = None
     try:
         while True:
-            if session.input_settled(record["requestId"]):
+            if session._input_settled(record["requestId"]):
                 return False
             # The round start already charged a fresh answer, but an adopted
             # replacement is a further send of this conversation: it is
@@ -214,10 +214,10 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
                     secret,
                     record.get("deadlineAt"),
                     qualify=getattr(carrier, "qualify", None),
-                    observation=carrier.observe_attempt(
+                    observation=carrier._observe_attempt(
                         record["requestId"], request_ref, attempt["number"]))
             except ModelError as error:
-                if not carrier.record_attempt(
+                if not carrier._record_attempt(
                         record["requestId"], request_ref,
                         _failed_terminal(error.code, attempt, error)):
                     return False
@@ -241,7 +241,7 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
                     secret, history, overflow=True)
                 if (recovered_ref == request_ref
                         or not recovered.get("compactionAttempted")):
-                    if session.input_settled(record["requestId"]):
+                    if session._input_settled(record["requestId"]):
                         return False
                     fail("context-budget")
                     return False
@@ -250,7 +250,7 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
                 number = 1
                 continue
             break
-        adopted = carrier.record_attempt(
+        adopted = carrier._record_attempt(
             record["requestId"], request_ref,
             _numbered(succeeded_attempt(result, started_at(attempt)), attempt))
         if not adopted:
@@ -268,7 +268,7 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
             # main turn has no such binding, so an unadopted result keeps the
             # legacy shape — the turn still closes from it, without a guessed
             # reference.
-            if not session.input_settled(record["requestId"]) \
+            if not session._input_settled(record["requestId"]) \
                     and getattr(carrier, "qualify", None) is not None:
                 return False
         handed_result = {key: value for key, value in result.items()
@@ -279,7 +279,7 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
         return await handle(handed_result)
     except TimeoutError as error:
         if request_ref is not None and (attempt is not None or number == 1):
-            if not carrier.record_attempt(
+            if not carrier._record_attempt(
                     record["requestId"], request_ref,
                     _failed_terminal("deadline", attempt, error)):
                 return False
@@ -287,7 +287,7 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
         return False
     except ModelError as error:
         if request_ref is not None and (attempt is not None or number == 1):
-            if not carrier.record_attempt(
+            if not carrier._record_attempt(
                     record["requestId"], request_ref,
                     _failed_terminal(error.code, attempt, error)):
                 return False
@@ -320,7 +320,7 @@ def _frozen_entry(request) -> dict:
 
 def _latest_attempt(session, reference):
     """The last committed attempt of one frozen request, or None."""
-    attempts = snapshot.attempts(session.journal.records).get(reference, ())
+    attempts = snapshot.attempts(session._journal.records).get(reference, ())
     return attempts[-1] if attempts else None
 
 
@@ -332,7 +332,7 @@ def _saved_answer(session, reference):
     result with tool calls is not reconstructed here: its oversized arguments
     may exist only in the process that was lost.
     """
-    for attempt in reversed(snapshot.attempts(session.journal.records).get(
+    for attempt in reversed(snapshot.attempts(session._journal.records).get(
             reference, ())):
         if attempt.get("status") != "succeeded":
             continue

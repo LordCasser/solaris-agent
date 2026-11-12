@@ -316,22 +316,22 @@ class RecoveryReplayTests(FailureRecords):
         session = self.server.create_session(channel="chat",
                                              session_id=str(uuid4()),
                                              principal=PRINCIPAL)
-        settle = session.fail_input
+        settle = session._fail_input
 
         def crash(*_args, **_kwargs):
             """Die between the failed attempt and the input terminal."""
             asyncio.current_task().cancel()
             raise asyncio.CancelledError
 
-        session.fail_input = crash
+        session._fail_input = crash
         submission = await session.submit(request_id="r1", content="hello")
         await submission.join()
-        session.fail_input = settle
+        session._fail_input = settle
 
         # The crash left the attempt's own failure committed and the turn
         # running: exactly the position recovery continues from.
         self.assertEqual(protocol.calls, 1)
-        records = session.journal.records
+        records = session._journal.records
         attempt = self.failed_attempt(records)
         self.assertEqual(attempt["error"],
                          {"code": "model-error", "details": UPSTREAM})
@@ -353,7 +353,7 @@ class RecoveryReplayTests(FailureRecords):
 
         self.assertFalse(resumed)
         self.assertEqual(protocol.calls, 1)
-        turn = session.journal.records["turn:" + record["turnId"]]
+        turn = session._journal.records["turn:" + record["turnId"]]
         self.assertEqual((turn["status"], turn["code"]),
                          ("failed", "model-error"))
         self.assertEqual(turn["details"], attempt["error"]["details"])
@@ -395,11 +395,11 @@ class StopPriorityTests(FailureRecords):
                 "startedAt": "2026-01-01T00:00:00Z",
                 "code": "authorization-unavailable", "details": UPSTREAM}
 
-        stopped = session.stopped_terminal(record)
+        stopped = session._stopped_terminal(record)
         self.assertEqual(stopped["status"], "cancelled")
         self.assertNotIn("code", stopped)
         self.assertNotIn("details", stopped)
-        stopped_turn = session.stopped_turn(turn)
+        stopped_turn = session._stopped_turn(turn)
         self.assertEqual(stopped_turn["status"], "cancelled")
         self.assertNotIn("code", stopped_turn)
         self.assertNotIn("details", stopped_turn)

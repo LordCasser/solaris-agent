@@ -78,13 +78,13 @@ class RequestIdLengthTests(unittest.IsolatedAsyncioTestCase):
             principal=PRINCIPAL)
 
     def unchanged(self, session, protocol):
-        return (session.journal.seq, session.journal.path.read_bytes(),
-                session.journal.snapshot(), dict(session._submissions),
+        return (session._journal.seq, session._journal.path.read_bytes(),
+                session._journal.snapshot(), dict(session._submissions),
                 session._active, list(self.parsed), protocol.calls)
 
     def rows(self, session):
         return [json.loads(line) for line in
-                session.journal.path.read_text(encoding="utf-8").splitlines()]
+                session._journal.path.read_text(encoding="utf-8").splitlines()]
 
     async def rejected(self, operation, code, status=400, **parameters):
         with self.assertRaises(ServiceError) as raised:
@@ -181,8 +181,8 @@ class RequestIdLengthTests(unittest.IsolatedAsyncioTestCase):
         session = self.session("chat")
         original = await session.submit(request_id="original", content="input")
         await asyncio.wait_for(protocol.started.wait(), 2)
-        turn_id = session.journal.records["input:original"]["turnId"]
-        branch_id = session.journal.records["current"]["branchId"]
+        turn_id = session._journal.records["input:original"]["turnId"]
+        branch_id = session._journal.records["current"]["branchId"]
         before = self.unchanged(session, protocol)
         try:
             await self.rejected(
@@ -190,9 +190,9 @@ class RequestIdLengthTests(unittest.IsolatedAsyncioTestCase):
                 request_id="R" * 129, content="replacement",
                 turn_id=turn_id, branch_id=branch_id)
             self.assertEqual(self.unchanged(session, protocol), before)
-            self.assertNotIn("stop", session.journal.records)
+            self.assertNotIn("stop", session._journal.records)
             self.assertFalse(protocol.cancelled)
-            self.assertEqual(session.journal.records[
+            self.assertEqual(session._journal.records[
                 "turn:" + turn_id]["status"], "running")
             request_id = "R" * 128
             replacement = await asyncio.wait_for(
@@ -239,7 +239,7 @@ class RequestIdLengthTests(unittest.IsolatedAsyncioTestCase):
                      if item["kind"] == "workflow-checkpoint")
         branch = session.rewind(
             operation_id="fork", point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))["branch"]
+            expected_head=dict(session._journal.records["current"]))["branch"]
         before = self.unchanged(session, protocol)
         await self.rejected(
             session.continue_workflow, "invalid-request-id",
@@ -258,8 +258,8 @@ class RequestIdLengthTests(unittest.IsolatedAsyncioTestCase):
         investigation_key = checkpoint.investigation_key(long_key, scope)
         self.assertEqual(len(scope), 36)
         self.assertNotEqual(scope, request_id)
-        self.assertIn(investigation_key, session.journal.records)
-        self.assertEqual(session.journal.records["input:" + request_id][
+        self.assertIn(investigation_key, session._journal.records)
+        self.assertEqual(session._journal.records["input:" + request_id][
             "continuation"], {"requestId": "original", "head": branch["head"]})
         self.assertEqual(self.parsed, ["input"])
         self.assertEqual(protocol.calls, 1)

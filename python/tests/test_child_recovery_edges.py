@@ -158,7 +158,7 @@ class ChildRecoveryEdgeTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _records(session, prefix) -> dict:
         """The latest committed value of every record under one id prefix."""
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith(prefix)}
 
     @staticmethod
@@ -169,7 +169,7 @@ class ChildRecoveryEdgeTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _internal(carrier) -> list:
-        return [entry for entry in carrier.history()
+        return [entry for entry in carrier._history()
                 if INTERNAL in str(entry.get("content", ""))]
 
     @staticmethod
@@ -239,7 +239,7 @@ class ChildRecoveryEdgeTests(unittest.IsolatedAsyncioTestCase):
         records = self._records(session, "conversation:child:")
         self.assertEqual(records[receiver.key]["status"], "completed")
         self.assertEqual(records[receiver.key]["candidate"], RESUMED_ANSWER)
-        turn = session.journal.records["turn:" + receiver.turn_id]
+        turn = session._journal.records["turn:" + receiver.turn_id]
         self.assertEqual(turn["status"], "completed")
         self.assertEqual(self._deliveries(session), ["consumed"])
         internal = self._internal(receiver)
@@ -382,8 +382,8 @@ class ChildRecoveryEdgeTests(unittest.IsolatedAsyncioTestCase):
                                         session_id=str(uuid4()),
                                         principal=PRINCIPAL)
         await session.submit(request_id="r1", content="go")
-        await self._eventually(lambda: predicate(session.journal.records))
-        frozen = copy.deepcopy(session.journal.records)
+        await self._eventually(lambda: predicate(session._journal.records))
+        frozen = copy.deepcopy(session._journal.records)
         volume = self._freeze(session)
         await self._close(server)
         return session.session_id, frozen, volume
@@ -455,7 +455,7 @@ class ChildRecoveryEdgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "completed", "output": "parent done"})
 
-        records = restored.journal.records
+        records = restored._journal.records
         _, resumed_child = self._committed(records, "a")
         _, settled_grandchild = self._committed(records, "g")
         self.assertEqual((resumed_child["conversationId"],
@@ -523,7 +523,7 @@ class ChildRecoveryEdgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "completed", "output": "parent done"})
 
-        records = restored.journal.records
+        records = restored._journal.records
         _, resumed_child = self._committed(records, "a")
         _, rebuilt_grandchild = self._committed(records, "g")
         _, settled_great = self._committed(records, "h")

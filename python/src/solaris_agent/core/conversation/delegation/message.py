@@ -210,8 +210,8 @@ def consume(session, carrier, turn_id) -> bool:
     batch = []
     if not inbox.claim(batch, carrier.conversation, marks, entries):
         return False
-    carrier.append(batch)
-    carrier.apply_batch(batch)
+    carrier._append(batch)
+    carrier._apply_batch(batch)
     return True
 
 
@@ -273,7 +273,7 @@ def require_material_read(carrier) -> None:
     not name one; an unknown decision still propagates unchanged.
     """
     try:
-        carrier.check("read")
+        carrier._check("read")
     except ServiceError as error:
         if error.code == "authorization-unavailable":
             raise
@@ -402,7 +402,7 @@ def _ask_target_sources(session, request, seen) -> list:
     upper = source.get("untilCommit")
     cid = source.get("conversationId")
     if (not isinstance(key, str) or not key or type(upper) is not int
-            or not 1 <= upper <= session.journal.seq
+            or not 1 <= upper <= session._journal.seq
             or request.get("historyUntilCommit") != upper):
         raise ServiceError("corrupt-session", 503)
     frozen = request.get("messages")
@@ -411,7 +411,7 @@ def _ask_target_sources(session, request, seen) -> list:
             or not isinstance(frozen[-1], dict)
             or frozen[-1].get("role") != "user"):
         raise ServiceError("corrupt-session", 503)
-    records = session.journal.snapshot(until_seq=upper)
+    records = session._journal.snapshot(until_seq=upper)
     conversation = records.get(key)
     if (not isinstance(conversation, dict) or conversation.get("key") != key
             or not isinstance(cid, str) or not cid
@@ -584,7 +584,7 @@ def _settle_attempt(session, record, request_ref, attempt, terminal) -> None:
     """
     if attempt is None:
         return
-    session.record_attempt(record["requestId"], request_ref,
+    session._record_attempt(record["requestId"], request_ref,
                            {**terminal, "number": attempt["number"]})
 
 
@@ -637,7 +637,7 @@ async def _ask(session, carrier, record, prepared) -> AskReceipt:
             carrier, record,
             [{"id": "request:" + request_ref, "value": request}]):
         raise ServiceError(MODEL_CODE)
-    carrier.check("execute")
+    carrier._check("execute")
     secret = resolve_secret(target["provider"], carrier)
     if exceeds_context(request, entry):
         raise ServiceError("context-budget")
@@ -657,7 +657,7 @@ async def _ask(session, carrier, record, prepared) -> AskReceipt:
             carrier.protocol, target["provider"], outbound(session, request),
             secret,
             record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
-            observation=carrier.observe_attempt(
+            observation=carrier._observe_attempt(
                 record["requestId"], request_ref, attempt["number"]))
     except asyncio.CancelledError:
         # A stop or close that wins after registration leaves this send's
@@ -686,6 +686,6 @@ async def _ask(session, carrier, record, prepared) -> AskReceipt:
         _settle_attempt(session, record, request_ref, attempt,
                         failed_attempt(error.code, started_at(attempt), error))
         raise
-    carrier.record_attempt(record["requestId"], request_ref,
+    carrier._record_attempt(record["requestId"], request_ref,
                            succeeded_attempt(result, started_at(attempt)))
     return AskReceipt({"answer": stop_text(result)}, material)

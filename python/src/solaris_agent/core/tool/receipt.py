@@ -164,8 +164,8 @@ def open_running(carrier, call, record, prepared=None, *, sources=None) -> None:
     if existing == base:
         return
     change = {"id": "call:" + call["callRef"], "value": base}
-    carrier.append([change])
-    carrier.apply_batch([change])
+    carrier._append([change])
+    carrier._apply_batch([change])
 
 
 def commit_assistant(carrier, turn_id, calls, record=None, *, response=None) -> None:
@@ -187,8 +187,8 @@ def commit_assistant(carrier, turn_id, calls, record=None, *, response=None) -> 
             batch.append({"id": "call:" + call["callRef"],
                           "value": {**new_call(call, record),
                                     "dispatchStarted": False}})
-    carrier.append(batch)
-    carrier.apply_batch(batch)
+    carrier._append(batch)
+    carrier._apply_batch(batch)
 
 
 def commit_dispatch_group(carrier, record, ready) -> bool:
@@ -209,8 +209,8 @@ def commit_dispatch_group(carrier, record, ready) -> bool:
                                 "sources": list(_definition.sources),
                                 "dispatchStarted": True}})
     if batch:
-        carrier.append(batch)
-        carrier.apply_batch(batch)
+        carrier._append(batch)
+        carrier._apply_batch(batch)
     return True
 
 
@@ -240,8 +240,8 @@ def close_undispatched(carrier, record, calls, outcomes) -> None:
                                    True))
     if batch:
         append_messages(batch, carrier.conversation, messages)
-        carrier.append(batch)
-        carrier.apply_batch(batch)
+        carrier._append(batch)
+        carrier._apply_batch(batch)
 
 
 def commit(carrier, terminal, tool_message) -> None:
@@ -255,8 +255,8 @@ def commit(carrier, terminal, tool_message) -> None:
         return
     batch = [{"id": "call:" + terminal["callRef"], "value": terminal}]
     append_messages(batch, carrier.conversation, [tool_message])
-    carrier.append(batch)
-    carrier.apply_batch(batch)
+    carrier._append(batch)
+    carrier._apply_batch(batch)
 
 
 def _receipted(carrier, ref) -> bool:
@@ -314,8 +314,8 @@ def close_recovered_tail(carrier, turn_id, request_id, after_ref) -> None:
                 messages.append(staged[1])
         if batch:
             append_messages(batch, carrier.conversation, messages)
-            carrier.append(batch)
-            carrier.apply_batch(batch)
+            carrier._append(batch)
+            carrier._apply_batch(batch)
         return
     raise ServiceError("corrupt-session", 503)
 
@@ -384,5 +384,5 @@ def close_late_result(carrier, turn_id, request_id, code) -> None:
     batch = []
     stage_open_closures(carrier, batch, turn_id, request_id, code)
     if batch:
-        carrier.append(batch)
-        carrier.apply_batch(batch)
+        carrier._append(batch)
+        carrier._apply_batch(batch)

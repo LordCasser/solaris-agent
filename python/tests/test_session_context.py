@@ -36,10 +36,10 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         return session
 
     def expected(self, session, ref, seq=None):
-        request = session.journal.records["request:" + ref]
+        request = session._journal.records["request:" + ref]
         budget = request["contextBudget"]
         return {"sessionId": session.session_id, "requestRef": ref,
-                "commitSeq": session.journal.seq if seq is None else seq,
+                "commitSeq": session._journal.seq if seq is None else seq,
                 "model": request["model"], **budget,
                 "remainingInputTokens": (
                     None if budget["contextTokens"] is None else
@@ -84,14 +84,14 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         submitted = await session.submit(request_id="first", content="input")
         self.assertEqual((await submitted.wait())["status"], "blocked")
         ref = session.activity()["requests"][0]["requestRef"]
-        self.assertFalse(any(key.startswith("attempt:") for key in session.journal.records))
-        session.journal.append([{"id": "attempt:" + ref + ":1", "value": {"bad": "attempt"}}])
+        self.assertFalse(any(key.startswith("attempt:") for key in session._journal.records))
+        session._journal.append([{"id": "attempt:" + ref + ":1", "value": {"bad": "attempt"}}])
         try:
             self.assert_numeric_read(session, ref)
             self.assertEqual(session.protocol.calls, 0)
         finally:
             # Leave a settled valid row for Session's independent close scan.
-            session.journal.append([{"id": "attempt:" + ref + ":1", "value": {
+            session._journal.append([{"id": "attempt:" + ref + ":1", "value": {
                 "number": 1, "status": "failed", "code": "transport"}}])
 
     async def test_syntax_basic_denial_known_unknown_and_committed_owner(self):
@@ -112,8 +112,8 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         self.assert_error("request-not-found", 404, lambda: session.context("unknown"))
         self.assertEqual(len(reads), 1)
         self.assertEqual(self.unchanged(session), before)
-        original = session.journal.records["session"]
-        session.journal.append([{"id": "session", "value": {**original, "owner": None}}])
+        original = session._journal.records["session"]
+        session._journal.append([{"id": "session", "value": {**original, "owner": None}}])
         session.authorize = mock.Mock(side_effect=AssertionError)
         self.assert_error("corrupt-session", 503, lambda: session.context(ref))
         session.authorize.assert_not_called()
@@ -150,7 +150,7 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         session, ref = await self.completed(self.interactive(), FakeProtocol())
         start = session.safe_points()["items"][0]
         expected = self.expected(session, ref)
-        request = session.journal.records["request:" + ref]
+        request = session._journal.records["request:" + ref]
         changed = {**request, "contextBudget": {**request["contextBudget"],
                                                "contextTokens": 12345}}
         reads, admitted = [], []
@@ -158,16 +158,16 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         def authorize(access):
             reads.append(access)
             if len(reads) == 1:
-                session.journal.append([{"id": "request:" + ref, "value": changed}])
+                session._journal.append([{"id": "request:" + ref, "value": changed}])
                 session.rewind(operation_id="fork", point_id=start["pointId"],
-                               expected_head=dict(session.journal.records["current"]))
+                               expected_head=dict(session._journal.records["current"]))
                 admitted.append(helpers.synchronous(
                     session.submit(request_id="later", content="new branch input")))
             return True
 
         session.authorize = authorize
         self.assertEqual(session.context(ref), expected)
-        self.assertGreater(session.journal.seq, expected["commitSeq"])
+        self.assertGreater(session._journal.seq, expected["commitSeq"])
         session.authorize = lambda _: True
         await admitted[0].wait()
         self.assertEqual(session.context(ref)["contextTokens"], 12345)
@@ -195,7 +195,7 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_partial_unknown_and_clamped_budget_do_not_backfill(self):
         session, ref = await self.completed()
         key = "request:" + ref
-        original = copy.deepcopy(session.journal.records[key])
+        original = copy.deepcopy(session._journal.records[key])
         budget = original["contextBudget"]
         for value in (None, {}, {"contextTokens": None},
                       {**budget, "contextTokens": None},
@@ -204,7 +204,7 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
                 request = {**original, "contextBudget": value}
                 if value is None:
                     request.pop("contextBudget")
-                session.journal.append([{"id": key, "value": request}])
+                session._journal.append([{"id": key, "value": request}])
                 before = self.unchanged(session)
                 result = session.context(ref)
                 self.assertEqual(result["reservedOutputTokens"], original["maxOutputTokens"])
@@ -220,17 +220,17 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.unchanged(session), before)
         for field in budget:
             partial = {name: value for name, value in budget.items() if name != field}
-            session.journal.append([{"id": key, "value": {**original, "contextBudget": partial}}])
+            session._journal.append([{"id": key, "value": {**original, "contextBudget": partial}}])
             result = session.context(ref)
             self.assertEqual(result[field], original["maxOutputTokens"]
                              if field == "reservedOutputTokens" else None)
             if field != "reservedOutputTokens":
                 self.assertIsNone(result["remainingInputTokens"])
             partial[field] = None
-            session.journal.append([{"id": key, "value": {**original, "contextBudget": partial}}])
+            session._journal.append([{"id": key, "value": {**original, "contextBudget": partial}}])
             null_result = session.context(ref)
             self.assertEqual(null_result[field], result[field])
-        session.journal.append([{"id": key, "value": {
+        session._journal.append([{"id": key, "value": {
             **original, "maxOutputTokens": None,
             "contextBudget": {**budget, "reservedOutputTokens": None}}}])
         self.assertIsNone(session.context(ref)["reservedOutputTokens"])
@@ -239,7 +239,7 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_budget_and_selected_owner_closure_are_corrupt(self):
         session, ref = await self.completed(self.interactive(), FakeProtocol())
         key = "request:" + ref
-        original = copy.deepcopy(session.journal.records[key])
+        original = copy.deepcopy(session._journal.records[key])
         for field in ("contextTokens", "estimatedInputTokens", "reservedOutputTokens", "headroomTokens"):
             bad_values = [-1, 0.5, True, "12", 2**53, 1e30]
             if field in ("contextTokens", "reservedOutputTokens"):
@@ -247,31 +247,31 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
             for bad in bad_values:
                 with self.subTest(field=field, bad=bad):
                     request = {**original, "contextBudget": {**original["contextBudget"], field: bad}}
-                    session.journal.append([{"id": key, "value": request}])
+                    session._journal.append([{"id": key, "value": request}])
                     before = self.unchanged(session)
                     self.assert_error("corrupt-session", 503, lambda: session.context(ref))
                     self.assertEqual(self.unchanged(session), before)
         malformed = [[], "budget",
                      {**original["contextBudget"], "reservedOutputTokens": 1}]
         for bad in malformed:
-            session.journal.append([{"id": key, "value": {**original, "contextBudget": bad}}])
+            session._journal.append([{"id": key, "value": {**original, "contextBudget": bad}}])
             self.assert_error("corrupt-session", 503, lambda: session.context(ref))
         for owner in (None, {}, {"submissionId": "absent"},
                       {**original["owner"], "turnId": "missing"},
                       {**original["owner"], "conversationKey": "conversation:missing"}):
-            session.journal.append([{"id": key, "value": {**original, "owner": owner}}])
+            session._journal.append([{"id": key, "value": {**original, "owner": owner}}])
             self.assert_error("corrupt-session", 503, lambda: session.context(ref))
         for changes in ({"model": ""}, {"maxOutputTokens": True},
                         {"summaryFor": "missing"}, {"summaryFor": ref}):
-            session.journal.append([{"id": key, "value": {**original, **changes}}])
+            session._journal.append([{"id": key, "value": {**original, **changes}}])
             self.assert_error("corrupt-session", 503, lambda: session.context(ref))
-        session.journal.append([{"id": key, "value": original}])
-        conversation = copy.deepcopy(session.journal.records[original["owner"]["conversationKey"]])
+        session._journal.append([{"id": key, "value": original}])
+        conversation = copy.deepcopy(session._journal.records[original["owner"]["conversationKey"]])
         for parent in ({"conversationKey": conversation["key"], "conversationId": "old",
                         "turnId": original["owner"]["turnId"]},
                        {"conversationKey": "conversation:missing", "conversationId": "old",
                         "turnId": original["owner"]["turnId"]}):
-            session.journal.append([{"id": conversation["key"], "value": {**conversation, "parent": parent}}])
+            session._journal.append([{"id": conversation["key"], "value": {**conversation, "parent": parent}}])
             self.assert_error("corrupt-session", 503, lambda: session.context(ref))
 
     async def test_shared_turn_child_ask_and_physical_rewind_keep_request_ownership(self):
@@ -298,10 +298,10 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         expected = {item["requestRef"]: session.context(item["requestRef"])
                     for item in activity["requests"]}
         session.rewind(operation_id="fork", point_id=start["pointId"],
-                       expected_head=dict(session.journal.records["current"]))
+                       expected_head=dict(session._journal.records["current"]))
         self.assertEqual(session.activity()["requests"], [])
         for ref, old in expected.items():
-            self.assertEqual(session.context(ref), {**old, "commitSeq": session.journal.seq})
+            self.assertEqual(session.context(ref), {**old, "commitSeq": session._journal.seq})
 
     async def test_recovery_replaced_root_keeps_old_child_ask_budget_closures(self):
         # Reuse the existing real root/child/ask interruption and recovery chain.
@@ -330,7 +330,7 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         await session.when_idle()
         new_ref = session.activity()["requests"][0]["requestRef"]
         self.assertNotEqual(old_ref, new_ref)
-        self.assertEqual(session.context(old_ref), {**old, "commitSeq": session.journal.seq})
+        self.assertEqual(session.context(old_ref), {**old, "commitSeq": session._journal.seq})
         self.assert_numeric_read(session, new_ref)
 
         protocol = compaction_helpers.ScriptedProtocol([
@@ -342,17 +342,17 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         await second.wait()
         refs = [item["requestRef"] for item in session.activity()["requests"]]
         self.assertEqual(len(refs), 4)
-        source = next(ref for ref in refs if session.journal.records["request:" + ref].get("compactionAttempted")
-                      and "replaces" not in session.journal.records["request:" + ref])
-        summary = next(ref for ref in refs if session.journal.records["request:" + ref]["purpose"] == "summary")
-        replacement = next(ref for ref in refs if "replaces" in session.journal.records["request:" + ref])
+        source = next(ref for ref in refs if session._journal.records["request:" + ref].get("compactionAttempted")
+                      and "replaces" not in session._journal.records["request:" + ref])
+        summary = next(ref for ref in refs if session._journal.records["request:" + ref]["purpose"] == "summary")
+        replacement = next(ref for ref in refs if "replaces" in session._journal.records["request:" + ref])
         for ref in refs:
             self.assert_numeric_read(session, ref)
         self.assertGreater(session.context(source)["estimatedInputTokens"],
                            session.context(replacement)["estimatedInputTokens"])
         self.assertNotEqual(session.context(summary)["estimatedInputTokens"],
                             session.context(replacement)["estimatedInputTokens"])
-        self.assertFalse(any(key.startswith("attempt:" + source) for key in session.journal.records))
+        self.assertFalse(any(key.startswith("attempt:" + source) for key in session._journal.records))
 
     async def test_old_budget_survives_new_catalog_removed_tool_and_cold_reads_are_sealed(self):
         tool = define_tool(name="fetch", description="Fetch", parameters=FETCH_SCHEMA,
@@ -372,10 +372,10 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         for ref in refs:
             self.assertEqual(session.context(ref), expected[ref])
         # A legal old request fixture retains output reservation but no basis.
-        old = copy.deepcopy(session.journal.records["request:" + refs[0]])
+        old = copy.deepcopy(session._journal.records["request:" + refs[0]])
         legacy = {key: value for key, value in old.items() if key != "contextBudget"}
-        session.journal.append([{"id": "request:" + refs[0], "value": legacy}])
-        directory = session.journal.path.parent.parent
+        session._journal.append([{"id": "request:" + refs[0], "value": legacy}])
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         provider = copy.deepcopy(PROVIDER)
         provider["models"] = [{"id": "new", "contextTokens": 64, "maxOutputTokens": 16}]
@@ -386,18 +386,18 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         cold.authorize = lambda access: reads.append(copy.deepcopy(access)) or True
         with mock.patch.object(cold, "resolve_credential", side_effect=AssertionError), \
                 mock.patch.object(cold, "recover", side_effect=AssertionError), \
-                mock.patch.object(cold, "sources_for", side_effect=AssertionError), \
+                mock.patch.object(cold, "_sources_for", side_effect=AssertionError), \
                 mock.patch.object(evidence, "read", side_effect=AssertionError), \
                 mock.patch("solaris_agent.llm.estimate_input_tokens", side_effect=AssertionError), \
                 mock.patch("solaris_agent.core.model.request.estimate_input_tokens", side_effect=AssertionError), \
                 mock.patch.object(time_util.clock(), "now", side_effect=AssertionError), \
                 mock.patch.object(cold.channel, "read_output", side_effect=AssertionError), \
-                mock.patch.object(cold.journal, "append", side_effect=AssertionError):
+                mock.patch.object(cold._journal, "append", side_effect=AssertionError):
             legacy_view = cold.context(refs[0])
             self.assertEqual(legacy_view["reservedOutputTokens"], old["maxOutputTokens"])
             for field in ("contextTokens", "estimatedInputTokens", "headroomTokens", "remainingInputTokens"):
                 self.assertIsNone(legacy_view[field])
-            self.assertEqual(cold.context(refs[1]), {**expected[refs[1]], "commitSeq": cold.journal.seq})
+            self.assertEqual(cold.context(refs[1]), {**expected[refs[1]], "commitSeq": cold._journal.seq})
         self.assertEqual(self.unchanged(cold), before)
         self.assertTrue(all(access["sources"] == [] and "tool" not in access
                             and "model" not in access for access in reads))

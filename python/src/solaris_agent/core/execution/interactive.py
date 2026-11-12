@@ -20,7 +20,7 @@ def _discard_late(session, record) -> bool:
     """
     request_id = record["requestId"]
     receipt.close_late_result(session, record["turnId"], request_id,
-                              session.settled_code(request_id))
+                              session._settled_code(request_id))
     return False
 
 
@@ -31,47 +31,47 @@ async def _ready_to_complete(session, record, *, extra=None) -> bool:
         return bool(extra and delegation.message.consumable_pending(
             session, session, record["turnId"]))
 
-    while not session.input_settled(record["requestId"]):
+    while not session._input_settled(record["requestId"]):
         if session._closing:
             raise asyncio.CancelledError
-        if session.claim_steer(record, extra=extra):
+        if session._claim_steer(record, extra=extra):
             return False
-        effective = session.effective_record(record)
+        effective = session._effective_record(record)
         ready = await delegation.wait_graph.ready_to_finish(
             session, session, record["turnId"], effective,
-            interrupted=lambda: (session.turn_interrupted(record)
-                                 or session.steer_pending(record)
+            interrupted=lambda: (session._turn_interrupted(record)
+                                 or session._steer_pending(record)
                                  or internal_pending()))
         if ready:
             return True
         if internal_pending():
-            session.defer_completion(record, extra)
+            session._defer_completion(record, extra)
             return False
-        if not session.steer_pending(record):
+        if not session._steer_pending(record):
             return False
     return False
 
 
 async def _after_result(session, submission, record, specs, tools, result) -> bool:
     """Close the turn on a plain completion; otherwise run the tool batch."""
-    if session.input_settled(record["requestId"]):
+    if session._input_settled(record["requestId"]):
         return _discard_late(session, record)
     if not result.get("toolCalls"):
         text = stop_text(result)
         if not await _ready_to_complete(session, record):
             return True
-        return not session.complete_turn(submission, record, text,
+        return not session._complete_turn(submission, record, text,
                                           assistant_text=text, _response=result)
     if not specs:
-        session.fail_input(submission, record, "unexpected-tool-call")
+        session._fail_input(submission, record, "unexpected-tool-call")
         return False
 
     async def complete(output, extra):
         if not await _ready_to_complete(session, record, extra=extra):
             return True
-        return not session.complete_turn(submission, record, output, extra=extra)
+        return not session._complete_turn(submission, record, output, extra=extra)
 
-    return await tool_batch.run_batch(session, session.effective_record(record),
+    return await tool_batch.run_batch(session, session._effective_record(record),
                                       tool_batch.adopted_calls(result), complete,
                                       response=result, tools=tools)
 
@@ -94,8 +94,8 @@ def _sweep_stranded(session) -> None:
     batch = []
     receipt.stage_stranded_closures(session, session._turns, batch)
     if batch:
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
 
 
 async def run_turn(session, submission, record, *, resume=None) -> None:
@@ -127,17 +127,17 @@ async def run_turn(session, submission, record, *, resume=None) -> None:
     handle, fail = _handler(session, submission, record, specs, tools)
     frozen = resume
     _sweep_stranded(session)
-    while not session.input_settled(record["requestId"]):
+    while not session._input_settled(record["requestId"]):
         if session._closing:
             raise asyncio.CancelledError
         await delegation.observe.before_round(
-            session, session, record["turnId"], session.effective_record(record))
-        session.claim_steer(record)
+            session, session, record["turnId"], session._effective_record(record))
+        session._claim_steer(record)
         if session._closing:
             raise asyncio.CancelledError
-        if session.turn_interrupted(record):
+        if session._turn_interrupted(record):
             return
-        effective = session.effective_record(record)
+        effective = session._effective_record(record)
         if frozen is not None:
             request_ref, request = frozen
             frozen = None

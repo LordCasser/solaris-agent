@@ -128,7 +128,7 @@ class BranchArtifactTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(session._messages), physical_count)
         self.assertGreater(session._messages[-2]["index"], a4_index)
         self.assertEqual((await self.submit(session, "B5"))["status"], "completed")
-        self.assertNotIn(SECRET, json.dumps(session.history()))
+        self.assertNotIn(SECRET, json.dumps(session._history()))
         self.assertNotIn(SECRET, json.dumps(session.messages()))
         self.assertNotIn(SECRET, json.dumps(protocol.requests[-1]["payload"]))
         self.assertIn(ref, [record["evidence"]["artifactRef"]

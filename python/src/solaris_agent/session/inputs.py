@@ -29,8 +29,8 @@ def find(session, request_id) -> dict | None:
             or admission._REQUEST_ID.fullmatch(request_id) is None):
         raise ServiceError("invalid-request-id", 400)
     usage._metadata_open(session)
-    physical_seq = session.journal.seq
-    full = session.journal.snapshot(until_seq=physical_seq)
+    physical_seq = session._journal.seq
+    full = session._journal.snapshot(until_seq=physical_seq)
     owner = usage._metadata_owner(full)
     runtime = driving_runtime(session)
     material = MaterialRead(session, owner, full)
@@ -126,7 +126,7 @@ def capture(session, full, physical_seq, request_id) -> CapturedInput:
     Only immutable journal versions and path membership establish boundaries;
     allocation mirrors, current branch and wall clocks do not select history.
     """
-    versions = session.journal.versions("input:" + request_id,
+    versions = session._journal.versions("input:" + request_id,
                                         until_seq=physical_seq)
     if not versions:
         raise _corrupt()
@@ -150,7 +150,7 @@ def capture(session, full, physical_seq, request_id) -> CapturedInput:
     turn, _canonical = projection._binding(original.records, selected_item)
     boundary = physical_seq
     if turn is not None and turn.get("status") in _TERMINAL:
-        terminal_versions = session.journal.versions(
+        terminal_versions = session._journal.versions(
             "turn:" + turn["turnId"], until_seq=physical_seq)
         boundary = _first_terminal(terminal_versions, original.seqs)
     elif turn is None and selected_item.get("status") in _TERMINAL:
@@ -172,7 +172,7 @@ def capture(session, full, physical_seq, request_id) -> CapturedInput:
             history_head = nodes[0]
     workflow = None
     if kind in ("workflow", "loop"):
-        choices = [(seq, value) for seq, value in session.journal.versions(
+        choices = [(seq, value) for seq, value in session._journal.versions(
             checkpoint.WORKFLOW_KEY, until_seq=boundary)
             if seq >= birth_seq and (view.seqs is None or seq in view.seqs)]
         # A next loop admission always resets the shared checkpoint. Bound its
@@ -181,7 +181,7 @@ def capture(session, full, physical_seq, request_id) -> CapturedInput:
             later = []
             for key in full:
                 if key.startswith("input:") and key != "input:" + request_id:
-                    admitted = session.journal.versions(key, until_seq=physical_seq)
+                    admitted = session._journal.versions(key, until_seq=physical_seq)
                     if admitted and admitted[0][0] > birth_seq:
                         later.append(admitted[0][0])
             if later:

@@ -59,7 +59,7 @@ class ToolErrorDetailTests(unittest.IsolatedAsyncioTestCase):
         return [record for record in session._calls.values() if record["name"] == name]
 
     def _receipt(self, session, call):
-        for message in session.journal.records.values():
+        for message in session._journal.records.values():
             if (isinstance(message, dict) and message.get("role") == "tool"
                     and message.get("callRef") == call["callRef"]):
                 return message
@@ -295,7 +295,7 @@ class MaterialReadDetailTests(unittest.TestCase):
         class Carrier:
             conversation = {"conversationId": "conv-1"}
 
-            def check(self, action):
+            def _check(self, action):
                 self.action = action
                 raise ServiceError("forbidden")
 
@@ -312,7 +312,7 @@ class MaterialReadDetailTests(unittest.TestCase):
         class Carrier:
             conversation = {"conversationId": "conv-1"}
 
-            def check(self, _action):
+            def _check(self, _action):
                 raise ServiceError("authorization-unavailable")
 
         with self.assertRaises(ServiceError) as raised:

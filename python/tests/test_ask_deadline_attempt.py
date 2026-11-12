@@ -34,7 +34,7 @@ STEP = timedelta(hours=1)
 
 def asks_of(session) -> list:
     """The frozen ask request references of one session, in journal order."""
-    return [name[len("request:"):] for name, value in session.journal.records.items()
+    return [name[len("request:"):] for name, value in session._journal.records.items()
             if name.startswith("request:") and isinstance(value, dict)
             and value.get("purpose") == "ask"]
 
@@ -67,7 +67,7 @@ class AskDeadlineClock(FakeClock):
 
     def now(self):
         if (self.step and self.session is not None
-                and ask_pending(self.session.journal.records)):
+                and ask_pending(self.session._journal.records)):
             self.current += self.step
             self.step = timedelta(0)
         return super().now()
@@ -151,7 +151,7 @@ class AskDeadlineAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(protocol.asks, [])
         self.assertEqual(protocol.lanes[CHILD_MARKER].streams, 1)
         # passthrough 配对保持:调用未执行,按输入收束原因闭合。
-        [call] = [value for name, value in session.journal.records.items()
+        [call] = [value for name, value in session._journal.records.items()
                   if name.startswith("call:")
                   and value.get("name") == "conversation_message"]
         self.assertEqual((call["status"], call["error"]["code"]),
@@ -202,7 +202,7 @@ class AskDeadlineAttemptTests(unittest.IsolatedAsyncioTestCase):
                          ("succeeded", usage))
         self.assertEqual(child.streams, 2)
         [receipt] = [json.loads(value["content"])
-                     for name, value in session.journal.records.items()
+                     for name, value in session._journal.records.items()
                      if name.startswith("message:") and value.get("role") == "tool"
                      and value.get("name") == "conversation_message"]
         self.assertEqual(receipt, {"answer": "ask reply"})

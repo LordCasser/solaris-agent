@@ -582,7 +582,7 @@ class P0CTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(record[field], value,
                                  f"迟到批次改写了已提交的 {field}")
         # child 对话历史仍逐条配对:迟到的 end 不留未配对 toolCalls
-        self.assertEqual(_unpaired(carrier.history()), set())
+        self.assertEqual(_unpaired(carrier._history()), set())
 
     async def test_child_close_guard_rejects_any_late_terminal(self):
         """owner 侧守卫:非 working 的 child,迟到终态不改写记录也不改写 turn。"""
@@ -649,7 +649,7 @@ class P0CTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("evidence", end_call)
         self.assertEqual(len(self._receipts(session, end_call["callRef"])), 1)
         # child 历史仍可配对:不留悬空 toolCalls
-        self.assertEqual(_unpaired(carrier.history()), set())
+        self.assertEqual(_unpaired(carrier._history()), set())
 
     # ---- 扫清兜底:停止决定之后才提交的 running 调用 ---------------------------
 
@@ -682,8 +682,8 @@ class P0CTests(unittest.IsolatedAsyncioTestCase):
                             "prepared": None, "status": "running",
                             "turnId": turn["turnId"],
                             "requestId": turn["requestId"]}}]
-        session.journal.append(batch)
-        session.apply_batch(batch)
+        session._journal.append(batch)
+        session._apply_batch(batch)
         session_id = session.session_id
 
         reopened = await self._reopen(ScriptProtocol([text_result("fresh")]),

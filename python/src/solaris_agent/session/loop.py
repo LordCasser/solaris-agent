@@ -58,7 +58,7 @@ def stage_round(session, at: str) -> tuple[Submission, dict]:
     record = session._loop
     content = session._inputs[record["first"]]["content"]
     round_number = record["rounds"] + 1
-    session.check("execute")
+    session._check("execute")
     state = workflow.parse_initial(session.channel, content)
     request_id = loop_records.request_id(at)
     admitted = _round_record(session, request_id, content, at, now(), "schedule",
@@ -72,8 +72,8 @@ def stage_round(session, at: str) -> tuple[Submission, dict]:
             or session._closing):
         raise ServiceError("invalid-workflow-call")
     stamp(session, admitted)
-    session.append(batch)
-    session.apply_batch(batch)
+    session._append(batch)
+    session._apply_batch(batch)
     submission = Submission(request_id)
     session._submissions[request_id] = submission
     return submission, admitted
@@ -145,8 +145,8 @@ def commit_unadmitted_stop(session) -> None:
         return
     batch = stop_changes(session)
     if batch:
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
     else:
         cancel_timer(session)
 
@@ -287,8 +287,8 @@ def block(session, code: str) -> None:
 def _commit(session, value) -> None:
     """Commit one schedule revision and mirror it, timer included."""
     change = _change(value)
-    session.append([change])
-    session.apply_batch([change])
+    session._append([change])
+    session._apply_batch([change])
 
 
 def settle(session):

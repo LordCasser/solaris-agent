@@ -181,18 +181,18 @@ class DispatchSourceAccountingTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def attempts(session):
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith("attempt:")}
 
     @staticmethod
     def requests(session):
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith("request:")}
 
     @staticmethod
     def call_error(session, name):
         """The persisted error of one coordination call, if it has one."""
-        for key, value in session.journal.records.items():
+        for key, value in session._journal.records.items():
             if (key.startswith("call:") and value.get("name") == name
                     and value.get("error")):
                 return value["error"]
@@ -297,10 +297,10 @@ class DispatchSourceAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(protocol.requests), 1)
         self.assertEqual([access["sources"] for access in gate.source_reads()],
                          [["skill:doc"], ["skill:doc"]])
-        [span] = [value for key, value in session.journal.records.items()
+        [span] = [value for key, value in session._journal.records.items()
                   if key.startswith("compaction:")]
         self.assertNotIn("replacement", span)
-        summary = session.journal.records["request:" + span["summary"]]
+        summary = session._journal.records["request:" + span["summary"]]
         # 摘要请求已冻结并保留来源;被拒派发没有登记它的 attempt
         self.assertEqual(summary["sources"], ["skill:doc"])
         attempts = self.attempts(session)
@@ -334,7 +334,7 @@ class DispatchSourceAccountingTests(unittest.IsolatedAsyncioTestCase):
             result = await self.submit(session, "r1", content="go")
         self.assertEqual(result, {"status": "completed", "output": "done"})
         # 转述消息已被发送方消费,ask 才在派发前被拒:provider 没有 ask 调用
-        [entry] = [value for key, value in session.journal.records.items()
+        [entry] = [value for key, value in session._journal.records.items()
                    if key.startswith("inbox:")]
         self.assertEqual((entry["sources"], entry["delivery"]),
                          (["doc:a"], "consumed"))

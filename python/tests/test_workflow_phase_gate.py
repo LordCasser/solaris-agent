@@ -54,7 +54,7 @@ class WorkflowPhaseGateTests(unittest.IsolatedAsyncioTestCase):
                                      principal=PRINCIPAL)
 
     def unchanged(self, session):
-        return (session.journal.path.read_bytes(), session.journal.snapshot(),
+        return (session._journal.path.read_bytes(), session._journal.snapshot(),
                 json.loads(json.dumps(session._workflow)),
                 json.loads(json.dumps(session._inputs)),
                 json.loads(json.dumps(session._loop)))
@@ -117,13 +117,13 @@ class WorkflowPhaseGateTests(unittest.IsolatedAsyncioTestCase):
                     "1": {"phase": "ready"}})
                 self.assertEqual(outputs, [{"answer": "ready"}])
                 if kind == "workflow":
-                    points = [value for key, value in session.journal.records.items()
+                    points = [value for key, value in session._journal.records.items()
                               if key.startswith("point:")]
                     self.assertEqual(sum(point["kind"] == "workflow-checkpoint"
                                          for point in points), 1)
                 else:
                     batches = [json.loads(line)["changes"] for line in
-                               session.journal.path.read_text().splitlines()]
+                               session._journal.path.read_text().splitlines()]
                     completed = next(batch for batch in batches if any(
                         change["id"] == "input:r1"
                         and change["value"]["status"] == "completed"
@@ -276,7 +276,7 @@ class WorkflowPhaseGateTests(unittest.IsolatedAsyncioTestCase):
             "status": "completed", "output": {"answer": "K4"}})
         self.assertEqual(returned, [{"answer": "K4"}])
         self.assertEqual(protocol.calls, 1)
-        workflow = session.journal.records["workflow"]
+        workflow = session._journal.records["workflow"]
         self.assertEqual(workflow["saved"], {"1": {"phase": "ready"}})
         self.assertEqual(workflow["investigations"]["K4"]["candidate"],
                          {"answer": "K4"})
@@ -385,7 +385,7 @@ class WorkflowPhaseGateTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(entered.wait(), 1)
                     if stop == "close":
                         await asyncio.wait_for(session.close(), 2)
-                        self.assertEqual(session.journal.records["input:r1"]["status"],
+                        self.assertEqual(session._journal.records["input:r1"]["status"],
                                          "accepted")
                     else:
                         self.assertEqual(await asyncio.wait_for(session.cancel(), 2),
@@ -440,7 +440,7 @@ class WorkflowPhaseGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(checked, [True])
                 self.assertFalse(contexts[0]._changed)
                 records = [change["value"] for line in
-                           session.journal.path.read_text().splitlines()
+                           session._journal.path.read_text().splitlines()
                            for change in json.loads(line)["changes"]
                            if change["id"] == "input:r1"]
                 self.assertFalse(any(record["status"] == "completed" for record in records))

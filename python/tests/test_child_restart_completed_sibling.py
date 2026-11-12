@@ -7,7 +7,7 @@ interrupted mid-round (model sampling or tool execution) closes as
 completed/failed/cancelled is none of those positions — it keeps the terminal
 it recorded. The defect this file pins closed *every* child of the turn:
 ``stage_cascade`` stages nothing for a terminal child, so the batch stayed
-empty and ``session.append([])`` rejected it as ``invalid-change``, failing
+empty and ``session._append([])`` rejected it as ``invalid-change``, failing
 the whole ``recover()`` even though the suspended parent could have resumed.
 
 Scripted lanes, the protocol double and the two-target create batch come from
@@ -196,7 +196,7 @@ class ChildRestartCompletedSiblingTests(unittest.IsolatedAsyncioTestCase):
         carriers = delegation_child.state.children_of(reopened, turn_id)
         self.assertEqual(len(carriers), 2)
         batches = []
-        append = reopened.append
+        append = reopened._append
 
         def record(changes, **kwargs):
             batches.append(list(changes))
@@ -204,7 +204,7 @@ class ChildRestartCompletedSiblingTests(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(delegation_child, "close_subtree",
                                wraps=delegation_child.close_subtree) as closed, \
-                mock.patch.object(reopened, "append", side_effect=record):
+                mock.patch.object(reopened, "_append", side_effect=record):
             delegation_child.resume_after_restart(reopened, turn_id)
         # 零收束调用、零批次(尤其没有空批次)、零驱动任务。
         self.assertEqual(closed.call_count, 0)

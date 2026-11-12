@@ -57,7 +57,7 @@ class RoundResponseHandoffTests(unittest.IsolatedAsyncioTestCase):
                 session = getattr(carrier, "session", carrier)
                 reference = result.get("responseRef")
                 if reference is not None:
-                    request = session.journal.records["request:" + reference]
+                    request = session._journal.records["request:" + reference]
                     self.assertEqual(request["purpose"], "answer")
                     self.assertEqual(request["result"], {
                         field: result[field]
@@ -117,7 +117,7 @@ class RoundResponseHandoffTests(unittest.IsolatedAsyncioTestCase):
             result = await (await session.submit(
                 request_id="second", content=compact.QUESTION)).wait()
         self.assertEqual(result, {"status": "completed", "output": "done"})
-        [span] = [value for key, value in session.journal.records.items()
+        [span] = [value for key, value in session._journal.records.items()
                   if key.startswith("compaction:")]
         self.assertEqual(handed[-1]["responseRef"], span["replacement"])
         self.assertNotIn(handed[-1]["responseRef"],
@@ -138,7 +138,7 @@ class RoundResponseHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(handed), 1)
         self.assertNotIn("responseRef", handed[0])
         self.assertTrue(all("result" not in value
-                            for key, value in session.journal.records.items()
+                            for key, value in session._journal.records.items()
                             if key.startswith("request:")))
 
     async def test_close_never_hands_unadopted_result(self):
@@ -156,7 +156,7 @@ class RoundResponseHandoffTests(unittest.IsolatedAsyncioTestCase):
         protocol = ScriptProtocol([adoption.content("", "tools", toolCalls=tool_result(
             ("end", '{"answer":"found"}'))["toolCalls"])])
         session = self.create(protocol, channel=channel)
-        record_attempt = session.record_attempt
+        record_attempt = session._record_attempt
 
         def reject(request_id, reference, attempt):
             if attempt["status"] == "succeeded":
@@ -164,13 +164,13 @@ class RoundResponseHandoffTests(unittest.IsolatedAsyncioTestCase):
             return record_attempt(request_id, reference, attempt)
 
         with self.capture() as (handed, returned), mock.patch.object(
-                session, "record_attempt", side_effect=reject):
+                session, "_record_attempt", side_effect=reject):
             submission = await session.submit(request_id="original", content="go")
             self.assertTrue(await submission.join(1))
         self.assertEqual(handed, [])
         self.assertEqual(len(returned), 1)
         self.assertTrue(all("result" not in value
-                            for key, value in session.journal.records.items()
+                            for key, value in session._journal.records.items()
                             if key.startswith("request:")))
 
     async def test_revoked_phase_never_hands_protocol_result(self):
@@ -184,12 +184,12 @@ class RoundResponseHandoffTests(unittest.IsolatedAsyncioTestCase):
 
         channel.advance = remember
         protocol = adoption.Metered(ScriptProtocol([adoption.content("late")]))
-        protocol.before_result = lambda: contexts[0].revoke()
+        protocol.before_result = lambda: contexts[0]._revoke()
         session = self.create(protocol, channel=channel)
         with self.capture() as (handed, _):
             submission = await session.submit(request_id="original", content="go")
             self.assertTrue(await submission.join(1))
         self.assertEqual(handed, [])
         self.assertTrue(all("result" not in value
-                            for key, value in session.journal.records.items()
+                            for key, value in session._journal.records.items()
                             if key.startswith("request:")))

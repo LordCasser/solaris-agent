@@ -48,12 +48,12 @@ class InterruptAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session._submissions, submissions_before,
                                  "拒绝不得登记新的 Submission")
                 self.assertNotIn("oversized", session._submissions)
-                self.assertNotIn("input:oversized", session.journal.records)
-                self.assertNotIn("stop", session.journal.records)
+                self.assertNotIn("input:oversized", session._journal.records)
+                self.assertNotIn("stop", session._journal.records)
 
-                turn_id = session.journal.records["input:r1"]["turnId"]
+                turn_id = session._journal.records["input:r1"]["turnId"]
                 self.assertEqual(
-                    session.journal.records[f"turn:{turn_id}"]["status"],
+                    session._journal.records[f"turn:{turn_id}"]["status"],
                     "running", "旧 turn 在拒绝后仍保持 running")
 
                 protocol.release.set()

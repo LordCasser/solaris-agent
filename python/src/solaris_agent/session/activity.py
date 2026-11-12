@@ -40,8 +40,8 @@ def _authorize_partials(session, result, owner) -> None:
     partials = result.get("partials")
     if not partials:
         return
-    commit_seq = session.journal.seq
-    physical = session.journal.snapshot(until_seq=commit_seq)
+    commit_seq = session._journal.seq
+    physical = session._journal.snapshot(until_seq=commit_seq)
     material = MaterialRead(session, owner, physical)
     for preview in partials:
         request_material.authorize_preview(session, preview["requestRef"],

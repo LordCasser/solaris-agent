@@ -114,7 +114,7 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
             first = asyncio.create_task(ctx.investigate("K2", "probe", "K2"))
             try:
                 await asyncio.wait_for(protocol.entered["K2"].wait(), 1)
-                before = session.journal.path.read_bytes()
+                before = session._journal.path.read_bytes()
                 try:
                     await asyncio.wait_for(
                         ctx.investigate("K2", "probe", "K2"), .1)
@@ -122,7 +122,7 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
                     codes.append(error.code)
                 except TimeoutError:
                     codes.append("second-driver-dispatched")
-                self.assertEqual(session.journal.path.read_bytes(), before)
+                self.assertEqual(session._journal.path.read_bytes(), before)
             finally:
                 protocol.release["K2"].set()
             candidate = await first
@@ -142,12 +142,12 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
         checks = []
 
         async def advance(_state, ctx):
-            before = session.journal.path.read_bytes()
+            before = session._journal.path.read_bytes()
             try:
                 await ctx.investigate("K2", "probe", "x" * MAX_RECORD_BYTES)
             except ServiceError as error:
                 checks.append((error.code,
-                               session.journal.path.read_bytes() == before,
+                               session._journal.path.read_bytes() == before,
                                len(session._investigations),
                                dict(session._workflow["investigations"])))
             candidate = await ctx.investigate("K2", "probe", "small")
@@ -200,7 +200,7 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
                         *(event.wait() for event in protocol.entered.values())), 1)
                     self.assertEqual(len(protocol.requests), 2)
                     self.assertFalse(submission._task.done())
-                    requests = [value for key, value in session.journal.records.items()
+                    requests = [value for key, value in session._journal.records.items()
                                 if key.startswith("request:")]
                     self.assertEqual(len({request["owner"]["turnId"]
                                           for request in requests}), 2)
@@ -216,7 +216,7 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
                                         identities["K4"]["turnId"])
                     tool_release["K4"].set()
                     await asyncio.wait_for(completed["K4"].wait(), 1)
-                    entries = session.journal.records["workflow"]["investigations"]
+                    entries = session._journal.records["workflow"]["investigations"]
                     self.assertEqual(entries["K4"]["candidate"], {"answer": "K4"})
                     self.assertEqual(entries["K2"]["status"], "active")
                     self.assertFalse(completed["K2"].is_set())
@@ -226,7 +226,7 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await asyncio.wait_for(submission.wait(), 2), {
                     "status": "completed", "output": [
                         {"answer": "K2"}, {"answer": "K4"}]})
-                entries = session.journal.records["workflow"]["investigations"]
+                entries = session._journal.records["workflow"]["investigations"]
                 self.assertEqual({key: entry["candidate"]
                                   for key, entry in entries.items()}, {
                                       "K2": {"answer": "K2"},
@@ -337,7 +337,7 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
                     "status": "completed", "output": [
                         {"answer": "K2"}, {"answer": "K4"}]})
                 self.assertEqual(sibling, [{"answer": "K4"}])
-                entries = session.journal.records["workflow"]["investigations"]
+                entries = session._journal.records["workflow"]["investigations"]
                 self.assertEqual(set(entries), {"K2", "K4"})
                 self.assertTrue(all(entry["status"] == "completed"
                                     for entry in entries.values()))
@@ -347,7 +347,7 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
         def authorize(access):
             if (access["action"] == "execute"
                     and access.get("tool", {}).get("name") == "end"):
-                self.clock.hook = lambda: session.fail_input(
+                self.clock.hook = lambda: session._fail_input(
                     context._submission, context._record, "forbidden")
             return True
 
@@ -365,7 +365,7 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2), {
             "status": "failed", "code": "forbidden"})
         await asyncio.wait_for(submission.join(), 2)
-        entry = session.journal.records["workflow"]["investigations"]["K2"]
+        entry = session._journal.records["workflow"]["investigations"]["K2"]
         self.assertEqual((entry["status"], entry["code"]), ("failed", "forbidden"))
         self.assertNotIn("candidate", entry)
         self.assertEqual(delivered, [])
@@ -389,14 +389,14 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
             "status": "failed", "code": "record-too-large"})
         self.assertEqual(delivered, [])
         self.assertEqual(contexts[0]._active_investigations, set())
-        self.assertEqual(session._workflow, session.journal.records["workflow"])
+        self.assertEqual(session._workflow, session._journal.records["workflow"])
         entry = session._workflow["investigations"]["K2"]
         self.assertEqual(entry["status"], "failed")
         self.assertNotIn("candidate", entry)
         self.assertTrue(all(call["status"] != "succeeded"
                             for call in session._calls.values()))
         workflow_revisions = [change["value"]
-                              for line in session.journal.path.read_text().splitlines()
+                              for line in session._journal.path.read_text().splitlines()
                               for change in json.loads(line)["changes"]
                               if change["id"] == "workflow"]
         self.assertTrue(all("candidate" not in workflow["investigations"].get("K2", {})

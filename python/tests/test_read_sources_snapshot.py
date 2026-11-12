@@ -128,14 +128,14 @@ class ReadSourcesCreationTests(unittest.IsolatedAsyncioTestCase):
                                      principal=PRINCIPAL)
 
     def assert_initial(self, session, expected):
-        self.assertEqual(session.journal.seq, 1)
+        self.assertEqual(session._journal.seq, 1)
         rows = [json.loads(line) for line in
-                session.journal.path.read_text(encoding="utf-8").splitlines()]
+                session._journal.path.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(rows), 1)
         record = next(change["value"] for change in rows[0]["changes"]
                       if change["id"] == "session")
         self.assertEqual(record["toolSources"], {**BUILTINS, **expected})
-        self.assertEqual(session.journal.snapshot()["session"]["toolSources"],
+        self.assertEqual(session._journal.snapshot()["session"]["toolSources"],
                          record["toolSources"])
         self.assertTrue(all(protocol.calls == 0 for protocol in self.protocols))
         return rows[0]
@@ -156,11 +156,11 @@ class ReadSourcesCreationTests(unittest.IsolatedAsyncioTestCase):
             "empty": []})
         self.assertIn("conversation:main", {item["id"] for item in row["changes"]})
         main.sources.append("later")
-        self.assertEqual(tool_sources(session.journal.records, "main"),
+        self.assertEqual(tool_sources(session._journal.records, "main"),
                          ["main-source"])
-        self.assertIsNone(tool_sources(session.journal.records, "unused"))
+        self.assertIsNone(tool_sources(session._journal.records, "unused"))
         self.assertIs(self.create(server, "chat", session.session_id), session)
-        self.assertEqual(session.journal.seq, 1)
+        self.assertEqual(session._journal.seq, 1)
 
     async def test_workflow_and_loop_union_all_configurations_and_targets(self):
         tools = [tool("probe", ["research"]), tool("direct", ["direct-source"]),
@@ -196,8 +196,8 @@ class ReadSourcesCreationTests(unittest.IsolatedAsyncioTestCase):
         server = self.server(channel, [tool("removed", ["old-removed"]),
                                        tool("changed", ["old-changed"])])
         session = self.create(server, "chat")
-        original = session.journal.snapshot()["session"]["toolSources"]
-        path, session_id = session.journal.path, session.session_id
+        original = session._journal.snapshot()["session"]["toolSources"]
+        path, session_id = session._journal.path, session.session_id
         await server.close()
         before = path.read_bytes()
         replacement = define_interactive_channel(
@@ -205,12 +205,12 @@ class ReadSourcesCreationTests(unittest.IsolatedAsyncioTestCase):
             tools=["changed"])
         cold = self.create(self.server(replacement, [tool("changed", ["new"])]),
                            "chat", session_id)
-        self.assertEqual(cold.journal.snapshot()["session"]["toolSources"], original)
+        self.assertEqual(cold._journal.snapshot()["session"]["toolSources"], original)
         for name in ("removed", "changed"):
-            self.assertEqual(tool_sources(cold.journal.snapshot(), name),
+            self.assertEqual(tool_sources(cold._journal.snapshot(), name),
                              original[name])
         self.assertEqual(path.read_bytes(), before)
-        self.assertEqual(cold.journal.seq, 1)
+        self.assertEqual(cold._journal.seq, 1)
         self.assertTrue(all(protocol.calls == 0 for protocol in self.protocols))
 
     async def test_cold_open_does_not_supplement_missing_snapshot(self):
@@ -218,16 +218,16 @@ class ReadSourcesCreationTests(unittest.IsolatedAsyncioTestCase):
             name="gen", version="1", model="prov/text", instructions="Answer.")
         server = self.server(channel, [])
         session = self.create(server, "gen")
-        legacy = dict(session.journal.records["session"])
+        legacy = dict(session._journal.records["session"])
         del legacy["toolSources"]
-        session.journal.append([{"id": "session", "value": legacy}])
-        path, session_id = session.journal.path, session.session_id
+        session._journal.append([{"id": "session", "value": legacy}])
+        path, session_id = session._journal.path, session.session_id
         await server.close()
         before = path.read_bytes()
         cold = self.create(self.server(channel, []), "gen", session_id)
-        self.assertNotIn("toolSources", cold.journal.records["session"])
+        self.assertNotIn("toolSources", cold._journal.records["session"])
         with self.assertRaises(ServiceError) as raised:
-            tool_sources(cold.journal.snapshot(), "end")
+            tool_sources(cold._journal.snapshot(), "end")
         self.assertEqual((raised.exception.code, raised.exception.status),
                          ("authorization-unavailable", 503))
         self.assertEqual(path.read_bytes(), before)

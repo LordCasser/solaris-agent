@@ -198,7 +198,7 @@ class Session:
         channel = self.channel
         self.provider = provider
         self.model_entry = model_entry
-        self.journal = journal
+        self._journal = journal
         self.skill_snapshot = load_snapshot(journal.path)
         self.protocol = protocol
         self.principal = principal
@@ -294,11 +294,11 @@ class Session:
 
     def _adopt_conversation(self) -> None:
         """Load the replayed main conversation and its physical history."""
-        conversation = self.journal.records.get(RECORD_KEY)
+        conversation = self._journal.records.get(RECORD_KEY)
         if not isinstance(conversation, dict):
             raise ServiceError("corrupt-session")
         self.conversation = conversation
-        self._messages = read_messages(self.journal.records, conversation)
+        self._messages = read_messages(self._journal.records, conversation)
 
     def _adopt_input(self, request_id, record) -> None:
         """Adopt one replayed input: settled work publishes, interrupted work
@@ -307,9 +307,9 @@ class Session:
             raise ServiceError("corrupt-session")
         self._inputs[request_id] = record
         submission = Submission(request_id)
-        settled = self.settled_view(record)
+        settled = self._settled_view(record)
         if settled is not None:
-            submission.finish(settled)
+            submission._finish(settled)
         elif self._recovering is None and self._awaits_recovery(record):
             self._recovering = (submission, record)
         self._submissions[request_id] = submission
@@ -330,7 +330,7 @@ class Session:
             raise ServiceError("corrupt-session")
         self._calls[ref] = record
 
-    def append(self, changes, *, point_kind=None) -> int:
+    def _append(self, changes, *, point_kind=None) -> int:
         """Append one decorated business batch; callers mirror after success.
 
         Keeping the existing mirror and publication steps at their callsites
@@ -340,9 +340,9 @@ class Session:
         publishes, so its events already see the committed draft state.
         """
         changes = self._carry_explicit_layer(changes)
-        batch = decorate_timeline(self.kind, self.journal.records,
-                                  self.journal.seq + 1, changes, point_kind)
-        seq = self.journal.append(batch)
+        batch = decorate_timeline(self.kind, self._journal.records,
+                                  self._journal.seq + 1, changes, point_kind)
+        seq = self._journal.append(batch)
         self._settle_previews(batch)
         self._notify_watchers(seq, batch)
         return seq
@@ -368,7 +368,7 @@ class Session:
                 if observed is None or observed.retained or observed.discarded:
                     continue
                 if value.get("status") == "succeeded":
-                    request = self.journal.records.get("request:" + ref)
+                    request = self._journal.records.get("request:" + ref)
                     owner = (request.get("owner")
                              if isinstance(request, dict) else None)
                     if (isinstance(owner, dict)
@@ -398,7 +398,7 @@ class Session:
             if reference is not None and key[0] != reference:
                 continue
             if turn_id is not None:
-                request = self.journal.records.get("request:" + key[0])
+                request = self._journal.records.get("request:" + key[0])
                 owner = (request.get("owner")
                          if isinstance(request, dict) else None)
                 if (not isinstance(owner, dict)
@@ -411,7 +411,7 @@ class Session:
         """Queue committed activity; caller still owns apply and publication."""
         watch.notify(self, seq, batch)
 
-    def apply_batch(self, batch, *, rearm_loop=True) -> None:
+    def _apply_batch(self, batch, *, rearm_loop=True) -> None:
         """Mirror one committed batch into the in-memory projections.
 
         `rearm_loop=False` mirrors a settle-time schedule revision without
@@ -424,15 +424,15 @@ class Session:
                 loop_session.apply(self, change["value"],
                                    rearm_timer=rearm_loop)
 
-    def loop_terminal(self, terminal) -> list:
+    def _loop_terminal(self, terminal) -> list:
         """The loop schedule revision that belongs in one round's terminal batch."""
         return loop_session.terminal_changes(self, terminal)
 
-    def loop_stop(self) -> list:
+    def _loop_stop(self) -> list:
         """The loop schedule revision that ends future triggers."""
         return loop_session.stop_changes(self)
 
-    def commit_workflow(self, revise, *, qualify) -> None:
+    def _commit_workflow(self, revise, *, qualify) -> None:
         """Save a prospective checkpoint and its optional business projection.
 
         With no callback, derive from the latest checkpoint after qualifying.
@@ -450,17 +450,17 @@ class Session:
             if self._workflow is not basis:
                 raise ServiceError("invalid-workflow-call")
         batch = [{"id": checkpoint.WORKFLOW_KEY, "value": changed}]
-        self.append(batch, point_kind="workflow-checkpoint")
-        self.apply_batch(batch)
+        self._append(batch, point_kind="workflow-checkpoint")
+        self._apply_batch(batch)
 
-    def commit_sample(self, request_id, reference, attempt, workflow) -> None:
+    def _commit_sample(self, request_id, reference, attempt, workflow) -> None:
         """Commit a direct response, original attempt and cache in one batch.
 
         The stable-key cache and the attempt that produced it are one fact: a
         crash between them would let the next phase re-sample a request the
         journal already shows as answered, so both land together.
         """
-        if self._closing or self.input_settled(request_id):
+        if self._closing or self._input_settled(request_id):
             return
         current = self._attempt_record(reference, attempt["number"])
         if current is not None and current.get("status") != "pending":
@@ -469,7 +469,7 @@ class Session:
         batch = self._commit_response(
             request_id, reference, attempt,
             extra=[{"id": checkpoint.WORKFLOW_KEY, "value": workflow}])
-        self.apply_batch(batch)
+        self._apply_batch(batch)
 
     def configuration(self, name=_CONFIGURATION_ARGUMENT):
         """Resolve one workflow binding, or project the public configuration.
@@ -493,7 +493,7 @@ class Session:
             if binding is None:
                 raise ServiceError("invalid-workflow-call")
             return binding
-        self.check("read")
+        self._check("read")
         return self._configuration_view()
 
     def configure(self, values, branch_id=None) -> dict:
@@ -512,7 +512,7 @@ class Session:
         explicit = accept_explicit(
             options, defaults, values, models=self._configuration_models(),
             hosts={}, output_caps={})
-        self.check("configure")
+        self._check("configure")
         captured = self._configuration_branch(branch_id)
         self._authorize_explicit(explicit)
         self._recheck_configuration_head(captured)
@@ -522,12 +522,12 @@ class Session:
         if captured is not None:
             changes.append({"id": branch_explicit_id(captured[0]),
                             "value": explicit})
-        self.append(changes)
+        self._append(changes)
         return self._configuration_view()
 
     def _configuration_surface(self) -> tuple:
         """The creation snapshot, or two empty objects when none was stored."""
-        record = self.journal.records.get("session")
+        record = self._journal.records.get("session")
         stored = record.get("configuration") if isinstance(record, dict) else None
         if stored is None:
             return {}, {}
@@ -540,8 +540,8 @@ class Session:
     def _configuration_view(self) -> dict:
         """Project options from the snapshot and values from the explicit layer."""
         options, defaults = self._configuration_surface()
-        view = {"sessionId": self.session_id, "commitSeq": self.journal.seq}
-        current = self.journal.records.get("current")
+        view = {"sessionId": self.session_id, "commitSeq": self._journal.seq}
+        current = self._journal.records.get("current")
         if isinstance(current, dict) and isinstance(current.get("branchId"), str):
             view["branchId"] = current["branchId"]
         view["options"] = clone(options)
@@ -586,7 +586,7 @@ class Session:
             return None
         if not isinstance(branch_id, str) or not branch_id:
             raise ServiceError("invalid-branch-id")
-        current = self.journal.records.get("current")
+        current = self._journal.records.get("current")
         if (not isinstance(current, dict)
                 or not isinstance(current.get("branchId"), str)
                 or not current["branchId"]
@@ -600,10 +600,10 @@ class Session:
     def _recheck_configuration_head(self, captured) -> None:
         """Reject the commit when the head moved during authorization."""
         if captured is None:
-            if self.journal.records.get("current") is not None:
+            if self._journal.records.get("current") is not None:
                 raise ServiceError("stale-branch")
             return
-        current = self.journal.records.get("current")
+        current = self._journal.records.get("current")
         observed = (current.get("branchId"), current.get("head")) if isinstance(
             current, dict) else None
         if observed != captured:
@@ -650,30 +650,30 @@ class Session:
         without a timeline node. A new branch has no record yet and inherits
         the latest layer whose commit is a node on the head's chain.
         """
-        current = self.journal.records.get("current")
+        current = self._journal.records.get("current")
         if isinstance(current, dict) and isinstance(current.get("branchId"), str):
             key = branch_explicit_id(current["branchId"])
-            if key in self.journal.records:
-                layer = self.journal.records[key]
+            if key in self._journal.records:
+                layer = self._journal.records[key]
             else:
                 head = current.get("head")
                 if not isinstance(head, str) or not head:
                     raise ServiceError("corrupt-session")
                 layer = self._chained_explicit(current["branchId"], head)
         else:
-            layer = self.journal.records.get(EXPLICIT_KEY, {})
+            layer = self._journal.records.get(EXPLICIT_KEY, {})
         if not isinstance(layer, dict):
             raise ServiceError("corrupt-session")
         return layer
 
     def _chained_explicit(self, branch_id, head) -> dict:
         """The explicit layer carried by nodes on one head's ancestor chain."""
-        index = timeline.checked_timeline(self.journal.records)
+        index = timeline.checked_timeline(self._journal.records)
         resolved = timeline.visible(index, branch_id, head)
         if resolved is None:
             raise ServiceError("corrupt-session")
         seqs = [index["nodes"][node_id]["seq"] for node_id in resolved["nodes"]]
-        found = self.journal.snapshot(seqs=seqs).get(EXPLICIT_KEY, {})
+        found = self._journal.snapshot(seqs=seqs).get(EXPLICIT_KEY, {})
         if not isinstance(found, dict):
             raise ServiceError("corrupt-session")
         return found
@@ -690,16 +690,16 @@ class Session:
             return changes
         if any(change["id"] == EXPLICIT_KEY for change in changes):
             return changes
-        current = self.journal.records.get("current")
+        current = self._journal.records.get("current")
         if not isinstance(current, dict):
             return changes
         branch_id, head = current.get("branchId"), current.get("head")
         if not isinstance(branch_id, str) or not isinstance(head, str):
             return changes
         key = branch_explicit_id(branch_id)
-        if key not in self.journal.records:
+        if key not in self._journal.records:
             return changes
-        layer = self.journal.records[key]
+        layer = self._journal.records[key]
         if not isinstance(layer, dict):
             raise ServiceError("corrupt-session")
         if layer == self._chained_explicit(branch_id, head):
@@ -711,22 +711,22 @@ class Session:
         if not self._explicit_layer():
             return []
         changes = [{"id": EXPLICIT_KEY, "value": {}}]
-        current = self.journal.records.get("current")
+        current = self._journal.records.get("current")
         if isinstance(current, dict) and isinstance(current.get("branchId"), str):
             changes.append({"id": branch_explicit_id(current["branchId"]),
                             "value": {}})
         return changes
 
-    def input_settled(self, request_id) -> bool:
+    def _input_settled(self, request_id) -> bool:
         """Whether one input already reached a terminal or checkpoint state.
 
         An interactive input is settled by its turn: the delivery record keeps
         reporting that the input was included, never what came of it.
         """
         record = self._inputs.get(request_id)
-        return record is not None and self.settled_view(record) is not None
+        return record is not None and self._settled_view(record) is not None
 
-    def settled_view(self, record) -> dict | None:
+    def _settled_view(self, record) -> dict | None:
         """One input's settled result, or None while its work is still open."""
         turn = self._turns.get(record.get("turnId"))
         if turn is not None:
@@ -737,11 +737,11 @@ class Session:
             return submission_view(record)
         return None
 
-    def result_view(self, record) -> dict:
+    def _result_view(self, record) -> dict:
         """The public result of one terminal input: its turn owns it when bound."""
         return submission_view(record, self._turns.get(record.get("turnId")))
 
-    def settled_code(self, request_id) -> str:
+    def _settled_code(self, request_id) -> str:
         """The cause that settled one input, read from its turn when it has one."""
         record = self._inputs.get(request_id)
         if record is None:
@@ -752,7 +752,7 @@ class Session:
     def _awaits_recovery(self, record) -> bool:
         """Whether one input's work was interrupted and needs explicit recovery."""
         if self.kind == "workflow":
-            current = self.journal.records.get("current")
+            current = self._journal.records.get("current")
             if current is None or record.get("branchId") != current["branchId"]:
                 return False
         turn = self._turns.get(record.get("turnId"))
@@ -760,12 +760,12 @@ class Session:
             return turn["status"] == "running"
         return not self.interactive and record["status"] == "accepted"
 
-    def check(self, action) -> None:
+    def _check(self, action) -> None:
         """Check one action against the host authorization callback."""
         require_authority(self.authorize, action, channel=self.channel.name,
                           session_id=self.session_id, principal=self.principal)
 
-    def check_tool(self, action, tool) -> None:
+    def _check_tool(self, action, tool) -> None:
         """Check one action that reads a specific tool's committed material.
 
         A fact or evidence read names the tool whose sources bound it, so the
@@ -774,7 +774,7 @@ class Session:
         """
         access = {"action": action, "channel": self.channel.name,
                   "sessionId": self.session_id, "principal": self.principal,
-                  "tool": tool, "sources": self.sources_for(tool)}
+                  "tool": tool, "sources": self._sources_for(tool)}
         allowed = self.authorize(access)
         if allowed is True:
             return
@@ -782,7 +782,7 @@ class Session:
             raise ServiceError("forbidden")
         raise ServiceError("authorization-unavailable")
 
-    def sources_for(self, tool) -> list:
+    def _sources_for(self, tool) -> list:
         """The declared material sources of one tool name, deduplicated.
 
         A tool name resolves against this session's whole declared surface —
@@ -806,12 +806,12 @@ class Session:
                 found.extend(tools)
         return found
 
-    def end_validate(self, record):
+    def _end_validate(self, record):
         """The end-argument check bound to one input's admitted content."""
         return end_validator(self.channel, record["content"])
 
     @property
-    def input_record(self) -> dict | None:
+    def _input_record(self) -> dict | None:
         """The latest input record; a generation session keeps exactly one."""
         records = list(self._inputs.values())
         return records[-1] if records else None
@@ -830,7 +830,7 @@ class Session:
         return history.context(self, conversation_key, view=view,
                                through_index=through_index)
 
-    def history(self) -> list[dict]:
+    def _history(self) -> list[dict]:
         """The current branch's actual model messages, including adopted summary."""
         return self._history_context().messages
 
@@ -858,7 +858,7 @@ class Session:
         self._active = record["requestId"]
         task = asyncio.create_task(
             self._run(submission, record, resume_ref=resume_ref))
-        submission.attach(task)
+        submission._attach(task)
 
     async def _run(self, submission, record, *, resume_ref=None) -> None:
         """Drive one input so wait() always resolves to a persisted terminal.
@@ -885,47 +885,47 @@ class Session:
         except BaseException as error:
             code = error.code if isinstance(error, ServiceError) else "internal-error"
             try:
-                self.fail_input(submission, record, code)
+                self._fail_input(submission, record, code)
             except Exception:
-                submission.finish({"status": "failed", "code": code})
+                submission._finish({"status": "failed", "code": code})
             if isinstance(error, (KeyboardInterrupt, SystemExit)):
                 raise
 
-    def workflow_child_tasks(self, record) -> list:
+    def _workflow_child_tasks(self, record) -> list:
         """Existing descendant tasks owned by this original workflow input."""
         return [child.task for child in self._children.values()
                 if child.request_id == record["requestId"] and child.task is not None]
 
-    def workflow_stop_wait(self, record) -> float:
+    def _workflow_stop_wait(self, record) -> float:
         """Give the invocation driver the original bounded stop policy."""
         return stop_wait(record)
 
-    def complete_input(self, submission, record, output, *, qualify=None) -> None:
+    def _complete_input(self, submission, record, output, *, qualify=None) -> None:
         """Stage success, then qualify after the terminal and schedule clocks."""
         self._publish(submission, {**record, "status": "completed", "output": output,
                                    "completedAt": now()}, qualify=qualify)
 
-    def claim_steer(self, record, *, extra=None) -> bool:
+    def _claim_steer(self, record, *, extra=None) -> bool:
         """Claim pending input, pairing a deferred end before its new messages."""
         return steer.claim(self, record, extra=extra)
 
-    def defer_completion(self, record, extra) -> None:
+    def _defer_completion(self, record, extra) -> None:
         """Pair a staged end when accepted internal material defers success."""
         interactive.defer_completion(self, record, extra)
 
-    def steer_pending(self, record) -> bool:
+    def _steer_pending(self, record) -> bool:
         """Whether a completion wait must recheck unbound external input."""
         return bool(steer.pending(self, record))
 
-    def turn_interrupted(self, record) -> bool:
+    def _turn_interrupted(self, record) -> bool:
         """Whether the main turn is no longer eligible for completion."""
         return steer.interrupted(self, record)
 
-    def effective_record(self, record) -> dict:
+    def _effective_record(self, record) -> dict:
         """Use the current turn's tightened deadline for the next boundary."""
         return steer.effective_record(self, record)
 
-    def complete_turn(self, submission, record, output, assistant_text=None,
+    def _complete_turn(self, submission, record, output, assistant_text=None,
                       extra=None, *, _response=None) -> bool:
         """Persist one turn terminal, then start the next queued input.
 
@@ -941,7 +941,7 @@ class Session:
             interactive.pump(self)
         return completed
 
-    def fail_input(self, submission, record, code, *, details=None,
+    def _fail_input(self, submission, record, code, *, details=None,
                    interrupted=False, pump=True) -> None:
         """Persist the failed terminal record and publish the failure.
 
@@ -980,7 +980,7 @@ class Session:
         else:
             self._publish(submission, terminal)
 
-    def block_input(self, submission, record, code, *, details=None) -> None:
+    def _block_input(self, submission, record, code, *, details=None) -> None:
         """Persist the blocked checkpoint; blocked stays distinct from failed.
 
         Like a failure terminal, the checkpoint keeps only the diagnostic the
@@ -1005,7 +1005,7 @@ class Session:
         return turn
 
     @contextmanager
-    def track_tool(self, call_ref):
+    def _track_tool(self, call_ref):
         """Track an actual local call until it exits; grant no permission."""
         self._active_tool_calls.add(call_ref)
         try:
@@ -1013,14 +1013,14 @@ class Session:
         finally:
             self._active_tool_calls.discard(call_ref)
 
-    def observe_attempt(self, request_id, reference, number):
+    def _observe_attempt(self, request_id, reference, number):
         """Bind a local handle to the registered dispatch, never a latest key.
 
         Registration is bookkeeping, not execution permission. Invocation
         qualification still runs at consume and commit in its original owner.
         """
         attempt = self._attempt_record(reference, number)
-        if (self._closing or self.input_settled(request_id)
+        if (self._closing or self._input_settled(request_id)
                 or attempt is None or attempt.get("status") != "pending"):
             raise asyncio.CancelledError
         identity = (reference, number)
@@ -1034,7 +1034,7 @@ class Session:
         return self._attempt_observations[identity]
 
     def _attempt_record(self, reference, number):
-        records = self.journal.records
+        records = self._journal.records
         key = attempt_key(reference, {"number": number})
         if key in records:
             return records[key]
@@ -1058,7 +1058,7 @@ class Session:
 
     def _commit_response(self, request_id, reference, attempt, *, extra=()):
         """Adopt one original response with its attempt and optional cache."""
-        request = self.journal.records.get("request:" + reference)
+        request = self._journal.records.get("request:" + reference)
         if (not isinstance(request, dict)
                 or not isinstance(request.get("owner"), dict)
                 or request["owner"].get("submissionId") != request_id
@@ -1073,7 +1073,7 @@ class Session:
                  {"id": attempt_key(reference, adopted), "value": adopted},
                  *extra]
         try:
-            self.append(batch)
+            self._append(batch)
         except ServiceError as error:
             if error.code == "storage-failed":
                 # Body persistence may fail before Journal writes. A faulted
@@ -1083,7 +1083,7 @@ class Session:
                     if key in attempt}
                 failed.update(status="failed", error={"code": "storage-failed"})
                 try:
-                    self.append([{"id": attempt_key(reference, failed),
+                    self._append([{"id": attempt_key(reference, failed),
                                   "value": failed}])
                 except ServiceError:
                     pass
@@ -1093,7 +1093,7 @@ class Session:
         self._seal_attempt(reference, adopted)
         return batch
 
-    def record_attempt(self, request_id, reference, attempt) -> bool:
+    def _record_attempt(self, request_id, reference, attempt) -> bool:
         """Persist one attempt record unless its input already settled.
 
         An attempt is registered as `pending` before dispatch and replaced by
@@ -1103,7 +1103,7 @@ class Session:
         written; a stopped or terminal input rejects both the registration and
         its completion.
         """
-        if self._closing or self.input_settled(request_id):
+        if self._closing or self._input_settled(request_id):
             return False
         current = self._attempt_record(reference, attempt["number"])
         if current is not None and current.get("status") != "pending":
@@ -1114,13 +1114,13 @@ class Session:
         if attempt["status"] == "succeeded":
             self._commit_response(request_id, reference, attempt)
             return True
-        self.append([{"id": attempt_key(reference, attempt),
+        self._append([{"id": attempt_key(reference, attempt),
                       "value": attempt}])
         if terminal:
             self._seal_attempt(reference, attempt)
         return True
 
-    def stopped_terminal(self, record) -> dict | None:
+    def _stopped_terminal(self, record) -> dict | None:
         """The saved stop decision as one input's terminal, when it addresses it.
 
         A stop record written before decisions named their input has no
@@ -1139,7 +1139,7 @@ class Session:
         return {**stopped, "status": "cancelled",
                 "cancelledAt": stop.get("requestedAt") or now()}
 
-    def stopped_turn(self, turn) -> dict | None:
+    def _stopped_turn(self, turn) -> dict | None:
         """The saved stop decision as one turn's terminal, when it addresses it.
 
         A terminal that arrives after the stop was saved must not rewrite it:
@@ -1159,7 +1159,7 @@ class Session:
 
     def _pending_attempts(self, request_id=None) -> list[tuple[str, str, dict]]:
         """Pending authoritative attempts owned by one input or this session."""
-        records = self.journal.records
+        records = self._journal.records
         requests = snapshot.requests(records)
         pending = []
         for reference, attempts in snapshot.attempts(records).items():
@@ -1178,7 +1178,7 @@ class Session:
                 pending.append((key, reference, attempt))
         return pending
 
-    def record_stop_unknown(self, request_id=None) -> None:
+    def _record_stop_unknown(self, request_id=None) -> None:
         """Batch-settle pending attempts belonging to a stopped input.
 
         With no input id, settle every pending request owned by this session,
@@ -1196,7 +1196,7 @@ class Session:
         changes = [{"id": key, "value": self._freeze_attempt(reference, attempt)}
                    for key, reference, attempt in pending]
         if changes:
-            self.append(changes)
+            self._append(changes)
             for _, reference, attempt in pending:
                 self._seal_attempt(reference, attempt)
 
@@ -1213,14 +1213,14 @@ class Session:
             if qualify is not None:
                 qualify()
             return
-        changed = self.stopped_terminal(changed) or changed
+        changed = self._stopped_terminal(changed) or changed
         batch = [{"id": "input:" + changed["requestId"], "value": changed}]
-        batch.extend(self.loop_terminal(changed))
+        batch.extend(self._loop_terminal(changed))
         if qualify is not None:
             qualify()
-        self.append(batch)
-        self.apply_batch(batch)
-        submission.finish(submission_view(changed))
+        self._append(batch)
+        self._apply_batch(batch)
+        submission._finish(submission_view(changed))
 
     async def cancel(self, turn_id=None, *, scope=None, queue=None,
                      branch_id=None) -> dict:
@@ -1247,10 +1247,10 @@ class Session:
             record = steer.canonical_record(self, record)
             steer.publish(self, stopped)
         submission = self._submissions[record["requestId"]]
-        submission.finish(self.result_view(stopped))
-        submission.cancel()
-        await submission.join(stop_wait(self.effective_record(record)))
-        self.record_stop_unknown(record["requestId"])
+        submission._finish(self._result_view(stopped))
+        submission._cancel()
+        await submission.join(stop_wait(self._effective_record(record)))
+        self._record_stop_unknown(record["requestId"])
         interactive.pump(self)
 
     async def when_idle(self) -> None:
@@ -1265,7 +1265,7 @@ class Session:
         """
         # Idle exposes the busy/idle fact to the caller, so entry decides by
         # the read action; the wait itself stays write-free (design-f12 D2).
-        self.check("read")
+        self._check("read")
         await idle.when_idle(self, stop_wait)
 
     def recover(self) -> bool:
@@ -1348,7 +1348,7 @@ class Session:
         # rebind, not recover, is what accepts a changed deployment.
         if self._implementation_drifted():
             raise ServiceError("implementation-incompatible", 409)
-        self.check("execute")
+        self._check("execute")
         if interrupted_summary is not None:
             self._resume_summary(interrupted_summary)
             return True
@@ -1381,7 +1381,7 @@ class Session:
         if self._recovering is None:
             return None
         submission, record = self._recovering
-        if (self.stopped_terminal(record) is not None
+        if (self._stopped_terminal(record) is not None
                 or expired(record.get("deadlineAt"))
                 or not compaction.awaiting(self, record)):
             return None
@@ -1403,9 +1403,9 @@ class Session:
         self._recovering = None
         # A blocked checkpoint already woke its waiter once; this resumed
         # drive publishes the later terminal through the same handle.
-        submission.reopen()
+        submission._reopen()
         task = asyncio.create_task(self._recover_summary(pending))
-        submission.attach(task)
+        submission._attach(task)
         task.add_done_callback(
             lambda done: self._resume_finished(pending, done))
         task.add_done_callback(consume_task)
@@ -1420,7 +1420,7 @@ class Session:
         """
         submission, record = pending
         request_id = record["requestId"]
-        if self._closing or self.input_settled(request_id):
+        if self._closing or self._input_settled(request_id):
             return
         if task.cancelled():
             self._recovering = (submission,
@@ -1435,10 +1435,10 @@ class Session:
             return
         self._recovering = (submission, self._inputs.get(request_id, record))
         try:
-            self.fail_input(submission, self._inputs.get(request_id, record),
+            self._fail_input(submission, self._inputs.get(request_id, record),
                             "internal-error", pump=False)
         except Exception:
-            submission.finish({"status": "failed", "code": "internal-error"})
+            submission._finish({"status": "failed", "code": "internal-error"})
 
     async def _recover_summary(self, pending) -> None:
         """Finish or continue the interrupted compaction, then settle its input.
@@ -1464,7 +1464,7 @@ class Session:
                 record = current
             verdict = await compaction.resume_interrupted(self, record)
         except asyncio.CancelledError:
-            if not self.input_settled(record["requestId"]):
+            if not self._input_settled(record["requestId"]):
                 self._recovering = pending
             raise
         except BaseException as error:
@@ -1477,14 +1477,14 @@ class Session:
             # A decision saved while the opportunity was spent (or the
             # original deadline reaching it) keeps its priority over the
             # round's own budget failure.
-            if (self.stopped_terminal(current) is not None
+            if (self._stopped_terminal(current) is not None
                     or expired(current.get("deadlineAt"))):
                 self._recovery_resume((submission, current))
             else:
                 self._recovery_settled(pending,
                                        ServiceError(compaction.BUDGET))
             return
-        if (self.stopped_terminal(current) is not None
+        if (self._stopped_terminal(current) is not None
                 or expired(current.get("deadlineAt"))):
             self._recovery_resume((submission, current))
             return
@@ -1495,7 +1495,7 @@ class Session:
                 if self._is_blocked_checkpoint(current):
                     break
         except asyncio.CancelledError:
-            if not self.input_settled(record["requestId"]):
+            if not self._input_settled(record["requestId"]):
                 self._recovering = (submission, current)
             raise
         except BaseException as error:
@@ -1507,7 +1507,7 @@ class Session:
         if self._is_blocked_checkpoint(current):
             self._recovering = (submission, current)
             return
-        if self.input_settled(record["requestId"]):
+        if self._input_settled(record["requestId"]):
             if self.interactive:
                 interactive.pump(self)
             return
@@ -1522,7 +1522,7 @@ class Session:
         """
         if self.interactive:
             interactive.reopen_turn(self, record)
-            submission.reopen()
+            submission._reopen()
             return self._inputs.get(record["requestId"], record)
         return self._reopen_input(submission, record)
 
@@ -1558,7 +1558,7 @@ class Session:
         try:
             self._recovering = pending
             resume = self._settle_recovering()
-            self.check("execute")
+            self._check("execute")
             resumed = resume() if resume is not None else False
         except ServiceError:
             return
@@ -1588,18 +1588,18 @@ class Session:
         if blocked:
             self._recovering = (submission, current)
             try:
-                self.block_input(submission, current, code)
+                self._block_input(submission, current, code)
             except Exception:
-                submission.finish({"status": "failed", "code": code})
+                submission._finish({"status": "failed", "code": code})
             return
         self._recovering = None
         try:
-            self.fail_input(submission, current, code, pump=False)
+            self._fail_input(submission, current, code, pump=False)
         except Exception:
             # The write did not land; keep the position for a later recover
             # and still release the waiter with the same explainable cause.
             self._recovering = (submission, current)
-            submission.finish({"status": "failed", "code": code})
+            submission._finish({"status": "failed", "code": code})
 
     def _settle_interrupted(self):
         """Settlement half of recovery for generation/interactive inputs.
@@ -1635,7 +1635,7 @@ class Session:
         if expired(record.get("deadlineAt")):
             # 期限在崩溃前已成立:按 deadline 终态判定(优先序 3),不是
             # 丢失的结果;已保存的停止决定仍在 close_turn 内保持先位。
-            self.fail_input(submission, record, "deadline", pump=False)
+            self._fail_input(submission, record, "deadline", pump=False)
         else:
             # 本轮若已在崩溃前判定失败(attempt 已 failed 并带 code),恢复
             # 重放该判定,不改写成"结果未知":code 与允许的诊断都读自
@@ -1643,7 +1643,7 @@ class Session:
             judged = judged_failure(
                 self, record["requestId"], turn_id=record.get("turnId"),
                 conversation_key=RECORD_KEY if self.interactive else None)
-            self.fail_input(submission, record,
+            self._fail_input(submission, record,
                             "result-unknown" if judged is None else judged["code"],
                             details=None if judged is None else judged["details"],
                             interrupted=True, pump=False)
@@ -1673,7 +1673,7 @@ class Session:
     def _is_blocked_checkpoint(self, record) -> bool:
         """Whether this input is a blocked checkpoint, not a finished result."""
         if self.kind == "workflow":
-            current = self.journal.records.get("current")
+            current = self._journal.records.get("current")
             if (current is None
                     or record.get("branchId") != current.get("branchId")):
                 return False
@@ -1703,17 +1703,17 @@ class Session:
         turn = self._turns.get(record.get("turnId"))
         if turn is None or turn["status"] != "blocked":
             return
-        if self.stopped_turn(turn) is not None:
+        if self._stopped_turn(turn) is not None:
             interactive.close_turn(self, submission, turn, "cancelled")
             return
-        if expired(self.effective_record(record).get("deadlineAt")):
+        if expired(self._effective_record(record).get("deadlineAt")):
             interactive.close_turn(self, submission, turn, "failed",
                                    code="deadline")
 
     def _settle_blocked_input(self, submission, record) -> None:
         if record["status"] != "blocked":
             return
-        stopped = self.stopped_terminal(record)
+        stopped = self._stopped_terminal(record)
         if stopped is not None:
             self._close_blocked(submission, stopped)
             return
@@ -1732,9 +1732,9 @@ class Session:
                                  rearm_loop=False, replace_blocked=True)
             return
         batch = [{"id": "input:" + terminal["requestId"], "value": terminal}]
-        self.append(batch)
-        self.apply_batch(batch)
-        submission.finish(submission_view(terminal))
+        self._append(batch)
+        self._apply_batch(batch)
+        submission._finish(submission_view(terminal))
 
     def _resume_blocked(self) -> bool:
         """Continue live blocked checkpoints after the execute grant.
@@ -1782,7 +1782,7 @@ class Session:
             self._authorize_blocked_sources(record)
             if self.interactive:
                 interactive.reopen_turn(self, record)
-                submission.reopen()
+                submission._reopen()
                 self._drive(submission, self._inputs[record["requestId"]])
             else:
                 opened = self._reopen_input(submission, record)
@@ -1807,7 +1807,7 @@ class Session:
         self._authorize_blocked_sources(record)
         if self.interactive:
             interactive.reopen_turn(self, record)
-            submission.reopen()
+            submission._reopen()
         else:
             self._reopen_input(submission, record)
         delegation_child.resume_parked(self, record["requestId"])
@@ -1818,9 +1818,9 @@ class Session:
                   if key not in ("code", "details", "blockedAt")}
         opened["status"] = "accepted"
         batch = [{"id": "input:" + opened["requestId"], "value": opened}]
-        self.append(batch, point_kind=None)
-        self.apply_batch(batch, rearm_loop=False)
-        submission.reopen()
+        self._append(batch, point_kind=None)
+        self._apply_batch(batch, rearm_loop=False)
+        submission._reopen()
         return opened
 
     def _authorize_blocked_sources(self, record) -> None:
@@ -1878,8 +1878,8 @@ class Session:
         branch_id, head = branches._expected(expected_head)
         if not isinstance(implementation_hash, str) or not implementation_hash:
             raise ServiceError("invalid-input")
-        self.check("configure")
-        current = self.journal.records.get("current")
+        self._check("configure")
+        current = self._journal.records.get("current")
         if not isinstance(current, dict):
             raise ServiceError("corrupt-session", 503)
         if current != {"branchId": branch_id, "head": head}:
@@ -1909,7 +1909,7 @@ class Session:
                                    self.available_hash, now())})
         if not changes:
             return
-        self.journal.append(changes)
+        self._journal.append(changes)
         self.bound_hash = self.available_hash
 
     async def close(self) -> None:
@@ -1931,16 +1931,16 @@ class Session:
             loop_session.cancel_timer(self)
             delegation_child.cancel_tasks(self)
             for submission in self._submissions.values():
-                submission.cancel()
+                submission._cancel()
             for request_id, submission in self._submissions.items():
                 if await submission.join(stop_wait(self._inputs.get(request_id) or {})):
                     continue
-                submission.finish({"status": "failed", "code": "stop-unknown"})
-            self.record_stop_unknown()
+                submission._finish({"status": "failed", "code": "stop-unknown"})
+            self._record_stop_unknown()
         finally:
             # 收尾期间结算的轮次可能又装上新定时器:关日志前再撤一次。
             loop_session.cancel_timer(self)
-            self.journal.close()
+            self._journal.close()
 
     def find_input(self, request_id) -> dict | None:
         """Read one original input's fixed progress and authorized result."""
@@ -2035,7 +2035,7 @@ class Session:
         metadata is part of the view; a session created without one carries no
         `metadata` key.
         """
-        self.check("read")
+        self._check("read")
         return self._view_projection()
 
     def _view_projection(self) -> dict:
@@ -2048,7 +2048,7 @@ class Session:
         projection = None
         if self.kind in branch_view.KINDS:
             projection = branch_view.project(
-                self.kind, self.journal.records.get("current"),
+                self.kind, self._journal.records.get("current"),
                 self._inputs, self._turns)
             status = projection.pop("status")
         else:
@@ -2059,7 +2059,7 @@ class Session:
                             implementation=self._implementation_view())
         if projection is not None:
             view.update(projection)
-        created = self.journal.records.get("session")
+        created = self._journal.records.get("session")
         if isinstance(created, dict) and "metadata" in created:
             view["metadata"] = clone(created["metadata"])
         return view

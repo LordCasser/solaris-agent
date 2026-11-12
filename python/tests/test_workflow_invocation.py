@@ -155,12 +155,12 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cancelled.is_set())
         self.assertTrue(await submission.join(1))
         self.assertTrue(submission._task.done())
-        before = session.journal.path.read_bytes()
+        before = session._journal.path.read_bytes()
         release.set()
         await asyncio.wait_for(finished.wait(), 1)
         self.assertEqual(errors, ["invalid-workflow-call"])
-        self.assertEqual(session.journal.path.read_bytes(), before)
-        self.assertEqual(session.journal.records["input:r1"]["status"], "accepted")
+        self.assertEqual(session._journal.path.read_bytes(), before)
+        self.assertEqual(session._journal.records["input:r1"]["status"], "accepted")
 
     async def test_two_and_four_investigations_still_overlap_and_reverse_complete(self):
         for kind in ("workflow", "loop"):
@@ -196,7 +196,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(await submission.join(1))
                     self.assertTrue(contexts[0]._closed)
                     self.assertEqual(len(session._workflow["investigations"]), count)
-                    owners = [value["owner"] for key, value in session.journal.records.items()
+                    owners = [value["owner"] for key, value in session._journal.records.items()
                               if key.startswith("request:")]
                     self.assertEqual(len({owner["turnId"] for owner in owners}), count)
 
@@ -235,11 +235,11 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(protocol.cancelled["K2"].wait(), 1)
                 self.assertTrue(contexts[0]._closed)
                 self.assertTrue(await submission.join(1))
-                before = session.journal.path.read_bytes()
+                before = session._journal.path.read_bytes()
                 protocol.release["K2"].set()
                 await asyncio.wait(self.tasks[-2:], timeout=1)
                 self.assertTrue(all(task.done() for task in self.tasks[-2:]))
-                self.assertEqual(session.journal.path.read_bytes(), before)
+                self.assertEqual(session._journal.path.read_bytes(), before)
                 self.assertEqual(len(protocol.requests), 2)
                 self.assertNotIn("candidate", session._workflow["investigations"]["K2"])
 
@@ -310,13 +310,13 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
             "status": "failed", "code": "invalid-workflow-call"})
         await asyncio.wait_for(cancelled.wait(), 1)
         self.assertTrue(await submission.join(1))
-        before = session.journal.path.read_bytes()
+        before = session._journal.path.read_bytes()
         release.set()
         await asyncio.wait(self.tasks, timeout=1)
         self.assertTrue(self.tasks[-1].done())
-        self.assertEqual(session.journal.path.read_bytes(), before)
+        self.assertEqual(session._journal.path.read_bytes(), before)
         self.assertEqual(protocol.calls, 1)
-        directory = session.journal.path.with_suffix(".artifacts")
+        directory = session._journal.path.with_suffix(".artifacts")
         self.assertFalse(directory.exists())
         self.assertTrue(all("evidence" not in call for call in session._calls.values()))
         self.assertTrue(all(call["status"] != "running" for call in session._calls.values()))
@@ -383,7 +383,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await submission.join(1))
         self.assertEqual(callbacks, [{"value": "small"}])
         self.assertEqual(protocol.calls, 1)
-        self.assertFalse(session.journal.path.with_suffix(".artifacts").exists())
+        self.assertFalse(session._journal.path.with_suffix(".artifacts").exists())
         self.assertTrue(all("evidence" not in call for call in session._calls.values()))
         self.assertTrue(all(call["status"] != "running" for call in session._calls.values()))
         self.assertNotIn("candidate", session._workflow["investigations"]["K1"])
@@ -418,7 +418,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await submission.join(1))
                 self.assertEqual(executed, [])
                 self.assertEqual(protocol.calls, 1 if callback == "parse" else 0)
-                self.assertFalse(session.journal.path.with_suffix(".artifacts").exists())
+                self.assertFalse(session._journal.path.with_suffix(".artifacts").exists())
 
     async def test_candidate_clock_public_close_revokes_before_end_append(self):
         contexts = []
@@ -489,8 +489,8 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
             inline(coroutine)
         self.assertEqual(close_started, [True])
         self.assertEqual(protocol.calls, 0)
-        self.assertEqual(session.journal.records["input:r1"]["status"], "accepted")
-        attempts = [value for key, value in session.journal.records.items()
+        self.assertEqual(session._journal.records["input:r1"]["status"], "accepted")
+        attempts = [value for key, value in session._journal.records.items()
                     if key.startswith("attempt:")]
         self.assertEqual(len(attempts), 1)
         self.assertEqual(attempts[0]["error"]["code"], "stop-unknown")
@@ -526,18 +526,18 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(protocol.calls, 1)
         self.assertEqual(session._inputs["r1"]["status"], "failed")
         self.assertFalse(any(key.startswith("conversation:child:")
-                             for key in session.journal.records))
+                             for key in session._journal.records))
         self.assertEqual(len(session._turns), 1)
         [call] = [value for value in session._calls.values()
                   if value["name"] == "conversation_create"]
         self.assertEqual((call["status"], call["error"]["code"]),
                          ("not-executed", "record-too-large"))
-        [receipt] = [value for key, value in session.journal.records.items()
+        [receipt] = [value for key, value in session._journal.records.items()
                      if key.startswith("message:") and value.get("role") == "tool"
                      and value.get("callRef") == call["callRef"]]
         self.assertTrue(receipt["isError"])
         self.assertTrue(all(len(line) <= MAX_RECORD_BYTES for line in
-                            session.journal.path.read_bytes().splitlines(keepends=True)))
+                            session._journal.path.read_bytes().splitlines(keepends=True)))
 
     async def test_child_creation_receipt_clock_cancel_leaves_no_carrier(self):
         from solaris_agent.core.conversation.delegation import child, receipts
@@ -581,13 +581,13 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(child_tasks, [])
         self.assertEqual(protocol.calls, 1)
         self.assertFalse(any(key.startswith("conversation:child:")
-                             for key in session.journal.records))
+                             for key in session._journal.records))
         self.assertEqual(len(session._turns), 1)
         [call] = [value for value in session._calls.values()
                   if value["name"] == "conversation_create"]
         self.assertEqual((call["status"], call["error"]["code"]),
                          ("not-executed", "cancelled"))
-        [receipt] = [value for key, value in session.journal.records.items()
+        [receipt] = [value for key, value in session._journal.records.items()
                      if key.startswith("message:") and value.get("role") == "tool"
                      and value.get("callRef") == call["callRef"]]
         self.assertTrue(receipt["isError"])
@@ -612,9 +612,9 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                 run = coroutine.cr_frame.f_locals["carrier"]
                 adopted = session._children[run.key]
                 self.assertIs(run._carrier, adopted)
-                self.assertEqual(adopted.conversation, session.journal.records[run.key])
+                self.assertEqual(adopted.conversation, session._journal.records[run.key])
                 self.assertEqual(session._turns[run.turn_id],
-                                 session.journal.records["turn:" + run.turn_id])
+                                 session._journal.records["turn:" + run.turn_id])
                 self.assertEqual(len(adopted._messages), 2)
                 self.assertEqual([message["role"] for message in adopted._messages],
                                  ["system", "user"])
@@ -671,7 +671,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session._children, {})
         self.assertEqual(protocol.calls, 1)
         self.assertFalse(any(key.startswith("conversation:child:")
-                             for key in session.journal.records))
+                             for key in session._journal.records))
         self.assertTrue(all(call["status"] != "running"
                             for call in session._calls.values()))
 
@@ -715,19 +715,19 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
             "status": "failed", "code": "invalid-workflow-call"})
         await asyncio.wait_for(cancelled.wait(), 1)
         self.assertTrue(await submission.join(1))
-        before = session.journal.path.read_bytes()
+        before = session._journal.path.read_bytes()
         requests = len(protocol.requests)
         release.set()
         await asyncio.wait(self.tasks, timeout=1)
         self.assertTrue(self.tasks[-1].done())
-        self.assertEqual(session.journal.path.read_bytes(), before)
+        self.assertEqual(session._journal.path.read_bytes(), before)
         self.assertEqual(len(protocol.requests), requests)
         calls = [call for call in session._calls.values()
                  if call["name"] == "conversation_message"]
         self.assertEqual(len(calls), 1)
         self.assertNotEqual(calls[0]["status"], "running")
         self.assertNotIn("evidence", calls[0])
-        self.assertFalse(session.journal.path.with_suffix(".artifacts").exists())
+        self.assertFalse(session._journal.path.with_suffix(".artifacts").exists())
 
     async def test_unknown_reclaims_held_child_and_cold_open_is_read_only(self):
         from .test_delegation import DELEGATION, Lane, create_call
@@ -773,27 +773,27 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(cancelled.wait(), 1)
         self.assertTrue(contexts[0]._closed)
         self.assertTrue(await submission.join(1))
-        before = session.journal.path.read_bytes()
+        before = session._journal.path.read_bytes()
         child_tasks = [child.task for child in session._children.values()]
         self.assertEqual(len(child_tasks), 1)
         release.set()
         await asyncio.wait(child_tasks, timeout=1)
         self.assertTrue(child_tasks[0].done())
-        self.assertEqual(session.journal.path.read_bytes(), before)
+        self.assertEqual(session._journal.path.read_bytes(), before)
         self.assertEqual(session._inputs["r1"]["status"], "blocked")
         self.assertTrue(all(child.conversation["status"] == "working"
                             for child in session._children.values()))
         await self.servers[-1].close()
         cold_protocol = ScriptProtocol([])
         server = create_agent_server(
-            data_dir=session.journal.path.parent.parent, channels=[session.channel],
+            data_dir=session._journal.path.parent.parent, channels=[session.channel],
             providers=[PROVIDER], authorize=lambda _access: True,
             resolve_credential=lambda _principal, _ref: "secret", protocol=cold_protocol)
         self.servers.append(server)
         cold = server.create_session(channel="flow", session_id=session.session_id,
                                      principal=PRINCIPAL)
         self.assertEqual(cold_protocol.calls, 0)
-        self.assertEqual(cold.journal.path.read_bytes(), before)
+        self.assertEqual(cold._journal.path.read_bytes(), before)
         self.assertEqual(cold.view()["status"], "blocked")
 
     async def test_cached_candidate_current_read_can_revoke_delivery(self):
@@ -967,11 +967,11 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(contexts[0]._closed)
         self.assertFalse(contexts[1]._closed)
         self.assertTrue(protocol.cancelled["K1"].is_set())
-        before = session.journal.path.read_bytes()
+        before = session._journal.path.read_bytes()
         protocol.release["K1"].set()
         await asyncio.wait(self.tasks, timeout=1)
         self.assertTrue(self.tasks[-1].done())
-        self.assertEqual(session.journal.path.read_bytes(), before)
+        self.assertEqual(session._journal.path.read_bytes(), before)
         self.assertEqual(session._workflow["requests"], {})
         self.assertEqual(session._workflow["saved"], {"1": "phase one"})
         for operation in (contexts[0].save, contexts[0].finish):

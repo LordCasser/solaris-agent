@@ -53,7 +53,7 @@ def stage_admission(session, request_id, content) -> tuple[list, dict]:
     record = {"requestId": request_id, "content": content, "status": "accepted",
               "acceptedAt": now()}
     if session.kind == "workflow":
-        record["branchId"] = session.journal.records["current"]["branchId"]
+        record["branchId"] = session._journal.records["current"]["branchId"]
     workflow = checkpoint.initial_record(parse_initial(session.channel, content))
     if session.channel.progress is not None:
         workflow["progress"] = progress.evaluate(session.channel, workflow)
@@ -111,16 +111,16 @@ def close_input(session, submission, terminal, *, cause=None,
     if current is not None and current["status"] in SETTLED:
         if not (replace_blocked and current["status"] == "blocked"):
             return
-    terminal = session.stopped_terminal(terminal) or terminal
+    terminal = session._stopped_terminal(terminal) or terminal
     batch = [{"id": "input:" + terminal["requestId"], "value": terminal}]
     stage_closures(session, batch, terminal["requestId"],
                    cause or terminal.get("code", terminal["status"]))
-    batch.extend(session.loop_terminal(terminal))
-    session.append(batch)
-    session.apply_batch(batch, rearm_loop=rearm_loop)
+    batch.extend(session._loop_terminal(terminal))
+    session._append(batch)
+    session._apply_batch(batch, rearm_loop=rearm_loop)
     delegation.wait_graph.notify(session)
     delegation.child.cancel_tasks(session)
-    submission.finish(submission_view(terminal))
+    submission._finish(submission_view(terminal))
 
 
 def stage_cancel(session, record, scope="current-turn") -> tuple[list, dict]:
@@ -142,9 +142,9 @@ def stage_cancel(session, record, scope="current-turn") -> tuple[list, dict]:
              {"id": "input:" + record["requestId"], "value": stopped}]
     stage_closures(session, batch, record["requestId"], "cancelled")
     if scope == "session":
-        batch.extend(session.loop_stop())
+        batch.extend(session._loop_stop())
     else:
-        batch.extend(session.loop_terminal(stopped))
+        batch.extend(session._loop_terminal(stopped))
     return batch, stopped
 
 
@@ -161,7 +161,7 @@ def adopt(session, value) -> None:
     workflow = checkpoint.checked_workflow(value)
     session._workflow = workflow
     for key, entry in workflow["investigations"].items():
-        conversation = session.journal.records.get(entry["conversationKey"])
+        conversation = session._journal.records.get(entry["conversationKey"])
         _adopt_entry(session, key, entry, conversation)
 
 
@@ -204,10 +204,10 @@ async def continue_investigation(session, submission, record, position) -> None:
     run = investigation.InvestigationRun(carrier, context._execution_check)
     try:
         await investigation.drive(
-            session, submission, record, run, context.revoke,
+            session, submission, record, run, context._revoke,
             resume=(position["replacement"], position["replacementRequest"]))
     finally:
-        context.revoke()
+        context._revoke()
 
 
 def settle(session):
@@ -232,7 +232,7 @@ def settle(session):
     if session._recovering is None:
         return None
     submission, record = session._recovering
-    stopped = session.stopped_terminal(record)
+    stopped = session._stopped_terminal(record)
     if stopped is not None:
         session._recovering = None
         close_input(session, submission, stopped, rearm_loop=False)
@@ -274,7 +274,7 @@ def _close_interrupted(session, request_id) -> set:
     batch = []
     stage_closures(session, batch, request_id, "result-unknown", skip=keep)
     if batch:
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
         delegation.wait_graph.notify(session)
     return keep

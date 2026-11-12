@@ -37,7 +37,7 @@ class ResponseCorrectionChildTests(unittest.IsolatedAsyncioTestCase):
         remember = child._remember_plain
 
         def capture(carrier, result):
-            with mock.patch.object(carrier, "append", wraps=carrier.append) as append:
+            with mock.patch.object(carrier, "_append", wraps=carrier._append) as append:
                 remember(carrier, result)
             handed.append((result, append.call_args.args[0]))
 
@@ -59,7 +59,7 @@ class ResponseCorrectionChildTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(assistant["blocks"], result["blocks"])
         for block, source in zip(assistant["blocks"], result["blocks"]):
             self.assertIsNot(block, source)
-        request = session.journal.records["request:" + result["responseRef"]]
+        request = session._journal.records["request:" + result["responseRef"]]
         self.assertEqual(request["owner"]["conversationKey"], carrier.key)
         self.assertEqual(request["owner"]["turnId"], carrier.turn_id)
         self.assertEqual(request["historySource"]["conversationId"],
@@ -103,18 +103,18 @@ class ResponseCorrectionChildTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt["callRef"], end["callRef"])
         messages = copy.deepcopy(carrier._messages)
         response = session.response(result["responseRef"])
-        saved = copy.deepcopy(session.journal.records)
-        before = session.journal.path.read_bytes()
+        saved = copy.deepcopy(session._journal.records)
+        before = session._journal.path.read_bytes()
         await self.server.close()
         cold_protocol = delegation.RouterProtocol({})
         cold = self._create(cold_protocol, session_id=session.session_id)
-        self.assertEqual(cold.journal.records, saved)
+        self.assertEqual(cold._journal.records, saved)
         [cold_child] = cold._children.values()
         self.assertEqual(cold_child._messages, messages)
         self.assertEqual(cold.response(result["responseRef"]), response)
         self.assertEqual(response["blocks"], event["blocks"])
         self.assertEqual(cold_protocol.calls, 0)
-        self.assertEqual(cold.journal.path.read_bytes(), before)
+        self.assertEqual(cold._journal.path.read_bytes(), before)
 
     async def test_missing_handoff_ref_keeps_old_text_shape(self):
         event = plain_response()
@@ -133,7 +133,7 @@ class ResponseCorrectionChildTests(unittest.IsolatedAsyncioTestCase):
         [message] = [message for message in carrier._messages
                      if message.get("content") == event["text"]]
         self.assertEqual(set(message), {"index", "role", "content", "turnId"})
-        [request] = [value for key, value in session.journal.records.items()
+        [request] = [value for key, value in session._journal.records.items()
                      if key.startswith("request:")
                      and value.get("result", {}).get("text") == event["text"]]
         self.assertEqual(request["result"]["blocks"], event["blocks"])
@@ -149,7 +149,7 @@ class ResponseCorrectionChildTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(carrier.conversation["code"], "truncated-output")
         self.assertEqual(lane.streams, 1)
         self.assertEqual(len(carrier._messages), 2)
-        [request] = [value for key, value in session.journal.records.items()
+        [request] = [value for key, value in session._journal.records.items()
                      if key.startswith("request:")
                      and value.get("owner", {}).get("conversationKey") == carrier.key]
         self.assertEqual(request["result"], {
@@ -183,11 +183,11 @@ class ResponseCorrectionChildInvocationTests(unittest.IsolatedAsyncioTestCase):
             await carrier.task
 
         session = self.create(advance, Protocol(), delegation=delegation.DELEGATION)
-        record_attempt = session.record_attempt
+        record_attempt = session._record_attempt
         rejected = []
 
         def reject(request_id, reference, attempt):
-            request = session.journal.records["request:" + reference]
+            request = session._journal.records["request:" + reference]
             if (attempt["status"] == "succeeded"
                     and request["owner"]["conversationKey"].startswith("conversation:child:")):
                 rejected.append(reference)
@@ -195,14 +195,14 @@ class ResponseCorrectionChildInvocationTests(unittest.IsolatedAsyncioTestCase):
                 return False
             return record_attempt(request_id, reference, attempt)
 
-        with mock.patch.object(session, "record_attempt", side_effect=reject), \
+        with mock.patch.object(session, "_record_attempt", side_effect=reject), \
                 mock.patch.object(child, "_remember_plain") as remember:
             outcome = await (await session.submit(request_id="r1", content="go")).wait()
         self.assertEqual(outcome, {
             "status": "failed", "code": "invalid-workflow-call"})
         remember.assert_not_called()
         self.assertEqual(len(rejected), 1)
-        self.assertNotIn("result", session.journal.records["request:" + rejected[0]])
+        self.assertNotIn("result", session._journal.records["request:" + rejected[0]])
         self.assertEqual(lane.streams, 1)
         [carrier] = session._children.values()
         self.assertEqual(len(carrier._messages), 2)
@@ -252,16 +252,16 @@ class ResponseCorrectionChildInvocationTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(late.cancelled["K1"].wait(), 1)
                     self.assertTrue(await submission.join(1))
                     [carrier] = session._children.values()
-                    before = session.journal.path.read_bytes()
+                    before = session._journal.path.read_bytes()
                     late.release["K1"].set()
                     await asyncio.wait_for(finished.wait(), 1)
                     await asyncio.wait([carrier.task], timeout=1)
                     self.assertTrue(carrier.task.done())
                     remember.assert_not_called()
-                self.assertEqual(session.journal.path.read_bytes(), before)
+                self.assertEqual(session._journal.path.read_bytes(), before)
                 self.assertEqual(len(late.requests), 1)
                 self.assertEqual(len(carrier._messages), 2)
                 self.assertFalse(any("result" in value for key, value in
-                                     session.journal.records.items()
+                                     session._journal.records.items()
                                      if key.startswith("request:") and
                                      value["owner"]["conversationKey"] == carrier.key))

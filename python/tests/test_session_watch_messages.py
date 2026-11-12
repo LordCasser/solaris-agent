@@ -87,8 +87,8 @@ class SessionWatchMessageTests(unittest.IsolatedAsyncioTestCase):
                   "value": value} for value in reversed(values)]
         batch.append({"id": RECORD_KEY,
                       "value": {**conversation, "messageCount": count + 2}})
-        seq = session.append(batch)
-        session.apply_batch(batch)
+        seq = session._append(batch)
+        session._apply_batch(batch)
         return seq
 
     async def test_tool_declaration_receipt_and_answer_keep_public_blocks(self):
@@ -129,7 +129,7 @@ class SessionWatchMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["type"] for item in terminal],
                          ["message", "snapshot", "result"])
         self.assertEqual([item["input"]["commitSeq"] for item in terminal],
-                         [session.journal.seq] * 3)
+                         [session._journal.seq] * 3)
         self.assertEqual(terminal[1]["input"], terminal[2]["input"])
         self.assertNotIn(1, [item["message"]["index"] for item in messages])
         self.assertEqual(self.unchanged(session), before)
@@ -145,7 +145,7 @@ class SessionWatchMessageTests(unittest.IsolatedAsyncioTestCase):
         events = await self.drain(observer)
         self.assertEqual([item["type"] for item in events], ["snapshot", "result"])
         self.assertEqual([item["input"]["commitSeq"] for item in events],
-                         [session.journal.seq] * 2)
+                         [session._journal.seq] * 2)
         self.assertIsNone(events[0]["partial"])
         self.assertEqual(events[0]["input"]["output"], result["output"])
         self.assertEqual(events[1]["input"], events[0]["input"])
@@ -209,7 +209,7 @@ class SessionWatchMessageTests(unittest.IsolatedAsyncioTestCase):
         await self.submit(session)
         branch = session.view()["branch"]
         observer = session.watch(request_id="r1")
-        fixed = session.journal.seq
+        fixed = session._journal.seq
         snapshot = await self.event(observer)
         self.assertEqual((snapshot["type"], snapshot["input"]["commitSeq"],
                           snapshot["input"]["branchId"]),
@@ -217,7 +217,7 @@ class SessionWatchMessageTests(unittest.IsolatedAsyncioTestCase):
         session.rewind(operation_id="fork", point_id=start["pointId"],
                        expected_head=branch)
         await self.submit(session, "other")
-        self.assertGreater(session.journal.seq, fixed)
+        self.assertGreater(session._journal.seq, fixed)
         # The rewound sibling branch commits its own messages; the fixed group
         # still ends with its original result and never replays them.
         rest = await self.drain(observer)
@@ -238,7 +238,7 @@ class SessionWatchMessageTests(unittest.IsolatedAsyncioTestCase):
         await submitted.wait()
         await session.when_idle()
         messages = self.assert_groups(await self.drain(observer))
-        records = session.journal.records
+        records = session._journal.records
         conversation_id = session.conversation["conversationId"]
         child_ids = {value["conversationId"] for key, value in records.items()
                      if key.startswith("conversation:child:")}
@@ -296,7 +296,7 @@ class SessionWatchMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-3]["message"]["index"], 4)
         self.assertEqual(events[-3]["message"]["content"], "answer")
         self.assertEqual([item["input"]["commitSeq"] for item in events[-3:]],
-                         [session.journal.seq] * 3)
+                         [session._journal.seq] * 3)
         await submitted.wait()
         await self.exhausted(observer)
         self.assertFalse(session._watchers)
@@ -407,9 +407,9 @@ class SessionWatchMessageTests(unittest.IsolatedAsyncioTestCase):
         # The current notice keeps its slot until its last item is delivered.
         self.assertEqual(observer._retained, 1)
         for number in range(31):
-            session.append([{"id": "watch-marker", "value": number}])
+            session._append([{"id": "watch-marker", "value": number}])
         self.assertEqual(observer._retained, 32)
-        session.append([{"id": "watch-marker", "value": "overflow"}])
+        session._append([{"id": "watch-marker", "value": "overflow"}])
         await self.error("slow-observer", 503, anext(observer))
         self.assertEqual(observer._message_ids, ())
         self.assertFalse(observer._queue)
@@ -433,8 +433,8 @@ class SessionWatchMessageTests(unittest.IsolatedAsyncioTestCase):
 
         def authorize(access):
             if access.get("sources") == ["original-source"] and not appended:
-                session.append([{"id": "watch-marker", "value": "reentrant"}])
-                appended.append(session.journal.seq)
+                session._append([{"id": "watch-marker", "value": "reentrant"}])
+                appended.append(session._journal.seq)
             return True
 
         session.authorize = authorize

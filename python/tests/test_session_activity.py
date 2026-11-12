@@ -41,9 +41,9 @@ class SessionActivityTests(unittest.IsolatedAsyncioTestCase):
     def cold_copy(self, session, channel, protocol):
         """Open a real committed crash prefix with no local runtime handles."""
         directory = Path(self.temp.name) / ("cold-" + str(len(self.servers)))
-        path = directory / channel.name / session.journal.path.name
+        path = directory / channel.name / session._journal.path.name
         path.parent.mkdir(parents=True)
-        path.write_bytes(session.journal.path.read_bytes())
+        path.write_bytes(session._journal.path.read_bytes())
         return self.create(channel, protocol, data_dir=directory,
                            session_id=session.session_id)
 
@@ -51,7 +51,7 @@ class SessionActivityTests(unittest.IsolatedAsyncioTestCase):
         protocol = PendingProtocol()
         session = self.create(self.generation(), protocol)
         self.assertEqual(session.activity(), {
-            "sessionId": session.session_id, "commitSeq": session.journal.seq,
+            "sessionId": session.session_id, "commitSeq": session._journal.seq,
             "conversations": [], "requests": []})
         submission = await session.submit(request_id="r1", content="go")
         await asyncio.wait_for(protocol.started.wait(), 2)
@@ -112,7 +112,7 @@ class SessionActivityTests(unittest.IsolatedAsyncioTestCase):
         await self.servers[0].close()
         self.assert_error("session-closed", 503, session.activity)
         reopened = self.create(channel, mock.Mock(),
-                               data_dir=session.journal.path.parent.parent,
+                               data_dir=session._journal.path.parent.parent,
                                session_id=session.session_id)
         self.assertEqual(reopened.activity()["conversations"][0], done)
         reopened.protocol.stream.assert_not_called()
@@ -436,7 +436,7 @@ class SessionActivityTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_error("unsupported-capability", 400,
                                   lambda: other.activity(**options))
         # Editing the mutable mirror cannot change the committed owner used by read.
-        session.journal.records["session"]["owner"]["id"] = "replacement"
+        session._journal.records["session"]["owner"]["id"] = "replacement"
         session.principal["id"] = "replacement"
         self.assert_error("forbidden", 403, session.activity)
 
@@ -481,7 +481,7 @@ class SessionActivityTests(unittest.IsolatedAsyncioTestCase):
         descendant = next(row for row in original["conversations"] if row["generation"] == 1)
         old_requests = {row["requestRef"] for row in original["requests"]
                         if row["conversationId"] == root["conversationId"]}
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         protocol = ScriptProtocol([tool_result(("end", '{"answer":"recovered"}'))])
         cold = self.create(channel, protocol, data_dir=directory,
@@ -583,7 +583,7 @@ class SessionActivityTests(unittest.IsolatedAsyncioTestCase):
         ref = view["requests"][0]["requestRef"]
         # A new registered retry can coexist with an abandoned old stream. This
         # precise identity regression supplements real dispatch tests above.
-        session.append([{"id": "attempt:" + ref + ":2", "value": {
+        session._append([{"id": "attempt:" + ref + ":2", "value": {
             "number": 2, "status": "pending"}}])
         self.assertEqual(session.activity()["requests"][0]["status"], "unknown")
         session._attempt_observations[(ref, 2)] = mock.Mock(active=True)

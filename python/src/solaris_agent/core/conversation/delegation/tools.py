@@ -34,16 +34,16 @@ async def run_tool(carrier, record, call) -> None:
         # not mean wait=true, that targets exist, or that the wait may block.
         existing = carrier._calls.get(call["callRef"])
         if existing is not None and existing.get("dispatchStarted") is False:
-            if session.input_settled(record["requestId"]):
+            if session._input_settled(record["requestId"]):
                 receipts.reject(carrier, record, call,
-                                session.settled_code(record["requestId"]))
+                                session._settled_code(record["requestId"]))
                 return
             if call["name"] != "conversation_observe":
                 receipt.open_running(carrier, call, record, prepared)
         dispatch.check_execution(carrier)
-        if session._closing or session.input_settled(record["requestId"]):
+        if session._closing or session._input_settled(record["requestId"]):
             return
-        with carrier.track_tool(call["callRef"]):
+        with carrier._track_tool(call["callRef"]):
             value = await _dispatch(session, carrier, record, call, prepared, staged)
     except ServiceError as error:
         if error.code in _PASSTHROUGH:

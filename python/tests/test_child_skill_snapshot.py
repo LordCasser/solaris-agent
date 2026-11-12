@@ -103,7 +103,7 @@ class ChildSkillSnapshotTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def child_record(session):
-        [record] = [value for key, value in session.journal.records.items()
+        [record] = [value for key, value in session._journal.records.items()
                     if key.startswith("conversation:child:")]
         return record
 
@@ -117,7 +117,7 @@ class ChildSkillSnapshotTests(unittest.IsolatedAsyncioTestCase):
     def child_answer(session):
         """The frozen answer request of the child conversation."""
         [(key, value)] = [(key, value)
-                          for key, value in session.journal.records.items()
+                          for key, value in session._journal.records.items()
                           if key.startswith("request:")
                           and value.get("purpose") == "answer"
                           and (value.get("historySource") or {}).get(
@@ -129,13 +129,13 @@ class ChildSkillSnapshotTests(unittest.IsolatedAsyncioTestCase):
     def attempts(session, request_key):
         """The committed attempts of one frozen request, by attempt number."""
         prefix = "attempt:" + request_key[len("request:"):] + ":"
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith(prefix)}
 
     @staticmethod
     def pending(session):
         """Every attempt record still pending in the journal."""
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith("attempt:")
                 and value.get("status") == "pending"}
 
@@ -164,7 +164,7 @@ class ChildSkillSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frozen["sources"], ["skill:doc"])
         self.assertNotIn(SKILL_BODY, json.dumps(frozen, ensure_ascii=False))
         self.assertNotIn(SKILL_BODY.encode(),
-                         session.journal.path.read_bytes())
+                         session._journal.path.read_bytes())
         [attempt] = self.attempts(session, request_key).values()
         self.assertEqual((attempt["number"], attempt["status"]),
                          (1, "succeeded"))

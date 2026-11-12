@@ -83,7 +83,7 @@ def open_work(session) -> dict:
     not closure, and a started close is not closure either; neither ever
     reaches a terminal state, so neither lets a fold cut here.
     """
-    records = session.journal.records
+    records = session._journal.records
     counts = {"unsettled_inputs": 0, "queued_inputs": 0, "unpaired_calls": 0,
               "open_children": 0, "pending_auxiliary": 0, "scheduled_rounds": 0,
               "closing": session._closing}
@@ -167,7 +167,7 @@ def safe_points(session, *, branch=None, cursor: str | None = None, limit=None) 
     """
     if not supports(session.channel.kind):
         raise ServiceError("unsupported-capability")
-    session.check("read")
+    session._check("read")
     size = views.DEFAULT_LIMIT if limit is None else limit
     views.bounds(0, size)
 
@@ -199,7 +199,7 @@ def safe_points(session, *, branch=None, cursor: str | None = None, limit=None) 
                  or snapshot.until_commit != binding["untilCommit"])):
         raise ServiceError("invalid-cursor")
 
-    index = timeline.checked_timeline(session.journal.records)
+    index = timeline.checked_timeline(session._journal.records)
     range_ = timeline.visible(index, snapshot.branch_id, snapshot.head)
     if range_ is None:
         if binding is not None:
@@ -355,9 +355,9 @@ def rewind(session, *, operation_id, point_id, expected_head) -> dict:
         raise ServiceError("unsupported-capability")
     _operation(operation_id)
     branch_id, head = _expected(expected_head)
-    session.check("rewind")
-    index = timeline.checked_timeline(session.journal.records)
-    stored = session.journal.records.get(RECEIPT_PREFIX + operation_id)
+    session._check("rewind")
+    index = timeline.checked_timeline(session._journal.records)
+    stored = session._journal.records.get(RECEIPT_PREFIX + operation_id)
     if stored is not None:
         _replayed(stored, operation_id, point_id, branch_id, head)
     else:
@@ -370,8 +370,8 @@ def rewind(session, *, operation_id, point_id, expected_head) -> dict:
 
     # Host authorization may synchronously re-enter and commit another rewind
     # or claim this operation id. Only these freshly checked facts may commit.
-    index = timeline.checked_timeline(session.journal.records)
-    stored = session.journal.records.get(RECEIPT_PREFIX + operation_id)
+    index = timeline.checked_timeline(session._journal.records)
+    stored = session._journal.records.get(RECEIPT_PREFIX + operation_id)
     if stored is not None:
         return _replayed(stored, operation_id, point_id, branch_id, head)
     current = _current(index, branch_id, head)
@@ -402,7 +402,7 @@ def _authorize_rewind_target(session, target) -> None:
         return
     workflow = checkpoint.checked_workflow(
         target.records.get(checkpoint.WORKFLOW_KEY))
-    session.check("read")
+    session._check("read")
     for entry in workflow["investigations"].values():
         key = entry["conversationKey"]
         messages = history.conversation_messages(session, target, key)
@@ -468,7 +468,7 @@ def _commit(session, index, current, point, operation_id, branch_id, head) -> di
                "expectedHead": {"branchId": branch_id, "head": head},
                "from": {"branchId": frozen_id, "head": current["head"]},
                "branch": {"branchId": new_id, "head": node_id},
-               "commitSeq": session.journal.seq + 1}
+               "commitSeq": session._journal.seq + 1}
     batch = [{"id": timeline.BRANCH_PREFIX + frozen_id,
               "value": timeline.freeze(index["branches"][frozen_id])},
              {"id": timeline.BRANCH_PREFIX + new_id,
@@ -476,9 +476,9 @@ def _commit(session, index, current, point, operation_id, branch_id, head) -> di
                                            receipt["commitSeq"])},
              {"id": CURRENT_KEY, "value": timeline.new_current(new_id, node_id)},
              {"id": RECEIPT_PREFIX + operation_id, "value": receipt}]
-    seq = session.journal.append(batch)
+    seq = session._journal.append(batch)
     session._notify_watchers(seq, batch)
-    session.apply_batch(batch)
+    session._apply_batch(batch)
     return _published(receipt, True)
 
 

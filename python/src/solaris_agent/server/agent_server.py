@@ -682,7 +682,7 @@ class AgentServer:
                           session_id=session_id, principal=principal)
         existing = self._sessions.get((channel, session_id))
         if existing is not None:
-            self._verify_logged(existing.journal, channel, principal)
+            self._verify_logged(existing._journal, channel, principal)
             return existing
         journal = Journal(self._journal_path(channel, session_id))
         try:
@@ -726,7 +726,7 @@ class AgentServer:
                           session_id=session_id, principal=principal)
         existing = self._sessions.get((channel, session_id))
         if existing is not None:
-            self._verify_logged(existing.journal, channel, principal)
+            self._verify_logged(existing._journal, channel, principal)
             return existing
         path = self._journal_path(channel, session_id)
         if not path.exists():
@@ -781,7 +781,7 @@ class AgentServer:
                 if name == channel}
         for session_id in sorted(live):
             session = live[session_id]
-            record = session.journal.records.get("session")
+            record = session._journal.records.get("session")
             owner = (_principal_key(record.get("owner"))
                      if isinstance(record, dict) else None)
             if owner is not None and owner != caller:
@@ -836,7 +836,7 @@ class AgentServer:
         """
         if has_open_work(open_work(session)):
             return True
-        schedule = session.journal.records.get(loop_records.LOOP_KEY)
+        schedule = session._journal.records.get(loop_records.LOOP_KEY)
         return schedule is not None and not record_holds_no_wait(schedule)
 
     def delete_session(self, *, channel, session_id) -> None:
@@ -886,18 +886,18 @@ class AgentServer:
                               principal=session.principal)
             if self._delete_busy(session):
                 raise ServiceError("session-busy", 409)
-            session.journal.append([{"id": DELETED_KEY,
+            session._journal.append([{"id": DELETED_KEY,
                                      "value": {"sessionId": session_id,
                                                "channel": channel,
                                                "deletedAt": now()}}])
         except BaseException:
             if cold is not None:
-                _close_quietly(cold.journal)
+                _close_quietly(cold._journal)
             raise
         # 可见集合先移除,文件随后清理:两步之间没有 await,而墓碑已先落盘。
         self._sessions.pop(key, None)
         watch.close(session)
-        _clear_session_files(session.journal)
+        _clear_session_files(session._journal)
 
     def rebind_session(self, *, channel, session_id, expected_head,
                        implementation_hash) -> dict:
@@ -955,10 +955,10 @@ class AgentServer:
             view = session._view_projection()
         except BaseException:
             if cold is not None:
-                _close_quietly(cold.journal)
+                _close_quietly(cold._journal)
             raise
         if cold is not None:
-            cold.journal.close()
+            cold._journal.close()
         return view
 
     def _initialize(self, session_id, binding, journal, principal,

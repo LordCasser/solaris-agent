@@ -265,7 +265,7 @@ class ColdStopExplanationTests(unittest.IsolatedAsyncioTestCase):
         notes = [message for message in payload
                  if message.get("role") == "system" and message is not payload[0]]
         self.assertEqual(len(notes), 1)
-        turn_id = restored.journal.records["input:r1"]["turnId"]
+        turn_id = restored._journal.records["input:r1"]["turnId"]
         self.assertEqual(notes[0]["content"],
                          f"停止说明 turnId={turn_id} code=cancelled "
                          "stopReceipts=1")
@@ -278,7 +278,7 @@ class ColdStopExplanationTests(unittest.IsolatedAsyncioTestCase):
                            for message in restored.messages()["messages"])
         self.assertNotIn(turn_id, public)
         self.assertNotIn("DISCARDED-INPUT", public)
-        frozen = next(value for key, value in restored.journal.records.items()
+        frozen = next(value for key, value in restored._journal.records.items()
                       if key.startswith("request:")
                       and value.get("owner", {}).get("submissionId") == "r3"
                       and value.get("purpose") == "answer")

@@ -123,7 +123,7 @@ def _restore(session, physical, physical_seq, ref, request):
                 or any(type(span[field]) is not int for field in ("from", "to"))
                 or not 0 <= span["from"] < span["to"] <= _SAFE_INTEGER):
             raise snapshot.corrupt()
-    versions = session.journal.versions("request:" + ref, until_seq=physical_seq)
+    versions = session._journal.versions("request:" + ref, until_seq=physical_seq)
     if not versions or not upper <= versions[0][0] <= physical_seq:
         raise snapshot.corrupt()
     index = timeline.checked_timeline(physical)

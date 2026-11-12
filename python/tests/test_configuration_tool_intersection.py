@@ -154,7 +154,7 @@ class ConfigurationToolIntersectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await submission.wait(),
                          {"status": "completed", "output": "done"})
         self.assertEqual(
-            session.journal.records["input:r1"]["selection"]["conversations"]
+            session._journal.records["input:r1"]["selection"]["conversations"]
             ["delegate:helper"]["tools"], ["beta"])
         child_request = next(
             item for item in protocol.requests
@@ -201,7 +201,7 @@ class ConfigurationToolIntersectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await submission.wait(),
                          {"status": "completed", "output": "done"})
         self.assertEqual(
-            fresh.journal.records["input:r1"]["selection"]["conversations"]
+            fresh._journal.records["input:r1"]["selection"]["conversations"]
             ["delegate:helper"]["tools"], ["beta"])
         child_request = next(
             item for item in protocol.requests
@@ -452,7 +452,7 @@ class ConfigurationToolIntersectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await submission.wait(),
                          {"status": "completed", "output": "done"})
         self.assertEqual(
-            fresh.journal.records["input:r1"]["selection"]["conversations"]
+            fresh._journal.records["input:r1"]["selection"]["conversations"]
             ["main"]["tools"], ["mcp_greet", "mcp_notify"])
 
 

@@ -81,7 +81,7 @@ def _cancel_target(session, branch_id=None) -> dict | None:
         for record in reversed(list(session._inputs.values())):
             if record.get("turnId") is not None:
                 return record
-    return session.input_record
+    return session._input_record
 
 
 def _stop_idle_loop(session, scope) -> dict:
@@ -95,7 +95,7 @@ def _stop_idle_loop(session, scope) -> dict:
     the same code an interactive session uses when no turn is open, and
     that refusal writes nothing.
     """
-    record = session.input_record
+    record = session._input_record
     if record is None:
         if scope != "session":
             raise ServiceError("nothing-to-cancel")
@@ -104,10 +104,10 @@ def _stop_idle_loop(session, scope) -> dict:
                 "cancelRequested": True}
     if scope != "session":
         raise ServiceError("nothing-to-cancel")
-    batch = session.loop_stop()
+    batch = session._loop_stop()
     if batch:
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
     return submission_view(record)
 
 
@@ -180,7 +180,7 @@ async def cancel(session, turn_id=None, *, scope=None, queue=None,
     the queue choice is written into it so recovery reads the same intent.
     """
     target_branch = branch_control.capture_cancel_branch(session, branch_id)
-    session.check("cancel")
+    session._check("cancel")
     scope, queue = cancel_choices(session.kind, scope, queue)
     if turn_id is None:
         branch_control.require_current_branch(session, target_branch)
@@ -199,7 +199,7 @@ async def cancel(session, turn_id=None, *, scope=None, queue=None,
     stopped = _commit_stop(session, record, scope, queue,
                            branch_id=target_branch)
     await session._settle_stop(record, stopped)
-    return session.result_view(stopped)
+    return session._result_view(stopped)
 
 
 async def interrupt_and_send(session, *, request_id, content, turn_id=None,
@@ -245,13 +245,13 @@ async def interrupt_and_send(session, *, request_id, content, turn_id=None,
         # submit gate before the interrupt it carries, so a refusal costs
         # no admission and no stop; the cancel/read checks below keep
         # their original order and meaning once it allows.
-        session.check("submit")
+        session._check("submit")
     target_branch = (branch_control.capture_cancel_branch(session, branch_id)
                      if existing is None else None)
-    session.check("cancel")
+    session._check("cancel")
     existing = _lookup_submission(session, request_id)
     if existing is not None:
-        session.check("read")
+        session._check("read")
         return existing
     _validate(request_id, content)
     scope, queue = cancel_choices(session.kind, scope, queue)
@@ -287,11 +287,11 @@ async def interrupt_and_send(session, *, request_id, content, turn_id=None,
     interactive.require_queue_capacity(session,
                                        discard_followups=queue == "discard")
     stamp(session, admitted)
-    session.append(batch, point_kind="interactive-turn")
+    session._append(batch, point_kind="interactive-turn")
     # 句柄登记必须夹在"落盘"与"镜像"之间:晚于 append 才保住 `Session.submit` 的
     # "被拒写的批次不登记死句柄",早于 `_mirror_stop` 才让"批已落盘、镜像
     # 未完成"这个窗口里的同键重试命中幂等短路。Python 没有 Rust 那种"锁内
-    # 无可失败调用"的结构性保证——`Session.apply_batch` 是普通方法,可能抛——所以
+    # 无可失败调用"的结构性保证——`Session._apply_batch` 是普通方法,可能抛——所以
     # 幂等键的可见点只能取在事实已成、镜像未成的那一刻:否则调用方看到失败
     # 后重试,会重新组装并再落一份停止批,而此刻恰好开放的可能是别的 turn。
     submission = Submission(request_id)
@@ -356,7 +356,7 @@ def _apply_stop(session, batch, staged) -> None:
     any of them cannot leave the log disagreeing with itself.
     """
     point_kind = "interactive-turn" if session.interactive else None
-    session.append(batch, point_kind=point_kind)
+    session._append(batch, point_kind=point_kind)
     _mirror_stop(session, batch, staged)
 
 
@@ -370,10 +370,10 @@ def _mirror_stop(session, batch, staged) -> None:
     what lets a same-key retry after a mid-commit failure find the original
     handle instead of committing a second decision (see its caller).
     """
-    session.apply_batch(batch)
+    session._apply_batch(batch)
     delegation_child.cancel_tasks(session)
     session._stop = next(change["value"] for change in batch if change["id"] == "stop")
     for item in staged:
-        session._submissions[item["requestId"]].finish(session.result_view(item["record"]))
+        session._submissions[item["requestId"]]._finish(session._result_view(item["record"]))
     if session.interactive or session.kind in ("workflow", "loop"):
         session._active = None

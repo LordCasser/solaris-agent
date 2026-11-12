@@ -124,7 +124,7 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
     verdict = check_summary(candidate, references)
     if not verdict["accepted"]:
         return frozen
-    carrier.check("execute")
+    carrier._check("execute")
     if not _can_continue(carrier, record):
         return frozen
     history.recheck()
@@ -135,7 +135,7 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
 def _can_continue(carrier, record) -> bool:
     """Preserve a saved stop, close cancellation and the original deadline."""
     session = _session(carrier)
-    if session.input_settled(record["requestId"]):
+    if session._input_settled(record["requestId"]):
         return False
     if session._closing:
         # A provider may swallow task cancellation. Returning the frozen
@@ -224,7 +224,7 @@ def _start(carrier, record, request_ref, request, span, summary_ref, summary,
              {"id": "request:" + summary_ref, "value": summary}]
     if not commit_model_request(carrier, record, batch):
         return False
-    carrier.apply_batch(batch)
+    carrier._apply_batch(batch)
     return True
 
 
@@ -254,7 +254,7 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
         if not _can_continue(carrier, record):
             return None
         if number > 1:
-            carrier.check("execute")
+            carrier._check("execute")
             if not _can_continue(carrier, record):
                 return None
         # Every send is its own attempt of this conversation's spend, whether
@@ -271,7 +271,7 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
         # same window checks them too: a refused summary registers no attempt.
         authorize_request_read(_session(carrier), request)
         attempt = {**pending_attempt(), "number": number}
-        if not carrier.record_attempt(record["requestId"], summary_ref, attempt):
+        if not carrier._record_attempt(record["requestId"], summary_ref, attempt):
             return None
         try:
             result = await run_attempt(
@@ -279,15 +279,15 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
                 outbound(_session(carrier), request),
                 secret,
                 record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
-                observation=carrier.observe_attempt(
+                observation=carrier._observe_attempt(
                     record["requestId"], summary_ref, number))
         except (TimeoutError, ModelError) as error:
             terminal = failed_attempt(_code(error), started_at(attempt), error)
-            carrier.record_attempt(record["requestId"], summary_ref,
+            carrier._record_attempt(record["requestId"], summary_ref,
                                    {**terminal, "number": number})
             continue
         terminal = succeeded_attempt(result, started_at(attempt))
-        carrier.record_attempt(record["requestId"], summary_ref,
+        carrier._record_attempt(record["requestId"], summary_ref,
                                {**terminal, "number": number})
         return result
     return None
@@ -324,8 +324,8 @@ def _adopt(carrier, record, budget, frozen, span, messages, summary_ref, text,
               "value": adopted(new_compaction(request_ref, summary_ref, span,
                                                previous), replacement_ref)},
              {"id": "request:" + replacement_ref, "value": replacement}]
-    carrier.append(batch)
-    carrier.apply_batch(batch)
+    carrier._append(batch)
+    carrier._apply_batch(batch)
     return replacement_ref, replacement
 
 
@@ -358,7 +358,7 @@ def continuations(carrier, record) -> list[dict]:
     request_id = record.get("requestId")
     if not isinstance(request_id, str):
         return []
-    records = session.journal.records
+    records = session._journal.records
     found = []
     for source, span in checked_compactions(records).items():
         replacement_ref = span.get("replacement")
@@ -448,7 +448,7 @@ def unfinished(carrier, record, conversation_key=None) -> list:
     request_id = record.get("requestId")
     if not isinstance(request_id, str):
         return []
-    records = session.journal.records
+    records = session._journal.records
     found = []
     for source, span in checked_compactions(records).items():
         if "replacement" in span:
@@ -511,21 +511,21 @@ async def resume_interrupted(carrier, record):
 async def _finish(session, record, found):
     """Resume one unfinished compaction, then adopt its block or end it."""
     if (expired(record.get("deadlineAt"))
-            or session.stopped_terminal(record) is not None):
+            or session._stopped_terminal(record) is not None):
         return None
     source_ref, source = found["source"], found["sourceRequest"]
     summary_ref, span = found["summary"], found["span"]
     carrier = _conversation_carrier(session, source)
     prepared = session._history_context(_conversation_key(source))
     references = summary_references(prepared.original, span["historyId"], span)
-    candidate = _saved_candidate(session.journal.records, summary_ref,
+    candidate = _saved_candidate(session._journal.records, summary_ref,
                                  found["summaryRequest"])
     if candidate is None:
         settle_abandoned(session, record, summary_ref)
         number = next_attempt_number(session, summary_ref)
         if number > SUMMARY_ATTEMPTS:
             return BUDGET
-        carrier.check("execute")
+        carrier._check("execute")
         candidate = await _sample(carrier, record, summary_ref,
                                   found["summaryRequest"],
                                   resolve_secret(carrier.provider, carrier),
@@ -535,7 +535,7 @@ async def _finish(session, record, found):
     verdict = check_summary(candidate, references)
     if not verdict["accepted"]:
         return BUDGET
-    carrier.check("execute")
+    carrier._check("execute")
     if not _can_continue(carrier, record):
         return None
     prepared.recheck()
@@ -643,10 +643,10 @@ def settle_abandoned(session, record, reference) -> None:
     recovery directions share this: a summary resend and a replacement the
     interruption caught in flight.
     """
-    attempts = snapshot.attempts(session.journal.records).get(reference, ())
+    attempts = snapshot.attempts(session._journal.records).get(reference, ())
     for attempt in attempts:
         if attempt.get("status") == "pending":
-            session.record_attempt(record["requestId"], reference,
+            session._record_attempt(record["requestId"], reference,
                                    stopped_unknown_attempt(attempt))
 
 

@@ -199,7 +199,7 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _observe_of(carrier):
         """The newest committed observe receipt of one conversation."""
-        for entry in reversed(carrier.history()):
+        for entry in reversed(carrier._history()):
             if entry.get("role") == "tool" \
                     and entry.get("name") == "conversation_observe":
                 return json.loads(entry["content"])
@@ -254,8 +254,8 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
                       if record["conversationId"] == target_id)
         self.assertEqual(status, "working")
         # 消息在下一边界被消费一次:历史一条、inbox consumed、请求只带一次
-        await self._eventually(lambda: self._internal(session.history()))
-        self.assertEqual(len(self._internal(session.history())), 1)
+        await self._eventually(lambda: self._internal(session._history()))
+        self.assertEqual(len(self._internal(session._history())), 1)
         self.assertEqual([item["delivery"] for item in
                           self._records(session, "inbox:").values()],
                          ["consumed"])
@@ -306,7 +306,7 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["delivery"] for item in
                           self._records(session, "inbox:").values()],
                          ["discarded"])
-        self.assertFalse(self._internal(session.history()))
+        self.assertFalse(self._internal(session._history()))
 
     async def test_a_cold_reopen_delivers_the_pending_message_first(self):
         send_gate = asyncio.Event()
@@ -348,7 +348,7 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["delivery"] for item in
                           self._records(reopened, "inbox:").values()],
                          ["consumed"])
-        self.assertEqual(len(self._internal(reopened.history())), 1)
+        self.assertEqual(len(self._internal(reopened._history())), 1)
 
     async def test_an_undeliverable_pending_does_not_return_at_the_entry(self):
         send_gate = asyncio.Event()
@@ -381,7 +381,7 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["delivery"] for item in
                           self._records(session, "inbox:").values()],
                          ["discarded"])
-        self.assertFalse(self._internal(session.history()))
+        self.assertFalse(self._internal(session._history()))
 
     async def test_without_a_message_the_target_terminal_still_completes(self):
         target_gate = asyncio.Event()
@@ -402,7 +402,7 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed["reason"], "completed")
         self.assertEqual(observed["items"][0]["status"], "completed")
         self.assertEqual(self._records(session, "inbox:"), {})
-        self.assertFalse(self._internal(session.history()))
+        self.assertFalse(self._internal(session._history()))
 
     async def test_a_rejected_send_wakes_nobody_and_writes_no_entry(self):
         target_gate = asyncio.Event()
@@ -429,7 +429,7 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 5),
                          {"status": "completed", "output": "done"})
         self.assertEqual(self._observed(session)["reason"], "completed")
-        self.assertFalse(self._internal(session.history()))
+        self.assertFalse(self._internal(session._history()))
 
     async def test_a_resumed_child_wait_reads_its_own_turn_only(self):
         send_gate = asyncio.Event()
@@ -480,12 +480,12 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed["reason"], "message")
         self.assertEqual(observed["items"][0]["status"], "failed")
         # 各自 turn 消费各自己的消息:子级拿到父级的 send,父级拿到 A 的转达
-        await self._eventually(lambda: self._internal(carrier.history()))
-        mine = self._internal(carrier.history())
+        await self._eventually(lambda: self._internal(carrier._history()))
+        mine = self._internal(carrier._history())
         self.assertEqual(len(mine), 1)
         self.assertIn("focus b", mine[0]["content"])
         self.assertEqual(self._observed(reopened)["reason"], "message")
-        theirs = self._internal(reopened.history())
+        theirs = self._internal(reopened._history())
         self.assertEqual(len(theirs), 1)
         self.assertIn("from a", theirs[0]["content"])
         target_gate.set()
@@ -529,11 +529,11 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
         # 父 turn 的消息不属于子级:子级等待仍按目标终态完成
         self.assertEqual(observed["reason"], "completed")
         self.assertEqual(observed["items"][0]["status"], "failed")
-        self.assertFalse(self._internal(carrier.history()))
+        self.assertFalse(self._internal(carrier._history()))
         # 那条消息由父级自己的边界消费,子级不借它完成自己的等待
         self.assertEqual(self._observed(reopened)["reason"], "message")
-        await self._eventually(lambda: self._internal(reopened.history()))
-        self.assertIn("from a", self._internal(reopened.history())[0]["content"])
+        await self._eventually(lambda: self._internal(reopened._history()))
+        self.assertIn("from a", self._internal(reopened._history())[0]["content"])
         self.assertEqual([item["delivery"] for item in
                           self._records(reopened, "inbox:").values()],
                          ["consumed"])

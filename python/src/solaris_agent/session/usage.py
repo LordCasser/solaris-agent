@@ -7,8 +7,8 @@ from ..errors import ServiceError
 def read(session, *, request_id=None, investigation_ref=None) -> dict:
     """Capture all branches before host callbacks, then qualify delivery."""
     _metadata_open(session)
-    commit_seq = session.journal.seq
-    records = session.journal.snapshot(until_seq=commit_seq)
+    commit_seq = session._journal.seq
+    records = session._journal.snapshot(until_seq=commit_seq)
     owner = _metadata_owner(records)
     _authorize_metadata_read(session, owner)
     result = usage_view(records, commit_seq, request_id=request_id,
@@ -18,7 +18,7 @@ def read(session, *, request_id=None, investigation_ref=None) -> dict:
 
 
 def _metadata_open(session) -> None:
-    if session._closing or session.journal.closed:
+    if session._closing or session._journal.closed:
         raise ServiceError("session-closed", 503)
 
 

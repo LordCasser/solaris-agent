@@ -227,7 +227,7 @@ class GenerationAttemptTests(unittest.IsolatedAsyncioTestCase):
                 session_id="8c0a4a52-6b4b-4b0e-9a63-1f5a1c0d2e3f")
             submission = await session.submit(request_id="r1", content="hi")
             self.assertEqual((await submission.wait())["status"], "completed")
-            attempts = [value for key, value in session.journal.records.items()
+            attempts = [value for key, value in session._journal.records.items()
                         if key.startswith("attempt:")]
             await server.close()
         self.assertEqual(protocol.dispatches, 1)

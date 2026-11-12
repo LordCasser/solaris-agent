@@ -61,10 +61,10 @@ class ProgressInitialTests(unittest.IsolatedAsyncioTestCase):
 
     def batches(self, session):
         return [json.loads(line) for line in
-                session.journal.path.read_text().splitlines()]
+                session._journal.path.read_text().splitlines()]
 
     def unchanged(self, session):
-        return (session.journal.seq, session.journal.path.read_bytes(),
+        return (session._journal.seq, session._journal.path.read_bytes(),
                 dict(session._inputs), dict(session._submissions),
                 session._workflow, session._loop, session._active)
 
@@ -102,16 +102,16 @@ class ProgressInitialTests(unittest.IsolatedAsyncioTestCase):
                 session = self.create(self.channel(
                     kind, advance, progress=progress, initial=lambda _: parsed))
                 submitted = await session.submit(request_id="first", content="input")
-                accepted_seq = session.journal.seq
+                accepted_seq = session._journal.seq
                 admission = self.batches(session)[-1]
                 changes = {change["id"]: change["value"]
                            for change in admission["changes"]}
                 self.assertIn("input:first", changes)
                 self.assertEqual(changes["workflow"]["progress"], projected)
                 self.assertEqual(changes["workflow"]["state"], parsed)
-                self.assertEqual(session.journal.versions("workflow")[0][0],
+                self.assertEqual(session._journal.versions("workflow")[0][0],
                                  accepted_seq)
-                self.assertEqual(session.journal.versions("input:first")[0][0],
+                self.assertEqual(session._journal.versions("input:first")[0][0],
                                  accepted_seq)
                 parsed["nested"].append("initial result mutation")
                 projected["stage"].append("result mutation")
@@ -283,11 +283,11 @@ class ProgressInitialTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.find_input("first")["progress"], {
             "phase": "completed", "details": {"stage": "initial"}})
         self.assertTrue(all(value["progress"] == {"stage": "initial"}
-                            for _seq, value in session.journal.versions("workflow")))
+                            for _seq, value in session._journal.versions("workflow")))
         point = next(item for item in session.safe_points()["items"]
                      if item["kind"] == "workflow-checkpoint")
         branch = session.rewind(operation_id="fork", point_id=point["pointId"],
-                                expected_head=dict(session.journal.records["current"]))["branch"]
+                                expected_head=dict(session._journal.records["current"]))["branch"]
         continued = await session.continue_workflow(request_id="continued",
                                                     branch_id=branch["branchId"])
         self.assertEqual(session._workflow["progress"], {"stage": "initial"})
@@ -366,7 +366,7 @@ class ProgressInitialTests(unittest.IsolatedAsyncioTestCase):
                 outer = await session.submit(request_id="same", content="outer")
                 self.assertIs(outer, nested[0])
                 self.assertEqual(session._workflow["progress"], "inner")
-                self.assertEqual(len(session.journal.versions("workflow")), 1)
+                self.assertEqual(len(session._journal.versions("workflow")), 1)
                 self.assertEqual(len(calls), 2)
                 await outer.wait()
 
@@ -392,7 +392,7 @@ class ProgressInitialTests(unittest.IsolatedAsyncioTestCase):
                 cancellations.append(cancellation)
             point = session.safe_points()["items"][0]
             session.rewind(operation_id="fork", point_id=point["pointId"],
-                           expected_head=dict(session.journal.records["current"]))
+                           expected_head=dict(session._journal.records["current"]))
             after_rewind.append(self.unchanged(session))
             return "stale"
 
@@ -406,7 +406,7 @@ class ProgressInitialTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("outer", session._inputs)
             self.assertEqual(set(session._inputs), {"inner"})
             self.assertEqual(session._workflow["progress"], "inner")
-            self.assertEqual(len(session.journal.versions("workflow")), 1)
+            self.assertEqual(len(session._journal.versions("workflow")), 1)
         finally:
             for cancellation in cancellations:
                 cancellation.close()
@@ -456,7 +456,7 @@ class ProgressInitialTests(unittest.IsolatedAsyncioTestCase):
                     await second.wait()
                     self.assertEqual(advanced, [1, 2])
                     self.assertEqual(len(session._submissions), 2)
-                    self.assertEqual(len(session.journal.versions("workflow")), 2)
+                    self.assertEqual(len(session._journal.versions("workflow")), 2)
                 else:
                     self.assertEqual(session.view()["loop"]["status"], "blocked")
                     self.assertEqual(session._loop["blocked"], "invalid-progress")

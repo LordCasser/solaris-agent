@@ -104,7 +104,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         session = self._interactive(protocol)
         await self._heavy_history(session, protocol)
         await asyncio.wait_for(protocol.started.wait(), 2)
-        span = self._span(session.journal.records)
+        span = self._span(session._journal.records)
         summary = span["summary"]
 
         cold = self._server(self._cold_copy(session),
@@ -117,7 +117,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "blocked",
                           "code": "authorization-unavailable"})
-        records = cold.journal.records
+        records = cold._journal.records
         self.assertNotIn("replacement", records["compaction:" + span["source"]])
         # 不可确认不采样、不采用,原 pending attempt 与压缩位置原样保留。
         self.assertEqual(records[f"attempt:{summary}:1"]["status"], "pending")
@@ -128,7 +128,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "completed", "output": "continued"})
-        records = cold.journal.records
+        records = cold._journal.records
         replacement = records["compaction:" + span["source"]]["replacement"]
         self.assertEqual(records[f"attempt:{summary}:1"]["status"], "failed")
         self.assertEqual(records[f"attempt:{summary}:1"]["error"]["code"],
@@ -148,7 +148,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         session = self._interactive(protocol)
         await self._heavy_history(session, protocol)
         await asyncio.wait_for(protocol.started.wait(), 2)
-        span = self._span(session.journal.records)
+        span = self._span(session._journal.records)
 
         cold = self._server(self._cold_copy(session),
                             ScriptedProtocol([SHORT_SUMMARY, "continued"])).create_session(
@@ -168,7 +168,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result,
                          {"status": "blocked",
                           "code": "authorization-unavailable"})
-        records = cold.journal.records
+        records = cold._journal.records
         self.assertIn("replacement", records["compaction:" + span["source"]])
         self.assertEqual(len(cold.protocol.requests), 1)  # 只有摘要重发
 
@@ -176,7 +176,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "completed", "output": "continued"})
-        records = cold.journal.records
+        records = cold._journal.records
         replacement = records["compaction:" + span["source"]]["replacement"]
         self.assertEqual(records[f"attempt:{replacement}:1"]["status"],
                          "succeeded")
@@ -199,7 +199,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "failed", "code": "internal-error"})
-        records = cold.journal.records
+        records = cold._journal.records
         turn = records["turn:" + records["input:r2"]["turnId"]]
         self.assertEqual((turn["status"], turn["code"]),
                          ("failed", "internal-error"))
@@ -248,7 +248,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="r1", content="question")
         await asyncio.wait_for(protocol.started.wait(), 2)
         self.assertEqual(len(executed), 3)
-        frozen = copy.deepcopy(session.journal.records)
+        frozen = copy.deepcopy(session._journal.records)
         span = self._span(frozen)
         entry = frozen["workflow"]["investigations"]["lookup"]
         turn_id = frozen[entry["conversationKey"]]["turnId"]
@@ -279,24 +279,24 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
                          {"status": "completed", "output": {"answer": "resumed"}})
 
         # 检查点没有被重建:同一调查、同一 conversation/turn 完成。
-        checkpoint = restored.journal.records["workflow"]
+        checkpoint = restored._journal.records["workflow"]
         self.assertEqual(checkpoint["state"], frozen["workflow"]["state"])
         self.assertEqual(len(checkpoint["investigations"]), 1)
         resumed_entry = checkpoint["investigations"]["lookup"]
         self.assertEqual(resumed_entry["conversationKey"], entry["conversationKey"])
         self.assertEqual(resumed_entry["status"], "completed")
         self.assertEqual(resumed_entry["candidate"], {"answer": "resumed"})
-        self.assertEqual(restored.journal.records[
+        self.assertEqual(restored._journal.records[
             entry["conversationKey"]]["turnId"], turn_id)
         # 已闭合的工具步骤原样保留,恢复没有重跑它们。
         self.assertEqual(cold_executed, [])
         for key, value in before_messages.items():
-            self.assertEqual(restored.journal.records[key], value)
+            self.assertEqual(restored._journal.records[key], value)
         # 摘要重发 + replacement 续行:两次 provider 调用,但没有新的逻辑调用。
         self.assertEqual(len(cold_protocol.requests), 2)
-        self.assertEqual(logical_model_calls(restored.journal.records, "r1"),
+        self.assertEqual(logical_model_calls(restored._journal.records, "r1"),
                          before_calls)
-        records = restored.journal.records
+        records = restored._journal.records
         source_request = records["request:" + span["source"]]
         self.assertEqual(source_request["owner"]["conversationKey"],
                          entry["conversationKey"])
@@ -340,7 +340,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
                                         principal=PRINCIPAL)
         await session.submit(request_id="r1", content="question")
         await asyncio.wait_for(protocol.started.wait(), 2)
-        span = self._span(session.journal.records)
+        span = self._span(session._journal.records)
         volume = self._copy_volume(session)
 
         cold_executed = []
@@ -366,7 +366,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                              {"status": "blocked",
                               "code": "authorization-unavailable"})
-        records = restored.journal.records
+        records = restored._journal.records
         self.assertEqual(records["input:r1"]["status"], "blocked")
         self.assertIn("replacement", records["compaction:" + span["source"]])
         self.assertEqual(records["workflow"]["investigations"]["lookup"]["status"],
@@ -379,7 +379,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
                                            content="ignored on replay")
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "completed", "output": {"answer": "resumed"}})
-        records = restored.journal.records
+        records = restored._journal.records
         self.assertEqual(records["workflow"]["investigations"]["lookup"]["status"],
                          "completed")
         self.assertEqual(len(cold_protocol.requests), 2)

@@ -107,8 +107,8 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
                          (code, status))
 
     def unchanged(self, session):
-        return (session.journal.path.read_bytes(), session.journal.seq,
-                session.journal.snapshot(),
+        return (session._journal.path.read_bytes(), session._journal.seq,
+                session._journal.snapshot(),
                 copy.deepcopy(session._inputs), copy.deepcopy(session._turns))
 
     def assert_partition(self, view):
@@ -181,7 +181,7 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({row["purpose"]: row["usage"]["attempts"]
                           for row in view["byPurpose"]}, {"answer": 5, "ask": 1})
         self.assert_partition(view)
-        child_record = next(value for key, value in session.journal.records.items()
+        child_record = next(value for key, value in session._journal.records.items()
                             if key.startswith("conversation:child:"))
         for reference in ("conversation:main", child_record["key"],
                           child_record["conversationId"]):
@@ -280,7 +280,7 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
                           for row in root["byPurpose"]},
                          {"answer": 5, "ask": 1})
         self.assert_partition(root)
-        child_record = next(value for key, value in session.journal.records.items()
+        child_record = next(value for key, value in session._journal.records.items()
                             if key.startswith("conversation:child:"))
         for reference in (child_record["key"], child_record["conversationId"], "a"):
             self.assert_error("usage-scope-not-found", 404, lambda: session.usage(
@@ -310,8 +310,8 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
         self.assertEqual(parent.streams, 4)
         root_key = "conversation:investigation:scan"
-        old_root = copy.deepcopy(session.journal.records[root_key])
-        directory = session.journal.path.parent.parent
+        old_root = copy.deepcopy(session._journal.records[root_key])
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         protocol = ScriptProtocol([tool_result(("end", '{"answer":"recovered"}'))])
         cold = self.create(channel, MeteredProtocol(protocol), data_dir=directory,
@@ -322,10 +322,10 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
         result = await cold._submissions["r1"].wait()
         self.assertEqual(result, {"status": "completed",
                                   "output": {"answer": "recovered"}})
-        new_root = cold.journal.records[root_key]
+        new_root = cold._journal.records[root_key]
         self.assertNotEqual(old_root["conversationId"], new_root["conversationId"])
         self.assertNotEqual(old_root["turnId"], new_root["turnId"])
-        descendant = next(value for key, value in cold.journal.records.items()
+        descendant = next(value for key, value in cold._journal.records.items()
                           if key.startswith("conversation:child:"))
         self.assertEqual(descendant["parent"]["conversationId"], old_root["conversationId"])
         view = cold.usage(request_id="r1", investigation_ref=root_key)
@@ -357,7 +357,7 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
         session.authorize = authorize
         self.assertEqual(session.usage(), before)
         self.assertTrue(switched)
-        self.assertGreater(session.journal.seq, before["snapshot"]["commitSeq"])
+        self.assertGreater(session._journal.seq, before["snapshot"]["commitSeq"])
 
     async def test_loop_equal_local_names_are_bound_to_original_round(self):
         clock = FakeClock()
@@ -391,7 +391,7 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
     async def test_authorization_reentrant_submit_cannot_change_snapshot(self):
         protocol = FakeProtocol()
         session = self.create(self.interactive(), MeteredProtocol(protocol))
-        before_seq = session.journal.seq
+        before_seq = session._journal.seq
         calls = []
         admitted = []
 
@@ -405,7 +405,7 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
         view = session.usage()
         self.assertEqual(view["snapshot"], {"commitSeq": before_seq})
         self.assertEqual(view["totals"]["attempts"], 0)
-        self.assertGreater(session.journal.seq, before_seq)
+        self.assertGreater(session._journal.seq, before_seq)
         # F12:第一次 read 回调里重入的新 ID submit 记录自己的 submit 门。
         self.assertEqual(calls, [{"action": "read", "channel": "chat",
                                  "sessionId": session.session_id,
@@ -425,7 +425,7 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="r1", content="go")
         await submission.wait()
         before = session.usage()
-        key, attempt = next((key, value) for key, value in session.journal.records.items()
+        key, attempt = next((key, value) for key, value in session._journal.records.items()
                             if key.startswith("attempt:"))
         reads = 0
 
@@ -433,7 +433,7 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
             nonlocal reads
             reads += 1
             if reads == 1:
-                session.journal.append([{"id": key, "value": {
+                session._journal.append([{"id": key, "value": {
                     **attempt, "usage": {"input": 99, "output": 1}}}])
             return True
 
@@ -488,12 +488,12 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
                               lambda: session.usage(**options))
         self.assert_error("usage-scope-not-found", 404,
                           lambda: session.usage(request_id="absent"))
-        original = session.journal.records["session"]
-        session.journal.append([{"id": "session", "value": {**original, "owner": {}}}])
+        original = session._journal.records["session"]
+        session._journal.append([{"id": "session", "value": {**original, "owner": {}}}])
         corrupt = self.unchanged(session)
         self.assert_error("corrupt-session", 503, session.usage)
         self.assertEqual(self.unchanged(session), corrupt)
-        session.journal.close()
+        session._journal.close()
         session.authorize = mock.Mock(side_effect=AssertionError("closed read"))
         self.assert_error("session-closed", 503, session.usage)
         session.authorize.assert_not_called()
@@ -509,7 +509,7 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="r1", content="go")
         await submission.wait()
         expected = session.usage()
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         artifacts = list(evidence.artifacts_dir(session).iterdir())
         self.assertTrue(artifacts)
         for artifact in artifacts:

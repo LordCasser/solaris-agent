@@ -74,7 +74,7 @@ class AskAwareRouter(RouterProtocol):
 
 def requests_of(session):
     """Every committed request record of one session."""
-    return [value for key, value in session.journal.records.items()
+    return [value for key, value in session._journal.records.items()
             if key.startswith("request:") and isinstance(value, dict)]
 
 
@@ -82,7 +82,7 @@ def attempts_of(session, request_ref):
     """The attempt records of one frozen request, whatever key form they use."""
     prefix = "attempt:" + request_ref
     found = []
-    for key, value in session.journal.records.items():
+    for key, value in session._journal.records.items():
         if not key.startswith(prefix):
             continue
         rest = key[len(prefix):]
@@ -93,7 +93,7 @@ def attempts_of(session, request_ref):
 
 def charged_attempts(session, conversation_key):
     """Attempts spent by one conversation's own answer, summary and ask work."""
-    records = session.journal.records
+    records = session._journal.records
     return [attempt for name, value in records.items()
             if name.startswith("request:") and isinstance(value, dict)
             and value.get("owner", {}).get("conversationKey") == conversation_key
@@ -106,7 +106,7 @@ class SharedCeilingTests(unittest.TestCase):
     def carrier(self, records, ceiling):
         return SimpleNamespace(
             channel=SimpleNamespace(limits={"maxModelCalls": ceiling}),
-            journal=SimpleNamespace(records=records),
+            _journal=SimpleNamespace(records=records),
             conversation={"key": checkpoint.investigation_key("lookup", "")},
             turn_id="t")
 
@@ -183,7 +183,7 @@ class AskTurnQuotaTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="r1", content="go")
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "failed", "code": "model-limit"})
-        records = session.journal.records
+        records = session._journal.records
         # 零冻结:只有两轮 answer 请求与各自的 attempt。
         self.assertEqual([request.get("purpose") for request in requests_of(session)],
                          ["answer", "answer"])
@@ -215,7 +215,7 @@ class AskTurnQuotaTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="r1", content="go")
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "failed", "code": "model-limit"})
-        records = session.journal.records
+        records = session._journal.records
         [ask] = [request for request in requests_of(session)
                  if request.get("purpose") == "ask"]
         owner, source = ask["owner"], ask["historySource"]
@@ -279,11 +279,11 @@ class AskTurnQuotaTests(unittest.IsolatedAsyncioTestCase):
                             data_dir=directory)
         await session.submit(request_id="r1", content="go")
         await asyncio.wait_for(protocol.started.wait(), 2)
-        [key] = [name for name, value in session.journal.records.items()
+        [key] = [name for name, value in session._journal.records.items()
                  if name.startswith("request:")
                  and value.get("purpose") == "ask"]
         ask_ref = key[len("request:"):]
-        original = session.journal.records[key]
+        original = session._journal.records[key]
         [pending] = attempts_of(session, ask_ref)
         self.assertEqual(pending["status"], "pending")
         await self.servers[-1].close()
@@ -298,8 +298,8 @@ class AskTurnQuotaTests(unittest.IsolatedAsyncioTestCase):
                          {"status": "completed",
                           "output": {"answer": "resumed"}})
         # 已冻结的 ask 只有一个版本、一条 attempt:不重冻结、不重采样、不重扣。
-        self.assertEqual(restored.journal.records[key], original)
-        self.assertEqual(len(restored.journal.versions(key)), 1)
+        self.assertEqual(restored._journal.records[key], original)
+        self.assertEqual(len(restored._journal.versions(key)), 1)
         [charged] = attempts_of(restored, ask_ref)
         self.assertEqual((charged["number"], charged["status"],
                           charged["error"]["code"]),

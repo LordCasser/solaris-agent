@@ -12,18 +12,18 @@ class Submission:
         self._result = None
         self._task = None
 
-    def attach(self, task) -> None:
+    def _attach(self, task) -> None:
         """Keep the driving task referenced so it cannot be collected."""
         self._task = task
 
-    def finish(self, result: dict) -> None:
+    def _finish(self, result: dict) -> None:
         """Publish the latest projection; only a blocked input may be replaced."""
         if self._done.is_set() and self._result.get("status") != "blocked":
             return
         self._result = result
         self._done.set()
 
-    def reopen(self) -> None:
+    def _reopen(self) -> None:
         """Wait again once a blocked checkpoint is explicitly resumed.
 
         The blocked projection already woke the previous waiter. The resumed
@@ -34,7 +34,7 @@ class Submission:
         self._result = None
         self._done.clear()
 
-    def cancel(self) -> None:
+    def _cancel(self) -> None:
         """Request cooperative cancellation of the driving task."""
         if self._task is not None and not self._task.done():
             self._task.cancel()

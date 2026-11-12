@@ -104,8 +104,8 @@ class DelegationBirthToolTests(unittest.IsolatedAsyncioTestCase):
         record = dict(session._inputs[request_id])
         record["selection"] = selection
         batch = [{"id": "input:" + request_id, "value": record}]
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
 
     async def _started(self, lane, count=1):
         """Wait until one lane really issued its next model request."""

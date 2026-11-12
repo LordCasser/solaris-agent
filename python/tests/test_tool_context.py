@@ -91,7 +91,7 @@ class ToolContextTests(unittest.IsolatedAsyncioTestCase):
                            parameters=_FETCH_SCHEMA, execute=run)
 
     def _assert_identity(self, context, session, conversation, name):
-        call = next(value for value in session.journal.records.values()
+        call = next(value for value in session._journal.records.values()
                     if isinstance(value, dict)
                     and value.get("callRef") == context["callRef"]
                     and value.get("status") == "succeeded")
@@ -122,7 +122,7 @@ class ToolContextTests(unittest.IsolatedAsyncioTestCase):
         view = await (await session.submit(request_id="r1", content="q")).wait()
         self.assertEqual(view, {"status": "completed", "output": "done"})
         context = self.contexts[0]
-        conversation = session.journal.records["conversation:main"]
+        conversation = session._journal.records["conversation:main"]
         self._assert_identity(context, session, conversation, "echo")
         self.assertEqual(context["arguments"], {"word": "hi"})
         self.assertEqual(context["channel"], "chat")
@@ -155,7 +155,7 @@ class ToolContextTests(unittest.IsolatedAsyncioTestCase):
         view = await (await session.submit(request_id="r1", content="{}")).wait()
         self.assertEqual(view["status"], "completed")
         context = self.contexts[0]
-        conversation = session.journal.records["conversation:investigation:lookup"]
+        conversation = session._journal.records["conversation:investigation:lookup"]
         self._assert_identity(context, session, conversation, "fetch")
         self.assertEqual(context["arguments"], {"q": "x"})
         self.assertEqual(context["channel"], "flow")
@@ -195,8 +195,8 @@ class ToolContextTests(unittest.IsolatedAsyncioTestCase):
             channel="flow", session_id=str(uuid4()), principal=PRINCIPAL)
         view = await (await session.submit(request_id="r1", content="{}")).wait()
         self.assertEqual(view["status"], "completed")
-        parent = session.journal.records["conversation:investigation:lookup"]
-        child = next(value for key, value in session.journal.records.items()
+        parent = session._journal.records["conversation:investigation:lookup"]
+        child = next(value for key, value in session._journal.records.items()
                      if key.startswith("conversation:child:"))
         context = self.contexts[0]
         self._assert_identity(context, session, child, "fetch")
@@ -234,8 +234,8 @@ class ToolContextTests(unittest.IsolatedAsyncioTestCase):
             channel="chat", session_id=str(uuid4()), principal=PRINCIPAL)
         view = await (await session.submit(request_id="r1", content="go")).wait()
         self.assertEqual(view, {"status": "completed", "output": "done"})
-        parent = session.journal.records["conversation:main"]
-        child = next(value for key, value in session.journal.records.items()
+        parent = session._journal.records["conversation:main"]
+        child = next(value for key, value in session._journal.records.items()
                      if key.startswith("conversation:child:"))
         context = self.contexts[0]
         self._assert_identity(context, session, child, "echo")

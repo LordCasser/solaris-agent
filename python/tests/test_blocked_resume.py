@@ -134,7 +134,7 @@ class BlockedResumeTests(unittest.IsolatedAsyncioTestCase):
         return session, submission, protocol, gate
 
     def _request_ref(self, session) -> str:
-        refs = [key[len("request:"):] for key in session.journal.records
+        refs = [key[len("request:"):] for key in session._journal.records
                 if key.startswith("request:")]
         self.assertEqual(len(refs), 1)
         return refs[0]
@@ -142,7 +142,7 @@ class BlockedResumeTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _writes(session, identifier) -> int:
         count = 0
-        text = session.journal.path.read_text(encoding="utf-8")
+        text = session._journal.path.read_text(encoding="utf-8")
         for line in text.splitlines():
             for change in json.loads(line)["changes"]:
                 if change["id"] == identifier:
@@ -153,7 +153,7 @@ class BlockedResumeTests(unittest.IsolatedAsyncioTestCase):
         session, submission, protocol, gate = await self._block_generation(
             limits={"timeoutMs": 60000})
         ref = self._request_ref(session)
-        deadline = session.journal.records["input:r1"]["deadlineAt"]
+        deadline = session._journal.records["input:r1"]["deadlineAt"]
         gate.allow = True
         self.assertTrue(session.recover())
         self.assertEqual(await submission.wait(),
@@ -161,13 +161,13 @@ class BlockedResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(protocol.calls, 1)
         self.assertEqual(self._request_ref(session), ref)
         self.assertFalse(any(key.startswith("conversation:")
-                             for key in session.journal.records))
-        failed = session.journal.records["attempt:" + ref + ":1"]
-        succeeded = session.journal.records["attempt:" + ref + ":2"]
+                             for key in session._journal.records))
+        failed = session._journal.records["attempt:" + ref + ":1"]
+        succeeded = session._journal.records["attempt:" + ref + ":2"]
         self.assertEqual(failed["status"], "failed")
         self.assertEqual(succeeded["status"], "succeeded")
         self.assertEqual(succeeded["number"], 2)
-        self.assertEqual(session.journal.records["input:r1"]["deadlineAt"], deadline)
+        self.assertEqual(session._journal.records["input:r1"]["deadlineAt"], deadline)
 
     async def test_interactive_blocked_resumes_the_original_turn_without_pumping(self):
         protocol = HoldingProtocol()
@@ -179,14 +179,14 @@ class BlockedResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await first.wait(),
                          {"status": "blocked", "code": "authorization-unavailable"})
         second = await session.submit(request_id="r2", content="question-2")
-        turn_id = session.journal.records["input:r1"]["turnId"]
+        turn_id = session._journal.records["input:r1"]["turnId"]
         gate.execute = True
         self.assertTrue(session.recover())
         await asyncio.wait_for(protocol.started.wait(), 1)
         self.assertEqual(protocol.calls, 1)
-        self.assertEqual(session.journal.records["input:r1"]["turnId"], turn_id)
+        self.assertEqual(session._journal.records["input:r1"]["turnId"], turn_id)
         self.assertEqual(session._turns[turn_id]["status"], "running")
-        queued = session.journal.records["input:r2"]
+        queued = session._journal.records["input:r2"]
         self.assertEqual(queued["status"], "queued")
         self.assertNotIn("turnId", queued)
         protocol.release.set()
@@ -299,9 +299,9 @@ class BlockedResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clock.fire_due(), 1)
         await asyncio.sleep(0)
         self.assertEqual(schedule.view()["loop"]["blocked"], "invalid-input")
-        before = schedule.journal.path.read_bytes()
+        before = schedule._journal.path.read_bytes()
         self.assertFalse(schedule.recover())
-        self.assertEqual(schedule.journal.path.read_bytes(), before)
+        self.assertEqual(schedule._journal.path.read_bytes(), before)
         self.assertEqual(schedule.view()["loop"]["blocked"], "invalid-input")
         self.assertEqual(list(schedule._inputs), ["r1"])
 
@@ -309,20 +309,20 @@ class BlockedResumeTests(unittest.IsolatedAsyncioTestCase):
         session, submission, protocol, gate = await self._block_generation(
             limits={"timeoutMs": 60000})
         ref = self._request_ref(session)
-        deadline = session.journal.records["input:r1"]["deadlineAt"]
+        deadline = session._journal.records["input:r1"]["deadlineAt"]
         before_usage = usage_read.read(session, request_id="r1")
-        before = session.journal.path.read_bytes()
+        before = session._journal.path.read_bytes()
         with self.assertRaises(ServiceError) as raised:
             session.recover()
         self.assertEqual(raised.exception.code, "authorization-unavailable")
-        self.assertEqual(session.journal.path.read_bytes(), before)
-        record = session.journal.records["input:r1"]
+        self.assertEqual(session._journal.path.read_bytes(), before)
+        record = session._journal.records["input:r1"]
         self.assertEqual((record["status"], record["code"], record["deadlineAt"]),
                          ("blocked", "authorization-unavailable", deadline))
         self.assertEqual(usage_read.read(session, request_id="r1"), before_usage)
-        self.assertEqual(session.journal.records["attempt:" + ref + ":1"]["status"],
+        self.assertEqual(session._journal.records["attempt:" + ref + ":1"]["status"],
                          "failed")
-        self.assertNotIn("attempt:" + ref + ":2", session.journal.records)
+        self.assertNotIn("attempt:" + ref + ":2", session._journal.records)
         self.assertEqual(protocol.calls, 0)
         self.assertEqual((await submission.wait())["status"], "blocked")
 
@@ -331,12 +331,12 @@ class BlockedResumeTests(unittest.IsolatedAsyncioTestCase):
         time_util.use_clock(clock)
         session, _submission, protocol, _gate = await self._block_generation(
             limits={"timeoutMs": 1000})
-        deadline = session.journal.records["input:r1"]["deadlineAt"]
+        deadline = session._journal.records["input:r1"]["deadlineAt"]
         clock.at("2026-01-01T10:00:02+00:00")
         with self.assertRaises(ServiceError) as raised:
             session.recover()
         self.assertEqual(raised.exception.code, "authorization-unavailable")
-        record = session.journal.records["input:r1"]
+        record = session._journal.records["input:r1"]
         self.assertEqual((record["status"], record["code"], record["deadlineAt"]),
                          ("failed", "deadline", deadline))
         self.assertEqual(protocol.calls, 0)
@@ -362,7 +362,7 @@ class BlockedResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(protocol.calls, 1)
         self.assertEqual(first_protocol.calls, 0)
         self.assertEqual(self._request_ref(restored), ref)
-        self.assertEqual(restored.journal.records["attempt:" + ref + ":2"]["status"],
+        self.assertEqual(restored._journal.records["attempt:" + ref + ":2"]["status"],
                          "succeeded")
         self.assertFalse(any(key.startswith("conversation:")
-                             for key in restored.journal.records))
+                             for key in restored._journal.records))

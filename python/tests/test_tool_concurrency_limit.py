@@ -90,7 +90,7 @@ class ToolConcurrencyLimitTests(unittest.IsolatedAsyncioTestCase):
                 session = server.create_session(
                     channel=name, session_id=session_id, principal=PRINCIPAL)
                 self.assertEqual(session.channel.limits["maxConcurrentTools"], 2)
-                self.assertEqual(session.journal.records["session"]["toolLimits"],
+                self.assertEqual(session._journal.records["session"]["toolLimits"],
                                  {"maxConcurrentTools": 2})
                 # Mutating the declaration after create cannot change this session.
                 next(channel for channel in original if channel.name == name).limits[
@@ -101,7 +101,7 @@ class ToolConcurrencyLimitTests(unittest.IsolatedAsyncioTestCase):
             default_session = server.create_session(
                 channel="default-chat", session_id=default_id, principal=PRINCIPAL)
             self.assertNotIn("maxConcurrentTools", default_session.channel.limits)
-            self.assertEqual(default_session.journal.records["session"]["toolLimits"], {})
+            self.assertEqual(default_session._journal.records["session"]["toolLimits"], {})
             await server.close()
 
             revised = channels({"maxConcurrentTools": 5})

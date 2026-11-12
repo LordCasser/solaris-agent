@@ -350,7 +350,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         second = await session.submit(request_id="r2", content="again")
         self.assertEqual(await second.wait(), {"status": "completed", "output": "later"})
         messages = protocol.requests[1]["payload"]["messages"]
-        turn_id = session.journal.records["input:r1"]["turnId"]
+        turn_id = session._journal.records["input:r1"]["turnId"]
         self.assertEqual([message["role"] for message in messages],
                          ["system", "user", "assistant", "tool", "system",
                           "user"])

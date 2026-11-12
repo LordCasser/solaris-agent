@@ -306,7 +306,7 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(protocol.started.wait(), 2)
         steer = await session.submit(request_id="steer", mode="steer",
                                      content="x" * (MAX_RECORD_BYTES // 2 + 65536))
-        original_append = session.append
+        original_append = session._append
         observed = []
 
         def append(changes, **options):
@@ -314,13 +314,13 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
                            for change in changes)
             if not claiming:
                 return original_append(changes, **options)
-            before = (session.journal.seq, self.rows(session), dict(session._inputs),
+            before = (session._journal.seq, self.rows(session), dict(session._inputs),
                       list(session._messages), dict(session.conversation))
             try:
                 return original_append(changes, **options)
             except ServiceError as error:
                 self.assertEqual(error.code, "record-too-large")
-                self.assertEqual((session.journal.seq, self.rows(session),
+                self.assertEqual((session._journal.seq, self.rows(session),
                                   dict(session._inputs), list(session._messages),
                                   dict(session.conversation)), before)
                 self.assertFalse(steer._done.is_set())
@@ -328,7 +328,7 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
                 observed.append(error.code)
                 raise
 
-        with mock.patch.object(session, "append", side_effect=append):
+        with mock.patch.object(session, "_append", side_effect=append):
             protocol.release.set()
             self.assertEqual(await asyncio.wait_for(original.wait(), 2),
                              {"status": "failed", "code": "record-too-large"})
@@ -381,7 +381,7 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session._inputs["owner"], owner)
         self.assertEqual(session._inputs["steer"]["deadlineAt"],
                          admitted["deadlineAt"])
-        self.assertEqual(session.effective_record(owner)["deadlineAt"],
+        self.assertEqual(session._effective_record(owner)["deadlineAt"],
                          admitted["deadlineAt"])
         clock.advance(59000)
         second_gate.set()
@@ -425,12 +425,12 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
                             if item.get("toolCalls"))
             self.assertEqual([item["callRef"] for item in receipts],
                              [call["callRef"] for call in declared])
-            before = (session.journal.seq, self.rows(session))
+            before = (session._journal.seq, self.rows(session))
         finally:
             for release in held.release:
                 release.set()
             await asyncio.wait_for(asyncio.gather(*held.tasks), 2)
-        self.assertEqual((session.journal.seq, self.rows(session)), before)
+        self.assertEqual((session._journal.seq, self.rows(session)), before)
 
     async def test_shared_parallel_consumer_keeps_child_owner_deadline(self):
         clock = FakeClock()
@@ -522,7 +522,7 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
         for submission in (original, steer):
             self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                              {"status": "cancelled"})
-        self.assertEqual(session.journal.records["stop"]["requestId"], "owner")
+        self.assertEqual(session._journal.records["stop"]["requestId"], "owner")
         self.assertTrue(original._task.done())
         self.assertIsNone(steer._task)
 
@@ -544,7 +544,7 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
         before = self.rows(cold)
         self.assertEqual(protocol.calls, 0)
         self.assertEqual(cold._inputs["steer"], claimed)
-        self.assertFalse(cold.claim_steer(cold._inputs["owner"]))
+        self.assertFalse(cold._claim_steer(cold._inputs["owner"]))
         self.assertEqual(self.rows(cold), before)
         self.server.recover()
         for request_id in ("owner", "steer"):

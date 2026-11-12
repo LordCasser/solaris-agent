@@ -21,8 +21,8 @@ def read(session, *, cursor=None, limit=50) -> dict:
         raise ServiceError("invalid-input", 400)
     binding = None if cursor is None else _decode(session, cursor)
     usage._metadata_open(session)
-    physical_seq = session.journal.seq
-    current = session.journal.snapshot(until_seq=physical_seq)
+    physical_seq = session._journal.seq
+    current = session._journal.snapshot(until_seq=physical_seq)
     owner = usage._metadata_owner(current)
     runtime = inputs.driving_runtime(session)
     error = None
@@ -34,7 +34,7 @@ def read(session, *, cursor=None, limit=50) -> dict:
         if upper > physical_seq:
             raise ServiceError("invalid-cursor", 400)
         full = (current if upper == physical_seq else
-                session.journal.snapshot(until_seq=upper))
+                session._journal.snapshot(until_seq=upper))
         material = MaterialRead(session, owner, full)
         # Journal.snapshot preserves first insertion order, including changes
         # within one batch. Neither ids nor timestamps choose admission order.

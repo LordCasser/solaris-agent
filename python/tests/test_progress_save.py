@@ -21,7 +21,7 @@ class ProgressSaveTests(unittest.IsolatedAsyncioTestCase):
     batches = initial_helpers.ProgressInitialTests.batches
 
     def unchanged(self, session):
-        return (session.journal.seq, session.journal.path.read_bytes(),
+        return (session._journal.seq, session._journal.path.read_bytes(),
                 copy.deepcopy(session._workflow))
 
     async def test_each_save_projects_prospective_saved_with_original_caches_and_candidates(self):
@@ -71,7 +71,7 @@ class ProgressSaveTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await submission.wait(), {"status": "completed", "output": "done"})
                 self.assertEqual(checked, [1, 2])
                 self.assertEqual([len(value["saved"]) for value in seen], [0, 1, 2])
-                saves = [(seq, value) for seq, value in session.journal.versions("workflow")
+                saves = [(seq, value) for seq, value in session._journal.versions("workflow")
                          if value["saved"]]
                 self.assertEqual(len(saves), 2)
                 for seq, value in saves:
@@ -152,7 +152,7 @@ class ProgressSaveTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session._workflow["saved"], {"1": "inner"})
                 self.assertEqual(session.find_input("first")["progress"]["details"],
                                  {"1": "inner"})
-                self.assertEqual(len(session.journal.versions("workflow")), 2)
+                self.assertEqual(len(session._journal.versions("workflow")), 2)
 
     async def test_callback_or_result_clone_or_final_clock_checkpoint_change_refuses_stale_save(self):
         for boundary, operation in (("callback", "request"), ("callback", "candidate"),
@@ -233,9 +233,9 @@ class ProgressSaveTests(unittest.IsolatedAsyncioTestCase):
         async def advance(_value, ctx):
             nonlocal context
             context = ctx
-            before = session.journal.seq
+            before = session._journal.seq
             ctx.save("saved")
-            self.assertGreater(session.journal.seq, before + 1)
+            self.assertGreater(session._journal.seq, before + 1)
             self.assertEqual(session._workflow["saved"], {"1": "saved"})
             self.assertTrue(ctx._changed)
             protocol.release["K2"].set()
@@ -389,7 +389,7 @@ class ProgressSaveTests(unittest.IsolatedAsyncioTestCase):
         point = next(value for value in session.safe_points()["items"]
                      if value["kind"] == "workflow-checkpoint")
         branch = session.rewind(operation_id="fork", point_id=point["pointId"],
-                                expected_head=dict(session.journal.records["current"]))["branch"]
+                                expected_head=dict(session._journal.records["current"]))["branch"]
 
         async def park(value, ctx):
             self.assertNotIn("progress", value)

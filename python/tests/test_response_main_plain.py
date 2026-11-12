@@ -79,12 +79,12 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
 
     def rows(self, session):
         return [json.loads(line) for line in
-                session.journal.path.read_text(encoding="utf-8").splitlines()]
+                session._journal.path.read_text(encoding="utf-8").splitlines()]
 
     def assert_completion(self, session, request_id, event):
         turn = session._turns[session._inputs[request_id]["turnId"]]
         reference = turn["responseRef"]
-        request = session.journal.records["request:" + reference]
+        request = session._journal.records["request:" + reference]
         self.assertEqual((turn["status"], turn["output"]),
                          ("completed", event["text"]))
         self.assertEqual(request["owner"], {
@@ -92,7 +92,7 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
             "conversationKey": "conversation:main"})
         self.assertEqual(request["result"], {
             field: event[field] for field in ("text", "blocks", "stop")})
-        [pair] = [(key, value) for key, value in session.journal.records.items()
+        [pair] = [(key, value) for key, value in session._journal.records.items()
                   if key.startswith("message:")
                   and value.get("responseRef") == reference
                   and not value.get("toolCalls")]
@@ -139,13 +139,13 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(event, original)
                 self.assertEqual(protocol.calls, 1)
                 self.assertEqual(len(self.rows(session)), 6)
-                before = session.journal.path.read_bytes()
+                before = session._journal.path.read_bytes()
                 self.assertEqual(session.response(reference)["blocks"], event["blocks"])
                 self.assertEqual(session.response(reference)["text"], text)
                 self.assertEqual(session.find_input("first")["output"], text)
                 self.assertIn(message, session.messages()["messages"])
-                self.assertEqual(session.journal.path.read_bytes(), before)
-                artifacts = list(session.journal.path.with_suffix(
+                self.assertEqual(session._journal.path.read_bytes(), before)
+                artifacts = list(session._journal.path.with_suffix(
                     ".artifacts").glob("*.json"))
                 self.assertEqual(len(artifacts), 1 if len(text) > 8192 else 0)
                 if artifacts:
@@ -158,7 +158,7 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
                           if value["role"] == "assistant"]
                 self.assertEqual((wire["content"], wire["blocks"]),
                                  (text, event["blocks"]))
-                [frozen] = [value for key, value in session.journal.records.items()
+                [frozen] = [value for key, value in session._journal.records.items()
                             if key.startswith("request:")
                             and value["owner"]["submissionId"] == "second"]
                 [nested] = [value for value in frozen["messages"]
@@ -176,26 +176,26 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("blocks", physical)
                     self.assertEqual(physical["responseRef"], reference)
                 self.assertTrue(all(len(line) <= MAX_RECORD_BYTES for line in
-                                    session.journal.path.read_bytes().splitlines(True)))
+                                    session._journal.path.read_bytes().splitlines(True)))
                 canonical = [change for row in self.rows(session)
                              for change in row["changes"]
                              if "resultBody" in change["value"]]
                 self.assertEqual(len(canonical), len(artifacts))
-                saved = copy.deepcopy(session.journal.records)
-                before = session.journal.path.read_bytes()
+                saved = copy.deepcopy(session._journal.records)
+                before = session._journal.path.read_bytes()
                 await self.servers[-1].close()
                 cold_protocol = ScriptProtocol([])
                 cold = self.create(cold_protocol, channel=session.channel,
-                                   directory=session.journal.path.parent.parent,
+                                   directory=session._journal.path.parent.parent,
                                    session_id=session.session_id)
-                self.assertEqual(cold.journal.records, saved)
+                self.assertEqual(cold._journal.records, saved)
                 self.assertEqual(cold.response(reference)["blocks"], event["blocks"])
                 self.assertEqual(cold.find_input("first")["output"], text)
                 self.assertIn(message, cold.messages()["messages"])
                 replay = await cold.submit(request_id="first", content=None)
                 self.assertEqual(await replay.wait(), await submitted.wait())
                 self.assertEqual(cold_protocol.calls, 0)
-                self.assertEqual(cold.journal.path.read_bytes(), before)
+                self.assertEqual(cold._journal.path.read_bytes(), before)
 
     async def test_actual_compaction_completion_uses_replacement(self):
         event = response("done")
@@ -206,7 +206,7 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
             request_id="second", content=compact.QUESTION)).wait(),
             {"status": "completed", "output": "done"})
         reference, _ = self.assert_completion(session, "second", event)
-        [span] = [value for key, value in session.journal.records.items()
+        [span] = [value for key, value in session._journal.records.items()
                   if key.startswith("compaction:")]
         self.assertEqual(reference, span["replacement"])
         self.assertNotIn(reference, (span["source"], span["summary"]))
@@ -267,11 +267,11 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session._turns[session._inputs["owner"]["turnId"]]["requestId"],
                                  "owner")
                 [old_ref] = [key[len("request:"):] for key, value in
-                             session.journal.records.items() if key.startswith("request:")
+                             session._journal.records.items() if key.startswith("request:")
                              and value.get("result", {}).get("text") == "obsolete"]
                 self.assertNotEqual(reference, old_ref)
                 self.assertFalse(any(value.get("responseRef") == old_ref
-                                     for key, value in session.journal.records.items()
+                                     for key, value in session._journal.records.items()
                                      if key.startswith(("message:", "turn:"))))
                 self.assertNotIn("obsolete", [value["content"] for value in session._messages])
                 await self.servers[-1].close()
@@ -294,7 +294,7 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
                     if action == "stop":
                         stop = {"status": "cancelled", "requestId": "owner",
                                 "requestedAt": clock.now().isoformat()}
-                        session.append([{"id": "stop", "value": stop}])
+                        session._append([{"id": "stop", "value": stop}])
                         session._stop = stop
                     elif action == "close":
                         session._closing = True
@@ -311,7 +311,7 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(await submitted.join(2))
                 self.assertEqual(fired, [action])
                 self.assertEqual(protocol.calls, 1)
-                [request] = [value for key, value in session.journal.records.items()
+                [request] = [value for key, value in session._journal.records.items()
                              if key.startswith("request:")]
                 self.assertEqual(request["result"]["text"], "original")
                 self.assert_no_terminal_refs(session)
@@ -331,7 +331,7 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
                          {"status": "failed", "code": "truncated-output"})
         self.assert_no_terminal_refs(session)
         self.assertEqual([value["role"] for value in session._messages], ["system", "user"])
-        [request] = [value for key, value in session.journal.records.items()
+        [request] = [value for key, value in session._journal.records.items()
                      if key.startswith("request:")]
         self.assertEqual(request["result"], {field: event[field]
                                            for field in ("text", "blocks", "stop")})
@@ -341,14 +341,14 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
         protocol = ScriptProtocol([response("same"), response("same")])
         session = self.create(protocol)
         await (await session.submit(request_id="first", content="go")).wait()
-        record_attempt = session.record_attempt
+        record_attempt = session._record_attempt
 
         def reject(request_id, reference, attempt):
             if request_id == "second" and attempt["status"] == "succeeded":
                 return False
             return record_attempt(request_id, reference, attempt)
 
-        with mock.patch.object(session, "record_attempt", side_effect=reject):
+        with mock.patch.object(session, "_record_attempt", side_effect=reject):
             self.assertEqual(await (await session.submit(
                 request_id="second", content="again")).wait(),
                 {"status": "completed", "output": "same"})
@@ -356,7 +356,7 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message, {"role": "assistant", "content": "same",
                                    "turnId": session._inputs["second"]["turnId"], "index": 4})
         self.assertNotIn("responseRef", session._turns[message["turnId"]])
-        [request] = [value for key, value in session.journal.records.items()
+        [request] = [value for key, value in session._journal.records.items()
                      if key.startswith("request:")
                      and value["owner"]["submissionId"] == "second"]
         self.assertNotIn("result", request)

@@ -190,10 +190,10 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([value["status"] for value in self._values(changes, "input:r1")],
                          ["accepted"])
         self.assertFalse({"output", "code"} & set(self._values(changes, "input:r1")[-1]))
-        turn_id = session.journal.records["input:r1"]["turnId"]
-        turn = session.journal.records["turn:" + turn_id]
+        turn_id = session._journal.records["input:r1"]["turnId"]
+        turn = session._journal.records["turn:" + turn_id]
         self.assertEqual((turn["status"], turn["output"]), ("completed", "answer-1"))
-        [request_key] = [key for key, value in session.journal.records.items()
+        [request_key] = [key for key, value in session._journal.records.items()
                      if key.startswith("request:")
                      and value.get("purpose") == "answer"
                      and value.get("owner") == {
@@ -216,7 +216,7 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         [assistant] = [change for change in terminal
                        if change["id"].startswith("message:")
                        and change["value"]["role"] == "assistant"]
-        logical_assistant = session.journal.records[assistant["id"]]
+        logical_assistant = session._journal.records[assistant["id"]]
         self.assertEqual(assistant["value"]["responseRef"], reference)
         self.assertEqual(assistant["value"]["turnId"], turn_id)
         self.assertNotIn("content", assistant["value"])
@@ -249,7 +249,7 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([value["status"] for value in self._values(changes, "input:r1")],
                          ["accepted"])
         self.assertEqual(self._turns(changes, "r1")[-1]["status"], "cancelled")
-        listing = activity.session_activity(dict(session.journal.records), 1)["requests"]
+        listing = activity.session_activity(dict(session._journal.records), 1)["requests"]
         self.assertEqual([item["status"] for item in listing], ["cancelled"],
                          "活动读取按 turn 判定 stop 状态")
         await self.server.close()
@@ -277,8 +277,8 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
                                            session_id=session.session_id,
                                            principal=PRINCIPAL)
         self.assertEqual(restored.view()["status"], "running")
-        self.assertEqual(restored.journal.records["input:r2"]["status"], "queued")
-        self.assertNotIn("turnId", restored.journal.records["input:r2"])
+        self.assertEqual(restored._journal.records["input:r2"]["status"], "queued")
+        self.assertNotIn("turnId", restored._journal.records["input:r2"])
         self.assertEqual(await restored.cancel(), {"status": "cancelled"})
         second = await restored.submit(request_id="r2", content="question-2")
         self.assertEqual(await second.wait(), {"status": "discarded",
@@ -290,7 +290,7 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
     async def test_messages_pagination_and_physical_identity(self):
         protocol = FakeProtocol(texts=["reply-1", "reply-2"])
         session = self._create(protocol)
-        initial_head = session.journal.records["current"]["head"]
+        initial_head = session._journal.records["current"]["head"]
         await (await session.submit(request_id="r1", content="question-1")).wait()
         await (await session.submit(request_id="r2", content="question-2")).wait()
         first_page = session.messages(limit=2)
@@ -341,7 +341,7 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await third.wait(), {"status": "completed",
                                               "output": "after-cancel"})
         payload = protocol.requests[1]["payload"]["messages"]
-        turn_id = session.journal.records["input:r1"]["turnId"]
+        turn_id = session._journal.records["input:r1"]["turnId"]
         self.assertEqual([message["role"] for message in payload],
                          ["system", "user", "system", "user"])
         self.assertEqual([payload[1]["content"], payload[3]["content"]],
@@ -414,7 +414,7 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await second.wait(), {"status": "discarded",
                                                "code": "result-unknown"})
         changes = self._changes(restored)
-        turn_id = restored.journal.records["input:r1"]["turnId"]
+        turn_id = restored._journal.records["input:r1"]["turnId"]
         terminal = self._values(changes, "turn:" + turn_id)[-1]
         self.assertEqual((terminal["status"], terminal["code"]),
                          ("failed", "result-unknown"))

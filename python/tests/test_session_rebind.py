@@ -113,7 +113,7 @@ class SessionRebindTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "input:r1", "value": input_value}]}))
 
     def _binding_versions(self, session) -> list:
-        return [value for _seq, value in session.journal.versions("binding")]
+        return [value for _seq, value in session._journal.versions("binding")]
 
     async def test_view_triple_and_hash_restart_stability(self):
         server = self.make_server()
@@ -207,7 +207,7 @@ class SessionRebindTests(unittest.IsolatedAsyncioTestCase):
         handle = session._submissions["r1"]
         await session.cancel()
         self.assertEqual(await handle.wait(), {"status": "cancelled"})
-        self.assertIsNotNone(session.journal.records.get("stop"))
+        self.assertIsNotNone(session._journal.records.get("stop"))
         self.assertEqual(protocol.calls, 0)
         # 恢复拒绝:实现门先于 execute 门,零续行;漂移未解除前保持拒绝
         # (重绑才解除;generation 不在首版 rebind 范围)。
@@ -233,7 +233,7 @@ class SessionRebindTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ServiceError) as raised:
             session.recover()
         self.assertEqual(raised.exception.code, "implementation-incompatible")
-        self.assertEqual(session.journal.records["input:r1"]["status"], "failed")
+        self.assertEqual(session._journal.records["input:r1"]["status"], "failed")
         self.assertEqual(await session._submissions["r1"].wait(),
                          {"status": "failed", "code": "deadline"})
         self.assertNotIn("execute", self.actions)
@@ -346,18 +346,18 @@ class SessionRebindTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((raised.exception.code, raised.exception.status),
                          ("session-busy", 409))
         self.assertFalse(protocol.cancelled)
-        self.assertIsNone(session.journal.records.get("stop"))
-        self.assertEqual(session.journal.records["input:o1"]["status"], "accepted")
+        self.assertIsNone(session._journal.records.get("stop"))
+        self.assertEqual(session._journal.records["input:o1"]["status"], "accepted")
         # 排队输入同样忙碌(q1 接纳批推进了分支头,按当前标记确认)。
         await session.submit(request_id="q1", content="hint")
-        self.assertEqual(session.journal.records["input:q1"]["status"], "queued")
+        self.assertEqual(session._journal.records["input:q1"]["status"], "queued")
         branch = session.view()["branch"]
         with self.assertRaises(ServiceError) as raised:
             server.rebind_session(channel="chat", session_id=sid,
                                   expected_head=branch,
                                   implementation_hash=available)
         self.assertEqual(raised.exception.code, "session-busy")
-        self.assertEqual(session.journal.records["input:q1"]["status"], "queued")
+        self.assertEqual(session._journal.records["input:q1"]["status"], "queued")
         protocol.release.set()
         self.assertEqual(await owner.wait(), {"status": "completed",
                                               "output": "late"})
@@ -485,13 +485,13 @@ class SessionRebindTests(unittest.IsolatedAsyncioTestCase):
                                      expected_head=branch,
                                      implementation_hash=available)
         self.assertTrue(view["implementation"]["compatible"])
-        seq = session.journal.seq
+        seq = session._journal.seq
         # 幂等:同参重复 rebind 成功且零追加。
         again = server.rebind_session(channel="chat", session_id=live,
                                       expected_head=branch,
                                       implementation_hash=available)
         self.assertEqual(again["implementation"], view["implementation"])
-        self.assertEqual(session.journal.seq, seq)
+        self.assertEqual(session._journal.seq, seq)
         # 冷重开保持:绑定已持久,重启后仍兼容。
         await self.close_server()
         server = self.make_server(channels=[chat_channel("Chat v2.")])

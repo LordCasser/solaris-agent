@@ -41,7 +41,7 @@ class TimelineBusinessTests(unittest.IsolatedAsyncioTestCase):
 
     def rows(self, session):
         return [json.loads(line) for line in
-                session.journal.path.read_text(encoding="utf-8").splitlines()]
+                session._journal.path.read_text(encoding="utf-8").splitlines()]
 
     def points(self, session):
         return [change["value"] for row in self.rows(session)
@@ -64,8 +64,8 @@ class TimelineBusinessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(values["branch:" + current["branchId"]]["head"],
                              node["nodeId"])
             parent = node["nodeId"]
-        index = timeline.checked_timeline(session.journal.records)
-        self.assertEqual(len(index["nodes"]), session.journal.seq)
+        index = timeline.checked_timeline(session._journal.records)
+        self.assertEqual(len(index["nodes"]), session._journal.seq)
 
     async def test_interactive_points_require_the_complete_terminal_batch(self):
         pending = PendingProtocol()
@@ -104,7 +104,7 @@ class TimelineBusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await stopped.cancel(), {"status": "cancelled"})
         # The terminal batch saw a pending attempt. Its later bookkeeping is
         # auxiliary and cannot retroactively turn that batch into a point.
-        stopped.record_stop_unknown()
+        stopped._record_stop_unknown()
         self.assertEqual([point["kind"] for point in self.points(stopped)],
                          ["interactive-start"])
         self.assert_business_nodes(stopped)
@@ -189,28 +189,28 @@ class TimelineBusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(save_values["workflow"]["saved"]["2"], {"answer": "found"})
         self.assertFalse(any(change["id"].startswith("point:")
                              for change in rows[-1]["changes"]))
-        self.assertNotEqual(session.journal.records["current"]["head"],
+        self.assertNotEqual(session._journal.records["current"]["head"],
                             points[-1]["nodeId"], "finish advances a node only")
 
     async def test_real_record_too_large_leaves_head_and_admission_unchanged(self):
         session = self.create()
-        before = dict(session.journal.records)
+        before = dict(session._journal.records)
         rows = self.rows(session)
         with self.assertRaises(ServiceError) as raised:
             await session.submit(request_id="large", content="x" * (1024 * 1024))
         self.assertEqual((raised.exception.code, raised.exception.status),
                          ("record-too-large", 413))
-        self.assertEqual(session.journal.records, before)
+        self.assertEqual(session._journal.records, before)
         self.assertEqual(self.rows(session), rows)
-        self.assertEqual(session.journal.seq, 1)
+        self.assertEqual(session._journal.seq, 1)
         self.assertEqual(session._submissions, {})
-        self.assertEqual(session.history(), [before[key] for key in before
+        self.assertEqual(session._history(), [before[key] for key in before
                                             if key.startswith("message:")])
         with self.assertRaises(ServiceError) as raised:
-            session.append([{"id": "current", "value": {
+            session._append([{"id": "current", "value": {
                 "branchId": "unrelated", "head": "unrelated"}}])
         self.assertEqual(raised.exception.code, "invalid-change")
-        self.assertEqual(session.journal.records, before)
+        self.assertEqual(session._journal.records, before)
         self.assertEqual(self.rows(session), rows)
         result = await (await session.submit(request_id="large", content="fits")).wait()
         self.assertEqual(result["status"], "completed")
@@ -228,13 +228,13 @@ class TimelineBusinessTests(unittest.IsolatedAsyncioTestCase):
         protocol = FakeProtocol()
         reopened = self.create(protocol, session_id=session.session_id)
         self.assertEqual(reopened.safe_points(), expected)
-        nodes = {key: value for key, value in reopened.journal.records.items()
+        nodes = {key: value for key, value in reopened._journal.records.items()
                  if key.startswith("node:")}
         receipt = reopened.rewind(
             operation_id="rewind", point_id=expected["items"][1]["pointId"],
             expected_head=expected["branch"])
         self.assertTrue(receipt["created"])
-        self.assertEqual({key: value for key, value in reopened.journal.records.items()
+        self.assertEqual({key: value for key, value in reopened._journal.records.items()
                           if key.startswith("node:")}, nodes)
         self.assertEqual([change["id"].split(":")[0]
                           for change in self.rows(reopened)[-1]["changes"]],

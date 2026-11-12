@@ -58,7 +58,7 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 remember = investigation.remember_plain_text
 
                 def capture(carrier, result):
-                    with mock.patch.object(carrier, "append", wraps=carrier.append) as append:
+                    with mock.patch.object(carrier, "_append", wraps=carrier._append) as append:
                         remember(carrier, result)
                     handed.append((result, append.call_args.args[0]))
 
@@ -85,7 +85,7 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNot(assistant["blocks"], result["blocks"])
                 for block, source in zip(assistant["blocks"], result["blocks"]):
                     self.assertIsNot(block, source)
-                request = session.journal.records["request:" + result["responseRef"]]
+                request = session._journal.records["request:" + result["responseRef"]]
                 self.assertEqual(request["result"], {
                     "text": assistant["content"], "blocks": assistant["blocks"],
                     "stop": "stop"})
@@ -96,7 +96,7 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     "index": assistant["index"] + 1, "role": "user",
                     "content": tool_end.FEEDBACK, "turnId": assistant["turnId"]})
                 rows = [json.loads(line) for line in
-                        session.journal.path.read_text(encoding="utf-8").splitlines()]
+                        session._journal.path.read_text(encoding="utf-8").splitlines()]
                 [row] = [row for row in rows if any(
                     change["id"] == assistant_change["id"] for change in row["changes"])]
                 physical = {change["id"]: change["value"] for change in row["changes"]}
@@ -113,21 +113,21 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([access["tool"]["name"] for access in accesses
                                   if access["action"] == "execute" and "tool" in access],
                                  ["end"])
-                self.assertEqual(len([key for key in session.journal.records
+                self.assertEqual(len([key for key in session._journal.records
                                       if key.startswith("request:")]), 2)
-                saved = copy.deepcopy(session.journal.records)
-                before = session.journal.path.read_bytes()
+                saved = copy.deepcopy(session._journal.records)
+                before = session._journal.path.read_bytes()
                 await self.servers[-1].close()
                 cold_protocol = ScriptProtocol([])
                 server = create_agent_server(
-                    data_dir=session.journal.path.parent.parent,
+                    data_dir=session._journal.path.parent.parent,
                     channels=[session.channel], providers=[PROVIDER],
                     protocol=cold_protocol, authorize=authorize,
                     resolve_credential=lambda *_: "secret")
                 self.servers.append(server)
                 cold = server.create_session(channel="flow", principal=PRINCIPAL,
                                              session_id=session.session_id)
-                self.assertEqual(cold.journal.records, saved)
+                self.assertEqual(cold._journal.records, saved)
                 cold_access_start = len(accesses)
                 response = cold.response(result["responseRef"])
                 self.assertEqual(response["text"], event["text"])
@@ -135,7 +135,7 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(access["action"] == "read"
                                     for access in accesses[cold_access_start:]))
                 self.assertEqual(cold_protocol.calls, 0)
-                self.assertEqual(cold.journal.path.read_bytes(), before)
+                self.assertEqual(cold._journal.path.read_bytes(), before)
 
     async def test_without_handoff_ref_keeps_old_plain_message_despite_canonical_result(self):
         async def advance(_state, ctx):
@@ -157,12 +157,12 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 request_id="r1", content="input")).wait()
         self.assertEqual(outcome, {
             "status": "completed", "output": {"answer": "found"}})
-        [message] = [value for key, value in session.journal.records.items()
+        [message] = [value for key, value in session._journal.records.items()
                      if key.startswith("message:") and value.get("role") == "assistant"
                      and value.get("content") == event["text"]]
         self.assertEqual(set(message), {"index", "role", "content", "turnId"})
         self.assertEqual(protocol.calls, 2)
-        [request] = [value for key, value in session.journal.records.items()
+        [request] = [value for key, value in session._journal.records.items()
                      if key.startswith("request:")
                      and value.get("result", {}).get("text") == event["text"]]
         self.assertEqual(request["result"]["blocks"], event["blocks"])
@@ -175,7 +175,7 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
                 protocol = ScriptProtocol([plain_response()])
                 session = self.create(advance, protocol, kind=kind)
-                record_attempt = session.record_attempt
+                record_attempt = session._record_attempt
                 rejected = []
 
                 def reject(request_id, reference, attempt):
@@ -184,7 +184,7 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                         return False
                     return record_attempt(request_id, reference, attempt)
 
-                with mock.patch.object(session, "record_attempt", side_effect=reject), \
+                with mock.patch.object(session, "_record_attempt", side_effect=reject), \
                         mock.patch.object(investigation, "remember_plain_text") as remember:
                     outcome = await (await session.submit(
                         request_id="r1", content="input")).wait()
@@ -194,7 +194,7 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(rejected), 1)
                 self.assertEqual(protocol.calls, 1)
                 self.assertFalse(any("result" in value for key, value in
-                                     session.journal.records.items()
+                                     session._journal.records.items()
                                      if key.startswith("request:")))
 
     async def test_length_keeps_truncated_output_without_correction_or_next_round(self):
@@ -212,9 +212,9 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(protocol.calls, 1)
                 self.assertFalse(any(value.get("role") == "assistant"
                                      or value.get("content") == tool_end.FEEDBACK
-                                     for key, value in session.journal.records.items()
+                                     for key, value in session._journal.records.items()
                                      if key.startswith("message:")))
-                [request] = [value for key, value in session.journal.records.items()
+                [request] = [value for key, value in session._journal.records.items()
                              if key.startswith("request:")]
                 self.assertEqual(request["result"], {
                     "text": event["text"], "blocks": event["blocks"], "stop": "length"})
@@ -247,18 +247,18 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(protocol.cancelled["K1"].wait(), 1)
                     self.assertTrue(contexts[0]._closed)
                     self.assertTrue(await submission.join(1))
-                    before = session.journal.path.read_bytes()
+                    before = session._journal.path.read_bytes()
                     with mock.patch.object(investigation, "remember_plain_text") as remember:
                         protocol.release["K1"].set()
                         await asyncio.wait(self.tasks[-1:], timeout=1)
                         self.assertTrue(self.tasks[-1].done())
                     remember.assert_not_called()
-                    self.assertEqual(session.journal.path.read_bytes(), before)
+                    self.assertEqual(session._journal.path.read_bytes(), before)
                     self.assertEqual(len(protocol.requests), 1)
                     self.assertFalse(any("result" in value for key, value in
-                                         session.journal.records.items()
+                                         session._journal.records.items()
                                          if key.startswith("request:")))
                     self.assertFalse(any(value.get("role") == "assistant"
                                          or value.get("content") == tool_end.FEEDBACK
-                                         for key, value in session.journal.records.items()
+                                         for key, value in session._journal.records.items()
                                          if key.startswith("message:")))

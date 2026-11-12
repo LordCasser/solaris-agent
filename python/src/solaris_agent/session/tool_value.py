@@ -27,9 +27,9 @@ def read(session, *, request_id, call_ref, field, conversation_id=None,
             or type(max_bytes) is not int or not 1 <= max_bytes <= 65536):
         raise ServiceError("invalid-fact-range", 400)
     usage._metadata_open(session)
-    physical_seq = session.journal.seq
+    physical_seq = session._journal.seq
     facts._check_commit(until_commit, physical_seq)
-    full = session.journal.snapshot(until_seq=physical_seq)
+    full = session._journal.snapshot(until_seq=physical_seq)
     owner = usage._metadata_owner(full)
     location_error = None
     try:

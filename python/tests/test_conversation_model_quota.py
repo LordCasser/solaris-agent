@@ -77,7 +77,7 @@ def question_of(request):
 def requests_of(session, *, purpose=None, conversation_key=None):
     """Committed request records of one session, optionally narrowed."""
     found = []
-    for key, value in session.journal.records.items():
+    for key, value in session._journal.records.items():
         if not key.startswith("request:") or not isinstance(value, dict):
             continue
         if purpose is not None and value.get("purpose") != purpose:
@@ -94,7 +94,7 @@ def attempts_of(session, request_ref):
     """The attempt records of one frozen request, whatever key form they use."""
     prefix = "attempt:" + request_ref
     found = []
-    for key, value in session.journal.records.items():
+    for key, value in session._journal.records.items():
         if not key.startswith(prefix):
             continue
         rest = key[len(prefix):]
@@ -113,7 +113,7 @@ def charged_attempts(session, conversation_key):
 
 def _ref_of(session, request):
     """The journal reference of one committed request record."""
-    for key, value in session.journal.records.items():
+    for key, value in session._journal.records.items():
         if key.startswith("request:") and value is request:
             return key[len("request:"):]
     raise AssertionError("request record is not in the journal")
@@ -121,7 +121,7 @@ def _ref_of(session, request):
 
 def child_records(session):
     """The delegated child conversation records of one session."""
-    return [value for key, value in session.journal.records.items()
+    return [value for key, value in session._journal.records.items()
             if key.startswith("conversation:child:")]
 
 
@@ -132,7 +132,7 @@ class ChildScopeTests(unittest.TestCase):
         """The two facts `take_model_call` reads: journal, channel, identity."""
         return SimpleNamespace(
             channel=SimpleNamespace(limits={"maxModelCalls": ceiling}),
-            journal=SimpleNamespace(records=records),
+            _journal=SimpleNamespace(records=records),
             conversation={"key": key}, turn_id="ct")
 
     def record(self, key="conversation:child:t:probe", origin="child-workflow",
@@ -232,7 +232,7 @@ class ConversationModelQuotaTests(unittest.IsolatedAsyncioTestCase):
                                           principal=PRINCIPAL)
 
     def _configure(self, session, **limits):
-        branch = session.journal.records["current"]["branchId"]
+        branch = session._journal.records["current"]["branchId"]
         session.configure({"limits": limits}, branch_id=branch)
 
     async def test_child_answers_stop_at_the_child_ceiling(self):
@@ -276,7 +276,7 @@ class ConversationModelQuotaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests_of(session, purpose="ask"), [])
         self.assertEqual([request for request in protocol.requests
                           if question_of(request) is not None], [])
-        ask = next(value for name, value in session.journal.records.items()
+        ask = next(value for name, value in session._journal.records.items()
                    if name.startswith("call:") and isinstance(value, dict)
                    and value.get("name") == "conversation_message")
         self.assertEqual((ask["status"], ask["error"]["code"]),
@@ -299,7 +299,7 @@ class ConversationModelQuotaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests_of(session, purpose="summary"), [])
         key = checkpoint.investigation_key("lookup", "")
         self.assertEqual(len(charged_attempts(session, key)), 4)
-        entry = session.journal.records["workflow"]["investigations"]["lookup"]
+        entry = session._journal.records["workflow"]["investigations"]["lookup"]
         self.assertEqual((entry["status"], entry["code"]),
                          ("failed", "model-limit"))
 
@@ -319,10 +319,10 @@ class ConversationModelQuotaTests(unittest.IsolatedAsyncioTestCase):
         key = checkpoint.investigation_key("lookup", "")
         self.assertEqual(len(charged_attempts(session, key)), 4)
         # 替换请求已采用但从未派发:没有 attempt,也没有第 5 次外呼。
-        [span] = [value for key, value in session.journal.records.items()
+        [span] = [value for key, value in session._journal.records.items()
                   if key.startswith("compaction:")]
         self.assertEqual(attempts_of(session, span["replacement"]), [])
-        entry = session.journal.records["workflow"]["investigations"]["lookup"]
+        entry = session._journal.records["workflow"]["investigations"]["lookup"]
         self.assertEqual((entry["status"], entry["code"]),
                          ("failed", "model-limit"))
 
@@ -342,10 +342,10 @@ class ConversationModelQuotaTests(unittest.IsolatedAsyncioTestCase):
         [summary] = requests_of(session, purpose="summary")
         self.assertEqual([attempt["number"] for attempt
                           in attempts_of(session, _ref_of(session, summary))], [1])
-        self.assertFalse([value for key, value in session.journal.records.items()
+        self.assertFalse([value for key, value in session._journal.records.items()
                           if key.startswith("compaction:")
                           and isinstance(value, dict) and "replacement" in value])
-        entry = session.journal.records["workflow"]["investigations"]["lookup"]
+        entry = session._journal.records["workflow"]["investigations"]["lookup"]
         self.assertEqual((entry["status"], entry["code"]),
                          ("failed", "model-limit"))
 

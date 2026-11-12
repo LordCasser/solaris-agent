@@ -229,16 +229,16 @@ class FrozenAnswerSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await done.wait(), {"status": "completed",
                                              "output": "fresh"})
         [ref] = [key[len("request:"):]
-                 for key, value in session.journal.records.items()
+                 for key, value in session._journal.records.items()
                  if key.startswith("request:")
                  and value.get("purpose") == "answer"
                  and value.get("owner", {}).get("submissionId") == "r3"]
-        frozen = session.journal.records["request:" + ref]
+        frozen = session._journal.records["request:" + ref]
         payload = protocol.requests[-1]["payload"]["messages"]
         self.assertEqual(frozen["messages"], payload)
         notes = [message for message in payload if is_stop_explanation(message)]
         self.assertEqual(len(notes), 1)
-        turn_id = session.journal.records["input:r1"]["turnId"]
+        turn_id = session._journal.records["input:r1"]["turnId"]
         self.assertIn(f"turnId={turn_id}", notes[0]["content"])
         self.assertTrue(notes[0]["content"].endswith("stopReceipts=1"))
         # The public read restores material through the same frozen payload.

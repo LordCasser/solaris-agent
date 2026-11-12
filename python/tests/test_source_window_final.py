@@ -177,17 +177,17 @@ class WindowCase(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def attempts(session):
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith("attempt:")}
 
     @staticmethod
     def requests(session):
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith("request:")}
 
     @staticmethod
     def call_error(session, name):
-        for value in session.journal.records.values():
+        for value in session._journal.records.values():
             if (isinstance(value, dict) and value.get("callRef")
                     and value.get("name") == name and value.get("error")):
                 return value["error"]
@@ -197,7 +197,7 @@ class WindowCase(unittest.IsolatedAsyncioTestCase):
     def changes(session, prefix):
         """Every committed version of one prefix, in commit order."""
         return [change for line in
-                session.journal.path.read_text(encoding="utf-8").splitlines()
+                session._journal.path.read_text(encoding="utf-8").splitlines()
                 for change in json.loads(line)["changes"]
                 if change["id"].startswith(prefix)]
 
@@ -240,14 +240,14 @@ class FrozenSourceFallbackTests(WindowCase):
         submission = await session.submit(request_id="r1", content="go")
         await self.eventually(send_ready.is_set)
         # 旧记录:该已提交调用的 call 记录还没有自己的 sources 字段
-        query = next(value for key, value in session.journal.records.items()
+        query = next(value for key, value in session._journal.records.items()
                      if key.startswith("call:") and value.get("name") == "query"
                      and value.get("status") == "succeeded")
-        session.append([{"id": "call:" + query["callRef"],
+        session._append([{"id": "call:" + query["callRef"],
                          "value": {name: item for name, item in query.items()
                                    if name != "sources"}}])
         self.assertNotIn("sources",
-                         session.journal.records["call:" + query["callRef"]])
+                         session._journal.records["call:" + query["callRef"]])
         # 工具定义已从当前注册面移除:冻结来源仍按 session 记录解析
         with mock.patch.object(session, "_definitions", return_value=[]):
             send_gate.set()
@@ -257,7 +257,7 @@ class FrozenSourceFallbackTests(WindowCase):
         self.assertEqual(refused["code"], "conversation-forbidden")
         self.assertEqual(refused["details"]["constraint"], "material-read")
         self.assertFalse(any(key.startswith("inbox:")
-                             for key in session.journal.records))
+                             for key in session._journal.records))
         # 接收方的来源检查确实看到了冻结的 doc:private,不是空集合
         self.assertTrue(any(access.get("sources") == ["doc:private"]
                             for access in self.authority.seen))
@@ -320,7 +320,7 @@ class FrozenSourceFallbackTests(WindowCase):
             registered=[private_query_tool()]), channel)
         submission = await session.submit(request_id="r1", content="go")
         await self.eventually(send_ready.is_set)
-        ask = next(value for key, value in session.journal.records.items()
+        ask = next(value for key, value in session._journal.records.items()
                    if key.startswith("call:") and value.get("name") == "conversation_message"
                    and value.get("status") == "succeeded")
         request = next(value for value in self.requests(session).values()
@@ -329,11 +329,11 @@ class FrozenSourceFallbackTests(WindowCase):
                          request["historyUntilCommit"])
         # 旧记录:ask call 没有保存自己的 sources,request 也没有发送方来源
         self.assertNotIn("sources", request)
-        session.append([{"id": "call:" + ask["callRef"],
+        session._append([{"id": "call:" + ask["callRef"],
                          "value": {name: item for name, item in ask.items()
                                    if name != "sources"}}])
         self.assertNotIn("sources",
-                         session.journal.records["call:" + ask["callRef"]])
+                         session._journal.records["call:" + ask["callRef"]])
         # 目标 History 的 query 回执按冻结 toolSources 解析出 doc:private;
         # 接收方无读权,空集合不会再放行
         send_gate.set()
@@ -343,7 +343,7 @@ class FrozenSourceFallbackTests(WindowCase):
         self.assertEqual(refused["code"], "conversation-forbidden")
         self.assertEqual(refused["details"]["constraint"], "material-read")
         self.assertFalse(any(key.startswith("inbox:")
-                             for key in session.journal.records))
+                             for key in session._journal.records))
         reader_gate.set()
         self.assertEqual(await submission.wait(),
                          {"status": "completed", "output": "done"})
@@ -383,7 +383,7 @@ class GenerationWindowTests(WindowCase):
                     if (access.get("action") == "execute"
                             and any(value.get("status") == "pending"
                                     for key, value in state["session"]
-                                    .journal.records.items()
+                                    ._journal.records.items()
                                     if key.startswith("attempt:"))):
                         # 最后一次宿主 execute 回调:撤掉 skill 读取权但返回 allow
                         refused["armed"] = True
@@ -455,7 +455,7 @@ class AskWindowTests(WindowCase):
             # ask 请求已冻结、凭证回调就是它的最后一个宿主回调
             if not gate["fired"] and any(
                     key.startswith("request:") and value.get("purpose") == "ask"
-                    for key, value in state["session"].journal.records.items()):
+                    for key, value in state["session"]._journal.records.items()):
                 gate["armed"] = True
             return "secret"
 
@@ -548,7 +548,7 @@ class DirectRequestWindowTests(WindowCase):
         def expired(_value):
             """The deadline wins only after the attempt was registered."""
             return any(value.get("status") == "pending"
-                       for key, value in session.journal.records.items()
+                       for key, value in session._journal.records.items()
                        if key.startswith("attempt:"))
 
         protocol = UsageProtocol([])

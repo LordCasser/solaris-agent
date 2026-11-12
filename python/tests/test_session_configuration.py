@@ -152,7 +152,7 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view["values"], {})
         self.assertNotIn("branchId", view)
         self.assertEqual(view["sessionId"], plain.session_id)
-        self.assertEqual(view["commitSeq"], plain.journal.seq)
+        self.assertEqual(view["commitSeq"], plain._journal.seq)
         saved = json.loads(self.path(plain.session_id, "gen")
                            .read_text(encoding="utf-8").splitlines()[0])
         record = next(change["value"] for change in saved["changes"]
@@ -164,7 +164,7 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view["options"], {})
         self.assertEqual(view["values"], {})
         self.assertEqual(view["branchId"],
-                         branched.journal.records["current"]["branchId"])
+                         branched._journal.records["current"]["branchId"])
 
     def test_declared_projection_hides_private_text(self):
         self.make_server([_chat(configuration=_declared_configuration())])
@@ -269,11 +269,11 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.make_server([_chat(configuration=_declared_configuration())])
         session = self.create("chat")
         before = self.path(session.session_id, "chat").read_bytes()
-        seq = session.journal.seq
+        seq = session._journal.seq
         session.configuration()
         self.assertEqual(self.path(session.session_id, "chat").read_bytes(),
                          before)
-        self.assertEqual(session.journal.seq, seq)
+        self.assertEqual(session._journal.seq, seq)
         self.assertEqual(self.protocol.calls, 0)
 
     async def test_cold_open_returns_the_same_view(self):
@@ -367,14 +367,14 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
     def _business(self, session):
         kept = ("request:", "input:", "turn:", "message:", "attempt:",
                 "call:")
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith(kept)}
 
     def test_put_replaces_the_explicit_layer_in_one_batch(self):
         session = self._declared()
         before = session.configuration()
         branch_id = before["branchId"]
-        head = session.journal.records["current"]["head"]
+        head = session._journal.records["current"]["head"]
         lines = len(self._lines(session))
         self.actions.clear()
         view = session.configure(_selection(), branch_id=branch_id)
@@ -391,16 +391,16 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
             before["values"]["conversations"]["delegate:research"])
         self.assertEqual(view["options"], before["options"])
         self.assertEqual(view["branchId"], branch_id)
-        self.assertEqual(view["commitSeq"], session.journal.seq)
+        self.assertEqual(view["commitSeq"], session._journal.seq)
         self.assertEqual(len(self._lines(session)), lines + 1)
         batch = self._last_batch(session)
         stored = next(change["value"] for change in batch["changes"]
                       if change["id"] == "configuration")
         self.assertEqual(stored, _selection())
-        self.assertNotEqual(session.journal.records["current"]["head"], head)
-        self.assertEqual(session.journal.records["current"]["branchId"],
+        self.assertNotEqual(session._journal.records["current"]["head"], head)
+        self.assertEqual(session._journal.records["current"]["branchId"],
                          branch_id)
-        self.assertEqual(len(session.journal.versions("binding")), 1)
+        self.assertEqual(len(session._journal.versions("binding")), 1)
         self.assertEqual(self.protocol.calls, 0)
         self.assertEqual(session._inputs, {})
         self.assertEqual(
@@ -547,7 +547,7 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         session = self._declared()
         branch_id = session.configuration()["branchId"]
         session.configure(_selection(), branch_id=branch_id)
-        seq = session.journal.seq
+        seq = session._journal.seq
         before = self.path(session.session_id, "chat").read_bytes()
         calls = self.protocol.calls
         self.actions.clear()
@@ -555,7 +555,7 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
             json.loads(json.dumps(_selection())), branch_id=branch_id)
         self.assertEqual(again["values"]["conversations"]["main"]["model"],
                          "prov/other")
-        self.assertEqual(session.journal.seq, seq)
+        self.assertEqual(session._journal.seq, seq)
         self.assertEqual(
             self.path(session.session_id, "chat").read_bytes(), before)
         self.assertEqual(self.protocol.calls, calls)
@@ -610,7 +610,7 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
             implementation_hash=available)
         self.assertEqual(session.view()["branch"], head)
         self.assertEqual(session.configuration()["values"], defaults)
-        self.assertEqual(session.journal.records["configuration"], {})
+        self.assertEqual(session._journal.records["configuration"], {})
         batch = self._last_batch(session)
         ids = [change["id"] for change in batch["changes"]]
         self.assertIn("binding", ids)
@@ -626,8 +626,8 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
     def test_two_puts_on_one_head_let_only_one_commit(self):
         session = self._declared()
         branch_id = session.configuration()["branchId"]
-        head = session.journal.records["current"]["head"]
-        seq = session.journal.seq
+        head = session._journal.records["current"]["head"]
+        seq = session._journal.seq
         state = {"done": False, "inner": None, "error": None}
 
         def hook(access):
@@ -654,9 +654,9 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             state["inner"]["values"]["conversations"]["main"]["model"],
             "prov/text")
-        self.assertEqual(session.journal.seq, seq + 1)
-        self.assertNotEqual(session.journal.records["current"]["head"], head)
-        self.assertEqual(session.journal.records["configuration"],
+        self.assertEqual(session._journal.seq, seq + 1)
+        self.assertNotEqual(session._journal.records["current"]["head"], head)
+        self.assertEqual(session._journal.records["configuration"],
                          {"limits": {"timeoutMs": 1500}})
         self.assertEqual(self.protocol.calls, 0)
 
@@ -672,7 +672,7 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
             {"limits": {"timeoutMs": 1500}}, branch_id=branch_id)
         self.assertEqual(view["values"]["limits"]["timeoutMs"], 1500)
         self.assertEqual(self._business(session), frozen)
-        self.assertEqual(session.journal.records["input:queued"]["status"],
+        self.assertEqual(session._journal.records["input:queued"]["status"],
                          "queued")
         self.assertFalse(self.protocol.cancelled)
         self.assertEqual(self.protocol.calls, 1)

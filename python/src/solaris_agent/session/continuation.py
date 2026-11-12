@@ -18,13 +18,13 @@ def _locate(session, branch_id):
         raise ServiceError("unsupported-capability")
     if not isinstance(branch_id, str) or not branch_id:
         raise ServiceError("invalid-branch-id")
-    index = timeline.checked_timeline(session.journal.records)
+    index = timeline.checked_timeline(session._journal.records)
     current = index["current"]
     if current is None or current["branchId"] != branch_id:
         raise ServiceError("stale-branch", 409)
     branch = index["branches"][branch_id]
     base = branch["baseHead"]
-    receipts = [value for key, value in session.journal.records.items()
+    receipts = [value for key, value in session._journal.records.items()
                 if key.startswith("rewind:") and isinstance(value, dict)
                 and value.get("branch") == {"branchId": branch_id, "head": base}
                 and value.get("commitSeq") == branch["createdSeq"]
@@ -32,7 +32,7 @@ def _locate(session, branch_id):
     if not receipts:
         raise ServiceError("invalid-input")
     if any(key.startswith("input:") and record.get("branchId") == branch_id
-           for key, record in session.journal.records.items()):
+           for key, record in session._journal.records.items()):
         raise ServiceError("input-limit", 409)
     if current["head"] != base:
         raise ServiceError("stale-branch", 409)
@@ -46,14 +46,14 @@ def _stage(session, request_id, location):
         view.records.get(checkpoint.WORKFLOW_KEY)))
     # A snapshot's map order is not the admission order. Preserve the physical
     # journal's first-insert order while selecting only this exact prefix.
-    inputs = [view.records[key] for key in session.journal.records
+    inputs = [view.records[key] for key in session._journal.records
               if key.startswith("input:") and key in view.records]
     if not inputs:
         raise ServiceError("corrupt-session", 503)
     source = inputs[-1]
     workflow = checkpoint.bind_input(
         workflow, request_id, expected_previous_input=source["requestId"])
-    session.check("read")
+    session._check("read")
     for entry in workflow["investigations"].values():
         key = entry["conversationKey"]
         messages = history.conversation_messages(session, view, key)
@@ -72,20 +72,20 @@ def continue_workflow(session, *, request_id, branch_id) -> Submission:
     """Stage, append, mirror, register and wake without yielding control."""
     existing = _lookup_submission(session, request_id)
     if existing is not None:
-        session.check("read")
+        session._check("read")
         return existing
     _validate(request_id, "continuation")
     # design-f12 D1: the new continuation input is authorized at the shared
     # admission boundary — after the idempotency lookup and format check,
     # before any staging callback — so a refusal costs no admission; the
     # replay above keeps its plain `read`.
-    session.check("submit")
+    session._check("submit")
     delivered = inbox.deliver(
         inbox.NEXT_TURN, locate=lambda: _locate(session, branch_id),
         accept=lambda location: _stage(session, request_id, location))
     existing = _lookup_submission(session, request_id)
     if existing is not None:
-        session.check("read")
+        session._check("read")
         return existing
     record = delivered["record"]
     location = {"branchId": record["branchId"],
@@ -96,8 +96,8 @@ def continue_workflow(session, *, request_id, branch_id) -> Submission:
         raise ServiceError("stale-branch", 409)
     batch, record = delivered["batch"], delivered["record"]
     stamp(session, record)
-    session.append(batch)
-    session.apply_batch(batch)
+    session._append(batch)
+    session._apply_batch(batch)
     submission = Submission(request_id)
     session._submissions[request_id] = submission
     if delivered["wakeup"]:

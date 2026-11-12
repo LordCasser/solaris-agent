@@ -290,8 +290,8 @@ class MaterialNarrowingTests(SurfaceCase):
         failed = {**turn, "status": "failed", "code": "model-error",
                   "details": copy.deepcopy(details)}
         batch = [{"id": "turn:" + turn["turnId"], "value": failed}]
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
         return failed
 
     async def test_an_upstream_only_excerpt_asks_no_material_question(self):

@@ -21,14 +21,14 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
     batches = initial_helpers.ProgressInitialTests.batches
 
     def snapshot(self, session):
-        return (session.journal.seq, session.journal.path.read_bytes(),
+        return (session._journal.seq, session._journal.path.read_bytes(),
                 copy.deepcopy(session._workflow), tuple(session._inputs),
                 tuple(session._submissions))
 
     def fork(self, session, point, operation):
         return session.rewind(
             operation_id=operation, point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))["branch"]
+            expected_head=dict(session._journal.records["current"]))["branch"]
 
     def test_pure_binding_validation_and_independent_records(self):
         legacy = checkpoint.with_request(checkpoint.initial_record({"v": []}),
@@ -94,11 +94,11 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await submitted.wait(),
                          {"status": "completed", "output": "done"})
         self.assertEqual((protocol.calls, len(projected), initial), (1, 2, ["input"]))
-        versions = session.journal.versions("workflow")
+        versions = session._journal.versions("workflow")
         self.assertEqual(len(versions), 3)
         self.assertNotIn("inputRef", versions[0][1])
         [(request_key, request)] = [
-            (key, value) for key, value in session.journal.records.items()
+            (key, value) for key, value in session._journal.records.items()
             if key.startswith("request:")]
         reference = request_key[len("request:"):]
         for _, value in versions[1:]:
@@ -125,11 +125,11 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.find_input("canonical-A")["progress"]["details"],
                          {"saved": {"1": "phase"}})
         expected = copy.deepcopy(session._workflow)
-        before = session.journal.path.read_bytes()
+        before = session._journal.path.read_bytes()
         await self.servers[-1].close()
         cold = self.create(channel, protocol=protocol, session_id=session.session_id)
         self.assertEqual(cold._workflow, expected)
-        self.assertEqual(cold.journal.path.read_bytes(), before)
+        self.assertEqual(cold._journal.path.read_bytes(), before)
         self.assertEqual((protocol.calls, len(projected), len(advances)), (1, 2, 2))
 
     async def test_legacy_cold_and_cache_hit_do_not_backfill_new_cache_uses_captured_input(self):
@@ -138,8 +138,8 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(channel, protocol=protocol)
         submission = await session.submit(request_id="captured", content="input")
         legacy = checkpoint.with_request(session._workflow, "old", "legacy")
-        session.append([{"id": "workflow", "value": legacy}])
-        session.apply_batch([{"id": "workflow", "value": legacy}])
+        session._append([{"id": "workflow", "value": legacy}])
+        session._apply_batch([{"id": "workflow", "value": legacy}])
         await self.servers[-1].close()
         cold = self.create(channel, protocol=protocol, session_id=session.session_id)
         before = self.snapshot(cold)
@@ -151,7 +151,7 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await ctx.request("new", "probe"), "new")
         self.assertEqual(cold._workflow["inputRef"], "captured")
         self.assertEqual(cold._workflow["requests"]["old"]["text"], "legacy")
-        ctx.revoke()
+        ctx._revoke()
 
     async def test_loop_rounds_start_empty_and_stamp_their_own_captured_input(self):
         starts, owners = [], []
@@ -277,7 +277,7 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.snapshot(session), before)
         session.authorize = lambda _: True
         before = self.snapshot(session)
-        with patch.object(session.journal, "append", side_effect=OSError("refused")):
+        with patch.object(session._journal, "append", side_effect=OSError("refused")):
             with self.assertRaises(OSError):
                 await session.continue_workflow(request_id="refused", branch_id=branch["branchId"])
         self.assertEqual(self.snapshot(session), before)
@@ -291,7 +291,7 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ServiceError) as raised:
             await session.continue_workflow(request_id="stale", branch_id=branch["branchId"])
         self.assertEqual(raised.exception.code, "stale-branch")
-        self.assertNotIn("input:stale", session.journal.records)
+        self.assertNotIn("input:stale", session._journal.records)
         self.assertEqual(session._workflow["inputRef"], "A")
 
     async def test_late_direct_result_after_stop_close_or_invocation_revoke_has_no_owner(self):
@@ -326,7 +326,7 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
                 elif cause == "close":
                     stopping = asyncio.create_task(session.close())
                 else:
-                    contexts[0].revoke()
+                    contexts[0]._revoke()
                 if stopping is not None:
                     await asyncio.sleep(0)
                 release.set()
@@ -336,7 +336,7 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
                 await submitted.join(1)
                 self.assertEqual(session._workflow["requests"], {})
                 self.assertTrue(all("inputRef" not in value
-                                    for _, value in session.journal.versions("workflow")))
+                                    for _, value in session._journal.versions("workflow")))
 
     async def test_failed_sample_and_refused_success_batch_do_not_stamp(self):
         for mode in ("length", "append"):
@@ -350,12 +350,12 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
                 async def advance(_value, ctx):
                     before = copy.deepcopy(session._workflow)
                     if mode == "append":
-                        append = session.journal.append
+                        append = session._journal.append
                         def reject_cache(changes):
                             if any(item["id"] == "workflow" for item in changes):
                                 raise OSError("refused")
                             return append(changes)
-                        with patch.object(session.journal, "append", side_effect=reject_cache):
+                        with patch.object(session._journal, "append", side_effect=reject_cache):
                             with self.assertRaises(OSError):
                                 await ctx.request("direct", "probe")
                     else:
@@ -372,4 +372,4 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
                 await submitted.wait()
                 self.assertEqual(checked, [True])
                 self.assertTrue(all("inputRef" not in value
-                                    for _, value in session.journal.versions("workflow")))
+                                    for _, value in session._journal.versions("workflow")))

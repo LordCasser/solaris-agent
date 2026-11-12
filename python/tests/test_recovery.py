@@ -141,7 +141,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         reopened = make_server(self.data_dir, FakeProtocol(text="other"))
         restored = reopened.create_session(channel="gen", session_id=session_id,
                                            principal=PRINCIPAL)
-        records = dict(restored.journal.records)
+        records = dict(restored._journal.records)
         keys = [key for key in records if key.startswith("attempt:")]
         self.assertEqual(len(keys), 1)
         ref, _, number = keys[0][len("attempt:"):].rpartition(":")
@@ -149,7 +149,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[keys[0]]["number"], 1)
         self.assertEqual([item["number"] for item in snapshot.attempts(records)[ref]],
                          [1])
-        self.assertEqual(usage.usage_view(records, restored.journal.seq)
+        self.assertEqual(usage.usage_view(records, restored._journal.seq)
                          ["totals"]["attempts"], 1)
         self.assertEqual((await (await restored.submit(
             request_id="r1", content="hello")).wait())["status"], "completed")
@@ -171,12 +171,12 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         reopened = make_server(self.data_dir, FakeProtocol(text="other"))
         restored = reopened.create_session(channel="gen", session_id=session_id,
                                            principal=PRINCIPAL)
-        records = dict(restored.journal.records)
+        records = dict(restored._journal.records)
         [request] = snapshot.requests(records).values()
         self.assertEqual((request["origin"], request["purpose"]),
                          ("generation", "answer"))
         self.assertEqual(request["owner"], {"submissionId": "r1"})
-        view = usage.usage_view(records, restored.journal.seq)
+        view = usage.usage_view(records, restored._journal.seq)
         self.assertEqual([group["origin"] for group in view["byOrigin"]],
                          ["generation"])
         self.assertEqual([group["purpose"] for group in view["byPurpose"]],

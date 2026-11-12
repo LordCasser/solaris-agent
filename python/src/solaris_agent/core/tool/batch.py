@@ -34,7 +34,7 @@ def _over_limit(carrier, turn_id, calls) -> bool:
     if limit is None:
         return False
     turns = checkpoint.investigation_turns(
-        carrier.journal.records, carrier.conversation.get("key"), turn_id)
+        carrier._journal.records, carrier.conversation.get("key"), turn_id)
     used = sum(1 for call in carrier._calls.values() if call.get("turnId") in turns)
     return used + len(calls) > limit
 
@@ -163,9 +163,9 @@ def _dispatch_allowed(carrier, record, call) -> bool:
     """
     dispatch.check_execution(carrier)
     session = _session_of(carrier)
-    if not session.input_settled(record["requestId"]):
+    if not session._input_settled(record["requestId"]):
         return True
-    _reject(carrier, record, call, session.settled_code(record["requestId"]))
+    _reject(carrier, record, call, session._settled_code(record["requestId"]))
     return False
 
 
@@ -254,7 +254,7 @@ def _producer_sources(session, producer) -> list:
     declaration, so a later tool-face refresh cannot narrow an old producer.
     """
     frozen = call_sources(producer)
-    return list(frozen) if frozen is not None else session.sources_for(producer)
+    return list(frozen) if frozen is not None else session._sources_for(producer)
 
 
 async def _run_user_call(carrier, record, call, definition) -> None:
@@ -279,7 +279,7 @@ async def _run_user_call(carrier, record, call, definition) -> None:
     try:
         context = dispatch.tool_context(carrier, record, call, prepared)
         dispatch.check_execution(carrier)
-        with carrier.track_tool(call["callRef"]):
+        with carrier._track_tool(call["callRef"]):
             value = await dispatch.execute(
                 definition, context, qualify=getattr(carrier, "qualify", None))
     except ServiceError as error:
@@ -333,7 +333,7 @@ async def _run_read_artifact(carrier, record, call) -> None:
     if not _dispatch_allowed(carrier, record, call):
         return
     try:
-        with carrier.track_tool(call["callRef"]):
+        with carrier._track_tool(call["callRef"]):
             value = await read_artifact.run(carrier, prepared, owned)
     except ServiceError as error:
         _fail(carrier, record, call, error.code, details=_error_details(error))
@@ -346,7 +346,7 @@ async def _run_read_artifact(carrier, record, call) -> None:
 
 def _end_check(carrier, record):
     """The carrier's final-output check bound to this input, when it has one."""
-    bind = getattr(carrier, "end_validate", None)
+    bind = getattr(carrier, "_end_validate", None)
     return None if bind is None else bind(record)
 
 
@@ -374,7 +374,7 @@ async def _run_end(carrier, record, call, complete) -> bool:
         return True
     if not _dispatch_allowed(carrier, record, call):
         return True
-    with carrier.track_tool(call["callRef"]):
+    with carrier._track_tool(call["callRef"]):
         directory = evidence.artifacts_dir(carrier)
         referenced = receipt.reference_prepared(prepared, directory)
         extra = end.extra_changes(carrier, record, call, referenced,
@@ -415,7 +415,7 @@ def _parallel_active(carrier, record) -> bool:
     task = asyncio.current_task()
     if session._closing or (task is not None and task.cancelling()):
         raise asyncio.CancelledError
-    if session.input_settled(record["requestId"]):
+    if session._input_settled(record["requestId"]):
         return False
     deadline_expired = expired(_parallel_deadline(carrier, record))
     dispatch.check_execution(carrier)
@@ -495,7 +495,7 @@ async def _run_parallel_group(carrier, record, calls, remainder, face) -> bool:
             definition, prepared = by_ref[call["callRef"]]
             context = dispatch.tool_context(carrier, record, call, prepared)
             with ExitStack() as active:
-                active.enter_context(carrier.track_tool(call["callRef"]))
+                active.enter_context(carrier._track_tool(call["callRef"]))
                 try:
                     value = definition.execute(context)
                     try:

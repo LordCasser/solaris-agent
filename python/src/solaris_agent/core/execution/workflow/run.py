@@ -33,7 +33,7 @@ async def _await_phase(outcome, context, record):
         return phase.result()
     if context._revoked in done:
         # The local investigation failure already saved its original cause.
-        if context._session.input_settled(record["requestId"]):
+        if context._session._input_settled(record["requestId"]):
             return
         if context._session._closing:
             raise asyncio.CancelledError
@@ -43,10 +43,10 @@ async def _await_phase(outcome, context, record):
 
 async def _cleanup(context, record):
     """Cancel original tasks and observe them without an unbounded gather."""
-    context.revoke()
+    context._revoke()
     current = asyncio.current_task()
     tasks = set(context._tasks)
-    tasks.update(context._session.workflow_child_tasks(record))
+    tasks.update(context._session._workflow_child_tasks(record))
     pending = {task for task in tasks if task is not current and not task.done()}
     for task in pending:
         task.add_done_callback(consume_task)
@@ -54,16 +54,16 @@ async def _cleanup(context, record):
     if pending:
         try:
             await asyncio.wait(pending,
-                               timeout=context._session.workflow_stop_wait(record))
+                               timeout=context._session._workflow_stop_wait(record))
         finally:
             # Fees/unknown outcomes belong to Session, not to revoked views.
-            context._session.record_stop_unknown(record["requestId"])
+            context._session._record_stop_unknown(record["requestId"])
 
 
 async def run_workflow(session, submission, record) -> None:
     """Advance by invocation, revoke first on every exit, then finitely drain."""
     channel = session.channel
-    while not session.input_settled(record["requestId"]):
+    while not session._input_settled(record["requestId"]):
         context = WorkflowContext(session, submission, record)
         try:
             context._execution_check()
@@ -73,10 +73,10 @@ async def run_workflow(session, submission, record) -> None:
             if context._active_investigations:
                 raise ServiceError("invalid-workflow-call")
         except asyncio.CancelledError:
-            context.revoke()
+            context._revoke()
             raise
         except (TimeoutError, ModelError, ServiceError) as error:
-            context.revoke()
+            context._revoke()
             code = "deadline" if isinstance(error, TimeoutError) else error.code
             # A cause that carried a diagnostic keeps it into the input
             # terminal; the terminal applies the same narrow shape gate the
@@ -85,12 +85,12 @@ async def run_workflow(session, submission, record) -> None:
                           getattr(error, "details", None))
             return
         except BaseException:
-            context.revoke()
+            context._revoke()
             raise
         finally:
             await _cleanup(context, record)
-        if session.input_settled(record["requestId"]):
+        if session._input_settled(record["requestId"]):
             return
         if not context._changed:
-            session.fail_input(submission, record, "workflow-no-progress")
+            session._fail_input(submission, record, "workflow-no-progress")
             return

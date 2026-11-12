@@ -64,7 +64,7 @@ class DirectAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
                                      session_id=session_id or str(uuid4()))
 
     def attempts(self, session):
-        return [value for key, value in session.journal.records.items()
+        return [value for key, value in session._journal.records.items()
                 if key.startswith("attempt:")]
 
     async def test_rejected_text_keeps_success_and_usage_across_cold_open(self):
@@ -93,8 +93,8 @@ class DirectAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(usage["totals"]["tokens"]["total"], 9)
                 self.assertEqual(protocol.calls, 1)
                 self.assertEqual(self.executed, [])
-                before = session.journal.path.read_bytes()
-                data_dir = session.journal.path.parent.parent
+                before = session._journal.path.read_bytes()
+                data_dir = session._journal.path.parent.parent
                 await self.servers[-1].close()
                 cold_protocol = MeteredProtocol(text_result("must not run"))
                 cold = self.create(cold_protocol, advance,
@@ -104,7 +104,7 @@ class DirectAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
                 replay = await cold.submit(request_id="r1", content="input")
                 self.assertEqual(await replay.wait(), expected)
                 self.assertEqual(cold_protocol.calls, 0)
-                self.assertEqual(cold.journal.path.read_bytes(), before)
+                self.assertEqual(cold._journal.path.read_bytes(), before)
 
     async def test_valid_text_keeps_atomic_cache_and_attempt(self):
         async def advance(_state, ctx):
@@ -118,7 +118,7 @@ class DirectAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await submission.wait(),
                          {"status": "completed", "output": "accepted"})
         batches = [json.loads(line)["changes"] for line in
-                   session.journal.path.read_text().splitlines()]
+                   session._journal.path.read_text().splitlines()]
         [success] = [batch for batch in batches if any(
             change["id"].startswith("attempt:")
             and change["value"]["status"] == "succeeded" for change in batch)]
@@ -150,7 +150,7 @@ class DirectAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
 
         protocol = MeteredProtocol(
             {**text_result("late"), "stop": "length"},
-            before_result=lambda: contexts[0].revoke())
+            before_result=lambda: contexts[0]._revoke())
         session = self.create(protocol, advance)
         submission = await session.submit(request_id="r1", content="input")
         self.assertTrue(await submission.join(1))
@@ -166,10 +166,10 @@ class DirectAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
 
         protocol = MeteredProtocol({**text_result("invalid"), "stop": "length"})
         session = self.create(protocol, advance)
-        writer = session.journal._handle
+        writer = session._journal._handle
         rejected = mock.Mock(wraps=writer)
         rejected.write.side_effect = OSError("write refused")
-        protocol.before_result = lambda: setattr(session.journal, "_handle", rejected)
+        protocol.before_result = lambda: setattr(session._journal, "_handle", rejected)
         submission = await session.submit(request_id="r1", content="input")
         self.assertEqual(await submission.wait(),
                          {"status": "failed", "code": "storage-failed"})
@@ -177,7 +177,7 @@ class DirectAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ServiceError) as caught:
             await server.close()
         self.assertEqual(caught.exception.code, "storage-failed")
-        self.assertTrue(session.journal._faulted)
+        self.assertTrue(session._journal._faulted)
         self.assertFalse(any(attempt["status"] == "succeeded"
                              for attempt in self.attempts(session)))
         self.assertNotIn("direct", session._workflow["requests"])

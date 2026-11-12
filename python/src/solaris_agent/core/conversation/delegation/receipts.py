@@ -24,9 +24,9 @@ def succeed(carrier, record, call, prepared, value, staged=(), *, adopt=None,
         terminal["sources"] = list(sources)
     batch = [*staged, {"id": "call:" + call["callRef"], "value": terminal}]
     _pair(batch, carrier, record, call, content, False)
-    carrier.append(batch)
+    carrier._append(batch)
     if adopt is None:
-        carrier.apply_batch(batch)
+        carrier._apply_batch(batch)
     else:
         adopt(batch)
 
@@ -39,8 +39,8 @@ def fail(carrier, record, call, error) -> None:
     batch = [{"id": "call:" + call["callRef"], "value": terminal}]
     _pair(batch, carrier, record, call,
           receipt.error_text(error.code, failure.get("details")), True)
-    carrier.append(batch)
-    carrier.apply_batch(batch)
+    carrier._append(batch)
+    carrier._apply_batch(batch)
 
 
 def reject(carrier, record, call, code) -> None:

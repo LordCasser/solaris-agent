@@ -114,7 +114,7 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.query(session, "steer")["items"], main)
         self.assertEqual({row["name"] for row in main},
                          {"conversation_create", "conversation_observe"})
-        descendant = next(value for key, value in session.journal.records.items()
+        descendant = next(value for key, value in session._journal.records.items()
                           if key.startswith("conversation:child:"))
         child_page = session.tool_facts(request_id="steer",
                                        conversation_id=descendant["conversationId"])
@@ -137,7 +137,7 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
                         {"max_bytes": 65537}, {"max_bytes": []}):
             self.assert_error("invalid-fact-range", 400,
                               lambda: self.query(session, **options))
-        for value in (0, True, "1", [], 2**53, session.journal.seq + 1):
+        for value in (0, True, "1", [], 2**53, session._journal.seq + 1):
             self.assert_error("invalid-commit", 400,
                               lambda: self.query(session, until_commit=value))
         for decision, code, status in ((False, "forbidden", 403),
@@ -265,7 +265,7 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
             self.assert_error("forbidden", 403, lambda: self.query(session))
         session.authorize = lambda _: True
         bad = {**call, "prepared": {**call["prepared"], "bytes": 1}}
-        session.append([{"id": "call:" + call["callRef"], "value": bad}])
+        session._append([{"id": "call:" + call["callRef"], "value": bad}])
         self.assert_error("corrupt-session", 503, lambda: self.query(session))
 
     async def test_source_map_empty_missing_unknown_material_and_metadata_only(self):
@@ -275,23 +275,23 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
                 tools=[self.fetch(sources=sources)])
             await self.submit(session)
             self.assertEqual(len(self.query(session)["items"]), 1)
-            record = copy.deepcopy(session.journal.records["session"])
+            record = copy.deepcopy(session._journal.records["session"])
             record["toolSources"].pop("fetch")
-            session.append([{"id": "session", "value": record}])
+            session._append([{"id": "session", "value": record}])
             self.assert_error("authorization-unavailable", 503, lambda: self.query(session))
             record.pop("toolSources")
-            session.append([{"id": "session", "value": record}])
+            session._append([{"id": "session", "value": record}])
             self.assert_error("authorization-unavailable", 503, lambda: self.query(session))
             record["toolSources"] = {"fetch": [""]}
-            session.append([{"id": "session", "value": record}])
+            session._append([{"id": "session", "value": record}])
             self.assert_error("corrupt-session", 503, lambda: self.query(session))
         session = self.create(self.interactive(tools=["fetch"]), ScriptProtocol([
             tool_result(("undeclared", '{}')), text_result("done")]), tools=[self.fetch()])
         await self.submit(session)
         self.assertEqual(self.query(session)["items"][0]["status"], "not-executed")
-        record = copy.deepcopy(session.journal.records["session"])
+        record = copy.deepcopy(session._journal.records["session"])
         record.pop("toolSources")
-        session.append([{"id": "session", "value": record}])
+        session._append([{"id": "session", "value": record}])
         self.assertNotIn("prepared", self.query(session)["items"][0])
 
     async def test_final_revoke_unknown_principal_and_close_deliver_nothing(self):
@@ -607,8 +607,8 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
         await session.submit(request_id="r1", content="go")
         await self.until(lambda: parent.streams == 3)
         old = session.tool_facts(request_id="r1", investigation_ref=ROOT)
-        old_root = copy.deepcopy(session.journal.records[ROOT])
-        directory = session.journal.path.parent.parent
+        old_root = copy.deepcopy(session._journal.records[ROOT])
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         protocol = ScriptProtocol([tool_result(("end", '{"answer":"recovered"}'))])
         cold = self.create(channel, protocol, data_dir=directory, session_id=session.session_id)
@@ -620,7 +620,7 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cold.recover())
         self.assertEqual((await cold._submissions["r1"].wait())["status"], "completed")
         rows = cold.tool_facts(request_id="r1", investigation_ref=ROOT)["items"]
-        self.assertNotEqual(cold.journal.records[ROOT]["conversationId"], old_root["conversationId"])
+        self.assertNotEqual(cold._journal.records[ROOT]["conversationId"], old_root["conversationId"])
         self.assertTrue({row["callRef"] for row in old["items"]} < {row["callRef"] for row in rows})
         self.assertIn(old_root["conversationId"], {row["conversationId"] for row in rows})
 
@@ -646,13 +646,13 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(first["nextCursor"], str)
         binding = json.loads(base64.urlsafe_b64decode(first["nextCursor"] + "=" * (-len(first["nextCursor"]) % 4)))
         self.assertEqual(binding["requestId"], "B")
-        self.assertEqual(binding["branchId"], session.journal.records["input:A"]["branchId"])
+        self.assertEqual(binding["branchId"], session._journal.records["input:A"]["branchId"])
         nested_point = session.safe_points()["items"][-1]
         session.rewind(operation_id="nested-fork", point_id=nested_point["pointId"],
                        expected_head=session.view()["branch"])
         submitted = await session.continue_workflow(request_id="C", branch_id=session.view()["branch"]["branchId"])
         await submitted.wait()
-        self.assertEqual(session.journal.records["input:C"]["continuation"]["requestId"], "B")
+        self.assertEqual(session._journal.records["input:C"]["continuation"]["requestId"], "B")
         nested = session.tool_facts(request_id="C", investigation_ref=ROOT)
         self.assertEqual(nested["untilCommit"], first["untilCommit"])
         last = session.tool_facts(request_id="B", investigation_ref=ROOT, cursor=first["nextCursor"])
@@ -701,7 +701,7 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await continuation.wait())["status"], "completed")
         page = session.tool_facts(request_id="B", investigation_ref=ROOT)
         self.assertEqual(page["items"], original["items"])
-        self.assertEqual(page["untilCommit"], session.journal.records["node:" + branch["head"]]["seq"])
+        self.assertEqual(page["untilCommit"], session._journal.records["node:" + branch["head"]]["seq"])
         self.assert_error("invalid-commit", 400, lambda: session.tool_facts(
             request_id="B", investigation_ref=ROOT, until_commit=page["untilCommit"] + 1))
         self.assert_error("investigation-forbidden", 403, lambda: session.tool_facts(

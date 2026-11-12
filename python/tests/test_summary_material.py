@@ -181,7 +181,7 @@ class SummaryMaterialIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         request_id="second", content=compact.QUESTION)).wait(),
                         {"status": "completed", "output": "done"})
                 await session.when_idle()
-                records = session.journal.records
+                records = session._journal.records
                 [selected_span] = [value for key, value in records.items()
                                    if key.startswith("compaction:")]
                 summary_ref = selected_span["summary"]
@@ -189,7 +189,7 @@ class SummaryMaterialIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 summary = records["request:" + summary_ref]
                 replacement = records["request:" + replacement_ref]
                 source = records["request:" + selected_span["source"]]
-                raw = session.journal.snapshot(
+                raw = session._journal.snapshot(
                     until_seq=summary["historySource"]["untilCommit"])
                 messages = [value for key, value in raw.items()
                             if key.startswith("message:" + selected_span["historyId"] + ":")]
@@ -226,7 +226,7 @@ class SummaryMaterialIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                  replacement["messages"])
                 expected = {ref: copy.deepcopy(records["request:" + ref]["result"])
                             for ref in (summary_ref, replacement_ref)}
-                directory = session.journal.path.parent.parent
+                directory = session._journal.path.parent.parent
                 await self.servers[-1].close()
                 cold_protocol = mock.Mock()
                 cold = self.create(channel, cold_protocol, tools=tools,
@@ -237,7 +237,7 @@ class SummaryMaterialIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 cold.authorize = lambda access: reads.append(copy.deepcopy(access)) or True
                 with ExitStack() as stack:
                     for obj, name in ((compaction, "summary_input"),
-                                      (cold.journal, "append"),
+                                      (cold._journal, "append"),
                                       (time_util, "now"), (cold, "recover"),
                                       (cold, "resolve_credential")):
                         stack.enter_context(mock.patch.object(
@@ -254,7 +254,7 @@ class SummaryMaterialIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.unchanged(cold), before)
                 self.assertTrue(all(access["action"] == "read" for access in reads))
                 # A duplicated old body is not an alternative accepted shape.
-                damaged = copy.deepcopy(cold.journal.records)
+                damaged = copy.deepcopy(cold._journal.records)
                 saved_body = body(summary)
                 for entry in saved_body["messages"]:
                     if entry.get("role") == "assistant" and "blocks" in entry:
@@ -265,7 +265,7 @@ class SummaryMaterialIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 damaged["request:" + summary_ref]["messages"][1]["content"] = (
                     header + json.dumps(saved_body, ensure_ascii=False,
                                         separators=(",", ":")))
-                with mock.patch.object(cold.journal, "snapshot", return_value=damaged):
+                with mock.patch.object(cold._journal, "snapshot", return_value=damaged):
                     self.assert_error("corrupt-session", 503,
                                       lambda: cold.response(summary_ref))
                 if kind == "tools":

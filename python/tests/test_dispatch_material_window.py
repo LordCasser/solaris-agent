@@ -112,7 +112,7 @@ class DispatchMaterialWindowTests(unittest.IsolatedAsyncioTestCase):
                 if (action, tool) == ("read", "echo")]
 
     def _attempts(self, session):
-        return [key for key in session.journal.records
+        return [key for key in session._journal.records
                 if key.startswith("attempt:")]
 
     async def _submit(self, session, request_id, content="q"):
@@ -197,12 +197,12 @@ class DispatchMaterialWindowTests(unittest.IsolatedAsyncioTestCase):
         second = await self._submit(compact_session, "second", content=QUESTION)
         self.assertEqual(second, {"status": "completed", "output": "done"})
         self.assertEqual(len(compact_protocol.requests), 3)
-        [span] = [value for key, value in compact_session.journal.records.items()
+        [span] = [value for key, value in compact_session._journal.records.items()
                   if key.startswith("compaction:")]
         # 恰一次派发:采用复查通过,替换请求经窗口复核派发一次
         self.assertIn("replacement", span)
         self.assertIn("attempt:" + span["replacement"] + ":1",
-                      compact_session.journal.records)
+                      compact_session._journal.records)
         self.assertEqual(compact_session.view()["status"], "completed")
 
     async def test_compaction_round_rejects_at_exactly_one_window(self):
@@ -220,7 +220,7 @@ class DispatchMaterialWindowTests(unittest.IsolatedAsyncioTestCase):
         # 均零派发;采用前复查不再对同一撤销第二次拒绝。
         self.assertEqual(state["denied"], 1)
         self.assertEqual(len(protocol.requests), 1)
-        [span] = [value for key, value in session.journal.records.items()
+        [span] = [value for key, value in session._journal.records.items()
                   if key.startswith("compaction:")]
         self.assertNotIn("replacement", span)
 
@@ -242,7 +242,7 @@ class DispatchMaterialWindowTests(unittest.IsolatedAsyncioTestCase):
         # 摘要窗口拒绝发生在 attempt 存在之前:仅首轮注册过记账。
         self.assertEqual(len(self._attempts(session)), 1)
         # 压缩已开局(标记/选区/摘要请求先于采样提交),但无 replacement。
-        [span] = [value for key, value in session.journal.records.items()
+        [span] = [value for key, value in session._journal.records.items()
                   if key.startswith("compaction:")]
         self.assertNotIn("replacement", span)
         self.assertEqual(state["denied"], 1)

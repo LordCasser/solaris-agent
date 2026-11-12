@@ -27,27 +27,27 @@ class ConversationRun:
         self.generation = carrier.generation
         self._messages = carrier._messages
         self.end_parameters = carrier.end_parameters
-        self.end_validate = carrier.end_validate
-        self.journal = carrier.journal
+        self._end_validate = carrier._end_validate
+        self._journal = carrier._journal
         self.protocol = carrier.protocol
         self.channel = carrier.channel
         self.session_id = carrier.session_id
         self.principal = carrier.principal
         self._calls = carrier._calls
-        self.apply_batch = carrier.apply_batch
-        self.track_tool = carrier.track_tool
+        self._apply_batch = carrier._apply_batch
+        self._track_tool = carrier._track_tool
 
     @property
     def conversation(self):
         return self._carrier.conversation
 
-    def append(self, batch):
+    def _append(self, batch):
         self.qualify()
-        return self._carrier.append(batch)
+        return self._carrier._append(batch)
 
-    def check(self, action):
+    def _check(self, action):
         try:
-            self._carrier.check(action)
+            self._carrier._check(action)
         finally:
             self.qualify()
 
@@ -63,13 +63,13 @@ class ConversationRun:
         finally:
             self.qualify()
 
-    def record_attempt(self, request_id, reference, attempt):
+    def _record_attempt(self, request_id, reference, attempt):
         self.qualify()
-        return self._carrier.record_attempt(request_id, reference, attempt)
+        return self._carrier._record_attempt(request_id, reference, attempt)
 
-    def observe_attempt(self, request_id, reference, number):
+    def _observe_attempt(self, request_id, reference, number):
         self.qualify()
-        return self._carrier.observe_attempt(request_id, reference, number)
+        return self._carrier._observe_attempt(request_id, reference, number)
 
     def _history_context(self):
         try:
@@ -77,5 +77,5 @@ class ConversationRun:
         finally:
             self.qualify()
 
-    def history(self):
+    def _history(self):
         return self._history_context().messages

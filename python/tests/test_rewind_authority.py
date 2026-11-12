@@ -43,10 +43,10 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
         return self.data_dir / session.channel.name / (session.session_id + ".jsonl")
 
     def unchanged(self, session, protocol):
-        return (session.journal.seq, self.path(session).read_bytes(),
-                copy.deepcopy(session.journal.records["current"]),
+        return (session._journal.seq, self.path(session).read_bytes(),
+                copy.deepcopy(session._journal.records["current"]),
                 tuple(session._inputs), tuple(session._submissions),
-                tuple(key for key in session.journal.records
+                tuple(key for key in session._journal.records
                       if key.startswith("node:")), protocol.calls)
 
     def rejected(self, session, protocol, code, **arguments):
@@ -95,12 +95,12 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
         for request_id in ("A1", "A2", "A3"):
             point = await self.finish(session, request_id)
         old_call = copy.deepcopy(next(
-            value for key, value in session.journal.records.items()
+            value for key, value in session._journal.records.items()
             if key.startswith("call:") and value["name"] == "producer"))
         self.assertEqual(set(old_call["prepared"]), {"preparedRef", "bytes"})
         self.assertGreater(old_call["prepared"]["bytes"], 70000)
         suffix_point = await self.finish(session, "A4")
-        expected = dict(session.journal.records["current"])
+        expected = dict(session._journal.records["current"])
         arguments = {"operation_id": "fork", "point_id": point["pointId"],
                      "expected_head": expected}
         decisions["A4"] = False
@@ -112,13 +112,13 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
             "name": "producer", "arguments": {"resource": "A3", "padding": "p" * 70000}}
             and access["sources"] == ["prefix-source"] for access in reads))
         self.assertEqual(receipt["branch"]["head"], point["nodeId"])
-        self.assertEqual(session.journal.seq, before[0] + 1)
+        self.assertEqual(session._journal.seq, before[0] + 1)
         appended = json.loads(self.path(session).read_bytes()[len(before[1]):])
         self.assertEqual({item["id"].split(":")[0] for item in appended["changes"]},
                          {"branch", "current", "rewind"})
         self.assertEqual(len(appended["changes"]), 4)
         self.assertEqual(self.unchanged(session, protocol)[3:], before[3:])
-        self.assertEqual(session.journal.records["call:" + old_call["callRef"]], old_call)
+        self.assertEqual(session._journal.records["call:" + old_call["callRef"]], old_call)
 
         for decision, code in ((False, "forbidden"),
                                (None, "authorization-unavailable")):
@@ -126,7 +126,7 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
             self.rejected(session, protocol, code, **arguments)
             self.rejected(session, protocol, code, operation_id="new-" + code,
                           point_id=point["pointId"],
-                          expected_head=dict(session.journal.records["current"]))
+                          expected_head=dict(session._journal.records["current"]))
         decisions["A3"] = True
         for action in ("read", "rewind"):
             for decision, code in ((False, "forbidden"),
@@ -138,7 +138,7 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
         # A4 is on frozen A, outside current B's chain; locate its actual path.
         frozen_arguments = {"operation_id": "frozen-a4",
                             "point_id": suffix_point["pointId"],
-                            "expected_head": dict(session.journal.records["current"])}
+                            "expected_head": dict(session._journal.records["current"])}
         self.rejected(session, protocol, "forbidden", **frozen_arguments)
         decisions["A4"] = True
         reads.clear()
@@ -197,7 +197,7 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(protocol, channel=channel, tools=[tool], authorize=authorize)
         # Before initial there is no workflow-start point to invent or read.
         self.assertEqual(session.safe_points()["items"], [])
-        missing = dict(session.journal.records["current"])
+        missing = dict(session._journal.records["current"])
         self.rejected(session, protocol, "rewind-point-not-found",
                       operation_id="before-initial", point_id="missing",
                       expected_head=missing)
@@ -207,17 +207,17 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
         points = session.safe_points()["items"]
         point = next(item for item in points if item["kind"] == "workflow-checkpoint")
         start = next(item for item in points if item["kind"] == "workflow-start")
-        expected = dict(session.journal.records["current"])
+        expected = dict(session._journal.records["current"])
         target = history.snapshot(session, expected["branchId"], point["nodeId"])
         adopted = copy.deepcopy(target.records["workflow"])
         self.assertEqual(adopted["investigations"], {"adopted": {
             "conversationKey": "conversation:investigation:adopted",
             "status": "completed", "candidate": {"answer": "A3"}}})
         self.assertNotIn("late", adopted["investigations"])
-        source_keys = [key for key in session.journal.records
+        source_keys = [key for key in session._journal.records
                        if key.startswith(("call:", "request:", "conversation:", "input:"))]
-        sources = {key: copy.deepcopy(session.journal.records[key]) for key in source_keys}
-        latest = copy.deepcopy(session.journal.records["workflow"])
+        sources = {key: copy.deepcopy(session._journal.records[key]) for key in source_keys}
+        latest = copy.deepcopy(session._journal.records["workflow"])
         arguments = {"operation_id": "workflow-fork", "point_id": point["pointId"],
                      "expected_head": expected}
         decisions["A4"] = False
@@ -232,16 +232,16 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
             and access["sources"] == ["workflow-source"] for access in producers))
         self.assertEqual(receipt["branch"]["head"], point["nodeId"])
         self.assertEqual(self.unchanged(session, protocol)[3:], before[3:])
-        self.assertEqual(session.journal.records["workflow"], latest)
+        self.assertEqual(session._journal.records["workflow"], latest)
         for key, value in sources.items():
-            self.assertEqual(session.journal.records[key], value)
+            self.assertEqual(session._journal.records[key], value)
         for decision, code in ((False, "forbidden"),
                                (None, "authorization-unavailable")):
             decisions["A3"] = decision
             self.rejected(session, protocol, code, **arguments)
             self.rejected(session, protocol, code, operation_id="workflow-" + code,
                           point_id=point["pointId"],
-                          expected_head=dict(session.journal.records["current"]))
+                          expected_head=dict(session._journal.records["current"]))
         decisions["A3"] = True
         before = self.unchanged(session, protocol)
         self.assertEqual(session.rewind(**arguments), {**receipt, "created": False})
@@ -249,7 +249,7 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
 
         # The fixed initial checkpoint has no investigation, but still needs read.
         start_arguments = {"operation_id": "workflow-start", "point_id": start["pointId"],
-                           "expected_head": dict(session.journal.records["current"])}
+                           "expected_head": dict(session._journal.records["current"])}
         for decision, code in ((False, "forbidden"),
                                (None, "authorization-unavailable")):
             session_read[0] = decision
@@ -285,7 +285,7 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
         point = await self.finish(session, "A1")
         later = await self.finish(session, "A2")
         observed, winning = [], []
-        expected = dict(session.journal.records["current"])
+        expected = dict(session._journal.records["current"])
         before = self.unchanged(session, protocol)
 
         def switch_during_read():
@@ -301,15 +301,15 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
                            expected_head=expected)
         self.assertEqual(raised.exception.code, "stale-branch")
         self.assertEqual(self.unchanged(session, protocol), observed[-1])
-        self.assertEqual(session.journal.records["current"], winning[-1]["branch"])
-        self.assertNotIn("rewind:outer", session.journal.records)
-        self.assertEqual(session.journal.seq, before[0] + 1)
+        self.assertEqual(session._journal.records["current"], winning[-1]["branch"])
+        self.assertNotIn("rewind:outer", session._journal.records)
+        self.assertEqual(session._journal.seq, before[0] + 1)
         self.assertEqual(self.unchanged(session, protocol)[3:], before[3:])
         appended = json.loads(self.path(session).read_bytes()[len(before[1]):])
         self.assertEqual(len(appended["changes"]), 4)
 
         # Nested rewind keeps the logical head but changes branch identity.
-        expected = dict(session.journal.records["current"])
+        expected = dict(session._journal.records["current"])
         arguments = {"operation_id": "same", "point_id": point["pointId"],
                      "expected_head": expected}
 
@@ -324,7 +324,7 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(winning[-1]["branch"]["branchId"], expected["branchId"])
         self.assertEqual(winning[-1]["branch"]["head"], expected["head"])
 
-        expected = dict(session.journal.records["current"])
+        expected = dict(session._journal.records["current"])
 
         def claim_different_point():
             winning.append(session.rewind(
@@ -338,9 +338,9 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
                            expected_head=expected)
         self.assertEqual(raised.exception.code, "rewind-id-conflict")
         self.assertEqual(self.unchanged(session, protocol), observed[-1])
-        self.assertEqual(session.journal.records["current"], winning[-1]["branch"])
+        self.assertEqual(session._journal.records["current"], winning[-1]["branch"])
 
-        expected = dict(session.journal.records["current"])
+        expected = dict(session._journal.records["current"])
         admitted = []
 
         def submit_during_read():
@@ -359,11 +359,11 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
                            expected_head=expected)
         self.assertEqual(raised.exception.code, "stale-branch")
         self.assertEqual(self.unchanged(session, protocol), observed[-1])
-        current = session.journal.records["current"]
+        current = session._journal.records["current"]
         self.assertEqual(current["branchId"], expected["branchId"])
         self.assertNotEqual(current["head"], expected["head"])
-        self.assertNotIn("rewind:after-input", session.journal.records)
-        self.assertEqual(session.journal.records["input:new-input"]["branchId"],
+        self.assertNotIn("rewind:after-input", session._journal.records)
+        self.assertEqual(session._journal.records["input:new-input"]["branchId"],
                          expected["branchId"])
         self.assertEqual((await asyncio.wait_for(admitted[0].wait(), 5))["status"],
                          "completed")

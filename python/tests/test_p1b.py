@@ -227,7 +227,7 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
                 if message["role"] == "tool"}
         self.assertIn(terminal["callRef"], refs)
         with self.assertRaises(ServiceError) as raised:
-            session.history()
+            session._history()
         self.assertEqual(raised.exception.code, "authorization-unavailable")
 
     # ---- 2: 证据读取带 sources;workflow 事实读取带 tool+sources 且归属绑定 -----
@@ -333,13 +333,13 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
                                   "requests": {}}
                 self.reads = []
 
-            def input_settled(self, _request_id):
+            def _input_settled(self, _request_id):
                 return False
 
-            def check(self, action):
+            def _check(self, action):
                 self.reads.append({"action": action})
 
-            def check_tool(self, action, tool):
+            def _check_tool(self, action, tool):
                 self.reads.append({"action": action, "tool": tool})
 
         own = {"callRef": "own", "name": "fetch", "status": "succeeded",
@@ -373,7 +373,7 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
             path = str(self.data_dir / "chat" / "probe.jsonl")
 
         class Carrier:
-            journal = Journal()
+            _journal = Journal()
 
         carrier = Carrier()
         evidence._write_artifact(evidence.artifacts_dir(carrier), reference, data)
@@ -427,16 +427,16 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
                 self.commits = []
                 self.completed = []
 
-            def input_settled(self, _request_id):
+            def _input_settled(self, _request_id):
                 return False
 
-            def check(self, _action):
+            def _check(self, _action):
                 return None
 
-            def commit_workflow(self, changed):
+            def _commit_workflow(self, changed):
                 self.commits.append(changed)
 
-            def complete_input(self, _submission, _record, output):
+            def _complete_input(self, _submission, _record, output):
                 self.completed.append(output)
 
         session = StubSession()
@@ -510,7 +510,7 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(revision["requests"],
                          {"q1": {"status": "completed", "responseRef": ref}})
         # 逻辑值仍是完整条目:采样文本与 attempt 同批提交。
-        self.assertEqual(session.journal.records["workflow"]["requests"]["q1"],
+        self.assertEqual(session._journal.records["workflow"]["requests"]["q1"],
                          {"status": "completed", "text": "first-sample",
                           "responseRef": ref})
 

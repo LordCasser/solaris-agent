@@ -134,7 +134,7 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
         """Yield to the event loop until the journal shows the expected fact."""
         loop = asyncio.get_running_loop()
         limit = loop.time() + timeout
-        while not predicate(session.journal.records):
+        while not predicate(session._journal.records):
             if loop.time() >= limit:
                 self.fail("the journal never reached the expected fact")
             await asyncio.sleep(0)
@@ -184,7 +184,7 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
         await self._until(session, lambda records: self._compactions(records)
                           and self._attempted(
                               records, self._compactions(records)[0]["summary"]))
-        [span] = self._compactions(session.journal.records)
+        [span] = self._compactions(session._journal.records)
         return session, span
 
     async def test_another_conversations_answer_keeps_the_summary_resumable(self):
@@ -203,12 +203,12 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
         await session.submit(request_id="r1", content=QUESTION)
         await asyncio.wait_for(summary_sent.wait(), 2)
 
-        records = session.journal.records
+        records = session._journal.records
         [span] = self._compactions(records)
         source, summary_ref = span["source"], span["summary"]
         await self._until(session, lambda current: self._later_requests(
             current, span["summary"]))
-        records = session.journal.records
+        records = session._journal.records
         foreign = self._later_requests(records, summary_ref)
         # 复现条件:同一 input 的另一个 conversation 冻结了更晚的 answer。
         self.assertTrue(foreign)
@@ -222,7 +222,7 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
                              session_id=session.session_id)
         self.assertEqual(
             [found["source"] for found
-             in compaction.unfinished(cold, cold.journal.records["input:r1"])],
+             in compaction.unfinished(cold, cold._journal.records["input:r1"])],
             [source])
         submission = await cold.submit(request_id="r1", content="ignored on replay")
         self.assertTrue(cold.recover())
@@ -231,7 +231,7 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
 
         # A 的摘要重发 + 采用后的 replacement 续行;child 的 answer 零重采样。
         self.assertEqual(len(cold.protocol.requests), 2)
-        records = cold.journal.records
+        records = cold._journal.records
         self.assertEqual(cold.protocol.requests[0]["payload"]["messages"],
                          records["request:" + summary_ref]["messages"])
         self.assertIn("replacement", records["compaction:" + source])
@@ -265,7 +265,7 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
         await self._until(session, lambda records: len(self._compactions(records)) == 2)
 
         # 两处各自开自己的摘要:主 turn 的在途摘要不占用 child 的一次机会。
-        records = session.journal.records
+        records = session._journal.records
         spans = self._compactions(records)
         conversations = [records["request:" + span["source"]]["owner"]
                          ["conversationKey"] for span in spans]
@@ -282,11 +282,11 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_later_answer_in_the_same_conversation_supersedes(self):
         """The source's own conversation moves on; the summary is not resumed."""
         session, span = await self._in_flight_summary()
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         source = span["source"]
         answer = records["request:" + source]
         carrier = SimpleNamespace(
-            journal=SimpleNamespace(records=records),
+            _journal=SimpleNamespace(records=records),
             input_settled=lambda _request_id: False)
         record = {"requestId": "r1"}
         self.assertEqual([found["source"]
@@ -294,7 +294,7 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
                          [source])
 
         # 同一 conversation、同一 turn 的更晚 answer:位置已前移。
-        carrier.journal.records = {**records, "request:next": answer}
+        carrier._journal.records = {**records, "request:next": answer}
         self.assertEqual(compaction.unfinished(carrier, record), [])
         # 被取代的位置不再续做,也不写任何记录。
         self.assertIsNone(await compaction.resume_interrupted(carrier, record))
@@ -312,17 +312,17 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
         replaced = {**investigation, "request:new": {
             **answer, "origin": "investigation", "owner": {**owner,
                                                            "turnId": "turn-new"}}}
-        carrier.journal.records = replaced
+        carrier._journal.records = replaced
         self.assertEqual(compaction.unfinished(carrier, record), [])
 
     async def test_only_the_same_conversation_and_turn_can_replace_a_summary(self):
         """Foreign answers of the same input leave the position unfinished."""
         session, span = await self._in_flight_summary()
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         source = span["source"]
         answer = records["request:" + source]
         carrier = SimpleNamespace(
-            journal=SimpleNamespace(records=records),
+            _journal=SimpleNamespace(records=records),
             input_settled=lambda _request_id: False)
         record = {"requestId": "r1"}
         owner = answer["owner"]
@@ -338,7 +338,7 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
         )
         for extra in foreign:
             with self.subTest(owner=extra):
-                carrier.journal.records = {**records, "request:injected": {
+                carrier._journal.records = {**records, "request:injected": {
                     **answer, "origin": "child-interactive", "owner": extra}}
                 self.assertEqual([found["source"] for found
                                   in compaction.unfinished(carrier, record)], [source])
@@ -346,7 +346,7 @@ class SummaryScopeTests(unittest.IsolatedAsyncioTestCase):
         # 同 conversation 同 submission 的非 answer 请求同样不取代。
         for purpose in ("summary", "ask"):
             with self.subTest(purpose=purpose):
-                carrier.journal.records = {**records, "request:injected": {
+                carrier._journal.records = {**records, "request:injected": {
                     **answer, "purpose": purpose}}
                 self.assertEqual([found["source"] for found
                                   in compaction.unfinished(carrier, record)], [source])

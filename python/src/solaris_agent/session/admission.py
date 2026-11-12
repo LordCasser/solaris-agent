@@ -37,7 +37,7 @@ def _check_branch(session, branch_id):
     if branch_id is not None and (
             not isinstance(branch_id, str) or not branch_id):
         raise ServiceError("invalid-branch-id")
-    index = timeline.checked_timeline(session.journal.records)
+    index = timeline.checked_timeline(session._journal.records)
     current = index["current"]
     if current is None:
         raise ServiceError("corrupt-session", 503)
@@ -61,7 +61,7 @@ def submit(session, *, request_id, content, branch_id=None,
     """
     existing = _lookup_submission(session, request_id)
     if existing is not None:
-        session.check("read")
+        session._check("read")
         return existing
     if mode not in ("followUp", "steer"):
         raise ServiceError("invalid-input")
@@ -72,7 +72,7 @@ def submit(session, *, request_id, content, branch_id=None,
     # input-shape validation but before every host staging callback and
     # business check: a deny or unknown decision must cost zero appends and
     # zero callbacks (design-f12 D1); the replay path above stays `read`.
-    session.check("submit")
+    session._check("submit")
     target_branch = _check_branch(session, branch_id)
     if not session.interactive and session._submissions:
         raise ServiceError("input-limit")
@@ -93,7 +93,7 @@ def submit(session, *, request_id, content, branch_id=None,
     # the ordinary old-ID rule and return that already committed submission.
     existing = _lookup_submission(session, request_id)
     if existing is not None:
-        session.check("read")
+        session._check("read")
         return existing
     branch_control.require_current_branch(session, target_branch)
     if record.get("delivery") == inbox.NEXT_STEP:
@@ -108,8 +108,8 @@ def submit(session, *, request_id, content, branch_id=None,
     # before those callbacks.
     stamp(session, record)
     point_kind = "workflow-start" if session.kind == "workflow" else None
-    session.append(batch, point_kind=point_kind)
-    session.apply_batch(batch)
+    session._append(batch, point_kind=point_kind)
+    session._apply_batch(batch)
     submission = Submission(request_id)
     session._submissions[request_id] = submission
     if record.get("delivery") == inbox.NEXT_STEP:

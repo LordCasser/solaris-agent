@@ -127,7 +127,7 @@ class WorkflowClosedPendingTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _internal(carrier):
-        return [entry for entry in carrier.history()
+        return [entry for entry in carrier._history()
                 if INTERNAL in str(entry.get("content", ""))]
 
     @staticmethod

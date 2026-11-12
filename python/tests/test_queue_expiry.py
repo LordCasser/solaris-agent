@@ -58,10 +58,10 @@ class QueueExpiryTests(unittest.IsolatedAsyncioTestCase):
         queued = {"r2": "q2", "r3": "q3"}
         originals = {}
         await session.submit(request_id="r2", content="q2")
-        originals["r2"] = dict(session.journal.records["input:r2"])
+        originals["r2"] = dict(session._journal.records["input:r2"])
         self.clock.advance(500)
         await session.submit(request_id="r3", content="q3")
-        originals["r3"] = dict(session.journal.records["input:r3"])
+        originals["r3"] = dict(session._journal.records["input:r3"])
 
         self.assertEqual(await session.cancel(queue="preserve"),
                          {"status": "cancelled"})
@@ -180,7 +180,7 @@ class QueueExpiryTests(unittest.IsolatedAsyncioTestCase):
             await session.submit(request_id="r2", content="q2"),
             await session.submit(request_id="r3", content="q3"),
         ]
-        deadline = session.journal.records["input:r1"]["deadlineAt"]
+        deadline = session._journal.records["input:r1"]["deadlineAt"]
         self.clock.advance(1500)
 
         self.server.recover()
@@ -191,7 +191,7 @@ class QueueExpiryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
                              {"status": "discarded", "code": "deadline"})
         changes = self._changes(session)
-        self.assertEqual(session.journal.records["input:r1"]["deadlineAt"],
+        self.assertEqual(session._journal.records["input:r1"]["deadlineAt"],
                          deadline)
         self.assertEqual(self._turns_for(changes, "r1")[-1]["status"], "failed")
         self.assertEqual(self._turns_for(changes, "r1")[-1]["code"], "deadline")

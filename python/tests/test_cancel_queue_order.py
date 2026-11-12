@@ -68,7 +68,7 @@ class CancelQueueOrderTests(unittest.IsolatedAsyncioTestCase):
         third = await session.submit(request_id=second_queued_id,
                                      content="question-3")
         original = {
-            request_id: dict(session.journal.records["input:" + request_id])
+            request_id: dict(session._journal.records["input:" + request_id])
             for request_id in (first_queued_id, second_queued_id)
         }
         for record in original.values():
@@ -76,7 +76,7 @@ class CancelQueueOrderTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("acceptedAt", record)
             self.assertIn("deadlineAt", record)
 
-        turn_id = session.journal.records["input:r1"]["turnId"]
+        turn_id = session._journal.records["input:r1"]["turnId"]
         self.assertEqual(await asyncio.wait_for(
             session.cancel(turn_id=turn_id, queue="preserve"), 3),
             {"status": "cancelled"})
@@ -96,8 +96,8 @@ class CancelQueueOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("input:" + second_queued_id, stop_ids)
 
         await asyncio.wait_for(protocol.started[1].wait(), 2)
-        promoted_first = session.journal.records["input:" + first_queued_id]
-        still_queued = session.journal.records["input:" + second_queued_id]
+        promoted_first = session._journal.records["input:" + first_queued_id]
+        still_queued = session._journal.records["input:" + second_queued_id]
         self.assertEqual(promoted_first["status"], "accepted")
         self.assertEqual((promoted_first["acceptedAt"],
                           promoted_first["deadlineAt"]),
@@ -115,7 +115,7 @@ class CancelQueueOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(second.wait(), 3),
                          {"status": "completed", "output": "answer-2"})
         await asyncio.wait_for(protocol.started[2].wait(), 2)
-        promoted_second = session.journal.records["input:" + second_queued_id]
+        promoted_second = session._journal.records["input:" + second_queued_id]
         self.assertEqual(promoted_second["status"], "accepted")
         self.assertEqual((promoted_second["acceptedAt"],
                           promoted_second["deadlineAt"]),
@@ -142,7 +142,7 @@ class CancelQueueOrderTests(unittest.IsolatedAsyncioTestCase):
                               values[-1]["deadlineAt"]),
                              (original[request_id]["acceptedAt"],
                               original[request_id]["deadlineAt"]))
-            turn = session.journal.records["turn:" + values[-1]["turnId"]]
+            turn = session._journal.records["turn:" + values[-1]["turnId"]]
             self.assertEqual(turn["status"], "completed")
 
 

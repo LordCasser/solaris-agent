@@ -165,8 +165,8 @@ class AdoptedResponseViewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await (await session.submit(
                     request_id="input", content="go")).wait(),
                     {"status": "completed", "output": "aβ"})
-                seq = session.journal.seq
-                fixed = copy.deepcopy(session.journal.snapshot(until_seq=seq))
+                seq = session._journal.seq
+                fixed = copy.deepcopy(session._journal.snapshot(until_seq=seq))
                 [ref] = [key.removeprefix("request:") for key in fixed
                          if key.startswith("request:")]
                 before = copy.deepcopy(fixed)

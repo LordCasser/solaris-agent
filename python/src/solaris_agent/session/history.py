@@ -50,9 +50,9 @@ def snapshot(session, branch_id=None, head=None, until_commit=None) -> Snapshot:
     An omitted head and an old upper bound select the path prefix at that bound.
     The returned seq set is membership, never a continuous physical window.
     """
-    index = timeline.checked_timeline(session.journal.records)
-    upper = session.journal.seq if until_commit is None else until_commit
-    if type(upper) is not int or not 1 <= upper <= session.journal.seq:
+    index = timeline.checked_timeline(session._journal.records)
+    upper = session._journal.seq if until_commit is None else until_commit
+    if type(upper) is not int or not 1 <= upper <= session._journal.seq:
         raise ServiceError("invalid-input")
     if branch_id is not None and (not isinstance(branch_id, str) or not branch_id):
         raise ServiceError("invalid-branch-id")
@@ -63,7 +63,7 @@ def snapshot(session, branch_id=None, head=None, until_commit=None) -> Snapshot:
     if branch_id is None:
         if head is not None:
             raise ServiceError("invalid-head")
-        return Snapshot(session.journal.snapshot(until_seq=upper),
+        return Snapshot(session._journal.snapshot(until_seq=upper),
                         None, None, upper, None)
     branch = index["branches"].get(branch_id)
     if branch is None:
@@ -71,8 +71,8 @@ def snapshot(session, branch_id=None, head=None, until_commit=None) -> Snapshot:
     path = timeline.chain(index, branch["head"])
     if head is not None and head not in path:
         raise ServiceError("invalid-head")
-    if branch["createdSeq"] > session.journal.seq or any(
-            index["nodes"][node]["seq"] > session.journal.seq for node in path):
+    if branch["createdSeq"] > session._journal.seq or any(
+            index["nodes"][node]["seq"] > session._journal.seq for node in path):
         raise ServiceError("corrupt-session", 503)
     if upper < branch["createdSeq"]:
         raise ServiceError("invalid-input")
@@ -84,7 +84,7 @@ def snapshot(session, branch_id=None, head=None, until_commit=None) -> Snapshot:
             raise ServiceError("invalid-input")
         path = path[:path.index(head) + 1]
     seqs = frozenset(index["nodes"][node]["seq"] for node in path)
-    records = session.journal.snapshot(seqs=seqs, until_seq=upper)
+    records = session._journal.snapshot(seqs=seqs, until_seq=upper)
     return Snapshot(records, branch_id, head, upper, seqs)
 
 
@@ -95,10 +95,10 @@ def conversation_messages(session, view, conversation_key=RECORD_KEY) -> list[di
     messageCount is a historical high-water mark, never the visible list size.
     """
     conversation = view.records.get(conversation_key)
-    physical = session.journal.records.get(conversation_key)
+    physical = session._journal.records.get(conversation_key)
     if not isinstance(conversation, dict) or not isinstance(physical, dict):
         raise ServiceError("corrupt-session", 503)
-    full = read_messages(session.journal.records, physical)
+    full = read_messages(session._journal.records, physical)
     conversation_id = conversation.get("conversationId")
     count = conversation.get("messageCount")
     if (conversation_id != physical.get("conversationId")
@@ -145,7 +145,7 @@ def authorize(session, view, conversation_key, messages) -> None:
     snapshot. Neither the full call table nor all declared sources authorize a
     history. Raw covered messages remain the source basis after compaction.
     """
-    session.check("read")
+    session._check("read")
     conversations = {value["conversationId"]: key
                      for key, value in view.records.items()
                      if key.startswith("conversation:") and isinstance(value, dict)
@@ -173,7 +173,7 @@ def authorize(session, view, conversation_key, messages) -> None:
                     # A parse rejection carries no prepared resource or result.
                     continue
                 prepared = _prepared(session, call)
-                session.check_tool("read", {"name": call["name"],
+                session._check_tool("read", {"name": call["name"],
                                             "arguments": clone(prepared)})
                 pending.extend(_target_messages(
                     session, view, call, prepared, conversations))
@@ -287,7 +287,7 @@ def _ask_snapshot(session, view, request) -> Snapshot:
         raise ServiceError("corrupt-session", 503)
     selected = (None if view.seqs is None else
                 frozenset(seq for seq in view.seqs if seq <= upper))
-    records = session.journal.snapshot(seqs=selected, until_seq=upper)
+    records = session._journal.snapshot(seqs=selected, until_seq=upper)
     head = None if selected is None else records["current"]["head"]
     return Snapshot(records, view.branch_id, head, upper, selected)
 
@@ -299,8 +299,8 @@ def _check_options(session, branch_id, head, until_commit) -> None:
     malformed value must fail as itself rather than as a mismatch. Path
     existence stays with snapshot, after that comparison.
     """
-    upper = session.journal.seq if until_commit is None else until_commit
-    if type(upper) is not int or not 1 <= upper <= session.journal.seq:
+    upper = session._journal.seq if until_commit is None else until_commit
+    if type(upper) is not int or not 1 <= upper <= session._journal.seq:
         raise ServiceError("invalid-input")
     if branch_id is not None and (not isinstance(branch_id, str)
                                   or not branch_id):

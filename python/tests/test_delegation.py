@@ -364,7 +364,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         children = self._records(session, "conversation:child:")
         child_key = next(iter(children))
         # 主 turn 的终态归它自己的记录(输入只保留投递态)。
-        turn_key = "turn:" + session.journal.records["input:r1"]["turnId"]
+        turn_key = "turn:" + session._journal.records["input:r1"]["turnId"]
         self.assertLess(self._seq_of(session, child_key, "completed"),
                         self._seq_of(session, turn_key, "completed"))
 

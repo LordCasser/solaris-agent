@@ -82,7 +82,7 @@ def crash_on_terminal(session):
         asyncio.current_task().cancel()
         raise asyncio.CancelledError
 
-    session.fail_input = crash
+    session._fail_input = crash
 
 
 class DirectRequestReplayTests(unittest.IsolatedAsyncioTestCase):
@@ -162,14 +162,14 @@ class DirectRequestReplayTests(unittest.IsolatedAsyncioTestCase):
         reaches is replaced by the same cancellation a dying process would
         leave behind, so the attempt's own record is the last thing written.
         """
-        settle = session.fail_input
+        settle = session._fail_input
         crash_on_terminal(session)
         try:
             submission = await session.submit(request_id=request_id,
                                               content=content)
             await submission.join()
         finally:
-            session.fail_input = settle
+            session._fail_input = settle
         return submission
 
     async def _cold_restart(self, protocol, channel, name, session):
@@ -196,7 +196,7 @@ class DirectRequestReplayTests(unittest.IsolatedAsyncioTestCase):
                          {"code": "model-error", "details": UPSTREAM})
         self.assertEqual(self._records(session, "flow")["input:r1"]["status"],
                          "accepted")
-        self.assertNotIn("q1", session.journal.records["workflow"]["requests"])
+        self.assertNotIn("q1", session._journal.records["workflow"]["requests"])
         self.assertEqual(len(self._ids(session, "flow", "request:")), 1)
 
         restored = await self._cold_restart(protocol, channel, "flow", session)
@@ -306,7 +306,7 @@ class DirectRequestReplayTests(unittest.IsolatedAsyncioTestCase):
                           "output": {"first": "first", "second": "second"}})
         # q1 走稳定 key 缓存,advance 从已保存阶段续行,只新采样 q2。
         self.assertEqual(protocol.calls, 2)
-        cached = restored.journal.records["workflow"]["requests"]
+        cached = restored._journal.records["workflow"]["requests"]
         self.assertEqual(sorted(cached), ["q1", "q2"])
         self.assertEqual(cached["q1"]["text"], "first")
         self.assertEqual(cached["q2"]["text"], "second")

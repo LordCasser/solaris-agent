@@ -66,7 +66,7 @@ def current(branch_id, head):
 
 def _append(session, changes) -> int:
     """Commit one batch the way a business commit would, and return its seq."""
-    return session.journal.append(changes)
+    return session._journal.append(changes)
 
 
 def grow(session, branch_id="b1", steps=4, prefix="n", kind="interactive-turn",
@@ -80,7 +80,7 @@ def grow(session, branch_id="b1", steps=4, prefix="n", kind="interactive-turn",
     """
     branches = _branch_ids(session)
     existing = branch_id in branches
-    current_record = timeline.checked_timeline(session.journal.records)["current"]
+    current_record = timeline.checked_timeline(session._journal.records)["current"]
     if not existing and base_node is None and current_record is not None:
         base_node = current_record["head"]
     if existing and base_node is None:
@@ -89,7 +89,7 @@ def grow(session, branch_id="b1", steps=4, prefix="n", kind="interactive-turn",
     depth = 1 if head is None else _node(session, head)["depth"] + 1
     for step in range(1, steps + 1):
         node_id = prefix + str(step)
-        seq = session.journal.seq + 1
+        seq = session._journal.seq + 1
         batch = [node(node_id, head, seq, depth),
                  point("p" + node_id, node_id, kind)]
         if branch_id in _branch_ids(session):
@@ -112,18 +112,18 @@ def grow(session, branch_id="b1", steps=4, prefix="n", kind="interactive-turn",
 
 def _node(session, node_id) -> dict:
     """One committed node record."""
-    return session.journal.records["node:" + node_id]
+    return session._journal.records["node:" + node_id]
 
 
 def _branch_ids(session) -> set:
     """The branch ids this session's committed records already carry."""
-    return {key[len("branch:"):] for key in session.journal.records
+    return {key[len("branch:"):] for key in session._journal.records
             if key.startswith("branch:")}
 
 
 def _branch(session, branch_id) -> dict:
     """One committed branch record."""
-    return session.journal.records["branch:" + branch_id]
+    return session._journal.records["branch:" + branch_id]
 
 
 def split(session, branch_id, at=None, frozen_branch="b1"):
@@ -162,7 +162,7 @@ def _ids(page) -> list:
 
 def _start_point_id(session) -> str:
     """The committed interactive root point preserved by the alias branch."""
-    return next(value["pointId"] for key, value in session.journal.records.items()
+    return next(value["pointId"] for key, value in session._journal.records.items()
                 if key.startswith("point:") and value["kind"] == "interactive-start")
 
 
@@ -173,7 +173,7 @@ def _interactive_ids(session, *point_ids) -> list:
 
 def _root_node_id(session) -> str:
     """The real or synthetic path root used by the current timeline fixture."""
-    return next(value["nodeId"] for key, value in session.journal.records.items()
+    return next(value["nodeId"] for key, value in session._journal.records.items()
                 if key.startswith("node:") and value["parent"] is None)
 
 
@@ -262,9 +262,9 @@ class SafePointQueryTests(TimelineCommandTestCase):
         page = session.safe_points()
         self.assertEqual([item["kind"] for item in page["items"]],
                          ["interactive-start"])
-        self.assertEqual(page["branch"], session.journal.records["current"])
+        self.assertEqual(page["branch"], session._journal.records["current"])
         self.assertIsNone(page["cursor"])
-        self.assertEqual(page["untilCommit"], session.journal.seq)
+        self.assertEqual(page["untilCommit"], session._journal.seq)
         self.assertEqual(len(self._lines(session)), before, "查询不写日志")
         self.assertEqual(self.protocol.calls, 0, "查询不派发模型")
 
@@ -280,17 +280,17 @@ class SafePointQueryTests(TimelineCommandTestCase):
             session, "pn1", "pn2", "pn3", "pn4"), "根在前的路径顺序")
         self.assertEqual(first, second, "固定快照:重复查询结果相同")
         self.assertEqual(first["branch"], {"branchId": "b1", "head": "n4"})
-        self.assertEqual(first["untilCommit"], session.journal.seq)
+        self.assertEqual(first["untilCommit"], session._journal.seq)
         for item in first["items"]:
             stored_point = stored["point:" + item["pointId"]]
             self.assertEqual({key: item[key] for key in stored_point}, stored_point,
                              "已提交字段保持原记录")
-            node = session.journal.records["node:" + item["nodeId"]]
+            node = session._journal.records["node:" + item["nodeId"]]
             self.assertEqual(item["commitSeq"], node["seq"])
             if item["kind"] == "interactive-start":
                 root = _root_node_id(session)
                 owner = next(value["branchId"]
-                             for key, value in session.journal.records.items()
+                             for key, value in session._journal.records.items()
                              if key.startswith("branch:") and value["head"] == root)
                 self.assertEqual(item["branchId"], owner)
                 self.assertNotEqual(item["branchId"], "b1")
@@ -322,15 +322,15 @@ class SafePointQueryTests(TimelineCommandTestCase):
         page = session.safe_points()
         branch = session.view()["branch"]
         self.assertEqual(page["branch"], branch)
-        self.assertEqual(page["untilCommit"], session.journal.seq)
+        self.assertEqual(page["untilCommit"], session._journal.seq)
         self.assertTrue(page["items"])
         for item in page["items"]:
-            node = session.journal.records["node:" + item["nodeId"]]
+            node = session._journal.records["node:" + item["nodeId"]]
             self.assertEqual(item["commitSeq"], node["seq"])
             if item["kind"] == "interactive-start":
                 root = _root_node_id(session)
                 owner = next(value["branchId"]
-                             for key, value in session.journal.records.items()
+                             for key, value in session._journal.records.items()
                              if key.startswith("branch:") and value["head"] == root)
                 self.assertEqual(item["branchId"], owner)
             else:
@@ -348,13 +348,13 @@ class SafePointQueryTests(TimelineCommandTestCase):
         self.assertEqual(frozen["branch"]["branchId"], "b1")
         self.assertTrue(frozen["items"])
         for item in frozen["items"]:
-            node = session.journal.records["node:" + item["nodeId"]]
+            node = session._journal.records["node:" + item["nodeId"]]
             self.assertEqual(item["commitSeq"], node["seq"])
             self.assertNotEqual(item["commitSeq"], frozen["untilCommit"])
             if item["kind"] == "interactive-start":
                 root = _root_node_id(session)
                 owner = next(value["branchId"]
-                             for key, value in session.journal.records.items()
+                             for key, value in session._journal.records.items()
                              if key.startswith("branch:") and value["head"] == root)
                 self.assertEqual(item["branchId"], owner)
             else:
@@ -375,13 +375,13 @@ class SafePointQueryTests(TimelineCommandTestCase):
         self.assertEqual(again, page)
         seqs = [item["commitSeq"] for item in again["items"]]
         self.assertEqual(seqs, [
-            reopened.journal.records["node:" + item["nodeId"]]["seq"]
+            reopened._journal.records["node:" + item["nodeId"]]["seq"]
             for item in again["items"]])
         self.assertNotEqual(seqs[0], seqs[1])
         self.assertNotEqual(seqs[0], page["untilCommit"])
         root = _root_node_id(reopened)
         owner = next(value["branchId"]
-                     for key, value in reopened.journal.records.items()
+                     for key, value in reopened._journal.records.items()
                      if key.startswith("branch:") and value["head"] == root)
         self.assertEqual(again["items"][0]["branchId"], owner)
         self.assertNotEqual(again["items"][0]["branchId"], "b1")
@@ -394,18 +394,18 @@ class SafePointQueryTests(TimelineCommandTestCase):
         bound = (first["branch"]["branchId"], first["untilCommit"])
         self.assertIsInstance(first["cursor"], str)
         split(session, "b2", at="n3")
-        self.assertGreater(session.journal.seq, first["untilCommit"])
+        self.assertGreater(session._journal.seq, first["untilCommit"])
         self.assertNotEqual(session.view()["branch"]["branchId"], bound[0])
         second = session.safe_points(cursor=first["cursor"], limit=2)
         self.assertTrue(second["items"])
         self.assertEqual(second["branch"], first["branch"])
         self.assertEqual(second["untilCommit"], first["untilCommit"])
         for item in second["items"]:
-            node = session.journal.records["node:" + item["nodeId"]]
+            node = session._journal.records["node:" + item["nodeId"]]
             self.assertEqual(item["commitSeq"], node["seq"])
             self.assertEqual(item["branchId"], bound[0])
             self.assertNotEqual(item["commitSeq"], bound[1])
-            self.assertNotEqual(item["commitSeq"], session.journal.seq)
+            self.assertNotEqual(item["commitSeq"], session._journal.seq)
             self.assertNotEqual(item["branchId"],
                                 session.view()["branch"]["branchId"])
         self.assertNotEqual(second["items"][0]["commitSeq"],
@@ -548,7 +548,7 @@ class RewindCommandTests(TimelineCommandTestCase):
         added = rows[-1]["changes"]
         self.assertEqual([change["id"].split(":")[0] for change in added],
                          ["branch", "branch", "current", "rewind"])
-        record = session.journal.records
+        record = session._journal.records
         self.assertEqual(record["branch:b1"]["frozen"], True)
         self.assertEqual(record["branch:b1"]["head"], "n4", "冻结不改写 head")
         new_id = receipt["branch"]["branchId"]
@@ -570,7 +570,7 @@ class RewindCommandTests(TimelineCommandTestCase):
                          "不写 input/turn/message/request/attempt")
         self.assertEqual(self.protocol.calls, 0, "不派发模型")
         self.assertEqual(session._submissions, {}, "没有接纳任何输入")
-        self.assertIsNone(session.input_record)
+        self.assertIsNone(session._input_record)
         self.assertEqual(_ids(session.safe_points()), _interactive_ids(
             session, "pn1", "pn2"),
                          "新分支只有自己路径上的点")
@@ -585,7 +585,7 @@ class RewindCommandTests(TimelineCommandTestCase):
         self.assertFalse(again["created"], "同参重试不再切换")
         self.assertEqual(again, {**first, "created": False})
         self.assertEqual(len(self._lines(session)), committed, "重试不新增提交")
-        self.assertEqual(session.journal.records["current"], first["branch"])
+        self.assertEqual(session._journal.records["current"], first["branch"])
 
     async def test_a_replayed_receipt_does_not_follow_later_switches(self):
         session = self._forked()
@@ -598,7 +598,7 @@ class RewindCommandTests(TimelineCommandTestCase):
                                expected_head={"branchId": "b1", "head": "n4"})
         self.assertEqual((again["branch"], again["created"]),
                          (first["branch"], False), "回执说的是原提交")
-        self.assertEqual(session.journal.records["current"], second["branch"],
+        self.assertEqual(session._journal.records["current"], second["branch"],
                          "不把 current 回退到 B")
 
     async def test_the_same_id_with_other_arguments_conflicts(self):
@@ -631,7 +631,7 @@ class RewindCommandTests(TimelineCommandTestCase):
         codes = [result.code if isinstance(result, ServiceError) else "ok"
                  for result in results]
         self.assertEqual(sorted(codes), ["ok", "stale-branch"], "至多一个成功")
-        records = session.journal.records
+        records = session._journal.records
         new_branches = _branch_ids(session) - original_branches
         self.assertEqual(len(new_branches), 1, "只建一个分支")
         self.assertEqual(len([key for key in records if key.startswith("rewind:")]), 1)
@@ -650,7 +650,7 @@ class RewindCommandTests(TimelineCommandTestCase):
                          "同 id 同参是同一操作,两协程拿到同一分支")
         self.assertEqual(sorted(result["created"] for result in results),
                          [False, True], "恰一个首次、恰一个重放")
-        records = session.journal.records
+        records = session._journal.records
         self.assertEqual(len([key for key in records if key.startswith("rewind:")]), 1,
                          "幂等键持久:并发至多一个提交")
         self.assertEqual(len(_branch_ids(session) - original_branches), 1)
@@ -665,7 +665,7 @@ class RewindCommandTests(TimelineCommandTestCase):
         third = session.rewind(operation_id="op2", point_id="pn2",
                               expected_head=second["branch"])
         self.assertEqual(third["branch"]["head"], "n2")
-        records = session.journal.records
+        records = session._journal.records
         self.assertEqual(records["branch:b1"]["frozen"], True, "A 保持冻结")
         self.assertEqual(records["branch:" + second["branch"]["branchId"]]["frozen"], True)
         self.assertNotIn("frozen", records["branch:" + third["branch"]["branchId"]])
@@ -677,7 +677,7 @@ class RewindCommandTests(TimelineCommandTestCase):
                                  expected_head={"branchId": "b1", "head": "n4"})
         new_id = receipt["branch"]["branchId"]
         grow(session, branch_id=new_id, steps=1, prefix="b", base_node="n3")
-        index = timeline.checked_timeline(session.journal.records)
+        index = timeline.checked_timeline(session._journal.records)
         range_ = timeline.visible(index, new_id)
         seqs = {_node(session, node_id)["seq"] for node_id in range_["nodes"]}
         self.assertEqual(range_["nodes"], (_root_node_id(session), "n1", "n2", "n3", "b1"))
@@ -708,7 +708,7 @@ class RewindCommandTests(TimelineCommandTestCase):
                          ("op1", checkpoint["pointId"]))
         self.assertEqual(receipt["from"], page["branch"])
         self.assertEqual(receipt["branch"]["head"], checkpoint["nodeId"])
-        self.assertTrue(session.journal.records[
+        self.assertTrue(session._journal.records[
             "branch:" + page["branch"]["branchId"]]["frozen"])
 
 
@@ -761,7 +761,7 @@ class OpenWorkTests(TimelineCommandTestCase):
 
     def _head(self, session):
         """The committed head, including admission/request/attempt batches."""
-        return dict(session.journal.records["current"])
+        return dict(session._journal.records["current"])
 
     async def test_each_open_source_refuses_the_switch(self):
         for name, records, _expected in self.SOURCES:
@@ -880,8 +880,8 @@ class OpenWorkTests(TimelineCommandTestCase):
                          "在途轮仍列旧点且不新增安全点")
         await session.cancel()
         # 取消终态归 turn;input 只保留它被纳入时的投递态。
-        turn_key = "turn:" + session.journal.records["input:r1"]["turnId"]
-        self.assertEqual(session.journal.records[turn_key]["status"], "cancelled")
+        turn_key = "turn:" + session._journal.records["input:r1"]["turnId"]
+        self.assertEqual(session._journal.records[turn_key]["status"], "cancelled")
         receipt = session.rewind(operation_id="op1", point_id=saved_points[-1],
                                  expected_head=self._head(session))
         self.assertTrue(receipt["created"], "收尾后可重新请求")
@@ -896,13 +896,13 @@ class OpenWorkTests(TimelineCommandTestCase):
         await asyncio.wait_for(pending.started.wait(), 1)
         saved_points = _ids(session.safe_points())
         until = session.safe_points()["untilCommit"]
-        [attempt_key] = [key for key in session.journal.records
+        [attempt_key] = [key for key in session._journal.records
                          if key.startswith("attempt:")]
-        original_attempt = dict(session.journal.records[attempt_key])
-        input_before = dict(session.journal.records["input:r1"])
+        original_attempt = dict(session._journal.records[attempt_key])
+        input_before = dict(session._journal.records["input:r1"])
         turn_key = "turn:" + input_before["turnId"]
-        turn_before = dict(session.journal.records[turn_key])
-        points_before = {key for key in session.journal.records
+        turn_before = dict(session._journal.records[turn_key])
+        points_before = {key for key in session._journal.records
                          if key.startswith("point:")}
         calls_before = pending.calls
         before_close = self._lines(session)
@@ -948,11 +948,11 @@ class OpenWorkTests(TimelineCommandTestCase):
         self.assertEqual(current_change["value"]["head"], node_change["value"]["nodeId"])
         self.assertEqual(current_change["value"]["branchId"],
                          branch_change["value"]["branchId"])
-        self.assertEqual({key for key in session.journal.records
+        self.assertEqual({key for key in session._journal.records
                           if key.startswith("point:")}, points_before,
                          "关闭结算不新增安全点")
-        self.assertEqual(session.journal.records["input:r1"], input_before)
-        self.assertEqual(session.journal.records[turn_key], turn_before)
+        self.assertEqual(session._journal.records["input:r1"], input_before)
+        self.assertEqual(session._journal.records[turn_key], turn_before)
         self.assertEqual(pending.calls, calls_before, "关闭结算不重新派发")
         self.assertEqual(_ids(session.safe_points()), saved_points)
         self.assertEqual(session.safe_points()["untilCommit"], until + 1)
@@ -1070,7 +1070,7 @@ class RewindArgumentTests(TimelineCommandTestCase):
                            expected_head={"branchId": "b1", "head": "n4"})
         self.assertEqual(raised.exception.code, "stale-branch",
                          "branchId 已变化,不能只比 head")
-        self.assertEqual(session.journal.records["current"], receipt["branch"])
+        self.assertEqual(session._journal.records["current"], receipt["branch"])
 
     async def test_a_bad_operation_id_is_rejected(self):
         session = self._session()
@@ -1114,23 +1114,23 @@ class RewindInterruptionTests(TimelineCommandTestCase):
         reopen would report the session as damaged.
         """
         session = self._create()
-        root = session.journal.records["current"]["head"]
+        root = session._journal.records["current"]["head"]
         grow(session, branch_id="b1", steps=4, base_node=root)
         return session
 
     async def test_a_failed_write_publishes_no_switch(self):
         session = self._session()
-        before = session.journal.records.copy()
+        before = session._journal.records.copy()
         committed = self._lines(session)
-        with mock.patch.object(session.journal, "append",
+        with mock.patch.object(session._journal, "append",
                                side_effect=ServiceError("storage-failed", 503)):
             await self._assert_code("storage-failed", 503, session.rewind,
                                     operation_id="op1", point_id="pn3",
                                     expected_head={"branchId": "b1", "head": "n4"})
-        self.assertEqual(session.journal.records, before, "不出现半个事务")
-        self.assertEqual(session.journal.records["current"],
+        self.assertEqual(session._journal.records, before, "不出现半个事务")
+        self.assertEqual(session._journal.records["current"],
                          {"branchId": "b1", "head": "n4"}, "当前标记仍是旧分支")
-        self.assertNotIn("rewind:op1", session.journal.records)
+        self.assertNotIn("rewind:op1", session._journal.records)
         self.assertEqual(self._lines(session), committed, "文件没有新批次")
         receipt = session.rewind(operation_id="op1", point_id="pn3",
                                  expected_head={"branchId": "b1", "head": "n4"})
@@ -1149,7 +1149,7 @@ class RewindInterruptionTests(TimelineCommandTestCase):
                                   expected_head={"branchId": "b1", "head": "n4"})
         self.assertEqual((retried["branch"], retried["commitSeq"], retried["created"]),
                          (first["branch"], first["commitSeq"], False))
-        records = reopened.journal.records
+        records = reopened._journal.records
         self.assertEqual(records["current"], first["branch"], "重开得到同一新分支")
         self.assertEqual(records["branch:b1"]["frozen"], True)
         self.assertEqual(len([key for key in records if key.startswith("rewind:")]), 1)
@@ -1159,7 +1159,7 @@ class RewindInterruptionTests(TimelineCommandTestCase):
         session = self._session()
         first = session.rewind(operation_id="op1", point_id="pn3",
                                expected_head={"branchId": "b1", "head": "n4"})
-        good = session.journal.records["rewind:op1"]
+        good = session._journal.records["rewind:op1"]
         broken = {
             "缺字段": {key: value for key, value in good.items() if key != "from"},
             "多余字段": {**good, "extra": 1},
@@ -1179,7 +1179,7 @@ class RewindInterruptionTests(TimelineCommandTestCase):
                     operation_id="op1", point_id="pn3",
                     expected_head={"branchId": "b1", "head": "n4"})["created"],
                     "还原后的回执仍可重放")
-        self.assertEqual(session.journal.records["current"], first["branch"])
+        self.assertEqual(session._journal.records["current"], first["branch"])
 
 
 if __name__ == "__main__":

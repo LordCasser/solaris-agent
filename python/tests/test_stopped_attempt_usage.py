@@ -94,7 +94,7 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
                                      principal=PRINCIPAL)
 
     def attempts(self, session):
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith("attempt:")}
 
     def assert_observed(self, attempt, input_tokens=7):
@@ -124,13 +124,13 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session._attempt_observations, {})
         self.assertFalse(observation.active)
         with self.assertRaises(asyncio.CancelledError):
-            session.observe_attempt("original", *identity)
+            session._observe_attempt("original", *identity)
         frozen = copy.deepcopy(terminal)
-        saved = session.journal.path.read_bytes()
+        saved = session._journal.path.read_bytes()
         protocol.release.set()
         self.assertTrue(await submission.join(1))
         self.assertEqual(self.attempts(session), {next(iter(self.attempts(session))): frozen})
-        self.assertEqual(session.journal.path.read_bytes(), saved)
+        self.assertEqual(session._journal.path.read_bytes(), saved)
         self.assertFalse(observation.active)
         if not close:
             totals = session.usage(request_id="original")["totals"]
@@ -138,7 +138,7 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
                 "observed": 7, "reportedAttempts": 1, "finalAttempts": 1})
             self.assertEqual(totals["tokens"]["output"]["finalAttempts"], 0)
             self.assertIsNone(totals["tokens"]["total"])
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         cold_protocol = FakeProtocol()
         cold = self.generation(cold_protocol, data_dir=directory,
@@ -150,8 +150,8 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(cold_totals["tokens"]["total"])
         self.assertEqual(cold_protocol.calls, 0)
         self.assertEqual(cold._attempt_observations, {})
-        self.assertEqual(cold.journal.path.read_bytes(), saved)
-        self.assertEqual(cold.journal.records["input:original"]["status"],
+        self.assertEqual(cold._journal.path.read_bytes(), saved)
+        self.assertEqual(cold._journal.records["input:original"]["status"],
                          "accepted" if close else "cancelled")
 
     async def test_timely_cancel_keeps_usage_and_confirmations(self):
@@ -204,9 +204,9 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(attempt["error"], {"code": "stop-unknown"})
                     self.assertEqual(attempt["usage"], {"input": 7})
                     self.assertEqual(attempt["finalFields"], ["input"])
-                    self.assertEqual(session.journal.records["input:original"]["status"],
+                    self.assertEqual(session._journal.records["input:original"]["status"],
                                      "accepted")
-                    self.assertNotIn("stop", session.journal.records)
+                    self.assertNotIn("stop", session._journal.records)
                     self.assertEqual(session._attempt_observations, {})
                     if kind == "interactive":
                         self.assertEqual({turn["status"] for turn in session._turns.values()},
@@ -245,7 +245,7 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(totals["tokens"]["total"])
 
     async def test_real_record_too_large_preserves_observation_for_retry(self):
-        for port in ("record_attempt", "commit_sample", "record_stop_unknown"):
+        for port in ("_record_attempt", "_commit_sample", "_record_stop_unknown"):
             with self.subTest(port=port):
                 protocol = ObservedPark()
                 if port == "commit_sample":
@@ -264,27 +264,27 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(protocol.started.wait(), 1)
                 [(reference, number)] = session._attempt_observations
                 observation = session._attempt_observations[(reference, number)]
-                before = session.journal.path.read_bytes()
-                seq = session.journal.seq
+                before = session._journal.path.read_bytes()
+                seq = session._journal.seq
                 terminal = succeeded_attempt({"text": "ok", "stop": "stop"})
                 workflow = copy.deepcopy(session._workflow)
                 if workflow is not None:
                     workflow["requests"]["sample"] = {"status": "completed", "text": "ok"}
 
                 def commit():
-                    if port == "record_stop_unknown":
-                        session.record_stop_unknown("original")
-                    elif port == "commit_sample":
-                        session.commit_sample("original", reference, terminal, workflow)
+                    if port == "_record_stop_unknown":
+                        session._record_stop_unknown("original")
+                    elif port == "_commit_sample":
+                        session._commit_sample("original", reference, terminal, workflow)
                     else:
-                        session.record_attempt("original", reference, terminal)
+                        session._record_attempt("original", reference, terminal)
 
                 with mock.patch.object(journal_module, "MAX_RECORD_BYTES", 1):
                     with self.assertRaises(ServiceError) as caught:
                         commit()
                 self.assertEqual(caught.exception.code, "record-too-large")
-                self.assertEqual(session.journal.seq, seq)
-                self.assertEqual(session.journal.path.read_bytes(), before)
+                self.assertEqual(session._journal.seq, seq)
+                self.assertEqual(session._journal.path.read_bytes(), before)
                 [pending] = self.attempts(session).values()
                 self.assertEqual(pending["status"], "pending")
                 self.assertIs(session._attempt_observations[(reference, number)], observation)
@@ -296,13 +296,13 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(settled["usage"], {"input": 7, "cacheRead": 2, "output": 4})
                 self.assertEqual(set(settled["finalFields"]), {"input", "cacheRead"})
                 self.assertEqual(session._attempt_observations, {})
-                saved = session.journal.path.read_bytes()
+                saved = session._journal.path.read_bytes()
                 observation.observe({"usage": {"input": 999}})
-                self.assertFalse(session.record_attempt("original", reference, terminal))
-                session.record_stop_unknown("original")
-                self.assertEqual(session.journal.path.read_bytes(), saved)
+                self.assertFalse(session._record_attempt("original", reference, terminal))
+                session._record_stop_unknown("original")
+                self.assertEqual(session._journal.path.read_bytes(), saved)
                 self.assertEqual(session.usage()["totals"]["tokens"]["input"]["observed"], 7)
-                submission.cancel()
+                submission._cancel()
                 self.assertTrue(await submission.join(1))
 
     async def test_inactive_handle_cannot_dispatch_the_pending_identity_again(self):
@@ -312,17 +312,17 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(protocol.started.wait(), 1)
         [(reference, number)] = session._attempt_observations
         handle = session._attempt_observations[(reference, number)]
-        submission.cancel()
+        submission._cancel()
         self.assertTrue(await submission.join(1))
         self.assertFalse(handle.active)
-        self.assertIs(session.observe_attempt("original", reference, number), handle)
+        self.assertIs(session._observe_attempt("original", reference, number), handle)
         other_protocol = FakeProtocol()
-        request = session.journal.records["request:" + reference]
+        request = session._journal.records["request:" + reference]
         with self.assertRaises(asyncio.CancelledError):
             await run_attempt(other_protocol, PROVIDER, request, "secret",
                               observation=handle)
         self.assertEqual(other_protocol.calls, 0)
-        session.record_stop_unknown("original")
+        session._record_stop_unknown("original")
         [terminal] = self.attempts(session).values()
         self.assert_observed(terminal)
 
@@ -335,16 +335,16 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         terminal = succeeded_attempt({"text": "already committed", "stop": "stop"})
 
         def clock():
-            self.assertTrue(session.record_attempt("original", reference, terminal))
+            self.assertTrue(session._record_attempt("original", reference, terminal))
             return "2026-11-04T00:00:00.000Z"
 
         with mock.patch("solaris_agent.core.model.attempt.now", side_effect=clock):
-            session.record_stop_unknown("original")
+            session._record_stop_unknown("original")
         [stored] = self.attempts(session).values()
         self.assertEqual(stored["status"], "succeeded")
         self.assert_observed(stored)
         self.assertEqual(session._attempt_observations, {})
-        submission.cancel()
+        submission._cancel()
         self.assertTrue(await submission.join(1))
 
     async def test_concurrent_siblings_keep_their_own_observations(self):
@@ -368,14 +368,14 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(channel, Protocol())
         submission = await session.submit(request_id="original", content="input")
         await asyncio.wait_for(asyncio.gather(*(p.started.wait() for p in parks.values())), 1)
-        before = session.journal.seq
+        before = session._journal.seq
         await session.cancel()
         self.assertEqual(await submission.wait(), {"status": "cancelled"})
         attempts = self.attempts(session)
         self.assertEqual(len(attempts), 2)
         for key, attempt in attempts.items():
             reference = key[len("attempt:"):].rsplit(":", 1)[0]
-            request = session.journal.records["request:" + reference]
+            request = session._journal.records["request:" + reference]
             lane = request["messages"][1]["content"]
             self.assertEqual(request["owner"]["submissionId"], "original")
             self.assert_observed(attempt, parks[lane].input_tokens)
@@ -383,7 +383,7 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         totals = session.usage(request_id="original")["totals"]
         self.assertEqual(totals["attempts"], 2)
         self.assertEqual(totals["tokens"]["input"]["observed"], 33)
-        settlements = [row for row in map(json.loads, session.journal.path.read_text().splitlines())
+        settlements = [row for row in map(json.loads, session._journal.path.read_text().splitlines())
                        if row["seq"] > before and sum(
                            change["id"] in attempts for change in row["changes"]) == 2]
         self.assertEqual(len(settlements), 1)
@@ -419,10 +419,10 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(parked.started.wait(), 1)
         await session.cancel()
         self.assertEqual(await submission.wait(), {"status": "cancelled"})
-        [summary_ref] = [key[len("request:"):] for key, value in session.journal.records.items()
+        [summary_ref] = [key[len("request:"):] for key, value in session._journal.records.items()
                          if key.startswith("request:") and value["purpose"] == "summary"]
-        first_attempt = session.journal.records[f"attempt:{summary_ref}:1"]
-        second_attempt = session.journal.records[f"attempt:{summary_ref}:2"]
+        first_attempt = session._journal.records[f"attempt:{summary_ref}:1"]
+        second_attempt = session._journal.records[f"attempt:{summary_ref}:2"]
         self.assertEqual(first_attempt["usage"], {"input": 5})
         self.assert_observed(second_attempt, 17)
         self.assertEqual(second_attempt["number"], 2)
@@ -456,11 +456,11 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         await session.cancel()
         self.assertEqual(await submission.wait(), {"status": "cancelled"})
         [(reference, request)] = [(key[len("request:"):], value)
-                                  for key, value in session.journal.records.items()
+                                  for key, value in session._journal.records.items()
                                   if key.startswith("request:") and value["purpose"] == "ask"]
         self.assertEqual(request["owner"]["conversationKey"], "conversation:main")
         self.assertEqual(request["owner"]["submissionId"], "original")
-        attempt = session.journal.records[f"attempt:{reference}:1"]
+        attempt = session._journal.records[f"attempt:{reference}:1"]
         self.assert_observed(attempt, 19)
         self.assertEqual(attempt["number"], 1)
         self.assertEqual(attempt["error"], {"code": "stop-unknown"})

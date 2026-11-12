@@ -45,8 +45,8 @@ class Investigation:
         self.conversation = conversation
         self._messages = messages
         self.end_parameters = configuration.end or tool_end.SPEC["parameters"]
-        self.end_validate = None
-        self.journal = session.journal
+        self._end_validate = None
+        self._journal = session._journal
         self.protocol = session.protocol
         self.channel = session.channel
         self.session_id = session.session_id
@@ -54,18 +54,18 @@ class Investigation:
         self.authorize = session.authorize
         self.resolve_credential = session.resolve_credential
         self._calls = session._calls
-        self.append = session.append
-        self.apply_batch = session.apply_batch
-        self.check = session.check
-        self.record_attempt = session.record_attempt
-        self.observe_attempt = session.observe_attempt
-        self.track_tool = session.track_tool
+        self._append = session._append
+        self._apply_batch = session._apply_batch
+        self._check = session._check
+        self._record_attempt = session._record_attempt
+        self._observe_attempt = session._observe_attempt
+        self._track_tool = session._track_tool
 
     def _history_context(self):
         """The current path's authorized projection of this conversation."""
         return self.session._history_context(self.record_key)
 
-    def history(self) -> list:
+    def _history(self) -> list:
         """The model history of this isolated conversation on the selected path."""
         return self._history_context().messages
 
@@ -111,16 +111,16 @@ def create(session, record, key, name, material, *, qualify) -> Investigation:
     ]
     carrier = Investigation(session, key, record_key, configuration, entry, provider,
                             tools, turn_id, conversation, [])
-    session.append(batch)
+    session._append(batch)
     session._investigations[record_key] = carrier
-    session.apply_batch(batch)
+    session._apply_batch(batch)
     return carrier
 
 
 def restore(session, key, record_key, conversation, configuration, entry, provider,
             tools) -> Investigation:
     """Rebuild one investigation carrier from its replayed conversation."""
-    messages = read_messages(session.journal.records, conversation)
+    messages = read_messages(session._journal.records, conversation)
     return Investigation(session, key, record_key, configuration, entry, provider,
                          tools, conversation["turnId"], conversation, messages)
 
@@ -163,7 +163,7 @@ def commit_candidate(session, carrier, candidate, extra) -> bool | None:
     record = session._inputs.get(request_id) or {}
     if (current.get("status") != "active" or live is None
             or live["status"] != "running" or session._closing
-            or session.input_settled(request_id)):
+            or session._input_settled(request_id)):
         return False
     if expired(record.get("deadlineAt")):
         raise ServiceError("deadline")
@@ -182,8 +182,8 @@ def commit_candidate(session, carrier, candidate, extra) -> bool | None:
     workflow = checkpoint.with_investigation(session._workflow, carrier.key, entry)
     batch = [*extra, {"id": "turn:" + carrier.turn_id, "value": turn},
              {"id": checkpoint.WORKFLOW_KEY, "value": workflow}]
-    session.append(batch)
-    session.apply_batch(batch)
+    session._append(batch)
+    session._apply_batch(batch)
     delegation.wait_graph.notify(session)
     return True
 
@@ -209,8 +209,8 @@ def _retain_extra(carrier, extra) -> None:
     messages = [change["value"] for change in extra
                 if change["id"].startswith(prefix)]
     append_messages(batch, conversation, messages)
-    carrier.append(batch)
-    carrier.apply_batch(batch)
+    carrier._append(batch)
+    carrier._apply_batch(batch)
 
 
 def _discard_pending(session, carrier) -> None:
@@ -219,8 +219,8 @@ def _discard_pending(session, carrier) -> None:
     delegation.message.discard_pending(session, batch, carrier)
     if not batch:
         return
-    session.append(batch)
-    session.apply_batch(batch)
+    session._append(batch)
+    session._apply_batch(batch)
 
 
 def remember_plain_text(carrier, result) -> None:
@@ -235,8 +235,8 @@ def remember_plain_text(carrier, result) -> None:
     append_messages(batch, carrier.conversation, [
         assistant,
         {"role": "user", "content": tool_end.FEEDBACK, "turnId": carrier.turn_id}])
-    carrier.append(batch)
-    carrier.apply_batch(batch)
+    carrier._append(batch)
+    carrier._apply_batch(batch)
 
 
 def _own_close_code(session, carrier) -> str | None:
@@ -279,11 +279,11 @@ async def drive(session, submission, record, carrier, revoke, *,
         receipt.close_late_result(
             carrier, carrier.turn_id, record["requestId"],
             _own_close_code(session, carrier)
-            or session.settled_code(record["requestId"]))
+            or session._settled_code(record["requestId"]))
         return False
 
     async def complete(output, extra):
-        if session.input_settled(record["requestId"]):
+        if session._input_settled(record["requestId"]):
             return discard_late()
         if not await delegation.wait_graph.ready_to_finish(
                 session, carrier, carrier.turn_id, record):
@@ -299,7 +299,7 @@ async def drive(session, submission, record, carrier, revoke, *,
         return False
 
     async def handle(result):
-        if session.input_settled(record["requestId"]) \
+        if session._input_settled(record["requestId"]) \
                 or _own_close_code(session, carrier) is not None:
             return discard_late()
         if not result.get("toolCalls"):
@@ -314,7 +314,7 @@ async def drive(session, submission, record, carrier, revoke, *,
         fail_or_block(session, submission, record, code, details)
 
     frozen = resume
-    while not session.input_settled(record["requestId"]):
+    while not session._input_settled(record["requestId"]):
         carrier.qualify()
         await delegation.observe.before_round(session, carrier, carrier.turn_id,
                                               record)

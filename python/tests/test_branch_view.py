@@ -30,12 +30,12 @@ class BranchViewTests(unittest.IsolatedAsyncioTestCase):
                 / (session.session_id + ".jsonl"))
 
     def read_only_view(self, session, actions):
-        before_seq = session.journal.seq
+        before_seq = session._journal.seq
         before_bytes = self.path(session).read_bytes()
         actions.clear()
         view = session.view()
         self.assertEqual(actions, ["read"])
-        self.assertEqual(session.journal.seq, before_seq)
+        self.assertEqual(session._journal.seq, before_seq)
         self.assertEqual(self.path(session).read_bytes(), before_bytes)
         return view
 
@@ -54,7 +54,7 @@ class BranchViewTests(unittest.IsolatedAsyncioTestCase):
                      if item["kind"] == "interactive-turn")
         fork = session.rewind(
             operation_id="fork-empty", point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))
+            expected_head=dict(session._journal.records["current"]))
         expected_branch = dict(fork["branch"])
 
         view = self.read_only_view(session, actions)
@@ -64,9 +64,9 @@ class BranchViewTests(unittest.IsolatedAsyncioTestCase):
             "head": expected_branch["head"],
         })
         self.assertFalse(view["active"])
-        empty_current = dict(session.journal.records["current"])
+        empty_current = dict(session._journal.records["current"])
         view["branch"]["head"] = "caller-change"
-        self.assertEqual(session.journal.records["current"], empty_current)
+        self.assertEqual(session._journal.records["current"], empty_current)
         self.assertEqual(await original.wait(), original_result)
 
         protocol.started = asyncio.Event()
@@ -76,7 +76,7 @@ class BranchViewTests(unittest.IsolatedAsyncioTestCase):
         queued = await session.submit(request_id="B2", content="queued B")
         view = self.read_only_view(session, actions)
         self.assertEqual(view["status"], "running")
-        self.assertEqual(view["branch"], session.journal.records["current"])
+        self.assertEqual(view["branch"], session._journal.records["current"])
         self.assertTrue(view["active"])
 
         self.assertEqual(await session.cancel(), {"status": "cancelled"})
@@ -85,7 +85,7 @@ class BranchViewTests(unittest.IsolatedAsyncioTestCase):
             "status": "discarded", "code": "cancelled"})
         view = self.read_only_view(session, actions)
         self.assertEqual(view["status"], "cancelled")
-        self.assertEqual(view["branch"], session.journal.records["current"])
+        self.assertEqual(view["branch"], session._journal.records["current"])
         self.assertFalse(view["active"])
         self.assertEqual(await original.wait(), original_result)
 
@@ -131,7 +131,7 @@ class BranchViewTests(unittest.IsolatedAsyncioTestCase):
         session = self.server.create_session(
             channel="flow", session_id=str(uuid4()), principal=PRINCIPAL)
         initial = self.read_only_view(session, actions)
-        initial_current = session.journal.records.get("current")
+        initial_current = session._journal.records.get("current")
         expected_initial_branch = (
             {"branchId": initial_current["branchId"],
              "head": initial_current["head"]}
@@ -145,7 +145,7 @@ class BranchViewTests(unittest.IsolatedAsyncioTestCase):
                      if item["kind"] == "workflow-checkpoint")
         fork = session.rewind(
             operation_id="fork-empty", point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))
+            expected_head=dict(session._journal.records["current"]))
         branch = dict(fork["branch"])
         empty = self.read_only_view(session, actions)
         self.assertEqual(empty["status"], "open")
@@ -171,14 +171,14 @@ class BranchViewTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(entered.wait(), 1)
         active = self.read_only_view(session, actions)
         self.assertEqual(active["status"], "accepted")
-        self.assertEqual(active["branch"], session.journal.records["current"])
+        self.assertEqual(active["branch"], session._journal.records["current"])
         self.assertTrue(active["active"])
         release.set()
         self.assertEqual(await continued.wait(), {
             "status": "completed", "output": "B done"})
         terminal = self.read_only_view(session, actions)
         self.assertEqual(terminal["status"], "completed")
-        self.assertEqual(terminal["branch"], session.journal.records["current"])
+        self.assertEqual(terminal["branch"], session._journal.records["current"])
         self.assertFalse(terminal["active"])
         self.assertEqual(await original.wait(), original_result)
         self.assertEqual(protocol.calls, 0)

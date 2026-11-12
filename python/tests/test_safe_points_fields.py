@@ -38,13 +38,13 @@ class SafePointFieldTests(unittest.IsolatedAsyncioTestCase):
         await submission.wait()
 
     def _seq(self, session, node_id) -> int:
-        return session.journal.records["node:" + node_id]["seq"]
+        return session._journal.records["node:" + node_id]["seq"]
 
     async def test_one_branch_stamps_each_node_seq_not_the_page_bound(self):
         session = self._create()
         await self._turn(session, "t1")
         await self._turn(session, "t2")
-        session.journal.append([{"id": "note:tail", "value": {"ok": True}}])
+        session._journal.append([{"id": "note:tail", "value": {"ok": True}}])
         page = session.safe_points()
         branch_id = page["branch"]["branchId"]
         self.assertGreaterEqual(len(page["items"]), 3)
@@ -92,7 +92,7 @@ class SafePointFieldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(new["commitSeq"], self._seq(session, new["nodeId"]))
         self.assertNotEqual(new["commitSeq"], fork_item["commitSeq"])
         self.assertGreater(
-            session.journal.records["branch:" + branch_b]["createdSeq"],
+            session._journal.records["branch:" + branch_b]["createdSeq"],
             fork_item["commitSeq"])
 
     async def test_later_pages_and_a_cold_open_keep_each_point(self):
@@ -127,7 +127,7 @@ class SafePointFieldTests(unittest.IsolatedAsyncioTestCase):
             operation_id="page-fork", point_id=full["items"][0]["pointId"],
             expected_head=dict(full["branch"]))
         await self._turn(session, "after-page")
-        self.assertGreater(session.journal.seq, first["untilCommit"])
+        self.assertGreater(session._journal.seq, first["untilCommit"])
         self.assertNotEqual(session.view()["branch"]["branchId"],
                             first["branch"]["branchId"])
         self.assertNotEqual(receipt["branch"]["branchId"],

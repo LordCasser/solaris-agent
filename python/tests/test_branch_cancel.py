@@ -54,7 +54,7 @@ class BranchCancelTests(unittest.IsolatedAsyncioTestCase):
             session = session_box.get("session")
             if access["action"] == "cancel" and session is not None and not reentered:
                 reentered.append(True)
-                current = dict(session.journal.records["current"])
+                current = dict(session._journal.records["current"])
                 point = next(item for item in session.safe_points()["items"]
                              if item["kind"] == "interactive-turn")
                 fork = session.rewind(
@@ -68,7 +68,7 @@ class BranchCancelTests(unittest.IsolatedAsyncioTestCase):
                 except StopIteration as completed:
                     nested_state["submission"] = completed.value
                 nested_state["branch_id"] = branch_b
-                nested_state["journal"] = (session.journal.seq,
+                nested_state["journal"] = (session._journal.seq,
                                             self.path(session).read_bytes())
             return True
 
@@ -81,33 +81,33 @@ class BranchCancelTests(unittest.IsolatedAsyncioTestCase):
         session_box["session"] = session
         original = await session.submit(request_id="A", content="branch A")
         original_result = await original.wait()
-        branch_a = session.journal.records["current"]["branchId"]
+        branch_a = session._journal.records["current"]["branchId"]
         for invalid in ("", False, 7):
-            before = (session.journal.seq, self.path(session).read_bytes(),
+            before = (session._journal.seq, self.path(session).read_bytes(),
                       len(authorize_calls))
             with self.assertRaises(ServiceError) as raised:
                 await session.cancel(branch_id=invalid)
             self.assertEqual(raised.exception.code, "invalid-branch-id")
-            self.assertEqual((session.journal.seq, self.path(session).read_bytes(),
+            self.assertEqual((session._journal.seq, self.path(session).read_bytes(),
                               len(authorize_calls)), before)
 
         with self.assertRaises(ServiceError) as raised:
             await session.cancel()
         self.assertEqual(raised.exception.code, "stale-branch")
         branch_b = nested_state["branch_id"]
-        self.assertEqual(session.journal.records["current"]["branchId"], branch_b)
-        self.assertEqual((session.journal.seq, self.path(session).read_bytes()),
+        self.assertEqual(session._journal.records["current"]["branchId"], branch_b)
+        self.assertEqual((session._journal.seq, self.path(session).read_bytes()),
                          nested_state["journal"])
-        self.assertEqual(session.journal.records["input:B"]["status"], "accepted")
-        self.assertEqual(session.journal.records["input:B"]["branchId"], branch_b)
+        self.assertEqual(session._journal.records["input:B"]["status"], "accepted")
+        self.assertEqual(session._journal.records["input:B"]["branchId"], branch_b)
         self.assertEqual([value for value in self.changes(session)
                           if value["id"] == "stop"], [])
 
-        before = (session.journal.seq, self.path(session).read_bytes())
+        before = (session._journal.seq, self.path(session).read_bytes())
         with self.assertRaises(ServiceError) as raised:
             await session.cancel(branch_id=branch_a)
         self.assertEqual(raised.exception.code, "stale-branch")
-        self.assertEqual((session.journal.seq, self.path(session).read_bytes()), before)
+        self.assertEqual((session._journal.seq, self.path(session).read_bytes()), before)
         self.assertEqual(await nested_state["submission"].wait(),
                          {"status": "completed", "output": "B answer"})
         self.assertEqual(await original.wait(), original_result)
@@ -121,20 +121,20 @@ class BranchCancelTests(unittest.IsolatedAsyncioTestCase):
             instructions=PARENT_MARKER, delegation=DELEGATION)
         session = self.create([channel], protocol).create_session(
             channel="chat", session_id=str(uuid4()), principal=PRINCIPAL)
-        branch_a = session.journal.records["current"]["branchId"]
+        branch_a = session._journal.records["current"]["branchId"]
         original = await session.submit(request_id="A", content="parent input")
         original_result = await original.wait()
-        main_turn = session.journal.records["input:A"]["turnId"]
-        child_record = next(value for key, value in session.journal.records.items()
+        main_turn = session._journal.records["input:A"]["turnId"]
+        child_record = next(value for key, value in session._journal.records.items()
                             if key.startswith("conversation:child:"))
         child_turn = child_record["turnId"]
         point = next(item for item in session.safe_points()["items"]
                      if item["kind"] == "interactive-turn")
         fork = session.rewind(
             operation_id="fork", point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))
+            expected_head=dict(session._journal.records["current"]))
         branch_b = fork["branch"]["branchId"]
-        before = (session.journal.seq, self.path(session).read_bytes())
+        before = (session._journal.seq, self.path(session).read_bytes())
 
         self.assertEqual(await session.cancel(turn_id=main_turn, branch_id=branch_a),
                          original_result)
@@ -144,8 +144,8 @@ class BranchCancelTests(unittest.IsolatedAsyncioTestCase):
                 await session.cancel(turn_id=target_turn,
                                      branch_id=target_branch)
             self.assertEqual(raised.exception.code, "nothing-to-cancel")
-        self.assertEqual((session.journal.seq, self.path(session).read_bytes()), before)
-        self.assertEqual(session.journal.records["current"]["branchId"], branch_b)
+        self.assertEqual((session._journal.seq, self.path(session).read_bytes()), before)
+        self.assertEqual(session._journal.records["current"]["branchId"], branch_b)
         self.assertEqual(await original.wait(), original_result)
 
     async def test_empty_workflow_branch_and_generation_loop_defaults(self):
@@ -172,13 +172,13 @@ class BranchCancelTests(unittest.IsolatedAsyncioTestCase):
         point = workflow.safe_points()["items"][0]
         fork = workflow.rewind(
             operation_id="empty", point_id=point["pointId"],
-            expected_head=dict(workflow.journal.records["current"]))
-        before = (workflow.journal.seq, self.path(workflow).read_bytes())
+            expected_head=dict(workflow._journal.records["current"]))
+        before = (workflow._journal.seq, self.path(workflow).read_bytes())
         with self.assertRaises(ServiceError) as raised:
             await workflow.cancel()
         self.assertEqual(raised.exception.code, "nothing-to-cancel")
-        self.assertEqual((workflow.journal.seq, self.path(workflow).read_bytes()), before)
-        self.assertEqual(workflow.journal.records["current"]["branchId"],
+        self.assertEqual((workflow._journal.seq, self.path(workflow).read_bytes()), before)
+        self.assertEqual(workflow._journal.records["current"]["branchId"],
                          fork["branch"]["branchId"])
         self.assertEqual(await ancestor.wait(),
                          {"status": "completed", "output": {"value": "ancestor"}})
@@ -188,22 +188,22 @@ class BranchCancelTests(unittest.IsolatedAsyncioTestCase):
         generated_submission = await generated.submit(
             request_id="G", content="generation")
         generated_result = await generated_submission.wait()
-        before = (generated.journal.seq, self.path(generated).read_bytes())
+        before = (generated._journal.seq, self.path(generated).read_bytes())
         with self.assertRaises(ServiceError) as raised:
             await generated.cancel(branch_id="branch")
         self.assertEqual(raised.exception.code, "unsupported-capability")
-        self.assertEqual((generated.journal.seq, self.path(generated).read_bytes()), before)
+        self.assertEqual((generated._journal.seq, self.path(generated).read_bytes()), before)
         self.assertEqual(await generated.cancel(), generated_result)
 
         scheduled = server.create_session(
             channel="tick", session_id=str(uuid4()), principal=PRINCIPAL)
         round_submission = await scheduled.submit(request_id="L", content="loop")
         round_result = await round_submission.wait()
-        before = (scheduled.journal.seq, self.path(scheduled).read_bytes())
+        before = (scheduled._journal.seq, self.path(scheduled).read_bytes())
         with self.assertRaises(ServiceError) as raised:
             await scheduled.cancel(branch_id="branch")
         self.assertEqual(raised.exception.code, "unsupported-capability")
-        self.assertEqual((scheduled.journal.seq, self.path(scheduled).read_bytes()), before)
+        self.assertEqual((scheduled._journal.seq, self.path(scheduled).read_bytes()), before)
         self.assertEqual(await scheduled.cancel(), round_result)
         self.assertEqual(scheduled.view()["loop"]["status"], "stopped")
 

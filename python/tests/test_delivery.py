@@ -96,7 +96,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _internal(carrier):
-        return [entry for entry in carrier.history()
+        return [entry for entry in carrier._history()
                 if INTERNAL in str(entry.get("content", ""))]
 
     @staticmethod
@@ -285,18 +285,18 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                     "turnId": turn}]
         self.assertTrue(inbox_module.claim(batch, carrier.conversation, marks,
                                            entries))
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
         # 只标记本次已核对的消息;期间到达的新消息留给下一次消费
         self.assertEqual([item["delivery"]
                           for item in self._records(session, "inbox:").values()],
                          ["consumed", "pending"])
-        self.assertEqual(carrier.history()[-1]["content"], "snapshot material")
+        self.assertEqual(carrier._history()[-1]["content"], "snapshot material")
         self.assertTrue(message.consume(session, carrier, turn))
         self.assertEqual([item["delivery"]
                           for item in self._records(session, "inbox:").values()],
                          ["consumed", "consumed"])
-        released = carrier.history()[-1]
+        released = carrier._history()[-1]
         self.assertIn(INTERNAL, released["content"])
         self.assertIn("second", released["content"])
         self.assertEqual(len(self._internal(carrier)), 1)

@@ -18,7 +18,7 @@ def artifacts_dir(session) -> Path:
     artifact directory lives next to `<sessionId>.jsonl` as
     `<sessionId>.artifacts/`.
     """
-    journal_path = Path(session.journal.path)
+    journal_path = Path(session._journal.path)
     return journal_path.parent / (journal_path.stem + ".artifacts")
 
 

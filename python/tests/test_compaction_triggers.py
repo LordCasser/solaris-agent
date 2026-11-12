@@ -118,7 +118,7 @@ class OverflowTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(adopted), 1)
         replacement = self._requests(session)["request:" + adopted[0]["replacement"]]
         self.assertTrue(replacement["compactionAttempted"])
-        failed = [value for key, value in session.journal.records.items()
+        failed = [value for key, value in session._journal.records.items()
                   if key.startswith("attempt:" + adopted[0]["replacement"])
                   and value["status"] == "failed"]
         self.assertEqual([item["error"]["code"] for item in failed],
@@ -252,7 +252,7 @@ class SummaryCeilingTests(unittest.TestCase):
                 conversation="conversation:child:current:probe")
         carrier = SimpleNamespace(
             session=SimpleNamespace(_turns={"current": records["turn:current"]}),
-            journal=SimpleNamespace(records=records),
+            _journal=SimpleNamespace(records=records),
             channel=SimpleNamespace(limits={"maxModelCalls": 2}),
             record_key=key, turn_id="current", conversation={"key": key})
         # The answer, the summary and the ask are one conversation's spend;

@@ -80,7 +80,7 @@ class _Watch:
         self._ended = False
         self._error = None
         self._last_delivered_seq = None
-        self._origin_commit = session.journal.seq
+        self._origin_commit = session._journal.seq
         session._watchers.add(self)
 
     def __aiter__(self):
@@ -276,7 +276,7 @@ class _ActivityWatch(_Watch):
                 notice = self._queue.popleft()
                 # Restore the complete physical owner before the selected path.
                 # No full records are kept in pending notifications.
-                physical = self._session.journal.snapshot(until_seq=notice.seq)
+                physical = self._session._journal.snapshot(until_seq=notice.seq)
                 owner = _metadata_owner(physical)
                 view = history.snapshot(self._session, self._branch_id,
                                         until_commit=notice.seq)
@@ -330,7 +330,7 @@ class _ActivityWatch(_Watch):
     def _deliver_delta(self, event) -> dict:
         """Authorize one preview chunk against its own fixed snapshot."""
         session = self._session
-        physical = session.journal.snapshot(until_seq=event.commit_seq)
+        physical = session._journal.snapshot(until_seq=event.commit_seq)
         owner = _metadata_owner(physical)
         material = _InputMaterial(session, owner, physical, self)
         self._qualify(owner)
@@ -454,9 +454,9 @@ class _InputWatch(_Watch):
         try:
             # Registration fixes the physical boundary and the actual drivers
             # without a host callback; the first delivery reports the input.
-            seq = session.journal.seq
+            seq = session._journal.seq
             self._origin_commit = seq
-            physical = session.journal.snapshot(until_seq=seq)
+            physical = session._journal.snapshot(until_seq=seq)
             self._owner = _metadata_owner(physical)
             del physical
             self._publish(_InputNotice(seq, (), inputs.driving_runtime(session)))
@@ -471,7 +471,7 @@ class _InputWatch(_Watch):
 
     def _accepts_delta(self, event) -> bool:
         """Only interactive inputs actually included in that main turn."""
-        record = self._session.journal.records.get("input:" + self._request_id)
+        record = self._session._journal.records.get("input:" + self._request_id)
         return (self._interactive and event.main_answer
                 and isinstance(record, dict)
                 and record.get("turnId") == event.turn_id)
@@ -512,7 +512,7 @@ class _InputWatch(_Watch):
     def _prepare(self, notice) -> None:
         """Re-prepare the original input at this notice's complete snapshot."""
         session = self._session
-        physical = session.journal.snapshot(until_seq=notice.seq)
+        physical = session._journal.snapshot(until_seq=notice.seq)
         owner = _metadata_owner(physical)
         material = _InputMaterial(session, owner, physical, self)
         captured, view, producers, error = None, None, [], None
@@ -653,20 +653,20 @@ class _InputWatch(_Watch):
             return None
         reference, number, blocks = found
         session = self._session
-        physical = session.journal.snapshot()
+        physical = session._journal.snapshot()
         owner = _metadata_owner(physical)
         material = _InputMaterial(session, owner, physical, self)
         self._qualify_read(owner)
         self._retain_material(sum(len(block["text"].encode("utf-8"))
                                   for block in blocks))
-        _authorize_preview(session, reference, session.journal.seq,
+        _authorize_preview(session, reference, session._journal.seq,
                            physical, owner, material)
         return clone(blocks)
 
     def _deliver_input_delta(self, event) -> dict:
         """One main-turn preview chunk for this actually included input."""
         session = self._session
-        physical = session.journal.snapshot(until_seq=event.commit_seq)
+        physical = session._journal.snapshot(until_seq=event.commit_seq)
         owner = _metadata_owner(physical)
         material = _InputMaterial(session, owner, physical, self)
         self._qualify_read(owner)
@@ -725,7 +725,7 @@ def _turn_preview(session, turn_id):
     """
     if not isinstance(turn_id, str):
         return None
-    records = session.journal.records
+    records = session._journal.records
     for (reference, number), observed in session._attempt_observations.items():
         if observed.discarded or not observed.preview:
             continue
@@ -766,14 +766,14 @@ def notify_preview(session, reference, number) -> None:
         observed = session._attempt_observations.get((reference, number))
         if observed is None or observed.discarded or observed.last_delta is None:
             return
-        records = session.journal.records
+        records = session._journal.records
         requests = snapshot.requests(records)
         request = requests.get(reference)
         if request is None:
             return
         owner = snapshot.owner(requests, request)
         cid = snapshot.conversation_id(snapshot.conversations(records), owner)
-        event = _Delta(session.journal.seq, session.session_id, cid,
+        event = _Delta(session._journal.seq, session.session_id, cid,
                        owner["turnId"],
                        request.get("purpose") == "answer"
                        and owner["conversationKey"] == RECORD_KEY,
@@ -808,7 +808,7 @@ def notify(session, seq, batch) -> None:
         # Journal has published the new canonical pending/terminal identities;
         # mirrors and new driver handles are still the original caller's job.
         notice = _Notice(seq, tuple(change["id"] for change in batch),
-                         activity._runtime(session, session.journal.records))
+                         activity._runtime(session, session._journal.records))
     except Exception:
         for observer in observers:
             observer._finish(ServiceError("observation-failed", 503))

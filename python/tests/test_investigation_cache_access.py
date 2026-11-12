@@ -46,7 +46,7 @@ class InvestigationCacheAccessTests(unittest.IsolatedAsyncioTestCase):
                      if item["kind"] == "workflow-checkpoint")
         return session.rewind(
             operation_id="fork", point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))["branch"]
+            expected_head=dict(session._journal.records["current"]))["branch"]
 
     async def test_cached_candidate_delivery_rechecks_original_resource_access(self):
         for decision_value, expected in (
@@ -109,10 +109,10 @@ class InvestigationCacheAccessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(protocol.calls, 2)
 
                 investigation = session._workflow["investigations"]["cached"]
-                conversation = session.journal.records[
+                conversation = session._journal.records[
                     investigation["conversationKey"]]
                 producer = next(
-                    value for key, value in session.journal.records.items()
+                    value for key, value in session._journal.records.items()
                     if (key.startswith("call:")
                             and value.get("turnId") == conversation["turnId"]
                             and value.get("name") == "fetch"))

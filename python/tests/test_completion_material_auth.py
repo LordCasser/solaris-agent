@@ -148,7 +148,7 @@ class CompletionMaterialAuthTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _internal(carrier):
-        return [entry for entry in carrier.history()
+        return [entry for entry in carrier._history()
                 if INTERNAL in str(entry.get("content", ""))]
 
     @staticmethod
@@ -400,7 +400,7 @@ class CompletionMaterialAuthTests(unittest.IsolatedAsyncioTestCase):
             found = original(session_, carrier_, turn_id)
             stopped = stop_session._commit_stop(session_, record,
                                                 "current-turn", "discard")
-            submission.finish(session_.result_view(stopped))
+            submission._finish(session_._result_view(stopped))
             return found
 
         with mock.patch.object(message, "completion_pending",

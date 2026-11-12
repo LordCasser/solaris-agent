@@ -165,7 +165,7 @@ class SteerTerminalTests(unittest.IsolatedAsyncioTestCase):
                          {"status": "blocked",
                           "code": "authorization-unavailable"})
         steer = await session.submit(request_id="steer", content="focus", mode="steer")
-        turn_id = session.journal.records["input:owner"]["turnId"]
+        turn_id = session._journal.records["input:owner"]["turnId"]
         before = self.snapshot(session)
         # 阻断期间不派发:execute 不可确认时 recover 也不续行,一个字节不写。
         with self.assertRaises(ServiceError) as raised:
@@ -180,9 +180,9 @@ class SteerTerminalTests(unittest.IsolatedAsyncioTestCase):
                          {"status": "completed", "output": "next"})
         self.assertEqual(await asyncio.wait_for(steer.wait(), 1),
                          {"status": "completed", "output": "next"})
-        self.assertEqual(session.journal.records["input:owner"]["turnId"],
+        self.assertEqual(session._journal.records["input:owner"]["turnId"],
                          turn_id)
-        self.assertEqual(session.journal.records["input:steer"]["turnId"],
+        self.assertEqual(session._journal.records["input:steer"]["turnId"],
                          turn_id)
         self.assertEqual(list(session._turns), [turn_id])
         self.assertEqual(session._turns[turn_id]["status"], "completed")
@@ -284,7 +284,7 @@ class SteerTerminalTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await submission.wait(), {"status": "cancelled"})
         self.assertEqual(await asyncio.wait_for(pending.wait(), 1),
                          {"status": "completed", "output": "next"})
-        self.assertEqual(session.journal.records["stop"]["requestId"], "owner")
+        self.assertEqual(session._journal.records["stop"]["requestId"], "owner")
         self.assertEqual(session._inputs["claimed"]["delivery"], "claimed")
         self.assertEqual(len(session._turns), 2)
         self.assertIsNone(claimed._task)

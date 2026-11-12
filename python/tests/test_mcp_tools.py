@@ -410,7 +410,7 @@ class McpExecutionFactPathTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool_messages[0]["content"], "hello world")
         self.assertFalse(tool_messages[0]["isError"])
         # evidence was saved and paired: the committed call record succeeded
-        changes = session.journal.records
+        changes = session._journal.records
         call = next(record for key, record in changes.items()
                     if key.startswith("call:") and record["name"] == "mcp_greet")
         self.assertEqual(call["status"], "succeeded")
@@ -428,7 +428,7 @@ class McpExecutionFactPathTests(unittest.IsolatedAsyncioTestCase):
         session, protocol, outcome = await self._run(mcp_server, authorize=authorize)
         self.assertEqual(outcome, {"status": "failed", "code": "forbidden"})
         self.assertEqual(mcp_server.calls, [])
-        call = next(record for key, record in session.journal.records.items()
+        call = next(record for key, record in session._journal.records.items()
                     if key.startswith("call:") and record["name"] == "mcp_greet")
         self.assertEqual((call["status"], call["error"]["code"]),
                          ("not-executed", "forbidden"))
@@ -437,7 +437,7 @@ class McpExecutionFactPathTests(unittest.IsolatedAsyncioTestCase):
         mcp_server = McpServer()
         mcp_server.call_result = lambda name, args: "error:boom"
         session, _protocol, outcome = await self._run(mcp_server, suffix="err")
-        call = next(record for key, record in session.journal.records.items()
+        call = next(record for key, record in session._journal.records.items()
                     if key.startswith("call:") and record["name"] == "mcp_greet")
         self.assertEqual((call["status"], call["error"]["code"]),
                          ("failed", "tool-failed"))
@@ -446,7 +446,7 @@ class McpExecutionFactPathTests(unittest.IsolatedAsyncioTestCase):
         mcp_server2 = McpServer()
         mcp_server2.call_result = lambda name, args: "image:png"
         session, _protocol, outcome = await self._run(mcp_server2, suffix="image")
-        call = next(record for key, record in session.journal.records.items()
+        call = next(record for key, record in session._journal.records.items()
                     if key.startswith("call:") and record["name"] == "mcp_greet")
         self.assertEqual((call["status"], call["error"]["code"]),
                          ("failed", "invalid-tool-result"))
@@ -526,7 +526,7 @@ class McpRefreshTests(unittest.IsolatedAsyncioTestCase):
                                           content="q")
         outcome = await submission.wait()
         self.assertEqual(outcome["status"], "completed")
-        call = next(record for key, record in session.journal.records.items()
+        call = next(record for key, record in session._journal.records.items()
                     if key.startswith("call:") and record["name"] == "mcp_farewell")
         self.assertEqual((call["status"], call["error"]["code"]),
                          ("not-executed", "tool-not-allowed"))
@@ -606,7 +606,7 @@ class McpRefreshTests(unittest.IsolatedAsyncioTestCase):
         # the face did not auto-change; the failure is expressed by execution
         face = [tool.name for tool in self.server._bindings["chat"][3]]
         self.assertEqual(sorted(face), ["mcp_farewell", "mcp_greet"])
-        call = next(record for key, record in session.journal.records.items()
+        call = next(record for key, record in session._journal.records.items()
                     if key.startswith("call:") and record["name"] == "mcp_greet")
         self.assertEqual((call["status"], call["error"]["code"]),
                          ("failed", "tool-failed"))
@@ -647,7 +647,7 @@ class McpRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(old._task.done())
         outcome = await submission.wait()
         self.assertEqual(outcome["status"], "completed")
-        call = next(record for key, record in session.journal.records.items()
+        call = next(record for key, record in session._journal.records.items()
                     if key.startswith("call:") and record["name"] == "mcp_greet")
         self.assertEqual(call["status"], "succeeded")
         self.assertEqual(call["evidence"]["value"], "hello world")
@@ -759,7 +759,7 @@ class McpFrozenRequestTests(unittest.IsolatedAsyncioTestCase):
         # the driving turn executed under the schema it froze with
         self.assertEqual(self.mcp_server.calls, [("greet", {"word": "one"})])
         def owned_requests(request_id):
-            return [record for key, record in session.journal.records.items()
+            return [record for key, record in session._journal.records.items()
                     if key.startswith("request:")
                     and record["owner"]["submissionId"] == request_id]
         r1_requests = owned_requests("r1")

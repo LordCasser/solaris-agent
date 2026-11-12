@@ -196,7 +196,7 @@ class GenerationAttributionTests(SessionCase):
         submission = await session.submit(request_id="r1", content="hi")
         self.assertEqual(await submission.wait(),
                          {"status": "completed", "output": {"text": "ANSWER"}})
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         [request] = requests_of(records).values()
         # generation 输入没有 turn 也没有 conversation:owner 只记录业务输入
         self.assertEqual(attribution_of(request),
@@ -227,7 +227,7 @@ class InteractiveAttributionTests(SessionCase):
         session = self._create(self.server, "chat")
         submission = await session.submit(request_id="r1", content="hi")
         await submission.wait()
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         [request] = requests_of(records).values()
         turn_id = records["input:r1"]["turnId"]
         self.assertEqual(attribution_of(request),
@@ -250,7 +250,7 @@ class InteractiveAttributionTests(SessionCase):
         session = self._create(self.server, "chat")
         await (await session.submit(request_id="r1", content="one")).wait()
         await (await session.submit(request_id="r2", content="two")).wait()
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         first = answer_usage(records, request_id="r1")
         second = answer_usage(records, request_id="r2")
         self.assertEqual((first["totals"]["attempts"],
@@ -288,7 +288,7 @@ class WorkflowAttributionTests(SessionCase):
         session = self._create(self.server, "flow")
         submission = await session.submit(request_id="r1", content="go")
         self.assertEqual((await submission.wait())["status"], "completed")
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         requests = requests_of(records)
         direct = next(record for record in requests.values()
                       if "conversationKey" not in record["owner"])
@@ -345,7 +345,7 @@ class LoopAttributionTests(SessionCase):
         session = self._create(self.server, "tick")
         submission = await session.submit(request_id="r1", content="go")
         self.assertEqual((await submission.wait())["status"], "completed")
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         [request] = requests_of(records).values()
         self.assertEqual(attribution_of(request),
                          ("loop-round", "answer", {"submissionId": "r1"}))
@@ -378,7 +378,7 @@ class DelegationAttributionTests(SessionCase):
         session = self._create(self.server, "chat")
         await (await session.submit(request_id="r1", content="go")).wait()
         await (await session.submit(request_id="r2", content="again")).wait()
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         child_key = next(key for key in records
                          if key.startswith("conversation:child:"))
         child_conversation = records[child_key]
@@ -444,7 +444,7 @@ class DelegationAttributionTests(SessionCase):
         self.server = self._assemble(channel, protocol)
         session = self._create(self.server, "chat")
         await (await session.submit(request_id="r1", content="go")).wait()
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         requests = requests_of(records)
         ask = next(record for record in requests.values()
                    if any(message.get("content") == "status?"

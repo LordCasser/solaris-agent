@@ -10,8 +10,8 @@ def read(session, request_ref) -> dict:
     if not isinstance(request_ref, str) or not request_ref:
         raise ServiceError("invalid-context-scope", 400)
     _metadata_open(session)
-    commit_seq = session.journal.seq
-    records = session.journal.snapshot(until_seq=commit_seq)
+    commit_seq = session._journal.seq
+    records = session._journal.snapshot(until_seq=commit_seq)
     owner = _metadata_owner(records)
     _authorize_metadata_read(session, owner)
     result = context_budget(records, commit_seq, request_ref)

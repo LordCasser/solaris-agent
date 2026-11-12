@@ -48,7 +48,7 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 / (session.session_id + ".jsonl"))
 
     async def rejected(self, session, protocol, code, status, **input_):
-        before = (session.journal.seq, self.path(session).read_bytes(),
+        before = (session._journal.seq, self.path(session).read_bytes(),
                   tuple(session._inputs), tuple(session._submissions),
                   session._active, protocol.calls)
         with self.assertRaises(ServiceError) as raised:
@@ -56,7 +56,7 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((raised.exception.code, raised.exception.status),
                          (code, status))
         self.assertEqual(
-            (session.journal.seq, self.path(session).read_bytes(),
+            (session._journal.seq, self.path(session).read_bytes(),
              tuple(session._inputs), tuple(session._submissions),
              session._active, protocol.calls), before)
 
@@ -66,14 +66,14 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(
             protocol, authorize=lambda access: (
                 read[0] if access["action"] == "read" else True))
-        branch_a = session.journal.records["current"]["branchId"]
+        branch_a = session._journal.records["current"]["branchId"]
         original = await session.submit(request_id="A1", content="A input")
         result = await original.wait()
         self.assertEqual(result, {"status": "completed", "output": "A result"})
         point = session.safe_points()["items"][-1]
         fork = session.rewind(
             operation_id="fork", point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))
+            expected_head=dict(session._journal.records["current"]))
         branch_b = fork["branch"]["branchId"]
         self.assertNotEqual(branch_a, branch_b)
         await self.rejected(
@@ -136,7 +136,7 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 "ask": {"model": "prov/text", "instructions": "Ask."}}},
             initial=initial, advance=advance)
         session = self.create(FakeProtocol(), channels=[channel], channel="flow")
-        nodes_before = {key for key in session.journal.records
+        nodes_before = {key for key in session._journal.records
                         if key.startswith("node:")}
 
         try:
@@ -154,10 +154,10 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(session._submissions["inner"], inner)
         self.assertEqual(set(session._submissions), {"inner"})
         self.assertEqual(set(session._inputs), {"inner"})
-        self.assertEqual(session.journal.records["input:inner"]["content"],
+        self.assertEqual(session._journal.records["input:inner"]["content"],
                          "nested")
-        self.assertNotIn("input:outer", session.journal.records)
-        nodes_after = {key for key in session.journal.records
+        self.assertNotIn("input:outer", session._journal.records)
+        nodes_after = {key for key in session._journal.records
                        if key.startswith("node:")}
         self.assertEqual(len(nodes_after - nodes_before), 1)
 
@@ -170,13 +170,13 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
         protocol = GatedProtocol(["A result", "B result", "queued result"])
         protocol.release.set()
         session = self.create(protocol)
-        branch_a = session.journal.records["current"]["branchId"]
+        branch_a = session._journal.records["current"]["branchId"]
         original = await session.submit(request_id="A1", content="A input")
         original_result = await original.wait()
         point = session.safe_points()["items"][-1]
         fork = session.rewind(
             operation_id="fork", point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))
+            expected_head=dict(session._journal.records["current"]))
         branch_b = fork["branch"]["branchId"]
         protocol.release.clear()
         protocol.started.clear()
@@ -185,11 +185,11 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(protocol.started.wait(), 1)
         queued = await session.submit(
             request_id="B2", content="queued input", branch_id=branch_b)
-        self.assertEqual(session.journal.records["input:B1"]["branchId"],
+        self.assertEqual(session._journal.records["input:B1"]["branchId"],
                          branch_b)
-        self.assertEqual(session.journal.records["input:B2"]["branchId"],
+        self.assertEqual(session._journal.records["input:B2"]["branchId"],
                          branch_b)
-        self.assertEqual(session.journal.records["input:B2"]["status"], "queued")
+        self.assertEqual(session._journal.records["input:B2"]["status"], "queued")
         protocol.release.set()
         self.assertEqual(await active.wait(),
                          {"status": "completed", "output": "B result"})
@@ -203,7 +203,7 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
                          ["queued", "accepted"])
         self.assertTrue(all(value["branchId"] == branch_b
                             for value in queued_versions))
-        self.assertEqual(session.journal.records["input:A1"]["branchId"],
+        self.assertEqual(session._journal.records["input:A1"]["branchId"],
                          branch_a)
         self.assertTrue(all("branchId" not in change["value"]
                             for change in changes
@@ -212,16 +212,16 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.server = None
         cold_protocol = FakeProtocol()
         restored = self.create(cold_protocol, session_id=session.session_id)
-        before = (restored.journal.seq, self.path(restored).read_bytes())
+        before = (restored._journal.seq, self.path(restored).read_bytes())
         cold_original = restored._submissions["A1"]
         for branch_id in (branch_a, branch_b, [], ""):
             retry = await restored.submit(
                 request_id="A1", content=None, branch_id=branch_id)
             self.assertIs(retry, cold_original)
             self.assertEqual(await retry.wait(), original_result)
-        self.assertEqual(restored.journal.records["input:A1"]["branchId"],
+        self.assertEqual(restored._journal.records["input:A1"]["branchId"],
                          branch_a)
-        self.assertEqual((restored.journal.seq,
+        self.assertEqual((restored._journal.seq,
                           self.path(restored).read_bytes()), before)
         self.assertEqual(cold_protocol.calls, 0)
 
@@ -245,7 +245,7 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
             time_util.use_clock(clock)
             for index, explicit in enumerate((False, True)):
                 with self.subTest(explicit=explicit):
-                    current = dict(session.journal.records["current"])
+                    current = dict(session._journal.records["current"])
                     target = current["branchId"]
                     point = session.safe_points(branch=target)["items"][0]
                     path = self.path(session)
@@ -257,9 +257,9 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
                             point_id=point["pointId"],
                             expected_head=current)
                         after_rewind.append((
-                            session.journal.seq, path.read_bytes(),
-                            dict(session.journal.records["current"]),
-                            {key for key in session.journal.records
+                            session._journal.seq, path.read_bytes(),
+                            dict(session._journal.records["current"]),
+                            {key for key in session._journal.records
                              if key.startswith("node:")}))
 
                     clock.callback = rewind_during_now
@@ -276,9 +276,9 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
                     self.assertEqual(len(after_rewind), 1)
                     self.assertEqual(
-                        (session.journal.seq, path.read_bytes(),
-                         dict(session.journal.records["current"]),
-                         {key for key in session.journal.records
+                        (session._journal.seq, path.read_bytes(),
+                         dict(session._journal.records["current"]),
+                         {key for key in session._journal.records
                           if key.startswith("node:")}),
                         after_rewind[0])
                     self.assertEqual(session._inputs, {})
@@ -314,14 +314,14 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
         ]
         protocol = FakeProtocol()
         session = self.create(protocol, channels=channels, channel="flow")
-        branch_a = session.journal.records["current"]["branchId"]
+        branch_a = session._journal.records["current"]["branchId"]
         original = await session.submit(
             request_id="A1", content="initial input", branch_id=branch_a)
         result = await original.wait()
         self.assertEqual(result,
                          {"status": "completed", "output": {"done": True}})
         self.assertEqual(parsed, ["initial input"])
-        self.assertEqual(session.journal.records["input:A1"]["branchId"],
+        self.assertEqual(session._journal.records["input:A1"]["branchId"],
                          branch_a)
         await self.rejected(
             session, protocol, "input-limit", 409, request_id="root-second",
@@ -329,7 +329,7 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
         point = session.safe_points()["items"][0]
         fork = session.rewind(
             operation_id="fork", point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))
+            expected_head=dict(session._journal.records["current"]))
         for options in ({}, {"branch_id": fork["branch"]["branchId"]}):
             await self.rejected(
                 session, protocol, "invalid-input", 400,
@@ -351,8 +351,8 @@ class BranchAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 first = await other.submit(request_id="first", content="input")
                 first_result = await first.wait()
                 self.assertEqual(first_result["status"], "completed")
-                self.assertNotIn("branchId", other.journal.records["input:first"])
-                self.assertNotIn("current", other.journal.records)
+                self.assertNotIn("branchId", other._journal.records["input:first"])
+                self.assertNotIn("current", other._journal.records)
                 before = self.path(other).read_bytes()
                 retry = await other.submit(
                     request_id="first", content=None, branch_id=[])

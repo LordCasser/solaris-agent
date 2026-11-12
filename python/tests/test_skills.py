@@ -103,7 +103,7 @@ class SkillTests(unittest.IsolatedAsyncioTestCase):
         return self.protocol.requests[-1]["payload"]
 
     def _frozen(self, session):
-        return next(record for record in session.journal.records.values()
+        return next(record for record in session._journal.records.values()
                     if isinstance(record, dict)
                     and record.get("purpose") == "answer")
 

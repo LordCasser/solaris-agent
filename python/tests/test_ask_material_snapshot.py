@@ -102,7 +102,7 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
                                    request["messages"][:-2],
                                    source["conversationId"])
         self.assertEqual(selected, context.original)
-        born, original = session.journal.versions(key)[0]
+        born, original = session._journal.versions(key)[0]
         self.assertGreater(born, view.until_commit)
         self.assertEqual(original, request)
         self.assertNotIn("tools", request)
@@ -119,7 +119,7 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
                     self.channel(kind), protocol,
                     authorize=lambda access: reads.append(copy.deepcopy(access)) or True)
                 prepare, append, build = (session._history_context,
-                                           session.append, message.build_request)
+                                           session._append, message.build_request)
 
                 def context(*args, **kwargs):
                     result = prepare(*args, **kwargs)
@@ -136,7 +136,7 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
                         value = change["value"]
                         if (change["id"].startswith("request:")
                                 and value.get("purpose") == "ask"
-                                and change["id"] not in session.journal.records):
+                                and change["id"] not in session._journal.records):
                             self.assertEqual(
                                 (len(reads), len(self.credentials), protocol.calls),
                                 staged[-1])
@@ -148,21 +148,21 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 credentials = len(self.credentials)
                 with mock.patch.object(session, "_history_context", side_effect=context), \
                         mock.patch.object(message, "build_request", side_effect=freeze), \
-                        mock.patch.object(session, "append", side_effect=persist):
+                        mock.patch.object(session, "_append", side_effect=persist):
                     submission = await session.submit(request_id="first", content="go")
                     await asyncio.wait_for(protocol.started.wait(), 2)
                     [(key, request)] = [(key, copy.deepcopy(request))
                                         for key, request in self.requests(session).items()
                                         if request["purpose"] == "ask"]
                     self.assert_source(session, key, request, contexts[-1])
-                    [call] = [call for value in session.journal.records.values()
+                    [call] = [call for value in session._journal.records.values()
                               if value.get("role") == "assistant"
                               for call in value.get("toolCalls", ())
                               if call["name"] == "conversation_message"]
-                    self.assertNotIn("call:" + call["callRef"], session.journal.records)
+                    self.assertNotIn("call:" + call["callRef"], session._journal.records)
                     self.assertFalse(any(value.get("role") == "tool"
                                          and value.get("callRef") == call["callRef"]
-                                         for value in session.journal.records.values()))
+                                         for value in session._journal.records.values()))
                     self.assertNotIn(key, contexts[-1].snapshot.records)
                     self.assertEqual(request["owner"]["submissionId"], "first")
                     self.assertEqual(request["origin"],
@@ -178,7 +178,7 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(staged), 1)
                 self.assertEqual(protocol.calls, 6)
                 self.assertEqual(len(self.credentials) - credentials, 6)
-                revised = session.journal.records[key]
+                revised = session._journal.records[key]
                 self.assertEqual({name: value for name, value in revised.items()
                                   if name != "result"}, request)
                 self.assert_wire(protocol, self.requests(session))
@@ -187,7 +187,7 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
         protocol = self.protocol("interactive")
         session = self.create(self.channel("interactive"), protocol)
         prepare, resolve, append = (session._history_context,
-                                    message.state.require_same_tree, session.append)
+                                    message.state.require_same_tree, session._append)
         targets, contexts, mirrors, armed = [], [], [], []
 
         def locate(*args, **kwargs):
@@ -209,8 +209,8 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 batch = []
                 append_messages(batch, carrier.conversation, [
                     {"role": "user", "content": "later material must not slide in"}])
-                session.append(batch)
-                session.apply_batch(batch)
+                session._append(batch)
+                session._apply_batch(batch)
                 mirrors.append((carrier, carrier.conversation))
                 # Deliberate local mirror faults, never published lifecycles.
                 # The saved target entry and carrier are not source authority.
@@ -235,7 +235,7 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
         session.authorize = authorize
         with mock.patch.object(message.state, "require_same_tree", side_effect=locate), \
                 mock.patch.object(session, "_history_context", side_effect=context), \
-                mock.patch.object(session, "append", side_effect=persist):
+                mock.patch.object(session, "_append", side_effect=persist):
             submission = await session.submit(request_id="first", content="go")
             await asyncio.wait_for(protocol.started.wait(), 2)
             [(key, request)] = [(key, copy.deepcopy(request))
@@ -261,21 +261,21 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
                              if request["purpose"] == "ask"]
         source = original["historySource"]
         old_root = original["owner"]["conversationKey"]
-        old_cid = session.journal.records[old_root]["conversationId"]
+        old_cid = session._journal.records[old_root]["conversationId"]
         await self.servers[-1].close()
-        before = session.journal.path.read_bytes()
+        before = session._journal.path.read_bytes()
         cold_protocol = ScriptProtocol([tool_result(("end", '{"answer":"resumed"}'))])
         restored = self.create(self.channel("workflow", "2"), cold_protocol,
                                directory=directory, session_id=session.session_id)
-        self.assertEqual(restored.journal.records[key], original)
-        self.assertEqual(restored.journal.path.read_bytes(), before)
+        self.assertEqual(restored._journal.records[key], original)
+        self.assertEqual(restored._journal.path.read_bytes(), before)
         self.assertEqual(cold_protocol.calls, 0)
         self.assertTrue(restored.recover())
         resumed = await restored.submit(request_id="first", content="ignored")
         self.assertEqual((await asyncio.wait_for(resumed.wait(), 2))["status"], "completed")
-        self.assertEqual(restored.journal.records[key], original)
-        self.assertEqual(len(restored.journal.versions(key)), 1)
-        self.assertNotEqual(restored.journal.records[old_root]["conversationId"], old_cid)
+        self.assertEqual(restored._journal.records[key], original)
+        self.assertEqual(len(restored._journal.versions(key)), 1)
+        self.assertNotEqual(restored._journal.records[old_root]["conversationId"], old_cid)
         view = history.snapshot(restored, branch_id=source["branchId"],
                                 head=source["head"], until_commit=source["untilCommit"])
         self.assertEqual(view.records[source["conversationKey"]]["conversationId"],
@@ -295,7 +295,7 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
         original = copy.deepcopy(request)
         committed_messages = {
             name: copy.deepcopy(value)
-            for name, value in session.journal.records.items()
+            for name, value in session._journal.records.items()
             if value.get("role") is not None}
         # This predates both historySource and nested responseRef; retain the
         # complete old message bodies, blocks, identities and tool pairing.
@@ -317,17 +317,17 @@ class AskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
             {name: value for name, value in original.items()
              if name not in ("historySource", "messages")})
         self.assertEqual(request, original)
-        self.assertEqual({name: session.journal.records[name]
+        self.assertEqual({name: session._journal.records[name]
                           for name in committed_messages}, committed_messages)
-        session.append([{"id": key, "value": legacy}])
+        session._append([{"id": key, "value": legacy}])
         await self.servers[-1].close()
-        before = session.journal.path.read_bytes()
+        before = session._journal.path.read_bytes()
         cold_protocol = ScriptProtocol([])
         restored = self.create(self.channel("interactive", "2"), cold_protocol,
                                directory=directory, session_id=session.session_id)
-        self.assertEqual(restored.journal.records[key], legacy)
-        self.assertNotIn("historySource", restored.journal.records[key])
-        self.assertEqual(restored.journal.path.read_bytes(), before)
+        self.assertEqual(restored._journal.records[key], legacy)
+        self.assertNotIn("historySource", restored._journal.records[key])
+        self.assertEqual(restored._journal.path.read_bytes(), before)
         self.assertEqual(cold_protocol.calls, 0)
 
 
@@ -357,7 +357,7 @@ class RollingAskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(history, "context", side_effect=context):
             await rolling.AskCompactionSourcesTests.rolling(self, kind)
         session = self.latest_session
-        [(key, request)] = [(key, value) for key, value in session.journal.records.items()
+        [(key, request)] = [(key, value) for key, value in session._journal.records.items()
                             if key.startswith("request:") and value.get("purpose") == "ask"]
         source = request["historySource"]
         [context] = [context for context in contexts
@@ -370,7 +370,7 @@ class RollingAskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
             "conversationId": context.snapshot.records[source["conversationKey"]]
                               ["conversationId"]})
         self.assertEqual(source["untilCommit"], request["historyUntilCommit"])
-        self.assertEqual(session.journal.versions(key)[0][1]["historySource"], source)
+        self.assertEqual(session._journal.versions(key)[0][1]["historySource"], source)
         view = history.snapshot(session, branch_id=source["branchId"],
                                 head=source["head"], until_commit=source["untilCommit"])
         original = history.conversation_messages(session, view, source["conversationKey"])
@@ -383,8 +383,8 @@ class RollingAskMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
                           if call["name"] == "fetch"], ["prefix"])
         self.assertTrue(any(value.get("name") == "fetch"
                             and value.get("prepared", {}).get("resource") == "future"
-                            for value in session.journal.records.values()))
-        self.assertEqual(session.journal.records[key]["historySource"], source)
+                            for value in session._journal.records.values()))
+        self.assertEqual(session._journal.records[key]["historySource"], source)
         self.assertEqual(session.protocol.calls, 0)
 
     async def test_branch_rolling_and_cold_keep_exact_original_producers(self):

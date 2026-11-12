@@ -112,15 +112,15 @@ class TreeLimitTests(unittest.IsolatedAsyncioTestCase):
             channel="flow", session_id=str(uuid4()), principal=PRINCIPAL)
 
     def _configure(self, session, **limits):
-        branch = session.journal.records["current"]["branchId"]
+        branch = session._journal.records["current"]["branchId"]
         session.configure({"limits": limits}, branch_id=branch)
 
     def _requests(self, session):
-        return [value for key, value in session.journal.records.items()
+        return [value for key, value in session._journal.records.items()
                 if key.startswith("request:") and isinstance(value, dict)]
 
     def _calls(self, session):
-        return [value for key, value in session.journal.records.items()
+        return [value for key, value in session._journal.records.items()
                 if key.startswith("call:") and isinstance(value, dict)]
 
     def _logical_requests(self, session, submission_id="r1"):
@@ -289,11 +289,11 @@ class TreeLimitTests(unittest.IsolatedAsyncioTestCase):
 
         class _Session:
             def __init__(self):
-                self.journal = type("Journal", (), {"records": records})()
+                self._journal = type("Journal", (), {"records": records})()
                 self._inputs = {"r1": {"selection": {
                     "limits": {"maxToolCalls": 1}}}}
 
-            def input_settled(self, _request_id):
+            def _input_settled(self, _request_id):
                 return False
 
         session = _Session()
@@ -326,7 +326,7 @@ class TreeLimitTests(unittest.IsolatedAsyncioTestCase):
         origins = [request.get("origin") for request in self._requests(session)]
         self.assertIn("child-workflow", origins)
         self.assertGreaterEqual(protocol.calls, 3)
-        self.assertNotEqual(session.journal.records["input:r1"]["code"],
+        self.assertNotEqual(session._journal.records["input:r1"]["code"],
                             "model-call-limit")
 
     async def test_cancelled_child_does_not_refund_model_spend(self):
@@ -435,9 +435,9 @@ class TreeLimitTests(unittest.IsolatedAsyncioTestCase):
         summary = next(request for request in logical
                        if request.get("purpose") == "summary")
         summary_ref = next(key[len("request:"):]
-                           for key, value in session.journal.records.items()
+                           for key, value in session._journal.records.items()
                            if value is summary)
-        attempts = [value for key, value in session.journal.records.items()
+        attempts = [value for key, value in session._journal.records.items()
                     if key.startswith("attempt:" + summary_ref)]
         self.assertEqual(len(attempts), 2)
         self.assertEqual(len(protocol.requests), 6)
@@ -459,10 +459,10 @@ class TreeLimitTests(unittest.IsolatedAsyncioTestCase):
         try:
             await asyncio.wait_for(protocol.entered.wait(), 1)
             for _ in range(100):
-                if session.input_settled("r1"):
+                if session._input_settled("r1"):
                     break
                 await asyncio.sleep(0)
-            self.assertEqual(session.journal.records["input:r1"]["code"],
+            self.assertEqual(session._journal.records["input:r1"]["code"],
                              "model-call-limit")
             self.assertEqual(protocol.calls, 1)
             self.assertEqual(len(self._logical_requests(session)), 1)

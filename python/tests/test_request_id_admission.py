@@ -74,7 +74,7 @@ class RequestIdAdmissionTests(unittest.IsolatedAsyncioTestCase):
     def unchanged(self, session, protocol):
         path = (self.data_dir / session.channel.name
                 / (session.session_id + ".jsonl"))
-        return (session.journal.seq, path.read_bytes(), dict(session._inputs),
+        return (session._journal.seq, path.read_bytes(), dict(session._inputs),
                 dict(session._submissions), session._active,
                 list(self.parsed), protocol.calls)
 
@@ -111,7 +111,7 @@ class RequestIdAdmissionTests(unittest.IsolatedAsyncioTestCase):
         session = self.session("chat")
         original = await session.submit(request_id="original", content="input")
         await asyncio.wait_for(protocol.started.wait(), 2)
-        turn_id = session.journal.records["input:original"]["turnId"]
+        turn_id = session._journal.records["input:original"]["turnId"]
         before = self.unchanged(session, protocol)
         try:
             for request_id in INVALID_IDS:
@@ -126,7 +126,7 @@ class RequestIdAdmissionTests(unittest.IsolatedAsyncioTestCase):
                             session.interrupt_and_send, code, status,
                             request_id=request_id, content="valid input",
                             turn_id=turn_id,
-                            branch_id=session.journal.records["current"][
+                            branch_id=session._journal.records["current"][
                                 "branchId"])
                         # F12 B2:非字符串 ID 在查找边界视为新输入,先过
                         # submit 门再进 cancel;cancel 先于格式校验拒绝的
@@ -134,9 +134,9 @@ class RequestIdAdmissionTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(self.actions, ["submit", "cancel"])
                         self.assertEqual(self.unchanged(session, protocol),
                                          before)
-                        self.assertNotIn("stop", session.journal.records)
+                        self.assertNotIn("stop", session._journal.records)
                         self.assertFalse(protocol.cancelled)
-                        self.assertEqual(session.journal.records[
+                        self.assertEqual(session._journal.records[
                             "turn:" + turn_id]["status"], "running")
             protocol.release.set()
             self.assertEqual(await asyncio.wait_for(original.wait(), 2),
@@ -156,7 +156,7 @@ class RequestIdAdmissionTests(unittest.IsolatedAsyncioTestCase):
                      if item["kind"] == "workflow-checkpoint")
         branch = session.rewind(
             operation_id="fork", point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))["branch"]
+            expected_head=dict(session._journal.records["current"]))["branch"]
         before = self.unchanged(session, protocol)
         for request_id in INVALID_IDS:
             with self.subTest(request_id=request_id):
@@ -219,4 +219,4 @@ class RequestIdAdmissionTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(self.actions, expected)
                         self.assertEqual(self.unchanged(session, protocol),
                                          before)
-                        self.assertNotIn("stop", session.journal.records)
+                        self.assertNotIn("stop", session._journal.records)

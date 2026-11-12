@@ -13,11 +13,11 @@ def _turn(session, record):
     if turn is None or turn["status"] != "running":
         return None
     owner = session._inputs.get(turn["requestId"])
-    current = session.journal.records.get("current")
+    current = session._journal.records.get("current")
     if (owner is None or owner.get("turnId") != turn["turnId"]
             or record.get("branchId") != owner.get("branchId")
             or current is None or current["branchId"] != owner.get("branchId")
-            or session.stopped_turn(turn) is not None):
+            or session._stopped_turn(turn) is not None):
         return None
     return turn
 
@@ -104,10 +104,10 @@ def claim(session, record, *, extra=None) -> bool:
             else:
                 batch.append(change)
     inbox.claim(batch, conversation, marks, entries)
-    session.append(batch)
-    session.apply_batch(batch)
+    session._append(batch)
+    session._apply_batch(batch)
     for item in discarded:
-        session._submissions[item["requestId"]].finish(submission_view(item))
+        session._submissions[item["requestId"]]._finish(submission_view(item))
     return bool(entries)
 
 
@@ -115,7 +115,7 @@ def publish(session, turn) -> None:
     """Settle every already-bound input from the same committed turn."""
     for record in session._inputs.values():
         if record.get("turnId") == turn["turnId"]:
-            session._submissions[record["requestId"]].finish(
+            session._submissions[record["requestId"]]._finish(
                 submission_view(record, turn))
 
 

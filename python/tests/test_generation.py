@@ -52,7 +52,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         # text blocks, so only the logical record carries it.
         self.assertEqual(set(answered["value"]["result"]), {"blocks", "stop"})
         self.assertNotIn("text", answered["value"]["result"])
-        self.assertEqual(session.journal.records[answered["id"]]["result"],
+        self.assertEqual(session._journal.records[answered["id"]]["result"],
                          {"text": "answer", "stop": "stop",
                           "blocks": [{"type": "text", "text": "answer"}]})
         self.assertEqual(frozen["value"]["model"], "prov/text")

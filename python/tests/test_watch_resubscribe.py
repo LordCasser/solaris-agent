@@ -17,7 +17,7 @@ class WatchResubscribeTests(unittest.IsolatedAsyncioTestCase):
     generation = helpers.SessionUsageTests.generation
 
     def _delta(self, session, text):
-        return _Delta(session.journal.seq, session.session_id, None, None,
+        return _Delta(session._journal.seq, session.session_id, None, None,
                       False, {"text": text})
 
     async def _slow_observer(self, observer):
@@ -42,10 +42,10 @@ class WatchResubscribeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observer._retained, 0)
         self.assertEqual(observer._last_delivered_seq, first["commitSeq"])
         for index in range(32):
-            session.append([{"id": f"flood-{index}", "value": index}])
+            session._append([{"id": f"flood-{index}", "value": index}])
             self.assertFalse(observer._ended)
             self.assertEqual(observer._last_delivered_seq, first["commitSeq"])
-        session.append([{"id": "flood-32", "value": 32}])
+        session._append([{"id": "flood-32", "value": 32}])
         error = await self._slow_observer(observer)
         self.assertEqual(error.details["lastCommitSeq"], first["commitSeq"])
         self.assertLessEqual(error.details["lastCommitSeq"],
@@ -60,18 +60,18 @@ class WatchResubscribeTests(unittest.IsolatedAsyncioTestCase):
         delivered.append(item["commitSeq"])
         self.assertEqual(observer._last_delivered_seq, delivered[-1])
         for index in range(3):
-            session.append([{"id": f"mono-{index}", "value": index}])
+            session._append([{"id": f"mono-{index}", "value": index}])
             item = await anext(observer)
             delivered.append(item["commitSeq"])
             self.assertGreater(delivered[-1], delivered[-2])
             self.assertEqual(observer._last_delivered_seq, delivered[-1])
-        session.append([{"id": "queued-only", "value": 1}])
+        session._append([{"id": "queued-only", "value": 1}])
         self.assertEqual(observer._last_delivered_seq, delivered[-1])
-        self.assertLess(observer._last_delivered_seq, session.journal.seq)
+        self.assertLess(observer._last_delivered_seq, session._journal.seq)
         for index in range(40):
             if observer._ended:
                 break
-            session.append([{"id": f"mono-rest-{index}", "value": index}])
+            session._append([{"id": f"mono-rest-{index}", "value": index}])
         self.assertTrue(observer._ended)
         error = await self._slow_observer(observer)
         current = session.activity()["commitSeq"]
@@ -82,12 +82,12 @@ class WatchResubscribeTests(unittest.IsolatedAsyncioTestCase):
     async def test_undelivered_watch_uses_the_opening_commit(self):
         session = self.create(self.generation(), FakeProtocol())
         observer = session.watch()
-        opening = session.journal.seq
+        opening = session._journal.seq
         self.assertIsNone(observer._last_delivered_seq)
         for index in range(31):
-            session.append([{"id": f"open-{index}", "value": index}])
+            session._append([{"id": f"open-{index}", "value": index}])
             self.assertFalse(observer._ended)
-        session.append([{"id": "open-31", "value": 31}])
+        session._append([{"id": "open-31", "value": 31}])
         error = await self._slow_observer(observer)
         self.assertEqual(error.details["lastCommitSeq"], opening)
         self.assertIsNone(observer._last_delivered_seq)
@@ -104,25 +104,25 @@ class WatchResubscribeTests(unittest.IsolatedAsyncioTestCase):
         error = await self._slow_observer(observer)
         self.assertEqual(error.details["lastCommitSeq"], first["commitSeq"])
         self.assertLessEqual(error.details["lastCommitSeq"],
-                             session.journal.seq)
+                             session._journal.seq)
 
     async def test_resubscribe_is_the_live_snapshot_without_replay(self):
         session = self.create(self.generation(), FakeProtocol())
         observer = session.watch()
         first = await anext(observer)
         for index in range(33):
-            session.append([{"id": f"gap-{index}", "value": index}])
+            session._append([{"id": f"gap-{index}", "value": index}])
         error = await self._slow_observer(observer)
         last = error.details["lastCommitSeq"]
         self.assertEqual(last, first["commitSeq"])
-        self.assertGreater(session.journal.seq, last)
+        self.assertGreater(session._journal.seq, last)
         again = session.watch()
         snapshot = await anext(again)
         self.assertEqual(snapshot["type"], "snapshot")
         self.assertGreaterEqual(snapshot["commitSeq"], last)
         self.assertEqual(snapshot["commitSeq"], session.activity()["commitSeq"])
         self.assertEqual(list(again._queue), [])
-        seq = session.append([{"id": "after-renew", "value": 1}])
+        seq = session._append([{"id": "after-renew", "value": 1}])
         nxt = await anext(again)
         self.assertEqual(nxt["type"], "activity")
         self.assertEqual(nxt["commitSeq"], seq)
@@ -143,9 +143,9 @@ class WatchResubscribeTests(unittest.IsolatedAsyncioTestCase):
         observer = session.watch()
         await anext(observer)
         for index in range(33):
-            session.append([{"id": f"busy-{index}", "value": index}])
+            session._append([{"id": f"busy-{index}", "value": index}])
         error = await self._slow_observer(observer)
-        seq = session.append([{"id": "after-slow", "value": 1}])
+        seq = session._append([{"id": "after-slow", "value": 1}])
         view = session.activity()
         self.assertEqual(view["commitSeq"], seq)
         self.assertGreaterEqual(view["commitSeq"],
@@ -158,7 +158,7 @@ class WatchResubscribeTests(unittest.IsolatedAsyncioTestCase):
     async def test_observation_failed_carries_the_same_watermark(self):
         session = self.create(self.generation(), FakeProtocol())
         observer = session.watch()
-        opening = session.journal.seq
+        opening = session._journal.seq
         with mock.patch("solaris_agent.session.watch.session_activity",
                         side_effect=RuntimeError("project")):
             with self.assertRaises(ServiceError) as caught:
@@ -176,8 +176,8 @@ class WatchResubscribeTests(unittest.IsolatedAsyncioTestCase):
         first = await anext(healthy)
         with mock.patch("solaris_agent.session.watch.activity._runtime",
                         side_effect=RuntimeError("notify")):
-            seq = session.append([{"id": "notify-fail", "value": 1}])
-        self.assertEqual(session.journal.seq, seq)
+            seq = session._append([{"id": "notify-fail", "value": 1}])
+        self.assertEqual(session._journal.seq, seq)
         with self.assertRaises(ServiceError) as caught:
             await anext(healthy)
         self.assertEqual(caught.exception.details, {

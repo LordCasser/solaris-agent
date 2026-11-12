@@ -38,7 +38,7 @@ class WorkflowContext:
         self._tasks = {}
         self._revoked = asyncio.get_running_loop().create_future()
 
-    def revoke(self, code=None) -> None:
+    def _revoke(self, code=None) -> None:
         """Close eligibility before cancellation or any failure callbacks."""
         self._closed = True
         if not self._revoked.done():
@@ -65,26 +65,26 @@ class WorkflowContext:
         session = self._session
         request_id = self._record["requestId"]
         stop = session._stop
-        if (self._closed or session._closing or session.input_settled(request_id)
+        if (self._closed or session._closing or session._input_settled(request_id)
                 or (stop is not None
                     and stop.get("requestId") in (None, request_id))):
-            self.revoke()
+            self._revoke()
             raise asyncio.CancelledError
         if deadline_expired:
-            self.revoke("deadline")
+            self._revoke("deadline")
             raise ServiceError("deadline")
         if session.kind == "workflow":
-            branch = session.journal.records.get("current")
+            branch = session._journal.records.get("current")
             if branch is None or branch["branchId"] != self._record.get("branchId"):
-                self.revoke()
+                self._revoke()
                 raise asyncio.CancelledError
         elif session.kind == "loop" and session._loop.get("active") != request_id:
-            self.revoke()
+            self._revoke()
             raise asyncio.CancelledError
 
     def _check(self) -> None:
         """Reject use outside a live advance of a still-runnable input."""
-        if self._closed or self._session.input_settled(self._record["requestId"]):
+        if self._closed or self._session._input_settled(self._record["requestId"]):
             raise ServiceError("invalid-workflow-call")
 
     async def request(self, key, configuration, material=None):
@@ -127,7 +127,7 @@ class WorkflowContext:
                     qualify=self._execution_check)
             run = investigation.InvestigationRun(carrier, self._execution_check)
             return await investigation.drive(
-                session, self._submission, self._record, run, self.revoke)
+                session, self._submission, self._record, run, self._revoke)
         finally:
             self._active_investigations.remove(key)
             self._release(task)
@@ -138,7 +138,7 @@ class WorkflowContext:
         # Cloning may enter host code on a JSON container subclass. Finish
         # it before deriving this revision from the latest checkpoint.
         value = clone(value)
-        self._session.commit_workflow(
+        self._session._commit_workflow(
             lambda workflow: checkpoint.with_saved(workflow, value),
             qualify=self._qualify)
         self._changed = True
@@ -160,7 +160,7 @@ class WorkflowContext:
             final = clone(final)
         except (TypeError, ValueError, UnicodeDecodeError):
             raise ServiceError("invalid-json") from None
-        self._session.complete_input(self._submission, self._record, final,
+        self._session._complete_input(self._submission, self._record, final,
                                      qualify=self._qualify)
         self._changed = True
 
@@ -182,7 +182,7 @@ class WorkflowContext:
                     and stop.get("requestId") in (None, request_id))):
             raise ServiceError("invalid-workflow-call")
         if session.kind == "workflow":
-            branch = session.journal.records.get("current")
+            branch = session._journal.records.get("current")
             if branch is None or branch["branchId"] != self._record.get("branchId"):
                 raise ServiceError("invalid-workflow-call")
         elif session.kind == "loop" and session._loop.get("active") != request_id:
@@ -205,7 +205,7 @@ class WorkflowContext:
             raise ServiceError("invalid-workflow-call")
         if expired(self._record.get("deadlineAt")):
             raise ServiceError("deadline")
-        self._session.check("execute")
+        self._session._check("execute")
 
     def tool_facts(self, call_ref) -> dict:
         """Project one committed investigation tool call by its callRef.
@@ -217,7 +217,7 @@ class WorkflowContext:
         self._check()
         call = self._owned_call(call_ref)
         tool = self._facts_tool(call)
-        self._session.check_tool("read", tool)
+        self._session._check_tool("read", tool)
         facts = {"callRef": call["callRef"], "name": call["name"],
                  "status": call["status"], "prepared": clone(call.get("prepared"))}
         if call.get("error") is not None:
@@ -231,7 +231,7 @@ class WorkflowContext:
         tool = self._facts_tool(call)
         if "evidence" not in call:
             raise ServiceError("invalid-workflow-call")
-        self._session.check_tool("read", tool)
+        self._session._check_tool("read", tool)
         return clone(investigation.evidence_value(self._session, call["evidence"]))
 
     def _owned_call(self, call_ref) -> dict:
@@ -289,7 +289,7 @@ async def _sample(context, key, config, entry, provider, material) -> str:
             session, record,
             [{"id": "request:" + request_ref, "value": request}]):
         raise ServiceError(MODEL_CODE)
-    session.check("execute")
+    session._check("execute")
     context._execution_check()
     secret = resolve_secret(provider, session)
     context._execution_check()
@@ -299,7 +299,7 @@ async def _sample(context, key, config, entry, provider, material) -> str:
     authorize_request_read(session, request)
     attempt = pending_attempt()
     context._execution_check()
-    if not session.record_attempt(record["requestId"], request_ref, attempt):
+    if not session._record_attempt(record["requestId"], request_ref, attempt):
         raise ServiceError("invalid-workflow-call")
     # Registration is not send permission. A stop, deadline or refused
     # authorization that wins before the stream means the attempt's outcome
@@ -310,7 +310,7 @@ async def _sample(context, key, config, entry, provider, material) -> str:
                                    outbound(session, request), secret,
                                    record.get("deadlineAt"),
                                    qualify=context._execution_check,
-                                   observation=session.observe_attempt(
+                                   observation=session._observe_attempt(
                                        record["requestId"], request_ref,
                                        attempt["number"]))
     except asyncio.CancelledError:
@@ -340,12 +340,12 @@ async def _sample(context, key, config, entry, provider, material) -> str:
     except ServiceError:
         terminal = succeeded_attempt(result, started_at(attempt))
         context._execution_check()
-        session.record_attempt(record["requestId"], request_ref, terminal)
+        session._record_attempt(record["requestId"], request_ref, terminal)
         raise
     terminal = succeeded_attempt(result, started_at(attempt))
     context._execution_check()
     workflow = checkpoint.bind_input(session._workflow, record["requestId"])
-    session.commit_sample(record["requestId"], request_ref, terminal,
+    session._commit_sample(record["requestId"], request_ref, terminal,
                           checkpoint.with_request(workflow, key, text,
                                                   response_ref=request_ref))
     return text
@@ -360,7 +360,7 @@ def _settle_attempt(session, record, request_ref, attempt, terminal) -> None:
     """
     if request_ref is None or attempt is None:
         return
-    session.record_attempt(record["requestId"], request_ref, terminal)
+    session._record_attempt(record["requestId"], request_ref, terminal)
 
 
 #: Failure outcomes that are not a judgment of the request that was sent.
@@ -397,7 +397,7 @@ def _failed_sample(session, request):
     rather than decided — so it stays resampleable, as the round entry
     keeps it.
     """
-    records = session.journal.records
+    records = session._journal.records
     identity = _semantics(request)
     attempts = snapshot.attempts(records)
     for reference, frozen in snapshot.requests(records).items():

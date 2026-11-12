@@ -219,7 +219,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _internal(carrier):
-        return [entry for entry in carrier.history()
+        return [entry for entry in carrier._history()
                 if INTERNAL in str(entry.get("content", ""))]
 
     @staticmethod
@@ -414,7 +414,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
                           for item in self._records(session, "inbox:").values()],
                          ["discarded"])
         self.assertFalse(any(INTERNAL in str(entry.get("content", ""))
-                             for entry in session.history()))
+                             for entry in session._history()))
         self.assertEqual([record["status"] for record in
                           self._records(session, "conversation:child:").values()],
                          ["completed"])
@@ -435,7 +435,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
         # 可消费的消息仍推迟完成:它进入接收方历史后才收尾
         self.assertEqual(next(iter(self._records(session, "inbox:").values()))
                          ["delivery"], "consumed")
-        internal = [entry for entry in session.history()
+        internal = [entry for entry in session._history()
                     if INTERNAL in str(entry.get("content", ""))]
         self.assertEqual(len(internal), 1)
         self.assertEqual(internal[0]["sources"], ["doc:a"])
@@ -458,7 +458,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
                           for item in self._records(session, "inbox:").values()],
                          ["pending"])
         self.assertFalse(any(INTERNAL in str(entry.get("content", ""))
-                             for entry in session.history()))
+                             for entry in session._history()))
 
     async def test_the_entry_and_the_accepted_receipt_share_one_batch(self):
         session_id = str(uuid4())

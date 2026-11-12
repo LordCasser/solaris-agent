@@ -312,8 +312,8 @@ class RealInputSnapshotTests(unittest.IsolatedAsyncioTestCase):
 
             def read_output(text, _content):
                 session = holder["session"]
-                seq = session.journal.seq
-                fixed = session.journal.snapshot(until_seq=seq)
+                seq = session._journal.seq
+                fixed = session._journal.snapshot(until_seq=seq)
                 view = input_view(fixed, seq, request_id="r", content_version="v1",
                                   runtime={"driving_inputs": ["r"]})
                 observed.append(view)
@@ -335,8 +335,8 @@ class RealInputSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(observed[0]["progress"], {"phase": "validating"})
                 self.assertEqual(observed[0]["status"], "working")
                 self.assertNotIn("output", observed[0])
-                seq = session.journal.seq
-                view = input_view(session.journal.snapshot(until_seq=seq), seq,
+                seq = session._journal.seq
+                view = input_view(session._journal.snapshot(until_seq=seq), seq,
                                   request_id="r", content_version="v1")
                 self.assertEqual((view["status"], view["output"]),
                                  (result["status"], result["output"]))
@@ -353,8 +353,8 @@ class RealInputSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 submission = await session.submit(request_id="r", content="hi")
                 await asyncio.wait_for(protocol.started.wait(), 2)
                 await session.submit(request_id="steer", content="more", mode="steer")
-                seq = session.journal.seq
-                fixed = session.journal.snapshot(until_seq=seq)
+                seq = session._journal.seq
+                fixed = session._journal.snapshot(until_seq=seq)
                 view = input_view(fixed, seq, request_id="r", content_version="1",
                                   history_head="fixed-node",
                                   runtime={"driving_inputs": ["r"]})
@@ -369,8 +369,8 @@ class RealInputSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 await session.submit(request_id="queued", content="next")
                 protocol.release.set()
                 await asyncio.wait_for(protocol.second_started.wait(), 2)
-                seq = session.journal.seq
-                fixed = session.journal.snapshot(until_seq=seq)
+                seq = session._journal.seq
+                fixed = session._journal.snapshot(until_seq=seq)
                 shared = input_view(fixed, seq, request_id="steer", content_version="1",
                                     history_head="shared-node",
                                     runtime={"driving_inputs": ["r"]})
@@ -379,8 +379,8 @@ class RealInputSnapshotTests(unittest.IsolatedAsyncioTestCase):
                                  ("steer", view["turnId"], "included", "conversation"))
                 await session.cancel()
                 self.assertEqual((await submission.wait())["status"], "cancelled")
-                seq = session.journal.seq
-                fixed = session.journal.snapshot(until_seq=seq)
+                seq = session._journal.seq
+                fixed = session._journal.snapshot(until_seq=seq)
                 final = input_view(fixed, seq, request_id="r", content_version="1",
                                    history_head="terminal-node")
                 self.assertEqual((final["status"], final["cancelRequested"]),

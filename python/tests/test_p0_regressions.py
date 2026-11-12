@@ -114,7 +114,7 @@ class P0RegressionTests(unittest.IsolatedAsyncioTestCase):
         server = self._track(make_server(self.data_dir, FakeProtocol()))
         session = server.create_session(channel="gen", session_id=str(uuid4()),
                                         principal=PRINCIPAL)
-        journal = session.journal
+        journal = session._journal
         size_before = journal.path.stat().st_size
         journal._handle = _FailingWrite(journal._handle)
         with self.assertRaises(ServiceError) as raised:

@@ -296,7 +296,7 @@ class ResponsePayloadSDKTests(unittest.IsolatedAsyncioTestCase):
                 declaration, _ = self.assert_declaration(session, event)
                 self.assert_wire(protocol.requests[1]["payload"]["messages"], event)
                 self.assertEqual(protocol.calls, 2)
-                requests = [(key, value) for key, value in session.journal.records.items()
+                requests = [(key, value) for key, value in session._journal.records.items()
                             if key.startswith("request:")]
                 [(next_key, request)] = [(key, value) for key, value in requests
                                          if any(m.get("responseRef") == declaration["responseRef"]
@@ -313,18 +313,18 @@ class ResponsePayloadSDKTests(unittest.IsolatedAsyncioTestCase):
                                           if m.get("responseRef") == declaration["responseRef"]]
                             self.assertNotIn("content", physical)
                             self.assertNotIn("blocks", physical)
-                path = session.journal.path
+                path = session._journal.path
                 self.assertTrue(all(len(line) <= MAX_RECORD_BYTES for line in
                                     path.read_bytes().splitlines(True)))
-                saved = session.journal.snapshot()
+                saved = session._journal.snapshot()
                 before = path.read_bytes()
                 await self.servers[-1].close()
                 cold_protocol = tools.ScriptProtocol([])
                 cold = self.create(cold_protocol, channel,
                                    directory=path.parent.parent,
                                    session_id=session.session_id)
-                self.assertEqual(cold.journal.records, saved)
-                self.assertEqual(cold.journal.records[next_key], request)
+                self.assertEqual(cold._journal.records, saved)
+                self.assertEqual(cold._journal.records[next_key], request)
                 with mock.patch.object(response, "_read_body",
                                        side_effect=AssertionError("query IO")):
                     result = cold.response(declaration["responseRef"])
@@ -334,7 +334,7 @@ class ResponsePayloadSDKTests(unittest.IsolatedAsyncioTestCase):
                                  if m.get("responseRef") == declaration["responseRef"]]
                     self.assertEqual(message["content"], event["text"])
                     self.assertEqual(message["blocks"], event["blocks"])
-                    self.assertEqual(cold.journal.snapshot(), saved)
-                    self.assertTrue(cold.journal.versions(next_key))
+                    self.assertEqual(cold._journal.snapshot(), saved)
+                    self.assertTrue(cold._journal.versions(next_key))
                 self.assertEqual(cold_protocol.calls, 0)
                 self.assertEqual(path.read_bytes(), before)

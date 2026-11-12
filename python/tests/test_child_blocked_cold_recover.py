@@ -163,7 +163,7 @@ class ChildBlockedColdRecoverTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _records(session, prefix) -> dict:
         """The latest committed value of every record under one id prefix."""
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith(prefix)}
 
     @staticmethod
@@ -191,13 +191,13 @@ class ChildBlockedColdRecoverTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _internal(carrier) -> list:
-        return [entry for entry in carrier.history()
+        return [entry for entry in carrier._history()
                 if INTERNAL in str(entry.get("content", ""))]
 
     @staticmethod
     def _in_flight(session) -> list:
         """The journal id of every attempt this log still leaves pending."""
-        return sorted(key for key, value in session.journal.records.items()
+        return sorted(key for key, value in session._journal.records.items()
                       if key.startswith("attempt:")
                       and value.get("status") == "pending")
 
@@ -273,7 +273,7 @@ class ChildBlockedColdRecoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._committed(restored, "a")["status"], "completed")
         self.assertEqual(self._committed(restored, "a")["candidate"],
                          RESUMED_ANSWER)
-        self.assertEqual(restored.journal.records["turn:" + parked.turn_id]
+        self.assertEqual(restored._journal.records["turn:" + parked.turn_id]
                          ["status"], "completed")
         self.assertEqual(self._deliveries(restored, parked), ["consumed"])
         internal = self._internal(parked)
@@ -388,7 +388,7 @@ class ChildBlockedColdRecoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._committed(session, "b")["status"], "working")
         self.assertEqual(self._committed(session, "c")["status"], "working")
         (attempt_key,) = self._in_flight(session)
-        request = session.journal.records[
+        request = session._journal.records[
             "request:" + self._attempt_reference(attempt_key)]
         self.assertEqual(request["owner"]["conversationKey"],
                          self._child(session, "b").key)

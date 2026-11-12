@@ -362,7 +362,7 @@ def real_generation_records() -> tuple:
                 submission = await session.submit(request_id="r1",
                                                   content="hi")
                 await submission.wait()
-                return dict(session.journal.records), session.journal.seq
+                return dict(session._journal.records), session._journal.seq
             finally:
                 await server.close()
 

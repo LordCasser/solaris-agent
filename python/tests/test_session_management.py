@@ -205,7 +205,7 @@ class SessionManagementTests(unittest.IsolatedAsyncioTestCase):
         handle = await session.submit(request_id="r1", content="hello")
         self.assertEqual(await handle.wait(),
                          {"status": "completed", "output": {"text": "ANSWER"}})
-        seq = session.journal.seq
+        seq = session._journal.seq
         await self.close_server()
         protocol = FakeProtocol(text="must-not-run")
         server = self.make_server(protocol)
@@ -213,7 +213,7 @@ class SessionManagementTests(unittest.IsolatedAsyncioTestCase):
                                        principal=PRINCIPAL)
         self.assertEqual(reopened.view()["status"], "completed")
         self.assertEqual(protocol.calls, 0)
-        self.assertEqual(reopened.journal.seq, seq)
+        self.assertEqual(reopened._journal.seq, seq)
         self.assertIsNone(reopened._recovering)
         # 打开不存在的 ID 之外的幂等形态:活句柄重复 open 返回同一对象。
         self.assertIs(server.open_session(channel="gen", session_id=sid,
@@ -388,9 +388,9 @@ class SessionManagementTests(unittest.IsolatedAsyncioTestCase):
                          ("session-busy", 409))
         # 不隐式取消:在途调用未被打扰,无停止决定,session 仍然可见。
         self.assertFalse(protocol.cancelled)
-        self.assertIsNone(session.journal.records.get("stop"))
+        self.assertIsNone(session._journal.records.get("stop"))
         self.assertIn(("gen", sid), server._sessions)
-        self.assertEqual(session.journal.records["input:r1"]["status"], "accepted")
+        self.assertEqual(session._journal.records["input:r1"]["status"], "accepted")
         protocol.release.set()
         self.assertEqual(await handle.wait(),
                          {"status": "completed", "output": {"text": "LATE"}})
@@ -408,11 +408,11 @@ class SessionManagementTests(unittest.IsolatedAsyncioTestCase):
         owner = await session.submit(request_id="o1", content="q")
         await asyncio.wait_for(protocol.started.wait(), 2)
         await session.submit(request_id="q1", content="hint")
-        self.assertEqual(session.journal.records["input:q1"]["status"], "queued")
+        self.assertEqual(session._journal.records["input:q1"]["status"], "queued")
         with self.assertRaises(ServiceError) as raised:
             server.delete_session(channel="chat", session_id=cid)
         self.assertEqual(raised.exception.code, "session-busy")
-        self.assertEqual(session.journal.records["input:q1"]["status"], "queued")
+        self.assertEqual(session._journal.records["input:q1"]["status"], "queued")
         protocol.release.set()
         self.assertEqual((await owner.wait())["status"], "completed")
         self.assertEqual(
@@ -477,7 +477,7 @@ class SessionManagementTests(unittest.IsolatedAsyncioTestCase):
         # 删除后显式重建同一 ID:全新 session 对象。
         fresh = server.create_session(channel="gen", session_id=sid,
                                       principal=PRINCIPAL, metadata={"fresh": True})
-        self.assertEqual(fresh.journal.seq, 1)
+        self.assertEqual(fresh._journal.seq, 1)
         self.assertEqual(fresh.view()["metadata"], {"fresh": True})
         self.assertEqual(fresh.view()["status"], "open")
         self.assertIsNone(fresh.find_input("r1"))
@@ -513,8 +513,8 @@ class SessionManagementTests(unittest.IsolatedAsyncioTestCase):
         # 同 ID create:补完清理后建立全新对象,墓碑消失。
         fresh = server.create_session(channel="gen", session_id=sid,
                                       principal=PRINCIPAL)
-        self.assertEqual(fresh.journal.seq, 1)
-        self.assertNotIn("deleted", fresh.journal.records)
+        self.assertEqual(fresh._journal.seq, 1)
+        self.assertNotIn("deleted", fresh._journal.records)
         self.assertEqual(fresh.view()["status"], "open")
         listed = server.list_sessions(channel="gen", principal=PRINCIPAL)
         self.assertEqual([item["sessionId"] for item in listed], [sid])

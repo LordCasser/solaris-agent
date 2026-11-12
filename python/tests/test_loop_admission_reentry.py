@@ -37,8 +37,8 @@ class LoopAdmissionReentryTests(unittest.IsolatedAsyncioTestCase):
             coroutine.close()
 
     def snapshot(self, session):
-        return (session.journal.seq, session.journal.path.read_bytes(),
-                copy.deepcopy(session.journal.records),
+        return (session._journal.seq, session._journal.path.read_bytes(),
+                copy.deepcopy(session._journal.records),
                 copy.deepcopy(session._inputs), dict(session._submissions),
                 copy.deepcopy(session._workflow), copy.deepcopy(session._loop),
                 session._active)

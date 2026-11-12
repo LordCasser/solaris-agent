@@ -51,7 +51,7 @@ class ToolActivityLivenessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session._active_tool_calls, set(refs.values()))
                 if kind == "workflow":
                     carrier = next(iter(session._investigations.values()))
-                    self.assertEqual(carrier.track_tool, session.track_tool)
+                    self.assertEqual(carrier._track_tool, session._track_tool)
                 held.release[0].set()
                 await asyncio.wait_for(held.finished[0].wait(), 1)
                 if width == 1:
@@ -225,7 +225,7 @@ class ToolActivityLivenessTests(unittest.IsolatedAsyncioTestCase):
         submitted = await session.submit(request_id="r1", content="work")
         await self._started(held, 0, 1)
         child = next(iter(session._children.values()))
-        self.assertEqual(child.track_tool, session.track_tool)
+        self.assertEqual(child._track_tool, session._track_tool)
         wait = next(call for call in session._calls.values()
                     if call["name"] == "conversation_observe")
         self.assertEqual(session._active_tool_calls,

@@ -32,13 +32,13 @@ def read(session, *, request_id, conversation_id=None, investigation_ref=None,
             or type(max_bytes) is not int or not 256 <= max_bytes <= 65536):
         raise ServiceError("invalid-fact-range", 400)
     usage._metadata_open(session)
-    physical_seq = session.journal.seq
+    physical_seq = session._journal.seq
     _check_commit(until_commit, physical_seq)
     binding = None if cursor is None else _decode(session, cursor, scope)
     if binding is not None and until_commit is not None and (
             until_commit != binding["untilCommit"]):
         raise ServiceError("invalid-cursor", 400)
-    full = session.journal.snapshot(until_seq=physical_seq)
+    full = session._journal.snapshot(until_seq=physical_seq)
     owner = usage._metadata_owner(full)
     runtime = {"active_tool_calls": list(session._active_tool_calls)}
     location_error = None
@@ -99,7 +99,7 @@ def _path(session, index, branch_id, upper, *, head=None,
     if branch_id is None:
         if index["branches"] or head is not None:
             raise ServiceError("corrupt-session", 503)
-        return history.Snapshot(session.journal.snapshot(until_seq=upper),
+        return history.Snapshot(session._journal.snapshot(until_seq=upper),
                                 None, None, upper, None)
     branch = index["branches"].get(branch_id)
     if branch is None:
@@ -116,7 +116,7 @@ def _path(session, index, branch_id, upper, *, head=None,
         raise ServiceError("invalid-commit", 400)
     seqs = frozenset(index["nodes"][node]["seq"] for node in path)
     return history.Snapshot(
-        session.journal.snapshot(seqs=seqs, until_seq=upper),
+        session._journal.snapshot(seqs=seqs, until_seq=upper),
         branch_id, path[-1], upper, seqs)
 
 

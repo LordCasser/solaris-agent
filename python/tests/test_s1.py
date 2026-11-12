@@ -96,7 +96,7 @@ class _InteractiveCase(unittest.IsolatedAsyncioTestCase):
 
     def _turn_id(self, session, request_id):
         """The turn an included input was bound to."""
-        return session.journal.records["input:" + request_id]["turnId"]
+        return session._journal.records["input:" + request_id]["turnId"]
 
     @staticmethod
     async def _until(predicate, timeout=3.0):
@@ -140,9 +140,9 @@ class TurnCancelTests(_InteractiveCase):
         self.assertIn("input:r2", ids, "排队输入丢弃与停止决定同批")
         self.assertEqual(self._values(stop_batch, "stop")[0]["requestId"], "r1",
                          "停止决定点名被停 turn 的输入")
-        self.assertEqual(session.journal.records["turn:" + turn_id]["status"],
+        self.assertEqual(session._journal.records["turn:" + turn_id]["status"],
                          "cancelled")
-        self.assertEqual(session.journal.records["input:r2"]["status"],
+        self.assertEqual(session._journal.records["input:r2"]["status"],
                          "discarded")
 
     async def test_a_named_terminal_turn_retry_returns_the_original_outcome(self):
@@ -162,7 +162,7 @@ class TurnCancelTests(_InteractiveCase):
         self.assertEqual(await session.cancel(turn_id=first_turn),
                          {"status": "completed", "output": "answer-1"})
         self.assertEqual(len(self._batches(session)), committed, "重试不写记录")
-        self.assertEqual(session.journal.records[
+        self.assertEqual(session._journal.records[
             "turn:" + self._turn_id(session, "r2")]["status"], "completed",
             "不波及之后的 turn")
         self.assertEqual(protocol.calls, 2)
@@ -186,7 +186,7 @@ class TurnCancelTests(_InteractiveCase):
                          ("nothing-to-cancel", 409))
         self.assertEqual(len(self._batches(session)), committed,
                          "失败不写任何记录")
-        self.assertEqual(session.journal.records[
+        self.assertEqual(session._journal.records[
             "turn:" + self._turn_id(session, "r1")]["status"], "running",
             "目标仍开放")
         await self.server.close()
@@ -199,18 +199,18 @@ class TurnCancelTests(_InteractiveCase):
             RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child}))
         await delegated.submit(request_id="r1", content="go")
         await self._until(lambda: any(key.startswith("conversation:child:")
-                                      for key in delegated.journal.records))
-        child_key = next(key for key in delegated.journal.records
+                                      for key in delegated._journal.records))
+        child_key = next(key for key in delegated._journal.records
                          if key.startswith("conversation:child:"))
-        child_turn = delegated.journal.records[child_key]["turnId"]
+        child_turn = delegated._journal.records[child_key]["turnId"]
         main_turn = self._turn_id(delegated, "r1")
         self.assertIn(child_turn, delegated._turns, "child turn 也在 turns 表里")
         with self.assertRaises(ServiceError) as raised:
             await delegated.cancel(turn_id=child_turn)
         self.assertEqual(raised.exception.code, "nothing-to-cancel")
-        self.assertEqual(delegated.journal.records["turn:" + main_turn]["status"],
+        self.assertEqual(delegated._journal.records["turn:" + main_turn]["status"],
                          "running", "主 turn 不受影响")
-        self.assertNotIn("stop", delegated.journal.records)
+        self.assertNotIn("stop", delegated._journal.records)
         gate.set()
 
 
@@ -246,7 +246,7 @@ class IdleWaitTests(_InteractiveCase):
         self.assertIsNone(await asyncio.wait_for(idle, 2), "取消收尾后不挂起")
         self.assertTrue(protocol.cancelled)
         self.assertEqual(
-            session.journal.records["turn:" + self._turn_id(session, "r1")]["status"],
+            session._journal.records["turn:" + self._turn_id(session, "r1")]["status"],
             "cancelled", "迟到结果没有改写停止决定")
 
     async def test_the_wait_returns_when_remaining_facts_have_no_task(self):

@@ -39,13 +39,13 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
 
     def requests(self, session):
         return {key[len("request:"):]: value
-                for key, value in session.journal.records.items()
+                for key, value in session._journal.records.items()
                 if key.startswith("request:")}
 
     def expected(self, session, ref, seq=None):
         request = self.requests(session)[ref]
         return {"sessionId": session.session_id, "requestRef": ref,
-                "commitSeq": session.journal.seq if seq is None else seq,
+                "commitSeq": session._journal.seq if seq is None else seq,
                 "model": request["model"], **copy.deepcopy(request["result"])}
 
     def assert_responses(self, session):
@@ -134,7 +134,7 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
         summary = requests[summary_ref]
         source = summary["historySource"]
         span = source["range"]
-        raw = session.journal.snapshot(until_seq=source["untilCommit"])
+        raw = session._journal.snapshot(until_seq=source["untilCommit"])
         receipts = [record for key, record in raw.items()
                     if key.startswith("message:" + source["conversationId"] + ":")
                     and record.get("role") == "tool"]
@@ -274,7 +274,7 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
                                        expected_head=branch)
                         admitted.append(helpers.synchronous(session.submit(
                             request_id="later", content="later")))
-                        session.journal.append([{"id": "call:" + call["callRef"], "value": {
+                        session._journal.append([{"id": "call:" + call["callRef"], "value": {
                             **call, "prepared": {"q": "changed after capture"}}}])
                     return True
                 session.authorize = authorize
@@ -282,7 +282,7 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(entered)
                 self.assertTrue(all(access["tool"]["arguments"] == {"q": "original"}
                                     for access in reads if access.get("tool", {}).get("name") == "fetch"))
-                self.assertGreater(session.journal.seq, fixed["commitSeq"])
+                self.assertGreater(session._journal.seq, fixed["commitSeq"])
                 session.authorize = lambda _: True
                 await admitted[0].wait()
 
@@ -301,20 +301,20 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
             reads.append(copy.deepcopy(access))
             return access.get("tool", {}).get("arguments") != {"q": "later"}
         session.authorize = authorize
-        self.assertEqual(session.response(ref), {**first, "commitSeq": session.journal.seq})
+        self.assertEqual(session.response(ref), {**first, "commitSeq": session._journal.seq})
         self.assertFalse(any(a.get("tool", {}).get("arguments") == {"q": "later"} for a in reads))
         self.assert_error("forbidden", 403, lambda: session.response(later_ref))
         session.authorize = lambda _: True
         session.rewind(operation_id="old-branch", point_id=point["pointId"],
                        expected_head=session.view()["branch"])
         session.authorize = authorize
-        self.assertEqual(session.response(ref), {**first, "commitSeq": session.journal.seq})
+        self.assertEqual(session.response(ref), {**first, "commitSeq": session._journal.seq})
 
     async def test_cold_removed_catalog_callbacks_are_sealed_and_original_sources_survive(self):
         session, _call, tool = await self.completed_tool({"q": "x" * 70000}, {"secret": "x" * 9000})
         ref = list(self.requests(session))[-1]
         expected = self.expected(session, ref)
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         provider = copy.deepcopy(PROVIDER)
         provider["models"] = [{"id": "new", "contextTokens": 64, "maxOutputTokens": 16}]
@@ -325,9 +325,9 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
         before = self.unchanged(cold)
         with mock.patch.object(cold, "resolve_credential", side_effect=AssertionError), \
                 mock.patch.object(cold, "recover", side_effect=AssertionError), \
-                mock.patch.object(cold, "sources_for", side_effect=AssertionError), \
-                mock.patch.object(cold, "check_tool", side_effect=AssertionError), \
-                mock.patch.object(cold.journal, "append", side_effect=AssertionError), \
+                mock.patch.object(cold, "_sources_for", side_effect=AssertionError), \
+                mock.patch.object(cold, "_check_tool", side_effect=AssertionError), \
+                mock.patch.object(cold._journal, "append", side_effect=AssertionError), \
                 mock.patch.object(time_util, "now", side_effect=AssertionError), \
                 mock.patch.object(tool, "parse", side_effect=AssertionError), \
                 mock.patch.object(tool, "execute", side_effect=AssertionError), \
@@ -395,10 +395,10 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="first", content="go")
         await asyncio.wait_for(protocol.started.wait(), 2)
         ref = next(ref for ref, req in self.requests(session).items() if req["purpose"] == "ask")
-        full = session.journal.snapshot()
+        full = session._journal.snapshot()
         owner = usage._metadata_owner(full)
         material = MaterialRead(session, owner, full)
-        selected = request_material.producers(session, full, session.journal.seq, ref, material)
+        selected = request_material.producers(session, full, session._journal.seq, ref, material)
         self.assertTrue(selected)
         self.assertTrue(all(call["name"] != "conversation_message" for _, call, _ in selected))
         self.assertFalse(any(call["name"] == "conversation_message" for call in session._calls.values()))
@@ -424,7 +424,7 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clock.fire_due(), 1)
         await session.when_idle()
         for ref, expected in originals.items():
-            self.assertEqual(session.response(ref), {**expected, "commitSeq": session.journal.seq})
+            self.assertEqual(session.response(ref), {**expected, "commitSeq": session._journal.seq})
         # Reuse the real interrupted investigation/child/ask recovery fixture.
         # It explicitly recovers into a new lifecycle at the same root key.
         create = self.create
@@ -444,7 +444,7 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
         corruptions = [None, [], {**source, "extra": True},
                        {**source, "untilCommit": True}, {**source, "untilCommit": 0},
                        {**source, "untilCommit": 2**53},
-                       {**source, "untilCommit": session.journal.seq},
+                       {**source, "untilCommit": session._journal.seq},
                        {**source, "branchId": None}, {**source, "head": "absent"},
                        {**source, "conversationKey": "conversation:missing"},
                        {**source, "conversationId": "other"}]
@@ -468,19 +468,19 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
                     or basis.get("conversationId") != source["conversationId"])
                 if writer_rejects:
                     before = self.unchanged(session)
-                    records = copy.deepcopy(session.journal.records)
+                    records = copy.deepcopy(session._journal.records)
                     self.assert_error("corrupt-session", 503, lambda:
-                                      session.journal.append([
+                                      session._journal.append([
                                           {"id": key, "value": damaged}]))
                     self.assertEqual(self.unchanged(session), before)
-                    self.assertEqual(session.journal.records, records)
+                    self.assertEqual(session._journal.records, records)
                     # Legacy messages bypass only the explicit-ref writer gate;
                     # keep every body, block and original identity/pairing field.
                     damaged = copy.deepcopy(damaged)
                     for message in damaged["messages"]:
                         if message.get("role") == "assistant":
                             message.pop("responseRef", None)
-                session.journal.append([{"id": key, "value": damaged}])
+                session._journal.append([{"id": key, "value": damaged}])
                 before = self.unchanged(session)
                 with mock.patch.object(
                         request_material.compaction, "source_messages",
@@ -491,27 +491,27 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
                         match_payload.assert_not_called()
                 self.assertEqual(self.unchanged(session), before)
                 no_result = {name: value for name, value in damaged.items() if name != "result"}
-                session.journal.append([{"id": key, "value": no_result}])
+                session._journal.append([{"id": key, "value": no_result}])
                 before = self.unchanged(session)
                 self.assert_error("response-not-found", 404, lambda: session.response(ref))
                 self.assertEqual(self.unchanged(session), before)
-        session.journal.append([{"id": key, "value": original}])
+        session._journal.append([{"id": key, "value": original}])
         self.assertEqual(session.response(ref), self.expected(session, ref))
 
     async def test_known_content_owner_damage_and_irrelevant_budget_attempts(self):
         session, ref, _result = await self.completed()
-        records = session.journal.snapshot()
+        records = session._journal.snapshot()
         request = records["request:" + ref]
         damaged = copy.deepcopy(records)
         damaged["request:" + ref]["result"]["text"] = "not canonical blocks"
-        with mock.patch.object(session.journal, "snapshot", return_value=damaged):
+        with mock.patch.object(session._journal, "snapshot", return_value=damaged):
             session.authorize = lambda _: False
             self.assert_error("forbidden", 403, lambda: session.response(ref))
             session.authorize = lambda _: True
             self.assert_error("corrupt-session", 503, lambda: session.response(ref))
         damaged = copy.deepcopy(records)
         damaged["request:" + ref]["owner"]["submissionId"] = "unknown"
-        with mock.patch.object(session.journal, "snapshot", return_value=damaged):
+        with mock.patch.object(session._journal, "snapshot", return_value=damaged):
             self.assert_error("corrupt-session", 503, lambda: session.response(ref))
         # Response projects neither attempt details nor numeric budget values.
         damaged = copy.deepcopy(records)
@@ -519,7 +519,7 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
             if key.startswith("attempt:"):
                 del damaged[key]
         damaged["request:" + ref]["contextBudget"] = {"contextTokens": "damaged"}
-        with mock.patch.object(session.journal, "snapshot", return_value=damaged):
+        with mock.patch.object(session._journal, "snapshot", return_value=damaged):
             self.assertEqual(session.response(ref), self.expected(session, ref))
 
     async def test_real_rolling_summary_and_replacement_exclude_future_material(self):
@@ -542,13 +542,13 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await (await session.submit(request_id="first", content="go")).wait())["status"],
                          "completed")
         await session.when_idle()
-        spans = [value for key, value in session.journal.records.items() if key.startswith("compaction:")]
+        spans = [value for key, value in session._journal.records.items() if key.startswith("compaction:")]
         self.assertGreaterEqual(len(spans), 2)
         self.assertTrue(any("previous" in span for span in spans))
         self.assert_responses(session)
         first = spans[0]
         first_replacement = self.requests(session)[first["replacement"]]
-        original = session.journal.snapshot(until_seq=first_replacement["historySource"]["untilCommit"])
+        original = session._journal.snapshot(until_seq=first_replacement["historySource"]["untilCommit"])
         earlier = {call["prepared"]["q"] for key, call in original.items()
                    if key.startswith("call:") and call.get("name") == "fetch"}
         reads = []

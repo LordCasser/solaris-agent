@@ -60,7 +60,7 @@ class ContentVersionSnapshotTests(unittest.IsolatedAsyncioTestCase):
                                      directory=self.directory / kind)
                 session = self.create(server, "content")
                 self.assert_initial(session, {})
-                path, session_id = session.journal.path, session.session_id
+                path, session_id = session._journal.path, session.session_id
                 before = path.read_bytes()
                 replacement = channel(kind, "new-deployment-version")
                 # Replace only the deployed definition, keeping the resolved
@@ -74,9 +74,9 @@ class ContentVersionSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 cold = self.create(self.server(
                     replacement, [], directory=self.directory / kind),
                     "content", session_id)
-                self.assertEqual(cold.journal.records["session"]
+                self.assertEqual(cold._journal.records["session"]
                                  ["contentVersion"], "original-version")
-                self.assertEqual(cold.journal.seq, 1)
+                self.assertEqual(cold._journal.seq, 1)
                 self.assertEqual(path.read_bytes(), before)
                 rows = [json.loads(line) for line in before.splitlines()]
                 self.assertEqual(len(rows), 1)
@@ -85,17 +85,17 @@ class ContentVersionSnapshotTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_birth_version_is_not_backfilled(self):
         server = self.server(channel("generation", "old"), [])
         session = self.create(server, "content")
-        legacy = dict(session.journal.records["session"])
+        legacy = dict(session._journal.records["session"])
         del legacy["contentVersion"]
-        session.journal.append([{"id": "session", "value": legacy}])
-        path, session_id = session.journal.path, session.session_id
+        session._journal.append([{"id": "session", "value": legacy}])
+        path, session_id = session._journal.path, session.session_id
         before = path.read_bytes()
         self.assertIs(self.create(server, "content", session_id), session)
-        self.assertNotIn("contentVersion", session.journal.records["session"])
+        self.assertNotIn("contentVersion", session._journal.records["session"])
         await server.close()
         cold = self.create(self.server(channel("generation", "new"), []),
                            "content", session_id)
-        self.assertNotIn("contentVersion", cold.journal.records["session"])
+        self.assertNotIn("contentVersion", cold._journal.records["session"])
         self.assertEqual(path.read_bytes(), before)
         self.assertTrue(all(p.calls == 0 for p in self.protocols))
 

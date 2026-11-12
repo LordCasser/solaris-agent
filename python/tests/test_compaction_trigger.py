@@ -121,13 +121,13 @@ class _Carrier:
         self.session = session
         self.conversation = {"conversationId": "c1"}
         self._messages = messages
-        self.journal = _Journal()
-        self.append = self.journal.append
+        self._journal = _Journal()
+        self._append = self._journal.append
 
-    def history(self):
+    def _history(self):
         return self._messages
 
-    def apply_batch(self, batch):
+    def _apply_batch(self, batch):
         pass
 
 
@@ -137,7 +137,7 @@ class _Session:
     def __init__(self, turns=()):
         self._turns = {name: {"status": status} for name, status in turns}
 
-    def input_settled(self, _request_id):
+    def _input_settled(self, _request_id):
         return False
 
 
@@ -244,7 +244,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                 result = await compaction.compact_before_dispatch(
                     carrier, None, entry, {}, ("ref-1", request), None, None)
                 self.assertEqual(result, ("ref-1", request))
-                self.assertEqual(carrier.journal.batches, [])
+                self.assertEqual(carrier._journal.batches, [])
 
     async def test_over_budget_range_is_summarized_and_adopted_in_one_batch(self):
         """The marker, the range, and the summary request commit together."""
@@ -365,7 +365,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([attempt["error"]["code"] for attempt in attempts],
                          ["transport", "transport"])
         self.assertNotIn("replacement", self._of(changes, "compaction:")[-1])
-        records = session.journal.records
+        records = session._journal.records
         keys = [key for key in records
                 if key.startswith("attempt:" + summary_ref + ":")]
         self.assertEqual(keys, [f"attempt:{summary_ref}:1",
@@ -383,9 +383,9 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.server = None
         cold_protocol = ScriptedProtocol([])
         restored = self._session(cold_protocol, session_id=session.session_id)
-        self.assertEqual(restored.journal.records, frozen)
+        self.assertEqual(restored._journal.records, frozen)
         self.assertEqual(cold_protocol.requests, [])
-        self.assertEqual(sum(restored.journal.records[key]["usage"]["inputTokens"]
+        self.assertEqual(sum(restored._journal.records[key]["usage"]["inputTokens"]
                              for key in keys), 50)
 
     async def test_replacement_must_fit_the_budget_again(self):
@@ -417,7 +417,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         def capture_summary(request):
             if "tools" in request["payload"]:
                 return
-            summary = next(value for key, value in session.journal.records.items()
+            summary = next(value for key, value in session._journal.records.items()
                            if key.startswith("request:")
                            and value["purpose"] == "summary")
             key = summary["owner"]["conversationKey"]
@@ -443,7 +443,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["tools" in request["payload"]
                           for request in protocol.requests],
                          [True, True, True, False, True])
-        records = session.journal.records
+        records = session._journal.records
         [span] = [value for key, value in records.items()
                   if key.startswith("compaction:")]
         source = records["request:" + span["source"]]
@@ -511,9 +511,9 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                 result = {field: attempt[field] for field in ("text", "blocks", "stop")}
                 expected = {**request, "result": result}
                 [(request_seq, _)] = [(seq, value) for seq, value in
-                                      session.journal.versions(key) if "result" in value]
+                                      session._journal.versions(key) if "result" in value]
                 [(attempt_seq, _)] = [(seq, value) for seq, value in
-                                      session.journal.versions(attempt_key)
+                                      session._journal.versions(attempt_key)
                                       if value["status"] == "succeeded"]
                 self.assertEqual(request_seq, attempt_seq)
             self.assertEqual(records[key], expected)
@@ -523,7 +523,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                 continue
             first_physical = next(change["value"] for change in changes
                                   if change["id"] == key)
-            _, first = session.journal.versions(key)[0]
+            _, first = session._journal.versions(key)[0]
             physical_messages = []
             for message in first["messages"]:
                 physical_message = copy.deepcopy(message)
@@ -580,7 +580,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reads[-1]["tool"],
                          {"name": "fetch", "arguments": {"q": "0"}})
         self.assertEqual(reads[-1]["sources"], ["notes"])
-        records = session.journal.records
+        records = session._journal.records
         [span] = [value for key, value in records.items()
                   if key.startswith("compaction:")]
         self.assertNotIn("replacement", span)
@@ -623,7 +623,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(reads), original_reads)
         self.assertEqual(len(executed), 3)
         self.assertEqual(len(protocol.requests), 4)
-        records = session.journal.records
+        records = session._journal.records
         [span] = [value for key, value in records.items()
                   if key.startswith("compaction:")]
         self.assertNotIn("replacement", span)
@@ -660,7 +660,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(protocol.requests), 4)
                     self.assertEqual(len(executed), 3)
                     self.assertEqual(len(reads), original_reads)
-                    records = session.journal.records
+                    records = session._journal.records
                     [span] = [value for key, value in records.items()
                               if key.startswith("compaction:")]
                     self.assertNotIn("replacement", span)
@@ -690,14 +690,14 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
             await self._closed_turn(session, protocol)
             submission = await session.submit(request_id="r2", content=QUESTION)
             await asyncio.wait_for(protocol.started.wait(), 2)
-            deadline = session.journal.records["input:r2"]["deadlineAt"]
+            deadline = session._journal.records["input:r2"]["deadlineAt"]
             clock.at(deadline)
             current["execute"] = False
             protocol.release.set()
             self.assertEqual(await submission.wait(),
                              {"status": "failed", "code": "deadline"})
             self.assertEqual(len(protocol.requests), 2)
-            records = session.journal.records
+            records = session._journal.records
             [span] = [value for key, value in records.items()
                       if key.startswith("compaction:")]
             self.assertNotIn("replacement", span)
@@ -716,11 +716,11 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         session, executed = self._investigation_session(protocol, "workflow")
         submission = await session.submit(request_id="r1", content="question")
         await asyncio.wait_for(protocol.started.wait(), 2)
-        checkpoint = copy.deepcopy(session.journal.records["workflow"])
-        [span] = [value for key, value in session.journal.records.items()
+        checkpoint = copy.deepcopy(session._journal.records["workflow"])
+        [span] = [value for key, value in session._journal.records.items()
                   if key.startswith("compaction:")]
         attempt_key = f"attempt:{span['summary']}:1"
-        original_attempt = copy.deepcopy(session.journal.records[attempt_key])
+        original_attempt = copy.deepcopy(session._journal.records[attempt_key])
         close_offset = len(self._changes(session))
         await self.server.close()
         self.server = None
@@ -729,7 +729,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(protocol.returned)
         self.assertEqual(len(protocol.requests), 4)
         self.assertEqual(len(executed), 3)
-        records = session.journal.records
+        records = session._journal.records
         [span] = [value for key, value in records.items()
                   if key.startswith("compaction:")]
         attempt = records[attempt_key]
@@ -758,16 +758,16 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
             protocol, "workflow", authorize=authorize)
         submission = await session.submit(request_id="r1", content="question")
         await asyncio.wait_for(protocol.started.wait(), 2)
-        checkpoint = copy.deepcopy(session.journal.records["workflow"])
+        checkpoint = copy.deepcopy(session._journal.records["workflow"])
         original_reads = len(reads)
         original_attempts = {key: copy.deepcopy(value)
-                             for key, value in session.journal.records.items()
+                             for key, value in session._journal.records.items()
                              if key.startswith("attempt:")}
         close_offset = len(self._changes(session))
         closing = asyncio.create_task(self.server.close())
         try:
             await asyncio.wait_for(protocol.cancelled.wait(), 2)
-            self.assertFalse(session.input_settled("r1"))
+            self.assertFalse(session._input_settled("r1"))
             self.assertFalse(closing.done())
             session.safe_points()
         finally:
@@ -779,7 +779,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(protocol.requests), 4)
         self.assertEqual(len(executed), 3)
         self.assertEqual(len(reads), original_reads)
-        records = session.journal.records
+        records = session._journal.records
         [span] = [value for key, value in records.items()
                   if key.startswith("compaction:")]
         self.assertNotIn("replacement", span)
@@ -810,7 +810,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                                           tool_result(("end", '{"answer":"resumed"}'))])
         restored, cold_executed = self._investigation_session(
             cold_protocol, "workflow", session_id=session.session_id)
-        self.assertEqual(restored.journal.records, frozen)
+        self.assertEqual(restored._journal.records, frozen)
         self.assertEqual(cold_protocol.requests, [])
         self.assertTrue(restored.recover())
         resumed = await restored.submit(request_id="r1", content="ignored on replay")
@@ -819,19 +819,19 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(cold_protocol.requests), 2)
         self.assertEqual(cold_executed, [])
         self.assertEqual(len(executed), 3)
-        self.assertEqual(restored.journal.records["input:r1"]["acceptedAt"],
+        self.assertEqual(restored._journal.records["input:r1"]["acceptedAt"],
                          frozen["input:r1"]["acceptedAt"])
-        self.assertEqual(restored.journal.records["workflow"]["state"], checkpoint["state"])
+        self.assertEqual(restored._journal.records["workflow"]["state"], checkpoint["state"])
         revised = {"request:" + span["summary"]}
         for key, value in frozen.items():
             if key.startswith("compaction:") or key in revised:
                 # 续做只修订这两条事实:摘要请求得到其结果,压缩记录得到采用。
                 continue
             if key.startswith(("message:", "request:", "call:", "attempt:")):
-                self.assertEqual(restored.journal.records[key], value)
-        adopted = restored.journal.records["compaction:" + span["source"]]
+                self.assertEqual(restored._journal.records[key], value)
+        adopted = restored._journal.records["compaction:" + span["source"]]
         self.assertEqual(adopted["replacement"] is not None, True)
-        self.assertEqual(restored.journal.records[f"attempt:{span['summary']}:2"]
+        self.assertEqual(restored._journal.records[f"attempt:{span['summary']}:2"]
                          ["status"], "succeeded")
 
     async def test_cold_open_keeps_original_tool_messages_after_compaction(self):
@@ -855,7 +855,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(compaction.NOTE in message["content"]
                              for message in original["messages"]))
         frozen = {key: copy.deepcopy(value) for key, value in
-                  session.journal.records.items() if key.startswith("request:")}
+                  session._journal.records.items() if key.startswith("request:")}
         await self.server.close()
         self.server = None
         cold_protocol = ScriptedProtocol([])
@@ -863,15 +863,15 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                                  session_id=session.session_id)
         self.assertEqual(restored.messages(limit=200), original)
         self.assertTrue(any(compaction.NOTE in message["content"]
-                            for message in restored.history()))
-        before = restored.journal.seq
+                            for message in restored._history()))
+        before = restored._journal.seq
         replayed = await restored.submit(request_id="r2", content="ignored on replay")
         self.assertEqual(await replayed.wait(), {"status": "completed", "output": "done"})
-        self.assertEqual(restored.journal.seq, before)
+        self.assertEqual(restored._journal.seq, before)
         self.assertEqual(cold_protocol.requests, [])
         self.assertEqual(len(executed), 1)
         for key, request in frozen.items():
-            self.assertEqual(restored.journal.records[key], request)
+            self.assertEqual(restored._journal.records[key], request)
 
     async def _reset(self):
         """Close the open server and hand this test a fresh volume."""

@@ -26,15 +26,15 @@ class BranchInterruptTests(_Case):
     def _journal(self, session):
         path = (self.data_dir / session.channel.name
                 / (session.session_id + ".jsonl"))
-        return session.journal.seq, path.read_bytes()
+        return session._journal.seq, path.read_bytes()
 
     async def test_open_target_admission_and_stop_share_branch_and_batch(self):
         protocol = LaneProtocol()
         session = self._create(protocol, limits={"maxQueuedInputs": 1})
-        branch_a = session.journal.records["current"]["branchId"]
+        branch_a = session._journal.records["current"]["branchId"]
         original = await session.submit(request_id="A", content="branch A")
         await asyncio.wait_for(protocol.started.wait(), 1)
-        turn_a = session.journal.records["input:A"]["turnId"]
+        turn_a = session._journal.records["input:A"]["turnId"]
         queued = await session.submit(request_id="queued", content="old queue")
         before = self._batches(session)
         with self.assertRaises(ServiceError) as raised:
@@ -68,7 +68,7 @@ class BranchInterruptTests(_Case):
                          "discarded")
         self.assertFalse(any(value["status"] == "discarded" for value in
                              self._values(self._changes(session), "input:next")))
-        self.assertEqual(session.journal.records["input:next"]["branchId"],
+        self.assertEqual(session._journal.records["input:next"]["branchId"],
                          branch_a)
 
     async def test_old_id_rechecks_cancel_and_read_before_returning_original(self):
@@ -89,19 +89,19 @@ class BranchInterruptTests(_Case):
             return decisions.get(action, True)
 
         session = self._create(protocol, authorize=authorize)
-        branch_a = session.journal.records["current"]["branchId"]
+        branch_a = session._journal.records["current"]["branchId"]
         original = await session.interrupt_and_send(
             request_id="original", content="A input")
         result = await asyncio.wait_for(original.wait(), 2)
         point = session.safe_points()["items"][-1]
         branch_b = session.rewind(
             operation_id="fork", point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))[
+            expected_head=dict(session._journal.records["current"]))[
                 "branch"]["branchId"]
         active = await session.submit(request_id="B", content="B input",
                                       branch_id=branch_b)
         await protocol.wait_call(2)
-        turn_b = session.journal.records["input:B"]["turnId"]
+        turn_b = session._journal.records["input:B"]["turnId"]
         before = self._journal(session)
         for invalid_branch in (branch_a, "", False, [], {}):
             actions.clear()
@@ -128,7 +128,7 @@ class BranchInterruptTests(_Case):
                 self.assertEqual(actions, ["cancel", "read"] if action == "read"
                                  else ["cancel"])
                 self.assertEqual(self._journal(session), before)
-                self.assertEqual(session.journal.records[
+                self.assertEqual(session._journal.records[
                     "turn:" + turn_b]["status"], "running")
             decisions[action] = True
 
@@ -142,7 +142,7 @@ class BranchInterruptTests(_Case):
         # 新 ID 接纳记录自己的 submit 门,外层最终沿 replay 段 read。
         self.assertEqual(actions, ["submit", "cancel", "submit", "read"])
         self.assertEqual(self._journal(session), nested["journal"])
-        self.assertEqual(session.journal.records["turn:" + turn_b]["status"],
+        self.assertEqual(session._journal.records["turn:" + turn_b]["status"],
                          "running")
         self.assertEqual(self._values(self._changes(session), "stop"), [])
         protocol.release.set()
@@ -161,7 +161,7 @@ class BranchInterruptTests(_Case):
                 point = session.safe_points()["items"][-1]
                 fork = session.rewind(
                     operation_id="during-interrupt", point_id=point["pointId"],
-                    expected_head=dict(session.journal.records["current"]))
+                    expected_head=dict(session._journal.records["current"]))
                 nested["branch"] = fork["branch"]["branchId"]
                 nested["submission"] = self._submit_now(
                     session, request_id="B", content="B input",
@@ -172,18 +172,18 @@ class BranchInterruptTests(_Case):
         session = self._create(protocol, authorize=authorize)
         original = await session.submit(request_id="A", content="A input")
         original_result = await asyncio.wait_for(original.wait(), 2)
-        branch_a = session.journal.records["current"]["branchId"]
-        turn_a = session.journal.records["input:A"]["turnId"]
+        branch_a = session._journal.records["current"]["branchId"]
+        turn_a = session._journal.records["input:A"]["turnId"]
         nested["armed"] = True
         with self.assertRaises(ServiceError) as raised:
             await session.interrupt_and_send(request_id="outer", content="old A")
         self.assertEqual(raised.exception.code, "stale-branch")
         self.assertEqual(self._journal(session), nested["journal"])
-        self.assertNotIn("input:outer", session.journal.records)
+        self.assertNotIn("input:outer", session._journal.records)
         self.assertNotIn("outer", session._submissions)
         branch_b = nested["branch"]
-        self.assertEqual(session.journal.records["current"]["branchId"], branch_b)
-        turn_b = session.journal.records["input:B"]["turnId"]
+        self.assertEqual(session._journal.records["current"]["branchId"], branch_b)
+        turn_b = session._journal.records["input:B"]["turnId"]
         for parameters, code in (
                 ({"branch_id": branch_a}, "stale-branch"),
                 ({"branch_id": branch_a, "turn_id": turn_a}, "stale-branch"),
@@ -194,7 +194,7 @@ class BranchInterruptTests(_Case):
                     request_id="rejected", content="new input", **parameters)
             self.assertEqual(raised.exception.code, code)
             self.assertEqual(self._journal(session), nested["journal"])
-            self.assertEqual(session.journal.records["turn:" + turn_b]["status"],
+            self.assertEqual(session._journal.records["turn:" + turn_b]["status"],
                              "running")
         self.assertEqual(self._values(self._changes(session), "stop"), [])
         await protocol.wait_call(2)
@@ -209,7 +209,7 @@ class BranchInterruptTests(_Case):
         self.assertIsNot(sending, nested["submission"])
         self.assertEqual(await asyncio.wait_for(sending.wait(), 2),
                          {"status": "completed", "output": "answer"})
-        self.assertEqual(session.journal.records["input:idle"]["branchId"], branch_b)
+        self.assertEqual(session._journal.records["input:idle"]["branchId"], branch_b)
         self.assertEqual(self._values(self._changes(session), "stop"), [])
         self.assertEqual(await asyncio.wait_for(original.wait(), 2), original_result)
         await self._check_noninteractive_degradation()
@@ -256,10 +256,10 @@ class BranchInterruptTests(_Case):
                     point = session.safe_points()["items"][0]
                     session.rewind(
                         operation_id="fork", point_id=point["pointId"],
-                        expected_head=dict(session.journal.records["current"]))
+                        expected_head=dict(session._journal.records["current"]))
                     before = self._journal(session)
                     code = "invalid-input"
-                    branch_id = session.journal.records["current"]["branchId"]
+                    branch_id = session._journal.records["current"]["branchId"]
                 else:
                     code = "unsupported-capability"
                     branch_id = "branch"

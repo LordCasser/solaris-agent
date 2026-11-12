@@ -103,29 +103,29 @@ class InvestigationRecoveryBudgetTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(cached.wait(), 1)
         interrupted = tool_started if boundary == "tool" else protocol.started
         await asyncio.wait_for(interrupted.wait(), 1)
-        entries = session.journal.records["workflow"]["investigations"]
+        entries = session._journal.records["workflow"]["investigations"]
         self.assertEqual(entries["cached"]["status"], "completed")
         self.assertEqual(entries["unfinished"]["status"], "active")
         original_key = entries["unfinished"]["conversationKey"]
-        original_turn = session.journal.records[original_key]["turnId"]
-        requests = {key: value for key, value in session.journal.records.items()
+        original_turn = session._journal.records[original_key]["turnId"]
+        requests = {key: value for key, value in session._journal.records.items()
                     if key.startswith("request:")
                     and value["owner"].get("conversationKey") == original_key}
         self.assertEqual(len(requests), 2 if boundary == "invalid-tool" else 1)
         request_ref = next(iter(requests))[len("request:"):]
         original_attempt_key = "attempt:" + request_ref + ":1"
-        attempt = session.journal.records[original_attempt_key]
+        attempt = session._journal.records[original_attempt_key]
         self.assertEqual(attempt["status"],
                          "pending" if boundary == "model" else "succeeded")
         self.assertEqual(next(iter(requests.values()))["owner"], {
             "submissionId": "original", "turnId": original_turn,
             "conversationKey": original_key})
-        accepted_at = session.journal.records["input:original"]["acceptedAt"]
+        accepted_at = session._journal.records["input:original"]["acceptedAt"]
         round_number = session._workflow.get("round")
         if mixed_attempt_keys:
             # Represent the same actual dispatched identity in the readable
             # legacy form as well. Close will settle the numbered form only.
-            session.append([{"id": "attempt:" + request_ref,
+            session._append([{"id": "attempt:" + request_ref,
                              "value": dict(attempt)}])
         await self.server.close()
         self.server = None
@@ -134,10 +134,10 @@ class InvestigationRecoveryBudgetTests(unittest.IsolatedAsyncioTestCase):
         # only the unfinished key; the completed sibling is returned from cache.
         after = ScriptProtocol([tool_result(("end", '{"answer":"extra"}'))])
         restored = self.create(channel, after, tool, session.session_id)
-        before = restored.journal.path.read_bytes()
+        before = restored._journal.path.read_bytes()
         restored.view()
         self.assertEqual(after.calls, 0)
-        self.assertEqual(restored.journal.path.read_bytes(), before)
+        self.assertEqual(restored._journal.path.read_bytes(), before)
         self.assertTrue(restored.recover())
         submission = await restored.submit(request_id="original", content="ignored")
         has_remaining_model = boundary == "model" and model_allowance > 1
@@ -151,14 +151,14 @@ class InvestigationRecoveryBudgetTests(unittest.IsolatedAsyncioTestCase):
                          1 if boundary != "model" or has_remaining_model else 0)
         self.assertEqual(len(executions), 1 if boundary == "tool" else 0)
         self.assertEqual(adopted, [{"answer": "cached"}] * 2)
-        entries = restored.journal.records["workflow"]["investigations"]
+        entries = restored._journal.records["workflow"]["investigations"]
         self.assertEqual(entries["cached"]["status"], "completed")
         self.assertEqual(entries["unfinished"]["conversationKey"], original_key)
-        self.assertNotEqual(restored.journal.records[original_key]["turnId"], original_turn)
+        self.assertNotEqual(restored._journal.records[original_key]["turnId"], original_turn)
         self.assertEqual(restored._workflow.get("round"), round_number)
-        self.assertEqual(restored.journal.records["input:original"]["acceptedAt"], accepted_at)
+        self.assertEqual(restored._journal.records["input:original"]["acceptedAt"], accepted_at)
         if boundary == "model":
-            settled = restored.journal.records[original_attempt_key]
+            settled = restored._journal.records[original_attempt_key]
             self.assertEqual(settled["status"], "failed")
             self.assertEqual(settled["error"], {"code": "stop-unknown"})
         else:
@@ -170,7 +170,7 @@ class InvestigationRecoveryBudgetTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(original_calls[0]["status"], "failed")
                 self.assertEqual(original_calls[0]["error"]["code"], "invalid-arguments")
         if mixed_attempt_keys:
-            self.assertEqual(restored.journal.records["attempt:" + request_ref]["status"],
+            self.assertEqual(restored._journal.records["attempt:" + request_ref]["status"],
                              "pending")
         await self.server.close()
         self.server = None
@@ -239,7 +239,7 @@ class ScopedBudgetSelectionTests(unittest.TestCase):
         calls["current"] = {"turnId": "current", "status": "failed"}
         return SimpleNamespace(
             session=SimpleNamespace(_turns={"current": records["turn:current"]}),
-            journal=SimpleNamespace(records=records),
+            _journal=SimpleNamespace(records=records),
             channel=SimpleNamespace(limits={}), record_key=key, turn_id="current",
             conversation={"key": key}, _calls=calls)
 
@@ -259,7 +259,7 @@ class ScopedBudgetSelectionTests(unittest.TestCase):
         for scope in ("", "r1", str(uuid4())):
             with self.subTest(scope=scope):
                 carrier = self.carrier(scope)
-                records = carrier.journal.records
+                records = carrier._journal.records
                 self.assertEqual(checkpoint.investigation_turns(
                     records, carrier.record_key, "current"),
                     {"old-one", "old-two", "current"})

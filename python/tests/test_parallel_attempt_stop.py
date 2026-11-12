@@ -32,7 +32,7 @@ class ParallelAttemptStopTests(unittest.IsolatedAsyncioTestCase):
     def add_attempt(self, reference, submission_id, attempt):
         request = {"origin": "generation", "purpose": "answer",
                    "owner": {"submissionId": submission_id}}
-        self.session.append([
+        self.session._append([
             {"id": "request:" + reference, "value": request},
             {"id": f"attempt:{reference}:{attempt['number']}",
              "value": attempt},
@@ -40,7 +40,7 @@ class ParallelAttemptStopTests(unittest.IsolatedAsyncioTestCase):
 
     def journal_rows(self):
         return [json.loads(line) for line in
-                self.session.journal.path.read_text(encoding="utf-8").splitlines()]
+                self.session._journal.path.read_text(encoding="utf-8").splitlines()]
 
     async def test_cancelled_input_settles_all_its_pending_attempts_atomically(self):
         first = {"number": 1, "status": "pending", "startedAt": "t1",
@@ -50,7 +50,7 @@ class ParallelAttemptStopTests(unittest.IsolatedAsyncioTestCase):
         self.add_attempt("old-investigation", "stopped", first)
         self.add_attempt("new-investigation", "stopped", second)
         self.add_attempt("other-input", "untouched", sibling)
-        self.session.append([
+        self.session._append([
             {"id": "request:latest", "value": {"origin": "generation",
              "purpose": "answer", "owner": {"submissionId": "stopped"}}},
             {"id": "attempt:latest:1", "value": {
@@ -59,7 +59,7 @@ class ParallelAttemptStopTests(unittest.IsolatedAsyncioTestCase):
         ])
 
         before = len(self.journal_rows())
-        self.session.record_stop_unknown("stopped")
+        self.session._record_stop_unknown("stopped")
 
         rows = self.journal_rows()
         self.assertEqual(len(rows), before + 1)
@@ -71,16 +71,16 @@ class ParallelAttemptStopTests(unittest.IsolatedAsyncioTestCase):
             "finishedAt": latest["attempt:old-investigation:1"]["finishedAt"]})
         self.assertEqual(latest["attempt:new-investigation:1"]["error"],
                          {"code": "stop-unknown"})
-        self.assertEqual(self.session.journal.records["attempt:other-input:1"],
+        self.assertEqual(self.session._journal.records["attempt:other-input:1"],
                          sibling)
-        self.assertEqual(self.session.journal.records["attempt:latest:1"]["status"],
+        self.assertEqual(self.session._journal.records["attempt:latest:1"]["status"],
                          "succeeded")
 
     async def test_legacy_attempt_key_keeps_authoritative_identity(self):
         request = {"origin": "generation", "purpose": "answer",
                     "owner": {"submissionId": "input-a"}}
         legacy = {"number": 1, "status": "pending", "startedAt": "legacy"}
-        self.session.append([
+        self.session._append([
             {"id": "request:legacy-ref", "value": request},
             {"id": "attempt:legacy-ref", "value": legacy},
             {"id": "request:mixed-ref", "value": request},
@@ -92,7 +92,7 @@ class ParallelAttemptStopTests(unittest.IsolatedAsyncioTestCase):
         ])
 
         before = len(self.journal_rows())
-        self.session.record_stop_unknown("input-a")
+        self.session._record_stop_unknown("input-a")
 
         rows = self.journal_rows()
         self.assertEqual(len(rows), before + 1)
@@ -101,9 +101,9 @@ class ParallelAttemptStopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(changes), {"attempt:legacy-ref"})
         self.assertEqual(changes["attempt:legacy-ref"]["startedAt"], "legacy")
         self.assertEqual(changes["attempt:legacy-ref"]["status"], "failed")
-        self.assertEqual(self.session.journal.records["attempt:mixed-ref"]["status"],
+        self.assertEqual(self.session._journal.records["attempt:mixed-ref"]["status"],
                          "pending")
-        self.assertEqual(self.session.journal.records["attempt:mixed-ref:1"]["status"],
+        self.assertEqual(self.session._journal.records["attempt:mixed-ref:1"]["status"],
                          "succeeded")
 
     async def test_close_settles_all_session_pending_attempts(self):
@@ -127,19 +127,19 @@ class ParallelAttemptStopTests(unittest.IsolatedAsyncioTestCase):
                          {"number": 1, "status": "pending", "startedAt": "t1"})
         self.add_attempt("request-b", "input-a",
                          {"number": 1, "status": "pending", "startedAt": "t2"})
-        before = dict(self.session.journal.records)
-        before_bytes = self.session.journal.path.read_bytes()
-        before_seq = self.session.journal.seq
-        self.session.journal._handle = _FailingWrite(self.session.journal._handle)
+        before = dict(self.session._journal.records)
+        before_bytes = self.session._journal.path.read_bytes()
+        before_seq = self.session._journal.seq
+        self.session._journal._handle = _FailingWrite(self.session._journal._handle)
 
         try:
             with self.assertRaises(ServiceError) as raised:
-                self.session.record_stop_unknown("input-a")
+                self.session._record_stop_unknown("input-a")
             self.assertEqual(raised.exception.code, "storage-failed")
-            self.assertEqual(self.session.journal.records, before)
-            self.assertEqual(self.session.journal.path.read_bytes(), before_bytes)
-            self.assertEqual(self.session.journal.seq, before_seq)
-            self.assertTrue(self.session.journal._faulted)
+            self.assertEqual(self.session._journal.records, before)
+            self.assertEqual(self.session._journal.path.read_bytes(), before_bytes)
+            self.assertEqual(self.session._journal.seq, before_seq)
+            self.assertTrue(self.session._journal._faulted)
         finally:
             # Keep the real Journal faulted; close must reject another append
             # while its finally block still releases the physical handle.
@@ -219,7 +219,7 @@ class ParallelInvestigationStopTests(unittest.IsolatedAsyncioTestCase):
             channel="flow", session_id=str(uuid4()), principal=PRINCIPAL)
         self.submission = await session.submit(request_id="original", content="input")
         await asyncio.wait_for(ready.wait(), 1)
-        records = session.journal.snapshot()
+        records = session._journal.snapshot()
         pending = {key: value for key, value in records.items()
                    if key.startswith("attempt:") and value["status"] == "pending"}
         terminal = {key: value for key, value in records.items()
@@ -231,7 +231,7 @@ class ParallelInvestigationStopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({owner["submissionId"] for owner in owners}, {"original"})
         self.assertEqual(len({owner["turnId"] for owner in owners
                               if "turnId" in owner}), 2)
-        before = session.journal.path.read_bytes()
+        before = session._journal.path.read_bytes()
 
         with mock.patch.object(session_module, "STOP_WAIT_SECONDS", 0.02):
             if close:
@@ -243,7 +243,7 @@ class ParallelInvestigationStopTests(unittest.IsolatedAsyncioTestCase):
         expected = ({"status": "failed", "code": "stop-unknown"}
                     if close else {"status": "cancelled"})
         self.assertEqual(await self.submission.wait(), expected)
-        appended = session.journal.path.read_bytes()[len(before):]
+        appended = session._journal.path.read_bytes()[len(before):]
         batches = [json.loads(line)["changes"] for line in appended.splitlines()]
         settlement = [[change for change in batch if change["id"] in pending]
                       for batch in batches]
@@ -256,14 +256,14 @@ class ParallelInvestigationStopTests(unittest.IsolatedAsyncioTestCase):
                 "error": {"code": "stop-unknown"},
                 "finishedAt": change["value"]["finishedAt"]})
         for key, value in terminal.items():
-            self.assertEqual(session.journal.records[key], value)
-        self.assertEqual(session.journal.records["input:original"]["status"],
+            self.assertEqual(session._journal.records[key], value)
+        self.assertEqual(session._journal.records["input:original"]["status"],
                          "accepted" if close else "cancelled")
-        self.assertEqual("stop" in session.journal.records, not close)
-        after_stop = session.journal.path.read_bytes()
+        self.assertEqual("stop" in session._journal.records, not close)
+        after_stop = session._journal.path.read_bytes()
         self.protocol.release.set()
         self.assertTrue(await self.submission.join(1))
-        self.assertEqual(session.journal.path.read_bytes(), after_stop)
+        self.assertEqual(session._journal.path.read_bytes(), after_stop)
 
     async def test_cancel_settles_two_dispatched_investigations_in_one_batch(self):
         await self.exercise_stop(close=False)

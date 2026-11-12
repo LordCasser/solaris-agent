@@ -76,8 +76,8 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         return self.data_dir / session.channel.name / (session.session_id + ".jsonl")
 
     def unchanged(self, session):
-        return (session.journal.seq, self.path(session).read_bytes(),
-                dict(session.journal.records["current"]),
+        return (session._journal.seq, self.path(session).read_bytes(),
+                dict(session._journal.records["current"]),
                 tuple(session._inputs), tuple(session._submissions),
                 session._active)
 
@@ -95,7 +95,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
                               if item["kind"] == "workflow-checkpoint")
         return session.rewind(
             operation_id=operation_id, point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))["branch"]
+            expected_head=dict(session._journal.records["current"]))["branch"]
 
     async def test_checkpoint_progress_and_original_identity_survive_sibling_forks(self):
         seen = []
@@ -114,7 +114,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         original_result = await original.wait()
         point = next(item for item in session.safe_points()["items"]
                      if item["kind"] == "workflow-checkpoint")
-        original_record = dict(session.journal.records["input:A"])
+        original_record = dict(session._journal.records["input:A"])
         branch = self.fork(session, point=point)
         inherited = history.snapshot(session, branch["branchId"], branch["head"])
         expected = inherited.records["workflow"]
@@ -125,7 +125,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         ids = {change["id"] for change in admission["changes"]}
         self.assertTrue({"input:B", "workflow", "current"} <= ids)
         self.assertEqual(len([key for key in ids if key.startswith("node:")]), 1)
-        accepted = session.journal.records["input:B"]
+        accepted = session._journal.records["input:B"]
         self.assertEqual(accepted["content"], "original text")
         self.assertEqual(accepted["continuation"],
                          {"requestId": "A", "head": branch["head"]})
@@ -136,7 +136,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("round", workflow)
         self.assertEqual(await continued.wait(),
                          {"status": "completed", "output": {"1": {"phase": "A3"}}})
-        self.assertEqual(session.journal.records["input:A"], original_record)
+        self.assertEqual(session._journal.records["input:A"], original_record)
         self.assertIs(await session.continue_workflow(request_id="A", branch_id=[]),
                       original)
         self.assertEqual(await original.wait(), original_result)
@@ -144,7 +144,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         second = self.fork(session, point=point, operation_id="fork-again")
         final = await session.continue_workflow(
             request_id="C", branch_id=second["branchId"])
-        self.assertEqual(session.journal.records["input:C"]["continuation"]["requestId"],
+        self.assertEqual(session._journal.records["input:C"]["continuation"]["requestId"],
                          "A")
         self.assertEqual((await final.wait())["output"], {"1": {"phase": "A3"}})
         self.assertEqual(self.parsed, ["original text"])
@@ -162,7 +162,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         decision = [True]
         session = self.create(self.channel(advance), authorize=lambda access: (
             decision[0] if access["action"] == "read" else True))
-        root = session.journal.records["current"]["branchId"]
+        root = session._journal.records["current"]["branchId"]
         await self.rejected(session, "invalid-input", branch_id=root)
         original = await session.submit(request_id="A", content="input")
         await original.wait()
@@ -200,7 +200,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tuple(session._inputs), before_inputs)
         self.assertNotIn("stale", session._submissions)
         session.authorize = lambda _access: True
-        current = session.journal.records["current"]["branchId"]
+        current = session._journal.records["current"]["branchId"]
         winning = []
         def admit_during_read(access):
             if access["action"] == "read" and not winning:
@@ -216,7 +216,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
             await session.continue_workflow(request_id="racing", branch_id=current)
         self.assertEqual(raised.exception.code, "input-limit")
         self.assertNotIn("racing", session._submissions)
-        self.assertNotIn("input:racing", session.journal.records)
+        self.assertNotIn("input:racing", session._journal.records)
         admitted = winning[0]
         await self.rejected(session, "input-limit", request_id="duplicate", branch_id=current)
         await admitted.wait()
@@ -275,8 +275,8 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
                             self.fail("inner continuation did not finish admission")
                         nested_state.append((
                             self.unchanged(session), dict(session._workflow),
-                            dict(session.journal.records["workflow"]),
-                            dict(session.journal.records["input:" + request_id]),
+                            dict(session._journal.records["workflow"]),
+                            dict(session._journal.records["input:" + request_id]),
                             len(drives)))
                     return decision[0]
 
@@ -303,8 +303,8 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(drives), drive_count + 1)
                 self.assertEqual(
                     (self.unchanged(session), dict(session._workflow),
-                     dict(session.journal.records["workflow"]),
-                     dict(session.journal.records["input:" + request_id]),
+                     dict(session._journal.records["workflow"]),
+                     dict(session._journal.records["input:" + request_id]),
                      len(drives)), nested_state[0])
                 self.assertEqual(len(session._workflow["scope"]), 36)
                 await nested[0].wait()
@@ -347,8 +347,8 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
                                                            "maxToolCalls": 1}), protocol)
         original = await session.submit(request_id="A", content="input")
         self.assertEqual((await original.wait())["status"], "completed")
-        old = dict(session.journal.records["conversation:investigation:adopted"])
-        attempts = {key: value for key, value in session.journal.records.items()
+        old = dict(session._journal.records["conversation:investigation:adopted"])
+        attempts = {key: value for key, value in session._journal.records.items()
                     if key.startswith("attempt:")}
         branch = self.fork(session)
         # A long admitted id must never become the investigation namespace.
@@ -357,16 +357,16 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         scope = session._workflow["scope"]
         self.assertEqual((await continued.wait())["output"], {"answer": "new"})
         self.assertEqual(protocol.calls, 4)
-        self.assertEqual(session.journal.records["conversation:investigation:adopted"], old)
+        self.assertEqual(session._journal.records["conversation:investigation:adopted"], old)
         self.assertEqual(session._workflow["investigations"]["adopted"]["conversationKey"],
                          "conversation:investigation:adopted")
         self.assertNotIn("suffix", session._workflow["investigations"])
         new_key = checkpoint.investigation_key(long_key, scope)
         self.assertLessEqual(len(new_key), 128)
-        self.assertIn(new_key, session.journal.records)
+        self.assertIn(new_key, session._journal.records)
         self.assertEqual(checkpoint.scope_of({"scope": scope, "round": 99}), scope)
         for key, value in attempts.items():
-            self.assertEqual(session.journal.records[key], value)
+            self.assertEqual(session._journal.records[key], value)
 
     async def test_inherited_facts_keep_original_resources_and_exclude_a4(self):
         refs = {}
@@ -415,7 +415,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
                               registered=[tool], authorize=authorize)
         original = await session.submit(request_id="A", content="input")
         self.assertEqual((await original.wait())["status"], "completed")
-        old_call = dict(session.journal.records["call:" + refs["A3"]])
+        old_call = dict(session._journal.records["call:" + refs["A3"]])
         branch = self.fork(session)
         for value, code in ((False, "forbidden"),
                             (None, "authorization-unavailable")):
@@ -428,7 +428,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reads)
         self.assertTrue(all(access["tool"]["arguments"] == {"q": "A3", "padding": "p" * 70000}
                             and access["sources"] == ["research"] for access in reads))
-        self.assertEqual(session.journal.records["call:" + refs["A3"]], old_call)
+        self.assertEqual(session._journal.records["call:" + refs["A3"]], old_call)
         self.assertEqual(old_call["requestId"], "A")
         self.assertEqual(protocol.calls, 4)
 
@@ -466,7 +466,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(protocol.calls, 0)
         self.assertEqual(self.unchanged(restored), before)
         continued = await restored.continue_workflow(request_id="B", branch_id=branch["branchId"])
-        accepted = dict(restored.journal.records["input:B"])
+        accepted = dict(restored._journal.records["input:B"])
         scope = restored._workflow["scope"]
         await self.server.close()
         self.server = None
@@ -474,7 +474,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         recovered = self.create(channel, protocol, session_id=session.session_id)
         self.assertEqual(recovered._recovering[1]["requestId"], "B")
         self.assertEqual(recovered._workflow["scope"], scope)
-        self.assertEqual(recovered.journal.records["input:B"], accepted)
+        self.assertEqual(recovered._journal.records["input:B"], accepted)
         self.assertTrue(recovered.recover())
         await asyncio.wait_for(entered.wait(), 1)
         self.assertEqual(protocol.calls, 1)
@@ -485,7 +485,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(last.recover())
         result = await last.continue_workflow(request_id="B", branch_id=[])
         self.assertEqual(await result.wait(), {"status": "completed", "output": "B"})
-        terminal = last.journal.records["input:B"]
+        terminal = last._journal.records["input:B"]
         for field in ("acceptedAt", "continuation", "branchId"):
             self.assertEqual(terminal[field], accepted[field])
         self.assertNotIn("deadlineAt", terminal)
@@ -521,11 +521,11 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         branch = self.fork(session)
         await session.continue_workflow(request_id="B", branch_id=branch["branchId"])
         scope = session._workflow["scope"]
-        accepted = dict(session.journal.records["input:B"])
+        accepted = dict(session._journal.records["input:B"])
         await asyncio.wait_for(protocol.started.wait(), 1)
-        calls = {key: value for key, value in session.journal.records.items()
+        calls = {key: value for key, value in session._journal.records.items()
                  if key.startswith("call:")}
-        attempts = {key: value for key, value in session.journal.records.items()
+        attempts = {key: value for key, value in session._journal.records.items()
                     if key.startswith("attempt:")}
         await self.server.close()
         self.server = None
@@ -539,12 +539,12 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after.calls, dispatches)
         self.assertEqual(len(executions), len(first))
         self.assertEqual(restored._workflow["scope"], scope)
-        self.assertEqual(restored.journal.records["input:B"]["acceptedAt"],
+        self.assertEqual(restored._journal.records["input:B"]["acceptedAt"],
                          accepted["acceptedAt"])
         for key, value in calls.items():
-            self.assertEqual(restored.journal.records[key], value)
+            self.assertEqual(restored._journal.records[key], value)
         for key, value in attempts.items():
-            settled = restored.journal.records[key]
+            settled = restored._journal.records[key]
             if value["status"] == "pending":
                 self.assertEqual(settled["status"], "failed")
                 self.assertEqual(settled["error"], {"code": "stop-unknown"})
@@ -554,7 +554,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("finishedAt", settled)
             else:
                 self.assertEqual(settled, value)
-        self.assertEqual({key for key in restored.journal.records if key.startswith("call:")},
+        self.assertEqual({key for key in restored._journal.records if key.startswith("call:")},
                          set(calls))
 
     async def test_real_journal_rejection_registers_no_dead_handle(self):
@@ -572,7 +572,7 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
                             self.path(session).read_bytes().splitlines(True)))
         branch = self.fork(session)
         before = self.unchanged(session)
-        records = session.journal.snapshot()
+        records = session._journal.snapshot()
         workflow = session._workflow
         for _ in range(2):
             with self.assertRaises(ServiceError) as raised:
@@ -581,9 +581,9 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((raised.exception.code, raised.exception.status),
                              ("record-too-large", 413))
             self.assertEqual(self.unchanged(session), before)
-            self.assertEqual(session.journal.snapshot(), records)
+            self.assertEqual(session._journal.snapshot(), records)
             self.assertIs(session._workflow, workflow)
-            self.assertNotIn("input:refused", session.journal.records)
+            self.assertNotIn("input:refused", session._journal.records)
             self.assertNotIn("refused", session._submissions)
         self.assertEqual(self.parsed, ["c" * 360_000])
         # The smaller workflow-start prefix can still accept and run normally.

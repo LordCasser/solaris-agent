@@ -256,11 +256,11 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["requests"],
                          {"q1": {"status": "completed", "responseRef": ref}})
         # 逻辑值仍是完整条目:采样文本随同批 attempt 一起提交。
-        cached = session.journal.records["workflow"]["requests"]["q1"]
+        cached = session._journal.records["workflow"]["requests"]["q1"]
         self.assertTrue(ref)
         self.assertEqual(cached, {"status": "completed", "text": "direct",
                                   "responseRef": ref})
-        self.assertEqual(session.journal.records["request:" + ref]["result"]["text"],
+        self.assertEqual(session._journal.records["request:" + ref]["result"]["text"],
                          "direct")
         # 同批:缓存条目与本次采样(原 result 修订 + succeeded attempt)一起落盘。
         sampled = next(line for line in self._batch_lines(session)
@@ -306,7 +306,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                          {"request:" + ref, "attempt:" + ref + ":1",
                           "workflow", "current", "node:" + current["head"],
                           "branch:" + current["branchId"]})
-        result = session.journal.records["request:" + ref]["result"]
+        result = session._journal.records["request:" + ref]["result"]
         self.assertEqual(result, {"text": "direct", "stop": "stop",
                                   "blocks": [{"type": "text", "text": "direct"}]})
         self.assertEqual(next(change["value"] for change in sampled

@@ -41,7 +41,7 @@ def _accepted(session, request_id, content, active, turn_id) -> dict:
     record = {"requestId": request_id, "content": content,
               "status": "accepted" if active else "queued", "acceptedAt": now()}
     if session.interactive:
-        record["branchId"] = session.journal.records["current"]["branchId"]
+        record["branchId"] = session._journal.records["current"]["branchId"]
     if turn_id is not None:
         record["turnId"] = turn_id
     timeout = session.channel.limits.get("timeoutMs")
@@ -52,7 +52,7 @@ def _accepted(session, request_id, content, active, turn_id) -> dict:
 
 def _has_open_main_turn(session) -> bool:
     """Locate from committed main inputs, including a cold or blocked turn."""
-    branch_id = session.journal.records["current"]["branchId"]
+    branch_id = session._journal.records["current"]["branchId"]
     for record in session._inputs.values():
         if record.get("branchId") != branch_id:
             continue
@@ -260,13 +260,13 @@ def defer_completion(session, record, extra) -> None:
     if not extra:
         return
     at = now()
-    if session.turn_interrupted(record):
+    if session._turn_interrupted(record):
         return
-    deadline = session.effective_record(record).get("deadlineAt")
+    deadline = session._effective_record(record).get("deadlineAt")
     if deadline is not None and parse(deadline) <= parse(at):
         raise ServiceError("deadline")
-    session.append(extra)
-    session.apply_batch(extra)
+    session._append(extra)
+    session._apply_batch(extra)
 
 
 def close_turn(session, submission, turn, status, *, output=None, code=None,
@@ -302,24 +302,24 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
     # still close it as failed or cancelled; a plain completion must not
     # free the queue ahead of that turn.
     if (current["status"] == "blocked" and status == "completed"
-            and session.stopped_turn(current) is None):
+            and session._stopped_turn(current) is None):
         return False
-    by_stop = session.stopped_turn(current)
+    by_stop = session._stopped_turn(current)
     terminal = by_stop or closed_turn(current, status, output=output, code=code,
                                       details=details)
     if status == "completed":
         owner = session._inputs[current["requestId"]]
         # The terminal clock may admit material after the async gate. Claim
         # valid steer with the end receipt; otherwise retain extra for success.
-        if session.claim_steer(owner, extra=extra):
+        if session._claim_steer(owner, extra=extra):
             return False
         current = session._turns.get(turn["turnId"])
         if current is None or current["status"] != "running":
             return True
         if session._closing:
             return False
-        terminal = session.stopped_turn(current) or terminal
-        deadline = session.effective_record(owner).get("deadlineAt")
+        terminal = session._stopped_turn(current) or terminal
+        deadline = session._effective_record(owner).get("deadlineAt")
         if (terminal["status"] == "completed" and deadline is not None
                 and parse(deadline) <= parse(terminal["endedAt"])):
             raise ServiceError("deadline")
@@ -340,8 +340,8 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
                     return True
                 if session._closing:
                     return False
-                terminal = session.stopped_turn(current) or terminal
-                deadline = session.effective_record(owner).get("deadlineAt")
+                terminal = session._stopped_turn(current) or terminal
+                deadline = session._effective_record(owner).get("deadlineAt")
                 if (terminal["status"] == "completed" and deadline is not None
                         and parse(deadline) <= parse(now())):
                     raise ServiceError("deadline")
@@ -388,10 +388,10 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
                       terminal["turnId"], response=response)
     owner = session._inputs[current["requestId"]]
     steer.stage_fallback(session, batch, owner)
-    session.append(batch, point_kind="interactive-turn")
+    session._append(batch, point_kind="interactive-turn")
     apply_changes(session, batch)
     for item in staged:
-        session._submissions[item["requestId"]].finish(
+        session._submissions[item["requestId"]]._finish(
             submission_view(item["record"]))
     session._active = None
     delegation.wait_graph.notify(session)
@@ -417,7 +417,7 @@ def block_turn(session, submission, record, code, details=None) -> None:
     if details is not None:
         blocked["details"] = details
     batch = [{"id": "turn:" + blocked["turnId"], "value": blocked}]
-    session.append(batch)
+    session._append(batch)
     apply_changes(session, batch)
     steer.publish(session, blocked)
 
@@ -437,7 +437,7 @@ def reopen_turn(session, record) -> None:
               if key not in ("code", "blockedAt", "details")}
     opened["status"] = "running"
     batch = [{"id": "turn:" + opened["turnId"], "value": opened}]
-    session.append(batch)
+    session._append(batch)
     apply_changes(session, batch)
 
 
@@ -534,7 +534,7 @@ def pump(session) -> None:
 
 def branch_inputs(session) -> list[dict]:
     """One current branch's input records in admission order."""
-    branch_id = session.journal.records["current"]["branchId"]
+    branch_id = session._journal.records["current"]["branchId"]
     return [record for record in session._inputs.values()
             if record.get("branchId") == branch_id]
 
@@ -550,9 +550,9 @@ def _discard_expired(session, record) -> None:
     discarded = {**record, "status": "discarded", "code": "deadline",
                  "discardedAt": now()}
     batch = [{"id": "input:" + record["requestId"], "value": discarded}]
-    session.append(batch)
+    session._append(batch)
     apply_changes(session, batch)
-    session._submissions[record["requestId"]].finish(
+    session._submissions[record["requestId"]]._finish(
         submission_view(discarded))
 
 
@@ -621,7 +621,7 @@ def promote(session, record) -> None:
     entries = [{"role": "user", "content": record["content"],
                 "turnId": turn_id}]
     inbox.claim(batch, session.conversation, marks, entries)
-    session.append(batch)
+    session._append(batch)
     apply_changes(session, batch)
     submission = session._submissions[record["requestId"]]
     session._drive(submission, started)

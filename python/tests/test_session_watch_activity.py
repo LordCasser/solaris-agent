@@ -61,10 +61,10 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(session.protocol.started.wait(), 2)
         self.assertEqual(await anext(observer),
                          {**initial, "type": "snapshot", "partials": []})
-        notices = await self.through(observer, session.journal.seq)
+        notices = await self.through(observer, session._journal.seq)
         self.assertTrue(all(item["type"] == "activity" for item in notices))
         self.assertEqual([item["commitSeq"] for item in notices],
-                         list(range(initial["commitSeq"] + 1, session.journal.seq + 1)))
+                         list(range(initial["commitSeq"] + 1, session._journal.seq + 1)))
         self.assertTrue(all(item["partials"] == [] for item in notices))
         await observer.aclose()
         waiting = session.watch()
@@ -74,7 +74,7 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         reference = snapshot["requests"][0]["requestRef"]
         session.protocol.release.set()
         self.assertEqual((await submission.wait())["status"], "completed")
-        terminal = await self.through(waiting, session.journal.seq)
+        terminal = await self.through(waiting, session._journal.seq)
         self.assertEqual(terminal[-1]["requests"][0]["status"], "completed")
         self.assertTrue(all(item["requests"][0]["requestRef"] == reference
                             for item in terminal))
@@ -89,7 +89,7 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
     async def test_first_read_reentry_keeps_initial_then_every_original_seq(self):
         session = self.create(self.interactive(), PendingProtocol())
         observer = session.watch()
-        initial_seq = session.journal.seq
+        initial_seq = session._journal.seq
         submitted = []
         reads = 0
 
@@ -115,9 +115,9 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reads, 8)
         await asyncio.wait_for(session.protocol.started.wait(), 2)
         # Capture ordinary runtime for a real still-pending canonical attempt.
-        await self.through(observer, session.journal.seq)
-        session.append([{"id": "watch-marker", "value": 1}])
-        old_seq = session.journal.seq
+        await self.through(observer, session._journal.seq)
+        session._append([{"id": "watch-marker", "value": 1}])
+        old_seq = session._journal.seq
         observations = session._attempt_observations
         session._attempt_observations = {}
         old = await anext(observer)
@@ -132,31 +132,31 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
     async def test_budget_includes_initial_and_inflight_without_blocking_commits(self):
         session = self.create(self.generation(), FakeProtocol())
         observer = session.watch()
-        initial = session.journal.seq
+        initial = session._journal.seq
         for i in range(31):
-            session.append([{"id": "watch-marker", "value": i}])
+            session._append([{"id": "watch-marker", "value": i}])
         self.assertEqual((await anext(observer))["commitSeq"], initial)
         for i in range(31):
             self.assertEqual((await anext(observer))["commitSeq"], initial + i + 1)
         await observer.aclose()
         slow = session.watch()
         for i in range(32):
-            session.append([{"id": "watch-marker", "value": i}])
-        self.assertEqual(session.journal.seq, initial + 63)
+            session._append([{"id": "watch-marker", "value": i}])
+        self.assertEqual(session._journal.seq, initial + 63)
         await self.error("slow-observer", 503, anext(slow))
         await self.exhausted(slow)
         self.assertFalse(session._watchers)
 
         inflight = session.watch()
         for i in range(31):
-            session.append([{"id": "watch-marker", "value": i}])
+            session._append([{"id": "watch-marker", "value": i}])
         read = False
 
         def authorize(_access):
             nonlocal read
             if not read:
                 read = True
-                session.append([{"id": "watch-marker", "value": "over budget"}])
+                session._append([{"id": "watch-marker", "value": "over budget"}])
             return True
 
         session.authorize = authorize
@@ -183,7 +183,7 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(item["delta"]["text"], chunk)
                 break
         for index in range(260):
-            session.append([{"id": f"watch-material-{index}", "value": index}])
+            session._append([{"id": f"watch-material-{index}", "value": index}])
             item = await asyncio.wait_for(anext(watched), 2)
             self.assertEqual(item["type"], "activity")
             self.assertEqual(len(item["partials"]), 1)
@@ -212,7 +212,7 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
                         observer = session.watch()
                         if delivery == "activity":
                             await anext(observer)
-                            session.append([{"id": "watch-marker", "value": 1}])
+                            session._append([{"id": "watch-marker", "value": 1}])
                         before = self.unchanged(session)
                         calls = []
 
@@ -240,15 +240,15 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
                         await self.exhausted(observer)
         session = self.create(self.generation(), FakeProtocol())
         observer = session.watch()
-        session.journal.records["session"]["owner"]["id"] = "replacement"
+        session._journal.records["session"]["owner"]["id"] = "replacement"
         session.principal["id"] = "replacement"
         await self.error("forbidden", 403, anext(observer))
         session = self.create(self.generation(), FakeProtocol())
         observer = session.watch()
         await anext(observer)
-        changed = copy.deepcopy(session.journal.records["session"])
+        changed = copy.deepcopy(session._journal.records["session"])
         changed["owner"]["id"] = "new-owner"
-        session.append([{"id": "session", "value": changed}])
+        session._append([{"id": "session", "value": changed}])
         session.principal["id"] = "new-owner"
         await self.error("forbidden", 403, anext(observer))
 
@@ -298,7 +298,7 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         await self.error("invalid-watch-call", 409, anext(observer))
         self.assertFalse(pending.done())
-        session.append([{"id": "watch-marker", "value": 1}])
+        session._append([{"id": "watch-marker", "value": 1}])
         self.assertEqual((await pending)["type"], "activity")
         await observer.aclose()
         for stage, decision in ((1, True), (2, True), (1, False), (2, None)):
@@ -396,15 +396,15 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
                             ([{"id": "large", "value": "x" * (1024 * 1024)}],
                              "record-too-large")):
             with self.assertRaises(ServiceError) as caught:
-                session.append(batch)
+                session._append(batch)
             self.assertEqual(caught.exception.code, code)
-        request_key = next(key for key in session.journal.records if key.startswith("request:"))
-        request = session.journal.records[request_key]
+        request_key = next(key for key in session._journal.records if key.startswith("request:"))
+        request = session._journal.records[request_key]
         body = "x" * 10000
         with mock.patch.object(response_storage, "_write_body",
                                side_effect=ServiceError("storage-failed", 503)) as write:
             with self.assertRaises(ServiceError):
-                session.append([{"id": request_key, "value": {**request, "result": {
+                session._append([{"id": request_key, "value": {**request, "result": {
                     "text": body, "blocks": [{"type": "text", "text": body}],
                     "stop": "stop"}}}])
         self.assertEqual(write.call_count, 1)
@@ -422,28 +422,28 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
             await self.error("observation-failed", 503, anext(observer))
         self.assertEqual((await anext(healthy))["type"], "snapshot")
         with mock.patch("solaris_agent.session.watch.activity._runtime", side_effect=RuntimeError):
-            seq = session.append([{"id": "marker", "value": 1}])
-        self.assertEqual(session.journal.seq, seq)
+            seq = session._append([{"id": "marker", "value": 1}])
+        self.assertEqual(session._journal.seq, seq)
         await self.error("observation-failed", 503, anext(healthy))
         await self.exhausted(healthy)
         await self.exhausted(observer)
         with mock.patch("solaris_agent.session.watch.activity._runtime",
                         side_effect=AssertionError("no observer capture")) as capture:
-            seq = session.append([{"id": "marker", "value": "no subscribers"}])
-        self.assertEqual(session.journal.seq, seq)
+            seq = session._append([{"id": "marker", "value": "no subscribers"}])
+        self.assertEqual(session._journal.seq, seq)
         capture.assert_not_called()
         faulted = session.watch()
         await anext(faulted)
         waiting = asyncio.create_task(anext(faulted))
         await asyncio.sleep(0)
-        before_seq = session.journal.seq
+        before_seq = session._journal.seq
         with mock.patch.object(journal_module.os, "fsync", side_effect=OSError("refused")):
             with self.assertRaises(ServiceError):
-                session.append([{"id": "marker", "value": 2}])
+                session._append([{"id": "marker", "value": 2}])
         with self.assertRaises(ServiceError):
-            session.append([{"id": "marker", "value": 3}])
-        self.assertEqual(session.journal.seq, before_seq)
-        self.assertTrue(session.journal._faulted)
+            session._append([{"id": "marker", "value": 3}])
+        self.assertEqual(session._journal.seq, before_seq)
+        self.assertTrue(session._journal._faulted)
         self.assertFalse(waiting.done())
         await faulted.aclose()
         with self.assertRaises(StopAsyncIteration):
@@ -470,7 +470,7 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
                 producer = next(row for row in previous["conversations"]
                                 if row["conversationId"] == item["conversationId"])
                 self.assertEqual(item["turnId"], producer["turnId"])
-                records = session.journal.snapshot(until_seq=previous["commitSeq"])
+                records = session._journal.snapshot(until_seq=previous["commitSeq"])
                 call = records["call:" + item["callRef"]]
                 self.assertEqual(call["turnId"], producer["turnId"])
                 self.assertEqual(call["requestId"],
@@ -490,11 +490,11 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         await anext(scoped)
         branch = session.view()["branch"]
         session.rewind(operation_id="fork", point_id=start["pointId"], expected_head=branch)
-        rewind_seq = session.journal.seq
+        rewind_seq = session._journal.seq
         await (await session.submit(request_id="b", content="b")).wait()
         await session.when_idle()
         for current in (observer, scoped):
-            notices = await self.through(current, session.journal.seq)
+            notices = await self.through(current, session._journal.seq)
             self.assertEqual(notices[0]["commitSeq"], rewind_seq)
             self.assertTrue(all(item["requests"] == a["requests"] for item in notices))
             self.assertTrue(all(item["conversations"] == a["conversations"] for item in notices))
@@ -509,7 +509,7 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         observed = flow.watch()
         await anext(observed)
         await (await flow.submit(request_id="direct", content="go")).wait()
-        notices = await self.through(observed, flow.journal.seq)
+        notices = await self.through(observed, flow._journal.seq)
         self.assertTrue(all(item["conversations"] == [] for item in notices))
         self.assertIsNone(notices[-1]["requests"][0]["conversationId"])
         await observed.aclose()
@@ -535,7 +535,7 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(row["conversationId"] == cid for row in snapshot["requests"]))
         gate.set()
         await submitted.wait()
-        notices = await self.through(observed, parallel_session.journal.seq)
+        notices = await self.through(observed, parallel_session._journal.seq)
         views = activity_views(parallel_session, notices,
                                previous=snapshot, scope=cid)
         self.assertTrue(all([row["conversationId"] for row in item["conversations"]] == [cid]
@@ -585,14 +585,14 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         observed = loop.watch()
         previous = await anext(observed)
         await (await loop.submit(request_id="first", content="go")).wait()
-        notices = await self.through(observed, loop.journal.seq)
+        notices = await self.through(observed, loop._journal.seq)
         views = activity_views(loop, notices, previous=previous)
         previous = views[-1]
         first_cid = previous["conversations"][0]["conversationId"]
         old_scope = loop.watch(conversation_id=first_cid)
         old_snapshot = await anext(old_scope)
         self.assertEqual(old_snapshot["conversations"][0]["conversationId"], first_cid)
-        fixed_records = loop.journal.snapshot(until_seq=old_snapshot["commitSeq"])
+        fixed_records = loop._journal.snapshot(until_seq=old_snapshot["commitSeq"])
         old_turn = old_snapshot["conversations"][0]["turnId"]
         selected_refs = [key[len("call:"):] for key, value in fixed_records.items()
                          if key.startswith("call:") and value["turnId"] == old_turn]
@@ -603,7 +603,7 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         clock.at("2026-01-01T11:00:00+00:00")
         self.assertEqual(clock.fire_due(), 1)
         await loop.when_idle()
-        notices = await self.through(observed, loop.journal.seq)
+        notices = await self.through(observed, loop._journal.seq)
         views = activity_views(loop, notices, previous=previous)
         self.assertNotEqual(views[-1]["conversations"][0]["conversationId"], first_cid)
         await self.error("conversation-not-found", 404, anext(old_scope))
@@ -617,8 +617,8 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         before = self.unchanged(cold)
         with mock.patch.object(cold, "resolve_credential", side_effect=AssertionError), \
                 mock.patch.object(cold, "recover", side_effect=AssertionError), \
-                mock.patch.object(cold, "append", side_effect=AssertionError), \
-                mock.patch.object(cold.journal, "append", side_effect=AssertionError), \
+                mock.patch.object(cold, "_append", side_effect=AssertionError), \
+                mock.patch.object(cold._journal, "append", side_effect=AssertionError), \
                 mock.patch.object(evidence, "read", side_effect=AssertionError), \
                 mock.patch.object(Path, "read_bytes", side_effect=AssertionError), \
                 mock.patch.object(Path, "read_text", side_effect=AssertionError), \

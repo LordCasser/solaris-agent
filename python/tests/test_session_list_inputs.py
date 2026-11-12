@@ -55,7 +55,7 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
         reads = []
         session.authorize = lambda access: reads.append(copy.deepcopy(access)) or True
         before = self.unchanged(session)
-        expected = {"untilCommit": session.journal.seq, "items": [], "nextCursor": None}
+        expected = {"untilCommit": session._journal.seq, "items": [], "nextCursor": None}
         self.assertEqual(session.list_inputs(), expected)
         self.assertEqual(len(reads), 2)
         self.assertTrue(all(access["sources"] == [] and "tool" not in access for access in reads))
@@ -64,7 +64,7 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
             self.assert_error("invalid-input", 400, lambda: session.list_inputs(limit=limit))
         for limit in (1, 50, 200):
             self.assertEqual(session.list_inputs(limit=limit), expected)
-        session.journal.close()
+        session._journal.close()
         session.authorize = mock.Mock(side_effect=AssertionError)
         self.assert_error("session-closed", 503, session.list_inputs)
         session.authorize.assert_not_called()
@@ -119,10 +119,10 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(self.interactive(), PendingProtocol())
         await session.submit(request_id="owner", content="go")
         await asyncio.wait_for(session.protocol.started.wait(), 2)
-        base = session.journal.snapshot()["input:owner"]
+        base = session._journal.snapshot()["input:owner"]
         # Reader fixture for a legitimate same-batch admission ordering edge;
         # normal public submit currently admits one input per batch.
-        session.append([{"id": "input:" + rid, "value": {
+        session._append([{"id": "input:" + rid, "value": {
             **base, "requestId": rid, "status": "queued", "turnId": None}}
             for rid in ("z-same-batch", "a-same-batch")])
         rows = session.list_inputs()["items"]
@@ -146,7 +146,7 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
                   self.token(cursor, nextPosition=999), self.token(cursor, nextPosition=True),
                   self.token(cursor, nextPosition=1.0), self.token(cursor, untilCommit=0),
                   self.token(cursor, untilCommit=True), self.token(cursor, untilCommit=2**53),
-                  self.token(cursor, untilCommit=session.journal.seq + 1),
+                  self.token(cursor, untilCommit=session._journal.seq + 1),
                   self.raw_token(json.dumps(binding)),
                   self.raw_token(evidence.serialize(dict(reversed(list(binding.items())))).decode()),
                   self.raw_token(raw[:-1] + ',"kind":"inputs"}'),
@@ -167,7 +167,7 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
         session = await self.pair()
         cursor = session.list_inputs(limit=1)["nextCursor"]
         resource_errors = [self.token(cursor, nextPosition=100),
-                           self.token(cursor, untilCommit=session.journal.seq + 1)]
+                           self.token(cursor, untilCommit=session._journal.seq + 1)]
         for decision, code, status in ((False, "forbidden", 403),
                                        (None, "authorization-unavailable", 503)):
             accesses = []
@@ -178,9 +178,9 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(accesses), 3)
             self.assertTrue(all("tool" not in access for access in accesses))
         session.authorize = lambda _: True
-        record = session.journal.snapshot()["session"]
+        record = session._journal.snapshot()["session"]
         record.pop("contentVersion")
-        session.journal.append([{"id": "session", "value": record}])
+        session._journal.append([{"id": "session", "value": record}])
         session.authorize = lambda _: False
         self.assert_error("forbidden", 403, session.list_inputs)
         session.authorize = lambda _: True
@@ -221,7 +221,7 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
         # Position one targets queued metadata. A second valid token over the
         # same bound uses an earlier metadata-only input before a live owner.
         await session.cancel()
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         protocol = mock.Mock()
         cold = self.create(self.interactive(), protocol, data_dir=directory, session_id=session.session_id)
@@ -258,7 +258,7 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
         await session.when_idle()
         self.assertEqual(len(session.list_inputs()["items"]), 3)
         self.assertEqual(session.list_inputs(cursor=first["nextCursor"]), expected)
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         cold = self.create(channel, mock.Mock(), data_dir=directory, session_id=session.session_id)
         self.assertEqual(cold.list_inputs(cursor=first["nextCursor"]), expected)
@@ -312,10 +312,10 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_error(code, status, session.list_inputs)
             self.assertEqual(self.unchanged(session), before)
         session.authorize = lambda _: True
-        original = session.journal.snapshot()["session"]
+        original = session._journal.snapshot()["session"]
         record = {**original}
         record.pop("toolSources")
-        session.append([{"id": "session", "value": record}])
+        session._append([{"id": "session", "value": record}])
         session.protocol = ScriptProtocol([text_result("next")])
         await self.submit(session, "later")
         first = session.list_inputs(limit=1)
@@ -406,7 +406,7 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
         live = session.list_inputs(cursor=first["nextCursor"])
         self.assertEqual(live["items"][0]["status"], "working")
         upper = first["untilCommit"]
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         cold = self.create(self.interactive(), mock.Mock(), data_dir=directory,
                            session_id=session.session_id)
@@ -446,8 +446,8 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
         # adding or changing the existing business error writer.
         batch = [{"id": "turn:" + turn["turnId"], "value": {
             **turn, "status": "failed", "code": "fixture", "details": False}}]
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
         self.assertIs(session.list_inputs()["items"][0]["error"]["details"], False)
         session.authorize = lambda access: access.get("sources") != ["original-source"]
         self.assert_error("forbidden", 403, session.list_inputs)
@@ -456,8 +456,8 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
         session = await self.pair()
         expected = session.list_inputs()
         calls = 0
-        second = session.journal.snapshot()["input:a-second"]
-        turn = session.journal.snapshot()["turn:" + second["turnId"]]
+        second = session._journal.snapshot()["input:a-second"]
+        turn = session._journal.snapshot()["turn:" + second["turnId"]]
         # Reader fixture: a controlled ref-free terminal revision, not what a
         # plain answer producer writes. A ref-bearing turn must keep the
         # canonical result text, so this copy drops responseRef before
@@ -468,11 +468,11 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
             nonlocal calls
             calls += 1
             if calls == 1:
-                session.append([{"id": "turn:" + turn["turnId"], "value": revision}])
+                session._append([{"id": "turn:" + turn["turnId"], "value": revision}])
             return True
         session.authorize = authorize
         self.assertEqual(session.list_inputs(), expected)
-        self.assertGreater(session.journal.seq, expected["untilCommit"])
+        self.assertGreater(session._journal.seq, expected["untilCommit"])
 
     async def test_cold_cursor_read_uses_original_sources_zero_business_calls_and_writes(self):
         session, tool = await self.fetch_session(large=True)
@@ -480,7 +480,7 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
         await self.submit(session, "later")
         first = session.list_inputs(limit=1)
         expected = session.list_inputs(cursor=first["nextCursor"])
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         protocol = mock.Mock()
         cold = self.create(self.interactive(), protocol, data_dir=directory, session_id=session.session_id)
@@ -488,8 +488,8 @@ class SessionListInputsTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(cold, "find_input", side_effect=AssertionError), \
                 mock.patch.object(cold, "recover", side_effect=AssertionError), \
                 mock.patch.object(cold, "resolve_credential", side_effect=AssertionError), \
-                mock.patch.object(cold, "sources_for", side_effect=AssertionError), \
-                mock.patch.object(cold, "check_tool", side_effect=AssertionError), \
+                mock.patch.object(cold, "_sources_for", side_effect=AssertionError), \
+                mock.patch.object(cold, "_check_tool", side_effect=AssertionError), \
                 mock.patch.object(tool, "parse", side_effect=AssertionError), \
                 mock.patch.object(tool, "execute", side_effect=AssertionError), \
                 mock.patch.object(tool, "to_model", side_effect=AssertionError):

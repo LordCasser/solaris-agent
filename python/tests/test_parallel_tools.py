@@ -706,7 +706,7 @@ class ParallelToolTests(unittest.IsolatedAsyncioTestCase):
                                limits={"maxConcurrentTools": 2, "timeoutMs": 80})
         submission = await session.submit(request_id="r1", content="work")
         await self._started(held, 0, 1)
-        original_deadline = session.journal.records["input:r1"]["deadlineAt"]
+        original_deadline = session._journal.records["input:r1"]["deadlineAt"]
         self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
                          {"status": "failed", "code": "deadline"})
         for index in (0, 1):
@@ -715,7 +715,7 @@ class ParallelToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call["status"] for call in calls],
                          ["failed"] * 2 + ["not-executed"] * 3)
         self.assertEqual([call["error"]["code"] for call in calls], ["deadline"] * 5)
-        self.assertEqual(session.journal.records["input:r1"]["deadlineAt"],
+        self.assertEqual(session._journal.records["input:r1"]["deadlineAt"],
                          original_deadline)
         self.assertEqual(held.order, [0, 1])
         self.assertEqual(protocol.calls, 1)
@@ -818,11 +818,11 @@ class ParallelToolTests(unittest.IsolatedAsyncioTestCase):
                                limits={"maxConcurrentTools": 2}, delegation=DELEGATION)
         path = self.data_dir / "chat" / (session.session_id + ".jsonl")
         prefixes = []
-        append = session.journal.append
+        append = session._journal.append
 
         def capture(changes):
             seq = append(changes)
-            calls = [value for key, value in session.journal.records.items()
+            calls = [value for key, value in session._journal.records.items()
                      if key.startswith("call:") and value["name"] == "conversation_observe"]
             if calls and calls[0]["status"] == "running":
                 prefixes.append((path.read_bytes(), dict(calls[0])))
@@ -830,7 +830,7 @@ class ParallelToolTests(unittest.IsolatedAsyncioTestCase):
 
         # Capture only real fsynced public-entry commits, then reopen their
         # last prefix before the immediate observe receipt as a crash image.
-        with mock.patch.object(session.journal, "append", side_effect=capture):
+        with mock.patch.object(session._journal, "append", side_effect=capture):
             submitted = await session.submit(request_id="r1", content="observe")
             self.assertEqual(await submitted.wait(),
                              {"status": "completed", "output": "done"})

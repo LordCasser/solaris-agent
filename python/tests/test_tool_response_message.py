@@ -67,10 +67,10 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
 
     def rows(self, session):
         return [json.loads(line) for line in
-                session.journal.path.read_text(encoding="utf-8").splitlines()]
+                session._journal.path.read_text(encoding="utf-8").splitlines()]
 
     def declarations(self, session):
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith("message:") and value.get("toolCalls")}
 
     def assert_declaration(self, session, event):
@@ -79,7 +79,7 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
         key, message = pair
         self.assertEqual(message["content"], event["text"])
         self.assertEqual(message["blocks"], event["blocks"])
-        request = session.journal.records["request:" + message["responseRef"]]
+        request = session._journal.records["request:" + message["responseRef"]]
         self.assertEqual(request["result"], {
             "text": message["content"], "blocks": message["blocks"],
             "stop": event["stop"]})
@@ -91,7 +91,7 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
         for declared, original in zip(message["toolCalls"], event["toolCalls"]):
             self.assertEqual({k: v for k, v in declared.items() if k != "callRef"},
                              original)
-            call = session.journal.records["call:" + declared["callRef"]]
+            call = session._journal.records["call:" + declared["callRef"]]
             self.assertEqual(call["rawArguments"], original["arguments"])
         [row] = [row for row in self.rows(session)
                  if any(change["id"] == key for change in row["changes"])]
@@ -140,14 +140,14 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([access["tool"]["name"] for access in self.accesses
                                   if access["action"] == "execute" and "tool" in access],
                                  ["work", "end"])
-                saved = copy.deepcopy(session.journal.records)
-                before = session.journal.path.read_bytes()
-                directory = session.journal.path.parent.parent
+                saved = copy.deepcopy(session._journal.records)
+                before = session._journal.path.read_bytes()
+                directory = session._journal.path.parent.parent
                 await self.servers[-1].close()
                 cold_protocol = ScriptProtocol([])
                 cold = self.create(cold_protocol, channel, directory=directory,
                                    session_id=session.session_id)
-                self.assertEqual(cold.journal.records, saved)
+                self.assertEqual(cold._journal.records, saved)
                 self.assertEqual(cold.response(declaration["responseRef"])["blocks"],
                                  event["blocks"])
                 if kind == "interactive":
@@ -156,7 +156,7 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(message["content"], event["text"])
                     self.assertEqual(message["blocks"], event["blocks"])
                 self.assertEqual(cold_protocol.calls, 0)
-                self.assertEqual(cold.journal.path.read_bytes(), before)
+                self.assertEqual(cold._journal.path.read_bytes(), before)
 
     async def test_child_uses_its_own_adopted_response(self):
         event = response(("work", '{"index":1}'))
@@ -172,25 +172,25 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
                          {"status": "completed", "output": "done"})
         declaration, _ = self.assert_declaration(session, event)
         self.assert_declaration(session, finish)
-        request = session.journal.records["request:" + declaration["responseRef"]]
+        request = session._journal.records["request:" + declaration["responseRef"]]
         self.assertEqual(request["origin"], "child-interactive")
         child_requests = [request for request in protocol.requests
                           if CHILD_MARKER in request["payload"]["messages"][0]["content"]]
         self.assert_wire(child_requests[1]["payload"]["messages"], event)
         self.assertEqual(child.streams, 2)
         self.assertEqual(len(self.executed), 1)
-        before = session.journal.path.read_bytes()
-        saved = copy.deepcopy(session.journal.records)
+        before = session._journal.path.read_bytes()
+        saved = copy.deepcopy(session._journal.records)
         await self.servers[-1].close()
         cold_protocol = ScriptProtocol([])
         cold = self.create(cold_protocol, channel,
-                           directory=session.journal.path.parent.parent,
+                           directory=session._journal.path.parent.parent,
                            session_id=session.session_id)
-        self.assertEqual(cold.journal.records, saved)
+        self.assertEqual(cold._journal.records, saved)
         self.assertEqual(cold.response(declaration["responseRef"])["blocks"],
                          event["blocks"])
         self.assertEqual(cold_protocol.calls, 0)
-        self.assertEqual(cold.journal.path.read_bytes(), before)
+        self.assertEqual(cold._journal.path.read_bytes(), before)
 
     async def test_large_unicode_and_escaped_body_has_one_canonical_artifact(self):
         for text in ('"' * 300000, '汉🙂"\\\n' * 60000):
@@ -203,7 +203,7 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
                     request_id="r1", content="go")).wait(),
                     {"status": "completed", "output": {"answer": "small"}})
                 message, _ = self.assert_declaration(session, event)
-                path = session.journal.path
+                path = session._journal.path
                 self.assertTrue(all(len(line) <= MAX_RECORD_BYTES
                                     for line in path.read_bytes().splitlines(keepends=True)))
                 [artifact] = list(path.with_suffix(".artifacts").glob("*.json"))
@@ -213,14 +213,14 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
                              for change in row["changes"]
                              if "resultBody" in change["value"]]
                 self.assertEqual(len(canonical), 1)
-                saved = copy.deepcopy(session.journal.records)
+                saved = copy.deepcopy(session._journal.records)
                 before = path.read_bytes()
                 await self.servers[-1].close()
                 cold_protocol = ScriptProtocol([])
                 cold = self.create(cold_protocol, channel,
                                    directory=path.parent.parent,
                                    session_id=session.session_id)
-                self.assertEqual(cold.journal.records, saved)
+                self.assertEqual(cold._journal.records, saved)
                 self.assertEqual(cold.response(message["responseRef"])["text"], text)
                 [restored] = [value for value in cold.messages()["messages"]
                               if value.get("responseRef") == message["responseRef"]]
@@ -279,13 +279,13 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await submission.wait(), {"status": "cancelled"})
                 else:
                     await self.servers[-1].close()
-                before = session.journal.path.read_bytes()
+                before = session._journal.path.read_bytes()
                 for index in (0, 1):
                     await asyncio.wait_for(held.finished[index].wait(), 1)
                 self.assertFalse(held.started[2].is_set())
                 self.assertEqual(protocol.calls, 1)
-                self.assertEqual(session.journal.path.read_bytes(), before)
-                calls = [session.journal.records["call:" + call["callRef"]]
+                self.assertEqual(session._journal.path.read_bytes(), before)
+                calls = [session._journal.records["call:" + call["callRef"]]
                          for call in message["toolCalls"]]
                 self.assertEqual([call["status"] for call in calls],
                                  ["failed", "failed", "not-executed"]
@@ -301,7 +301,7 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
         protocol = ScriptProtocol([event])
         session = self.create(protocol, self._channel(
             "interactive", {"maxConcurrentTools": 2}))
-        append = session.journal.append
+        append = session._journal.append
         rejected = []
 
         def reject(changes, **kwargs):
@@ -311,15 +311,15 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
                 raise ServiceError("storage-failed", 503)
             return append(changes, **kwargs)
 
-        with mock.patch.object(session.journal, "append", side_effect=reject):
+        with mock.patch.object(session._journal, "append", side_effect=reject):
             result = await (await session.submit(request_id="r1", content="go")).wait()
         self.assertEqual(result, {"status": "failed", "code": "storage-failed"})
         self.assertEqual(len(rejected), 1)
         self.assertEqual(self.executed, [])
         self.assertEqual(self.declarations(session), {})
-        self.assertFalse(any(key.startswith("call:") for key in session.journal.records))
+        self.assertFalse(any(key.startswith("call:") for key in session._journal.records))
         self.assertEqual(protocol.calls, 1)
-        [request] = [value for key, value in session.journal.records.items()
+        [request] = [value for key, value in session._journal.records.items()
                      if key.startswith("request:")]
         self.assertEqual(request["result"]["blocks"], event["blocks"])
 
@@ -327,14 +327,14 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
         event = response(("end", '{"answer":"small"}'))
         protocol = ScriptProtocol([event])
         session = self.create(protocol, self._channel("interactive", None))
-        record_attempt = session.record_attempt
+        record_attempt = session._record_attempt
 
         def reject(request_id, reference, attempt):
             if attempt["status"] == "succeeded":
                 return False
             return record_attempt(request_id, reference, attempt)
 
-        with mock.patch.object(session, "record_attempt", side_effect=reject):
+        with mock.patch.object(session, "_record_attempt", side_effect=reject):
             result = await (await session.submit(request_id="r1", content="go")).wait()
         self.assertEqual(result, {"status": "completed", "output": {"answer": "small"}})
         [message] = self.declarations(session).values()
@@ -342,7 +342,7 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("blocks", message)
         self.assertNotIn("responseRef", message)
         self.assertTrue(all("result" not in value
-                            for key, value in session.journal.records.items()
+                            for key, value in session._journal.records.items()
                             if key.startswith("request:")))
         self.assertEqual(protocol.calls, 1)
 

@@ -118,9 +118,9 @@ class RequestBudgetPublicTests(unittest.IsolatedAsyncioTestCase):
                 session = self.create(self.channel(kind), protocol)
                 submitted = await session.submit(request_id="first", content="问题 🌞")
                 self.assertEqual((await submitted.wait())["status"], "completed")
-                [(key, request)] = [(key, value) for key, value in session.journal.records.items()
+                [(key, request)] = [(key, value) for key, value in session._journal.records.items()
                                     if key.startswith("request:")]
-                versions = session.journal.versions(key)
+                versions = session._journal.versions(key)
                 # 原采用批在同 id 上追加一条 result 修订:冻结请求 + 采纳后的请求。
                 self.assertEqual(len(versions), 2)
                 [(freeze_seq, frozen), (adopted_seq, adopted)] = versions
@@ -132,7 +132,7 @@ class RequestBudgetPublicTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(frozen["contextBudget"], {
                     "contextTokens": 8192, "estimatedInputTokens": estimate_input_tokens(frozen),
                     "reservedOutputTokens": 128, "headroomTokens": 0})
-                batches = [json.loads(line) for line in session.journal.path.read_text().splitlines()]
+                batches = [json.loads(line) for line in session._journal.path.read_text().splitlines()]
                 original = next(batch for batch in batches
                                 if any(change["id"] == key for change in batch["changes"]))
                 self.assertEqual(next(change["value"] for change in original["changes"]
@@ -144,7 +144,7 @@ class RequestBudgetPublicTests(unittest.IsolatedAsyncioTestCase):
                     expected["tools"] = request["tools"]
                 self.assertEqual(wire["payload"], expected)
                 self.assertNotIn("contextBudget", wire["payload"])
-                self.assertNotIn("secret-must-not-be-saved", session.journal.path.read_text())
+                self.assertNotIn("secret-must-not-be-saved", session._journal.path.read_text())
                 self.assertEqual(request["owner"]["submissionId"], "first")
 
     async def test_real_request_append_limit_does_not_publish_request_or_dispatch(self):
@@ -153,9 +153,9 @@ class RequestBudgetPublicTests(unittest.IsolatedAsyncioTestCase):
                               protocol)
         submitted = await session.submit(request_id="first", content="input")
         self.assertEqual(await submitted.wait(), {"status": "failed", "code": "record-too-large"})
-        self.assertFalse(any(key.startswith("request:") for key in session.journal.records))
-        self.assertFalse(any(key.startswith("attempt:") for key in session.journal.records))
-        batches = [json.loads(line) for line in session.journal.path.read_text().splitlines()]
+        self.assertFalse(any(key.startswith("request:") for key in session._journal.records))
+        self.assertFalse(any(key.startswith("attempt:") for key in session._journal.records))
+        batches = [json.loads(line) for line in session._journal.path.read_text().splitlines()]
         self.assertFalse(any(change["id"].startswith("request:")
                              for batch in batches for change in batch["changes"]))
         self.assertEqual(protocol.requests, [])
@@ -166,11 +166,11 @@ class RequestBudgetPublicTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(channel, ScriptProtocol([text_result("done")]), directory=directory)
         submitted = await session.submit(request_id="first", content="input")
         await submitted.wait()
-        [(key, request)] = [(key, value) for key, value in session.journal.records.items()
+        [(key, request)] = [(key, value) for key, value in session._journal.records.items()
                             if key.startswith("request:")]
         legacy = {name: value for name, value in request.items() if name != "contextBudget"}
         # A legal old-record fixture; cold restore must not repair its metadata.
-        session.journal.append([{"id": key, "value": legacy}])
+        session._journal.append([{"id": key, "value": legacy}])
         await self.servers[-1].close()
         path = directory / "flow" / (session.session_id + ".jsonl")
         before = path.read_bytes()
@@ -179,8 +179,8 @@ class RequestBudgetPublicTests(unittest.IsolatedAsyncioTestCase):
         protocol = ScriptProtocol([])
         restored = self.create(channel, protocol, provider=provider, directory=directory,
                                session_id=session.session_id)
-        self.assertEqual(restored.journal.records[key], legacy)
-        self.assertNotIn("contextBudget", restored.journal.records[key])
+        self.assertEqual(restored._journal.records[key], legacy)
+        self.assertNotIn("contextBudget", restored._journal.records[key])
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(protocol.requests, [])
 
@@ -197,16 +197,16 @@ class CompactionRequestBudgetTests(unittest.IsolatedAsyncioTestCase):
         session = self._session(protocol)
         first = await session.submit(request_id="first", content="q1")
         await first.wait()
-        first_request = next(value for key, value in session.journal.records.items()
+        first_request = next(value for key, value in session._journal.records.items()
                              if key.startswith("request:"))
         second = await session.submit(request_id="second", content=compaction_helpers.QUESTION)
         self.assertEqual(await second.wait(), {"status": "completed", "output": "done"})
-        [adoption] = [value for key, value in session.journal.records.items()
+        [adoption] = [value for key, value in session._journal.records.items()
                       if key.startswith("compaction:")]
         source_key = "request:" + adoption["source"]
-        source = session.journal.records[source_key]
-        summary = session.journal.records["request:" + adoption["summary"]]
-        replacement = session.journal.records["request:" + adoption["replacement"]]
+        source = session._journal.records[source_key]
+        summary = session._journal.records["request:" + adoption["summary"]]
+        replacement = session._journal.records["request:" + adoption["replacement"]]
         for request in (first_request, source, summary, replacement):
             self.assertEqual(request["contextBudget"], {
                 "contextTokens": 6000,
@@ -219,7 +219,7 @@ class CompactionRequestBudgetTests(unittest.IsolatedAsyncioTestCase):
                            replacement["contextBudget"]["estimatedInputTokens"])
         self.assertNotEqual(summary["contextBudget"]["estimatedInputTokens"],
                             replacement["contextBudget"]["estimatedInputTokens"])
-        source_versions = session.journal.versions(source_key)
+        source_versions = session._journal.versions(source_key)
         self.assertEqual(len(source_versions), 2)
         self.assertNotIn("compactionAttempted", source_versions[0][1])
         self.assertTrue(source_versions[1][1]["compactionAttempted"])

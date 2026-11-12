@@ -104,7 +104,7 @@ class BranchHistoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_branch_head_upper_bound_and_cursor_binding_errors(self):
         session = self.create(FakeProtocol())
-        root = session.journal.records["current"]["head"]
+        root = session._journal.records["current"]["head"]
         await self.finish(session, "A1")
         old = session.messages()
         point = session.safe_points()["items"][-1]
@@ -114,7 +114,7 @@ class BranchHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assert_code("invalid-branch-id", lambda: session.messages(branch_id="missing"))
         self.assert_code("invalid-head", lambda: session.messages(head="missing"))
         for options in ({"until_commit": -1}, {"until_commit": True},
-                        {"until_commit": session.journal.seq + 1},
+                        {"until_commit": session._journal.seq + 1},
                         {"head": page["head"], "until_commit": 1},
                         {"limit": 0}, {"limit": 201}, {"limit": None}):
             self.assert_code("invalid-input", lambda o=options: session.messages(**o))
@@ -122,7 +122,7 @@ class BranchHistoryTests(unittest.IsolatedAsyncioTestCase):
                 ("invalid-input", {"until_commit": -1}),
                 ("invalid-input", {"until_commit": True}),
                 ("invalid-input", {"until_commit": "1"}),
-                ("invalid-input", {"until_commit": session.journal.seq + 1}),
+                ("invalid-input", {"until_commit": session._journal.seq + 1}),
                 ("invalid-branch-id", {"branch_id": ""}),
                 ("invalid-branch-id", {"branch_id": 1}),
                 ("invalid-head", {"head": ""}),
@@ -140,7 +140,7 @@ class BranchHistoryTests(unittest.IsolatedAsyncioTestCase):
         for field, value in (("kind", "safe-points"), ("sessionId", "other"),
                              ("channel", "other"), ("conversationId", "other"),
                              ("head", None), ("nextPhysicalIndex", -1),
-                             ("untilCommit", session.journal.seq + 1)):
+                             ("untilCommit", session._journal.seq + 1)):
             cursor = base64.urlsafe_b64encode(json.dumps(
                 {**binding, field: value}).encode()).rstrip(b"=").decode()
             self.assert_code("invalid-cursor", lambda c=cursor: session.messages(cursor=c))
@@ -223,24 +223,24 @@ class BranchHistoryTests(unittest.IsolatedAsyncioTestCase):
         first_adoption = history.snapshot(session)
         first_context = history.context(session, view=first_adoption).messages
         frozen_requests = {key: copy.deepcopy(value) for key, value in
-                           session.journal.records.items() if key.startswith("request:")}
+                           session._journal.records.items() if key.startswith("request:")}
         self.assertEqual(history.context(session, view=before).messages,
                          session._messages[:3])
         self.assertEqual(sum(compaction.NOTE in message["content"]
                              for message in first_context), 1)
         await self.finish(session, "A3", "v" * 6000)
-        spans = list(compaction.checked_compactions(session.journal.records).values())
+        spans = list(compaction.checked_compactions(session._journal.records).values())
         self.assertEqual(len(spans), 2)
         self.assertEqual(spans[-1]["previous"], spans[0]["source"])
         self.assertGreater(spans[-1]["to"], spans[0]["to"])
-        current = session.history()
+        current = session._history()
         self.assertEqual(sum(compaction.NOTE in message["content"] for message in current), 1)
         self.assertEqual(current[1]["content"].count("first constraint"), 1)
         self.assertIn("S2", current[1]["content"])
         self.assertEqual(history.context(session, view=first_adoption).messages, first_context)
         self.assertEqual(protocol.requests[0]["payload"], original_request)
         for key, value in frozen_requests.items():
-            self.assertEqual(session.journal.records[key], value)
+            self.assertEqual(session._journal.records[key], value)
         public = session.messages(limit=200)["messages"]
         self.assertEqual(public[1]["content"], reply)
         self.assertFalse(any(compaction.NOTE in message["content"] for message in public))
@@ -263,7 +263,7 @@ class BranchHistoryTests(unittest.IsolatedAsyncioTestCase):
         await self.finish(session, "B4")
         b4_index = session._messages[-2]["index"]
         await self.finish(session, "B5", "u" * 6000)
-        span = next(iter(compaction.checked_compactions(session.journal.records).values()))
+        span = next(iter(compaction.checked_compactions(session._journal.records).values()))
         conversation_id = session.conversation["conversationId"]
         self.assertEqual(span["toMessage"], message_key(conversation_id, b4_index + 1))
         self.assertEqual(span["to"], b4_index + 2)
@@ -271,14 +271,14 @@ class BranchHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sibling A4", summary_body)
         for index in omitted:
             self.assertNotIn("[ref:" + message_key(conversation_id, index) + "]", summary_body)
-        block = session.history()[1]["content"]
+        block = session._history()[1]["content"]
         self.assertIn("[ref:" + message_key(conversation_id, b4_index) + "]", block)
         self.assertNotIn("sibling A4", block)
         missing_key = message_key(conversation_id, 2)
-        saved = session.journal.records.pop(missing_key)
-        self.assert_code("corrupt-session", session.history)
+        saved = session._journal.records.pop(missing_key)
+        self.assert_code("corrupt-session", session._history)
         self.assert_code("corrupt-session", session.messages)
-        session.journal.records[missing_key] = saved
+        session._journal.records[missing_key] = saved
 
     async def test_child_material_keeps_selected_path_and_frozen_identity(self):
         child_ready, child_release = asyncio.Event(), asyncio.Event()
@@ -340,7 +340,7 @@ class BranchHistoryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(children[0].task, 1)
         denied.add("future")
         decisions.clear()
-        session.history()
+        session._history()
         self.assertEqual({access["tool"]["arguments"]["resource"] for access in decisions},
                          {"prefix"})
         history.context(session, view=first_read)

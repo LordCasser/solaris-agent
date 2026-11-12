@@ -199,7 +199,7 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
         """Crash, then read back the position a killed process would leave."""
         submission = await session.submit(request_id="r1", content="hello")
         await submission.join()
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         attempt = failed_attempt(records)
         self.assertEqual(attempt["error"],
                          {"code": "model-error", "details": UPSTREAM})
@@ -211,7 +211,7 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_generation_replays_the_failure_its_attempt_judged(self):
         protocol = FailingProtocol(model_error("model-error", UPSTREAM))
         server, session = self._generation(self.data_dir, protocol)
-        with mock.patch.object(session, "fail_input", _die):
+        with mock.patch.object(session, "_fail_input", _die):
             records = await self._replay(session)
         [attempt_key] = [key for key in records if key.startswith("attempt:")]
         self.assertEqual(protocol.calls, 1)
@@ -225,14 +225,14 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "failed", "code": "model-error",
                           "details": UPSTREAM, "retryable": False})
-        terminal = cold.journal.records["input:r1"]
+        terminal = cold._journal.records["input:r1"]
         self.assertEqual((terminal["status"], terminal["code"]),
                          ("failed", "model-error"))
         # 终态与 attempt 的诊断是同一份:恢复没有重新推导,也没有丢掉它。
         self.assertEqual(terminal["details"],
-                         cold.journal.records[attempt_key]["error"]["details"])
+                         cold._journal.records[attempt_key]["error"]["details"])
         # 零新增 attempt、零第二次调用:判定的失败不是待重发的请求。
-        self.assertEqual(sorted(key for key in cold.journal.records
+        self.assertEqual(sorted(key for key in cold._journal.records
                                 if key.startswith("attempt:")), [attempt_key])
         self.assertEqual(cold.protocol.calls, 0)
         self.assertEqual(cold.view()["status"], "failed")
@@ -242,7 +242,7 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_an_interactive_turn_replays_the_failure_it_judged(self):
         protocol = FailingProtocol(model_error("model-error", UPSTREAM))
         server, session = self._interactive(self.data_dir, protocol)
-        with mock.patch.object(session, "fail_input", _die):
+        with mock.patch.object(session, "_fail_input", _die):
             records = await self._replay(session)
         turn_id = records["input:r1"]["turnId"]
         self.assertEqual(records["turn:" + turn_id]["status"], "running")
@@ -256,7 +256,7 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "failed", "code": "model-error",
                           "details": UPSTREAM, "retryable": False})
-        turn = cold.journal.records["turn:" + turn_id]
+        turn = cold._journal.records["turn:" + turn_id]
         self.assertEqual((turn["status"], turn["code"]), ("failed", "model-error"))
         self.assertEqual(turn["details"],
                          failed_attempt(records)["error"]["details"])
@@ -273,16 +273,16 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
                                            PROBE_MARKER: child}))
         with mock.patch.object(delegation_child, "close", _die):
             await session.submit(request_id="r1", content="go")
-            await self._until(session.journal.records, observe_running)
+            await self._until(session._journal.records, observe_running)
             # 父 turn 已停在 observe 等待上,child 这一轮才被判定失败并崩溃。
             gate.set()
-            await self._until(session.journal.records,
+            await self._until(session._journal.records,
                               lambda log: any(
                                   key.startswith("attempt:")
                                   and value.get("status") == "failed"
                                   for key, value in log.items()))
             await asyncio.sleep(0.01)
-        records = dict(session.journal.records)
+        records = dict(session._journal.records)
         self.assertEqual(failed_attempt(records)["error"],
                          {"code": "model-error", "details": UPSTREAM})
         self.assertEqual([value["status"] for key, value in records.items()
@@ -300,14 +300,14 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 3),
                          {"status": "completed", "output": PARENT_ANSWER})
-        [conversation] = [value for key, value in cold.journal.records.items()
+        [conversation] = [value for key, value in cold._journal.records.items()
                           if key.startswith("conversation:child:")]
         # child 终态保留判定的 code,不降级成 result-unknown;诊断留在
         # attempt 记录上(child 终态没有诊断字段)。
         self.assertEqual((conversation["status"], conversation["code"]),
                          ("failed", "model-error"))
         self.assertNotIn("details", conversation)
-        self.assertEqual(failed_attempt(cold.journal.records)["error"],
+        self.assertEqual(failed_attempt(cold._journal.records)["error"],
                          {"code": "model-error", "details": UPSTREAM})
         self.assertEqual(cold_child.streams, 0)
         self.assertEqual(cold_parent.streams, 1)
@@ -317,7 +317,7 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_saved_stop_decision_still_wins_over_the_judged_failure(self):
         protocol = FailingProtocol(model_error("model-error", UPSTREAM))
         server, session = self._generation(self.data_dir, protocol)
-        with mock.patch.object(session, "fail_input", _die):
+        with mock.patch.object(session, "_fail_input", _die):
             await self._replay(session)
         copy = self._copy(session, "gen")
         self._commit_stop(copy, "gen", session.session_id)
@@ -329,7 +329,7 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "cancelled"})
-        terminal = cold.journal.records["input:r1"]
+        terminal = cold._journal.records["input:r1"]
         self.assertEqual(terminal["status"], "cancelled")
         self.assertNotIn("code", terminal)
         self.assertNotIn("details", terminal)
@@ -341,7 +341,7 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
         protocol = FailingProtocol(model_error("model-error", UPSTREAM))
         server, session = self._generation(self.data_dir, protocol,
                                            limits={"timeoutMs": DEADLINE_MS})
-        with mock.patch.object(session, "fail_input", _die):
+        with mock.patch.object(session, "_fail_input", _die):
             records = await self._replay(session)
         deadline_at = records["input:r1"]["deadlineAt"]
         copy = self._copy(session, "gen")
@@ -356,7 +356,7 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "failed", "code": "deadline"})
-        terminal = cold.journal.records["input:r1"]
+        terminal = cold._journal.records["input:r1"]
         self.assertEqual((terminal["status"], terminal["code"]),
                          ("failed", "deadline"))
         self.assertEqual(terminal["deadlineAt"], deadline_at)

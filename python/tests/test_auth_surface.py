@@ -76,8 +76,8 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
 
     def frozen(self, session):
         """Everything a zero-cost rejection must leave untouched."""
-        return (session.journal.seq, self.path(session).read_bytes(),
-                dict(session.journal.records), dict(session._inputs),
+        return (session._journal.seq, self.path(session).read_bytes(),
+                dict(session._journal.records), dict(session._inputs),
                 dict(session._submissions))
 
     def submit_sync(self, session, **parameters):
@@ -221,8 +221,8 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
         start = next(item for item in session.safe_points()["items"]
                      if item["kind"] == "workflow-start")
         session.rewind(operation_id="restart", point_id=start["pointId"],
-                       expected_head=dict(session.journal.records["current"]))
-        branch = session.journal.records["current"]["branchId"]
+                       expected_head=dict(session._journal.records["current"]))
+        branch = session._journal.records["current"]["branchId"]
         for decision, code, status in ((False, "forbidden", 403),
                                        (None, "authorization-unavailable", 503)):
             before = self.frozen(session)
@@ -289,7 +289,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TimeoutError):
                 await asyncio.wait_for(owner.wait(), 0.02)
         # Allow: the existing interrupt+admit behavior, one combined batch.
-        seq = session.journal.seq
+        seq = session._journal.seq
         self.actions.clear()
         interrupt = await session.interrupt_and_send(request_id="next",
                                                      content="hint")
@@ -413,7 +413,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((raised.exception.code, raised.exception.status),
                              (code, status))
             self.assertEqual(self.actions, ["execute"])
-            self.assertEqual(session.journal.seq, 3)
+            self.assertEqual(session._journal.seq, 3)
             self.assertEqual(await handle.wait(),
                              {"status": "failed", "code": "result-unknown"})
             self.assertEqual(protocol.calls, 0)
@@ -431,7 +431,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.actions, ["execute"])
         self.assertEqual(await handle.wait(),
                          {"status": "failed", "code": "result-unknown"})
-        self.assertEqual(session.journal.seq, 3)
+        self.assertEqual(session._journal.seq, 3)
         self.actions.clear()
         self.assertFalse(session.recover())
         self.assertEqual(self.actions, ["execute"])
@@ -456,7 +456,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(FakeProtocol(), channel=channel)
         await session.submit(request_id="w1", content="job")
         for _ in range(200):
-            if (session.journal.records.get("workflow") or {}).get("saved"):
+            if (session._journal.records.get("workflow") or {}).get("saved"):
                 break
             await asyncio.sleep(0)
         else:
@@ -480,7 +480,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
                          ("forbidden", 403))
         self.assertEqual(self.actions, ["execute"])
         self.assertEqual(self.frozen(session), before)
-        self.assertFalse(session.input_settled("w1"))
+        self.assertFalse(session._input_settled("w1"))
         self.actions.clear()
         self.assertTrue(session.recover())
         self.assertEqual(await handle.wait(),
@@ -537,7 +537,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
         receipt = session.rewind(operation_id="fork",
                                  point_id=point["pointId"],
                                  expected_head=dict(
-                                     session.journal.records["current"]))
+                                     session._journal.records["current"]))
         self.assertEqual(receipt["created"], True)
         # cancel: the cancel action over a live pending turn.
         self.actions.clear()
@@ -591,7 +591,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(dispatched, channel=self._chat(),
                               session_id=session_id)
         self.assertIsNotNone(session._recovering)
-        seq_before = session.journal.seq
+        seq_before = session._journal.seq
         self.actions.clear()
         self.decisions["execute"] = False
         try:
@@ -608,9 +608,9 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
                          {"status": "failed", "code": "result-unknown"})
         self.assertEqual(session.find_input("s2")["progress"],
                          {"phase": "queued"})
-        self.assertNotIn("code", session.journal.records["input:s2"])
+        self.assertNotIn("code", session._journal.records["input:s2"])
         self.assertEqual(len(session._turns), 1)
-        self.assertEqual(session.journal.seq, seq_before + 1)
+        self.assertEqual(session._journal.seq, seq_before + 1)
         self.assertEqual(dispatched.calls, 0)
         # allow 重调才晋升完成。
         self.actions.clear()
@@ -687,7 +687,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
             dispatched = FakeProtocol(text="answer")
             session = self.create(dispatched, channel=channel,
                                   session_id=session_id)
-            seq_before = session.journal.seq
+            seq_before = session._journal.seq
             self.actions.clear()
             self.decisions["execute"] = False
             try:
@@ -700,12 +700,12 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.actions, ["execute"])
             # 过期队首的持久修订落盘;存活队首不晋升、零派发。
             self.assertEqual(session.find_input("r2")["status"], "discarded")
-            self.assertEqual(session.journal.records["input:r2"]["code"],
+            self.assertEqual(session._journal.records["input:r2"]["code"],
                              "deadline")
             self.assertEqual(session.find_input("r3")["progress"],
                              {"phase": "queued"})
             self.assertEqual(len(session._turns), 1)
-            self.assertEqual(session.journal.seq, seq_before + 1)
+            self.assertEqual(session._journal.seq, seq_before + 1)
             self.assertEqual(dispatched.calls, 0)
             # allow 重调才晋升存活队首并完成。
             self.actions.clear()
@@ -752,7 +752,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
             session = self.create(dispatched, channel=channel,
                                   session_id=session_id)
             self.assertIsNotNone(session._recovering)
-            seq_before = session.journal.seq
+            seq_before = session._journal.seq
             self.actions.clear()
             self.decisions["execute"] = False
             try:
@@ -766,17 +766,17 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
             # 同一批落盘:输入 failed/deadline(先红:现状为保留未终态),
             # 被打断调查同批 result-unknown 闭合,调度随批进入下一等待点;
             # 零派发,settle 段不做任何续行。
-            self.assertTrue(session.input_settled("r1"))
+            self.assertTrue(session._input_settled("r1"))
             self.assertEqual(await session._submissions["r1"].wait(),
                              {"status": "failed", "code": "deadline"})
-            self.assertEqual(session.journal.records["input:r1"]["code"],
+            self.assertEqual(session._journal.records["input:r1"]["code"],
                              "deadline")
-            workflow = session.journal.records["workflow"]
+            workflow = session._journal.records["workflow"]
             self.assertEqual(workflow["investigations"]["k"]["status"], "failed")
             self.assertEqual(workflow["investigations"]["k"]["code"],
                              "result-unknown")
             self.assertIsNone(session.view()["loop"]["active"])
-            self.assertEqual(session.journal.seq, seq_before + 1)
+            self.assertEqual(session._journal.seq, seq_before + 1)
             self.assertEqual(dispatched.calls, 0)
             await asyncio.wait_for(self.server.close(), 5)
             self.server = None
@@ -804,10 +804,10 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
                     session.recover()
             finally:
                 self.decisions.pop("execute", None)
-            self.assertFalse(session.input_settled("r1"))
+            self.assertFalse(session._input_settled("r1"))
             self.assertIsNotNone(session._recovering)
             self.assertEqual(
-                session.journal.records["workflow"]["investigations"]["k"],
+                session._journal.records["workflow"]["investigations"]["k"],
                 {"conversationKey": session._workflow["investigations"]["k"][
                     "conversationKey"],
                  "status": "failed", "code": "result-unknown"})
@@ -867,7 +867,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
             session = self.create(dispatched, channel=channel,
                                   session_id=session_id)
             self.assertIsNotNone(session._recovering)
-            seq_before = session.journal.seq
+            seq_before = session._journal.seq
             self.actions.clear()
             self.decisions["execute"] = False
             try:
@@ -879,11 +879,11 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
                              ("forbidden", 403))
             self.assertEqual(self.actions, ["execute"])
             # settle 同批落盘:deadline 终态与下一等待点都是持久事实。
-            self.assertEqual(session.journal.seq, seq_before + 1)
-            self.assertTrue(session.input_settled("r1"))
-            self.assertEqual(session.journal.records["input:r1"]["code"],
+            self.assertEqual(session._journal.seq, seq_before + 1)
+            self.assertTrue(session._input_settled("r1"))
+            self.assertEqual(session._journal.records["input:r1"]["code"],
                              "deadline")
-            schedule = session.journal.records["loop"]
+            schedule = session._journal.records["loop"]
             self.assertIsNone(schedule["active"])
             self.assertEqual(schedule["nextAt"], "2026-01-01T11:00:00+00:00")
             # 定时器未装:走过下一时点零派发。先红:修复前 settle 已重装
@@ -993,7 +993,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
                 CHILD_MARKER: Lane([(gate, text_result("never"))])})
             session = self.create(held, channel=chat)
             await session.submit(request_id="r1", content="go")
-            turn_id = session.journal.records["input:r1"]["turnId"]
+            turn_id = session._journal.records["input:r1"]["turnId"]
             for _ in range(200):
                 if (delegation_state.suspended_wait(session, session, turn_id)
                         is not None):
@@ -1025,8 +1025,8 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(
                 session._submissions["r1"].wait(), 2),
                 {"status": "failed", "code": "deadline"})
-            r1_turn = session.journal.records[
-                "turn:" + session.journal.records["input:r1"]["turnId"]]
+            r1_turn = session._journal.records[
+                "turn:" + session._journal.records["input:r1"]["turnId"]]
             self.assertEqual(r1_turn["status"], "failed")
             self.assertEqual(r1_turn["code"], "deadline")
             self.assertIsNone(session._recovering)
@@ -1036,7 +1036,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
                      if record["name"] == "conversation_observe"]
             self.assertEqual(len(waits), 1)
             self.assertNotEqual(waits[0]["status"], "running")
-            children = [record for key, record in session.journal.records.items()
+            children = [record for key, record in session._journal.records.items()
                         if key.startswith("conversation:child:")]
             self.assertEqual(len(children), 1)
             self.assertEqual(children[0]["status"], "cancelled")
@@ -1059,7 +1059,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
                 CHILD_MARKER: Lane([(gate, text_result("never"))])})
             session = self.create(held, channel=chat)
             await session.submit(request_id="r1", content="go")
-            turn_id = session.journal.records["input:r1"]["turnId"]
+            turn_id = session._journal.records["input:r1"]["turnId"]
             for _ in range(200):
                 if (delegation_state.suspended_wait(session, session, turn_id)
                         is not None):
@@ -1083,7 +1083,7 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 self.decisions.pop("execute", None)
             self.assertEqual(self.actions, ["execute"])
-            self.assertFalse(session.input_settled("r1"))
+            self.assertFalse(session._input_settled("r1"))
             self.assertIsNotNone(session._recovering)
             self.assertEqual(resumed.calls, 0)
             self.actions.clear()
@@ -1132,10 +1132,10 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
                                   session_id=session_id)
             # 无中断工作:r1 的 turn 已终态,r2 无 turn,恢复槽为空。
             self.assertIsNone(session._recovering)
-            self.assertEqual(session.journal.records[
-                "turn:" + session.journal.records["input:r1"]["turnId"]]
+            self.assertEqual(session._journal.records[
+                "turn:" + session._journal.records["input:r1"]["turnId"]]
                 ["status"], "completed")
-            seq_before = session.journal.seq
+            seq_before = session._journal.seq
             self.actions.clear()
             self.decisions["execute"] = False
             try:
@@ -1148,9 +1148,9 @@ class AuthSurfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.actions, ["execute"])
             # 门前收尾段照跑:过期队首的持久修订落盘;零晋升零派发。
             self.assertEqual(session.find_input("r2")["status"], "discarded")
-            self.assertEqual(session.journal.records["input:r2"]["code"],
+            self.assertEqual(session._journal.records["input:r2"]["code"],
                              "deadline")
-            self.assertEqual(session.journal.seq, seq_before + 1)
+            self.assertEqual(session._journal.seq, seq_before + 1)
             self.assertEqual(dispatched.calls, 0)
             # 重调无续行:队列已清空,recover 汇报未发生。
             self.actions.clear()

@@ -265,8 +265,8 @@ class ChildSummaryContinuationTests(unittest.IsolatedAsyncioTestCase):
                                         session_id=str(uuid4()),
                                         principal=PRINCIPAL)
         await session.submit(request_id="r1", content="go")
-        await self._eventually(lambda: predicate(session.journal.records))
-        frozen = copy.deepcopy(session.journal.records)
+        await self._eventually(lambda: predicate(session._journal.records))
+        frozen = copy.deepcopy(session._journal.records)
         volume = self._cold_copy(session)
         await self._close(server)
         return session.session_id, frozen, volume, executed
@@ -307,7 +307,7 @@ class ChildSummaryContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "completed", "output": "parent done"})
 
-        records = restored.journal.records
+        records = restored._journal.records
         source, summary_ref = span["source"], span["summary"]
         replacement_ref = records["compaction:" + source]["replacement"]
         replacement = records["request:" + replacement_ref]
@@ -384,7 +384,7 @@ class ChildSummaryContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "completed", "output": "parent done"})
 
-        records = restored.journal.records
+        records = restored._journal.records
         source, summary_ref = span["source"], span["summary"]
         # 已保存候选直接采用:零摘要重采样,唯一一次 child 派发是 replacement。
         self.assertEqual(summary.streams, 0)
@@ -428,7 +428,7 @@ class ChildSummaryContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                          {"status": "completed", "output": "parent done"})
 
-        records = restored.journal.records
+        records = restored._journal.records
         # 兄弟的终态、候选与写入次数都不变:收束只作用于仍缺终点的位置。
         self.assertEqual({key: records[key] for key in before_records},
                          before_records)

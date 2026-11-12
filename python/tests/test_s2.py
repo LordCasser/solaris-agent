@@ -176,8 +176,8 @@ class PreservedQueueTests(_Case):
         self.assertTrue(await first.join(2))
         self.assertEqual(await asyncio.wait_for(second.wait(), 2),
                          {"status": "completed", "output": "answer"})
-        turn_id = session.journal.records["input:r1"]["turnId"]
-        self.assertEqual(session.journal.records["turn:" + turn_id]["status"],
+        turn_id = session._journal.records["input:r1"]["turnId"]
+        self.assertEqual(session._journal.records["turn:" + turn_id]["status"],
                          "cancelled", "迟到结果不得改写停止决定")
         dropped = [value for value in self._values(self._changes(session),
                                                    "input:r2")
@@ -220,7 +220,7 @@ class PreservedQueueTests(_Case):
         protocol.release.set()
         self.assertTrue(await first.join(2))
         self.assertEqual(protocol.calls, 2, "保留的输入经第二次模型调用跑完")
-        self.assertIn("turnId", session.journal.records["input:r2"])
+        self.assertIn("turnId", session._journal.records["input:r2"])
 
     def _attempt_history(self, session) -> dict:
         """Every status written per attempt key, in commit order."""
@@ -595,14 +595,14 @@ class InterruptAndSendTests(_Case):
         self.assertEqual(self._values(batch, "input:x")[0]["status"], "queued")
         self.assertEqual(self._values(batch, "input:r2")[0]["status"],
                          "discarded", "先于决定排队的输入仍被本批丢弃")
-        old_turn = session.journal.records["input:r1"]["turnId"]
+        old_turn = session._journal.records["input:r1"]["turnId"]
         self.assertEqual(self._values(batch, "turn:" + old_turn)[0]["status"],
                          "cancelled")
         self.assertEqual(self._values(batch, "stop")[0]["requestId"], "r1")
         dropped = [value for value in self._values(self._changes(session), "input:x")
                    if value["status"] == "discarded"]
         self.assertEqual(dropped, [], "丢弃级联必须排除本次新接纳的输入")
-        self.assertEqual(session.journal.records["input:x"]["content"], "do this")
+        self.assertEqual(session._journal.records["input:x"]["content"], "do this")
 
     async def test_a_rejected_admission_saves_nothing_at_all(self):
         """Validation runs before the commit, so a refused input stops nothing.
@@ -615,14 +615,14 @@ class InterruptAndSendTests(_Case):
         session = self._create(protocol)
         old = await session.submit(request_id="r1", content="question-1")
         await asyncio.wait_for(protocol.started.wait(), 1)
-        old_turn = session.journal.records["input:r1"]["turnId"]
+        old_turn = session._journal.records["input:r1"]["turnId"]
         before = len(self._batches(session))
         with self.assertRaises(ServiceError) as raised:
             await session.interrupt_and_send(request_id="temp", content="")
         self.assertEqual((raised.exception.code, raised.exception.status),
                          ("invalid-input", 400))
         self.assertEqual(len(self._batches(session)), before, "零新增批次")
-        self.assertEqual(session.journal.records["turn:" + old_turn]["status"],
+        self.assertEqual(session._journal.records["turn:" + old_turn]["status"],
                          "running", "旧 turn 保持原执行状态")
         self.assertNotIn("stop", {change["id"] for change in self._changes(session)})
         protocol.release.set()
@@ -673,8 +673,8 @@ class InterruptAndSendTests(_Case):
         self.assertEqual(len(self._batches(session)), before, "重放不产生批次")
         self.assertEqual(len(self._values(self._changes(session), "stop")), 1,
                          "不得产生第二个停止决定")
-        kept = "turn:" + session.journal.records["input:r2"]["turnId"]
-        self.assertEqual(session.journal.records[kept]["status"], "running",
+        kept = "turn:" + session._journal.records["input:r2"]["turnId"]
+        self.assertEqual(session._journal.records[kept]["status"], "running",
                          "重放不得停掉后来那个 turn")
         protocol.release.set()
         self.assertEqual((await asyncio.wait_for(later.wait(), 2))["status"],
@@ -695,10 +695,10 @@ class InterruptAndSendTests(_Case):
         self.assertEqual(await asyncio.wait_for(sending.wait(), 2),
                          {"status": "completed", "output": "answer"})
         self.assertNotIn("stop", {change["id"] for change in self._changes(session)})
-        turn_id = session.journal.records["input:x"]["turnId"]
-        self.assertEqual(session.journal.records["input:x"]["status"], "accepted",
+        turn_id = session._journal.records["input:x"]["turnId"]
+        self.assertEqual(session._journal.records["input:x"]["status"], "accepted",
                          "空闲形态直接开 turn,不经过队列")
-        self.assertEqual(session.journal.records["turn:" + turn_id]["status"],
+        self.assertEqual(session._journal.records["turn:" + turn_id]["status"],
                          "completed")
         admission = self._batches(session)[before]
         self.assertIn("input:x", {change["id"] for change in admission},
@@ -820,12 +820,12 @@ class _IdempotencyMirrorFailureTests(_Case):
             registered.update(session._submissions)
             raise RuntimeError("injected mirror failure")
 
-        with mock.patch.object(type(session), "apply_batch", failing_apply_batch):
+        with mock.patch.object(type(session), "_apply_batch", failing_apply_batch):
             with self.assertRaises(RuntimeError):
                 await session.interrupt_and_send(request_id="x", content="do this")
         self.assertEqual(len(self._values(self._changes(session), "stop")), 1,
                          "批已落盘:停止决定在失败前就已是事实")
-        self.assertEqual(session.journal.records["input:x"]["content"], "do this",
+        self.assertEqual(session._journal.records["input:x"]["content"], "do this",
                          "失败的是镜像,不是落盘:指令已经进入")
 
         again = await session.interrupt_and_send(request_id="x", content="do this")

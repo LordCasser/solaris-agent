@@ -81,17 +81,17 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
 
     def rows(self, session):
         return [json.loads(line) for line in
-                session.journal.path.read_bytes().splitlines()]
+                session._journal.path.read_bytes().splitlines()]
 
     def state(self, session):
-        return (session.journal.seq, session.journal.path.read_bytes(),
-                copy.deepcopy(session.journal.records.get("current")),
+        return (session._journal.seq, session._journal.path.read_bytes(),
+                copy.deepcopy(session._journal.records.get("current")),
                 copy.deepcopy(session._workflow))
 
     def fork(self, session, point, operation):
         return session.rewind(
             operation_id=operation, point_id=point["pointId"],
-            expected_head=dict(session.journal.records["current"]))["branch"]
+            expected_head=dict(session._journal.records["current"]))["branch"]
 
     def assert_cache(self, session, key, event, owner, kind="workflow", *,
                      metadata=None):
@@ -112,21 +112,21 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
         delivered = session.response(activity["requestRef"])
         self.assertEqual({k: delivered[k] for k in ("text", "blocks", "stop")},
                          {k: event[k] for k in ("text", "blocks", "stop")})
-        request = session.journal.records["request:" + ref]
+        request = session._journal.records["request:" + ref]
         self.assertEqual(request["owner"], {"submissionId": owner})
         self.assertEqual(session._workflow["inputRef"], owner)
         [(seq, _)] = [(seq, value) for seq, value in
-                      session.journal.versions("request:" + ref)
+                      session._journal.versions("request:" + ref)
                       if "result" in value]
         physical = next(row for row in self.rows(session) if row["seq"] == seq)
         changes = {c["id"]: c["value"] for c in physical["changes"]}
         self.assertEqual(changes["attempt:" + ref + ":1"]["status"], "succeeded")
         self.assertEqual(changes["attempt:" + ref + ":1"]["responseRef"], ref)
-        committed = session.journal.snapshot(until_seq=seq)["workflow"]
+        committed = session._journal.snapshot(until_seq=seq)["workflow"]
         self.assertEqual(changes["workflow"]["requests"][key],
                          {k: v for k, v in committed["requests"][key].items()
                           if k != "text"})
-        self.assertIn((seq, committed), session.journal.versions("workflow"))
+        self.assertIn((seq, committed), session._journal.versions("workflow"))
         return ref
 
     async def test_workflow_and_loop_actual_ref_atomic_blocks_and_cold_cache_hit(self):
@@ -149,9 +149,9 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(after, before)  # cold hit: zero append
                     else:
                         # Preserve an actual accepted/cache commit crash prefix.
-                        target = cold_dir / "flow" / session.journal.path.name
+                        target = cold_dir / "flow" / session._journal.path.name
                         target.parent.mkdir(parents=True)
-                        shutil.copy2(session.journal.path, target)
+                        shutil.copy2(session._journal.path, target)
                         copied.append(True)
                     ctx.finish("done")
 
@@ -223,8 +223,8 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
                 revised = copy.deepcopy(session._workflow)
                 revised["requests"]["old"]["metadata"] = metadata
                 batch = [{"id": "workflow", "value": revised}]
-                session.append(batch)
-                session.apply_batch(batch)
+                session._append(batch)
+                session._apply_batch(batch)
                 ctx.save("A3")
             elif ctx._record["requestId"] == "A":
                 await ctx.request("later", "probe")
@@ -258,7 +258,7 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
         selected = copy.deepcopy(session._workflow["requests"])
         self.assertEqual(set(selected), {"old", "branch-own"})
         b_ref = selected["branch-own"]["responseRef"]
-        self.assertEqual(session.journal.records["request:" + b_ref]["owner"],
+        self.assertEqual(session._journal.records["request:" + b_ref]["owner"],
                          {"submissionId": "B"})
         b_point = [p for p in session.safe_points()["items"]
                    if p["kind"] == "workflow-checkpoint"][-1]
@@ -270,31 +270,31 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session._workflow["requests"], selected)
         self.assertEqual(hits, [text, text])
         self.assertEqual(protocol.calls, 3)  # A's old/later and B's new key
-        self.assertEqual(session.journal.records["request:" + ref]["owner"],
+        self.assertEqual(session._journal.records["request:" + ref]["owner"],
                          {"submissionId": "A"})
-        bodies = list(session.journal.path.with_suffix(".artifacts").glob("*.json"))
+        bodies = list(session._journal.path.with_suffix(".artifacts").glob("*.json"))
         self.assertEqual(len(bodies), 1)
         [body] = bodies
         self.assertEqual(body.stem, hashlib.sha256(body.read_bytes()).hexdigest())
         self.assertEqual(json.loads(body.read_bytes()), {"blocks": event["blocks"]})
-        for line in session.journal.path.read_bytes().splitlines(keepends=True):
+        for line in session._journal.path.read_bytes().splitlines(keepends=True):
             self.assertLess(len(line), journal_module.MAX_RECORD_BYTES)
         for row in self.rows(session):
             for change in row["changes"]:
                 if change["id"] == "workflow":
                     for entry in change["value"]["requests"].values():
                         self.assertNotIn("text", entry)
-        expected, versions = session.journal.snapshot(), session.journal.versions("workflow")
+        expected, versions = session._journal.snapshot(), session._journal.versions("workflow")
         await self.servers[-1].close()
         cold_protocol = Protocol([])
         cold = self.create(channel, cold_protocol,
-                           directory=session.journal.path.parent.parent,
+                           directory=session._journal.path.parent.parent,
                            session_id=session.session_id)
         before = self.state(cold)
         with mock.patch.object(response, "_read_body", side_effect=AssertionError("query body IO")), \
                 mock.patch.object(response, "_write_body", side_effect=AssertionError("query body IO")):
-            self.assertEqual(cold.journal.snapshot(), expected)
-            self.assertEqual(cold.journal.versions("workflow"), versions)
+            self.assertEqual(cold._journal.snapshot(), expected)
+            self.assertEqual(cold._journal.versions("workflow"), versions)
             [activity] = [item for item in cold.activity()["requests"]
                           if item["requestRef"] == ref]
             self.assertEqual(cold.response(activity["requestRef"])["blocks"], event["blocks"])
@@ -316,7 +316,7 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await submitted.wait(), {"status": "failed", "code": code})
                 self.assertEqual(session._workflow["requests"], {})
                 self.assertNotIn("inputRef", session._workflow)
-                [attempt] = [value for key, value in session.journal.records.items()
+                [attempt] = [value for key, value in session._journal.records.items()
                              if key.startswith("attempt:")]
                 self.assertEqual(attempt["status"], "succeeded")
                 [activity] = session.activity()["requests"]
@@ -353,20 +353,20 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
                 elif cause == "close":
                     stopping = asyncio.create_task(session.close())
                 else:
-                    contexts[0].revoke()
+                    contexts[0]._revoke()
                 await asyncio.sleep(0)
                 release.set()
                 if stopping is not None:
                     await asyncio.wait_for(stopping, 2)
                 await asyncio.wait_for(returned.wait(), 1)
                 await submitted.join(1)
-                for _, value in session.journal.versions("workflow"):
+                for _, value in session._journal.versions("workflow"):
                     self.assertEqual(value["requests"], {})
                     self.assertNotIn("inputRef", value)
                 self.assertFalse(any("result" in value for key, value in
-                                     session.journal.records.items() if key.startswith("request:")))
+                                     session._journal.records.items() if key.startswith("request:")))
                 self.assertFalse(any("responseRef" in value for key, value in
-                                     session.journal.records.items() if key.startswith("attempt:")))
+                                     session._journal.records.items() if key.startswith("attempt:")))
 
     async def test_body_write_failure_and_real_journal_cap_leave_no_ghost_cache(self):
         for mode in ("body", "cap"):
@@ -387,14 +387,14 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
                     patcher.start()
 
                 async def advance(_value, ctx):
-                    append = session.journal.append
+                    append = session._journal.append
                     def capture(changes):
                         for change in changes:
                             if change["id"].startswith("attempt:"):
                                 failed_candidates.append(copy.deepcopy(change["value"]))
                         return append(changes)
                     try:
-                        with mock.patch.object(session.journal, "append", side_effect=capture):
+                        with mock.patch.object(session._journal, "append", side_effect=capture):
                             await ctx.request("failed", "probe")
                     except ServiceError as error:
                         errors.append(error.code)
@@ -404,16 +404,16 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(session._workflow, before[0][3])
                     self.assertNotIn("inputRef", session._workflow)
                     [activity] = session.activity()["requests"]
-                    self.assertNotIn("result", session.journal.records["request:" + activity["requestRef"]])
-                    [attempt] = [value for key, value in session.journal.records.items()
+                    self.assertNotIn("result", session._journal.records["request:" + activity["requestRef"]])
+                    [attempt] = [value for key, value in session._journal.records.items()
                                  if key.startswith("attempt:")]
                     self.assertNotIn("responseRef", attempt)
-                    self.assertFalse(session.journal._faulted)
+                    self.assertFalse(session._journal._faulted)
                     if mode == "cap":
                         self.assertEqual(self.state(session), before[0])
                         self.assertEqual(attempt["status"], "pending")
                     else:
-                        self.assertEqual(session.journal.seq, before[0][0] + 1)
+                        self.assertEqual(session._journal.seq, before[0][0] + 1)
                         self.assertEqual(attempt["status"], "failed")
                         self.assertEqual(attempt["error"], {"code": "storage-failed"})
                         self.assertEqual(attempt["usage"], {"input": 7, "output": 2})
@@ -506,8 +506,8 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
 
         async def advance(_value, ctx):
             # A legacy no-ref entry is preserved while the real producer adds its own.
-            session.append([{"id": "workflow", "value": legacy}])
-            session.apply_batch([{"id": "workflow", "value": legacy}])
+            session._append([{"id": "workflow", "value": legacy}])
+            session._apply_batch([{"id": "workflow", "value": legacy}])
             before = self.state(session)
             self.assertEqual(await ctx.request("old", "probe"), "legacy")
             self.assertEqual(self.state(session), before)

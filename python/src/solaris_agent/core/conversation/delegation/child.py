@@ -51,8 +51,8 @@ class Child:
         self.generation = record["generation"]
         self.request_id = record["requestId"]
         self.end_parameters = configuration.end
-        self.end_validate = None
-        self.journal = session.journal
+        self._end_validate = None
+        self._journal = session._journal
         self.protocol = session.protocol
         self.channel = session.channel
         self.session_id = session.session_id
@@ -60,18 +60,18 @@ class Child:
         self.authorize = session.authorize
         self.resolve_credential = session.resolve_credential
         self._calls = session._calls
-        self.append = session.append
-        self.apply_batch = session.apply_batch
-        self.check = session.check
-        self.record_attempt = session.record_attempt
-        self.observe_attempt = session.observe_attempt
-        self.track_tool = session.track_tool
+        self._append = session._append
+        self._apply_batch = session._apply_batch
+        self._check = session._check
+        self._record_attempt = session._record_attempt
+        self._observe_attempt = session._observe_attempt
+        self._track_tool = session._track_tool
 
     def _history_context(self):
         """The current path's authorized projection of this child identity."""
         return self.session._history_context(self.key)
 
-    def history(self) -> list:
+    def _history(self) -> list:
         """The model history of this child on the selected path."""
         return self._history_context().messages
 
@@ -101,7 +101,7 @@ class PendingChild:
         this adoption and leave committed child messages without a carrier.
         """
         self.session._children[self.child.key] = self.child
-        self.session.apply_batch(batch)
+        self.session._apply_batch(batch)
         self.child.task = asyncio.create_task(drive(self.session, self.run))
         self.child.task.add_done_callback(consume_task)
 
@@ -335,7 +335,7 @@ async def drive(session, carrier, *, resume=None) -> None:
 
     async def handle(result):
         if _own_close_code(carrier) is not None \
-                or session.input_settled(record["requestId"]):
+                or session._input_settled(record["requestId"]):
             return _discard_late(session, carrier, record, result)
         if not result.get("toolCalls"):
             _remember_plain(carrier, result)
@@ -357,7 +357,7 @@ async def drive(session, carrier, *, resume=None) -> None:
 
     frozen = resume
     while carrier.conversation.get("status") == "working" \
-            and not session.input_settled(record["requestId"]):
+            and not session._input_settled(record["requestId"]):
         await observe.before_round(session, carrier, carrier.turn_id, record)
         if carrier.conversation.get("status") != "working":
             return
@@ -444,7 +444,7 @@ def _discard_late(session, carrier, record, result) -> bool:
                                       tool_batch.adopted_calls(result))
     tool_receipt.close_late_result(
         carrier, carrier.turn_id, record["requestId"],
-        _own_close_code(carrier) or session.settled_code(record["requestId"]))
+        _own_close_code(carrier) or session._settled_code(record["requestId"]))
     return False
 
 
@@ -459,8 +459,8 @@ def _remember_plain(carrier, result) -> None:
     append_messages(batch, carrier.conversation, [
         assistant,
         {"role": "user", "content": tool_end.FEEDBACK, "turnId": carrier.turn_id}])
-    carrier.append(batch)
-    carrier.apply_batch(batch)
+    carrier._append(batch)
+    carrier._apply_batch(batch)
 
 
 def close(session, carrier, status, code=None, candidate=None, extra=()) -> bool:
@@ -499,8 +499,8 @@ def close(session, carrier, status, code=None, candidate=None, extra=()) -> bool
             return True
         if session._closing:
             return True
-        if session.input_settled(carrier.request_id):
-            status, code = "failed", session.settled_code(carrier.request_id)
+        if session._input_settled(carrier.request_id):
+            status, code = "failed", session._settled_code(carrier.request_id)
         elif expired(record.get("deadlineAt")):
             status, code = "failed", "deadline"
         elif gate.consumable or message.unjudged_pending(
@@ -526,8 +526,8 @@ def close(session, carrier, status, code=None, candidate=None, extra=()) -> bool
     if status in ("failed", "cancelled"):
         _stage_closure(session, batch, carrier, status, code or status)
     _terminal(batch, session, carrier, status, code, candidate)
-    session.append(batch)
-    session.apply_batch(batch)
+    session._append(batch)
+    session._apply_batch(batch)
     wait_graph.notify(session)
     return True
 
@@ -553,8 +553,8 @@ def _retain_extra(carrier, extra) -> None:
     messages = [change["value"] for change in extra
                 if change["id"].startswith(prefix)]
     append_messages(batch, conversation, messages)
-    carrier.append(batch)
-    carrier.apply_batch(batch)
+    carrier._append(batch)
+    carrier._apply_batch(batch)
 
 
 def _commit_late_receipt(session, carrier, extra) -> None:
@@ -578,8 +578,8 @@ def _commit_late_receipt(session, carrier, extra) -> None:
     if existing is not None and existing.get("status") != "running":
         return
     dispatch.check_execution(carrier)
-    session.append(staged)
-    session.apply_batch(staged)
+    session._append(staged)
+    session._apply_batch(staged)
 
 
 def _block_owner(session, carrier) -> None:
@@ -596,15 +596,15 @@ def _block_owner(session, carrier) -> None:
     submission = session._submissions.get(carrier.request_id)
     if record is None or submission is None:
         raise ServiceError("corrupt-session", 503)
-    session.block_input(submission, record, "authorization-unavailable")
+    session._block_input(submission, record, "authorization-unavailable")
 
 
 def close_subtree(session, carrier, status, code) -> None:
     """Commit the terminal closure of one child and all its descendants."""
     batch = []
     stage_cascade(session, batch, carrier, status, code)
-    session.append(batch)
-    session.apply_batch(batch)
+    session._append(batch)
+    session._apply_batch(batch)
     wait_graph.notify(session)
 
 
@@ -771,7 +771,7 @@ def _rounds_in_flight(session) -> set:
     request carries the owner, so an adopted replacement answers for the same
     conversation through its summary chain.
     """
-    records = session.journal.records
+    records = session._journal.records
     requests = snapshot.requests(records)
     keys = set()
     for reference, attempts in snapshot.attempts(records).items():
@@ -788,7 +788,7 @@ def _rounds_in_flight(session) -> set:
 
 def adopt_children(session) -> None:
     """Rebuild the carriers of replayed child conversations."""
-    for key, record in session.journal.records.items():
+    for key, record in session._journal.records.items():
         if key.startswith(state.CHILD_PREFIX):
             session._children[key] = _adopted(session, key, record)
     index = state.conversations(session)
@@ -817,7 +817,7 @@ def _adopted(session, key, record) -> Child:
     configuration, entry, provider, tools = binding
     return Child(session, record, configuration, entry, provider,
                  [tool for tool in tools if tool.name in birth],
-                 read_messages(session.journal.records, record))
+                 read_messages(session._journal.records, record))
 
 
 def _birth_names(record) -> set:

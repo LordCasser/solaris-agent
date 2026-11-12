@@ -97,7 +97,7 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         return self.protocol.requests[index]["payload"]
 
     def _request(self, session, model):
-        return next(record for record in session.journal.records.values()
+        return next(record for record in session._journal.records.values()
                     if isinstance(record, dict) and record.get("model") == model
                     and record.get("purpose") == "answer")
 
@@ -119,7 +119,7 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("end", names)
         self.assertIn("PRIVATE_REVIEW", payload["messages"][0]["content"])
         self.assertNotIn("Chat briefly.", payload["messages"][0]["content"])
-        record = session.journal.records["input:new"]
+        record = session._journal.records["input:new"]
         self.assertEqual(record["selection"], chosen)
         self.assertIsNot(record["selection"], chosen)
         frozen = self._request(session, "prov/other")
@@ -164,7 +164,7 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("PRIVATE_REVIEW",
                              item["payload"]["messages"][0]["content"])
         self.assertNotIn("sources", self._request(session, "prov/text"))
-        kept = session.journal.records["input:old"]["selection"]
+        kept = session._journal.records["input:old"]["selection"]
         self.assertEqual(kept, defaults)
         second = await session.submit(request_id="after", content="next")
         self.assertEqual(await second.wait(),
@@ -172,9 +172,9 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(protocol.requests[-1]["payload"]["model"], "other")
         self.assertEqual(protocol.requests[-1]["payload"]["maxOutputTokens"], 32)
         self.assertEqual(
-            session.journal.records["input:old"]["selection"], kept)
+            session._journal.records["input:old"]["selection"], kept)
         self.assertEqual(
-            session.journal.records["input:after"]["selection"]["conversations"]
+            session._journal.records["input:after"]["selection"]["conversations"]
             ["main"]["model"], "prov/other")
 
     async def test_cold_reopen_uses_the_input_selection(self):
@@ -186,16 +186,16 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         await session.submit(request_id="running", content="first")
         await asyncio.wait_for(protocol.started.wait(), 2)
         await session.submit(request_id="queued", content="second")
-        self.assertEqual(session.journal.records["input:queued"]["status"],
+        self.assertEqual(session._journal.records["input:queued"]["status"],
                          "queued")
         session.configure(_selection(), branch_id=branch_id)
         admitted = {
-            "running": session.journal.records["input:running"]["selection"],
-            "queued": session.journal.records["input:queued"]["selection"],
+            "running": session._journal.records["input:running"]["selection"],
+            "queued": session._journal.records["input:queued"]["selection"],
         }
         self.assertEqual(admitted["running"], defaults)
         self.assertEqual(admitted["queued"], defaults)
-        deadline = session.journal.records["input:queued"]["deadlineAt"]
+        deadline = session._journal.records["input:queued"]["deadlineAt"]
         session_id = session.session_id
         await self.server.close()
         self.server = None
@@ -203,11 +203,11 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.make_server(reopened)
         restored = self.server.open_session(
             channel="chat", session_id=session_id, principal=PRINCIPAL)
-        self.assertEqual(restored.journal.records["input:running"]["selection"],
+        self.assertEqual(restored._journal.records["input:running"]["selection"],
                          defaults)
-        self.assertEqual(restored.journal.records["input:queued"]["selection"],
+        self.assertEqual(restored._journal.records["input:queued"]["selection"],
                          defaults)
-        self.assertEqual(restored.journal.records["input:queued"]["deadlineAt"],
+        self.assertEqual(restored._journal.records["input:queued"]["deadlineAt"],
                          deadline)
         self.assertEqual(
             restored.configuration()["values"]["conversations"]["main"]["model"],
@@ -223,16 +223,16 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
                          {"status": "discarded", "code": "result-unknown"})
         self.assertEqual(reopened.calls, 0)
         self.assertEqual(
-            restored.journal.records["input:running"]["selection"], defaults)
+            restored._journal.records["input:running"]["selection"], defaults)
         self.assertEqual(
-            restored.journal.records["input:queued"]["selection"], defaults)
+            restored._journal.records["input:queued"]["selection"], defaults)
         nxt = await restored.submit(request_id="after", content="third")
         self.assertEqual(await nxt.wait(),
                          {"status": "completed", "output": "fresh"})
         self.assertEqual(reopened.requests[0]["payload"]["model"], "other")
         self.assertEqual(reopened.requests[0]["payload"]["maxOutputTokens"], 32)
         self.assertEqual(
-            restored.journal.records["input:running"]["selection"], defaults)
+            restored._journal.records["input:running"]["selection"], defaults)
 
     async def test_rewind_inherits_the_cut_point_layer(self):
         self.make_server()
@@ -243,13 +243,13 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await old.wait(),
                          {"status": "completed", "output": "ok"})
         point = session.safe_points()["items"][-1]
-        kept = session.journal.records["input:old"]["selection"]
+        kept = session._journal.records["input:old"]["selection"]
         self.assertEqual(kept["conversations"]["main"]["model"], "prov/other")
         session.configure({"limits": {"timeoutMs": 1500}}, branch_id=branch_id)
         self.assertEqual(
             session.configuration()["values"]["conversations"]["main"]["model"],
             "prov/text")
-        expected = dict(session.journal.records["current"])
+        expected = dict(session._journal.records["current"])
         receipt = session.rewind(operation_id="fork-cut", point_id=point["pointId"],
                                  expected_head=expected)
         view = session.configuration()
@@ -261,7 +261,7 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
                          32)
         self.assertEqual(view["values"]["knowledge"],
                          ["software-engineer/archtecture"])
-        self.assertEqual(session.journal.records["input:old"]["selection"], kept)
+        self.assertEqual(session._journal.records["input:old"]["selection"], kept)
         nxt = await session.submit(request_id="next", content="again",
                                    branch_id=view["branchId"])
         self.assertEqual(await nxt.wait(),
@@ -271,9 +271,9 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         names = [tool["name"] for tool in self._payload()["tools"]]
         self.assertNotIn("search", names)
         self.assertEqual(
-            session.journal.records["input:old"]["selection"], kept)
+            session._journal.records["input:old"]["selection"], kept)
         self.assertEqual(
-            session.journal.records["input:next"]["selection"]["conversations"]
+            session._journal.records["input:next"]["selection"]["conversations"]
             ["main"]["model"], "prov/other")
 
     async def test_clear_and_rebind_affect_only_later_inputs(self):
@@ -285,14 +285,14 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         chosen = await session.submit(request_id="chosen", content="question")
         self.assertEqual(await chosen.wait(),
                          {"status": "completed", "output": "ok"})
-        kept = session.journal.records["input:chosen"]["selection"]
+        kept = session._journal.records["input:chosen"]["selection"]
         session.configure({}, branch_id=branch_id)
         cleared = await session.submit(request_id="cleared", content="next")
         self.assertEqual(await cleared.wait(),
                          {"status": "completed", "output": "ok"})
-        self.assertEqual(session.journal.records["input:chosen"]["selection"],
+        self.assertEqual(session._journal.records["input:chosen"]["selection"],
                          kept)
-        self.assertEqual(session.journal.records["input:cleared"]["selection"],
+        self.assertEqual(session._journal.records["input:cleared"]["selection"],
                          defaults)
         self.assertEqual(self._payload()["model"], "text")
         self.assertEqual(self._payload()["maxOutputTokens"], 128)
@@ -312,16 +312,16 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
             channel="chat", session_id=session_id, expected_head=head,
             implementation_hash=available)
         self.assertEqual(restored.configuration()["values"], defaults)
-        self.assertEqual(restored.journal.records["input:chosen"]["selection"],
+        self.assertEqual(restored._journal.records["input:chosen"]["selection"],
                          kept)
         later = await restored.submit(request_id="rebound", content="after")
         self.assertEqual(await later.wait(),
                          {"status": "completed", "output": "ok"})
         self.assertEqual(
-            restored.journal.records["input:rebound"]["selection"], defaults)
+            restored._journal.records["input:rebound"]["selection"], defaults)
         self.assertEqual(self.protocol.requests[-1]["payload"]["model"], "text")
         self.assertEqual(
-            restored.journal.records["input:chosen"]["selection"]["conversations"]
+            restored._journal.records["input:chosen"]["selection"]["conversations"]
             ["main"]["model"], "prov/other")
 
     async def test_selection_is_committed_with_the_admission_batch(self):
@@ -330,21 +330,21 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         branch_id = session.configuration()["branchId"]
         session.configure(_selection(), branch_id=branch_id)
         before = self.path(session).read_bytes()
-        seq = session.journal.seq
+        seq = session._journal.seq
         seen = {}
 
         def fail(changes):
             seen["changes"] = changes
             raise ServiceError("storage-failed", 503)
 
-        session.journal.append = fail
+        session._journal.append = fail
         with self.assertRaises(ServiceError) as raised:
             await session.submit(request_id="lost", content="question")
         self.assertEqual((raised.exception.code, raised.exception.status),
                          ("storage-failed", 503))
         self.assertEqual(self.path(session).read_bytes(), before)
-        self.assertEqual(session.journal.seq, seq)
-        self.assertNotIn("input:lost", session.journal.records)
+        self.assertEqual(session._journal.seq, seq)
+        self.assertNotIn("input:lost", session._journal.records)
         self.assertNotIn("lost", session._submissions)
         self.assertNotIn("lost", session._inputs)
         admitted = next(change for change in seen["changes"]

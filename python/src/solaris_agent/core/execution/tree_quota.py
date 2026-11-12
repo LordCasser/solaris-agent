@@ -65,16 +65,16 @@ def commit_model_request(carrier, record, changes) -> bool:
     """
     session = _session(carrier)
     request_id = record["requestId"]
-    if session.input_settled(request_id):
+    if session._input_settled(request_id):
         return False
     fresh = _fresh_model_changes(session, changes)
     ceiling = _ceiling(session, request_id, "maxModelCalls")
     if ceiling is not None and fresh:
-        used = logical_model_calls(session.journal.records, request_id)
+        used = logical_model_calls(session._journal.records, request_id)
         if used + fresh > ceiling:
             _fail(session, request_id, MODEL_CODE)
             return False
-    carrier.append(changes)
+    carrier._append(changes)
     return True
 
 
@@ -102,7 +102,7 @@ def take_model_call(carrier, record) -> None:
     ceiling = carrier.channel.limits.get("maxModelCalls")
     if ceiling is None:
         return
-    records = carrier.journal.records
+    records = carrier._journal.records
     conversation_key = carrier.conversation["key"]
     turn_id = getattr(carrier, "turn_id", None)
     if turn_id is None:
@@ -146,7 +146,7 @@ def admit_tool_batch(carrier, record, calls) -> str:
     """
     session = _session(carrier)
     request_id = record["requestId"]
-    if session.input_settled(request_id):
+    if session._input_settled(request_id):
         return "settled"
     ceiling = _ceiling(session, request_id, "maxToolCalls")
     if ceiling is None:
@@ -159,7 +159,7 @@ def admit_tool_batch(carrier, record, calls) -> str:
 def tool_ceiling(carrier, record):
     """The shared tool quota fixed on this input, or None when it is unset."""
     session = _session(carrier)
-    if session.input_settled(record["requestId"]):
+    if session._input_settled(record["requestId"]):
         return None
     return _ceiling(session, record["requestId"], "maxToolCalls")
 
@@ -170,7 +170,7 @@ def fail_tree(carrier, record, code) -> None:
 
 
 def _projected_tools(session, request_id, calls) -> int:
-    records = session.journal.records
+    records = session._journal.records
     seen = set(snapshot.calls(records))
     extra = 0
     for call in calls:
@@ -183,7 +183,7 @@ def _projected_tools(session, request_id, calls) -> int:
 
 
 def _fresh_model_changes(session, changes) -> int:
-    records = session.journal.records
+    records = session._journal.records
     fresh = 0
     for change in changes:
         identifier = change.get("id")
@@ -213,7 +213,7 @@ def _input(session, request_id) -> dict:
 
 
 def _fail(session, request_id, code) -> None:
-    if session.input_settled(request_id):
+    if session._input_settled(request_id):
         return
     full = session._inputs.get(request_id)
     if not isinstance(full, dict):
@@ -221,7 +221,7 @@ def _fail(session, request_id, code) -> None:
     submission = session._submissions.get(request_id)
     if submission is None:
         raise ServiceError(code)
-    session.fail_input(submission, full, code)
+    session._fail_input(submission, full, code)
 
 
 def _session(carrier):

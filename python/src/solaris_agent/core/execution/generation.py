@@ -72,9 +72,9 @@ def fail_or_block(session, submission, record, code, details=None) -> None:
     its previous shape.
     """
     if code == "authorization-unavailable":
-        session.block_input(submission, record, code, details=details)
+        session._block_input(submission, record, code, details=details)
     else:
-        session.fail_input(submission, record, code, details=details)
+        session._fail_input(submission, record, code, details=details)
 
 
 def register_attempt(session, record, request_ref, number=1) -> dict | None:
@@ -88,7 +88,7 @@ def register_attempt(session, record, request_ref, number=1) -> dict | None:
     attempt = pending_attempt()
     if number != 1:
         attempt = {**attempt, "number": number}
-    if not session.record_attempt(record["requestId"], request_ref, attempt):
+    if not session._record_attempt(record["requestId"], request_ref, attempt):
         return None
     return attempt
 
@@ -97,10 +97,10 @@ def next_attempt_number(session, reference) -> int:
     """The next ordinal for one frozen request. Earlier attempts stay put."""
     prefix = "attempt:" + reference + ":"
     highest = 0
-    legacy = session.journal.records.get("attempt:" + reference)
+    legacy = session._journal.records.get("attempt:" + reference)
     if isinstance(legacy, dict) and type(legacy.get("number")) is int:
         highest = legacy["number"]
-    for key, value in session.journal.records.items():
+    for key, value in session._journal.records.items():
         if not key.startswith(prefix) or not isinstance(value, dict):
             continue
         number = value.get("number")
@@ -116,7 +116,7 @@ def frozen_answer_ref(session, request_id) -> str | None:
     same input cannot be told apart, so that journal is corrupt.
     """
     found = None
-    for key, value in session.journal.records.items():
+    for key, value in session._journal.records.items():
         if not key.startswith("request:") or not isinstance(value, dict):
             continue
         owner = value.get("owner")
@@ -166,7 +166,7 @@ def judged_failure(session, request_id, *, turn_id=None, conversation_key=None):
     stop decision's own settlement of a pending send, so it is not a model
     verdict either: both settle as the interruption they are.
     """
-    records = session.journal.records
+    records = session._journal.records
     requests = snapshot.requests(records)
     attempts = snapshot.attempts(records)
     latest = None
@@ -256,17 +256,17 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
                 return
         else:
             request_ref = resume_ref
-            request = session.journal.records.get("request:" + request_ref)
+            request = session._journal.records.get("request:" + request_ref)
             if not isinstance(request, dict):
                 raise ServiceError("corrupt-session", 503)
             entry = _entry_for(session, request)
-        session.check("execute")
+        session._check("execute")
         secret = resolve_secret(session.provider, session)
         if expired(record.get("deadlineAt")):
-            session.fail_input(submission, record, "deadline")
+            session._fail_input(submission, record, "deadline")
             return
         if exceeds_context(request, entry):
-            session.fail_input(submission, record, "context-budget")
+            session._fail_input(submission, record, "context-budget")
             return
         number = (1 if resume_ref is None
                   else next_attempt_number(session, request_ref))
@@ -280,7 +280,7 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
         # Registration is not send permission. Credential and deadline
         # callbacks already ran; a stop or close already returned above.
         # Recheck the current execute grant before the provider is called.
-        session.check("execute")
+        session._check("execute")
         # The execute callback is the last host callback before dispatch and
         # may have revoked a source right while still allowing execution, so
         # the whole frozen set is checked again under the registered attempt.
@@ -290,38 +290,38 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
         result = await run_attempt(session.protocol, session.provider,
                                    outbound(session, request), secret,
                                    record.get("deadlineAt"),
-                                   observation=session.observe_attempt(
+                                   observation=session._observe_attempt(
                                        record["requestId"], request_ref, attempt["number"]))
     except TimeoutError as error:
-        if not session.record_attempt(
+        if not session._record_attempt(
                 record["requestId"], request_ref,
                 _same_number(failed_attempt("deadline", started_at(attempt),
                                             error), attempt)):
             return
-        session.fail_input(submission, record, "deadline")
+        session._fail_input(submission, record, "deadline")
         return
     except ModelError as error:
         if request_ref is not None:
-            if not session.record_attempt(
+            if not session._record_attempt(
                     record["requestId"], request_ref,
                     _same_number(failed_attempt(error.code, started_at(attempt),
                                                 error), attempt)):
                 return
-        session.fail_input(submission, record, error.code,
+        session._fail_input(submission, record, error.code,
                            details=getattr(error, "details", None))
         return
     except ServiceError as error:
         code = "deadline" if expired(record.get("deadlineAt")) else error.code
         # A registered attempt must not stay pending when send is refused.
         # A stop or close that won inside the recheck rejects the write.
-        if attempt is not None and not session.record_attempt(
+        if attempt is not None and not session._record_attempt(
                 record["requestId"], request_ref,
                 _same_number(failed_attempt(code, started_at(attempt)),
                              attempt)):
             return
         fail_or_block(session, submission, record, code)
         return
-    if not session.record_attempt(
+    if not session._record_attempt(
             record["requestId"], request_ref,
             _same_number(succeeded_attempt(result, started_at(attempt)),
                          attempt)):
@@ -329,6 +329,6 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
     try:
         output = _validated_output(session.channel, result, record["content"])
     except ServiceError as error:
-        session.fail_input(submission, record, error.code)
+        session._fail_input(submission, record, error.code)
         return
-    session.complete_input(submission, record, output)
+    session._complete_input(submission, record, output)

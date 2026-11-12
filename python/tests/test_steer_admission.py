@@ -70,8 +70,8 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 / (session.session_id + ".jsonl"))
 
     def snapshot(self, session):
-        return (session.journal.seq, self.path(session).read_bytes(),
-                dict(session.journal.records), dict(session._inputs),
+        return (session._journal.seq, self.path(session).read_bytes(),
+                dict(session._journal.records), dict(session._inputs),
                 dict(session._turns), list(session._messages),
                 dict(session._submissions), session._active)
 
@@ -123,7 +123,7 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(waiter, 2)
         self.assertEqual(delivery.call_args.args, (inbox.NEXT_STEP,))
         self.assertNotIn("authorize", delivery.call_args.kwargs)
-        record = session.journal.records["input:steer"]
+        record = session._journal.records["input:steer"]
         self.assertEqual(record, {
             "requestId": "steer", "content": "focus", "status": "queued",
             "acceptedAt": "2026-01-01T10:00:00+00:00",
@@ -139,7 +139,7 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(original._task)
         self.assertFalse(original._task.done())
         self.assertEqual(session._turns[turn_id]["status"], "running")
-        self.assertNotIn("stop", session.journal.records)
+        self.assertNotIn("stop", session._journal.records)
         self.assertEqual((protocol.calls, protocol.cancelled), (1, False))
         # F12:新 ID steer 的接纳边界记录 submit 门,replay 段不再发动作。
         self.assertEqual(self.actions, ["submit"])
@@ -189,9 +189,9 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
         closed = []
 
         def finish_owner():
-            session.complete_turn(original, owner_record, "committed answer",
+            session._complete_turn(original, owner_record, "committed answer",
                                   assistant_text="committed answer")
-            closed.append(session.journal.seq)
+            closed.append(session._journal.seq)
 
         clock.callback = finish_owner
         with mock.patch.object(clock, "now", wraps=clock.now) as timestamps:
@@ -200,7 +200,7 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(closed), 1)
         self.assertEqual(timestamps.call_count, 3,
                          "relocation must reuse the staged input timestamps")
-        record = session.journal.records["input:steer"]
+        record = session._journal.records["input:steer"]
         self.assertEqual(record["status"], "accepted")
         self.assertNotIn("delivery", record)
         self.assertEqual((record["requestId"], record["branchId"],
@@ -211,7 +211,7 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(record["turnId"], owner_record["turnId"])
         self.assertEqual(session._active, "steer")
         self.assertIsNotNone(steer._task)
-        self.assertEqual(session.journal.seq, closed[0] + 1)
+        self.assertEqual(session._journal.seq, closed[0] + 1)
         self.assertEqual([entry["content"] for entry in session._messages[1:]],
                          ["question", "committed answer", "focus"])
         self.assertFalse(protocol.cancelled)
@@ -309,7 +309,7 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.snapshot(session), before)
                     self.assertEqual((parsed, protocol.calls),
                                      (parsed_before, calls_before))
-                    self.assertNotIn("stop", session.journal.records)
+                    self.assertNotIn("stop", session._journal.records)
             self.decisions.clear()
 
     async def test_capacity_counts_pending_and_followups_after_reentry(self):
@@ -335,7 +335,7 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(session._submissions),
                          ["owner", "followup", "inner"])
         self.assertIs(session._submissions["inner"], nested[0])
-        self.assertNotIn("input:outer", session.journal.records)
+        self.assertNotIn("input:outer", session._journal.records)
         self.assertNotIn("delivery", session._inputs["followup"])
         self.assertEqual(session._inputs["inner"]["delivery"], "next-step")
         for mode in ("followUp", "steer"):
@@ -389,7 +389,7 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
         clock = ReentrantClock()
         time_util.use_clock(clock)
         for index, explicit in enumerate((False, True)):
-            current = dict(session.journal.records["current"])
+            current = dict(session._journal.records["current"])
             point = session.safe_points()["items"][0]
             committed = []
 
@@ -423,8 +423,8 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(waiter.is_set())
             self.assertNotIn("oversized", session._inputs)
             self.assertNotIn("oversized", session._submissions)
-            self.assertNotIn("input:oversized", session.journal.records)
-            self.assertNotIn("stop", session.journal.records)
+            self.assertNotIn("input:oversized", session._journal.records)
+            self.assertNotIn("stop", session._journal.records)
             self.assertEqual((protocol.calls, protocol.cancelled), (1, False))
             retry = await session.submit(request_id="oversized", content="small",
                                          mode="steer")

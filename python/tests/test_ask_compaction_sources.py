@@ -109,8 +109,8 @@ class AskCompactionSourcesTests(unittest.IsolatedAsyncioTestCase):
             {"id": "request:" + replacement_ref, "value": replacement},
             {"id": compaction.compaction_key(source_ref), "value": adopted},
         ]
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
         return adopted
 
     async def rolling(self, kind):
@@ -160,7 +160,7 @@ class AskCompactionSourcesTests(unittest.IsolatedAsyncioTestCase):
         ask_release.set()
         await asyncio.wait_for(ask_done.wait(), 2)
         ask_key, ask = next(
-            (key, deepcopy(value)) for key, value in session.journal.records.items()
+            (key, deepcopy(value)) for key, value in session._journal.records.items()
             if key.startswith("request:") and value.get("purpose") == "ask")
         self.assertIn("first", ask["messages"][1]["content"])
         self.assertNotIn("tools", ask)
@@ -171,7 +171,7 @@ class AskCompactionSourcesTests(unittest.IsolatedAsyncioTestCase):
         prepared_state = deepcopy((before.snapshot, before.original,
                                    before.messages, before.compaction))
         frozen_originals = {
-            key: deepcopy(value) for key, value in session.journal.records.items()
+            key: deepcopy(value) for key, value in session._journal.records.items()
             if key.startswith("message:")}
         parent_release.set()
         await asyncio.wait_for(expanded_ready.wait(), 2)
@@ -180,11 +180,11 @@ class AskCompactionSourcesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("second", history.context(
             session, target.conversation["key"]).messages[1]["content"])
         original = {key: deepcopy(value)
-                    for key, value in session.journal.records.items()
+                    for key, value in session._journal.records.items()
                     if key.startswith("message:")}
         for key, value in frozen_originals.items():
             self.assertEqual(original[key], value)
-        path = session.journal.path
+        path = session._journal.path
         bytes_before = path.read_bytes()
         calls_before = protocol.calls
 
@@ -219,8 +219,8 @@ class AskCompactionSourcesTests(unittest.IsolatedAsyncioTestCase):
                           before.compaction), prepared_state)
         self.assertEqual(path.read_bytes(), bytes_before)
         self.assertEqual(protocol.calls, calls_before)
-        self.assertEqual(session.journal.records[ask_key], ask)
-        self.assertEqual({key: value for key, value in session.journal.records.items()
+        self.assertEqual(session._journal.records[ask_key], ask)
+        self.assertEqual({key: value for key, value in session._journal.records.items()
                           if key.startswith("message:")}, original)
         ask_commit = next(
             row["seq"] for row in map(json.loads, path.read_text().splitlines())
@@ -238,8 +238,8 @@ class AskCompactionSourcesTests(unittest.IsolatedAsyncioTestCase):
         cold = self.open(channel, cold_protocol, session.session_id)
         cold_bytes = path.read_bytes()
         self.assertEqual(history.context(cold, reader_key).messages, before.messages)
-        self.assertEqual(cold.journal.records[ask_key], ask)
-        self.assertEqual({key: value for key, value in cold.journal.records.items()
+        self.assertEqual(cold._journal.records[ask_key], ask)
+        self.assertEqual({key: value for key, value in cold._journal.records.items()
                           if key.startswith("message:")}, original)
         self.denied.add("prefix")
         with self.assertRaises(ServiceError) as raised:
@@ -252,7 +252,7 @@ class AskCompactionSourcesTests(unittest.IsolatedAsyncioTestCase):
         journal = Journal(Path(self.temp.name) / "bounds.jsonl")
         try:
             journal.append([{"id": "source", "value": "original"}])
-            session = SimpleNamespace(journal=journal)
+            session = SimpleNamespace(_journal=journal)
             view = history.snapshot(session)
             journal.append([{"id": "source", "value": "later"}])
             for request in ({}, *({"historyUntilCommit": value} for value in

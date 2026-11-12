@@ -211,7 +211,7 @@ class P1FixTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await session.close()
         with self.assertRaises(ServiceError) as raised:
-            session.journal.append([{"id": "attempt:x", "value": {}}])
+            session._journal.append([{"id": "attempt:x", "value": {}}])
         self.assertEqual(raised.exception.code, "session-closed")
 
     async def test_server_close_finishes_cleanup_after_a_session_failure(self):
@@ -233,9 +233,9 @@ class P1FixTests(unittest.IsolatedAsyncioTestCase):
         self.server = None
         # 失败的那个 session 自己没关成;其余 session 照常关闭,卷占用已释放。
         with self.assertRaises(ServiceError) as raised:
-            second.journal.append([{"id": "attempt:x", "value": {}}])
+            second._journal.append([{"id": "attempt:x", "value": {}}])
         self.assertEqual(raised.exception.code, "session-closed")
-        first.journal.close()
+        first._journal.close()
         reopened = make_server(self.data_dir, FakeProtocol())
         await reopened.close()
 

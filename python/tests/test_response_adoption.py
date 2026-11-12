@@ -101,16 +101,16 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                           "end": END_SCHEMA}}}, **options)
 
     def requests(self, session):
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith("request:")}
 
     def attempts(self, session):
-        return {key: value for key, value in session.journal.records.items()
+        return {key: value for key, value in session._journal.records.items()
                 if key.startswith("attempt:")}
 
     def rows(self, session):
         return [json.loads(line) for line in
-                session.journal.path.read_text(encoding="utf-8").splitlines()]
+                session._journal.path.read_text(encoding="utf-8").splitlines()]
 
     def assert_adopted(self, session, *, count, direct=False):
         """Validate exact logical values, original metadata and physical batch."""
@@ -121,20 +121,20 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
         for key, attempt in succeeded.items():
             reference = attempt["responseRef"]
             request_key = "request:" + reference
-            request = session.journal.records[request_key]
+            request = session._journal.records[request_key]
             result = {field: attempt[field] for field in ("text", "blocks", "stop")}
             self.assertEqual(request["result"], result)
             self.assertEqual(set(request["result"]), {"text", "blocks", "stop"})
             self.assertIsNot(request["result"]["blocks"], attempt["blocks"])
             self.assertEqual(attempt["usage"], {"input": 7, "output": 2})
             self.assertEqual(set(attempt["finalFields"]), {"input", "output"})
-            [(pending_seq, pending), (success_seq, saved)] = session.journal.versions(key)
+            [(pending_seq, pending), (success_seq, saved)] = session._journal.versions(key)
             self.assertEqual(pending["status"], "pending")
             self.assertLess(pending_seq, success_seq)
             self.assertEqual(saved, attempt)
             self.assertEqual(attempt["number"], pending["number"])
             self.assertEqual(attempt["startedAt"], pending["startedAt"])
-            versions = session.journal.versions(request_key)
+            versions = session._journal.versions(request_key)
             [(result_seq, adopted)] = [(seq, value) for seq, value in versions
                                        if "result" in value]
             self.assertEqual(result_seq, success_seq)
@@ -176,18 +176,18 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                 [request] = self.requests(session).values()
                 self.assertEqual(request["result"], {
                     field: event[field] for field in ("text", "blocks", "stop")})
-                saved = copy.deepcopy(session.journal.records)
-                before = session.journal.path.read_bytes()
-                directory = session.journal.path.parent.parent
+                saved = copy.deepcopy(session._journal.records)
+                before = session._journal.path.read_bytes()
+                directory = session._journal.path.parent.parent
                 await self.servers[-1].close()
                 cold_protocol = Metered(ScriptProtocol([]))
                 cold = self.create(channel, cold_protocol, directory=directory,
                                    session_id=session.session_id)
-                self.assertEqual(cold.journal.records, saved)
+                self.assertEqual(cold._journal.records, saved)
                 self.assertEqual(await (await cold.submit(
                     request_id="original", content="different")).wait(), result)
                 self.assertEqual(cold_protocol.calls, 0)
-                self.assertEqual(cold.journal.path.read_bytes(), before)
+                self.assertEqual(cold._journal.path.read_bytes(), before)
                 self.assert_adopted(cold, count=1, direct=direct)
 
     async def test_child_and_internal_ask_adopt_their_original_requests(self):
@@ -254,8 +254,8 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                          {"status": "completed", "output": {"bytes": 300000}})
         self.assert_adopted(session, count=1)
         self.assertTrue(all(len(line) <= journal_module.MAX_RECORD_BYTES
-                            for line in session.journal.path.read_bytes().splitlines(keepends=True)))
-        self.assertEqual(len(list(session.journal.path.with_suffix(".artifacts").glob("*.json"))), 1)
+                            for line in session._journal.path.read_bytes().splitlines(keepends=True)))
+        self.assertEqual(len(list(session._journal.path.with_suffix(".artifacts").glob("*.json"))), 1)
 
     def assert_storage_failed(self, session, *, expected_count=1):
         attempts = list(self.attempts(session).values())
@@ -267,12 +267,12 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
         for field in ("text", "blocks", "toolCalls", "responseRef", "stop"):
             self.assertNotIn(field, failed)
         key = next(key for key, value in self.attempts(session).items() if value is failed)
-        [(_, pending), (_, saved)] = session.journal.versions(key)
+        [(_, pending), (_, saved)] = session._journal.versions(key)
         self.assertEqual(saved, failed)
         self.assertEqual(failed["number"], pending["number"])
         self.assertEqual(failed["startedAt"], pending["startedAt"])
         ref = key[len("attempt:"):].rsplit(":", 1)[0]
-        self.assertNotIn("result", session.journal.records["request:" + ref])
+        self.assertNotIn("result", session._journal.records["request:" + ref])
         self.assertEqual(session._attempt_observations, {})
         return failed
 
@@ -284,7 +284,7 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                 protocol = Metered(ScriptProtocol([content("x" * 10000)]))
                 session = self.create(self.channel(kind, direct=direct), protocol)
                 candidates = []
-                original_append = session.append
+                original_append = session._append
 
                 def append(changes, **kwargs):
                     for change in changes:
@@ -294,7 +294,7 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
 
                 error = ServiceError("storage-failed", 503)
                 with mock.patch.object(response, "_write_body", side_effect=error) as write, \
-                        mock.patch.object(session, "append", side_effect=append):
+                        mock.patch.object(session, "_append", side_effect=append):
                     result = await (await session.submit(request_id="original", content="go")).wait()
                 self.assertEqual(result, {"status": "failed", "code": "storage-failed"})
                 failed = self.assert_storage_failed(session)
@@ -330,7 +330,7 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
             result = await (await session.submit(request_id="original", content="go")).wait()
         self.assertEqual(result, {"status": "completed", "output": "done"})
         self.assert_storage_failed(session, expected_count=4)
-        [record] = [value for key, value in session.journal.records.items()
+        [record] = [value for key, value in session._journal.records.items()
                     if key.startswith("conversation:child:")]
         self.assertEqual(record["status"], "failed")
         self.assertEqual(record["code"], "storage-failed")
@@ -350,25 +350,25 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                     return original_fsync(fd)
 
                 def arm():
-                    captured["seq"] = session.journal.seq
-                    captured["bytes"] = session.journal.path.read_bytes()
+                    captured["seq"] = session._journal.seq
+                    captured["bytes"] = session._journal.path.read_bytes()
                     captured["observations"] = dict(session._attempt_observations)
                     if mode == "write":
-                        rejected = mock.Mock(wraps=session.journal._handle)
+                        rejected = mock.Mock(wraps=session._journal._handle)
                         rejected.write.side_effect = OSError("write refused")
-                        session.journal._handle = rejected
+                        session._journal._handle = rejected
 
                 protocol.before_result = arm
                 with mock.patch.object(journal_module.os, "fsync", side_effect=fsync) if mode == "fsync" else mock.patch.object(protocol, "before_result", arm):
                     result = await (await session.submit(request_id="original", content="go")).wait()
                 self.assertEqual(result, {"status": "failed", "code": "storage-failed"})
-                self.assertEqual(session.journal.seq, captured["seq"])
+                self.assertEqual(session._journal.seq, captured["seq"])
                 self.assertEqual(session._attempt_observations, captured["observations"])
                 self.assertEqual([value["status"] for value in self.attempts(session).values()], ["pending"])
                 self.assertTrue(all("result" not in value for value in self.requests(session).values()))
                 if mode == "write":
-                    self.assertEqual(session.journal.path.read_bytes(), captured["bytes"])
-                self.assertTrue(session.journal._faulted)
+                    self.assertEqual(session._journal.path.read_bytes(), captured["bytes"])
+                self.assertTrue(session._journal._faulted)
                 self.assertEqual(protocol.calls, 1)
                 server = self.servers.pop()
                 with self.assertRaises(ServiceError) as caught:
@@ -384,26 +384,26 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(protocol.started.wait(), 1)
                 [key] = self.requests(session)
                 reference = key[len("request:"):]
-                request = session.journal.records[key]
+                request = session._journal.records[key]
                 changed = copy.deepcopy(request)
                 if invalid == "missing":
-                    session.journal.records.pop(key)
+                    session._journal.records.pop(key)
                 elif invalid == "other-owner":
                     changed["owner"]["submissionId"] = "someone-else"
-                    session.journal.records[key] = changed
+                    session._journal.records[key] = changed
                 else:
                     changed["requestRef"] = "another-ref"
-                    session.journal.records[key] = changed
-                before = session.journal.path.read_bytes()
+                    session._journal.records[key] = changed
+                before = session._journal.path.read_bytes()
                 try:
                     with self.assertRaises(ServiceError) as caught:
-                        session.record_attempt("original", reference, succeeded_attempt(content()))
+                        session._record_attempt("original", reference, succeeded_attempt(content()))
                     self.assertEqual(caught.exception.code, "corrupt-session")
-                    self.assertEqual(session.journal.path.read_bytes(), before)
+                    self.assertEqual(session._journal.path.read_bytes(), before)
                     self.assertEqual(next(iter(self.attempts(session).values()))["status"], "pending")
                 finally:
-                    session.journal.records[key] = request
-                    submission.cancel()
+                    session._journal.records[key] = request
+                    submission._cancel()
                     self.assertTrue(await submission.join(1))
 
     async def test_pending_failure_stop_close_and_queue_drop_never_adopt_late_result(self):
@@ -424,7 +424,7 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(all("result" not in request
                                         for request in self.requests(session).values()))
                     if mode == "pending":
-                        submission.cancel()
+                        submission._cancel()
                         self.assertTrue(await submission.join(1))
                     elif mode == "close":
                         await self.servers[-1].close()
@@ -455,7 +455,7 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
             execute={"configurations": {"probe": {
                 "model": "prov/text", "instructions": "Probe."}}})
         protocol = Metered(ScriptProtocol([content()]))
-        protocol.before_result = lambda: contexts[0].revoke()
+        protocol.before_result = lambda: contexts[0]._revoke()
         session = self.create(channel, protocol)
         submission = await session.submit(request_id="original", content="go")
         self.assertTrue(await submission.join(1))
@@ -479,32 +479,32 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch("solaris_agent.session.session.now", side_effect=AssertionError("new clock")), \
                 mock.patch("solaris_agent.core.model.attempt.now", side_effect=AssertionError("new clock")):
             with self.assertRaises(ServiceError) as caught:
-                session.record_attempt("original", reference, terminal)
+                session._record_attempt("original", reference, terminal)
         self.assertIs(caught.exception, error)
         failed = next(iter(self.attempts(session).values()))
         self.assertEqual(failed["status"], "failed")
         self.assertEqual(failed["finishedAt"], terminal["finishedAt"])
         self.assertEqual(failed["usage"], {"input": 7})
         self.assertEqual(session._attempt_observations, {})
-        self.assertNotIn("result", session.journal.records["request:" + reference])
-        submission.cancel()
+        self.assertNotIn("result", session._journal.records["request:" + reference])
+        submission._cancel()
         self.assertTrue(await submission.join(1))
 
     async def test_real_oversize_rejects_all_adoption_then_retries_original_guard(self):
-        for port in ("record_attempt", "commit_sample"):
+        for port in ("_record_attempt", "_commit_sample"):
             with self.subTest(port=port):
                 protocol = Metered(PendingProtocol())
-                session = self.create(self.channel("generation") if port == "record_attempt"
+                session = self.create(self.channel("generation") if port == "_record_attempt"
                                       else self.channel("workflow", direct=True), protocol)
                 submission = await session.submit(request_id="original", content="go")
                 await asyncio.wait_for(protocol.protocol.started.wait(), 1)
                 [(reference, number)] = session._attempt_observations
                 observation = session._attempt_observations[(reference, number)]
                 key = "request:" + reference
-                original = session.journal.records[key]
+                original = session._journal.records[key]
                 before_request = copy.deepcopy(original)
-                before = session.journal.path.read_bytes()
-                seq = session.journal.seq
+                before = session._journal.path.read_bytes()
+                seq = session._journal.seq
                 oversized = succeeded_attempt(content("ok", toolCalls=[{
                     "id": "call", "name": "x" * journal_module.MAX_RECORD_BYTES,
                     "arguments": "{}"}]))
@@ -514,23 +514,23 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                     workflow["requests"]["stable"] = {"status": "completed", "text": "ok"}
 
                 def commit(attempt):
-                    if port == "record_attempt":
-                        return session.record_attempt("original", reference, attempt)
-                    session.commit_sample("original", reference, attempt, workflow)
+                    if port == "_record_attempt":
+                        return session._record_attempt("original", reference, attempt)
+                    session._commit_sample("original", reference, attempt, workflow)
 
                 with self.assertRaises(ServiceError) as caught:
                     commit(oversized)
                 self.assertEqual(caught.exception.code, "record-too-large")
-                self.assertEqual(session.journal.seq, seq)
-                self.assertEqual(session.journal.path.read_bytes(), before)
-                self.assertIs(session.journal.records[key], original)
+                self.assertEqual(session._journal.seq, seq)
+                self.assertEqual(session._journal.path.read_bytes(), before)
+                self.assertIs(session._journal.records[key], original)
                 self.assertEqual(original, before_request)
                 self.assertEqual(next(iter(self.attempts(session).values()))["status"], "pending")
                 self.assertIs(session._attempt_observations[(reference, number)], observation)
-                self.assertFalse(session.journal._faulted)
+                self.assertFalse(session._journal._faulted)
                 observation.observe({"type": "usage", "usage": {"output": 4}, "finalFields": ["output"]})
                 commit(good)
-                adopted = session.journal.records[key]
+                adopted = session._journal.records[key]
                 self.assertEqual(adopted["result"]["text"], "ok")
                 self.assertIsNot(adopted, original)
                 self.assertEqual(original, before_request)
@@ -538,8 +538,8 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved["usage"], {"input": 7, "output": 4})
                 self.assertIsNot(adopted["result"]["blocks"], saved["blocks"])
                 self.assertEqual(session._attempt_observations, {})
-                saved_bytes = session.journal.path.read_bytes()
+                saved_bytes = session._journal.path.read_bytes()
                 commit(good)
-                self.assertEqual(session.journal.path.read_bytes(), saved_bytes)
-                submission.cancel()
+                self.assertEqual(session._journal.path.read_bytes(), saved_bytes)
+                submission._cancel()
                 self.assertTrue(await submission.join(1))

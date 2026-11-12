@@ -15,7 +15,7 @@ def capture_cancel_branch(session, branch_id):
         return None
     if branch_id is not None:
         return branch_id
-    current = session.journal.records.get("current")
+    current = session._journal.records.get("current")
     if not isinstance(current, dict) or not isinstance(current.get("branchId"), str):
         raise ServiceError("corrupt-session", 503)
     return current["branchId"]
@@ -31,6 +31,6 @@ def require_current_branch(session, branch_id):
     """Reject a control commit if authorization or staging changed current."""
     if branch_id is None:
         return
-    current = session.journal.records.get("current")
+    current = session._journal.records.get("current")
     if not isinstance(current, dict) or current.get("branchId") != branch_id:
         raise ServiceError("stale-branch")

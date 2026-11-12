@@ -26,16 +26,16 @@ class RewindIdTests(commands.TimelineCommandTestCase):
                 before = self.unchanged(session, self.protocol)
                 receipt = session.rewind(
                     operation_id=operation_id, point_id=point["pointId"],
-                    expected_head=dict(session.journal.records["current"]))
+                    expected_head=dict(session._journal.records["current"]))
                 self.assertTrue(receipt["created"])
                 self.assertEqual(receipt["operationId"], operation_id)
                 self.assertEqual(receipt["branch"]["head"], point["nodeId"])
-                self.assertEqual(session.journal.seq, before[0] + 1)
+                self.assertEqual(session._journal.seq, before[0] + 1)
                 appended = json.loads(self.path(session).read_bytes()[len(before[1]):])
                 self.assertEqual(
                     [change["id"].split(":")[0] for change in appended["changes"]],
                     ["branch", "branch", "current", "rewind"])
-                stored = session.journal.records["rewind:" + operation_id]
+                stored = session._journal.records["rewind:" + operation_id]
                 self.assertEqual(stored["operationId"], operation_id)
                 self.assertEqual(appended["changes"][-1], {
                     "id": "rewind:" + operation_id, "value": stored})
@@ -43,18 +43,18 @@ class RewindIdTests(commands.TimelineCommandTestCase):
                                  before[3:])
 
         before = self.unchanged(session, self.protocol)
-        records = copy.deepcopy(session.journal.records)
+        records = copy.deepcopy(session._journal.records)
         for operation_id in ("A" * 129, "", "_first", "op/id", "op id",
                              "é", "op\n", None, [], {}, False, 7, 1.5):
             with self.subTest(invalid=operation_id):
                 with self.assertRaises(ServiceError) as raised:
                     session.rewind(
                         operation_id=operation_id, point_id=point["pointId"],
-                        expected_head=dict(session.journal.records["current"]))
+                        expected_head=dict(session._journal.records["current"]))
                 self.assertEqual((raised.exception.code, raised.exception.status),
                                  ("invalid-request-id", 400))
                 self.assertEqual(self.unchanged(session, self.protocol), before)
-                self.assertEqual(session.journal.records, records)
+                self.assertEqual(session._journal.records, records)
         self.assertEqual(self.protocol.calls, 1)
 
     async def test_long_id_replay_keeps_authority_conflicts_and_cold_current(self):
@@ -81,7 +81,7 @@ class RewindIdTests(commands.TimelineCommandTestCase):
         point = await self.finish(session, "original")
         later = await self.finish(session, "later")
         arguments = {"operation_id": "R" * 128, "point_id": point["pointId"],
-                     "expected_head": dict(session.journal.records["current"])}
+                     "expected_head": dict(session._journal.records["current"])}
         receipt = session.rewind(**arguments)
         self.assertEqual(receipt["operationId"], arguments["operation_id"])
         for permission in ("rewind", "target"):
@@ -116,7 +116,7 @@ class RewindIdTests(commands.TimelineCommandTestCase):
         await self.finish(session, "new")
         current = session.rewind(
             operation_id="other", point_id=later["pointId"],
-            expected_head=dict(session.journal.records["current"]))["branch"]
+            expected_head=dict(session._journal.records["current"]))["branch"]
         session_id = session.session_id
         await self.server.close()
         self.server = None
@@ -130,7 +130,7 @@ class RewindIdTests(commands.TimelineCommandTestCase):
         before = self.unchanged(restored, cold)
         self.assertEqual(restored.rewind(**arguments),
                          {**receipt, "created": False})
-        self.assertEqual(restored.journal.records["current"], current)
+        self.assertEqual(restored._journal.records["current"], current)
         self.assertEqual(self.unchanged(restored, cold), before)
         for change in ({"point_id": later["pointId"]},
                        {"expected_head": current}):

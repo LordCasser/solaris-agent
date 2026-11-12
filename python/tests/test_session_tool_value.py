@@ -155,7 +155,7 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
                             *({"max_bytes": value} for value in (0, True, 1.0, [], 65537))):
             self.assert_error("invalid-fact-range", 400,
                               lambda: session.read_tool_value(**{**valid, **replacement}))
-        for value in (0, True, "1", [], session.journal.seq + 1, 2**53):
+        for value in (0, True, "1", [], session._journal.seq + 1, 2**53):
             self.assert_error("invalid-commit", 400,
                               lambda: self.read(session, call, until_commit=value))
         for decision, code, status in ((False, "forbidden", 403),
@@ -192,7 +192,7 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
                                   lambda: self.read(session, call, field))
         session, call, _tool = await self.completed({}, None)
         # A top-level null is missing, whereas {value:null} above is saved JSON.
-        session.append([{"id": "call:" + call["callRef"], "value": {**call, "evidence": None}}])
+        session._append([{"id": "call:" + call["callRef"], "value": {**call, "evidence": None}}])
         self.assert_error("tool-value-not-found", 404, lambda: self.read(session, call, "evidence"))
 
     async def test_failed_and_unknown_calls_keep_readable_prepared_without_becoming_success(self):
@@ -218,7 +218,7 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
         await session.submit(request_id="r1", content="go")
         await asyncio.wait_for(entered.wait(), 2)
         [call] = session._calls.values()
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         cold = self.create(self.interactive(), mock.Mock(), data_dir=directory,
                            session_id=session.session_id)
@@ -233,7 +233,7 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
         expected = evidence.serialize({"saved": [None, False, "字"]})
         for code, status in (("tool-failed", "failed"), ("result-unknown", "unknown")):
             terminal = {**call, "status": "failed", "error": {"code": code, "message": code}}
-            session.append([{"id": "call:" + call["callRef"], "value": terminal}])
+            session._append([{"id": "call:" + call["callRef"], "value": terminal}])
             before = self.unchanged(session)
             self.restore_bytes(session, call, "evidence", expected, max_bytes=5)
             self.assertEqual(session.tool_facts(request_id="r1", conversation_id=
@@ -326,13 +326,13 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
                     elif failure == "digest":
                         path.write_bytes(b"null")
                     elif failure == "size":
-                        session.append([{"id": "call:" + call["callRef"], "value": {
+                        session._append([{"id": "call:" + call["callRef"], "value": {
                             **call, name: {**marker, "bytes": marker["bytes"] + 1}}}])
                     else:
                         raw = {"utf8": b'"\xff"', "json": b"{bad}", "constant": b"NaN"}[failure]
                         digest = hashlib.sha256(raw).hexdigest()
                         (evidence.artifacts_dir(session) / (digest + ".json")).write_bytes(raw)
-                        session.append([{"id": "call:" + call["callRef"], "value": {
+                        session._append([{"id": "call:" + call["callRef"], "value": {
                             **call, name: {ref_name: digest, "bytes": len(raw)}}}])
                     before = self.unchanged(session)
                     self.assert_error("corrupt-session", 503, lambda: self.read(session, call, field))
@@ -349,13 +349,13 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
             digest = hashlib.sha256(raw).hexdigest()
             (evidence.artifacts_dir(session) / (digest + ".json")).write_bytes(raw)
             fixed = {**call, record_field: {ref_field: digest, "bytes": len(raw)}}
-            session.append([{"id": "call:" + call["callRef"], "value": fixed}])
+            session._append([{"id": "call:" + call["callRef"], "value": fixed}])
             self.restore_bytes(session, call, field, raw, max_bytes=7)
             call = fixed
 
     async def test_fixed_until_original_branch_and_reentrant_submit_rewind(self):
         session, call, _tool = await self.completed({"q": "old"}, {"value": "original"})
-        upper = session.journal.seq
+        upper = session._journal.seq
         expected = self.read(session, call, "evidence")
         branch = session.view()["branch"]
         point = session.safe_points()["items"][0]
@@ -383,7 +383,7 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
             nonlocal changed
             if not changed:
                 changed = True
-                session.journal.append([{"id": "call:" + call["callRef"], "value": {
+                session._journal.append([{"id": "call:" + call["callRef"], "value": {
                     **call, "evidence": {"value": "replacement"}}}])
             return True
         session.authorize = revise
@@ -416,7 +416,7 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
         options = {"request_id": "B", "investigation_ref": ROOT}
         self.restore_bytes(session, original, "evidence", evidence.serialize({"answer": "original"}),
                            max_bytes=5, options=options)
-        upper = session.journal.records["node:" + branch["head"]]["seq"]
+        upper = session._journal.records["node:" + branch["head"]]["seq"]
         self.assert_error("invalid-commit", 400, lambda: session.read_tool_value(
             call_ref=original["callRef"], field="evidence", until_commit=upper + 1, **options))
         for ref in (original["callRef"], suffix["callRef"]):
@@ -435,7 +435,7 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
         await (await session.submit(request_id="first", content="go")).wait()
         [call] = session._calls.values()
         options = {"request_id": "first", "investigation_ref": "conversation:investigation:r1:scan"}
-        upper = session.journal.seq
+        upper = session._journal.seq
         clock.at("2026-01-01T11:00:00+00:00")
         self.assertEqual(clock.fire_due(), 1)
         await session.when_idle()
@@ -466,7 +466,7 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
                               RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child}),
                               tools=[self.tool(value)])
         await (await session.submit(request_id="r1", content="go")).wait()
-        descendant = next(record for key, record in session.journal.records.items()
+        descendant = next(record for key, record in session._journal.records.items()
                           if key.startswith("conversation:child:"))
         child_call = next(call for call in session._calls.values()
                           if call["name"] == "fetch")
@@ -493,7 +493,7 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
         prepared = {"q": "汉🙂" * 11000}
         value = {"result": "字🙂" * 11000}
         session, call, tool = await self.completed(prepared, value)
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         protocol = mock.Mock()
         cold = self.create(self.interactive(), protocol, data_dir=directory,
@@ -501,8 +501,8 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
         before = self.unchanged(cold)
         with mock.patch.object(cold, "resolve_credential", side_effect=AssertionError), \
                 mock.patch.object(cold, "recover", side_effect=AssertionError), \
-                mock.patch.object(cold, "sources_for", side_effect=AssertionError), \
-                mock.patch.object(cold, "check_tool", side_effect=AssertionError), \
+                mock.patch.object(cold, "_sources_for", side_effect=AssertionError), \
+                mock.patch.object(cold, "_check_tool", side_effect=AssertionError), \
                 mock.patch.object(tool, "parse", side_effect=AssertionError), \
                 mock.patch.object(tool, "execute", side_effect=AssertionError), \
                 mock.patch.object(tool, "to_model", side_effect=AssertionError):

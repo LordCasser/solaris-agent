@@ -59,7 +59,7 @@ class SafePointPageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(cursor, str)
 
         await (await session.submit(request_id="r3", content="later")).wait()
-        expected_head = dict(session.journal.records["current"])
+        expected_head = dict(session._journal.records["current"])
         receipt = session.rewind(operation_id="page-rewind",
                                  point_id=first["items"][0]["pointId"],
                                  expected_head=expected_head)

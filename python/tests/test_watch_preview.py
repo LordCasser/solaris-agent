@@ -112,7 +112,7 @@ class WatchPreviewTests(unittest.IsolatedAsyncioTestCase):
 
         events = await self.collect(observer, done)
         self.assertEqual((await submission.wait())["status"], "completed")
-        ref = next(key[len("request:"):] for key in session.journal.records
+        ref = next(key[len("request:"):] for key in session._journal.records
                    if key.startswith("request:"))
         deltas = [item for item in events if item["type"] == "delta"]
         self.assertEqual([item["delta"]["sequence"] for item in deltas],
@@ -294,7 +294,7 @@ class WatchPreviewTests(unittest.IsolatedAsyncioTestCase):
             watched, lambda item: item["type"] == "delta")
         self.assertEqual(watched_items[-1]["delta"]["text"], "first")
         # 提交一个无关批:活动事件携带当前进程真实持有的草稿。
-        session.append([{"id": "watch-marker", "value": 1}])
+        session._append([{"id": "watch-marker", "value": 1}])
         items = await self.collect(
             watched, lambda item: item["type"] == "activity")
         partial = items[-1]["partials"][0]

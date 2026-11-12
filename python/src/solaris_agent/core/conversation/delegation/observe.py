@@ -103,7 +103,7 @@ def _resume_active(session, record) -> bool:
     task = asyncio.current_task()
     if session._closing or (task is not None and task.cancelling()):
         raise asyncio.CancelledError
-    if session.input_settled(record["requestId"]):
+    if session._input_settled(record["requestId"]):
         return False
     if expired(record.get("deadlineAt")):
         raise ServiceError("deadline")
@@ -121,7 +121,7 @@ async def resume(session, carrier, turn_id, record, call_record) -> None:
     entries = resolve_targets(session, carrier, turn_id, prepared)
     if not _resume_active(session, record):
         return
-    with carrier.track_tool(call_record["callRef"]):
+    with carrier._track_tool(call_record["callRef"]):
         reason = await _await_targets(session, carrier, turn_id, entries,
                                       record)
     if not _resume_active(session, record) or carrier._calls[

@@ -68,9 +68,9 @@ class SessionWatchInputTests(unittest.IsolatedAsyncioTestCase):
         else:
             value["progress"] = copy.deepcopy(progress)
         batch = [{"id": "workflow", "value": value}]
-        session.append(batch)
-        session.apply_batch(batch)
-        return session.journal.seq
+        session._append(batch)
+        session._apply_batch(batch)
+        return session._journal.seq
 
     async def test_generation_initial_progress_and_result_share_fixed_versions(self):
         protocol = PendingProtocol()
@@ -89,10 +89,10 @@ class SessionWatchInputTests(unittest.IsolatedAsyncioTestCase):
         view = initial["input"]
         self.assertEqual((view["requestId"], view["status"]), ("r1", "working"))
         self.assertEqual(view["progress"], {"phase": "generating"})
-        self.assertEqual(view["commitSeq"], session.journal.seq)
+        self.assertEqual(view["commitSeq"], session._journal.seq)
         # An unrelated committed seq inside the same stage is not progress.
-        session.append([{"id": "watch-marker", "value": 1}])
-        marker = session.journal.seq
+        session._append([{"id": "watch-marker", "value": 1}])
+        marker = session._journal.seq
         protocol.release.set()
         events = await self.drain(observer)
         self.assertEqual([item["type"] for item in events],
@@ -103,7 +103,7 @@ class SessionWatchInputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[1]["input"]["status"], "completed")
         self.assertEqual(events[1]["input"]["output"], result["output"])
         self.assertEqual(events[2]["input"], events[1]["input"])
-        self.assertEqual(events[1]["input"]["commitSeq"], session.journal.seq)
+        self.assertEqual(events[1]["input"]["commitSeq"], session._journal.seq)
         self.assertNotIn("partial", events[1])
         self.assertEqual(set(events[2]), {"type", "input"})
         await self.exhausted(observer)
@@ -143,7 +143,7 @@ class SessionWatchInputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((events[0]["input"]["status"], events[0]["input"]["output"]),
                          ("completed", "done"))
         self.assertEqual([item["input"]["commitSeq"] for item in events],
-                         [session.journal.seq] * 2)
+                         [session._journal.seq] * 2)
         await self.exhausted(observer)
         self.assertEqual((await submitted.wait())["status"], "completed")
 
@@ -182,8 +182,8 @@ class SessionWatchInputTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(self.generation(), FakeProtocol())
         result = await self.submit(session)
         observer = session.watch(request_id="r1")
-        fixed = session.journal.seq
-        session.append([{"id": "watch-marker", "value": "later"}])
+        fixed = session._journal.seq
+        session._append([{"id": "watch-marker", "value": "later"}])
         snapshot = await self.event(observer)
         self.assertEqual((snapshot["type"], snapshot["input"]["commitSeq"]),
                          ("snapshot", fixed))
@@ -193,7 +193,7 @@ class SessionWatchInputTests(unittest.IsolatedAsyncioTestCase):
                          ("result", snapshot["input"]))
         await self.exhausted(observer)
         self.assertFalse(session._watchers)
-        self.assertEqual(session.journal.seq, fixed + 1)
+        self.assertEqual(session._journal.seq, fixed + 1)
         self.assertEqual(session.find_input("r1")["output"], result["output"])
 
     async def test_interactive_queued_steer_and_discard_keep_each_input(self):
@@ -301,7 +301,7 @@ class SessionWatchInputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["type"] for item in events], ["snapshot", "result"])
         self.assertEqual(events[0]["input"]["source"], "external")
         self.assertEqual(events[0]["input"]["progress"]["details"], {"steps": ["first"]})
-        self.assertEqual(events[0]["input"]["commitSeq"], looped.journal.seq)
+        self.assertEqual(events[0]["input"]["commitSeq"], looped._journal.seq)
         await self.exhausted(watched)
         self.assertEqual(looped.find_input(second)["source"], "schedule")
 
@@ -339,28 +339,28 @@ class SessionWatchInputTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(self.generation(), protocol)
         submitted = await session.submit(request_id="r1", content="private input")
         await asyncio.wait_for(protocol.started.wait(), 2)
-        fixed = session.journal.seq
+        fixed = session._journal.seq
         observer = session.watch(request_id="r1")
         entered = []
 
         def authorize(_access):
             if not entered:
                 entered.append(True)
-                session.append([{"id": "watch-marker", "value": "reentrant"}])
+                session._append([{"id": "watch-marker", "value": "reentrant"}])
             return True
 
         session.authorize = authorize
         initial = await self.event(observer)
         self.assertEqual((initial["type"], initial["input"]["commitSeq"]),
                          ("snapshot", fixed))
-        self.assertEqual(session.journal.seq, fixed + 1)
+        self.assertEqual(session._journal.seq, fixed + 1)
         session.authorize = lambda _: True
         protocol.release.set()
         events = await self.drain(observer)
         self.assertTrue(events)
         self.assertNotIn(fixed + 1, [item["input"]["commitSeq"] for item in events])
         self.assertEqual(events[-1]["type"], "result")
-        self.assertEqual(events[-1]["input"]["commitSeq"], session.journal.seq)
+        self.assertEqual(events[-1]["input"]["commitSeq"], session._journal.seq)
         await self.exhausted(observer)
         await submitted.wait()
 
@@ -461,7 +461,7 @@ class SessionWatchInputTests(unittest.IsolatedAsyncioTestCase):
         await self.exhausted(observer)
         self.assertFalse(session._watchers)
         self.assertEqual(self.unchanged(session), before)
-        session.append([{"id": "watch-marker", "value": 1}])
+        session._append([{"id": "watch-marker", "value": 1}])
         await self.exhausted(observer)
 
     async def test_terminal_group_overflows_and_withholds_the_queued_terminal(self):
@@ -470,12 +470,12 @@ class SessionWatchInputTests(unittest.IsolatedAsyncioTestCase):
         submitted = await session.submit(request_id="r1", content="go")
         await asyncio.wait_for(protocol.started.wait(), 2)
         observer = session.watch(request_id="r1")
-        fixed = session.journal.seq
+        fixed = session._journal.seq
         for i in range(31):
-            session.append([{"id": "watch-marker", "value": i}])
+            session._append([{"id": "watch-marker", "value": i}])
         protocol.release.set()
         await submitted.wait()
-        self.assertGreaterEqual(session.journal.seq, fixed + 32)
+        self.assertGreaterEqual(session._journal.seq, fixed + 32)
         await self.error("slow-observer", 503, anext(observer))
         await self.exhausted(observer)
         self.assertFalse(session._watchers)

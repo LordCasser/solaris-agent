@@ -58,11 +58,11 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(wait(), 3)
 
     def boundary(self, session, identifier, terminal=True):
-        versions = session.journal.versions(identifier)
+        versions = session._journal.versions(identifier)
         seq = next(seq for seq, value in versions
                    if not terminal or value.get("status") in
                    ("completed", "failed", "cancelled", "discarded"))
-        return next(value["nodeId"] for key, value in session.journal.records.items()
+        return next(value["nodeId"] for key, value in session._journal.records.items()
                     if key.startswith("node:") and value["seq"] == seq)
 
     def progress_fixture(self, session, details):
@@ -72,8 +72,8 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
         """
         value = {**session._workflow, "progress": copy.deepcopy(details)}
         batch = [{"id": "workflow", "value": value}]
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
 
     async def test_generation_accepted_generating_validating_and_terminal(self):
         observed = []
@@ -127,7 +127,7 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((view["status"], view["error"]["code"]), ("failed", "invalid-output"))
         self.assertEqual(result["status"], "failed")
         self.assertTrue(any(value.get("status") == "succeeded"
-                            for key, value in session.journal.records.items()
+                            for key, value in session._journal.records.items()
                             if key.startswith("attempt:")))
         self.assertNotIn("output", view)
 
@@ -148,15 +148,15 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(session.find_input("unknown"))
         session.channel.version = "new-deployment"
         self.assertEqual(session.find_input("r1")["contentVersion"], "1")
-        original = session.journal.snapshot()["session"]
+        original = session._journal.snapshot()["session"]
         for version in (None, "", 3, False, []):
             record = {**original, "contentVersion": version}
             if version is None:
                 record.pop("contentVersion")
-            session.journal.append([{"id": "session", "value": record}])
+            session._journal.append([{"id": "session", "value": record}])
             self.assert_error("corrupt-session", 503, lambda: session.find_input("r1"))
             self.assertIsNone(session.find_input("unknown"))
-        session.journal.close()
+        session._journal.close()
         session.authorize = mock.Mock(side_effect=AssertionError)
         self.assert_error("session-closed", 503, lambda: session.find_input("r1"))
         session.authorize.assert_not_called()
@@ -221,7 +221,7 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
                          (first["branchId"], first["historyHead"], first["output"]))
         fixed = session.messages(branch_id=after["branchId"], head=after["historyHead"])
         self.assertEqual(fixed["messages"], messages["messages"])
-        self.assertEqual(after["commitSeq"], session.journal.seq)
+        self.assertEqual(after["commitSeq"], session._journal.seq)
         self.assertNotIn("later", [message.get("content") for message in fixed["messages"]])
 
     async def test_cold_unfinished_input_and_queued_stay_blocked_without_callbacks(self):
@@ -229,7 +229,7 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
         await session.submit(request_id="owner", content="private input")
         await asyncio.wait_for(session.protocol.started.wait(), 2)
         await session.submit(request_id="queued", content="next")
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         channel = self.interactive()
         protocol = mock.Mock()
@@ -299,7 +299,7 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
         await session.cancel()
         turn = session._turns[session._inputs["owner"]["turnId"]]
         # A legal error record with details is a reader fixture, not new writer behavior.
-        session.append([{"id": "turn:" + turn["turnId"], "value": {
+        session._append([{"id": "turn:" + turn["turnId"], "value": {
             **turn, "status": "failed", "code": "test", "details": False}}])
         # First terminal boundary intentionally remains the original cancelled
         # fact; it cannot be replaced by a later rewritten terminal.
@@ -333,8 +333,8 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
         # error details. No new error/progress writer is implemented here.
         failed = {**turn, "status": "failed", "code": "fixture", "details": False}
         batch = [{"id": "turn:" + turn["turnId"], "value": failed}]
-        session.append(batch)
-        session.apply_batch(batch)
+        session._append(batch)
+        session._apply_batch(batch)
         self.assertIs(session.find_input("r1")["error"]["details"], False)
         session.authorize = lambda access: access.get("sources") != ["original-source"]
         self.assert_error("forbidden", 403, lambda: session.find_input("r1"))
@@ -356,10 +356,10 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_error(code, status, lambda: session.find_input("r1"))
         session.authorize = lambda _: True
         # Missing original map in the fixed result prefix must not become [].
-        record = session.journal.snapshot()["session"]
+        record = session._journal.snapshot()["session"]
         record.pop("toolSources")
         # Write the damaged source map before a new result so it belongs to its prefix.
-        session.append([{"id": "session", "value": record}])
+        session._append([{"id": "session", "value": record}])
         session.protocol = ScriptProtocol([text_result("later")])
         await self.submit(session, "later")
         self.assert_error("authorization-unavailable", 503, lambda: session.find_input("later"))
@@ -395,7 +395,7 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
                     self.assert_error(code, status, lambda: session.find_input("r1"))
                     self.assertEqual(self.unchanged(session), before)
         session, _tool = await self.fetch_session()
-        session.journal.records["session"]["owner"]["id"] = "replacement"
+        session._journal.records["session"]["owner"]["id"] = "replacement"
         session.principal["id"] = "replacement"
         self.assert_error("forbidden", 403, lambda: session.find_input("r1"))
 
@@ -544,7 +544,7 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
     async def test_cold_completed_material_read_needs_no_business_model_or_credentials(self):
         session, tool = await self.fetch_session(large=True)
         expected = session.find_input("r1")
-        directory = session.journal.path.parent.parent
+        directory = session._journal.path.parent.parent
         await self.servers[-1].close()
         channel = self.interactive()
         channel.version = "replacement"
@@ -553,8 +553,8 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
         before = self.unchanged(cold)
         with mock.patch.object(cold, "recover", side_effect=AssertionError), \
                 mock.patch.object(cold, "resolve_credential", side_effect=AssertionError), \
-                mock.patch.object(cold, "sources_for", side_effect=AssertionError), \
-                mock.patch.object(cold, "check_tool", side_effect=AssertionError), \
+                mock.patch.object(cold, "_sources_for", side_effect=AssertionError), \
+                mock.patch.object(cold, "_check_tool", side_effect=AssertionError), \
                 mock.patch.object(tool, "parse", side_effect=AssertionError), \
                 mock.patch.object(tool, "execute", side_effect=AssertionError), \
                 mock.patch.object(tool, "to_model", side_effect=AssertionError):

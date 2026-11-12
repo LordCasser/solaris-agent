@@ -226,8 +226,8 @@ class P0BTests(unittest.IsolatedAsyncioTestCase):
                             "rawArguments": '{"word": "stranded"}',
                             "prepared": None, "status": "running",
                             "turnId": turn_id, "requestId": "r1"}}]
-        session.journal.append(batch)
-        session.apply_batch(batch)
+        session._journal.append(batch)
+        session._apply_batch(batch)
         await self.server.close()
         self.server = None
         # 重启(同一声明面):恢复后下一轮前闭合,wire 不再携带未配对 toolCalls
