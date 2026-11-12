@@ -2,9 +2,11 @@
 
     A gateway can answer `200` + `application/json` `{"error":{...}}` instead of
     an event stream. That is an upstream error, not a frame-shape failure: the
-    stable code and `retryable` follow the same buckets as a non-2xx response.
-    A body that is not that shape stays `invalid-stream`. Only the first 64KiB
-    is read, and neither the body nor its `message` is copied onto the error. */
+    stable code and `retryable` follow the same buckets as a non-2xx response,
+    read from the closed token table a stream error frame reads too. A body that
+    is not that shape stays `invalid-stream`, and an object no bucket places
+    stays `invalid-request`. Only the first 64KiB is read, and neither the body
+    nor its `message` is copied onto the error. */
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
@@ -193,6 +195,9 @@ test('wire tokens and an embedded status follow the non-2xx table', async t => {
     [{ error: { type: 'server_error' } }, 'transport', true],
     [{ error: { code: 'bad_gateway' } }, 'transport', true],
     [{ error: { code: 'engine_overloaded' } }, 'transport', true],
+    // `api_error` also names a deterministic upstream failure, so the shared
+    // table keeps it out of the retryable bucket here as well.
+    [{ error: { type: 'api_error', message: 'spent on reasoning' } }, 'model-error', false],
     [{ error: { code: 429 } }, 'rate-limit', true],
     [{ error: { code: '503' } }, 'transport', true],
     [{ error: { code: 418 } }, 'invalid-request', false],

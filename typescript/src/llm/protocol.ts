@@ -1,6 +1,7 @@
 import type { ProviderProtocol, ModelEvent, ModelPayload, ModelRequest, ModelResult, ModelToolCall, Usage, UsageField, ContentBlock } from './types.js';
 import type { Provider } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
+import type { ModelErrorDetails, UpstreamDiagnostic } from '../errors/modelError.js';
 import { usage, usageFields } from './usage.js';
 
 function normalized(raw: Record<string, any>): Usage {
@@ -45,13 +46,20 @@ const NON_SSE_LIMIT = 64*1024;
 
 /** Wire `error.code` / `error.type` tokens, in the same order `responseError`
     consults a context code, then 401/403, then 429, then >=500. Concurrency
-    conflicts share the 429 bucket: they are retryable capacity failures. */
+    conflicts share the 429 bucket: they are retryable capacity failures.
+    A bounded non-SSE error body and one stream error frame read this one table,
+    so a token means the same thing in both places. */
 const TOKEN_CLASSES: readonly (readonly [readonly string[], string, boolean])[] = [
   [['context_length_exceeded','context_overflow'], 'context-overflow', false],
   [['authentication_error','permission_error','invalid_api_key','invalid_authentication','permission_denied','access_denied'], 'model-auth', false],
   [['rate_limit_exceeded','rate_limit_error','rate_limit','too_many_requests','insufficient_quota',
     'concurrency_limit','concurrency_limit_exceeded','concurrency_exceeded','too_many_concurrent_requests','concurrent_requests','request_concurrency_exceeded'], 'rate-limit', true],
-  [['server_error','api_error','internal_error','internal_server_error','bad_gateway','service_unavailable','gateway_timeout','upstream_error','overloaded','overloaded_error','engine_overloaded'], 'transport', true],
+  [['server_error','internal_error','internal_server_error','bad_gateway','service_unavailable','gateway_timeout','upstream_error','overloaded','overloaded_error','engine_overloaded'], 'transport', true],
+  // Upstream uses `api_error` for a transient server fault and for a
+  // deterministic content failure alike (a reasoning budget spent before any
+  // output), so the token alone cannot decide `retryable`: it stays out of the
+  // transport bucket, where a retrying host would replay the same failure.
+  [['api_error'], 'model-error', false],
 ];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -66,15 +74,89 @@ function statusNumber(value: unknown): number | undefined {
   return number;
 }
 
-/** Map a parsed `{"error":{...}}` with the non-2xx status table. */
-function fromErrorObject(status: number, error: Record<string, unknown>): ModelError {
+/** The bucket `error.code`, then `error.type`, names; `undefined` if no token does. */
+function tokenClass(error: Record<string, unknown>): { code: string; retryable: boolean } | undefined {
   const values = [error.code, error.type];
   for (const [tokens, code, retryable] of TOKEN_CLASSES) {
-    for (const value of values) if (typeof value==='string' && tokens.includes(value)) return new ModelError(code, retryable);
+    for (const value of values) if (typeof value==='string' && tokens.includes(value)) return { code, retryable };
   }
+  return undefined;
+}
+
+/** A failing status carried in `error.code`: 401/403/429/>=500, else `undefined`. */
+function embeddedStatus(error: Record<string, unknown>): number | undefined {
   const embedded = statusNumber(error.code);
-  if (embedded!==undefined && (embedded===401 || embedded===403 || embedded===429 || embedded>=500)) return responseError(embedded);
+  if (embedded===401 || embedded===403 || embedded===429) return embedded;
+  return embedded!==undefined && embedded>=500 ? embedded : undefined;
+}
+
+/** Map a parsed `{"error":{...}}` with the wire token table, then the status.
+
+    The retained message stays with a stream frame; a non-SSE body copies
+    neither its body nor its `message`. */
+function fromErrorObject(status: number, error: Record<string, unknown>): ModelError {
+  const placed = tokenClass(error);
+  if (placed) return new ModelError(placed.code, placed.retryable);
+  const embedded = embeddedStatus(error);
+  if (embedded!==undefined) return responseError(embedded);
   return responseError(status);
+}
+
+/** A retained diagnostic token: a code shape, never prose, at most 64 chars. */
+const TOKEN_SHAPE = /^[A-Za-z0-9_.:-]{1,64}$/;
+/** A gateway can repeat the whole prompt in `error.message`; this bound is what
+    keeps a retained message from carrying it. */
+const UPSTREAM_MESSAGE_BYTES = 512;
+
+/** `text` cut to at most `limit` UTF-8 bytes on a character boundary.
+
+    Encoding first makes the bound byte-accurate and replaces a lone surrogate,
+    which has no UTF-8 form. A cut inside a character leaves a continuation byte
+    (10xxxxxx) at the bound, so walking back over those bytes leaves the longest
+    prefix that ends on a boundary — a surrogate pair is four bytes and stays
+    whole that way. */
+function utf8Prefix(text: string, limit: number): { message: string; truncated: boolean } {
+  const data = Buffer.from(text,'utf8');
+  if (data.length<=limit) return { message: data.toString('utf8'), truncated: false };
+  let end = limit;
+  while (end>0 && (data[end]&0xc0)===0x80) end--;
+  return { message: data.subarray(0,end).toString('utf8'), truncated: true };
+}
+
+/** What a frame no bucket placed still reports: the token and a bounded message.
+    Nothing else comes off the frame, and an empty result adds no details. */
+function upstreamDiagnostic(error: Record<string, unknown>): ModelErrorDetails | undefined {
+  const upstream: UpstreamDiagnostic = {};
+  if (typeof error.type==='string' && TOKEN_SHAPE.test(error.type)) upstream.type = error.type;
+  if (typeof error.message==='string' && error.message) {
+    const { message, truncated } = utf8Prefix(error.message, UPSTREAM_MESSAGE_BYTES);
+    upstream.message = message;
+    if (truncated) upstream.truncated = true;
+  }
+  return Object.keys(upstream).length ? { upstream } : undefined;
+}
+
+/** Classify one stream frame's `error` value.
+
+    Only an object carries something to classify, and it is read as a token:
+    `error.code` before `error.type`, through the table the bounded non-SSE body
+    uses, and an `error.code` naming 401/403/429/>=500 falls back to
+    `responseError` the same way. Everything else — a bare string, an array, an
+    empty object, a token no bucket knows — is `model-error`: the stream had
+    already started, so this is an upstream failure this protocol cannot place,
+    not the non-SSE shape failure `invalid-request`, and it is not retried. What
+    no bucket placed keeps `details.upstream`, so a host can still tell a known
+    cause from an unknown one; a placed frame adds nothing. */
+function streamError(value: unknown): ModelError {
+  if (!isRecord(value)) return new ModelError('model-error');
+  const placed = tokenClass(value);
+  if (!placed) {
+    const embedded = embeddedStatus(value);
+    if (embedded!==undefined) return responseError(embedded);
+    return new ModelError('model-error',false,0,upstreamDiagnostic(value));
+  }
+  const details = placed.code==='model-error' ? upstreamDiagnostic(value) : undefined;
+  return new ModelError(placed.code,placed.retryable,0,details);
 }
 
 /** Decode the bounded sample as UTF-8. A cut on the bound may split the last
@@ -330,7 +412,9 @@ export const chatCompletions: ProviderProtocol = {
           if(encoded==='[DONE]') { done=true;continue; }
           let raw: Record<string,any>;
           try { raw=JSON.parse(encoded); } catch { throw new ModelError('invalid-stream'); }
-          if(raw.error)throw new ModelError('model-error');
+          // An `error` frame fails as a whole: its choices never enter the body,
+          // and usage the stream already reported stays with the attempt.
+          if(raw.error)throw streamError(raw.error);
           if(!Array.isArray(raw.choices))throw new ModelError('invalid-stream');
           if(raw.usage!==undefined&&raw.usage!==null) {
             const block=normalized(raw.usage);

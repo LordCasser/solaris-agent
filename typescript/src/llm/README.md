@@ -28,6 +28,8 @@ Chat Completions wire 实现已从 `typescript_old/src/llm/protocol.ts` 原样�
 | 连接失败等发送期异常 | `transport` | true |
 | 2xx 非 SSE,且 64KiB 有界正文是 `{"error":{...}}` | 按下表 | 按下表 |
 | 2xx 但 content-type 不是 `text/event-stream`,正文不是该形状(非 JSON、截断后无法解析、`error` 不是对象) | `invalid-stream` | false |
+| 流内 `error` 帧且值为对象 | 按下表(与上面共用同一张词表) | 按下表 |
+| 流内 `error` 帧,值不是对象(字符串、数组、数字等) | `model-error` | false |
 | usage 事件形状违例(负数/非整数/超精度/未知字段) | `invalid-usage` | false |
 | 流内正文/推理/工具参数文本超过语义上限 | `model-output-too-large` | false |
 | 原始流字节超过传输上限,或单帧/未收齐残留超过 1 MiB | `model-stream-too-large` | false |
@@ -41,18 +43,33 @@ Chat Completions wire 实现已从 `typescript_old/src/llm/protocol.ts` 原样�
 | `context_length_exceeded`、`context_overflow` | `context-overflow` | false |
 | `authentication_error`、`permission_error`、`invalid_api_key`、`invalid_authentication`、`permission_denied`、`access_denied` | `model-auth` | false |
 | `rate_limit_exceeded`、`rate_limit_error`、`rate_limit`、`too_many_requests`、`insufficient_quota`;并发冲突 `concurrency_limit`、`concurrency_limit_exceeded`、`concurrency_exceeded`、`too_many_concurrent_requests`、`concurrent_requests`、`request_concurrency_exceeded` | `rate-limit` | true |
-| `server_error`、`api_error`、`internal_error`、`internal_server_error`、`bad_gateway`、`service_unavailable`、`gateway_timeout`、`upstream_error`、`overloaded`、`overloaded_error`、`engine_overloaded` | `transport` | true |
+| `server_error`、`internal_error`、`internal_server_error`、`bad_gateway`、`service_unavailable`、`gateway_timeout`、`upstream_error`、`overloaded`、`overloaded_error`、`engine_overloaded` | `transport` | true |
+| `api_error` | `model-error` | false |
 | `error.code` 为整数或纯数字字符串且是 401/403/429/≥500(上面的词未命中时) | 同 `responseError` | 同左 |
 | 其余 `{"error":{...}}`(形状/参数类) | `invalid-request` | false |
 | 不是该形状 | `invalid-stream` | false |
 
-最后一类不附任何诊断字段:TypeScript 的 `ModelError` 仍是 `code`/`retryable`/`retryAfterMs`,attempt 记录照旧只落 `{code}`;Python 在异常对象上保留的内部 `details={status,code?}` 不是跨语言公开形状,这里不镜像。`tool_calls` 缺 `type` 仍视为 function,缺 `index` 仍拒绝。
+`api_error` 同时用于上游的瞬时服务故障和确定性内容失败(推理把输出预算吃光、正文为空),词表无法只凭它决定 `retryable`;标成可重试会让宿主退避重试稳定复现同一失败,因此它不进 `transport` 桶,落不可重试的 `model-error` 并保留诊断。这张表由 2xx 非 SSE 正文与流内 `error` 帧共用,所以两处的 `api_error` 都是 `model-error`。
+
+**流内 `error` 帧**。SSE 流已经开始后,一帧的 `error` 为真即整帧失败(`streamError`):该帧的 `choices` 不进入正文、不参与语义字节计量,此前已产出的 usage 事件仍由 attempt 保留。值为对象时按上面的词表读 `error.code`、再读 `error.type`,类顺序与 `responseError` 一致;`error.code` 是整数或纯数字串且为 401/403/429/≥500 时回落到 `responseError`。命中 `model-error` 行(`api_error`)或词表未命中(未知 token、`{}`、非语义 status 如 418)→ `model-error`(不可重试),**不落** `invalid-request`(那是 2xx 非 SSE 未知对象的落点);值不是对象 → `model-error` 且不带诊断。自然语言 `message` 从不参与选码或 `retryable`。
+
+未命中的帧把诊断写进 `ModelError` 的可选 `details`:
+
+```json
+{"upstream":{"type":"api_error","message":"…","truncated":true}}
+```
+
+- `type` 只在匹配 `^[A-Za-z0-9_.:-]{1,64}$`(像 code)时写入,散文或超长 token 丢弃;
+- `message` 按 UTF-8 截到 512 **字节**且不拆码点(surrogate pair 保持完整,落单的代理项被替换),只在真的截断时追加 `"truncated":true`;
+- 不复制原始 `error` 对象、不解析嵌套、不写 `status`;没有可写字段时不带 `details`。词表命中的帧不带 `details`。
+
+2xx 非 SSE 正文照旧不附任何诊断字段:只改 code/retryable,不复制正文或 `message`;Python 在异常对象上保留的内部 `details={status,code?}` 不是跨语言公开形状,这里不镜像。attempt 记录照旧只落 `{code}`。`tool_calls` 缺 `type` 仍视为 function,缺 `index` 仍拒绝。
 
 **usage 事件处理**(A14 跨字段拒绝已按用户裁定回滚)。`normalized` 归一形状(未知字段、负数、非整数、超精度值→`invalid-usage`),`foldUsage` 做累计折叠(按字段覆盖、确认集合只增);wire 层原样转录协议所报,不做跨事件拒绝。`surface/usage.ts` 的整次拒绝保留为已落盘损坏记录的兜底。
 
 ## 文件
 
-- `protocol.ts`:搬入的 Chat Completions 适配器与 `estimateInputTokens`;`stream(request, signal)` 产出 delta/usage/result 事件,usage 块经 `usage()` 形状归一与 `foldUsage` 累计折叠后以 `usage` 事件产出;`streamLimits` 按模型声明计算语义与传输上限,流内分别累计原始字节、已解码帧字节和正文/推理/工具参数文本字节;`boundedBody` 只对 2xx 非 SSE 读 64KiB 有界样本,`nonSseError` 从 `{"error":{...}}` 归类,其余仍是 `invalid-stream`。
+- `protocol.ts`:搬入的 Chat Completions 适配器与 `estimateInputTokens`;`stream(request, signal)` 产出 delta/usage/result 事件,usage 块经 `usage()` 形状归一与 `foldUsage` 累计折叠后以 `usage` 事件产出;`streamLimits` 按模型声明计算语义与传输上限,流内分别累计原始字节、已解码帧字节和正文/推理/工具参数文本字节;`boundedBody` 只对 2xx 非 SSE 读 64KiB 有界样本,`nonSseError` 从 `{"error":{...}}` 归类,其余仍是 `invalid-stream`;`fromErrorObject`(非 SSE 正文)与 `streamError`(流内帧)共用 `TOKEN_CLASSES`,后者经 `upstreamDiagnostic`/`utf8Prefix` 写有界 `details.upstream`。
 - `types.ts`:`ModelRequest`/`ModelPayload`/`ModelEvent`/`ModelResult`/`ModelMessage`/`ContentBlock`/`Usage`/`ProviderProtocol` 等 wire 词汇。
 - `usage.ts`:`usage()` 归一化 provider 用量,未知字段或非计数拒绝(invalid-usage);`usageFields` 字段序(同时是 `foldUsage` 的确认集合序)。
 
