@@ -291,6 +291,31 @@ test('each macro snapshot collects bounded historical knowledge through the MCP 
   assert.equal(modelInput.knowledge[0].excerpt,snapshot.knowledge![0]!.excerpt);
 });
 
+test('a snapshot larger than the tool projection completes through artifact paging',async t=>{
+  const sources=Array.from({length:50},(_,index)=>({id:index===0?'source':`filler-${index}`,region:'US' as const,title:`source ${index}`,url:`https://example.invalid/${index}`,excerpt:'证'.repeat(1400),publishedAt:null,retrievedAt:Date.UTC(2026,9,26,12)}));
+  const f=await fixture(t,{
+    collect:async()=>({sources,quotes:[],gaps:[]}),
+    protocol:{async *stream(request){
+      const assistantCalls=request.payload.messages.flatMap(message=>message.role==='assistant'?(message.toolCalls??[]):[]);
+      const reads=assistantCalls.filter(call=>call.name==='read_artifact').length;
+      const first=request.payload.messages.find(message=>message.role==='tool'&&message.content.includes('[artifact:')) as {content:string}|undefined;
+      if(first===undefined) {
+        yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;
+      }
+      if(reads<8) {
+        const ref=/\[artifact:([0-9a-f]{64})\]/.exec(first.content)?.[1];
+        assert.ok(ref!==undefined);
+        yield {type:'result',stop:'tools',text:'',toolCalls:[{id:`read-${reads}`,name:'read_artifact',arguments:JSON.stringify({artifactRef:ref,offset:reads*7000,limit:7000})}]};return;
+      }
+      const id=/"id":"([^"]+)"/.exec(first.content)?.[1];
+      assert.ok(id!==undefined);
+      yield finish(JSON.stringify(answer({id,history:{total:0}} as Snapshot)));
+    }},
+  });
+  const service=await f.open();await settle(service);
+  for(const session of service.sessions.values())assert.equal(session.listInputs({limit:200}).items.filter(item=>item.source!==undefined).at(-1)?.status,'completed');
+});
+
 test('knowledge retrieval failures become an explicit snapshot gap',async t=>{
   const f=await fixture(t);
   const service=await f.open({knowledge:{url:'http://127.0.0.1:1/mcp',token:'macro-knowledge-test-token-at-least-24',documentCount:4}});await settle(service);

@@ -386,3 +386,22 @@ ori5已部署 `c530ffa`。服务器端Search最小请求HTTP200，运行配置�
 - 项目名与卷未变：`solaris-macro` / `solaris-macro_macro-data`。服务器 `.env` 与 `knowledge/` 未覆盖。
 - 数据核对：升级前 `reports=67, snapshots=305, held_information=11`；升级后 `reports=67, snapshots=307, held_information=11`。最近一份旧报告 `89a5993e-8779-43c4-adf5-e8f1d7d4ee02:1794001994714` 仍在。多出的两份快照是新轮次采集，没有删历史。
 - 健康：容器 `solaris-macro-macro-1` healthy。服务绑定的是 `100.83.76.47:3080`，`/healthz` 返回 `{"status":"ok","mode":"live"}`。宿主机 `127.0.0.1:3000` 是另一套 Next.js，不是本服务。启动日志只有 `Solaris macro live: http://0.0.0.0:3000`。
+
+### 2026-11-12 修复：artifact 分页耗尽 loop 预算
+
+11/12 的线上状态是容器 healthy、Web/API 正常，但两个 loop 的 `lastStatus` 为 `failed`，原因 `model-limit`；`/api/latest` 仍返回 11/07 05:53 的报告 `89a5993e-8779-43c4-adf5-e8f1d7d4ee02:1794001994714`。11/07–11/10 数据卷没有新快照；11/11 升级后每轮能采集快照，但模型阶段在读取快照时耗尽预算。
+
+根因：SDK 对模型可见的单个工具结果有 8192 字节上限。`macro_snapshot` 的本轮模型材料为 92,201 字节（7 个来源、11 项报价、5 个辅助指标、6 篇知识材料、历史摘要），超过部分被保存为 artifact，模型只看到前 8KB 和 `[artifact:...]`。loop 原预算 `maxModelCalls: 6 / maxToolCalls: 6` 只够 `macro_snapshot` 加 5 页 `read_artifact`（offset 0/8192/16384/24576/32768），随后以 `model-limit` 结束；92KB 快照需要十几页，因此每轮都无法完成。
+
+修复：
+
+- loop 预算提高到 `maxModelCalls: 1000 / maxToolCalls: 1000`。正常一轮约 17 次模型调用，这个上限足以覆盖最坏的分页读取；55 分钟轮次期限仍是实际硬上限。
+- `channels.ts` 指令要求模型在回执出现 `[artifact:...]` 时，从 offset 0 用 `read_artifact` 的 `limit: 7000` 分段读取，并按回执的 `nextOffset` 继续到 `done: true`；7000 字节让回执 JSON 保持在 8192 字节以内，`nextOffset`/`done` 不会被二次截断，也不改读回执自己的 artifact。
+- 新增回归测试：50 个来源、约 75KB 的快照，模型执行 8 次 `read_artifact` 后仍以 `completed` 收束；旧的 6 次预算会在第 7 次模型调用被拒绝。
+
+验证：
+
+- 本机 `npm run check` 通过；`npm test` 119 项全部通过；Docker 构建中的 119 项也通过。
+- 先在 ori5 部署 `maxModelCalls: 40` 的修复。首轮小时任务 `e7cce240-c073-4252-a0db-72fc3fb364c0` 完成：1 次 `macro_snapshot` + 16 页 `read_artifact`（最后一片 847 字节）后调用 `end`；小时报告 `e7cce240-c073-4252-a0db-72fc3fb364c0:1794476660278` 于 11/12 17:44（北京时间）发布，`publication=published`，发布错误为空。首轮每日校准 `843990a8-bd38-48ce-a973-25e941a667b0:1794476660307` 于 17:59 发布。`/api/latest` 已从 11/07 推进到这两份 11/12 报告。
+- 随后按运行要求把预算提高到 1000，使用同一数据卷重新部署；项目名 `solaris-macro` 与卷 `solaris-macro_macro-data` 未变。升级前备份为 `~/services/solaris-macro-state/data-before-artifact-budget-20261112-0941.tar.gz`（71 MB）和 `~/services/solaris-macro-state/data-before-limit-1000-20261112-0959.tar.gz`（74 MB）。
+- 1000 版本容器 healthy，镜像内 `dist/src/macro/channels.js` 的 `maxModelCalls`/`maxToolCalls` 均为 1000；新 session `f16b87f3-0605-4559-ad51-7307c154ffcc` 于 10:01:33Z 开始首轮，最新已发布报告未回退。
