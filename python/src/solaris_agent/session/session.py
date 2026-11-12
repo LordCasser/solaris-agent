@@ -9,7 +9,7 @@ from ..core.conversation.delegation import child as delegation_child
 from ..core.conversation.delegation import state as delegation_state
 from ..core.execution import compaction
 from ..core.execution import run_generation, run_loop, run_turn, run_workflow
-from ..core.execution.generation import frozen_answer_ref
+from ..core.execution.generation import frozen_answer_ref, judged_failure
 from ..core.execution.qualification import consume_task
 from ..core.model import AttemptObservation, public_diagnostics, stopped_unknown_attempt
 from ..core.model.selection import skill_sources
@@ -1272,16 +1272,19 @@ class Session:
         """Finalize interrupted work after an explicit host recovery call.
 
         A driving attempt cannot survive a restart, so the interrupted input
-        is closed with `result-unknown`; for interactive this failure also
-        settles the not-yet-started queue in the same batch, because only
-        a saved failure or stop decision may drop queued inputs. That finalize
-        is marked `interrupted`: the outcome was lost, not judged, so a saved
-        `queue=preserve` decision governs it even when it named the input the
-        crash had already left behind. A stop decision saved before the crash
-        keeps precedence and finishes its own input as cancelled instead. A
-        turn interrupted while suspended in one observe wait resumes instead
-        while its original deadline still lives — the wait rebuilds from the
-        admitted ToolCall and its children keep running; an expired
+        is closed with the cause its own last round already judged (a `failed`
+        attempt with the one diagnostic it was allowed to keep), or
+        `result-unknown` when the crash left no verdict; neither re-dispatches
+        the request. For interactive this failure also settles the
+        not-yet-started queue in the same batch, because only a saved failure
+        or stop decision may drop queued inputs. That finalize is marked
+        `interrupted` — the crash, not a completion, ended this position — so
+        a saved `queue=preserve` decision governs it even when it named the
+        input the crash had already left behind. A stop decision saved before
+        the crash keeps precedence and finishes its own input as cancelled
+        instead. A turn interrupted while suspended in one observe wait resumes
+        instead while its original deadline still lives — the wait rebuilds from
+        the admitted ToolCall and its children keep running; an expired
         suspension is not a revival position, the deadline judgment below
         runs first and lands the deadline terminal. A blocked checkpoint is
         not that lost result: after the same stop and deadline settlement,
@@ -1602,8 +1605,9 @@ class Session:
         """Settlement half of recovery for generation/interactive inputs.
 
         A non-resumable interruption finalizes now — the original deadline's
-        terminal when already expired, result-unknown for a live
-        interruption, or a saved stop decision's cancelled — whatever the
+        terminal when already expired, the cause its own last round had already
+        judged when the crash left that attempt on record, result-unknown for a
+        live interruption, or a saved stop decision's cancelled — whatever the
         resume gate decides, and promotes nothing (`pump=False`): the
         queue-head start it may owe stays behind the gate. A turn suspended
         in one observe wait whose original deadline still lives settles
@@ -1633,7 +1637,15 @@ class Session:
             # 丢失的结果;已保存的停止决定仍在 close_turn 内保持先位。
             self.fail_input(submission, record, "deadline", pump=False)
         else:
-            self.fail_input(submission, record, "result-unknown",
+            # 本轮若已在崩溃前判定失败(attempt 已 failed 并带 code),恢复
+            # 重放该判定,不改写成"结果未知":code 与允许的诊断都读自
+            # attempt 记录,既不再派发也不再次采样。
+            judged = judged_failure(
+                self, record["requestId"], turn_id=record.get("turnId"),
+                conversation_key=RECORD_KEY if self.interactive else None)
+            self.fail_input(submission, record,
+                            "result-unknown" if judged is None else judged["code"],
+                            details=None if judged is None else judged["details"],
                             interrupted=True, pump=False)
         # 停止决定要求保留队列时,这次收尾没有丢弃它们:获准续行后按原序
         # 启动队首,别把保留的输入留在无人推进的状态。丢弃过队列时

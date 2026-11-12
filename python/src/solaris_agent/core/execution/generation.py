@@ -2,9 +2,10 @@
 
 from ..context import build_generation_messages
 from ..model import (build_request, exceeds_context, failed_attempt, pending_attempt,
-                     run_attempt, succeeded_attempt)
+                     public_diagnostics, run_attempt, succeeded_attempt)
 from ..model.selection import apply_selection, attach_sources
 from ..model.skill_text import authorize_request_read, outbound
+from ..surface import snapshot
 from ...errors import ModelError, ServiceError
 from ...util.json_copy import clone
 from ...util.time import expired
@@ -128,6 +129,66 @@ def frozen_answer_ref(session, request_id) -> str | None:
             raise ServiceError("corrupt-session", 503)
         found = key[len("request:"):]
     return found
+
+
+def _own_answer(requests, request, request_id, turn_id, conversation_key) -> bool:
+    """Whether one frozen request is this input's own answer sampling.
+
+    The freeze recorded both axes: the business input (narrowed to the turn and
+    the conversation the sampling ran in) as `owner`, and the sampling role as
+    `purpose`. Reading them back is what tells this input's answer apart from a
+    summary it compacted with, from a child it delegated to, and from an
+    earlier turn of the same conversation.
+    """
+    if request.get("purpose") not in (None, "answer"):
+        return False
+    owner = snapshot.owner(requests, request)
+    return (owner["submissionId"] == request_id
+            and owner["turnId"] == turn_id
+            and owner["conversationKey"] == conversation_key)
+
+
+def judged_failure(session, request_id, *, turn_id=None, conversation_key=None):
+    """The failure this input's own last answer round already judged, or None.
+
+    A send registers its attempt before dispatching and its own failure ends
+    that attempt as `failed` under the same journal id, so a crash between that
+    write and the input terminal leaves a verdict on record. Recovery replays
+    it instead of settling the input as a lost result: the code and the one
+    diagnostic the record was allowed to keep are read back from the record, so
+    the same verdict is reported without a second dispatch and without deriving
+    the cause again.
+
+    Only the last attempt of the latest matching request answers. An earlier
+    failure the round moved past — an endpoint overflow it compacted over, for
+    example — is history, not this input's terminal, and a `pending` last
+    attempt is an interrupted send rather than a judgment. `stop-unknown` is the
+    stop decision's own settlement of a pending send, so it is not a model
+    verdict either: both settle as the interruption they are.
+    """
+    records = session.journal.records
+    requests = snapshot.requests(records)
+    attempts = snapshot.attempts(records)
+    latest = None
+    for key in records:
+        if not key.startswith(snapshot.ATTEMPT_PREFIX):
+            continue
+        reference, _number = snapshot.parse_attempt_key(key)
+        request = requests.get(reference)
+        if request is None or not _own_answer(requests, request, request_id,
+                                              turn_id, conversation_key):
+            continue
+        latest = reference
+    if latest is None:
+        return None
+    attempt = attempts[latest][-1]
+    error = attempt.get("error")
+    if attempt.get("status") != "failed" or not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    if not isinstance(code, str) or not code or code == "stop-unknown":
+        return None
+    return {"code": code, "details": public_diagnostics(error.get("details"))}
 
 
 def _same_number(terminal, attempt):

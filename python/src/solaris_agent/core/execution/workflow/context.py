@@ -11,6 +11,7 @@ from ...model import (build_request, pending_attempt, public_diagnostics,
                       run_attempt, stopped_unknown_attempt, succeeded_attempt)
 from ...model.selection import apply_selection, attach_sources
 from ...model.skill_text import authorize_request_read, outbound
+from ...surface import snapshot
 from ..generation import (failed_attempt, request_attribution,
                           resolve_secret, started_at, stop_text)
 from ..tree_quota import MODEL_CODE, commit_model_request
@@ -279,6 +280,11 @@ async def _sample(context, key, config, entry, provider, material) -> str:
                                          owner=owner)
     attach_sources(request, record)
     context._execution_check()
+    # Stop and deadline keep deciding first; only then does an already
+    # judged failure of this same request replace the dispatch.
+    replay = _failed_sample(session, request)
+    if replay is not None:
+        raise replay
     if not commit_model_request(
             session, record,
             [{"id": "request:" + request_ref, "value": request}]):
@@ -355,3 +361,56 @@ def _settle_attempt(session, record, request_ref, attempt, terminal) -> None:
     if request_ref is None or attempt is None:
         return
     session.record_attempt(record["requestId"], request_ref, terminal)
+
+
+#: Failure outcomes that are not a judgment of the request that was sent.
+_UNJUDGED = ("stop-unknown",)
+
+
+def _semantics(request: dict) -> dict:
+    """The part of one frozen request that identifies it across a re-drive.
+
+    `frozenAt` is the one field a later process cannot reproduce: it is the
+    earlier process's clock reading, not a property of what was asked. Every
+    other field — model, payload, attribution and budget — is frozen from the
+    admitted input and its configuration, so the same stable key rebuilds the
+    same value.
+    """
+    return {field: value for field, value in request.items()
+            if field != "frozenAt"}
+
+
+def _failed_sample(session, request):
+    """The judged failure this same direct request already met, if any.
+
+    A stable key's cache entry names its request only once the sample
+    completed, and a failure leaves no entry at all: the frozen request and
+    the attempt that ended it are then the only durable identity that key
+    has. Recovery re-drives `advance` from the checkpoint and rebuilds that
+    same request, so the attempt is found back by the request's own
+    semantics — no in-memory index and no new clock reading take part. The
+    recorded `code` and the diagnostic the attempt already kept become the
+    phase's failure, which is what keeps a judged sample from being sent
+    twice: a retry is the host's new input, not this re-drive.
+
+    `stop-unknown` is not such a judgment — the send's outcome was lost
+    rather than decided — so it stays resampleable, as the round entry
+    keeps it.
+    """
+    records = session.journal.records
+    identity = _semantics(request)
+    attempts = snapshot.attempts(records)
+    for reference, frozen in snapshot.requests(records).items():
+        if not attempts.get(reference) or _semantics(frozen) != identity:
+            continue
+        for attempt in attempts[reference]:
+            error = attempt.get("error")
+            if (attempt.get("status") != "failed"
+                    or not isinstance(error, dict)):
+                continue
+            code = error.get("code")
+            if not isinstance(code, str) or code in _UNJUDGED:
+                continue
+            return ServiceError(code, details=public_diagnostics(
+                error.get("details")))
+    return None

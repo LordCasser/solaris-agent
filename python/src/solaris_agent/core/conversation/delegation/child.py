@@ -8,7 +8,7 @@ from ....util.ids import new_ref
 from ....util.json_copy import clone
 from ....util.time import expired
 from ...context import init_message
-from ...execution.generation import stop_text
+from ...execution.generation import judged_failure, stop_text
 from ...execution.qualification import ConversationRun, consume_task
 from ...execution.round import run_frozen_round, run_round
 from ...execution.tree_quota import take_model_call
@@ -709,14 +709,22 @@ def _resume_position(session, carrier) -> None:
     """Resume one interrupted position: rebuild its wait or close the subtree.
 
     An admitted observe wait is the round this child already committed, so the
-    position rebuilds from it; any other interruption point closes as
-    `result-unknown` and takes its subtree with it.
+    position rebuilds from it; any other interruption point closes the child
+    with the cause its own last round already judged — `result-unknown` only
+    when the crash left no verdict — and takes its subtree with it. The
+    terminal keeps that `code` alone: a child conversation has no diagnostic
+    field, so the block the failed attempt was allowed to keep stays on
+    `attempt:<requestRef>:<n>.error.details`, where the failed send recorded it.
     """
     if state.suspended_wait(session, carrier, carrier.turn_id) is not None:
         carrier.task = asyncio.create_task(drive(session, carrier))
         resume_after_restart(session, carrier.turn_id)
     else:
-        close_subtree(session, carrier, "failed", "result-unknown")
+        judged = judged_failure(session, carrier.request_id,
+                                turn_id=carrier.turn_id,
+                                conversation_key=carrier.key)
+        close_subtree(session, carrier, "failed",
+                      "result-unknown" if judged is None else judged["code"])
 
 
 def resume_parked(session, request_id) -> None:
