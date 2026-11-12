@@ -848,14 +848,29 @@ async fn a_child_send_reaches_the_investigation_at_its_next_boundary() {
     );
     let session = open(&server, "flow", &session_id).await;
     let submission = session.submit("r1", "{}").unwrap();
+    // send 唤醒使 pending 成为通知与下一轮之间的瞬时态,不能当同步点;同步点因此
+    // 落在持久记录上:先等 child 的 send 回执落盘,再用回执里的 messageId 精确定位
+    // 那一条 inbox 记录(消费只改 delivery,记录本身不会消失)。
+    until(|| !latest_records(data_dir.path(), &session_id, "conversation:child:").is_empty()).await;
+    let (_, child) = latest_records(data_dir.path(), &session_id, "conversation:child:")
+        .pop()
+        .unwrap();
+    let child_conversation_id = child["conversationId"].as_str().unwrap();
     until(|| {
-        !latest_records(data_dir.path(), &session_id, "inbox:")
-            .into_iter()
-            .filter(|(_, message)| message["delivery"] == "pending")
-            .collect::<Vec<_>>()
-            .is_empty()
+        conversation_messages(data_dir.path(), &session_id, child_conversation_id)
+            .iter()
+            .any(|message| message["role"] == "tool" && message["name"] == "conversation_message")
     })
     .await;
+    let receipt = latest_receipt(
+        data_dir.path(),
+        &session_id,
+        child_conversation_id,
+        "conversation_message",
+    );
+    assert_eq!(receipt["accepted"], true);
+    let inbox_key = format!("inbox:{}", receipt["messageId"].as_str().unwrap());
+    until(|| !latest_records(data_dir.path(), &session_id, &inbox_key).is_empty()).await;
     gate.open();
     assert_eq!(
         submission.wait().await,
@@ -868,20 +883,29 @@ async fn a_child_send_reaches_the_investigation_at_its_next_boundary() {
         .unwrap()
         .1;
     let conversation_id = investigation["conversationId"].as_str().unwrap();
-    let consumed = conversation_messages(data_dir.path(), &session_id, conversation_id)
+    let consumed: Vec<Value> = conversation_messages(data_dir.path(), &session_id, conversation_id)
         .into_iter()
-        .any(|message| {
+        .filter(|message| {
             message["role"] == "user"
                 && message["content"].as_str().is_some_and(|text| {
                     text.contains("deep fact") && text.contains("not authorization")
                 })
-        });
-    assert!(consumed, "调查在自己的边界消费了 child 投递的材料");
-    let inbox: Vec<Value> = latest_records(data_dir.path(), &session_id, "inbox:")
-        .into_iter()
-        .map(|(_, value)| value)
+        })
         .collect();
+    assert_eq!(
+        consumed.len(),
+        1,
+        "调查在自己的边界消费了 child 投递的材料,且只一条"
+    );
+    let inbox = latest_records(data_dir.path(), &session_id, "inbox:");
     assert_eq!(inbox.len(), 1);
-    assert_eq!(inbox[0]["delivery"], "consumed");
+    assert_eq!(inbox[0].0, inbox_key);
+    assert_eq!(inbox[0].1["messageId"], receipt["messageId"]);
+    assert_eq!(inbox[0].1["delivery"], "consumed");
+    // 内部消息正文对上同一条收件记录的内容与发送方。
+    assert!(consumed[0]["content"].as_str().is_some_and(|text| {
+        text.contains(inbox[0].1["content"].as_str().unwrap())
+            && text.contains(inbox[0].1["senderConversationId"].as_str().unwrap())
+    }));
     server.close().await;
 }

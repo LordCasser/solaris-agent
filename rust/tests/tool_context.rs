@@ -577,6 +577,8 @@ async fn delegated_child_reports_its_target_as_configuration_key() {
         version: "1".into(),
         model: "prov/text".into(),
         instructions: PARENT_MARKER.into(),
+        // 委派目标的显式名单与 channel 上限求交;省略 channel 面就没有可执行的 child 工具。
+        tools: Some(vec!["echo".into()]),
         delegation: Some(delegation(
             2,
             vec![configuration("probe", CHILD_MARKER, &["echo"])],

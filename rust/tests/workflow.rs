@@ -205,6 +205,8 @@ fn bare_channel(advance: Advance) -> Channel {
             name: "bare".into(),
             model: "prov/text".into(),
             instructions: "Bare.".into(),
+            // 省略 tools 会继承已注册的 fetch;显式空名单才是"无用户工具"。
+            tools: Some(Vec::new()),
             end: Some(end_schema()),
             ..Default::default()
         }],
