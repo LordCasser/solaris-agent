@@ -1,14 +1,16 @@
-/** One direct no-tool sample: freeze, authorize, attempt, cache under the key. */
+/** One direct no-tool sample: replay a judged failure, else freeze, authorize, attempt, cache under the key. */
 import { ModelError } from '../../../errors/modelError.js';
 import { ServiceError } from '../../../errors/serviceError.js';
-import type { ModelMessage, ModelResult, ModelTool } from '../../../llm/types.js';
+import type { ModelMessage, ModelResult } from '../../../llm/types.js';
 import { bindInput, withRequest } from '../../../records/checkpoint.js';
+import { requestAttempts } from '../../../records/attempt.js';
 import { buildGenerationMessages, fencePrefix } from '../../context/messages.js';
-import { AttemptAborted, failedAttempt, pendingAttempt, publicDiagnostics, runAttempt, succeededAttempt } from '../../model/attempt.js';
+import { AttemptAborted, failedAttempt, judgedFailure, pendingAttempt, publicDiagnostics, runAttempt, succeededAttempt } from '../../model/attempt.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import { applySelection, attachSources } from '../../model/selection.js';
 import type { FrozenRequest, RequestSource } from '../../model/request.js';
 import type { ProviderModel } from '../../../definitions/provider.js';
+import { isJsonObject, sameJson } from '../../../util/json.js';
 import { MODEL_CODE } from '../treeQuota.js';
 import { cancelledAttempt } from '../dispatch.js';
 import type { WorkflowPort } from './port.js';
@@ -34,15 +36,21 @@ function registerAttempt(port: WorkflowPort, requestRef: string): string | null 
   return pending.startedAt;
 }
 
-/** Freeze and persist one request; returns its reference and record.
+/** Freeze one direct request in memory; nothing is registered yet.
 
     A direct workflow sample runs in no conversation of its own, so its owner
-    is the admitted input alone. */
-function persist(port: WorkflowPort, source: RequestSource, entry: ProviderModel, messages: ModelMessage[], tools?: readonly ModelTool[]): { requestRef: string; record: FrozenRequest } {
+    is the admitted input alone. The freeze stays unregistered until the replay
+    below had its say: a judged failure of the same request may not cost a
+    request record, a model call or an attempt. */
+function freeze(port: WorkflowPort, source: RequestSource, entry: ProviderModel, messages: ModelMessage[]): { requestRef: string; record: FrozenRequest } {
   const attribution = requestAttribution(port.channel.kind, 'answer', port.requestId);
-  const frozen = buildRequest(source, entry, messages, attribution, tools);
-  if (port.persistRequest(frozen.ref, frozen.record) === false) throw new ServiceError(MODEL_CODE);
+  const frozen = buildRequest(source, entry, messages, attribution);
   return { requestRef: frozen.ref, record: frozen.record };
+}
+
+/** Register one frozen request under the input's shared model quota. */
+function persist(port: WorkflowPort, frozen: { requestRef: string; record: FrozenRequest }): void {
+  if (port.persistRequest(frozen.requestRef, frozen.record) === false) throw new ServiceError(MODEL_CODE);
 }
 
 /** Dispatch one frozen request once; a failure records its own attempt.
@@ -88,10 +96,56 @@ export async function dispatch(port: WorkflowPort, binding: ReturnType<WorkflowP
   }
 }
 
+/** The part of one frozen request that identifies it across a re-drive.
+
+    `frozenAt` is the one field a later process cannot reproduce: it is the
+    earlier process's clock reading, not a property of what was asked. Every
+    other field — model, wire identity, payload, attribution, sources and
+    budget — is frozen from the admitted input and its configuration, so the
+    same stable key rebuilds the same value. */
+function identity(request: Record<string, unknown>): Record<string, unknown> {
+  const kept: Record<string, unknown> = {};
+  for (const [field, value] of Object.entries(request)) {
+    if (field !== 'frozenAt') kept[field] = value;
+  }
+  return kept;
+}
+
+/** The judged failure this same direct request already met, if any.
+
+    A stable key's cache entry names its request only once the sample
+    completed, and a failure leaves no entry at all: the frozen request and the
+    attempt that ended it are then the only durable identity that key has.
+    Recovery re-drives `advance` from the checkpoint and rebuilds that same
+    request, so the attempt is found back by the request's own semantics — no
+    in-memory index and no new clock reading take part. The recorded `code` and
+    the diagnostic the attempt already kept become the phase's failure, which
+    is what keeps a judged sample from being sent twice: a retry is the host's
+    new input, not this re-drive.
+
+    The last matching request that has attempts decides, and its last attempt
+    is the verdict. An attempt that succeeded or is still pending is the
+    interruption it is, and `stop-unknown` — the stop decision's settlement of
+    a pending send — stays resendable, exactly as the round entry reads it. */
+function replayedFailure(records: ReadonlyMap<string, unknown>, request: FrozenRequest): ServiceError | null {
+  const rebuilt = identity(request as unknown as Record<string, unknown>);
+  let judged: ReturnType<typeof judgedFailure> = undefined;
+  for (const [key, value] of records) {
+    if (!key.startsWith('request:') || !isJsonObject(value) || !sameJson(identity(value), rebuilt)) continue;
+    const attempts = requestAttempts(records, key.slice('request:'.length));
+    if (attempts.length === 0) continue;
+    judged = judgedFailure(attempts[attempts.length - 1].value);
+  }
+  return judged === undefined ? null : new ServiceError(judged.code, 400, judged.details);
+}
+
 /** Run one direct no-tool sample and cache its text under the stable key.
 
     The successful attempt and the stable-key cache commit in one batch, so a
-    crash can never leave an answered request the next phase re-samples. */
+    crash can never leave an answered request the next phase re-samples. This
+    phase's own stop and deadline gates have already run (the context's
+    `execute` check and the round's out-of-time check), so they keep deciding
+    before an already judged failure replaces the freeze and the dispatch. */
 export async function sampleDirect(port: WorkflowPort, key: string, configuration: string, material: string | undefined): Promise<string> {
   port.check('execute');
   const binding = port.binding(configuration);
@@ -100,8 +154,11 @@ export async function sampleDirect(port: WorkflowPort, key: string, configuratio
     record: selection.record, selector: configuration, source: binding.configuration,
     entry: binding.model, messages: buildGenerationMessages(binding.configuration.instructions, material ?? ''),
   });
-  const frozen = persist(port, selected.source, selected.entry, selected.messages);
+  const frozen = freeze(port, selected.source, selected.entry, selected.messages);
   attachSources(frozen.record, selection.record);
+  const judged = replayedFailure(port.records, frozen.record);
+  if (judged !== null) throw judged;
+  persist(port, frozen);
   const { result, startedAt } = await dispatch(port, binding, frozen);
   let text: string;
   try {

@@ -12,6 +12,7 @@
     therefore cannot erase what a stored receipt already depends on. */
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelMessage, ModelResult } from '../../../llm/types.js';
+import { estimateInputTokens } from '../../../llm/protocol.js';
 import type { ProviderModel } from '../../../definitions/provider.js';
 import type { Change } from '../../../storage/journal.js';
 import { isJsonObject } from '../../../util/json.js';
@@ -642,9 +643,16 @@ function answerText(result: ModelResult): string {
   return result.text;
 }
 
-/** Minimal budget check: serialized input bytes over three, plus the output reservation. */
-function exceedsContext(record: FrozenRequest, model: ProviderModel): boolean {
-  const payload = JSON.stringify({ messages: record.messages, ...(record.tools === undefined ? {} : { tools: record.tools }) });
-  const inputTokens = Math.ceil(Buffer.byteLength(payload, 'utf8') / 3);
-  return inputTokens + record.maxOutputTokens >= model.contextTokens;
+/** Whether one ask's frozen input plus its output reservation overruns the window.
+
+    The estimate is the shared wire estimate, so an ask and the round that froze
+    the same history reach the same `context-budget` verdict. A local count of
+    this record would not: it carries whole stored history messages — `turnId`,
+    `index`, `responseRef`, the internal `blocks`/`toolCalls` names — that the
+    wire never sends, so the same input would be overestimated here alone. The
+    record goes in as the payload because `wireInput` reads only `messages` and
+    `tools`; `model` naming the catalog key instead of the wire id is not read.
+    A model that declares no window refuses nothing: the comparison is false. */
+export function exceedsContext(record: FrozenRequest, model: ProviderModel): boolean {
+  return estimateInputTokens(record) + record.maxOutputTokens >= model.contextTokens;
 }

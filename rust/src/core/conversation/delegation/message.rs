@@ -1092,8 +1092,12 @@ mod tests {
             "messages": [{"role": "user", "content": "x".repeat(30_000)}],
             "maxOutputTokens": 100,
         });
-        assert!(exceeds_context(&oversized, &json!({"contextTokens": 8_192})));
-        let small = json!({"messages": [{"role": "user", "content": "short"}], "maxOutputTokens": 100});
+        assert!(exceeds_context(
+            &oversized,
+            &json!({"contextTokens": 8_192})
+        ));
+        let small =
+            json!({"messages": [{"role": "user", "content": "short"}], "maxOutputTokens": 100});
         assert!(!exceeds_context(&small, &json!({"contextTokens": 8_192})));
     }
 
@@ -1102,10 +1106,7 @@ mod tests {
         // ④ 未声明 `contextTokens`(或缺省为 null)的模型不检查,再大的请求也放行。
         let request = budget_request();
         assert!(!exceeds_context(&request, &json!({})), "未声明窗口不检查");
-        assert!(!exceeds_context(
-            &request,
-            &json!({"contextTokens": null})
-        ));
+        assert!(!exceeds_context(&request, &json!({"contextTokens": null})));
     }
 
     #[test]

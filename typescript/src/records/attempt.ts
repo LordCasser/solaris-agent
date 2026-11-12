@@ -15,6 +15,7 @@
     that disagree are damage rather than a silent choice between them. */
 import { isDeepStrictEqual } from 'node:util';
 import { ServiceError } from '../errors/serviceError.js';
+import { isJsonObject } from '../util/json.js';
 
 /** Journal id prefix of one attempt record. */
 export const ATTEMPT_PREFIX = 'attempt:';
@@ -70,6 +71,26 @@ export function uniqueAttemptForms<T extends { status?: unknown }, F extends Ide
     else group.push(form);
   }
   return [...groups.values()].map(group => authoritative(group));
+}
+
+/** Every authoritative attempt of one frozen request, oldest first.
+
+    One frozen request can own several sends — a resume continues the same
+    reference at the next ordinal — and the journal stores each under its own
+    key. The ordinal, not the physical row order, is what orders them, and
+    `uniqueAttemptForms` is what keeps an attempt recorded under both key
+    shapes counted once. Readers asking what this request's last attempt
+    decided start here instead of scanning rows again. */
+export function requestAttempts(records: ReadonlyMap<string, unknown>, requestRef: string): IdentifiedAttempt<Record<string, unknown>>[] {
+  const forms: IdentifiedAttempt<Record<string, unknown>>[] = [];
+  for (const [id, value] of records) {
+    const parsed = parseAttemptKey(id);
+    if (parsed === null || parsed.requestRef !== requestRef || !isJsonObject(value)) continue;
+    const number = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
+    if (!Number.isSafeInteger(number) || number < 1) continue;
+    forms.push({ id, value, requestRef, number });
+  }
+  return uniqueAttemptForms(forms).sort((left, right) => left.number - right.number);
 }
 
 /** The authoritative form of one attempt identity; a superseded pending form is dropped. */

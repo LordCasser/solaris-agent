@@ -291,6 +291,27 @@ export function publicDiagnostics(details: unknown): PublicDiagnostics | undefin
   return { upstream: { type } };
 }
 
+/** The verdict one committed attempt already reached, or undefined.
+
+    A send registers its attempt before dispatching and replaces that record
+    with its terminal, so a process that dies before the position's own
+    terminal still leaves the judgment its failure reached. Only a `failed`
+    record is such a judgment: `pending` is an interrupted send and `succeeded`
+    is an answer. `stop-unknown` is the stop decision's settlement of a pending
+    send — its outcome was lost, not judged — so it stays resendable like any
+    other interruption, exactly as the round entry reads it.
+
+    The record is read back as data: its `code` and the one diagnostic
+    `publicDiagnostics` allows in are returned verbatim, so recovery reports the
+    same verdict instead of deriving a cause that no longer exists. */
+export function judgedFailure(attempt: unknown): { code: string; details?: PublicDiagnostics } | undefined {
+  if (!isJsonObject(attempt) || attempt.status !== 'failed' || !isJsonObject(attempt.error)) return undefined;
+  const code = attempt.error.code;
+  if (typeof code !== 'string' || code === '' || code === 'stop-unknown') return undefined;
+  const details = publicDiagnostics(attempt.error.details);
+  return { code, ...(details === undefined ? {} : { details }) };
+}
+
 /** The diagnostic one failure carried, whatever its declared shape was. */
 function declaredDetails(cause: unknown): unknown {
   if (typeof cause !== 'object' || cause === null) return undefined;
