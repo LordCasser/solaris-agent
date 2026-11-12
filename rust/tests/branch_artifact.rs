@@ -483,7 +483,8 @@ async fn inherited_artifacts_require_the_producer_resource_and_keep_operation_po
     assert_eq!(reads[start + 1]["sources"], json!(["documents"]));
     *policy.denied_resource.lock().unwrap() = None;
 
-    // 原 read_artifact 操作策略仍有效:不能把工具名换成产出工具绕过。
+    // 原 read_artifact 已带着冻结来源。执行时撤权后，下一轮上下文不能再以空
+    // sources 把这次回执送进模型，所以这一轮不再完成。
     policy.clear();
     let denied = Arc::clone(&policy);
     let guessed = reference.clone();
@@ -494,8 +495,9 @@ async fn inherited_artifacts_require_the_producer_resource_and_keep_operation_po
             json!({"artifactRef": guessed, "offset": 0, "limit": 8}),
         )
     });
-    script.push(text("B6-answer"));
-    assert_eq!(turn(&session, "B6").await["status"], "completed");
+    let b6 = turn(&session, "B6").await;
+    assert_eq!(b6["status"], "failed", "b6 view {b6}");
+    assert_eq!(b6["code"], "forbidden");
     let read = call_read_with_error(directory.path(), &id, 0, "forbidden");
     assert_eq!(read["status"], "not-executed");
     operation_read(&policy.tool_reads(), &reference, 0);

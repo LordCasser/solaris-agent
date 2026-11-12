@@ -8,7 +8,8 @@
 //! 看到的正是这份 prepared 值,执行派发同一份值——授权的就是执行的,解析失败
 //! 停在授权之前(未派发)。派发前还有两道参数预算:序列化 >1MiB 的原文或快照
 //! 以 `tool-arguments-too-large` 拒绝;授权通过后再复查一次停止决定,已落盘的
-//! 停止让调用按收束原因闭合,不再执行。
+//! 停止让调用按收束原因闭合,不再执行。登记本身若看到记录已不是 running,
+//! 同样不再进入宿主 `execute`。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -560,8 +561,8 @@ async fn run_user_call(
         prepared: &prepared,
         sources: &definition.sources,
     };
-    if definition.replay == Replay::Unsafe {
-        receipt::open_running(
+    if definition.replay == Replay::Unsafe
+        && !receipt::open_running(
             session,
             call,
             record,
@@ -569,7 +570,10 @@ async fn run_user_call(
             Some(&prepared),
             Some(&definition.sources),
             batch.qualification.as_deref(),
-        )?;
+        )?
+    {
+        // 提前登记与停止批争同一把锁:记录已经是终态时不得再授权后执行。
+        return Ok(Flow::Stopped);
     }
     if !authorize_or_reject(
         session,
@@ -594,8 +598,11 @@ async fn run_user_call(
     // 期限与崩溃在 execute 之后读到同一个形状——已派发、结果未知、材料保留。
     // 先让停止的两路判定,再落事实:还没进入 execute 的调用仍然什么都不写。
     // `unsafe` 提前登记的就是这份内容,已在盘上时它不再追加。
+    // 登记若发现记录已非 running,停止/失败/恢复批已经闭合它:这次 poll 在宿主
+    // 第一次 await 之前不会回到 select,所以必须在调用 execute 之前停下来,
+    // 按已落盘的终态返回,不覆盖。
     let dispatched = async {
-        receipt::open_running(
+        if !receipt::open_running(
             session,
             call,
             record,
@@ -603,15 +610,20 @@ async fn run_user_call(
             Some(&prepared),
             Some(&definition.sources),
             batch.qualification.as_deref(),
-        )?;
+        )? {
+            return Ok(None);
+        }
         let _activity = session.track_tool(call["callRef"].as_str().unwrap_or_default());
-        Ok::<_, Error>((definition.execute)(context).await)
+        Ok::<_, Error>(Some((definition.execute)(context).await))
     };
     let outcome = tokio::select! {
         biased;
         () = qualification::cancelled(batch.qualification.as_deref()) => return Ok(Flow::Stopped),
         () = submission.cancelled() => return Ok(Flow::Stopped),
         outcome = dispatched => outcome?,
+    };
+    let Some(outcome) = outcome else {
+        return Ok(Flow::Stopped);
     };
     qualification::check(session, batch.qualification.as_deref())?;
     let value = match outcome {
@@ -744,7 +756,7 @@ fn run_read_artifact(
         },
         None => Vec::new(),
     };
-    receipt::open_running(
+    if !receipt::open_running(
         session,
         call,
         record,
@@ -752,7 +764,9 @@ fn run_read_artifact(
         Some(&prepared),
         Some(&sources),
         batch.qualification.as_deref(),
-    )?;
+    )? {
+        return Ok(Flow::Stopped);
+    }
     let Some(producer) = producer else {
         fail(
             session,
@@ -888,7 +902,7 @@ async fn run_end(
         )?;
         return Ok(Flow::Continue);
     }
-    receipt::open_running(
+    if !receipt::open_running(
         session,
         call,
         record,
@@ -896,7 +910,9 @@ async fn run_end(
         Some(&prepared),
         None,
         batch.qualification.as_deref(),
-    )?;
+    )? {
+        return Ok(Flow::Stopped);
+    }
     if !authorize_or_reject(
         session,
         record,

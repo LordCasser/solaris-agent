@@ -45,6 +45,33 @@ pub(crate) fn tool_sources(
     }))
 }
 
+/// 一条已提交调用在当前读取时必须问询的冻结来源。
+///
+/// 优先采用该 call 记录上的 `sources`。该字段出现之前的记录回退到日志
+/// `session.toolSources` 里同名工具的原快照。两条路径都不读当前可执行注册表:
+/// 名字已经不在注册表、或快照里根本没有这个名字,都不能收成空集放行。缺快照字段
+/// 或名字未登记是 `authorization-unavailable`;call 或快照形状损坏是
+/// `corrupt-session`。
+pub(crate) fn frozen_sources(
+    records: &BTreeMap<String, Value>,
+    call: &Value,
+) -> Result<Vec<String>> {
+    // 快照缺失或整表损坏时，不能用 call 上的一份来源把坏日志读成已授权。
+    // 查询名不在表里只说明没有声明回退，不把合法快照判坏。
+    tool_sources(records, "")?;
+    match call_sources(call)? {
+        Some(sources) => Ok(sources),
+        None => {
+            let name = call["name"]
+                .as_str()
+                .filter(|name| valid_tool_name(name))
+                .ok_or_else(corrupt_session)?;
+            tool_sources(records, name)?
+                .ok_or_else(|| Error::new("authorization-unavailable", 503))
+        }
+    }
+}
+
 /// 一条 call 记录上已保存的可选材料来源。
 ///
 /// 缺字段是**派发保存来源之前**写下的记录,由调用方回退到工具声明;存在时就是

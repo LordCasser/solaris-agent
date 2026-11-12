@@ -14,6 +14,8 @@ F11 `read_sources::tool_sources(records, name)` 纯解释固定快照的 `sessio
 
 同一文件另提供 `call_sources(call)`：校验并复制一条 call 记录上 optional 的 `sources`（去重非空字符串数组），返回 `Option<Vec<String>>` 的独立副本。缺字段是 `sources` 出现之前的旧记录，调用方据此回退工具声明；字段存在而形状偏离（null、非数组、空串、重复或非字符串项）是 `corrupt-session` 503，不静默收窄材料闭包。规则同样无 I/O、不读当前注册表，含纯规则单元测试。
 
+`frozen_sources(records, call)` 供公开历史与模型上下文准备使用：先按 `tool_sources` 校验整份 `toolSources`（缺失为 `authorization-unavailable`，损坏为 `corrupt-session`），再优先 call 上的 `sources`；缺该字段时回退同名快照。名字不在快照中是 `authorization-unavailable` 503，不返回空集；不读取当前可执行注册表。事实页仍直接调用 `tool_sources(records, name)`，系统工具先问自己的声明来源，再递归 producer，不改用 call 上的产出闭包。
+
 F11 前置迁移：`attempt::select_attempts(records, order)` 从同一固定快照的 `&BTreeMap<String, Value>` 与首插序 `&[String]` 选取每个 `(request reference, number)` 的权威记录，供 session 停止与调查额度共用。返回 `SelectedAttempt` 借用原 id、request reference 与完整 value，保留 number、usage、finalFields；suffixed 形式始终优先，两个不一致的终态或键尾序号与记录 number 不符仍为 `corrupt-session`。结果沿逻辑 attempt 首次出现的位置，后遇 suffix 只替换该位置，不改顺序；不能以 BTreeMap 字典序替代原 order。规则不依赖 Journal 或 Session、不复制或修改记录，也不承担停止提交或额度范围判断。
 
 F6 起 `checkpoint` 承接 workflow 检查点记录：日志键 `workflow`、调查 conversation 记录 id 前缀 `conversation:investigation:`（可带轮命名空间）、稳定 key 形状、revision helper（`initial_record`/`with_saved`/`with_investigation`/`with_investigations`/`with_request`）与重放校验（`checked`：字段形状、调查状态词汇、完成条目必须带候选、请求缓存必须 completed 且有正文、continuation 的 UUID `scope`、loop 轮的 `round`/`schedule` 形状）。`scope_of` 优先显式 scope，其次是 loop 的 `r<轮序>`；继承调查条目的原 conversationKey 不改写，新调查才使用当前 scope。

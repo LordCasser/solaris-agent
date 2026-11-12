@@ -209,11 +209,12 @@ fn authorize_calls(
             prepared.clone()
         };
         let name = call["name"].as_str().ok_or_else(corrupt)?;
+        let sources = crate::records::read_sources::frozen_sources(records, call)?;
         dispatch::authorize(
             session,
             "read",
             json!({"name": name, "arguments": prepared}),
-            &session.declared_sources(name),
+            &sources,
         )?;
         if name == "conversation_message" && prepared["mode"] != "send" {
             // ask 的来源是当时实际冻结的目标闭合历史,不是 child 的最新历史。

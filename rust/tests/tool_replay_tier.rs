@@ -17,8 +17,9 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -494,6 +495,136 @@ async fn stopping_a_safe_call_before_execute_keeps_it_not_executed() {
     assert!(of(&stop.facts, &pending).get("prepared").is_none());
     assert_eq!(of(&stop.facts, &entered)["status"], "cancelled");
     assert_eq!(stop.executed, 1);
+}
+
+/// `safe` 的 `open_running` 与 `commit_stop` 争同一把会话锁。
+///
+/// 派发已经通过停止复查,登记却堵在锁上;停止批先把「还没有 call 记录」收成
+/// `not-executed` 并配对回执。登记醒来后若仍进入宿主 `execute`,就是在终态
+/// 已经落盘之后发生外部动作,而盘上仍写着「没有发生」。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_during_safe_open_running_does_not_execute_a_not_executed_call() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let executed = Arc::new(AtomicUsize::new(0));
+    let probe = Probe::new(Replay::Safe, Arc::clone(&executed));
+    let first = server(
+        directory.path(),
+        Script::new(vec![fetch_calls(1)]),
+        probe.definition(),
+    );
+    let started = session(&first, &id).await;
+
+    let (parked_tx, parked_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let release_rx = Mutex::new(release_rx);
+    Session::arm_open_running_gate(
+        started.session_id(),
+        Some(Arc::new(move || {
+            let _ = parked_tx.send(());
+            let _ = release_rx.lock().unwrap().recv_timeout(WAIT);
+        })),
+    );
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            Session::arm_open_running_gate("", None);
+        }
+    }
+    let _disarm = Disarm;
+
+    started.submit("r1", "question").unwrap();
+    tokio::task::spawn_blocking(move || parked_rx.recv_timeout(WAIT))
+        .await
+        .expect("waiting for open_running must not fail")
+        .expect("safe dispatch must park inside open_running before the session lock");
+
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let cancel = {
+        let started = Arc::clone(&started);
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let result = runtime.block_on(started.cancel(CancelOptions::default()));
+            let _ = done_tx.send(result);
+        })
+    };
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if try_call_records(directory.path(), &id)
+            .iter()
+            .any(|record| record["status"] == "not-executed")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stop batch must close the still-unregistered call as not-executed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    release_tx.send(()).unwrap();
+    let stopped = tokio::task::spawn_blocking(move || done_rx.recv_timeout(WAIT))
+        .await
+        .expect("waiting for cancel must not fail")
+        .expect("cancel must settle the parked dispatch")
+        .expect("cancel");
+    cancel.join().unwrap();
+    assert_eq!(stopped["status"], "cancelled");
+
+    let records = call_records(directory.path(), &id);
+    let executions = executed.load(Ordering::SeqCst);
+    // 不变量是二选一:没进入 execute,或者进入了就绝不能再叫 not-executed。
+    assert!(
+        executions == 0
+            || records
+                .iter()
+                .all(|record| record["status"] != "not-executed"),
+        "execute ran {executions} time(s) while the stop batch left not-executed: {records:?}"
+    );
+    // 这次会合让停止批先写下 not-executed。修复后的一边是零次执行且不覆盖终态。
+    assert_eq!(
+        executions, 0,
+        "the host must not run after not-executed is durable"
+    );
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["status"], "not-executed");
+    assert_eq!(records[0]["error"]["code"], "cancelled");
+    first.close().await;
+}
+
+/// 读卷上的 call 终值;最后一行还没写完时返回空,调用方再试。
+fn try_call_records(directory: &Path, id: &str) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(directory.join("chat").join(format!("{id}.jsonl")))
+    else {
+        return Vec::new();
+    };
+    let mut order = Vec::new();
+    let mut latest = std::collections::BTreeMap::<String, Value>::new();
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        for change in row["changes"].as_array().cloned().unwrap_or_default() {
+            let key = change["id"].as_str().unwrap_or_default();
+            if !key.starts_with("call:") {
+                continue;
+            }
+            let reference = change["value"]["callRef"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if latest
+                .insert(reference.clone(), change["value"].clone())
+                .is_none()
+            {
+                order.push(reference);
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|reference| latest.remove(&reference))
+        .collect()
 }
 
 #[tokio::test]

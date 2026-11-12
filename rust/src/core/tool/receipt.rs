@@ -4,13 +4,15 @@
 //! 记录是 session 级事实,消息只进入所属对话,因此调查历史不会混入公开消息面。
 //! 调用在进入 `execute` 之前是否已经登记为 running 由它声明的 replay 决定:
 //! `unsafe` 在派发前先登记,`safe` 只在真正进入 `execute` 的那一刻登记;此后
-//! 两档同形——已派发、结果未知、材料保留。
+//! 两档同形——已派发、结果未知、材料保留。登记若发现记录已是终态,返回 false,
+//! 调用方不得进入 `execute`,也不得把 `not-executed` 改写成已派发。
 //! 超大参数(序列化 >64KB)只在内容寻址 artifact 里存一份全文:assistant 消息、
 //! call 记录与快照都携带 `argumentsRef`/`preparedRef` 标记(与工具证据同一
 //! 机制,可经 read_artifact 读回);序列化 >1MiB 的参数在派发前拒绝,外部动作
 //! 不先于持久预算发生。
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -194,7 +196,10 @@ pub(crate) fn freeze(
 /// `not-executed`。此后两档同形,停止、取消、期限与崩溃的收尾都读到同一条
 /// 已派发事实(见 [`stage_open_closures`])。
 ///
-/// 已被停止、失败或恢复批闭合的调用保持原状态:不再改写回 running。
+/// 返回 `true` 才可以进入宿主 `execute`:本次把调用登记为 running,或盘上已经
+/// 是同一份 running(含 `unsafe` 重复调用的幂等早退,不追加)。返回 `false`
+/// 表示停止、失败或恢复批已经把记录收成终态——保持原状,调用方不得再执行,
+/// 也不得覆盖那条终态。`not-executed` 因此仍然只表示从未进入 `execute`。
 pub(crate) fn open_running(
     session: &Session,
     call: &Value,
@@ -203,13 +208,16 @@ pub(crate) fn open_running(
     prepared: Option<&Value>,
     sources: Option<&[String]>,
     qualification: Option<&dyn Qualification>,
-) -> crate::errors::Result<()> {
+) -> crate::errors::Result<bool> {
+    // 会合点在会话锁之外:测试可以在这里把 `commit_stop` 插到状态读取之前。
+    // 生产不安装,正常路径的写入次数不变。
+    enter_open_running_gate(session);
     qualification::qualified(session, qualification, |state| {
         let directory = crate::core::artifacts_dir(state.journal.path());
         let reference = call["callRef"].as_str().unwrap_or_default();
         let existing = state.calls.get(reference);
         if existing.is_some_and(|value| value["status"] != "running") {
-            return Ok(());
+            return Ok(false);
         }
         let mut base = match existing {
             Some(value) => value.clone(),
@@ -217,12 +225,12 @@ pub(crate) fn open_running(
         };
         freeze(&mut base, prepared, sources, &directory)?;
         if existing == Some(&base) {
-            return Ok(());
+            return Ok(true);
         }
         let changes = vec![change(call_id(call), base)];
         state.append(&changes)?;
         state.apply(&changes);
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -662,6 +670,48 @@ fn receipted(state: &SessionState, target: Target<'_>, call_ref: &str) -> bool {
 
 fn corrupt() -> crate::errors::Error {
     crate::errors::Error::new("corrupt-session", 503)
+}
+
+/// 测试会合:`open_running` 在取得会话锁之前调用它。只认装上时的 session,
+/// 其它会话的派发不受影响。生产路径不安装。
+struct OpenRunningGate {
+    session_id: String,
+    enter: Arc<dyn Fn() + Send + Sync>,
+}
+
+static OPEN_RUNNING_GATE: Mutex<Option<OpenRunningGate>> = Mutex::new(None);
+
+fn enter_open_running_gate(session: &Session) {
+    let enter = {
+        let guard = OPEN_RUNNING_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(gate) = guard.as_ref() else {
+            return;
+        };
+        if gate.session_id != session.session_id() {
+            return;
+        }
+        Arc::clone(&gate.enter)
+    };
+    enter();
+}
+
+impl Session {
+    /// 在 `open_running` 取得会话锁之前安装一次会合。`None` 卸下。
+    ///
+    /// 只给测试把停止批插进「派发前登记」与「停止闭合」争同一把锁的窗口。
+    /// 不进入宿主契约:不授权、不写日志、不改变未安装时的派发。
+    #[doc(hidden)]
+    pub fn arm_open_running_gate(session_id: &str, enter: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let mut guard = OPEN_RUNNING_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = enter.map(|enter| OpenRunningGate {
+            session_id: session_id.to_owned(),
+            enter,
+        });
+    }
 }
 
 #[cfg(test)]
