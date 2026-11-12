@@ -245,3 +245,17 @@
 - TypeScript 无 `files` 字段:tarball 含 `src/`、`test/`、`openspec/`,880 文件 / 9.9 MB 解包。不影响消费,属打包卫生。
 - `PublicDiagnostics` 未从 TS 包根具名导出,消费方只能结构化访问该类型。
 - Rust crate 缺 `description`/`license`,`cargo package` 有 warning。
+
+### 2026-11-11 rebind 面源码外验证(补完门禁最后一项)
+
+| 语言 | 产物 | 六场景 | 关键证据 |
+| --- | --- | --- | --- |
+| Python | wheel(335,526 B) | 74/74 检查通过 | 成功 rebind 后 `implementation={boundHash:新, availableHash:新, compatible:true}`、`commitSeq 6→7`、历史不变;同 hash 确认 `7→7`;`stale-branch`/`implementation-mismatch`/`session-busy` 均 409 且零追加;`session-busy` 后该轮仍正常完成;generation/loop → `unsupported-capability/400` 且零 `configure` 回调 |
+| TypeScript | tarball(2,302,485 B) | 7/7 通过 | 成功路径 journal 前缀逐字节保留、仅追加 `binding`+空 `configuration`;同 hash 确认 journal `16610→16610` 字节零追加;三码 409;busy 后 turn 正常 `completed`;kind 门先于授权 |
+| Rust | crate(1,442,713 B) | ALL SIX PASS | 同 ash 重绑后 `binding` revision 仍为 2;错 head 优先于错 hash;busy 后该轮返回 `{"status":"completed","output":"late"}`;两台 kind 零 `configure` 回调 |
+
+wheel 两次构建 sha256 不同(`89f18dee…` vs `eae5b1b9…`)但字节数、文件数相同,解包 `diff -r` 完全一致——差异来自 ZIP 构建时间戳,非代码差异。**归档后以源码 commit 标识版本,不以 wheel 哈希。**
+
+### 门禁结论
+
+三语言全量、交叉独立 review(grok 终审、gpt-6.1-sol 终审、grok 第一性原理分层审查)、源码外分发消费(管理面 + rebind 面真实入口)、文档同步、独立提交——**全部完成**。本 change 归档。
