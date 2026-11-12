@@ -31,6 +31,7 @@ import type { ProviderProtocol } from '../src/llm/types.js';
 import { captureHistory } from '../src/session/history.js';
 import type { WatchActivityEvent } from '../src/session/watch.js';
 import { PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Server = ReturnType<typeof createAgentServer>;
 type Principal = { namespace: string; id: string };
@@ -56,7 +57,7 @@ function volume(t: TestContext) {
       authorize: () => true,
       resolveCredential: () => 'secret',
       protocol,
-    });
+    }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: 'chat', sessionId, principal }) };
   };

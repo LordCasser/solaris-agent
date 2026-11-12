@@ -132,7 +132,7 @@ test('a redirect fails the input and its attempt with invalid-request', async t 
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: chatCompletions,
-  });
+  }) as AgentServer;
   t.after(async () => {
     await server.close();
     rmSync(dataDir, { recursive: true, force: true });

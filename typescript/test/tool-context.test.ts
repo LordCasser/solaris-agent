@@ -205,7 +205,7 @@ test('workflow investigation tool call reports the configuration name', async t 
       { toolCalls: [{ id: 'c2', name: 'end', arguments: '{"answer":"found"}' }] },
     ]),
     registeredTools: [tool('fetch', FETCH_SCHEMA, contexts)],
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   const view = await (await session.submit('r1', '{}')).wait();
@@ -254,7 +254,7 @@ test('workflow investigation child reports its target, generation and parent', a
     resolveCredential: () => 'secret',
     protocol,
     registeredTools: [tool('fetch', FETCH_SCHEMA, contexts)],
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   const view = await (await session.submit('r1', '{}')).wait();
@@ -310,7 +310,7 @@ test('delegated child tool call reports its target as configurationKey', async t
     resolveCredential: () => 'secret',
     protocol,
     registeredTools: [tool('echo', ECHO_SCHEMA, contexts)],
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
   assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'completed', output: 'done' });

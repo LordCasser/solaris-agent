@@ -142,7 +142,7 @@ test('a workflow freezes its investigation and its direct sample differently', a
   const server = createAgentServer({
     dataDir: workdir(t), channels: [channel], providers: [PROVIDER],
     authorize: () => true, resolveCredential: () => 'secret', protocol,
-  });
+  }) as AgentServer;
   t.after(() => server.close());
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   assert.deepEqual(await (await session.submit('r1', '{}')).wait(), {
@@ -180,7 +180,7 @@ test('a delegated child round and an internal ask freeze their own axes', async 
   const server = createAgentServer({
     dataDir: workdir(t), channels: [channel], providers: [PROVIDER],
     authorize: () => true, resolveCredential: () => 'secret', protocol,
-  });
+  }) as AgentServer;
   t.after(() => server.close());
   const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
   assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'completed', output: 'done' });

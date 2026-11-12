@@ -1,7 +1,7 @@
 /** Driving one admitted workflow input: the advance loop to its terminal.
 
     Each `advance` invocation reads the latest committed checkpoint and drives
-    one phase through a fresh WorkflowContext; phases persist through `save`,
+    one phase through a fresh WorkflowInvocation; phases persist through `save`,
     the terminal through `finish`. An advance that persists nothing cannot loop
     forever: the input fails with `workflow-no-progress`. A saved stop decision
     or a hosting close ends the loop without writing anything — the decision
@@ -11,7 +11,7 @@
 import { ServiceError } from '../../../errors/serviceError.js';
 import { callbackView } from '../../../records/checkpoint.js';
 import { expired } from '../../../util/time.js';
-import { WorkflowContext } from './context.js';
+import { WorkflowInvocation } from './context.js';
 import type { WorkflowPort } from './port.js';
 
 /** Wait for one promise, but end the wait when the input is stopped. */
@@ -28,7 +28,7 @@ async function bounded(work: Promise<void>, signal: AbortSignal): Promise<'done'
 }
 
 /** Invoke the host advance once; a rejection and a thrown error are the same failure. */
-async function invoke(port: WorkflowPort, context: WorkflowContext): Promise<void> {
+async function invoke(port: WorkflowPort, context: WorkflowInvocation): Promise<void> {
   if (context.signal.aborted) throw new ServiceError(typeof context.signal.reason === 'string' ? context.signal.reason : 'cancelled');
   // The host gets an independent copy: progress is committed facts, so a host
   // that mutates its argument cannot rewrite the live checkpoint.
@@ -62,7 +62,7 @@ async function phase(port: WorkflowPort): Promise<boolean> {
     port.fail('deadline');
     return false;
   }
-  const context = new WorkflowContext(port);
+  const context = new WorkflowInvocation(port);
   try {
     await invoke(port, context);
   } catch (error) {

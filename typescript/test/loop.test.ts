@@ -113,7 +113,7 @@ function start(t: TestContext, assembly: { channel?: LoopChannel; protocol?: Pro
       authorize: assembly.authorize ?? (() => true),
       resolveCredential: () => 'secret',
       protocol,
-    });
+    }) as AgentServer;
     servers.push(server);
     return server;
   };

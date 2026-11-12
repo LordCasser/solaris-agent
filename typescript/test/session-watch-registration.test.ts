@@ -19,6 +19,7 @@ import type { ProviderProtocol } from '../src/llm/types.js';
 import type { Authorize, Session } from '../src/session/session.js';
 import type { Submission } from '../src/session/submission.js';
 import { FakeProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Server = ReturnType<typeof createAgentServer>;
 
@@ -51,7 +52,7 @@ function space(t: TestContext, protocol: ProviderProtocol = new FakeProtocol(), 
     authorize,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   t.after(async () => {
     await bounded(server.close());
     rmSync(dataDir, { recursive: true, force: true });

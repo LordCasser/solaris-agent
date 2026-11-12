@@ -14,7 +14,7 @@ import {
 import type { ToolFactsQuery, ToolFactPage, ToolFact } from '../src/index.js';
 import type { Channel } from '../src/definitions/channel.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
-import type { Authorize } from '../src/session/session.js';
+import type { Authorize, Session } from '../src/session/session.js';
 import type { ModelEvent, ProviderProtocol } from '../src/llm/types.js';
 import { digestOf } from '../src/core/tool/evidence.js';
 import { HEADINGS, adopted, newCompaction, replacementMessages, closedRange, compactionKey, summaryInput } from '../src/core/context/compaction.js';
@@ -26,9 +26,9 @@ import { captureHistory, readContext } from '../src/session/history.js';
 import { useClock } from '../src/util/time.js';
 import type { Clock, Timer } from '../src/util/time.js';
 import { FakeProtocol, PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Server = ReturnType<typeof createAgentServer>;
-type Session = ReturnType<Server['createSession']>;
 const PARAMETERS = { type: 'object', properties: { value: { type: 'string' } } };
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const root = { model: 'prov/text', instructions: 'Root.', end: END };
@@ -48,9 +48,9 @@ function workspace(t: TestContext, channel: Channel, protocol: ProviderProtocol,
   const sessionId = randomUUID();
   const open = (nextProtocol = protocol, nextChannel = channel, nextTools = tools) => {
     const server = createAgentServer({ dataDir, channels: [nextChannel], providers: [{ ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens, maxOutputTokens: 200 }] }],
-      registeredTools: nextTools, authorize, resolveCredential: credential, protocol: nextProtocol });
+      registeredTools: nextTools, authorize, resolveCredential: credential, protocol: nextProtocol }) as AgentServer;
     servers.push(server);
-    return { server, session: server.createSession({ channel: nextChannel.name, sessionId, principal }) };
+    return { server, session: server.createSession({ channel: nextChannel.name, sessionId, principal }) as Session };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   return { ...open(), open, principal, bytes: (session: Session) => readFileSync(session.journal.path) };

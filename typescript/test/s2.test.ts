@@ -452,7 +452,7 @@ function startLoop(t: TestContext, channel: LoopChannel): Loop {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new ScriptProtocol(),
-  });
+  }) as AgentServer;
   t.after(async () => {
     useClock(previous);
     await server.close();

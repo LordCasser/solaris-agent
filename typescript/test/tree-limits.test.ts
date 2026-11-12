@@ -24,6 +24,7 @@ import type { FrozenRequest } from '../src/core/model/request.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
 import type { Session } from '../src/session/session.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const HOST = 8;
 const END_SCHEMA = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
@@ -253,7 +254,7 @@ function open(t: TestContext, options: OpenOptions): Session {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: options.protocol,
-  });
+  }) as AgentServer;
   t.after(async () => {
     await server.close();
     rmSync(dataDir, { recursive: true, force: true });

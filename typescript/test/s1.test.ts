@@ -20,8 +20,7 @@ import type { DelegationInput } from '../src/definitions/delegation.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
 import { hasOpenWork } from '../src/records/timeline.js';
 import type { AgentServer } from '../src/server/agentServer.js';
-import type { Authorize } from '../src/session/session.js';
-import type { Session } from '../src/session/session.js';
+import type { Authorize, Session } from '../src/session/session.js';
 import { openWork } from '../src/session/timeline.js';
 import { FakeProtocol, makeInteractiveServer, PendingProtocol, PRINCIPAL, PROVIDER, ScriptProtocol } from './fakes.js';
 
@@ -146,7 +145,7 @@ function openDelegating(t: TestContext, protocol: ProviderProtocol): Harness {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   t.after(async () => {
     await server.close();
     rmSync(dataDir, { recursive: true, force: true });

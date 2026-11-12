@@ -13,6 +13,7 @@ import type { Authorize, Session } from '../src/session/session.js';
 import type { ModelRequest, ProviderProtocol } from '../src/llm/types.js';
 import { clock, useClock } from '../src/util/time.js';
 import { FakeProtocol, lastContent, PendingProtocol, PRINCIPAL, PROVIDER, ScriptProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Row = { changes: { id: string; value: Record<string, unknown> }[] };
 const declaration = { name: 'chat', version: '1', model: 'prov/text', instructions: 'Answer.' };
@@ -53,7 +54,7 @@ function fallback(row: Row, id: string, admitted: Record<string, unknown>): void
 function workspace(t: TestContext, protocol: ProviderProtocol, channel: InteractiveChannel = defineInteractiveChannel(declaration), tools: readonly ToolDefinition[] = [], authorize: Authorize = () => true) {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-steer-terminal-'));
   const sessionId = randomUUID();
-  const build = (driver: ProviderProtocol) => createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol: driver, registeredTools: tools, authorize, resolveCredential: () => 'secret' });
+  const build = (driver: ProviderProtocol) => createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol: driver, registeredTools: tools, authorize, resolveCredential: () => 'secret' }) as AgentServer;
   let server = build(protocol);
   const session = server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
   t.after(async () => {

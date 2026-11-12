@@ -16,11 +16,12 @@ import { captureHistory, readContext } from '../src/session/history.js';
 import type { HistorySnapshot } from '../src/session/history.js';
 import { estimateInputTokens } from '../src/llm/protocol.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { Session } from '../src/session/session.js';
 
 type Source = { branchId: string | null; head: string | null; untilCommit: number; conversationKey: string; conversationId: string; range?: { from: number; to: number } };
 type Request = FrozenRequest & { historySource?: Source };
 type Server = ReturnType<typeof createAgentServer>;
-type Session = ReturnType<Server['createSession']>;
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const summary = HEADINGS.map(heading => `${heading}\n无记录`).join('\n');
 const text = (value: string): ModelResult => ({ text: value, stop: 'stop' });
@@ -56,8 +57,8 @@ function harness(t: TestContext, kind: 'interactive' | 'workflow' | 'loop', prot
         const callback = effect; effect = undefined; callback?.();
       }
       return true;
-    } });
-    servers.push(server); session = server.createSession({ channel: kind, sessionId, principal: PRINCIPAL });
+    } }) as AgentServer;
+    servers.push(server); session = server.createSession({ channel: kind, sessionId, principal: PRINCIPAL }) as Session;
     return { server, session };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });

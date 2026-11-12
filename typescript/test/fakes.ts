@@ -115,7 +115,7 @@ export function makeServer(dataDir: string, protocol: ProviderProtocol, assembly
     authorize: options.authorize ?? (() => true),
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 export type ScriptOptions = { answer?: (content: string) => string; holdFirst?: boolean; fail?: ModelError };
@@ -180,7 +180,7 @@ export function makeInteractiveServer(dataDir: string, protocol: ProviderProtoco
     authorize: assembly.authorize ?? (() => true),
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 export type ToolStep = { toolCalls?: ModelToolCall[]; text?: string };
@@ -235,5 +235,5 @@ export function makeToolsServer(dataDir: string, protocol: ProviderProtocol, ass
     authorize: assembly.authorize ?? (() => true),
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }

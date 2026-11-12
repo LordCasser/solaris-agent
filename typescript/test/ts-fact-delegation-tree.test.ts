@@ -15,13 +15,15 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 
-import { createAgentServer, defineTool, defineWorkflowChannel, ServiceError, WorkflowContext } from '../src/index.js';
+import { createAgentServer, defineTool, defineWorkflowChannel, ServiceError } from '../src/index.js';
+import type { WorkflowContext } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
 import type { WorkflowChannel, WorkflowChannelInput, WorkflowProgress } from '../src/definitions/workflowChannel.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
 import type { ModelEvent, ModelRequest, ModelToolCall, ProviderProtocol } from '../src/llm/types.js';
 import type { Access, Session } from '../src/session/session.js';
 import { PROVIDER, PRINCIPAL } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const END_SCHEMA = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const FETCH_SCHEMA = { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] };
@@ -142,7 +144,7 @@ function start(t: TestContext, protocol: ProviderProtocol, channel: WorkflowChan
     authorize,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   t.after(async () => {
     await server.close();
     rmSync(dataDir, { recursive: true, force: true });

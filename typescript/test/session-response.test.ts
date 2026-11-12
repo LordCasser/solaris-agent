@@ -17,6 +17,7 @@ import type { Access, Authorize, Session } from '../src/session/session.js';
 import type { ModelResult, ProviderProtocol } from '../src/llm/types.js';
 import type { ResponseView } from '../src/core/surface/response.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const error = (code: string, status = 503) => (value: unknown) => value instanceof ServiceError && value.code === code && value.status === status;
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
@@ -36,7 +37,7 @@ function workspace(t: TestContext, channel: Channel = gen(), protocol: ProviderP
   const sessionId = randomUUID(); const principal = { ...PRINCIPAL };
   const open = (nextChannel = channel, nextProtocol = protocol, nextTools = tools, modelId = 'text') => {
     const server = createAgentServer({ dataDir, channels: [nextChannel], registeredTools: nextTools, providers: [{ ...PROVIDER, models: [{ id: modelId, contextTokens: 6000, maxOutputTokens: 200 }] }],
-      protocol: nextProtocol, authorize, resolveCredential: () => 'secret' });
+      protocol: nextProtocol, authorize, resolveCredential: () => 'secret' }) as AgentServer;
     servers.push(server); return { server, session: server.createSession({ channel: nextChannel.name, sessionId, principal }) };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });

@@ -85,6 +85,7 @@ import { listInputs } from './inputList.js';
 import type { InputQuery, InputPage } from './inputList.js';
 import type { InputView } from '../core/surface/inputs.js';
 import type { UsageQuery, UsageView } from '../core/surface/usage.js';
+import type { SessionHandle } from './public.js';
 
 /** The action vocabulary every host authorization callback may see.
 
@@ -390,8 +391,13 @@ function captureToolSources(options: RestoreOptions): Record<string, readonly st
   return Object.fromEntries(sources);
 }
 
-/** Write coordination for one session: its inputs, its open work and its journal. */
-export class Session {
+/** Write coordination for one session: its inputs, its open work and its journal.
+
+    A host reaches a session through `SessionHandle` in [public.ts](public.ts);
+    everything below beyond that contract — the journal, the admitted-input and
+    submission registries, the commit paths and the execution state — is the
+    session's own coordination surface for the layers that drive it. */
+export class Session implements SessionHandle {
   readonly sessionId: string;
   readonly channel: Channel;
   readonly provider: Provider;
@@ -1584,7 +1590,7 @@ export class Session {
     if (this.delegation !== null) notify(this.delegation);
     const submission = this.submissions.get(record.requestId) as Submission;
     submission.finish(submissionView(stopped));
-    submission.cancel();
+    submission.abort();
     await submission.join(stopWaitMs(record.deadlineAt));
     this.recordStopUnknown(record.requestId);
     return submissionView(stopped);
@@ -2172,7 +2178,7 @@ export class Session {
       // the recoverable checkpoints stay exactly as committed.
       this.loop?.cancelTimer();
       this.delegation?.beginClose();
-      for (const submission of this.submissions.values()) submission.cancel();
+      for (const submission of this.submissions.values()) submission.abort();
       for (const [requestId, submission] of this.submissions) {
         await submission.join(stopWaitMs(this.deadlineOf(requestId)));
         if (!submission.published()) submission.finish({ status: 'failed', code: 'stop-unknown' });

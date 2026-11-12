@@ -145,7 +145,7 @@ function harness(t: TestContext, protocol: Script, limits?: { timeoutMs?: number
     const server = createAgentServer({
       dataDir: dir, channels: [channel], providers: [PROVIDER],
       authorize: access => decision(access), resolveCredential: () => 'secret', protocol: next,
-    });
+    }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }), protocol: next };
   };
@@ -200,7 +200,7 @@ function roundHarness(t: TestContext, protocol: Script, kind: 'workflow' | 'loop
     const server = createAgentServer({
       dataDir: dir, channels: [channel], providers: [PROVIDER], registeredTools: [fetch],
       authorize: () => true, resolveCredential: () => 'secret', protocol: next,
-    });
+    }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL }), protocol: next };
   };

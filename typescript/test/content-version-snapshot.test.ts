@@ -13,6 +13,7 @@ import {
 import type { Channel } from '../src/definitions/channel.js';
 import { Journal } from '../src/storage/journal.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 function workspace(t: TestContext) {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-content-version-'));
@@ -23,7 +24,7 @@ function workspace(t: TestContext) {
     const tool = defineTool({ name: 'probe', description: 'Probe', parameters: { type: 'object' }, sources,
       parse: trap('parse'), execute: trap('execute'), toModel: trap('toModel') });
     const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], registeredTools: [tool],
-      authorize: () => true, resolveCredential: trap('credential'), protocol: { stream: trap('protocol') } });
+      authorize: () => true, resolveCredential: trap('credential'), protocol: { stream: trap('protocol') } }) as AgentServer;
     servers.push(server);
     return server;
   };

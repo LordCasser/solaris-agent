@@ -26,6 +26,7 @@ import type { Change } from '../src/storage/journal.js';
 import { MAX_RECORD_BYTES } from '../src/storage/journal.js';
 import type { Access, Authorize, Session } from '../src/session/session.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 // This fixture declares its actual model window up front; existing budget thresholds are unchanged.
@@ -58,7 +59,7 @@ function workspace(t: TestContext, channel: Channel, protocol: ProviderProtocol,
   const servers: ReturnType<typeof createAgentServer>[] = []; const sessionId = randomUUID();
   const open = () => {
     const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], registeredTools: tools,
-      authorize, resolveCredential: () => 'secret', protocol }); servers.push(server);
+      authorize, resolveCredential: () => 'secret', protocol }) as AgentServer; servers.push(server);
     return { server, session: server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL }) };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });

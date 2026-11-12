@@ -189,7 +189,7 @@ function assemble(dataDir: string, protocol: ProviderProtocol, tools: readonly s
     authorize: (extra.authorize ?? (() => true)) as never,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 function callRecord(session: Session, name: string): Record<string, unknown> {
@@ -571,7 +571,7 @@ test('refresh follows added, changed and removed tools', async t => {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   const session = held.server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
   delete mcp.tools.farewell;
   const removed = await held.server.refreshMcpTools(source);
@@ -619,7 +619,7 @@ test('a failed refresh keeps the old face and the old connection', async t => {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new ScriptedProtocol([]),
-  });
+  }) as AgentServer;
   const before = [...held.server.registry.keys()].sort();
   const connection = source.connection;
   installTransport(t, brokenFactory());
@@ -662,7 +662,7 @@ test('refresh drains an in-flight call before closing the old connection', async
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   const session = held.server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
   const submission = session.submit('r1', 'q');
   await waitForMcpCall(mcp);
@@ -718,7 +718,7 @@ test('an idle refresh still swaps the face and closes the old connection', async
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new ScriptedProtocol([]),
-  });
+  }) as AgentServer;
   const diff = await held.server.refreshMcpTools(source);
   assert.deepEqual(diff, { added: [], removed: [] });
   assert.equal(held.server.registry.has('mcp_greet'), true);
@@ -745,7 +745,7 @@ test('refresh without the installed dependency fails closed', async t => {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new ScriptedProtocol([]),
-  });
+  }) as AgentServer;
   const original = mcpRuntime.requireMcp;
   mcpRuntime.requireMcp = () => {
     throw new ServiceError('unsupported-capability', 400, { capability: 'mcp' });
@@ -778,7 +778,7 @@ test('an unknown source, a non-source and a closed server are refused', async t 
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new ScriptedProtocol([]),
-  });
+  }) as AgentServer;
   const other = defineMcpTools({ command: ['other', 'server'] });
   await assert.rejects(held.server.refreshMcpTools(other), (error: unknown) => {
     assert.ok(error instanceof ServiceError);
@@ -801,7 +801,7 @@ test('an unknown source, a non-source and a closed server are refused', async t 
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new ScriptedProtocol([]),
-  });
+  }) as AgentServer;
   t.after(() => closed.close());
   await closed.close();
   await assert.rejects(closed.refreshMcpTools(source), (error: unknown) => {
@@ -834,7 +834,7 @@ test('a disconnect without refresh keeps the face and fails the call honestly', 
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   const greet = held.server.registry.get('mcp_greet');
   assert.ok(greet !== undefined);
   greet.execute = () => {
@@ -872,7 +872,7 @@ test('a driving turn keeps its frozen schema and the next turn sees the new one'
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   const session = held.server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
   const first = session.submit('r1', 'q');
   await waitForCall(session, 'mcp_greet');

@@ -14,6 +14,7 @@ import type { Session } from '../src/session/session.js';
 import type { Change } from '../src/storage/journal.js';
 import { clock, useClock } from '../src/util/time.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const provider = { ...PROVIDER, models: [{ id: 'text', contextTokens: 2_000_000, maxOutputTokens: 200_000 }] };
@@ -51,7 +52,7 @@ function harness(t: TestContext) {
   const delegation = { maxGeneration: 1, maxChildren: 1, targets: { probe: { model: 'prov/text', instructions: 'CHILD.', end: END } } };
   const server = createAgentServer({ dataDir, providers: [provider], protocol, resolveCredential: () => 'secret',
     channels: [defineInteractiveChannel({ name: 'flow', version: '1', model: 'prov/text', instructions: 'PARENT.', delegation })],
-    authorize: () => true }); servers.push(server);
+    authorize: () => true }) as AgentServer; servers.push(server);
   const session = server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
   t.after(async () => { try { for (const item of servers) await bounded(item.close()); } finally { rmSync(dataDir, { recursive: true, force: true }); } });
   return { session, counts, server };

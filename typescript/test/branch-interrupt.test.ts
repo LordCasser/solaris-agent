@@ -247,7 +247,7 @@ test('old ids require current cancel and read after cold branch switch, while ex
   const delegated = workspace(t, dataDir => createAgentServer({
     dataDir, channels: [channel], providers: [PROVIDER], protocol: delegatedProtocol,
     authorize: () => true, resolveCredential: () => 'secret',
-  })).session;
+  }) as AgentServer).session;
   t.after(() => release.resolve());
   const parent = await delegated.submit('parent', 'go');
   await bounded(Promise.all([childStarted.promise, mainStarted.promise]));
@@ -312,7 +312,7 @@ test('new input captures before cancel callbacks and keeps plain workflow, gener
   const flow = workspace(t, dataDir => createAgentServer({
     dataDir, channels: [workflow], providers: [PROVIDER], protocol: new FakeProtocol(),
     authorize: () => true, resolveCredential: () => 'secret',
-  }), 'flow').session;
+  }) as AgentServer, 'flow').session;
   assert.deepEqual(await bounded((await flow.interruptAndSend('flow-A', 'body')).wait()), { status: 'completed', output: 'flow-result' });
   await bounded(flow.whenIdle());
   const snapshot = flow.safePoints();
@@ -335,7 +335,7 @@ test('new input captures before cancel callbacks and keeps plain workflow, gener
   const loop = workspace(t, dataDir => createAgentServer({
     dataDir, channels: [loopChannel], providers: [PROVIDER], protocol: new FakeProtocol(),
     authorize: () => true, resolveCredential: () => 'secret',
-  }), 'tick').session;
+  }) as AgentServer, 'tick').session;
   for (const plain of [generation, loop]) {
     const before = readFileSync(plain.journal.path);
     for (const branchId of ['branch', '', null, 1]) {

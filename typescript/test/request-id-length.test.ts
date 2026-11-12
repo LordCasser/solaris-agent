@@ -14,6 +14,7 @@ import { checkedRecord } from '../src/records/checkpoint.js';
 import type { Session } from '../src/session/session.js';
 import { Journal, MAX_RECORD_BYTES } from '../src/storage/journal.js';
 import { FakeProtocol, makeInteractiveServer, makeServer, PRINCIPAL, PROVIDER, ScriptedProtocol, ScriptProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Row = { seq: number; changes: { id: string; value: Record<string, unknown> }[] };
 
@@ -79,7 +80,7 @@ test('all channel kinds admit 1/122/123/128 characters and reject 129 before new
   const protocol = new FakeProtocol();
   const declarations = channels();
   const server = createAgentServer({ dataDir: directory(t), channels: declarations, providers: [PROVIDER], protocol,
-    authorize: () => true, resolveCredential: () => 'secret' });
+    authorize: () => true, resolveCredential: () => 'secret' }) as AgentServer;
   t.after(() => server.close());
   for (const channel of declarations) {
     for (const length of [1, 122, 123, 128, 129]) {
@@ -112,7 +113,7 @@ test('cold 128-character ids check current read before parsing or dispatch throu
   const declarations = channels(() => { parsed += 1; });
   const build = (protocol: FakeProtocol) => createAgentServer({ dataDir, channels: declarations, providers: [PROVIDER], protocol,
     authorize: access => { if (access.action === 'read') { reads += 1; return decision; } return true; },
-    resolveCredential: () => 'secret' });
+    resolveCredential: () => 'secret' }) as AgentServer;
   let server = build(new FakeProtocol());
   t.after(() => server.close());
   const requestId = 'r'.repeat(128);
@@ -212,7 +213,7 @@ test('rewind continuation admits 128 and a fresh scoped investigation; 129 leave
   });
   const protocol = new ScriptedProtocol([{ toolCalls: [{ id: randomUUID(), name: 'end', arguments: '{"answer":"continued"}' }] }]);
   const build = (next: ScriptedProtocol) => createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol: next,
-    authorize: () => true, resolveCredential: () => 'secret' });
+    authorize: () => true, resolveCredential: () => 'secret' }) as AgentServer;
   let server = build(protocol);
   t.after(() => server.close());
   let session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });

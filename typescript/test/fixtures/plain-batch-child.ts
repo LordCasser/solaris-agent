@@ -68,7 +68,7 @@ export function plainServer(dataDir: string, tier: Tier, protocol: ProviderProto
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 const [dataDir, sessionId, tier] = process.argv.slice(2);

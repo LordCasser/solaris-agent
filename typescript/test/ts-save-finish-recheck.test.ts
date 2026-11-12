@@ -86,7 +86,7 @@ function opened(t: TestContext, dataDir: string, protocol: ProviderProtocol, aut
     authorize,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   t.after(() => server.close());
   const session = server.createSession({ channel: channel.name, sessionId: randomUUID(), principal: PRINCIPAL });
   return { server, session };

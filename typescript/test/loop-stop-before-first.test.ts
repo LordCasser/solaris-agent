@@ -113,7 +113,7 @@ function start(t: TestContext, initial?: WorkflowInitial): Harness {
       authorize: () => true,
       resolveCredential: () => 'secret',
       protocol: new ScriptedProtocol([]),
-    });
+    }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: 'tick', sessionId, principal: PRINCIPAL }) };
   };

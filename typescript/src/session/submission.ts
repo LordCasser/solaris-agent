@@ -1,5 +1,6 @@
 /** Public handle of one accepted submission. */
 import type { SubmissionResult } from '../core/surface/views.js';
+import type { SubmissionHandle } from './public.js';
 
 /** Race one settling promise against a timer; the timer never outlives the wait. */
 async function raceTimeout(settling: Promise<boolean>, timeoutMs: number): Promise<boolean> {
@@ -14,9 +15,11 @@ async function raceTimeout(settling: Promise<boolean>, timeoutMs: number): Promi
 
 /** Awaitable handle to one accepted business input.
 
-    The driving work is cooperatively cancelled through `signal`; a blocked
-    projection is the only one a later terminal may replace. */
-export class Submission {
+    The driving work is cooperatively aborted through `signal`; a blocked
+    projection is the only one a later terminal may replace. The host-facing
+    part of this handle is `SubmissionHandle` in [public.ts](public.ts): the
+    admission identity and `wait`. */
+export class Submission implements SubmissionHandle {
   readonly requestId: string;
   private readonly controller = new AbortController();
   private readonly waiters: (() => void)[] = [];
@@ -115,8 +118,13 @@ export class Submission {
     this.result = null;
   }
 
-  /** Request cooperative cancellation of the in-flight attempt. */
-  cancel(): void {
+  /** Abort the local attempt signal. Not a stop decision.
+
+      The persistent `stop` record and the input's terminal are committed by
+      `Session.cancel` before this runs; aborting alone ends nothing and is
+      never a host capability, so the only cancellation meaning a caller sees
+      is the session's. */
+  abort(): void {
     this.controller.abort();
   }
 

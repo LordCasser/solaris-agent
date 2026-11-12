@@ -15,6 +15,7 @@ import { captureHistory, readContext, readHistory } from '../src/session/history
 import type { HistorySnapshot } from '../src/session/history.js';
 import type { Session } from '../src/session/session.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const QUESTION = 'What was already established?';
@@ -89,7 +90,7 @@ for (const kind of ['interactive', 'workflow', 'loop'] as const) {
           }
           return true;
         },
-      });
+      }) as AgentServer;
       servers.push(server);
       return server.createSession({ channel: kind, sessionId, principal: PRINCIPAL });
     };

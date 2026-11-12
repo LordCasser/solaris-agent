@@ -120,7 +120,7 @@ function harness(t: TestContext, protocol: Script, kind: 'interactive' | 'workfl
   const server = createAgentServer({
     dataDir, channels: [channel], providers: [PROVIDER], registeredTools: [fetch],
     authorize: (() => true) as Authorize, resolveCredential: () => 'secret', protocol,
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: channel.name, sessionId: randomUUID(), principal: PRINCIPAL });
   return { session, protocol };
@@ -203,7 +203,7 @@ test('child overflow uses the same compaction', async t => {
   });
   const server = createAgentServer({
     dataDir, channels: [channel], providers: [PROVIDER], authorize: () => true, resolveCredential: () => 'secret', protocol,
-  });
+  }) as AgentServer;
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
   assert.deepEqual(await bounded((await session.submit('r1', 'go')).wait()), { status: 'completed', output: 'done' });

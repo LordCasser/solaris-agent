@@ -189,7 +189,7 @@ class Workspace {
       resolveCredential: () => 'secret',
       protocol,
       ...(tools.length === 0 ? {} : { registeredTools: tools }),
-    });
+    }) as AgentServer;
     this.servers.push(server);
     return server;
   }

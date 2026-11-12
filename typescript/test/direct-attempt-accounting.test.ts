@@ -10,9 +10,10 @@ import { createAgentServer, defineTool, defineWorkflowChannel } from '../src/ind
 import type { WorkflowContext } from '../src/index.js';
 import type { ModelEvent, ModelResult, ProviderProtocol } from '../src/llm/types.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { Session } from '../src/session/session.js';
 
 type Server = ReturnType<typeof createAgentServer>;
-type Session = ReturnType<Server['createSession']>;
 function workspace(t: TestContext, protocol: ProviderProtocol, advance: (progress: { saved: Record<string, unknown> }, ctx: WorkflowContext) => Promise<void>) {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-direct-accounting-'));
   const sessionId = randomUUID();
@@ -23,9 +24,9 @@ function workspace(t: TestContext, protocol: ProviderProtocol, advance: (progres
   });
   const servers: Server[] = [];
   const open = (next = protocol) => {
-    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], registeredTools: [work], authorize: () => true, resolveCredential: () => 'secret', protocol: next });
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], registeredTools: [work], authorize: () => true, resolveCredential: () => 'secret', protocol: next }) as AgentServer;
     servers.push(server);
-    return { server, session: server.createSession({ channel: 'direct', sessionId, principal: PRINCIPAL }) };
+    return { server, session: server.createSession({ channel: 'direct', sessionId, principal: PRINCIPAL }) as Session };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   return { ...open(), open, executions: () => executions };

@@ -13,6 +13,8 @@ import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/type
 import { clock, useClock } from '../src/util/time.js';
 import type { Clock } from '../src/util/time.js';
 import { PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { WorkflowInvocation } from '../src/core/execution/workflow/context.js';
 
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 type Advance = (_progress: unknown, ctx: WorkflowContext) => Promise<void>;
@@ -43,7 +45,7 @@ function start(t: TestContext, protocol: ProviderProtocol, advance: Advance, kin
     ...(options.readOutput === undefined ? {} : { readOutput: options.readOutput }),
   };
   const channel = kind === 'workflow' ? defineWorkflowChannel(input) : defineLoopChannel({ ...input, intervalMs: 3_600_000, limits: { timeoutMs: 60_000 } });
-  const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret', protocol });
+  const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret', protocol }) as AgentServer;
   t.after(async () => { protocol instanceof HeldProtocol && protocol.release(); await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   return server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
 }
@@ -80,7 +82,7 @@ for (const kind of ['workflow', 'loop'] as const) {
         for (const operation of ['save', 'finish'] as const) assert.throws(() => attempt(ctx, operation), code('invalid-workflow-call'));
         assert.equal(executes, beforeExecutes, 'initial in-flight gate runs before authorization');
         assert.equal(bytes(session), before);
-        assert.equal(ctx.changed, false);
+        assert.equal((ctx as WorkflowInvocation).changed, false);
         protocol.gates.get('K4')?.resolve();
         await second;
         before = bytes(session);
@@ -88,11 +90,11 @@ for (const kind of ['workflow', 'loop'] as const) {
         for (const operation of ['save', 'finish'] as const) assert.throws(() => attempt(ctx, operation), code('invalid-workflow-call'));
         assert.equal(executes, beforeExecutes);
         assert.equal(bytes(session), before);
-        assert.equal(ctx.changed, false);
+        assert.equal((ctx as WorkflowInvocation).changed, false);
       } finally { protocol.release(); }
       await Promise.all([first, second]);
       ctx.save({ phase: 1 });
-      assert.equal(ctx.changed, true);
+      assert.equal((ctx as WorkflowInvocation).changed, true);
       ctx.finish({ done: true });
     }, kind, { authorize: access => { if (access.action === 'execute') executes += 1; return true; } });
     assert.deepEqual(await bounded((await session.submit('r1', 'question')).wait()), { status: 'completed', output: { done: true } });
@@ -170,7 +172,7 @@ for (const kind of ['workflow', 'loop'] as const) {
           armed = false;
           assert.equal(triggered, true);
           assert.equal(executes - beforeExecutes, 1, 'final gate does not repeat execute authorization');
-          assert.equal(ctx.changed, false);
+          assert.equal((ctx as WorkflowInvocation).changed, false);
           assert.equal(bytes(session), afterNested, 'outer staging adds no checkpoint, success, schedule or timeline node');
           assert.deepEqual(checkpoint(session).saved, {});
           assert.equal(session.inputs.get('r1')?.status, 'accepted');
@@ -212,7 +214,7 @@ for (const kind of ['workflow', 'loop'] as const) {
         const schedule = session.loop?.view();
         const input = session.inputs.get('r1');
         assert.throws(() => attempt(ctx, operation, { large: 'x'.repeat(1_048_576) }), code('record-too-large'));
-        assert.equal(ctx.changed, false);
+        assert.equal((ctx as WorkflowInvocation).changed, false);
         assert.equal(bytes(session), before);
         assert.equal(session.journal.seq, seq);
         assert.equal(checkpoint(session), previous);
@@ -267,7 +269,7 @@ for (const stop of ['cancel', 'close', 'deadline'] as const) {
         assert.throws(() => attempt(ctx, operation), code(stop === 'deadline' ? 'deadline' : 'invalid-workflow-call'));
         armed = false;
         assert.equal(reached, true);
-        assert.equal(ctx.changed, false);
+        assert.equal((ctx as WorkflowInvocation).changed, false);
         assert.deepEqual(checkpoint(session).saved, {});
         assert.notEqual(session.inputs.get('r1')?.status, 'completed');
         protocol.release();

@@ -24,6 +24,7 @@ import type { Change } from '../src/storage/journal.js';
 import { MAX_RECORD_BYTES } from '../src/storage/journal.js';
 import { clock, useClock } from '../src/util/time.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const declaration = { name: 'chat', version: '1', model: 'prov/text', instructions: 'MAIN.' };
 const chat = () => defineInteractiveChannel(declaration);
@@ -58,7 +59,7 @@ function space(t: TestContext, protocol: ProviderProtocol, channel: Channel = ch
   const servers: ReturnType<typeof createAgentServer>[] = [];
   const open = (driver = protocol) => {
     const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], registeredTools: tools,
-      authorize: () => true, resolveCredential: () => 'secret', protocol: driver }); servers.push(server);
+      authorize: () => true, resolveCredential: () => 'secret', protocol: driver }) as AgentServer; servers.push(server);
     return { server, session: server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL }) };
   };
   t.after(async () => { try { for (const server of servers) await server.close(); } finally { rmSync(dataDir, { recursive: true, force: true }); } });

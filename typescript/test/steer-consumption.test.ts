@@ -13,6 +13,7 @@ import type { Authorize, Session } from '../src/session/session.js';
 import type { ModelToolCall, ProviderProtocol } from '../src/llm/types.js';
 import { clock, useClock } from '../src/util/time.js';
 import { FakeProtocol, PendingProtocol, PRINCIPAL, PROVIDER, ScriptedProtocol, ScriptProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Row = { seq: number; changes: { id: string; value: Record<string, unknown> }[] };
 const declaration = { name: 'chat', version: '1', model: 'prov/text', instructions: 'Answer.' };
@@ -47,7 +48,7 @@ function workspace(t: TestContext, protocol: ProviderProtocol, channel: Interact
   const sessionId = randomUUID();
   const build = (driver: ProviderProtocol) => createAgentServer({
     dataDir, channels: [channel], providers: [PROVIDER], protocol: driver, registeredTools: tools, authorize, resolveCredential: () => 'secret',
-  });
+  }) as AgentServer;
   let server = build(protocol);
   const session = server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
   t.after(async () => {

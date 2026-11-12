@@ -28,7 +28,7 @@ import type { AttemptRecord } from '../core/model/attempt.js';
 import { authorizeRequestRead, skillOutbound } from '../core/model/skillText.js';
 import type { FrozenRequest } from '../core/model/request.js';
 import type { CompactionContinuation } from '../core/execution/compaction.js';
-import { WorkflowContext } from '../core/execution/workflow/context.js';
+import { WorkflowInvocation } from '../core/execution/workflow/context.js';
 import type { CallRecord } from '../core/tool/records.js';
 import type { RoundChannel, WorkflowPort } from '../core/execution/workflow/port.js';
 import type { Investigation } from '../core/execution/workflow/investigation.js';
@@ -307,7 +307,7 @@ export class WorkflowSession implements WorkflowPort {
     // closed as `result-unknown` instead of blocking the join forever.
     const delegation = this.session.delegation;
     if (delegation !== null) resumeAfterRestart(delegation, carrier.conversation.turnId);
-    const context = new WorkflowContext(this);
+    const context = new WorkflowInvocation(this);
     try {
       await context.continueInvestigation(carrier, { requestRef: position.replacement, record: position.replacementRequest });
     } finally {

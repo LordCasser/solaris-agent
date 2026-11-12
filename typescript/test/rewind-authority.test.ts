@@ -12,6 +12,7 @@ import type { Access, Session } from '../src/session/session.js';
 import type { Submission } from '../src/session/submission.js';
 import type { RewindReceipt } from '../src/session/timeline.js';
 import { makeInteractiveServer, makeToolsServer, PendingProtocol, PRINCIPAL, PROVIDER, ScriptedProtocol, ScriptProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 async function bounded<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -181,7 +182,7 @@ test('workflow rewind reads only investigations adopted by the saved point, incl
       const resource = (access.tool.arguments as { resource: string }).resource;
       return rights.has(resource) ? rights.get(resource) : true;
     },
-  });
+  }) as AgentServer;
   t.after(() => bounded(server.close()));
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   await completed(session, 'A');

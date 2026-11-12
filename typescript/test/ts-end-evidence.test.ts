@@ -21,6 +21,7 @@ import type { WorkflowChannelInput } from '../src/definitions/workflowChannel.js
 import type { ModelToolCall, ProviderProtocol } from '../src/llm/types.js';
 import type { Access, Authorize, Session } from '../src/session/session.js';
 import { PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const END_ANSWER = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const END_REPORT = { type: 'object', properties: { report: { type: 'string' } }, required: ['report'] };
@@ -62,7 +63,7 @@ function startInteractive(t: TestContext, protocol: ProviderProtocol): Session {
 
 /** Start one server over the given channel, tools and protocol, and create its session. */
 function start(t: TestContext, dataDir: string, channel: Channel, tools: readonly ToolDefinition[], protocol: ProviderProtocol, authorize: Authorize): Session {
-  const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], registeredTools: tools, authorize, resolveCredential: () => 'secret', protocol });
+  const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], registeredTools: tools, authorize, resolveCredential: () => 'secret', protocol }) as AgentServer;
   t.after(async () => {
     await server.close();
     rmSync(dataDir, { recursive: true, force: true });

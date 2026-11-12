@@ -8,15 +8,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { HEADINGS, NOTE, summaryInput, summaryMaterial } from '../src/core/context/compaction.js';
-import type { CompactionRecord } from '../src/core/context/compaction.js';
+import type { CompactionRecord, Span } from '../src/core/context/compaction.js';
 import { createAgentServer, defineInteractiveChannel, defineTool, ServiceError } from '../src/index.js';
 import { estimateInputTokens } from '../src/llm/protocol.js';
 import type { ContentBlock, ModelRequest, ModelResult, ProviderProtocol } from '../src/llm/types.js';
 import type { FrozenRequest } from '../src/core/model/request.js';
 import { useClock } from '../src/util/time.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
-import type { Span } from '../src/core/context/compaction.js';
 import type { ConversationMessage } from '../src/core/conversation/conversation.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const BODY = '汉🙂"\\\nbody';
 function assistant(index = 2) {
@@ -115,7 +115,7 @@ test('real compaction freezes one-body wire and reads original producers on warm
     const server = createAgentServer({ dataDir, channels: [channel], registeredTools: [fetch], providers: [{ ...PROVIDER, models: [{ id: 'text', contextTokens: 6000, maxOutputTokens: 200 }] }],
       protocol: next, resolveCredential: () => 'secret', authorize: access => {
         if (reading && access.tool) { seen.push(structuredClone({ tool: access.tool, sources: access.sources })); return decision; } return true;
-      } });
+      } }) as AgentServer;
     servers.push(server); return { server, session: server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }) };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });

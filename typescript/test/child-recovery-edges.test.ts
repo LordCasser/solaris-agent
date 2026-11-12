@@ -341,7 +341,7 @@ class Workspace {
       resolveCredential: () => 'secret',
       protocol,
       registeredTools: [queryTool(), fetchTool()],
-    });
+    }) as AgentServer;
     this.servers.push(server);
     return server;
   }

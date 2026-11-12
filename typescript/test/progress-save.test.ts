@@ -14,6 +14,8 @@ import type { ProviderProtocol } from '../src/llm/types.js';
 import { useClock } from '../src/util/time.js';
 import type { Clock, Timer } from '../src/util/time.js';
 import { PendingProtocol, PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { WorkflowInvocation } from '../src/core/execution/workflow/context.js';
 
 type Kind = 'workflow' | 'loop';
 const execute = { configurations: {
@@ -43,7 +45,7 @@ function workspace(t: TestContext, kind: Kind, extra: Partial<WorkflowChannelInp
   const channel = kind === 'workflow' ? defineWorkflowChannel(input) : defineLoopChannel({ ...input, intervalMs: 1000, limits: { timeoutMs: 10000 } });
   const servers: ReturnType<typeof createAgentServer>[] = [];
   const open = () => {
-    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize, resolveCredential: () => 'secret' }); servers.push(server);
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize, resolveCredential: () => 'secret' }) as AgentServer; servers.push(server);
     return { server, session: server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }) };
   };
   t.after(async () => { for (const server of servers) await server.close(); useClock(previous); rmSync(dataDir, { recursive: true, force: true }); });
@@ -134,7 +136,7 @@ for (const kind of ['workflow', 'loop'] as const) {
       }, advance: async (_value, ctx) => {
         await Promise.resolve(); context = ctx;
         assert.throws(() => ctx.save('outer'), code('invalid-workflow-call'));
-        assert.deepEqual(snapshot(session), committed!); assert.equal(ctx.changed, true, 'only inner save marks changed');
+        assert.deepEqual(snapshot(session), committed!); assert.equal((ctx as WorkflowInvocation).changed, true, 'only inner save marks changed');
         assert.deepEqual(checkpoint(session).saved, { 1: 'inner' });
         assert.deepEqual(checkpoint(session).progress, { 1: 'inner' });
         checked = true; ctx.finish('done');
@@ -163,7 +165,7 @@ for (const kind of ['workflow', 'loop'] as const) {
       for (const next of ['undefined', 'nan', 'promise', 'thenable', 'exception', 'service', 'large']) {
         mode = next;
         assert.throws(() => ctx.save('discarded'), next === 'service' ? value => value === declared : code(next === 'large' ? 'record-too-large' : 'invalid-progress', next === 'large' ? 413 : 400));
-        assert.deepEqual(snapshot(session), before); assert.equal(ctx.changed, false);
+        assert.deepEqual(snapshot(session), before); assert.equal((ctx as WorkflowInvocation).changed, false);
       }
       mode = 'small'; ctx.save('kept');
       assert.deepEqual(checkpoint(session).saved, { 1: 'kept' }); assert.equal(checkpoint(session).progress, false);
@@ -185,7 +187,7 @@ test('pending direct request and attempt batches do not invalidate a save basis'
     await Promise.resolve(); context = ctx;
     const before = session.journal.seq; ctx.save('saved');
     assert.ok(session.journal.seq > before + 1, 'real request and pending attempt have separate batches');
-    assert.equal(ctx.changed, true); assert.deepEqual(checkpoint(session).saved, { 1: 'saved' });
+    assert.equal((ctx as WorkflowInvocation).changed, true); assert.deepEqual(checkpoint(session).saved, { 1: 'saved' });
     assert.deepEqual(checkpoint(session).progress, { 1: 'saved' });
     protocol.release(); await pending!; checked = true; ctx.finish('done');
   } }, protocol);
@@ -217,7 +219,7 @@ for (const action of ['finish', 'cancel', 'close', 'investigation', 'deadline'] 
     }, advance: async (_value, ctx) => {
       await Promise.resolve(); context = ctx;
       assert.throws(() => ctx.save('outer'), code(action === 'deadline' ? 'deadline' : 'invalid-workflow-call'));
-      assert.deepEqual(snapshot(session), committed!); assert.equal(ctx.changed, action === 'finish');
+      assert.deepEqual(snapshot(session), committed!); assert.equal((ctx as WorkflowInvocation).changed, action === 'finish');
       assert.deepEqual(checkpoint(session).saved, {}); assert.equal(checkpoint(session).progress, 'initial'); checked = true;
       if (action === 'investigation') { protocol.release(); await pending!.catch(() => undefined); ctx.finish('done'); }
     } }, investigationProtocol);

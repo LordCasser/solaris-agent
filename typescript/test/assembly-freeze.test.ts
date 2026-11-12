@@ -15,8 +15,8 @@ import {
   defineTool,
   defineWorkflowChannel,
   ServiceError,
-  WorkflowContext,
 } from '../src/index.js';
+import type { WorkflowContext } from '../src/index.js';
 import type { ModelTool } from '../src/llm/types.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 import { PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
@@ -180,7 +180,7 @@ test('assembly containers do not retarget the server', async (t) => {
   const server = createAgentServer({
     dataDir, channels, providers, authorize: () => true, resolveCredential: () => 'secret',
     protocol, registeredTools: registered,
-  });
+  }) as AgentServer;
   servers.push(server);
   channels.push(extra);
   providers.length = 0;
@@ -229,7 +229,7 @@ test('a workflow request keeps the adopted instructions', async (t) => {
   const server = createAgentServer({
     dataDir, channels: [channel], providers: [structuredClone(PROVIDER)],
     authorize: () => true, resolveCredential: () => 'secret', protocol, registeredTools: [fetch],
-  });
+  }) as AgentServer;
   servers.push(server);
   configurations.main.instructions = 'Replaced instruction.';
   answer.type = 'number';
@@ -265,7 +265,7 @@ test('an adopted channel object stays independent of later field writes', async 
     registeredTools: [defineTool({
       name: 'fetch', description: 'Fetch.', parameters: { type: 'object' }, execute: () => ({ data: 'D' }),
     })],
-  });
+  }) as AgentServer;
   servers.push(server);
   channel.limits.maxModelCalls = 1;
   const declaredTools = channel.execute.configurations.main.tools as string[];
@@ -303,7 +303,7 @@ test('an adopted tool definition stays independent of later parameter writes', a
   const server = createAgentServer({
     dataDir, channels: [channel], providers: [structuredClone(PROVIDER)],
     authorize: () => true, resolveCredential: () => 'secret', protocol, registeredTools: [tool],
-  });
+  }) as AgentServer;
   servers.push(server);
   const adopted = tool.parameters as { properties: { q: { type: string; enum: string[] } }; required: string[] };
   adopted.properties.q.enum.push('b');
@@ -335,7 +335,7 @@ test('the authorize callback stays live', async (t) => {
   const server = createAgentServer({
     dataDir, channels: [channel], providers: [structuredClone(PROVIDER)], authorize,
     resolveCredential: () => 'secret', protocol: new ScriptedProtocol([{ text: 'done' }]),
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: 'gen', sessionId: randomUUID(), principal: PRINCIPAL });
   assert.equal(session.view().channel, 'gen');

@@ -15,6 +15,7 @@ import { parseAttemptKey, uniqueAttemptForms } from '../src/records/attempt.js';
 import { checkedRecord } from '../src/records/checkpoint.js';
 import type { Session } from '../src/session/session.js';
 import { PendingProtocol, PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 
@@ -93,7 +94,7 @@ for (const kind of ['workflow', 'loop'] as const) {
       const build = (protocol: ProviderProtocol) => createAgentServer({
         dataDir, channels: [channel], providers: [PROVIDER], registeredTools: [fetch], protocol,
         authorize: () => true, resolveCredential: () => 'secret',
-      });
+      }) as AgentServer;
       let server = build(first);
       t.after(async () => { toolGate.resolve({ late: true }); pending.release(); await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
       let session = server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });

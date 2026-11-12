@@ -15,6 +15,7 @@ import { chatCompletions, estimateInputTokens } from '../src/llm/protocol.js';
 import type { ContentBlock, ModelPayload, ModelRequest, ModelResult, ProviderProtocol } from '../src/llm/types.js';
 import { captureHistory, readContext } from '../src/session/history.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const CONTENT = '汉🙂"\\\nanswer';
 function blocks(text = CONTENT): ContentBlock[] {
@@ -143,7 +144,7 @@ test('real Session freezes controlled original referenced history for a later tu
     const server = createAgentServer({ dataDir: directory, channels: [channel], registeredTools: [tool], providers: [{ ...PROVIDER, models: [model] }],
       protocol: next, resolveCredential: () => 'secret', authorize: access => {
         if (reading && access.tool) { seen.push(access.tool.name); return allowed; } return true;
-      } });
+      } }) as AgentServer;
     servers.push(server); return { server, session: server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }) };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(directory, { recursive: true, force: true }); });

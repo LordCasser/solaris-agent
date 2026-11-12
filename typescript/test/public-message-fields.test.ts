@@ -57,7 +57,7 @@ class MessageSpace {
     const server = createAgentServer({
       dataDir: this.dataDir, channels: [channel], providers: [PROVIDER], registeredTools: [echo()],
       authorize: () => true, resolveCredential: () => 'secret', protocol,
-    });
+    }) as AgentServer;
     this.server = server;
     return server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
   }

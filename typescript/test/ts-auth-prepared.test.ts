@@ -82,7 +82,7 @@ function start(t: TestContext, steps: readonly ToolStep[], tools: readonly ToolD
     authorize,
     resolveCredential: () => 'secret',
     protocol: new ScriptedProtocol(steps),
-  });
+  }) as AgentServer;
   servers.push(server);
   return { session: server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL }), dataDir };
 }

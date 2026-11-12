@@ -32,7 +32,7 @@ function workspace(t: TestContext, protocol: ProviderProtocol, authorize: (actio
     authorize: access => authorize(access.action),
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   t.after(async () => {
     if (server !== null) await server.close();
     rmSync(dataDir, { recursive: true, force: true });
@@ -55,7 +55,7 @@ function workspace(t: TestContext, protocol: ProviderProtocol, authorize: (actio
         authorize: access => authorize(access.action),
         resolveCredential: () => 'secret',
         protocol: nextProtocol,
-      });
+      }) as AgentServer;
       return server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
     },
   };

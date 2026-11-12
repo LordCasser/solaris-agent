@@ -223,7 +223,7 @@ class Workspace {
       resolveCredential: () => 'secret',
       protocol: options.protocol,
       ...(options.tools === undefined ? {} : { registeredTools: options.tools }),
-    });
+    }) as AgentServer;
     this.servers.push(server);
     return server.createSession({ channel: options.channel.name, sessionId: randomUUID(), principal: PRINCIPAL });
   }

@@ -49,7 +49,7 @@ function largeArgumentsServer(dataDir: string, protocol: ProviderProtocol, tools
     dataDir, channels: [channel],
     providers: [{ ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens: 262144 }] }],
     registeredTools: tools, authorize, resolveCredential: () => 'secret', protocol,
-  });
+  }) as AgentServer;
 }
 
 /** A blob of exactly `bytes` UTF-8 bytes; `wide` interleaves 3-byte characters. */

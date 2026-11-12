@@ -17,6 +17,7 @@ import { MAX_RECORD_BYTES } from '../src/storage/journal.js';
 import type { Change } from '../src/storage/journal.js';
 import { clock, useClock } from '../src/util/time.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Row = { seq: number; changes: Change[] };
 const mixed: ContentBlock[] = [{ type: 'reasoning', text: '想🙂' }, { type: 'text', text: '' },
@@ -45,7 +46,7 @@ function workspace(t: TestContext, advance: WorkflowChannelInput['advance'], pro
   const open = (next = protocol) => {
     const server = createAgentServer({ dataDir, channels: [channel], providers: [{ ...PROVIDER,
       models: [{ ...PROVIDER.models[0], contextTokens: 2_000_000, maxOutputTokens: 100_000 }] }], protocol: next,
-      authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret' });
+      authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret' }) as AgentServer;
     servers.push(server); return { server, session: server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }) };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });

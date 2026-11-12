@@ -46,7 +46,7 @@ class Workspace {
     const server = createAgentServer({
       dataDir: this.dataDir, channels: [channel], providers: [PROVIDER], registeredTools: options.tools ?? [],
       protocol, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret',
-    });
+    }) as AgentServer;
     this.servers.push(server);
     return { server, session: server.createSession({ channel: 'chat', sessionId: options.sessionId ?? randomUUID(), principal: PRINCIPAL }) };
   }

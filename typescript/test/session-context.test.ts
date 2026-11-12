@@ -11,15 +11,15 @@ import { createAgentServer, defineGenerationChannel, defineInteractiveChannel, d
 import type { ContextBudgetView } from '../src/index.js';
 import { contextBudgetView } from '../src/core/surface/context.js';
 import type { Channel } from '../src/definitions/channel.js';
-import type { Authorize } from '../src/session/session.js';
+import type { Authorize, Session } from '../src/session/session.js';
 import type { ModelEvent, ModelRequest, ModelResult, ProviderProtocol } from '../src/llm/types.js';
 import { HEADINGS } from '../src/core/context/compaction.js';
 import { useClock } from '../src/util/time.js';
 import type { Clock, Timer } from '../src/util/time.js';
 import { FakeProtocol, PendingProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Server = ReturnType<typeof createAgentServer>;
-type Session = ReturnType<Server['createSession']>;
 const error = (code: string, status = 503) => (value: unknown) => value instanceof ServiceError && value.code === code && value.status === status;
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const root = { model: 'prov/text', instructions: 'Root.', end: END };
@@ -38,8 +38,8 @@ function workspace(t: TestContext, channel: Channel = gen(), protocol: ProviderP
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-context-')); const servers: Server[] = []; const sessionId = randomUUID(); const principal = { ...PRINCIPAL };
   const open = (next = protocol, nextChannel = channel, window = 6000, nextTools = tools, modelId = 'text') => {
     const server = createAgentServer({ dataDir, channels: [nextChannel], registeredTools: nextTools,
-      providers: [{ ...PROVIDER, models: [{ id: modelId, contextTokens: window, maxOutputTokens: 200 }] }], authorize, resolveCredential: credential, protocol: next });
-    servers.push(server); return { server, session: server.createSession({ channel: nextChannel.name, sessionId, principal }) };
+      providers: [{ ...PROVIDER, models: [{ id: modelId, contextTokens: window, maxOutputTokens: 200 }] }], authorize, resolveCredential: credential, protocol: next }) as AgentServer;
+    servers.push(server); return { server, session: server.createSession({ channel: nextChannel.name, sessionId, principal }) as Session };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   return { ...open(), open, principal, bytes: (session: Session) => readFileSync(session.journal.path) };

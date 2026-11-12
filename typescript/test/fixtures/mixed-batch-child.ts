@@ -137,7 +137,7 @@ export function chatServer(dataDir: string, protocol: ProviderProtocol, kill = f
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 /** Whether one journal record is the durable admission of a wait. */

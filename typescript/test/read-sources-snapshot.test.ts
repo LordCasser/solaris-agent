@@ -15,6 +15,7 @@ import type { ToolDefinition } from '../src/definitions/tool.js';
 import { toolSources } from '../src/records/readSources.js';
 import { Journal } from '../src/storage/journal.js';
 import { FakeProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const RESERVED = ['end', 'read_artifact', 'conversation_create', 'conversation_observe', 'conversation_cancel', 'conversation_message'];
 const END = { type: 'object' };
@@ -35,7 +36,7 @@ function workspace(t: TestContext) {
   let credentialCalls = 0;
   const open = (channel: Channel, registeredTools: readonly ToolDefinition[]) => {
     const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], registeredTools,
-      authorize: () => true, resolveCredential: () => { credentialCalls += 1; return 'secret'; }, protocol });
+      authorize: () => true, resolveCredential: () => { credentialCalls += 1; return 'secret'; }, protocol }) as AgentServer;
     servers.push(server);
     return server;
   };

@@ -11,15 +11,15 @@ import { createAgentServer, defineInteractiveChannel, defineGenerationChannel, d
 import type { ToolValueQuery, ToolValuePage, ToolFact, ToolFactsQuery } from '../src/index.js';
 import type { Channel } from '../src/definitions/channel.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
-import type { Authorize } from '../src/session/session.js';
+import type { Authorize, Session } from '../src/session/session.js';
 import type { ModelEvent, ProviderProtocol } from '../src/llm/types.js';
 import { artifactsDirOf, digestOf } from '../src/core/tool/evidence.js';
 import { useClock } from '../src/util/time.js';
 import type { Clock, Timer } from '../src/util/time.js';
 import { FakeProtocol, ScriptedProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Server = ReturnType<typeof createAgentServer>;
-type Session = ReturnType<Server['createSession']>;
 const PARAMETERS = { type: 'object', properties: { value: { type: 'string' } } };
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const root = { model: 'prov/text', instructions: 'Root.', end: END };
@@ -42,9 +42,9 @@ function workspace(t: TestContext, channel: Channel, protocol: ProviderProtocol,
   const open = (nextProtocol = protocol, nextChannel = channel, nextTools = tools) => {
     const server = createAgentServer({ dataDir, channels: [nextChannel], registeredTools: nextTools,
       providers: [{ ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens: 262144, maxOutputTokens: 200 }] }],
-      authorize, protocol: nextProtocol, resolveCredential: credential });
+      authorize, protocol: nextProtocol, resolveCredential: credential }) as AgentServer;
     servers.push(server);
-    return { server, session: server.createSession({ channel: nextChannel.name, sessionId, principal }) };
+    return { server, session: server.createSession({ channel: nextChannel.name, sessionId, principal }) as Session };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   return { ...open(), open, principal, bytes: (session: Session) => readFileSync(session.journal.path) };

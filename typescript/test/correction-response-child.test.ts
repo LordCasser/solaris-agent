@@ -17,6 +17,8 @@ import type { Session } from '../src/session/session.js';
 import type { Change } from '../src/storage/journal.js';
 import { MAX_RECORD_BYTES } from '../src/storage/journal.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { WorkflowInvocation } from '../src/core/execution/workflow/context.js';
 
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const provider = { ...PROVIDER, models: [{ id: 'text', contextTokens: 2_000_000, maxOutputTokens: 200_000 }] };
@@ -66,11 +68,11 @@ function workspace(t: TestContext, kind: 'interactive' | 'workflow', childProtoc
       advance: async (_p, ctx) => { context = ctx; ctx.finish(await ctx.investigate('k', 'probe', 'go')); } });
   const open = (driver = protocol) => {
     const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], protocol: driver,
-      authorize: access => { if (access.model) reads.push(access.model); return true; }, resolveCredential: () => 'secret' }); servers.push(server);
+      authorize: access => { if (access.model) reads.push(access.model); return true; }, resolveCredential: () => 'secret' }) as AgentServer; servers.push(server);
     return { server, session: server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }) };
   };
   t.after(async () => { try { for (const server of servers) await bounded(server.close()); } finally { rmSync(dataDir, { recursive: true, force: true }); } });
-  return { ...open(), open, sent, reads, revoke: () => { assert.ok(context); context.close(); } };
+  return { ...open(), open, sent, reads, revoke: () => { assert.ok(context); (context as WorkflowInvocation).close(); } };
 }
 async function complete(h: ReturnType<typeof workspace>, kind: 'interactive' | 'workflow') {
   assert.deepEqual(await bounded((await h.session.submit('r1', 'go')).wait()), { status: 'completed', output: kind === 'interactive' ? 'parent done' : { answer: 'done' } });

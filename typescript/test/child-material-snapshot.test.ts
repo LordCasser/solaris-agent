@@ -16,6 +16,8 @@ import { captureHistory, readContext } from '../src/session/history.js';
 import type { HistorySnapshot } from '../src/session/history.js';
 import type { Session } from '../src/session/session.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { WorkflowInvocation } from '../src/core/execution/workflow/context.js';
 
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const BODY = 'Child original reasoning and text. '.repeat(400);
@@ -65,12 +67,12 @@ function harness(t: TestContext, kind: 'interactive' | 'workflow' | 'loop', inte
         if (!reentered && child !== undefined && child.isDriving) {
           reentered = true;
           if (interrupt === 'stop') stop = session.cancel();
-          else if (interrupt === 'revoke') context.close();
+          else if (interrupt === 'revoke') (context as WorkflowInvocation).close();
           else session.appendBusiness([{ id: 'private:child-reentry', value: { marker: true } }]);
         }
       }
       return true;
-    } });
+    } }) as AgentServer;
     servers.push(server);
     session = server.createSession({ channel: kind, sessionId, principal: PRINCIPAL });
     return session;

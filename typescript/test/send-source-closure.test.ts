@@ -237,7 +237,7 @@ class Workspace {
       resolveCredential: () => 'secret',
       protocol,
       registeredTools: tools,
-    });
+    }) as AgentServer;
     this.servers.push(server);
     const session = server.createSession({ channel: CHANNEL, sessionId: crypto.randomUUID(), principal: PRINCIPAL });
     return { server, session };

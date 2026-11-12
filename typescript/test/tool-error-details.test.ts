@@ -133,7 +133,7 @@ function openDelegation(t: TestContext, protocol: ProviderProtocol, delegation: 
     authorize,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   servers.push(server);
   t.after(async () => {
     for (const item of servers) await item.close();
@@ -329,7 +329,7 @@ test('a parallel argument failure keeps the same details', async t => {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
   assert.equal((await (await session.submit('r1', 'q')).wait()).status, 'completed');

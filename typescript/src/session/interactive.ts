@@ -442,7 +442,7 @@ export class InteractiveSession {
   private async settleStop(turn: TurnRecord): Promise<void> {
     const submission = this.session.submissions.get(turn.requestId);
     if (submission !== undefined) {
-      submission.cancel();
+      submission.abort();
       await submission.join(stopWaitMs(this.inputs.get(turn.requestId)?.deadlineAt));
       this.session.recordStopUnknown(turn.requestId);
     }

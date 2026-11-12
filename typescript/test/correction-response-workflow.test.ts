@@ -20,6 +20,7 @@ import type { Change } from '../src/storage/journal.js';
 import { MAX_RECORD_BYTES } from '../src/storage/journal.js';
 import type { Session } from '../src/session/session.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 // This new fixture declares enough actual wire budget for the large body.
@@ -60,7 +61,7 @@ function workspace(t: TestContext, kind: 'workflow' | 'loop', protocol: Provider
   const open = () => {
     const server = createAgentServer({ dataDir, channels: [channel(kind)], providers: [provider],
       authorize: access => { if (access.model) { reads.push(access.model); return modelRead; } return true; },
-      resolveCredential: () => 'secret', protocol }); servers.push(server);
+      resolveCredential: () => 'secret', protocol }) as AgentServer; servers.push(server);
     return { server, session: server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }) };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });

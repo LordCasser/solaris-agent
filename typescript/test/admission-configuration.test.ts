@@ -108,7 +108,7 @@ function makeServer(dataDir: string, protocol: ProviderProtocol, channels: reado
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 function create(server: AgentServer): Session {
@@ -239,7 +239,7 @@ test('a later round of the same input keeps its admitted selection', async t => 
     dataDir, channels: [chatChannel({ configuration: declaredConfiguration() })], providers: [RICH],
     registeredTools: [configuring, tool('search')], authorize: () => true,
     resolveCredential: () => 'secret', protocol,
-  });
+  }) as AgentServer;
   t.after(async () => server.close());
   session = create(server);
   branchId = session.configuration().branchId!;
@@ -439,7 +439,7 @@ test('an unselected ordinary tool cannot execute even if the model calls it', as
     dataDir, channels: [chatChannel({ configuration: declaredConfiguration() })], providers: [RICH],
     registeredTools: [tool('read'), search], authorize: () => true,
     resolveCredential: () => 'secret', protocol,
-  });
+  }) as AgentServer;
   t.after(async () => server.close());
   const session = create(server);
   session.configure(selection(), { branchId: session.configuration().branchId });

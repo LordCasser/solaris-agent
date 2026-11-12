@@ -125,7 +125,7 @@ function assemble(t: TestContext, channel: Channel, protocol: ProviderProtocol, 
       authorize: () => true,
       resolveCredential: () => 'secret',
       protocol,
-    });
+    }) as AgentServer;
   } catch (error) {
     rmSync(dataDir, { recursive: true, force: true });
     throw error;

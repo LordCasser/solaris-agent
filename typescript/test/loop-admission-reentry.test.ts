@@ -11,6 +11,7 @@ import type { Session } from '../src/session/session.js';
 import type { Submission } from '../src/session/submission.js';
 import { useClock } from '../src/util/time.js';
 import { PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 function snapshot(session: Session) {
   return {
@@ -66,7 +67,7 @@ function setup(t: TestContext, sameId: boolean, readDecision: boolean | null | u
       return readDecision;
     },
     resolveCredential: () => 'secret',
-  });
+  }) as AgentServer;
   session = server.createSession({ channel: 'tick', sessionId: randomUUID(), principal: PRINCIPAL });
   t.after(async () => {
     await server.close();

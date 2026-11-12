@@ -20,6 +20,7 @@ import { createAgentServer, defineInteractiveChannel, ServiceError } from '../sr
 import type { WatchEvent } from '../src/index.js';
 import type { Authorize, Session } from '../src/session/session.js';
 import { FakeProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const chat = () => defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.' });
 
@@ -52,7 +53,7 @@ function space(t: TestContext, authorize: Authorize = () => true): Session {
     authorize,
     resolveCredential: () => 'secret',
     protocol: new FakeProtocol(),
-  });
+  }) as AgentServer;
   t.after(async () => {
     await bounded(server.close());
     rmSync(dataDir, { recursive: true, force: true });

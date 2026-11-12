@@ -18,8 +18,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   createAgentServer, defineGenerationChannel, defineInteractiveChannel, defineWorkflowChannel, ModelError, ServiceError,
 } from '../src/index.js';
-import type { WatchEvent, WatchInputEvent, WatchStream, WorkflowContext } from '../src/index.js';
-import type { WatchInputStream } from '../src/index.js';
+import type { WatchEvent, WatchInputEvent, WatchStream, WorkflowContext, WatchInputStream } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
 import { AttemptObservation } from '../src/core/model/observation.js';
 import type { DeltaBody } from '../src/core/model/observation.js';
@@ -30,6 +29,7 @@ import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/type
 import { isJsonObject } from '../src/util/json.js';
 import type { Access, Authorize, Session } from '../src/session/session.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Server = ReturnType<typeof createAgentServer>;
 type AnyWatchEvent = WatchEvent | WatchInputEvent;
@@ -175,7 +175,7 @@ function space(t: TestContext, channel: Channel, protocol: ProviderProtocol, opt
       authorize: options.authorize ?? (() => true),
       resolveCredential: () => 'secret',
       protocol: next,
-    });
+    }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: channel.name, sessionId, principal }) };
   };

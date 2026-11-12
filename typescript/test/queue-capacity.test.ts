@@ -12,6 +12,7 @@ import type { Authorize, Session } from '../src/session/session.js';
 import type { Submission } from '../src/session/submission.js';
 import { clock, useClock } from '../src/util/time.js';
 import { lastContent, PendingProtocol, PRINCIPAL, PROVIDER, ScriptProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type QueueLimits = { maxQueuedInputs?: number; timeoutMs?: number };
 type Line = { changes: { id: string; value: Record<string, unknown> }[] };
@@ -47,7 +48,7 @@ function workspace(t: TestContext, protocol: ProviderProtocol, limits: QueueLimi
   const build = (driver: ProviderProtocol) => createAgentServer({
     dataDir, channels: [defineInteractiveChannel({ ...declaration, limits })], providers: [PROVIDER],
     protocol: driver, authorize, resolveCredential: () => 'secret',
-  });
+  }) as AgentServer;
   let server = build(protocol);
   const session = server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
   t.after(async () => {

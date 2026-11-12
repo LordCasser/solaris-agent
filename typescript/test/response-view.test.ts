@@ -11,6 +11,7 @@ import type { ModelResult, ProviderProtocol } from '../src/llm/types.js';
 import { responseView } from '../src/core/surface/response.js';
 import { HEADINGS } from '../src/core/context/compaction.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const ordered = [{ type: 'reasoning' as const, text: '' }, { type: 'text' as const, text: '' }, { type: 'text' as const, text: '雪🙂' }, { type: 'text' as const, text: 'e\u0301' }];
 const result: ModelResult = { text: '雪🙂e\u0301', blocks: ordered, stop: 'stop' };
@@ -20,7 +21,7 @@ function object(value: unknown): Record<string, unknown> { assert.ok(typeof valu
 function workspace(t: TestContext, channel: Channel, protocol: ProviderProtocol, window = 8192) {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-response-view-')); let auth = 0; let samples = 0;
   const server = createAgentServer({ dataDir, channels: [channel], providers: [{ ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens: window }] }],
-    authorize: () => { auth++; return true; }, resolveCredential: () => 'secret', protocol: { async *stream(request, signal) { samples++; yield* protocol.stream(request, signal); } } });
+    authorize: () => { auth++; return true; }, resolveCredential: () => 'secret', protocol: { async *stream(request, signal) { samples++; yield* protocol.stream(request, signal); } } }) as AgentServer;
   const session = server.createSession({ channel: channel.name, sessionId: randomUUID(), principal: PRINCIPAL });
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   return { session, counts: () => [auth, samples] };

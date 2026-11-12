@@ -31,6 +31,7 @@ import type { ModelEvent, ModelResult, ProviderProtocol, Usage, UsageField } fro
 import type { Session } from '../src/session/session.js';
 import { Journal } from '../src/storage/journal.js';
 import { makeInteractiveServer, PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const NOW = '2026-01-01T00:00:00+00:00';
 const LATER = '2026-01-01T00:00:01+00:00';
@@ -448,7 +449,7 @@ test('a workflow investigation failure commits the usage it reported', async t =
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new StreamThenDie(),
-  });
+  }) as AgentServer;
   t.after(async () => {
     await server.close();
     rmSync(dataDir, { recursive: true, force: true });

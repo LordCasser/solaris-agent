@@ -139,7 +139,7 @@ test('live cancellation requires its branch and frozen exact turns replay only t
   const delegated = workspace(t, dataDir => createAgentServer({
     dataDir, channels: [channel], providers: [PROVIDER], protocol: delegatedProtocol,
     authorize: () => true, resolveCredential: () => 'secret',
-  })).session;
+  }) as AgentServer).session;
   t.after(() => release.resolve());
   const parent = await delegated.submit('parent', 'go');
   await bounded(Promise.all([childStarted.promise, mainStarted.promise]));
@@ -215,7 +215,7 @@ test('workflow cancellation selects its own branch input while generation and lo
   const space = workspace(t, dataDir => createAgentServer({
     dataDir, channels: [workflow], providers: [PROVIDER], protocol: new FakeProtocol(),
     authorize: () => true, resolveCredential: () => 'secret',
-  }), 'flow');
+  }) as AgentServer, 'flow');
   t.after(() => release.resolve());
   const session = space.session;
   const original = await session.submit('A', 'body');
@@ -255,7 +255,7 @@ test('workflow cancellation selects its own branch input while generation and lo
   const ticking = workspace(t, dataDir => createAgentServer({
     dataDir, channels: [loop], providers: [PROVIDER], protocol: new FakeProtocol(),
     authorize: () => true, resolveCredential: () => 'secret',
-  }), 'tick').session;
+  }) as AgentServer, 'tick').session;
   assert.deepEqual(await bounded((await ticking.submit('round', 'body')).wait()), { status: 'completed', output: 'round-result' });
   await bounded(ticking.whenIdle());
   for (const plain of [generation, ticking]) {

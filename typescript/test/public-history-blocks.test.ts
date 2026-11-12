@@ -43,7 +43,7 @@ class HistorySpace {
           yield { type: 'result', ...next };
         },
       },
-    });
+    }) as AgentServer;
     this.server = server;
     return server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
   }

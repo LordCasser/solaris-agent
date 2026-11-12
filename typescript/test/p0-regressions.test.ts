@@ -61,7 +61,7 @@ function makeTwoChannelServer(dataDir: string): AgentServer {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new FakeProtocol(),
-  });
+  }) as AgentServer;
 }
 
 // The lock is one open SQLite BEGIN EXCLUSIVE transaction: the OS releases it

@@ -172,7 +172,7 @@ function start(t: TestContext, protocol?: ScriptProtocol, authorize?: Authorize)
     authorize: authorize ?? (() => true),
     resolveCredential: () => 'secret',
     protocol: protocol ?? new FakeProtocol(),
-  });
+  }) as AgentServer;
   servers.push(server);
   return { server, dataDir };
 }

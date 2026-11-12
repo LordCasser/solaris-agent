@@ -13,6 +13,7 @@ import type { Submission } from '../src/session/submission.js';
 import type { Clock, Timer } from '../src/util/time.js';
 import { useClock } from '../src/util/time.js';
 import { PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Kind = 'workflow' | 'loop';
 const execute = { configurations: {
@@ -49,7 +50,7 @@ function workspace(t: TestContext, kind: Kind, extra: Partial<WorkflowChannelInp
   const sessionId = randomUUID();
   const servers: ReturnType<typeof createAgentServer>[] = [];
   const open = () => {
-    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize, resolveCredential: () => 'secret' });
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize, resolveCredential: () => 'secret' }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }) };
   };

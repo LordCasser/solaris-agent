@@ -139,7 +139,7 @@ function makeServer(dataDir: string, protocol: ProviderProtocol, state: Decision
     authorize: authorizeOf(state),
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 function pathOf(dataDir: string, sessionId: string, channel = 'chat'): string {

@@ -17,6 +17,7 @@ import type { Clock } from '../src/util/time.js';
 import type { InvestigationConversation } from '../src/core/execution/workflow/investigation.js';
 import type { FrozenRequest } from '../src/core/model/request.js';
 import type { CallRecord } from '../src/core/tool/records.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 type Advance = (_progress: unknown, ctx: WorkflowContext) => Promise<void>;
@@ -31,7 +32,7 @@ function channel(advance: Advance, kind: 'workflow' | 'loop' = 'workflow') {
 
 function start(t: TestContext, protocol: ProviderProtocol, advance: Advance, kind: 'workflow' | 'loop' = 'workflow', authorize: Authorize = () => true): Session {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-investigations-'));
-  const server = createAgentServer({ dataDir, channels: [channel(advance, kind)], providers: [PROVIDER], authorize, resolveCredential: () => 'secret', protocol });
+  const server = createAgentServer({ dataDir, channels: [channel(advance, kind)], providers: [PROVIDER], authorize, resolveCredential: () => 'secret', protocol }) as AgentServer;
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   return server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
 }

@@ -34,6 +34,7 @@ import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/type
 import type { Submission } from '../src/session/submission.js';
 import { clock, useClock } from '../src/util/time.js';
 import { FakeProtocol, PendingProtocol, PROVIDER, PRINCIPAL, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Decision = boolean | null;
 const ACTIONS = ['create', 'submit', 'read', 'execute', 'cancel', 'rewind'];
@@ -125,8 +126,8 @@ function open(t: TestContext, dataDir: string, assembly: Assembly): { server: Re
     ...(assembly.tools === undefined ? {} : { registeredTools: assembly.tools }),
     authorize: assembly.authorize,
     resolveCredential: assembly.resolveCredential ?? (() => 'secret'),
-  });
-  const session = server.createSession({ channel: assembly.channel.name, sessionId: assembly.sessionId ?? randomUUID(), principal: PRINCIPAL });
+  }) as AgentServer;
+  const session = server.createSession({ channel: assembly.channel.name, sessionId: assembly.sessionId ?? randomUUID(), principal: PRINCIPAL }) as Session;
   return { server, session, path: session.journal.path };
 }
 
@@ -519,8 +520,8 @@ function openPrefix(t: TestContext, sessionId: string, prefix: string, protocol:
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   mkdirSync(join(dataDir, 'chat'), { recursive: true });
   writeFileSync(join(dataDir, 'chat', `${sessionId}.jsonl`), prefix, 'utf8');
-  const server = createAgentServer({ dataDir, channels: [chatChannel()], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' });
-  return { server, session: server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }) };
+  const server = createAgentServer({ dataDir, channels: [chatChannel()], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' }) as AgentServer;
+  return { server, session: server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }) as Session };
 }
 
 function noTurn(session: Session, requestId: string): boolean {
@@ -532,10 +533,10 @@ test('denied recover keeps a cold steer queued; the allowed recover completes it
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const host = witness();
   const sessionId = randomUUID();
-  const build = (protocol: ProviderProtocol): ReturnType<typeof createAgentServer> => createAgentServer({ dataDir, channels: [chatChannel()], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' });
+  const build = (protocol: ProviderProtocol): ReturnType<typeof createAgentServer> => createAgentServer({ dataDir, channels: [chatChannel()], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' }) as AgentServer;
   const parked = new PendingProtocol();
   const first = build(parked);
-  const live = first.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+  const live = first.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }) as Session;
   await live.submit('owner', 'question');
   await bounded(parked.started.promise);
   await live.submit('steer', 'direction', { mode: 'steer' });
@@ -543,7 +544,7 @@ test('denied recover keeps a cold steer queued; the allowed recover completes it
   // Cold open under a denied execute: nothing drives on its own.
   const cold = new PendingProtocol();
   const server = build(cold);
-  const session = server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+  const session = server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }) as Session;
   assert.equal(cold.calls, 0);
   host.actions.length = 0;
   host.decisions.set('execute', false);
@@ -581,18 +582,18 @@ test('an expired interrupted turn settles its deadline under a denied recover', 
   try {
     const host = witness();
     const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Chat.', limits: { timeoutMs: 60_000 } });
-    const build = (protocol: ProviderProtocol): ReturnType<typeof createAgentServer> => createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' });
+    const build = (protocol: ProviderProtocol): ReturnType<typeof createAgentServer> => createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' }) as AgentServer;
     const parked = new PendingProtocol();
     const first = build(parked);
     const sessionId = randomUUID();
-    const live = first.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+    const live = first.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }) as Session;
     await live.submit('owner', 'question');
     await bounded(parked.started.promise);
     instant = base + 61_000;
     await bounded(first.close());
     const cold = new PendingProtocol();
     const server = build(cold);
-    const session = server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+    const session = server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }) as Session;
     host.actions.length = 0;
     host.decisions.set('execute', false);
     try {
@@ -626,14 +627,14 @@ test('an expired interrupted round settles its deadline under a denied recover; 
       advance: async (_progress: WorkflowProgress, ctx: WorkflowContext) => { ctx.finish(await ctx.investigate('k', 'probe', 'material')); },
       execute: { configurations: { probe: { model: 'prov/text', instructions: 'Investigate.', end } } },
     });
-    const build = (protocol: ProviderProtocol): ReturnType<typeof createAgentServer> => createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' });
+    const build = (protocol: ProviderProtocol): ReturnType<typeof createAgentServer> => createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' }) as AgentServer;
     const reopen = (sessionId: string, protocol: ProviderProtocol): { server: ReturnType<typeof createAgentServer>; session: Session } => {
       const server = build(protocol);
-      return { server, session: server.createSession({ channel: 'tick', sessionId, principal: PRINCIPAL }) };
+      return { server, session: server.createSession({ channel: 'tick', sessionId, principal: PRINCIPAL }) as Session };
     };
     const crashMidRound = async (sessionId: string, protocol: PendingProtocol): Promise<void> => {
       const live = build(protocol);
-      const session = live.createSession({ channel: 'tick', sessionId, principal: PRINCIPAL });
+      const session = live.createSession({ channel: 'tick', sessionId, principal: PRINCIPAL }) as Session;
       await session.submit('r1', 'daily');
       await bounded(protocol.started.promise);
       await bounded(live.close());
@@ -757,11 +758,11 @@ test('a denied recover settles the interrupted round without arming its timer; t
   try {
     const host = witness();
     const channel = recoverLoopChannel();
-    const build = (protocol: ProviderProtocol): ReturnType<typeof createAgentServer> => createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' });
+    const build = (protocol: ProviderProtocol): ReturnType<typeof createAgentServer> => createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' }) as AgentServer;
     const parked = new PendingProtocol();
     const first = build(parked);
     const sessionId = randomUUID();
-    const live = first.createSession({ channel: 'tick', sessionId, principal: PRINCIPAL });
+    const live = first.createSession({ channel: 'tick', sessionId, principal: PRINCIPAL }) as Session;
     await live.submit('r1', 'daily');
     await bounded(parked.started.promise);
     await bounded(first.close());
@@ -769,7 +770,7 @@ test('a denied recover settles the interrupted round without arming its timer; t
     tick.at('2026-11-05T12:01:01.000Z');
     const scripted = new ScriptedProtocol([{ toolCalls: [{ id: 'end-1', name: 'end', arguments: '{"answer":"done"}' }] }]);
     const server = build(scripted);
-    const session = server.createSession({ channel: 'tick', sessionId, principal: PRINCIPAL });
+    const session = server.createSession({ channel: 'tick', sessionId, principal: PRINCIPAL }) as Session;
     host.actions.length = 0;
     host.decisions.set('execute', false);
     try {
@@ -826,8 +827,8 @@ test('a plain cancel keeps the next point armed without any recover', async t =>
     const host = witness();
     const channel = recoverLoopChannel();
     const protocol = new PendingProtocol();
-    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' });
-    const session = server.createSession({ channel: 'tick', sessionId: randomUUID(), principal: PRINCIPAL });
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: authorizeOf(host), resolveCredential: () => 'secret' }) as AgentServer;
+    const session = server.createSession({ channel: 'tick', sessionId: randomUUID(), principal: PRINCIPAL }) as Session;
     const round = await session.submit('r1', 'daily');
     await bounded(protocol.started.promise);
     // 对照:普通 current-turn 取消走同一条终态链,收尾后照常自动装表。

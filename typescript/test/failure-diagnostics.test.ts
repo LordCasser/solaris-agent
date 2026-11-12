@@ -130,7 +130,7 @@ function workflowServer(space: Space, protocol: ProviderProtocol): AgentServer {
   return space.track(createAgentServer({
     dataDir: space.dataDir, channels: [channel], providers: [PROVIDER],
     authorize: () => true, resolveCredential: () => 'secret', protocol,
-  }));
+  }) as AgentServer);
 }
 
 function interactiveSession(server: AgentServer): Session {

@@ -9,6 +9,7 @@ import { createAgentServer, defineInteractiveChannel, defineLoopChannel, Service
 import { captureHistory, readContext } from '../src/session/history.js';
 import { isJsonObject } from '../src/util/json.js';
 import { PRINCIPAL, PROVIDER, ScriptProtocol, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 test('captured identity and messages survive authorization append/rewind, prefix selection and caller mutation', async t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-context-basis-'));
@@ -25,7 +26,7 @@ test('captured identity and messages survive authorization append/rewind, prefix
       }
       return true;
     },
-  });
+  }) as AgentServer;
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
   for (const content of ['A1', 'A2']) {
@@ -87,7 +88,7 @@ test('real loop investigation delivers its stored lifecycle with null branch and
     initial: content => content,
     advance: async (_progress, ctx) => { ctx.finish(await ctx.investigate('scan', 'probe', 'material')); },
   });
-  const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: () => true, resolveCredential: () => 'secret' });
+  const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: () => true, resolveCredential: () => 'secret' }) as AgentServer;
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   const session = server.createSession({ channel: 'tick', sessionId: randomUUID(), principal: PRINCIPAL });
   await session.submit('job', 'job');

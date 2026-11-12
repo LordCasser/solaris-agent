@@ -137,7 +137,7 @@ function harness(t: TestContext, protocol: Script, limits?: { timeoutMs?: number
     const server = createAgentServer({
       dataDir: dir, channels: [channel], providers: [PROVIDER],
       authorize: access => decision(access), resolveCredential: () => 'secret', protocol: next,
-    });
+    }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }), protocol: next };
   };
@@ -188,7 +188,7 @@ function investigationHarness(t: TestContext, protocol: Script): InvestigationHa
     const server = createAgentServer({
       dataDir: dir, channels: [channel], providers: [PROVIDER], registeredTools: [fetch],
       authorize: () => true, resolveCredential: () => 'secret', protocol: next,
-    });
+    }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }), protocol: next };
   };
@@ -443,7 +443,7 @@ test('generation recovery keeps its synchronous finalize', async t => {
   mkdirSync(join(dataDir, 'gen'), { recursive: true });
   writeFileSync(join(dataDir, 'gen', `${sessionId}.jsonl`), lines.map(line => `${JSON.stringify(line)}\n`).join(''), 'utf8');
   const protocol = new Script([]);
-  const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], authorize: () => true, resolveCredential: () => 'secret', protocol });
+  const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], authorize: () => true, resolveCredential: () => 'secret', protocol }) as AgentServer;
   t.after(async () => { await server.close(); });
   const session = server.createSession({ channel: 'gen', sessionId, principal: PRINCIPAL });
   const submission = await session.submit('r1', 'hello');

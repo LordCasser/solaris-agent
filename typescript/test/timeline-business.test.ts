@@ -123,7 +123,7 @@ function interactiveServer(dataDir: string, protocol: ProviderProtocol, tools: r
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 /** Close one server and remove its private volume even after a test failure. */
@@ -237,7 +237,7 @@ test('workflow marks admission and a quiet explicit save, but not finish or auxi
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   cleanup(t, dataDir, server, () => protocol.release());
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   assert.deepEqual(points(rows(dataDir, session)), [], 'workflow create has a root but no point');

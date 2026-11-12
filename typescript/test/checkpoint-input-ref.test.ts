@@ -17,6 +17,7 @@ import { captureHistory } from '../src/session/history.js';
 import { useClock } from '../src/util/time.js';
 import type { Clock, Timer } from '../src/util/time.js';
 import { PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Row = { seq: number; changes: { id: string; value: Record<string, unknown> }[] };
 const error = (code: string, status = 400) => (value: unknown) => value instanceof ServiceError && value.code === code && value.status === status;
@@ -66,7 +67,7 @@ function workspace(t: TestContext, advance: WorkflowChannelInput['advance'], opt
   const servers: ReturnType<typeof createAgentServer>[] = [];
   const sessionId = randomUUID();
   const open = () => {
-    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret' });
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret' }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }) };
   };
@@ -81,7 +82,7 @@ function workspace(t: TestContext, advance: WorkflowChannelInput['advance'], opt
     }
     const path = join(dataDir, 'flow', `${sessionId}.jsonl`);
     beforeOpen?.(readFileSync(path));
-    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret' });
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret' }) as AgentServer;
     servers.push(server);
     try {
       return { server, session: server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }) };

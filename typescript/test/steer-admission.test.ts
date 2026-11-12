@@ -15,6 +15,7 @@ import type { Submission } from '../src/session/submission.js';
 import { MAX_RECORD_BYTES } from '../src/storage/journal.js';
 import { clock, useClock } from '../src/util/time.js';
 import { FakeProtocol, PendingProtocol, PRINCIPAL, PROVIDER, ScriptProtocol, lastContent } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Line = { seq: number; changes: { id: string; value: Record<string, unknown> }[] };
 const declaration = { name: 'chat', version: '1', model: 'prov/text', instructions: 'Answer.' };
@@ -48,7 +49,7 @@ function workspace(t: TestContext, protocol: ProviderProtocol, channel: Channel 
   const sessionId = randomUUID();
   const build = (driver: ProviderProtocol) => createAgentServer({
     dataDir, channels: [channel], providers: [PROVIDER], protocol: driver, authorize, resolveCredential: () => 'secret',
-  });
+  }) as AgentServer;
   let server = build(protocol);
   const session = server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL });
   t.after(async () => {

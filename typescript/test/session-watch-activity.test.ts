@@ -24,6 +24,7 @@ import type { Submission } from '../src/session/submission.js';
 import { useClock } from '../src/util/time.js';
 import type { Clock, Timer } from '../src/util/time.js';
 import { FakeProtocol, PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Server = ReturnType<typeof createAgentServer>;
 
@@ -104,7 +105,7 @@ function space(t: TestContext, channel: Channel, protocol: ProviderProtocol, aut
       authorize,
       resolveCredential: () => 'secret',
       protocol: next,
-    });
+    }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: channel.name, sessionId, principal }) };
   };

@@ -17,9 +17,10 @@ import { runAttempt } from '../src/core/model/attempt.js';
 import { HEADINGS } from '../src/core/context/compaction.js';
 import type { CompactionRecord } from '../src/core/context/compaction.js';
 import { FakeProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { Session } from '../src/session/session.js';
 
 type Server = ReturnType<typeof createAgentServer>;
-type Session = ReturnType<Server['createSession']>;
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const model: ProviderModel = { id: 'text', wireModelId: 'wire-text', contextTokens: 6000, maxOutputTokens: 200 };
 const summary = HEADINGS.map(heading => `${heading}\n无记录`).join('\n');
@@ -43,8 +44,8 @@ function workspace(t: TestContext, channel: Channel, protocol: ProviderProtocol,
   const open = (next = protocol, window = contextTokens) => {
     const server = createAgentServer({ dataDir, channels: [channel], registeredTools: tools,
       providers: [{ ...PROVIDER, models: [{ ...model, contextTokens: window }] }], authorize: () => true,
-      resolveCredential: () => 'secret-must-not-persist', protocol: next });
-    servers.push(server); return { server, session: server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL }) };
+      resolveCredential: () => 'secret-must-not-persist', protocol: next }) as AgentServer;
+    servers.push(server); return { server, session: server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL }) as Session };
   };
   t.after(async () => { for (const server of servers) await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   return { ...open(), open };

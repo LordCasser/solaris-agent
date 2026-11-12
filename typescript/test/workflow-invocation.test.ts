@@ -16,6 +16,8 @@ import type { Session, Authorize } from '../src/session/session.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { WorkflowInvocation } from '../src/core/execution/workflow/context.js';
 
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 type Advance = (progress: { saved: Record<string, unknown> }, ctx: WorkflowContext) => void | Promise<void>;
@@ -34,7 +36,7 @@ function start(t: TestContext, protocol: ProviderProtocol, advance: Advance, opt
     } },
   };
   const channel = options.kind === 'loop' ? defineLoopChannel({ ...declaration, intervalMs: 3_600_000, limits: { timeoutMs: options.timeoutMs ?? 60_000 } }) : defineWorkflowChannel(declaration);
-  const server = createAgentServer({ dataDir, channels: [channel], providers: [options.compact ? { ...PROVIDER, models: [{ id: 'text', contextTokens: 6000, maxOutputTokens: 200 }] } : PROVIDER], registeredTools: options.tools, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret', protocol });
+  const server = createAgentServer({ dataDir, channels: [channel], providers: [options.compact ? { ...PROVIDER, models: [{ id: 'text', contextTokens: 6000, maxOutputTokens: 200 }] } : PROVIDER], registeredTools: options.tools, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret', protocol }) as AgentServer;
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   return { server, session: server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL }) };
 }
@@ -159,7 +161,7 @@ for (const kind of ['workflow', 'loop'] as const) {
     const submission = await session.submit('r1', 'question');
     await bounded(phaseTwo.promise);
     assert.equal(oldSignal!.aborted, true);
-    assert.equal(first!.changed, true);
+    assert.equal((first! as WorkflowInvocation).changed, true);
     await assert.rejects(first!.request('new', 'ask'), { code: 'invalid-workflow-call' });
     await assert.rejects(first!.investigate('new', 'probe'), { code: 'invalid-workflow-call' });
     const before = bytes(session);
@@ -201,7 +203,7 @@ for (const stop of ['cancel', 'close', 'deadline'] as const) {
     await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(bytes(session), before);
     assert.deepEqual(session.workflow!.record().saved, {});
-    assert.equal(context!.changed, false);
+    assert.equal((context! as WorkflowInvocation).changed, false);
   });
 }
 
@@ -268,7 +270,7 @@ test('safe stopped batch keeps large raw and independently amplified prepared me
   assert.deepEqual(readdirSync(artifactsDir), artifacts);
   assert.equal(requests, 1);
   await server.close();
-  const cold = createAgentServer({ dataDir: dirname(dirname(session.journal.path)), channels: [session.channel], providers: [PROVIDER], registeredTools: [tool], authorize: () => true, resolveCredential: () => 'secret', protocol });
+  const cold = createAgentServer({ dataDir: dirname(dirname(session.journal.path)), channels: [session.channel], providers: [PROVIDER], registeredTools: [tool], authorize: () => true, resolveCredential: () => 'secret', protocol }) as AgentServer;
   t.after(() => cold.close());
   assert.equal(cold.createSession({ channel: 'flow', sessionId: session.sessionId, principal: PRINCIPAL }).view().status, 'failed');
   assert.equal(requests, 1);
@@ -280,7 +282,7 @@ test('cleanup metadata snapshot failure never marks a safe call as entered', asy
   const tool = defineTool({ name: 'work', description: 'Work.', replay: 'safe', parameters: { type: 'object' }, execute: () => { executions += 1; return 'wrong'; } });
   const protocol: ProviderProtocol = { async *stream() { yield event('work', {}); } };
   const { session } = start(t, protocol, async (_progress, ctx) => { context = ctx; await ctx.investigate('k', 'probe'); }, { tools: [tool], authorize: access => {
-    if (access.action === 'execute' && access.tool?.name === 'work' && isJsonObject(access.tool.arguments)) Object.defineProperty(access.tool.arguments, 'toJSON', { value: () => { context.close(); throw new Error('input snapshot failed'); } });
+    if (access.action === 'execute' && access.tool?.name === 'work' && isJsonObject(access.tool.arguments)) Object.defineProperty(access.tool.arguments, 'toJSON', { value: () => { (context as WorkflowInvocation).close(); throw new Error('input snapshot failed'); } });
     return true;
   } });
   assert.deepEqual(await bounded((await session.submit('r1', 'question')).wait()), { status: 'failed', code: 'invalid-workflow-call' });
@@ -358,7 +360,7 @@ for (const rejectCleanup of [false, true]) {
     assert.deepEqual(existsSync(artifactsDir) ? readdirSync(artifactsDir, { recursive: true }) : [], artifacts);
     assert.equal(requests, 1);
     await server.close();
-    const cold = createAgentServer({ dataDir: dirname(dirname(session.journal.path)), channels: [session.channel], providers: [PROVIDER], registeredTools: [tool], authorize: () => true, resolveCredential: () => 'secret', protocol });
+    const cold = createAgentServer({ dataDir: dirname(dirname(session.journal.path)), channels: [session.channel], providers: [PROVIDER], registeredTools: [tool], authorize: () => true, resolveCredential: () => 'secret', protocol }) as AgentServer;
     t.after(() => cold.close());
     assert.equal(cold.createSession({ channel: 'flow', sessionId: session.sessionId, principal: PRINCIPAL }).view().status, 'failed');
     assert.equal(requests, 1);
@@ -373,14 +375,14 @@ for (const boundary of ['authorize', 'receipt clock', 'projection'] as const) {
     let onClock: (() => void) | undefined;
     useClock({ now: () => { const callback = onClock; onClock = undefined; callback?.(); return previous.now(); }, callLater: (ms, callback) => previous.callLater(ms, callback) });
     t.after(() => useClock(previous));
-    const tool = defineTool({ name: 'work', description: 'Work.', parameters: { type: 'object' }, execute: () => { dispatches += 1; return { data: 'valid' }; }, toModel: () => { if (boundary === 'projection') context.close(); return 'projected'.repeat(4000); } });
+    const tool = defineTool({ name: 'work', description: 'Work.', parameters: { type: 'object' }, execute: () => { dispatches += 1; return { data: 'valid' }; }, toModel: () => { if (boundary === 'projection') (context as WorkflowInvocation).close(); return 'projected'.repeat(4000); } });
     const protocol: ProviderProtocol = { async *stream() { yield event('work', {}); } };
     const { session } = start(t, protocol, async (_progress, ctx) => { context = ctx; await ctx.investigate('k', 'probe'); ctx.finish({ wrong: true }); }, {
       tools: [tool],
       authorize: access => {
         if (access.tool?.name === 'work' && access.action === 'execute') {
-          if (boundary === 'authorize') context.close();
-          if (boundary === 'receipt clock') onClock = () => context.close();
+          if (boundary === 'authorize') (context as WorkflowInvocation).close();
+          if (boundary === 'receipt clock') onClock = () => (context as WorkflowInvocation).close();
         }
         return true;
       },
@@ -401,7 +403,7 @@ test('model pending timestamp revocation refuses dispatch after credential/autho
   let calls = 0;
   let armed = false;
   const previous = clock();
-  useClock({ now: () => { if (armed) { armed = false; context.close(); } return previous.now(); }, callLater: (ms, callback) => previous.callLater(ms, callback) });
+  useClock({ now: () => { if (armed) { armed = false; (context as WorkflowInvocation).close(); } return previous.now(); }, callLater: (ms, callback) => previous.callLater(ms, callback) });
   t.after(() => useClock(previous));
   const protocol: ProviderProtocol = { async *stream() { calls += 1; yield event('end', { answer: 'wrong' }); } };
   const { session } = start(t, protocol, async (_progress, ctx) => { context = ctx; await ctx.investigate('k', 'probe'); }, { authorize: access => { if (access.action === 'execute') armed = true; return true; } });
@@ -437,7 +439,7 @@ for (const kind of ['workflow', 'loop'] as const) {
           throw new Error('host failed while summary waits');
         }
         await ctx.investigate('k', 'probe', 'Keep the original constraint.');
-      }, { kind, compact: true, tools: [tool], authorize: access => { if (boundary === 'summary adoption read' && summaryReturned && access.action === 'read') context.close(); return true; } });
+      }, { kind, compact: true, tools: [tool], authorize: access => { if (boundary === 'summary adoption read' && summaryReturned && access.action === 'read') (context as WorkflowInvocation).close(); return true; } });
       assert.deepEqual(await bounded((await session.submit('r1', 'question')).wait()), { status: 'failed', code: boundary === 'held summary' ? 'internal-error' : 'invalid-workflow-call' });
       assert.equal(calls, 4);
       assert.equal(signal!.aborted, boundary === 'held summary');
@@ -457,10 +459,10 @@ for (const kind of ['workflow', 'loop'] as const) {
 for (const valueOf of ['end candidate', 'tool result'] as const) {
   test(`${valueOf} JSON callback revocation precedes new evidence materialization`, async t => {
     let context: WorkflowContext;
-    const tool = defineTool({ name: 'work', description: 'Work.', replay: 'safe', parameters: { type: 'object' }, execute: () => ({ toJSON: () => { context.close(); return { data: 'x'.repeat(20_000) }; } }) });
+    const tool = defineTool({ name: 'work', description: 'Work.', replay: 'safe', parameters: { type: 'object' }, execute: () => ({ toJSON: () => { (context as WorkflowInvocation).close(); return { data: 'x'.repeat(20_000) }; } }) });
     const protocol: ProviderProtocol = { async *stream() { yield valueOf === 'end candidate' ? event('end', { answer: 'candidate' }) : event('work', {}); } };
     const { session } = start(t, protocol, async (_progress, ctx) => { context = ctx; await ctx.investigate('k', 'probe'); }, { tools: valueOf === 'tool result' ? [tool] : [], authorize: access => {
-      if (valueOf === 'end candidate' && access.tool?.name === 'end' && isJsonObject(access.tool.arguments)) Object.defineProperty(access.tool.arguments, 'toJSON', { value: () => { context.close(); return { answer: 'x'.repeat(20_000) }; } });
+      if (valueOf === 'end candidate' && access.tool?.name === 'end' && isJsonObject(access.tool.arguments)) Object.defineProperty(access.tool.arguments, 'toJSON', { value: () => { (context as WorkflowInvocation).close(); return { answer: 'x'.repeat(20_000) }; } });
       return true;
     } });
     assert.deepEqual(await bounded((await session.submit('r1', 'question')).wait()), { status: 'failed', code: 'invalid-workflow-call' });
@@ -476,7 +478,7 @@ for (const stamp of ['opening', 'creation receipt'] as const) {
     let countdown = 0;
     let calls = 0;
     const previous = clock();
-    useClock({ now: () => { if (countdown > 0 && --countdown === 0) context.close(); return previous.now(); }, callLater: (ms, callback) => previous.callLater(ms, callback) });
+    useClock({ now: () => { if (countdown > 0 && --countdown === 0) (context as WorkflowInvocation).close(); return previous.now(); }, callLater: (ms, callback) => previous.callLater(ms, callback) });
     t.after(() => useClock(previous));
     const protocol: ProviderProtocol = { async *stream() { calls += 1; yield event('conversation_create', { key: 'child', target: 'child', material: 'find' }); } };
     const { session } = start(t, protocol, async (_progress, ctx) => { context = ctx; await ctx.investigate('k', 'probe'); }, { delegation: true, authorize: access => { if (access.tool?.name === 'conversation_create' && access.action === 'execute') countdown = stamp === 'opening' ? 1 : 2; return true; } });
@@ -557,7 +559,7 @@ for (const generations of [1, 2]) {
     assert.equal(calls, requests);
     assert.ok([...session.journal.records].filter(([id]) => id.startsWith('conversation:child:')).every(([, value]) => isJsonObject(value) && value.status !== 'working' && value.status !== 'completed'));
     await server.close();
-    const cold = createAgentServer({ dataDir: dirname(dirname(session.journal.path)), channels: [session.channel], providers: [PROVIDER], authorize: () => true, resolveCredential: () => 'secret', protocol });
+    const cold = createAgentServer({ dataDir: dirname(dirname(session.journal.path)), channels: [session.channel], providers: [PROVIDER], authorize: () => true, resolveCredential: () => 'secret', protocol }) as AgentServer;
     t.after(() => cold.close());
     assert.equal(cold.createSession({ channel: 'flow', sessionId: session.sessionId, principal: PRINCIPAL }).view().status, 'failed');
     assert.equal(calls, requests);

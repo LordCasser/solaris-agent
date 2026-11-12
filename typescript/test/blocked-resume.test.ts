@@ -191,7 +191,7 @@ test('workflow blocked resumes the original checkpoint', async t => {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new FakeProtocol(),
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   const submission = await session.submit('r1', 'go');
@@ -234,7 +234,7 @@ test('loop blocked resumes the active round or stays blocked', async t => {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new FakeProtocol(),
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: 'tick', sessionId: randomUUID(), principal: PRINCIPAL });
   const submission = await session.submit('r1', 'daily');
@@ -273,7 +273,7 @@ test('loop blocked resumes the active round or stays blocked', async t => {
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new FakeProtocol(),
-  });
+  }) as AgentServer;
   servers.push(scheduleServer);
   const schedule = scheduleServer.createSession({ channel: 'tick', sessionId: randomUUID(), principal: PRINCIPAL });
   const first = await schedule.submit('r1', 'daily');

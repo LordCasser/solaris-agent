@@ -12,6 +12,7 @@ import type { Authorize, Session } from '../src/session/session.js';
 import { attemptKey, parseAttemptKey } from '../src/records/attempt.js';
 import { MAX_RECORD_BYTES } from '../src/storage/journal.js';
 import { makeInteractiveServer, PendingProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Advance = (_progress: unknown, ctx: WorkflowContext) => Promise<void>;
 
@@ -42,7 +43,7 @@ function workflowChannel(advance: Advance) {
 }
 
 function workflowServer(dataDir: string, protocol: ProviderProtocol, advance: Advance, authorize: Authorize = () => true) {
-  return createAgentServer({ dataDir, channels: [workflowChannel(advance)], providers: [PROVIDER], authorize, resolveCredential: () => 'secret', protocol });
+  return createAgentServer({ dataDir, channels: [workflowChannel(advance)], providers: [PROVIDER], authorize, resolveCredential: () => 'secret', protocol }) as AgentServer;
 }
 
 async function until(predicate: () => boolean): Promise<void> {

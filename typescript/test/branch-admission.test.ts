@@ -222,7 +222,7 @@ test('workflow ordinary content is root-only, rejects forks, and rechecks the in
       return readDecision;
     },
     resolveCredential: () => 'secret',
-  }), 'flow');
+  }) as AgentServer, 'flow');
   const session = space.session;
   const root = session.safePoints().branch;
   assert.ok(root !== null);
@@ -276,7 +276,7 @@ test('workflow ordinary content is root-only, rejects forks, and rechecks the in
     const reentrySpace = workspace(t, dataDir => createAgentServer({
       dataDir, channels: [reentrant], providers: [PROVIDER], protocol,
       authorize: () => true, resolveCredential: () => 'secret',
-    }), 'flow');
+    }) as AgentServer, 'flow');
     active = reentrySpace.session;
     const before = active.safePoints().branch;
     assert.ok(before !== null);
@@ -311,7 +311,7 @@ test('generation and loop reject explicit branches while defaults, original limi
   const loopSpace = workspace(t, dataDir => createAgentServer({
     dataDir, channels: [loopChannel], providers: [PROVIDER], protocol: new FakeProtocol(),
     authorize, resolveCredential: () => 'secret',
-  }), 'tick');
+  }) as AgentServer, 'tick');
   for (const session of [generationSpace.session, loopSpace.session]) {
     const before = readFileSync(session.journal.path);
     for (const branchId of ['branch', '', null, 1]) {
@@ -374,7 +374,7 @@ test('workflow same-id initial reentry returns the admitted submission under cur
         return readDecision;
       },
       resolveCredential: () => 'secret',
-    }), 'flow');
+    }) as AgentServer, 'flow');
     active = space.session;
     const root = active.safePoints().branch;
     assert.ok(root !== null);

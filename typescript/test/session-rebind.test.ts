@@ -90,7 +90,7 @@ function makeServer(dataDir: string, protocol: ProviderProtocol, state: Decision
     authorize: authorizeOf(state),
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 function pathOf(dataDir: string, sessionId: string, channel = 'chat'): string {
@@ -549,7 +549,7 @@ test('mcp refresh does not move availableHash and an idle session stays compatib
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new FakeProtocol(),
-  });
+  }) as AgentServer;
   t.after(async () => {
     await server.close();
   });
@@ -586,7 +586,7 @@ async function hashOf(t: TestContext, channels: readonly Channel[], registeredTo
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new FakeProtocol(),
-  });
+  }) as AgentServer;
   try {
     const session = server.createSession({ channel: channels[0].name, sessionId: randomUUID(), principal: PRINCIPAL });
     return session.view().implementation!.availableHash;

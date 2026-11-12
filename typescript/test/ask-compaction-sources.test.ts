@@ -112,7 +112,7 @@ class Workspace {
         return true;
       },
       resolveCredential: () => 'secret',
-    });
+    }) as AgentServer;
     this.servers.push(server);
     return { server, session: server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL }) };
   }

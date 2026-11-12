@@ -70,7 +70,7 @@ function workspace(t: TestContext, channel: Channel, assembly: Assembly = {}) {
     dataDir, channels: [channel], providers: [PROVIDER], protocol: options.protocol ?? protocol,
     registeredTools: options.tools ?? [fetchTool()],
     authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret',
-  });
+  }) as AgentServer;
   let server = build(assembly);
   const session = server.createSession({ channel: channel.name, sessionId: randomUUID(), principal: PRINCIPAL });
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });

@@ -56,7 +56,7 @@ class Workspace {
   }
 
   open(protocol: ProviderProtocol, channel: Channel, tools: readonly ToolDefinition[], authorize: Authorize = () => true, sessionId: string = randomUUID()): { server: AgentServer; session: Session } {
-    const server = createAgentServer({ dataDir: this.dataDir, channels: [channel], providers: [PROVIDER], registeredTools: tools, authorize, resolveCredential: () => 'secret', protocol });
+    const server = createAgentServer({ dataDir: this.dataDir, channels: [channel], providers: [PROVIDER], registeredTools: tools, authorize, resolveCredential: () => 'secret', protocol }) as AgentServer;
     this.servers.push(server);
     return { server, session: server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL }) };
   }

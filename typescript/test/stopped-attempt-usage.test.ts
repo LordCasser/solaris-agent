@@ -17,6 +17,7 @@ import { buildRequest } from '../src/core/model/request.js';
 import { parseAttemptKey } from '../src/records/attempt.js';
 import { MAX_RECORD_BYTES } from '../src/storage/journal.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 async function bounded<T>(promise: Promise<T>): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -31,7 +32,7 @@ function workspace(t: TestContext, channel: Channel, protocol: ProviderProtocol,
   const servers: ReturnType<typeof createAgentServer>[] = [];
   const open = (injected: ProviderProtocol) => {
     const provider = smallModel ? { ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens: 6000, maxOutputTokens: 200 }] } : PROVIDER;
-    const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], authorize: () => true, resolveCredential: () => 'secret', protocol: injected });
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], authorize: () => true, resolveCredential: () => 'secret', protocol: injected }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL }) };
   };

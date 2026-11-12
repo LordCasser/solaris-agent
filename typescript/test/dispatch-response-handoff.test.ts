@@ -21,6 +21,7 @@ import { buildRequest } from '../src/core/model/request.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
 import type { Session } from '../src/session/session.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const provider = { ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens: 6000, maxOutputTokens: 200 }] };
 const model = provider.models[0];
@@ -95,7 +96,7 @@ async function activeSession(t: TestContext) {
   });
   const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], authorize: () => true,
     resolveCredential: () => 'secret', protocol: { async *stream() { assert.fail('unexpected workflow sampling'); } },
-  });
+  }) as AgentServer;
   const session = server.createSession({ channel: channel.name, sessionId: randomUUID(), principal: PRINCIPAL });
   const submission = await session.submit('r1', 'hello');
   await entered.promise;

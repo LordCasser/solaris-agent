@@ -96,7 +96,7 @@ function harness(t: TestContext, protocol: ProviderProtocol, kind: 'interactive'
     : kind === 'loop' ? defineLoopChannel({ ...common, intervalMs: 3600000 }) : defineWorkflowChannel(common);
   const open = (injected: ProviderProtocol) => {
     const provider = { ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens }] };
-    const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], registeredTools: [fetch], authorize, resolveCredential: () => 'secret', protocol: injected });
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], registeredTools: [fetch], authorize, resolveCredential: () => 'secret', protocol: injected }) as AgentServer;
     servers.push(server);
     return server;
   };

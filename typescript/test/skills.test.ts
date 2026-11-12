@@ -330,7 +330,7 @@ function makeServer(dataDir: string, skills: string, actions: Access[], decision
     authorize,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 function create(server: AgentServer): Session {

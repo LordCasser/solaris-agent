@@ -35,7 +35,7 @@ function open(t: TestContext, protocol: FakeProtocol, authorize: Authorize, reso
     authorize,
     resolveCredential,
     protocol,
-  });
+  }) as AgentServer;
   t.after(async () => {
     await server.close();
     rmSync(dataDir, { recursive: true, force: true });

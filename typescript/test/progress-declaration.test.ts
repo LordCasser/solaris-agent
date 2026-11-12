@@ -8,6 +8,7 @@ import test from 'node:test';
 import { createAgentServer, defineWorkflowChannel, defineLoopChannel, ServiceError } from '../src/index.js';
 import type { WorkflowChannelInput, WorkflowProgressProjection } from '../src/definitions/workflowChannel.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 for (const kind of ['workflow', 'loop'] as const) {
   const base: WorkflowChannelInput = {
@@ -46,7 +47,7 @@ for (const kind of ['workflow', 'loop'] as const) {
       const channel = define({ ...base, progress });
       assert.equal(channel.progress, progress);
       const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], authorize: () => true,
-        resolveCredential: trap, protocol: { stream: trap } });
+        resolveCredential: trap, protocol: { stream: trap } }) as AgentServer;
       t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
       const session = server.createSession({ channel: channel.name, sessionId: randomUUID(), principal: PRINCIPAL });
       assert.ok(session.channel.kind === 'workflow' || session.channel.kind === 'loop');

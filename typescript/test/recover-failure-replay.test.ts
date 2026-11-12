@@ -141,7 +141,7 @@ function open(space: Volume, channel: Channel, protocol: ProviderProtocol, sessi
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   space.servers.push(server);
   return server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL });
 }

@@ -12,6 +12,7 @@ import { captureHistory } from '../src/session/history.js';
 import type { HistorySnapshot } from '../src/session/history.js';
 import type { Session } from '../src/session/session.js';
 import { PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const scope = { requestId: 'r1', conversationId: 'main' };
 const declaration = (callRef: string, name = 'first') => ({ callRef, id: `provider-${callRef}`, name, arguments: '{}' });
@@ -113,7 +114,7 @@ test('unsafe dispatch accounts for every declared call before external work and 
   } });
   const protocol = new ScriptedProtocol([{ toolCalls: [{ id: 'a', name: 'first', arguments: '{}' }, { id: 'b', name: 'second', arguments: '{}' }] }, { text: 'done' }]);
   const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', tools: ['first', 'second'] });
-  const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], registeredTools: [first, second], authorize: () => true, resolveCredential: () => 'secret', protocol });
+  const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], registeredTools: [first, second], authorize: () => true, resolveCredential: () => 'secret', protocol }) as AgentServer;
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   session = server.createSession({ channel: 'chat', sessionId: '00000000-0000-4000-8000-000000000001', principal: PRINCIPAL });
   const result = await (await session.submit('r1', 'go')).wait();

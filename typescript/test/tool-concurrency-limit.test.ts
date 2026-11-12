@@ -65,7 +65,7 @@ function serverForChannel(dataDir: string, channel: ReturnType<typeof interactiv
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
 }
 
 function server(dataDir: string, channelLimit: number | undefined, protocol: ProviderProtocol): AgentServer {

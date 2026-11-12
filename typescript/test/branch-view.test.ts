@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 
 import { createAgentServer, defineWorkflowChannel } from '../src/index.js';
 import { FakeProtocol, makeInteractiveServer, PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 test('an empty rewound interactive branch has its own summary and preserves the old result', { timeout: 5000 }, async t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-s3-branch-view-'));
@@ -72,7 +73,7 @@ test('a cold empty workflow fork stays idle until its own continuation is accept
     protocol,
     authorize: access => access.action === 'execute' ? executionDecision : true,
     resolveCredential: () => 'secret',
-  });
+  }) as AgentServer;
   let server = buildServer();
   const sessionId = randomUUID();
   const session = server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });

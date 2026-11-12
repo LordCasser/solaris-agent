@@ -1,10 +1,14 @@
-/** WorkflowContext: the public handle one `advance` invocation drives a phase through.
+/** WorkflowContext: the business surface one `advance` invocation drives a phase through.
 
     Stable keys address direct requests and investigations across the whole
     workflow: a completed entry is found back by its key instead of being
     re-created, and a not-yet-terminal investigation is reused. The handle is
     valid only inside its own `advance` invocation, so a saved handle can never
-    adopt a later phase's conclusion. */
+    adopt a later phase's conclusion.
+
+    Only the calls that advance the business appear here. The invocation's own
+    signal, its bounded drain, its close and its changed marker belong to the
+    driver in [run.ts](run.ts) and stay on `WorkflowInvocation`. */
 import type { WorkflowBinding, WorkflowReadOutput } from '../../../definitions/workflowChannel.js';
 import { ServiceError } from '../../../errors/serviceError.js';
 import { WORKFLOW_KEY, validKey, withInvestigation, withSaved } from '../../../records/checkpoint.js';
@@ -46,8 +50,27 @@ function preparedValue(port: WorkflowPort, call: CallRecord): unknown {
   return value;
 }
 
+/** The business calls one `advance` invocation may make through its handle. */
+export interface WorkflowContext {
+  /** One direct no-tool sample; its text is cached under the stable key.
+
+      The configuration name is resolved before the cache shortcut: a wrong
+      name is invalid even when this key already has a saved answer. */
+  request(key: string, configuration: string, material?: string): Promise<string>;
+  /** Create or reuse the isolated investigation addressed by the stable key. */
+  investigate(key: string, configuration: string, material?: string): Promise<unknown>;
+  /** Persist one phase result as the next checkpoint revision. */
+  save(value: unknown): void;
+  /** Validate the final output, then complete the workflow input. */
+  finish(output: unknown): void;
+  /** Project one committed tool call of this submission or its inherited fixed prefix. */
+  toolFacts(callRef: unknown): ToolFacts;
+  /** Read one committed call's full evidence value by its callRef. */
+  readToolValue(callRef: unknown): unknown;
+}
+
 /** Closed after its own advance returns; a later call is a stale handle. */
-export class WorkflowContext {
+export class WorkflowInvocation implements WorkflowContext {
   private closed = false;
   /** Invocation-local driving eligibility only; committed facts stay on the port. */
   private readonly active = new Set<string>();

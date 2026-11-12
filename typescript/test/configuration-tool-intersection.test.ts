@@ -189,7 +189,7 @@ function assemble(t: TestContext, channels: readonly Channel[], extra: Assembly 
       authorize: () => true,
       resolveCredential: () => 'secret',
       protocol: extra.protocol ?? new ScriptedProtocol([]),
-    });
+    }) as AgentServer;
   } catch (error) {
     rmSync(dataDir, { recursive: true, force: true });
     throw error;

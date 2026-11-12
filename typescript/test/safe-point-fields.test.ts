@@ -99,7 +99,7 @@ function workspace(t: TestContext): { server: AgentServer; session: Session; reo
       authorize: () => true,
       resolveCredential: () => 'secret',
       protocol,
-    });
+    }) as AgentServer;
     servers.push(server);
     return server;
   };

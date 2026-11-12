@@ -15,14 +15,14 @@ import type { ActivityQuery, ActivityView } from '../src/index.js';
 import type { Channel } from '../src/definitions/channel.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
 import type { ModelEvent, ProviderProtocol } from '../src/llm/types.js';
-import type { Authorize } from '../src/session/session.js';
+import type { Authorize, Session } from '../src/session/session.js';
 import { HEADINGS } from '../src/core/context/compaction.js';
 import { useClock } from '../src/util/time.js';
 import type { Clock, Timer } from '../src/util/time.js';
 import { FakeProtocol, PendingProtocol, PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 type Server = ReturnType<typeof createAgentServer>;
-type Session = ReturnType<Server['createSession']>;
 const END = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const PARAMETERS = { type: 'object', properties: {} };
 const configurations = { probe: { model: 'prov/text', instructions: 'Root.', end: END } };
@@ -43,9 +43,9 @@ function workspace(t: TestContext, channel: Channel, protocol: ProviderProtocol,
     const server = createAgentServer({
       dataDir: volume, channels: [channel], providers: [{ ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens, maxOutputTokens: 200 }] }],
       registeredTools: tools, authorize, resolveCredential: () => 'secret', protocol: next,
-    });
+    }) as AgentServer;
     servers.push(server);
-    return { server, session: server.createSession({ channel: channel.name, sessionId, principal }) };
+    return { server, session: server.createSession({ channel: channel.name, sessionId, principal }) as Session };
   };
   t.after(async () => {
     for (const server of servers) await server.close();

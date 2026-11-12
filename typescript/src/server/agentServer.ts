@@ -16,6 +16,7 @@ import type { ConfigurationSurface } from '../definitions/configuration.js';
 import { connect as connectMcp } from '../core/tool/mcp.js';
 import type { McpConnection } from '../core/tool/mcp.js';
 import type { SessionView } from '../core/surface/views.js';
+import type { SessionHandle } from '../session/public.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { chatCompletions } from '../llm/protocol.js';
 import type { ProviderProtocol } from '../llm/types.js';
@@ -382,13 +383,38 @@ function deleteBusy(session: Session): boolean {
   return schedule !== undefined && schedule !== null && !holdsNoWait(schedule);
 }
 
+/** One assembled runtime as its host may use it.
+
+    The host creates, opens, lists, rebinds and deletes sessions, refreshes the
+    MCP faces, drives explicit recovery and closes the volume. What a session is
+    handed back as is `SessionHandle`, so the runtime never presents its own
+    registry of live sessions or their journals. The readonly facts are the
+    assembly inputs this server runs with, echoed back for the host's own
+    diagnostics. */
+export interface AgentServerHandle {
+  readonly dataDir: string;
+  readonly authorize: Authorize;
+  readonly resolveCredential: ResolveCredential;
+  readonly protocol: ProviderProtocol;
+  /** The merged local and MCP registration. Refresh replaces the map. */
+  readonly registry: ReadonlyMap<string, ToolDefinition>;
+  createSession(request: CreateSessionRequest): SessionHandle;
+  openSession(request: OpenSessionRequest): SessionHandle;
+  listSessions(request: ListSessionsRequest): SessionView[];
+  deleteSession(request: DeleteSessionRequest): void;
+  rebindSession(request: RebindSessionRequest): SessionView;
+  recover(): void;
+  refreshMcpTools(source: McpToolSource): Promise<{ added: string[]; removed: string[] }>;
+  close(): Promise<void>;
+}
+
 /** Registry of live sessions over one volume-locked data directory.
 
     A server owns its volume lock from construction until `close()` completes:
     the OS releases the SQLite transaction when the process dies, so ownership
     is bound to the server's lifetime. Hosts must close servers explicitly to
     release a volume they still hold. */
-export class AgentServer {
+export class AgentServer implements AgentServerHandle {
   readonly dataDir: string;
   readonly authorize: Authorize;
   readonly resolveCredential: ResolveCredential;
@@ -1014,7 +1040,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
     binding is resolved, each adopted channel's public configuration surface
     is frozen again over those faces (`rebuiltSurfaces`), so a `tools` option
     and its host default never exceed the tools the conversation really has. */
-export function createAgentServer(options: AgentServerOptions): AgentServer {
+export function createAgentServer(options: AgentServerOptions): AgentServerHandle {
   if (typeof options.authorize !== 'function' || typeof options.resolveCredential !== 'function') {
     throw new ServiceError('invalid-callbacks');
   }

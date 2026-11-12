@@ -16,6 +16,7 @@ import type { Session } from '../src/session/session.js';
 import { MAX_RECORD_BYTES } from '../src/storage/journal.js';
 import { clock, useClock } from '../src/util/time.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const blocks: ContentBlock[] = [{ type: 'reasoning', text: '先想🙂' }, { type: 'text', text: '' }, { type: 'text', text: '雪"\\\n' }, { type: 'reasoning', text: '' }, { type: 'text', text: 'e\u0301終' }];
 const response = { text: '雪"\\\ne\u0301終', blocks, stop: 'stop' } satisfies ModelResult;
@@ -27,7 +28,7 @@ function space(t: TestContext, channel: Channel, protocol: ProviderProtocol, con
   const sessionId = randomUUID();
   const open = (next = protocol) => {
     const providers = [{ ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens }] }];
-    const server = createAgentServer({ dataDir, channels: [channel], providers, authorize: () => true, resolveCredential: () => 'secret', protocol: next });
+    const server = createAgentServer({ dataDir, channels: [channel], providers, authorize: () => true, resolveCredential: () => 'secret', protocol: next }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: channel.name, sessionId, principal: PRINCIPAL }) };
   };

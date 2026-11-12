@@ -23,6 +23,7 @@ import { attemptKey, parseAttemptKey } from '../src/records/attempt.js';
 import type { Session } from '../src/session/session.js';
 import { Journal } from '../src/storage/journal.js';
 import { FakeProtocol, makeInteractiveServer, makeServer, PendingProtocol, PRINCIPAL, PROVIDER, ScriptProtocol, ScriptedProtocol } from './fakes.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const NOW = '2026-11-03T00:00:00.000Z';
 type Entry = [string, unknown];
@@ -147,7 +148,7 @@ test('a workflow direct request and its checkpoint commit one suffixed key', asy
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new ScriptedProtocol([{ text: 'direct' }]),
-  });
+  }) as AgentServer;
   cleanup(t, server, dataDir);
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: 'direct' });

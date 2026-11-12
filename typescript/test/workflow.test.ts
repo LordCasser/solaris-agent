@@ -8,7 +8,8 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { createAgentServer, defineTool, defineWorkflowChannel, ServiceError, WorkflowContext } from '../src/index.js';
+import { createAgentServer, defineTool, defineWorkflowChannel, ServiceError } from '../src/index.js';
+import type { WorkflowContext } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
 import type { WorkflowChannel, WorkflowChannelInput, WorkflowProgress } from '../src/definitions/workflowChannel.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
@@ -80,7 +81,7 @@ function start(t: TestContext, protocol: ProviderProtocol, assembly: { channel?:
     authorize: assembly.authorize ?? (() => true),
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   return { server, dataDir, session };
@@ -95,7 +96,7 @@ function reopen(t: TestContext, dataDir: string, servers: AgentServer[], protoco
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   servers.push(server);
   return server;
 }
@@ -317,7 +318,7 @@ test('recovery closes interrupted investigations and resumes advance from the ch
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: first,
-  });
+  }) as AgentServer;
   servers.push(server);
   const sessionId = randomUUID();
   const session = server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
@@ -336,7 +337,7 @@ test('recovery closes interrupted investigations and resumes advance from the ch
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: second,
-  });
+  }) as AgentServer;
   servers.push(reopened);
   const restored = reopened.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
   assert.equal(restored.view().status, 'accepted');
@@ -393,7 +394,7 @@ test('recovery resumes from the last saved phase without re-running it', async t
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new ScriptedProtocol([]),
-  });
+  }) as AgentServer;
   servers.push(server);
   const sessionId = randomUUID();
   const session = server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
@@ -408,7 +409,7 @@ test('recovery resumes from the last saved phase without re-running it', async t
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new ScriptedProtocol([]),
-  });
+  }) as AgentServer;
   servers.push(reopened);
   const restored = reopened.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
   assert.equal(restored.view().status, 'accepted');
@@ -522,7 +523,6 @@ test('workflow declarations and the public surface are validated', () => {
   assert.deepEqual(Object.keys(channel.execute.configurations).sort(), ['ask', 'probe']);
   assert.deepEqual(channel.execute.configurations.probe.tools, ['fetch']);
   assert.equal(channel.execute.configurations.ask.end, undefined);
-  assert.equal(typeof WorkflowContext, 'function');
 });
 
 test('an unknown configuration name or tool is rejected before any model call', async t => {
@@ -542,7 +542,7 @@ test('an unknown configuration name or tool is rejected before any model call', 
     providers: [PROVIDER],
     authorize: () => true,
     resolveCredential: () => 'secret',
-  }), (error: unknown) => isCode(error, 'invalid-channel'));
+  }) as AgentServer, (error: unknown) => isCode(error, 'invalid-channel'));
 });
 
 test('a stale context handle cannot persist a later phase', async t => {
@@ -598,7 +598,7 @@ test('an undecidable authorization during an investigation keeps the input block
     },
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   blocked = true;
@@ -635,7 +635,7 @@ test('a cancel during an investigation keeps the checkpoint and never publishes 
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   const submission = await session.submit('r1', '{}');
@@ -699,7 +699,7 @@ test('a replayed investigation with a broken record is corrupt, never a bare err
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   servers.push(server);
   const sessionId = randomUUID();
   const session = server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
@@ -726,7 +726,7 @@ test('a replayed investigation with a broken record is corrupt, never a bare err
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new ScriptedProtocol([]),
-  });
+  }) as AgentServer;
   servers.push(reopened);
   assert.throws(() => reopened.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }), (error: unknown) => isCode(error, 'corrupt-session'));
 });
@@ -748,7 +748,7 @@ test('a blocked investigation closes in the same batch as the blocked terminal',
     authorize: access => (access.tool?.name === 'fetch' ? undefined : true),
     resolveCredential: () => 'secret',
     protocol,
-  });
+  }) as AgentServer;
   servers.push(server);
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'blocked', code: 'authorization-unavailable' });
@@ -1042,7 +1042,7 @@ test('recovery closes the interrupted investigation and its delegation subtree',
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new Routed(new Map([[SCOUT_MARKER, investigation], [DIG_MARKER, child]])),
-  });
+  }) as AgentServer;
   servers.push(first);
   const sessionId = randomUUID();
   const session = first.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
@@ -1058,7 +1058,7 @@ test('recovery closes the interrupted investigation and its delegation subtree',
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: resumed,
-  });
+  }) as AgentServer;
   servers.push(reopened);
   const restored = reopened.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
   assert.equal(restored.recover(), true);
@@ -1096,7 +1096,7 @@ test('recovery pairs an admitted investigation wait and closes its subtree', asy
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: new Routed(new Map([[SCOUT_MARKER, investigation], [DIG_MARKER, child]])),
-  });
+  }) as AgentServer;
   servers.push(first);
   const sessionId = randomUUID();
   const session = first.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
@@ -1113,7 +1113,7 @@ test('recovery pairs an admitted investigation wait and closes its subtree', asy
     authorize: () => true,
     resolveCredential: () => 'secret',
     protocol: resumed,
-  });
+  }) as AgentServer;
   servers.push(reopened);
   // 挂起等待的调查带未配对的协调调用重放:重建必须容忍已接纳的等待。
   const restored = reopened.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
@@ -1166,5 +1166,5 @@ test('workflow delegation declarations share the interactive validation', () => 
     providers: [PROVIDER],
     authorize: () => true,
     resolveCredential: () => 'secret',
-  }), (error: unknown) => isCode(error, 'invalid-channel'));
+  }) as AgentServer, (error: unknown) => isCode(error, 'invalid-channel'));
 });
