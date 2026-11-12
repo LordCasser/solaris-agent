@@ -26,7 +26,7 @@ F1 generation、F4 interactive、F5 工具层与 F6 workflow 所需子集已实�
 
 | 文件 | 当前功能 |
 |---|---|
-| [`context.rs`](context.rs) | 连接 assembly、compaction、messages、prompts（crate 内可见）；职责见 [context/README.md](context/README.md)。 |
+| [`context.rs`](context.rs) | 连接 compaction、messages、prompts（crate 内可见）；职责见 [context/README.md](context/README.md)。 |
 | [`conversation.rs`](conversation.rs) | 连接 main 与 delegation，导出主 conversation 与 turn 的记录构造/读取（crate 内可见）；职责见 [conversation/README.md](conversation/README.md)。 |
 | [`execution.rs`](execution.rs) | 连接 generation、interactive、`r#loop`、workflow；导出四条策略（generation/interactive/workflow/loop）、公开句柄 `WorkflowContext` 与共享的 `prepare`/`dispatch`/`channel_sampling`/`stop_text`；职责见 [execution/README.md](execution/README.md)。 |
 | [`model.rs`](model.rs) | 连接 attempt 与 request 子模块，导出 request/attempt 构造（crate 内可见）；职责见 [model/README.md](model/README.md)。 |

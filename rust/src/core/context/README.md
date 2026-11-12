@@ -8,7 +8,7 @@
 
 正常路径是：以原 request 的 head 与固定配置读取历史 → 按来源引用校验材料读取权 → 组装消息与工具定义 → 估算输入、输出预留和 headroom → 保存冻结 payload → 交由端点消费。若冻结材料的当前读取权被撤销，应停止或阻塞该请求，不能删掉无权材料后把改写后的 payload 当作原请求重试。
 
-三个子职责在本 crate 合并在同一目录：[assembly.rs](assembly.rs) 仍是空占位，分层组装未实现；[prompts/](prompts/README.md) 是已落地的文本资产（数据）；[compaction.rs](compaction.rs) 拥有压缩选区、摘要输入、采用校验、记录重放与固定 records 的替换投影；替换的提交仍归 session（F10-2）。资产与组装逻辑的分离原则见 [arch_example/core/context/assembly](../../../../arch_example/core/context/assembly/README.md) 与 [arch_example/core/context/prompts](../../../../arch_example/core/context/prompts/README.md)。
+模型输入组装在本目录 [messages.rs](messages.rs)（围栏/generation 组装与 conversation 冻结投影）；[prompts/](prompts/README.md) 是已落地的文本资产（数据）；[compaction.rs](compaction.rs) 拥有压缩选区、摘要输入、采用校验、记录重放与固定 records 的替换投影；替换的提交仍归 session（F10-2）。资产与组装逻辑分离的分析材料见 [arch_example/core/context/assembly](../../../../arch_example/core/context/assembly/README.md)(该分层已判定不立项)与 [arch_example/core/context/prompts](../../../../arch_example/core/context/prompts/README.md)。
 
 父模块声明在 [../context.rs](../context.rs)，上层职责见 [core/README.md](../README.md)。历史事实本身由 [conversation](../conversation/README.md) 定义、由 [session](../../session/README.md) 提交；这里只做投影。
 
@@ -44,7 +44,7 @@ F10-1 起还实现压缩的**规则层**（[compaction.rs](compaction.rs)）：�
 
 本层不承担：触发压缩、调用摘要模型、提交采用与恢复中断的摘要阶段（F10-2），以及 Session 的快照捕获、当前来源授权和 History 运行链接线。它不删除原消息、不改写已有请求或前驱提交（timeline-branches 明文）。
 
-未实现：通用材料引用、assembly 分层组装。触发与采用提交已在 [execution](../execution/README.md) 实现（含中断摘要的恢复续做），本层仍保持纯函数。`input_budget`与无投影`summary_input`保留作规则接口及基线对照，生产使用共享严格派发预算与滚动摘要入口。
+未实现：通用材料引用。`assembly` L0→L3 分层经评审判定不立项，组装入口即 [messages.rs](messages.rs)。触发与采用提交已在 [execution](../execution/README.md) 实现（含中断摘要的恢复续做），本层仍保持纯函数。`input_budget`与无投影`summary_input`保留作规则接口及基线对照，生产使用共享严格派发预算与滚动摘要入口。
 
 压缩规则层的 57 项测试按本目录惯例留文件内 `#[cfg(test)]`：覆盖单份摘要材料的有序/空 blocks、opaque legacy、已知损坏与独立副本，以及既有预算、候选与记录校验、S4 闭合边界输入、running turn、稀疏物理 index、可见尾部预算、滚动选区、固定 adoption 投影、frozen wire 前缀的原始来源恢复和稀疏滚动摘要输入预算。`context` 是私有模块，crate 根公开面固定三类，`tests/*.rs` 作为独立 crate 只看得见 `pub` 项（同 `records/timeline`、`checkpoint.rs`）。运行 `cargo test --lib core::context::compaction`。
 
@@ -57,12 +57,11 @@ F10-1 起还实现压缩的**规则层**（[compaction.rs](compaction.rs)）：�
 | 文件 | 当前功能 |
 |---|---|
 | [`messages.rs`](messages.rs) | `project_history` 从固定版本提取目标对话的稀疏物理消息；围栏/generation 组装与 conversation 冻结投影：完整保留显式 responseRef assistant、无引用时保留显式 blocks、其余角色沿既有配对投影；紧邻已取消且已收尾 turn 的停止说明由 `project_interactive_messages` 插入；`answer_source_prefix` 用同一投影核对主回答来源前缀，再去掉说明。独立测试组验证完整 JSON、原来源严格匹配、副本隔离，以及停止说明的插入、计数与幂等。 |
-| [`assembly.rs`](assembly.rs) | 空占位；上下文组装逻辑，分层 L0→L3 的拼接与占位填充。参见 [arch_example/core/context/assembly](../../../../arch_example/core/context/assembly/README.md)。 |
 | [`compaction.rs`](compaction.rs) | 压缩纯规则（F10-1/S4）：预算、闭合 step 选区与摘要输入、摘要单份材料、候选/记录校验，`replacement_messages`/`project_messages` 固定记录的单块投影与 `source_messages` 原始来源恢复；57 项文件内测试。参见 [arch_example/core/context/compaction](../../../../arch_example/core/context/compaction/README.md) 与 [S4 设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s4-closure.md)。 |
-| [`prompts.rs`](prompts.rs) | 模块声明：连接 compaction、foundation（crate 内可见）、sections；职责见 [prompts/README.md](prompts/README.md)。 |
+| [`prompts.rs`](prompts.rs) | 模块声明：连接 compaction、foundation（crate 内可见）；职责见 [prompts/README.md](prompts/README.md)。 |
 
 ## 子模块文档
 
-- [prompts/](prompts/README.md) — 上下文组装的文本资产：foundation、sections、compaction 摘要
+- [prompts/](prompts/README.md) — 上下文组装的文本资产：foundation、compaction 摘要
 
 [上一级](../README.md)

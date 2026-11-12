@@ -565,7 +565,9 @@ answer 自动重试(attempt 序号前向合同已就绪);中断摘要恢复续�
 
 ### P2(按需/平台化)
 
-全卷扫描式恢复;assembly L0-L3 分层组装+预算校正;动态材料 Hook(source_refs 部分已交付);协议扩展 beyond ChatCompletions;跨会话报表;会话管理面的跨进程 registry 扩展(单进程卷独占为当前边界)。
+全卷扫描式恢复;预算校正(headroom 固定 0,无 usage 校正);动态材料 Hook(source_refs 部分已交付);协议扩展 beyond ChatCompletions;跨会话报表;会话管理面的跨进程 registry 扩展(单进程卷独占为当前边界)。
+
+> `assembly` L0–L3 分层经两轮独立架构评审（grok / gpt-6.1-sol）判定不予立项：L0/L1 已物理存在于持久历史第 0 条消息，L2 模型可见时间与冻结 payload 的跨请求前缀稳定相矛盾，`sections` 的输入签名覆盖不了停止说明与协调工具。评估记录见 `openspec/changes/close-contract-gaps/tasks.md`。上下文组装现行位置是各语言的 `context/messages`（`messages.py`/`messages.ts`/`messages.rs`）。
 
 ### P3(远期登记)
 

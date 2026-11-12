@@ -10,4 +10,4 @@
 
 [所属模块](README.md) · [示例文件](model_messages.py) · [相关现行合同](../../../openspec/specs/timeline-branches/spec.md)
 
-> **与 assembly/ 的关系**:文本资产化后,本文件的职责由 [assembly/assembler](assembly/README.md) + [prompts/](prompts/README.md) 承接(L0-L2 段组装);model_messages.py 保留为组装入口的实现占位,文案常量应删除并改从资产加载。此标注消除双源。
+> **与 assembly/ 的关系**:上下文组装入口就是本文件(各语言对应 `messages.py`/`messages.ts`/`messages.rs`)。L0 围栏文本从 [prompts/](prompts/README.md) 的资产加载,L1 声明指令来自 definitions;L0 围栏与 L1 指令已经物理存在于持久历史第 0 条消息,这里只做一次投影,不重新前置前缀。L0→L3 的 [assembly/](assembly/README.md) 分层经评审判定不立项,不存在由它接管本文件职责的计划。

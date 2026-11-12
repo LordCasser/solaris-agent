@@ -69,7 +69,7 @@ Session 同时保存已接纳输入和按需创建的对话。Submission 表示�
 
 工具先固定参数并派发，随后保存原始结果，再由宿主 to_model 和 SDK 输出预算生成模型可见表示，最后将 tool message 与原 ToolCall 终态配对。恢复已有证据时补齐处理，结果未知时按原重放声明处理。大证据的引用只解决定位，读取仍检查原归属与当前来源权限。
 
-records/timeline 保存分支与固定版本；context 是 timeline 的 **LLM projection**(按冻结 head 投影模型输入,围栏/时间/工具段经 assembly 组装)；surface 生成供 SDK 调用方读取的 activity/facts/usage。命名口径以会话内三层模型为准(projection=LLM 上下文,surface=用户视图;会话外 AUDIT 的反向命名不采用)。三者保留各自作用域。冻结请求重试使用相同 payload 与来源。稳定内容顺序有利于模型缓存，但 provider 的 KV 缓存策略和相邻请求的字节级公共前缀不是 SDK 已承诺的跨语言不变量。
+records/timeline 保存分支与固定版本；context 是 timeline 的 **LLM projection**(按冻结 head 投影模型输入；围栏与声明指令已物理存在于持久历史第 0 条消息,组装在 `context/model_messages`,L0→L3 的 `context/assembly` 分层经评审判定不立项)；surface 生成供 SDK 调用方读取的 activity/facts/usage。命名口径以会话内三层模型为准(projection=LLM 上下文,surface=用户视图;会话外 AUDIT 的反向命名不采用)。三者保留各自作用域。冻结请求重试使用相同 payload 与来源。稳定内容顺序有利于模型缓存，但 provider 的 KV 缓存策略和相邻请求的字节级公共前缀不是 SDK 已承诺的跨语言不变量。
 
 ## 输入与目标设计
 

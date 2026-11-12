@@ -16,9 +16,9 @@
 | 输入树模型/工具额度(D7) | ✅ | ✅ | ✅ |
 | loop 首次前停止+会话级回执(D6) | ✅ | ✅ | ✅ |
 | 压缩触发:预算与 overflow 共用一次机会(D9) | ✅ | ✅ | ✅ |
-| 中断摘要恢复续做(D9 后半) | ⬜ | ⬜ | ⬜ |
+| 中断摘要恢复续做(D9 后半) | ✅ | ✅ | ✅ |
 | 后续轮停止说明投影 | ✅ | ✅ | ✅ |
-| conversation 级工具声明(继承/显式空集合/与 channel 求交) | ⬜ | ⬜ | ⬜ |
+| conversation 级工具声明(继承/显式空集合/与 channel 求交) | ✅ | ✅ | ✅ |
 | 执行上下文三字段 | ✅ | ✅ | ✅ |
 | 安全点 branchId/commitSeq | ✅ | ✅ | ✅ |
 | 公开视图 capabilities.rewind | — | — | ✅ |
@@ -27,9 +27,12 @@
 | 装配深冻结 | ✅ | ✅ | ✅(所有权) |
 | loop 单轮期限/额度 | ✅ | ✅ | ✅ |
 | 委派出生工具上限(D8①) | ✅ | ✅ | ✅ |
-| 委派材料来源/消息唤醒/ask 扣额(D8 余三项) | ⬜ | ⬜ | ⬜ |
+| 委派材料来源(D8) | ✅ | ✅ | ✅ |
+| 委派消息唤醒(D8) | ✅ | ✅ | ✅ |
+| ask 扣原 conversation 额度(D8) | ✅ | ✅ | ✅ |
 | 输出正文与传输流双上限 | ✅ | ✅ | ✅ |
-| watch 背压与断点续订(下游反馈) | ⬜ | ⬜ | ⬜ |
+| watch 背压与断点续订(下游反馈) | ✅ | ✅ | ✅ |
+| 2xx 非 SSE 的错误体分类(下游反馈) | ✅ | ✅ | ✅ |
 
 ## B 会话管理面(已坐实:session-service 四条 Requirement)
 
@@ -82,7 +85,10 @@
 - [x] D4 skills 发现/私有快照/按输入选择:Python(df0ce83);TS/Rust 待派。
 - [x] D5 blocked 显式续行:Python(4eb637f);TS/Rust 待派。
 - [x] D8 第一项(委派出生工具上限):Python(0c9cfbb);TS/Rust 待派。
-- [ ] D8 其余三项(材料来源绑定/消息唤醒/ask 扣原 turn 额度)与 D9 中断摘要续做;conversation 级工具声明。loop 单轮预算已实现(逐轮 timeoutMs/limits),规范未要求总轮预算,不计缺口。
+- [x] D9 中断摘要续做 TypeScript 镜像:`recover()` 把留下已提交未完成压缩的输入改道到同一 summary 请求(下一次 attempt、原期限;已保存候选只复核后采用),触发门与恢复共读 `unfinished`,采用仍走原 execute/来源/预算复核;定向 9 项见 `typescript/test/summary-resume.test.ts`。
+- [x] D8 其余三项 Python:材料来源冻结/接收方授权与发送边界复核(26e6c0a)、send 唤醒 observe(wait)(dcf6819)、ask 占用发送方 conversation 上限(da208bb);TS/Rust 待派。
+- [x] conversation 级工具声明三语言:Python(52fa60a)、TypeScript(615ae16)、Rust(cce4f77)。
+- [ ] D9 中断摘要续做:TypeScript 已实现(待提交),Rust 在途。loop 单轮预算已实现(逐轮 timeoutMs/limits),规范未要求总轮预算,不计缺口。
 
 ## 审计坐实的其余 P0
 
@@ -95,13 +101,40 @@
 ## 下游反馈登记(2026-11-10,SuperAgent-master 真实模型联调)
 
 - [x] 输出上限改造(已升级为双上限方案):语义量为主 + 传输字节兜底,`streamByteLimit` 可覆盖传输上限;根 spec 新增「输出正文与传输流各自有界」;Python/TS/Rust 均已交付。
-- [ ] `watch` 断点续订:重订阅支持从已消费位置(commitSeq 水位)只发增量,或明确"重放 backlog"为合同行为;需先定断点语义,属共同合同改动,三语言同步。
+- [x] `watch` 断点续订语义已定为“重连从当前快照开始并交付之后的增量,不重放已丢弃增量”;`slow-observer`/`observation-failed` 携带 `{constraint:"observation", lastCommitSeq}`。Python 已交付(426fa41/9864e56);TypeScript 已交付(新增 `typescript/test/watch-watermark.test.ts` 5 项;watch 相关定向与回归共 91 项通过),Rust 水位镜像在途。
 - [ ] 明确 delta 预览是否计入 32 条通知预算,并在三语言 README 写清计数口径。
 
 ## 里程碑 M2(2026-11-10 复验)
 
 - Python 1292/0(1626 subtests)、TypeScript 2207/0、Rust 1148/0、Rust mcp feature 7/0、example HTTP 7/0。
 - 两处回归已定位并修复:Python 空 selection 改写历史字节(d060b19);Rust loop 并发失败为测试时钟隔离缺陷(`tests/loop.rs` 两个用例缺 CLOCK_LOCK,11552ed),非实现回归。
+
+### 2026-11-11 三语镜像进度
+
+- 已三语:conversation tools 三态、D9 中断摘要续做、watch 水位/续订、non-SSE 分类、implementation hash 三态、公开配置面有效交集+刷新重建、send 材料来源闭包、send 唤醒 observe、ask/conversation 额度、child Unknown→父 input blocked、局部取消迟到工具、child/investigation 延迟消息、来源检查最后窗口、child 恢复孙级。
+- 剩余:三语终审/change 归档;下游登记的流内 `model-error` 诊断、推理预算口径、watch delta 预算口径。
+- 全量:Python 1499/0;TypeScript 2381/0;Rust lib 445/0,Rust 全量最后复跑中。
+- 源码外分发消费:Python wheel(`2afa66fa…`)、TypeScript tarball(`c71ad7e5…`)、Rust `.crate`(`6016cb1c…`)均已在仓库外安装/解包,并通过公开 API smoke(generation/interactive 终态、管理面 create/open/list/delete;Rust `SMOKE OK`)。
+- Python 基线 `1080648` 全量 1499 passed / 1714 subtests。
+
+### 2026-11-11 阶段 review(gpt-6.1-sol)发现与修复
+
+- [x] send 来源闭包:ask/read_artifact/刷新后工具来源沿 call 记录冻结(3f54048)。
+- [x] 局部取消后迟到工具执行:carrier 自身终态门(921c5d4)。
+- [x] 完成门来源回调后复核停止/期限/终态;Unknown→blocked、拒绝→failed,不再成功丢弃(bc4192c)。
+- [x] 中断摘要采用后续行原主请求(interactive/workflow/loop/child);错误映射 forbidden/deadline/storage/blocked/internal-error(bc4192c/c164966)。
+- [x] `unfinished` 取代判定按自身 conversation/turn(7b30147)。
+- [x] conversation maxModelCalls 覆盖 child 与 summary(3f54048)。
+- [x] 工具三态进入 implementation hash:省略 vs 显式空 vs 名单(fa627bd;TS/Rust 待镜像)。
+- [x] 公开配置面使用装配后有效工具交集,刷新后重建新 session 的面(e7fd012/b78aa70;TS/Rust 待镜像)。
+- [x] 请求来源检查移到 attempt 登记之前,被拒派发无 pending attempt(e80bd2e)。
+- [x] 非 SSE 错误体累计分片读取(8b031f8)。
+- [x] workflow 收束调查时丢弃其 pending inbox(e7fd012)。
+- [x] child/investigation 延迟完成按当前 messageCount 重排回执,不覆盖已消费消息(e7fd012/e80bd2e)。
+
+### 2026-11-11 追加:Python 主线阶段全量
+
+- `1080648` 上 `.venv/bin/python -m pytest -q tests` → **1499 passed, 1714 subtests, 0 failed**(44s)。覆盖本阶段:conversation tools 三态、D9 中断摘要续做(含 child/后代)、send 材料来源/完成门/唤醒、ask conversation 额度、cancel 子树隔离、终态 child 恢复、迟到结果闭合、来源闭包与最后派发窗口、配置文件有效交集与刷新重建、非 SSE 分类。
 
 ### 2026-11-11 追加:流式响应可诊断性(已核实)
 
@@ -113,8 +146,31 @@
 - `investigationRef` 在 Python `core/surface/fact_scope.py` 经 `index.program(root, canonical)` 与 `tree[0] == root` 过滤,确实聚合调查根及其全部后代;推荐宿主使用 activity 返回的不透明引用,不要手工拼 `conversation:*`(实现对内部 key 较宽松,不构成可依赖接口)。
 - `read_artifact` 只接受回执发出的不透明 `artifactRef`;虚拟路径 `/artifact/...` 属 `read_file` 面。不提供 `path → ref` 解析,否则会重建存在性探测面。
 
+### 2026-11-11 追加(新登记,未立项):流内 error 帧诊断与推理预算
+
+- **流内 `error` 帧只落 `model-error`**:上游帧里的 `type`/`message` 被丢弃,与 invalid-stream 同族可诊断性缺口。建议保留有界 `details.upstream={type(受控 token), message(≤512B,截断)}` 并给稳定分类;这会成为第一处把上游自由文本纳入 details 的路径,需根 spec 明确"仅流内 error 帧、有界、不二次推断"。
+- **诊断外露是前置决定**:目前 `retryable`/`details` 停在协议层,attempt/终态只存 `code`;不先决定是否随终态投影外露,第 1 项对宿主仍不可用。`retryable` 不得由自然语言推断;`api_error`/`overloaded` 可重试,output 预算耗尽不可重试。
+- **推理文本是否计入语义输出预算**:当前计入(`×4` 公式),是下游 `max_tokens` 1536–1675 窄窗的一部分;需重新评估公式并三语言同步,不与第 1/2 项打包。
+
+### 2026-11-11 下游复答(grok + sol 分析后的实证更正)
+
+- **`api_error` 不得映射为可重试 `transport`**:下游实测该 token 用于「reasoning 吃光输出预算」的确定性失败,标 `retryable=true` 会让宿主退避重试稳定复现。裁决:可重试桶只保留语义明确的 `server_error`/`internal_*`/`bad_gateway`/`service_unavailable`/`gateway_timeout`/`upstream_error`/`overloaded*`;`api_error` 落 `model-error`(false)但保留 `details.upstream.type/message`,由宿主判定。该表流内帧与 2xx 非 SSE **共用**,非 SSE 既有期望同步改。
+- **推理计入语义预算保留**(grok 证据:reasoning 以 `{"type":"reasoning"}` 持久化并在下一轮以 `reasoning_content` 回放,Rust 有专门用例)。下游主张排除;待评估折中是**给推理单独一个有界计数器**,既不挤占正文预算也不无界。需第二轮 grok/sol 复核后再动公式。
+- **workflow 首轮失败已可恢复,不改 SDK**:下游实测 `rewind` 到 `workflow-start` 后 `submit` 被 `invalid-input` 拒绝,但 `continue_workflow` 返回 200 并创建新输入。只补文档与宿主 UX 引导,不放开空前缀。
+- **预算改造不加速排期**:下游 `max_tokens=4096` 已恢复长输出;升至 256k 仍待双上限构建 + `streamByteLimit` 声明 + 推理预算口径定案。
+- **上游错误摘录收缩为 token-only(安全修正)**:sol 终审指出原合同自相矛盾——既写「摘录按原请求材料读取权保护」,又写「`details` 键集恰为 `{"upstream"}` 时不触发材料授权」。provider 常把 offending request body 抄进 `error.message`,512 字节截断不是脱敏,于是该路径成为无检查的材料出口。裁决:`upstream` 只保留受控 token `type`(`^[A-Za-z0-9_.:-]{1,64}$`),删除 `message`/`truncated`;`public_diagnostics` 与材料判据都改为按**形状**`{"upstream":{"type":<token>}}` 判定。上游散文既不可靠脱敏、又不参与分类,因此不进入持久事实。
+
 ### 2026-11-11 追加(已核实):工具参数错误缺字段信息
 
 - 现状:Python `core/tool/receipt.py:25` 的模型可见文本固定为 `Tool error: {code}.`;`core/tool/arguments.py` 的 `invalid-arguments` 不带字段路径与约束。模型拿不到可自我修正的信息,会重复同一错误。
 - 待办:工具错误文本在有可判定原因时追加**有界**细节(字段路径 + 约束摘要,如 `arguments.q: expected string`),`code` 保持不变;公开事实与活动投影同样可读到该摘要。约束:不泄露正文/凭证,长度上限与现有正文上限一致;三语言同步。
 - 第 1 项(非 SSE 响应分类)已在上一节登记;第 3 项(内部 key 宽松)确认为未定义行为、不收紧、不立兼容面。
+
+### 2026-11-11 assembly 分层评估(不予立项)
+
+- **结论**：`assembly`(L0→L3；`sections`/`assembler`/`time_source`)经两轮独立架构评审判定**不予立项**。运行时空骨架已删除(Python `core/assembly/`、TypeScript `core/assembly/`、Rust `context/assembly.rs` 与 `context/prompts/sections.rs`、arch_example 三个 0 字节 `.py` 及无代码加载的 `prompts/sections/` 模板)；`arch_example/core/context/assembly/` 的四份设计 `.md` 保留为分析框架。矩阵 P2 条目同步移出未实现列表，`预算校正` 作为独立缺口保留。
+- **理由一(重复前缀)**：L0 围栏与 L1 声明指令已物理存在于持久历史第 0 条消息。`python/src/solaris_agent/core/context/messages.py:53-54` 明确 "keeps that prefix exactly once ... no caller re-prepends the prefix"；TypeScript 同义声明在 `typescript/src/core/context/messages.ts:104-105`，Rust 由 `rust/src/core/context/messages.rs:320` 的 `interactive_projection_keeps_the_prefix_exactly_once` 测试固定。再按 L0→L3 拼接一次只会重复前缀。
+- **理由二(落点代价,非逻辑矛盾)**：模型可见时间若写入**持久历史第 0 条或别名区**,会因 `python/src/solaris_agent/core/model/request.py:38` 的 `frozenAt` 已在准备时取一次、而跨请求时间不同,使相邻请求的共同前缀从该字段起分叉——这是缓存与可复用前缀的取舍,不是正确性问题。`python/src/solaris_agent/core/context/compaction.py` 的 `source_messages` 只在**额外段落在被比较的消息前缀内、且未在比较前剔除**时才会抛 `corrupt-session`;停止说明正是靠剔除解决的。因此本条不构成"L2 在任何落点都会失败"。**评审更正**:初稿曾写成"必然冲突",grok 与 sol 均指出该表述过强,已按此更正。将来若确需模型知道当前时间,最小落点是请求局部后缀或由宿主作为新接纳输入内容提供,不因此立项整套 L0–L3。
+- **理由三(签名不足)**：`sections(tools, identity)` 覆盖不了需要 turn/call 事实的停止说明(`python/src/solaris_agent/core/context/messages.py:116` 的 `_adjacent_stop_note`)与协调工具(已由 `python/src/solaris_agent/core/conversation/delegation/specs.py:60` 的 `offer` 按生效工具集裁决)；`time_source` 与既有 `python/src/solaris_agent/util/time.py:9` 的 `SystemClock`/`use_clock`/`now` 冗余。
+- **不实现时现有保证不变**：前缀仍恰好出现一次并随历史冻结；冻结 payload、来源前缀校验、重试复用与相邻取消说明投影全部照旧，三语言测试计数不变(本次只删空骨架与未加载模板，无运行行为变化)。
+- **评审代理**：grok 与 gpt-6.1-sol(两轮独立架构评审)。

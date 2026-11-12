@@ -3,7 +3,6 @@
 //! 不拥有会话事实:session 固定记录版本与当前授权后交付历史,写入与采用归 session。
 //! 压缩支持纯规则与固定记录的摘要替换投影;触发、采用提交与 History 接线归消费者。
 
-mod assembly;
 pub(crate) mod compaction;
 mod messages;
 mod prompts;

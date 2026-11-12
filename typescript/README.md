@@ -9,7 +9,6 @@ Solaris Agent 的 TypeScript 实现。本包是 SDK 内部组件:使用方在自
 | 模块 | 职责 |
 |---|---|
 | [src/core](src/core/README.md) | 执行组合层:策略、turn、模型请求、工具、上下文与只读视图的协作 |
-| [src/core/assembly](src/core/assembly/README.md) | 上下文组装器:把 prompt 资产、材料与历史拼成模型消息 |
 | [src/core/context](src/core/context/README.md) | 按固定记录版本投影模型输入、材料来源、预算与冻结 payload |
 | [src/core/conversation](src/core/conversation/README.md) | 单个 conversation 的历史、turn 推进与受监督委派关系 |
 | [src/core/conversation/delegation](src/core/conversation/delegation/README.md) | 受监督父子对话:创建、观察/等待、ask/send、取消、等待图与恢复 |

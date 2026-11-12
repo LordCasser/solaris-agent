@@ -16,7 +16,7 @@
 
 ## core/context/assembly/
 
-`README.md` · `assembler.md` · `assembler.py` · `sections.md` · `sections.py` · `time_source.md` · `time_source.py`
+`README.md` · `assembler.md` · `sections.md` · `time_source.md`(设计材料；分层判定不立项，`.py` 骨架已删除)
 
 ## core/context/compaction/
 
@@ -33,10 +33,6 @@
 ## core/context/prompts/foundation/
 
 `baseline.md` · `guard.md`
-
-## core/context/prompts/sections/
-
-`coordination.md` · `end.md` · `identity.md` · `tools.md`
 
 ## core/conversation/
 

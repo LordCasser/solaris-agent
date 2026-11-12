@@ -4,7 +4,7 @@ context 把某个确定的分支 head、已接纳输入、已提交消息和参�
 
 ## 架构位置与职责边界
 
-正常路径是:调用方以原 request 的 head 与固定配置读取历史 → 按来源引用校验材料读取权 → 组装消息与工具定义([assembly](../assembly/README.md) 与 [prompts](../prompts/README.md))→ 估算输入、输出预留和 headroom → 保存冻结 payload → 交给 [llm](../../llm/README.md) 消费。派生消息不另建第二份可变 transcript;若冻结材料的当前读取权被撤销,应停止或阻塞该请求,不能删掉无权材料后把改写后的 payload 当作原请求重试。重试复用同一冻结请求,分支切换也不会让旧请求悄悄读到新历史。
+正常路径是:调用方以原 request 的 head 与固定配置读取历史 → 按来源引用校验材料读取权 → 组装消息与工具定义(本目录的 [messages.ts](messages.ts) 与 [prompts](../prompts/README.md) 资产)→ 估算输入、输出预留和 headroom → 保存冻结 payload → 交给 [llm](../../llm/README.md) 消费。派生消息不另建第二份可变 transcript;若冻结材料的当前读取权被撤销,应停止或阻塞该请求,不能删掉无权材料后把改写后的 payload 当作原请求重试。重试复用同一冻结请求,分支切换也不会让旧请求悄悄读到新历史。
 
 ## 当前能力
 
@@ -13,7 +13,7 @@ context 把某个确定的分支 head、已接纳输入、已提交消息和参�
 - **generation**:`buildGenerationMessages(instructions, content)` 产出 `[system, user]` 两条消息,system 为 L0 无工具围栏资产 `baseline.md` 拼接声明指令。
 - **interactive**:`buildInteractiveMessages(history, turns?, calls?)` 把 conversation 的物理历史投影为冻结逻辑消息。前缀(guard 围栏 + 指令)已经在历史里物理存在,因此这里既不重建 system 消息也不重复它;新输入由 [conversation](../conversation/README.md) 在 turn 开始时追加,组装只做整体映射。`turns`/`calls` 是同一快照里按 turnId、callRef 索引的持久记录。仅当紧邻当前 turn 的上一个 turn 状态为 `cancelled`、记录 `turnId` 与之一致、且该 turn 的工具调用都已有回执时,才在两段投影的间隙插入一条 system 停止说明:`停止说明 turnId={id} code={code} stopReceipts={n}`。`code` 取记录的非空 code,否则用 status;`n` 只计该 turn 上 `isError` 为真的回执,按 callRef 读取调用记录的 `error.code` 且等于该停止码,同一 callRef 只计一次,不读回执正文(带 details 的 JSON 与纯文本同一口径)。说明只有 role/content,不含 responseRef、blocks、候选正文、discarded 输入或未完成目标,也不落成对话消息。`isStopExplanation` 把这条说明标成投影注入而不是来源消息:来源还原从冻结 payload 和重建 wire 两侧去掉它,不把它算进原文游标,否则前缀核对会报 corrupt-session,或把下一条原文多绑进来。正常、失败、运行中、回执未配齐或不传 `turns` 时不插入。显式携 `responseRef` 的 assistant 返回完整原 JSON 消息的独立深拷贝,保留 content、完整有序 blocks、index/turnId、可选 requestId、createdAt、toolCalls 中的 callRef 与其余 metadata,不重绑到下一请求 owner。无引用 assistant 仍只投影 role/content 与可选 `{id,name,arguments}` 工具声明,显式 blocks 另保独立副本;无 blocks、无引用的旧消息保持原形状,不按相等正文补引用。其余角色沿原投影,tool 回执按历史顺序从原 assistant toolCalls 建立 callRef→provider id 映射,返回 `{role:'tool', content, callId}`。引用归属、完整性和 blocks 正确性由 Session／codec 边界保证,context 不查询归属、不写 Journal。Chat Completions adapter 继续按现有白名单输出 content、provider 工具 id/参数与按原顺序拼接的 reasoning_content,身份和内部 callRef 不进入端点;唯一 estimator 消费同一 wire 投影,metadata 不增加 E。此项只保留冻结逻辑 payload,嵌套引用物理去重与消息生产者由各自任务接线,详见[冻结引用合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#冻结-payload-中的-assistant-引用)。工具 schema 不在这里组装——由 [core/tool/registry](../tool/README.md) 产出、[model](../model/README.md) 随请求冻结。
 
-`loadFence()`/`loadGuard()` 经 `fs.readFileSync` 读取随包分发的 `foundation/*.md` 并 `trim`。未实现:预算校正、材料引用、assembly 分层组装与 delta 预览。request预算、阻塞摘要及采用提交已由 [execution](../execution/README.md) 消费本层纯规则，History同版本投影与来源复查已接入 [session](../../session/README.md)。
+`loadFence()`/`loadGuard()` 经 `fs.readFileSync` 读取随包分发的 `foundation/*.md` 并 `trim`。未实现:预算校正、材料引用与 delta 预览;`assembly` 分层经评审判定不立项,组装入口就是本目录 [messages.ts](messages.ts)。request预算、阻塞摘要及采用提交已由 [execution](../execution/README.md) 消费本层纯规则，History同版本投影与来源复查已接入 [session](../../session/README.md)。
 
 ### 压缩纯规则层(`compaction.ts`,F10-1)
 

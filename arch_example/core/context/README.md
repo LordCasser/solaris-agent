@@ -25,4 +25,4 @@ Context 派生消息，不另建第二份可变 transcript，也不决定用户�
 
 ## Prompt 资产与组装器
 
-[prompts/](prompts/README.md) 是文本资产(foundation 围栏/sections 环境段/compaction 摘要),[assembly/](assembly/README.md) 是组装器代码(分层 L0-L3、纯函数段计算、时间冻结取值)。文案修改只动资产;结构变更三语言同步。分层与冻结约束见各自 README。
+上下文组装在 [model_messages](model_messages.md)(各语言对应 `messages.py`/`messages.ts`/`messages.rs`):L0 围栏与 L1 声明指令已物理存在于持久历史第 0 条消息,模型输入只做一次投影。[prompts/](prompts/README.md) 只存文本资产(foundation 围栏/compaction 摘要)。L0→L3 的 [assembly/](assembly/README.md) 分层经两轮独立评审判定不立项(理由见 `openspec/changes/close-contract-gaps/tasks.md` 的「assembly 分层评估」);文案修改只动资产,L0 结构变更仍须三语言同步。

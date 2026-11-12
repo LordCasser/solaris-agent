@@ -265,6 +265,26 @@ loop 的首次外部输入与后续 schedule 输入 SHALL 共享 session 内 req
 - **WHEN** 某类拒绝没有调用方可公开的额外定位事实
 - **THEN** 服务仍返回原 code 与 message，details 可省略且不伪造空字段或内部诊断内容
 
+#### Scenario: 上游错误类型是有界的唯一例外
+- **WHEN** 模型协议在成功的流内返回结构化 `error` 对象，而既有稳定码不足以区分原因
+- **THEN** SDK 可在 details 的 `upstream` 内保留该错误的**受控类型标识**：`type` 必须匹配 `^[A-Za-z0-9_.:-]{1,64}$`，不匹配则整体省略
+- **AND** 这是唯一把上游错误字段写入 details 的路径，且只写入上述 token：合同不保留上游 `message`、错误正文、原始帧或未声明扩展字段。上游散文无法被可靠脱敏，也不参与分类，因此不进入持久事实
+- **AND** `upstream` 只含该 token 时，其结构上不可能携带会话材料，读取该错误不触发材料授权；`details` 出现任何其它键或其它形状仍按「失败细节涉及受限材料」处理
+- **AND** 摘录不参与分类：稳定码只由封闭词表与数值状态决定
+
+### Requirement: 模型失败的公开重试分类
+
+模型协议失败 SHALL 在公开错误面附带派生的 `retryable` 布尔，含义仅为「以同一请求再发一次是否可能得到不同结果」。它 SHALL NOT 表示终态可原地恢复、远端副作用可重做，或 SDK 已自动重试。`retryable` SHALL NOT 进入持久记录：它随公开投影按 `code` 由单一派生函数生成，因此词表调整不会让历史记录与当前分类产生两套结论。派生表 SHALL 覆盖该语言协议层会产出的全部模型码，并由枚举测试与协议层自身的 `(code, retryable)` 映射比对，禁止出现「协议可重试、公开面不写该键」的静默缺口。
+
+#### Scenario: 可重试与不可重试的边界
+- **WHEN** 读取一次模型失败的公开错误
+- **THEN** `transport`、`rate-limit`、`incomplete-stream` 为可重试；`context-overflow`、`context-budget`、`model-auth`、`invalid-request`、`invalid-stream`、`invalid-usage`、`unsupported-finish-reason`、`protocol-closed`、`model-error`、`model-output-too-large`、`model-stream-too-large` 为不可重试
+- **AND** 期限到期、逻辑额度耗尽、恢复结果未知、工具参数或执行失败、授权拒绝、存储故障与会话损坏属非模型失败，不写 `retryable`
+
+#### Scenario: 上游 token 的语义歧义不进入可重试桶
+- **WHEN** 上游用同一 token（例如 `api_error`）既表示瞬态服务故障，又表示确定性的输出预算耗尽
+- **THEN** 该 token 不映射为可重试的 `transport`；它落 `model-error` 并保留 `upstream.type`，由宿主依据稳定码与摘录判定，SDK 不据上游文案或单一 token 承诺可重试性
+
 ### Requirement: 工具错误详情沿原调用保存
 
 SDK 产生的工具失败详情 SHALL 随原 ToolCall 保存，公开工具事实可含可选 details。有 details 的模型工具错误回执 SHALL 使用 `{error:{code,message,details}}`，以便调用方定位拒绝；没有 details 的既有工具回执保持原合同。来源读取拒绝 SHALL 只失败本次协调操作，不把它升级为父级执行撤权。第一停止原因与终态 SHALL 保持不可覆盖，取消与迟到失败竞争仍遵循原提交顺序。
