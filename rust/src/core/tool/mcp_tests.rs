@@ -2,6 +2,10 @@
 //!
 //! 内存双工替换 stdio 传输;握手、分页列出、转换与 `call_tool` 走真实 rmcp
 //! 客户端与服务端。只在 `--features mcp` 下编译。
+//!
+//! 本模块在 crate 内运行:传输工厂与依赖钩子是进程级私有槽(`pub(crate)`),
+//! 外部集成测试看不见它们,所以用例和被测入口必须共享同一个 crate。串行仍然
+//! 必要——同一测试二进制里的其它模块也只经 [`super::seam_guard`] 换槽。
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -16,26 +20,24 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::{ErrorData, ServerHandler};
 use serde_json::{Map, Value, json};
-use solaris_agent::{
+
+use super::{client_from_running, seam_guard, set_require_mcp, set_stdio_transport};
+use crate::{
     Advance, AgentServer, Authorize, Decision, Error, InteractiveChannel, LoopChannel, ModelStream,
     Protocol, Replay, ServerOptions, ToolDefinition, WorkflowChannel, WorkflowConfiguration,
     WorkflowContext, define_interactive_channel, define_loop_channel, define_mcp_tools,
-    define_tool, define_workflow_channel, set_require_mcp, set_stdio_transport,
+    define_tool, define_workflow_channel,
 };
 use tokio::io::duplex;
 
 /// 传输工厂与依赖钩子是进程槽。本文件的用例会换掉它们,并行运行会串到别的用例。
-static SERIAL: Mutex<()> = Mutex::new(());
-
 struct Seam {
     _hold: std::sync::MutexGuard<'static, ()>,
 }
 
 fn seam() -> Seam {
     Seam {
-        _hold: SERIAL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        _hold: seam_guard(),
     }
 }
 
@@ -162,7 +164,7 @@ fn install(server: Arc<DemoServer>) {
                 Error::new("invalid-channel", 400)
                     .with_details(json!({"reason": error.to_string()}))
             })?;
-            Ok(solaris_agent::client_from_running(running))
+            Ok(client_from_running(running))
         }
         .boxed()
     })));
@@ -688,7 +690,7 @@ async fn refresh_keeps_available_hash_and_idle_recovery() {
     .unwrap();
     source.connect().await.unwrap();
     let declared = ["mcp_greet", "mcp_farewell"];
-    let initial: solaris_agent::Initial = Arc::new(|content: &str| Ok(json!(content)));
+    let initial: crate::Initial = Arc::new(|content: &str| Ok(json!(content)));
     let advance: Advance = Arc::new(|_state: Value, _context: WorkflowContext| {
         Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), Error>>
     });

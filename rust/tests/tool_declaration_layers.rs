@@ -720,7 +720,7 @@ async fn a_delegation_target_keeps_the_three_declaration_states_in_the_hash() {
 fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
     let surface = json!({"conversations": {"main": {"tools": []}}});
     // 省略 `tools` 的位置继承面要等装配:声明期不投影该选项,也不拒绝声明,
-    // 由 create_agent_server 按有效面重建(见 configuration_tool_intersection)。
+    // 由 create_agent_server 按有效面重建(见 server::configuration_tool_intersection_tests)。
     let deferred = define_workflow_channel(WorkflowChannel {
         knowledge: Default::default(),
         configuration: Some(surface.clone()),

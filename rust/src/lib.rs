@@ -26,9 +26,10 @@ mod util;
 // 声明返回 unsupported-capability,不编译客户端。
 // Clock/use_clock 是持久时间戳、期限判断与 loop 唤醒共用的时间来源注入点:
 // 宿主可换上自己的时钟,测试据此确定地验证固定节拍,而不必等真实时间流过。
+// MCP 的进程级测试替身(依赖钩子、stdio 传输槽与 `RunningService` 适配)不在
+// 此列:它们只服务 crate 内测试,改写会影响整个进程的全局槽,因此保持
+// `pub(crate)`,宿主正常路径仍是"先 connect,再交装配"。
 pub use core::execution::WorkflowContext;
-#[cfg(feature = "mcp")]
-pub use core::tool::mcp::{client_from_running, set_require_mcp, set_stdio_transport};
 pub use definitions::{
     Advance, Channel, ConfigurationDeclaration, Delegation, Execute, GenerationChannel, Initial,
     InstructionPresets, InteractiveChannel, LoopChannel, McpToolSource, Parse, Progress, ReadOutput,

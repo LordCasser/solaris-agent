@@ -31,10 +31,6 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 tempfile = "3"
 
-[[test]]
-name = "mcp_tools"
-required-features = ["mcp"]
-
 [profile.dev]
 debug = 0
 

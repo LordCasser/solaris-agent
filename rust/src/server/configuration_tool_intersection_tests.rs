@@ -13,6 +13,10 @@
 //! 路径,这里只验证声明期快照与装配后视图各是各的;②工作流 session 的 `configure`
 //! 需要显式 `branchId`,与 interactive 同形;③MCP 刷新的用例只在
 //! `--features mcp` 下编译运行(进程级传输槽,同一把串行锁)。
+//!
+//! 本模块在 crate 内运行:MCP 刷新要替换 stdio 传输,而传输槽是 crate 私有缝
+//! (`pub(crate)`),外部集成测试看不见它。槽的串行由 [`crate::core::tool::mcp::seam_guard`]
+//! 提供,同一测试二进制里的其它模块也抢同一把锁。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,13 +25,14 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use solaris_agent::{
+use uuid::Uuid;
+
+use crate::{
     AgentServer, Authorize, Decision, Delegation, Error, Initial, InteractiveChannel, ModelStream,
     Protocol, Replay, ServerOptions, Session, ToolDefinition, WorkflowChannel,
     WorkflowConfiguration, WorkflowContext, define_interactive_channel, define_tool,
     define_workflow_channel,
 };
-use uuid::Uuid;
 
 const CHAT: &str = "Chat briefly.";
 const INVESTIGATE: &str = "Investigate.";
@@ -65,8 +70,7 @@ fn tool(name: &str) -> ToolDefinition {
         parameters: json!({"type": "object", "properties": {}}),
         parse: None,
         execute: Arc::new(|_context: Value| {
-            Box::pin(async { Ok(json!({})) })
-                as BoxFuture<'static, Result<Value, solaris_agent::Error>>
+            Box::pin(async { Ok(json!({})) }) as BoxFuture<'static, Result<Value, crate::Error>>
         }),
         to_model: None,
         sources: vec!["probe".into()],
@@ -165,7 +169,7 @@ fn flow(configuration: Option<Value>, tools: Option<Vec<String>>) -> WorkflowCha
 
 fn server(
     data_dir: &Path,
-    channels: Vec<solaris_agent::Channel>,
+    channels: Vec<crate::Channel>,
     registered: Vec<ToolDefinition>,
 ) -> AgentServer {
     AgentServer::create(ServerOptions {
@@ -450,29 +454,26 @@ mod refreshed {
     use rmcp::service::{RequestContext, RoleServer, ServiceExt};
     use rmcp::{ErrorData, ServerHandler};
     use serde_json::{Map, Value, json};
-    use solaris_agent::{
-        AgentServer, Error, ServerOptions, define_interactive_channel, define_mcp_tools,
-        define_workflow_channel, set_stdio_transport,
-    };
     use tokio::io::duplex;
 
     use super::{
         allow_all, branch_of, chat, child, create, flow, journal_lines, option_tools, provider,
         stored_records, value_tools,
     };
+    use crate::core::tool::mcp::{client_from_running, seam_guard, set_stdio_transport};
+    use crate::{
+        AgentServer, Error, ServerOptions, define_interactive_channel, define_mcp_tools,
+        define_workflow_channel,
+    };
 
-    /// 传输工厂是进程槽:本模块的用例串行执行。
-    static SERIAL: Mutex<()> = Mutex::new(());
-
+    /// 传输工厂是进程槽:本模块的用例沿 crate 内的同一把锁串行执行。
     struct Seam {
         _hold: std::sync::MutexGuard<'static, ()>,
     }
 
     fn seam() -> Seam {
         Seam {
-            _hold: SERIAL
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            _hold: seam_guard(),
         }
     }
 
@@ -576,7 +577,7 @@ mod refreshed {
                     Error::new("invalid-channel", 400)
                         .with_details(json!({"reason": error.to_string()}))
                 })?;
-                Ok(solaris_agent::client_from_running(running))
+                Ok(client_from_running(running))
             }
             .boxed()
         })));
@@ -596,11 +597,7 @@ mod refreshed {
     /// 一份同时声明了 workflow 与 interactive 的装配。
     async fn open(
         data_dir: &std::path::Path,
-    ) -> (
-        AgentServer,
-        Arc<DemoServer>,
-        Arc<solaris_agent::McpToolSource>,
-    ) {
+    ) -> (AgentServer, Arc<DemoServer>, Arc<crate::McpToolSource>) {
         let demo = DemoServer::new(&["greet", "farewell"]);
         install(Arc::clone(&demo));
         let source = define_mcp_tools(
@@ -643,7 +640,7 @@ mod refreshed {
     async fn refresh(
         server: &AgentServer,
         demo: &DemoServer,
-        source: &Arc<solaris_agent::McpToolSource>,
+        source: &Arc<crate::McpToolSource>,
         names: &[&str],
     ) -> Value {
         demo.set(names);

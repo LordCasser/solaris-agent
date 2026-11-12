@@ -8,7 +8,7 @@
 
 调用路径：registry 选择工具（channel 声明与 server 注册的交集）→ batch 批次语义（end 独占、缺省串行/显式固定组、maxToolCalls 预算、派发前参数上限）→ 逐 call：parse/schema 先行（prepared 快照随原始事实持久）→ 授权看到同一份 prepared 值 → 派发前复查停止决定 → dispatch 派发同一份值 → evidence 保存原值（≤8KB 内联，超限内容寻址 artifact 文件）→ projection 按输出预算生成有界视图 → receipt 与原 ToolCall 终态同批配对提交；异常收束（取消/恢复/失败）时闭合未配对调用，不猜测未确认的外部副作用。授权的就是执行的：parse 失败停在授权之前（未派发），宿主拒绝的不是一段它没见过的原文。
 
-[mcp.rs](mcp.rs)（arch_example 中为 `mcp/` 目录）只负责按需绑定远端工具并适配成普通工具定义，不拥有 session、request 或调用事实。客户端是可选 feature `mcp`（rmcp 3.9.0，默认关闭）；stdio 是唯一生产传输，测试可替换内存双工。转换后的定义走同一条 batch 路径。
+[mcp.rs](mcp.rs)（arch_example 中为 `mcp/` 目录）只负责按需绑定远端工具并适配成普通工具定义，不拥有 session、request 或调用事实。客户端是可选 feature `mcp`（rmcp 3.9.0，默认关闭）；stdio 是唯一生产传输，测试可在 crate 内替换内存双工——依赖钩子与传输工厂是进程级私有槽（`pub(crate)`），不进 crate 根公开面，宿主的正常路径仍是先 `connect` 再把来源交给装配。转换后的定义走同一条 batch 路径。
 
 父模块声明在 [../tool.rs](../tool.rs)，上层职责见 [core/README.md](../README.md)。
 
@@ -51,7 +51,8 @@ F5（interactive）与 F6（workflow 调查）；generation 无工具。一个�
 | [`parallel.rs`](parallel.rs) | 显式有界普通工具组：固定声明位置分组、系统串行边界、原序内存准备与授权、整组 prepared/派发提交后由原 driver 等待、原序终态回执，停止/原期限与授权不明收束。 |
 | [`read_artifact.rs`](read_artifact.rs) | 系统 read_artifact 的 schema、当前路径产出集合核对与字符边界有界读取执行。 |
 | [`end.rs`](end.rs) | 系统 end 的默认/候选 schema、完成义务与反馈文本、参数→turn output 校验、候选作为证据的终态批 staging。 |
-| [`mcp.rs`](mcp.rs) | 可选 MCP 客户端边界：`require_mcp`、stdio 连接、分页 `tools/list` 与单次 `call_tool`。feature 关闭时不编译 rmcp。 |
+| [`mcp.rs`](mcp.rs) | 可选 MCP 客户端边界：`require_mcp`、stdio 连接、分页 `tools/list` 与单次 `call_tool`。feature 关闭时不编译 rmcp。crate 私有测试缝：依赖钩子 `set_require_mcp`、传输槽 `set_stdio_transport`、`RunningService` 适配 `client_from_running`（均 `pub(crate)` 且只在 test 构建存在）与串行换槽的 `seam_guard`。 |
+| [`mcp_tests.rs`](mcp_tests.rs) | 由 mcp.rs 挂接的 crate 内端到端测试（`--features mcp`）：内存双工上的真实 rmcp 握手/列出/调用、双路注册与刷新增删、失败刷新保持旧面、未知来源、撤权零调用、冻结请求与下一轮新 schema。 |
 
 ## 共同合同
 

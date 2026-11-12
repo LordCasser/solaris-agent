@@ -1573,3 +1573,9 @@ mod tests {
         assert_eq!(legacy.max_concurrent_tools(), Some(1));
     }
 }
+
+/// 公开配置面与有效用户工具面的对齐。MCP 刷新用例要换进程级传输槽,因此与
+/// 被测入口同在 crate 内。
+#[cfg(test)]
+#[path = "configuration_tool_intersection_tests.rs"]
+mod configuration_tool_intersection_tests;

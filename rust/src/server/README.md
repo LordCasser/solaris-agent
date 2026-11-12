@@ -44,6 +44,7 @@ F1 的服务入口、F2 的卷所有权与恢复入口、P0 批的归属与 regi
 | [`implementation.rs`](implementation.rs) | 每 channel 的全局实现标识:descriptor 只由 `Binding` 的声明冻结面字段派生(kind/instructions/目录身份/采样/恢复上限子集/声明工具名三态——省略 `null`、显式 `[]`、排序去重名单/配置/委派/interval,provider 传输面不入),`hash` 经 canonical JSON(`serde_json` 字典序紧凑输出)后 sha256;纯函数,无 I/O。 |
 | [`options.rs`](options.rs) | `ServerOptions` 装配结构：数据目录、部署声明、宿主回调、可注入协议与 server 级工具注册。 |
 | [`logger.rs`](logger.rs) | 空占位；宿主诊断回调的有限字段交付。参见 [arch_example/server/logger](../../../arch_example/server/logger/README.md)。 |
+| [`configuration_tool_intersection_tests.rs`](configuration_tool_intersection_tests.rs) | 由 agent_server.rs 挂接的 crate 内端到端测试：公开配置面的 `tools` 选项跟随装配后的有效用户工具面、重建不改 availableHash，以及 MCP 刷新增删工具后新 session 用新面（刷新用例要换 crate 私有传输槽，因此与入口同在 crate 内）。 |
 
 arch_example 中同属 server 的其他职责（capacity、recovery scan、implementation identity/rebind）当前 Rust 树未设文件，分工见 [arch_example/server/README.md](../../../arch_example/server/README.md)。
 

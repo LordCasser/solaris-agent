@@ -118,8 +118,10 @@ pub(crate) fn require_mcp() -> Result<()> {
 }
 
 /// 测试替身:下一次 `require_mcp` 走这个钩子。`None` 恢复生产判据。
-#[cfg(feature = "mcp")]
-pub fn set_require_mcp(hook: Option<RequireHook>) {
+///
+/// 钩子是进程级槽,只服务 crate 内测试;不进 crate 根公开面。
+#[cfg(all(test, feature = "mcp"))]
+pub(crate) fn set_require_mcp(hook: Option<RequireHook>) {
     *require_hook()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
@@ -144,11 +146,25 @@ fn transport_slot() -> &'static Mutex<Option<TransportFactory>> {
 }
 
 /// 测试替身:替换 stdio 传输。`None` 恢复生产 stdio。
-#[cfg(feature = "mcp")]
-pub fn set_stdio_transport(factory: Option<TransportFactory>) {
+///
+/// 与 [`set_require_mcp`] 同属进程级槽,只服务 crate 内测试。
+#[cfg(all(test, feature = "mcp"))]
+pub(crate) fn set_stdio_transport(factory: Option<TransportFactory>) {
     *transport_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = factory;
+}
+
+/// 测试:两个钩子都是进程级槽,同一测试二进制内的用例必须串行换槽。
+///
+/// 用例拿到这把锁再装钩子、并在释放钩子后才放开它,隔离范围因此是进程
+/// 而不是单个 `tests/*.rs` 文件。
+#[cfg(all(test, feature = "mcp"))]
+pub(crate) fn seam_guard() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// 连接一个已声明来源:握手并分页列出工具。
@@ -227,8 +243,12 @@ fn connect_error(server_id: &str, error: Error) -> Error {
     }))
 }
 
-#[cfg(feature = "mcp")]
-pub use stdio::client_from_running;
+/// 测试:把已握手的 rmcp 会话适配成 [`McpClient`],供内存双工用例装上传输槽。
+///
+/// 具体第三方类型(`RunningService`)只出现在这个 crate 私有缝的签名里,不进
+/// crate 根公开面:宿主的正常路径是先 `connect` 再把来源交给装配。
+#[cfg(all(test, feature = "mcp"))]
+pub(crate) use stdio::client_from_running;
 
 #[cfg(feature = "mcp")]
 fn open_stdio(
@@ -405,7 +425,14 @@ mod stdio {
         Ok(Arc::new(StdioClient::new(running)))
     }
 
-    pub fn client_from_running(running: RunningService<RoleClient, ()>) -> Arc<dyn McpClient> {
+    /// 测试:把一个已握手的会话适配成 [`McpClient`]。
+    ///
+    /// 生产路径只经 [`open`] 用 stdio 建立会话;这里存在的唯一理由是内存双工
+    /// 用例要把端到端握手后的客户端装上传输槽。
+    #[cfg(all(test, feature = "mcp"))]
+    pub(crate) fn client_from_running(
+        running: RunningService<RoleClient, ()>,
+    ) -> Arc<dyn McpClient> {
         Arc::new(StdioClient::new(running))
     }
 
@@ -415,3 +442,9 @@ mod stdio {
         }))
     }
 }
+
+/// 钩子与被测入口都留在 crate 内:传输槽和依赖钩子是 crate 私有缝,外部
+/// 集成测试看不见它们。
+#[cfg(all(test, feature = "mcp"))]
+#[path = "mcp_tests.rs"]
+mod mcp_tests;
