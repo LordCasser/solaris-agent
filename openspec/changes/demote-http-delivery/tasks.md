@@ -110,3 +110,35 @@ Rust 实现报告了一个真实分歧:它把「已进入 `execute` 后被取消
 | 已连接工具无名字 | `definitions/mcpTool.ts:195-198` | `definitions/mcp_tool.py:201-203` | 已用 `name_prefix` |
 
 反例:`command: ['/opt/secret/bin','--token','s3cret']` + `namePrefix: 'safe_'` → `details.toolSource` 为完整命令串。
+
+### 三语一致性发现(路 C)
+
+| # | 差异 | Python | TypeScript | Rust | 参照 |
+| --- | --- | --- | --- | --- | --- |
+| C1 | `safe` 进入 execute 后取消 | `not-executed/cancelled`（且调用已发生） | `failed/result-unknown` | `failed/cancelled` 带材料 | Rust |
+| C2 | `safe` 进入 execute 后崩溃 | 无记录→`not-executed` | 无标记→`not-executed` | 盘上 `running`→结果未知 | Rust |
+| C3 | MCP 未连接/无名字工具 | `toolSource`=启动命令 | 同 Python | `name_prefix` | Rust |
+| C4 | 工具回执消息字段 | 有 `callId`,无 `createdAt`/`requestId` | 反之 | 同 Python | Python/Rust |
+| C5 | `delegation-generation-limit`/`target-finished` 状态 | 409 | 400 | 409 | Python/Rust |
+| C6 | `wait-deadlock` 状态与登记时机 | 400,先判定不登记 | 409,先 `admitCall` 再判定 | 400,先判定 | Python/Rust |
+| C7 | 协调失败透传集合 | 含 `invalid-json`,不含 `cancelled` | 含 `cancelled`,含 `invalid-json` | 仅 6 项 | 无单一参照 |
+
+### 测试有效性发现(路 D)
+
+**核心结论**:若干"回归锁"锁的是旧契约或错误形状,变异验证可证。
+
+- **D1** Python `test_tool_replay_tier.py:167` 快照切在 `execute` 入口之前(`:96-100`);给 safe 加 execute 入口标记时它**仍绿**。
+- **D2** TS `ts-plain-batch-crash.test.ts:184-199` 锁旧契约;让 safe 也在 execute 前登记时它**变红**。
+- **D3** MCP 未连接路径测试(`test_mcp_tools.py:323-334`、`mcp-tools.test.ts:370-378`)只比两项不查键集;改成 `name_prefix` 会让它们**变红**——即测试锁的是违规形状。
+- **D4** `public-surface.test.ts:126-134` 断言运行时 `'appendBusiness' in session === true`,即类型收紧后**运行时仍可达**;测试锁的是类型层。
+- **D5** 亚秒墙钟用例 4 处(`test_parallel_tools.py:702-720` 80ms、`test_workflow_invocation.py:246-275` 20ms、`test_cancel.py:95-109` 20ms、`rust/tests/parallel_tools.rs:1304` 300ms);同文件 `:723` 已有 `FakeClock` 的正确写法。
+- **D6** 手写 journal 非当前写入路径:`recovery.test.ts:29-73`、`test_s2.py:304-405` 缺 `owner`/`contentVersion`/`toolSources`/binding,真实初始化回归不会打红。
+
+### 公开 API 发现(路 E)
+
+- **E1** Rust 无法在服务运行时关闭单个 session(`Session::close` 为 `pub(crate)`),Python/TS 都有 `session.close()`。
+- **E2** Python `Session` 构造仍暴露 `channel`/`provider`/`protocol`/`authorize`/`tools`/`conversation` 等无下划线属性;`conversation` 是主会话记录,读它**不过 `messages()` 的授权**。
+- **E3** Python 多一个 `Submission.join(timeout)`,另两语为 `pub(crate)`。
+- **E4** TS 缺 `ProviderProtocol`/`Authorize`/`AgentServerOptions` 三个一等类型名;`exports` 仅 `"."`,无法子路径导入。
+
+五路共 19 条已交 sol 裁决(含"哪几条是过度推断")。
