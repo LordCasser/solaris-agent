@@ -11,7 +11,7 @@ from ...execution.generation import (register_attempt, request_attribution,
 from ...execution.tree_quota import (MODEL_CODE, commit_model_request,
                                      take_model_call)
 from ...model import (build_request, exceeds_context, failed_attempt, run_attempt,
-                      succeeded_attempt)
+                      stopped_unknown_attempt, succeeded_attempt)
 from ...model.selection import (apply_selection, attach_sources,
                                 checked_sources, relayed_sources, selector_of,
                                 skill_sources, unique_sources)
@@ -569,6 +569,24 @@ def _send(session, carrier, record, call, prepared, staged) -> dict:
     return {"messageId": call["callRef"], "accepted": True}
 
 
+def _settle_attempt(session, record, request_ref, attempt, terminal) -> None:
+    """Write one registered attempt's terminal before its failure propagates.
+
+    The record keeps the number it was registered under. Only a dispatch that
+    already registered an attempt is settled: a refusal before registration
+    stays zero-attempt. The write goes through the session rather than the
+    invoked carrier's qualified view, because the qualification that refused
+    the send has already revoked that view; the revocation must not swallow
+    the terminal it caused. The session's own closing and settled-input guards
+    still decide whether the write is accepted, so a stop or close that won
+    keeps its own pending-attempt settlement.
+    """
+    if attempt is None:
+        return
+    session.record_attempt(record["requestId"], request_ref,
+                           {**terminal, "number": attempt["number"]})
+
+
 async def _ask(session, carrier, record, prepared) -> AskReceipt:
     """One tool-free sample over the target's frozen closed snapshot.
 
@@ -640,14 +658,28 @@ async def _ask(session, carrier, record, prepared) -> AskReceipt:
             record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
             observation=carrier.observe_attempt(
                 record["requestId"], request_ref, attempt["number"]))
+    except asyncio.CancelledError:
+        # A stop or close that wins after registration leaves this send's
+        # outcome unknown instead of a pending record no caller can settle.
+        _settle_attempt(session, record, request_ref, attempt,
+                        stopped_unknown_attempt(attempt))
+        raise
     except TimeoutError as error:
-        carrier.record_attempt(record["requestId"], request_ref,
-                               failed_attempt("deadline", started_at(attempt), error))
+        _settle_attempt(session, record, request_ref, attempt,
+                        failed_attempt("deadline", started_at(attempt), error))
         raise ServiceError("deadline") from None
     except ModelError as error:
-        carrier.record_attempt(record["requestId"], request_ref,
-                               failed_attempt(error.code, started_at(attempt), error))
+        _settle_attempt(session, record, request_ref, attempt,
+                        failed_attempt(error.code, started_at(attempt), error))
         raise ServiceError(error.code) from None
+    except ServiceError as error:
+        # The qualification that guards the send can refuse it before the
+        # stream (an already reached deadline, or a cause the invocation lost).
+        # The registered attempt takes that failure's terminal, and the error
+        # keeps its existing passthrough mapping for the call and the input.
+        _settle_attempt(session, record, request_ref, attempt,
+                        failed_attempt(error.code, started_at(attempt), error))
+        raise
     carrier.record_attempt(record["requestId"], request_ref,
                            succeeded_attempt(result, started_at(attempt)))
     return AskReceipt({"answer": stop_text(result)}, material)

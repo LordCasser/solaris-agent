@@ -1715,6 +1715,14 @@ class Session:
         unavailable completion gate handed to the input that admitted it, so
         the waiting driver is left in place and only the position and its
         child are resumed.
+
+        A checkpoint with no driver left is that same position after a
+        restart: nothing waits for the child any more, so reopening the
+        position also re-arms the children its gate parked. `resume_parked`
+        re-drives only a working child of this input that owns no driver,
+        which is exactly what the crash left behind, and leaves a child that
+        reached its own terminal alone — a decided refusal stays that child's
+        failure.
         """
         resumed = False
         for record in list(self._inputs.values()):
@@ -1744,6 +1752,9 @@ class Session:
             else:
                 opened = self._reopen_input(submission, record)
                 self._drive(submission, opened, resume_ref=resume_ref)
+            # 崩溃前挂在该位置上的 child 与这里重开的驱动一样没有活驱动:
+            # 同一判定只重驱仍 working 且无驱动的 child,已终结的不动。
+            delegation_child.resume_parked(self, record["requestId"])
             resumed = True
         return resumed
 
