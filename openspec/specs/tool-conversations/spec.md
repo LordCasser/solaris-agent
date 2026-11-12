@@ -366,3 +366,17 @@ interactive 事实读取 SHALL 支持正常完成的主 conversation 和原输�
 #### Scenario: parse扩展后的参数超过存储上限
 - **WHEN** 合法原始参数经parseArguments转换后，序列化执行参数超过既有maxArtifactBytes
 - **THEN** 三语言均记录tool-arguments-too-large和未执行事实，不写入超限参数文件，也不派发工具
+
+### Requirement: 派发前登记时机由 replay 声明决定
+
+工具声明 SHALL 通过 `replay`（`safe` / `unsafe`）声明"重复派发同一调用在外部是否安全"，该声明 SHALL 决定调用在离开本进程之前是否已登记为 `running`：
+
+- `unsafe`：在 `execute` 之前先提交该调用为 `running`（连同其声明与批次草稿）。崩溃留下的形状是"结果未知的已发出调用"，绝不是一个没有记录声明的调用。
+- `safe`：**不**预先登记。若进程在工具回执提交前终止，该调用保持 `not-executed`，宿主据此可知它确定没有发生。
+
+两档的区别 SHALL 只体现在**崩溃后留下的公开事实**，两者都不 SHALL 触发恢复时的自动重新派发：恢复按既有边界收尾，重试由宿主显式提交新输入。`replay` SHALL NOT 被用于推断并行资格或放宽额度。
+
+#### Scenario: 崩溃窗口下的两档形状不同
+- **WHEN** 一批工具在进入 `execute` 之后、回执提交之前进程终止
+- **THEN** 声明 `unsafe` 的调用在公开工具事实中为 `running`/结果未知；声明 `safe` 且实际未执行的调用为 `not-executed`；两者都不被恢复逻辑自动重做
+- **AND** 同一声明在三种语言实现上产生相同的公开状态、相同的输入终态与相同的模型调用次数；内部日志编码可以不同
