@@ -226,3 +226,22 @@
 | Rust | **115 个测试目标全部 `test result: ok` / 0 FAILED** | `cargo test --no-fail-fast`,EXIT=0 |
 
 **并发误报记录**:三套并行运行时 Python 出现 2 项 `deadline` 失败(`test_parallel_tools::test_deadline_during_group_wait_stops_later_groups`、`test_workflow_invocation::test_parked_host_deadline_and_cancel_have_finite_finally`)。单独复跑 2 项 **0.23s 通过**,随后单独全量 **1567/0**。这两项都是亚秒级 deadline 断言,在 CPU 争用下会提前触发;判定为测试对负载敏感,不是产品回归。**门禁结论以单独运行为准**;若要把它们做成可在并发下稳定通过,需要放宽时间窗或注入时钟,属独立改进项。
+
+### 2026-11-11 源码外分发消费验证(三语)
+
+全部在仓库之外构建、安装、运行;产物从 site-packages / `node_modules` / 解包 crate 目录加载,非源码路径。
+
+| 语言 | 产物 | 字节数 | SHA-256 | 关键证据 |
+| --- | --- | --- | --- | --- |
+| Python | `solaris_agent-0.1.0-py3-none-any.whl` | 335,526 | `89f18deef30d298c4a77634ed87b738abaf4412542d7580a2b8cd92c5b277395` | 全新 3.12 venv、`__file__` 在 site-packages、`direct_url.json` 记录的 sha256 与产物一致、`__all__` 10 名全可解析、第二个进程冷开仍读原终态 |
+| TypeScript | `solaris-agent-0.1.0.tgz` | 2,302,485 | `06d90619963763cde67a8303a44e03a128dd1d1ba44fbea9c7047318bab70376` | 干净 ESM consumer 无 optional peer、`import.meta.resolve` 落在 `node_modules`、11 个导出与 README 完全一致、`tsc --noEmit --strict` 通过 |
+| Rust | `solaris-agent-0.1.0.crate` | 1,442,714 | `d4e42e3bda8a3f6496e438375188bd4f780cf9d032cc85117a0097642ae8c817` | `path` 依赖指向解包目录(`cargo tree`/编译日志/`cargo metadata` 三重证据)、二进制输出含新字段、冷开 0 次模型调用、`mcp` 默认构建返回 `unsupported-capability` |
+
+**新增公开字段确实在产物里**(不是只在源码):三语都从分发产物读到 `details`(带诊断时)与 `retryable`(模型失败时);无诊断失败 `details` 键不存在;非模型失败两键都不存在;TS 侧 `.d.ts` 中二者为 `PublicDiagnostics | undefined` / `boolean | undefined`,负向对照证实不是 `any`。
+
+**打包卫生问题(已登记,不阻塞 0.1.0)**
+
+- TypeScript `package.json` **无 `prepack`/`prepare`**:`npm pack` 直接打包既有 `dist/`。本次 `dist` 恰好最新,但发布流程若在 `src` 变更后忘记 build 会静默发出旧代码。建议发布门禁显式先 build。
+- TypeScript 无 `files` 字段:tarball 含 `src/`、`test/`、`openspec/`,880 文件 / 9.9 MB 解包。不影响消费,属打包卫生。
+- `PublicDiagnostics` 未从 TS 包根具名导出,消费方只能结构化访问该类型。
+- Rust crate 缺 `description`/`license`,`cargo package` 有 warning。
