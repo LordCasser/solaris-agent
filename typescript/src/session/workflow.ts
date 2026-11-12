@@ -606,9 +606,9 @@ export class WorkflowSession implements WorkflowPort {
     if (this.channel.kind === 'workflow') requireCurrentBranch(this.records, input.branchId);
   }
 
-  fail(code: string): void {
+  fail(code: string, details?: unknown): void {
     if (this.submission === null) return;
-    this.session.failInput(this.submission, this.boundRecord(), code);
+    this.session.failInput(this.submission, this.boundRecord(), code, details);
   }
 
   block(code: string): void {

@@ -2,6 +2,7 @@
 import { inputView } from '../core/surface/inputs.js';
 import type { InputView } from '../core/surface/inputs.js';
 import { selectFactCalls } from '../core/surface/factScope.js';
+import { publicDiagnostics } from '../core/model/attempt.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { checkedRecord } from '../records/checkpoint.js';
 import { checkedTimeline } from '../records/timeline.js';
@@ -86,7 +87,20 @@ export function qualifyInputDelivery(session: Session, physical: ReadonlyMap<str
 
 function hasMaterial(view: InputView): boolean {
   return Object.hasOwn(view, 'output') || Object.hasOwn(view.progress, 'details')
-    || (view.error !== undefined && Object.hasOwn(view.error, 'details'));
+    || (view.error !== undefined && Object.hasOwn(view.error, 'details') && materialDetails(view.error.details));
+}
+
+/** Whether saved error details ask about material, not just the upstream token.
+
+    Output and progress details are saved business values, so they always ask.
+    Error details ask unless they are exactly the one upstream diagnostic a
+    failure may keep: that token is the provider's own classification of a
+    failed response — a structure that cannot carry content this session read
+    — so it is not material and needs no `read` question. Any other shape,
+    including upstream prose beside the token and a value present by key but
+    empty, keeps the previous rule. */
+function materialDetails(details: unknown): boolean {
+  return publicDiagnostics(details) === undefined;
 }
 
 /** Select original birth, first terminal node and the checkpoint in this interval. */

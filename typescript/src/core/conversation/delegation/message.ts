@@ -26,7 +26,7 @@ import { buildRequest, requestAttribution } from '../../model/request.js';
 import { MODEL_CODE, takeModelCall } from '../../execution/treeQuota.js';
 import type { FrozenRequest } from '../../model/request.js';
 import { applySelection, attachSources, checkedSources, relayedSources, selectorOf, skillSources, uniqueSources } from '../../model/selection.js';
-import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../model/attempt.js';
+import { AttemptAborted, failedAttempt, pendingAttempt, publicDiagnostics, runAttempt, succeededAttempt } from '../../model/attempt.js';
 import { ownedRefs } from '../../tool/arguments.js';
 import type { CallRecord } from '../../tool/records.js';
 import { ModelError } from '../../../errors/modelError.js';
@@ -615,7 +615,10 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
     if (caller.signal?.aborted && caller.recordCleanupAttempt !== undefined) caller.recordCleanupAttempt(frozen.ref, terminal);
     else state.port.recordAttempt(caller.requestId, frozen.ref, terminal);
     if (error instanceof ServiceError) throw error;
-    if (error instanceof ModelError) throw new ServiceError(error.code);
+    // The failure stays this call's own, so the diagnostic the model error
+    // allowed becomes the call failure's details: the same narrow shape gate
+    // decides what may be written, and a code-only failure keeps its receipt.
+    if (error instanceof ModelError) throw new ServiceError(error.code, 400, publicDiagnostics(error.details));
     throw new ServiceError(code);
   }
   const terminal = succeededAttempt(result, pending.startedAt);

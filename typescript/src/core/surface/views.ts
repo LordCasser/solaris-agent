@@ -4,12 +4,17 @@ import { isPrefix } from '../conversation/conversation.js';
 import type { TurnRecord } from '../conversation/turn.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ContentBlock } from '../../llm/types.js';
-import { isJsonObject } from '../../util/json.js';
+import type { PublicDiagnostics } from '../model/attempt.js';
+import { clone, isJsonObject } from '../../util/json.js';
 
-/** Terminal projection of one input: cancelled, blocked and discarded stay distinct. */
+/** Terminal projection of one input: cancelled, blocked and discarded stay distinct.
+
+    A failed terminal also carries the diagnostic its record kept and, for a
+    verdict on the model request, its retry classification. Both sit beside
+    `code`; either is absent when the record has nothing to say. */
 export type SubmissionResult =
   | { status: 'completed'; output: unknown }
-  | { status: 'failed'; code: string }
+  | { status: 'failed'; code: string; details?: PublicDiagnostics; retryable?: boolean }
   | { status: 'cancelled' }
   | { status: 'blocked'; code: string }
   | { status: 'discarded'; code: string };
@@ -22,6 +27,42 @@ const REQUIRED_FIELDS: Readonly<Record<string, readonly string[]>> = {
   blocked: ['code'],
   discarded: ['code'],
 };
+
+/** The codes one more send of the same request may answer differently. */
+const RETRYABLE_FAILURES: ReadonlySet<string> = new Set(['transport', 'rate-limit', 'incomplete-stream']);
+
+/** Every code this SDK reaches by judging the model request or its result.
+
+    One send's protocol classification (llm/README), plus the two size
+    verdicts this SDK reaches on the same request: `context-budget` before
+    dispatch and `model-output-too-large` after it. Every other code that can
+    end an input — a host deadline, an exhausted model/tool quota, an unknown
+    recovery outcome, rejected tool arguments, authorization, storage, damaged
+    records, a host exception — is not a verdict on the model request. */
+const MODEL_FAILURES: ReadonlySet<string> = new Set([
+  'transport', 'rate-limit', 'incomplete-stream', 'model-error', 'model-auth',
+  'invalid-request', 'invalid-stream', 'invalid-usage', 'context-overflow',
+  'context-budget', 'model-output-too-large', 'model-stream-too-large',
+  'unsupported-finish-reason', 'protocol-closed',
+]);
+
+/** The retry classification of one model failure, or undefined for any other.
+
+    This answers one question: may a host that retries on failure send the
+    same request again? True means the failure looks transient (no usable
+    answer, or a started stream that ended before its result); false means
+    retrying reproduces it. It is **not** a promise that the terminal can be
+    resumed in place, that a remote side effect may be performed twice, or
+    that this SDK already retried the request.
+
+    This is the table's single owner, and it is read-only: `retryable` never
+    enters a record, so a vocabulary change cannot leave old records and
+    current classification disagreeing. */
+export function modelRetryable(code: string): boolean | undefined {
+  if (RETRYABLE_FAILURES.has(code)) return true;
+  if (MODEL_FAILURES.has(code)) return false;
+  return undefined;
+}
 
 /** The session-level operations a caller may ask for, by channel kind.
 
@@ -114,6 +155,11 @@ export type MessagePage = { items: MessageView[]; cursor?: number };
     failed: unknown authorization is a checkpoint, not a failure. Discarded means
     the input was never included in a turn and therefore has no answer.
 
+    A `failed` terminal also publishes the optional diagnostic the record kept
+    and, for a model failure, its retry classification. Only `failed` carries
+    them: `blocked` is a checkpoint, `discarded` a cascade the input never ran,
+    and `cancelled` a decision.
+
     This is the single read of a replayed terminal record, so a record without
     its required fields (status, output, code) is a corrupt session and never a
     bare lookup error. */
@@ -127,7 +173,19 @@ export function submissionView(record: unknown): SubmissionResult {
   if (required.includes('code') && typeof record.code !== 'string') throw new ServiceError('corrupt-session', 503);
   if (record.status === 'completed') return { status: 'completed', output: record.output };
   if (record.status === 'cancelled') return { status: 'cancelled' };
-  return { status: record.status as 'failed' | 'blocked' | 'discarded', code: record.code as string };
+  if (record.status === 'failed') {
+    const view: SubmissionResult = { status: 'failed', code: record.code as string };
+    failureFields(view, record.code as string, record.details);
+    return view;
+  }
+  return { status: record.status as 'blocked' | 'discarded', code: record.code as string };
+}
+
+/** Copy one failed record's diagnostic and derive its retry class, if any. */
+function failureFields(view: { details?: PublicDiagnostics; retryable?: boolean }, code: string, details: unknown): void {
+  if (details !== undefined) view.details = clone(details as PublicDiagnostics);
+  const retryable = modelRetryable(code);
+  if (retryable !== undefined) view.retryable = retryable;
 }
 
 /** Project the minimal Session.view() summary.
@@ -152,12 +210,23 @@ export function sessionView(sessionId: string, channel: string, kind: string, st
   return view;
 }
 
-/** Project one settled turn; a running turn has no result yet. */
+/** Project one settled turn; a running turn has no result yet.
+
+    The turn owns an interactive input's terminal, so the same failure fields
+    the input projection publishes come from this record: `details` is the
+    diagnostic the cause was allowed to keep and `retryable` its derived
+    classification. */
 export function turnView(turn: TurnRecord): SubmissionResult | null {
   if (turn.status === 'running') return null;
   if (turn.status === 'completed') return { status: 'completed', output: turn.output };
   if (turn.status === 'cancelled') return { status: 'cancelled' };
-  return { status: turn.status, code: turn.code ?? 'internal-error' };
+  if (turn.status === 'failed') {
+    const code = turn.code ?? 'internal-error';
+    const view: SubmissionResult = { status: 'failed', code };
+    failureFields(view, code, turn.details);
+    return view;
+  }
+  return { status: 'blocked', code: turn.code ?? 'internal-error' };
 }
 
 /** Project one persisted message; the private initialization prefix has no public view.

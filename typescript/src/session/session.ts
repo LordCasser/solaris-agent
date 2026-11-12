@@ -13,8 +13,8 @@ import type { WorkflowBinding, WorkflowChannel } from '../definitions/workflowCh
 import type { Provider, ProviderModel } from '../definitions/provider.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ProviderProtocol } from '../llm/types.js';
-import { stoppedUnknownAttempt } from '../core/model/attempt.js';
-import type { AttemptRecord } from '../core/model/attempt.js';
+import { stoppedUnknownAttempt, publicDiagnostics } from '../core/model/attempt.js';
+import type { AttemptRecord, PublicDiagnostics } from '../core/model/attempt.js';
 import { skillSources } from '../core/model/selection.js';
 import type { SelectionHost, SelectionSource } from '../core/model/selection.js';
 import { authorizeRequestRead, authorizeSourceRead, skillOutbound } from '../core/model/skillText.js';
@@ -206,7 +206,7 @@ export type AcceptedInput = {
 
 export type TerminalInput = (
   | { requestId: string; content: string; status: 'completed'; output: unknown; acceptedAt: string; completedAt: string; deadlineAt?: string }
-  | { requestId: string; content: string; status: 'failed'; code: string; acceptedAt: string; failedAt: string; deadlineAt?: string }
+  | { requestId: string; content: string; status: 'failed'; code: string; details?: PublicDiagnostics; acceptedAt: string; failedAt: string; deadlineAt?: string }
   | { requestId: string; content: string; status: 'cancelled'; acceptedAt: string; cancelledAt: string; deadlineAt?: string }
   | { requestId: string; content: string; status: 'blocked'; code: string; acceptedAt: string; blockedAt: string; deadlineAt?: string }
 ) & { branchId?: string; continuation?: WorkflowContinuation; selection?: ConfigurationValues };
@@ -1260,9 +1260,19 @@ export class Session {
     this.finishInput(submission, { ...record, status: 'completed', output, completedAt: now() }, false, qualify);
   }
 
-  /** Persist the failed terminal record and publish the failure. */
-  failInput(submission: Submission, record: InputRecord, code: string): void {
-    this.finishInput(submission, { ...record, status: 'failed', code, failedAt: now() });
+  /** Persist the failed terminal record and publish the failure.
+
+      `details` is the failed cause's own diagnostic. It is filtered here, at
+      the one boundary every non-interactive terminal passes, so no caller can
+      widen what a record keeps: a cause with no allowed diagnostic still
+      closes with its code alone, and an interactive turn keeps its own copy
+      through `TurnOutcome`. */
+  failInput(submission: Submission, record: InputRecord, code: string, details?: unknown): void {
+    const diagnostics = publicDiagnostics(details);
+    this.finishInput(submission, {
+      ...record, status: 'failed', code, failedAt: now(),
+      ...(diagnostics === undefined ? {} : { details: diagnostics }),
+    });
   }
 
   /** Persist the blocked checkpoint; blocked stays distinct from failed. */

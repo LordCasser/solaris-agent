@@ -110,9 +110,9 @@ async function send(port: WorkflowPort, carrier: Investigation, round: Round): P
     keepsCause: true,
     deadlineFirst: false,
     settlesUnknown: true,
-    fail: code => {
+    fail: (code, details) => {
       if (code === 'authorization-unavailable') port.block(code);
-      else port.fail(code);
+      else port.fail(code, details);
     },
     cancel: (startedAt, error) => port.recordAttempt(round.frozen.requestRef, cancelledAttempt(startedAt, error)),
   });
@@ -213,7 +213,9 @@ export async function runFrozenRound(port: WorkflowPort, carrier: Investigation,
   if (port.settled() || port.signal.aborted) return false;
   const state = continuationState(history.records, position.requestRef);
   if (state.cause !== null) {
-    port.fail(state.cause);
+    // The cause and the diagnostic its attempt record kept are replayed from
+    // the record; the failed send is not dispatched again.
+    port.fail(state.cause.code, state.cause.details);
     return false;
   }
   if (state.abandoned !== null && !port.recordAttempt(position.requestRef, state.abandoned)) return false;

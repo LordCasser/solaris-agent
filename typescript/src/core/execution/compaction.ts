@@ -14,8 +14,8 @@ import type { CompactionRecord, Span } from '../context/compaction.js';
 import { buildInteractiveMessages } from '../context/messages.js';
 import type { HistoryMessage } from '../context/messages.js';
 import type { ConversationMessage } from '../conversation/conversation.js';
-import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, stoppedUnknownAttempt, succeededAttempt } from '../model/attempt.js';
-import type { AttemptRecord } from '../model/attempt.js';
+import { AttemptAborted, failedAttempt, pendingAttempt, publicDiagnostics, runAttempt, stoppedUnknownAttempt, succeededAttempt } from '../model/attempt.js';
+import type { AttemptRecord, PublicDiagnostics } from '../model/attempt.js';
 import { buildRequest } from '../model/request.js';
 import type { ObservationPort } from '../model/observation.js';
 import type { FrozenRequest } from '../model/request.js';
@@ -424,6 +424,9 @@ function candidateOf(text: unknown, stop: unknown): ModelResult | null {
   return { text, stop };
 }
 
+/** The verdict one interrupted round already committed for its send. */
+export type ContinuationCause = { readonly code: string; readonly details?: PublicDiagnostics };
+
 /** What continuing one adopted replacement starts from.
 
     `saved` is the plain answer the crash already committed: it is handed to the
@@ -431,12 +434,13 @@ function candidateOf(text: unknown, stop: unknown): ModelResult | null {
     attempt the crash left pending, closed as `stop-unknown` under its own
     identity, so the resend is that request's next ordinal instead of a second
     send of the same one. `cause` is a failure the interrupted round had already
-    judged: recovery keeps that verdict and does not call the model again.
-    `number` is the ordinal a resend uses. */
+    judged — recovery keeps that verdict, including the diagnostic its attempt
+    record kept, and does not call the model again. `number` is the ordinal a
+    resend uses. */
 export type ContinuationState = {
   readonly saved: DispatchResult | null;
   readonly abandoned: AttemptRecord | null;
-  readonly cause: string | null;
+  readonly cause: ContinuationCause | null;
   readonly number: number;
 };
 
@@ -456,9 +460,13 @@ export function continuationState(records: ReadonlyMap<string, unknown>, request
   if (status === 'failed') {
     const error = latest.value.error;
     const code = isJsonObject(error) && typeof error.code === 'string' ? error.code : 'internal-error';
+    // The diagnostic is read back from the record, not derived again from a
+    // cause that no longer exists; the same gate that let it in lets it out.
+    const details = publicDiagnostics(isJsonObject(error) ? error.details : undefined);
     // A stop-unknown terminal is the crash itself, not a verdict: the resend
     // continues the same request at the next ordinal.
-    return { saved: null, abandoned: null, cause: code === 'stop-unknown' ? null : code, number };
+    const cause = code === 'stop-unknown' ? null : { code, ...(details === undefined ? {} : { details }) };
+    return { saved: null, abandoned: null, cause, number };
   }
   if (status === 'succeeded') {
     return { saved: plainAnswer(latest.value, requestRef), abandoned: null, cause: null, number };

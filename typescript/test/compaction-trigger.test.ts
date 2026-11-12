@@ -257,7 +257,7 @@ test('interactive cross-turn compaction preserves public originals and cold idem
 test('over-budget first interactive input has no closed prefix and dispatches nothing', async t => {
   const protocol = new Script([]);
   const h = harness(t, protocol, 'interactive');
-  assert.deepEqual(await bounded((await h.session.submit('r1', 'x'.repeat(18000))).wait()), { status: 'failed', code: 'context-budget' });
+  assert.deepEqual(await bounded((await h.session.submit('r1', 'x'.repeat(18000))).wait()), { status: 'failed', code: 'context-budget', retryable: false });
   assert.equal(protocol.requests.length, 0);
   assert.deepEqual(compactions(h.session), []);
 });
@@ -270,7 +270,7 @@ for (const scenario of ['invalid', 'two-failures', 'replacement-too-large'] as c
     const protocol = new Script([text(REPLY), ...outcomes]);
     const h = harness(t, protocol, 'interactive');
     assert.deepEqual(await bounded((await h.session.submit('r1', 'q1')).wait()), { status: 'completed', output: REPLY });
-    assert.deepEqual(await bounded((await h.session.submit('r2', QUESTION)).wait()), { status: 'failed', code: 'context-budget' });
+    assert.deepEqual(await bounded((await h.session.submit('r2', QUESTION)).wait()), { status: 'failed', code: 'context-budget', retryable: false });
     const [span] = compactions(h.session);
     assert.ok(span !== undefined);
     assert.equal(span.replacement, undefined);
@@ -354,7 +354,7 @@ test('a summary input that cannot fit is never dispatched or committed as a comp
   const protocol = new Script([text('a'.repeat(20000))]);
   const h = harness(t, protocol, 'interactive');
   assert.equal((await bounded((await h.session.submit('r1', 'q1')).wait())).status, 'completed');
-  assert.deepEqual(await bounded((await h.session.submit('r2', QUESTION)).wait()), { status: 'failed', code: 'context-budget' });
+  assert.deepEqual(await bounded((await h.session.submit('r2', QUESTION)).wait()), { status: 'failed', code: 'context-budget', retryable: false });
   assert.equal(protocol.requests.length, 1);
   assert.deepEqual(compactions(h.session), []);
   assert.ok([...requests(h.session).values()].every(request => request.purpose !== 'summary'));

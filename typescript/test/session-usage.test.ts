@@ -123,7 +123,7 @@ test('failed provider usage remains measurable and missing metrics remain unknow
   };
   const channel = defineInteractiveChannel({ name: 'failed-chat', version: '1', model: 'prov/text', instructions: 'Answer.' });
   const { session } = workspace(t, channel, protocol);
-  assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'failed', code: 'transport' });
+  assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'failed', code: 'transport', retryable: true });
   const before = structuredClone(session.journal.records);
   const view = session.usage({ requestId: 'r1' });
   assert.equal(view.totals.attempts, 1);

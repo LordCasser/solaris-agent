@@ -6,6 +6,7 @@
 import { ServiceError } from '../../errors/serviceError.js';
 import type { Change } from '../../storage/journal.js';
 import type { ContentBlock } from '../../llm/types.js';
+import type { PublicDiagnostics } from '../model/attempt.js';
 import { isJsonObject } from '../../util/json.js';
 
 const STATUSES: readonly string[] = ['running', 'completed', 'failed', 'cancelled', 'blocked'];
@@ -30,12 +31,14 @@ export type TurnRecord = {
   /** Actual adopted plain answer; its complete blocks stay on the assistant message. */
   responseRef?: string;
   code?: string;
+  /** The failed cause's allowed diagnostic; absent on every other terminal. */
+  details?: PublicDiagnostics;
 };
 
 /** Outcome one turn settles to; the finish time is added by the committing side. */
 export type TurnOutcome =
   | { status: 'completed'; output: unknown; answer?: string; response?: { responseRef: string; blocks: ContentBlock[] } }
-  | { status: 'failed'; code: string }
+  | { status: 'failed'; code: string; details?: PublicDiagnostics }
   | { status: 'cancelled' }
   | { status: 'blocked'; code: string };
 
@@ -48,14 +51,21 @@ export function turnChange(turn: TurnRecord): Change {
   return { id: `turn:${turn.turnId}`, value: turn };
 }
 
-/** Build the terminal turn record of one outcome; the answer stays on its message. */
+/** Build the terminal turn record of one outcome; the answer stays on its message.
+
+    A failed terminal also keeps the diagnostic its cause was allowed to
+    declare. `blocked` is a checkpoint rather than a failure, so it keeps its
+    code alone; every other status starts from the level fields and therefore
+    never inherits an earlier checkpoint's cause or diagnostic. */
 export function terminalTurn(turn: TurnRecord, outcome: TurnOutcome, finishedAt: string): TurnRecord {
   const base = { turnId: turn.turnId, requestId: turn.requestId, startedAt: turn.startedAt, finishedAt,
     ...(turn.deadlineAt === undefined ? {} : { deadlineAt: turn.deadlineAt }) };
   if (outcome.status === 'completed') return { ...base, status: 'completed', output: outcome.output,
     ...(outcome.response === undefined ? {} : { responseRef: outcome.response.responseRef }) };
   if (outcome.status === 'cancelled') return { ...base, status: 'cancelled' };
-  return { ...base, status: outcome.status, code: outcome.code };
+  if (outcome.status === 'failed') return { ...base, status: 'failed', code: outcome.code,
+    ...(outcome.details === undefined ? {} : { details: structuredClone(outcome.details) }) };
+  return { ...base, status: 'blocked', code: outcome.code };
 }
 
 /** Parse one replayed turn record. */

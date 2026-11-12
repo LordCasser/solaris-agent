@@ -18,6 +18,7 @@ import { buildRequest, requestAttribution } from '../../model/request.js';
 import { applySelection, attachSources } from '../../model/selection.js';
 import type { SelectionSource } from '../../model/selection.js';
 import type { AttemptRecord } from '../../model/attempt.js';
+import { publicDiagnostics } from '../../model/attempt.js';
 import type { ObservationPort } from '../../model/observation.js';
 import type { FrozenRequest } from '../../model/request.js';
 import type { TurnOutcome } from '../../conversation/turn.js';
@@ -164,9 +165,10 @@ function resumeRound(context: TurnContext, signal: AbortSignal, frozen: FrozenAn
   if (context.settled() || signal.aborted) return null;
   const state = continuationState(history.records, frozen.requestRef);
   // The interrupted round had already judged this send: recovery keeps its
-  // cause instead of calling the model again.
+  // cause — and the diagnostic the attempt record kept — instead of calling
+  // the model again.
   if (state.cause !== null) {
-    context.settle({ status: 'failed', code: state.cause });
+    context.settle({ status: 'failed', code: state.cause.code, ...(state.cause.details === undefined ? {} : { details: state.cause.details }) });
     return null;
   }
   if (state.abandoned !== null && !context.recordAttempt(frozen.requestRef, state.abandoned)) return null;
@@ -233,9 +235,14 @@ async function send(context: TurnContext, signal: AbortSignal, round: Round): Pr
     deadlineFirst: true,
     // An error outside the error contract escapes to the session's drive shell.
     settlesUnknown: false,
-    fail: code => {
+    fail: (code, details) => {
       if (code === 'authorization-unavailable') context.settle({ status: 'blocked', code });
-      else context.settle({ status: 'failed', code });
+      else {
+        // The turn terminal keeps only what the narrow gate allows, exactly
+        // like a non-interactive failed record.
+        const diagnostics = publicDiagnostics(details);
+        context.settle({ status: 'failed', code, ...(diagnostics === undefined ? {} : { details: diagnostics }) });
+      }
     },
     cancel: () => context.stopUnknown(),
   });

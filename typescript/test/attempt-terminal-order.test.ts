@@ -120,7 +120,7 @@ test('a stream that ends without a result is a failed attempt', async t => {
   // itself: the attempt is failed and still keeps what the send observed.
   const protocol = new Reported([usageEvent({ input: 9 })]);
   await withSession(t, protocol, async session => {
-    assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'failed', code: 'invalid-stream' });
+    assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'failed', code: 'invalid-stream', retryable: false });
 
     const record = failed(attempts(session));
     assert.deepEqual(record.error, { code: 'invalid-stream' });

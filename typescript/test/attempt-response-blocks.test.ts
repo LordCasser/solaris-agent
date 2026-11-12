@@ -110,7 +110,7 @@ for (const scenario of INVALID) {
     const server = makeServer(dataDir, protocol);
     t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
     const session = server.createSession({ channel: 'gen', sessionId: randomUUID(), principal: PRINCIPAL });
-    assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'failed', code: 'invalid-stream' });
+    assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'failed', code: 'invalid-stream', retryable: false });
     await session.whenIdle();
     const attempts = [...session.journal.records.values()].filter(value => (value as { status?: string }).status === 'failed' && 'number' in (value as object));
     assert.equal(attempts.length, 1);

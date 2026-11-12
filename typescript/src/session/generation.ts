@@ -66,10 +66,14 @@ function finishWithResult(session: Session, channel: GenerationChannel, submissi
   }
 }
 
-/** Unknown authorization keeps the checkpoint blocked; anything else fails. */
-function failOrBlock(session: Session, submission: Submission, record: InputRecord, code: string): void {
+/** Unknown authorization keeps the checkpoint blocked; anything else fails.
+
+    `details` is the cause's own diagnostic; `failInput` applies the same
+    narrow gate the attempt record used, so a code-only failure keeps its
+    previous shape. */
+function failOrBlock(session: Session, submission: Submission, record: InputRecord, code: string, details?: unknown): void {
   if (code === 'authorization-unavailable') session.blockInput(submission, record, code);
-  else session.failInput(submission, record, code);
+  else session.failInput(submission, record, code, details);
 }
 
 /** Load one request that was frozen before the input blocked. */
@@ -138,7 +142,7 @@ async function dispatch(session: Session, submission: Submission, record: InputR
     deadlineFirst: true,
     // An error outside the error contract escapes to the session's drive shell.
     settlesUnknown: false,
-    fail: code => failOrBlock(session, submission, record, code),
+    fail: (code, details) => failOrBlock(session, submission, record, code, details),
     cancel: () => session.recordStopUnknown(record.requestId),
   });
 }

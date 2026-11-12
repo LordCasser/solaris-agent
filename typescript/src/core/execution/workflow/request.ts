@@ -1,9 +1,10 @@
 /** One direct no-tool sample: freeze, authorize, attempt, cache under the key. */
+import { ModelError } from '../../../errors/modelError.js';
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelMessage, ModelResult, ModelTool } from '../../../llm/types.js';
 import { bindInput, withRequest } from '../../../records/checkpoint.js';
 import { buildGenerationMessages, fencePrefix } from '../../context/messages.js';
-import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../model/attempt.js';
+import { AttemptAborted, failedAttempt, pendingAttempt, publicDiagnostics, runAttempt, succeededAttempt } from '../../model/attempt.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import { applySelection, attachSources } from '../../model/selection.js';
 import type { FrozenRequest, RequestSource } from '../../model/request.js';
@@ -79,6 +80,10 @@ export async function dispatch(port: WorkflowPort, binding: ReturnType<WorkflowP
         : failedAttempt(code, startedAt, error));
     }
     if (error instanceof ServiceError) throw error;
+    // A model failure leaves this layer as the service error the workflow
+    // maps, so the one diagnostic its cause allowed travels with it instead
+    // of being dropped by the layer change.
+    if (error instanceof ModelError) throw new ServiceError(error.code, 400, publicDiagnostics(error.details));
     throw new ServiceError(code);
   }
 }

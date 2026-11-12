@@ -178,7 +178,7 @@ test('business failure falls back steer and an allowed recover continues the blo
       continue;
     }
     failing.release();
-    assert.deepEqual(await bounded(original.wait()), { status: 'failed', code: 'transport' });
+    assert.deepEqual(await bounded(original.wait()), { status: 'failed', code: 'transport', retryable: true });
     assert.deepEqual(await bounded(follow.wait()), { status: 'discarded', code: 'transport' });
     assert.deepEqual(await bounded(steer.wait()), { status: 'completed', output: 'echo:direction' });
     fallback(terminalRow(session), 'steer', admitted);

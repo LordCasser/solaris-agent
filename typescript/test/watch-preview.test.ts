@@ -404,7 +404,7 @@ test('merge rules, invalid fields and late stream', async t => {
   const observer = session.watch();
   await eventOf(observer);
   const submission = await session.submit('r1', 'go');
-  assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'invalid-stream' });
+  assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'invalid-stream', retryable: false });
   const events = await collect(observer, item => isActivity(item)
     && (item as { requests?: { status: string }[] }).requests?.[0]?.status === 'failed');
   assert.equal((events.find(item => item.type === 'delta') as { delta: DeltaBody }).delta.text, 'a');
@@ -790,7 +790,7 @@ test('thirty two notice budget counts deltas without blocking', async t => {
   const observerAgain = second.session.watch();
   await eventOf(observerAgain);
   const submissionAgain = await second.session.submit('r1', 'go');
-  assert.deepEqual(await bounded(submissionAgain.wait()), { status: 'failed', code: 'transport' });
+  assert.deepEqual(await bounded(submissionAgain.wait()), { status: 'failed', code: 'transport', retryable: true });
   await assert.rejects(bounded(observerAgain.next()), code('slow-observer', 503));
   await exhausted(observerAgain);
   assert.equal(second.session.watchers.size, 0);

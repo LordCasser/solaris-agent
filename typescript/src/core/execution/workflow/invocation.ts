@@ -68,7 +68,7 @@ export function invocationPort(source: WorkflowPort, signal: AbortSignal, qualif
     commitSample: (ref, attempt, record) => { live(); source.commitSample(ref, attempt, record); },
     save: (revise, phase) => { live(); source.save(revise, () => { phase(); live(); }); },
     complete: (output, phase) => { live(); source.complete(output, () => { phase(); live(); }); },
-    fail: code => { live(); revoke(code); source.fail(code); },
+    fail: (code, details) => { live(); revoke(code); source.fail(code, details); },
     block: code => { live(); revoke(code); source.block(code); },
   };
 }

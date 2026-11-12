@@ -375,7 +375,7 @@ test('an interactive turn commits the usage of an attempt that failed', async t 
     rmSync(dataDir, { recursive: true, force: true });
   });
   const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
-  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'failed', code: 'transport' });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'failed', code: 'transport', retryable: true });
 
   const attempts = committedAttempts(session);
   assert.deepEqual(attempts.map(record => record.status), ['failed']);

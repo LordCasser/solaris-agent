@@ -30,7 +30,7 @@ test('generation transport failure retains confirmed input usage through cold re
   });
   const sessionId = randomUUID();
   const session = server.createSession({ channel: 'gen', sessionId, principal: PRINCIPAL });
-  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'failed', code: 'transport' });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'failed', code: 'transport', retryable: true });
   await session.whenIdle();
   const attempts = [...session.journal.records.entries()].filter(([id]) => id.startsWith('attempt:'));
   assert.equal(attempts.length, 1);

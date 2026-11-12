@@ -104,8 +104,12 @@ export type FailurePolicy = {
   readonly deadlineFirst: boolean;
   /** Whether an error the dispatch cannot classify settles as `internal-error` instead of escaping. */
   readonly settlesUnknown: boolean;
-  /** Write the policy's own terminal for a dispatch that ends without a result. */
-  readonly fail: (code: string) => void;
+  /** Write the policy's own terminal for a dispatch that ends without a result.
+
+      `details` is the failed cause's declared diagnostic, carried so the
+      terminal can apply its own narrow gate; a policy whose failure has none
+      passes nothing and keeps its previous shape. */
+  readonly fail: (code: string, details?: unknown) => void;
   /** Close the attempt a stop decision abandoned before it confirmed its stop. */
   readonly cancel: (startedAt: string | undefined, error: unknown) => void;
 };
@@ -147,7 +151,7 @@ function failed(dispatch: AttemptDispatch, policy: FailurePolicy, error: unknown
   }
   if (error instanceof ModelError) {
     dispatch.record(failedRecord(policy, error.code, startedAt, error));
-    policy.fail(error.code);
+    policy.fail(error.code, error.details);
     return;
   }
   if (error instanceof ServiceError) {

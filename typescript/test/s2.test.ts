@@ -600,7 +600,7 @@ test('a judged failure ignores a live preserve decision', async t => {
   await bounded(protocol.promoted.promise, 'the promoted call must be dispatched');
   const third = await session.submit('r3', 'q3');
   protocol.release();
-  assert.deepEqual(await bounded(second.wait(), 'r2.wait'), { status: 'failed', code: 'model-auth' });
+  assert.deepEqual(await bounded(second.wait(), 'r2.wait'), { status: 'failed', code: 'model-auth', retryable: false });
   assert.deepEqual(await bounded(third.wait(), 'r3.wait'), { status: 'discarded', code: 'model-auth' });
   const lines = journalLines(dataDir, session);
   assert.equal(stopBatchOf(lines).find(change => change.id === 'stop')?.value.queue, 'preserve', '保留决定仍在有效期内');

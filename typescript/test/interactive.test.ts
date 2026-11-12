@@ -228,7 +228,7 @@ test('a failed turn discards the queued inputs instead of starting them', async 
   await protocol.started.promise;
   const second = await session.submit('r2', 'again');
   protocol.release();
-  assert.deepEqual(await first.wait(), { status: 'failed', code: 'model-auth' });
+  assert.deepEqual(await first.wait(), { status: 'failed', code: 'model-auth', retryable: false });
   assert.deepEqual(await second.wait(), { status: 'discarded', code: 'model-auth' });
   assert.equal(protocol.requests.length, 1);
   assert.equal(session.view().status, 'failed');

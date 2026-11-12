@@ -139,7 +139,7 @@ test('a redirect fails the input and its attempt with invalid-request', async t 
   });
   const session: Session = server.createSession({ channel: 'gen', sessionId: randomUUID(), principal: PRINCIPAL });
   const submission = await session.submit('r1', 'hello');
-  assert.deepEqual(await submission.wait(), { status: 'failed', code: 'invalid-request' });
+  assert.deepEqual(await submission.wait(), { status: 'failed', code: 'invalid-request', retryable: false });
   const lines = readFileSync(join(dataDir, 'gen', `${session.sessionId}.jsonl`), 'utf8')
     .trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
   const attempts = lines.flatMap(line => line.changes)

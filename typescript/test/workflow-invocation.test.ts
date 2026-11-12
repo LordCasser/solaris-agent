@@ -120,7 +120,7 @@ for (const failure of ['failed', 'unknown'] as const) {
       await Promise.all([ctx.investigate('held', 'probe', 'held'), ctx.investigate('failed', 'probe', 'failed')]);
       ctx.finish({ wrong: true });
     }, { authorize: access => access.tool?.name === 'end' && isJsonObject(access.tool.arguments) && access.tool.arguments.answer === 'unknown' ? undefined : true });
-    assert.deepEqual(await bounded((await session.submit('r1', 'question')).wait()), failure === 'failed' ? { status: 'failed', code: 'transport' } : { status: 'blocked', code: 'authorization-unavailable' });
+    assert.deepEqual(await bounded((await session.submit('r1', 'question')).wait()), failure === 'failed' ? { status: 'failed', code: 'transport', retryable: true } : { status: 'blocked', code: 'authorization-unavailable' });
     assert.equal(signals[0].aborted, true);
     const before = bytes(session);
     gate.resolve();

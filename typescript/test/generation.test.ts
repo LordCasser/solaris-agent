@@ -111,7 +111,7 @@ test('model error fails the submission and persists a failed attempt', async t =
   const { server, dataDir } = setup(t, protocol, text => ({ text }));
   const session = create(server);
   const submission = await session.submit('r1', 'hello');
-  assert.deepEqual(await submission.wait(), { status: 'failed', code: 'model-auth' });
+  assert.deepEqual(await submission.wait(), { status: 'failed', code: 'model-auth', retryable: false });
   assert.equal(session.view().status, 'failed');
   const attempts = changes(journalLines(dataDir, session), 'attempt:');
   assert.equal(attempts.length, 2);

@@ -329,7 +329,7 @@ test('a spent second attempt settles the input as context-budget', async t => {
   const submission = await cold.session.submit('r2', 'ignored on replay');
   assert.equal(cold.session.recover(), true);
   protocol.released.resolve();
-  assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'context-budget' });
+  assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'context-budget', retryable: false });
 
   // 两次 attempt 用尽:不再发起第 3 次,也不采用任何候选。
   assert.equal(coldProtocol.requests.length, 1);

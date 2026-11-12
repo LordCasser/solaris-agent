@@ -6,8 +6,19 @@ import { expired, millisecondsUntil, now } from '../../util/time.js';
 import type { FrozenRequest } from './request.js';
 import { AttemptObservation } from './observation.js';
 import type { Observation } from './observation.js';
+import { isJsonObject } from '../../util/json.js';
 
 const STOPS: readonly string[] = ['stop', 'tools', 'length'];
+
+/** The upstream token a failure may keep beside its code: a code shape, never prose. */
+const UPSTREAM_TOKEN = /^[0-9A-Za-z_.:-]{1,64}$/;
+
+/** The one diagnostic a failure may persist: the upstream's own controlled type.
+
+    A provider's free text is not part of it. `error.message` can echo the
+    request body, and a byte bound is not redaction — so the only field with
+    a structure that cannot carry material is the token. */
+export type PublicDiagnostics = { upstream: { type: string } };
 
 /** The persisted record of an attempt that has been registered but not sent. */
 export type PendingAttempt = { number: number; status: 'pending'; startedAt: string };
@@ -15,7 +26,7 @@ export type PendingAttempt = { number: number; status: 'pending'; startedAt: str
 export type AttemptRecord =
   | PendingAttempt
   | { number: number; status: 'succeeded'; startedAt?: string; text: string; blocks: ContentBlock[]; stop: ModelResult['stop']; finishedAt: string; usage?: Usage; finalFields?: readonly UsageField[] }
-  | { number: number; status: 'failed'; startedAt?: string; error: { code: string }; finishedAt: string; usage?: Usage; finalFields?: readonly UsageField[] };
+  | { number: number; status: 'failed'; startedAt?: string; error: { code: string; details?: PublicDiagnostics }; finishedAt: string; usage?: Usage; finalFields?: readonly UsageField[] };
 
 /** Observations keyed by the failure that ended their attempt.
 
@@ -250,20 +261,58 @@ export function succeededAttempt(result: ModelResult, startedAt?: string): Attem
   };
 }
 
+/** The one shape a failure may keep beside its code, or undefined.
+
+    An error can carry more than one kind of detail. The provider's own
+    classification of a failed response is worth keeping — it is what lets a
+    host tell two failures of the same code apart — while a transport's probe
+    of a non-event-stream body (`status`, wire `code`) is private protocol
+    state that only describes how this SDK read one response. Only the
+    upstream block, holding only its own token, is accepted: every other
+    shape, a block carrying any other field, a token outside the code shape,
+    and an empty block all yield undefined, so a record keeps its code-only
+    form instead of an empty object. A malformed diagnostic is not one this
+    layer may repair field by field, so it is rejected whole.
+
+    Callers use this as the single gate before writing diagnostics, so no
+    producer can widen what a persisted record contains. What it returns is a
+    fresh object, which is what lets recovery replay it and a projection copy
+    it without two surfaces sharing one reference. */
+export function publicDiagnostics(details: unknown): PublicDiagnostics | undefined {
+  if (!isJsonObject(details)) return undefined;
+  const keys = Object.keys(details);
+  if (keys.length !== 1 || keys[0] !== 'upstream') return undefined;
+  const upstream = details.upstream;
+  if (!isJsonObject(upstream)) return undefined;
+  const fields = Object.keys(upstream);
+  if (fields.length !== 1 || fields[0] !== 'type') return undefined;
+  const type = upstream.type;
+  if (typeof type !== 'string' || !UPSTREAM_TOKEN.test(type)) return undefined;
+  return { upstream: { type } };
+}
+
+/** The diagnostic one failure carried, whatever its declared shape was. */
+function declaredDetails(cause: unknown): unknown {
+  if (typeof cause !== 'object' || cause === null) return undefined;
+  return (cause as { details?: unknown }).details;
+}
+
 /** Build the persisted record for a failed attempt.
 
     A failed attempt is still spend: the metrics its stream reported stay
     observed, and the fields a protocol event already confirmed stay confirmed,
     because a failure terminal adds no confirmation and may not withdraw one
     (usage-statistics, 原 attempt 是唯一统计事实). `cause` is the error that
-    ended the dispatch — passing it is what carries the observation here; an
-    attempt that observed nothing, or no cause at all, stays a plain record. */
+    ended the dispatch — passing it is what carries the observation and the
+    diagnostic `publicDiagnostics` allows here; an attempt that observed
+    nothing and diagnosed nothing, or no cause at all, stays a plain record. */
 export function failedAttempt(code: string, startedAt?: string, cause?: unknown): AttemptRecord {
+  const diagnostics = publicDiagnostics(declaredDetails(cause));
   return {
     number: 1,
     status: 'failed',
     ...(startedAt === undefined ? {} : { startedAt }),
-    error: { code },
+    error: { code, ...(diagnostics === undefined ? {} : { details: diagnostics }) },
     finishedAt: now(),
     ...metricsOf(remembered(cause)),
   };

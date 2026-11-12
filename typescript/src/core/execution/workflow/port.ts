@@ -99,6 +99,7 @@ export type WorkflowPort = ObservationPort & {
   /** Fail the external input unless a stop reason is already saved. */
   failTree(code: string): void;
   complete(output: unknown, qualify: () => void): void;
-  fail(code: string): void;
+  /** Fail the external input, keeping only the diagnostic the gate allows. */
+  fail(code: string, details?: unknown): void;
   block(code: string): void;
 };

@@ -312,7 +312,7 @@ export class WorkflowContext {
       return this.commitCandidate(carrier, settled.output, outcome, extra);
     }
     if (settled.status === 'blocked') this.port.block(settled.code);
-    else if (settled.status === 'failed') this.port.fail(settled.code);
+    else if (settled.status === 'failed') this.port.fail(settled.code, settled.details);
   }
 
   /** Register the candidate in the checkpoint and drop its live carrier. */

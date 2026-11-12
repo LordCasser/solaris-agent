@@ -39,11 +39,16 @@ async function invoke(port: WorkflowPort, context: WorkflowContext): Promise<voi
   if ((await bounded(work, context.signal)) === 'stopped') throw new ServiceError(typeof context.signal.reason === 'string' ? context.signal.reason : 'cancelled');
 }
 
-/** Close one failed phase; an unknown authorization stays a blocked checkpoint. */
+/** Close one failed phase; an unknown authorization stays a blocked checkpoint.
+
+    A cause that carried a diagnostic — the workflow context maps a model
+    failure onto a service error — keeps it into the input terminal, where the
+    same narrow gate the attempt record used decides what may be written. */
 function failWith(port: WorkflowPort, error: unknown): void {
   const code = error instanceof ServiceError ? error.code : 'internal-error';
+  const details = error instanceof ServiceError ? error.details : undefined;
   if (code === 'authorization-unavailable') port.block(code);
-  else port.fail(code);
+  else port.fail(code, details);
 }
 
 /** Report whether the admitted input's own deadline already passed. */

@@ -160,7 +160,7 @@ test('second overflow is context-budget without another summary', async t => {
   const protocol = new Script([text('ok'), OVERFLOW, text(SHORT_SUMMARY), OVERFLOW]);
   const { session } = harness(t, protocol, 'interactive');
   await bounded((await session.submit('r1', 'q1')).wait());
-  assert.deepEqual(await bounded((await session.submit('r2', QUESTION)).wait()), { status: 'failed', code: 'context-budget' });
+  assert.deepEqual(await bounded((await session.submit('r2', QUESTION)).wait()), { status: 'failed', code: 'context-budget', retryable: false });
   assert.equal(protocol.requests.length, 4);
   assert.equal(summaries(session).length, 1);
   assert.equal(compactions(session).length, 1);
@@ -176,7 +176,7 @@ test('budget and overflow share one summary', async t => {
   const protocol = new Script([text(REPLY), text(SHORT_SUMMARY), OVERFLOW]);
   const { session } = harness(t, protocol, 'interactive');
   await bounded((await session.submit('r1', 'q1')).wait());
-  assert.deepEqual(await bounded((await session.submit('r2', QUESTION)).wait()), { status: 'failed', code: 'context-budget' });
+  assert.deepEqual(await bounded((await session.submit('r2', QUESTION)).wait()), { status: 'failed', code: 'context-budget', retryable: false });
   assert.equal(protocol.requests.length, 3);
   assert.equal(summaries(session).length, 1);
   assert.equal(compactions(session).length, 1);
