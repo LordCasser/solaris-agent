@@ -294,25 +294,26 @@ def check(language, session_ids):
         assert truncated["status"] == "failed" and truncated["error"]["code"] == "truncated-output" and "output" not in truncated
         transcript["truncated"] = (truncated["status"], truncated["error"])
 
-        # Recovery may repeat an unknown model attempt, using exactly its frozen request.
+        # Recovery settles an interrupted request without re-sending it: its
+        # frozen attempt stays one `pending` record, the input closes as
+        # failed/result-unknown, and no second provider call is made. A host
+        # that wants the retry submits a new input explicitly.
         recovered_path = create()
         submit(recovered_path, "recover")
         eventually(lambda: len(provider.requests("recover")), lambda count: count == 1, "frozen request sent")
         service.stop(crash=True)
         service.start()
-        eventually(lambda: len(provider.requests("recover")), lambda count: count == 2, "explicit startup recovery")
-        frozen = provider.requests("recover")
-        assert frozen[0] == frozen[1], "recovery changed the frozen wire request"
-        provider.gates["recover"].set()
         recovered = terminal(recovered_path)
-        assert recovered["status"] == "completed"
+        assert recovered["status"] == "failed" and "output" not in recovered
+        assert recovered["error"]["code"] == "result-unknown", recovered
+        assert len(provider.requests("recover")) == 1, "recovery re-sampled the frozen request"
         _, recovered_usage = expect(port, "GET", recovered_path + "/usage", 200)
-        assert recovered_usage["totals"]["attempts"] == 2, recovered_usage
+        assert recovered_usage["totals"]["attempts"] == 1, recovered_usage
         assert recovered_usage["totals"]["incompleteAttempts"] == 1
-        assert recovered_usage["totals"]["tokens"]["input"]["observed"] == 20
+        assert recovered_usage["totals"]["tokens"]["input"]["observed"] is None
         assert recovered_usage["totals"]["tokens"]["total"] is None
         transcript["recovered-usage"] = recovered_usage["totals"]
-        transcript["recovery"] = recovered["output"]
+        transcript["recovery"] = (recovered["status"], recovered["error"]["code"])
         transcript["provider-call-counts"] = dict(Counter(item["messages"][-1]["content"] for item in provider.calls))
         return transcript
 
