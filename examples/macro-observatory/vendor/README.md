@@ -2,11 +2,11 @@
 
 `solaris-agent-0.1.0.tgz` 是 TypeScript SDK 源码经标准 `npm pack` 生成的原始包，没有修改包内产物。示例仅从 `solaris-agent` 公开入口导入，锁文件固定本地包完整性；没有对仓库核心源码的运行时相对依赖。
 
-2026-11-11 同步基线为 main `2fa284b`（含 MCP 双路注册与管理面修复、会话配置读写、skills、blocked 续行）；此前 2026-11-10 基线是 `0af0cfb`，2026-10-31 基线是 `cd49e18`。包由该提交的 `typescript/` 重新构建后打包，示例用自己的 `src/macro/protocol.ts` 做流式输出预算，只从 `solaris-agent` 公开入口导入。
+2026-11-12 同步基线为当前工作区 `22d9f6f`（`typescript/` 标准构建后 `npm pack`，未改包内产物）。此前 2026-11-11 基线是 `2fa284b`（SHA-256 `c3e580b51b5a445f224a4dea44dcb36774768df7508d92bbad1c8cd2466f945b`），2026-11-10 基线是 `0af0cfb`，2026-10-31 基线是 `cd49e18`。示例仍用自己的 `src/macro/protocol.ts` 做流式输出预算，只从 `solaris-agent` 公开入口导入。公开入口仍是 11 个值导出；本次没有改应用调用点。
 
 - 版本：`0.1.0`（首次正式发布前保持初始版本）
-- SHA-256：`c3e580b51b5a445f224a4dea44dcb36774768df7508d92bbad1c8cd2466f945b`
-- 示例验收：`npm run check`、`npm test`（117 项）和 `npm run test:package` 通过
+- SHA-256：`4d8148496c5e64aa01cc2e49c3ebecb011627abb3d017d8413405dc0d02d672a`
+- 示例验收：`npm run check` 与 `npm test`（118 项）通过。`test:package` 本次未重跑。
 
 从仓库根目录重新生成：
 

@@ -378,3 +378,11 @@ ori5已部署 `c530ffa`。服务器端Search最小请求HTTP200，运行配置�
 - 数据核对：升级前 `reports=67, snapshots=293`；升级后 `reports=67, snapshots=297`（新轮次继续写入，无丢失）。
 - 路由核对：`GET /api/status`、`GET /api/latest` → 200；`GET /api/reports?limit=1` → 400（GET 不接受参数）；`POST /api/reports/queries` → 200；未知字段 → 422；`POST /api/market-history/queries`（真实品种）→ 200。
 - 凭证：服务器 `.env` 原先缺少 `DEEPSEEK_API_KEY`（仍是 Tavily 版本），本次补入并以 0600 保存；该缺失在升级前就已导致旧镜像无法启动。
+
+### 2026-11-12 升级记录
+
+- 基线：工作区 `22d9f6f` 的 `typescript/` 重新打包。公开入口仍是 11 个值导出；应用调用点没有改。包 SHA-256 `4d8148496c5e64aa01cc2e49c3ebecb011627abb3d017d8413405dc0d02d672a`。
+- 升级前备份：`~/services/solaris-macro-state/data-before-upgrade-20261112-0634.tar.gz`（72575472 字节）。源码快照：`~/services/solaris-macro.bak-20261112-0635`。
+- 项目名与卷未变：`solaris-macro` / `solaris-macro_macro-data`。服务器 `.env` 与 `knowledge/` 未覆盖。
+- 数据核对：升级前 `reports=67, snapshots=305, held_information=11`；升级后 `reports=67, snapshots=307, held_information=11`。最近一份旧报告 `89a5993e-8779-43c4-adf5-e8f1d7d4ee02:1794001994714` 仍在。多出的两份快照是新轮次采集，没有删历史。
+- 健康：容器 `solaris-macro-macro-1` healthy。服务绑定的是 `100.83.76.47:3080`，`/healthz` 返回 `{"status":"ok","mode":"live"}`。宿主机 `127.0.0.1:3000` 是另一套 Next.js，不是本服务。启动日志只有 `Solaris macro live: http://0.0.0.0:3000`。
