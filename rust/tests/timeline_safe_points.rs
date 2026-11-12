@@ -356,7 +356,9 @@ fn schedule(active: Option<&str>) -> Value {
 ///
 /// child 记录要求它的父对话仍在工作;主 conversation 在没有任何输入时按
 /// `working` 投影(见委派索引的 `main_status`),所以这里刻意不带任何 input 记录,
-/// 让"未收尾 child"这一条来源单独成立,不被别的计数掩盖。
+/// 让"未收尾 child"这一条来源单独成立,不被别的计数掩盖。记录形状取
+/// `delegation::child::create` 写入的真实面:稳定 key 与占用它的 `delegationKey`、
+/// 出生工具名、开口材料与完整父身份;缺任一项冷重放会按会话损坏拒绝。
 fn open_child() -> Vec<Value> {
     let key = "conversation:child:t1:k1";
     vec![
@@ -371,7 +373,14 @@ fn open_child() -> Vec<Value> {
                 "requestId": "r-none",
                 "turnId": "t1",
                 "target": "probe",
-                "parent": {"conversationKey": "conversation:main"},
+                "delegationKey": "k1",
+                "birthTools": [],
+                "material": "",
+                "parent": {
+                    "conversationKey": "conversation:main",
+                    "conversationId": "c-main",
+                    "turnId": "t1",
+                },
             }),
         ),
         change(
@@ -395,7 +404,14 @@ fn closed_child() -> Vec<Value> {
             "requestId": "r-none",
             "turnId": "t1",
             "target": "probe",
-            "parent": {"conversationKey": "conversation:main"},
+            "delegationKey": "k1",
+            "birthTools": [],
+            "material": "",
+            "parent": {
+                "conversationKey": "conversation:main",
+                "conversationId": "c-main",
+                "turnId": "t1",
+            },
         }),
     )]
 }
