@@ -77,6 +77,10 @@ fn sha256_hex(text: &str) -> String {
 }
 
 /// 一个不做门的 echo 工具：证据/回执配对与 digest 断言共用。
+///
+/// 声明 `unsafe`：本文件的工具驱动状态与"声明批/回执批各交付一次"都从已提交
+/// 的调用事实派生，而派发前先登记 `running` 只属于这一档。`safe` 的调用在执行
+/// 前没有任何记录，活动只能读到没有工具在跑。
 fn echo_tool() -> ToolDefinition {
     define_tool(ToolDefinition {
         name: "echo".into(),
@@ -86,7 +90,7 @@ fn echo_tool() -> ToolDefinition {
         execute: Arc::new(|_| Box::pin(async { Ok(json!({"echoed": true})) })),
         to_model: None,
         sources: vec![],
-        replay: Replay::Safe,
+        replay: Replay::Unsafe,
     })
     .unwrap()
 }
@@ -868,7 +872,8 @@ async fn the_runtime_shows_the_real_model_and_tool_driver_and_the_terminal_batch
         }),
         to_model: None,
         sources: vec![],
-        replay: Replay::Safe,
+        // 与 echo_tool 同理：活的工具驱动状态需要派发事实。
+        replay: Replay::Unsafe,
     })
     .unwrap();
     let policy = Arc::new(Policy::default());

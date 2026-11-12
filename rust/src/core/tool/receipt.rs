@@ -2,6 +2,8 @@
 //!
 //! 一个批次提交进它的目标对话(主 conversation、隔离调查或委派 child):调用
 //! 记录是 session 级事实,消息只进入所属对话,因此调查历史不会混入公开消息面。
+//! 调用在离开本进程之前是否已经登记为 running 由它声明的 replay 决定:
+//! `unsafe` 先登记,`safe` 只在终态那一批里留下材料。
 //! 超大参数(序列化 >64KB)只在内容寻址 artifact 里存一份全文:assistant 消息、
 //! call 记录与快照都携带 `argumentsRef`/`preparedRef` 标记(与工具证据同一
 //! 机制,可经 read_artifact 读回);序列化 >1MiB 的参数在派发前拒绝,外部动作
@@ -157,7 +159,36 @@ pub(crate) fn rejected(
     Ok(value)
 }
 
+/// 把本次派发生效的材料写进调用记录:prepared 快照与冻结的 sources。
+///
+/// 材料来源随调用冻结:后来刷新或删除定义不能改写它已经读过的材料。声明
+/// `replay: safe` 的调用靠它在终态那一批里留下同一份材料,`unsafe` 的调用
+/// 由 [`open_running`] 提前写下。`dispatchStarted` 只在原记录是声明占位
+/// (false)时翻成 true:这份材料来自一次真的派发。
+pub(crate) fn freeze(
+    base: &mut Value,
+    prepared: Option<&Value>,
+    sources: Option<&[String]>,
+    directory: &Path,
+) -> crate::errors::Result<()> {
+    if let Some(prepared) = prepared {
+        base["prepared"] = reference_prepared(prepared, directory)?;
+    }
+    if let Some(sources) = sources {
+        base["sources"] = json!(sources);
+    }
+    // S6 的系统串行边界也可能在声明批里有 false 占位；原调用身份不变。
+    if base["dispatchStarted"].as_bool() == Some(false) {
+        base["dispatchStarted"] = json!(true);
+    }
+    Ok(())
+}
+
 /// 在解释参数前先把模型原始事实与 prepared 快照持久为 running 调用。
+///
+/// 这只属于声明 `replay: unsafe` 的派发:重复派发同一个调用在外部不安全,
+/// 因此崩溃留下的必须是"已发出、结果未知"。声明 `replay: safe` 的调用不
+/// 预登记,它的材料随终态那一批落盘(见 [`freeze`]),崩溃后保持未执行。
 ///
 /// 已被停止、失败或恢复批闭合的调用保持原状态:不再改写回 running。
 pub(crate) fn open_running(
@@ -180,18 +211,7 @@ pub(crate) fn open_running(
             Some(value) => value.clone(),
             None => new_call(call, record, turn, &directory)?,
         };
-        if let Some(prepared) = prepared {
-            base["prepared"] = reference_prepared(prepared, &directory)?;
-        }
-        // 本次派发生效的材料来源随调用冻结:后来刷新或删除定义不能改写它
-        // 已经读过的材料。
-        if let Some(sources) = sources {
-            base["sources"] = json!(sources);
-        }
-        // S6 的系统串行边界也可能在声明批里有 false 占位；原调用身份不变。
-        if base["dispatchStarted"].as_bool() == Some(false) {
-            base["dispatchStarted"] = json!(true);
-        }
+        freeze(&mut base, prepared, sources, &directory)?;
         if existing == Some(&base) {
             return Ok(());
         }

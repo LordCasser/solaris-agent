@@ -376,12 +376,13 @@ async fn success_chain_from_call_record_to_next_payload() {
     assert_eq!(view, json!({"status": "completed", "output": "done"}));
 
     let records = call_records(data_dir.path(), &session, "echo");
+    // echo 声明 replay: safe —— 它的记录与回执同批落盘,不在派发前登记。
     assert_eq!(
         records
             .iter()
             .map(|record| record["status"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["running", "succeeded"]
+        ["succeeded"]
     );
     let terminal = records.last().unwrap();
     assert_eq!(terminal["rawArguments"], json!(r#"{"word": "hi"}"#));
@@ -777,7 +778,15 @@ async fn tool_budget_exceeded_fails_the_turn() {
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
     assert_eq!(view, json!({"status": "failed", "code": "tool-limit"}));
-    assert_eq!(call_records(data_dir.path(), &session, "echo").len(), 2);
+    // 超额批在写入任何调用记录之前就被拒绝:记录只剩第一批那一条终态。
+    let records = call_records(data_dir.path(), &session, "echo");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["succeeded"]
+    );
     fixture.server.close().await;
 }
 

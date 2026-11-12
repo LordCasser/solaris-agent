@@ -265,6 +265,8 @@ fn server(
     .unwrap()
 }
 
+/// 声明 `unsafe`：停止后被取消的调用仍要按它派发前写下的 prepared 复核材料，
+/// 这份记录只存在于这一档。
 fn echo(execute: Execute) -> ToolDefinition {
     define_tool(ToolDefinition {
         name: "echo".into(),
@@ -278,7 +280,7 @@ fn echo(execute: Execute) -> ToolDefinition {
         execute,
         to_model: None,
         sources: vec!["notes".into()],
-        replay: Replay::Safe,
+        replay: Replay::Unsafe,
     })
     .unwrap()
 }

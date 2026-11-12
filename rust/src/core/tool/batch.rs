@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::{arguments, dispatch, evidence, projection, read_artifact, receipt};
 use crate::core::execution::qualification::{self, Qualification};
 use crate::core::execution::tree_quota::{self, ToolAdmission};
-use crate::definitions::ToolDefinition;
+use crate::definitions::{Replay, ToolDefinition};
 use crate::errors::{Error, Result};
 use crate::records::read_sources;
 use crate::session::{Session, Submission, Target};
@@ -312,6 +312,51 @@ pub(super) fn reject_prepared(
     )
 }
 
+/// 普通调用一次派发生效的材料:prepared 快照与随调用冻结的 sources。
+///
+/// 它和调用记录一起落盘,与 replay 档位无关:后来刷新或删除定义不能改写这次
+/// 派发已经读过的材料。两档只在 `execute` 之前谁先写下它上不同。
+struct Material<'a> {
+    prepared: &'a Value,
+    sources: &'a [String],
+}
+
+/// 一次失败的终态内容:稳定码、诊断、可选证据与这次派发的材料。
+struct Failure<'a> {
+    code: &'a str,
+    details: Option<&'a Value>,
+    evidence: Option<Value>,
+    material: Option<&'a Material<'a>>,
+}
+
+/// 一个调用的终态基底:已有记录,或带模型原始事实的新记录;另补本次派发
+/// 生效的材料。
+///
+/// 已由 `open_running` 写下材料的调用原样保留那份记录;执行前没有登记过的
+/// `safe` 调用由这里补上 prepared 与 sources,两档的终态因此同形。
+fn terminal_base(
+    session: &Session,
+    record: &Value,
+    batch: &Batch<'_>,
+    call: &Value,
+    material: Option<&Material<'_>>,
+) -> Result<Value> {
+    let directory = session.artifacts_dir();
+    let mut base = match session.call(call["callRef"].as_str().unwrap_or_default()) {
+        Some(existing) => existing,
+        None => receipt::new_call(call, record, batch.turn, &directory)?,
+    };
+    if let Some(material) = material {
+        receipt::freeze(
+            &mut base,
+            Some(material.prepared),
+            Some(material.sources),
+            &directory,
+        )?;
+    }
+    Ok(base)
+}
+
 /// 提交一个已处理但没有可用结果的调用失败终态。
 pub(super) fn fail(
     session: &Session,
@@ -322,19 +367,41 @@ pub(super) fn fail(
     evidence_record: Option<Value>,
     details: Option<&Value>,
 ) -> Result<()> {
+    write_failure(
+        session,
+        record,
+        batch,
+        call,
+        Failure {
+            code,
+            details,
+            evidence: evidence_record,
+            material: None,
+        },
+    )
+}
+
+/// 失败终态的唯一写入点;`material` 来自这次派发本身。
+fn write_failure(
+    session: &Session,
+    record: &Value,
+    batch: &Batch<'_>,
+    call: &Value,
+    failure: Failure<'_>,
+) -> Result<()> {
     qualification::check(session, batch.qualification.as_deref())?;
-    let directory = session.artifacts_dir();
-    let error = receipt::failure(code, details);
-    let mut terminal = match session.call(call["callRef"].as_str().unwrap_or_default()) {
-        Some(existing) => existing,
-        None => receipt::new_call(call, record, batch.turn, &directory)?,
-    };
+    let error = receipt::failure(failure.code, failure.details);
+    let mut terminal = terminal_base(session, record, batch, call, failure.material)?;
     terminal["status"] = json!("failed");
     terminal["error"] = error.clone();
-    if let Some(evidence_record) = evidence_record {
-        terminal["evidence"] = evidence_record;
+    if let Some(evidence) = failure.evidence {
+        terminal["evidence"] = evidence;
     }
-    let message = receipt::tool_value(call, &receipt::error_text(code, error.get("details")), true);
+    let message = receipt::tool_value(
+        call,
+        &receipt::error_text(failure.code, error.get("details")),
+        true,
+    );
     receipt::commit(
         session,
         batch.target,
@@ -485,15 +552,24 @@ async fn run_user_call(
         )?;
         return Ok(Flow::Continue);
     }
-    receipt::open_running(
-        session,
-        call,
-        record,
-        batch.turn,
-        Some(&prepared),
-        Some(&definition.sources),
-        batch.qualification.as_deref(),
-    )?;
+    // 派发前登记时机由 replay 声明决定:unsafe 先把调用连同声明与批次草稿
+    // 提交为 running,崩溃留下的是"已发出、结果未知";safe 什么都不写,崩溃
+    // 后它保持未执行。两档都不触发恢复时的自动重派发,也不改变并行资格或额度。
+    let material = Material {
+        prepared: &prepared,
+        sources: &definition.sources,
+    };
+    if definition.replay == Replay::Unsafe {
+        receipt::open_running(
+            session,
+            call,
+            record,
+            batch.turn,
+            Some(&prepared),
+            Some(&definition.sources),
+            batch.qualification.as_deref(),
+        )?;
+    }
     if !authorize_or_reject(
         session,
         record,
@@ -525,19 +601,30 @@ async fn run_user_call(
     let value = match outcome {
         Ok(value) => value,
         Err(error) => {
-            fail(
+            write_failure(
                 session,
                 record,
                 batch,
                 call,
-                &error.code,
-                None,
-                error.details.as_ref(),
+                Failure {
+                    code: &error.code,
+                    details: error.details.as_ref(),
+                    evidence: None,
+                    material: Some(&material),
+                },
             )?;
             return Ok(Flow::Continue);
         }
     };
-    settle(session, record, batch, call, Some(definition), value)?;
+    settle_terminal(
+        session,
+        record,
+        batch,
+        call,
+        Some(definition),
+        Some(&material),
+        value,
+    )?;
     Ok(Flow::Continue)
 }
 
@@ -831,13 +918,27 @@ async fn run_end(
 
 /// 成形证据、派生模型可见投影,并与回执同批配对提交。
 ///
-/// prepared 快照已由 open_running 随原始事实持久,这里不再改写它。
+/// 调用记录上的材料由 [`terminal_base`] 补齐:`unsafe` 的调用已由
+/// `open_running` 写下它,未预登记的 `safe` 调用在这里随终态一起落盘。
 pub(super) fn settle(
     session: &Session,
     record: &Value,
     batch: &Batch<'_>,
     call: &Value,
     definition: Option<&Arc<ToolDefinition>>,
+    value: Value,
+) -> Result<()> {
+    settle_terminal(session, record, batch, call, definition, None, value)
+}
+
+/// 已派发调用成功终态的唯一写入点;`material` 来自这次派发本身。
+fn settle_terminal(
+    session: &Session,
+    record: &Value,
+    batch: &Batch<'_>,
+    call: &Value,
+    definition: Option<&Arc<ToolDefinition>>,
+    material: Option<&Material<'_>>,
     value: Value,
 ) -> Result<()> {
     qualification::check(session, batch.qualification.as_deref())?;
@@ -848,14 +949,17 @@ pub(super) fn settle(
         }) {
             Ok(evidence_record) => evidence_record,
             Err(error) => {
-                return fail(
+                return write_failure(
                     session,
                     record,
                     batch,
                     call,
-                    &error.code,
-                    None,
-                    error.details.as_ref(),
+                    Failure {
+                        code: &error.code,
+                        details: error.details.as_ref(),
+                        evidence: None,
+                        material,
+                    },
                 );
             }
         };
@@ -868,21 +972,21 @@ pub(super) fn settle(
     ) {
         Ok(content) => content,
         Err(error) => {
-            return fail(
+            return write_failure(
                 session,
                 record,
                 batch,
                 call,
-                &error.code,
-                Some(evidence_record),
-                error.details.as_ref(),
+                Failure {
+                    code: &error.code,
+                    details: error.details.as_ref(),
+                    evidence: Some(evidence_record),
+                    material,
+                },
             );
         }
     };
-    let mut terminal = match session.call(call["callRef"].as_str().unwrap_or_default()) {
-        Some(existing) => existing,
-        None => receipt::new_call(call, record, batch.turn, &directory)?,
-    };
+    let mut terminal = terminal_base(session, record, batch, call, material)?;
     terminal["status"] = json!("succeeded");
     terminal["evidence"] = evidence_record;
     let message = receipt::tool_value(call, &content, false);
