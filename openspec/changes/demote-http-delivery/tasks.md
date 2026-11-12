@@ -46,3 +46,16 @@
 | SSE 帧内 InputView | 原样透传(失败时含 `message`/`details`) | 同 | 同 |
 
 处置:**不追平**。参考层是「可复制修改的样例」,不是合同;runner 只比较它实际断言的那些字段。若将来要收成合同,须先在 `delivery-reference.md` 补条目再改三份实现。SSE 帧内是否也去 `message` 同理,需三语一起定。
+
+## 三语参考层跨语验收(2026-11-12)
+
+```
+typescript: HTTP, SSE, cancellation and SIGKILL recovery passed
+rust:       HTTP, SSE, cancellation and SIGKILL recovery passed
+python:     HTTP, SSE, cancellation and SIGKILL recovery passed
+3 implementations: 15 observable results match
+```
+
+三份独立实现的 15 项可见结果**逐字段相等**,退出码 0。这是参考交付层的验收判据,不是 SDK 验收门。
+
+同时确认:参考层回归断言已改为合同形状——崩溃中断的请求恢复后是 `failed/result-unknown`、attempt 仍为 1 条 `pending`、provider 调用数保持 1。原断言(要求自动重发原冻结请求、`attempts==2`)依据的是归档实现的旧语义,与 `generation-channel` 的「可以重发」MAY 条款及本仓库「已判定失败不得重新采样」的现行立场不符,已更正。
