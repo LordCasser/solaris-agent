@@ -282,6 +282,10 @@ fn schedule(active: Option<&str>) -> Value {
 }
 
 /// 一条未收尾 child 与它仍在执行的父输入。
+///
+/// 记录形状取 `delegation::child::create` 写入的真实面:稳定 key 与占用它的
+/// `delegationKey`、出生工具名、开口材料与完整父身份;缺任一项冷重放会按
+/// 会话损坏拒绝,而不是把 child 当成忙源。
 fn open_child() -> Vec<Value> {
     let key = "conversation:child:t1:k1";
     let mut batch = vec![
@@ -296,7 +300,14 @@ fn open_child() -> Vec<Value> {
                 "requestId": "r1",
                 "turnId": "t1",
                 "target": "probe",
-                "parent": {"conversationKey": "conversation:main"},
+                "delegationKey": "k1",
+                "birthTools": [],
+                "material": "",
+                "parent": {
+                    "conversationKey": "conversation:main",
+                    "conversationId": "c-main",
+                    "turnId": "t1",
+                },
             }),
         ),
         change(
