@@ -7,7 +7,7 @@
 ## 现状与来源
 
 - 本次把 9 个根 spec 中的 HTTP 路径、SSE 事件与状态码表述迁出，spec 只保留语义。迁出条目逐条列在下表「原出处」。
-- 参考实现由各语言 `examples/` 携带（`typescript/examples/http-server.ts`、`python/examples/http_server.py`、`rust/examples/http_server.rs`），文件头标注「参考交付层，非 SDK 合同，使用方可复制修改」。三语言当前包内没有 http 模块，公开导出面不含 http 符号。本工作区目前可读的参考源码是重写前的存档副本 `archive/{typescript,python,rust}_old/examples/`；`examples/` 落点与逐行对应由实现批次恢复和补齐。
+- 参考实现由各语言 `examples/` 携带（`typescript/examples/http-server.ts`、`python/examples/http_server.py`、`rust/examples/http_server.rs`），文件头标注「参考交付层，非 SDK 合同，使用方可复制修改」。三语言当前包内没有 http 模块，公开导出面不含 http 符号。Python 参考实现已按当前原生 API 恢复为 [python/examples/http_server.py](../../python/examples/http_server.py)；其余两语言在各自批次补齐前，可读的仍是重写前的存档副本 `archive/{typescript,rust}_old/examples/`。
 - 逐行把映射对应到参考实现代码的「参考实现」一栏**尚未填写**，留给后续任务补；本版表格只给方法与路径。
 - 更完整的路由清单（含创建、配置、messages、safe-points、rewinds、cancellations、usage）见[第 2 章 服务接口](service/02-api.md)。该章描述的是参考交付层的形状，不是 SDK 合同；其中 adapter 部分的措辞同步留给后续文档批次。
 
@@ -35,6 +35,16 @@
 | `首个 SSE 事件尚未写出时返回 JSON 403` | 首个观察事件尚未写出时拒绝 | 写 SSE 头前完成初始认证/授权，拒绝时返回 JSON 错误体与拒绝状态 | `session-service`「查询与观察不改变执行」 |
 | `HTTP 成功` | 传输成功 | 计量确认只看协议事件，不看 2xx | `usage-statistics`「逐字段最终确认」 |
 | `HTTP 可以先通过公开 open 进行基础预检查…`（整句删除） | 无对应语义 | usage 读取在 SDK 入口一次固定快照并授权，不做预检查 | `usage-statistics`「统计读取的快照与当前授权」 |
+
+## 启动恢复（参考）
+
+参考层启动时先按公开入口逐个打开数据目录里的 session（列举是只读的，不注册、不恢复），再调用一次 SDK 的恢复入口（Python `AgentServer.recover()`），之后才开始监听。这次恢复只结算崩溃前未完成的工作，**不重发已经发出的模型请求**：
+
+- 未被判定的在途请求以一个 `pending` attempt 留在原冻结 request 上，输入以 `failed`/`result-unknown` 收尾；崩溃前已判定失败的 attempt 按其原 `code` 重放，不重新分类。
+- usage 保留该 attempt 的未知计量：`observed` 为 null，`incompleteAttempts` 计入，`tokens.total` 因缺项而为 null；不为了补全统计重新采样。
+- 已提交的终态与 usage 在重启后原样可读，不重跑、不重写。
+
+宿主需要重试时以新的 `requestId` 提交新输入，由宿主自己承担重复计费与重复外部动作的判断；参考层不提供「重试原输入」的入口，也不把恢复结果写成新的业务输入。恢复入口只在宿主显式调用时运行：读取、重新登录与重复提交都不触发恢复。
 
 ## SSE 事件形状（参考）
 
@@ -83,3 +93,37 @@ SDK 的错误面是 `code` 加一个与传输无关的状态提示值；把这�
 业务失败不是传输失败：已接纳请求的失败仍以成功状态返回其快照，由 `status` 与 `error` 表达。`401`、`405`、`415` 与连接层行为属于参考层自行补充的约定，SDK 不为此产出 code。
 
 若这些映射将来要成为合同，须作为共同接口变更另行定义与验收。
+
+## 三语参考实现必须逐字一致的投影形状
+
+三份参考实现是**同一个交付契约的三种写法**，不是三个各自演化的示例。以下字段由 `scripts/check-http-contract.py` 逐字段比较，任一处不同即失败。
+
+### 错误体
+
+```json
+{"error": {"code": "<稳定码>"}}
+```
+
+只含 `code`。**不写 `message`**：SDK 的 `message` 在 Python 是空的、在 TS/Rust 等于 code，把它带进响应会让三语必然不同，且宿主真正需要的是可判别的 code。参考层自设的码只有两个：`unauthenticated`（401）与 `method-not-allowed`（405）；其余一律用 SDK 的 code。
+
+### 提交回执（`POST .../inputs` 的 202/200 响应）
+
+```json
+{"requestId": "...", "sessionId": "...", "status": "accepted",
+ "progress": {"phase": "accepted"}, "cancelRequested": false}
+```
+
+- 这是**接纳瞬间**的快照。不要在返回前重新读取输入状态——否则模型快时 `phase` 已经变成 `generating`，三语会因调度快慢而不同。
+- `commitSeq` / `contentVersion` 属于输入视图（`GET .../inputs/:id`），**不进**接纳回执。
+
+### 输入视图（`GET .../inputs/:id`）
+
+`{requestId, sessionId, status, progress, cancelRequested, commitSeq, contentVersion, output?}`。`output` 只在终态出现；`error` 只在失败出现且同样只含 `code`。
+
+### 使用统计（`GET .../usage`）
+
+原样投影 SDK 的 usage 视图。整数与浮点不要混用：`inputCoverage`/`attemptCoverage` 用 `0.0` 形式或同为 `0`，但三语必须相同。
+
+### 规则
+
+新增字段时，先改本节再改三个实现；否则下一次比较仍会因实现各自取舍而失败。
