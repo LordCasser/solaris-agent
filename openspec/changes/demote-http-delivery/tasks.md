@@ -59,3 +59,21 @@ python:     HTTP, SSE, cancellation and SIGKILL recovery passed
 三份独立实现的 15 项可见结果**逐字段相等**,退出码 0。这是参考交付层的验收判据,不是 SDK 验收门。
 
 同时确认:参考层回归断言已改为合同形状——崩溃中断的请求恢复后是 `failed/result-unknown`、attempt 仍为 1 条 `pending`、provider 调用数保持 1。原断言(要求自动重发原冻结请求、`attempts==2`)依据的是归档实现的旧语义,与 `generation-channel` 的「可以重发」MAY 条款及本仓库「已判定失败不得重新采样」的现行立场不符,已更正。
+
+## 两方辩论后的剩余项裁决(2026-11-12)
+
+把两路评审的剩余建议互相抛出后,冲突收敛如下:
+
+| 项 | 结论 | 关键理由 |
+| --- | --- | --- |
+| MCP 装配错误回显启动参数 | **做**(三语已落地) | 两方一致:原始异常文本是真实问题。命令的去留由架构裁决——用宿主声明的 `name_prefix` 代替命令拼接,无需新字段 |
+| `replay` 三语不一致 | **做**(Python/Rust 已落地) | grok 首提;sol 承认上一轮漏了。TS 本来就是正确形状 |
+| `implementation.compatible` 只比声明摘要 | **暂不改 API** | grok:代码已证明,缺的是回调的稳定身份,现在加字段等于发明版本号;sol:先跑反例再决定。两方都不主张现在加字段 |
+| Python 缺 `Protocol`/`py.typed` | **推迟** | sol 主动撤回「必须依赖非公开路径」的论断,并给出宿主用标准库 `Protocol` 标注回调的做法 |
+| `server.recover` 改名 | **不改** | 两方一致:docstring 已写明只处理已加载 session,改名无收益且不改变「先打开再恢复」的顺序 |
+
+两处值得记下的自我修正:**sol 承认漏了 `replay`**、撤回了关于 Python 类型契约的过强论断;**grok 承认 `server.recover` 不该改名**。
+
+### `replay` 落地后的连带修正
+
+Rust 实现报告了一个真实分歧:它把「已进入 `execute` 后被取消」的 `safe` 调用记成 `not-executed`,而 Python/TS 记 `failed`/结果未知并保留材料。根因是根 spec 的措辞太松。已收紧为:**`not-executed` 只表示从未进入 `execute`;一旦进入,两档在任何终止原因下形状相同**。Rust 停止路径据此单独修正。
