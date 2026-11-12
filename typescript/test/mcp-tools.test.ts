@@ -39,6 +39,8 @@ class McpServer {
   calls: { name: string; arguments: unknown }[] = [];
   /** When set, an accepted tools/call waits here after it is recorded. */
   hold: Promise<void> | null = null;
+  /** When set, `tools/list` fails with this message instead of answering. */
+  listError: string | null = null;
   callResult: (name: string, args: unknown) => string = (_name, args) => {
     const word = isRecord(args) ? args.word : undefined;
     return `hello ${typeof word === 'string' ? word : ''}`;
@@ -48,6 +50,7 @@ class McpServer {
   serve(transport: Transport): void {
     const server = new Server({ name: 'in-process', version: '0.0.0' }, { capabilities: { tools: {} } });
     server.setRequestHandler(ListToolsRequestSchema, request => {
+      if (this.listError !== null) throw new Error(this.listError);
       const cursor = request.params?.cursor;
       if (typeof cursor === 'string' && cursor.length > 0) return { tools: [] };
       return {
@@ -138,10 +141,10 @@ function memoryFactory(server: McpServer): (source: McpDeclaredSource) => Promis
   };
 }
 
-function brokenFactory(): (source: McpDeclaredSource) => Promise<unknown> {
+function brokenFactory(message = 'no server process'): (source: McpDeclaredSource) => Promise<unknown> {
   return async () => ({
     async start(): Promise<void> {
-      throw new Error('no server process');
+      throw new Error(message);
     },
     async close(): Promise<void> {},
     async send(): Promise<void> {},
@@ -384,10 +387,52 @@ test('a failed connect is invalid-channel and stores nothing', async t => {
   await assert.rejects(source.connect(), (error: unknown) => {
     assert.ok(error instanceof ServiceError);
     assert.equal(error.code, 'invalid-channel');
-    assert.equal(error.details?.toolSource, 'python -m mcp_demo');
+    assert.equal(error.details?.toolSource, 'mcp_');
+    assert.equal(error.details?.reason, 'handshake-failed');
     return true;
   });
   assert.equal(source.connection, null);
+});
+
+test('a failed connect publishes the declared prefix and a stage token, not launch parameters', async t => {
+  const marker = 'LEAK-MARKER-4c1f';
+  const original = mcpRuntime.stdioTransport;
+  t.after(() => {
+    mcpRuntime.stdioTransport = original;
+  });
+  const listing = new McpServer();
+  listing.listError = `tools/list exploded ${marker}`;
+  t.after(() => listing.stop());
+  const stages: [string, (source: McpDeclaredSource) => Promise<unknown>][] = [
+    ['connect-failed', async () => {
+      throw new Error(`spawn refused ${marker}`);
+    }],
+    ['handshake-failed', brokenFactory(`initialize refused ${marker}`)],
+    ['list-failed', memoryFactory(listing)],
+  ];
+  for (const [reason, transport] of stages) {
+    mcpRuntime.stdioTransport = transport;
+    const source = defineMcpTools({
+      command: ['python', '-c', 'raise SystemExit(1)', `--token=${marker}`],
+      env: { MCP_TOKEN: `env-${marker}` },
+      namePrefix: 'leaky_',
+    });
+    const failure = await source.connect().then(
+      () => assert.fail('connect should fail'),
+      (error: unknown) => error,
+    );
+    assert.ok(failure instanceof ServiceError);
+    assert.equal(failure.code, 'invalid-channel');
+    assert.deepEqual(Object.keys(failure.details ?? {}).sort(), ['reason', 'toolSource']);
+    assert.equal(failure.details?.toolSource, 'leaky_');
+    assert.equal(failure.details?.reason, reason);
+    assert.ok(!JSON.stringify(failure.details).includes(marker));
+    assert.ok(!failure.message.includes(marker));
+    // The raw exception stays reachable for host diagnostics, off the public details.
+    assert.ok(failure.cause instanceof Error);
+    assert.ok(String(failure.cause.message).includes(marker));
+    assert.equal(source.connection, null);
+  }
 });
 
 test('a missing dependency is explicit and local tools still assemble', async t => {

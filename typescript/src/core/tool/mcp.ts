@@ -19,11 +19,28 @@ export const MCP_INSTALL = 'npm install @modelcontextprotocol/sdk';
 /** One tool object as listed by the server; conversion reads it by shape. */
 export type McpToolListing = Record<string, unknown>;
 
-/** The declaration fields the runtime needs. The source type lives next door. */
+/** The declaration fields the runtime needs. The source type lives next door.
+
+    `namePrefix` is the named source a public failure may repeat: it prefixes
+    the tool names, so it is already public and already distinguishes sources.
+    `command` and `env` are launch parameters and never enter `details`. */
 export type McpDeclaredSource = {
   readonly command: readonly string[];
   readonly env: Readonly<Record<string, string>> | null;
+  readonly namePrefix: string;
 };
+
+/** The connect stages this module tells apart without reading exception text.
+
+    `connect-failed` is the transport hand-off — the seam refused before a
+    client existed. `handshake-failed` is the client's initialize exchange,
+    which is also where the SDK reports a child process that cannot spawn or
+    exits early (stdio starts the process first and delivers that failure on
+    the initialize request). `list-failed` is `tools/list`. A missing optional
+    peer is not one of them: `requireMcp` refuses before an attempt starts,
+    with `unsupported-capability` and its install hint. Anything this module
+    cannot place keeps the coarser earlier stage. */
+export type McpConnectFailure = 'connect-failed' | 'handshake-failed' | 'list-failed';
 
 /** The client operations conversion and refresh use. SDK types stay out of this signature. */
 export type McpClient = {
@@ -174,20 +191,26 @@ function adaptClient(client: {
 /** Connect one declared source over stdio and list its tools.
 
     Any transport, handshake or listing failure becomes an `invalid-channel`
-    error naming the declared launch command. The client is closed before
-    the error leaves, so the caller can store nothing. A missing peer is
-    `unsupported-capability` and is not wrapped. */
+    error whose `details` carry only the declared `namePrefix` and the stage it
+    reached. Launch parameters, environment values and the exception text stay
+    off that surface: the length and content of an SDK message is not this
+    package's to publish, so the raw exception travels as `cause` instead. The
+    client is closed before the error leaves, so the caller can store nothing.
+    A missing peer is `unsupported-capability` and is not wrapped. */
 export async function connect(source: McpDeclaredSource): Promise<McpConnection> {
   mcpRuntime.requireMcp();
   const serverId = source.command.join(' ');
   let opened: { close(): Promise<void> } | undefined;
+  let stage: McpConnectFailure = 'connect-failed';
   try {
     const transport = await mcpRuntime.stdioTransport(source);
     const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
     const sdk = new Client({ name: 'solaris-agent', version: '0.1.0' });
     opened = sdk;
+    stage = 'handshake-failed';
     // The seam transport is the SDK transport (stdio, or the in-memory test double).
     await sdk.connect(transport as Parameters<typeof sdk.connect>[0]);
+    stage = 'list-failed';
     const client = adaptClient(sdk);
     const tools = await listAllTools(client);
     return new McpConnection(source, serverId, client, tools);
@@ -200,11 +223,11 @@ export async function connect(source: McpDeclaredSource): Promise<McpConnection>
       }
     }
     if (error instanceof ServiceError) throw error;
-    const name = error instanceof Error ? error.name : 'Error';
-    const message = error instanceof Error ? error.message : String(error);
-    throw new ServiceError('invalid-channel', 400, {
-      toolSource: serverId,
-      reason: `${name}: ${message}`,
+    const failure = new ServiceError('invalid-channel', 400, {
+      toolSource: source.namePrefix,
+      reason: stage,
     });
+    failure.cause = error;
+    throw failure;
   }
 }

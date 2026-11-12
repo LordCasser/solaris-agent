@@ -38,6 +38,6 @@ F5 已实现 interactive 主 conversation 的工具层(generation 仍无工具):
 - `registry.ts`:`buildRegistry`/`requireKnownTools`/`resolveConversationTools`(三态打开、与可继承面求交,可选丢弃未注册名供刷新使用)/`effectiveTools`(可注入锁定的 end 工具)/`modelTools`/`lockedEndTool` 与系统工具 `END_TOOL`/`READ_ARTIFACT_TOOL` 声明。
 - `end.ts`:调查完成义务的系统前缀文本 `END_OBLIGATION` 与运行时纠正反馈 `END_FEEDBACK`;end 终态记录(含候选作为 `evidence`)由 `batch.ts` 的 end 收束路径构造。
 - `schema.ts`:`schemaError` 与 `argumentViolation` 的最小 JSON Schema 子集校验;路径从 `$` 起,不回显被拒值。
-- `mcp.ts`:可选 peer 的运行时边界。`mcpRuntime.requireMcp` 同步解析 SDK(未安装 → `unsupported-capability` 与 `npm install @modelcontextprotocol/sdk`);`mcpRuntime.stdioTransport` 是测试可替换的传输缝,生产始终为 stdio。`connect` 握手、分页 `tools/list` 并存入 `McpConnection`;传输/握手/列举失败为 `invalid-channel` 并先关掉已打开的客户端。包入口与本地工具路径不导入 SDK。
+- `mcp.ts`:可选 peer 的运行时边界。`mcpRuntime.requireMcp` 同步解析 SDK(未安装 → `unsupported-capability` 与 `npm install @modelcontextprotocol/sdk`);`mcpRuntime.stdioTransport` 是测试可替换的传输缝,生产始终为 stdio。`connect` 握手、分页 `tools/list` 并存入 `McpConnection`;传输/握手/列举失败为 `invalid-channel` 并先关掉已打开的客户端。公开 `details` 只有 `toolSource`(宿主声明的 `namePrefix`)与固定阶段标识 `reason`(`McpConnectFailure`:`connect-failed` 传输交接(客户端建立前的传输缝拒绝)、`handshake-failed` 客户端初始化交换(真实 stdio 的子进程无法启动或提前退出也在此出现——SDK 先 spawn、错误在 initialize 请求上到达)、`list-failed` 列举工具;按实际到达的阶段取值,分不清就留更粗的前一阶段),不回显启动命令、命令行参数、env 值、子进程输出或异常文本——原始异常挂在 `ServiceError` 的标准 `cause` 上,由宿主接入自己的诊断渠道。`McpConnection.serverId` 仍是 `mcp:<launch command>:<tool>` 的 `sources` 身份,与失败详情无关。包入口与本地工具路径不导入 SDK。
 
 上一级:[core](../README.md) · [TypeScript README](../../../README.md)
