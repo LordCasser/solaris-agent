@@ -42,6 +42,7 @@ journal 键 `binding`,快照形状 `{boundHash, availableHash, boundAt}`(三者�
 - **键形状**:`attempt:<requestRef>:<number>`——request 引用与 attempt 序数共同构成身份。journal 的 `records` 按 id 后写覆盖,重试若仍用 `attempt:<ref>` 会静默覆盖第一条 attempt(静默少计),因此序数必须进键。`attemptKey(requestRef, number)` 是唯一构造点;`parseAttemptKey(id)` 从**最后一个** `:` 分离引用与序数(引用本身含 `:` 仍能分离),空引用、非规范正整数序数或非法形态返回 null,由读取边界报 corrupt-session。
 - **旧键兼容**:`attempt:<requestRef>`(无后缀)仍可读——序数只从记录 `number` 取、不做键一致性校验。它只覆盖 0.1.0 已持久旧卷;全部写方(session 三处与 workflow 的 `commitSample`)已切换后缀键(见 [session](../session/README.md)),新写方一律用后缀形态。
 - **混键身份裁决**:同一 `(requestRef, number)` 同时出现旧键与新键(代码版本切换时恰有在途 attempt)时,新键为准;旧 pending 视为被取代、不计入聚合;两条终态且值不同 → corrupt-session,不静默择一。`uniqueAttemptForms` 是 usage/activity 共用的唯一裁决入口,同一身份只计一次。
+- **按请求列出 attempt**:`requestAttempts(records, requestRef)` 返回同一冻结请求的全部权威 attempt,按序数从旧到新排序。读者的用途是「这条请求的最后一次发送判定了什么」(恢复重放已判定的失败、已保存的成功答案、崩溃遗留的 pending),因此顺序取自键里的序数而不是物理行序,混键仍由 `uniqueAttemptForms` 去重。
 - 本模块只拥有**键身份**,不校验 attempt 记录字段:记录形状与构造仍在 [core/model](../core/model/README.md) 并携带 `usage`/`finalFields`(A13),重放侧只按 `status==='pending'` 读它(收尾弃流),计量事实的形状判据仍由 [core/surface/usage.ts](../core/surface/README.md) 的读取边界 `checkedAttempt` 承担(越界确认 corrupt-session 503)。
 
 ### Answer step 闭合前缀(`closure.ts`,S4)
@@ -65,7 +66,7 @@ journal 键 `binding`,快照形状 `{boundHash, availableHash, boundAt}`(三者�
 - `binding.ts`:实现绑定记录(close-contract-gaps C)的 journal 键(`BINDING_KEY`)、形状(`BindingRecord`)、构造点 `bindingRecord(availableHash, at)` 与回放校验 `checkedBinding`(偏差 corrupt-session 503)。不计算哈希。
 - `readSources.ts`:原初始化来源快照的完整校验与单工具来源副本读取(`toolSources`)，以及 call 记录可选冻结集合的校验与副本(`callSources`)；区分旧记录缺失、损坏、未声明和已声明空来源。
 
-- `attempt.ts`:attempt 的 journal 键身份——`ATTEMPT_PREFIX`、`AttemptKey`/`IdentifiedAttempt` 类型、唯一构造点 `attemptKey(requestRef, number)`、不抛错的 `parseAttemptKey(id)`(最后一个 `:` 分离;旧无后缀键的序数为 null),以及 usage/activity 共用的混键裁决 `uniqueAttemptForms`(新键优先、被取代的 pending 不计、终态分歧 corrupt-session)。不校验记录字段。
+- `attempt.ts`:attempt 的 journal 键身份——`ATTEMPT_PREFIX`、`AttemptKey`/`IdentifiedAttempt` 类型、唯一构造点 `attemptKey(requestRef, number)`、不抛错的 `parseAttemptKey(id)`(最后一个 `:` 分离;旧无后缀键的序数为 null),以及 usage/activity 共用的混键裁决 `uniqueAttemptForms`(新键优先、被取代的 pending 不计、终态分歧 corrupt-session),和按请求列出权威 attempt 的 `requestAttempts`(序数序)。不校验记录字段。
 - `closure.ts`:固定快照的 answer step 闭合前缀解释。`ClosureMessage` 只声明所需物理消息字段;`closedStepEnds` 按 records 首插序关联逐 turn 的 answer 请求族与 assistant,复用 attempt 身份裁决并严格按 turn/callRef 配对工具,返回不越过开放决策的物理结束位置。不依赖 core、不持状态、不做 I/O。
 - `checkpoint.ts`:workflow 检查点与 loop 轮次检查点的 journal 键、形状(`WorkflowRecord`/`RoundSchedule`/`InvestigationEntry`/`RequestEntry`)、私有可选 inputRef 的纯绑定 `bindInput`、progress 与回调副本 `callbackView`、revision 助手、调查记录 scope(`INVESTIGATION_PREFIX`/`investigationKey`/`scopeOf`/`scopedKey`)、稳定 key 校验与重放校验(`checkedRecord`)。
 - `loop.ts`:loop 调度记录的 journal 键(`LOOP_KEY`)、保留前缀(`REQUEST_PREFIX`)、形状(`LoopRecord`)、固定时点算术(`point`/`passedPoint`/`nextAfter`/`later`/`requestId`)、调度修订助手(`firstRecord`/`admitted`/`settled`/`stopped`/`blocked`)与重放校验(`checkedLoop`)。

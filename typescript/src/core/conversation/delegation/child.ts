@@ -35,8 +35,8 @@ import { takeModelCall } from '../../execution/treeQuota.js';
 import type { ConversationSpend } from '../../execution/treeQuota.js';
 import type { ToolCleanup } from '../../tool/batch.js';
 import type { AttemptRecord } from '../../model/attempt.js';
-import { stoppedUnknownAttempt } from '../../model/attempt.js';
-import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../../../records/attempt.js';
+import { judgedFailure, stoppedUnknownAttempt } from '../../model/attempt.js';
+import { attemptKey, requestAttempts } from '../../../records/attempt.js';
 import { END_FEEDBACK, END_OBLIGATION } from '../../tool/end.js';
 import { effectiveTools, lockedEndTool, modelTools } from '../../tool/registry.js';
 import { assistantToolCallsMessage, newCallRef, toolReceiptMessage } from '../../tool/records.js';
@@ -537,19 +537,6 @@ function discardLateResult(state: DelegationState, child: Child, result: Dispatc
   state.commit(batch);
 }
 
-/** Every committed attempt of one frozen request, oldest first. */
-function attemptForms(records: ReadonlyMap<string, unknown>, ref: string): { id: string; requestRef: string; number: number; value: Record<string, unknown> }[] {
-  const forms: { id: string; requestRef: string; number: number; value: Record<string, unknown> }[] = [];
-  for (const [id, value] of records) {
-    const parsed = parseAttemptKey(id);
-    if (parsed === null || parsed.requestRef !== ref || !isJsonObject(value)) continue;
-    const number = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
-    if (!Number.isSafeInteger(number) || number < 1) continue;
-    forms.push({ id, requestRef: ref, number, value });
-  }
-  return uniqueAttemptForms(forms).sort((left, right) => left.number - right.number);
-}
-
 /** A successful plain answer one frozen request already saved.
 
     A crash between the attempt's terminal and the child's own commit keeps the
@@ -557,7 +544,7 @@ function attemptForms(records: ReadonlyMap<string, unknown>, ref: string): { id:
     again. A result that declared tool calls is not rebuilt here: its arguments
     may exist only in the process that was lost. */
 function savedPlainAnswer(records: ReadonlyMap<string, unknown>, ref: string): DispatchResult | null {
-  const latest = attemptForms(records, ref).at(-1);
+  const latest = requestAttempts(records, ref).at(-1);
   if (latest === undefined || latest.value.status !== 'succeeded') return null;
   const blocks = latest.value.blocks;
   if (latest.value.stop !== 'stop' || typeof latest.value.text !== 'string' || !Array.isArray(blocks)) return null;
@@ -571,7 +558,7 @@ function savedPlainAnswer(records: ReadonlyMap<string, unknown>, ref: string): D
     becomes `stop-unknown`. The resend is then the next ordinal of the same
     frozen request instead of a second send under that identity. */
 function interruptedAttempt(records: ReadonlyMap<string, unknown>, ref: string): { changes: Change[]; number: number } {
-  const latest = attemptForms(records, ref).at(-1);
+  const latest = requestAttempts(records, ref).at(-1);
   if (latest === undefined) return { changes: [], number: 1 };
   if (latest.value.status !== 'pending') return { changes: [], number: latest.number + 1 };
   return {
@@ -874,11 +861,15 @@ function loadChildMessages(state: DelegationState, record: ChildRecord): Convers
 /** Resume suspended children of one turn; close interrupted subtrees.
 
     Only a child still working is a position a restart interrupted: it either
-    rebuilds its admitted wait or closes as `result-unknown`. A child that
-    already reached a terminal keeps it, because the cascade stages nothing for
-    it. A child that still owns a live driver is not a restart position either:
-    a continuation that resumes the same tree in this process must not start a
-    second driver beside it. */
+    rebuilds its admitted wait or closes with the cause its own last answer
+    round already judged — `result-unknown` only when the crash left no verdict
+    — and takes its subtree with it. The terminal keeps that `code` alone: a
+    child conversation has no diagnostic field, so the block the failed attempt
+    was allowed to keep stays on `attempt:<requestRef>:<n>.error.details`. A
+    child that already reached a terminal keeps it, because the cascade stages
+    nothing for it. A child that still owns a live driver is not a restart
+    position either: a continuation that resumes the same tree in this process
+    must not start a second driver beside it. */
 export function resumeAfterRestart(state: DelegationState, turnId: string): void {
   for (const child of childrenOf(state, turnId)) {
     if (child.record.status !== 'working' || child.isDriving) continue;
@@ -886,9 +877,42 @@ export function resumeAfterRestart(state: DelegationState, turnId: string): void
       startDrive(state, child);
       resumeAfterRestart(state, child.record.turnId);
     } else {
-      closeSubtree(state, child, 'failed', 'result-unknown');
+      closeSubtree(state, child, 'failed', childVerdict(state, child) ?? 'result-unknown');
     }
   }
+}
+
+/** The failure this child's own last answer round already judged, if any.
+
+    A send registers its attempt before dispatching and its own failure ends
+    that attempt as `failed` under the same journal id, so a crash between that
+    write and the child terminal leaves a verdict on record; recovery replays it
+    instead of closing the conversation as a lost result.
+
+    Only this child's own answer sampling answers. The freeze recorded the
+    business input narrowed to its turn and conversation as `owner` and the
+    sampling role as `purpose`, which is what tells the round apart from a
+    summary it compacted with and from an ask it sent. The last matching request
+    that has attempts decides, and its last attempt is the verdict — an attempt
+    that succeeded or is still pending is not a judgment. */
+function childVerdict(state: DelegationState, child: Child): string | undefined {
+  const records = state.port.records;
+  let verdict: ReturnType<typeof judgedFailure> = undefined;
+  for (const [key, value] of records) {
+    if (!key.startsWith('request:') || !isJsonObject(value) || !ownsAnswer(value, child.record)) continue;
+    const attempts = requestAttempts(records, key.slice('request:'.length));
+    if (attempts.length === 0) continue;
+    verdict = judgedFailure(attempts[attempts.length - 1].value);
+  }
+  return verdict?.code;
+}
+
+/** Whether one frozen request is this child's own main answer sampling. */
+function ownsAnswer(request: Record<string, unknown>, record: ChildRecord): boolean {
+  if (request.purpose !== undefined && request.purpose !== 'answer') return false;
+  const owner = request.owner;
+  return isJsonObject(owner) && owner.submissionId === record.requestId
+    && owner.turnId === record.turnId && owner.conversationKey === record.key;
 }
 
 /** Re-drive the children one blocked checkpoint parked without a terminal.

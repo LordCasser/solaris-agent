@@ -111,6 +111,20 @@ function identity(request: Record<string, unknown>): Record<string, unknown> {
   return kept;
 }
 
+/** Whether one recorded request may be the same logical sample, cheaply first.
+
+    Its attribution, model key and output ceiling tell requests of other
+    inputs, rounds and roles apart without serializing a payload, so only a
+    candidate that agrees on them is compared in full. The full comparison is
+    still the decision; this only keeps an unrelated request from being
+    rebuilt for it. */
+function candidate(value: Record<string, unknown>, request: FrozenRequest): boolean {
+  return value.origin === request.origin && value.purpose === request.purpose
+    && value.model === request.model && value.wireModel === request.wireModel
+    && value.maxOutputTokens === request.maxOutputTokens
+    && sameJson(value.owner, request.owner);
+}
+
 /** The judged failure this same direct request already met, if any.
 
     A stable key's cache entry names its request only once the sample
@@ -131,7 +145,7 @@ function replayedFailure(records: ReadonlyMap<string, unknown>, request: FrozenR
   const rebuilt = identity(request as unknown as Record<string, unknown>);
   let judged: ReturnType<typeof judgedFailure> = undefined;
   for (const [key, value] of records) {
-    if (!key.startsWith('request:') || !isJsonObject(value) || !sameJson(identity(value), rebuilt)) continue;
+    if (!key.startsWith('request:') || !isJsonObject(value) || !candidate(value, request) || !sameJson(identity(value), rebuilt)) continue;
     const attempts = requestAttempts(records, key.slice('request:'.length));
     if (attempts.length === 0) continue;
     judged = judgedFailure(attempts[attempts.length - 1].value);
