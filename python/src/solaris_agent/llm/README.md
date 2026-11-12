@@ -17,16 +17,19 @@ usage 事件在本层形状归一(`_usage`:五字段映射、非负安全整数�
 | `context_length_exceeded`、`context_overflow` | `context-overflow` | false |
 | `authentication_error`、`permission_error`、`invalid_api_key`、`invalid_authentication`、`permission_denied`、`access_denied` | `model-auth` | false |
 | `rate_limit_exceeded`、`rate_limit_error`、`rate_limit`、`too_many_requests`、`insufficient_quota`;并发冲突 `concurrency_limit`、`concurrency_limit_exceeded`、`concurrency_exceeded`、`too_many_concurrent_requests`、`concurrent_requests`、`request_concurrency_exceeded` | `rate-limit` | true |
-| `server_error`、`api_error`、`internal_error`、`internal_server_error`、`bad_gateway`、`service_unavailable`、`gateway_timeout`、`upstream_error`、`overloaded`、`overloaded_error`、`engine_overloaded` | `transport` | true |
+| `server_error`、`internal_error`、`internal_server_error`、`bad_gateway`、`service_unavailable`、`gateway_timeout`、`upstream_error`、`overloaded`、`overloaded_error`、`engine_overloaded` | `transport` | true |
+| `api_error`(上游兼指服务端瞬态与确定性的内容性失败,单独看 token 不能决定重试) | `model-error` | false |
 | `error.code` 为整数或纯数字字符串且是 401/403/429/≥500(上面的词未命中时) | 同 `_response_error` | 同左 |
 | 其余 `{"error":{...}}`(形状/参数类) | `invalid-request` | false |
 | 不是该形状(非 JSON、截断后无法解析、`error` 不是对象) | `invalid-stream` | false |
 
-最后一行在异常上附 `details={status, code?}`。`code` 只在已读到且匹配 `^[A-Za-z0-9_.:-]{1,64}$` 时保留(字符串形式的 `error`,或对象上的 `error.code`/`error.type`/`code`);没有正文、`message` 或原始字节。可分类的错误不设 `details`。
+这张表同时服务 2xx 非 SSE 的有界错误体与流内 `error` 帧,同一个 token 在两处的码和 `retryable` 一致;`api_error` 因此也**不**进入传输桶,按 `retryable` 退避的宿主不会稳定复现同一失败。最后两行是**非 SSE** 的回退:`error.code` 的数值命中 401/403/429/≥500 时按 `_response_error`,其余 `{"error":{...}}` 落 `invalid-request`。最后一行在异常上附 `details={status, code?}`。`code` 只在已读到且匹配 `^[A-Za-z0-9_.:-]{1,64}$` 时保留(字符串形式的 `error`,或对象上的 `error.code`/`error.type`/`code`);没有正文、`message` 或原始字节。可分类的非 SSE 错误不设 `details`。
+
+**流内 `error` 帧**:SSE 帧带非空 `error` 时整帧失败——该帧的 `choices` 不进入正文、也不计入语义字节,此前已交出的 usage 事件仍由 attempt 保留。分类走同一张词表:`error.code` 先于 `error.type`,类顺序与 `_response_error` 相同(context → auth → 429 → ≥5xx);`error.code` 为整数或纯数字串且是 401/403/429/≥500 时按 `_response_error` 处理。**未命中一律 `model-error`(不可重试)**,不落到非 SSE 的 `invalid-request`;`error` 不是对象(字符串/数组/数字/bool)或 `{}` 也是 `model-error`。`message` 里的自然语言("try again"/"do not retry")不参与分类。落到 `model-error` 的帧在 `ModelError.details` 上带 `{"upstream": {"type"?, "message"?, "truncated"?}}`:`type` 只在匹配 `^[A-Za-z0-9_.:-]{1,64}$` 时写;`message` 按 UTF-8 截到 512 字节且不拆码点,只有被截断才写 `"truncated": true`;不复制原始对象、不解析嵌套、不写 `status`(该路径 status 恒 200)。已归入其他桶的帧不带 `details`。
 
 **文件**
 
 - `__init__.py`:包入口,再导出 `ChatCompletions` 与 `estimate_input_tokens`。
-- `chat_completions.py`:协议实现;`stream(request)` 接受 `{provider, payload, secret}` 并产出 delta/usage/result 事件;`_usage` 形状归一 + `_fold_usage` 累计折叠(按字段覆盖、finalFields 确认集合);`_stream_limits` 按模型声明计算语义与传输上限,流内分别累计;`_read_non_sse_body` 累计读到 64KiB 界或 EOF,`_non_sse_error` 只对 2xx 非 SSE 做 64KiB 有界分类。
+- `chat_completions.py`:协议实现;`stream(request)` 接受 `{provider, payload, secret}` 并产出 delta/usage/result 事件;`_usage` 形状归一 + `_fold_usage` 累计折叠(按字段覆盖、finalFields 确认集合);`_stream_limits` 按模型声明计算语义与传输上限,流内分别累计;`_read_non_sse_body` 累计读到 64KiB 界或 EOF,`_non_sse_error` 只对 2xx 非 SSE 做 64KiB 有界分类;`_token_class`/`_embedded_status` 是两处共用的 token 与数值状态查表,`_stream_error` 分类流内 `error` 帧,`_upstream_details`/`_utf8_prefix` 生成有界 `details.upstream`。
 
 **共同合同**:[根 openspec](../../../../openspec/) · [multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md) · [generation-channel](../../../../openspec/specs/generation-channel/spec.md)(Chat Completions typed reasoning 内容)

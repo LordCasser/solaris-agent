@@ -2,9 +2,11 @@
 
 A gateway can answer `200` + `application/json` `{"error":{...}}` instead of
 an event stream. That is an upstream error, not a frame-shape failure: the
-stable code and `retryable` follow the same buckets as non-2xx
-`_response_error`. A body that is not that shape stays `invalid-stream` and
-keeps only the HTTP status and a short wire code — never the body.
+stable code and `retryable` follow the same token buckets as non-2xx
+`_response_error`, except for `api_error`, which upstream uses for both a
+transient fault and a deterministic one and is therefore unretryable. A body
+that is not that shape stays `invalid-stream` and keeps only the HTTP status
+and a short wire code — never the body.
 """
 
 import asyncio
@@ -278,6 +280,10 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
             ({"error": {"type": "server_error"}}, "transport", True),
             ({"error": {"code": "concurrency_exceeded"}}, "rate-limit", True),
             ({"error": {"code": "context_length_exceeded"}}, "context-overflow", False),
+            # `api_error` covers a transient fault and a spent budget alike:
+            # the token is kept, the code is unplaced, nothing is retried.
+            ({"error": {"type": "api_error", "message": "sk-LEAK-MSG"}},
+             "model-error", False),
             ({"error": {"code": 429}}, "rate-limit", True),
             ({"error": {"code": "503"}}, "transport", True),
             ({"error": {"code": "unknown_parameter", "message": "sk-LEAK-MSG"}},

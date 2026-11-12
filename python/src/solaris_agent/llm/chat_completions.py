@@ -130,6 +130,8 @@ async def _read_non_sse_body(stream: Any) -> tuple[bytes, bool]:
 # Wire `error.code` / `error.type` tokens, in the same order `_response_error`
 # consults a context code, then 401/403, then 429, then >=500. Concurrency
 # conflicts share the 429 bucket: they are retryable capacity failures.
+# The same table classifies a bounded non-SSE error body and one stream error
+# frame, so a token means one thing in both places.
 _TOKEN_CLASSES = (
     (frozenset(("context_length_exceeded", "context_overflow")), "context-overflow", False),
     (frozenset((
@@ -144,13 +146,22 @@ _TOKEN_CLASSES = (
         "request_concurrency_exceeded",
     )), "rate-limit", True),
     (frozenset((
-        "server_error", "api_error", "internal_error", "internal_server_error",
+        "server_error", "internal_error", "internal_server_error",
         "bad_gateway", "service_unavailable", "gateway_timeout", "upstream_error",
         "overloaded", "overloaded_error", "engine_overloaded",
     )), "transport", True),
+    # Upstream uses `api_error` for a transient server fault and for a
+    # deterministic content failure alike, so the token alone cannot decide
+    # `retryable`: it stays unplaced and keeps only its diagnostic instead of
+    # entering the transport bucket, where a retrying host would replay the
+    # same failure.
+    (frozenset(("api_error",)), "model-error", False),
 )
 # A retained diagnostic code, never a message or body fragment.
 _CODE_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+# A gateway can repeat the whole prompt in `error.message`; this bound is
+# what keeps a retained message from carrying it.
+_UPSTREAM_MESSAGE_BYTES = 512
 
 
 def _status_number(value: Any) -> int | None:
@@ -166,17 +177,85 @@ def _status_number(value: Any) -> int | None:
     return None
 
 
-def _from_error_object(status: int, error: dict) -> ModelError:
-    """Map a parsed `{"error":{...}}` with the non-2xx status table."""
+def _token_class(error: dict) -> tuple[str, bool] | None:
+    """The bucket `error.code`, then `error.type`, names; `None` if no token does."""
     values = (error.get("code"), error.get("type"))
     for tokens, code, retryable in _TOKEN_CLASSES:
         for value in values:
             if isinstance(value, str) and value in tokens:
-                return ModelError(code, retryable)
+                return code, retryable
+    return None
+
+
+def _embedded_status(error: dict) -> int | None:
+    """A failing HTTP status carried in `error.code`, not a bool or free-form string."""
     embedded = _status_number(error.get("code"))
     if embedded in (401, 403, 429) or (embedded is not None and embedded >= 500):
+        return embedded
+    return None
+
+
+def _from_error_object(status: int, error: dict) -> ModelError:
+    """Map a parsed `{"error":{...}}` with the wire token table, then the status."""
+    placed = _token_class(error)
+    if placed is not None:
+        return ModelError(*placed)
+    embedded = _embedded_status(error)
+    if embedded is not None:
         return _response_error(embedded, None)
     return _response_error(status, None)
+
+
+def _utf8_prefix(text: str, limit: int) -> tuple[str, bool]:
+    """`text` cut to at most `limit` UTF-8 bytes, on a character boundary."""
+    # A lone surrogate has no UTF-8 form; replacing it keeps one malformed
+    # message from changing the failure this frame is classified as.
+    data = text.encode("utf-8", "replace")
+    if len(data) <= limit:
+        return data.decode("utf-8"), False
+    # Only the last, split character can be incomplete in this prefix, so
+    # ignoring those bytes leaves the longest boundary at or under the bound.
+    return data[:limit].decode("utf-8", "ignore"), True
+
+
+def _upstream_details(error: dict) -> dict[str, Any] | None:
+    """The token and bounded message of a frame no bucket could place."""
+    upstream: dict[str, Any] = {}
+    token = error.get("type")
+    if isinstance(token, str) and _CODE_TOKEN.fullmatch(token):
+        upstream["type"] = token
+    message = error.get("message")
+    if isinstance(message, str) and message:
+        upstream["message"], truncated = _utf8_prefix(message, _UPSTREAM_MESSAGE_BYTES)
+        if truncated:
+            upstream["truncated"] = True
+    return {"upstream": upstream} if upstream else None
+
+
+def _stream_error(value: Any) -> ModelError:
+    """Classify one stream frame's non-empty `error` value.
+
+    Only an object carries something to classify, and it is read as a token:
+    `error.code` before `error.type`, through the table the non-SSE body uses.
+    An `error.code` naming 401/403/429/>=500 falls back to `_response_error`
+    the same way that body does. Everything else — a bare string, an array, an
+    empty object, a token no bucket knows — is `model-error`: the stream had
+    already started, so this is an upstream failure this protocol cannot
+    place, not the non-SSE shape failure `invalid-request`, and it is not
+    retried. What no bucket placed keeps `details.upstream` so the host can
+    still tell a known cause from an unknown one; a placed frame adds nothing.
+    """
+    if not isinstance(value, dict):
+        return ModelError("model-error")
+    placed = _token_class(value)
+    if placed is None:
+        embedded = _embedded_status(value)
+        if embedded is not None:
+            return _response_error(embedded, None)
+        return ModelError("model-error", details=_upstream_details(value))
+    code, retryable = placed
+    details = _upstream_details(value) if code == "model-error" else None
+    return ModelError(code, retryable, details=details)
 
 
 def _bounded_text(sample: bytes, truncated: bool) -> str | None:
@@ -209,13 +288,11 @@ def _diagnostic_code(parsed: Any) -> str | None:
 
 
 def _invalid_stream_seen(status: int, parsed: Any) -> ModelError:
-    error = ModelError("invalid-stream")
     details: dict[str, Any] = {"status": status}
     code = _diagnostic_code(parsed)
     if code is not None:
         details["code"] = code
-    error.details = details
-    return error
+    return ModelError("invalid-stream", details=details)
 
 
 def _non_sse_error(status: int, sample: bytes, truncated: bool) -> ModelError:
@@ -466,7 +543,9 @@ class ChatCompletions:
                         if not isinstance(raw, dict):
                             raise _invalid_stream()
                         if "error" in raw and raw["error"] is not None and raw["error"] is not False and raw["error"] != 0 and raw["error"] != "":
-                            raise ModelError("model-error")
+                            # The frame fails as a whole: its choices never
+                            # enter the body, and usage already yielded stays.
+                            raise _stream_error(raw["error"])
                         choices = raw.get("choices")
                         if not isinstance(choices, list):
                             raise _invalid_stream()
