@@ -2,7 +2,7 @@
 
 ## Purpose
 
-规定 Solaris Python SDK 的原生实现约束:存储引擎与提交顺序、协程与生命周期边界、错误映射、依赖与打包边界、记录解释层与模块落点。共同功能、公开 HTTP 资源与字段、幂等、授权、停止、冻结请求和恢复语义由根 OpenSpec 规定;本规格只说明 Python 如何兑现它们,链接[根共享规格](../../../../openspec/specs/),不复制行为条款,也不另行定义公开行为。
+规定 Solaris Python SDK 的原生实现约束:存储引擎与提交顺序、协程与生命周期边界、错误映射、依赖与打包边界、记录解释层与模块落点。共同功能、公开 API 字段、幂等、授权、停止、冻结请求和恢复语义由根 OpenSpec 规定;本规格只说明 Python 如何兑现它们,链接[根共享规格](../../../../openspec/specs/),不复制行为条款,也不另行定义公开行为。
 
 本规格按语言分层引用:[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)(原生边界与版本)、[session-service](../../../../openspec/specs/session-service/spec.md)(接纳、恢复、卷独占)、[session-configuration](../../../../openspec/specs/session-configuration/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md)、[model-catalog](../../../../openspec/specs/model-catalog/spec.md)、[usage-statistics](../../../../openspec/specs/usage-statistics/spec.md) 与 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)。
 
@@ -647,7 +647,7 @@ SDK SHALL 以 ISO-8601 UTC 文本保存全部持久时间戳(记录 `createdAt`/
 
 ### Requirement: skills 私有快照
 
-`definitions/configuration.py` 的 `capture_knowledge` SHALL 只保留宿主目录和是否省略 `ids`,声明期不读目录。`server/agent_server.py` 的新 session 初始化 SHALL 调用 `session/skills.py` 扫描一次:不跟随符号链接,根目录上的普通 `SKILL.md`、非文件或非 UTF-8 正文拒绝 `invalid-configuration`,省略 `ids` 时公开目录为发现到的全部 id,指定 `ids` 时缺一不可且不扩入未声明 id。正文 SHALL 写入 journal 旁的 `<sessionId>.skills`,不进入 session 记录、公开 configuration、活动或 SSE。`open`/`recover`/`rebind` SHALL 只读取该快照。`session/selection.py` 在接纳提交前、各发送点在实际发送前(attempt 登记之前,经 `core/model/skill_text.authorize_request_read` 检查请求完整的 `sources`,含已选 `skill:<id>`)、`response.read` 与 `authorize_preview` 在读取衍生成果时、以及 blocked 恢复 SHALL 按当前 `read` 检查该输入已选的 `skill:<id>`;未选中的不检查。PUT 仍只检查本次显式层选中项。发送时从快照把正文附在协议 payload 的消息副本上,冻结 request 的 messages 不保存正文。正文投影 SHALL 使用持有快照的 session:child 与调查轮次从创建它的输入继承 `skill:<id>` 时仍取同一 session 快照,不要求 carrier 自带副本,也不把正文写入 child。
+`definitions/configuration.py` 的 `capture_knowledge` SHALL 只保留宿主目录和是否省略 `ids`,声明期不读目录。`server/agent_server.py` 的新 session 初始化 SHALL 调用 `session/skills.py` 扫描一次:不跟随符号链接,根目录上的普通 `SKILL.md`、非文件或非 UTF-8 正文拒绝 `invalid-configuration`,省略 `ids` 时公开目录为发现到的全部 id,指定 `ids` 时缺一不可且不扩入未声明 id。正文 SHALL 写入 journal 旁的 `<sessionId>.skills`,不进入 session 记录、公开 configuration、活动或观察流。`open`/`recover`/`rebind` SHALL 只读取该快照。`session/selection.py` 在接纳提交前、各发送点在实际发送前(attempt 登记之前,经 `core/model/skill_text.authorize_request_read` 检查请求完整的 `sources`,含已选 `skill:<id>`)、`response.read` 与 `authorize_preview` 在读取衍生成果时、以及 blocked 恢复 SHALL 按当前 `read` 检查该输入已选的 `skill:<id>`;未选中的不检查。PUT 仍只检查本次显式层选中项。发送时从快照把正文附在协议 payload 的消息副本上,冻结 request 的 messages 不保存正文。正文投影 SHALL 使用持有快照的 session:child 与调查轮次从创建它的输入继承 `skill:<id>` 时仍取同一 session 快照,不要求 carrier 自带副本,也不把正文写入 child。
 
 ### Requirement: MCP 工具源的模块落点
 

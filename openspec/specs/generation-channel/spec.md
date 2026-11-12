@@ -55,7 +55,7 @@ generation channel SHALL 每个 session 只接纳一个业务输入，不创建 
 
 ### Requirement: 校验后结果交付
 
-generation SHALL 提供接纳、处理和校验活动以及最终结果，不公开未经业务校验的正文增量。SDK 和 HTTP SHALL 遵守相同的接纳、查询、取消及恢复语义。
+generation SHALL 提供接纳、处理和校验活动以及最终结果，不公开未经业务校验的正文增量。SDK SHALL 遵守同一接纳、查询、取消及恢复语义。
 
 #### Scenario: 模型正文已返回但校验尚未完成
 - **WHEN** 调用方查询或订阅该输入

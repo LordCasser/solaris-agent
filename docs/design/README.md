@@ -91,6 +91,7 @@ native 与 MCP 工具使用同一执行入口。参数准备、权限检查、�
 ```text
 design/
 ├── README.md       架构介绍
+├── delivery-reference.md  参考交付层（HTTP/SSE 映射，非 SDK 合同）
 ├── service/        channel 语义、HTTP、反馈、统计与观察
 ├── runtime/        权限、执行、存储、模型、上下文、委派与通信
 ├── validation/     首版范围、故障验收、待定功能和 IAM 缺口
@@ -117,5 +118,6 @@ design/
 | 暂不实现的能力，包括命令转后台 | [ROADMAP：待排期特性](validation/deferred-features.md) |
 | 固定源码与采用边界 | [参考附录](references/appendix-references.md) |
 | 已替代规则及修订原因 | [审查记录](references/review-history.md) |
+| 参考交付层：HTTP 路由、SSE 事件与状态码映射（非 SDK 验收门，使用方可复制修改） | [参考交付层](delivery-reference.md) |
 
 各专题给出能力实施时的技术合同，验收条目按所选增量使用；范围和待确认状态由 PRD 管理。历史审查保留当时的接口和结论，仅供追溯。架构借鉴 Pi Durable、Grow 和旧 Solaris 的具体机制，不依赖这些项目的运行时或库。

@@ -97,7 +97,7 @@
 
 ### Requirement: 每轮可查询的进度
 
-loop SHALL 沿用 session/input 查询、分页和单输入 SSE。session.loop 仅投影调度状态，输入附带可信 source、scheduledAt 与 deadlineAt；active 表示是否仍有本轮未收尾工作。wait/watch 只跟随指定输入，采用 workflow 的持久进度和结果，不流出内部正文、不提供整个 loop 的完成百分比。
+loop SHALL 沿用 session/input 查询、分页和单输入观察流。session.loop 仅投影调度状态，输入附带可信 source、scheduledAt 与 deadlineAt；active 表示是否仍有本轮未收尾工作。wait/watch 只跟随指定输入，采用 workflow 的持久进度和结果，不流出内部正文、不提供整个 loop 的完成百分比。
 
 #### Scenario: 首轮完成后刷新页面
 - **WHEN** 首轮成功且调度仍等待后续点，调用方重新查询

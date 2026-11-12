@@ -225,7 +225,7 @@ rewind SHALL 在当前操作权之外，复核目标 point 固定历史的 read 
 - **WHEN** 一个已失效的旧调用在 B 选中后尝试提交 A 的结果
 - **THEN** 拒绝该业务提交，A 的终态与 B 的历史、进度均保持不变，不把该返回值标成新执行成功
 
-### Requirement: 共同 HTTP 控制与读取字段
+### Requirement: 共同控制与读取字段
 
 三语言 SHALL 在既有 `/channels/{channel}/sessions/{sessionId}` 下提供以下协议；SDK 通过同一 core 实现相同语义。branchId、head、pointId、operationId 为不透明字符串，commitSeq/untilCommit 为原物理提交序号，客户端不得从编号推断路径。
 
@@ -236,7 +236,7 @@ rewind SHALL 在当前操作权之外，复核目标 point 固定历史的 read 
 | `POST /inputs` | interactive 与 workflow 的新接纳均须 branchId；interactive 或初始 workflow 使用既有 content 形式，workflow 分叉后的续行使用 `{requestId,branchId,continuation:true}`，不得同时带 content/mode；原 requestId 重试优先找回原输入 |
 | `POST /cancellations` | interactive/workflow 增加必需 branchId，interactive 保留可选精确 turnId；当前取消权成立且精确 turn 已终结时返回原回执，包括冻结分支；其他请求在提交时目标不是 current 则返回 409 stale-branch，不转向取消新分支。generation/loop 沿用原入口 |
 | `GET session` | interactive/workflow 增加 `branch:{branchId,head}`；所有 kind 的 capabilities 增加布尔 rewind，interactive/workflow 为 true、generation/loop 为 false。尚未接纳的新分支 active=false，不把祖先输入终态显示成该分支的新结果 |
-| `GET /inputs`、单项输入和 SSE | 输入增加其原 branchId，列表仍保留所有分支接纳；原 ID 及 SSE 绑定原输入；interactive InputView 增加其固定字符串 historyHead，SSE 使用同一 `event.input.historyHead`，用于配套读取该输入边界的历史，不跟随新 turn 或 current |
+| 输入列表、单项输入和观察流 | 输入增加其原 branchId，列表仍保留所有分支接纳；原 ID 及观察流绑定原输入；interactive InputView 增加其固定字符串 historyHead，观察流使用同一 `event.input.historyHead`，用于配套读取该输入边界的历史，不跟随新 turn 或 current |
 | `GET /messages` | 增加可选 branchId、head；响应在原字段之外返回 branchId、head。缺省时一次性捕获 current；游标固定分支/head/untilCommit，显式参数与游标矛盾时报 invalid-cursor |
 
 安全点和消息列表 SHALL 沿用既有有界列表规则（默认 50，范围 1–200），每页重新授权；不返回内部 checkpoint 或 child 正文。显式 head 必须属于指定分支的有效路径，untilCommit 不得早于该 head 的提交或该分支的创建提交，cursor 不得跨 session 或分支使用；head 缺省而给定合法旧 untilCommit 时，选该分支在该物理上界以内的路径前缀。新控制和读取操作不得隐式 resume。
@@ -255,7 +255,7 @@ rewind SHALL 在当前操作权之外，复核目标 point 固定历史的 read 
 - **WHEN** 第一页绑定 A 的 head，读取第二页前 current 已变为 B
 - **THEN** 第二页仍属于原 A 快照，不混入 B；调用方要查看 B 时重新取得分支快照，不合并两个分支的 surface
 
-#### Scenario: HTTP 续行格式或 channel 不适用
+#### Scenario: 续行格式或 channel 不适用
 - **WHEN** 对 interactive 使用 continuation、对分叉 workflow 提交新 content，或对 generation/loop 请求 rewind
 - **THEN** 明确拒绝，不隐式新建输入、恢复旧执行或改变调度状态
 

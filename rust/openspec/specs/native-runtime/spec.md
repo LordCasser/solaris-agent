@@ -2,7 +2,7 @@
 
 ## Purpose
 
-规定 Solaris Rust SDK 的原生实现约束:crate 与导出面、tokio 运行时与 `std::sync::Mutex` 提交锁模型、错误映射(`src/errors.rs` 单一 `Error` struct)、依赖与 feature 边界、内容寻址 artifact 与持久预算、已提交记录的解释层落点,以及每条约束在 `rust/src/` 内的模块位置。共同功能、公开 HTTP 资源与字段、幂等、授权、停止、冻结请求和恢复语义由根 OpenSpec 规定;本规格只说明 Rust 如何兑现它们,链接[根共享规格](../../../../openspec/specs/),不复制行为条款,也不另行定义公开行为。
+规定 Solaris Rust SDK 的原生实现约束:crate 与导出面、tokio 运行时与 `std::sync::Mutex` 提交锁模型、错误映射(`src/errors.rs` 单一 `Error` struct)、依赖与 feature 边界、内容寻址 artifact 与持久预算、已提交记录的解释层落点,以及每条约束在 `rust/src/` 内的模块位置。共同功能、公开 API 字段、幂等、授权、停止、冻结请求和恢复语义由根 OpenSpec 规定;本规格只说明 Rust 如何兑现它们,链接[根共享规格](../../../../openspec/specs/),不复制行为条款,也不另行定义公开行为。
 
 本规格按语言分层引用:[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)(原生边界与版本)、[session-service](../../../../openspec/specs/session-service/spec.md)(接纳、恢复、卷独占)、[session-configuration](../../../../openspec/specs/session-configuration/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md)、[model-catalog](../../../../openspec/specs/model-catalog/spec.md)、[usage-statistics](../../../../openspec/specs/usage-statistics/spec.md) 与 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)。
 
@@ -239,7 +239,7 @@ Rust 的 S6 工具并发声明 SHALL 由 `definitions/interactive_channel.rs`、
 
 ### Requirement: skills 私有快照
 
-`definitions/configuration.rs` 的 `capture_knowledge` SHALL 只保留宿主目录和 `ids` 是否省略,声明期不读目录。`server/agent_server.rs` 的新 session 初始化 SHALL 调用 `session/skills.rs` 扫描一次:不跟随符号链接,根目录上的普通 `SKILL.md`、非文件或非 UTF-8 正文拒绝 `invalid-configuration`,省略 `ids` 时公开目录为发现到的全部 id,指定 `ids` 时缺一不可且不扩入未声明 id。正文 SHALL 写入 journal 旁的 `<sessionId>.skills`,不进入 session 记录、公开 configuration、活动或 SSE。`open`/`recover`/`rebind` SHALL 只读取该快照。接纳提交前(`session/selection.rs`,提交锁外)、`core/model/skill_text.rs` 的 `outbound` 在实际发送前、`response` 与 `authorize_preview` 在读取衍生成果时 SHALL 按当前 `read` 检查该输入已选的 `skill:<id>`;未选中的不检查。PUT 仍只检查本次显式层选中项。发送时从快照把正文附在协议 payload 的消息副本上,冻结 request 的 messages 不保存正文。上下文估算 SHALL 使用未附正文的冻结请求。Rust 尚无 blocked 恢复路径,该检查留到该路径落地时复用 `authorize_skill_read`。
+`definitions/configuration.rs` 的 `capture_knowledge` SHALL 只保留宿主目录和 `ids` 是否省略,声明期不读目录。`server/agent_server.rs` 的新 session 初始化 SHALL 调用 `session/skills.rs` 扫描一次:不跟随符号链接,根目录上的普通 `SKILL.md`、非文件或非 UTF-8 正文拒绝 `invalid-configuration`,省略 `ids` 时公开目录为发现到的全部 id,指定 `ids` 时缺一不可且不扩入未声明 id。正文 SHALL 写入 journal 旁的 `<sessionId>.skills`,不进入 session 记录、公开 configuration、活动或观察流。`open`/`recover`/`rebind` SHALL 只读取该快照。接纳提交前(`session/selection.rs`,提交锁外)、`core/model/skill_text.rs` 的 `outbound` 在实际发送前、`response` 与 `authorize_preview` 在读取衍生成果时 SHALL 按当前 `read` 检查该输入已选的 `skill:<id>`;未选中的不检查。PUT 仍只检查本次显式层选中项。发送时从快照把正文附在协议 payload 的消息副本上,冻结 request 的 messages 不保存正文。上下文估算 SHALL 使用未附正文的冻结请求。Rust 尚无 blocked 恢复路径,该检查留到该路径落地时复用 `authorize_skill_read`。
 
 #### Scenario: 新 session 扫描一次
 - **WHEN** 宿主声明了 skills 目录并创建 session

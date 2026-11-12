@@ -10,9 +10,10 @@
 
 ## 批次 2:根 spec 条款迁移
 
-- [ ] HTTP/SSE 条款出 9 个 spec(~34 处)→ docs/design/delivery-reference.md(标注原出处与非验收门地位)
-- [ ] session-service 等剩余条款补原生 API 表述(观察=watch API)
-- [ ] 三语言 native-runtime spec 同步
+- [x] spec 条款迁出:37 处 HTTP/SSE 已逐条处理(9 个 spec:session-service 17、interactive-channel 4、multilanguage-sdk 4、usage-statistics 3、tool-conversations 3、timeline-branches 3、loop-channel 1、generation-channel 1、workflow-channel 1);路径、状态码与 SSE 事件迁入 [参考交付层](../../../docs/design/delivery-reference.md),标注原出处与"不构成 SDK 验收门"。复核:`grep "HTTP\|SSE" openspec/specs/*/spec.md` 零命中,12 个 spec 计数全 0,Requirement/Scenario 数与改前一致。
+- [x] 剩余条款改原生表述:整句删除 6 条(rebind、activity+events、responses、delete、context、usage 预检查),其余改为观察流/观察事件/观察入口/读取/`result.error`/传输成功。语义保留:delete 仍要求 SDK 提供对应操作并检查当前 delete 权限、忙碌时 `session-busy` 拒绝且不隐式取消;rebind 仍要求当前 configure 权限与冲突拒绝;活动与输入观察仍只读、不启动或恢复工作。
+- [x] 三语言 native-runtime spec 同步:三份头部"公开 HTTP 资源与字段"→"公开 API 字段";TS"HTTP 成功"→"传输成功"、观察增量的来源注记改为 HTTP/SSE 交付归使用方;Python/Rust"活动或 SSE"→"活动或观察流"。模型协议 SSE 帧、历史来源注记与"交付归使用方"表述按原样保留。
+- 备注:参考实现一栏(delivery-reference 映射表逐行指向各语言 `examples/` 参考实现的具体代码位置)仍未做,由后续任务补。根 spec 仍有无 HTTP/SSE 字样的传输残留,不在本批 37 条内,建议作为后续单项:timeline-branches 入口表其余行(`GET /safe-points`、`POST /rewinds`、`POST /inputs`、`POST /cancellations`、`GET session`、`GET /messages`)及其 400/404/409 状态码;session-service 的 `/404`、`409`、`503`;session-configuration 的 `GET`/`PUT /channels/:channel/sessions/:sessionId/configuration` 与 `PUT 返回 403`;usage-statistics 的 `GET /channels/{channel}/sessions/{sessionId}/usage`。
 
 ## 批次 3:合同 runner 与断言
 

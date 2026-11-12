@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
-"""Exercise the shipped text servers against one controlled HTTP contract.
+"""Exercise the reference HTTP delivery layer against one controlled contract.
 
-Build TypeScript and Rust's server example and install Python's development
-requirements first. All credentials, model responses and data volumes are local
-fixtures. This verifies process crashes, not host power-loss durability.
+This runner is a **reference-contract harness, not an SDK acceptance gate**.
+The SDK ships native function APIs only; each language's `examples/` carries a
+small reference server that wraps them, and this runner checks that a host
+following that reference sees the same observable delivery in all three
+languages. Build them first:
+
+    python:  nothing to build (runs from `python/examples/http_server.py`)
+    ts:      cd typescript && npm run build
+    rust:    cd rust && cargo build --example http_server
+
+All credentials, model responses and data volumes are local fixtures. This
+verifies process crashes, not host power-loss durability.
 """
 import argparse
 from collections import Counter
@@ -119,9 +128,9 @@ def expect(port, method, path, status, body=None, token=API_TOKEN):
 class Service:
     def __init__(self, language, data_dir, provider, log):
         commands = {
-            "typescript": ["node", str(ROOT / "typescript/dist/src/main.js")],
-            "python": [str(ROOT / "python/.venv/bin/python"), str(ROOT / "python/examples/server.py")],
-            "rust": [str(ROOT / "rust/target/debug/examples/server")],
+            "typescript": ["node", str(ROOT / "typescript/dist/examples/http-server.js")],
+            "python": [str(ROOT / "python/.venv/bin/python"), str(ROOT / "python/examples/http_server.py")],
+            "rust": [str(ROOT / "rust/target/debug/examples/http_server")],
         }
         self.command = commands[language]
         with socket.socket() as listener:

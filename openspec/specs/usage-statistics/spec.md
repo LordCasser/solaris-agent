@@ -33,7 +33,7 @@
 
 ### Requirement: 逐字段最终确认
 
-每个 attempt SHALL 保存已观测 usage 和 finalFields，替换当前单一 usageFinal。finalFields 是五个计量字段的集合，重复名称不增加确认次数；只能标记本次事件带值且由协议确认最终的字段，不得按字段齐全、result/stop、HTTP 成功或业务完成推断。已保存的字段更新与确认信息 SHALL 同批提交；缺省 finalFields 表示本事件没有新增确认，不清除既有确认。
+每个 attempt SHALL 保存已观测 usage 和 finalFields，替换当前单一 usageFinal。finalFields 是五个计量字段的集合，重复名称不增加确认次数；只能标记本次事件带值且由协议确认最终的字段，不得按字段齐全、result/stop、传输成功或业务完成推断。已保存的字段更新与确认信息 SHALL 同批提交；缺省 finalFields 表示本事件没有新增确认，不清除既有确认。
 
 跨字段确认只约束最终值；临时分项可以等待较晚快照修正。不得用相减公式补造缺失字段。
 
@@ -166,7 +166,7 @@ byModel、byOrigin 和 byPurpose SHALL 分别把同一范围的 attempt 完整�
 响应 SHALL 为 `{scope,snapshot,totals,byModel,byOrigin,byPurpose}`：scope 含 channel、sessionId 及实际指定的 requestId/investigationRef；snapshot 为 `{commitSeq}`；totals 使用本规格的统计值；byModel 为 `{model,usage}` 数组，byOrigin 为 `{origin,usage}` 数组，byPurpose 为 `{purpose,usage}` 数组，usage 与 totals 同形。只返回实际存在的组，按 key 的 UTF-8 字节序升序排列；空范围三个分组均为空数组。tokens 包含五个 Metric 和 total，cache 包含上述七个字段；不可知值显式为 null。
 
 #### Scenario: 四种 channel 查询同一统计形态
-- **WHEN** generation、workflow、interactive 或 loop session 已有调用，SDK 或 HTTP 查询同一范围
+- **WHEN** generation、workflow、interactive 或 loop session 已有调用，SDK 查询同一范围
 - **THEN** 使用相同字段和数值口径，只由真实执行结构决定分组与计量；无调用的纯程序流程返回空范围统计
 
 #### Scenario: 查询范围错误
@@ -175,7 +175,7 @@ byModel、byOrigin 和 byPurpose SHALL 分别把同一范围的 attempt 完整�
 
 ### Requirement: 统计读取的快照与当前授权
 
-服务 SHALL 一次固定完整 session 的已提交快照及 commitSeq，并在该快照中定位范围、请求与 attempt。读取和交付前检查当前主体归属与基础 session 读取权，基础 read 使用空 sources 且不附带 model；调查范围还须验证所属关系。HTTP 可以先通过公开 open 进行基础预检查，再在 SDK usage 入口固定快照并执行读取/交付授权；预检查不投影统计，也不构成该次查询的快照边界。该接口只投影身份、计量和关联，不展开/交付对话正文、解引用证据或额外读取附件、密钥，不要求旧业务实现或 BYOK 可运行，也不因统计而修复日志、resume 或调用模型。基础 JSONL 打开仍遵守原完整性校验，不跳过损坏行。
+服务 SHALL 一次固定完整 session 的已提交快照及 commitSeq，并在该快照中定位范围、请求与 attempt。读取和交付前检查当前主体归属与基础 session 读取权，基础 read 使用空 sources 且不附带 model；调查范围还须验证所属关系。该接口只投影身份、计量和关联，不展开/交付对话正文、解引用证据或额外读取附件、密钥，不要求旧业务实现或 BYOK 可运行，也不因统计而修复日志、resume 或调用模型。基础 JSONL 打开仍遵守原完整性校验，不跳过损坏行。
 
 权限拒绝 SHALL 返回 403，暂不可确认、归属/引用损坏或存储不可用 SHALL 沿既有 503；计量缺失按未知，不把损坏记录静默排除。查询中发生新提交不得混入该响应或升级它的 snapshot.commitSeq。
 

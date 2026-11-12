@@ -62,18 +62,18 @@ session 创建 SHALL 先保存初始化，再返回成功；同 channel、同 se
 - **THEN** 服务拒绝交付或关闭已有观察，不泄露缓冲正文，不将原成功改为 blocked、失败或取消；后续获准读取仍取得原结果
 
 #### Scenario: 观察的异步认证期间撤销材料读取权
-- **WHEN** 快照已进入观察缓冲，HTTP 重新认证等待期间材料读取权被撤销
-- **THEN** 交付前重新检查读取权限，拒绝正文；首个 SSE 事件尚未写出时返回 JSON 403，已建立观察则关流，保存的业务终态不变
+- **WHEN** 快照已进入观察缓冲，重新认证等待期间材料读取权被撤销
+- **THEN** 交付前重新检查读取权限，拒绝正文；首个观察事件尚未写出时拒绝，已建立观察则关流，保存的业务终态不变
 
 #### Scenario: 空闲观察期间凭证或读取权失效
-- **WHEN** 已建立的 SSE 暂无业务事件，到达心跳检查时凭证失效、身份变化或当前读取权不成立
+- **WHEN** 已建立的观察流暂无业务事件，到达心跳检查时凭证失效、身份变化或当前读取权不成立
 - **THEN** 重新认证并检查读取权限后关流；心跳与业务事件串行检查和写出，不交付缓冲正文、不积压心跳，也不改变 JSONL 或业务执行。断连清理观察和计时器，后续获准重连仍从当前快照开始
 
 ### Requirement: 进程恢复与版本固定
 
 服务 SHALL 按持久记录及原配置、内容、期限和实现依赖恢复。先按共享停止顺序处理终态、停止和到期；其余未结束工作因依赖或当前授权不足而保持 blocked，仍允许获准的查询和通用取消。
 
-宿主 SHALL 在启动时或修复条件后显式调用 SDK 的恢复入口（下文简称 resume，具体命名由语言层定义）；该入口负责完整恢复检查，检查通过且没有新停止才继续原工作。读取、重新登录及重复提交不触发恢复，不新增 HTTP 恢复资源。
+宿主 SHALL 在启动时或修复条件后显式调用 SDK 的恢复入口（下文简称 resume，具体命名由语言层定义）；该入口负责完整恢复检查，检查通过且没有新停止才继续原工作。读取、重新登录及重复提交不触发恢复，不新增独立的恢复资源。
 
 对话历史 SHALL 以不可变消息记录保存；冻结请求固定准备时的完整历史前缀及停止说明，后续检查点更新不复制历史正文。追加消息 SHALL 与对应的输入、工具回执或终态同批提交。结果、计数和取消状态更新不得重复保存历史正文，也不得通过提高单批上限代替消除重复。
 
@@ -203,7 +203,7 @@ session 创建 SHALL 先保存初始化，再返回成功；同 channel、同 se
 
 ### Requirement: loop 取消覆盖未来触发
 
-loop 的 SDK 会话级取消入口（`scope=session`，也是 loop 的缺省）或 HTTP cancellations SHALL 在同一 session 提交边界持久停止未来触发并停止当前尚未结束轮，包括空闲及尚未首次提交时。已完成轮保留原结果。有限收尾后返回 `{sessionId, status: "stopped", cancelRequested: true}`，不附带业务正文；会话级取消后不能通过 resume、输入重试或新输入重新启用该 session。显式 `scope=current-turn` 只停止未结束的当前轮并返回该轮结果，不停止未来触发；没有当前轮时按无取消目标拒绝。会话级停止回执不替代各轮 `Submission` 的业务结果。
+loop 的 SDK 会话级取消入口（`scope=session`，也是 loop 的缺省）SHALL 在同一 session 提交边界持久停止未来触发并停止当前尚未结束轮，包括空闲及尚未首次提交时。已完成轮保留原结果。有限收尾后返回 `{sessionId, status: "stopped", cancelRequested: true}`，不附带业务正文；会话级取消后不能通过 resume、输入重试或新输入重新启用该 session。显式 `scope=current-turn` 只停止未结束的当前轮并返回该轮结果，不停止未来触发；没有当前轮时按无取消目标拒绝。会话级停止回执不替代各轮 `Submission` 的业务结果。
 
 #### Scenario: 取消与定时接纳竞争
 - **WHEN** 定时器准备接纳下一轮，同时收到明确取消
@@ -231,27 +231,27 @@ loop 的 SDK 会话级取消入口（`scope=session`，也是 loop 的缺省）�
 
 ### Requirement: loop 输入使用共同查询合同
 
-loop 的首次外部输入与后续 schedule 输入 SHALL 共享 session 内 requestId 去重、JSONL commitSeq、当前读取授权、输入查询及 SSE 重连合同。列表包括定时输入，不公开 child 内部输入。调度状态、历次结果和当前轮分别投影，不新增永久等待、调度 CRUD 或另一条事件流。
+loop 的首次外部输入与后续 schedule 输入 SHALL 共享 session 内 requestId 去重、JSONL commitSeq、当前读取授权、输入查询及观察流重连合同。列表包括定时输入，不公开 child 内部输入。调度状态、历次结果和当前轮分别投影，不新增永久等待、调度 CRUD 或另一条事件流。
 
 #### Scenario: 重试已存在自动输入 ID
 - **WHEN** 客户端对已保存的定时输入 ID 重复 POST 或重新订阅
 - **THEN** 当前授权成立时返回原记录或其快照，不视为新的启动、补跑或用户输入
 
 #### Scenario: 单轮观察断开
-- **WHEN** 浏览器关闭或该输入的 SSE 断开
+- **WHEN** 调用方关闭或该输入的观察流断开
 - **THEN** 只清理连接；loop 继续既定调度，下一次认证后通过 session/inputs 查询选择要观察的轮
 
 ### Requirement: 结构化服务错误
 
-服务错误 SHALL 保留稳定的 `code` 与 `message`，并可附带可选的结构化 `details`。details SHALL 只描述解释本次错误所需、调用方有权获知的有限事实；不要求所有错误都提供 details。公开 details SHALL 使用 JSON object。SDK 生成的约束诊断以 constraint 标识判定位置，当前增量包括 material-read、target、generation、capacity、conversation-tools 与 observation；按实际关联可含 conversationId、target、tool、sourceTool、sourceCallRef、limit、actual、callRef 或 lastCommitSeq，不返回任意内部对象。相同失败经 SDK、HTTP、SSE `result.error` 和历史查询呈现时 SHALL 保持相同字段语义。
+服务错误 SHALL 保留稳定的 `code` 与 `message`，并可附带可选的结构化 `details`。details SHALL 只描述解释本次错误所需、调用方有权获知的有限事实；不要求所有错误都提供 details。公开 details SHALL 使用 JSON object。SDK 生成的约束诊断以 constraint 标识判定位置，当前增量包括 material-read、target、generation、capacity、conversation-tools 与 observation；按实际关联可含 conversationId、target、tool、sourceTool、sourceCallRef、limit、actual、callRef 或 lastCommitSeq，不返回任意内部对象。相同失败经 SDK、观察流 `result.error` 和历史查询呈现时 SHALL 保持相同字段语义。
 
 #### Scenario: 授权拒绝可定位
 - **WHEN** 当前调用因 conversation、source 工具或 delegation target 不在允许范围而被拒绝
-- **THEN** 错误保留既有 code，并在适用时提供调用方可见的相关标识或已声明上限，SDK 与 HTTP 返回相同 details
+- **THEN** 错误保留既有 code，并在适用时提供调用方可见的相关标识或已声明上限，SDK 返回相同 details
 
 #### Scenario: 已接纳请求执行失败
 - **WHEN** 已接纳请求在工具或执行步骤失败并提交错误结果
-- **THEN** SSE `result.error` 与后续历史读取返回同一 code、message 和 details，不创建独立错误记录
+- **THEN** 观察流 `result.error` 与后续历史读取返回同一 code、message 和 details，不创建独立错误记录
 
 #### Scenario: 传输不能表达 details
 - **WHEN** 相同服务错误通过另一支持的传输方式返回
@@ -323,7 +323,7 @@ SDK 产生的工具失败详情 SHALL 随原 ToolCall 保存，公开工具事�
 
 ### Requirement: 创建、打开与恢复各自明确
 
-`create` SHALL 按 channel 与 sessionId 幂等创建：首次创建须先持久化初始化再确认；相同 ID 已存在时返回原 session 且不覆盖其归属或初始化。`open` SHALL 只打开已存在 session；不存在时返回 `session-not-found`（HTTP 404），不得创建空 session。读取和打开 SHALL 不调度工作；只有宿主显式调用 recover 才可恢复检查并继续原工作。
+`create` SHALL 按 channel 与 sessionId 幂等创建：首次创建须先持久化初始化再确认；相同 ID 已存在时返回原 session 且不覆盖其归属或初始化。`open` SHALL 只打开已存在 session；不存在时返回 `session-not-found`，不得创建空 session。读取和打开 SHALL 不调度工作；只有宿主显式调用 recover 才可恢复检查并继续原工作。
 
 #### Scenario: 首次创建后回执丢失
 - **WHEN** session 初始化已持久化但 create 回执丢失，调用方用相同 channel 与 sessionId 重试
@@ -339,7 +339,7 @@ SDK 产生的工具失败详情 SHALL 随原 ToolCall 保存，公开工具事�
 
 ### Requirement: Session 实现依赖和显式重绑定
 
-实现兼容性 SHALL 按 session channel 对该 session 执行和恢复的实际实现依赖计算；无关 channel 或无关装配变化不得使其不兼容。检测到实际依赖变化时，服务 SHALL 保持 session 可查询并允许既有通用取消，不得自动用新实现恢复。HTTP SHALL 提供 `POST /channels/:channel/sessions/:sessionId/rebind`，使用当前 configure 权限，成功返回更新后的 session 视图并记录 binding 变更。请求 SHALL 为 `{expectedHead:{branchId,head},implementationHash}`，显式确认原分支头与当前部署目标标识；分支头或目标标识不匹配时返回 409，不能误接纳并发更新。`rebind` SHALL 仅在同一串行提交边界确认无在途调用、排队/待执行工作、待提交辅助工作、父级回调及活动 loop 调度后接受当前实现；rebind 只影响其后新接纳的输入，不更改任何既有 input、历史消息、冻结 request、结果或 workflow 检查点。首版 rebind SHALL 仅开放 interactive 的初始或 turn 已收尾边界；其他 kind 返回 unsupported-capability，workflow checkpoint（包括 continuation 使用的旧检查点）不隐式迁移。全局实现标识 SHALL 按 channel 提供，不能因另一 channel 的标识变化拒绝本 session。视图 SHALL 提供 implementation:{boundHash,availableHash,compatible}，与存储损坏错误分开。旧输入、请求模型、工具事实和材料读取 SHALL 从其原绑定解析；新绑定只影响后续输入，并重置其默认选择为当前宿主默认。
+实现兼容性 SHALL 按 session channel 对该 session 执行和恢复的实际实现依赖计算；无关 channel 或无关装配变化不得使其不兼容。检测到实际依赖变化时，服务 SHALL 保持 session 可查询并允许既有通用取消，不得自动用新实现恢复。rebind SHALL 使用当前 configure 权限，成功返回更新后的 session 视图并记录 binding 变更。请求 SHALL 为 `{expectedHead:{branchId,head},implementationHash}`，显式确认原分支头与当前部署目标标识；分支头或目标标识不匹配时返回 409，不能误接纳并发更新。`rebind` SHALL 仅在同一串行提交边界确认无在途调用、排队/待执行工作、待提交辅助工作、父级回调及活动 loop 调度后接受当前实现；rebind 只影响其后新接纳的输入，不更改任何既有 input、历史消息、冻结 request、结果或 workflow 检查点。首版 rebind SHALL 仅开放 interactive 的初始或 turn 已收尾边界；其他 kind 返回 unsupported-capability，workflow checkpoint（包括 continuation 使用的旧检查点）不隐式迁移。全局实现标识 SHALL 按 channel 提供，不能因另一 channel 的标识变化拒绝本 session。视图 SHALL 提供 implementation:{boundHash,availableHash,compatible}，与存储损坏错误分开。旧输入、请求模型、工具事实和材料读取 SHALL 从其原绑定解析；新绑定只影响后续输入，并重置其默认选择为当前宿主默认。
 
 #### Scenario: 其他 channel 的实现发生变化
 - **WHEN** 当前部署中某个 session 未依赖的 channel 或装配代码变化
@@ -379,7 +379,7 @@ rebind SHALL 保留初始记录、conversation 身份与历史，追加当前部
 
 ### Requirement: Session 活动投影与范围观察
 
-服务 SHALL 从原持久 Journal 事实派生活动 snapshot 和增量，不维护第二份活动账本。HTTP SHALL 提供 `GET /channels/:channel/sessions/:sessionId/activity` 与 session 范围 `GET /channels/:channel/sessions/:sessionId/events`；既有输入范围观察继续使用原资源。快照 SHALL 为 `{sessionId,commitSeq,conversations,requests}`；conversation 项包含 conversationId、parentConversationId（根为 null）、turnId、generation、status、activity、modelCalls、toolCalls、lastEventAt，使用原创建归属关联 submission/call。程序调查根 SHALL 额外返回可用于 usage 与工具事实 scope 的不透明 `investigationRef`；引用不通过拼接内部 key 获得，不为 child 或主 conversation 合成调查引用，也不改变 investigate 的业务 candidate。无 conversation 请求使用 requests 项的 requestRef、purpose、status、conversationId:null 表达。增量事件 SHALL 使用 `type:"activity"` 或 `type:"tool"` 并携带原身份和 commitSeq；同一 session 的活动观察 SHALL 可选缩小到一个 conversation。无 conversation 的直接 request SHALL 如实标记为不属于 conversation，不得合成虚假 conversation。公开活动 SHALL 不含 role 字段。查询与观察只读，不启动或恢复工作；快照和增量交付均检查当前读取权限。
+服务 SHALL 从原持久 Journal 事实派生活动 snapshot 和增量，不维护第二份活动账本。既有输入范围观察继续使用原观察入口。快照 SHALL 为 `{sessionId,commitSeq,conversations,requests}`；conversation 项包含 conversationId、parentConversationId（根为 null）、turnId、generation、status、activity、modelCalls、toolCalls、lastEventAt，使用原创建归属关联 submission/call。程序调查根 SHALL 额外返回可用于 usage 与工具事实 scope 的不透明 `investigationRef`；引用不通过拼接内部 key 获得，不为 child 或主 conversation 合成调查引用，也不改变 investigate 的业务 candidate。无 conversation 请求使用 requests 项的 requestRef、purpose、status、conversationId:null 表达。增量事件 SHALL 使用 `type:"activity"` 或 `type:"tool"` 并携带原身份和 commitSeq；同一 session 的活动观察 SHALL 可选缩小到一个 conversation。无 conversation 的直接 request SHALL 如实标记为不属于 conversation，不得合成虚假 conversation。公开活动 SHALL 不含 role 字段。查询与观察只读，不启动或恢复工作；快照和增量交付均检查当前读取权限。
 
 #### Scenario: session 活动快照
 - **WHEN** 调用方具有 session 当前读取权并请求 activity snapshot
@@ -443,7 +443,7 @@ rebind SHALL 保留初始记录、conversation 身份与历史，追加当前部
 
 ### Requirement: 已提交模型响应的受控读取
 
-服务 SHALL 按原 requestRef 提供只读 response 读取；HTTP 使用 `GET /channels/:channel/sessions/:sessionId/responses/:requestRef`，返回 `{sessionId,requestRef,commitSeq,model,text,stop,blocks}`。它是原 request.result 的投影，不创建新的响应执行实体。尚未接纳完整响应时返回 response-not-found/404，不把临时 preview 当作已提交结果。读取 SHALL 检查该请求原输入绑定、来源材料与当前 read 权限；不需要旧执行实现仍可用，不调用 provider、工具、宿主业务函数或触发恢复。正常 text 与 reasoning blocks SHALL 保持 adapter 接收顺序，text 仅为普通正文。
+服务 SHALL 按原 requestRef 提供只读 response 读取，返回 `{sessionId,requestRef,commitSeq,model,text,stop,blocks}`。它是原 request.result 的投影，不创建新的响应执行实体。尚未接纳完整响应时返回 response-not-found/404，不把临时 preview 当作已提交结果。读取 SHALL 检查该请求原输入绑定、来源材料与当前 read 权限；不需要旧执行实现仍可用，不调用 provider、工具、宿主业务函数或触发恢复。正常 text 与 reasoning blocks SHALL 保持 adapter 接收顺序，text 仅为普通正文。
 
 #### Scenario: generation 完成后读取 reasoning
 - **WHEN** generation 的完整响应已接纳且含真实 reasoning_content，调用方按该 requestRef 读取 response
@@ -467,7 +467,7 @@ rebind SHALL 保留初始记录、conversation 身份与历史，追加当前部
 
 #### Scenario: 无 conversation 的 generation 预览
 - **WHEN** generation 的真实模型请求流出 reasoning/text
-- **THEN** session SSE 提供 conversationId:null 的临时 delta，业务 output 仍在完整校验提交后确认
+- **THEN** session 观察流提供 conversationId:null 的临时 delta，业务 output 仍在完整校验提交后确认
 
 #### Scenario: 预览失败后重新观察
 - **WHEN** 含预览的 attempt 已取消、失败或因 retry 被替换后观察者重连
@@ -487,7 +487,7 @@ rebind SHALL 保留初始记录、conversation 身份与历史，追加当前部
 
 ### Requirement: Session metadata 原子创建与读取
 
-session create SHALL 可携带 JSON object metadata，首次省略时保持缺省；显式非 object metadata SHALL 返回 invalid-metadata/400；SDK 惯用拼写及 HTTP 的 create 请求均使用 metadata，并 SHALL 在首次 session 初始化持久提交时与 session 身份、归属原子保存。相同 channel/sessionId 的幂等 create SHALL 返回首次保存的 metadata，不以重试参数覆盖。metadata 中的业务 ID SHALL 作为普通值处理，不隐含唯一约束或重复创建拒绝。授权的 session view 与 list SHALL 读取已保存的 metadata；它们 SHALL 不恢复或调度 session。
+session create SHALL 可携带 JSON object metadata，首次省略时保持缺省；显式非 object metadata SHALL 返回 invalid-metadata/400；SDK 惯用拼写及 create 请求均使用 metadata，并 SHALL 在首次 session 初始化持久提交时与 session 身份、归属原子保存。相同 channel/sessionId 的幂等 create SHALL 返回首次保存的 metadata，不以重试参数覆盖。metadata 中的业务 ID SHALL 作为普通值处理，不隐含唯一约束或重复创建拒绝。授权的 session view 与 list SHALL 读取已保存的 metadata；它们 SHALL 不恢复或调度 session。
 
 #### Scenario: 首次创建携带 metadata
 - **WHEN** 主体在创建新 session 时提交 metadata
@@ -523,7 +523,7 @@ session create SHALL 可携带 JSON object metadata，首次省略时保持缺�
 
 ### Requirement: 仅删除静止 Session
 
-HTTP SHALL 提供 `DELETE /channels/:channel/sessions/:sessionId`，SDK 提供对应操作并检查当前 delete 权限；成功返回 204，不存在的对象返回 session-not-found/404。服务 SHALL 仅允许删除没有在途调用、排队或待执行输入、活动 loop 调度/轮次、未收尾子工作及待提交事务的 session。检查与删除 SHALL 在原 session 串行提交/生命周期边界内完成。忙碌时服务 SHALL 返回 409 session-busy 明确拒绝且不得隐式取消、停止或修改其工作。删除接受后，session SHALL 先从可见集合移除，再清除 Journal 与关联 session 文件；已移除的 session 不得因删除中断而由 list/open/recover 作为有效 session 重新呈现。
+SDK 提供对应操作并检查当前 delete 权限。服务 SHALL 仅允许删除没有在途调用、排队或待执行输入、活动 loop 调度/轮次、未收尾子工作及待提交事务的 session。检查与删除 SHALL 在原 session 串行提交/生命周期边界内完成。忙碌时服务 SHALL 返回 409 session-busy 明确拒绝且不得隐式取消、停止或修改其工作。删除接受后，session SHALL 先从可见集合移除，再清除 Journal 与关联 session 文件；已移除的 session 不得因删除中断而由 list/open/recover 作为有效 session 重新呈现。
 
 #### Scenario: 删除静止 session
 - **WHEN** 当前主体有删除权限，且 session 无活动、排队、调度或待提交工作
