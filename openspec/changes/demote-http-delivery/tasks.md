@@ -77,3 +77,13 @@ python:     HTTP, SSE, cancellation and SIGKILL recovery passed
 ### `replay` 落地后的连带修正
 
 Rust 实现报告了一个真实分歧:它把「已进入 `execute` 后被取消」的 `safe` 调用记成 `not-executed`,而 Python/TS 记 `failed`/结果未知并保留材料。根因是根 spec 的措辞太松。已收紧为:**`not-executed` 只表示从未进入 `execute`;一旦进入,两档在任何终止原因下形状相同**。Rust 停止路径据此单独修正。
+
+## 三语最终门禁(HEAD 4793790,顺序运行)
+
+| 语言 | 结果 |
+| --- | --- |
+| Python | **1578 passed / 1787 subtests / 0 failed** |
+| TypeScript | **0 failed** |
+| Rust | **115 个测试目标 / 0 FAILED / exit 0** |
+
+顺序运行(而非并行)是为了避开已确认的负载抖动:同一 deadline 用例在并发构建下误报过两次,单独跑 0.14s 通过。**该用例仍是待修项**——它把亚秒级真实时间当作判据,失败时会与真回归混淆。
