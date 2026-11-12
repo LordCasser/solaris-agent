@@ -48,7 +48,9 @@ def define_tool(*, name, description, parameters, execute, parse=None, to_model=
     `parse` converts validated raw arguments (JSON value) into the execution
     snapshot, `to_model` projects the saved evidence copy into model-visible
     text, and `replay` declares whether a repeated dispatch of the same call
-    is externally safe.
+    is externally safe. That declaration decides the call's pre-dispatch
+    fact: an `unsafe` call is committed as `running` before it leaves this
+    process, a `safe` one only with its terminal.
     """
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ServiceError("invalid-tool")

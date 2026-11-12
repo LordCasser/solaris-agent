@@ -3,8 +3,9 @@
 Every `mcp` import lives inside these functions, so the local tool path never
 touches the optional dependency. `connect` is the host's explicit
 pre-assembly connection (stdio client → ClientSession handshake → paginated
-tools/list); transport failures surface in the `invalid-channel` family and
-the connection task tears its transport down. Tests substitute
+tools/list); transport failures surface in the `invalid-channel` family,
+carrying only the declared `name_prefix` and one fixed stage token, and the
+connection task tears its transport down. Tests substitute
 `_stdio_transport` with an in-process memory transport; the production
 transport is always stdio.
 """
@@ -14,6 +15,18 @@ import asyncio
 from ...errors import ServiceError
 
 _INSTALL = 'pip install "solaris-agent[mcp]"'
+
+#: Stage tokens a failed opening reports in `details.reason`, in the order
+#: the connection walks them. Exception text is never one of them: its
+#: length and content are outside SDK control and it may quote launch
+#: arguments, environment values or subprocess output. The original
+#: exception stays reachable as `__cause__` of the raised error.
+CONNECT_FAILED = "connect-failed"
+HANDSHAKE_FAILED = "handshake-failed"
+LIST_FAILED = "list-failed"
+
+#: Every token `connect` puts in `details.reason`.
+FAILURE_REASONS = frozenset({CONNECT_FAILED, HANDSHAKE_FAILED, LIST_FAILED})
 
 
 def require_mcp() -> None:
@@ -50,6 +63,11 @@ class McpConnection:
     `drain` waits until the count is zero. It does not close the transport
     and does not shield the waiter, so cancelling the task that awaits it
     stops the wait. `aclose` still closes immediately and does not drain.
+
+    `failure_reason` is the stage this connection task reached before an
+    opening failure — `connect-failed` or `handshake-failed` — and `None`
+    while the session is live or still opening. Listing runs after
+    readiness in `connect`, so the connection itself never reports it.
     """
 
     def __init__(self, source, server_id, transport, tools):
@@ -57,6 +75,7 @@ class McpConnection:
         self.server_id = server_id
         self.session = None
         self.tools = tools
+        self.failure_reason = None
         self._transport = transport
         self._inflight = 0
         self._idle = asyncio.Event()
@@ -72,6 +91,7 @@ class McpConnection:
         try:
             read, write = await transport.__aenter__()
         except BaseException as error:
+            self.failure_reason = CONNECT_FAILED
             self._failed = error
             self._ready.set()
             return
@@ -80,6 +100,7 @@ class McpConnection:
             await session.__aenter__()
             await session.initialize()
         except BaseException as error:
+            self.failure_reason = HANDSHAKE_FAILED
             self._failed = error
             self._ready.set()
             try:
@@ -174,12 +195,14 @@ async def connect(source) -> McpConnection:
 
     The connection task owns the transport and session lifecycle; this
     function waits for its readiness, then lists the tools. Any transport,
-    handshake or listing failure becomes an `invalid-channel` error naming
-    the declared launch command; the failed connection task always tears
-    its transport down, so the caller can store nothing.
+    handshake or listing failure becomes an `invalid-channel` error whose
+    details name the declared `name_prefix` and the failed stage; the
+    failed connection task always tears its transport down, so the caller
+    can store nothing.
     """
     require_mcp()
     from mcp import StdioServerParameters
+    # 材料来源身份 `mcp:<启动命令>:<工具名>` 仍用启动命令;公开错误面只用前缀。
     server_id = " ".join(source.command)
     params = StdioServerParameters(command=source.command[0],
                                    args=list(source.command[1:]),
@@ -192,11 +215,17 @@ async def connect(source) -> McpConnection:
         await connection.aclose()
         raise
     except Exception as error:
-        # 传输、握手或列表失败即装配错误:统一落到 invalid-channel 家族并说明来源。
+        # 传输、握手或列表失败即装配错误:统一落到 invalid-channel 家族。公开
+        # details 只带声明的 name_prefix 与稳定的阶段 token——启动命令、命令行
+        # 参数、env 值和子进程输出都可能含凭证或宿主不打算公开的路径,异常文本
+        # 的长度与内容也不受 SDK 控制,因而不进 details,只留在 __cause__ 上。
+        # `wait_ready` 只重抛连接任务记下的 opening 失败,所以此时没有阶段即
+        # 表示异常来自就绪后的列举。
+        reason = connection.failure_reason or LIST_FAILED
         await connection.aclose()
         raise ServiceError("invalid-channel", details={
-            "toolSource": server_id,
-            "reason": f"{type(error).__name__}: {error}"}) from error
+            "toolSource": source.name_prefix,
+            "reason": reason}) from error
     except BaseException:
         await connection.aclose()
         raise

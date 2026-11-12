@@ -91,24 +91,37 @@ def _material_read(carrier, producer) -> dict:
     return details
 
 
-def _reject(carrier, record, call, code, details=None) -> None:
-    """Commit one never-dispatched call as not-executed with its receipt."""
-    base = carrier._calls.get(call["callRef"]) \
+def _terminal_base(carrier, record, call, opened) -> dict:
+    """The record a terminal is shaped from: tier-deferred, committed, or new.
+
+    A `safe` ordinary call commits its record with its terminal, so its batch
+    passes the base `receipt.open_dispatch` shaped for it. Every other path
+    reads the committed record, or builds the base a refusal still needs when
+    the call was never registered.
+    """
+    if opened is not None:
+        return opened
+    return carrier._calls.get(call["callRef"]) \
         or receipt.new_call(call, record, evidence.artifacts_dir(carrier))
+
+
+def _reject(carrier, record, call, code, details=None, *, opened=None) -> None:
+    """Commit one never-dispatched call as not-executed with its receipt."""
     error = receipt.failure(code, details=details)
-    terminal = {**base, "status": "not-executed", "error": error}
+    terminal = {**_terminal_base(carrier, record, call, opened),
+                "status": "not-executed", "error": error}
     receipt.commit(carrier, terminal,
                    receipt.tool_value(record["turnId"], call,
                                       receipt.error_text(code, error.get("details")),
                                       True))
 
 
-def _fail(carrier, record, call, code, evidence_record=None, details=None) -> None:
+def _fail(carrier, record, call, code, evidence_record=None, details=None,
+          *, opened=None) -> None:
     """Commit one processed call that produced no usable result."""
-    base = carrier._calls.get(call["callRef"]) \
-        or receipt.new_call(call, record, evidence.artifacts_dir(carrier))
     error = receipt.failure(code, details=details)
-    terminal = {**base, "status": "failed", "error": error}
+    terminal = {**_terminal_base(carrier, record, call, opened),
+                "status": "failed", "error": error}
     if evidence_record is not None:
         terminal["evidence"] = evidence_record
     receipt.commit(carrier, terminal,
@@ -117,7 +130,7 @@ def _fail(carrier, record, call, code, evidence_record=None, details=None) -> No
                                       True))
 
 
-def _settle(carrier, record, call, definition, value) -> None:
+def _settle(carrier, record, call, definition, value, *, opened=None) -> None:
     """Shape the evidence, project the model view, and pair the receipt."""
     directory = evidence.artifacts_dir(carrier)
     dispatch.check_execution(carrier)
@@ -128,7 +141,8 @@ def _settle(carrier, record, call, definition, value) -> None:
         dispatch.check_execution(carrier)
         evidence_record = evidence.shape(value, directory)
     except ServiceError as error:
-        _fail(carrier, record, call, error.code, details=_error_details(error))
+        _fail(carrier, record, call, error.code, details=_error_details(error),
+              opened=opened)
         return
     try:
         content = model_projection.project(
@@ -137,9 +151,9 @@ def _settle(carrier, record, call, definition, value) -> None:
         dispatch.check_execution(carrier)
     except ServiceError as error:
         _fail(carrier, record, call, error.code, evidence_record,
-              _error_details(error))
+              _error_details(error), opened=opened)
         return
-    base = carrier._calls[call["callRef"]]
+    base = carrier._calls[call["callRef"]] if opened is None else opened
     terminal = {**base, "status": "succeeded", "evidence": evidence_record}
     receipt.commit(carrier, terminal,
                    receipt.tool_value(record["turnId"], call, content, False))
@@ -150,7 +164,7 @@ def _session_of(carrier):
     return getattr(carrier, "session", carrier)
 
 
-def _dispatch_allowed(carrier, record, call) -> bool:
+def _dispatch_allowed(carrier, record, call, *, opened=None) -> bool:
     """Re-read the input after the authorization returned, before dispatching.
 
     The stop decision is persisted by another task, so a call can cross its
@@ -165,12 +179,13 @@ def _dispatch_allowed(carrier, record, call) -> bool:
     session = _session_of(carrier)
     if not session._input_settled(record["requestId"]):
         return True
-    _reject(carrier, record, call, session._settled_code(record["requestId"]))
+    _reject(carrier, record, call, session._settled_code(record["requestId"]),
+            opened=opened)
     return False
 
 
 def _authorize_or_reject(carrier, record, call, action, sources, prepared,
-                         *, tool_name=None, denial=None) -> bool:
+                         *, tool_name=None, denial=None, opened=None) -> bool:
     """Authorize one prepared tool action; a denial keeps it not-executed.
 
     `denial` is the public constraint for a decided refusal. An unknown
@@ -182,10 +197,11 @@ def _authorize_or_reject(carrier, record, call, action, sources, prepared,
                             "arguments": prepared}, sources)
     except ServiceError as error:
         if error.code == "forbidden":
-            _reject(carrier, record, call, "forbidden", denial)
+            _reject(carrier, record, call, "forbidden", denial, opened=opened)
             return False
         if error.code == "authorization-unavailable":
-            _reject(carrier, record, call, "authorization-unavailable")
+            _reject(carrier, record, call, "authorization-unavailable",
+                    opened=opened)
         raise
     return True
 
@@ -269,12 +285,15 @@ async def _run_user_call(carrier, record, call, definition) -> None:
     if _over_stored_limit(prepared):
         _reject(carrier, record, call, "tool-arguments-too-large")
         return
-    receipt.open_running(carrier, call, record, prepared,
-                         sources=definition.sources)
+    # The declaration decides what a crash may leave behind: an unsafe call is
+    # committed as running here, a safe one only with its terminal.
+    opened = receipt.open_dispatch(carrier, call, record, prepared,
+                                   sources=definition.sources,
+                                   replay=definition.replay)
     if not _authorize_or_reject(carrier, record, call, "execute", definition.sources,
-                                prepared):
+                                prepared, opened=opened):
         return
-    if not _dispatch_allowed(carrier, record, call):
+    if not _dispatch_allowed(carrier, record, call, opened=opened):
         return
     try:
         context = dispatch.tool_context(carrier, record, call, prepared)
@@ -283,12 +302,13 @@ async def _run_user_call(carrier, record, call, definition) -> None:
             value = await dispatch.execute(
                 definition, context, qualify=getattr(carrier, "qualify", None))
     except ServiceError as error:
-        _fail(carrier, record, call, error.code, details=_error_details(error))
+        _fail(carrier, record, call, error.code, details=_error_details(error),
+              opened=opened)
         return
     except Exception:
-        _fail(carrier, record, call, "tool-failed")
+        _fail(carrier, record, call, "tool-failed", opened=opened)
         return
-    _settle(carrier, record, call, definition, value)
+    _settle(carrier, record, call, definition, value, opened=opened)
 
 
 async def _run_read_artifact(carrier, record, call) -> None:

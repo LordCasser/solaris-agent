@@ -168,6 +168,37 @@ def open_running(carrier, call, record, prepared=None, *, sources=None) -> None:
     carrier._apply_batch([change])
 
 
+def open_dispatch(carrier, call, record, prepared, *, sources, replay) -> dict:
+    """Fix one call's pre-dispatch facts as far as its replay tier allows.
+
+    `unsafe` — the default — commits the call as `running` before the dispatch
+    leaves this process, so a crash inside the handler reopens as a dispatched
+    call whose outcome is unconfirmed, never as a declaration whose call has no
+    record at all. `safe` declares that repeating the dispatch is externally
+    safe, so it commits nothing yet: its record lands with its terminal in one
+    batch, and a crash before that commit leaves the call with no fact at all —
+    the host reads it as one that certainly did not run.
+
+    Both tiers carry the prepared snapshot and the material sources the
+    dispatch was authorized with. An existing undispatched placeholder — a
+    widened or quota-reserved batch's false marker — keeps its own facts and
+    only gains those two fields. The returned record is the base the terminal
+    is shaped from.
+    """
+    if replay == "unsafe":
+        open_running(carrier, call, record, prepared, sources=sources)
+        return carrier._calls[call["callRef"]]
+    existing = carrier._calls.get(call["callRef"])
+    if existing is not None and existing.get("status") != "running":
+        # A record already closed by a stop or recovery batch keeps its facts;
+        # the terminal commit below is guarded by the same condition.
+        return existing
+    directory = evidence.artifacts_dir(carrier)
+    base = existing or new_call(call, record, directory)
+    return {**base, "prepared": reference_prepared(prepared, directory),
+            "sources": list(sources)}
+
+
 def commit_assistant(carrier, turn_id, calls, record=None, *, response=None) -> None:
     """Commit the full original declaration, with optional S6 placeholders.
 

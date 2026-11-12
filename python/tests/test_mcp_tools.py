@@ -140,10 +140,40 @@ async def _stop_shared_runner(server):
 
 
 class _BrokenServerSession:
-    """A connection stand-in whose handshake always fails (assembly error)."""
+    """A transport stand-in whose open always fails (no server process)."""
 
     async def __aenter__(self):
         raise ConnectionError("no server process")
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FailingTransport:
+    """A transport whose open raises the given error verbatim.
+
+    Standing in for whatever the stdio client reports when a server process
+    cannot be started; the message may quote the command and its env values.
+    """
+
+    def __init__(self, error):
+        self._error = error
+
+    async def __aenter__(self):
+        raise self._error
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _RefusingSession:
+    """A client-session stand-in whose `initialize` handshake never completes."""
+
+    def __init__(self, read, write):
+        self._streams = (read, write)
+
+    async def __aenter__(self):
+        raise RuntimeError("initialize refused")
 
     async def __aexit__(self, *exc):
         return False
@@ -311,7 +341,62 @@ class McpAssemblyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ServiceError) as raised:
             await source.connect()
         self.assertEqual(raised.exception.code, "invalid-channel")
-        self.assertIn("python -m mcp_demo", raised.exception.details["toolSource"])
+        self.assertEqual(raised.exception.details,
+                         {"toolSource": "mcp_", "reason": "connect-failed"})
+        self.assertIsInstance(raised.exception.__cause__, ConnectionError)
+        self.assertIsNone(source.connection)
+
+    async def test_failure_details_never_echo_launch_parameters(self):
+        """公开 details 只报 name_prefix 与阶段 token,不回显启动参数。"""
+        marker = "LEAK-MARKER"
+        source = define_mcp_tools(
+            command=["python", "-c", "raise SystemExit(1)",
+                     f"--token={marker}"],
+            env={"MCP_TOKEN": marker}, name_prefix="private_")
+        # 失败原文同时引用启动命令、命令行参数与 env 值:旧形状把它们带进
+        # details(server_id 拼接命令,reason 拼接异常文本)。
+        quoted = f"cannot start {source.command} with MCP_TOKEN={marker}"
+        _install_memory_transport(
+            self, lambda _params: _FailingTransport(ConnectionError(quoted)))
+        with self.assertRaises(ServiceError) as raised:
+            await source.connect()
+        error = raised.exception
+        self.assertEqual(error.code, "invalid-channel")
+        self.assertEqual(error.details,
+                         {"toolSource": "private_",
+                          "reason": "connect-failed"})
+        self.assertIn(error.details["reason"], mcp_runtime.FAILURE_REASONS)
+        self.assertNotIn(marker, json.dumps(error.details))
+        self.assertNotIn(marker, str(error))
+        # 原文仍可经因果链查到,只是不进公开 details。
+        self.assertIn(marker, str(error.__cause__))
+        self.assertIsNone(source.connection)
+
+    async def test_handshake_failure_reports_its_own_stage(self):
+        import mcp as mcp_package
+        original = mcp_package.ClientSession
+        mcp_package.ClientSession = _RefusingSession
+        self.addCleanup(setattr, mcp_package, "ClientSession", original)
+        _install_memory_transport(self, _memory_factory(self, McpServer()))
+        source = define_mcp_tools(command=["python", "-m", "mcp_demo"])
+        with self.assertRaises(ServiceError) as raised:
+            await source.connect()
+        self.assertEqual(raised.exception.details,
+                         {"toolSource": "mcp_", "reason": "handshake-failed"})
+        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+        self.assertIsNone(source.connection)
+
+    async def test_list_failure_reports_its_own_stage(self):
+        mcp_server = McpServer()
+        # 无 tools/list 处理器:握手成功,列举工具失败。
+        mcp_server.server = Server("no-tools")
+        _install_memory_transport(self, _memory_factory(self, mcp_server))
+        source = define_mcp_tools(command=["python", "-m", "mcp_demo"])
+        with self.assertRaises(ServiceError) as raised:
+            await source.connect()
+        self.assertEqual(raised.exception.details,
+                         {"toolSource": "mcp_", "reason": "list-failed"})
+        self.assertIsNotNone(raised.exception.__cause__)
         self.assertIsNone(source.connection)
 
     async def test_uninstalled_dependency_is_explicit(self):
