@@ -87,3 +87,26 @@ Rust 实现报告了一个真实分歧:它把「已进入 `execute` 后被取消
 | Rust | **115 个测试目标 / 0 FAILED / exit 0** |
 
 顺序运行(而非并行)是为了避开已确认的负载抖动:同一 deadline 用例在并发构建下误报过两次,单独跑 0.14s 通过。**该用例仍是待修项**——它把亚秒级真实时间当作判据,失败时会与真回归混淆。
+
+## 多维度审查发现(2026-11-13,五路 grok)
+
+### 高:公开历史与模型上下文绕过原 sources 闭包
+
+工具从当前注册表消失后(MCP 刷新),`messages()` 与下一轮模型上下文用**当前注册表**查来源,得到空数组,宿主"按来源拒绝"的策略不被问询,已撤权工具的回执正文与 assistant `toolCalls` 仍被交付。
+
+- TypeScript:`session/history.ts:317` + `session/session.ts:750-758`
+- Python:`session/history.py:176-177` + `session/session.py:793-797`
+- Rust:`session/history.rs:212-216` + `session/handle.rs:1345-1349`(`unwrap_or_default()`)
+
+对照:`tool_facts`/`read_tool_value`/`find_input`/`response`/watch 的 message 与 delta 都走 `FactRead`,读日志 `session.toolSources`——同一主体在事实接口被拒,在 `messages()` 仍可见。
+
+**修复方向**:历史交付前对每个原 call 用其**冻结来源**(call 上的 `sources`,否则日志 `toolSources`)做当前 read;名字已不在注册表时不得退化为空集。
+
+### 中:TS/Python 两条 MCP 公开错误仍回显启动命令
+
+| 路径 | TS | Python | Rust |
+| --- | --- | --- | --- |
+| 装配时来源未连接 | `server/agentServer.ts:236-239` | `server/agent_server.py:172-174` | 已用 `name_prefix` |
+| 已连接工具无名字 | `definitions/mcpTool.ts:195-198` | `definitions/mcp_tool.py:201-203` | 已用 `name_prefix` |
+
+反例:`command: ['/opt/secret/bin','--token','s3cret']` + `namePrefix: 'safe_'` → `details.toolSource` 为完整命令串。
