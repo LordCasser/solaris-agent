@@ -384,6 +384,19 @@ interactive 事实读取 SHALL 支持正常完成的主 conversation 和原输�
 - **WHEN** 响应以 `finish_reason: stop` 结束，但累积调用未通过既有工具调用协议结构校验
 - **THEN** 按 `invalid-stream` 拒绝，不派发工具，不将其解释为遗漏 end
 
+### Requirement: 宿主拒绝的参数不改成 SDK 的判定
+
+工具参数准备分两步：SDK 自己解析 JSON 并按声明 schema 校验；通过后交给可选的宿主 `parse` 回调转换，再校验一次。
+
+**SDK 自己判定失败**时 SHALL 用 `invalid-arguments`（附 `$` 起点的字段路径与 `expected`）。**宿主 `parse` 回调自己拒绝**时 SHALL 原样透传它给出的 code 与诊断，SHALL NOT 改写成 `invalid-arguments`——宿主比 SDK 更清楚它为什么拒绝，改写会丢掉宿主报告的真实原因。
+
+`schema` 类失败与宿主 `parse` 失败在判决上同属「已受理但失败」（见上一条），区别只在 code 归属。
+
+#### Scenario: 宿主 parse 抛出自己的拒绝码
+- **WHEN** 参数通过 JSON 解析与 schema 校验，但宿主 `parse` 回调以 `forbidden` 拒绝
+- **THEN** 该调用记为 `failed`/`forbidden`，工具 `execute` 次数为 0
+- **AND** 三种语言产生相同的 code；不得把它改写成 `invalid-arguments`
+
 ### Requirement: 参数解析失败是失败，不是未执行
 
 一个已被受理的调用若在派发前因参数无法解析或校验失败而终止，SHALL 记为 `failed`（code 为 `invalid-arguments`），SHALL NOT 记为 `not-executed`。判据是该调用是否已被受理并尝试解释：`not-executed` 只属于「从未被尝试执行」的调用（被批次拒绝、未轮到、被停止抢先闭合），而参数已被模型提交、SDK 已尝试解析并失败的调用是一次**已发生的失败**。
