@@ -367,6 +367,17 @@ interactive 事实读取 SHALL 支持正常完成的主 conversation 和原输�
 - **WHEN** 合法原始参数经parseArguments转换后，序列化执行参数超过既有maxArtifactBytes
 - **THEN** 三语言均记录tool-arguments-too-large和未执行事实，不写入超限参数文件，也不派发工具
 
+### Requirement: 只有已确认的工具轮次才构成派发依据
+
+工具派发 SHALL 由模型结果的**轮次声明**触发，不由「结果里出现了工具调用」这一事实单独触发。声明普通停止（`stop`）的结果即使同时携带完整工具调用，SHALL 按无效结果在协议适配层以 `invalid-stream` 拒绝：不派发任何工具、不执行授权、不写调用事实，该 attempt 以非可重试失败收尾。原因为该形状不表达「模型要求执行这些调用」，据此执行会让宿主承担模型未要求的副作用。
+
+`length` 截断同理：未完成的工具调用 SHALL 被丢弃，不得派生派发，也不得把截断结果当作普通成功收尾。
+
+#### Scenario: 普通停止标记夹带完整工具调用
+- **WHEN** 协议流以 `finish_reason` 普通停止结束，同时携带完整（id 与 name 均非空）的工具调用
+- **THEN** 该 attempt 以 `invalid-stream` 失败、`retryable` 为假；工具 `execute` 次数为 0，不产生 call 记录、不发起授权问询
+- **AND** 三种语言产生相同的 `code` 与相同的零派发观察
+
 ### Requirement: 派发前登记时机由 replay 声明决定
 
 工具声明 SHALL 通过 `replay`（`safe` / `unsafe`）声明"重复派发同一调用在外部是否安全"。该声明决定**何时**登记派发事实（`unsafe` 更早，`safe` 紧贴 `execute`），但 SHALL NOT 决定一个尚未派发的调用被读作"已派发"还是"未执行"——后者只取决于该调用是否跨过自己的派发线性化点：
