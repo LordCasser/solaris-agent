@@ -14,9 +14,17 @@
 - [x] Python/TS 公开消息使用持久公开身份；ask、压缩复用原历史边界。
 - [x] TS/Python 保留回答的来源按各原输入 binding 计算；Rust 已有同类检查，源码核对后保持。
 - [x] 模型消息投影移到各语言现有 history；Rust 绑定解析移到 session_configuration，Python 材料选择复用纯函数。
-- [ ] knowledge 0↔1/多条、有无 configuration、旧来源撤权、真实 payload、旧冻结 request、ask、压缩、rewind、冷开验证。
+- [x] knowledge 0↔1/多条、有无 configuration、旧来源撤权、真实 payload、旧冻结 request、ask、压缩、rewind、冷开验证。
   - 2026-11-13 复核**已覆盖**：选择冻结与冷开（三语 `admission-configuration` 的 `a new input dispatches its own selection`、`a later round keeps the admitted selection`、`a cold reopen dispatches the selection its inputs fixed`）、rewind 继承（`a rewind branch inherits the cut point layer`）、rebind 只影响后续（`clear and rebind only affect later inputs`）、未声明 configuration（TS `a channel that declares no configuration stamps no selection`、Rust `an_undeclared_configuration_writes_no_selection`）、派发前撤权（三语 `source-window-final`）、技能快照冷开（三语 `skills` 的 open/recover/rebind）。
-  - 2026-11-13 复核**仍缺**：① knowledge 条数不得改变历史前缀长度（现行前缀是持久化历史原样一次，`python/src/solaris_agent/core/context/messages.py:47-63`）；② 已保留回答的来源含 `skill:<旧 id>`，当前选择去掉该技能并拒绝 `read` 时，读取该 response 必须被拒且授权问询带上该 `skill:` id。另：Python 缺「未声明 configuration 时接纳记录不写 selection」的对应用例。
+  - 2026-11-14 **补齐三项缺口，三语同形**：① knowledge 条数不改变历史前缀长度；② 已保留回答的来源含 `skill:<旧 id>`，当前选择去掉该技能并拒绝 `read` 时读取被拒且问询带上旧 id；③ 未声明 configuration 时接纳记录不写 selection（Python 此前独缺）。
+  - 三条都是**行为本就正确、只补可失败测试**：TS `test/knowledge-prefix-sources.test.ts`（`6e4a34d`）、Python `tests/test_knowledge_prefix_sources.py` 与 `test_admission_configuration.py`（`4fdf378`）、Rust `tests/knowledge_prefix_sources.rs`（`150e3e4`）。
+  - **能失败的验证**（每语各做一次变异并还原）：把技能消息插进冻结前缀 → 前缀长度断言红（TS `2 !== 1`、Python `2 != 1`、Rust `left: 2 / right: 1`）；让来源解析返回空 → 撤权问询断言红（`sources []`）。
+  - **不变量**（后续改动须守）：历史前缀 = 持久化历史的一次投影，knowledge 只能成为协议副本末尾的 `skill:` 后缀，不得进入冻结 `messages`；`response` 的读取必须问冻结请求上的 `skill:<id>`，不得改问当前 knowledge。
+  - 全量：TS 2502、Python 1632／1795 子例、Rust 1430／1442（mcp）。
+
+- [ ] 三语言原生与共同协议验收。
+  - 2026-11-13：范围即上一条的三语原生红→绿；共同协议 runner 已不可运行（见 `scripts/README.md`），不得以「重跑共同检查」代替。
+  - 2026-11-14：上一条已三语红→绿完成；本条只剩「更新最终验收证据后归档」（见第三批末项），共同协议 runner 的不可运行状态不变。
 
 ## 第三批 加载与关闭所有权
 
