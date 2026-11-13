@@ -1,17 +1,22 @@
 /** conversation_observe: bounded snapshots and the persistent blocking wait.
 
-    A snapshot reads committed facts only. A wait persists its admission
-    (the call record stays `running`), passes the wait graph's cycle check,
-    and only then suspends the original call — no model request, no task,
-    no polling. Restart rebuilds the wait from the admitted call. */
+    A snapshot reads committed facts only. A blocking wait is decided on one
+    synchronous boundary: targets still working, then the wait graph. Only a
+    passing wait is persisted `running` and suspended — no model request, no
+    task, no polling. A cycle throws `wait-deadlock` and leaves no admitted
+    record. Restart rechecks that same graph before resuming an admitted wait. */
 import { ServiceError } from '../../../errors/serviceError.js';
+import type { Change } from '../../../storage/journal.js';
+import { now } from '../../../util/time.js';
 import type { ToolCallEntry } from '../conversation.js';
+import { messageChange } from '../conversation.js';
 import type { CallRecord } from '../../tool/records.js';
+import { toolReceiptMessage } from '../../tool/records.js';
 import { prepareArguments } from './specs.js';
 import { COORDINATION_TOOLS } from './specs.js';
 import type { Caller, ConversationEntry, DelegationState } from './state.js';
 import { childrenOf, requireSameTree, summary, suspendedCall } from './state.js';
-import { admitCall, closeInterruptedBatch, completeCall } from './receipts.js';
+import { admitCall, closeInterruptedBatch, completeCall, stageOpenClosures } from './receipts.js';
 import { deadlockTarget, watch } from './waitGraph.js';
 import { consumablePending, consume } from './message.js';
 
@@ -40,15 +45,11 @@ export async function runObserve(state: DelegationState, caller: Caller, entry: 
   if (targets.length === 0 || targets.some(target => target.status !== 'working')) {
     return { items: targets.map(target => summary(target)), reason: 'completed' };
   }
-  admitCall(state, caller, entry, prepared);
+  // Target state and the cycle share this turn of the event loop: nothing
+  // else can admit an edge between the check and the running record.
   const cycle = deadlockTarget(state, state.entryOf(caller), targets);
-  if (cycle !== null) {
-    throw new ServiceError('wait-deadlock', 409, {
-      constraint: 'wait-cycle',
-      conversationId: caller.conversationId,
-      targetConversationId: cycle.conversationId,
-    });
-  }
+  if (cycle !== null) throw waitDeadlock(caller.conversationId, cycle.conversationId);
+  admitCall(state, caller, entry, prepared);
   const reason = await awaitTargets(state, targets, caller);
   return observeValue(state, targets, caller, reason);
 }
@@ -82,14 +83,21 @@ function observeValue(state: DelegationState, targets: readonly ConversationEntr
 
 /** Resume one wait admitted before an interruption, then receipt it.
 
-    Admission already validated the wait against the same graph, so the
-    resumed wait only re-reads facts; a closure that paired the call while
-    the caller was stopped leaves nothing to write. */
+    The admitted record is necessary but not sufficient: a crash can leave a
+    running wait that closes a cycle. The same graph check runs again before
+    the wait is adopted; a cycle is the ordinary `wait-deadlock` failure, not
+    a suspended call. A closure that paired the call while the caller was
+    stopped leaves nothing to write. */
 export async function resumeWait(state: DelegationState, caller: Caller, call: CallRecord): Promise<void> {
   const prepared = prepareArguments(COORDINATION_TOOLS.get('conversation_observe')!, call.rawArguments);
   const targets = resolveTargets(state, caller, prepared);
   caller.qualify?.();
   if (state.closing || !caller.live() || caller.signal?.aborted) return;
+  const cycle = deadlockTarget(state, state.entryOf(caller), targets);
+  if (cycle !== null) {
+    rejectWait(state, caller, call, cycle);
+    return;
+  }
   const release = state.port.trackTool(call.callRef);
   let reason: 'message' | 'completed';
   try {
@@ -102,6 +110,41 @@ export async function resumeWait(state: DelegationState, caller: Caller, call: C
   }
   if (state.closing || !caller.live()) return;
   completeCall(state, caller, declaredCall(caller, call.callRef), prepared, observeValue(state, targets, caller, reason));
+}
+
+/** The refusal shared by a new wait and a restarted one. Status stays 409. */
+function waitDeadlock(conversationId: string, targetConversationId: string): ServiceError {
+  return new ServiceError('wait-deadlock', 409, {
+    constraint: 'wait-cycle',
+    conversationId,
+    targetConversationId,
+  });
+}
+
+/** Record one restarted wait as `wait-deadlock` instead of suspending it.
+
+    The receipt matches the live tool failure: code, message and details. The
+    calls declared beside the wait and still open close as interrupted work,
+    so the history stays pairable and the conversation can continue. */
+function rejectWait(state: DelegationState, caller: Caller, call: CallRecord, target: ConversationEntry): void {
+  caller.qualify?.();
+  const failure = waitDeadlock(caller.conversationId, target.conversationId);
+  const error = { code: failure.code, message: failure.message, details: failure.details };
+  const entry = declaredCall(caller, call.callRef);
+  const receipt = toolReceiptMessage(
+    caller.history().length, entry.callRef, entry.name,
+    JSON.stringify({ error }), true, now(), caller.requestId, caller.turnId,
+  );
+  const changes: Change[] = [
+    { id: `call:${call.callRef}`, value: { ...call, status: 'failed', error } },
+    messageChange(receipt, caller.scope),
+  ];
+  stageOpenClosures(changes, state, caller.history(), caller, 'result-unknown', {
+    keep: new Set([call.callRef]),
+    message: 'the interrupted batch never confirmed this call',
+  });
+  caller.qualify?.();
+  state.commit(changes);
 }
 
 /** The original model call fact of one admitted coordination call. */

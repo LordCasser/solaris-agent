@@ -176,13 +176,41 @@ function addEdge(graph: Map<string, Set<string>>, from: string, to: string): voi
   graph.set(from, set);
 }
 
+/** The cycle decision shared by admission and restart. */
+export type CycleDecision = (
+  state: DelegationState,
+  caller: ConversationEntry,
+  targets: readonly ConversationEntry[],
+) => ConversationEntry | null;
+
 /** The first candidate target that reaches the caller in the wait graph. */
-export function deadlockTarget(state: DelegationState, caller: ConversationEntry, targets: readonly ConversationEntry[]): ConversationEntry | null {
+function findDeadlock(state: DelegationState, caller: ConversationEntry, targets: readonly ConversationEntry[]): ConversationEntry | null {
   const graph = edges(state);
   for (const target of targets) {
     if (reaches(graph, target.key, caller.key)) return target;
   }
   return null;
+}
+
+let cycleDecision: CycleDecision = findDeadlock;
+
+/** The first candidate target that reaches the caller in the wait graph.
+
+    Admission and recovery both call this, so a restarted wait is judged on
+    the same graph as a new one. */
+export function deadlockTarget(state: DelegationState, caller: ConversationEntry, targets: readonly ConversationEntry[]): ConversationEntry | null {
+  return cycleDecision(state, caller, targets);
+}
+
+/** Install a cycle decision and return the one it replaced.
+
+    Production uses the graph walk. A test replaces it only to persist an
+    admitted cycle the live path would refuse, then restores the walk before
+    recovery. */
+export function replaceCycleDecision(next: CycleDecision): CycleDecision {
+  const previous = cycleDecision;
+  cycleDecision = next;
+  return previous;
 }
 
 /** Whether the dependency graph walks from one key to another. */
