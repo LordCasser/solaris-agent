@@ -525,3 +525,23 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 | A8a Rust 配置接受浮点 | **在办** | — | 合同 `session-configuration:40` 明文「不接受布尔、浮点或不安全整数」；Rust `safe_integer` 接受 `8192.0`。TS 因 `JSON.parse` 无法区分整数与浮点，此项在 TS 不可强制。 |
 
 四套门禁（`4a9b5a0`）：Python **1632**、TypeScript **2512**、Rust **1430**、`--features mcp` **1442**，全 0 failed。
+
+### 2026-11-14 独立评审（grok，sol 配额暂缓）：本阶段**未通过**
+
+探针在 `0a480a5` 上是红的，所以有判别力。已堵住的部分：工具 `execute` 返回的**原始** `NaN`/`±Infinity`（内联、artifact、`toModel` 投影、workflow `qualify`）现在是 `invalid-tool-result` / `invalid-tool-projection`，不再有 artifact 被写成 `{"n":null}`。journal 的孤立 surrogate 检测也不误判合法代理对（9 组合法对、`U+10000`、`U+10FFFF`、emoji 键全部通过），拒绝时文件字节与 `seq` 不变。
+
+**但仍有 5 条同类路径会让宿主值被静默改写或绕过校验**：
+
+| # | 路径 | 实测 |
+| --- | --- | --- |
+| 1 | `prepare` 末尾 `clone`（`core/tool/arguments.ts`） | schema 未声明 `number`/`integer` 时，宿主 `parse()` 交回 `{n:NaN}` → `prepare` 结果已是 `{"n":null}`，调用 **succeeded**，evidence `{saw:{n:null}}` |
+| 2 | workflow 宿主状态（`ctx.save` / `ctx.finish` / `initial`） | `{n:NaN}`、`new Number(NaN)` 都 **completed**，journal 里 `"n":null`，`finish` 的对外 output 就是 `{n:null}` |
+| 3 | journal replacer 只查 `typeof === 'number'` | `new Number(NaN)`、`toJSON()` 返回装箱数都落成 `null` 且 append 成功；metadata `{n:new Number(NaN)}` 建会话并持久化 `null`（原始 `NaN` 反而会被拒） |
+| 4 | `serialize` 不扫 surrogate | 内联 `'\uD800'` 一路到终态批才被 journal 拒（轮次 `invalid-json`、call 停 `running`，与旧「小证据 NaN」同形） |
+| 5 | 装箱 `String('\uD800')` | 调用 **succeeded**，evidence `"\ud800"`；超 8KB 时 artifact 正文同样含它，而 Python 在写 artifact 前就失败 |
+
+**根因**：判据散落且只看裸类型；`clone`（JSON 往返）仍在物化宿主值。评审确认**不该改 `clone` 本身**——它的语义就是 JSON 往返，缺口在仍用它物化宿主值的调用方。
+
+**侧面记录（非阻断）**：`-0` 三语拼写不同（TS 落 `0`、Python/Rust 落 `-0.0`），是本轮之前就有的差异，既有测试断言解析后为 `0`。
+
+**处置**：按根因分三条独立任务收口——① 抽出唯一「可持久化」判据并补齐 journal 与 `serialize` 两处守卫（含装箱数与装箱字符串）；② `prepare` 物化消费该判据；③ workflow `initial`/`save`/`finish` 消费该判据。**在三条全部落地并复验前，本阶段不得宣称完成。**
