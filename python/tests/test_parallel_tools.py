@@ -4,7 +4,8 @@ import asyncio
 import json
 import tempfile
 import unittest
-from datetime import timedelta
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 from uuid import uuid4
@@ -20,6 +21,90 @@ from .test_delegation import (CHILD_MARKER, DELEGATION, PARENT_MARKER, Lane,
                               RouterProtocol, create_call, observe_child)
 from .test_loop import FakeClock
 from .test_tools import ScriptProtocol, text_result, tool_result
+
+
+# 长于测试自己的 wait_for。只有已采样的期限走注入时钟。
+_CLOCK_DELAY_FLOOR = 30
+
+
+class _Armed:
+    """One long loop timer. ``advance`` fires it; ``cancel`` drops it."""
+
+    def __init__(self, at, callback, args, context):
+        self.at = at
+        self.callback = callback
+        self.args = args
+        self.context = context
+        self.cancelled = False
+        self._queued = False
+        # ``BaseEventLoop.call_later`` reads this on every handle.
+        self._source_traceback = None
+
+    def cancel(self):
+        self.cancelled = True
+
+    def queue(self):
+        if self.cancelled or self._queued:
+            return
+        self._queued = True
+        asyncio.get_running_loop().call_soon(self._run, context=self.context)
+
+    def _run(self):
+        if self.cancelled:
+            return
+        self.cancelled = True
+        self.callback(*self.args)
+
+
+class DeadlineClock:
+    """Injectable clock whose ``advance`` expires an already armed wait.
+
+    Group and model waits sample ``seconds_until`` once into the running
+    loop (``asyncio.wait`` / ``wait_for``). Moving ``current`` alone does
+    not release that timer. Delays of at least 30s stay here so a test can
+    enter the real wait, then expire it. Shorter delays stay on the loop.
+    """
+
+    def __init__(self, start="2026-01-01T10:00:00+00:00"):
+        self.current = datetime.fromisoformat(start)
+        self._armed = []
+
+    def now(self):
+        return self.current
+
+    def call_later(self, seconds, callback):
+        loop = asyncio.get_running_loop()
+        return loop.call_later(max(0.0, seconds), callback)
+
+    def advance(self, milliseconds):
+        self.current += timedelta(milliseconds=milliseconds)
+        due = [item for item in self._armed
+               if not item.cancelled and item.at <= self.current]
+        for item in due:
+            item.queue()
+
+
+@contextmanager
+def bind_deadline_clock(clock):
+    """Hold loop delays of at least 30s on ``clock`` for this block."""
+    loop = asyncio.get_running_loop()
+    original = loop.call_at
+
+    def call_at(when, callback, *args, context=None):
+        delay = when - loop.time()
+        if delay < _CLOCK_DELAY_FLOOR:
+            return original(when, callback, *args, context=context)
+        handle = _Armed(
+            clock.current + timedelta(seconds=delay),
+            callback, args, context)
+        clock._armed.append(handle)
+        return handle
+
+    loop.call_at = call_at
+    try:
+        yield
+    finally:
+        loop.call_at = original
 
 
 INDEX_SCHEMA = {"type": "object", "properties": {"index": {"type": "integer"}},
@@ -700,25 +785,37 @@ class ParallelToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(protocol.calls, 1)
 
     async def test_deadline_during_group_wait_stops_later_groups(self):
-        held = HeldTools(5)
-        protocol = ScriptProtocol([ordinary_calls(5)])
-        session = self._create(protocol, held.execute, kind="interactive",
-                               limits={"maxConcurrentTools": 2, "timeoutMs": 80})
-        submission = await session.submit(request_id="r1", content="work")
-        await self._started(held, 0, 1)
-        original_deadline = session._journal.records["input:r1"]["deadlineAt"]
-        self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
-                         {"status": "failed", "code": "deadline"})
-        for index in (0, 1):
-            await asyncio.wait_for(held.cancelled[index].wait(), 1)
-        calls = list(self._latest(session, "call:").values())
-        self.assertEqual([call["status"] for call in calls],
-                         ["failed"] * 2 + ["not-executed"] * 3)
-        self.assertEqual([call["error"]["code"] for call in calls], ["deadline"] * 5)
-        self.assertEqual(session._journal.records["input:r1"]["deadlineAt"],
-                         original_deadline)
-        self.assertEqual(held.order, [0, 1])
-        self.assertEqual(protocol.calls, 1)
+        # 进入 execute 之后到期。60s 期限挂在注入时钟上，不靠 80ms 墙钟。
+        previous = time_util.clock()
+        clock = DeadlineClock()
+        time_util.use_clock(clock)
+        try:
+            held = HeldTools(5)
+            protocol = ScriptProtocol([ordinary_calls(5)])
+            with bind_deadline_clock(clock):
+                session = self._create(
+                    protocol, held.execute, kind="interactive",
+                    limits={"maxConcurrentTools": 2, "timeoutMs": 60_000})
+                submission = await session.submit(request_id="r1", content="work")
+                for index in (0, 1):
+                    await asyncio.wait_for(held.started[index].wait(), 10)
+                original = session._journal.records["input:r1"]["deadlineAt"]
+                clock.advance(120_000)
+                self.assertEqual(await asyncio.wait_for(submission.wait(), 10),
+                                 {"status": "failed", "code": "deadline"})
+                for index in (0, 1):
+                    await asyncio.wait_for(held.cancelled[index].wait(), 10)
+                calls = list(self._latest(session, "call:").values())
+                self.assertEqual([call["status"] for call in calls],
+                                 ["failed"] * 2 + ["not-executed"] * 3)
+                self.assertEqual([call["error"]["code"] for call in calls],
+                                 ["deadline"] * 5)
+                self.assertEqual(
+                    session._journal.records["input:r1"]["deadlineAt"], original)
+                self.assertEqual(held.order, [0, 1])
+                self.assertEqual(protocol.calls, 1)
+        finally:
+            time_util.use_clock(previous)
 
     async def test_expired_original_deadline_after_authorize_starts_nothing(self):
         previous = time_util.clock()

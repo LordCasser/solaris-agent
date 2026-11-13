@@ -93,20 +93,38 @@ class StopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(protocol.calls, 1)
 
     async def test_deadline_expiry_during_wait_fails_with_deadline(self):
-        protocol = PendingProtocol()
-        session = self._start(protocol, limits={"timeoutMs": 20})
-        submission = await session.submit(request_id="r1", content="hello")
-        self.assertEqual(await submission.wait(), {"status": "failed", "code": "deadline"})
-        self.assertTrue(protocol.cancelled)
-        self.assertEqual(session.view()["status"], "failed")
-        changes = self._changes(session)
-        attempts = [change for change in changes if change["id"].startswith("attempt:")]
-        self.assertEqual([change["value"]["status"] for change in attempts],
-                         ["pending", "failed"])
-        self.assertEqual(attempts[-1]["value"]["error"]["code"], "deadline")
-        terminal = self._values(changes, "input:r1")[-1]
-        self.assertEqual((terminal["status"], terminal["code"]), ("failed", "deadline"))
-        self.assertIn("deadlineAt", terminal)
+        # 协议已进入 stream 之后才推进注入时钟。60s 期限，不靠 20ms 墙钟。
+        from solaris_agent.util import time as time_util
+        from .test_parallel_tools import DeadlineClock, bind_deadline_clock
+
+        previous = time_util.clock()
+        clock = DeadlineClock()
+        time_util.use_clock(clock)
+        try:
+            protocol = PendingProtocol()
+            with bind_deadline_clock(clock):
+                session = self._start(protocol, limits={"timeoutMs": 60_000})
+                submission = await session.submit(request_id="r1", content="hello")
+                await asyncio.wait_for(protocol.started.wait(), 10)
+                clock.advance(120_000)
+                self.assertEqual(
+                    await asyncio.wait_for(submission.wait(), 10),
+                    {"status": "failed", "code": "deadline"})
+                self.assertTrue(protocol.cancelled)
+                self.assertEqual(session.view()["status"], "failed")
+                changes = self._changes(session)
+                attempts = [change for change in changes
+                            if change["id"].startswith("attempt:")]
+                self.assertEqual(
+                    [change["value"]["status"] for change in attempts],
+                    ["pending", "failed"])
+                self.assertEqual(attempts[-1]["value"]["error"]["code"], "deadline")
+                terminal = self._values(changes, "input:r1")[-1]
+                self.assertEqual((terminal["status"], terminal["code"]),
+                                 ("failed", "deadline"))
+                self.assertIn("deadlineAt", terminal)
+        finally:
+            time_util.use_clock(previous)
 
     async def test_expired_deadline_before_dispatch_skips_the_model_call(self):
         protocol = FakeProtocol(text="answer")

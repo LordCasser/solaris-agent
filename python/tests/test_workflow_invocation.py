@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 from uuid import uuid4
@@ -262,18 +263,36 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                     finally:
                         finished.set()
 
-                session = self.create(
-                    advance, ControlledProtocol(), kind="loop",
-                    limits={"timeoutMs": 20} if cause == "deadline" else None)
-                submission = await session.submit(request_id="r1", content="input")
-                await asyncio.wait_for(entered.wait(), 1)
-                if cause == "cancel":
-                    self.assertEqual(await asyncio.wait_for(session.cancel(), 1),
-                                     {"status": "cancelled"})
-                else:
-                    self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
-                                     {"status": "failed", "code": "deadline"})
-                await asyncio.wait_for(cancelled.wait(), 1)
+                from .test_parallel_tools import (DeadlineClock,
+                                                   bind_deadline_clock)
+                clock = DeadlineClock()
+                previous_base = self.clock.base
+                if cause == "deadline":
+                    # advance 进入之后才推进。60s 期限，不靠 20ms 墙钟。
+                    self.clock.base = clock
+                try:
+                    limits = ({"timeoutMs": 60_000}
+                              if cause == "deadline" else None)
+                    with (bind_deadline_clock(clock) if cause == "deadline"
+                          else nullcontext()):
+                        session = self.create(
+                            advance, ControlledProtocol(), kind="loop",
+                            limits=limits)
+                        submission = await session.submit(
+                            request_id="r1", content="input")
+                        await asyncio.wait_for(entered.wait(), 10)
+                        if cause == "cancel":
+                            self.assertEqual(
+                                await asyncio.wait_for(session.cancel(), 10),
+                                {"status": "cancelled"})
+                        else:
+                            clock.advance(120_000)
+                            self.assertEqual(
+                                await asyncio.wait_for(submission.wait(), 10),
+                                {"status": "failed", "code": "deadline"})
+                        await asyncio.wait_for(cancelled.wait(), 10)
+                finally:
+                    self.clock.base = previous_base
                 self.assertTrue(contexts[0]._closed)
                 self.assertTrue(await submission._join(1))
                 release.set()
