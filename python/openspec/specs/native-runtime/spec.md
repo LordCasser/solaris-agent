@@ -81,7 +81,7 @@ context SHALL 不读 messages/response/prepared/artifact，不读取新 model �
 
 来源：[F11 输入读取设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-inputs.md) 与 [Input 稳定进度读取](../../../../openspec/specs/session-service/spec.md#requirement-input-进度的稳定读取路径)。`Session.find_input(request_id) -> dict | None` SHALL 薄委托 `session/inputs.py`。读取 SHALL 在首个宿主回调前固定完整物理 records/seq、实际 Submission `_task` 驱动摘要与该 input 的 birth branch；共享 steer 的驱动身份由纯 `surface.input_view` 沿原 turn canonical request 解释，不能给成员虚造 task。request_id 形状沿原公开输入格式，已知 input 缺失/畸形的原 session contentVersion SHALL 为 corrupt-session，不从当前部署回填；未知 ID SHALL 在当前基础 read 通过后返回 None。
 
-`inputs.capture` SHALL 复用单 record `Journal.versions` 与固定 branch 的祖先 seq membership 选原版本。interactive 开放输入使用此次捕获原 branch head；终态使用原 turn 首次终态版本的实际 timeline node，未绑定 queued 使用接纳 node，discarded 使用原丢弃 node。公开 historyHead SHALL 保持可供 `messages` 使用的字符串 node，later turn/rewind 不得移动它；commitSeq 则仍表示本次物理捕获上界。workflow/loop SHALL 在原接纳至终态/下一轮接纳前区间和原 branch 内选最后 checkpoint，loop 原 round 独立，continuation 保自己的 input/branch 身份和固定继承投影；不得直接使用最新 Session `_workflow`。公开 phase/status/delivery/cancel/output/error/details SHALL 由纯 InputView 解释和复制，不从 saved/requests/candidate 猜业务进度，不读时钟制造新 deadline/取消。
+`inputs.capture` SHALL 复用单 record `Journal.versions` 与固定 branch 的祖先 seq membership 选原版本。interactive 开放输入使用此次捕获原 branch head；终态使用原 turn 首次终态版本的实际 timeline node，未绑定 queued 使用接纳 node，discarded 使用原丢弃 node。公开 historyHead SHALL 保持可供 `messages` 使用的字符串 node，later turn/rewind 不得移动它；commitSeq 则仍表示本次物理捕获上界。workflow/loop SHALL 在原接纳至终态/下一轮接纳前区间和原 branch 内选最后 checkpoint，loop 原 round 独立，continuation 保自己的 input/branch 身份和固定继承投影；不得直接使用最新 Session `_workflow`。loop 的下一轮上界 SHALL 是严格更晚的最小 input 出生 seq：同批出生不互为上界，兄弟是否终态不参与。该序号由 `session/inputs.py` 按 `(journal, untilSeq)` 从已发布提交建立，`capture` SHALL NOT 自行遍历兄弟正文；一个上界的第一次仍遍历调用方全量物理 key，这不是与记录总数解耦。workflow 投影 SHALL NOT 查询这组序号。空区间与区间内 round 不一致仍是 `corrupt-session`。公开 phase/status/delivery/cancel/output/error/details SHALL 由纯 InputView 解释和复制，不从 saved/requests/candidate 猜业务进度，不读时钟制造新 deadline/取消。
 
 output、progress.details 和 error.details 的存在 SHALL 触发原材料读取检查，null/false 仍按键存在处理；唯一例外是终态诊断的形状恰为 `{"upstream":{"type":<合法 token>}}`——`type` SHALL 匹配 `^[A-Za-z0-9_.:-]{1,64}$`，受控 token 结构上不可能携带会话材料且不参与分类，SHALL NOT 触发材料 read，但仍 SHALL 先通过基础 metadata read。带 `message`/`truncated` 等其它键或其它形状的诊断 SHALL 按原规则触发材料 read。metadata-only 项仅需基础 read。producer 集合 SHALL 在首次授权回调前固定：interactive 只取原 historyHead 内主 conversation 消息，包含前轮已消费历史但不引入后来工具；workflow/loop 只取本 input 原根/后代，明确 continuation completed 根通过原 head 祖先前缀保持原 producer 归属。协调层 SHALL 复用 facts 原路径/scope 与 `MaterialRead` 的持久 sources/prepared 和系统材料闭包，不调用公开 tool_facts 重新 capture、不修改旧 History 授权，不臆造直接 request 工具 lineage。每次 metadata/producer read 前后及最终交付 SHALL 沿 usage helpers 核对固定 owner、当前主体及 lifecycle；准备后再次 metadata 与同一材料闭包当前 read，拒绝/Unknown/close/身份变化零交付。读取 SHALL 零业务 callback、模型/工具/凭证/恢复及日志写入，不创建运行句柄、ledger 或进度缓存。
 
@@ -371,6 +371,8 @@ Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversati
 
 存储引擎 SHALL 是每 session 一个追加式 JSONL 文件 `data_dir/<channel>/<sessionId>.jsonl`(`storage/journal.py`),每批一行 `{version:1, seq, changes}`,不引入数据库、独立索引文件或跨 session 日志。`Journal.append` SHALL 在写入前校验批次:变更 id 形状与批内唯一 → `invalid-change`,JSON 不可编码或含 NaN → `invalid-json`,单行超过 1 MiB → `record-too-large`;内部记录 id SHALL 是非空字符串,以 ASCII 字母数字起始,其余字符只允许 `[A-Za-z0-9_.:-]`,不另设长度上限,也不解释业务前缀;公开 requestId 的 128 字符上限 SHALL 留在入口 validator,内部命名空间不得缩短其可接纳范围(见[根 session-service「持久接纳」](../../../../openspec/specs/session-service/spec.md#requirement-持久接纳与原-id-去重));写入成功后才 SHALL 更新 `records` 与 `seq`;`write`/`flush`/`os.fsync` 任一失败 SHALL 置 faulted,并以 `storage-failed` 拒绝本次及全部后续 append。冷重放 SHALL 逐行校验 `version`、`seq` 从 1 连续与批次形状;完整区域内任何坏行(含中间坏行与 UTF-8 解码失败)SHALL 以 `corrupt-session` 拒绝且不修改文件;末行缺换行符时 SHALL 先按完整批次判据尝试保留并补写换行,解析失败才截断尾修。`session/session.py` SHALL 只在 append 返回后调用 `_apply_batch`。
 
+已发布的逻辑值 SHALL 在冷重放、完整尾修或 fsync 成功时解析一次,放进按 id 的 `_versions`(升序 `(commitSeq, value)`),不保留第二份 JSON 文本。`snapshot`/`versions` SHALL 从该索引取上界内的最后值或该 id 的版本,并返回本次调用的新 dict/list 与可变值副本;当前末端上界只取每个 id 的最新缓存值,`seqs` 与更早上界仍在该 id 的版本里选择,键序保持首次发布插入序。重复读取 SHALL NOT 重解析已发布的值。`Journal.first_commit_seq(identifier, *, until_seq=None)` SHALL 只返回该 id 在上界内的首次提交序号,不复制 value、不扫描其他 id,不解释 `input:`/round/workflow,且不得加入包入口导出。校验仍只在打开与 append;拒写与 faulted SHALL NOT 发布索引。`trace_reads` 缺省关闭,不是存储合同。
+
 #### Scenario: 批次追加抛错
 - **WHEN** 写入、刷新或 fsync 失败,或只完成部分追加
 - **THEN** 不发布本批记录与序号,调用方得到 `storage-failed`,该 Journal 进入 faulted;后续 append 一律拒绝,不以旧内存快照继续确认成功
@@ -382,6 +384,10 @@ Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversati
 #### Scenario: 内容完整但缺换行的尾行
 - **WHEN** 末行可解析为下一个合法批次(version/seq/changes 形状成立)且只缺换行符
 - **THEN** 补写换行并 fsync 保留该批次,不当作撕裂写入截断,已提交终态不重跑
+
+#### Scenario: 已发布值的重复读取
+- **WHEN** 同一 journal 追加新批次后再次 `snapshot`/`versions`,且调用方改写此前返回的可变值
+- **THEN** 旧返回值不含新批次,新读取含新批次并与全量重放逐项一致;返回值不与索引或 `records` 共享可变实例。损坏的完整行打开仍是 `corrupt-session` 且不改文件
 
 ### Requirement: 批次确认以落盘为前提
 

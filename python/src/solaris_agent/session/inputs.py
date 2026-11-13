@@ -1,6 +1,7 @@
 """Read one original input at fixed versions with current material authority."""
 
 from dataclasses import dataclass
+from weakref import WeakKeyDictionary
 
 from ..core.model import public_diagnostics
 from ..core.surface import fact_scope, input_view
@@ -12,6 +13,10 @@ from .fact_read import MaterialRead
 from .history import Snapshot
 
 _TERMINAL = ("completed", "failed", "cancelled", "discarded")
+# Birth seqs already derived for one published upper bound. A cold open is a
+# new journal and misses. Entries are not dropped on append: an old bound
+# still describes that prefix, and a new bound is a new key.
+_input_births: WeakKeyDictionary = WeakKeyDictionary()
 
 
 @dataclass(frozen=True)
@@ -175,17 +180,15 @@ def capture(session, full, physical_seq, request_id) -> CapturedInput:
         choices = [(seq, value) for seq, value in session._journal.versions(
             checkpoint.WORKFLOW_KEY, until_seq=boundary)
             if seq >= birth_seq and (view.seqs is None or seq in view.seqs)]
-        # A next loop admission always resets the shared checkpoint. Bound its
-        # interval explicitly even if an interrupted old round never settled.
+        # A next loop admission always resets the shared checkpoint. The cut is
+        # the next birth seq, even when this round never settled. Capture does
+        # not itself walk the siblings; the ordered births live beside it.
         if kind == "loop":
-            later = []
-            for key in full:
-                if key.startswith("input:") and key != "input:" + request_id:
-                    admitted = session._journal.versions(key, until_seq=physical_seq)
-                    if admitted and admitted[0][0] > birth_seq:
-                        later.append(admitted[0][0])
-            if later:
-                choices = [(seq, value) for seq, value in choices if seq < min(later)]
+            next_birth = _next_admitted_birth(
+                session._journal, full, physical_seq, birth_seq)
+            if next_birth is not None:
+                choices = [(seq, value) for seq, value in choices
+                           if seq < next_birth]
         if not choices:
             raise _corrupt()
         workflow = checkpoint.checked_workflow(choices[-1][1])
@@ -194,6 +197,62 @@ def capture(session, full, physical_seq, request_id) -> CapturedInput:
             if workflow.get("round") != born.get("round"):
                 raise _corrupt()
     return CapturedInput(view, workflow, history_head)
+
+
+def _birth_seqs(journal, physical, until_seq) -> tuple[int, ...]:
+    """Input birth seqs at `until_seq`, earliest first, each seq once.
+
+    The first read at a bound still walks every key of the caller's full
+    prefix snapshot — all records, not only inputs — then one scalar lookup
+    per input id. Later reads at that bound, including another input and a
+    later page, reuse the list. This is not a split from the record count:
+    that one walk is O(records at the bound). Each projection still snapshots
+    its own path.
+    """
+    cached = _input_births.get(journal)
+    if cached is not None:
+        found = cached.get(until_seq)
+        if found is not None:
+            return found
+    seqs = []
+    for key in physical:
+        if not (isinstance(key, str) and key.startswith("input:")):
+            continue
+        seq = journal.first_commit_seq(key, until_seq=until_seq)
+        if seq is not None:
+            seqs.append(seq)
+    seqs.sort()
+    unique = []
+    for seq in seqs:
+        if not unique or unique[-1] != seq:
+            unique.append(seq)
+    found = tuple(unique)
+    if cached is None:
+        cached = {}
+        _input_births[journal] = cached
+    cached[until_seq] = found
+    return found
+
+
+def _next_admitted_birth(journal, physical, until_seq, birth_seq):
+    """Smallest input birth strictly after `birth_seq` at this upper bound.
+
+    Admissions that share a seq do not bound each other. None means no later
+    admission was published at or before `until_seq`. Sibling terminal state
+    is not an input to this bound.
+    """
+    seqs = _birth_seqs(journal, physical, until_seq)
+    low = 0
+    high = len(seqs)
+    while low < high:
+        mid = (low + high) // 2
+        if seqs[mid] <= birth_seq:
+            low = mid + 1
+        else:
+            high = mid
+    if low == len(seqs):
+        return None
+    return seqs[low]
 
 
 def _first_terminal(versions, seqs):

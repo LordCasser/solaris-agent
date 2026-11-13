@@ -10,7 +10,7 @@
 ## 当前内容
 
 - [native-runtime](specs/native-runtime/spec.md):唯一实现能力规格,覆盖定义与回调分离、公开导出面与装配期克隆、工具注册与上限、目录身份与冻结请求、单事件循环与同步提交、Journal 提交/发布边界与落盘确认、POSIX 卷锁、关闭顺序、宿主 callable 边界、模型协议与 Chat Completions 连接归属、正文与推理分离、session 绑定与显式恢复、调查候选、工具事实、参数唯一持久、timeline 记录与派生索引、压缩记录、委派载体、同树等待环、错误映射、时间戳(A2)与打包依赖边界。
-- `changes/`:语言层 change 存放位置,当前为空。
+- `changes/`:语言层 change。[journal-read-index](changes/journal-read-index/proposal.md) 记录已解析读索引与 loop 出生序号,不改变共同语义。
 
 `specs/` 描述当前实际状态,每条约束都以 `python/src/solaris_agent/` 中现有模块为落点;实现变化时同步更新对应条款,不保留过时叙述。`changes/` 只记录**只改变 Python 内部结构或依赖、不改变共同语义**的变更;一旦涉及公开字段、恢复、停止或授权语义,先在根 `openspec/changes/` 立项,再在此登记链接实现与失败/恢复验证。
 
