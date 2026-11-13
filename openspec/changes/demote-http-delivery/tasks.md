@@ -226,3 +226,22 @@ sol 排定的 #8 → #4 → #11 → #10，加 #12，全部落地并可验证：
 **sol 认可的部分**:线性化点选择正确且三语一致(先写事实再调宿主);`callId` 来源合格(同快照已提交身份,非猜值);去掉 `requestId` 有替代溯源路径;但去掉 `createdAt` **确有**逐回执墙钟时间的损失,不能声称"完全没有溯源损失"。
 
 **sol 建议的下一步**:`repair-sdk-ownership-boundaries` 的加载/关闭所有权行为验收,并把本次并发 close 反例作为第一条。
+
+### 两路终审的分歧与采信
+
+**grok 判「六笔全部通过」**，并给出 6 个变异验证（全部能把对应断言打红）：
+
+| 变异 | 结果 |
+| --- | --- |
+| `toolSource` 改回命令拼接 | `test_mcp_tools.py:342` 红，实际 `'/opt/secret/bin --token CMD-LEAK-7f31'` |
+| `admitCall` 挪到环检测之前 | `:210` 红，`admitted.length` 为 1 |
+| `callId` 退回 `callRef` | `:135` 红，实际是 UUID |
+| 先按游标截断再投影 | `:152` 红，`corrupt-session`——证明 `callId` 依赖整段快照 |
+| `resumeWait` 把 `cycle` 固定为 null | `:294` 超时，状态停在 `running` |
+| 加回公开 `join` | `test_public_surface.py:78` 红 |
+
+它还确认三语线性化点一致（Python `batch.py:287-289`、TS `batch.ts:751-756`、Rust `batch.rs:604-617` 都是先事实后宿主），并指出两处**既有**差异（非本轮引入）：TS 串行 `unsafe` 到 `flush` 才落盘（Python/Rust 在授权前）；`replaceCycleDecision` 是进程级测试缝，忘了装回会让本进程后续等待不再判环。
+
+**但 grok 漏掉了 sol 的两条**：Rust 并发关闭越过未完成的 child 清理（竞态，静态读不出）、TS 混合批后项分类（需真实探针）。**以 sol 的可复现证据为准**——两条都已转返工任务（R1/R3），R2 是 `5d39dcd` 自身的解除条件缺口。
+
+教训：静态审查 + 变异验证能证明「测试锁住了实现」，但证明不了「实现满足合同」；并发与跨语言分类仍要靠可控探针。
