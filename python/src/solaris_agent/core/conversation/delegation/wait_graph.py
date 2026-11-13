@@ -80,32 +80,60 @@ def _edges(session) -> dict:
         if parent is not None and state.working(parent):
             edges.setdefault(parent["key"], set()).add(record["key"])
     for entry in index.values():
-        _wait_edges(session, index, edges, entry)
+        _wait_edges(session, edges, entry)
     return edges
 
 
-def _wait_edges(session, index, edges, entry) -> None:
-    """The edges of one conversation's admitted observe(wait) suspension."""
+def _wait_edges(session, edges, entry) -> None:
+    """The edges of one admitted observe(wait), or none after a release.
+
+    The wait is one edge set. Only a monotonic release drops every edge:
+    no targets, or any wait-any target that has already left ``working``.
+    A message the caller can read right now does not. That read can be
+    revoked, and omitting the edge would admit the other direction of a
+    cycle that returns when the read is denied.
+    """
     carrier = entry["carrier"]
     if carrier is None or not state.working(entry) or entry["turn_id"] is None:
         return
     call = state.suspended_wait(session, carrier, entry["turn_id"])
     if call is None:
         return
+    targets = _wait_targets(session, entry, call)
+    if _monotonic_release(targets):
+        return
+    for target in targets:
+        edges.setdefault(entry["key"], set()).add(target["key"])
+
+
+def _wait_targets(session, entry, call) -> list:
+    """Resolved targets of one admitted wait, including finished ones."""
     try:
         args = json.loads(call["rawArguments"])
     except ValueError:
         raise ServiceError("corrupt-session", 503) from None
     ids = args.get("conversationIds")
     if ids is None:
-        ids = [carrier.conversation["conversationId"]
-               for carrier in state.children_of(session, entry["turn_id"])]
+        ids = [item.conversation["conversationId"]
+               for item in state.children_of(session, entry["turn_id"])]
+    targets = []
     for identity in ids:
         if not isinstance(identity, str):
             raise ServiceError("corrupt-session", 503)
         target = state.find(session, identity)
-        if target is not None and state.working(target):
-            edges.setdefault(entry["key"], set()).add(target["key"])
+        if target is not None:
+            targets.append(target)
+    return targets
+
+
+def _monotonic_release(targets) -> bool:
+    """A wait-any release that cannot come back.
+
+    No targets, or any target that has already left ``working``. A
+    finished target stays finished, so dropping the whole edge set cannot
+    hide a cycle that returns later.
+    """
+    return not targets or any(not state.working(target) for target in targets)
 
 
 def deadlock_target(session, caller_entry, targets):

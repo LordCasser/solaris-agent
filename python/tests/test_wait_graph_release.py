@@ -1,0 +1,370 @@
+"""Wait-graph release: a monotonic wait-any drops the whole edge set.
+
+A readable message can end the wait now, but that read is revocable and
+must not delete edges. These cases use the admitted observe path and the
+real graph walk.
+"""
+
+import asyncio
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+from uuid import uuid4
+
+from solaris_agent import create_agent_server, define_interactive_channel
+from solaris_agent.core.conversation.delegation import child, state, wait_graph
+
+from .fakes import PRINCIPAL, PROVIDER
+from .test_delegation import (CHILD_MARKER, DELEGATION, PARENT_MARKER, Lane,
+                              RouterProtocol, create_call, text_result,
+                              tool_result)
+
+HIDDEN_SOURCE = "source:hidden"
+_ROLE_A_ONE = re.compile(r"role=a (\S+)")
+_ROLE_A_TWO = re.compile(r"role=a (\S+) (\S+)")
+
+
+def _created_ids(request):
+    """Child ids from the caller's committed create receipts, in order."""
+    found = []
+    for message in request["payload"]["messages"]:
+        if message.get("role") != "tool":
+            continue
+        match = re.search(r'"conversationId": "([0-9a-f-]{36})"',
+                          message.get("content", ""))
+        if match is not None:
+            found.append(match.group(1))
+    return found
+
+
+def _now(result):
+    async def generate():
+        yield dict(result)
+    return generate()
+
+
+def _later(hold, build):
+    """Yield one result after `hold`; `build` runs only once the hold opens."""
+    async def generate():
+        await hold.wait()
+        yield dict(build())
+    return generate()
+
+
+def _end(answer):
+    return tool_result(("end", json.dumps({"answer": answer})))
+
+
+def _observe(conversation_id):
+    return tool_result(("conversation_observe", json.dumps(
+        {"conversationIds": [conversation_id], "wait": True})))
+
+
+class _Script:
+    """One protocol lane whose stream is supplied by the test."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def stream(self, request):
+        return self._stream(request)
+
+
+def _blob(request):
+    return "\n".join(message.get("content", "")
+                     for message in request["payload"]["messages"])
+
+
+def _answered(request):
+    return any(message.get("role") == "tool"
+               for message in request["payload"]["messages"])
+
+
+class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._temp = tempfile.TemporaryDirectory(prefix="solaris-wait-graph-")
+        self.data_dir = Path(self._temp.name)
+        self.server = None
+
+    async def asyncTearDown(self):
+        if self.server is not None:
+            await self.server.close()
+        self._temp.cleanup()
+
+    def _create(self, protocol, authorize=None):
+        channel = define_interactive_channel(
+            name="chat", version="1", model="prov/text",
+            instructions=PARENT_MARKER, delegation=DELEGATION)
+        self.server = create_agent_server(
+            data_dir=self.data_dir, channels=[channel], providers=[PROVIDER],
+            authorize=authorize or (lambda _access: True),
+            resolve_credential=lambda _principal, _ref: "secret",
+            protocol=protocol)
+        return self.server.create_session(
+            channel="chat", session_id=str(uuid4()), principal=PRINCIPAL)
+
+    def _records(self, session, prefix):
+        path = self.data_dir / "chat" / (session.session_id + ".jsonl")
+        latest = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            for change in json.loads(line)["changes"]:
+                if change["id"].startswith(prefix):
+                    latest[change["id"]] = change["value"]
+        return latest
+
+    def _child(self, session, key):
+        for carrier in session._children.values():
+            if carrier.conversation.get("delegationKey") == key:
+                return carrier
+        self.fail(f"missing child {key}")
+
+    def _named_graph(self, session):
+        """Explicit wait edges among A/B/C, labeled by delegation key.
+
+        Parent join edges stay in the real graph and are not part of this
+        projection: the stale edge under test is the admitted observe edge.
+        """
+        labels = {carrier.key: carrier.conversation["delegationKey"].upper()
+                  for carrier in session._children.values()
+                  if carrier.conversation.get("delegationKey") in ("a", "b", "c")}
+        graph = {}
+        for source, targets in wait_graph._edges(session).items():
+            label = labels.get(source)
+            if label is None:
+                continue
+            named = sorted(labels[item] for item in targets if item in labels)
+            if named:
+                graph[label] = named
+        return graph
+
+    def _observe_on(self, session, conversation_id):
+        for call in self._records(session, "call:").values():
+            if call.get("name") != "conversation_observe":
+                continue
+            if conversation_id in str(call.get("rawArguments", "")):
+                return call
+        return None
+
+    async def _until(self, predicate, timeout=3):
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not predicate():
+            if asyncio.get_running_loop().time() > deadline:
+                self.fail("condition not reached")
+            await asyncio.sleep(0.01)
+
+    async def _finish(self, session, submission, *holds):
+        for hold in holds:
+            hold.set()
+        try:
+            await asyncio.wait_for(submission.wait(), 3)
+        except TimeoutError:
+            await session.cancel()
+            await asyncio.wait_for(submission.wait(), 3)
+
+    async def test_finished_wait_any_target_drops_the_stale_edge(self):
+        """C's terminal drops A's whole wait, even before A writes the receipt."""
+        hold_b = asyncio.Event()
+        hold_c = asyncio.Event()
+        hold_main = asyncio.Event()
+
+        def create_a(request):
+            first, second = _created_ids(request)
+            return tool_result(("conversation_create", json.dumps({
+                "key": "a", "target": "probe",
+                "material": f"role=a {first} {second}"})))
+
+        parent = Lane([
+            create_call("b", material="role=b"),
+            create_call("c", material="role=c"),
+            create_a,
+            (hold_main, text_result("done"))])
+
+        def children(request):
+            blob = _blob(request)
+            if "role=b" in blob:
+                return _later(hold_b, lambda: _end("b"))
+            if "role=c" in blob:
+                return _later(hold_c, lambda: _end("c"))
+            match = _ROLE_A_TWO.search(blob)
+            self.assertIsNotNone(match)
+            if _answered(request):
+                return _now(_end("a"))
+            return _now(tool_result(("conversation_observe", json.dumps({
+                "conversationIds": [match.group(1), match.group(2)],
+                "wait": True}))))
+
+        session = self._create(RouterProtocol(
+            {PARENT_MARKER: parent, CHILD_MARKER: _Script(children)}))
+        submission = await session.submit(request_id="r1", content="go")
+        try:
+            await self._until(lambda: any(
+                call.get("name") == "conversation_observe"
+                and call.get("status") == "running"
+                and isinstance(call.get("prepared"), dict)
+                and call["prepared"].get("wait") is True
+                for call in self._records(session, "call:").values()))
+            waiter = self._child(session, "a")
+            sibling = self._child(session, "b")
+            finished = self._child(session, "c")
+            # C's terminal commits before A's waiter is scheduled to receipt
+            # the wait. The probe is synchronous, so the running call is the
+            # admission the stale edge used to survive.
+            child.close(session, finished, "completed",
+                        candidate={"answer": "c"})
+            admitted = self._observe_on(session, sibling.conversation[
+                "conversationId"])
+            self.assertEqual(finished.conversation["status"], "completed")
+            self.assertEqual(admitted["status"], "running")
+            graph = self._named_graph(session)
+            caller = state.find(session, sibling.conversation["conversationId"])
+            target = state.find(session, waiter.conversation["conversationId"])
+            rejected = wait_graph.deadlock_target(session, caller, [target])
+            rejected_label = None
+            if rejected is not None:
+                rejected_label = ("A" if rejected["key"] == waiter.key
+                                  else rejected["conversationId"])
+            self.assertTrue(
+                graph == {} and rejected is None,
+                f"graph == {json.dumps(graph)} "
+                f"rejectedTarget = {rejected_label!r}")
+        finally:
+            await self._finish(session, submission, hold_b, hold_c, hold_main)
+
+    async def _admit_sibling_wait(self, authorize=None):
+        """A has admitted a wait on B; B has not answered yet."""
+        hold_b = asyncio.Event()
+        hold_after = asyncio.Event()
+        hold_main = asyncio.Event()
+        ids = {}
+
+        def create_a(request):
+            return tool_result(("conversation_create", json.dumps({
+                "key": "a", "target": "probe",
+                "material": "role=a " + _created_ids(request)[-1]})))
+
+        parent = Lane([
+            create_call("b", material="role=b"),
+            create_a,
+            (hold_main, text_result("done"))])
+
+        def children(request):
+            blob = _blob(request)
+            answered = _answered(request)
+            if "role=b" in blob:
+                if not answered:
+                    return _later(hold_b, lambda: _observe(ids["a"]))
+                return _later(hold_after, lambda: _end("b"))
+            match = _ROLE_A_ONE.search(blob)
+            self.assertIsNotNone(match)
+            if answered:
+                return _later(hold_after, lambda: _end("a"))
+            return _now(_observe(match.group(1)))
+
+        session = self._create(RouterProtocol(
+            {PARENT_MARKER: parent, CHILD_MARKER: _Script(children)}),
+            authorize=authorize)
+        submission = await session.submit(request_id="r1", content="go")
+        await self._until(lambda: any(
+            call.get("name") == "conversation_observe"
+            and call.get("status") == "running"
+            for call in self._records(session, "call:").values()))
+        ids["a"] = self._child(session, "a").conversation["conversationId"]
+        return session, submission, hold_b, hold_after, hold_main, ids
+
+    def _commit_hidden(self, session, target):
+        message_id = str(uuid4())
+        pending = {
+            "messageId": message_id,
+            "senderConversationId": session.conversation["conversationId"],
+            "targetKey": target.key,
+            "targetTurn": target.turn_id,
+            "content": "not readable yet",
+            "delivery": "pending",
+            "sources": [HIDDEN_SOURCE]}
+        batch = [{"id": "inbox:" + message_id, "value": pending}]
+        session._append(batch)
+        session._apply_batch(batch)
+
+    async def test_revocable_read_keeps_the_edge(self):
+        """A read allowed only during the walk must not drop the cycle edge."""
+        allow_hidden = False
+
+        def authorize(access):
+            sources = access.get("sources") or []
+            if access.get("action") == "read" and HIDDEN_SOURCE in sources:
+                return allow_hidden
+            return True
+
+        session, submission, hold_b, hold_after, hold_main, ids = \
+            await self._admit_sibling_wait(authorize)
+        try:
+            waiting = self._child(session, "a")
+            sibling = self._child(session, "b")
+            b_id = sibling.conversation["conversationId"]
+            self._commit_hidden(session, waiting)
+            wait_graph.notify(session)
+            await self._until(lambda: (
+                len(session._waiters) >= 1
+                and self._observe_on(session, b_id)["status"] == "running"))
+            real = wait_graph.deadlock_target
+
+            def probing(current, caller, targets):
+                nonlocal allow_hidden
+                allow_hidden = True
+                try:
+                    return real(current, caller, targets)
+                finally:
+                    allow_hidden = False
+
+            with mock.patch.object(wait_graph, "deadlock_target", probing):
+                hold_b.set()
+                await self._until(lambda: (
+                    (call := self._observe_on(session, ids["a"])) is not None
+                    and call["status"] in ("failed", "running")))
+            blocked = self._observe_on(session, ids["a"])
+            kept = self._observe_on(session, b_id)
+            running = [call for call in self._records(session, "call:").values()
+                       if call.get("name") == "conversation_observe"
+                       and call.get("status") == "running"]
+            self.assertEqual(blocked["status"], "failed")
+            self.assertEqual(blocked["error"]["code"], "wait-deadlock")
+            self.assertEqual(blocked["error"]["details"], {
+                "constraint": "wait-cycle",
+                "conversationId": self._child(session, "b").conversation[
+                    "conversationId"],
+                "targetConversationId": ids["a"]})
+            self.assertEqual(kept["status"], "running")
+            self.assertEqual(len(running), 1)
+            self.assertNotEqual(len(session._waiters), 2)
+        finally:
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
+
+    async def test_unreleased_sibling_cycle_is_wait_deadlock(self):
+        """Neither release holds: B waiting on A is still the same deadlock."""
+        session, submission, hold_b, hold_after, hold_main, ids = \
+            await self._admit_sibling_wait()
+        try:
+            self.assertEqual(session._inbox, {})
+            hold_b.set()
+            await self._until(lambda: (
+                (call := self._observe_on(session, ids["a"])) is not None
+                and call["status"] == "failed"))
+            sibling = self._child(session, "b")
+            blocked = self._observe_on(session, ids["a"])
+            self.assertEqual(blocked["status"], "failed")
+            self.assertEqual(blocked["error"]["code"], "wait-deadlock")
+            self.assertEqual(blocked["error"]["details"], {
+                "constraint": "wait-cycle",
+                "conversationId": sibling.conversation["conversationId"],
+                "targetConversationId": ids["a"]})
+            running = [call for call in self._records(session, "call:").values()
+                       if call.get("name") == "conversation_observe"
+                       and call.get("status") == "running"]
+            self.assertEqual(len(running), 1)
+        finally:
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
