@@ -230,36 +230,56 @@ enum Admitted {
     Stopped,
 }
 
-/// 同一 session 的阻塞等待接纳锁。状态锁会在临界区内被结算和提交再取用。
+/// 一个活 Session 的阻塞等待接纳锁。状态锁会在临界区内被结算和提交再取用。
+///
+/// `alive` 指向占有该槽位地址的那个 Session。清理只问这只弱引用还能不能升级。
 struct AdmissionGate {
     alive: Weak<Session>,
     gate: Arc<Mutex<()>>,
 }
 
-static ADMISSION: LazyLock<Mutex<HashMap<String, AdmissionGate>>> =
+static ADMISSION: LazyLock<Mutex<HashMap<usize, AdmissionGate>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 持有本 session 的阻塞接纳锁跑完 `body`。`body` 不能 await,否则另一路接纳会插进来。
+/// 持有这个活 Session 的阻塞接纳锁跑完 `body`。`body` 不能 await,否则另一路接纳会插进来。
 fn with_wait_admission<T>(session: &Session, body: impl FnOnce() -> Result<T>) -> Result<T> {
     let gate = admission_gate(session);
     let _held = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     body()
 }
 
-/// 按 session 取出接纳锁;已关闭的 session 顺手丢掉自己的槽位。
+/// 取出这个活 Session 的接纳锁。
+///
+/// 不变量:槽位键是 Session 对象地址,不是 session id。注册表锁内,每个槽位的
+/// 弱引用都能升级到占据该地址的那个 Session;升不起来的槽位会被删掉。同一地址
+/// 上若还留着上一任的槽位,先把弱引用改到当前 Session,再清理。因此清理不会摘掉
+/// 活 Session 正在用的锁,一个活 Session 任意时刻只有一把;不同 Session 各用
+/// 各的,不会收成全局一把。
 fn admission_gate(session: &Session) -> Arc<Mutex<()>> {
+    let alive = session.lock().session.clone();
+    debug_assert!(
+        alive
+            .upgrade()
+            .is_some_and(|live| std::ptr::eq(live.as_ref(), session)),
+        "blocking admission requires Session::attach"
+    );
     let mut gates = ADMISSION
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let id = session.session_id();
-    gates.retain(|key, slot| key == id || slot.alive.strong_count() > 0);
-    if let Some(slot) = gates.get(id) {
-        return Arc::clone(&slot.gate);
+    let key = std::ptr::from_ref(session) as usize;
+    if let Some(slot) = gates.get_mut(&key) {
+        // 地址被重新占用时,旧弱引用还指着已释放的上一任。先改到当前 Session,
+        // 下面的清理才不会把这把仍要交出的锁当成死槽删掉。
+        slot.alive = alive.clone();
     }
-    let alive = session.lock().session.clone();
+    let bound = gates.get(&key).map(|slot| Arc::clone(&slot.gate));
+    gates.retain(|_, slot| slot.alive.upgrade().is_some());
+    if let Some(gate) = bound {
+        return gate;
+    }
     let gate = Arc::new(Mutex::new(()));
     gates.insert(
-        id.to_owned(),
+        key,
         AdmissionGate {
             alive,
             gate: Arc::clone(&gate),
@@ -287,7 +307,7 @@ fn admit_blocking(
         // 先写下已经能返回的等待的结束事实,再构图。省略边之后异步补回执会让
         // 目标状态写回 working 时把边复活。
         settle_ready_waits(session, qualification)?;
-        if let Some(cycle) = wait_graph::deadlock_target(session, caller, entries) {
+        if let Some(cycle) = wait_graph::deadlock_target(session, caller, entries)? {
             return Err(Error::new("wait-deadlock", 400).with_details(json!({
                 "constraint": "wait-cycle",
                 "conversationId": caller.conversation_id,
@@ -444,14 +464,20 @@ fn can_finish(session: &Session, entry: &Entry) -> Result<bool> {
 
 /// 原 observe 调用此刻的执行权。名字和参数就是这次调用自己的,不另造一份。
 ///
-/// 与首次派发同一形状:`execute`、工具名、模型原始参数、空 sources。拒绝是
-/// `forbidden`,无法确认是 `authorization-unavailable`;两种都不算允许。
+/// 与首次派发同一形状:`execute`、工具名、模型原始参数、空 sources。历史里的
+/// `arguments` 超限时只剩 `argumentsRef` 标记，问授权之前先还原；读不回是
+/// `corrupt-session`，不把标记交给回调。拒绝是 `forbidden`，无法确认是
+/// `authorization-unavailable`；两种都不算允许。
 fn current_execute(session: &Session, call: &Value) -> Result<()> {
     let name = call["name"].as_str().unwrap_or_default();
+    let arguments = crate::core::tool::evidence::restore_arguments(
+        &session.artifacts_dir(),
+        call["arguments"].as_str().unwrap_or_default(),
+    )?;
     crate::core::tool::dispatch::authorize(
         session,
         "execute",
-        json!({"name": name, "arguments": call["arguments"]}),
+        json!({"name": name, "arguments": arguments}),
         &[],
     )
 }

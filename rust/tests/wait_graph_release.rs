@@ -16,6 +16,9 @@
 //! ⑥ 代结算已满足的等待时,按该 observe 的原调用重问当前 `execute`。
 //!    拒绝或无法确认都留边:A 保持 running,没有成功回执,B 仍是
 //!    `wait-deadlock`,且这次复核回调确实发生。允许才提交 A 并接纳 B。
+//! ⑦ 同 id 的新 Session 复用接纳槽位后仍然互斥。旧 Session 建槽后被释放,
+//!    新 Session 沿用同一 id;它的第一路接纳停在临界区里时,另一个 id 的接纳
+//!    会做清理。两路不能同时进入临界区。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -81,10 +84,32 @@ fn create_call(key: &str, material: &str) -> Value {
 }
 
 fn observe_call(ids: &[String]) -> Value {
-    tool_result(&[(
-        "conversation_observe",
-        &json!({"conversationIds": ids, "wait": true}).to_string(),
-    )])
+    observe_result(ids, false)
+}
+
+/// 70KiB 前导空白让序列化后的原文超过 64KiB 内联上限，持久化只留 argumentsRef 标记。
+fn observe_arguments(ids: &[String], oversized: bool) -> String {
+    let body = json!({"conversationIds": ids, "wait": true}).to_string();
+    if oversized {
+        format!("{}{body}", " ".repeat(70 * 1024))
+    } else {
+        body
+    }
+}
+
+fn observe_result(ids: &[String], oversized: bool) -> Value {
+    tool_result(&[("conversation_observe", &observe_arguments(ids, oversized))])
+}
+
+fn is_arguments_marker(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .is_some_and(|fields| {
+            fields.len() == 2
+                && fields.get("argumentsRef").and_then(Value::as_str).is_some()
+                && fields.contains_key("bytes")
+        })
 }
 
 fn end_call() -> Value {
@@ -234,9 +259,18 @@ struct Children {
     b_observe: Arc<Latch>,
     b_after: Arc<Latch>,
     c_release: Arc<Latch>,
+    oversized: bool,
+    /// 实际发给模型的 observe 原文，按回答顺序。超限用例用它核对授权看到的字符串。
+    sent: Mutex<Vec<String>>,
 }
 
 impl Children {
+    fn observe(&self, ids: &[String]) -> Value {
+        let arguments = observe_arguments(ids, self.oversized);
+        self.sent.lock().unwrap().push(arguments.clone());
+        tool_result(&[("conversation_observe", &arguments)])
+    }
+
     async fn answer(&self, request: &Value) -> Value {
         let material = first_user(request);
         let answered = has_tool(request);
@@ -252,7 +286,7 @@ impl Children {
             self.b_observe.wait().await;
             let id = self.a_id.lock().unwrap().clone();
             assert!(!id.is_empty(), "A's id must be published before B observes");
-            return observe_call(&[id]);
+            return self.observe(&[id]);
         }
         if answered {
             return end_call();
@@ -262,7 +296,7 @@ impl Children {
             !ids.is_empty(),
             "A must be told who to wait for: {material}"
         );
-        observe_call(&ids)
+        self.observe(&ids)
     }
 }
 
@@ -409,6 +443,18 @@ fn observe_on<'a>(calls: &'a [Value], target_id: &str) -> Option<&'a Value> {
             && call["rawArguments"]
                 .as_str()
                 .is_some_and(|raw| raw.contains(target_id))
+    })
+}
+
+/// 超限原文持久化后不再含目标 id，只能按该 child 自己的 turn 对上那次 observe。
+fn observe_by_child<'a>(facts: &'a Facts, key: &str) -> Option<&'a Value> {
+    let record = facts
+        .children
+        .iter()
+        .find(|child| child["delegationKey"] == key)?;
+    let turn = record["turnId"].as_str()?;
+    facts.calls.iter().find(|call| {
+        call["name"] == "conversation_observe" && call["turnId"].as_str() == Some(turn)
     })
 }
 
@@ -621,11 +667,22 @@ fn harness(parent: Vec<Item>, children: Arc<Children>) -> Arc<Harness> {
 }
 
 fn children_of(b_observe: Arc<Latch>, b_after: Arc<Latch>, c_release: Arc<Latch>) -> Arc<Children> {
+    children_configured(b_observe, b_after, c_release, false)
+}
+
+fn children_configured(
+    b_observe: Arc<Latch>,
+    b_after: Arc<Latch>,
+    c_release: Arc<Latch>,
+    oversized: bool,
+) -> Arc<Children> {
     Arc::new(Children {
         a_id: Mutex::new(String::new()),
         b_observe,
         b_after,
         c_release,
+        oversized,
+        sent: Mutex::new(Vec::new()),
     })
 }
 
@@ -1213,17 +1270,26 @@ struct Recheck {
 ///
 /// `matched` 只数武装之后、参数与 A 已接纳原文一致的 `execute`。原文派发那次
 /// 授权发生在武装之前,不算这次复核。
-async fn recheck_settlement(decision: Decision) -> Recheck {
+async fn recheck_settlement(decision: Decision, oversized: bool) -> Recheck {
     let directory = TempDir::new();
     let parent_send = Arc::new(Latch::default());
     let b_observe = Arc::new(Latch::default());
     let b_after = Arc::new(Latch::default());
     let c_release = Arc::new(Latch::default());
-    let children = children_of(
+    let children = children_configured(
         Arc::clone(&b_observe),
         Arc::clone(&b_after),
         Arc::clone(&c_release),
+        oversized,
     );
+    let locate = move |facts: &Facts, waiter: &str, target_id: &str| -> Option<Value> {
+        let call = if oversized {
+            observe_by_child(facts, waiter)
+        } else {
+            observe_on(&facts.calls, target_id)
+        }?;
+        Some(call.clone())
+    };
     let parent = harness(
         vec![
             plain(create_call("b", "role=b")),
@@ -1286,13 +1352,19 @@ async fn recheck_settlement(decision: Decision) -> Recheck {
         directory.path(),
         &run.session_id,
         |facts| {
-            let children = &facts.children;
-            children.iter().any(|child| child["delegationKey"] == "a")
-                && observe_on(
-                    &facts.calls,
-                    child(children, "b")["conversationId"].as_str().unwrap(),
-                )
-                .is_some_and(|call| call["status"] == "running")
+            let Some(b_id) = facts
+                .children
+                .iter()
+                .find(|child| child["delegationKey"] == "b")
+                .and_then(|child| child["conversationId"].as_str())
+            else {
+                return false;
+            };
+            facts
+                .children
+                .iter()
+                .any(|child| child["delegationKey"] == "a")
+                && locate(facts, "a", b_id).is_some_and(|call| call["status"] == "running")
         },
     )
     .await;
@@ -1301,11 +1373,23 @@ async fn recheck_settlement(decision: Decision) -> Recheck {
         .as_str()
         .unwrap()
         .to_owned();
-    let raw = observe_on(&admitted.calls, &b_id).expect("A's admitted observe")["rawArguments"]
+    let raw = locate(&admitted, "a", &b_id).expect("A's admitted observe")["rawArguments"]
         .as_str()
         .expect("A's raw arguments")
         .to_owned();
-    *expected.lock().unwrap() = raw;
+    if oversized {
+        assert!(
+            is_arguments_marker(&raw),
+            "oversized rawArguments must be stored as a marker, got {raw}"
+        );
+        let sent = children.sent.lock().unwrap().clone();
+        *expected.lock().unwrap() = sent
+            .first()
+            .expect("A must have sent the original observe text")
+            .clone();
+    } else {
+        *expected.lock().unwrap() = raw;
+    }
     publish_a(&children, &admitted);
     parent_send.open();
     let start_freeze = std::time::Instant::now();
@@ -1325,7 +1409,7 @@ async fn recheck_settlement(decision: Decision) -> Recheck {
         &run.session_id,
         |facts| {
             child(&facts.children, "c")["status"] == "completed"
-                && observe_on(&facts.calls, &b_id).is_some_and(|call| call["status"] == "running")
+                && locate(facts, "a", &b_id).is_some_and(|call| call["status"] == "running")
         },
     )
     .await;
@@ -1338,12 +1422,15 @@ async fn recheck_settlement(decision: Decision) -> Recheck {
         |facts| {
             let a_id = child(&facts.children, "a")["conversationId"]
                 .as_str()
-                .unwrap();
+                .unwrap_or_default()
+                .to_owned();
             let a_done =
-                observe_on(&facts.calls, &b_id).is_some_and(|call| call["status"] == "succeeded");
-            let b_rejected =
-                observe_on(&facts.calls, a_id).is_some_and(|call| call["status"] == "failed");
-            observe_on(&facts.calls, a_id).is_some() && (a_done || b_rejected)
+                locate(facts, "a", &b_id).is_some_and(|call| call["status"] == "succeeded");
+            let b_call = locate(facts, "b", &a_id);
+            let b_rejected = b_call
+                .as_ref()
+                .is_some_and(|call| call["status"] == "failed");
+            b_call.is_some() && (a_done || b_rejected)
         },
     )
     .await;
@@ -1353,8 +1440,8 @@ async fn recheck_settlement(decision: Decision) -> Recheck {
         .as_str()
         .unwrap()
         .to_owned();
-    let a_call = observe_on(&current.calls, &b_id).expect("A's wait").clone();
-    let b_call = observe_on(&current.calls, &a_id).expect("B's wait").clone();
+    let a_call = locate(&current, "a", &b_id).expect("A's wait");
+    let b_call = locate(&current, "b", &a_id).expect("B's wait");
     let a_ref = a_call["callRef"].as_str().unwrap_or_default().to_owned();
     let seen = Recheck {
         matched: matched.load(Ordering::SeqCst),
@@ -1444,17 +1531,179 @@ fn assert_edge_settled(seen: &Recheck) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn denied_execute_keeps_the_satisfied_wait_edge() {
-    assert_edge_kept(&recheck_settlement(Decision::Deny).await);
+    assert_edge_kept(&recheck_settlement(Decision::Deny, false).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_execute_keeps_the_satisfied_wait_edge() {
-    assert_edge_kept(&recheck_settlement(Decision::Unknown).await);
+    assert_edge_kept(&recheck_settlement(Decision::Unknown, false).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn allowed_execute_settles_the_satisfied_wait() {
-    assert_edge_settled(&recheck_settlement(Decision::Allow).await);
+    assert_edge_settled(&recheck_settlement(Decision::Allow, false).await);
+}
+
+/// 超限原文只留下 argumentsRef。代结算重问 execute 时，授权看到的仍是模型原文。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_execute_recheck_authorizes_the_original_text() {
+    let seen = recheck_settlement(Decision::Allow, true).await;
+    let raw = seen.a_call["rawArguments"]
+        .as_str()
+        .expect("persisted raw arguments");
+    assert!(
+        is_arguments_marker(raw),
+        "the call record must keep the marker, not the restored text: {raw}"
+    );
+    assert_edge_settled(&seen);
+    let original = seen
+        .hits
+        .iter()
+        .find(|hit| {
+            hit["tool"]["arguments"].as_str().is_some_and(|arguments| {
+                arguments.len() > 64 * 1024 && !is_arguments_marker(arguments)
+            })
+        })
+        .expect("recheck must receive the original text, not the marker");
+    assert!(
+        original["tool"]["arguments"]
+            .as_str()
+            .unwrap()
+            .trim_start()
+            .starts_with('{'),
+        "authorization saw a marker or a non-argument: {original}"
+    );
+}
+
+/// A 的已接纳等待指向 B，B 再等 A。原文超限时图仍须看见这条边。
+async fn oversized_mutual(delete_artifact: bool) -> (Value, Value, Value) {
+    let directory = TempDir::new();
+    let b_observe = Arc::new(Latch::default());
+    let b_after = Arc::new(Latch::default());
+    let children = children_configured(
+        Arc::clone(&b_observe),
+        Arc::clone(&b_after),
+        Arc::new(Latch::default()),
+        true,
+    );
+    let parent = harness(
+        vec![
+            plain(create_call("b", "role=b")),
+            dynamic(|request| {
+                let ids = created_ids(request);
+                create_call("a", &format!("role=a {}", ids[0]))
+            }),
+            plain(text_result("done")),
+        ],
+        Arc::clone(&children),
+    );
+    let run = start(directory.path(), parent, allow_all()).await;
+    until(
+        "A admits a wait on B",
+        directory.path(),
+        &run.session_id,
+        |facts| {
+            facts
+                .children
+                .iter()
+                .any(|child| child["delegationKey"] == "b")
+                && observe_by_child(facts, "a").is_some_and(|call| call["status"] == "running")
+        },
+    )
+    .await;
+    let admitted = facts(directory.path(), &run.session_id);
+    let raw = observe_by_child(&admitted, "a").expect("A's admitted observe")["rawArguments"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        is_arguments_marker(&raw),
+        "A's rawArguments must be a marker before B is admitted: {raw}"
+    );
+    if delete_artifact {
+        let artifacts = directory
+            .path()
+            .join("chat")
+            .join(format!("{}.artifacts", run.session_id));
+        let removed = std::fs::read_dir(&artifacts)
+            .unwrap_or_else(|_| panic!("missing artifact dir {artifacts:?}"))
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .inspect(|path| std::fs::remove_file(path).unwrap())
+            .count();
+        assert!(
+            removed > 0,
+            "no arguments artifact to delete in {artifacts:?}"
+        );
+    }
+    publish_a(&children, &admitted);
+    b_observe.open();
+    until(
+        if delete_artifact {
+            "missing arguments artifact fails the session instead of admitting B"
+        } else {
+            "B's observe of A is rejected"
+        },
+        directory.path(),
+        &run.session_id,
+        |facts| {
+            let b = child(&facts.children, "b");
+            if delete_artifact {
+                if b["status"] == "failed" && b["code"] == "corrupt-session" {
+                    return true;
+                }
+                if observe_by_child(facts, "b").is_some_and(|call| call["status"] == "running") {
+                    panic!(
+                        "B was admitted from the marker instead of failing corrupt-session: {facts:?}"
+                    );
+                }
+                return false;
+            }
+            observe_by_child(facts, "b").is_some_and(|call| call["status"] == "failed")
+        },
+    )
+    .await;
+    let current = facts(directory.path(), &run.session_id);
+    let a_child = child(&current.children, "a").clone();
+    let b_child = child(&current.children, "b").clone();
+    let b_wait = observe_by_child(&current, "b")
+        .cloned()
+        .unwrap_or(Value::Null);
+    b_after.open();
+    if !delete_artifact {
+        finish(run, &b_after).await;
+    } else {
+        let _ = tokio::time::timeout(Duration::from_secs(10), run.submission.wait()).await;
+        run.server.close().await;
+    }
+    (a_child, b_child, b_wait)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_mutual_wait_is_still_a_deadlock() {
+    let (a_child, b_child, b_wait) = oversized_mutual(false).await;
+    assert_eq!(b_wait["error"]["code"], "wait-deadlock", "B={b_wait}");
+    assert_eq!(
+        b_wait["error"]["details"],
+        cycle_details(
+            b_child["conversationId"].as_str().unwrap(),
+            a_child["conversationId"].as_str().unwrap(),
+        )
+    );
+    assert_eq!(a_child["status"], "working");
+    assert_eq!(b_child["status"], "working");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_arguments_artifact_is_corrupt_session() {
+    let (a_child, b_child, b_wait) = oversized_mutual(true).await;
+    assert_eq!(b_child["status"], "failed", "B child={b_child}");
+    assert_eq!(b_child["code"], "corrupt-session");
+    assert_ne!(
+        b_wait["status"], "running",
+        "a missing artifact must not admit B from the marker: {b_wait}"
+    );
+    assert_ne!(a_child["code"], "corrupt-session");
 }
 
 /// 双方都在对方提交前走到 `open_running`（判环已经结束、running 尚未落盘）。
@@ -1694,6 +1943,356 @@ async fn concurrent_mutual_waits_admit_at_most_one() {
     );
     assert_eq!(
         completed.expect("submission did not finish"),
+        json!({"status": "completed", "output": "done"})
+    );
+}
+
+/// 父级创建一名保持 working 的 child,再对它阻塞观察,从而走进接纳锁。
+struct OneWait {
+    hold: Arc<Latch>,
+}
+
+impl OneWait {
+    async fn answer(&self, request: &Value) -> Value {
+        let material = first_user(request);
+        assert!(
+            material.starts_with("role=hold"),
+            "unexpected child material: {material}"
+        );
+        self.hold.wait().await;
+        end_call()
+    }
+}
+
+struct OneHarness {
+    parent: Arc<Lane>,
+    child: Arc<OneWait>,
+}
+
+#[async_trait]
+impl Protocol for OneHarness {
+    async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+        let marker = request["payload"]["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        if marker.contains(PARENT_MARKER) {
+            let parent = Arc::clone(&self.parent);
+            return Ok(Box::pin(futures_util::stream::once(async move {
+                let (gate, result) = parent.next(&request);
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+                Ok(result)
+            })));
+        }
+        if marker.contains(CHILD_MARKER) {
+            let child = Arc::clone(&self.child);
+            return Ok(Box::pin(futures_util::stream::once(async move {
+                Ok(child.answer(&request).await)
+            })));
+        }
+        Err(Error::new("unknown-lane", 500))
+    }
+}
+
+fn one_wait(hold: Arc<Latch>) -> Arc<OneHarness> {
+    Arc::new(OneHarness {
+        parent: Lane::new(vec![
+            plain(create_call("t", "role=hold")),
+            dynamic(|request| observe_call(&created_ids(request))),
+            plain(text_result("done")),
+        ]),
+        child: Arc::new(OneWait { hold }),
+    })
+}
+
+async fn open_run(data_dir: &Path, session_id: &str, protocol: Arc<dyn Protocol>) -> SessionRun {
+    let server = assemble(data_dir, protocol, allow_all());
+    let session = server
+        .create_session("chat", session_id, principal(), None)
+        .await
+        .unwrap();
+    let submission = session.submit("r1", "go").unwrap();
+    drop(session);
+    SessionRun {
+        server,
+        submission,
+        session_id: session_id.to_owned(),
+    }
+}
+
+fn observe_running(facts: &Facts) -> bool {
+    facts
+        .calls
+        .iter()
+        .any(|call| call["name"] == "conversation_observe" && call["status"] == "running")
+}
+
+/// 两名观察者分别等两个不会回等的兄弟,所以两路都应该能被接纳。
+struct PairWait {
+    first: Arc<Latch>,
+    second: Arc<Latch>,
+    hold: Arc<Latch>,
+    issued: Arc<AtomicBool>,
+}
+
+impl PairWait {
+    async fn answer(&self, request: &Value) -> Value {
+        let material = first_user(request);
+        if has_tool(request) {
+            return end_call();
+        }
+        if material.starts_with("role=hold") {
+            self.hold.wait().await;
+            return end_call();
+        }
+        if material.starts_with("role=first") {
+            self.first.wait().await;
+            return observe_call(&ids_after(material, "role=first"));
+        }
+        if material.starts_with("role=second") {
+            self.second.wait().await;
+            self.issued.store(true, Ordering::SeqCst);
+            return observe_call(&ids_after(material, "role=second"));
+        }
+        panic!("unexpected child material: {material}");
+    }
+}
+
+struct PairHarness {
+    parent: Arc<Lane>,
+    pair: Arc<PairWait>,
+}
+
+#[async_trait]
+impl Protocol for PairHarness {
+    async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+        let marker = request["payload"]["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        if marker.contains(PARENT_MARKER) {
+            let parent = Arc::clone(&self.parent);
+            return Ok(Box::pin(futures_util::stream::once(async move {
+                let (gate, result) = parent.next(&request);
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+                Ok(result)
+            })));
+        }
+        if marker.contains(CHILD_MARKER) {
+            let pair = Arc::clone(&self.pair);
+            return Ok(Box::pin(futures_util::stream::once(async move {
+                Ok(pair.answer(&request).await)
+            })));
+        }
+        Err(Error::new("unknown-lane", 500))
+    }
+}
+
+struct ReleaseAdmission {
+    arrival: Arc<Arrival>,
+    latches: Vec<Arc<Latch>>,
+    session_id: String,
+}
+
+impl Drop for ReleaseAdmission {
+    fn drop(&mut self) {
+        self.arrival.release();
+        for latch in &self.latches {
+            latch.open();
+        }
+        Session::arm_open_running_gate(&self.session_id, None);
+    }
+}
+
+/// S1(id=X) 建槽后释放;S2 复用 X,并在持锁期间让 Y 触发清理。
+///
+/// 改动前:S2 复用槽位却不更新弱引用,Y 的清理把这只死弱引用删掉,S2 的第二路
+/// 另建一把锁,两路同时进入 `open_running`。改动后同一活 Session 只有一把锁,
+/// 第二路要等第一路离开临界区。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reused_session_id_keeps_one_admission_gate() {
+    let session_id = Uuid::new_v4().to_string();
+    let planted = TempDir::new();
+    let plant_hold = Arc::new(Latch::default());
+    let planted_run = open_run(
+        planted.path(),
+        &session_id,
+        one_wait(Arc::clone(&plant_hold)),
+    )
+    .await;
+    until(
+        "S1 admits a blocking observe and plants the slot",
+        planted.path(),
+        &session_id,
+        observe_running,
+    )
+    .await;
+    plant_hold.open();
+    let planted_done =
+        tokio::time::timeout(Duration::from_secs(10), planted_run.submission.wait()).await;
+    planted_run.server.close().await;
+    assert_eq!(
+        planted_done.expect("S1 did not finish"),
+        json!({"status": "completed", "output": "done"})
+    );
+
+    let directory = TempDir::new();
+    let first = Arc::new(Latch::default());
+    let second = Arc::new(Latch::default());
+    let hold = Arc::new(Latch::default());
+    let done = Arc::new(Latch::default());
+    let issued = Arc::new(AtomicBool::new(false));
+    let pair = Arc::new(PairWait {
+        first: Arc::clone(&first),
+        second: Arc::clone(&second),
+        hold: Arc::clone(&hold),
+        issued: Arc::clone(&issued),
+    });
+    let parent = Arc::new(PairHarness {
+        parent: Lane::new(vec![
+            plain(create_call("t1", "role=hold")),
+            plain(create_call("t2", "role=hold")),
+            dynamic(|request| {
+                let ids = created_ids(request);
+                assert!(
+                    ids.len() >= 2,
+                    "both targets exist before observers: {ids:?}"
+                );
+                create_call("p1", &format!("role=first {}", ids[0]))
+            }),
+            dynamic(|request| {
+                let ids = created_ids(request);
+                assert!(
+                    ids.len() >= 2,
+                    "both targets exist before observers: {ids:?}"
+                );
+                create_call("p2", &format!("role=second {}", ids[1]))
+            }),
+            gated(Arc::clone(&done), text_result("done")),
+        ]),
+        pair,
+    });
+    let run = open_run(directory.path(), &session_id, parent).await;
+    until(
+        "S2 has two targets and two observers before either waits",
+        directory.path(),
+        &session_id,
+        |facts| {
+            ["t1", "t2", "p1", "p2"].iter().all(|key| {
+                facts
+                    .children
+                    .iter()
+                    .any(|child| child["delegationKey"] == *key)
+            })
+        },
+    )
+    .await;
+
+    let arrival = Arc::new(Arrival {
+        count: AtomicUsize::new(0),
+        release: AtomicBool::new(false),
+        lock: Mutex::new(()),
+        cv: Condvar::new(),
+    });
+    let _release = ReleaseAdmission {
+        arrival: Arc::clone(&arrival),
+        latches: vec![
+            Arc::clone(&first),
+            Arc::clone(&second),
+            Arc::clone(&hold),
+            Arc::clone(&done),
+        ],
+        session_id: session_id.clone(),
+    };
+    Session::arm_open_running_gate(
+        &session_id,
+        Some(Arc::new({
+            let arrival = Arc::clone(&arrival);
+            move || arrival.enter()
+        })),
+    );
+    first.open();
+    let began = std::time::Instant::now();
+    while arrival.count.load(Ordering::SeqCst) < 1 && began.elapsed() < Duration::from_secs(8) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        arrival.count.load(Ordering::SeqCst),
+        1,
+        "S2's first admission never entered the critical section"
+    );
+
+    let cleaner = TempDir::new();
+    let cleaner_hold = Arc::new(Latch::default());
+    let cleaner_id = Uuid::new_v4().to_string();
+    let cleaner_run = open_run(
+        cleaner.path(),
+        &cleaner_id,
+        one_wait(Arc::clone(&cleaner_hold)),
+    )
+    .await;
+    until(
+        "another session's admission sweeps the registry",
+        cleaner.path(),
+        &cleaner_id,
+        observe_running,
+    )
+    .await;
+
+    second.open();
+    let issued_at = std::time::Instant::now();
+    while !issued.load(Ordering::SeqCst) {
+        if issued_at.elapsed() > Duration::from_secs(8) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        issued.load(Ordering::SeqCst),
+        "S2's second observe was not issued"
+    );
+    let overlap_wait = std::time::Instant::now();
+    while overlap_wait.elapsed() < Duration::from_secs(1) {
+        if arrival.count.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let overlapped = arrival.count.load(Ordering::SeqCst);
+    arrival.release();
+    cleaner_hold.open();
+    let _cleaner_done =
+        tokio::time::timeout(Duration::from_secs(10), cleaner_run.submission.wait()).await;
+    cleaner_run.server.close().await;
+
+    until(
+        "both of S2's observes leave the admission window",
+        directory.path(),
+        &session_id,
+        |facts| {
+            facts
+                .calls
+                .iter()
+                .filter(|call| {
+                    call["name"] == "conversation_observe" && call["status"] == "running"
+                })
+                .count()
+                >= 2
+        },
+    )
+    .await;
+    hold.open();
+    done.open();
+    let completed = tokio::time::timeout(Duration::from_secs(10), run.submission.wait()).await;
+    run.server.close().await;
+    assert_eq!(
+        overlapped, 1,
+        "S2's two blocking admissions both entered the critical section (count={overlapped})"
+    );
+    assert_eq!(
+        completed.expect("S2 did not finish"),
         json!({"status": "completed", "output": "done"})
     );
 }

@@ -15,6 +15,7 @@ use tokio::sync::watch;
 
 use super::{message, state};
 use crate::core::conversation::delegation::state::Entry;
+use crate::core::tool::evidence;
 use crate::errors::{Error, Result};
 use crate::session::{Session, Submission, Target};
 
@@ -176,7 +177,7 @@ fn conversation_id_of(session: &Session, target: Target<'_>) -> String {
 }
 
 /// 当前依赖边:父 join 未收尾 child(隐式)+ 已接纳阻塞等待(显式)。
-fn edges(session: &Session) -> HashMap<String, Vec<String>> {
+fn edges(session: &Session) -> Result<HashMap<String, Vec<String>>> {
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
     let index = state::conversations(session);
     for entry in &index {
@@ -194,9 +195,9 @@ fn edges(session: &Session) -> HashMap<String, Vec<String>> {
         }
     }
     for entry in &index {
-        wait_edges(session, &index, &mut edges, entry);
+        wait_edges(session, &index, &mut edges, entry)?;
     }
-    edges
+    Ok(edges)
 }
 
 /// 一条对话已接纳、尚未持久结束的 observe(wait) 贡献的整组显式边。
@@ -210,18 +211,21 @@ fn wait_edges(
     index: &[Entry],
     edges: &mut HashMap<String, Vec<String>>,
     entry: &Entry,
-) {
+) -> Result<()> {
     let Some(turn_id) = entry.turn_id.as_deref() else {
-        return;
+        return Ok(());
     };
     let target = state::target_of(entry);
     let Some(call) = state::suspended_wait(session, target, turn_id) else {
-        return;
+        return Ok(());
     };
-    let Ok(arguments) =
-        serde_json::from_str::<Value>(call["rawArguments"].as_str().unwrap_or_default())
-    else {
-        return;
+    // 超限原文只留下 argumentsRef。还原失败是会话损坏，不能把标记当成没有目标。
+    let raw = evidence::restore_arguments(
+        &session.artifacts_dir(),
+        call["rawArguments"].as_str().unwrap_or_default(),
+    )?;
+    let Ok(arguments) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
     };
     let mut ids: Vec<String> = Vec::new();
     match arguments["conversationIds"].as_array() {
@@ -255,6 +259,7 @@ fn wait_edges(
                 .push(target_entry.key.clone());
         }
     }
+    Ok(())
 }
 
 /// 第一个沿现有依赖可达调用方的候选目标;没有则为 None。
@@ -265,14 +270,14 @@ pub(crate) fn deadlock_target(
     session: &Session,
     caller: &Entry,
     targets: &[Entry],
-) -> Option<Entry> {
-    let graph = edges(session);
+) -> Result<Option<Entry>> {
+    let graph = edges(session)?;
     for target in targets {
         if reaches(&graph, &target.key, &caller.key) {
-            return Some(target.clone());
+            return Ok(Some(target.clone()));
         }
     }
-    None
+    Ok(None)
 }
 
 /// 依赖图上 start 是否可达 goal。
@@ -307,12 +312,12 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     use super::edges;
-    use crate::definitions::{GenerationChannel, define_generation_channel};
+    use crate::definitions::{define_generation_channel, GenerationChannel};
     use crate::llm::{ModelStream, Protocol};
-    use crate::session::{CHILD_PREFIX, ChildState, Decision, Session, SessionParts, Submission};
+    use crate::session::{ChildState, Decision, Session, SessionParts, Submission, CHILD_PREFIX};
     use crate::storage::Journal;
 
     struct Unused;
@@ -418,7 +423,7 @@ mod tests {
             state.children.insert(b_key.clone(), b);
             state.children.insert(c_key.clone(), c);
         }
-        let while_running = edges(&session);
+        let while_running = edges(&session).unwrap();
         let running_targets = while_running.get(&a_key).cloned().unwrap_or_default();
         assert!(
             running_targets.contains(&b_key) && running_targets.contains(&c_key),
@@ -432,7 +437,7 @@ mod tests {
             .get_mut(&c_key)
             .unwrap()
             .conversation["status"] = json!("working");
-        let revived = edges(&session);
+        let revived = edges(&session).unwrap();
         assert!(
             revived.get(&a_key).is_none(),
             "call-a already ended; writing c back to working must not rebuild its edges: {revived:?}"

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::errors::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -78,6 +78,47 @@ pub(crate) fn owned_refs(record: &Value) -> Vec<String> {
     unique
 }
 
+/// 持久化的模型原文。
+///
+/// 内联串原样返回。`{"argumentsRef","bytes"}` 标记从 artifact 读回
+/// `receipt::reference_arguments` 写下的 JSON 字符串。文件缺失、摘要不符、
+/// 声明长度不符或内容不是那份字符串，都是 `corrupt-session`：调用方不得
+/// 改用标记本身去授权或构图。
+pub(crate) fn restore_arguments(directory: &Path, persisted: &str) -> Result<String> {
+    let Some(marker) = arguments_marker(persisted) else {
+        return Ok(persisted.to_owned());
+    };
+    let (reference, bytes) = marker?;
+    let data = read(directory, &reference).map_err(|_| corrupt_session())?;
+    if u64::try_from(data.len()).ok() != Some(bytes) {
+        return Err(corrupt_session());
+    }
+    match serde_json::from_slice::<Value>(&data) {
+        Ok(Value::String(text)) => Ok(text),
+        _ => Err(corrupt_session()),
+    }
+}
+
+fn corrupt_session() -> Error {
+    Error::new("corrupt-session", 503)
+}
+
+/// `None` 不是标记。`Some(Err)` 是标记但字段损坏。
+fn arguments_marker(persisted: &str) -> Option<Result<(String, u64)>> {
+    let value = serde_json::from_str::<Value>(persisted).ok()?;
+    let fields = value.as_object()?;
+    if fields.len() != 2 || !fields.contains_key("argumentsRef") || !fields.contains_key("bytes") {
+        return None;
+    }
+    let Some(reference) = fields.get("argumentsRef").and_then(Value::as_str) else {
+        return Some(Err(corrupt_session()));
+    };
+    let Some(bytes) = fields.get("bytes").and_then(Value::as_u64) else {
+        return Some(Err(corrupt_session()));
+    };
+    Some(Ok((reference.to_owned(), bytes)))
+}
+
 /// 一个引用标记形态的内容地址;不是该精确形态时为空。
 fn marker_ref(value: &Value, key: &str) -> Vec<String> {
     let parsed = match value {
@@ -139,7 +180,7 @@ pub(crate) fn read(directory: &Path, artifact_ref: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{INLINE_LIMIT, artifacts_dir, read, serialize, shape};
+    use super::{artifacts_dir, read, restore_arguments, serialize, shape, INLINE_LIMIT};
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
@@ -175,6 +216,29 @@ mod tests {
         assert_eq!(
             read(directory.path(), &reference).unwrap_err().code,
             "artifact-not-found"
+        );
+    }
+
+    #[test]
+    fn referenced_arguments_restore_to_the_original_and_a_missing_file_is_corrupt() {
+        let directory = tempfile::tempdir().unwrap();
+        let raw = format!("{}{{\"a\":1}}", " ".repeat(70 * 1024));
+        let stored =
+            crate::core::tool::receipt::reference_arguments(&raw, directory.path()).unwrap();
+        let persisted = stored.as_str().unwrap();
+        assert!(persisted.contains("argumentsRef"));
+        assert_eq!(restore_arguments(directory.path(), persisted).unwrap(), raw);
+        assert_eq!(
+            restore_arguments(directory.path(), &raw).unwrap(),
+            raw,
+            "inline text is not a marker"
+        );
+        std::fs::remove_dir_all(directory.path()).unwrap();
+        assert_eq!(
+            restore_arguments(directory.path(), persisted)
+                .unwrap_err()
+                .code,
+            "corrupt-session"
         );
     }
 
