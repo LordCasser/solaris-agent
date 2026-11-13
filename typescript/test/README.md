@@ -59,6 +59,7 @@ node:test 测试目录。策略:每特性一个最小测试文件(F1 → generat
 - `session-list-inputs.test.ts` — 公开 listInputs 的固定全物理接纳序、205真实输入与同批顺序fixture、规范 opaque cursor、跨append/rewind/冷开、原head/checkpoint/continuation/loop、多页当前runtime；只授权本页原材料与整页拒绝、来源撤权/Unknown、最终主体/关闭重入、preparedRef source-only 零提前IO与冷开零业务/日志写入。
 - `loop-next-birth.test.ts` — loop `nextBirth` 取严格更晚的最小出生 seq:未收尾旧轮仍被下一轮截断、同批出生不互为上界、round 在区间内变化仍是 corrupt-session、旧页上界不看见之后的轮;出生索引在新上界对每个可见 input 一次标量查找,同界热读复用固定投影不再 `versions` 该 input,续页只 `versions` 尚未投影的本页 input。workflow 投影不查该索引。
 - `input-list-reuse.test.ts` — 固定捕获与选区 memo 的冷建/热读/续页/追加:热读与旧 cursor 不扫批次、不克隆前缀、不重建接纳序;B/2B、N/2N 与无关 id 各自查自己的末端;淘汰只重算,授权与 working/blocked 仍按当次 runtime。
+- `fact-read-location.test.ts` — 同一页多个 producer 复用 conversation 消息定位与 call 配对：Map 遍历和 serialize 字节不随 producer 数增长，热命中仍逐次问宿主，清空或淘汰后结果不变，活 Journal 修订不复用旧正文。
 - `journal-first-commit.test.ts` — `firstCommitSeq` 与 `versions()[0]` 的上界/未知 id/同批/后续版本/拒写/冷开一致,且只碰目标 id 的首槽、不克隆、不扫批次;对照旧的逐兄弟 `versions()[0]` 给出 nextBirth 耗时曲线。
 - `session-find-input.test.ts` — 公开 findInput 的原接纳分支、首次终态 historyHead、shared steer/queued/discarded、冷开与实际驱动、generation 同步 validating/attach 前瞬时窗口、旧 loop checkpoint、continuation 原身份与已保存进度；falsey output/progress/error 材料、持久来源、relay 闭包和最终撤权/重入，零业务回调与日志写入。
 - `session-tool-value.test.ts` — 公开完整工具值的严格 UTF-8 分片、EOF 与预算、完整 bytes/sha256、原 artifact 空白/转义、原分支/continuation/loop；sources-only 在 I/O 前、当前材料闭包与损坏引用拒绝，读取零派发。

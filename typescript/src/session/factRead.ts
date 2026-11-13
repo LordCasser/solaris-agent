@@ -4,7 +4,7 @@ import { ownedRefs } from '../core/tool/arguments.js';
 import { parseCall } from '../core/tool/records.js';
 import type { CallRecord, CallEvidence } from '../core/tool/records.js';
 import { parseMessage, checkPairing } from '../core/conversation/conversation.js';
-import type { ConversationMessage } from '../core/conversation/conversation.js';
+import type { ConversationMessage, ToolCallEntry } from '../core/conversation/conversation.js';
 import { ASK_INSTRUCTION } from '../core/conversation/delegation/message.js';
 import { sourceMessages } from '../core/context/compaction.js';
 import { ServiceError } from '../errors/serviceError.js';
@@ -19,12 +19,244 @@ export type FactProducer = { snapshot: HistorySnapshot; call: CallRecord; conver
 const corrupt = () => new ServiceError('corrupt-session', 503);
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
-/** Only parsed values/dependencies are retained, never authorization decisions.
+/** Verified message lists kept per journal. Eviction only recomputes. */
+export const HISTORY_LOCATION_CAPACITY = 256;
+/** Grouped message keys kept per journal. One map is scanned once, not once per conversation. */
+export const HISTORY_INDEX_CAPACITY = 8;
 
-    A bounded consumer (the input observation) subclasses this reader to charge
-    the temporary copies it retains and to stop the remaining grants of one
-    closure once it has ended; the source, prepared and closure rules stay
-    exactly the accepted ones. */
+type SessionJournal = Session['journal'];
+type RawMessage = { id: string; value: unknown };
+type MessageGroups = Map<string, RawMessage[]>;
+type LocatedCall = {
+  declarations: { message: ConversationMessage; entry: ToolCallEntry }[];
+  receipts: ConversationMessage[];
+};
+type LocatedConversation = {
+  messages: ConversationMessage[];
+  pairs: Map<string, LocatedCall>;
+};
+export type HistoryLocationWork = { entries: number; bytes: number; hits: number; misses: number };
+
+class Lru<K, V> {
+  private readonly items = new Map<K, V>();
+  constructor(private readonly cap: number) {}
+  get size(): number { return this.items.size; }
+  get(key: K): V | undefined {
+    const value = this.items.get(key);
+    if (value === undefined) return undefined;
+    this.items.delete(key);
+    this.items.set(key, value);
+    return value;
+  }
+  set(key: K, value: V): void {
+    if (this.items.has(key)) this.items.delete(key);
+    this.items.set(key, value);
+    while (this.items.size > this.cap) {
+      const oldest = this.items.keys().next().value;
+      if (oldest === undefined) break;
+      this.items.delete(oldest);
+    }
+  }
+}
+
+const mapTokens = new WeakMap<object, number>();
+let nextMapToken = 1;
+const messageIndexes = new WeakMap<SessionJournal, Lru<string, MessageGroups>>();
+const messageLocations = new WeakMap<SessionJournal, Lru<string, LocatedConversation>>();
+const locationWork = new WeakMap<SessionJournal, HistoryLocationWork>();
+
+function emptyWork(): HistoryLocationWork {
+  return { entries: 0, bytes: 0, hits: 0, misses: 0 };
+}
+
+function tally(journal: SessionJournal): HistoryLocationWork {
+  let current = locationWork.get(journal);
+  if (current === undefined) {
+    current = emptyWork();
+    locationWork.set(journal, current);
+  }
+  return current;
+}
+
+function bucket<K, V>(store: WeakMap<SessionJournal, Lru<K, V>>, journal: SessionJournal, cap: number): Lru<K, V> {
+  let lru = store.get(journal);
+  if (lru === undefined) {
+    lru = new Lru(cap);
+    store.set(journal, lru);
+  }
+  return lru;
+}
+
+/** Identity of one captured map.
+
+    The live journal map is rewritten in place, including by rewind, so it is
+    not a fixed selection and is never cached. Captured snapshots are not. */
+function mapKey(journal: SessionJournal, map: ReadonlyMap<string, unknown>): string | undefined {
+  if (map === journal.records) return undefined;
+  let token = mapTokens.get(map);
+  if (token === undefined) {
+    token = nextMapToken;
+    nextMapToken += 1;
+    mapTokens.set(map, token);
+  }
+  return `fixed:${token}:${map.size}`;
+}
+
+/** Fixed selection, not the snapshot object's identity. Seq content is sorted so two sets of the same commits match. */
+function selectionKey(snapshot: HistorySnapshot, cid: string): string {
+  const seqs = snapshot.seqs === null ? null : [...snapshot.seqs].sort((left, right) => left - right);
+  return JSON.stringify([snapshot.branchId, snapshot.head, snapshot.untilCommit, seqs, cid]);
+}
+
+/**
+ * Main messages are only `message:<index>`. Any other `message:<cid>:<index>`
+ * belongs to that cid, including an empty cid (`message::<index>`). A key
+ * whose suffix is not a pure index is not a message of any conversation.
+ */
+function messageConversation(id: string): string | undefined {
+  if (!id.startsWith('message:')) return undefined;
+  const rest = id.slice('message:'.length);
+  if (/^\d+$/.test(rest)) return 'main';
+  const cut = rest.lastIndexOf(':');
+  if (cut < 0) return undefined;
+  const cid = rest.slice(0, cut);
+  if (cid === 'main' || !/^\d+$/.test(rest.slice(cut + 1))) return undefined;
+  return cid;
+}
+
+function groupMessages(journal: SessionJournal, records: ReadonlyMap<string, unknown>): MessageGroups {
+  const grouped: MessageGroups = new Map();
+  const work = tally(journal);
+  for (const [id, value] of records) {
+    work.entries += 1;
+    const cid = messageConversation(id);
+    if (cid === undefined) continue;
+    let bucketForCid = grouped.get(cid);
+    if (bucketForCid === undefined) {
+      bucketForCid = [];
+      grouped.set(cid, bucketForCid);
+    }
+    bucketForCid.push({ id, value });
+  }
+  return grouped;
+}
+
+function groupsOf(journal: SessionJournal, records: ReadonlyMap<string, unknown>): MessageGroups {
+  const key = mapKey(journal, records);
+  if (key === undefined) return groupMessages(journal, records);
+  const lru = bucket(messageIndexes, journal, HISTORY_INDEX_CAPACITY);
+  const hit = lru.get(key);
+  if (hit !== undefined) return hit;
+  const grouped = groupMessages(journal, records);
+  lru.set(key, grouped);
+  return grouped;
+}
+
+function materialize(raws: readonly RawMessage[], cid: string): ConversationMessage[] {
+  const prefix = cid === 'main' ? 'message:' : `message:${cid}:`;
+  const messages: ConversationMessage[] = [];
+  for (const raw of raws) {
+    const message = parseMessage(raw.value);
+    if (raw.id !== `${prefix}${message.index}`) throw corrupt();
+    messages.push(message);
+  }
+  messages.sort((left, right) => left.index - right.index);
+  return messages;
+}
+
+function sameBody(journal: SessionJournal, message: ConversationMessage, counterpart: ConversationMessage): boolean {
+  if (message === counterpart) return true;
+  const left = serialize(message);
+  const right = serialize(counterpart);
+  tally(journal).bytes += Buffer.byteLength(left, 'utf8') + Buffer.byteLength(right, 'utf8');
+  return left === right;
+}
+
+function pairIndex(messages: readonly ConversationMessage[]): Map<string, LocatedCall> {
+  const pairs = new Map<string, LocatedCall>();
+  const row = (ref: string): LocatedCall => {
+    let found = pairs.get(ref);
+    if (found === undefined) {
+      found = { declarations: [], receipts: [] };
+      pairs.set(ref, found);
+    }
+    return found;
+  };
+  for (const message of messages) {
+    for (const entry of message.toolCalls ?? []) row(entry.callRef).declarations.push({ message, entry });
+    if (message.role === 'tool' && message.callRef !== undefined) row(message.callRef).receipts.push(message);
+  }
+  return pairs;
+}
+
+/** One conversation inside one physical capture and one history selection.
+
+    The scan of each map is shared by every conversation on that map. The
+    verified list is shared by every producer of this conversation. Grants are
+    not stored. A corrupt selection is not stored, so the next read tries again. */
+function locateConversation(journal: SessionJournal, physical: ReadonlyMap<string, unknown>, snapshot: HistorySnapshot, cid: string): LocatedConversation {
+  const physicalKey = mapKey(journal, physical);
+  const snapshotKey = mapKey(journal, snapshot.records);
+  const key = physicalKey === undefined || snapshotKey === undefined
+    ? undefined
+    : `${physicalKey}\0${snapshotKey}\0${selectionKey(snapshot, cid)}`;
+  const lru = key === undefined ? undefined : bucket(messageLocations, journal, HISTORY_LOCATION_CAPACITY);
+  const hit = key === undefined || lru === undefined ? undefined : lru.get(key);
+  if (hit !== undefined) {
+    tally(journal).hits += 1;
+    return hit;
+  }
+  const physicalMessages = materialize(groupsOf(journal, physical).get(cid) ?? [], cid);
+  if (physicalMessages.length === 0 || physicalMessages.some((message, at) => message.index !== at)) throw corrupt();
+  const selected: ConversationMessage[] = [];
+  for (const raw of groupsOf(journal, snapshot.records).get(cid) ?? []) {
+    const message = parseMessage(raw.value);
+    const prefix = cid === 'main' ? 'message:' : `message:${cid}:`;
+    const counterpart = physicalMessages[message.index];
+    if (raw.id !== `${prefix}${message.index}` || counterpart === undefined || !sameBody(journal, message, counterpart)) throw corrupt();
+    selected.push(message);
+  }
+  selected.sort((left, right) => left.index - right.index);
+  if (selected[0]?.index !== 0) throw corrupt();
+  const located = { messages: selected, pairs: pairIndex(selected) };
+  if (key !== undefined && lru !== undefined) lru.set(key, located);
+  tally(journal).misses += 1;
+  return located;
+}
+
+/** Copy and clear the location counters. An idle journal reports zeros. */
+export function takeHistoryLocationWork(journal: SessionJournal): HistoryLocationWork {
+  const current = tally(journal);
+  const snapshot = { ...current };
+  current.entries = 0;
+  current.bytes = 0;
+  current.hits = 0;
+  current.misses = 0;
+  return snapshot;
+}
+
+/** Retained location and index entries. Eviction lowers these. Not a package API. */
+export function historyLocationRetained(journal: SessionJournal): { locations: number; indexes: number } {
+  return {
+    locations: messageLocations.get(journal)?.size ?? 0,
+    indexes: messageIndexes.get(journal)?.size ?? 0,
+  };
+}
+
+/** Drop retained locations for one journal. The next read recomputes them. */
+export function clearHistoryLocations(journal: SessionJournal): void {
+  messageLocations.delete(journal);
+  messageIndexes.delete(journal);
+}
+
+/** Parsed values, dependencies and verified message locations are retained. Authorization decisions are not.
+
+    Message locations are remembered per journal for one fixed physical capture
+    and history selection. That reuse does not include the grant: every visit
+    still asks the host. A bounded consumer (the input observation) subclasses
+    this reader to charge the temporary copies it retains and to stop the
+    remaining grants of one closure once it has ended; the source, prepared
+    and closure rules stay exactly the accepted ones. */
 export class FactRead {
   private readonly prepared = new Map<string, unknown>();
   private readonly dependencies = new Map<string, readonly FactProducer[]>();
@@ -196,41 +428,33 @@ export class FactRead {
     return [];
   }
 
-  /** Original message keys, checked against the pre-callback physical capture. */
+  /** Original message keys, checked against the pre-callback physical capture.
+
+      The array is a shallow copy of the cached location. Callers may reorder
+      that copy; they must not treat it as a private mutable buffer of record
+      objects, which still alias the captured maps. */
   historyMessages(snapshot: HistorySnapshot, cid: string): ConversationMessage[] {
-    const prefix = cid === 'main' ? 'message:' : `message:${cid}:`;
-    const selected: ConversationMessage[] = [];
-    const physical: ConversationMessage[] = [];
-    for (const [id, value] of this.physical) {
-      if (!id.startsWith(prefix) || !/^\d+$/.test(id.slice(prefix.length))) continue;
-      const message = parseMessage(value);
-      if (id !== `${prefix}${message.index}`) throw corrupt();
-      physical.push(message);
-    }
-    physical.sort((a, b) => a.index - b.index);
-    if (physical.length === 0 || physical.some((message, at) => message.index !== at)) throw corrupt();
-    for (const [id, value] of snapshot.records) {
-      if (!id.startsWith(prefix) || !/^\d+$/.test(id.slice(prefix.length))) continue;
-      const message = parseMessage(value);
-      if (id !== `${prefix}${message.index}` || physical[message.index] === undefined
-        || serialize(message) !== serialize(physical[message.index])) throw corrupt();
-      selected.push(message);
-    }
-    selected.sort((a, b) => a.index - b.index);
-    if (selected[0]?.index !== 0) throw corrupt();
-    return selected;
+    return [...this.locate(snapshot, cid).messages];
   }
 
-  /** Check dependency declarations/receipts without requiring a succeeded pairing. */
+  private locate(snapshot: HistorySnapshot, cid: string): LocatedConversation {
+    return locateConversation(this.session.journal, this.physical, snapshot, cid);
+  }
+
+  /** Check dependency declarations/receipts without requiring a succeeded pairing.
+
+      The declaration and receipt positions come from the cached location.
+      This still compares them to the call in hand, and it does not walk the
+      conversation again. */
   private checkPair(producer: FactProducer): void {
-    const { snapshot, call, conversationId } = producer;
-    const history = this.historyMessages(snapshot, conversationId);
-    const declarations = history.flatMap(message => (message.toolCalls ?? []).filter(entry => entry.callRef === call.callRef).map(entry => ({ message, entry })));
-    const receipts = history.filter(message => message.role === 'tool' && message.callRef === call.callRef);
+    const { call } = producer;
+    const pair = this.locate(producer.snapshot, producer.conversationId).pairs.get(call.callRef);
+    const declarations = pair?.declarations ?? [];
+    const receipts = pair?.receipts ?? [];
     if (declarations.length > 1 || receipts.length > 1) throw corrupt();
     for (const { message, entry } of declarations) if (message.turnId !== call.turnId || entry.name !== call.name) throw corrupt();
     for (const message of receipts) if (message.turnId !== call.turnId || message.name !== call.name || typeof message.isError !== 'boolean') throw corrupt();
-    if (declarations.length && receipts.length && declarations[0].message.index >= receipts[0].index) throw corrupt();
+    if (declarations.length > 0 && receipts.length > 0 && declarations[0].message.index >= receipts[0].index) throw corrupt();
   }
 
   /** Observe/ask material is the actually consumed receipt prefix, not later calls. */
