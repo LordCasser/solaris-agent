@@ -2,8 +2,11 @@
 //!
 //! 活动等待从原未完成 ToolCall 的派发事实和当前 turn 派生,不新增持久依赖
 //! 账本;边是"谁在等谁":父 join 未收尾 child 是隐式边,已接纳的
-//! observe(wait) 是显式边。候选目标沿现有依赖可达调用方(含自身)即成环,
-//! 返回 `wait-deadlock`,不挂起也不停止目标。
+//! observe(wait) 是一整组显式边。只有单调解除(没有目标,或任一 wait-any
+//! 目标已离开 working)才让这组边全部消失;仍 working 的其余目标不能单独
+//! 留下。调用方当前读得到的消息只决定这次调用能否返回,不参与构边。
+//! 候选目标沿现有依赖可达调用方(含自身)即成环,返回 `wait-deadlock`,
+//! 不挂起也不停止目标。
 
 use std::collections::HashMap;
 
@@ -196,7 +199,11 @@ fn edges(session: &Session) -> HashMap<String, Vec<String>> {
     edges
 }
 
-/// 一条对话的显式等待边:它挂起的 observe(wait) 所指向的未终结目标。
+/// 一条对话已接纳的 observe(wait) 贡献的整组显式边。
+///
+/// 单调解除成立时这次等待不再贡献任何边,包括仍 working 的其余目标。
+/// 终态不会回到 working,删掉整组不会把以后才出现的环藏起来。调用方此刻
+/// 读得到的消息不在这里看:那次 read 能被收回,用它删边会在收回后留下真环。
 fn wait_edges(
     session: &Session,
     index: &[Entry],
@@ -238,6 +245,10 @@ fn wait_edges(
             }
         }
     }
+    // 整组删,不按目标逐个留。空列表也是单调解除:没有目标的等待已经能返回。
+    if monotonic_release(index, &ids) {
+        return;
+    }
     for identity in ids {
         if let Some(target_entry) = state::find(index, &identity)
             && state::working(target_entry)
@@ -248,6 +259,17 @@ fn wait_edges(
                 .push(target_entry.key.clone());
         }
     }
+}
+
+/// 一次 wait-any 是否已被单调解除。
+///
+/// 找不到的 id 不是终态,沿原口径跳过,不因此丢掉同组里仍 working 的目标。
+/// 已经离开 working 的目标则解除整组:它不会再变回 working。
+fn monotonic_release(index: &[Entry], ids: &[String]) -> bool {
+    ids.is_empty()
+        || ids.iter().any(|identity| {
+            state::find(index, identity).is_some_and(|target| !state::working(target))
+        })
 }
 
 /// 第一个沿现有依赖可达调用方的候选目标;没有则为 None。
