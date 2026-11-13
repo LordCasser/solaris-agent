@@ -119,9 +119,14 @@ test('an unfinished round is cut at the next admission, and a later correction s
   assert.deepEqual(sibling.births, []);
   assert.deepEqual(sibling.versions.filter(id => id.startsWith('input:')), ['input:c4']);
   assert.deepEqual(hot.births, []);
-  assert.deepEqual(hot.versions.filter(id => id.startsWith('input:')), ['input:r1']);
+  // The second read at this upper bound reuses the fixed projection, so the
+  // input body is not versioned again. Runtime is applied outside that cache.
+  assert.deepEqual(hot.versions.filter(id => id.startsWith('input:')), []);
+  assert.deepEqual(continued.items.map(item => item.requestId), ['c2', 'c3', 'c4']);
   assert.deepEqual(continuation.births, []);
-  assert.deepEqual(continuation.versions.filter(id => id.startsWith('input:')), continued.items.map(item => `input:${item.requestId}`));
+  // c4 was projected by the find above at this same upper bound. c2 and c3
+  // are new at this bound, so only they are versioned; the prefix is not.
+  assert.deepEqual(continuation.versions.filter(id => id.startsWith('input:')), ['input:c2', 'input:c3']);
 
   const before = session.findInput('r1');
   await server.close();

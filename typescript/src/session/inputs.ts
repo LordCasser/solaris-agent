@@ -5,10 +5,11 @@ import { selectFactCalls } from '../core/surface/factScope.js';
 import { publicDiagnostics } from '../core/model/attempt.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { checkedRecord } from '../records/checkpoint.js';
-import { checkedTimeline } from '../records/timeline.js';
+import { chain, checkedTimeline } from '../records/timeline.js';
+import type { TimelineIndex } from '../records/timeline.js';
 import type { Journal } from '../storage/journal.js';
-import { isJsonObject } from '../util/json.js';
-import { captureFactScope, path } from './facts.js';
+import { clone, isJsonObject, sameJson } from '../util/json.js';
+import { captureFactScope } from './facts.js';
 import { FactRead } from './factRead.js';
 import type { FactProducer } from './factRead.js';
 import type { HistorySnapshot } from './history.js';
@@ -17,14 +18,272 @@ import type { Session } from './session.js';
 import { checkMetadataRead, requireMetadataOpen } from './usage.js';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'discarded']);
+const INPUT_PREFIX = 'input:';
+/** How many fixed projections one journal keeps. Eviction only recomputes. */
+export const INPUT_PROJECTION_CAPACITY = 256;
+/** How many distinct record selections (untilSeq + seq set) stay memoized. */
+export const INPUT_SNAPSHOT_CAPACITY = 8;
+/** How many distinct admission prefixes one journal keeps. */
+export const INPUT_LIST_CAPACITY = 32;
+const TIMELINE_CAPACITY = 8;
 const corrupt = () => new ServiceError('corrupt-session', 503);
 type CapturedInput = { snapshot: HistorySnapshot; workflow?: unknown; historyHead?: string };
+type Driving = ReturnType<typeof drivingRuntime>;
+
+/** Fixed capture for one `(journal, requestId, untilSeq)`.
+
+    The two views are the only runtime split: resting is "this id is not
+    driving", driven is "it is". Delivery clones one of them. Grants are not
+    stored. `producers` is the material closure when either view has material,
+    and is applied only for the view actually delivered. */
+type StoredProjection = {
+  resting: InputView;
+  driven: InputView;
+  fixed: boolean;
+  canonicalId: string;
+  producers: readonly FactProducer[];
+  history: HistorySnapshot;
+};
+
+/** First-seen input ids. `births` is non-decreasing; same-batch births tie. */
+type Admission = {
+  ids: string[];
+  births: number[];
+  known: Set<string>;
+  seen: number;
+  /** Full key walks. A hot page does not increment this. */
+  scans: number;
+  lists: Lru<number, readonly string[]>;
+  hooked: boolean;
+};
+
+class Lru<K, V> {
+  private readonly items = new Map<K, V>();
+  constructor(private readonly cap: number) {}
+  get size(): number { return this.items.size; }
+  get(key: K): V | undefined {
+    const value = this.items.get(key);
+    if (value === undefined) return undefined;
+    this.items.delete(key);
+    this.items.set(key, value);
+    return value;
+  }
+  set(key: K, value: V): void {
+    if (this.items.has(key)) this.items.delete(key);
+    this.items.set(key, value);
+    while (this.items.size > this.cap) {
+      const oldest = this.items.keys().next().value;
+      if (oldest === undefined) break;
+      this.items.delete(oldest);
+    }
+  }
+  deleteFrom(match: (key: K) => boolean): void {
+    for (const key of [...this.items.keys()]) if (match(key)) this.items.delete(key);
+  }
+}
+
+const projections = new WeakMap<Journal, Lru<string, StoredProjection>>();
+const snapshots = new WeakMap<Journal, Lru<string, ReadonlyMap<string, unknown>>>();
+const timelines = new WeakMap<Journal, Lru<number, TimelineIndex>>();
+const carriers = new WeakMap<Journal, Lru<number, ReadonlyMap<string, unknown>>>();
+const admissions = new WeakMap<Journal, Admission>();
+/** Ordered input birth seqs at one published upper bound. Distinct from admission order. */
+const inputBirths = new WeakMap<Journal, Map<number, readonly number[]>>();
+
+function bucket<K, V>(store: WeakMap<Journal, Lru<K, V>>, journal: Journal, cap: number): Lru<K, V> {
+  let lru = store.get(journal);
+  if (lru === undefined) {
+    lru = new Lru(cap);
+    store.set(journal, lru);
+  }
+  return lru;
+}
+
+/** Content of a seq set, not the Set object. Null is the unfiltered prefix. */
+function selectionKey(untilSeq: number, seqs: ReadonlySet<number> | null): string {
+  if (seqs === null) return `${untilSeq}*`;
+  return `${untilSeq}:${[...seqs].sort((left, right) => left - right).join(',')}`;
+}
+
+function projectionKey(requestId: string, commitSeq: number): string {
+  return `${commitSeq}\0${requestId}`;
+}
+
+/** Test observation: retained entries, not a package API. Eviction lowers these. */
+export function inputProjectionRetained(journal: Journal): { projections: number; snapshots: number; lists: number } {
+  return {
+    projections: projections.get(journal)?.size ?? 0,
+    snapshots: snapshots.get(journal)?.size ?? 0,
+    lists: admissions.get(journal)?.lists.size ?? 0,
+  };
+}
+
+/** How many times this journal rebuilt input admission from `records` keys. */
+export function inputIndexScans(journal: Journal): number {
+  return admissions.get(journal)?.scans ?? 0;
+}
+
+export function hasInputProjection(journal: Journal, requestId: string, commitSeq: number): boolean {
+  return projections.get(journal)?.get(projectionKey(requestId, commitSeq)) !== undefined;
+}
+
+/** One isolated prefix or branch selection. A hit does not walk batches. */
+function snapshotAt(journal: Journal, untilSeq: number, seqs: ReadonlySet<number> | null): ReadonlyMap<string, unknown> {
+  const key = selectionKey(untilSeq, seqs);
+  const lru = bucket(snapshots, journal, INPUT_SNAPSHOT_CAPACITY);
+  const hit = lru.get(key);
+  if (hit !== undefined) return hit;
+  const fresh = seqs === null ? journal.snapshot({ untilSeq }) : journal.snapshot({ seqs, untilSeq });
+  lru.set(key, fresh);
+  return fresh;
+}
+
+/** Full physical prefix at `untilSeq`, shared with the null-seq path snapshot. */
+export function fixedPrefix(journal: Journal, untilSeq: number): ReadonlyMap<string, unknown> {
+  return snapshotAt(journal, untilSeq, null);
+}
+
+/** The session record at `untilSeq`, without cloning the rest of the prefix. */
+export function sessionCarrier(journal: Journal, untilSeq: number): ReadonlyMap<string, unknown> {
+  const lru = bucket(carriers, journal, INPUT_LIST_CAPACITY);
+  const hit = lru.get(untilSeq);
+  if (hit !== undefined) return hit;
+  const latest = journal.versions('session', { untilSeq }).at(-1)?.value;
+  const map = new Map<string, unknown>([['session', latest]]);
+  lru.set(untilSeq, map);
+  return map;
+}
+
+function timelineAt(journal: Journal, untilSeq: number, records: ReadonlyMap<string, unknown>): TimelineIndex {
+  const lru = bucket(timelines, journal, TIMELINE_CAPACITY);
+  const hit = lru.get(untilSeq);
+  if (hit !== undefined) return hit;
+  const index = checkedTimeline(records);
+  lru.set(untilSeq, index);
+  return index;
+}
+
+/** `path` with a memoized selection. The key is the seq numbers, not the Set. */
+function fixedPath(session: Session, index: TimelineIndex, branchId: string | null, upper: number, head?: string): HistorySnapshot {
+  const journal = session.journal;
+  if (branchId === null) {
+    if (index.branches.size !== 0 || head !== undefined) throw corrupt();
+    return { branchId: null, head: null, untilCommit: upper, seqs: null, records: snapshotAt(journal, upper, null) };
+  }
+  const branch = index.branches.get(branchId);
+  if (branch === undefined) throw corrupt();
+  let nodes = [...chain(index, branch.head)];
+  if (head !== undefined) {
+    const end = nodes.indexOf(head);
+    if (end < 0) throw corrupt();
+    nodes = nodes.slice(0, end + 1);
+  }
+  nodes = nodes.filter(id => index.nodes.get(id)!.seq <= upper);
+  if (nodes.length === 0 || (head !== undefined && nodes.at(-1) !== head)) throw new ServiceError('invalid-commit', 400);
+  const seqs = new Set(nodes.map(id => index.nodes.get(id)!.seq));
+  // A new snapshot object each time: branchId/head stay with this call.
+  // The records map is the memoized selection, shared and not mutated.
+  return { branchId, head: nodes.at(-1)!, untilCommit: upper, seqs, records: snapshotAt(journal, upper, seqs) };
+}
+
+function emptyAdmission(): Admission {
+  return {
+    ids: [], births: [], known: new Set(), seen: -1, scans: 0, hooked: false,
+    lists: new Lru(INPUT_LIST_CAPACITY),
+  };
+}
+
+/** Rebuild from key order. Used once per journal, and if an append bypassed the hook. */
+function scanAdmissions(journal: Journal, index: Admission): void {
+  index.scans += 1;
+  index.ids = [];
+  index.births = [];
+  index.known = new Set();
+  for (const id of journal.records.keys()) {
+    if (!id.startsWith(INPUT_PREFIX)) continue;
+    const birth = journal.firstCommitSeq(id);
+    if (birth === undefined) continue;
+    index.known.add(id);
+    index.ids.push(id.slice(INPUT_PREFIX.length));
+    index.births.push(birth);
+  }
+  index.seen = journal.records.size;
+  index.lists = new Lru(INPUT_LIST_CAPACITY);
+}
+
+function notePublished(index: Admission, changes: readonly { id: string }[], seq: number): void {
+  let touched = false;
+  for (const change of changes) {
+    if (!change.id.startsWith(INPUT_PREFIX) || index.known.has(change.id)) continue;
+    index.known.add(change.id);
+    index.ids.push(change.id.slice(INPUT_PREFIX.length));
+    index.births.push(seq);
+    touched = true;
+  }
+  if (!touched) return;
+  index.lists.deleteFrom(until => until >= seq);
+}
+
+/** Record later admissions in change order so a new upper does not rescan keys. */
+function hookAdmissions(journal: Journal, index: Admission): void {
+  if (index.hooked) return;
+  const original = journal.append.bind(journal);
+  journal.append = changes => {
+    const seq = original(changes);
+    notePublished(index, changes, seq);
+    index.seen = journal.records.size;
+    return seq;
+  };
+  index.hooked = true;
+}
+
+function ensureAdmission(journal: Journal): Admission {
+  let index = admissions.get(journal);
+  if (index === undefined) {
+    index = emptyAdmission();
+    admissions.set(journal, index);
+    scanAdmissions(journal, index);
+    hookAdmissions(journal, index);
+    return index;
+  }
+  if (index.seen !== journal.records.size) scanAdmissions(journal, index);
+  return index;
+}
+
+/** Input request ids at `untilSeq`, first-seen order. A repeat at this bound does not walk keys. */
+export function admittedRequestIds(journal: Journal, untilSeq: number): readonly string[] {
+  const index = ensureAdmission(journal);
+  if (index.births.length === 0 || untilSeq >= index.births[index.births.length - 1]) return index.ids;
+  const hit = index.lists.get(untilSeq);
+  if (hit !== undefined) return hit;
+  const ids: string[] = [];
+  for (let i = 0; i < index.ids.length; i += 1) if (index.births[i] <= untilSeq) ids.push(index.ids[i]);
+  index.lists.set(untilSeq, ids);
+  return ids;
+}
+
+function canonicalDriver(records: ReadonlyMap<string, unknown>, requestId: string): string {
+  const sessionRecord = records.get('session');
+  const input = records.get(`${INPUT_PREFIX}${requestId}`);
+  if (!isJsonObject(sessionRecord) || !isJsonObject(input)) return requestId;
+  if (sessionRecord.kind === 'interactive' && input.status === 'included' && typeof input.turnId === 'string') {
+    const turn = records.get(`turn:${input.turnId}`);
+    if (isJsonObject(turn) && typeof turn.requestId === 'string' && turn.requestId !== '') return turn.requestId;
+  }
+  return requestId;
+}
+
+function deliverProjection(stored: StoredProjection, runtime: Driving): PreparedInput {
+  const useDriven = !stored.fixed && runtime.drivingInputs.includes(stored.canonicalId);
+  const view = clone(useDriven ? stored.driven : stored.resting);
+  return { view, producers: hasMaterial(view) ? stored.producers : [], history: stored.history };
+}
 
 export function findInput(session: Session, requestId: string): InputView | null {
   validateInput(requestId, 'read');
   requireMetadataOpen(session);
   const commitSeq = session.journal.seq;
-  const physical = session.journal.snapshot({ untilSeq: commitSeq });
+  const physical = fixedPrefix(session.journal, commitSeq);
   const runtime = drivingRuntime(session);
   const material = new FactRead(session, physical);
   let view: InputView | null = null;
@@ -57,24 +316,41 @@ export type PreparedInput = {
   history: HistorySnapshot | null;
 };
 
-/** Prepare a fixed input and its material set without invoking host callbacks. */
+/** Prepare a fixed input and its material set without invoking host callbacks.
+
+    A repeat at the same journal and upper bound reuses the fixed capture and
+    only applies this call's driver set. The returned view is a new clone. */
 export function prepareInput(session: Session, physical: ReadonlyMap<string, unknown>, commitSeq: number, requestId: string,
-  runtime: ReturnType<typeof drivingRuntime>, material: FactRead): PreparedInput {
-  let view: InputView | null = null;
+  runtime: Driving, material: FactRead): PreparedInput {
+  const lru = bucket(projections, session.journal, INPUT_PROJECTION_CAPACITY);
+  const key = projectionKey(requestId, commitSeq);
+  const cached = lru.get(key);
+  if (cached !== undefined) return deliverProjection(cached, runtime);
+  if (!physical.has(`${INPUT_PREFIX}${requestId}`)) return { view: null, producers: [], history: null };
+  const captured = capture(session, physical, commitSeq, requestId);
+  const birth = session.journal.versions('session', { untilSeq: commitSeq })[0]?.value;
+  if (!isJsonObject(birth) || typeof birth.contentVersion !== 'string' || birth.contentVersion === '') throw corrupt();
+  const options = { contentVersion: birth.contentVersion, workflow: captured.workflow, historyHead: captured.historyHead };
+  const resting = inputView(captured.snapshot.records, commitSeq, requestId, { ...options, runtime: { drivingInputs: [] } });
+  if (resting === null) return { view: null, producers: [], history: captured.snapshot };
+  const canonicalId = canonicalDriver(captured.snapshot.records, requestId);
+  const driven = inputView(captured.snapshot.records, commitSeq, requestId, { ...options, runtime: { drivingInputs: [canonicalId] } });
+  if (driven === null) return { view: null, producers: [], history: captured.snapshot };
+  const fixed = sameJson(resting, driven);
+  const useDriven = !fixed && runtime.drivingInputs.includes(canonicalId);
+  const deliveredHasMaterial = hasMaterial(useDriven ? driven : resting);
   let producers: readonly FactProducer[] = [];
-  let history: HistorySnapshot | null = null;
-  if (physical.has(`input:${requestId}`)) {
-    const captured = capture(session, physical, commitSeq, requestId);
-    history = captured.snapshot;
-    const birth = session.journal.versions('session', { untilSeq: commitSeq })[0]?.value;
-    if (!isJsonObject(birth) || typeof birth.contentVersion !== 'string' || birth.contentVersion === '') throw corrupt();
-    view = inputView(captured.snapshot.records, commitSeq, requestId, {
-      contentVersion: birth.contentVersion, runtime,
-      workflow: captured.workflow, historyHead: captured.historyHead,
-    });
-    if (view !== null && hasMaterial(view)) producers = inputProducers(session, physical, captured, requestId, material);
+  if (hasMaterial(resting) || hasMaterial(driven)) {
+    try {
+      producers = inputProducers(session, physical, captured, requestId, material);
+    } catch (error) {
+      if (deliveredHasMaterial) throw error;
+      return { view: clone(useDriven ? driven : resting), producers: [], history: captured.snapshot };
+    }
   }
-  return { view, producers, history };
+  const stored: StoredProjection = { resting, driven, fixed, canonicalId, producers, history: captured.snapshot };
+  lru.set(key, stored);
+  return deliverProjection(stored, runtime);
 }
 
 /** Called only after the initial metadata read and any deferred location error. */
@@ -115,8 +391,8 @@ function capture(session: Session, physical: ReadonlyMap<string, unknown>, commi
   const kind = session.channel.kind;
   if ((kind === 'interactive' || kind === 'workflow') && (typeof branch !== 'string' || branch === '')) throw corrupt();
   if (branch !== undefined && (typeof branch !== 'string' || branch === '')) throw corrupt();
-  const index = checkedTimeline(physical);
-  const original = path(session, index, typeof branch === 'string' ? branch : null, commitSeq);
+  const index = timelineAt(session.journal, commitSeq, physical);
+  const original = fixedPath(session, index, typeof branch === 'string' ? branch : null, commitSeq);
   if (original.seqs !== null && !original.seqs.has(birth.commitSeq)) throw corrupt();
   const input = original.records.get(`input:${requestId}`);
   if (!isJsonObject(input) || input.requestId !== requestId) throw corrupt();
@@ -128,7 +404,7 @@ function capture(session: Session, physical: ReadonlyMap<string, unknown>, commi
     if (TERMINAL.has(String(turn.status))) boundary = firstTerminal(session.journal.versions(`turn:${input.turnId}`, { untilSeq: commitSeq }), original.seqs);
   } else if (TERMINAL.has(String(input.status))) boundary = firstTerminal(versions, original.seqs);
   else if (kind === 'interactive' && input.status === 'queued') boundary = birth.commitSeq;
-  const snapshot = path(session, index, original.branchId, boundary);
+  const snapshot = fixedPath(session, index, original.branchId, boundary);
   let historyHead: string | undefined;
   if (kind === 'interactive') {
     if (snapshot.head === null) throw corrupt();
@@ -143,7 +419,7 @@ function capture(session: Session, physical: ReadonlyMap<string, unknown>, commi
     // Workflow leaves the upper end open. Loop asks for the next admission's
     // birth instead of scanning sibling bodies here.
     const nextBirth = kind === 'loop'
-      ? nextAdmittedBirth(session.journal, physical, commitSeq, birth.commitSeq)
+      ? nextAdmittedBirth(session.journal, commitSeq, birth.commitSeq)
       : Infinity;
     const choices = session.journal.versions('workflow', { untilSeq: boundary }).filter(version => version.commitSeq >= birth.commitSeq
       && version.commitSeq < nextBirth && (snapshot.seqs === null || snapshot.seqs.has(version.commitSeq)));
@@ -154,20 +430,16 @@ function capture(session: Session, physical: ReadonlyMap<string, unknown>, commi
   return { snapshot, workflow, historyHead };
 }
 
-/** Ordered input birth seqs at one published upper bound, rebuilt on a new journal. */
-const inputBirths = new WeakMap<Journal, Map<number, readonly number[]>>();
-
 /** Smallest input birth strictly after `birthSeq` at this physical upper bound.
 
     A later loop admission always resets the shared checkpoint, so the cut is
     that birth even when this round never settled (the same bound as Python
     `session/inputs.py`). Admissions in one batch share a seq and do not bound
-    each other. The ordered seqs for one `(journal, untilSeq)` are derived from
-    already published commits — one scalar lookup per input id — and reused for
-    later reads and pages at that bound. A cold open is a new journal and
-    rebuilds the list. Callers pass the full prefix snapshot at `untilSeq`. */
-function nextAdmittedBirth(journal: Journal, physical: ReadonlyMap<string, unknown>, untilSeq: number, birthSeq: number): number {
-  const seqs = birthSeqs(journal, physical, untilSeq);
+    each other. The first read at a bound still does one `firstCommitSeq` per
+    input id visible there; later reads at that bound only binary-search.
+    A cold open is a new journal and rebuilds the list. */
+function nextAdmittedBirth(journal: Journal, untilSeq: number, birthSeq: number): number {
+  const seqs = birthSeqs(journal, untilSeq);
   let low = 0;
   let high = seqs.length;
   while (low < high) {
@@ -180,20 +452,19 @@ function nextAdmittedBirth(journal: Journal, physical: ReadonlyMap<string, unkno
 
 /** Input birth seqs at `untilSeq`, earliest first, each seq once.
 
-    The first read at a bound still walks every key of the caller's full prefix
-    snapshot — all records, not only inputs — then one scalar lookup per input
-    id. Later reads at that bound, including another input and a later page,
-    reuse the list. This is not a full split from the record count: that one
-    walk is O(records at the bound), and each projection still snapshots its
-    own path. */
-function birthSeqs(journal: Journal, physical: ReadonlyMap<string, unknown>, untilSeq: number): readonly number[] {
+    Ids born after the bound are not looked up, so an older page does not
+    trace later admissions. The list is not the admission-order cache: that
+    one is for paging, and this one stays a scalar index so the first
+    projection at a new bound still records each visible input id. */
+function birthSeqs(journal: Journal, untilSeq: number): readonly number[] {
   let cached = inputBirths.get(journal);
   const found = cached?.get(untilSeq);
   if (found !== undefined) return found;
+  const index = ensureAdmission(journal);
   const seqs: number[] = [];
-  for (const id of physical.keys()) {
-    if (!id.startsWith('input:')) continue;
-    const seq = journal.firstCommitSeq(id, { untilSeq });
+  for (let i = 0; i < index.ids.length; i += 1) {
+    if (index.births[i] > untilSeq) break;
+    const seq = journal.firstCommitSeq(`${INPUT_PREFIX}${index.ids[i]}`, { untilSeq });
     if (seq !== undefined) seqs.push(seq);
   }
   seqs.sort((left, right) => left - right);
