@@ -15,6 +15,8 @@
     yield, and only a wait that is still blocked can be `wait-deadlock`. */
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { Change } from '../../../storage/journal.js';
+import { originalArguments } from '../../tool/arguments.js';
+import { artifactsDirOf } from '../../tool/evidence.js';
 import { expired, now } from '../../../util/time.js';
 import type { ToolCallEntry } from '../conversation.js';
 import { messageChange } from '../conversation.js';
@@ -121,16 +123,17 @@ function canFinish(state: DelegationState, caller: Caller): boolean {
     made the wait look finished. False means no receipt was committed. */
 function settleOne(state: DelegationState, caller: Caller, call: CallRecord): boolean {
   if (!callRunning(state, call.callRef) || !canFinish(state, caller)) return false;
-  if (releasedWait(state, caller, blockingTargets(state, caller, call.rawArguments)) === null) return false;
+  const rawArguments = originalArguments(call.rawArguments, artifactsDirOf(state.port.journalPath));
+  if (releasedWait(state, caller, blockingTargets(state, caller, rawArguments)) === null) return false;
   caller.qualify?.();
   if (!callRunning(state, call.callRef) || !canFinish(state, caller)) return false;
-  if (state.port.toolDecision('execute', { name: call.name, arguments: call.rawArguments }, []) !== true) return false;
-  const targets = blockingTargets(state, caller, call.rawArguments);
+  if (state.port.toolDecision('execute', { name: call.name, arguments: rawArguments }, []) !== true) return false;
+  const targets = blockingTargets(state, caller, rawArguments);
   const reason = releasedWait(state, caller, targets);
   if (reason === null || !callRunning(state, call.callRef)) return false;
   const spec = COORDINATION_TOOLS.get('conversation_observe');
   if (spec === undefined) throw new ServiceError('internal-error', 500);
-  const prepared = prepareArguments(spec, call.rawArguments);
+  const prepared = prepareArguments(spec, rawArguments);
   completeCall(state, caller, declaredCall(caller, call.callRef), prepared, observeValue(state, targets, caller, reason));
   return !callRunning(state, call.callRef);
 }
@@ -175,7 +178,10 @@ function observeValue(state: DelegationState, targets: readonly ConversationEntr
     a wait that is still blocked is refused as `wait-deadlock`. A closure
     that paired the call while the caller was stopped leaves nothing to write. */
 export async function resumeWait(state: DelegationState, caller: Caller, call: CallRecord): Promise<void> {
-  const prepared = prepareArguments(COORDINATION_TOOLS.get('conversation_observe')!, call.rawArguments);
+  const prepared = prepareArguments(
+    COORDINATION_TOOLS.get('conversation_observe')!,
+    originalArguments(call.rawArguments, artifactsDirOf(state.port.journalPath)),
+  );
   const targets = resolveTargets(state, caller, prepared);
   caller.qualify?.();
   if (state.closing || !caller.live() || caller.signal?.aborted) return;

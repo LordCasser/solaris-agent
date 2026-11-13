@@ -13,7 +13,7 @@
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { clone, isJsonObject } from '../../util/json.js';
-import { digestOf, refFor, serialize, writeArtifact } from './evidence.js';
+import { artifactBytes, digestOf, refFor, serialize, writeArtifact } from './evidence.js';
 import type { Schema } from './schema.js';
 import { argumentViolation } from './schema.js';
 
@@ -82,6 +82,54 @@ export function argumentsMarker(rawArguments: string): string {
   const text = serialize(rawArguments);
   if (Buffer.byteLength(text, 'utf8') <= ARGUMENTS_INLINE_BYTES) return rawArguments;
   return markerText('argumentsRef', digestOf(text), Buffer.byteLength(text, 'utf8'));
+}
+
+/** The model argument string one persisted `rawArguments` value still names.
+
+    Inline text is returned unchanged, including arguments that merely carry
+    an `argumentsRef` key beside another key. The exact `{"argumentsRef",
+    "bytes"}` marker is read back from its content-addressed artifact and
+    decoded as the original string. A marker with an illegal field type, or
+    one whose file is missing, whose digest or declared length disagrees, or
+    whose content is not a string, is `corrupt-session`: the marker text is
+    never a substitute for the arguments it replaced. */
+export function originalArguments(rawArguments: string, artifactsDir: string): string {
+  const parsed = markerFields(rawArguments);
+  if (parsed === null) return rawArguments;
+  const ref = parsed.argumentsRef;
+  const bytes = parsed.bytes;
+  if (typeof ref !== 'string' || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  let data: Buffer;
+  try {
+    data = artifactBytes(artifactsDir, ref);
+  } catch {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  if (data.byteLength !== bytes) throw new ServiceError('corrupt-session', 503);
+  let value: unknown;
+  try {
+    value = JSON.parse(data.toString('utf8'));
+  } catch {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  if (typeof value !== 'string') throw new ServiceError('corrupt-session', 503);
+  return value;
+}
+
+/** The exact two fields of one arguments marker, or null when this is not one. */
+function markerFields(rawArguments: string): { argumentsRef: unknown; bytes: unknown } | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawArguments);
+  } catch {
+    return null;
+  }
+  if (!isJsonObject(parsed)) return null;
+  const fields = Object.keys(parsed);
+  if (fields.length !== RAW_KEYS.length || fields.some(key => !RAW_KEYS.includes(key))) return null;
+  return { argumentsRef: parsed.argumentsRef, bytes: parsed.bytes };
 }
 
 /** Persist one raw argument string inline, or as an artifact plus its marker. */

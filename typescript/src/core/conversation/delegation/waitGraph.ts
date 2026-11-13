@@ -7,6 +7,8 @@
     call — so a restart rebuilds the same graph. */
 import { ServiceError } from '../../../errors/serviceError.js';
 import { expired, millisecondsUntil } from '../../../util/time.js';
+import { originalArguments } from '../../tool/arguments.js';
+import { artifactsDirOf } from '../../tool/evidence.js';
 import type { Caller, ConversationEntry, DelegationState } from './state.js';
 import { callRecord, childrenOf, conversations, suspendedCall } from './state.js';
 import { completionError, completionGate, consumablePending, consume, unjudgedPending } from './message.js';
@@ -191,11 +193,15 @@ export function blockingTargets(state: DelegationState, caller: Caller, rawArgum
   return waitTargets(state, caller, rawArguments);
 }
 
-/** The resolved targets of one admitted wait's raw arguments. */
+/** The resolved targets of one admitted wait's raw arguments.
+
+    A persisted marker is restored before it is parsed. A missing artifact is
+    session damage, not an omitted target list. */
 function waitTargets(state: DelegationState, caller: Caller, rawArguments: string): ConversationEntry[] {
+  const original = originalArguments(rawArguments, artifactsDirOf(state.port.journalPath));
   let declared: unknown;
   try {
-    declared = (JSON.parse(rawArguments) as { conversationIds?: unknown }).conversationIds;
+    declared = (JSON.parse(original) as { conversationIds?: unknown }).conversationIds;
   } catch {
     throw new ServiceError('corrupt-session', 503);
   }
