@@ -102,10 +102,10 @@ fn type_ok(value: &Value, name: &str) -> bool {
 /// 解析并校验一次调用的原始参数字符串,得到独立快照。
 ///
 /// 原始字符串按 JSON 解析 → schema 校验 → 可选宿主 `parse` 转换 → 再次
-/// schema 校验:执行只见过符合 schema 的独立快照。任一步失败即
-/// `invalid-arguments`(不派发)。诊断是 `{constraint,field,expected}`,
-/// 不回显提交值;宿主 `parse` 已带的 `invalid-arguments` 原样传播,其他
-/// 失败记为 `$` / `schema`,不泄漏回调文本。
+/// schema 校验:执行只见过符合 schema 的独立快照。SDK 自己判定失败时是
+/// `invalid-arguments`(不派发),诊断是 `{constraint,field,expected}`,
+/// 不回显提交值。宿主 `parse` 自己拒绝时原样返回它给出的 code 与诊断,
+/// 不改写成 `invalid-arguments`。
 pub(crate) fn prepare(
     raw_arguments: &str,
     parameters: &Value,
@@ -115,11 +115,7 @@ pub(crate) fn prepare(
     validate(&value, parameters)?;
     let prepared = match parse {
         None => value,
-        Some(parse) => match parse(&value) {
-            Ok(prepared) => prepared,
-            Err(error) if error.code == "invalid-arguments" => return Err(error),
-            Err(_) => return Err(invalid("$", "schema")),
-        },
+        Some(parse) => parse(&value)?,
     };
     validate(&prepared, parameters)?;
     Ok(clone(&prepared))
@@ -167,12 +163,17 @@ mod tests {
         });
         let prepared = prepare(r#"{"word": "hi"}"#, &schema(), Some(&parse)).unwrap();
         assert_eq!(prepared, json!({"word": "HI"}));
-        let broken: Parse = Arc::new(|_value| Err(crate::errors::Error::new("boom", 500)));
+        let broken: Parse = Arc::new(|_value| {
+            Err(crate::errors::Error::new("forbidden", 403).with_details(json!({
+                "constraint": "host",
+                "reason": "not-allowed",
+            })))
+        });
         let error = prepare(r#"{"word": "hi"}"#, &schema(), Some(&broken)).unwrap_err();
-        assert_eq!(error.code, "invalid-arguments");
+        assert_eq!(error.code, "forbidden");
         assert_eq!(
             error.details,
-            Some(json!({"constraint": "arguments", "field": "$", "expected": "schema"}))
+            Some(json!({"constraint": "host", "reason": "not-allowed"}))
         );
         assert_eq!(
             prepare("not json", &schema(), None).unwrap_err().details,

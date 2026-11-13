@@ -17,7 +17,10 @@ pub const RESERVED_TOOL_NAMES: [&str; 6] = [
     "conversation_message",
 ];
 
-/// `parse` 回调:把已校验的原始参数转换成执行快照;失败即 `invalid-arguments`。
+/// `parse` 回调:把已校验的原始参数转换成执行快照。
+///
+/// 回调自己的 `Err` 原样成为该调用的失败(code 与诊断都不改写)。
+/// SDK 的 JSON/schema 判定失败仍是 `invalid-arguments`。
 pub type Parse = Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>;
 /// `execute` 回调:收一份纯事实 ToolContext,返回原始证据值或带 code 的失败。
 ///
