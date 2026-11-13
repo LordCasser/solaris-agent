@@ -17,7 +17,9 @@ import { checkMetadataRead, requireMetadataOpen } from './usage.js';
 export type ToolFactsQuery = FactScope & { untilCommit?: number; cursor?: string; limit?: number; maxBytes?: number };
 export type ToolFactPage = { untilCommit: number; items: ToolFact[]; nextCursor: string | null };
 type Query = { scope: FactScope; untilCommit?: number; cursor?: string; limit: number; maxBytes: number };
-type Origin = { snapshot: HistorySnapshot; scope: FactScope };
+export type Origin = { snapshot: HistorySnapshot; scope: FactScope };
+/** One request's original path, shared by every investigation root on a page. */
+export type SharedFactPath = { index: TimelineIndex; snapshot: HistorySnapshot };
 type Cursor = {
   kind: 'tool-facts'; channel: string; sessionId: string; requestId: string;
   scope: { conversationId: string } | { investigationRef: string };
@@ -102,6 +104,34 @@ export function captureFactScope(session: Session, physical: ReadonlyMap<string,
   return { snapshot: path(session, index, original.snapshot.branchId, upper), scope: original.scope };
 }
 
+/** The one original-path snapshot every investigation of this request shares at `physicalSeq`.
+
+    `branchId` comes from that one input and `physicalSeq` is the page upper, so
+    the path does not depend on which root is about to be tested. A missing
+    input is `investigation-forbidden`, the same code `captureFactScope` raises. */
+export function materializeRequestPath(session: Session, physical: ReadonlyMap<string, unknown>, physicalSeq: number,
+  requestId: string): SharedFactPath {
+  const index = checkedTimeline(physical);
+  return { index, snapshot: requestSnapshot(session, physical, index, requestId, physicalSeq, new Set()).snapshot };
+}
+
+/** Interpret one investigation on a path already materialized for its request.
+
+    A root the path owns keeps that snapshot. A continuation that resolves to a
+    different head still walks its own prefix, as `captureFactScope` does.
+    `investigation-forbidden` and `corrupt-session` leave this function unchanged. */
+export function captureInvestigation(session: Session, physical: ReadonlyMap<string, unknown>, physicalSeq: number,
+  scope: FactScope, shared: SharedFactPath): Origin {
+  const original = origin(session, physical, shared.index, scope, physicalSeq, new Set(), shared.snapshot);
+  const upper = original.snapshot.untilCommit;
+  checkCommit(upper, original.snapshot.untilCommit);
+  if (original.snapshot.branchId === shared.snapshot.branchId && original.snapshot.head === shared.snapshot.head
+    && original.snapshot.untilCommit === shared.snapshot.untilCommit) {
+    return { snapshot: shared.snapshot, scope: original.scope };
+  }
+  return { snapshot: path(session, shared.index, original.snapshot.branchId, upper), scope: original.scope };
+}
+
 function pageBytes(page: ToolFactPage): number { return Buffer.byteLength(serialize(page), 'utf8'); }
 function scopeBinding(scope: FactScope): Cursor['scope'] {
   return scope.conversationId !== undefined ? { conversationId: scope.conversationId } : { investigationRef: scope.investigationRef };
@@ -148,16 +178,31 @@ export function path(session: Session, index: TimelineIndex, branchId: string | 
   return { branchId, head: nodes.at(-1)!, untilCommit: upper, seqs, records: session.journal.snapshot({ seqs, untilSeq: upper }) };
 }
 
-/** Continuation only lends the exact completed root retained at its explicit head. */
-function origin(session: Session, physical: ReadonlyMap<string, unknown>, index: TimelineIndex, scope: FactScope, upper: number, seen = new Set<string>()): Origin {
-  if (seen.has(scope.requestId)) throw corrupt();
-  seen.add(scope.requestId);
-  const input = physical.get(`input:${scope.requestId}`);
+/** The input's own path at `upper`. `shared` must already be that path. */
+function requestSnapshot(session: Session, physical: ReadonlyMap<string, unknown>, index: TimelineIndex, requestId: string,
+  upper: number, seen: Set<string>, shared?: HistorySnapshot): { input: Record<string, unknown>; snapshot: HistorySnapshot } {
+  if (seen.has(requestId)) throw corrupt();
+  seen.add(requestId);
+  const input = physical.get(`input:${requestId}`);
   if (input === undefined) throw forbidden();
-  if (!isJsonObject(input) || input.requestId !== scope.requestId) throw corrupt();
+  if (!isJsonObject(input) || input.requestId !== requestId) throw corrupt();
   const branchId = input.branchId;
   if (index.branches.size !== 0 && !nonempty(branchId)) throw corrupt();
-  const snapshot = path(session, index, typeof branchId === 'string' ? branchId : null, upper);
+  const resolved = typeof branchId === 'string' ? branchId : null;
+  if (shared !== undefined) {
+    if (shared.branchId !== resolved || shared.untilCommit !== upper) throw corrupt();
+    return { input, snapshot: shared };
+  }
+  return { input, snapshot: path(session, index, resolved, upper) };
+}
+
+/** Continuation only lends the exact completed root retained at its explicit head.
+
+    `shared`, when present, is the path this request would materialize at `upper`.
+    A page that already built it once passes it in so later roots do not build it again. */
+function origin(session: Session, physical: ReadonlyMap<string, unknown>, index: TimelineIndex, scope: FactScope, upper: number,
+  seen = new Set<string>(), shared?: HistorySnapshot): Origin {
+  const { input, snapshot } = requestSnapshot(session, physical, index, scope.requestId, upper, seen, shared);
   try {
     selectFactCalls(snapshot.records, scope);
     return { snapshot, scope };

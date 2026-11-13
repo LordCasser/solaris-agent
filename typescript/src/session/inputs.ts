@@ -9,7 +9,7 @@ import { chain, checkedTimeline } from '../records/timeline.js';
 import type { TimelineIndex } from '../records/timeline.js';
 import type { Journal } from '../storage/journal.js';
 import { clone, isJsonObject, sameJson } from '../util/json.js';
-import { captureFactScope } from './facts.js';
+import { captureInvestigation, materializeRequestPath } from './facts.js';
 import { FactRead } from './factRead.js';
 import type { FactProducer } from './factRead.js';
 import type { HistorySnapshot } from './history.js';
@@ -121,6 +121,14 @@ export function inputProjectionRetained(journal: Journal): { projections: number
 /** How many times this journal rebuilt input admission from `records` keys. */
 export function inputIndexScans(journal: Journal): number {
   return admissions.get(journal)?.scans ?? 0;
+}
+
+/** Drop fixed input captures so the next read materializes them again. Test observation only. */
+export function clearInputCaptures(journal: Journal): void {
+  projections.delete(journal);
+  snapshots.delete(journal);
+  timelines.delete(journal);
+  carriers.delete(journal);
 }
 
 export function hasInputProjection(journal: Journal, requestId: string, commitSeq: number): boolean {
@@ -499,11 +507,25 @@ function inputProducers(session: Session, physical: ReadonlyMap<string, unknown>
     return material.historyProducers(snapshot, main.conversationId);
   }
   if (session.channel.kind !== 'workflow' && session.channel.kind !== 'loop') return [];
-  const producers = new Map<string, FactProducer>();
+  const refs: string[] = [];
   for (const [id, root] of snapshot.records) {
     if (!id.startsWith('conversation:investigation:') || !isJsonObject(root) || root.parent != null) continue;
+    refs.push(id);
+  }
+  // Every root of this request shares branchId and this page upper, so the
+  // original path is one snapshot. Ownership is still decided per root.
+  if (refs.length === 0) return [];
+  let shared;
+  try {
+    shared = materializeRequestPath(session, physical, snapshot.untilCommit, requestId);
+  } catch (error) {
+    if (!(error instanceof ServiceError) || error.code !== 'investigation-forbidden') throw error;
+    return [];
+  }
+  const producers = new Map<string, FactProducer>();
+  for (const id of refs) {
     try {
-      const origin = captureFactScope(session, physical, snapshot.untilCommit, { requestId, investigationRef: id });
+      const origin = captureInvestigation(session, physical, snapshot.untilCommit, { requestId, investigationRef: id }, shared);
       for (const entry of selectFactCalls(origin.snapshot.records, origin.scope)) {
         producers.set(entry.call.callRef, { snapshot: origin.snapshot, ...entry });
       }
