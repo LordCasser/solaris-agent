@@ -567,3 +567,17 @@ Rust 的 `resume`(`observe.rs:155`)与 `prepared_of`(`:507`)也已接 `restore_a
 | TypeScript | **2454 passed / 0 failed** |
 | Rust 默认 | **121 目标 / 1416 passed / 0 failed** |
 | Rust `--features mcp` | **121 目标 / 1428 passed / 0 failed** |
+
+### 为什么 TS 没有同一缺陷(自查)
+
+不是"TS 恰好没写"，而是**路径不同导致不可达**:
+
+| 语言 | 等待目标从哪读 | 是否可超 64KiB |
+| --- | --- | --- |
+| Python | `call["rawArguments"]` | **是**——那是**模型原文**,可含任意无关填充(sol 的反例就是 70KB 前导空白 + 合法结构) |
+| Rust | `call["rawArguments"]` | **是**,同上 |
+| TypeScript | `prepared.conversationIds` | **否**——`prepared` 是 `prepare()` 解析+按 schema 校验后的**干净对象**,只含 `wait` 与 `conversationIds`,且三语都有 `MAX_TARGETS = 100` 上限(100 个 UUID ≈ 3.6KB) |
+
+所以 TS 的 `prepared` 不可能被引用化,它的 `suspendedCall`(`state.ts:385`)与 `observe.ts:35` 因此不会读到标记。TS 已有的 `ownerPrepared`(`batch.ts:842-855`)只服务 `read_artifact` 的当前 read 检查,不覆盖 delegation——但那条路不需要它。
+
+**`tool_events` 的 `argsDigest` 是刻意不还原**:三语 README 均写明「原 canonical `argumentsRef`/`bytes` 标记串未保存独立 raw 摘要时返回 null,不用 artifact 地址或标记文本冒充原摘要」。活动事件不应因读不到 artifact 而失败,也不该伪造摘要——这不是遗漏。
