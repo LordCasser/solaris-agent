@@ -28,7 +28,7 @@ F11 attempt 写侧：ordinary `Session::record_attempt` 在原 SessionState 锁�
 
 `Session::response(request_ref: &str) -> Result<Value>` 在 [`response.rs`](response.rs) 提供原已采用 `{sessionId,requestRef,commitSeq,model,text,stop,blocks}`。空引用在生命周期和授权前返回 response-not-found/404；合法非空引用先固定全部物理 records/order/seq/committed owner 与 timeline 索引，再锁外基础 read，复用 surface 的原归属与唯一 request.result 投影。未知/absent/null result 为404，已知损坏503；不从 attempt、预览或相等正文补值，原预算损坏不影响完整结果。
 
-正文交付按基础 read → 原完整 model key（空 sources、无 tool）→ 原 producer → 基础 read → 同 model → 同 producer 的次序执行，每次宿主回调前后及最终交付前复核固定 owner/当前主体/生命周期。模型与来源不依赖当前 catalog 或工具 registry。拒绝403、Unknown503、关闭503均拒交付；仅缓存本次原 prepared/依赖和附件数据，不缓存授权结果。读操作不触发模型、工具、业务回调、时钟、凭证、恢复或 Journal 写入。
+正文交付按基础 read → 冻结请求上的 `skill:<id>`（`authorize_saved_skills`，不问当前 knowledge）→ 原完整 model key（空 sources、无 tool）→ 原 producer → 基础 read → 同 model → 同 producer 的次序执行，每次宿主回调前后及最终交付前复核固定 owner/当前主体/生命周期。旧技能已从当前选择撤掉时，读取仍问冻结来源并在拒绝时返回 `forbidden`，见 [`tests/knowledge_prefix_sources.rs`](../../tests/knowledge_prefix_sources.rs)。模型与来源不依赖当前 catalog 或工具 registry。拒绝403、Unknown503、关闭503均拒交付；仅缓存本次原 prepared/依赖和附件数据，不缓存授权结果。读操作不触发模型、工具、业务回调、时钟、凭证、恢复或 Journal 写入。
 
 [`request_material.rs`](request_material.rs) 从首回调前的物理 timeline 索引和固定上界的不可变 Journal versions/snapshot 还原原 `historySource`；上界为安全正整数，不晚于捕获 seq 及原 request 首提交，branch/head 必须在原祖先链，loop 的双 null 仅用于线性来源，恢复后同 key 新 CID 不重绑旧来源。缺必要来源为 authorization-unavailable，形状/身份/来源与冻结 payload 矛盾为 corrupt-session。answer 用原 `source_messages` 前缀，主对话先与含停止说明的 payload 投影对齐，说明不占原来源下标；replacement 核对同 owner/model/source 与原 compaction 关系，通过既有 `replacement_block` 验原 prefix/tail，再沿原 answer 窗口选材料；summary 核对原 range、引用/header/body 与当时滚动投影，并复用 context 的 `summary_material` 纯规则校验单份完整 blocks 表示，仍沿完整原物理选区找 producers，不调用摘要指令资产；ask 使用明确目标来源、相等 historyUntilCommit 与原 canonical 输入监督树，去掉原指令/问题尾部后核对闭合配对，不等待自身未来回执。generation/direct 无 conversation 时仅检查原模型，不臆造 lineage。实际执行、冷开、滚动第二摘要、重入/关闭与 before-receipt 前缀验证见 [`tests/session_response.rs`](../../tests/session_response.rs)。
 
@@ -122,7 +122,7 @@ F1 generation 最小生命周期、F2 恢复语义、F3 错误与停止、F4 int
 
 | 文件 | 当前功能 |
 |---|---|
-| [`response.rs`](response.rs) | 公开 `Session::response(&str)`：首回调前固定全部物理结果与 timeline，锁外双遍基础/model/原producer授权，原完整 response 投影与生命周期交付门。 |
+| [`response.rs`](response.rs) | 公开 `Session::response(&str)`：首回调前固定全部物理结果与 timeline，锁外先按冻结请求的 `skill:<id>` 做 `read`，再双遍基础/model/原producer授权，原完整 response 投影与生命周期交付门。 |
 | [`request_material.rs`](request_material.rs) | Session 内原请求材料选择：固定捕获索引 + immutable Journal versions 还原 historySource，按 answer/summary/replacement/ask 的原准备窗口选 producer，复用 context 投影与 MaterialRead，不使用执行 History 或当前目录；`authorize_preview` 沿 response 读取顺序组合逐项预览授权——原 model read → 原 producers（准备窗口=首批冻结 historySource，不要求 result 存在、不等 ask 回执）→ 全部复核 → owner/生命周期，结论不缓存，无 conversation 的 direct 只原模型加基础 read，材料读取由调用方共享传入（一次交付同一 artifact 只保留一份）。 |
 | [`context.rs`](context.rs) | 公开 `Session::context`：原完整物理请求预算固定读取，锁外两次 metadata read，复用纯 surface 的原归属与数值校验，无正文、attempt、材料或目录依赖。 |
 | [`input_list.rs`](input_list.rs) | `InputQuery<'_>` 与 `Session::list_inputs`：Journal 物理首次接纳序的固定上界分页，canonical opaque token 绑定/位置校验，首回调前整页共享 prepare，当前 runtime 与整页材料资格双重检查。 |
