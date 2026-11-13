@@ -129,11 +129,12 @@ function edges(state: DelegationState): Map<string, Set<string>> {
   return graph;
 }
 
-/** A wait-any release that cannot come back.
+/** A wait-any return that is satisfied by the targets alone.
 
-    No targets, or any target that has already left `working`. A finished
-    target stays finished, so dropping the whole edge set cannot hide a cycle
-    that returns later. */
+    No targets, or any target that has already left `working`. This decides
+    whether the wait can complete. It does not delete edges: a later commit
+    can read that same target as `working` again, and the edge stays until
+    this wait's own receipt is committed. */
 function monotonicRelease(targets: readonly ConversationEntry[]): boolean {
   return targets.length === 0 || targets.some(target => target.status !== 'working');
 }
@@ -150,10 +151,9 @@ function readableMail(state: DelegationState, caller: Caller): boolean {
 /** Whether this waiter can return now, before any cycle check.
 
     Readable mail wins, then a monotonic wait-any release. Null means the
-    wait is still blocked. Mail is not consulted when building edges: a
-    host allow must not delete a dependency the next denial would still
-    need. A wait that has already returned is simply no longer running, so
-    it contributes no edge for that reason alone. */
+    wait is still blocked. Neither fact deletes an edge: mail can be
+    revoked, and a finished target can be read as `working` again. Only
+    the wait's own committed receipt takes the call out of `running`. */
 export function releasedWait(state: DelegationState, caller: Caller, targets: readonly ConversationEntry[]): 'message' | 'completed' | null {
   if (readableMail(state, caller)) return 'message';
   if (monotonicRelease(targets)) return 'completed';
@@ -162,10 +162,11 @@ export function releasedWait(state: DelegationState, caller: Caller, targets: re
 
 /** The edges of one conversation's admitted observe(wait) suspension.
 
-    The whole wait is one edge set. Only a monotonic release drops every
-    edge. Mail the caller can read at this moment does not: that read is
-    revocable, and omitting the edge would admit the other direction of a
-    cycle that returns when the read is denied. */
+    A running admitted wait contributes its whole set, one edge to every
+    target that still resolves, whatever that target's status is. Mail the
+    caller can read, an empty target list, and a target that has left
+    `working` are return conditions only. The set disappears when the
+    call itself leaves `running`. */
 function waitEdges(state: DelegationState, graph: Map<string, Set<string>>, entry: ConversationEntry): void {
   if (entry.status !== 'working' || entry.turnId === null || entry.requestId === null) return;
   const child = entry.child;
@@ -182,9 +183,12 @@ function waitEdges(state: DelegationState, graph: Map<string, Set<string>>, entr
   };
   const call = suspendedCall(state, caller);
   if (call === undefined) return;
-  const targets = waitTargets(state, caller, call.rawArguments);
-  if (monotonicRelease(targets)) return;
-  for (const target of targets) addEdge(graph, entry.key, target.key);
+  for (const target of waitTargets(state, caller, call.rawArguments)) addEdge(graph, entry.key, target.key);
+}
+
+/** The resolved targets of one admitted wait, the same set its edges use. */
+export function blockingTargets(state: DelegationState, caller: Caller, rawArguments: string): ConversationEntry[] {
+  return waitTargets(state, caller, rawArguments);
 }
 
 /** The resolved targets of one admitted wait's raw arguments. */

@@ -7,6 +7,7 @@
     unpaired dispatch markers close by the same rule without a delegation port. */
 import type { Change } from '../../../storage/journal.js';
 import { ServiceError } from '../../../errors/serviceError.js';
+import { isJsonObject } from '../../../util/json.js';
 import { now } from '../../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation.js';
 import { messageChange } from '../conversation.js';
@@ -41,9 +42,24 @@ export function admitCall(state: DelegationState, caller: Caller, entry: ToolCal
   state.commit([{ id: `call:${entry.callRef}`, value: base(caller, entry, prepared, 'running') }]);
 }
 
-/** Commit one resumed wait's answer with its evidence and paired receipt. */
+/** Whether one call record is still the admitted running wait.
+
+    A paired receipt replaces that record, so the same call cannot be
+    completed twice and its dependency edges are already gone. */
+export function callRunning(state: DelegationState, callRef: string): boolean {
+  const value = state.port.records.get(`call:${callRef}`);
+  return isJsonObject(value) && value.status === 'running';
+}
+
+/** Commit one resumed wait's answer with its evidence and paired receipt.
+
+    A wait that already left `running` — its own receipt, or a closure that
+    paired it — is left as committed. Recovery and a later admission can both
+    reach this call; the second writer must not append another receipt. */
 export function completeCall(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: unknown, value: unknown): void {
+  if (!callRunning(state, entry.callRef)) return;
   caller.qualify?.();
+  if (!callRunning(state, entry.callRef)) return;
   const artifactsDir = artifactsDirOf(state.port.journalPath);
   const evidence: CallEvidence = storeEvidence(value, artifactsDir);
   const spec = COORDINATION_TOOLS.get(entry.name);
@@ -65,6 +81,7 @@ export function completeCall(state: DelegationState, caller: Caller, entry: Tool
     });
   }
   caller.qualify?.();
+  if (!callRunning(state, entry.callRef)) return;
   state.commit(changes);
 }
 

@@ -1,18 +1,21 @@
 /** conversation_observe: bounded snapshots and the persistent blocking wait.
 
     A snapshot reads committed facts only. A blocking wait is decided on one
-    synchronous boundary: release first (readable mail, or any wait-any target
-    already finished), then the wait graph. Mail the host currently allows
-    only decides whether this waiter returns now; that read is revocable and
-    does not remove edges. Only a passing wait is persisted `running` and
-    suspended — no model
-    request, no task, no polling. A cycle
-    throws `wait-deadlock` and leaves no admitted record. Restart uses that
-    same order: a release already committed completes the original call, and
-    only a wait that is still blocked can be `wait-deadlock`. */
+    synchronous boundary: this call's own release first, then every other
+    admitted wait that can already return is settled, then the wait graph.
+    Settling commits that other wait's paired receipt before the graph is
+    built. Mail and a finished target can make a wait returnable; neither
+    removes its edges, and a receipt that cannot be committed leaves them
+    in place. Only a passing wait is persisted `running` and suspended — no
+    model request, no task, no polling. A cycle throws `wait-deadlock` and
+    leaves no admitted record. Restart uses that same order. A message
+    release commits before the resume yields, so a sibling judged in the
+    same restart no longer sees that edge. A target that has already
+    finished does not delete the edge; its receipt is committed after the
+    yield, and only a wait that is still blocked can be `wait-deadlock`. */
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { Change } from '../../../storage/journal.js';
-import { now } from '../../../util/time.js';
+import { expired, now } from '../../../util/time.js';
 import type { ToolCallEntry } from '../conversation.js';
 import { messageChange } from '../conversation.js';
 import type { CallRecord } from '../../tool/records.js';
@@ -20,9 +23,9 @@ import { toolReceiptMessage } from '../../tool/records.js';
 import { prepareArguments } from './specs.js';
 import { COORDINATION_TOOLS } from './specs.js';
 import type { Caller, ConversationEntry, DelegationState } from './state.js';
-import { childrenOf, requireSameTree, summary, suspendedCall } from './state.js';
-import { admitCall, closeInterruptedBatch, completeCall, stageOpenClosures } from './receipts.js';
-import { deadlockTarget, releasedWait, watch } from './waitGraph.js';
+import { childrenOf, conversations, requireSameTree, summary, suspendedCall } from './state.js';
+import { admitCall, callRunning, closeInterruptedBatch, completeCall, stageOpenClosures } from './receipts.js';
+import { blockingTargets, deadlockTarget, notify, releasedWait, watch } from './waitGraph.js';
 import { consume } from './message.js';
 
 export const MAX_TARGETS = 100;
@@ -50,11 +53,86 @@ export async function runObserve(state: DelegationState, caller: Caller, entry: 
   // running record; they share this turn of the event loop.
   const release = releasedWait(state, caller, targets);
   if (release !== null) return { items: targets.map(target => summary(target)), reason: release };
+  // Other admitted waits that can already return are settled here, before
+  // the graph exists. Their receipts are committed in this same turn; a
+  // wait that cannot be committed still contributes every edge.
+  settleReleasedWaits(state);
   const cycle = deadlockTarget(state, state.entryOf(caller), targets);
   if (cycle !== null) throw waitDeadlock(caller.conversationId, cycle.conversationId);
   admitCall(state, caller, entry, prepared);
-  const reason = await awaitTargets(state, targets, caller);
+  const reason = await awaitTargets(state, targets, caller, entry.callRef);
   return observeValue(state, targets, caller, reason);
+}
+
+/** Commit paired receipts for admitted waits that can already return.
+
+    Runs inside the admission that is about to build the wait graph, and
+    does not yield. Each success removes that wait's edges by leaving
+    `running`. A stop, deadline, revoked execution right, or a rejected
+    commit leaves the wait running, so the following cycle check still
+    sees it. The original waiters are woken only after every receipt that
+    did commit is visible. */
+function settleReleasedWaits(state: DelegationState): void {
+  let settled = false;
+  for (const entry of conversations(state).values()) {
+    const waiter = callerFor(state, entry);
+    if (waiter === undefined) continue;
+    const call = suspendedCall(state, waiter);
+    if (call === undefined) continue;
+    try {
+      if (settleOne(state, waiter, call)) settled = true;
+    } catch (error) {
+      if (!(error instanceof ServiceError) || error.code === 'corrupt-session') throw error;
+    }
+  }
+  if (settled) notify(state);
+}
+
+/** The caller that owns one conversation's admitted wait, when it can be judged. */
+function callerFor(state: DelegationState, entry: ConversationEntry): Caller | undefined {
+  if (entry.status !== 'working' || entry.turnId === null || entry.requestId === null) return undefined;
+  if (entry.child !== undefined) return entry.child.caller();
+  const signal = state.port.signalFor(entry.requestId);
+  const requestId = entry.requestId;
+  return {
+    conversationId: entry.conversationId,
+    journalKey: entry.key,
+    generation: entry.generation,
+    turnId: entry.turnId,
+    requestId,
+    deadlineAt: state.port.deadlineFor(requestId),
+    scope: entry.key === 'conversation' ? undefined : entry.conversationId,
+    history: () => entry.history(),
+    live: () => entry.status === 'working' && !state.closing && !signal.aborted,
+    signal,
+  };
+}
+
+/** Whether this admitted wait may still receive a success receipt. */
+function canFinish(state: DelegationState, caller: Caller): boolean {
+  return !state.closing && caller.live() && caller.signal?.aborted !== true
+    && !expired(caller.deadlineAt) && !state.port.inputSettled(caller.requestId);
+}
+
+/** Commit one releasable wait, or leave it running when the receipt cannot land.
+
+    The return condition is read again after the original qualification and
+    the current execute decision: a host callback can revoke the mail that
+    made the wait look finished. False means no receipt was committed. */
+function settleOne(state: DelegationState, caller: Caller, call: CallRecord): boolean {
+  if (!callRunning(state, call.callRef) || !canFinish(state, caller)) return false;
+  if (releasedWait(state, caller, blockingTargets(state, caller, call.rawArguments)) === null) return false;
+  caller.qualify?.();
+  if (!callRunning(state, call.callRef) || !canFinish(state, caller)) return false;
+  if (state.port.toolDecision('execute', { name: call.name, arguments: call.rawArguments }, []) !== true) return false;
+  const targets = blockingTargets(state, caller, call.rawArguments);
+  const reason = releasedWait(state, caller, targets);
+  if (reason === null || !callRunning(state, call.callRef)) return false;
+  const spec = COORDINATION_TOOLS.get('conversation_observe');
+  if (spec === undefined) throw new ServiceError('internal-error', 500);
+  const prepared = prepareArguments(spec, call.rawArguments);
+  completeCall(state, caller, declaredCall(caller, call.callRef), prepared, observeValue(state, targets, caller, reason));
+  return !callRunning(state, call.callRef);
 }
 
 /** Wait until mail for this turn arrives or any target settles.
@@ -67,9 +145,12 @@ export async function runObserve(state: DelegationState, caller: Caller, entry: 
     notification racing the check is never lost. Deliverable mail comes first:
     it ends the wait with `message` even when a target settled meanwhile. The
     wakeup only asks the wait to look again; it carries no fact of its own. */
-async function awaitTargets(state: DelegationState, targets: readonly ConversationEntry[], caller: Caller): Promise<'message' | 'completed'> {
+async function awaitTargets(state: DelegationState, targets: readonly ConversationEntry[], caller: Caller, callRef: string): Promise<'message' | 'completed'> {
   const ids = targets.map(target => target.conversationId);
   while (true) {
+    // Another admission may already have committed this receipt. The return
+    // value is then discarded by the batch that finds the call closed.
+    if (!callRunning(state, callRef)) return 'completed';
     const found = ids.map(id => state.find(id));
     const current = found.every((target): target is ConversationEntry => target !== undefined) ? found : [];
     const release = releasedWait(state, caller, current);
@@ -101,11 +182,11 @@ export async function resumeWait(state: DelegationState, caller: Caller, call: C
   // Same order as a new wait. Mail does not omit edges, so a message that
   // already releases this waiter has to leave `running` before this resume
   // yields: a sibling judged later in the same restart would otherwise treat
-  // the edge as still there. A monotonic release already drops the edge, and
-  // its receipt stays after the yield below — publishing it inside the
-  // synchronous restart would surface the result before the turn continues.
-  // A release that appears during the graph walk (its host read can re-enter)
-  // is not a cycle either; that completion uses the same yield.
+  // the edge as still there. A target that has already finished does not
+  // omit the edge either, but its receipt stays after the yield below —
+  // publishing it inside the synchronous restart surfaces the result before
+  // the turn continues. A release that appears during the graph walk is not
+  // a cycle; that completion uses the same yield.
   const ready = releasedWait(state, caller, targets);
   if (ready === 'message') {
     const held = state.port.trackTool(call.callRef);
@@ -127,7 +208,7 @@ export async function resumeWait(state: DelegationState, caller: Caller, call: C
   const release = state.port.trackTool(call.callRef);
   let reason: 'message' | 'completed';
   try {
-    reason = await awaitTargets(state, targets, caller);
+    reason = await awaitTargets(state, targets, caller, call.callRef);
   } catch (error) {
     if (state.closing) return;
     throw error;

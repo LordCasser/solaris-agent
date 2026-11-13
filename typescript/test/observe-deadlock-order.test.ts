@@ -15,9 +15,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { closeChild } from '../src/core/conversation/delegation/child.js';
 import type { Child } from '../src/core/conversation/delegation/child.js';
+import { runObserve } from '../src/core/conversation/delegation/observe.js';
 import type { DelegationState } from '../src/core/conversation/delegation/state.js';
 import type { ConversationEntry } from '../src/core/conversation/delegation/state.js';
 import { deadlockTarget, notify, replaceCycleDecision } from '../src/core/conversation/delegation/waitGraph.js';
+import { ServiceError } from '../src/errors/serviceError.js';
+import type { Change } from '../src/storage/journal.js';
 import { createAgentServer, defineInteractiveChannel } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
@@ -378,6 +381,16 @@ function seqsOf(lines: readonly JournalLine[], id: string): number[] {
   return lines.filter(row => row.changes.some(change => change.id === id)).map(row => row.seq);
 }
 
+/** The first commit seq that stored one status for a call. */
+function statusSeq(lines: readonly JournalLine[], id: string, status: string): number {
+  for (const row of lines) {
+    for (const change of row.changes) {
+      if (change.id === id && change.value.status === status) return row.seq;
+    }
+  }
+  throw new Error(`missing ${status} for ${id}`);
+}
+
 function childByKey(state: DelegationState, key: string): Child {
   const child = [...state.children.values()].find(item => item.record.delegationKey === key);
   assert.ok(child !== undefined, `missing child ${key}`);
@@ -454,7 +467,7 @@ test('recovery of an admitted cycle with readable mail completes as message, not
   assert.equal(observeFacts(reopened.session, childId).some(fact => fact.code === 'wait-deadlock'), false);
 });
 
-test('a wait-any target that already finished drops the stale edge instead of rejecting the sibling', async t => {
+test('a committed wait receipt does not regain edges when a target is working again', async t => {
   const space = new Workspace(t);
   const holdB = Promise.withResolvers<void>();
   const holdC = Promise.withResolvers<void>();
@@ -499,15 +512,24 @@ test('a wait-any target that already finished drops the stale edge instead of re
   const [callId, admittedCall] = admitted;
   assert.ok(String(admittedCall.rawArguments).includes(sibling.record.conversationId));
   assert.ok(String(admittedCall.rawArguments).includes(finished.record.conversationId));
-  // C's terminal commits before A's waiter resumes: the receipt is still the
-  // running admission, so the A→B edge is stale when B asks to wait on A.
+  // C has finished, but A's receipt is not committed yet. The A→B edge is
+  // still there: target status is not an end fact of A's wait.
   closeChild(state, finished, 'completed');
   assert.equal(finished.record.status, 'completed');
   assert.equal(records(space.journal(session), 'call:').get(callId)?.status, 'running');
   const caller = state.find(sibling.record.conversationId);
   const target = state.find(waiter.record.conversationId);
   assert.ok(caller !== undefined && target !== undefined);
+  assert.notEqual(deadlockTarget(state, caller, [target]), null);
+  await until(() => records(space.journal(session), 'call:').get(callId)?.status === 'succeeded');
   assert.equal(deadlockTarget(state, caller, [target]), null);
+  const completed = { ...finished.record };
+  state.commit([{ id: completed.key, value: { ...completed, status: 'working' } }]);
+  assert.equal(finished.record.status, 'working');
+  assert.equal(records(space.journal(session), 'call:').get(callId)?.status, 'succeeded');
+  assert.equal(deadlockTarget(state, caller, [target]), null, 'a committed callRef must not grow edges again');
+  state.commit([{ id: completed.key, value: completed }]);
+  assert.equal(finished.record.status, 'completed');
   holdB.resolve();
   holdC.resolve();
   holdMain.resolve();
@@ -715,7 +737,7 @@ test('a revocable message read does not drop the edge that hides a real cycle', 
   assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
 });
 
-test('a monotonic wait-any release still drops the edge instead of rejecting the sibling', async t => {
+test('admission commits a satisfied wait before accepting the next waiter', async t => {
   const space = new Workspace(t);
   const holdB = Promise.withResolvers<void>();
   const holdC = Promise.withResolvers<void>();
@@ -754,19 +776,124 @@ test('a monotonic wait-any release still drops the edge instead of rejecting the
   const waiter = childByKey(state, 'a');
   const sibling = childByKey(state, 'b');
   const finished = childByKey(state, 'c');
+  const admitted = [...records(space.journal(session), 'call:').entries()]
+    .find(([, call]) => call.name === 'conversation_observe' && admittedRunning(call));
+  assert.ok(admitted !== undefined);
+  const [callId] = admitted;
+  // Keep A's own waiter parked so the receipt below is written by B's
+  // admission, not by A waking from C's terminal.
+  const parked = state.waiters.splice(0, state.waiters.length);
   closeChild(state, finished, 'completed');
   assert.equal(finished.record.status, 'completed');
+  assert.equal(records(space.journal(session), 'call:').get(callId)?.status, 'running');
   const caller = state.find(sibling.record.conversationId);
   const target = state.find(waiter.record.conversationId);
   assert.ok(caller !== undefined && target !== undefined);
-  // C's terminal is already committed. A's wait-any is satisfied, so the
-  // A→B edge is gone even while A's running receipt has not been rewritten.
-  assert.equal([...records(space.journal(session), 'call:').values()].some(call => admittedRunning(call)), true);
-  assert.equal(deadlockTarget(state, caller, [target]), null);
+  assert.notEqual(deadlockTarget(state, caller, [target]), null, 'the edge stays until A\'s own receipt commits');
+  const probeRef = `obs_${randomUUID()}`;
+  const pending = runObserve(
+    state,
+    sibling.caller(),
+    { callRef: probeRef, id: probeRef, name: 'conversation_observe', arguments: JSON.stringify({ conversationIds: [waiter.record.conversationId], wait: true }) },
+    { conversationIds: [waiter.record.conversationId], wait: true },
+  );
+  const lines = space.journal(session);
+  const settledAt = statusSeq(lines, callId, 'succeeded');
+  const admittedAt = statusSeq(lines, `call:${probeRef}`, 'running');
+  assert.ok(settledAt < admittedAt, 'A\'s completion receipt must commit before B is admitted');
+  assert.equal((records(lines, 'call:').get(callId)?.evidence as { value?: { reason?: string } } | undefined)?.value?.reason, 'completed');
+  assert.equal([...records(lines, 'call:').values()].some(call => (call.error as Recorded | undefined)?.code === 'wait-deadlock'), false);
+  state.waiters.push(...parked);
+  notify(state);
   releaseHolds(holdB, holdC, holdMain);
+  const observed = await pending;
+  assert.equal(observed.reason, 'completed');
   assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
   assert.equal([...records(space.journal(session), 'call:').values()]
     .some(call => (call.error as Recorded | undefined)?.code === 'wait-deadlock'), false);
+});
+
+test('a satisfied wait whose receipt cannot commit still blocks the sibling', async t => {
+  const space = new Workspace(t);
+  const holdB = Promise.withResolvers<void>();
+  const holdC = Promise.withResolvers<void>();
+  const holdMain = Promise.withResolvers<void>();
+  t.after(() => { releaseHolds(holdB, holdC, holdMain); });
+  const parent = new Lane([
+    createCall('b', 'role=b'),
+    createCall('c', 'role=c'),
+    request => {
+      const [firstId, secondId] = createdIds(request);
+      return toolResult(['conversation_create', JSON.stringify({
+        key: 'a', target: 'probe', material: `role=a ${firstId} ${secondId}`,
+      })]);
+    },
+    { gate: holdMain.promise, result: textResult('done') },
+  ]);
+  const children: ProviderProtocol = {
+    stream(request: ModelRequest, _signal: AbortSignal): AsyncIterable<ModelEvent> {
+      const blob = request.payload.messages.map(message => message.content).join('\n');
+      if (blob.includes('role=b')) return later(holdB.promise, toolResult(['end', '{"answer": "b"}']));
+      if (blob.includes('role=c')) return later(holdC.promise, toolResult(['end', '{"answer": "c"}']));
+      const ids = /role=a (\S+) (\S+)/.exec(blob);
+      assert.ok(ids !== null, 'A must be told the sibling ids');
+      if (request.payload.messages.some(message => message.role === 'tool')) {
+        return now(toolResult(['end', '{"answer": "a"}']));
+      }
+      return now(toolResult(['conversation_observe', JSON.stringify({ conversationIds: [ids[1], ids[2]], wait: true })]));
+    },
+  };
+  const { session } = space.open(new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, children]])), randomUUID());
+  const submission = await session.submit('r1', 'go');
+  await until(() => [...records(space.journal(session), 'call:').values()]
+    .some(call => call.name === 'conversation_observe' && admittedRunning(call)));
+  const state = session.delegation;
+  assert.ok(state !== null);
+  const waiter = childByKey(state, 'a');
+  const sibling = childByKey(state, 'b');
+  const finished = childByKey(state, 'c');
+  const admitted = [...records(space.journal(session), 'call:').entries()]
+    .find(([, call]) => call.name === 'conversation_observe' && admittedRunning(call));
+  assert.ok(admitted !== undefined);
+  const [callId] = admitted;
+  const parked = state.waiters.splice(0, state.waiters.length);
+  const commit = state.commit.bind(state);
+  state.commit = (changes: readonly Change[]) => {
+    if (changes.some(change => change.id === callId && change.value !== null && typeof change.value === 'object' && (change.value as Recorded).status === 'succeeded')) {
+      throw new ServiceError('storage-failed');
+    }
+    commit(changes);
+  };
+  let error: unknown;
+  const probeRef = `obs_${randomUUID()}`;
+  try {
+    closeChild(state, finished, 'completed');
+    assert.equal(records(space.journal(session), 'call:').get(callId)?.status, 'running');
+    await runObserve(
+      state,
+      sibling.caller(),
+      { callRef: probeRef, id: probeRef, name: 'conversation_observe', arguments: JSON.stringify({ conversationIds: [waiter.record.conversationId], wait: true }) },
+      { conversationIds: [waiter.record.conversationId], wait: true },
+    );
+  } catch (caught) {
+    error = caught;
+  } finally {
+    state.commit = commit;
+    state.waiters.push(...parked);
+  }
+  assert.ok(error instanceof ServiceError);
+  assert.equal(error.code, 'wait-deadlock');
+  assert.equal(error.status, 409);
+  assert.deepEqual(error.details, {
+    constraint: 'wait-cycle',
+    conversationId: sibling.record.conversationId,
+    targetConversationId: waiter.record.conversationId,
+  });
+  assert.equal(records(space.journal(session), 'call:').get(callId)?.status, 'running');
+  assert.equal(records(space.journal(session), 'call:').has(`call:${probeRef}`), false);
+  notify(state);
+  releaseHolds(holdB, holdC, holdMain);
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
 });
 
 test('a sibling cycle with neither release is still wait-deadlock', async t => {
