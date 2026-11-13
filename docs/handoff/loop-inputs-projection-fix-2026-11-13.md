@@ -743,3 +743,38 @@ LRU 键与容量未动；`fixedPrefix`/`fixedPath` 的 null 分支都经过它�
 **守护测试**：`listInputs does not write the published values a shared prefix aliases`——断言每个 id 的最后发布值与 `sharedSnapshot` 的值 `Object.is`，**冻结这些对象**后再跑 `listInputs`；消费侧若写 `message.content` 一类字段，严格模式赋值即抛。当前通过（`checkedTimeline`/`inputView`/`parseMessage` 都只读或另造对象）。
 
 **剩余热点已定位**：`facts.ts` 的 `path()` 第一支（`branchId === null`）仍对每个 input 做隔离 `snapshot`——22MB 页上约 **38624 次 clone 的大半**。
+
+### `d61118b`：`facts.path` 也走共享快照（最后一个热点）
+
+`path()` 第一支（`branchId === null`，loop/workflow 无分支时每 input 都走）原先每个 input 各做一次隔离重放 + 逐值深克隆。
+
+**消费者核验**（写入面为零）：`records.set` 只出现在 `storage/journal.ts:184`（回放）与 `:387`（提交）的**活 Map** 上；全仓没有 `records.delete` / `records.clear`。点名的只读消费者：`selectFactCalls`、`parseMessage`、`checkPairing`、`locateConversation`、`sameBody`、`historyMessages`、`checkPair`、`artifactProducer`、`captureFactScope`/`origin`/`requestSnapshot`、`holdSelection`、`deliverProjection`。
+
+| 20.9MB 夹具 | 改前 | 改后 |
+| --- | --- | --- |
+| `facts.path` 该支 clone | **34393** | **0** |
+| 整页 clone | 35524 | **1131**（全是 `versions()`） |
+| 冷读 | 133.4ms | **7.2ms** |
+| 新上界读 | 130.7ms | **7.5ms** |
+| 热读 | — | 0 snapshot / 0 批 / 0 clone / 0.398ms |
+
+有 `branchId` 的 seq 集合路径仍走隔离 `snapshot`（`sharedSnapshot` 0 次），值与已发布批次**不是** `Object.is`。页字节逐字节相同。
+
+**冻结守护**：`test/loop-fact-path-reuse.test.ts` 先断言 `path()` 返回值与已发布批次 `Object.is`，再**深度冻结**后跑完整 `listInputs` 与 `toolFacts`；消费侧若有写入，严格模式抛 `TypeError` 即测试失败。
+
+**剩余成本**（清 LRU 后一次读约 16ms）：`sharedSnapshot` 2.6ms（**低于基座**的上界整段重放，67276 批、0 clone）、`versions()` 1.2ms（1131 clone）、其余约 12ms 在事实选择/输入投影/授权。
+
+### 三语 knowledge/技能来源验证（`6e4a34d` / `4fdf378` / `150e3e4`）
+
+三语行为**本就正确**，只补可失败测试：TS `test/knowledge-prefix-sources.test.ts`、Python `tests/test_knowledge_prefix_sources.py` + `test_admission_configuration.py`、Rust `tests/knowledge_prefix_sources.rs`。变异验证：插入技能消息 → 前缀长度断言红；来源解析返回空 → 撤权问询断言红（`sources []`）。
+
+### 四套门禁（`d61118b` + Rust 新测试）
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1632 passed / 1795 subtests / 0 failed** |
+| TypeScript | **2502 passed / 0 failed** |
+| Rust 默认 | **122 目标 / 1430 passed / 0 failed** |
+| Rust `--features mcp` | **122 目标 / 1442 passed / 0 failed** |
+
+**一次不稳定**：`auth_surface::recover_judges_deadline_before_suspended_observe_wait` 在重负载（同时跑 4 套门禁 + 3 个探针）下以 `Elapsed` 失败一次，重跑与 mcp 均通过。其看门狗 `WAIT = 5s`。已派取证区分「看门狗过紧」与「真实时序缺陷」——**不预先假定是前者**。
