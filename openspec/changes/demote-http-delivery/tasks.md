@@ -509,3 +509,30 @@ grok 给出公开证据:vLLM PR 25054 的具名 `tool_choice` 流式响应最后
 - **无第二处删边**。
 - **永久提交失败**:journal 未损坏 → `cancel()` 能清空图(退路存在);journal faulted → 取消失败、等待保持 `running`——**这是对的**,假装结束会把没落盘的事实写成已结束。
 - **缺 `aiohttp`**:常量精确匹配;同对象/等值拷贝/键序不同都通过,多一键或改字符串均为 `null`;装上依赖时提示不出现(改报 `transport`/`retryable: true`)。
+
+## sol 复验三项修复:又两项阻断(2026-11-13)
+
+**已关闭**:阻断 A 的非法 JSON 主问题(三语均 `failed`/`invalid-arguments`);阻断 B 的首次使用竞态(四 worker 对抗测试通过);阻断 C 的内联参数情形。
+
+**新阻断 D — Rust 接纳槽位复用后失去互斥。**
+`admission_gate` 复用同 ID 槽位时**没有更新 `alive`**:
+1. 旧 Session S1(ID=X)建槽位 `(Weak(S1), G1)`,S1 被释放;
+2. 新 Session S2 仍用 ID=X,`retain` 因 `key == id` 保留旧槽位、返回 G1,弱引用仍指 S1;
+3. S2 一路持 G1 时,另一个 ID=Y 的接纳清理注册表,看到 X 的弱引用已失效 → 删掉 X 槽位;
+4. S2 第二路找不到槽位 → 建 G2 → **两把锁并存,同一 session 同时进入临界区**。
+
+不只是"多等一把锁",而是原子性缺口重现。源码交错证据,未动态复现。
+
+**新阻断 E — 引用化参数未还原(两处:授权 + 构图)。**
+`rawArguments` 超过 64KiB 时持久化的是 `argumentsRef` 标记串,不是原文。
+- **Python 授权**:`observe.py:175` 直接把标记交给授权。70,051 字节原文验证:授权收到原文 `false`,策略拒绝原文 `true`,**实际复核放行 `true`**。
+- **Python 构图(更严重)**:`wait_graph.py:108` 也直接解析这个标记。复用现有真实 SDK 夹具、仅在内存中给合法 observe JSON 加 70KB 前导空白 → **两次接纳后的图都是 `{}`,两条 observe 都 `running`,边已缺失**。这是受控协议夹具下的**动态反例**。
+- **Rust**:`original_call` 取出的 `arguments` 可以是标记串,`current_execute` 原样交给授权;`wait_graph.rs:208` 直接解析持久化 `rawArguments`。静态确认。
+- **TS 无此问题**:实际等待接纳记录直接保存原始字符串。
+
+**附带变化(需裁定)**:TS `failArguments → failCall` 让 `ServiceError.code` 覆盖 `invalid-arguments`——宿主 `parse` 抛 `ServiceError('forbidden')` 时变成 `failed/forbidden`(改动前固定 `invalid-arguments`);Rust 将其归一为 `invalid-arguments`;Python 透传其 code。三语不一致。
+
+**另需如实登记的已知限制**:
+- Rust 接纳锁内同步调用宿主 `Authorize`;宿主若在回调中同步等待同 session 的另一条阻塞接纳 → 等待闭环,**当前无重入检测**。
+- 未知工具 code:`unknown-tool`(TS) vs `tool-not-allowed`(Py/Rust)——三份 native-runtime spec **原有**分歧,不是本轮引入,但"既有分歧"不等于"三语相同"。
+- journal faulted 后 `cancel()` 也失败、等待保持 `running`——这是正确的保守状态(不能伪造已持久结束),但意味着需要显式恢复,不构成可用性保证。
