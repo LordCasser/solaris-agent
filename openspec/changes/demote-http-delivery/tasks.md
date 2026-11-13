@@ -182,3 +182,28 @@ Rust 实现报告了一个真实分歧:它把「已进入 `execute` 后被取消
 - #12 Python `Submission.join` 应收回为 `_join`
 
 **已裁决为不修**:#6(透传集合差异,取消机制本就不同)、#9(conversation 不含正文,非授权绕过)、#13/#17(类型名缺失与运行时可达,均非缺陷)。
+
+## 裁决后修复完成(2026-11-13)
+
+sol 排定的 #8 → #4 → #11 → #10，加 #12，全部落地并可验证：
+
+| 项 | 提交 | 关键证据 |
+| --- | --- | --- |
+| #8 Python/TS 两条 MCP 公开错误回显命令 | `b9aa4e1` / `ec7e307` | 两条路径 `details` 恰为 `{toolSource: namePrefix, reason}`；各用三个不同哨兵（command 参数 / env 值 / 异常文本）断言不出现在公开 details |
+| #4 TS observe 先登记后检测环 | `5d39dcd` | 红：成环调用在 journal 里留 1 条 `running`；绿：0 条。恢复路径重新检测环，已接纳的环被拒绝而不是恢复成真实等待 |
+| #11 Rust 缺单 session 关闭 | `864408d` | `Session::close` 公开；关 A 后 B 仍可完成；与 `AgentServer::close()` 并发无 panic；活跃 watch 以 `session-closed` 结束 |
+| #10 工具回执公开字段集 | `75ce989` | 键集恰为 `{index, role, content, turnId, callRef, callId, name, isError}`；`callId` 取自同快照 assistant `toolCalls` 的 `id`；缺声明则 `corrupt-session` |
+| #12 Python `Submission.join` 收回 | `dac1823` | `_join` 保留实现，`when_idle` 的真实内部调用点一并改；公开 `Submission` 只剩 `wait`/`request_id` |
+
+**门禁**：
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1582 passed / 1787 subtests / 0 failed** |
+| TypeScript | **2426 passed / 0 failed** |
+| Rust 默认 | **117 目标 / 0 failed** |
+| Rust `--features mcp` | **117 目标 / 1392 passed / 0 failed** |
+
+**本轮新定的一条合同**（sol 指出必须显式）：「派发的线性化点」= 持久化的派发事实本身，先提交事实再调宿主；「事实已提交、宿主未执行」的窗口按已派发/结果未知记录（保守方向）。三语已一致，见 `tool-conversations` spec。
+
+**仍然未做**（不属于已裁决的缺陷）：`implementation.compatible` 只比声明摘要（待取证后决定）；持久来源标识 `mcp:<command>:<tool>` 含命令（属身份非诊断）；4 处亚秒墙钟测试；`repair-sdk-ownership-boundaries` 的 5 项从未对当前代码验证过的检查；`demote-http-delivery` 的文档同步与归档。
