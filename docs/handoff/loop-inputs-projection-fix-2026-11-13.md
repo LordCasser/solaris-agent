@@ -821,3 +821,35 @@ LRU 键与容量未动；`fixedPrefix`/`fixedPath` 的 null 分支都经过它�
 ### 结论
 
 **可以签，带残留签。** 无必须退回的正确性反例。残留一条：新上界页读对历史上界仍是整段浅重放，批次次数不降（当前约 1ms）。若验收要求批次访问也降到尾部，那才是未完成项。
+
+## N2 取证：不建议改 `history.ts`（2026-11-14）
+
+另一 session 的 N2 登记「`history.ts` 三处每次读取 O(state)」。实测（合成 journal、160 条 7KB 公开消息 + 26 条已完成 input，Node v26.13.1）：
+
+| 规模 | records | `messages` 稳态中位 | `safePoints` 稳态中位 |
+| --- | --- | --- | --- |
+| B=187 | 540 | 1.05ms | 1.97ms |
+| B=1351 | 2868 | 11.20ms | **19.93ms** |
+| B=2702 | 5570 | 22.88ms | **42.77ms** |
+
+B=1351 的 `messages` 拆分：
+
+| 项 | 耗时 | 占比 |
+| --- | --- | --- |
+| `snapshot` 深克隆 | 9.69ms（2868 clone / 1351 批） | **≈93%** |
+| `checkedTimeline` | 0.33ms | ≈3% |
+| `readHistory`（含两次全扫） | 1.06ms | ≈10% |
+| `messageViews` | 0.08ms | 可忽略 |
+| `conversationKey` | 未进入该路径 | 0 |
+
+**结论：登记的三处都打不中真实成本。**
+
+- **`sharedSnapshot` 用不上**：interactive 的 `visible()` **永远给出 seq 集合**（本次 `seqs` 大小 = B，不是 `null`），按原语的约束必须继续走隔离 `snapshot`。对照：同一份 B=1351 数据上无过滤 `snapshot()` 是 9.54ms / 2868 clone，`sharedSnapshot()` 首次 0.59ms、再次 0.11ms / 0 clone——捷径存在，但不适用于该 API。
+- **`checkedTimeline` 不值得记忆化**：0.33ms → 0.66ms（B 翻倍），省下也不改变 11–23ms 的读取。
+- **`conversationMessages`/`conversationKey` 不是显著项**：两次全扫加视图投影约 1.1ms。
+
+**翻页不复用**：第 2、3 页的 batch / clone / 耗时与冷读相同——这是 `snapshot` 深克隆的必然结果，不是缓存缺失。
+
+### 由此发现的新二次项：`safePoints` 的 `creatingBranch`
+
+`safePoints` 比 `messages` 多出的部分随 B 增长更快（7.1ms → 20ms）。定位到 `timeline.ts` 的 `creatingBranch`：**对每个 point 各走一遍长度为 B 的 `chain`**，161 个 point × 1351 步 = **217,511 步**。即 O(points × B)——与本次事故同型（只读、纯 CPU、同步）。已派修。
