@@ -27,8 +27,10 @@
     same running marker with the prepared snapshot and frozen sources. The
     commit also carries the assistant declaration and a record for every
     sibling, because a durable declaration cannot leave a call with no record.
-    Safe siblings this serial batch has not entered are `dispatchStarted:
-    false`. A crash after entry reopens as dispatched, outcome unconfirmed,
+    Each sibling's own replay chooses that placeholder, not the call being
+    entered. A safe sibling this serial batch has not entered is
+    `dispatchStarted: false`; an unsafe sibling stays an unmarked running
+    record. A crash after entry reopens as dispatched, outcome unconfirmed,
     and closes through recovery as `failed`/`result-unknown` — never as a
     call that never ran, and never by running the call again.
 
@@ -553,12 +555,14 @@ function alreadyRunning(chain: ToolChain, callRef: string): boolean {
 
     The dispatching call already has its real prepared snapshot. Siblings with
     no fact yet receive only the pre-parse running shape; staged successes or
-    refusals remain untouched. An unsafe sibling stays an unmarked running
-    record, so restart closes it through the existing result-unknown path. A
-    safe sibling has not been entered — serial execution is still on the call
-    that just committed — so it is `dispatchStarted: false` and restart reads
-    it as not-executed instead of an unknown external effect. */
-function declareUnrecorded(chain: ToolChain, draft: Draft, entries: readonly ToolCallEntry[], safe = false): void {
+    refusals remain untouched. The shape follows that sibling's own replay
+    declaration, not the call that just committed. An unsafe sibling stays an
+    unmarked running record, so restart closes it through the existing
+    result-unknown path. A safe sibling has not crossed its own linearization
+    point — serial execution is still on the call that just committed — so it
+    is `dispatchStarted: false` and restart reads it as not-executed instead
+    of an unknown external effect. */
+function declareUnrecorded(chain: ToolChain, draft: Draft, entries: readonly ToolCallEntry[]): void {
   const recorded = new Set<string>();
   for (const key of chain.records.keys()) {
     if (key.startsWith('call:')) recorded.add(key);
@@ -569,6 +573,7 @@ function declareUnrecorded(chain: ToolChain, draft: Draft, entries: readonly Too
   for (const entry of entries) {
     const id = `call:${entry.callRef}`;
     if (recorded.has(id)) continue;
+    const safe = chain.definitions.get(entry.name)?.replay === 'safe';
     draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running', ...(safe ? { dispatchStarted: false } : {}) } as CallRecord));
     recorded.add(id);
   }
@@ -750,7 +755,7 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   // parsed running snapshot is left as declared.
   if (!parallel && !alreadyRunning(chain, entry.callRef)) {
     markDispatch(chain, draft, entry, prepared, sources);
-    declareUnrecorded(chain, draft, entries, definition.replay === 'safe');
+    declareUnrecorded(chain, draft, entries);
     flush(chain, draft);
   }
   const outcome = await executeCall(chain, signal, definition, entry, prepared, draft.cleanup);
