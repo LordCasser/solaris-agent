@@ -1,6 +1,6 @@
 # 2. 服务接口
 
-本章列出当前三语言 SDK 与 HTTP adapter 的共同接口。原生拼写见各语言公开入口，字段与可观察行为以[session-service](../../../openspec/specs/session-service/spec.md)、[timeline](../../../openspec/specs/timeline-branches/spec.md)和[配置合同](../../../openspec/specs/session-configuration/spec.md)为准。steer、interrupt、手动压缩、跨 session report 和 feedback 均未开放路由，不列入当前 API。
+本章描述应用适配层的共同目标。**SDK 本身只交付进程内原生 API**；HTTP 路由、认证与部署归使用方，本仓库只在各语言 `examples/` 里提供可复制修改的参考交付层，形状见[参考交付层](../delivery-reference.md)，它不构成 SDK 的验收门。原生拼写见各语言公开入口，字段与可观察行为以[session-service](../../../openspec/specs/session-service/spec.md)、[timeline](../../../openspec/specs/timeline-branches/spec.md)和[配置合同](../../../openspec/specs/session-configuration/spec.md)为准。steer、interrupt、手动压缩、跨 session report 和 feedback 均未开放路由，不列入当前 API。
 
 ## 2.1 SDK
 
