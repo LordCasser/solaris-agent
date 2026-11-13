@@ -442,3 +442,15 @@ grok 给出公开证据:vLLM PR 25054 的具名 `tool_choice` 流式响应最后
 
 `322bd41`：缺 `aiohttp` 时抛 `unsupported-capability`，`details` 为固定常量 `{"capability":"chat-completions","install":"pip install \"solaris-agent[aiohttp]\""}`；`pyproject.toml` 新增可选组 `aiohttp = ["aiohttp>=3.9"]`，`dependencies` 仍为空。
 **持久化闸门的放宽方式**:`public_diagnostics` 对 `_CHAT_COMPLETIONS_DEPENDENCY` 做**常量精确匹配**,不是形状匹配——上游无法用 `{capability, install}` 注入任意文本。改动前同一场景是 `internal-error`。
+
+### Q2 等待边绑定结束事实:三语落地(2026-11-13)
+
+| 语言 | 提交 | 结算落点 | ① 回执先于接纳的证据 |
+| --- | --- | --- | --- |
+| Python | `7ecd4ad` | `observe.run` 的 `_settle_ready`,在新等待自己的即时返回之后、`deadlock_target` 之前 | C 的 `close` 被挡住不唤醒 A,故 A 的驱动不可能自己写回执;探针在 `deadlock_target` 入口读到 A 已 `succeeded`,随后 B 被接纳 |
+| TypeScript | `f5f241a` | `runObserve` 的 `settleReleasedWaits`,在 `releasedWait` 之后、`deadlockTarget`/`admitCall` 之前,无 `await` | 日志序号 `statusSeq(callId, succeeded) < statusSeq(call:probe, running)` |
+| Rust | `b993402` | `observe::run` 的 `settle_ready_waits`,在新等待自己不能返回之后、`deadlock_target` 之前,无 `await` | A 的 `succeeded` 记录与 `reason:"completed"` 回执在同一日志批,其 seq 严格早于 B 第一次被接纳为真实 `running` 的 seq |
+
+三语一致:**提交被拒/授权不明/停止/期限/找不到所属输入时,被结算的等待保持 `running`,边继续留着**——不靠"省略边"蒙混(③ 用例锁死)。`wait-deadlock` 的 code / status / details 形状未变。
+
+**门禁**:Python **1600** / TypeScript **2451** / Rust 默认 **120 目标 1399** / mcp **1411**,全 0 failed。
