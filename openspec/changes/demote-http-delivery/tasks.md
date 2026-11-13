@@ -271,3 +271,18 @@ TS 修好 safe 后项后（`unknown` → `not-executed`），实现者指出：*
 **仍待裁决**:未轮到的 `unsafe` 后项 Python 读 `not-executed`、TS 读 `unknown`(规范只覆盖了 safe 后项)。
 
 mcp 套件补记:Rust `--features mcp` **117 目标 / 1394 passed / 0 failed**。
+
+## 合同 runner 的实际状态(2026-11-13,直接取证)
+
+`scripts/` 下 16 个 `check-*-contract.py` 里,**只有 `check-http-contract.py` 还能跑**,其余 14 个引用的 fixture 程序在重写与归档后已不存在:
+
+| runner | 引用的缺失路径 |
+| --- | --- |
+| `check-timeline-contract.py`(被 9 个 runner 作为基座) | `python/scripts/timeline-contract-server.py`、`typescript/dist/test/timeline-contract-server.js`、`rust/target/debug/examples/timeline_contract_server` |
+| `check-configuration-contract.py`、`check-delegation-contract.py`、`check-model-usage-contract.py`、`check-workflow-contract.py` | 各自的 `python/scripts/*-runner.py` 与 TS/Rust 对应二进制 |
+
+直接证据:`python3 scripts/check-timeline-contract.py python` 在启动阶段就以 `AssertionError: timeline fixture exited` 失败;`python/scripts/` 目录本身已不存在,相关源码只在 `archive/python_old/scripts/` 与 `archive/rust_old/examples/` 里。
+
+**影响**:`docs/implementation-matrix.md` 有多处以这些 runner 作当前证据链接(如 R02 行的「三语言HTTP/SSE」指向 `check-large-response-contract.py`)。这些是**当时**的运行记录,现在不可复现。这正是本 change 批次 3 第 1 项(「8 个 HTTP 相关 runner 改挂参考实现或标注参考契约」)的实际体量——不是改标注,是这些 runner 已经失效。
+
+**待裁决**:整体退役 vs. 逐个移植到当前 SDK。判据是这些 runner 覆盖的跨语言一致性是否已被三语原生套件覆盖;若没有,退役会丢掉「三语同形」的唯一自动化证据。
