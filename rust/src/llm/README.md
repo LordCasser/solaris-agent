@@ -27,7 +27,7 @@ F1 已落地：
 
 `finish_reason` 在流结束时归一：`stop` → `stop`，`tool_calls` / `function_call` → `tools`，`length` → `length`。完整工具调用只在归一结果不是 `length` 时收集（id、name 均非空且 id 不重复）。`length` 丢弃已见到的调用片段，不把截断当普通成功，也不据此派发。
 
-`stop` 与至少一个完整调用同时出现是无效流：收集之后、产出 result 之前以不可重试的 `invalid-stream` 失败。该形状不表示模型要求执行这些调用，协议层不交出 `toolCalls`，因此不会派发、不会为这些调用授权、也不会写调用事实。`tools` 仍是正常工具轮次。旧式 `function_call` 在非 `length` 时仍按原规则拒绝。
+`stop` 与至少一个通过上述结构校验的完整调用同时出现时，协议层把该轮次收成 `tools`，随后与 `finish_reason: tool_calls` 走同一条结果路径：结果的 `stop` 是 `tools`，并交出原顺序的 `toolCalls`。结构不完整（调用 id 或 name 为空、id 重复）仍是不可重试的 `invalid-stream`，不交出调用。旧式 `function_call` 在非 `length` 时仍按原规则拒绝。
 
 ## 流内 `error` 帧
 
@@ -70,6 +70,6 @@ SSE 帧里 `error` 为真时整帧失败，不再读该帧的 `choices`：该帧
 
 ## 共同合同
 
-- [根 openspec](../../../openspec/) · [输出正文与传输流各自有界](../../../openspec/specs/session-service/spec.md) · [generation-channel](../../../openspec/specs/generation-channel/spec.md)（Chat Completions typed reasoning 内容） · [tool-conversations](../../../openspec/specs/tool-conversations/spec.md)（只有已确认的工具轮次才构成派发依据）
+- [根 openspec](../../../openspec/) · [输出正文与传输流各自有界](../../../openspec/specs/session-service/spec.md) · [generation-channel](../../../openspec/specs/generation-channel/spec.md)（Chat Completions typed reasoning 内容） · [tool-conversations](../../../openspec/specs/tool-conversations/spec.md)（工具派发以协议适配层接纳并归一化的轮次为依据）
 
 [上一级](../README.md)

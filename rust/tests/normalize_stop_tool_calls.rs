@@ -1,9 +1,9 @@
-//! 普通停止夹带完整工具调用时，协议层拒绝且不派发。
+//! `finish_reason: stop` 夹带完整工具调用时，协议层归一化为工具轮次。
 //!
 //! 经真实 `AgentServer`（默认 Chat Completions，不注入协议替身）驱动本地 SSE。
-//! `finish_reason: stop` 与同帧完整 `tool_calls` 必须让 attempt 以不可重试的
-//! `invalid-stream` 收尾：工具 `execute` 为零，没有 call 记录，也不发起带 `tool`
-//! 的授权问询。`tool_calls`、`length` 截断与无调用的普通停止保持原行为。
+//! 同帧 `finish_reason: stop` 与完整 `tool_calls` 必须派发：工具 `execute` 计数为 1，
+//! 该轮结果的 `stop` 为 `tools`。调用 id 为空或重复仍是不可重试的 `invalid-stream`，
+//! 不派发。`tool_calls`、`length` 截断与无调用的普通停止保持原行为。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -119,7 +119,7 @@ fn tool_call(arguments: &str) -> Value {
 
 struct Observed {
     outcome: Value,
-    attempt: Value,
+    attempts: Vec<Value>,
     calls: Vec<Value>,
     executed: usize,
     tool_queries: Vec<Value>,
@@ -214,7 +214,7 @@ async fn drive(bodies: Vec<String>) -> Observed {
     .await
     .expect("attempt should settle before the timeout");
     let rows = changes(directory.path(), &id);
-    let attempt = rows
+    let attempts = rows
         .iter()
         .filter(|change| {
             change["id"]
@@ -223,9 +223,8 @@ async fn drive(bodies: Vec<String>) -> Observed {
                 .starts_with("attempt:")
                 && change["value"]["status"] != "pending"
         })
-        .next_back()
-        .expect("terminal attempt")["value"]
-        .clone();
+        .map(|change| change["value"].clone())
+        .collect();
     let calls = rows
         .iter()
         .filter(|change| {
@@ -246,7 +245,7 @@ async fn drive(bodies: Vec<String>) -> Observed {
     server.close().await;
     Observed {
         outcome,
-        attempt,
+        attempts,
         calls,
         executed: executed.load(Ordering::SeqCst),
         tool_queries,
@@ -267,30 +266,25 @@ fn assert_not_dispatched(observed: &Observed) {
     );
 }
 
-#[tokio::test]
-async fn stop_with_a_complete_tool_call_is_invalid_stream_and_dispatches_nothing() {
-    let observed = drive(vec![sse(tool_call(r#"{"word":"hi"}"#), "stop")]).await;
-    assert_not_dispatched(&observed);
+fn assert_invalid_stream(observed: &Observed) {
+    assert_not_dispatched(observed);
     assert_eq!(
         observed.outcome,
         json!({"status": "failed", "code": "invalid-stream", "retryable": false})
     );
-    assert_eq!(observed.attempt["status"], "failed");
-    assert_eq!(observed.attempt["error"], json!({"code": "invalid-stream"}));
+    let attempt = observed.attempts.last().expect("terminal attempt");
+    assert_eq!(attempt["status"], "failed");
+    assert_eq!(attempt["error"], json!({"code": "invalid-stream"}));
 }
 
-#[tokio::test]
-async fn tool_calls_finish_still_dispatches() {
-    let observed = drive(vec![
-        sse(tool_call(r#"{"word":"hi"}"#), "tool_calls"),
-        sse(json!({"content": "done"}), "stop"),
-    ])
-    .await;
+fn assert_dispatched(observed: &Observed) {
     assert_eq!(
         observed.outcome,
         json!({"status": "completed", "output": "done"})
     );
     assert_eq!(observed.executed, 1);
+    assert_eq!(observed.attempts[0]["status"], "succeeded");
+    assert_eq!(observed.attempts[0]["stop"], "tools");
     assert_eq!(
         observed
             .calls
@@ -302,6 +296,68 @@ async fn tool_calls_finish_still_dispatches() {
     assert_eq!(observed.calls[0]["name"], "echo");
     assert_eq!(observed.tool_queries[0]["action"], "execute");
     assert_eq!(observed.tool_queries[0]["tool"]["name"], "echo");
+}
+
+#[tokio::test]
+async fn stop_with_complete_tool_calls_normalizes_to_a_tool_round() {
+    let observed = drive(vec![
+        sse(tool_call(r#"{"word":"hi"}"#), "stop"),
+        sse(json!({"content": "done"}), "stop"),
+    ])
+    .await;
+    assert_dispatched(&observed);
+}
+
+#[tokio::test]
+async fn stop_with_an_empty_call_id_is_invalid_stream() {
+    let observed = drive(vec![sse(
+        json!({
+            "tool_calls": [{
+                "index": 0,
+                "id": "",
+                "type": "function",
+                "function": {"name": "echo", "arguments": "{}"}
+            }]
+        }),
+        "stop",
+    )])
+    .await;
+    assert_invalid_stream(&observed);
+}
+
+#[tokio::test]
+async fn stop_with_a_duplicate_call_id_is_invalid_stream() {
+    let observed = drive(vec![sse(
+        json!({
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "echo", "arguments": "{}"}
+                },
+                {
+                    "index": 1,
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "echo", "arguments": "{}"}
+                }
+            ]
+        }),
+        "stop",
+    )])
+    .await;
+    assert_invalid_stream(&observed);
+}
+
+#[tokio::test]
+async fn tool_calls_finish_still_dispatches() {
+    let observed = drive(vec![
+        sse(tool_call(r#"{"word":"hi"}"#), "tool_calls"),
+        sse(json!({"content": "done"}), "stop"),
+    ])
+    .await;
+    assert_dispatched(&observed);
 }
 
 #[tokio::test]
@@ -322,8 +378,9 @@ async fn length_drops_an_incomplete_tool_call_without_dispatch() {
         observed.outcome,
         json!({"status": "failed", "code": "truncated-output"})
     );
-    assert_eq!(observed.attempt["status"], "succeeded");
-    assert_eq!(observed.attempt["stop"], "length");
+    let attempt = observed.attempts.last().expect("terminal attempt");
+    assert_eq!(attempt["status"], "succeeded");
+    assert_eq!(attempt["stop"], "length");
     assert_not_dispatched(&observed);
 }
 
@@ -334,7 +391,8 @@ async fn plain_stop_without_tool_calls_completes() {
         observed.outcome,
         json!({"status": "completed", "output": "ok"})
     );
-    assert_eq!(observed.attempt["status"], "succeeded");
-    assert_eq!(observed.attempt["stop"], "stop");
+    let attempt = observed.attempts.last().expect("terminal attempt");
+    assert_eq!(attempt["status"], "succeeded");
+    assert_eq!(attempt["stop"], "stop");
     assert_not_dispatched(&observed);
 }

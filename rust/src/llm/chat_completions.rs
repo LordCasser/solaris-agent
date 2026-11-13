@@ -1083,9 +1083,9 @@ impl Protocol for ChatCompletions {
                     complete_calls.push(json!({"id":id,"name":name,"arguments":arguments}));
                 }
             }
-            // 普通停止不构成工具轮次:夹带的完整调用不是派发依据。
+            // 兼容服务会用 stop 结束完整工具轮次;收成 tools 后与 tool_calls 同一路径。
             if finish == Some("stop") && !complete_calls.is_empty() {
-                Err(model_error("invalid-stream", false))?;
+                finish = Some("tools");
             }
             let stop = finish.unwrap();
             let mut result = json!({"type":"result","text":text,"stop":stop,"blocks":blocks});
