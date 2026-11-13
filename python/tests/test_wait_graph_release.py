@@ -113,7 +113,7 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
             await self.server.close()
         self._temp.cleanup()
 
-    def _create(self, protocol, authorize=None):
+    def _create(self, protocol, authorize=None, session_id=None):
         channel = define_interactive_channel(
             name="chat", version="1", model="prov/text",
             instructions=PARENT_MARKER, delegation=DELEGATION)
@@ -123,7 +123,8 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
             resolve_credential=lambda _principal, _ref: "secret",
             protocol=protocol)
         return self.server.create_session(
-            channel="chat", session_id=str(uuid4()), principal=PRINCIPAL)
+            channel="chat", session_id=session_id or str(uuid4()),
+            principal=PRINCIPAL)
 
     def _records(self, session, prefix):
         path = self.data_dir / "chat" / (session.session_id + ".jsonl")
@@ -751,3 +752,169 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await self._finish(session, submission, hold_b, hold_after,
                                hold_main)
+
+    def _parent_observe(self, session):
+        """The main turn's observe call, when that turn has admitted one."""
+        turn_id = session._inputs["r1"]["turnId"]
+        found = [call for call in self._records(session, "call:").values()
+                 if call.get("name") == "conversation_observe"
+                 and call.get("turnId") == turn_id]
+        return found[-1] if found else None
+
+    async def _admit_referenced_parent_wait(self):
+        """Parent has admitted an oversized wait on B; A is only a sibling.
+
+        B itself waits on C, so a restart can keep B working after C is
+        closed. A has no admitted wait and becomes ``result-unknown``. The
+        parent's direct children are therefore not the wait it admitted.
+        """
+        session_id = str(uuid4())
+        originals = {}
+        hold_a = asyncio.Event()
+        hold_c = asyncio.Event()
+
+        def observe_only_b(request):
+            target = _created_ids(request)[0]
+            raw, result = _oversized_observe(target)
+            originals["raw"] = raw
+            originals["b"] = target
+            return result
+
+        parent = Lane([
+            create_call("b", material="role=b"),
+            create_call("a", material="role=a"),
+            observe_only_b])
+
+        def children(request):
+            blob = _blob(request)
+            if "role=b" in blob:
+                if not _answered(request):
+                    return _now(create_call("c", material="role=c"))
+                return _now(tool_result(("conversation_observe", json.dumps({
+                    "conversationIds": [_created_ids(request)[-1]],
+                    "wait": True}))))
+            if "role=a" in blob:
+                return _later(hold_a, lambda: text_result("never"))
+            if "role=c" in blob:
+                return _later(hold_c, lambda: text_result("never"))
+            raise AssertionError("unexpected child: " + blob[:80])
+
+        session = self._create(RouterProtocol(
+            {PARENT_MARKER: parent, CHILD_MARKER: _Script(children)}),
+            session_id=session_id)
+        await session.submit(request_id="r1", content="go")
+        await self._until(lambda: (
+            (call := self._parent_observe(session)) is not None
+            and call["status"] == "running"
+            and "argumentsRef" in call.get("rawArguments", "")
+            and (child := self._observe_of(session, "b")) is not None
+            and child["status"] == "running"))
+        admitted = self._parent_observe(session)
+        self.assertEqual(len(originals["raw"]), _OVERSIZE)
+        self.assertNotEqual(admitted["rawArguments"], originals["raw"])
+        self.assertEqual(self._child(session, "b").conversation[
+            "conversationId"], originals["b"])
+        return session, session_id, originals, admitted
+
+    async def test_old_record_fallback_restores_referenced_arguments(self):
+        """An old running observe restores the marker before it is a wait."""
+        session, submission, hold_b, hold_after, hold_main, ids, originals = \
+            await self._admit_oversized_wait()
+        try:
+            admitted = self._observe_of(session, "a")
+            self.assertEqual(
+                observe._stored_wait(session, admitted)["conversationIds"],
+                [ids["b"]])
+            old = {key: value for key, value in admitted.items()
+                   if key != "dispatchStarted"}
+            old["prepared"] = None
+            restored = observe._stored_wait(session, old)
+            self.assertEqual(restored["conversationIds"], [ids["b"]])
+            self.assertIs(restored["wait"], True)
+            inline = dict(old, rawArguments=json.dumps({
+                "conversationIds": [ids["b"]], "wait": True}))
+            self.assertEqual(
+                observe._stored_wait(session, inline)["conversationIds"],
+                [ids["b"]])
+            marker = json.loads(admitted["rawArguments"])
+            path = evidence.artifacts_dir(session) / (
+                marker["argumentsRef"] + ".json")
+            path.unlink()
+            with self.assertRaises(ServiceError) as raised:
+                observe._stored_wait(session, old)
+            self.assertEqual(raised.exception.code, "corrupt-session")
+            self.assertNotEqual(old["rawArguments"], originals["a"])
+        finally:
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
+
+    async def test_cold_resume_keeps_the_referenced_target(self):
+        """A restarted oversized wait still watches B, not the marker object."""
+        _session, session_id, originals, admitted = \
+            await self._admit_referenced_parent_wait()
+        b_id = originals["b"]
+        await self.server.close()
+        self.server = None
+        hold_b = asyncio.Event()
+        reached = {}
+
+        def resumed_children(request):
+            self.assertIn("role=b", _blob(request))
+            reached["b"] = True
+            return _later(hold_b, lambda: _end("b"))
+
+        resumed_parent = Lane([text_result("done")])
+        reopened = self._create(RouterProtocol(
+            {PARENT_MARKER: resumed_parent,
+             CHILD_MARKER: _Script(resumed_children)}),
+            session_id=session_id)
+        resolved = []
+        real_resolve = observe.resolve_targets
+
+        def spy(current, carrier, turn_id, prepared):
+            if carrier is reopened:
+                resolved.append(prepared.get("conversationIds"))
+            return real_resolve(current, carrier, turn_id, prepared)
+
+        with mock.patch.object(observe, "resolve_targets", spy):
+            self.assertTrue(reopened.recover())
+            replayed = await reopened.submit(request_id="r1", content="go")
+            await self._until(lambda: reached.get("b") and resolved)
+            self.assertEqual(resolved, [[b_id]])
+            self.assertEqual(self._parent_observe(reopened)["status"],
+                             "running")
+            self.assertEqual(self._child(reopened, "b").conversation["status"],
+                             "working")
+            self.assertEqual(self._child(reopened, "a").conversation["status"],
+                             "failed")
+        hold_b.set()
+        self.assertEqual(await replayed.wait(),
+                         {"status": "completed", "output": "done"})
+        observed = next(json.loads(message["content"])
+                        for message in reopened.messages(limit=200)["messages"]
+                        if message.get("role") == "tool"
+                        and message.get("name") == "conversation_observe")
+        self.assertEqual(observed["reason"], "completed")
+        self.assertEqual([item["conversationId"] for item in observed["items"]],
+                         [b_id])
+        self.assertNotEqual(admitted["rawArguments"], originals["raw"])
+
+    async def test_cold_resume_missing_artifact_is_corrupt(self):
+        """Cold resume fails closed when the arguments artifact is gone."""
+        _session, session_id, _originals, admitted = \
+            await self._admit_referenced_parent_wait()
+        marker = json.loads(admitted["rawArguments"])
+        await self.server.close()
+        self.server = None
+        path = self.data_dir / "chat" / (session_id + ".artifacts") / (
+            marker["argumentsRef"] + ".json")
+        self.assertTrue(path.is_file())
+        path.unlink()
+        reopened = self._create(RouterProtocol(
+            {PARENT_MARKER: Lane([text_result("done")]),
+             CHILD_MARKER: _Script(lambda _request: _now(text_result("no")))}),
+            session_id=session_id)
+        self.assertTrue(reopened.recover())
+        replayed = await reopened.submit(request_id="r1", content="go")
+        self.assertEqual(await replayed.wait(),
+                         {"status": "failed", "code": "corrupt-session"})

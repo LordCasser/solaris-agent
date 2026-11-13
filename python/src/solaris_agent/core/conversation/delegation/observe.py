@@ -205,7 +205,7 @@ def _stop_wins(session) -> None:
 
 def _ready_wait(session, carrier, turn_id, call):
     """The completion this admitted wait would return, or None if it cannot."""
-    prepared = _stored_wait(call)
+    prepared = _stored_wait(session, call)
     if prepared is None:
         return None
     try:
@@ -219,17 +219,26 @@ def _ready_wait(session, carrier, turn_id, call):
     return None
 
 
-def _stored_wait(call):
-    """The admitted wait arguments, including a record saved before S6."""
+def _stored_wait(session, call):
+    """The admitted wait arguments, including a record saved before S6.
+
+    A record from before dispatch markers still carries the raw argument
+    string. That string may be only an argumentsRef marker. The marker is
+    not the wait: read the original back before preparing it. A missing
+    artifact is a corrupt session, not "no wait" and not the marker object.
+    """
     prepared = call.get("prepared")
     if isinstance(prepared, dict) and prepared.get("wait") is True:
         return prepared
     if "dispatchStarted" in call:
         return None
     try:
-        prepared = arguments.prepare(call.get("rawArguments"),
-                                     OBSERVE_SPEC["parameters"])
-    except ServiceError:
+        raw = evidence.original_arguments(
+            evidence.artifacts_dir(session), call.get("rawArguments"))
+        prepared = arguments.prepare(raw, OBSERVE_SPEC["parameters"])
+    except ServiceError as error:
+        if error.code == "corrupt-session":
+            raise
         return None
     if not isinstance(prepared, dict) or prepared.get("wait") is not True:
         return None
@@ -316,9 +325,13 @@ async def resume(session, carrier, turn_id, record, call_record) -> None:
 
     Admission already validated the wait against the same graph, so the
     resumed wait only re-reads facts; a stale edge never rejects it.
+    The persisted rawArguments string may be an argumentsRef marker. That
+    marker is not the argument text: read the original back before
+    preparing the wait. A missing artifact is a corrupt session.
     """
-    prepared = arguments.prepare(call_record["rawArguments"],
-                                 OBSERVE_SPEC["parameters"])
+    raw = evidence.original_arguments(
+        evidence.artifacts_dir(session), call_record["rawArguments"])
+    prepared = arguments.prepare(raw, OBSERVE_SPEC["parameters"])
     entries = resolve_targets(session, carrier, turn_id, prepared)
     if not _resume_active(session, record):
         return
