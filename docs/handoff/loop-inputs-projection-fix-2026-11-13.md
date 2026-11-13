@@ -876,3 +876,13 @@ B=1351 的 `messages` 拆分：
 | TypeScript | **2502 passed / 0 failed** |
 | Rust 默认 | **122 目标 / 1430 passed / 0 failed** |
 | Rust `--features mcp` | **122 目标 / 1442 passed / 0 failed** |
+
+### grok 独立评审 `0a480a5`：签通过，无阻断
+
+- **对照方法**：以父提交 `07414b1` 的 `creatingBranch` 为对照，另按**改前规则重写一个 oracle**；27 组 `JSON.stringify` 逐字节相同，且改前的语义断言为 0（证明对照不是「改前已有这张表」）。
+- **覆盖场景**：单分支三页与 `limit=1`；游标耗尽与越界 `nextPosition`；主干+B+C 多分支的 `kind`/归属；显式 `head` 截到 1/3 与 2/3（先读 B 再读 A，A 不变）；同 head 更大 `untilCommit`；不在路径上的 point 被省略（**没有静默变合法**）；`createdSeq` 晚于节点与相等时的归属。
+- **表的作用域**：`creatorsOn` 的 `winners` 是局部 Map，`timeline.ts` **无模块级 Map**；每次 `safePoints` 都是新调用，无跨 `head`/`untilCommit`/`checkedTimeline` 的缓存。
+- **拒绝语义**：改前改后的错误 JSON 逐字节相同且零 journal 写入；`invalid-cursor`、游标耗尽、`invalid-input`、`stale-branch`、`rewind-point-not-found` 全部保留；断链仍抛 `corrupt`，不跳过。
+- **步数与耗时**（干净的 `/tmp` 夹具，无 fsync）：B=1351 归属链步 217,511 → 1,351、5.752ms → 1.514ms；B=2702 870,044 → 2,702、22.176ms → 3.537ms。**精确纠正**：改后单分支整个 `safePoints` 仍有 **5 次链走**（其余 4 次在既有的 `checkedBase`/默认 head/`visible`），B=1351 总步数 **6,755**，不是 1,351。归属表本身确实只有一遍。
+- **多分支不重演事故**：反复 rewind 到尖端（200 分支 / 链长 203）→ 表只走 203 步，改前归属扫描 1,414,309 步 / 19.2ms → 改后 **1.08ms**；合成 800 分支叠在 1351 尖端 → 改前 2904ms → **57ms**，且**公开 `rewind` 无法把 800 个 head 同时写进这条可见链**。剩余代价是 O(分支数 × 该分支自己的链长)，乘的是分支数、不再乘 point 数。
+- **回归**：`rewind`、`branch-*`、`timeline-*`、`input-list-reuse`、`loop-fact-path-reuse`、`safe-point-*` 共 **82 / 0**。
