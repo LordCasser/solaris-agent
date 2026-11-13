@@ -629,3 +629,38 @@ Rust 的 `resume`(`observe.rs:155`)与 `prepared_of`(`:507`)也已接 `restore_a
 **grok 确认通过的部分**:地址键复用排除(分配器确实复用了地址,`reused=true`;8 线程临界区重叠 1;退回旧算法会红)、槽位不泄漏(40 次接纳后表长峰值 1,12 活会话 12 槽,释放后下一次接纳清到 1)、未知 parse code 三语一致透传(代价:公开错误面不再封闭,符合 `e72a0d9`)、stop 归一化、等待边绑定结束事实、单 session 关闭、MCP 脱敏。
 
 **还原开销**:Python 400 次约 70KB 标记 37.9ms(内联对照 0.3ms),fd 无泄漏;Rust debug 822ms 对 156ms,fd 8 对 8。每次构图重读重哈希,可测但非新失败窗口。
+
+## 源码外分发包消费复验（2026-11-14，`HEAD=d61118b`）
+
+| 语言 | 产物 | 大小 | 公开入口闭环 |
+| --- | --- | --- | --- |
+| TypeScript | `solaris-agent-0.1.0.tgz` | 2,469,753 B（936 文件） | `{status:"completed",output:"packaged-ok"}` |
+| Python | `solaris_agent-0.1.0-py3-none-any.whl` | 344,875 B | `completed` / `packaged-ok` |
+| Rust | `solaris-agent-0.1.0.crate` | 1,523,083 B | `completed` / `packaged-ok` |
+
+三语都只经包根入口完成 define → create server → createSession → submit → wait；Rust 消费的是 `cargo package` 解包后的 crate 目录，不是仓库 path。
+
+**examples 冒烟**：三语参考服务均能构建并启动，未带 token 的 `GET /channels/text/sessions` 均返回 `401` / `{"error":{"code":"unauthenticated"}}`。
+
+### 发现并修复的打包缺陷：TS tarball 内含可直接运行的 HTTP 服务
+
+Python wheel 与 Rust crate 通过「包内无 http」，**TS 未通过**：
+
+```
+package/examples/http-server.ts
+package/dist/examples/http-server.js      ← 可直接 node 运行
+package/dist/examples/http-server.d.ts
+```
+
+原因：`typescript/package.json` 无 `files` 也无 `.npmignore`，npm 把 `examples/` 与编译后的 `dist/examples/` 一并打包（根 `.gitignore` 的 `dist/` 不作用于子目录 `npm pack`）。公开 `exports` 只有 `"."`，所以闭环不受影响，但**与本次 change 的目的直接矛盾**。
+
+**已修**（`8ae9d05`）：`files: ["dist/src"]`。
+
+| | 文件数 | tarball 字节 |
+| --- | --- | --- |
+| 修前 | 936 | 2,469,753 |
+| 修后 | **238** | **482,774** |
+
+修后含 `dist/src/index.js`、`dist/src/index.d.ts`、`dist/src/core/prompts/{foundation/baseline.md,foundation/guard.md,compaction/summary.md}`；无 `examples`、`test`、`openspec`。**隔离消费复验通过**，且 `readOutput` 把协议返回值转大写证明围栏资产确实被读到（漏掉 `dist/src/core/prompts` 会让 generation 组装围栏失败）。
+
+**仍登记、本次不做（不在本 change 验收内）**：`package.json` 无 `prepack`/`prepare`——`npm pack` 直接打包既有 `dist/`，若在 `src` 变更后忘记 build 会静默发出旧代码；建议发布门禁显式先 build。
