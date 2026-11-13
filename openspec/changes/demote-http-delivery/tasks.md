@@ -490,3 +490,22 @@ grok 给出公开证据:vLLM PR 25054 的具名 `tool_choice` 流式响应最后
 - Rust `observe.rs:248` 的 `settle_one/can_finish` 同样未复核。
 
 材料 read 检查不能替代 `execute` 检查。
+
+### 三项阻断修复(2026-11-13)
+
+| 阻断 | 提交 | 做法 | 红证据 |
+| --- | --- | --- | --- |
+| A 非法 JSON 参数三语不同 | `da8702b` + `ac50c22` | 合同钉死「已受理并尝试解释的调用参数失败 → `failed`/`invalid-arguments`」;TS 把 `prepare()` 失败从 `refuse` 改走 `failCall`;`refuse` 只留给从未尝试的调用 | TS 改前 `not-executed`/`invalid-arguments`,改后 `failed`/`invalid-arguments`;同时改了 4 个锁住旧形状的断言文件 |
+| B Rust 接纳不原子 | `c1d9d0d` | `with_wait_admission`:按 `session_id` 的进程内 `Mutex<()>`(弱引用回收槽),同一临界区内「结算→`deadlock_target`→停止/期限复查→`open_running`」,无 `await` | 多线程 4 worker + `arm_open_running_gate` 让双方都停在状态锁前:改前 `arrivals=2`、两条 observe 都 `running`;**改后第二方得 `wait-deadlock`** |
+| C Python/Rust 代结算未复核 execute | `82bada6` + `c1d9d0d` | 提交回执前按**原调用**的 `rawArguments` 与原工具名重问 `execute`;`Deny`/`Unknown` 保留边 | Python 改前 execute 复核次数 **0**、A 被结算;B 未被拒。改后首次复核即 `False`,A 保持 `running`,B 得 `wait-deadlock` |
+
+`receipt.rs` 的测试闸门从单槽改成按 session 分槽,避免并发测试互相拆闸。
+
+### grok 独立探针裁决(在 `c1d9d0d` 上):可签收
+
+- **Q1 三语真实 SSE**:交互式 `stop`+完整调用 → execute 1、`stop=tools`、无 feedback;generation 同形状 → `unexpected-tool-call`、execute 0;workflow `stop`+调用→纯文本→`end` → execute 1、feedback 1(与「纯文本→end」同)。
+- **Q1 边界三语一致**:参数 JSON 非法 → `failed`/`invalid-arguments`;schema 不匹配 → 同;工具未注册 → `not-executed`(`tool-not-allowed` vs TS `unknown-tool` 是三份 native-runtime spec **原有**分歧,非本次引入)。
+- **Q2 原子性**:三种注入点(Python 包 `Journal.append`、TS 在 `fsyncSync` 之后插 load hook、Rust 在 `succeed` 的 append/apply 之间打印)都**构不出**「回执已落盘、图按新事实删边」的窗口。
+- **无第二处删边**。
+- **永久提交失败**:journal 未损坏 → `cancel()` 能清空图(退路存在);journal faulted → 取消失败、等待保持 `running`——**这是对的**,假装结束会把没落盘的事实写成已结束。
+- **缺 `aiohttp`**:常量精确匹配;同对象/等值拷贝/键序不同都通过,多一键或改字符串均为 `null`;装上依赖时提示不出现(改报 `transport`/`retryable: true`)。
