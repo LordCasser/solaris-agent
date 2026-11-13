@@ -1,6 +1,7 @@
 //! conversation_observe:有界快照与原调用的持久阻塞等待。
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use serde_json::{Value, json};
@@ -151,9 +152,13 @@ async fn resume(
         call_record["prepared"].clone()
     } else {
         // 旧串行已接纳等待未保存 prepared，沿原 raw 参数续等。
+        // 超限原文只留下 argumentsRef。还原失败是会话损坏，不能把标记当成参数。
         let spec = super::specs::spec_of("conversation_observe").expect("locked spec");
-        let raw = call_record["rawArguments"].as_str().unwrap_or_default();
-        tool_arguments::prepare(raw, &spec["parameters"], None)?
+        let raw = crate::core::tool::evidence::restore_arguments(
+            &session.artifacts_dir(),
+            call_record["rawArguments"].as_str().unwrap_or_default(),
+        )?;
+        tool_arguments::prepare(&raw, &spec["parameters"], None)?
     };
     let caller = caller_entry(session, target)?;
     let entries = resolve_targets(session, &caller, turn, &prepared)?;
@@ -367,7 +372,7 @@ fn settle_one(
     if !can_finish(session, &entry)? {
         return Ok(());
     }
-    let Some(prepared) = prepared_of(&call)? else {
+    let Some(prepared) = prepared_of(&session.artifacts_dir(), &call)? else {
         return Ok(());
     };
     let Some(mut reason) = release_reason(session, &entry, &turn, &prepared)? else {
@@ -499,13 +504,19 @@ fn owner_input(session: &Session, entry: &Entry) -> Result<Option<(String, Value
 }
 
 /// 已保存的 prepared;旧串行记录才回退到原参数。形状不成立则不结算。
-fn prepared_of(call: &Value) -> Result<Option<Value>> {
+///
+/// 回退前先还原 `argumentsRef`。标记读不回是 `corrupt-session`，不是「没有等待」：
+/// [`keeps_edge`] 不包含这个码，调用方继续上抛，不会静默留边。
+fn prepared_of(directory: &Path, call: &Value) -> Result<Option<Value>> {
     if call["prepared"]["wait"].as_bool() == Some(true) {
         return Ok(Some(call["prepared"].clone()));
     }
     let spec = super::specs::spec_of("conversation_observe").expect("locked spec");
-    let raw = call["rawArguments"].as_str().unwrap_or_default();
-    match tool_arguments::prepare(raw, &spec["parameters"], None) {
+    let raw = crate::core::tool::evidence::restore_arguments(
+        directory,
+        call["rawArguments"].as_str().unwrap_or_default(),
+    )?;
+    match tool_arguments::prepare(&raw, &spec["parameters"], None) {
         Ok(prepared) if prepared["wait"].as_bool() == Some(true) => Ok(Some(prepared)),
         Ok(_) => Ok(None),
         Err(error) if keeps_edge(&error) => Ok(None),
@@ -617,4 +628,55 @@ fn original_call(session: &Session, target: Target<'_>, call_record: &Value) -> 
         }
     }
     Err(Error::new("corrupt-session", 503))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepared_of;
+    use crate::core::tool::receipt::reference_arguments;
+    use serde_json::json;
+
+    #[test]
+    fn old_record_restores_referenced_arguments_before_preparing() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let raw = format!(
+            "{}{{\"conversationIds\":[\"{target}\"],\"wait\":true}}",
+            " ".repeat(70 * 1024)
+        );
+        let stored = reference_arguments(&raw, directory.path()).unwrap();
+        let marker = stored.as_str().unwrap().to_owned();
+        let call = json!({"prepared": null, "rawArguments": marker});
+        let prepared = prepared_of(directory.path(), &call)
+            .unwrap()
+            .expect("restored wait");
+        assert_eq!(prepared["wait"], true);
+        assert_eq!(prepared["conversationIds"], json!([target]));
+
+        let inline = json!({"conversationIds": [target], "wait": true}).to_string();
+        let inline_call = json!({"prepared": null, "rawArguments": inline});
+        let prepared = prepared_of(directory.path(), &inline_call)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared["conversationIds"], json!([target]));
+        assert_eq!(prepared["wait"], true);
+
+        let malformed = json!({"prepared": null, "rawArguments": "not-json"});
+        assert!(
+            prepared_of(directory.path(), &malformed).unwrap().is_none(),
+            "invalid arguments stay a kept edge, not a corrupt session"
+        );
+
+        let saved = json!({
+            "prepared": {"conversationIds": [target], "wait": true},
+            "rawArguments": marker,
+        });
+        std::fs::remove_dir_all(directory.path()).unwrap();
+        let prepared = prepared_of(directory.path(), &saved).unwrap().unwrap();
+        assert_eq!(prepared["conversationIds"], json!([target]));
+        assert_eq!(
+            prepared_of(directory.path(), &call).unwrap_err().code,
+            "corrupt-session"
+        );
+    }
 }

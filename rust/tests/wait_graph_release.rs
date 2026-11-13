@@ -2296,3 +2296,445 @@ async fn reused_session_id_keeps_one_admission_gate() {
         json!({"status": "completed", "output": "done"})
     );
 }
+
+/// 父级已接纳的 observe(wait) 只指向 B。A 没有等待，冷恢复时被收成
+/// `result-unknown`；B 自己还等着 C，C 收束后 B 停在下一轮模型上，因此仍 working。
+///
+/// 当前接纳会把 prepared 内联保存，`resume` 不读 raw。旧串行没有这份对象，
+/// 只能沿 `rawArguments` 续等。超限时那份原文是 `argumentsRef` 标记：不还原就
+/// 解析成「省略 conversationIds」，把已经失败的 A 也算进目标，等待立刻完成。
+struct ColdChild {
+    idle: Arc<Latch>,
+    release: Arc<Latch>,
+    reached: Arc<AtomicBool>,
+}
+
+impl ColdChild {
+    async fn answer(&self, request: &Value) -> Value {
+        let material = first_user(request);
+        if material.starts_with("role=a") || material.starts_with("role=c") {
+            self.idle.wait().await;
+            return end_call();
+        }
+        if material.starts_with("role=b") {
+            let tools = request["payload"]["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|message| message["role"] == "tool")
+                .count();
+            if tools == 0 {
+                return create_call("c", "role=c");
+            }
+            if tools == 1 {
+                return observe_call(&created_ids(request));
+            }
+            self.reached.store(true, Ordering::SeqCst);
+            self.release.wait().await;
+            return end_call();
+        }
+        panic!("unexpected child material: {material}");
+    }
+}
+
+struct ColdHarness {
+    parent: Arc<Lane>,
+    child: Arc<ColdChild>,
+}
+
+#[async_trait]
+impl Protocol for ColdHarness {
+    async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+        let marker = request["payload"]["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        if marker.contains(PARENT_MARKER) {
+            let parent = Arc::clone(&self.parent);
+            return Ok(Box::pin(futures_util::stream::once(async move {
+                let (gate, result) = parent.next(&request);
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+                Ok(result)
+            })));
+        }
+        if marker.contains(CHILD_MARKER) {
+            let child = Arc::clone(&self.child);
+            return Ok(Box::pin(futures_util::stream::once(async move {
+                Ok(child.answer(&request).await)
+            })));
+        }
+        Err(Error::new("unknown-lane", 500))
+    }
+}
+
+struct OpenLatches(Vec<Arc<Latch>>);
+
+impl Drop for OpenLatches {
+    fn drop(&mut self) {
+        for latch in &self.0 {
+            latch.open();
+        }
+    }
+}
+
+struct AdmittedParent {
+    directory: TempDir,
+    session_id: String,
+    b_id: String,
+    a_id: String,
+    call_ref: String,
+}
+
+fn main_observe<'a>(facts: &'a Facts) -> Option<&'a Value> {
+    facts.calls.iter().find(|call| {
+        call["name"] == "conversation_observe"
+            && facts
+                .children
+                .iter()
+                .all(|child| child["turnId"] != call["turnId"])
+    })
+}
+
+fn call_by_ref<'a>(facts: &'a Facts, call_ref: &str) -> Option<&'a Value> {
+    facts
+        .calls
+        .iter()
+        .find(|call| call["callRef"].as_str() == Some(call_ref))
+}
+
+/// 把已接纳调用改回旧串行形状：prepared 为空，且没有 dispatchStarted。
+/// 标记原文和 artifact 不动。
+fn rewrite_as_old_serial(data_dir: &Path, session_id: &str, call_ref: &str) {
+    let path = data_dir.join("chat").join(format!("{session_id}.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<Value> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let id = format!("call:{call_ref}");
+    let mut found = false;
+    for line in lines.iter_mut().rev() {
+        let Some(changes) = line["changes"].as_array_mut() else {
+            continue;
+        };
+        for change in changes.iter_mut().rev() {
+            if change["id"] != id {
+                continue;
+            }
+            let value = change["value"]
+                .as_object_mut()
+                .expect("call value is an object");
+            value.insert("prepared".to_owned(), Value::Null);
+            value.remove("dispatchStarted");
+            found = true;
+            break;
+        }
+        if found {
+            break;
+        }
+    }
+    assert!(found, "missing call record {id}");
+    let rewritten = lines
+        .iter()
+        .map(|line| serde_json::to_string(line).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(path, rewritten).unwrap();
+}
+
+fn resume_harness(release: Arc<Latch>, reached: Arc<AtomicBool>) -> Arc<ColdHarness> {
+    Arc::new(ColdHarness {
+        parent: Lane::new(vec![plain(text_result("done"))]),
+        child: Arc::new(ColdChild {
+            idle: Arc::new(Latch::default()),
+            release,
+            reached,
+        }),
+    })
+}
+
+async fn admit_parent_wait(oversized: bool) -> AdmittedParent {
+    let directory = TempDir::new();
+    let idle = Arc::new(Latch::default());
+    let release = Arc::new(Latch::default());
+    let _open = OpenLatches(vec![Arc::clone(&idle), Arc::clone(&release)]);
+    let protocol = Arc::new(ColdHarness {
+        parent: Lane::new(vec![
+            plain(create_call("b", "role=b")),
+            plain(create_call("a", "role=a")),
+            dynamic(move |request| {
+                let ids = created_ids(request);
+                assert!(ids.len() >= 2, "B and A must already exist: {ids:?}");
+                observe_result(std::slice::from_ref(&ids[0]), oversized)
+            }),
+        ]),
+        child: Arc::new(ColdChild {
+            idle,
+            release,
+            reached: Arc::new(AtomicBool::new(false)),
+        }),
+    });
+    let run = start(directory.path(), protocol, allow_all()).await;
+    until(
+        "parent admits an oversized-or-inline wait on B, and B waits on C",
+        directory.path(),
+        &run.session_id,
+        |facts| {
+            main_observe(facts).is_some_and(|call| call["status"] == "running")
+                && observe_by_child(facts, "b").is_some_and(|call| call["status"] == "running")
+                && facts
+                    .children
+                    .iter()
+                    .any(|child| child["delegationKey"] == "a")
+        },
+    )
+    .await;
+    let current = facts(directory.path(), &run.session_id);
+    let parent = main_observe(&current).expect("parent observe").clone();
+    let b_id = child(&current.children, "b")["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let a_id = child(&current.children, "a")["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        parent["prepared"]["conversationIds"],
+        json!([b_id]),
+        "admission must remember target B, not every direct child"
+    );
+    assert_eq!(parent["prepared"]["wait"], true);
+    let raw = parent["rawArguments"].as_str().unwrap_or_default();
+    if oversized {
+        assert!(
+            is_arguments_marker(raw),
+            "oversized rawArguments must be a marker, got {raw}"
+        );
+    } else {
+        assert!(
+            !is_arguments_marker(raw) && raw.contains(&b_id),
+            "inline rawArguments must still name B, got {raw}"
+        );
+    }
+    let call_ref = parent["callRef"].as_str().unwrap().to_owned();
+    let session_id = run.session_id.clone();
+    run.server.close().await;
+    AdmittedParent {
+        directory,
+        session_id,
+        b_id,
+        a_id,
+        call_ref,
+    }
+}
+
+async fn reopen_parent(
+    admitted: &AdmittedParent,
+    release: Arc<Latch>,
+    reached: Arc<AtomicBool>,
+) -> (AgentServer, Arc<Session>) {
+    let server = assemble(
+        admitted.directory.path(),
+        resume_harness(release, reached),
+        allow_all(),
+    );
+    let session = server
+        .create_session("chat", &admitted.session_id, principal(), None)
+        .await
+        .unwrap();
+    (server, session)
+}
+
+/// 旧串行超限等待冷恢复后仍只续等 B。A 已经失败也不能把这次等待提前完成。
+async fn resume_old_parent(oversized: bool) {
+    let admitted = admit_parent_wait(oversized).await;
+    rewrite_as_old_serial(
+        admitted.directory.path(),
+        &admitted.session_id,
+        &admitted.call_ref,
+    );
+    let rewritten = facts(admitted.directory.path(), &admitted.session_id);
+    let old = call_by_ref(&rewritten, &admitted.call_ref).expect("rewritten call");
+    assert!(
+        old["prepared"].is_null(),
+        "old serial prepared is null: {old}"
+    );
+    assert!(old.get("dispatchStarted").is_none(), "{old}");
+    let release = Arc::new(Latch::default());
+    let reached = Arc::new(AtomicBool::new(false));
+    let _open = OpenLatches(vec![Arc::clone(&release)]);
+    let (server, session) =
+        reopen_parent(&admitted, Arc::clone(&release), Arc::clone(&reached)).await;
+    assert!(
+        session.recover().unwrap(),
+        "the admitted wait must be resumed"
+    );
+    let submission = session.submit("r1", "go").unwrap();
+    until(
+        "resumed wait is still running once B is held, or it already left running",
+        admitted.directory.path(),
+        &admitted.session_id,
+        |facts| {
+            let left = call_by_ref(facts, &admitted.call_ref)
+                .is_some_and(|call| call["status"] != "running");
+            let held = reached.load(Ordering::SeqCst)
+                && child(&facts.children, "a")["status"] == "failed"
+                && child(&facts.children, "b")["status"] == "working";
+            left || held
+        },
+    )
+    .await;
+    let current = facts(admitted.directory.path(), &admitted.session_id);
+    let waiting = call_by_ref(&current, &admitted.call_ref).expect("parent wait");
+    assert_eq!(
+        waiting["status"], "running",
+        "resume must keep waiting for B, not complete because A is already failed: {waiting}"
+    );
+    assert_eq!(child(&current.children, "a")["status"], "failed");
+    assert_eq!(
+        child(&current.children, "a")["conversationId"],
+        admitted.a_id
+    );
+    assert_eq!(child(&current.children, "b")["status"], "working");
+    assert!(
+        reached.load(Ordering::SeqCst),
+        "B must still be alive after C is closed"
+    );
+    release.open();
+    let completed = tokio::time::timeout(Duration::from_secs(10), submission.wait()).await;
+    server.close().await;
+    assert_eq!(
+        completed.expect("submission did not finish"),
+        json!({"status": "completed", "output": "done"})
+    );
+    let body = committed_receipt(
+        &journal_rows(admitted.directory.path(), &admitted.session_id),
+        &admitted.call_ref,
+    )
+    .map(|(_, body)| body)
+    .expect("parent observe receipt");
+    assert_eq!(body["reason"], "completed");
+    let targets: Vec<&str> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["conversationId"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        targets,
+        vec![admitted.b_id.as_str()],
+        "the resumed wait must receipt only B, not A: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_resume_of_old_oversized_wait_keeps_target_b() {
+    resume_old_parent(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_resume_of_old_inline_wait_keeps_target_b() {
+    resume_old_parent(false).await;
+}
+
+/// 已保存的 prepared 仍是冷恢复的首选，不依赖把标记读回来。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_resume_with_saved_prepared_keeps_target_b() {
+    let admitted = admit_parent_wait(true).await;
+    let release = Arc::new(Latch::default());
+    let reached = Arc::new(AtomicBool::new(false));
+    let _open = OpenLatches(vec![Arc::clone(&release)]);
+    let (server, session) =
+        reopen_parent(&admitted, Arc::clone(&release), Arc::clone(&reached)).await;
+    assert!(session.recover().unwrap());
+    let submission = session.submit("r1", "go").unwrap();
+    until(
+        "saved prepared still resumes the wait on B",
+        admitted.directory.path(),
+        &admitted.session_id,
+        |facts| {
+            reached.load(Ordering::SeqCst)
+                && call_by_ref(facts, &admitted.call_ref)
+                    .is_some_and(|call| call["status"] == "running")
+                && child(&facts.children, "b")["status"] == "working"
+        },
+    )
+    .await;
+    release.open();
+    let completed = tokio::time::timeout(Duration::from_secs(10), submission.wait()).await;
+    server.close().await;
+    assert_eq!(
+        completed.expect("submission did not finish"),
+        json!({"status": "completed", "output": "done"})
+    );
+    let body = committed_receipt(
+        &journal_rows(admitted.directory.path(), &admitted.session_id),
+        &admitted.call_ref,
+    )
+    .map(|(_, body)| body)
+    .expect("parent observe receipt");
+    let targets: Vec<&str> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["conversationId"].as_str().unwrap())
+        .collect();
+    assert_eq!(targets, vec![admitted.b_id.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_resume_missing_arguments_artifact_is_corrupt_session() {
+    let admitted = admit_parent_wait(true).await;
+    rewrite_as_old_serial(
+        admitted.directory.path(),
+        &admitted.session_id,
+        &admitted.call_ref,
+    );
+    let artifacts = admitted
+        .directory
+        .path()
+        .join("chat")
+        .join(format!("{}.artifacts", admitted.session_id));
+    let removed = std::fs::read_dir(&artifacts)
+        .unwrap_or_else(|_| panic!("missing artifact dir {artifacts:?}"))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .inspect(|path| std::fs::remove_file(path).unwrap())
+        .count();
+    assert!(
+        removed > 0,
+        "no arguments artifact to delete in {artifacts:?}"
+    );
+    let release = Arc::new(Latch::default());
+    let _open = OpenLatches(vec![Arc::clone(&release)]);
+    let (server, session) = reopen_parent(
+        &admitted,
+        Arc::clone(&release),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+    // 不还原时等待会被错误完成，父级随后要等 B 收束。先放开 B，避免那条错路把
+    // 断言卡死；还原失败则输入先以 corrupt-session 收场，不再把标记当成目标。
+    release.open();
+    assert!(session.recover().unwrap());
+    let completed = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.submit("r1", "go").unwrap().wait(),
+    )
+    .await;
+    server.close().await;
+    assert_eq!(
+        completed.expect("submission did not finish"),
+        json!({"status": "failed", "code": "corrupt-session"})
+    );
+    let current = facts(admitted.directory.path(), &admitted.session_id);
+    let waiting = call_by_ref(&current, &admitted.call_ref).expect("parent wait");
+    assert_ne!(
+        waiting["status"], "succeeded",
+        "a missing artifact must not complete the wait from the marker: {waiting}"
+    );
+}
