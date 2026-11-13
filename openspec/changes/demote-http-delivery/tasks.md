@@ -536,3 +536,16 @@ grok 给出公开证据:vLLM PR 25054 的具名 `tool_choice` 流式响应最后
 - Rust 接纳锁内同步调用宿主 `Authorize`;宿主若在回调中同步等待同 session 的另一条阻塞接纳 → 等待闭环,**当前无重入检测**。
 - 未知工具 code:`unknown-tool`(TS) vs `tool-not-allowed`(Py/Rust)——三份 native-runtime spec **原有**分歧,不是本轮引入,但"既有分歧"不等于"三语相同"。
 - journal faulted 后 `cancel()` 也失败、等待保持 `running`——这是正确的保守状态(不能伪造已持久结束),但意味着需要显式恢复,不构成可用性保证。
+
+### 阻断 D/E 与宿主 parse 码:修复(2026-11-13)
+
+| 缺陷 | 提交 | 做法 | 红证据 |
+| --- | --- | --- | --- |
+| D Rust 槽位复用失锁 | `e3d95d0` | 槽位键改为 **Session 对象地址**(`ptr::from_ref as usize`),不再用 `session_id`;槽位的 `Weak` 必须能升级到占该地址的 Session;地址被重占时**先改写弱引用再清理**,然后才释放注册表锁 | `reused_session_id_keeps_one_admission_gate`:改前 `count=2`(**两路同时进入临界区**);改后 `count=1` |
+| E Python 引用化参数 | `8791bb2` + `23339e7` | 新共用 `evidence.original_arguments`;四处调用:授权复核、构图、`resume`、`_stored_wait` 旧记录回退 | 构图:改前 70KB 时图 `{}`、两条都 `running`;改后图 `{"A":["B"]}`、B 得 `wait-deadlock`。授权:改前复核收到 `marker:97`、策略放行;改后收到 70051 字符原文、策略拒绝 |
+| E Rust 引用化参数 | `e3d95d0` | 新共用 `evidence::restore_arguments`;构图与 `current_execute` 已接 | `oversized_mutual_wait_is_still_a_deadlock` 改前两条 `running`、B 无 `wait-deadlock`;`oversized_execute_recheck_authorizes_the_original_text` 改前精确匹配次数 0 |
+| 宿主 parse 拒绝码 | `8dd58e3` | Rust `prepare` 的 `parse` 分支改为 `parse(&value)?` 一律透传(原按 code 归一,非 `invalid-arguments` 全被改写) | 改前 `left: invalid-arguments` / `right: forbidden`;改后 `failed`/`forbidden`,details 是宿主给的 `{constraint:"host", reason:"not-allowed"}` |
+
+**新增合同条款**:`e72a0d9`「宿主拒绝的参数不改成 SDK 的判定」——SDK 自己的 JSON/schema 失败用 `invalid-arguments`,宿主 `parse` 自己拒绝时**原样透传**其 code 与诊断。
+
+**读回失败的统一处理**:artifact 缺失/摘要不符/声明长度不符/内容不是字符串 → `corrupt-session`(503),**不得**静默退回用标记串继续。
