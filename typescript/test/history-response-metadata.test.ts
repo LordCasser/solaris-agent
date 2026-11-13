@@ -18,9 +18,13 @@ import { PRINCIPAL, PROVIDER } from './fakes.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 
 const CONTENT = '汉🙂"\\\nanswer';
+/** Code points, matching Python `text[:n]`. A UTF-16 `slice` would split 🙂. */
+function codePointSlice(text: string, start: number, end?: number): string {
+  return Array.from(text).slice(start, end).join('');
+}
 function blocks(text = CONTENT): ContentBlock[] {
-  return [{ type: 'reasoning', text: 'why🙂' }, { type: 'text', text: '' }, { type: 'text', text: text.slice(0, 2) },
-    { type: 'reasoning', text: '' }, { type: 'reasoning', text: 'then' }, { type: 'text', text: text.slice(2) }];
+  return [{ type: 'reasoning', text: 'why🙂' }, { type: 'text', text: '' }, { type: 'text', text: codePointSlice(text, 0, 2) },
+    { type: 'reasoning', text: '' }, { type: 'reasoning', text: 'then' }, { type: 'text', text: codePointSlice(text, 2) }];
 }
 function assistant() {
   return { index: 7, role: 'assistant' as const, content: CONTENT, blocks: blocks(), turnId: 'old-turn', requestId: 'old-input',

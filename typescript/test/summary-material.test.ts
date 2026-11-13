@@ -19,10 +19,11 @@ import type { ConversationMessage } from '../src/core/conversation/conversation.
 import type { AgentServer } from '../src/server/agentServer.js';
 
 const BODY = '汉🙂"\\\nbody';
+const BODY_POINTS = Array.from(BODY);
 function assistant(index = 2) {
   return { index, role: 'assistant' as const, content: BODY, createdAt: 'saved', turnId: 'turn', requestId: 'input', responseRef: 'response',
-    blocks: [{ type: 'reasoning', text: 'why🙂' }, { type: 'text', text: '' }, { type: 'text', text: BODY.slice(0, 2) },
-      { type: 'reasoning', text: '' }, { type: 'reasoning', text: 'then' }, { type: 'text', text: BODY.slice(2) }] satisfies ContentBlock[],
+    blocks: [{ type: 'reasoning', text: 'why🙂' }, { type: 'text', text: '' }, { type: 'text', text: BODY_POINTS.slice(0, 2).join('') },
+      { type: 'reasoning', text: '' }, { type: 'reasoning', text: 'then' }, { type: 'text', text: BODY_POINTS.slice(2).join('') }] satisfies ContentBlock[],
     toolCalls: [{ id: 'provider-id', callRef: 'call-ref', name: 'fetch', arguments: '{"q":"x"}' }],
     unknown: { nested: [{ role: 'assistant', content: 'opaque', blocks: 'business data' }] } };
 }
