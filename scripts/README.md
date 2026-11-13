@@ -10,6 +10,16 @@
 
 `check-http-contract.py` 是**参考契约夹具，不是 SDK 验收门**。SDK 只交付原生函数 API；`examples/` 里的服务是把原生 API 包成 HTTP/SSE 的参考实现，这个检查确认「照该参考实现的宿主在三语言上看到相同的可观察交付」。
 
+运行需要 Node.js ≥ 24（TypeScript 侧依赖 `node:sqlite`，在 Node 22 下会以 `ERR_UNKNOWN_BUILTIN_MODULE` 直接退出，看起来像服务启动失败）：
+
+```
+cd typescript && npm run build
+cd rust && cargo build --example http_server
+cd .. && PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py python typescript rust
+```
+
+最近一次在 `HEAD` 上跑通的结果：`3 implementations: 15 observable results match`。
+
 ## 已退役（重写前实现）
 
 其余 15 个检查驱动的是重写前各语言的夹具服务，那些程序已随 2026-11-10 重写归档到 [`archive/`](../archive/)，当前树里不存在：
