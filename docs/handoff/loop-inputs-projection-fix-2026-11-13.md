@@ -644,3 +644,33 @@ journal 自身已解析批次（约 **36MB**）+ 两个上界各一份共享选�
 | TypeScript | **2493 passed / 0 failed** |
 | Rust 默认 | **121 目标 / 1426 passed / 0 failed** |
 | Rust `--features mcp` | **121 目标 / 1438 passed / 0 failed** |
+
+## 2026-11-14 续：sol 复核延后、rustfmt 复验、N1 取证
+
+### sol 复核延后（用户指示）
+
+用户告知 `codex/gpt-6.1-sol` **还需约 12 小时才恢复**，本轮不派 sol。因此「内存修复 `f2214d1` / 分组 `bb9c35f` / `84d5f9e`」三笔仍**只有 grok 一路证据**，与既定「复杂架构需 sol + grok 双方独立评审」不符——**该缺口继续挂账**，待 sol 恢复后补一轮，不得在补完前宣称这三笔已按策略完成验收。
+
+### rustfmt 提交复验（`10300fe`）
+
+之前四套门禁跑在 `01c065d`，其后有 `10300fe style(rust): apply rustfmt across the crate`。已复验：Rust 默认 **121 目标 / 1426 passed / 0 failed**、`--features mcp` **121 目标 / 1438 passed / 0 failed**。格式化提交无行为副作用。
+
+（该提交事前已核对：`git diff -w` 后 471/182 行，但 `+` 行**零新标识符**，确认纯格式化。）
+
+### N1 取证：冷开必需集确实包含全部历史正文
+
+`typescript/src/storage/newresponse.ts:347` 的 `decodeResponses` 在**解码/水合期**（即 cold open 的 `hydrate()` 阶段）对每个带外部 `resultBody` 的 `request:` 变更执行：
+
+```ts
+const blocks = external ? readBody(path, value.resultBody) : value.result.blocks;
+```
+
+即**冷开会把每一个历史大响应正文从 artifact 读回并校验**。机制与 Grow 修掉的「加载期校验全部采样体（340MB / 6,857 文件）」同型。
+
+**处置：记录为已确认的语义决策项，本轮不改。** 触发条件（任一即开做）：
+1. 生产规模 journal 的**冷开 p95** 超出明确预算（当前 22MB 样本冷读约 0.6–0.9s，尚未触及）；
+2. 或引入 T6 持久派生索引时——届时必须显式决定「冷开必需集」是否含历史正文，否则索引收益会被 artifact I/O 吃掉。
+
+**候选方向**（届时评估，不预先承诺）：published 历史正文移出冷开必需集，改为读取时按需解析；缺失/损坏在**读取时**报 `corrupt-session` 而非打开时；执行必需的那部分仍同步校验。
+
+**为什么现在不做**：事故是热路径 CPU 楔死，冷开是进程启动的一次性成本；在 22MB 规模尚无证据表明它造成可观察问题。为大而未见的问题先改语义，与「不加投机性扩展」相悖。
