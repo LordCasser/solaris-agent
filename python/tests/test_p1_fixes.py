@@ -207,7 +207,7 @@ class P1FixTests(unittest.IsolatedAsyncioTestCase):
         async def broken_join(*_args, **_kwargs):
             raise RuntimeError("broken join")
 
-        with mock.patch.object(Submission, "join", broken_join):
+        with mock.patch.object(Submission, "_join", broken_join):
             with self.assertRaises(RuntimeError):
                 await session.close()
         with self.assertRaises(ServiceError) as raised:
@@ -251,7 +251,7 @@ class P1FixTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(protocol.ignored, 1)
         self.assertEqual(await submission.wait(), {"status": "cancelled"})
         protocol.release.set()
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         changes = self._changes(session)
         self.assertEqual(self._values(changes, "input:r1")[-1]["status"], "cancelled")
         attempts = [change for change in changes if change["id"].startswith("attempt:")]
@@ -277,7 +277,7 @@ class P1FixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await submission.wait(),
                          {"status": "failed", "code": "stop-unknown"})
         protocol.release.set()
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
 
     def test_generation_limit_validation_reports_invalid_limits(self):
         """P1-7: a bad execution limit is invalid-limits, not invalid-sampling."""

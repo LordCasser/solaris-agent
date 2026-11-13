@@ -434,7 +434,7 @@ class WorkflowPhaseGateTests(unittest.IsolatedAsyncioTestCase):
                 submission = await session.submit(request_id="r1", content="input")
                 self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
                                  {"status": "cancelled"})
-                await submission.join(1)
+                await submission._join(1)
                 for coroutine in cancellation:
                     coroutine.close()
                 self.assertEqual(checked, [True])

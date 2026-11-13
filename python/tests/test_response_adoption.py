@@ -404,7 +404,7 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     session._journal.records[key] = request
                     submission._cancel()
-                    self.assertTrue(await submission.join(1))
+                    self.assertTrue(await submission._join(1))
 
     async def test_pending_failure_stop_close_and_queue_drop_never_adopt_late_result(self):
         for mode in ("pending", "failed", "stop", "close", "drop"):
@@ -425,7 +425,7 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                                         for request in self.requests(session).values()))
                     if mode == "pending":
                         submission._cancel()
-                        self.assertTrue(await submission.join(1))
+                        self.assertTrue(await submission._join(1))
                     elif mode == "close":
                         await self.servers[-1].close()
                     else:
@@ -458,7 +458,7 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
         protocol.before_result = lambda: contexts[0]._revoke()
         session = self.create(channel, protocol)
         submission = await session.submit(request_id="original", content="go")
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertTrue(all("result" not in request
                             for request in self.requests(session).values()))
         self.assertTrue(all(attempt["status"] != "succeeded"
@@ -488,7 +488,7 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session._attempt_observations, {})
         self.assertNotIn("result", session._journal.records["request:" + reference])
         submission._cancel()
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
 
     async def test_real_oversize_rejects_all_adoption_then_retries_original_guard(self):
         for port in ("_record_attempt", "_commit_sample"):
@@ -542,4 +542,4 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                 commit(good)
                 self.assertEqual(session._journal.path.read_bytes(), saved_bytes)
                 submission._cancel()
-                self.assertTrue(await submission.join(1))
+                self.assertTrue(await submission._join(1))

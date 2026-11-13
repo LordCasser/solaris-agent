@@ -40,8 +40,8 @@ SESSION_PUBLIC = (
     "read_tool_value", "safe_points", "rewind", "configure", "configuration",
     "rebind",
 )
-SUBMISSION_INTERNAL = ("attach", "finish", "reopen", "cancel")
-SUBMISSION_PUBLIC = ("wait", "join", "request_id")
+SUBMISSION_INTERNAL = ("attach", "finish", "reopen", "cancel", "join")
+SUBMISSION_PUBLIC = ("wait", "request_id")
 CONTEXT_INTERNAL = ("revoke",)
 CONTEXT_PUBLIC = ("finish", "save", "investigate", "request", "tool_facts",
                   "read_tool_value")
@@ -78,11 +78,15 @@ class PublicSurfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.present(submission, SUBMISSION_INTERNAL), [])
         self.assertEqual(self.missing(session, SESSION_PUBLIC), [])
         self.assertEqual(self.missing(submission, SUBMISSION_PUBLIC), [])
+        # Driving-task settlement stays on the handle, but it is not a host
+        # operation: `wait` is the business result, `_join` only settles the task.
+        self.assertFalse(hasattr(submission, "join"))
+        self.assertTrue(hasattr(submission, "_join"))
 
         # The retained operations still run through the same handles.
         self.assertEqual(await submission.wait(),
                          {"status": "completed", "output": {"text": "ANSWER"}})
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertEqual(session.view()["sessionId"], session.session_id)
         self.assertEqual(session.find_input("r1")["requestId"], "r1")
         self.assertEqual([item["requestId"]

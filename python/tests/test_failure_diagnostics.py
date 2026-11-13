@@ -325,7 +325,7 @@ class RecoveryReplayTests(FailureRecords):
 
         session._fail_input = crash
         submission = await session.submit(request_id="r1", content="hello")
-        await submission.join()
+        await submission._join()
         session._fail_input = settle
 
         # The crash left the attempt's own failure committed and the turn

@@ -121,7 +121,7 @@ class GenerationReauthorizeTests(unittest.IsolatedAsyncioTestCase):
         session.authorize = authorize
         session.resolve_credential = resolve_credential
         submission = await session.submit(request_id="r1", content="hello")
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertEqual(protocol.calls, 0)
         self.assertEqual(execute_checks, ["execute"])
         self.assertEqual(session.view()["status"], "cancelled")

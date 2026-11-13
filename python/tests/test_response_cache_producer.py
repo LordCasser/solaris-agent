@@ -359,7 +359,7 @@ class ResponseCacheProducerTests(unittest.IsolatedAsyncioTestCase):
                 if stopping is not None:
                     await asyncio.wait_for(stopping, 2)
                 await asyncio.wait_for(returned.wait(), 1)
-                await submitted.join(1)
+                await submitted._join(1)
                 for _, value in session._journal.versions("workflow"):
                     self.assertEqual(value["requests"], {})
                     self.assertNotIn("inputRef", value)

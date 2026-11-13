@@ -216,7 +216,7 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
                          ["question", "committed answer", "focus"])
         self.assertFalse(protocol.cancelled)
         protocol.release.set()
-        self.assertTrue(await original.join(2))
+        self.assertTrue(await original._join(2))
         self.assertEqual(await original.wait(),
                          {"status": "completed", "output": "committed answer"})
         self.assertEqual(await asyncio.wait_for(steer.wait(), 2),

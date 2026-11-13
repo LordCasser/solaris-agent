@@ -39,7 +39,7 @@ class Submission:
         if self._task is not None and not self._task.done():
             self._task.cancel()
 
-    async def join(self, timeout: float | None = None) -> bool:
+    async def _join(self, timeout: float | None = None) -> bool:
         """Wait for the driving task to settle; report whether it did.
 
         A provider that ignores cooperative cancellation keeps its task

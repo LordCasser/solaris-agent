@@ -308,7 +308,7 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
 
                 with mock.patch.object(wait_graph, "ready_to_finish", side_effect=arm):
                     submitted = await session.submit(request_id="owner", content="go")
-                    self.assertTrue(await submitted.join(2))
+                    self.assertTrue(await submitted._join(2))
                 self.assertEqual(fired, [action])
                 self.assertEqual(protocol.calls, 1)
                 [request] = [value for key, value in session._journal.records.items()

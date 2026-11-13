@@ -298,7 +298,7 @@ class ReplayTierTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(entered.wait(), 2)
         self.assertEqual(await self._cancel(session), {"status": "cancelled"})
         release.set()
-        self.assertTrue(await session._submissions["r1"].join(2.0))
+        self.assertTrue(await session._submissions["r1"]._join(2.0))
         self.assertEqual(await submitted.wait(), {"status": "cancelled"})
 
         ref = self._declared(session)["peek"]

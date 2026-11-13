@@ -411,7 +411,7 @@ class ProgressInitialTests(unittest.IsolatedAsyncioTestCase):
             for cancellation in cancellations:
                 cancellation.close()
             for submission in inner:
-                await submission.join(1)
+                await submission._join(1)
 
     async def test_round_progress_cancel_or_nested_fire_cannot_overwrite_schedule(self):
         for action in ("cancel", "nested-fire", "invalid"):

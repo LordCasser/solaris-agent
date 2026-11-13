@@ -167,7 +167,7 @@ class DirectRequestReplayTests(unittest.IsolatedAsyncioTestCase):
         try:
             submission = await session.submit(request_id=request_id,
                                               content=content)
-            await submission.join()
+            await submission._join()
         finally:
             session._fail_input = settle
         return submission

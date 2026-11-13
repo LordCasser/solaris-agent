@@ -306,7 +306,7 @@ class ProgressSaveTests(unittest.IsolatedAsyncioTestCase):
                 session = self.create(self.channel("workflow", advance, progress=progress),
                                       protocol=protocol)
                 submission = await session.submit(request_id="first", content="input")
-                await submission.join(1)
+                await submission._join(1)
                 self.assertEqual(checked, [True])
                 self.assertEqual(session._workflow["saved"], {})
                 self.assertEqual(session._workflow["progress"], "initial")

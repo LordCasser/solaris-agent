@@ -198,7 +198,7 @@ class RecoverFailureReplayTests(unittest.IsolatedAsyncioTestCase):
     async def _replay(self, session) -> dict:
         """Crash, then read back the position a killed process would leave."""
         submission = await session.submit(request_id="r1", content="hello")
-        await submission.join()
+        await submission._join()
         records = dict(session._journal.records)
         attempt = failed_attempt(records)
         self.assertEqual(attempt["error"],

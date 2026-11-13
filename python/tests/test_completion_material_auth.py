@@ -438,7 +438,7 @@ class CompletionMaterialAuthTests(unittest.IsolatedAsyncioTestCase):
         entry = session._workflow["investigations"]["K1"]
         self.assertEqual(entry["status"], "active")
         self.assertEqual(self._deliveries(session), ["pending"])
-        self.assertTrue(await submission.join(3))
+        self.assertTrue(await submission._join(3))
         self.authority.unavailable.clear()
         self.assertTrue(session.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 3),

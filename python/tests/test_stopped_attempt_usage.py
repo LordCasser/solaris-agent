@@ -128,7 +128,7 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         frozen = copy.deepcopy(terminal)
         saved = session._journal.path.read_bytes()
         protocol.release.set()
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertEqual(self.attempts(session), {next(iter(self.attempts(session))): frozen})
         self.assertEqual(session._journal.path.read_bytes(), saved)
         self.assertFalse(observation.active)
@@ -303,7 +303,7 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session._journal.path.read_bytes(), saved)
                 self.assertEqual(session.usage()["totals"]["tokens"]["input"]["observed"], 7)
                 submission._cancel()
-                self.assertTrue(await submission.join(1))
+                self.assertTrue(await submission._join(1))
 
     async def test_inactive_handle_cannot_dispatch_the_pending_identity_again(self):
         protocol = ObservedPark()
@@ -313,7 +313,7 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         [(reference, number)] = session._attempt_observations
         handle = session._attempt_observations[(reference, number)]
         submission._cancel()
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertFalse(handle.active)
         self.assertIs(session._observe_attempt("original", reference, number), handle)
         other_protocol = FakeProtocol()
@@ -345,7 +345,7 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
         self.assert_observed(stored)
         self.assertEqual(session._attempt_observations, {})
         submission._cancel()
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
 
     async def test_concurrent_siblings_keep_their_own_observations(self):
         parks = {key: ObservedPark(input_tokens=count)

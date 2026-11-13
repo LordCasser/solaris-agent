@@ -350,7 +350,7 @@ class P0CTests(unittest.IsolatedAsyncioTestCase):
 
     async def _let_driver_finish(self, session, request_id):
         """Wait for the driving task that ignored cancellation to settle."""
-        settled = await session._submissions[request_id].join(2.0)
+        settled = await session._submissions[request_id]._join(2.0)
         self.assertTrue(settled, "the driving task never settled")
 
     # ---- M1 + M2: 停止落在本批前一个调用的执行/授权窗口内 ---------------------

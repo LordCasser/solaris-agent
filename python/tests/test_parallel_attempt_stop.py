@@ -186,7 +186,7 @@ class ParallelInvestigationStopTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.protocol.release.set()
         if self.submission is not None:
-            self.assertTrue(await self.submission.join(1))
+            self.assertTrue(await self.submission._join(1))
         if self.server is not None:
             await self.server.close()
         self.temp.cleanup()
@@ -262,7 +262,7 @@ class ParallelInvestigationStopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("stop" in session._journal.records, not close)
         after_stop = session._journal.path.read_bytes()
         self.protocol.release.set()
-        self.assertTrue(await self.submission.join(1))
+        self.assertTrue(await self.submission._join(1))
         self.assertEqual(session._journal.path.read_bytes(), after_stop)
 
     async def test_cancel_settles_two_dispatched_investigations_in_one_batch(self):

@@ -354,14 +354,14 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         waiting = asyncio.create_task(anext(pending))
         await asyncio.sleep(0)
         entered, release = asyncio.Event(), asyncio.Event()
-        original_join = submission.join
+        original_join = submission._join
 
         async def held_join(timeout):
             entered.set()
             await release.wait()
             return await original_join(timeout)
 
-        with mock.patch.object(submission, "join", side_effect=held_join):
+        with mock.patch.object(submission, "_join", side_effect=held_join):
             closing = asyncio.create_task(session.close())
             await asyncio.wait_for(entered.wait(), 2)
             self.assertFalse(closing.done())

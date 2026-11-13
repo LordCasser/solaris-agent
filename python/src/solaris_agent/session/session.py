@@ -1256,7 +1256,7 @@ class Session:
         submission = self._submissions[record["requestId"]]
         submission._finish(self._result_view(stopped))
         submission._cancel()
-        await submission.join(stop_wait(self._effective_record(record)))
+        await submission._join(stop_wait(self._effective_record(record)))
         self._record_stop_unknown(record["requestId"])
         interactive.pump(self)
 
@@ -1940,7 +1940,7 @@ class Session:
             for submission in self._submissions.values():
                 submission._cancel()
             for request_id, submission in self._submissions.items():
-                if await submission.join(stop_wait(self._inputs.get(request_id) or {})):
+                if await submission._join(stop_wait(self._inputs.get(request_id) or {})):
                     continue
                 submission._finish({"status": "failed", "code": "stop-unknown"})
             self._record_stop_unknown()

@@ -146,7 +146,7 @@ class InvestigationRecoveryBudgetTests(unittest.IsolatedAsyncioTestCase):
             {"answer": "cached"}, {"answer": "extra"}]} if has_remaining_model
             else {"status": "failed", "code": expected})
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2), result)
-        await asyncio.wait_for(submission.join(), 2)
+        await asyncio.wait_for(submission._join(), 2)
         self.assertEqual(after.calls,
                          1 if boundary != "model" or has_remaining_model else 0)
         self.assertEqual(len(executions), 1 if boundary == "tool" else 0)

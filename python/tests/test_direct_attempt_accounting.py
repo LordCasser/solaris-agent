@@ -153,7 +153,7 @@ class DirectAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
             before_result=lambda: contexts[0]._revoke())
         session = self.create(protocol, advance)
         submission = await session.submit(request_id="r1", content="input")
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertTrue(contexts[0]._closed)
         self.assertFalse(any(attempt["status"] == "succeeded"
                              for attempt in self.attempts(session)))

@@ -364,7 +364,7 @@ class ParallelInvestigationTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="r1", content="input")
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2), {
             "status": "failed", "code": "forbidden"})
-        await asyncio.wait_for(submission.join(), 2)
+        await asyncio.wait_for(submission._join(), 2)
         entry = session._journal.records["workflow"]["investigations"]["K2"]
         self.assertEqual((entry["status"], entry["code"]), ("failed", "forbidden"))
         self.assertNotIn("candidate", entry)

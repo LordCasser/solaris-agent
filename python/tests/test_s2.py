@@ -173,7 +173,7 @@ class PreservedQueueTests(_Case):
         self.assertEqual(await asyncio.wait_for(first.wait(), 2),
                          {"status": "cancelled"})
         protocol.release.set()
-        self.assertTrue(await first.join(2))
+        self.assertTrue(await first._join(2))
         self.assertEqual(await asyncio.wait_for(second.wait(), 2),
                          {"status": "completed", "output": "answer"})
         turn_id = session._journal.records["input:r1"]["turnId"]
@@ -218,7 +218,7 @@ class PreservedQueueTests(_Case):
             self.assertEqual(history[labelled[0]], ["pending", "stop-unknown"],
                              "写为 stop-unknown 的是它自己的 pending 前身")
         protocol.release.set()
-        self.assertTrue(await first.join(2))
+        self.assertTrue(await first._join(2))
         self.assertEqual(protocol.calls, 2, "保留的输入经第二次模型调用跑完")
         self.assertIn("turnId", session._journal.records["input:r2"])
 

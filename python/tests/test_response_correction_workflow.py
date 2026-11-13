@@ -246,7 +246,7 @@ class ResponseCorrectionWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await asyncio.wait_for(submission.wait(), 1), expected)
                     await asyncio.wait_for(protocol.cancelled["K1"].wait(), 1)
                     self.assertTrue(contexts[0]._closed)
-                    self.assertTrue(await submission.join(1))
+                    self.assertTrue(await submission._join(1))
                     before = session._journal.path.read_bytes()
                     with mock.patch.object(investigation, "remember_plain_text") as remember:
                         protocol.release["K1"].set()

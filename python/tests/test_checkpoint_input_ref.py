@@ -333,7 +333,7 @@ class CheckpointInputRefTests(unittest.IsolatedAsyncioTestCase):
                 if stopping is not None:
                     await asyncio.wait_for(stopping, 2)
                 await asyncio.wait_for(returned.wait(), 1)
-                await submitted.join(1)
+                await submitted._join(1)
                 self.assertEqual(session._workflow["requests"], {})
                 self.assertTrue(all("inputRef" not in value
                                     for _, value in session._journal.versions("workflow")))

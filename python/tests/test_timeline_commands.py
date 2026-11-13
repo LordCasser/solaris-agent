@@ -981,7 +981,7 @@ class OpenWorkTests(TimelineCommandTestCase):
             await release.wait()
             return True
 
-        with mock.patch.object(type(session._submissions["r1"]), "join", held):
+        with mock.patch.object(type(session._submissions["r1"]), "_join", held):
             closing = asyncio.create_task(session.close())
             await asyncio.sleep(0.01)
             self.assertEqual(branches.open_work(session)["closing"], True)

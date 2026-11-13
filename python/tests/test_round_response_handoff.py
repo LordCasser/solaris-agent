@@ -133,7 +133,7 @@ class RoundResponseHandoffTests(unittest.IsolatedAsyncioTestCase):
             submission = await session.submit(request_id="original", content="go")
             await asyncio.wait_for(protocol.started.wait(), 1)
             await session.cancel()
-            self.assertTrue(await submission.join(1))
+            self.assertTrue(await submission._join(1))
         self.assertEqual(await submission.wait(), {"status": "cancelled"})
         self.assertEqual(len(handed), 1)
         self.assertNotIn("responseRef", handed[0])
@@ -166,7 +166,7 @@ class RoundResponseHandoffTests(unittest.IsolatedAsyncioTestCase):
         with self.capture() as (handed, returned), mock.patch.object(
                 session, "_record_attempt", side_effect=reject):
             submission = await session.submit(request_id="original", content="go")
-            self.assertTrue(await submission.join(1))
+            self.assertTrue(await submission._join(1))
         self.assertEqual(handed, [])
         self.assertEqual(len(returned), 1)
         self.assertTrue(all("result" not in value
@@ -188,7 +188,7 @@ class RoundResponseHandoffTests(unittest.IsolatedAsyncioTestCase):
         session = self.create(protocol, channel=channel)
         with self.capture() as (handed, _):
             submission = await session.submit(request_id="original", content="go")
-            self.assertTrue(await submission.join(1))
+            self.assertTrue(await submission._join(1))
         self.assertEqual(handed, [])
         self.assertTrue(all("result" not in value
                             for key, value in session._journal.records.items()

@@ -57,5 +57,5 @@ async def when_idle(session, bound) -> None:
         if not settling:
             return
         await asyncio.gather(*(
-            submission.join(bound(session._inputs.get(submission.request_id) or {}))
+            submission._join(bound(session._inputs.get(submission.request_id) or {}))
             for submission in settling))

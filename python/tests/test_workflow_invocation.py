@@ -118,7 +118,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await asyncio.wait_for(submission.wait(), 1), {
                     "status": "failed", "code": "invalid-workflow-call"})
                 self.assertEqual(phases, [{}])
-                await submission.join(1)
+                await submission._join(1)
                 self.assertTrue(contexts[0]._closed)
                 self.assertTrue(self.tasks[-1].done())
                 self.assertEqual(session._workflow["saved"], {
@@ -153,7 +153,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(session.close(), 1)
         self.assertTrue(contexts[0]._closed)
         self.assertTrue(cancelled.is_set())
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertTrue(submission._task.done())
         before = session._journal.path.read_bytes()
         release.set()
@@ -193,7 +193,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await asyncio.wait_for(submission.wait(), 1), {
                         "status": "completed", "output": [
                             {"answer": key} for key in protocol.entered]})
-                    self.assertTrue(await submission.join(1))
+                    self.assertTrue(await submission._join(1))
                     self.assertTrue(contexts[0]._closed)
                     self.assertEqual(len(session._workflow["investigations"]), count)
                     owners = [value["owner"] for key, value in session._journal.records.items()
@@ -234,7 +234,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await asyncio.wait_for(submission.wait(), 1), expected)
                 await asyncio.wait_for(protocol.cancelled["K2"].wait(), 1)
                 self.assertTrue(contexts[0]._closed)
-                self.assertTrue(await submission.join(1))
+                self.assertTrue(await submission._join(1))
                 before = session._journal.path.read_bytes()
                 protocol.release["K2"].set()
                 await asyncio.wait(self.tasks[-2:], timeout=1)
@@ -275,7 +275,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                                      {"status": "failed", "code": "deadline"})
                 await asyncio.wait_for(cancelled.wait(), 1)
                 self.assertTrue(contexts[0]._closed)
-                self.assertTrue(await submission.join(1))
+                self.assertTrue(await submission._join(1))
                 release.set()
                 await asyncio.wait_for(finished.wait(), 1)
 
@@ -309,7 +309,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 1), {
             "status": "failed", "code": "invalid-workflow-call"})
         await asyncio.wait_for(cancelled.wait(), 1)
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         before = session._journal.path.read_bytes()
         release.set()
         await asyncio.wait(self.tasks, timeout=1)
@@ -355,7 +355,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                 submission = await session.submit(request_id="r1", content="input")
                 self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
                                  {"status": "cancelled"})
-                self.assertTrue(await submission.join(1))
+                self.assertTrue(await submission._join(1))
                 self.assertEqual(external, [])
                 self.assertTrue(all("evidence" not in call
                                     for call in session._calls.values()))
@@ -380,7 +380,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="r1", content="input")
         self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
                          {"status": "cancelled"})
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertEqual(callbacks, [{"value": "small"}])
         self.assertEqual(protocol.calls, 1)
         self.assertFalse(session._journal.path.with_suffix(".artifacts").exists())
@@ -415,7 +415,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                 submission = await session.submit(request_id="r1", content="input")
                 self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
                                  {"status": "cancelled"})
-                self.assertTrue(await submission.join(1))
+                self.assertTrue(await submission._join(1))
                 self.assertEqual(executed, [])
                 self.assertEqual(protocol.calls, 1 if callback == "parse" else 0)
                 self.assertFalse(session._journal.path.with_suffix(".artifacts").exists())
@@ -446,7 +446,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         protocol = ScriptProtocol([tool_result(("end", '{"answer":"late"}'))])
         session = self.create(advance, protocol, authorize=authorize)
         submission = await session.submit(request_id="r1", content="input")
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertEqual(close_started, [True])
         self.assertTrue(contexts[0]._closed)
         self.assertEqual(session._inputs["r1"]["status"], "accepted")
@@ -484,7 +484,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                               limits={"timeoutMs": 60000})
         with mock.patch.object(attempt_module, "seconds_until", dispatch_seconds):
             submission = await session.submit(request_id="r1", content="input")
-            self.assertTrue(await submission.join(1))
+            self.assertTrue(await submission._join(1))
         for coroutine in closing:
             inline(coroutine)
         self.assertEqual(close_started, [True])
@@ -520,7 +520,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
             submission = await session.submit(request_id="r1", content="input")
             self.assertEqual(await asyncio.wait_for(submission.wait(), 1), {
                 "status": "failed", "code": "record-too-large"})
-            self.assertTrue(await submission.join(1))
+            self.assertTrue(await submission._join(1))
         self.assertEqual(session._children, {})
         self.assertEqual(child_tasks, [])
         self.assertEqual(protocol.calls, 1)
@@ -575,7 +575,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
             submission = await session.submit(request_id="r1", content="input")
             self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
                              {"status": "cancelled"})
-            self.assertTrue(await submission.join(1))
+            self.assertTrue(await submission._join(1))
         self.assertEqual(cancelled, [True])
         self.assertEqual(session._children, {})
         self.assertEqual(child_tasks, [])
@@ -636,7 +636,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
             submission = await session.submit(request_id="r1", content="input")
             self.assertEqual(await asyncio.wait_for(submission.wait(), 1), {
                 "status": "completed", "output": {"answer": "parent"}})
-            self.assertTrue(await submission.join(1))
+            self.assertTrue(await submission._join(1))
         self.assertEqual(len(session._children), 1)
         self.assertEqual(len(child_tasks), 1)
         self.assertEqual(child_lane.streams, 1)
@@ -667,7 +667,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="r1", content="input")
         self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
                          {"status": "cancelled"})
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertEqual(session._children, {})
         self.assertEqual(protocol.calls, 1)
         self.assertFalse(any(key.startswith("conversation:child:")
@@ -714,7 +714,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(submission.wait(), 1), {
             "status": "failed", "code": "invalid-workflow-call"})
         await asyncio.wait_for(cancelled.wait(), 1)
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         before = session._journal.path.read_bytes()
         requests = len(protocol.requests)
         release.set()
@@ -772,7 +772,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
             "status": "blocked", "code": "authorization-unavailable"})
         await asyncio.wait_for(cancelled.wait(), 1)
         self.assertTrue(contexts[0]._closed)
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         before = session._journal.path.read_bytes()
         child_tasks = [child.task for child in session._children.values()]
         self.assertEqual(len(child_tasks), 1)
@@ -819,7 +819,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="r1", content="input")
         self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
                          {"status": "cancelled"})
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
         self.assertEqual(delivered, [{"answer": "first"}])
         self.assertEqual(protocol.calls, 1)
 
@@ -927,7 +927,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(parked.wait(), 1)
         self.assertEqual(await asyncio.wait_for(submission.wait(), .2), {
             "status": "failed", "code": "deadline"})
-        self.assertTrue(await submission.join(1))
+        self.assertTrue(await submission._join(1))
 
     async def test_detached_direct_request_cannot_overwrite_next_phase(self):
         protocol = ControlledProtocol()

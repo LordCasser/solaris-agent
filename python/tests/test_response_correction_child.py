@@ -250,7 +250,7 @@ class ResponseCorrectionChildInvocationTests(unittest.IsolatedAsyncioTestCase):
                         "status": "failed", "code": "invalid-workflow-call"})
                     self.assertEqual(await asyncio.wait_for(submission.wait(), 1), expected)
                     await asyncio.wait_for(late.cancelled["K1"].wait(), 1)
-                    self.assertTrue(await submission.join(1))
+                    self.assertTrue(await submission._join(1))
                     [carrier] = session._children.values()
                     before = session._journal.path.read_bytes()
                     late.release["K1"].set()
