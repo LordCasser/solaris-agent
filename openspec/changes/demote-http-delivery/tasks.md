@@ -611,3 +611,21 @@ Rust 的 `resume`(`observe.rs:155`)与 `prepared_of`(`:507`)也已接 `restore_a
 另一 session 计划在 TS 语言目录内派发修复(批次解析缓存 + id→versions 索引 + `snapshot` 按 `untilSeq` 记忆化 + `capture` 兄弟扫描改索引查找),验收标准是「单页 `listInputs` 成本与 journal 批次数/input 数解耦」,用 22MB 真实 journal 作回归样本。**与本 change 的文件无交集**(本 change 未触碰 `storage/`、`session/inputs.ts`、`session/inputList.ts`),可并行。
 
 **但本 change 新增的一条读取侧投影是同类结构**:冷开时为「已声明但无 call 记录」的调用补 `not-executed` 事实(Python `session/facts.py`、Rust `core/surface/facts.rs`)——**每次读都扫描同 turn 的 assistant 声明**。已提示对方一并观察。
+
+## grok 第四轮终审:两条(2026-11-13)
+
+**推翻我此前的一处裁决。** 我曾判定「形似 marker 但字段类型错」应以 Python 为准（原样返回），理由是「后续 schema 校验会拒绝」。**这个推理有洞**：构图路径 `wait_graph._wait_targets` **不做 schema 校验**，它直接 `json.loads` 取 `conversationIds`，取不到就当「省略 id」→**等全部直接 child**。
+
+| 输入 | Rust | Python |
+| --- | --- | --- |
+| 精确 marker，文件缺失/截断/摘要不符/长度不符 | `corrupt-session` | `corrupt-session/503` |
+| 两键都在但 `bytes` 是字符串 | `corrupt-session` | **原样返回标记 → `children_of` 返回 `[]` → 等全部 child** |
+| 多一个 `extra` 键 | 当内联原文 | 当内联原文 |
+
+修正后的判据：能到达构图的「形似 marker」只可能来自**持久化数据损坏**（模型发的怪参数会先在 `prepare` 的 schema 校验被拒成 `invalid-arguments`）。所以**统一为 `corrupt-session`**，不要静默降级。`extra` 键当内联原文是既定语法，保持不变。
+
+**TypeScript 三个读取点未还原**:`waitGraph.waitTargets`/`blockingTargets`、`observe.settleOne`、`observe.resumeWait` 都直接消费 `call.rawArguments`。活路径目前安全——`admitCall` 把内存里的 `entry.arguments` 直接写入已接纳 `running` 记录,未经 `referenceArguments`;占位记录是标记但 `dispatchStarted: false`,`suspendedCall` 不选它。**但没有任何测试钉住这个前提**:一旦写入路径变化,图会静默扩大而非 `corrupt-session`。
+
+**grok 确认通过的部分**:地址键复用排除(分配器确实复用了地址,`reused=true`;8 线程临界区重叠 1;退回旧算法会红)、槽位不泄漏(40 次接纳后表长峰值 1,12 活会话 12 槽,释放后下一次接纳清到 1)、未知 parse code 三语一致透传(代价:公开错误面不再封闭,符合 `e72a0d9`)、stop 归一化、等待边绑定结束事实、单 session 关闭、MCP 脱敏。
+
+**还原开销**:Python 400 次约 70KB 标记 37.9ms(内联对照 0.3ms),fd 无泄漏;Rust debug 822ms 对 156ms,fd 8 对 8。每次构图重读重哈希,可测但非新失败窗口。
