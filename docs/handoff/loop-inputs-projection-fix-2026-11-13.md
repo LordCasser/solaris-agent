@@ -635,3 +635,12 @@ journal 自身已解析批次（约 **36MB**）+ 两个上界各一份共享选�
 **其余已登记未收项**：N1（冷开必需集是否含历史正文——T6 的语义决策项）、N3（`messages()` 页只限条数不限字节）、N4（`unfinishedCompactions` 每次 submit 全扫）、别名（返回对象与缓存共享引用）、分组/ask 缓存无字节上限、大会话冷开边界、三语出生序缓存之外的其它上界表、生产形状原件验收。
 
 **评审状态**：sol 在所有改动上都有独立评审覆盖，**唯独内存修复（`f2214d1`）与分组两笔（`bb9c35f`/`84d5f9e`）没有 sol 复核**——`codex/gpt-6.1-sol` 配额窗口到 **Nov 14** 才恢复。这三笔目前**只有 grok 一路证据**，与既定「复杂架构需 sol + grok 双方独立评审」的策略不符，须在 sol 恢复后补一轮。
+
+### 最终四套门禁（`01c065d`）
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1629 passed / 1795 subtests / 0 failed** |
+| TypeScript | **2493 passed / 0 failed** |
+| Rust 默认 | **121 目标 / 1426 passed / 0 failed** |
+| Rust `--features mcp` | **121 目标 / 1438 passed / 0 failed** |
