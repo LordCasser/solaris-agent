@@ -1,8 +1,11 @@
 //! Session 句柄:持久接纳、恢复收尾与输入生命周期。
 //!
-//! 停止决定、取消、blocked 检查点与关闭收尾在 [stop](stop.rs);interactive 的
-//! 队列与 turn 协调在 [interactive](interactive.rs);流程 kind 的检查点输入与
-//! 调查闭合在 [workflow](workflow.rs),loop 的调度接纳与唤醒在 [loop](r#loop.rs);
+//! 停止决定、取消、blocked 检查点与关闭收尾在 [stop](stop.rs)。公开的
+//! `Session::close` 只关闭这一个 session：不写停止决定（那是 `cancel`），
+//! 不删除日志（那是 `AgentServer::delete_session`），也不消耗服务（那是
+//! `AgentServer::close`）。interactive 的队列与 turn 协调在
+//! [interactive](interactive.rs);流程 kind 的检查点输入与调查闭合在
+//! [workflow](workflow.rs),loop 的调度接纳与唤醒在 [loop](r#loop.rs);
 //! 执行策略在 [driver](driver.rs)。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,6 +124,10 @@ pub(crate) struct SessionParts {
 }
 
 /// 一个 session 及其输入、主 conversation 与停止决定的写入协调。
+///
+/// 宿主关闭这一个 session 用 [`Session::close`](Self::close)。它保留已提交
+/// 检查点，服务与其他 session 继续运行；业务取消走 `cancel`，删除持久文件走
+/// `AgentServer::delete_session`，关掉整个服务走 `AgentServer::close`。
 pub struct Session {
     session_id: String,
     channel: Channel,
