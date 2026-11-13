@@ -16,12 +16,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { closeChild } from '../src/core/conversation/delegation/child.js';
 import type { Child } from '../src/core/conversation/delegation/child.js';
 import type { DelegationState } from '../src/core/conversation/delegation/state.js';
-import { deadlockTarget, replaceCycleDecision } from '../src/core/conversation/delegation/waitGraph.js';
+import type { ConversationEntry } from '../src/core/conversation/delegation/state.js';
+import { deadlockTarget, notify, replaceCycleDecision } from '../src/core/conversation/delegation/waitGraph.js';
 import { createAgentServer, defineInteractiveChannel } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
 import type { AgentServer } from '../src/server/agentServer.js';
-import type { Session } from '../src/session/session.js';
+import type { Authorize, Session } from '../src/session/session.js';
 import { PROVIDER, PRINCIPAL } from './fakes.js';
 
 const CHANNEL = 'chat';
@@ -125,14 +126,14 @@ class Workspace {
     });
   }
 
-  open(protocol: ProviderProtocol, sessionId: string): { server: AgentServer; session: Session } {
+  open(protocol: ProviderProtocol, sessionId: string, authorize: Authorize = () => true): { server: AgentServer; session: Session } {
     const channel = defineInteractiveChannel({
       name: CHANNEL, version: '1', model: 'prov/text', instructions: PARENT_MARKER,
       sampling: { maxOutputTokens: 256 }, delegation: DELEGATION,
     });
     const server = createAgentServer({
       dataDir: this.dataDir, channels: [channel], providers: [PROVIDER],
-      authorize: () => true, resolveCredential: () => 'secret', protocol,
+      authorize, resolveCredential: () => 'secret', protocol,
     }) as AgentServer;
     this.servers.push(server);
     return { server, session: server.createSession({ channel: CHANNEL, sessionId, principal: PRINCIPAL }) };
@@ -565,6 +566,253 @@ test('a cycle whose release is not committed is still wait-deadlock', async t =>
   });
   assert.deepEqual(await submission.wait(), { status: 'completed', output: 'resumed' });
 });
+
+const HIDDEN_SOURCE = 'source:hidden';
+
+/** One sibling pair: A has admitted a wait on B, and B has not answered yet. */
+async function admittedSiblingWait(t: TestContext, holdB: PromiseWithResolvers<void>, holdAfter: PromiseWithResolvers<void>, holdMain: PromiseWithResolvers<void>, authorize: Authorize = () => true): Promise<{
+  space: Workspace;
+  session: Session;
+  submission: Awaited<ReturnType<Session['submit']>>;
+  aId: { current: string };
+}> {
+  const space = new Workspace(t);
+  const aId = { current: '' };
+  const parent = new Lane([
+    createCall('b', 'role=b'),
+    request => toolResult(['conversation_create', JSON.stringify({
+      key: 'a', target: 'probe', material: `role=a ${firstCreated(request)}`,
+    })]),
+    { gate: holdMain.promise, result: textResult('done') },
+  ]);
+  const children: ProviderProtocol = {
+    stream(request: ModelRequest, _signal: AbortSignal): AsyncIterable<ModelEvent> {
+      const blob = request.payload.messages.map(message => message.content).join('\n');
+      const answered = request.payload.messages.some(message => message.role === 'tool');
+      if (blob.includes('role=b')) {
+        if (!answered) {
+          return (async function *(): AsyncGenerator<ModelEvent> {
+            await holdB.promise;
+            yield toolResult(['conversation_observe', JSON.stringify({ conversationIds: [aId.current], wait: true })]);
+          })();
+        }
+        return later(holdAfter.promise, toolResult(['end', '{"answer": "b"}']));
+      }
+      const ids = /role=a (\S+)/.exec(blob);
+      assert.ok(ids !== null, 'A must be told B');
+      if (answered) return later(holdAfter.promise, toolResult(['end', '{"answer": "a"}']));
+      return now(toolResult(['conversation_observe', JSON.stringify({ conversationIds: [ids[1]], wait: true })]));
+    },
+  };
+  const { session } = space.open(new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, children]])), randomUUID(), authorize);
+  const submission = await session.submit('r1', 'go');
+  await until(() => [...records(space.journal(session), 'call:').values()]
+    .some(call => call.name === 'conversation_observe' && admittedRunning(call)));
+  const state = session.delegation;
+  assert.ok(state !== null);
+  aId.current = childByKey(state, 'a').record.conversationId;
+  return { space, session, submission, aId };
+}
+
+function releaseHolds(...holds: PromiseWithResolvers<void>[]): void {
+  for (const hold of holds) hold.resolve();
+}
+
+/** The observe call whose arguments name one target, if it has been committed. */
+function observeOn(lines: readonly JournalLine[], targetId: string): Recorded | undefined {
+  return [...records(lines, 'call:').values()].find(call =>
+    call.name === 'conversation_observe' && String(call.rawArguments).includes(targetId));
+}
+
+test('a revocable message read does not drop the edge that hides a real cycle', async t => {
+  const holdB = Promise.withResolvers<void>();
+  const holdAfter = Promise.withResolvers<void>();
+  const holdMain = Promise.withResolvers<void>();
+  t.after(() => { releaseHolds(holdB, holdAfter, holdMain); });
+  // The graph walk is the only window in which this source reads as allowed.
+  // A's own checks, before and after that walk, are a decided denial.
+  let graphAllowsRead = false;
+  const { space, session, submission } = await admittedSiblingWait(t, holdB, holdAfter, holdMain, access => {
+    if (access.action === 'read' && access.sources?.includes(HIDDEN_SOURCE)) return graphAllowsRead;
+    return true;
+  });
+  const state = session.delegation;
+  assert.ok(state !== null);
+  const waiting = childByKey(state, 'a');
+  const sibling = childByKey(state, 'b');
+  const messageId = randomUUID();
+  state.commit([{
+    id: `inbox:${messageId}`,
+    value: {
+      messageId,
+      senderConversationId: MAIN_ID,
+      targetKey: waiting.record.key,
+      targetTurn: waiting.record.turnId,
+      content: 'not readable yet',
+      delivery: 'pending',
+      sources: [HIDDEN_SOURCE],
+    },
+  }]);
+  notify(state);
+  await until(() => state.waiters.length === 1
+    && [...records(space.journal(session), 'call:').values()].some(call => call.name === 'conversation_observe' && admittedRunning(call))
+    && sibling.record.status === 'working');
+  let decide = (_state: DelegationState, _caller: ConversationEntry, _targets: readonly ConversationEntry[]): ConversationEntry | null => null;
+  const previous = replaceCycleDecision((current, caller, targets) => {
+    graphAllowsRead = true;
+    try {
+      return decide(current, caller, targets);
+    } finally {
+      graphAllowsRead = false;
+    }
+  });
+  decide = previous;
+  try {
+    holdB.resolve();
+    await until(() => {
+      const call = observeOn(space.journal(session), waiting.record.conversationId);
+      return call?.status === 'running' || call?.status === 'failed';
+    });
+  } finally {
+    replaceCycleDecision(previous);
+  }
+  notify(state);
+  // The wake removes each waiter and re-registers only after the recheck.
+  // Yield once so the probe sees that settled set, not the pre-wake list.
+  await delay(0);
+  const caller = state.find(sibling.record.conversationId);
+  const target = state.find(waiting.record.conversationId);
+  assert.ok(caller !== undefined && target !== undefined);
+  const blocked = observeOn(space.journal(session), waiting.record.conversationId);
+  const kept = observeOn(space.journal(session), sibling.record.conversationId);
+  assert.ok(blocked !== undefined && kept !== undefined);
+  const probe = {
+    bothObserveStillRunning: kept.status === 'running' && blocked.status === 'running',
+    waiters: state.waiters.length,
+    cycleNowDetectable: deadlockTarget(state, caller, [target]) !== null,
+    deadline: state.port.deadlineFor(waiting.record.requestId) ?? null,
+  };
+  assert.equal(probe.bothObserveStillRunning, false, JSON.stringify(probe));
+  assert.equal(probe.deadline, null);
+  assert.notEqual(probe.waiters, 2, JSON.stringify(probe));
+  assert.equal(blocked.status, 'failed');
+  assert.equal((blocked.error as Recorded).code, 'wait-deadlock');
+  assert.deepEqual((blocked.error as Recorded).details, {
+    constraint: 'wait-cycle',
+    conversationId: sibling.record.conversationId,
+    targetConversationId: waiting.record.conversationId,
+  });
+  assert.equal(kept.status, 'running');
+  const [fact] = observeFacts(session, sibling.record.conversationId).filter(item => item.code === 'wait-deadlock');
+  assert.ok(fact !== undefined);
+  assert.equal(fact.status, 'failed');
+  assert.deepEqual(fact.details, {
+    constraint: 'wait-cycle',
+    conversationId: sibling.record.conversationId,
+    targetConversationId: waiting.record.conversationId,
+  });
+  releaseHolds(holdAfter, holdMain);
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
+});
+
+test('a monotonic wait-any release still drops the edge instead of rejecting the sibling', async t => {
+  const space = new Workspace(t);
+  const holdB = Promise.withResolvers<void>();
+  const holdC = Promise.withResolvers<void>();
+  const holdMain = Promise.withResolvers<void>();
+  t.after(() => { releaseHolds(holdB, holdC, holdMain); });
+  const parent = new Lane([
+    createCall('b', 'role=b'),
+    createCall('c', 'role=c'),
+    request => {
+      const [firstId, secondId] = createdIds(request);
+      return toolResult(['conversation_create', JSON.stringify({
+        key: 'a', target: 'probe', material: `role=a ${firstId} ${secondId}`,
+      })]);
+    },
+    { gate: holdMain.promise, result: textResult('done') },
+  ]);
+  const children: ProviderProtocol = {
+    stream(request: ModelRequest, _signal: AbortSignal): AsyncIterable<ModelEvent> {
+      const blob = request.payload.messages.map(message => message.content).join('\n');
+      if (blob.includes('role=b')) return later(holdB.promise, toolResult(['end', '{"answer": "b"}']));
+      if (blob.includes('role=c')) return later(holdC.promise, toolResult(['end', '{"answer": "c"}']));
+      const ids = /role=a (\S+) (\S+)/.exec(blob);
+      assert.ok(ids !== null, 'A must be told the sibling ids');
+      if (request.payload.messages.some(message => message.role === 'tool')) {
+        return now(toolResult(['end', '{"answer": "a"}']));
+      }
+      return now(toolResult(['conversation_observe', JSON.stringify({ conversationIds: [ids[1], ids[2]], wait: true })]));
+    },
+  };
+  const { session } = space.open(new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, children]])), randomUUID());
+  const submission = await session.submit('r1', 'go');
+  await until(() => [...records(space.journal(session), 'call:').values()]
+    .some(call => call.name === 'conversation_observe' && admittedRunning(call)));
+  const state = session.delegation;
+  assert.ok(state !== null);
+  const waiter = childByKey(state, 'a');
+  const sibling = childByKey(state, 'b');
+  const finished = childByKey(state, 'c');
+  closeChild(state, finished, 'completed');
+  assert.equal(finished.record.status, 'completed');
+  const caller = state.find(sibling.record.conversationId);
+  const target = state.find(waiter.record.conversationId);
+  assert.ok(caller !== undefined && target !== undefined);
+  // C's terminal is already committed. A's wait-any is satisfied, so the
+  // A→B edge is gone even while A's running receipt has not been rewritten.
+  assert.equal([...records(space.journal(session), 'call:').values()].some(call => admittedRunning(call)), true);
+  assert.equal(deadlockTarget(state, caller, [target]), null);
+  releaseHolds(holdB, holdC, holdMain);
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
+  assert.equal([...records(space.journal(session), 'call:').values()]
+    .some(call => (call.error as Recorded | undefined)?.code === 'wait-deadlock'), false);
+});
+
+test('a sibling cycle with neither release is still wait-deadlock', async t => {
+  const holdB = Promise.withResolvers<void>();
+  const holdAfter = Promise.withResolvers<void>();
+  const holdMain = Promise.withResolvers<void>();
+  t.after(() => { releaseHolds(holdB, holdAfter, holdMain); });
+  const { space, session, submission } = await admittedSiblingWait(t, holdB, holdAfter, holdMain);
+  const state = session.delegation;
+  assert.ok(state !== null);
+  assert.equal(state.inbox.size, 0);
+  const waiting = childByKey(state, 'a');
+  const sibling = childByKey(state, 'b');
+  assert.equal(waiting.record.status, 'working');
+  assert.equal(sibling.record.status, 'working');
+  holdB.resolve();
+  await until(() => observeOn(space.journal(session), waiting.record.conversationId)?.status === 'failed');
+  const blocked = observeOn(space.journal(session), waiting.record.conversationId) as Recorded;
+  assert.equal((blocked.error as Recorded).code, 'wait-deadlock');
+  assert.deepEqual((blocked.error as Recorded).details, {
+    constraint: 'wait-cycle',
+    conversationId: sibling.record.conversationId,
+    targetConversationId: waiting.record.conversationId,
+  });
+  assert.equal([...records(space.journal(session), 'call:').values()]
+    .filter(call => call.name === 'conversation_observe' && admittedRunning(call)).length, 1);
+  const [fact] = observeFacts(session, sibling.record.conversationId).filter(item => item.code === 'wait-deadlock');
+  assert.ok(fact !== undefined);
+  assert.equal(fact.status, 'failed');
+  assert.deepEqual(fact.details, {
+    constraint: 'wait-cycle',
+    conversationId: sibling.record.conversationId,
+    targetConversationId: waiting.record.conversationId,
+  });
+  releaseHolds(holdAfter, holdMain);
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
+});
+
+function firstCreated(request: ModelRequest): string {
+  for (const message of request.payload.messages) {
+    if (message.role !== 'tool') continue;
+    const parsed = safeParse(message.content);
+    if (parsed !== undefined && typeof parsed.conversationId === 'string') return parsed.conversationId;
+  }
+  throw new Error('no create receipt in the caller history');
+}
 
 function createdIds(request: ModelRequest): string[] {
   const ids: string[] = [];

@@ -2,8 +2,11 @@
 
     A snapshot reads committed facts only. A blocking wait is decided on one
     synchronous boundary: release first (readable mail, or any wait-any target
-    already finished), then the wait graph. Only a passing wait is persisted
-    `running` and suspended — no model request, no task, no polling. A cycle
+    already finished), then the wait graph. Mail the host currently allows
+    only decides whether this waiter returns now; that read is revocable and
+    does not remove edges. Only a passing wait is persisted `running` and
+    suspended — no model
+    request, no task, no polling. A cycle
     throws `wait-deadlock` and leaves no admitted record. Restart uses that
     same order: a release already committed completes the original call, and
     only a wait that is still blocked can be `wait-deadlock`. */
@@ -95,12 +98,26 @@ export async function resumeWait(state: DelegationState, caller: Caller, call: C
   const targets = resolveTargets(state, caller, prepared);
   caller.qualify?.();
   if (state.closing || !caller.live() || caller.signal?.aborted) return;
-  // Same order as a new wait. A release that commits during the graph walk
-  // (its host read can re-enter) is not a cycle either: the completion below
-  // reads the facts again. The completion itself stays after the same yield a
-  // still-blocked wait uses, so recovery does not publish the receipt inside
-  // the synchronous restart.
-  if (releasedWait(state, caller, targets) === null) {
+  // Same order as a new wait. Mail does not omit edges, so a message that
+  // already releases this waiter has to leave `running` before this resume
+  // yields: a sibling judged later in the same restart would otherwise treat
+  // the edge as still there. A monotonic release already drops the edge, and
+  // its receipt stays after the yield below — publishing it inside the
+  // synchronous restart would surface the result before the turn continues.
+  // A release that appears during the graph walk (its host read can re-enter)
+  // is not a cycle either; that completion uses the same yield.
+  const ready = releasedWait(state, caller, targets);
+  if (ready === 'message') {
+    const held = state.port.trackTool(call.callRef);
+    try {
+      if (state.closing || !caller.live()) return;
+      completeCall(state, caller, declaredCall(caller, call.callRef), prepared, observeValue(state, targets, caller, ready));
+    } finally {
+      held();
+    }
+    return;
+  }
+  if (ready === null) {
     const cycle = deadlockTarget(state, state.entryOf(caller), targets);
     if (cycle !== null && releasedWait(state, caller, targets) === null) {
       rejectWait(state, caller, call, cycle);
