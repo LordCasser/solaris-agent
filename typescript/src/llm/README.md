@@ -32,10 +32,10 @@ Chat Completions wire 实现已从 `typescript_old/src/llm/protocol.ts` 原样�
 | 流内 `error` 帧,值不是对象(字符串、数组、数字等) | `model-error` | false |
 | usage 事件形状违例(负数/非整数/超精度/未知字段) | `invalid-usage` | false |
 | 流内正文/推理/工具参数文本超过语义上限 | `model-output-too-large` | false |
-| 流以普通停止（`finish_reason: stop`）结束且携带完整工具调用 | `invalid-stream` | false |
+| 非 `length` 的工具调用 id/name 为空、id 重复,或参数增量不是字符串 | `invalid-stream` | false |
 | 原始流字节超过传输上限,或单帧/未收齐残留超过 1 MiB | `model-stream-too-large` | false |
 
-**普通停止夹带工具调用**。`finish_reason` 为 `stop` 时,适配器在合并出完整调用之后若 `completedCalls` 非空,以不可重试的 `invalid-stream` 拒绝,不产出 result。该形状不表示模型要求执行这些调用。`length` 仍丢弃调用而不因此拒绝;`tool_calls` 与 `function_call` 仍作为工具轮次产出完整调用。
+**普通停止夹带完整工具调用**。`finish_reason` 为 `stop`、流已完整结束,且合并出的调用通过与 `tool_calls` 相同的结构校验并形成非空列表时,适配器把该轮的 `stop` 归一化为 `tools`,然后与 `finish_reason: tool_calls` / `function_call` 走同一条结果路径:保留原调用身份、顺序与参数文本,交由既有工具批次派发。结果因此不会同时是普通停止和工具调用。参数文本在这一层不解析;无法解析的 JSON 字符串不是协议结构错误,与 `tool_calls` 一样留到工具参数校验。id 或 name 为空、id 重复,以及参数增量不是字符串,仍是不可重试的 `invalid-stream`,不产出 result、不派发。`length` 仍丢弃调用(含未完成片段)而不因此拒绝。
 
 3xx 是配置错误(`baseUrl` 指向会跳转的服务):三语言都不跟随重定向(TS `redirect:'manual'`、Python `allow_redirects=False`、Rust `Policy::none()`),让状态码进入本表,而不是把跳转当成可重试的传输失败。取消与期限由调用方 signal 表达,原样传播为 `AttemptAborted`,不归入 `transport`。重试与用量裁决在 [core/model](../core/model/README.md)。
 
@@ -72,7 +72,7 @@ Chat Completions wire 实现已从 `typescript_old/src/llm/protocol.ts` 原样�
 
 ## 文件
 
-- `protocol.ts`:搬入的 Chat Completions 适配器与 `estimateInputTokens`;`stream(request, signal)` 产出 delta/usage/result 事件,普通停止若带完整工具调用则在合并后拒绝为 `invalid-stream`,usage 块经 `usage()` 形状归一与 `foldUsage` 累计折叠后以 `usage` 事件产出;`streamLimits` 按模型声明计算语义与传输上限,流内分别累计原始字节、已解码帧字节和正文/推理/工具参数文本字节;`boundedBody` 只对 2xx 非 SSE 读 64KiB 有界样本,`nonSseError` 从 `{"error":{...}}` 归类,其余仍是 `invalid-stream`;`fromErrorObject`(非 SSE 正文)与 `streamError`(流内帧)共用 `TOKEN_CLASSES`,后者经 `upstreamDiagnostic`/`utf8Prefix` 写有界 `details.upstream`。
+- `protocol.ts`:搬入的 Chat Completions 适配器与 `estimateInputTokens`;`stream(request, signal)` 产出 delta/usage/result 事件,普通停止若带通过结构校验的完整工具调用则把 `stop` 归一化为 `tools`,usage 块经 `usage()` 形状归一与 `foldUsage` 累计折叠后以 `usage` 事件产出;`streamLimits` 按模型声明计算语义与传输上限,流内分别累计原始字节、已解码帧字节和正文/推理/工具参数文本字节;`boundedBody` 只对 2xx 非 SSE 读 64KiB 有界样本,`nonSseError` 从 `{"error":{...}}` 归类,其余仍是 `invalid-stream`;`fromErrorObject`(非 SSE 正文)与 `streamError`(流内帧)共用 `TOKEN_CLASSES`,后者经 `upstreamDiagnostic`/`utf8Prefix` 写有界 `details.upstream`。
 - `types.ts`:`ModelRequest`/`ModelPayload`/`ModelEvent`/`ModelResult`/`ModelMessage`/`ContentBlock`/`Usage`/`ProviderProtocol` 等 wire 词汇。
 - `usage.ts`:`usage()` 归一化 provider 用量,未知字段或非计数拒绝(invalid-usage);`usageFields` 字段序(同时是 `foldUsage` 的确认集合序)。
 

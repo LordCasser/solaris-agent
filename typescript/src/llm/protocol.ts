@@ -458,9 +458,10 @@ export const chatCompletions: ProviderProtocol = {
       if(!done || !finish || buffer.trim())throw new ModelError('incomplete-stream',true);
       if(sawLegacyFunctionCall&&finish!=='length')throw new ModelError('invalid-stream');
       const completedCalls = finish === 'length' ? [] : completeToolCalls(toolCalls);
-      // A plain stop does not ask to run tools. Complete calls on that result
-      // are an invalid stream, not a dispatch the host should perform.
-      if(finish==='stop'&&completedCalls.length>0)throw new ModelError('invalid-stream');
+      // Named tool streams may end a complete call list with `stop`. That is
+      // the same tool round as `tool_calls`; relabel it so the result never
+      // pairs a plain stop with calls. Gaps still fail in `completeToolCalls`.
+      if(finish==='stop'&&completedCalls.length>0)finish='tools';
       yield {
         type:'result', text, ...(blocks.length?{blocks}:{}),
         stop: finish,

@@ -1,10 +1,12 @@
-/** A plain stop that also carries complete tool calls is not a tool round.
+/** A plain stop that also carries complete tool calls is a tool round.
 
-    The protocol adapter rejects that shape as `invalid-stream` before any
-    result exists, so the turn never dispatches, authorizes, or records a
-    call. `tool_calls`, `length`, and a plain stop stay on their existing
-    paths. Frames come from a local Chat Completions server, not an injected
-    result. */
+    The protocol adapter relabels that finish to `tools` and dispatches the
+    calls. An empty id, a repeated id, or a non-string argument is still
+    `invalid-stream` and dispatches nothing. Argument text is not parsed
+    here, so a non-JSON string follows the same tool round as `tool_calls`
+    and is refused later as `invalid-arguments`. `length` and a plain stop
+    stay on their existing paths. Frames come from a local Chat Completions
+    server, not an injected result. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -28,6 +30,21 @@ const COMPLETE = {
 };
 const INCOMPLETE = {
   tool_calls: [{ index: 0, id: 'call-1', type: 'function', function: { arguments: '{"query":"hi' } }],
+};
+const EMPTY_ID = {
+  tool_calls: [{ index: 0, id: '', type: 'function', function: { name: 'echo', arguments: '{"query":"hi"}' } }],
+};
+const EMPTY_NAME = {
+  tool_calls: [{ index: 0, id: 'call-1', type: 'function', function: { name: '', arguments: '{"query":"hi"}' } }],
+};
+const DUPLICATE_ID = {
+  tool_calls: [
+    { index: 0, id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{"query":"hi"}' } },
+    { index: 1, id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{"query":"yo"}' } },
+  ],
+};
+const BAD_ARGUMENT = {
+  tool_calls: [{ index: 0, id: 'call-1', type: 'function', function: { name: 'echo', arguments: 1 } }],
 };
 
 function frame(finish: string, delta: Record<string, unknown>): string {
@@ -123,14 +140,50 @@ async function turn(t: TestContext, bodies: readonly string[]): Promise<Observed
   };
 }
 
-test('a stop that carries a complete tool call fails the attempt and dispatches nothing', async t => {
+test('a stop that carries a complete tool call dispatches it as a tool round', async t => {
   const seen = await turn(t, [frame('stop', COMPLETE), frame('stop', { content: 'done' })]);
+  assert.equal(seen.executed, 1);
+  assert.deepEqual(seen.outcome, { status: 'completed', output: 'done' });
+  const succeeded = seen.attempts.filter(attempt => attempt.status === 'succeeded');
+  assert.equal(succeeded[0]?.stop, 'tools');
+  assert.equal(succeeded.at(-1)?.stop, 'stop');
+});
+
+function assertInvalidStream(seen: Observed): void {
   assert.equal(seen.executed, 0);
   assert.deepEqual(seen.outcome, { status: 'failed', code: 'invalid-stream', retryable: false });
   assert.deepEqual(seen.calls, []);
   assert.deepEqual(seen.toolInquiries, []);
   assert.deepEqual(seen.attempts.map(attempt => attempt.status), ['pending', 'failed']);
   assert.deepEqual(seen.attempts[1]?.error, { code: 'invalid-stream' });
+}
+
+test('a stop with an empty call id is invalid-stream and dispatches nothing', async t => {
+  assertInvalidStream(await turn(t, [frame('stop', EMPTY_ID)]));
+});
+
+test('a stop with an empty call name is invalid-stream and dispatches nothing', async t => {
+  assertInvalidStream(await turn(t, [frame('stop', EMPTY_NAME)]));
+});
+
+test('a stop with a duplicate call id is invalid-stream and dispatches nothing', async t => {
+  assertInvalidStream(await turn(t, [frame('stop', DUPLICATE_ID)]));
+});
+
+test('a stop with a non-string tool argument is invalid-stream and dispatches nothing', async t => {
+  assertInvalidStream(await turn(t, [frame('stop', BAD_ARGUMENT)]));
+});
+
+test('a stop with unparseable argument JSON is a tool round and does not execute', async t => {
+  const broken = {
+    tool_calls: [{ index: 0, id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{"query":' } }],
+  };
+  const seen = await turn(t, [frame('stop', broken), frame('stop', { content: 'done' })]);
+  assert.equal(seen.executed, 0);
+  assert.deepEqual(seen.outcome, { status: 'completed', output: 'done' });
+  assert.equal(seen.attempts.find(attempt => attempt.status === 'succeeded')?.stop, 'tools');
+  assert.equal(seen.calls[0]?.value.status, 'not-executed');
+  assert.equal((seen.calls[0]?.value.error as { code?: string } | undefined)?.code, 'invalid-arguments');
 });
 
 test('a tool_calls finish still dispatches the complete call', async t => {
