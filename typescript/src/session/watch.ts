@@ -26,7 +26,7 @@ import { sessionActivity } from '../core/surface/activity.js';
 import type { ActivityPreview, ActivityRuntime, ActivityView } from '../core/surface/activity.js';
 import { usageOwner } from '../core/surface/usageScope.js';
 import type { InputView } from '../core/surface/inputs.js';
-import { messageView } from '../core/surface/views.js';
+import { messageViews } from '../core/surface/views.js';
 import type { MessageView } from '../core/surface/views.js';
 import { CONVERSATION_ID, CONVERSATION_KEY } from '../core/conversation/conversation.js';
 import type { DeltaBody } from '../core/model/observation.js';
@@ -912,7 +912,7 @@ class InputObserver extends Observer<InputNotice, WatchInputEvent> implements Wa
     if (prefix.length === 0 || prefix[prefix.length - 1].index !== index) throw new ServiceError('corrupt-session', 503);
     const producers = [...group.producers, ...group.material.historyProducers(group.history, CONVERSATION_ID, prefix)];
     this.qualifyDelivery(group.owner, group.physical, group.material, producers);
-    const message = messageView(prefix[prefix.length - 1]);
+    const message = messageViews(prefix).at(-1) ?? null;
     if (message === null) throw new ServiceError('corrupt-session', 503);
     return { type: 'message', input: clone(group.view), message };
   }

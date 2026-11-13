@@ -149,6 +149,35 @@ test('public history carries the committed reference and declarations as stored'
   assert.equal(declaration.responseRef, saved.responseRef);
   assert.equal(receipt.callRef, declaration.toolCalls![0].callRef);
 
+  // A tool receipt publishes exactly the pairing identity, not the stored clock
+  // or the opening input. callId is the provider id of that callRef, never the
+  // internal callRef itself.
+  assert.deepEqual(Object.keys(receipt).sort(), ['callId', 'callRef', 'content', 'index', 'isError', 'name', 'role', 'turnId']);
+  assert.equal(receipt.callId, declaration.toolCalls![0].id);
+  assert.notEqual(receipt.callId, receipt.callRef);
+  assert.equal(Object.hasOwn(receipt, 'createdAt'), false);
+  assert.equal(Object.hasOwn(receipt, 'requestId'), false);
+  for (const item of [user, declaration, answer]) {
+    assert.equal(typeof item.createdAt, 'string');
+    assert.equal(Object.hasOwn(item, 'callId'), false);
+  }
+  assert.equal(Object.hasOwn(declaration, 'responseRef'), true);
+  assert.equal(Object.hasOwn(declaration, 'toolCalls'), true);
+  assert.equal(typeof answer.responseRef, 'string');
+  assert.deepEqual(Object.keys(page).sort(), ['branchId', 'head', 'messages', 'nextCursor', 'untilCommit']);
+
+  // The declaration can sit on an earlier page. The receipt still names that
+  // batch's provider id; the page shell stays {messages, nextCursor, ...}.
+  const opened = session.messages({ limit: 2 });
+  assert.equal(opened.messages.some(message => message.role === 'tool'), false);
+  assert.equal(typeof opened.nextCursor, 'string');
+  const followed = session.messages({ cursor: opened.nextCursor!, limit: 1 });
+  assert.equal(followed.messages.length, 1);
+  assert.equal(followed.messages[0].role, 'tool');
+  assert.deepEqual(Object.keys(followed.messages[0]).sort(), Object.keys(receipt).sort());
+  assert.equal(followed.messages[0].callId, declaration.toolCalls![0].id);
+  assert.deepEqual(Object.keys(followed).sort(), Object.keys(page).sort());
+
   // The accepted answer exposes exactly the stored reference.
   const reference = stored(session, answer.index).responseRef;
   assert.equal(typeof reference, 'string');

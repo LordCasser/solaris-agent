@@ -6,7 +6,7 @@ import { CONVERSATION_ID, CONVERSATION_KEY, checkPairing, loadMessages, parseMes
 import type { ConversationMessage } from '../core/conversation/conversation.js';
 import type { ConversationEntry } from '../core/conversation/delegation/state.js';
 import { ASK_INSTRUCTION } from '../core/conversation/delegation/message.js';
-import { messageView } from '../core/surface/views.js';
+import { messageViews } from '../core/surface/views.js';
 import type { MessageView } from '../core/surface/views.js';
 import { ownedRefs } from '../core/tool/arguments.js';
 import { artifactsDirOf, evidenceValue } from '../core/tool/evidence.js';
@@ -182,7 +182,7 @@ export function messages(session: Session, options: MessageQuery = {}): MessageP
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new ServiceError('invalid-input');
   const { snapshot, nextPosition } = messageSnapshot(session, options);
   const history = readHistory(session, snapshot);
-  const views = history.map(messageView).filter((view): view is MessageView => view !== null && view.index >= nextPosition);
+  const views = messageViews(history).filter((view): view is MessageView => view !== null && view.index >= nextPosition);
   const page = views.slice(0, limit);
   const nextCursor = views.length <= limit ? null : encodeHistoryCursor({
     channel: session.channel.name,

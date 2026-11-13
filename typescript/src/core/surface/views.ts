@@ -116,9 +116,13 @@ export type LoopSection = {
 /** One public conversation message; `index` is its physical identity.
 
     `turnId` is the turn whose processing produced the message, so every page
-    entry says which turn it belongs to (session-service §messages). Tool
-    receipts surface their bounded content plus the tool name, callRef and
-    error flag; the stored evidence value itself never appears here.
+    entry says which turn it belongs to (session-service §messages). A tool
+    receipt's public fields are exactly `{index, role, content, turnId,
+    callRef, callId, name, isError}`: `callId` is the provider id of the
+    assistant declaration in the same snapshot that committed this `callRef`,
+    never the callRef itself and never a value invented at read time. The
+    receipt carries neither `createdAt` nor `requestId`. The stored evidence
+    value itself never appears here.
 
     An accepted assistant answer carries its ordered text/reasoning `blocks`,
     the same full body `Session.response()` returns (interactive-channel
@@ -136,12 +140,15 @@ export type MessageView = {
   content: string;
   blocks?: ContentBlock[];
   responseRef?: string;
-  createdAt: string;
+  /** User and assistant messages always carry it; a tool receipt never does. */
+  createdAt?: string;
   requestId?: string;
   turnId?: string;
   toolCalls?: ToolCallEntry[];
   name?: string;
   callRef?: string;
+  /** Provider pairing id of a tool receipt; absent on every other role. */
+  callId?: string;
   isError?: boolean;
 };
 
@@ -229,15 +236,24 @@ export function turnView(turn: TurnRecord): SubmissionResult | null {
   return { status: 'blocked', code: turn.code ?? 'internal-error' };
 }
 
+const NO_PROVIDER_IDS: ReadonlyMap<string, string> = new Map();
+
 /** Project one persisted message; the private initialization prefix has no public view.
 
     The accepted answer body is copied block by block in its stored order, so a
     reader can never mutate the persisted record through the projection and a
     later read still sees the same body. Only the assistant role has one. The
     committed `responseRef` and a tool declaration batch's `toolCalls` pass
-    through with their stored shape, copied the same way. */
-export function messageView(message: ConversationMessage): MessageView | null {
+    through with their stored shape, copied the same way.
+
+    `providerIds` is the callRef → provider id map of assistant declarations
+    already seen in the same snapshot. A tool receipt reads its `callId` from
+    that map and from nowhere else: a missing declaration is damage, not a
+    reason to publish `callRef` or any other stand-in. User and assistant
+    messages ignore the map. */
+export function messageView(message: ConversationMessage, providerIds: ReadonlyMap<string, string> = NO_PROVIDER_IDS): MessageView | null {
   if (isPrefix(message) || message.role === 'system') return null;
+  if (message.role === 'tool') return toolReceiptView(message, providerIds);
   const view: MessageView = {
     index: message.index,
     role: message.role,
@@ -251,19 +267,47 @@ export function messageView(message: ConversationMessage): MessageView | null {
   }
   if (message.role === 'assistant' && message.responseRef !== undefined) view.responseRef = message.responseRef;
   if (message.role === 'assistant' && message.toolCalls !== undefined) view.toolCalls = message.toolCalls.map(call => ({ ...call }));
-  if (message.role === 'tool') {
-    view.name = message.name ?? '';
-    view.callRef = message.callRef ?? '';
-    view.isError = message.isError ?? false;
-  }
   return view;
+}
+
+/** One tool receipt: the eight public fields, with callId taken from the snapshot map. */
+function toolReceiptView(message: ConversationMessage, providerIds: ReadonlyMap<string, string>): MessageView {
+  const callRef = message.callRef ?? '';
+  const callId = providerIds.get(callRef);
+  if (callId === undefined) throw new ServiceError('corrupt-session', 503);
+  return {
+    index: message.index,
+    role: 'tool',
+    content: message.content,
+    turnId: message.turnId ?? '',
+    callRef,
+    callId,
+    name: message.name ?? '',
+    isError: message.isError ?? false,
+  };
+}
+
+/** Project a snapshot in physical order.
+
+    Each assistant declaration is recorded before the messages that follow it,
+    so a receipt's callId is the provider id committed for that callRef earlier
+    in this same list. A later declaration of the same callRef cannot rewrite
+    an earlier receipt. Null entries stay aligned with the input: the private
+    prefix has no public view. */
+export function messageViews(messages: readonly ConversationMessage[]): (MessageView | null)[] {
+  const providerIds = new Map<string, string>();
+  return messages.map(message => {
+    if (message.role === 'assistant') {
+      for (const call of message.toolCalls ?? []) providerIds.set(call.callRef, call.id);
+    }
+    return messageView(message, providerIds);
+  });
 }
 
 /** Project the bounded page of public messages that starts at the physical index `cursor`. */
 export function messagePage(messages: readonly ConversationMessage[], limit: number, cursor: number): MessagePage {
   const visible: MessageView[] = [];
-  for (const message of messages) {
-    const view = messageView(message);
+  for (const view of messageViews(messages)) {
     if (view !== null && view.index >= cursor) visible.push(view);
   }
   const items = visible.slice(0, limit);

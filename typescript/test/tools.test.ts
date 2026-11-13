@@ -393,7 +393,9 @@ test('end is exclusive: a mixed batch is refused, a lone end completes the turn'
   assert.deepEqual(surface.map(item => item.role), ['user', 'assistant', 'tool', 'tool', 'assistant', 'tool']);
   // Every public message names the turn whose processing produced it, so the
   // page answers "which turn does this belong to" without a second lookup.
-  assert.deepEqual(surface.at(-1), { index: 6, role: 'tool', content: '{"summary":"done"}', createdAt: surface.at(-1)?.createdAt, requestId: 'r1', turnId: turn.turnId, name: 'end', callRef: calls[2].callRef, isError: false });
+  const endCall = surface.at(-2)?.toolCalls?.find(entry => entry.callRef === calls[2].callRef);
+  assert.equal(endCall?.id, 'c3');
+  assert.deepEqual(surface.at(-1), { index: 6, role: 'tool', content: '{"summary":"done"}', turnId: turn.turnId, callRef: calls[2].callRef, callId: endCall?.id, name: 'end', isError: false });
 });
 
 test('oversize evidence becomes an artifact the model pages with read_artifact', async t => {
