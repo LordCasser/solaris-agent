@@ -2,6 +2,9 @@
   "name": "solaris-agent",
   "version": "0.1.0",
   "type": "module",
+  "files": [
+    "dist/src"
+  ],
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",

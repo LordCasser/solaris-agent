@@ -141,6 +141,6 @@ F5 的已知偏离(相对共同合同全量语义,按 [design-f5](../openspec/ch
 F7 的已知偏离(相对共同合同全量语义):系统工具在模型可见列表里排在用户工具之后(`…, end, read_artifact, conversation_*`),Python 把委派工具排在 `read_artifact`/`end` 之前(集合相同、顺序不同);主 conversation 的 `conversationId` 固定为 `"main"`(Python 用生成的 UUID);子项不额外提交 `turn:<childTurn>` 记录,其 turn id 与终态都写在同一条子项记录上;workflow 恢复不续等调查上已接纳的委派等待——被打断的调查连同其子树整体收尾后重建重跑,Python 保留原调查位置续等;委派等待没有独立的并发许可面(`maxModelCalls`/`maxConcurrentTools` 随重试与预算落地),"单许可不互锁"由结构而非配额保证;`ask` 的用量仍按发送方 attempt 落盘；按 owner 的聚合已由 `usageView`/`usageScope` 读取。详见 [core/conversation/delegation/README.md](src/core/conversation/delegation/README.md)。
 
 
-提示词资产([src/core/prompts](src/core/prompts/README.md),`foundation/` 两份围栏与 `compaction/summary.md` 摘要指令)不是 TS 模块:`build` 在 `tsc` 之后把它们复制到 `dist/src/core/prompts`,运行时经 `fs.readFileSync` 读取。
+提示词资产([src/core/prompts](src/core/prompts/README.md),`foundation/` 两份围栏与 `compaction/summary.md` 摘要指令)不是 TS 模块:`build` 在 `tsc` 之后把它们复制到 `dist/src/core/prompts`,运行时经 `fs.readFileSync` 读取。`package.json` 的 `files` 只列入 `dist/src`(含这份副本);tarball 另外带上 npm 固定包含的 `package.json` 与 `README.md`。`src`、`test`、`examples`、`openspec` 以及 `dist/test`、`dist/examples` 不进入包。本地 `npm test` 与 `node dist/examples/http-server.js` 仍用工作区构建产物。
 
 重建前的旧实现(含旧 docs 与 OpenSpec)整体存档于仓库根 `typescript_old/`,只作只读参考,不属于本包,也不随包分发;`src/llm/protocol.ts` 是唯一按原样搬入的旧实现(仅改 import 路径,wire 解析未重构)。
