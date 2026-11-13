@@ -158,10 +158,11 @@ def _mcp_registration(sources) -> list:
     """Convert each already-connected MCP source into a registration face.
 
     Assembly does not connect. An unconnected source refuses with
-    `invalid-channel` and names that source; conversion keeps the existing
-    reserved-name and conflict refusals. Nothing here opens or closes a
-    connection — the source owns that lifecycle — so a refused assembly
-    leaves the host's connections as they were and creates no server.
+    `invalid-channel` and names the declared `name_prefix`, not the launch
+    command; conversion keeps the existing reserved-name and conflict
+    refusals. Nothing here opens or closes a connection — the source owns
+    that lifecycle — so a refused assembly leaves the host's connections as
+    they were and creates no server.
     """
     faces = []
     for source in sources:
@@ -169,8 +170,10 @@ def _mcp_registration(sources) -> list:
             raise ServiceError("invalid-tool")
         connection = source.connection
         if connection is None:
+            # 公开 details 只用宿主声明的前缀。启动命令、参数和 env 可能含
+            # 凭证,不进入这条拒绝。
             raise ServiceError("invalid-channel", details={
-                "toolSource": " ".join(source.command),
+                "toolSource": source.name_prefix,
                 "reason": "mcp-source-not-connected"})
         faces.append((connection, convert_face(connection, source)))
     return faces
@@ -297,7 +300,7 @@ def create_agent_server(*, data_dir, channels, providers, authorize,
     `source.connect()`. Assembly resolves the registration face from the
     tools each source has listed and intersects that face with
     `channel.tools`. An unconnected source rejects with `invalid-channel`
-    naming the source, before any session exists.
+    naming the declared `name_prefix`, before any session exists.
     """
     if not callable(authorize) or not callable(resolve_credential):
         raise ServiceError("invalid-callbacks")

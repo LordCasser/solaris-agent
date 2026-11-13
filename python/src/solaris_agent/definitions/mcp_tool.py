@@ -198,8 +198,10 @@ def convert_face(connection, source) -> list:
     for tool in connection.tools:
         mcp_name = getattr(tool, "name", None)
         if not isinstance(mcp_name, str) or not mcp_name:
+            # `server_id` 是启动命令,只留给材料来源身份。公开 details 用
+            # 宿主声明的前缀,不回显命令、参数或 env。
             raise ServiceError("invalid-channel", details={
-                "toolSource": connection.server_id,
+                "toolSource": source.name_prefix,
                 "reason": "mcp-tool-without-name"})
         name = f"{source.name_prefix}{mcp_name}"
         description = getattr(tool, "description", None)

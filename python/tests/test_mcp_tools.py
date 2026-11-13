@@ -321,17 +321,63 @@ class McpAssemblyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.server)
 
     async def test_unconnected_source_refuses_assembly(self):
-        source = define_mcp_tools(command=["python", "-m", "mcp_demo"])
-        with self.assertRaises(ServiceError) as raised:
-            make_interactive_server(
-                self.data_dir, ScriptProtocol([]),
-                channels=[self._channel(["mcp_greet"])],
-                mcp_sources=[source])
-        self.assertEqual(raised.exception.code, "invalid-channel")
-        self.assertEqual(raised.exception.details["reason"],
-                         "mcp-source-not-connected")
-        self.assertEqual(raised.exception.details["toolSource"],
-                         "python -m mcp_demo")
+        """未连接来源的公开 details 只有 name_prefix 与稳定 reason。"""
+        command_sentinel = "CMD-LEAK-7f31"
+        env_sentinel = "ENV-LEAK-9a22"
+        text_sentinel = "TEXT-LEAK-c04e"
+        source = define_mcp_tools(
+            command=["/opt/secret/bin", "--token", command_sentinel],
+            env={"MCP_TOKEN": env_sentinel}, name_prefix="safe_")
+        # 第三个哨兵只活在拒绝发生时仍在处理的异常文本里,不该进公开 details。
+        try:
+            raise RuntimeError(f"spawn refused {text_sentinel}")
+        except RuntimeError:
+            with self.assertRaises(ServiceError) as raised:
+                make_interactive_server(
+                    self.data_dir, ScriptProtocol([]),
+                    channels=[self._channel(["mcp_greet"])],
+                    mcp_sources=[source])
+        error = raised.exception
+        self.assertEqual(error.code, "invalid-channel")
+        self.assertEqual(error.details, {
+            "toolSource": "safe_", "reason": "mcp-source-not-connected"})
+        self.assertIn(text_sentinel, str(error.__context__))
+        rendered = json.dumps(error.details)
+        for sentinel in (command_sentinel, env_sentinel, text_sentinel):
+            self.assertNotIn(sentinel, rendered)
+        self.assertIsNone(self.server)
+        self.assertEqual(list(self.data_dir.rglob("*.jsonl")), [])
+
+    async def test_connected_tool_without_name_names_the_prefix(self):
+        """已连接但没有名字的工具同样只公开 name_prefix。"""
+        command_sentinel = "CMD-LEAK-11aa"
+        env_sentinel = "ENV-LEAK-22bb"
+        text_sentinel = "TEXT-LEAK-33cc"
+        source = define_mcp_tools(
+            command=["/opt/secret/bin", "--token", command_sentinel],
+            env={"MCP_TOKEN": env_sentinel}, name_prefix="safe_")
+        mcp_server = McpServer()
+        mcp_server.tools = {"": ("Nameless tool.", dict(ECHO_SCHEMA))}
+        _install_memory_transport(self, _memory_factory(self, mcp_server))
+        await source.connect()
+        _close_when_done(self, source)
+        try:
+            raise RuntimeError(f"tool record broke {text_sentinel}")
+        except RuntimeError:
+            with self.assertRaises(ServiceError) as raised:
+                make_interactive_server(
+                    self.data_dir, ScriptProtocol([]),
+                    channels=[self._channel(["safe_missing"])],
+                    mcp_sources=[source])
+        error = raised.exception
+        self.assertEqual(error.code, "invalid-channel")
+        self.assertEqual(error.details, {
+            "toolSource": "safe_", "reason": "mcp-tool-without-name"})
+        self.assertIn(text_sentinel, str(error.__context__))
+        rendered = json.dumps(error.details)
+        for sentinel in (command_sentinel, env_sentinel, text_sentinel):
+            self.assertNotIn(sentinel, rendered)
+        self.assertIsNotNone(source.connection)
         self.assertIsNone(self.server)
         self.assertEqual(list(self.data_dir.rglob("*.jsonl")), [])
 
