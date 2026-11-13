@@ -34,7 +34,7 @@ import {
   newBranch,
   newCurrent,
 } from '../records/timeline.js';
-import type { CurrentMarker, OpenWork, TimelineIndex, TimelineNode, TimelinePoint } from '../records/timeline.js';
+import type { CurrentMarker, OpenWork, TimelineBranch, TimelineIndex, TimelinePoint } from '../records/timeline.js';
 import { captureHistory, decodeHistoryCursor, encodeHistoryCursor, readHistory } from './history.js';
 import type { HistoryCursor, HistoryOptions, HistorySnapshot } from './history.js';
 import { newRef } from '../util/ids.js';
@@ -279,9 +279,12 @@ function safePointSnapshot(session: Session, options: SafePointQuery): { snapsho
 
 /** The points whose node commits are in the captured ancestor seq set.
 
-    Item fields come from this snapshot's timeline, not the latest journal. */
+    Item fields come from this snapshot's timeline, not the latest journal.
+    Which branch created a node is tabulated once for this snapshot's head;
+    a page must not walk that chain again for every point. */
 function pointsInSnapshot(snapshot: HistorySnapshot): SafePoint[] {
   const index = checkedTimeline(snapshot.records);
+  const creators = creatorsOn(index, snapshot.head);
   const nodes = [...index.nodes.values()]
     .filter(node => snapshot.seqs === null || snapshot.seqs.has(node.seq))
     .sort((left, right) => left.seq - right.seq);
@@ -292,7 +295,7 @@ function pointsInSnapshot(snapshot: HistorySnapshot): SafePoint[] {
     if (position !== undefined) placed.push({ position, point });
   }
   placed.sort((left, right) => left.position - right.position || compareIds(left.point.pointId, right.point.pointId));
-  return placed.map(entry => pointItem(entry.point, index, snapshot.branchId));
+  return placed.map(entry => pointItem(entry.point, index, snapshot.branchId, creators));
 }
 
 /** One public item: the stored point plus its own node facts.
@@ -300,7 +303,7 @@ function pointsInSnapshot(snapshot: HistorySnapshot): SafePoint[] {
     `commitSeq` is that node's seq in the fixed snapshot, not the page upper
     bound. `branchId` is the branch that created the node. `requestId` is
     still not derived; it needs the business input committed with the node. */
-function pointItem(point: TimelinePoint, index: TimelineIndex, queryBranch: string | null): SafePoint {
+function pointItem(point: TimelinePoint, index: TimelineIndex, queryBranch: string | null, creators: ReadonlyMap<string, BranchChoice>): SafePoint {
   const node = index.nodes.get(point.nodeId);
   if (node === undefined) throw corrupt();
   return {
@@ -308,31 +311,58 @@ function pointItem(point: TimelinePoint, index: TimelineIndex, queryBranch: stri
     nodeId: point.nodeId,
     kind: point.kind,
     commitSeq: node.seq,
-    branchId: creatingBranch(index, node, queryBranch),
+    branchId: creators.get(node.nodeId)?.branchId ?? queryBranch,
   };
 }
 
-/** The branch that was current when this node was committed.
+/** One candidate for the branch that was current when a node was committed. */
+type BranchChoice = { branchId: string; createdSeq: number };
+
+/** nodeId → creating branch, for the chain truncated at this read's `head`.
 
     Among branches whose chain contains the node and whose `createdSeq` is
     at most the node's seq, the greatest `createdSeq` wins. A later fork
     shares the ancestor but was not current when the node was written.
     Creation commits are unique, so `createdSeq` does not tie. A committed
-    point always has a creating branch; `queryBranch` below is only a
-    fallback and does not change the normal path. */
-function creatingBranch(index: TimelineIndex, node: TimelineNode, queryBranch: string | null): string | null {
-  let branchId: string | null = null;
-  let created: number | null = null;
+    point always has a creating branch; the query branch is only a fallback
+    and does not change the normal path.
+
+    The captured head cuts the chain: nodes past it are not in this snapshot,
+    and a different head must not reuse the table. One walk of that head
+    covers every branch head the snapshot still holds. A head that is not on
+    it — not a captured ancestor — keeps its own walk, so the answer stays
+    the one the per-point scan used to compute. */
+function creatorsOn(index: TimelineIndex, head: string | null): ReadonlyMap<string, BranchChoice> {
+  const winners = new Map<string, BranchChoice>();
+  const shared = head !== null && index.nodes.has(head) ? chain(index, head) : null;
+  const sharedAt = shared === null ? null : new Map(shared.map((nodeId, position) => [nodeId, position]));
   for (const branch of index.branches.values()) {
-    if (branch.createdSeq > node.seq) continue;
-    if (!chain(index, branch.head).includes(node.nodeId)) continue;
-    if (created === null || branch.createdSeq > created) {
-      branchId = branch.branchId;
-      created = branch.createdSeq;
+    const end = sharedAt?.get(branch.head);
+    if (shared !== null && end !== undefined) coverBranch(index, branch, shared, end, winners);
+    else {
+      const path = chain(index, branch.head);
+      coverBranch(index, branch, path, path.length - 1, winners);
     }
   }
-  if (branchId === null) return queryBranch;
-  return branchId;
+  return winners;
+}
+
+/** Consider one branch for each node of its chain, root first through `end`.
+
+    Branch iteration order matches the old scan: a greater `createdSeq`
+    replaces the current choice, and an equal one does not. */
+function coverBranch(index: TimelineIndex, branch: TimelineBranch, path: readonly string[], end: number, winners: Map<string, BranchChoice>): void {
+  for (let position = 0; position <= end; position += 1) {
+    const nodeId = path[position];
+    if (nodeId === undefined) throw corrupt();
+    const node = index.nodes.get(nodeId);
+    if (node === undefined) throw corrupt();
+    if (branch.createdSeq > node.seq) continue;
+    const current = winners.get(node.nodeId);
+    if (current === undefined || branch.createdSeq > current.createdSeq) {
+      winners.set(node.nodeId, { branchId: branch.branchId, createdSeq: branch.createdSeq });
+    }
+  }
 }
 
 /** Code-unit order, which the journal's ASCII ids make the byte order. */
