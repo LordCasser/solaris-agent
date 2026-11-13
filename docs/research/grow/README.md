@@ -17,6 +17,7 @@
 - [提示词与插件机制](prompts-and-plugins.md)：稳定/可变提示词层、插件发现、信任、刷新与已有OpenSpec状态。
 - [代码组织与接口实例](../../comparisons/software-engineering/grow.md)：Rust crate、定义/运行时边界和工具接线。
 - [2026-10-12 Pi / Grow 完整对照](../../archive/reports/2026-10-12-pi-durable-grow-report.md)：固定历史快照，不表示当前全部能力。
+- [resume-from-working-state：现场与历史分离](resume-working-state.md)（2026-11-13，固定 `cc9ee17a1`）：退出/冷恢复成本与历史长度解耦的落地分片、实测数字、未完成反例，及对 Solaris journal 持久化索引（冷开尾部重放）的映射建议。
 
 这些是 Grow 的实现记录，不自动转化成 Solaris 的需求或选型。
 
