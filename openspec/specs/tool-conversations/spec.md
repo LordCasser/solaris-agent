@@ -384,6 +384,17 @@ interactive 事实读取 SHALL 支持正常完成的主 conversation 和原输�
 - **WHEN** 响应以 `finish_reason: stop` 结束，但累积调用未通过既有工具调用协议结构校验
 - **THEN** 按 `invalid-stream` 拒绝，不派发工具，不将其解释为遗漏 end
 
+### Requirement: 参数解析失败是失败，不是未执行
+
+一个已被受理的调用若在派发前因参数无法解析或校验失败而终止，SHALL 记为 `failed`（code 为 `invalid-arguments`），SHALL NOT 记为 `not-executed`。判据是该调用是否已被受理并尝试解释：`not-executed` 只属于「从未被尝试执行」的调用（被批次拒绝、未轮到、被停止抢先闭合），而参数已被模型提交、SDK 已尝试解析并失败的调用是一次**已发生的失败**。
+
+该判据与 `replay` 档位、与协议适配层的归一化无关：无论调用来自 `tool_calls` 轮次还是由 `stop` 归一化而来的轮次，都按同一形状收尾。
+
+#### Scenario: 结构完整但参数不是合法 JSON
+- **WHEN** 一个工具轮次里的调用结构完整（id、name 非空且唯一），但参数文本不是合法 JSON
+- **THEN** 该调用记为 `failed`/`invalid-arguments`，工具 `execute` 次数为 0
+- **AND** 三种语言产生相同的状态与相同的 `code`；不得记为 `not-executed`
+
 ### Requirement: 派发前登记时机由 replay 声明决定
 
 工具声明 SHALL 通过 `replay`（`safe` / `unsafe`）声明"重复派发同一调用在外部是否安全"。该声明决定**何时**登记派发事实（`unsafe` 更早，`safe` 紧贴 `execute`），但 SHALL NOT 决定一个尚未派发的调用被读作"已派发"还是"未执行"——后者只取决于该调用是否跨过自己的派发线性化点：
