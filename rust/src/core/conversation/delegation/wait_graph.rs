@@ -258,6 +258,9 @@ fn wait_edges(
 }
 
 /// 第一个沿现有依赖可达调用方的候选目标;没有则为 None。
+///
+/// 不自己串行化接纳。`observe` 必须在同一次阻塞接纳临界区里调用它,并在
+/// 离开临界区之前提交或拒绝;单独调用只反映调用瞬间的已提交事实。
 pub(crate) fn deadlock_target(
     session: &Session,
     caller: &Entry,

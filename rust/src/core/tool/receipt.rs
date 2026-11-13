@@ -11,8 +11,9 @@
 //! 机制,可经 read_artifact 读回);序列化 >1MiB 的参数在派发前拒绝,外部动作
 //! 不先于持久预算发生。
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -672,45 +673,44 @@ fn corrupt() -> crate::errors::Error {
     crate::errors::Error::new("corrupt-session", 503)
 }
 
-/// 测试会合:`open_running` 在取得会话锁之前调用它。只认装上时的 session,
+/// 测试会合:`open_running` 在取得会话锁之前调用它。按 session 分开,
 /// 其它会话的派发不受影响。生产路径不安装。
-struct OpenRunningGate {
-    session_id: String,
-    enter: Arc<dyn Fn() + Send + Sync>,
-}
-
-static OPEN_RUNNING_GATE: Mutex<Option<OpenRunningGate>> = Mutex::new(None);
+static OPEN_RUNNING_GATE: LazyLock<Mutex<HashMap<String, Arc<dyn Fn() + Send + Sync>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn enter_open_running_gate(session: &Session) {
     let enter = {
         let guard = OPEN_RUNNING_GATE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(gate) = guard.as_ref() else {
-            return;
-        };
-        if gate.session_id != session.session_id() {
-            return;
-        }
-        Arc::clone(&gate.enter)
+        guard.get(session.session_id()).cloned()
     };
-    enter();
+    if let Some(enter) = enter {
+        enter();
+    }
 }
 
 impl Session {
-    /// 在 `open_running` 取得会话锁之前安装一次会合。`None` 卸下。
+    /// 在 `open_running` 取得会话锁之前安装一次会合。`None` 卸下该 session;
+    /// 空 id 卸下全部。
     ///
     /// 只给测试把停止批插进「派发前登记」与「停止闭合」争同一把锁的窗口。
-    /// 不进入宿主契约:不授权、不写日志、不改变未安装时的派发。
+    /// 阻塞等待的接纳会握着会话级接纳锁走到这里,回调不能再进入同 session
+    /// 的阻塞接纳。不进入宿主契约:不授权、不写日志、不改变未安装时的派发。
     #[doc(hidden)]
     pub fn arm_open_running_gate(session_id: &str, enter: Option<Arc<dyn Fn() + Send + Sync>>) {
         let mut guard = OPEN_RUNNING_GATE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = enter.map(|enter| OpenRunningGate {
-            session_id: session_id.to_owned(),
-            enter,
-        });
+        match enter {
+            Some(enter) if !session_id.is_empty() => {
+                guard.insert(session_id.to_owned(), enter);
+            }
+            _ if session_id.is_empty() => guard.clear(),
+            _ => {
+                guard.remove(session_id);
+            }
+        }
     }
 }
 

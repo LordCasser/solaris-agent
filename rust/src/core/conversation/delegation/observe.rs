@@ -1,6 +1,7 @@
 //! conversation_observe:有界快照与原调用的持久阻塞等待。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use serde_json::{Value, json};
 
@@ -60,9 +61,10 @@ fn resolve_targets(
 /// 一次 conversation_observe 调用;停止信号生效时回执为 None。
 ///
 /// wait=false 从已提交事实返回快照;wait=true 先看本等待所属 turn 当前可投递的
-/// 消息,再看任一目标是否终结。两者都不成立时,先结算同一 session 里其他已接纳
-/// 且已经能返回的等待(提交配对回执),再按最新事实做环检测,然后才持久挂起原
-/// ToolCall:接纳即把调用落为 running,唤醒后重读事实,不靠内存 future。
+/// 消息,再看任一目标是否终结。两者都不成立时,先在本 session 的阻塞接纳锁里
+/// 结算其他已接纳且已经能返回的等待(提交配对回执),再按最新事实做环检测,
+/// 然后才持久挂起原 ToolCall。这把锁覆盖结算、构图、判环和 running 提交,
+/// 中间不 await。接纳即把调用落为 running,唤醒后重读事实,不靠内存 future。
 pub(crate) async fn run(
     session: &Session,
     submission: &Submission,
@@ -84,33 +86,24 @@ pub(crate) async fn run(
     if entries.is_empty() || entries.iter().any(|entry| !state::working(entry)) {
         return Ok(Some(receipt_value(session, &entries, "completed")?));
     }
-    // 先写下已经能返回的等待的结束事实,再构图。省略边之后异步补回执会让
-    // 目标状态写回 working 时把边复活。
-    settle_ready_waits(session, qualification)?;
-    if let Some(cycle) = wait_graph::deadlock_target(session, &caller, &entries) {
-        return Err(Error::new("wait-deadlock", 400).with_details(json!({
-            "constraint": "wait-cycle",
-            "conversationId": caller.conversation_id,
-            "targetConversationId": cycle.conversation_id,
-        })));
-    }
-    if session.closing() || session.input_settled(&submission.request_id) {
-        return Ok(None);
-    }
+    // 结算、构图、判环与 running 提交在同一把接纳锁里完成,中间不 await。
+    // 会话状态锁不是可重入的,结算和 open_running 都会再取它;这把锁把整段
+    // 窗口串起来,另一路阻塞接纳要等这次提交或拒绝之后才能读图。
     let deadline = record["deadlineAt"].as_str();
-    if crate::util::expired(deadline) {
-        return Err(Error::deadline());
-    }
-    // 只有实际挂起才持久接纳原调用；prepared 保留等待意图供冷恢复识别。
-    receipt::open_running(
+    match admit_blocking(
         session,
-        call,
+        submission,
         record,
+        call,
         turn,
-        Some(prepared),
-        None,
+        prepared,
+        &caller,
+        &entries,
         qualification,
-    )?;
+    )? {
+        Admitted::Stopped => return Ok(None),
+        Admitted::Suspended => {}
+    }
     let reason = match await_targets(session, submission, target, turn, &entries, deadline).await? {
         Outcome::Message => "message",
         Outcome::Completed => "completed",
@@ -229,10 +222,102 @@ async fn await_targets(
     }
 }
 
+/// 一次阻塞接纳的决定。挂起之后才允许 await。
+enum Admitted {
+    /// 已提交 running,调用方去等事实变化。
+    Suspended,
+    /// 停止或关闭先到,不写等待。
+    Stopped,
+}
+
+/// 同一 session 的阻塞等待接纳锁。状态锁会在临界区内被结算和提交再取用。
+struct AdmissionGate {
+    alive: Weak<Session>,
+    gate: Arc<Mutex<()>>,
+}
+
+static ADMISSION: LazyLock<Mutex<HashMap<String, AdmissionGate>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 持有本 session 的阻塞接纳锁跑完 `body`。`body` 不能 await,否则另一路接纳会插进来。
+fn with_wait_admission<T>(session: &Session, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    let gate = admission_gate(session);
+    let _held = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    body()
+}
+
+/// 按 session 取出接纳锁;已关闭的 session 顺手丢掉自己的槽位。
+fn admission_gate(session: &Session) -> Arc<Mutex<()>> {
+    let mut gates = ADMISSION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let id = session.session_id();
+    gates.retain(|key, slot| key == id || slot.alive.strong_count() > 0);
+    if let Some(slot) = gates.get(id) {
+        return Arc::clone(&slot.gate);
+    }
+    let alive = session.lock().session.clone();
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(
+        id.to_owned(),
+        AdmissionGate {
+            alive,
+            gate: Arc::clone(&gate),
+        },
+    );
+    gate
+}
+
+/// 结算已能返回的等待,再按最新事实判环,然后才把这次调用写成 running。
+///
+/// 整段在 [`with_wait_admission`] 里,不 await。成环是 400 `wait-deadlock`;
+/// 结算写不下去的等待仍是 running,边留在图里。
+fn admit_blocking(
+    session: &Session,
+    submission: &Submission,
+    record: &Value,
+    call: &Value,
+    turn: &str,
+    prepared: &Value,
+    caller: &Entry,
+    entries: &[Entry],
+    qualification: Option<&dyn Qualification>,
+) -> Result<Admitted> {
+    with_wait_admission(session, || {
+        // 先写下已经能返回的等待的结束事实,再构图。省略边之后异步补回执会让
+        // 目标状态写回 working 时把边复活。
+        settle_ready_waits(session, qualification)?;
+        if let Some(cycle) = wait_graph::deadlock_target(session, caller, entries) {
+            return Err(Error::new("wait-deadlock", 400).with_details(json!({
+                "constraint": "wait-cycle",
+                "conversationId": caller.conversation_id,
+                "targetConversationId": cycle.conversation_id,
+            })));
+        }
+        if session.closing() || session.input_settled(&submission.request_id) {
+            return Ok(Admitted::Stopped);
+        }
+        if crate::util::expired(record["deadlineAt"].as_str()) {
+            return Err(Error::deadline());
+        }
+        // 只有实际挂起才持久接纳原调用；prepared 保留等待意图供冷恢复识别。
+        receipt::open_running(
+            session,
+            call,
+            record,
+            turn,
+            Some(prepared),
+            None,
+            qualification,
+        )?;
+        Ok(Admitted::Suspended)
+    })
+}
+
 /// 接纳新的阻塞等待之前,结算同一 session 里已经能返回的既有等待。
 ///
-/// 每个等待的配对回执在构图前同步提交。授权、停止、期限或原执行资格使结束
-/// 事实写不下去时,这次等待保持 running,继续贡献依赖边。
+/// 每个等待的配对回执在构图前同步提交。当前 execute、停止、期限或原执行资格
+/// 使结束事实写不下去时,这次等待保持 running,继续贡献依赖边。
 fn settle_ready_waits(session: &Session, qualification: Option<&dyn Qualification>) -> Result<()> {
     let keys: Vec<String> = state::conversations(session)
         .into_iter()
@@ -273,6 +358,15 @@ fn settle_one(
         Err(error) if keeps_edge(&error) => return Ok(()),
         Err(error) => return Err(error),
     };
+    // 材料读权只说明回执现在还能不能读,不能代替这次动作的执行权。提交前按
+    // 这条等待所属对话上的原调用重问当前 execute:允许才继续,拒绝或无法确认
+    // 都不写回执。回调可能收回返回条件,所以下面仍要重读。
+    if let Err(error) = current_execute(session, &model_call) {
+        if keeps_edge(&error) {
+            return Ok(());
+        }
+        return Err(error);
+    }
     // 回执构建会重入宿主。提交前再看一次返回条件:读授权已经收回,或目标
     // 不再满足 wait-any 时,不能把还没写完的等待当成已经结束。
     for _ in 0..3 {
@@ -332,6 +426,9 @@ fn settle_one(
 }
 
 /// 这条等待现在能不能写完成回执。停止、期限和已经离开 working 的对话都不能。
+///
+/// 执行权不在这里问。`can_finish` 没有原调用,而且会在回执构建前后重复调用;
+/// 当前 `execute` 由 [`current_execute`] 在提交前按原调用问一次。
 fn can_finish(session: &Session, entry: &Entry) -> Result<bool> {
     if session.closing() || !state::working(entry) {
         return Ok(false);
@@ -343,6 +440,20 @@ fn can_finish(session: &Session, entry: &Entry) -> Result<bool> {
         return Ok(false);
     }
     Ok(!crate::util::expired(input["deadlineAt"].as_str()))
+}
+
+/// 原 observe 调用此刻的执行权。名字和参数就是这次调用自己的,不另造一份。
+///
+/// 与首次派发同一形状:`execute`、工具名、模型原始参数、空 sources。拒绝是
+/// `forbidden`,无法确认是 `authorization-unavailable`;两种都不算允许。
+fn current_execute(session: &Session, call: &Value) -> Result<()> {
+    let name = call["name"].as_str().unwrap_or_default();
+    crate::core::tool::dispatch::authorize(
+        session,
+        "execute",
+        json!({"name": name, "arguments": call["arguments"]}),
+        &[],
+    )
 }
 
 /// 等待所属输入:没有可核对的期限与停止事实时不结算。
