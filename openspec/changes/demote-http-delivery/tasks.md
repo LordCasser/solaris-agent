@@ -347,3 +347,5 @@ mcp 套件补记:Rust `--features mcp` **117 目标 / 1394 passed / 0 failed**�
 三语 `invalid-stream` 守卫都落在**协议适配层**,结果类型此后不可能同时携带普通停止与工具调用;下游没有再加重守卫(不可达)。
 
 **门禁**:Python **1586** / TypeScript **2445** / Rust 默认 **118 目标 / 1386 passed** / 0 failed。
+
+mcp 套件:Rust `--features mcp` **118 目标 / 1398 passed / 0 failed**。
