@@ -175,7 +175,9 @@ session 创建 SHALL 先保存初始化，再返回成功；同 channel、同 se
 
 ### Requirement: 消息分页的公开形状
 
-消息分页结果 SHALL 使用统一公开形状:`{messages: [...], nextCursor: <不透明字符串或 null>}`,其中 `nextCursor` 恒在、无更多页时为 null;页内消息按物理提交顺序,每条至少含物理下标 `index` 与所属 `turnId`。公开消息 SHALL 按提交原样携带 assistant 的可选 `responseRef` 与工具声明批 `toolCalls`,逐字段与存储形状一致,三种语言实现一致。游标绑定 session、branchId、逻辑 head、物理提交上界及下一物理下标；续读仍使用原快照，不跟随当前分支或新追加。无更多可见消息时返回空页；显式分支/head 与游标绑定冲突、跨 session 复用或游标损坏 SHALL 返回 `invalid-cursor`。语言实现不得以省略键或别名键表达同一事实。纯消息投影函数可继续使用整数下标，公开会话读取由 History 层封装为固定快照游标。
+消息分页结果 SHALL 使用统一公开形状:`{messages: [...], nextCursor: <不透明字符串或 null>}`,其中 `nextCursor` 恒在、无更多页时为 null;页内消息按物理提交顺序,每条至少含物理下标 `index` 与所属 `turnId`。公开消息 SHALL 按提交原样携带 assistant 的可选 `responseRef` 与工具声明批 `toolCalls`,逐字段与存储形状一致,三种语言实现一致。游标绑定 session、branchId、逻辑 head、物理提交上界及下一物理下标；续读仍使用原快照，不跟随当前分支或新追加。无更多可见消息时返回空页；显式分支/head 与游标绑定冲突、跨 session 复用或游标损坏 SHALL 返回 `invalid-cursor`。语言实现不得以省略键或别名键表达同一事实。
+
+工具回执消息的公开字段集 SHALL 恒为 `{index, role:"tool", content, turnId, callRef, callId, name, isError}`：`callId` 是 provider 的配对身份，必须来自该批 assistant 声明里已提交的 `toolCalls.id`；回执不携带 `createdAt` 或 `requestId`——这两种事实不属于配对身份，且在未持久化它们的实现里只能靠读取时补当前时间或猜值来满足，那等于伪造。其余角色按各自既有字段集投影。纯消息投影函数可继续使用整数下标，公开会话读取由 History 层封装为固定快照游标。
 
 #### Scenario: 末页与续读
 - **WHEN** 读取方以缺省游标读取不足一页的历史,再以返回的 nextCursor 续读
