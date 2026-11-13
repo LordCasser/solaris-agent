@@ -207,3 +207,22 @@ sol 排定的 #8 → #4 → #11 → #10，加 #12，全部落地并可验证：
 **本轮新定的一条合同**（sol 指出必须显式）：「派发的线性化点」= 持久化的派发事实本身，先提交事实再调宿主；「事实已提交、宿主未执行」的窗口按已派发/结果未知记录（保守方向）。三语已一致，见 `tool-conversations` spec。
 
 **仍然未做**（不属于已裁决的缺陷）：`implementation.compatible` 只比声明摘要（待取证后决定）；持久来源标识 `mcp:<command>:<tool>` 含命令（属身份非诊断）；4 处亚秒墙钟测试；`repair-sdk-ownership-boundaries` 的 5 项从未对当前代码验证过的检查；`demote-http-delivery` 的文档同步与归档。
+
+## sol 阶段终审：需返工(2026-11-13)
+
+六个提交中 `b9aa4e1`/`ec7e307`/`75ce989`/`dac1823` 与两笔合同变更通过；`5d39dcd` 与 `864408d` 需返工，另有一条我漏判的三语分歧:
+
+**R1（`864408d`）Rust 并发关闭越过未完成的 child 清理**
+`join_tasks` 用 `child.task.take()` 领取句柄,第二位关闭者见空集合即返回。审查用独立消费 crate 复现:第一次 `session.close()` 在 child 清理阶段 pending 时,`AgentServer::close()` 约 4ms 返回,**新的 `AgentServer` 已能取得同一卷所有权**。卷锁仍在 server,未证明数据破坏;要修的是「第二个关闭者提前认定清理完成」。
+
+**R2（`5d39dcd`）observe 两处误拒绝**
+- 恢复路径在检查可读消息/wait-any 满足**之前**就判环:已接纳的环即使 caller 有 pending 消息也被写成 `wait-deadlock`,而现场入口会返回 `reason:"message"`。恢复与现场必须同序。
+- `waitGraph.ts:133` 逐个保留 working target 的边,没有在 wait-any 目标已终结时解除整个等待:A 等 B/C、C 已完成、B 等 A 时仍判死锁,而 A 已满足唤醒条件——**陈旧边**。
+- 边界:解除条件**已提交成立**时不得用陈旧边拒绝;真正成环且解除条件未成立时仍要拒绝。
+
+**R3（新发现,我此前误判为"三语已一致"）TS 混合批后项分类**
+`batch.ts:751` 把**当前执行项**的 `replay` 传给 `declareUnrecorded`,给未登记的兄弟项选占位形状。于是 unsafe 前项让**从未执行的 safe 后项**失去 `dispatchStarted:false`,恢复后 TS 读 `unknown`、Python 读 `not-executed`。合同已更正(`6cad747`):未轮到的 safe 后项必须保持 `not-executed`。
+
+**sol 认可的部分**:线性化点选择正确且三语一致(先写事实再调宿主);`callId` 来源合格(同快照已提交身份,非猜值);去掉 `requestId` 有替代溯源路径;但去掉 `createdAt` **确有**逐回执墙钟时间的损失,不能声称"完全没有溯源损失"。
+
+**sol 建议的下一步**:`repair-sdk-ownership-boundaries` 的加载/关闭所有权行为验收,并把本次并发 close 反例作为第一条。
