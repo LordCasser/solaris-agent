@@ -617,10 +617,10 @@ class ChatCompletions:
                 if saw_legacy_function_call and finish != "length":
                     raise _invalid_stream()
                 completed = [] if finish == "length" else _complete_tool_calls(calls)
-                # A plain stop is not a tool round. Complete calls beside it
-                # do not ask the host to execute them.
+                # Compatible servers end a complete tool round with stop.
+                # Normalize that finish so it follows the tool_calls path.
                 if finish == "stop" and completed:
-                    raise _invalid_stream()
+                    finish = "tools"
                 result = {"type": "result", "text": text, "blocks": blocks,
                           "stop": finish}
                 if completed:

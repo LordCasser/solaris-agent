@@ -1,9 +1,9 @@
-"""A plain stop that also carries complete tool calls is not a tool round.
+"""A plain stop that also carries complete tool calls is a tool round.
 
-The protocol adapter rejects that shape as ``invalid-stream`` before any
-result exists, so the turn never dispatches, authorizes, or records a call.
-``tool_calls`` still dispatches, ``length`` still drops an unfinished call,
-and a plain stop with no calls still completes.
+The protocol adapter normalizes that finish to ``tools`` before the result
+exists, so the turn dispatches exactly as a ``tool_calls`` finish would.
+Structurally incomplete calls stay ``invalid-stream``. ``length`` still
+drops an unfinished call, and a plain stop with no calls still completes.
 """
 
 import asyncio
@@ -161,15 +161,41 @@ class StopWithToolCallsTests(unittest.IsolatedAsyncioTestCase):
         view = await asyncio.wait_for(submission.wait(), 2)
         return session, view
 
-    async def test_stop_with_complete_tool_calls_is_invalid_stream(self):
-        """Same-frame ``stop`` plus a complete call never becomes a dispatch."""
-        _session, view = await self._run(
+    async def test_stop_with_complete_tool_calls_dispatches_as_tools(self):
+        """Same-frame ``stop`` plus a complete call is a tool round."""
+        session, view = await self._run(
             choice(tool_call(), "stop"), plain_stop())
+        self.assertEqual(view, {"status": "completed", "output": "done"})
+        self.assertEqual(self.executed, 1)
+        self.assertEqual(len(self._call_records(session)), 2)
+        attempts = [change["value"] for change in self._changes(session)
+                    if change["id"].startswith("attempt:")]
+        tool_attempt = next(
+            attempt for attempt in attempts if attempt.get("toolCalls"))
+        self.assertEqual(tool_attempt["stop"], "tools")
+
+    async def test_stop_with_empty_call_id_is_invalid_stream(self):
+        """An empty id still fails the existing structural check."""
+        _session, view = await self._run(
+            choice(tool_call(call_id=""), "stop"), plain_stop())
         self.assertEqual(
-            (view, self.executed, self._call_records(_session),
-             self._tool_inquiries()),
+            (view, self.executed, self._call_records(_session)),
             ({"status": "failed", "code": "invalid-stream", "retryable": False},
-             0, [], []))
+             0, []))
+
+    async def test_stop_with_duplicate_call_ids_is_invalid_stream(self):
+        """A repeated id still fails the existing structural check."""
+        delta = {"tool_calls": [
+            {"index": 0, "id": "call-1", "type": "function",
+             "function": {"name": "echo", "arguments": '{"word":"hi"}'}},
+            {"index": 1, "id": "call-1", "type": "function",
+             "function": {"name": "echo", "arguments": '{"word":"hi"}'}},
+        ]}
+        _session, view = await self._run(choice(delta, "stop"), plain_stop())
+        self.assertEqual(
+            (view, self.executed, self._call_records(_session)),
+            ({"status": "failed", "code": "invalid-stream", "retryable": False},
+             0, []))
 
     async def test_tool_calls_finish_dispatches_once(self):
         session, view = await self._run(
