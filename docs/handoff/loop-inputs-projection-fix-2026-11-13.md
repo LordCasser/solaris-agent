@@ -778,3 +778,46 @@ LRU 键与容量未动；`fixedPrefix`/`fixedPath` 的 null 分支都经过它�
 | Rust `--features mcp` | **122 目标 / 1442 passed / 0 failed** |
 
 **一次不稳定**：`auth_surface::recover_judges_deadline_before_suspended_observe_wait` 在重负载（同时跑 4 套门禁 + 3 个探针）下以 `Elapsed` 失败一次，重跑与 mcp 均通过。其看门狗 `WAIT = 5s`。已派取证区分「看门狗过紧」与「真实时序缺陷」——**不预先假定是前者**。
+
+## grok 独立评审增量快照线（2026-11-14，sol 不可用，仅此一路）
+
+**夹具**：26 轮 loop + 轮间大正文，打开时 **21,349,925 字节 / seq 1363 / 26 条已完成输入**（不是实现方的 22.25MB / B=1351，但是同一形状）。页 SHA-256 两边相同（`cb408444…`）。
+
+| | `bb32758` | `HEAD` |
+| --- | --- | --- |
+| 冷读 | 588.39ms，批次 35776，clone 38417 | **13.49ms**，批次 34413，clone **1131** |
+| 追加一条再读 ×20（中位） | 294.78ms（280.58–447.21），clone 39844 | **5.61ms（5.23–6.66）**，clone **1131** |
+| 热读 | 0.46ms / 0 批 / 0 clone | 0.40ms / 0 批 / 0 clone |
+
+**实现方数字的更正**：我此前的「598.6 → 269.4」是只改 `inputs.ts` 的中间态；两端对比以本表为准。毫秒绝对值与实现方差异较大，**以 grok 的独立测量为准**；clone 数一致。
+
+### 正确性：8 项探测全过
+
+20 个递增上界逐项相等（含**键序**）；`append` 后已返回 Map 不变、新上界只走 1 批；基座 10 时读上界 4 → 自己重放 4 批且基座不缩小；`0`/小数/`NaN`/`Infinity`/超 `seq` 与 `snapshot` 一致；`seq` 降到基座以下 → 基座作废重放；截断/撕尾/修尾都是新 `Journal`、从空基座重放；公开 `snapshot()` 在已有基座后仍隔离。**判别力**：同一探针在 `bb32758` 上没有 `sharedSnapshot`。
+
+### 值共享：当前无写入者，但写入即污染批次
+
+`typescript/src` 里 `records.set` 只在 `journal.ts:184`（publish）与 `:387`（append）的**活 Map**；无 `delete`/`clear`。读侧写的是新对象（`inputView`/`toolFacts` 输出经 `clone`；`commitWorkflow` 写 `revise(basis)` 的活记录再 `append`）。探针确认别名边界：改共享返回值的嵌套字段会让后续 `snapshot()`/`versions()` 也看到污染，而 `journal.records` 不变——**这是契约，不是当前消费者 bug**。
+
+### 冻结守护：真能红，但覆盖面有限
+
+`loop-fact-path-reuse.test.ts:179-220` 先断言 `Object.is` 再**深冻结**，ESM 严格模式下赋值抛 `TypeError`。反例实测：冻结后写 `message.content` → `TypeError: Cannot assign to read only property 'content'`，journal 正文不变。
+
+**盖不住**：替换 Map 条目；未走到的路径（ask / history / 交互分支）；冻结之后新 append 的对象；只用一轮小 loop，不是 21MB 夹具。
+
+### 阻断判定（两条不同口径，须分开说）
+
+- **按时间量级：关闭。** 新上界重读 295ms / 4 万 clone → **5.6ms / 1131 clone**，不再是全量克隆重建。
+- **按「只应用 `(prev,next]`」：没有关闭。** 批次访问仍是约 **3.5 万次**，与改前同量级——`path()` 不走 `inputs.ts` 的 LRU，页上界先把基座抬到当前 `seq`，26 个历史上界都低于基座，于是**各自从 1 重放且不把基座降下来**。一次新上界页读约 52 次共享读取：1 次补尾 + 约 51 次整段重放。**贵的 clone 没了，批次次数还在。**
+
+### 剩余成本（grok 实测，非实现方口径）
+
+清掉输入 LRU 再读一次，总计 **5.34ms**：`sharedSnapshot` **0.93ms**（52 次里 51 次整段重放）、`versions()` **0.98ms**（1131 clone / 78 次调用）、其余 **3.42ms**。冷读的其余项是 10.84ms、共享前缀只有 1.5ms。
+
+**随时间累积的两项**（热读不是）：① 每个新上界重放全部历史上界 → O(N×B)，放大一个数量级会回到几十到上百毫秒，但**不会**回到「逐份 clone 20MB 正文」；② `versions()` 只跟 input/workflow 版本数走，追加无关记录时 clone 恒为 1131。
+
+`history.ts` 的 `captureHistory` 仍走隔离 `snapshot()`——那是 N2，不属于 `listInputs`。
+
+### 结论
+
+**可以签，带残留签。** 无必须退回的正确性反例。残留一条：新上界页读对历史上界仍是整段浅重放，批次次数不降（当前约 1ms）。若验收要求批次访问也降到尾部，那才是未完成项。
