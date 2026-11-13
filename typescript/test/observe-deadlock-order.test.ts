@@ -13,7 +13,10 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { replaceCycleDecision } from '../src/core/conversation/delegation/waitGraph.js';
+import { closeChild } from '../src/core/conversation/delegation/child.js';
+import type { Child } from '../src/core/conversation/delegation/child.js';
+import type { DelegationState } from '../src/core/conversation/delegation/state.js';
+import { deadlockTarget, replaceCycleDecision } from '../src/core/conversation/delegation/waitGraph.js';
 import { createAgentServer, defineInteractiveChannel } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
@@ -47,8 +50,8 @@ function toolResult(...calls: [string, string][]): ModelEvent {
   };
 }
 
-function createCall(key: string): ModelEvent {
-  return toolResult(['conversation_create', JSON.stringify({ key, target: 'probe', material: 'find it' })]);
+function createCall(key: string, material = 'find it'): ModelEvent {
+  return toolResult(['conversation_create', JSON.stringify({ key, target: 'probe', material })]);
 }
 
 function safeParse(text: string): Recorded | undefined {
@@ -367,4 +370,209 @@ function lastCreated(request: ModelRequest): string {
 
 function readJournal(path: string): JournalLine[] {
   return readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
+}
+
+/** Seqs of one committed change id, in journal order. */
+function seqsOf(lines: readonly JournalLine[], id: string): number[] {
+  return lines.filter(row => row.changes.some(change => change.id === id)).map(row => row.seq);
+}
+
+function childByKey(state: DelegationState, key: string): Child {
+  const child = [...state.children.values()].find(item => item.record.delegationKey === key);
+  assert.ok(child !== undefined, `missing child ${key}`);
+  return child;
+}
+
+/** Model-visible observe receipts, parsed from committed tool messages. */
+function observeReceipts(lines: readonly JournalLine[]): Recorded[] {
+  return lines.flatMap(row => row.changes)
+    .filter(change => change.value.role === 'tool' && change.value.name === 'conversation_observe')
+    .map(change => safeParse(String(change.value.content)))
+    .filter((value): value is Recorded => value !== undefined);
+}
+
+test('recovery of an admitted cycle with readable mail completes as message, not wait-deadlock', async t => {
+  const space = new Workspace(t);
+  const sessionId = randomUUID();
+  const previous = replaceCycleDecision(() => null);
+  const parent = new Lane([createCall('a'), toolResult(['conversation_observe', '{"wait": true}'])]);
+  const child = new Lane([observeParent()]);
+  let path = '';
+  let callId = '';
+  let childId = '';
+  try {
+    const first = space.open(new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]])), sessionId);
+    await first.session.submit('r1', 'go');
+    await until(() => [...records(space.journal(first.session), 'call:').values()]
+      .filter(call => call.name === 'conversation_observe' && admittedRunning(call)).length === 2);
+    const lines = space.journal(first.session);
+    const blocked = [...records(lines, 'call:').entries()].find(([, call]) => admittedRunning(call) && waitsOnMain(call));
+    assert.ok(blocked !== undefined, 'the child wait must be admitted while the check is replaced');
+    callId = blocked[0];
+    const state = first.session.delegation;
+    assert.ok(state !== null);
+    const waiting = [...state.children.values()][0];
+    assert.ok(waiting !== undefined);
+    childId = waiting.record.conversationId;
+    const messageId = randomUUID();
+    // The inbox commits while the admitted wait is still running. No wakeup is
+    // signaled, so the receipt stays unwritten and recovery sees the mail.
+    state.commit([{
+      id: `inbox:${messageId}`,
+      value: {
+        messageId,
+        senderConversationId: MAIN_ID,
+        targetKey: waiting.record.key,
+        targetTurn: waiting.record.turnId,
+        content: 'already readable',
+        delivery: 'pending',
+        sources: [],
+      },
+    }]);
+    const inboxSeq = seqsOf(space.journal(first.session), `inbox:${messageId}`);
+    assert.equal(inboxSeq.length, 1);
+    assert.equal(records(space.journal(first.session), 'call:').get(callId)?.status, 'running');
+    path = first.session.journal.path;
+    await first.server.close();
+    cutAt(path, inboxSeq[0]);
+  } finally {
+    replaceCycleDecision(previous);
+  }
+  const resumedParent = new Lane([textResult('resumed')]);
+  const resumedChild = new Lane([toolResult(['end', '{"answer": "after"}'])]);
+  const reopened = space.open(new Router(new Map([[PARENT_MARKER, resumedParent], [CHILD_MARKER, resumedChild]])), sessionId);
+  assert.equal(reopened.session.recover(), true);
+  assert.deepEqual(await (await reopened.session.submit('r1', 'ignored')).wait(), { status: 'completed', output: 'resumed' });
+  const lines = space.journal(reopened.session);
+  const restored = records(lines, 'call:').get(callId);
+  assert.ok(restored !== undefined);
+  assert.equal(restored.status, 'succeeded');
+  assert.equal((restored.evidence as { value?: { reason?: string } } | undefined)?.value?.reason, 'message');
+  assert.equal(observeReceipts(lines).some(receipt => receipt.reason === 'message'), true);
+  assert.equal([...records(lines, 'call:').values()].some(call => (call.error as Recorded | undefined)?.code === 'wait-deadlock'), false);
+  assert.equal(observeFacts(reopened.session, childId).some(fact => fact.code === 'wait-deadlock'), false);
+});
+
+test('a wait-any target that already finished drops the stale edge instead of rejecting the sibling', async t => {
+  const space = new Workspace(t);
+  const holdB = Promise.withResolvers<void>();
+  const holdC = Promise.withResolvers<void>();
+  const holdMain = Promise.withResolvers<void>();
+  t.after(() => { holdB.resolve(); holdC.resolve(); holdMain.resolve(); });
+  const parent = new Lane([
+    createCall('b', 'role=b'),
+    createCall('c', 'role=c'),
+    request => {
+      const [firstId, secondId] = createdIds(request);
+      return toolResult(['conversation_create', JSON.stringify({
+        key: 'a', target: 'probe', material: `role=a ${firstId} ${secondId}`,
+      })]);
+    },
+    { gate: holdMain.promise, result: textResult('done') },
+  ]);
+  const children: ProviderProtocol = {
+    stream(request: ModelRequest, _signal: AbortSignal): AsyncIterable<ModelEvent> {
+      const blob = request.payload.messages.map(message => message.content).join('\n');
+      if (blob.includes('role=b')) return later(holdB.promise, toolResult(['end', '{"answer": "b"}']));
+      if (blob.includes('role=c')) return later(holdC.promise, toolResult(['end', '{"answer": "c"}']));
+      const ids = /role=a (\S+) (\S+)/.exec(blob);
+      assert.ok(ids !== null, 'A must be told the sibling ids');
+      if (request.payload.messages.some(message => message.role === 'tool')) {
+        return now(toolResult(['end', '{"answer": "a"}']));
+      }
+      return now(toolResult(['conversation_observe', JSON.stringify({ conversationIds: [ids[1], ids[2]], wait: true })]));
+    },
+  };
+  const { session } = space.open(new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, children]])), randomUUID());
+  const submission = await session.submit('r1', 'go');
+  await until(() => [...records(space.journal(session), 'call:').values()]
+    .some(call => call.name === 'conversation_observe' && admittedRunning(call)));
+  const state = session.delegation;
+  assert.ok(state !== null);
+  const waiter = childByKey(state, 'a');
+  const sibling = childByKey(state, 'b');
+  const finished = childByKey(state, 'c');
+  const admitted = [...records(space.journal(session), 'call:').entries()]
+    .find(([, call]) => call.name === 'conversation_observe' && admittedRunning(call));
+  assert.ok(admitted !== undefined);
+  const [callId, admittedCall] = admitted;
+  assert.ok(String(admittedCall.rawArguments).includes(sibling.record.conversationId));
+  assert.ok(String(admittedCall.rawArguments).includes(finished.record.conversationId));
+  // C's terminal commits before A's waiter resumes: the receipt is still the
+  // running admission, so the A→B edge is stale when B asks to wait on A.
+  closeChild(state, finished, 'completed');
+  assert.equal(finished.record.status, 'completed');
+  assert.equal(records(space.journal(session), 'call:').get(callId)?.status, 'running');
+  const caller = state.find(sibling.record.conversationId);
+  const target = state.find(waiter.record.conversationId);
+  assert.ok(caller !== undefined && target !== undefined);
+  assert.equal(deadlockTarget(state, caller, [target]), null);
+  holdB.resolve();
+  holdC.resolve();
+  holdMain.resolve();
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
+  assert.equal([...records(space.journal(session), 'call:').values()]
+    .some(call => (call.error as Recorded | undefined)?.code === 'wait-deadlock'), false);
+});
+
+test('a cycle whose release is not committed is still wait-deadlock', async t => {
+  const space = new Workspace(t);
+  const sessionId = randomUUID();
+  const real = replaceCycleDecision(() => null);
+  const parent = new Lane([createCall('a'), toolResult(['conversation_observe', '{"wait": true}'])]);
+  const child = new Lane([observeParent()]);
+  let path = '';
+  let callId = '';
+  let childId = '';
+  try {
+    const first = space.open(new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]])), sessionId);
+    await first.session.submit('r1', 'go');
+    await until(() => [...records(space.journal(first.session), 'call:').values()]
+      .filter(call => call.name === 'conversation_observe' && admittedRunning(call)).length === 2);
+    const state = first.session.delegation;
+    assert.ok(state !== null);
+    assert.equal(state.inbox.size, 0);
+    const waiting = [...state.children.values()][0];
+    assert.ok(waiting !== undefined);
+    assert.equal(waiting.record.status, 'working');
+    const caller = state.find(waiting.record.conversationId);
+    const target = state.find(MAIN_ID);
+    assert.ok(caller !== undefined && target !== undefined && target.status === 'working');
+    assert.notEqual(real(state, caller, [target]), null);
+    const lines = space.journal(first.session);
+    const blocked = [...records(lines, 'call:').entries()].find(([, call]) => admittedRunning(call) && waitsOnMain(call));
+    assert.ok(blocked !== undefined);
+    callId = blocked[0];
+    childId = waiting.record.conversationId;
+    const admitted = admissionSeqs(lines);
+    assert.equal(admitted.length, 2);
+    path = first.session.journal.path;
+    await first.server.close();
+    cutAt(path, Math.max(...admitted));
+  } finally {
+    replaceCycleDecision(real);
+  }
+  const resumedParent = new Lane([textResult('resumed')]);
+  const resumedChild = new Lane([toolResult(['end', '{"answer": "after"}'])]);
+  const reopened = space.open(new Router(new Map([[PARENT_MARKER, resumedParent], [CHILD_MARKER, resumedChild]])), sessionId);
+  assert.equal(reopened.session.recover(), true);
+  const submission = await reopened.session.submit('r1', 'ignored');
+  await until(() => records(space.journal(reopened.session), 'call:').get(callId)?.status === 'failed');
+  const rejected = records(space.journal(reopened.session), 'call:').get(callId) as Recorded;
+  assert.equal((rejected.error as Recorded).code, 'wait-deadlock');
+  assert.deepEqual((rejected.error as Recorded).details, {
+    constraint: 'wait-cycle', conversationId: childId, targetConversationId: MAIN_ID,
+  });
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'resumed' });
+});
+
+function createdIds(request: ModelRequest): string[] {
+  const ids: string[] = [];
+  for (const message of request.payload.messages) {
+    if (message.role !== 'tool') continue;
+    const parsed = safeParse(message.content);
+    if (parsed !== undefined && typeof parsed.conversationId === 'string') ids.push(parsed.conversationId);
+  }
+  assert.equal(ids.length >= 2, true, 'both sibling creates must be receipted');
+  return ids;
 }

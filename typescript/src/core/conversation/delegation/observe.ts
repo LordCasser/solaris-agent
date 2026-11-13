@@ -1,10 +1,12 @@
 /** conversation_observe: bounded snapshots and the persistent blocking wait.
 
     A snapshot reads committed facts only. A blocking wait is decided on one
-    synchronous boundary: targets still working, then the wait graph. Only a
-    passing wait is persisted `running` and suspended — no model request, no
-    task, no polling. A cycle throws `wait-deadlock` and leaves no admitted
-    record. Restart rechecks that same graph before resuming an admitted wait. */
+    synchronous boundary: release first (readable mail, or any wait-any target
+    already finished), then the wait graph. Only a passing wait is persisted
+    `running` and suspended — no model request, no task, no polling. A cycle
+    throws `wait-deadlock` and leaves no admitted record. Restart uses that
+    same order: a release already committed completes the original call, and
+    only a wait that is still blocked can be `wait-deadlock`. */
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { Change } from '../../../storage/journal.js';
 import { now } from '../../../util/time.js';
@@ -17,8 +19,8 @@ import { COORDINATION_TOOLS } from './specs.js';
 import type { Caller, ConversationEntry, DelegationState } from './state.js';
 import { childrenOf, requireSameTree, summary, suspendedCall } from './state.js';
 import { admitCall, closeInterruptedBatch, completeCall, stageOpenClosures } from './receipts.js';
-import { deadlockTarget, watch } from './waitGraph.js';
-import { consumablePending, consume } from './message.js';
+import { deadlockTarget, releasedWait, watch } from './waitGraph.js';
+import { consume } from './message.js';
 
 export const MAX_TARGETS = 100;
 
@@ -39,14 +41,12 @@ export function resolveTargets(state: DelegationState, caller: Caller, prepared:
 export async function runObserve(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: Record<string, unknown>): Promise<Record<string, unknown>> {
   const targets = resolveTargets(state, caller, prepared);
   if (prepared.wait !== true) return { items: targets.map(target => summary(target)), reason: 'snapshot' };
-  // Only material the receiver may still read counts as mail: a message whose
-  // frozen sources are refused or undecided is not one this turn can claim.
-  if (consumablePending(state, caller).length > 0) return { items: targets.map(target => summary(target)), reason: 'message' };
-  if (targets.length === 0 || targets.some(target => target.status !== 'working')) {
-    return { items: targets.map(target => summary(target)), reason: 'completed' };
-  }
-  // Target state and the cycle share this turn of the event loop: nothing
-  // else can admit an edge between the check and the running record.
+  // Release before the graph: mail this turn can read, or any wait-any target
+  // that has already finished. A cycle is only a refusal while the wait is
+  // still blocked. Nothing else can admit an edge between this check and the
+  // running record; they share this turn of the event loop.
+  const release = releasedWait(state, caller, targets);
+  if (release !== null) return { items: targets.map(target => summary(target)), reason: release };
   const cycle = deadlockTarget(state, state.entryOf(caller), targets);
   if (cycle !== null) throw waitDeadlock(caller.conversationId, cycle.conversationId);
   admitCall(state, caller, entry, prepared);
@@ -67,8 +67,10 @@ export async function runObserve(state: DelegationState, caller: Caller, entry: 
 async function awaitTargets(state: DelegationState, targets: readonly ConversationEntry[], caller: Caller): Promise<'message' | 'completed'> {
   const ids = targets.map(target => target.conversationId);
   while (true) {
-    if (consumablePending(state, caller).length > 0) return 'message';
-    if (!ids.every(id => state.find(id)?.status === 'working')) return 'completed';
+    const found = ids.map(id => state.find(id));
+    const current = found.every((target): target is ConversationEntry => target !== undefined) ? found : [];
+    const release = releasedWait(state, caller, current);
+    if (release !== null) return release;
     await watch(state, caller.deadlineAt, caller.signal);
     caller.qualify?.();
     if (state.closing) throw new ServiceError('cancelled');
@@ -84,19 +86,26 @@ function observeValue(state: DelegationState, targets: readonly ConversationEntr
 /** Resume one wait admitted before an interruption, then receipt it.
 
     The admitted record is necessary but not sufficient: a crash can leave a
-    running wait that closes a cycle. The same graph check runs again before
-    the wait is adopted; a cycle is the ordinary `wait-deadlock` failure, not
-    a suspended call. A closure that paired the call while the caller was
-    stopped leaves nothing to write. */
+    running wait that closes a cycle. Recovery uses the same order as a new
+    wait: a release that has already committed completes this call, and only
+    a wait that is still blocked is refused as `wait-deadlock`. A closure
+    that paired the call while the caller was stopped leaves nothing to write. */
 export async function resumeWait(state: DelegationState, caller: Caller, call: CallRecord): Promise<void> {
   const prepared = prepareArguments(COORDINATION_TOOLS.get('conversation_observe')!, call.rawArguments);
   const targets = resolveTargets(state, caller, prepared);
   caller.qualify?.();
   if (state.closing || !caller.live() || caller.signal?.aborted) return;
-  const cycle = deadlockTarget(state, state.entryOf(caller), targets);
-  if (cycle !== null) {
-    rejectWait(state, caller, call, cycle);
-    return;
+  // Same order as a new wait. A release that commits during the graph walk
+  // (its host read can re-enter) is not a cycle either: the completion below
+  // reads the facts again. The completion itself stays after the same yield a
+  // still-blocked wait uses, so recovery does not publish the receipt inside
+  // the synchronous restart.
+  if (releasedWait(state, caller, targets) === null) {
+    const cycle = deadlockTarget(state, state.entryOf(caller), targets);
+    if (cycle !== null && releasedWait(state, caller, targets) === null) {
+      rejectWait(state, caller, call, cycle);
+      return;
+    }
   }
   const release = state.port.trackTool(call.callRef);
   let reason: 'message' | 'completed';

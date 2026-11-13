@@ -9,7 +9,7 @@ import { ServiceError } from '../../../errors/serviceError.js';
 import { expired, millisecondsUntil } from '../../../util/time.js';
 import type { Caller, ConversationEntry, DelegationState } from './state.js';
 import { callRecord, childrenOf, conversations, suspendedCall } from './state.js';
-import { completionError, completionGate, consume, unjudgedPending } from './message.js';
+import { completionError, completionGate, consumablePending, consume, unjudgedPending } from './message.js';
 
 /** Wake every registered waiter; each re-checks the committed facts. */
 export function notify(state: DelegationState): void {
@@ -129,7 +129,23 @@ function edges(state: DelegationState): Map<string, Set<string>> {
   return graph;
 }
 
-/** The edges of one conversation's admitted observe(wait) suspension. */
+/** Whether committed facts already end one blocking wait, before any cycle check.
+
+    Mail this caller can still read wins. Otherwise one wait-any target that
+    is no longer working — or a target list that is already empty — ends the
+    wait. Null is the only state that still has edges and can be a cycle:
+    a release that has already committed must not keep a stale edge to a
+    target that happens to still be working. */
+export function releasedWait(state: DelegationState, caller: Caller, targets: readonly ConversationEntry[]): 'message' | 'completed' | null {
+  if (consumablePending(state, caller).length > 0) return 'message';
+  if (targets.length === 0 || targets.some(target => target.status !== 'working')) return 'completed';
+  return null;
+}
+
+/** The edges of one conversation's admitted observe(wait) suspension.
+
+    The whole wait is one edge set. A single finished wait-any target, or
+    mail the caller can already read, releases every edge of that wait. */
 function waitEdges(state: DelegationState, graph: Map<string, Set<string>>, entry: ConversationEntry): void {
   if (entry.status !== 'working' || entry.turnId === null || entry.requestId === null) return;
   const child = entry.child;
@@ -146,9 +162,9 @@ function waitEdges(state: DelegationState, graph: Map<string, Set<string>>, entr
   };
   const call = suspendedCall(state, caller);
   if (call === undefined) return;
-  for (const target of waitTargets(state, caller, call.rawArguments)) {
-    if (target.status === 'working') addEdge(graph, entry.key, target.key);
-  }
+  const targets = waitTargets(state, caller, call.rawArguments);
+  if (releasedWait(state, caller, targets) !== null) return;
+  for (const target of targets) addEdge(graph, entry.key, target.key);
 }
 
 /** The resolved targets of one admitted wait's raw arguments. */
