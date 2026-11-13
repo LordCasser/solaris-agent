@@ -1,6 +1,7 @@
 //! 追加式 JSONL 日志:打开即冷重放,损坏分级,每批落盘后序号递增。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -35,9 +36,10 @@ impl Sink for File {
 /// 提交都在其上增量更新,因此冷重放与实时追加得到同一投影。`order` 与之
 /// 平行,按提交迹维护 id 的首插顺序(即文件序):BTreeMap 只保留字典序,
 /// 需要"最新追加记录"语义的读取方从这里取接纳时间序。`batches` 另存每个
-/// 已提交批次的完整逻辑版本,供按 seq 集合还原历史快照。一次写入或落盘失败后
-/// 日志即 faulted:之后每次 append 都以 `storage-failed` 拒绝,不重试、
-/// 不继续追加,也不占用序号。
+/// 已提交批次的完整逻辑版本,供按 seq 集合还原历史快照。`versions_by_id`
+/// 只保存指向这些批次的槽,因此按 id 读版本不必再扫全部批次。一次写入或
+/// 落盘失败后日志即 faulted:之后每次 append 都以 `storage-failed` 拒绝,
+/// 不重试、不继续追加,也不占用序号。
 pub struct Journal {
     path: PathBuf,
     seq: u64,
@@ -46,8 +48,36 @@ pub struct Journal {
     /// 已提交批次的完整逻辑版本:下标 `seq - 1`,值是批内 changes 的独立克隆。
     /// 与 `records` 的当前投影分开,只由成功提交或重放的批次追加。
     batches: Vec<Vec<(String, Value)>>,
+    /// id → 已发布版本槽,按 commit seq 升序。槽是 `(seq, 批下标, 批内下标)`,
+    /// value 仍只活在 `batches`;读路径从那里克隆,索引本身不再存一份 JSON。
+    versions_by_id: HashMap<String, Vec<VersionSlot>>,
+    /// session 按某个已发布上界填入的序号列表。Journal 不解释、不填充;
+    /// 冷开是新的 Journal,列表为空,由 session 从已发布提交重建。
+    derived_seqs: RefCell<BTreeMap<u64, Vec<u64>>>,
     handle: Option<Box<dyn Sink>>,
     faulted: bool,
+    #[cfg(test)]
+    trace: RefCell<Option<ReadTrace>>,
+}
+
+/// 一条已发布 change 在 `batches` 中的位置。不持有 value。
+struct VersionSlot {
+    seq: u64,
+    batch: usize,
+    change: usize,
+}
+
+/// 测试观察:一次读碰过哪些 id、多少版本槽、多少批次和多少次 value 克隆。
+/// 未开启时不分配。不是存储合同,也不从包入口导出。
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadTrace {
+    pub births: Vec<String>,
+    pub versions: Vec<String>,
+    pub ids: u64,
+    pub slots: u64,
+    pub batches: u64,
+    pub clones: u64,
 }
 
 impl Journal {
@@ -100,8 +130,12 @@ impl Journal {
             records: BTreeMap::new(),
             order: Vec::new(),
             batches: Vec::new(),
+            versions_by_id: HashMap::new(),
+            derived_seqs: RefCell::new(BTreeMap::new()),
             handle: None,
             faulted: false,
+            #[cfg(test)]
+            trace: RefCell::new(None),
         };
         journal.load()?;
         Ok(journal)
@@ -160,22 +194,126 @@ impl Journal {
     }
 
     /// 按 seq 升序枚举单条记录在固定上界内的已提交版本,返回独立克隆。
-    /// `None` 捕获当前 seq;关闭追加句柄不影响读取。
+    ///
+    /// 只走该 id 的版本槽,成本随版本数而不是批次数。`None` 捕获当前 seq;
+    /// 缺失 id、或上界早于首版,为空。关闭追加句柄不影响读取。返回值和
+    /// `snapshot` 一样是克隆,不与 `batches` 共享可变 JSON。
     pub(crate) fn versions(&self, identifier: &str, until_seq: Option<u64>) -> Vec<(u64, Value)> {
+        #[cfg(test)]
+        self.trace_id(false, identifier);
         let until = until_seq.unwrap_or(self.seq);
+        let Some(slots) = self.versions_by_id.get(identifier) else {
+            return Vec::new();
+        };
         let mut versions = Vec::new();
-        for (index, changes) in self.batches.iter().enumerate() {
-            let seq = index as u64 + 1;
-            if seq > until {
+        for slot in slots {
+            #[cfg(test)]
+            if let Some(trace) = self.trace.borrow_mut().as_mut() {
+                trace.slots += 1;
+            }
+            if slot.seq > until {
                 break;
             }
-            for (id, value) in changes {
-                if id == identifier {
-                    versions.push((seq, value.clone()));
-                }
+            #[cfg(test)]
+            if let Some(trace) = self.trace.borrow_mut().as_mut() {
+                trace.clones += 1;
             }
+            let value = self.batches[slot.batch][slot.change].1.clone();
+            versions.push((slot.seq, value));
         }
         versions
+    }
+
+    /// 该 id 在上界内的首次提交序号;不克隆 value,不扫批次,也不读其它 id。
+    ///
+    /// 未知 id,以及出生晚于上界,返回 `None`。`None` 上界表示当前 seq。
+    /// 不认识 `input:`、round 或 workflow,也不从包入口导出;要 value 的
+    /// 调用方继续用 `versions`。
+    pub(crate) fn first_commit_seq(&self, identifier: &str, until_seq: Option<u64>) -> Option<u64> {
+        #[cfg(test)]
+        self.trace_id(true, identifier);
+        let first_seq = self
+            .versions_by_id
+            .get(identifier)
+            .and_then(|slots| slots.first().map(|slot| slot.seq));
+        let Some(first_seq) = first_seq else {
+            return None;
+        };
+        #[cfg(test)]
+        self.trace_slot();
+        let until = until_seq.unwrap_or(self.seq);
+        (first_seq <= until).then_some(first_seq)
+    }
+
+    /// session 先前为这个上界记下的序号列表。Journal 不解释内容。
+    pub(crate) fn cached_seqs(&self, until: u64) -> Option<Vec<u64>> {
+        self.derived_seqs.borrow().get(&until).cloned()
+    }
+
+    /// 记下 session 从已发布提交导出的序号列表。同键覆盖;Journal 不校验语义。
+    pub(crate) fn remember_seqs(&self, until: u64, seqs: Vec<u64>) {
+        self.derived_seqs.borrow_mut().insert(until, seqs);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trace_reads(&self) {
+        *self.trace.borrow_mut() = Some(ReadTrace {
+            births: Vec::new(),
+            versions: Vec::new(),
+            ids: 0,
+            slots: 0,
+            batches: 0,
+            clones: 0,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_traced_reads(&self) -> ReadTrace {
+        let mut slot = self.trace.borrow_mut();
+        let Some(trace) = slot.as_mut() else {
+            return ReadTrace {
+                births: Vec::new(),
+                versions: Vec::new(),
+                ids: 0,
+                slots: 0,
+                batches: 0,
+                clones: 0,
+            };
+        };
+        let snapshot = trace.clone();
+        trace.births.clear();
+        trace.versions.clear();
+        trace.ids = 0;
+        trace.slots = 0;
+        trace.batches = 0;
+        trace.clones = 0;
+        snapshot
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_trace(&self) {
+        *self.trace.borrow_mut() = None;
+    }
+
+    #[cfg(test)]
+    fn trace_id(&self, birth: bool, identifier: &str) {
+        let mut slot = self.trace.borrow_mut();
+        let Some(trace) = slot.as_mut() else {
+            return;
+        };
+        if birth {
+            trace.births.push(identifier.to_owned());
+        } else {
+            trace.versions.push(identifier.to_owned());
+        }
+        trace.ids += 1;
+    }
+
+    #[cfg(test)]
+    fn trace_slot(&self) {
+        if let Some(trace) = self.trace.borrow_mut().as_mut() {
+            trace.slots += 1;
+        }
     }
 
     /// 重放完整行,再修复或丢弃一段没有换行结尾的尾字节。
@@ -314,12 +452,27 @@ impl Journal {
     }
 
     /// 发布一个已落盘批次:更新当前投影,追加不可变版本索引并递增序号。
+    ///
+    /// 只在写入落盘成功或冷重放确认批次后调用。id 版本槽与 `batches` 一起
+    /// 延长;拒写、faulted 和损坏行不会到这里,因此读路径只消费已验证数据。
     fn publish(&mut self, changes: Vec<(String, Value)>) {
-        for (id, value) in &changes {
+        let batch_index = self.batches.len();
+        let seq = self.seq + 1;
+        for (change_index, (id, value)) in changes.iter().enumerate() {
             self.upsert(id, value.clone());
+            let slot = VersionSlot {
+                seq,
+                batch: batch_index,
+                change: change_index,
+            };
+            if let Some(slots) = self.versions_by_id.get_mut(id) {
+                slots.push(slot);
+            } else {
+                self.versions_by_id.insert(id.clone(), vec![slot]);
+            }
         }
         self.batches.push(changes);
-        self.seq += 1;
+        self.seq = seq;
     }
 
     /// Whether the append handle has been closed; reading this never changes the journal.
@@ -416,7 +569,7 @@ fn storage_failed() -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
     use serde_json::{Value, json};
@@ -959,5 +1112,509 @@ mod tests {
             expected
         );
         assert_eq!(journal.snapshot(None, None)["value"]["nested"]["count"], 3);
+    }
+
+    #[test]
+    fn append_publishes_a_new_view_and_leaves_previous_returns_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut journal = journal(directory.path());
+        assert_eq!(journal.first_commit_seq("a", None), None);
+        journal
+            .append(&[json!({"id": "a", "value": {"n": 1, "items": [{"n": 1}]}})])
+            .unwrap();
+        let before = journal.snapshot(None, None);
+        let versions = journal.versions("a", None);
+        let mut held = journal.snapshot(None, None);
+        held.insert("a".into(), json!({"n": 99}));
+        held.insert("extra".into(), json!(true));
+        let mut version_list = versions.clone();
+        version_list.push((9, json!("nope")));
+        version_list[0].1["n"] = json!(8);
+
+        journal
+            .append(&[
+                json!({"id": "a", "value": {"n": 2, "items": [{"n": 2}]}}),
+                json!({"id": "b", "value": true}),
+            ])
+            .unwrap();
+
+        assert_eq!(before["a"]["n"], 1);
+        assert_eq!(before["a"]["items"][0]["n"], 1);
+        assert_eq!(versions, vec![(1, json!({"n": 1, "items": [{"n": 1}]}))]);
+        assert_eq!(version_list[0].1["n"], 8);
+        assert_eq!(journal.snapshot(None, None)["a"]["n"], 2);
+        assert_eq!(journal.snapshot(None, None)["b"], true);
+        assert!(!journal.snapshot(None, Some(1)).contains_key("b"));
+        assert_eq!(
+            journal.versions("a", None),
+            vec![
+                (1, json!({"n": 1, "items": [{"n": 1}]})),
+                (2, json!({"n": 2, "items": [{"n": 2}]})),
+            ]
+        );
+        assert_eq!(
+            journal.versions("a", Some(1)),
+            vec![(1, json!({"n": 1, "items": [{"n": 1}]}))]
+        );
+        assert_eq!(journal.versions("b", None), vec![(2, json!(true))]);
+        assert_eq!(journal.first_commit_seq("a", None), Some(1));
+        assert_eq!(journal.first_commit_seq("b", Some(2)), Some(2));
+        assert_eq!(journal.first_commit_seq("b", Some(1)), None);
+        let mut first = journal.snapshot(None, None);
+        let second = journal.snapshot(None, None);
+        first.get_mut("a").unwrap()["n"] = json!(99);
+        assert_eq!(second["a"]["n"], 2);
+        assert_eq!(journal.versions("a", None)[1].1["n"], 2);
+        let mut listed = journal.versions("a", None);
+        let again = journal.versions("a", None);
+        listed[0].1["n"] = json!(7);
+        assert_eq!(again[0].1["n"], 1);
+        assert_eq!(journal.snapshot(None, None)["a"]["n"], 2);
+    }
+
+    #[test]
+    fn first_commit_seq_matches_the_first_published_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let mut journal = Journal::open(&path).unwrap();
+        assert_eq!(journal.first_commit_seq("input:a", None), None);
+        journal
+            .append(&[
+                json!({"id": "input:a", "value": {"n": 1, "body": "a"}}),
+                json!({"id": "input:b", "value": {"n": 1, "body": "b"}}),
+            ])
+            .unwrap();
+        journal
+            .append(&[json!({"id": "note", "value": {"n": 1}})])
+            .unwrap();
+        journal
+            .append(&[json!({"id": "input:a", "value": {"n": 2, "body": "later"}})])
+            .unwrap();
+        let born = journal.versions("input:a", None)[0].0;
+        assert_eq!(journal.first_commit_seq("input:a", None), Some(born));
+        assert_eq!(
+            journal.first_commit_seq("input:b", None),
+            journal
+                .versions("input:b", None)
+                .first()
+                .map(|(seq, _)| *seq)
+        );
+        assert_eq!(journal.first_commit_seq("input:a", Some(born)), Some(born));
+        assert_eq!(journal.first_commit_seq("input:a", Some(born - 1)), None);
+        assert_eq!(journal.first_commit_seq("missing", None), None);
+        assert_eq!(
+            journal.first_commit_seq("note", None),
+            journal.versions("note", None).first().map(|(seq, _)| *seq)
+        );
+        assert_eq!(
+            journal.first_commit_seq("input:a", None),
+            journal.first_commit_seq("input:b", None)
+        );
+        let seq = journal.seq();
+        assert_eq!(
+            journal
+                .append(&[
+                    json!({"id": "input:a", "value": 1}),
+                    json!({"id": "input:a", "value": 2}),
+                ])
+                .unwrap_err()
+                .code,
+            "invalid-change"
+        );
+        assert_eq!(journal.seq(), seq);
+        assert_eq!(journal.first_commit_seq("input:a", None), Some(born));
+        journal.close();
+        let cold = Journal::open(&path).unwrap();
+        assert_eq!(cold.first_commit_seq("input:a", None), Some(born));
+        assert_eq!(
+            cold.first_commit_seq("input:b", None),
+            journal.first_commit_seq("input:b", None)
+        );
+        assert_eq!(cold.versions("input:a", None)[0].0, born);
+    }
+
+    #[test]
+    fn first_commit_seq_touches_the_target_first_slot_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut journal = journal(directory.path());
+        let body = "x".repeat(4096);
+        for version in 0..12 {
+            let mut changes =
+                vec![json!({"id": "input:target", "value": {"version": version, "body": body}})];
+            for other in 0..8 {
+                changes.push(json!({"id": format!("input:other-{other}"), "value": {"version": version, "body": body}}));
+            }
+            changes.push(json!({"id": format!("note:{version}"), "value": {"body": body}}));
+            journal.append(&changes).unwrap();
+        }
+        journal.trace_reads();
+        assert_eq!(journal.first_commit_seq("input:target", None), Some(1));
+        let trace = journal.take_traced_reads();
+        journal.stop_trace();
+        assert_eq!(trace.births, vec!["input:target".to_owned()]);
+        assert!(trace.versions.is_empty());
+        assert_eq!(trace.ids, 1);
+        assert_eq!(trace.slots, 1);
+        assert_eq!(trace.batches, 0);
+        assert_eq!(trace.clones, 0);
+        assert_eq!(journal.take_traced_reads().ids, 0);
+
+        journal.trace_reads();
+        let listed = journal.versions("input:target", Some(1));
+        let bounded = journal.take_traced_reads();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            bounded.slots, 2,
+            "the slot past the bound is seen, then the walk stops"
+        );
+        assert_eq!(bounded.clones, 1);
+        assert_eq!(bounded.batches, 0);
+        let all = journal.versions("input:target", None);
+        let full = journal.take_traced_reads();
+        journal.stop_trace();
+        assert_eq!(all.len(), 12);
+        assert_eq!(full.slots, 12);
+        assert_eq!(full.clones, 12);
+        assert_eq!(full.batches, 0);
+    }
+
+    #[test]
+    fn a_damaged_complete_line_is_still_corrupt_and_does_not_change_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let good = "{\"version\":1,\"seq\":1,\"changes\":[{\"id\":\"a\",\"value\":1}]}\n";
+        let samples = [
+            format!(
+                "{good}{{broken\n{{\"version\":1,\"seq\":2,\"changes\":[{{\"id\":\"b\",\"value\":2}}]}}\n"
+            ),
+            format!(
+                "{good}{{\"version\":1,\"seq\":3,\"changes\":[{{\"id\":\"b\",\"value\":2}}]}}\n"
+            ),
+        ];
+        for sample in samples {
+            std::fs::write(&path, &sample).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(Journal::open(&path).err().unwrap().code, "corrupt-session");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_failed_write_does_not_publish_the_id_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut journal = journal(directory.path());
+        journal
+            .append(&[json!({"id": "kept", "value": {"n": 1}})])
+            .unwrap();
+        let snapshot = journal.snapshot(None, None);
+        let versions = journal.versions("kept", None);
+        let born = journal.first_commit_seq("kept", None);
+        journal.handle = Some(Box::new(Failing { failures: 1 }));
+        assert_eq!(
+            journal
+                .append(&[
+                    json!({"id": "kept", "value": {"n": 2}}),
+                    json!({"id": "new", "value": true}),
+                ])
+                .unwrap_err()
+                .code,
+            "storage-failed"
+        );
+        assert_eq!(journal.seq(), 1);
+        assert_eq!(journal.snapshot(None, None), snapshot);
+        assert_eq!(journal.versions("kept", None), versions);
+        assert!(journal.versions("new", None).is_empty());
+        assert_eq!(journal.first_commit_seq("kept", None), born);
+        assert_eq!(journal.first_commit_seq("new", None), None);
+        assert_eq!(
+            journal
+                .append(&[json!({"id": "later", "value": true})])
+                .unwrap_err()
+                .code,
+            "storage-failed"
+        );
+        assert_eq!(journal.versions("kept", None), versions);
+    }
+
+    /// 缓存路径对照一份不看索引的全量重放。
+    ///
+    /// 规模:40 批 × 8 个 id × 5 个上界(0、前一序号、当前序号、当前+3、u64::MAX),
+    /// 每批另加当前上界 `None` 的一次 versions、一次缺失 id,以及 12 次 snapshot
+    /// (全量、空 seq 集合、5 个上界、5 个上界×随机 seq 集合)。seq 被 17 整除的
+    /// 2 批拒写后再比一次。冷开再比 2 次 snapshot 和每个 id 的 2 个上界。
+    #[test]
+    fn cached_reads_match_full_replay_across_a_random_append_sequence() {
+        const BATCHES: u64 = 40;
+        const ID_COUNT: usize = 8;
+        const BOUNDS: usize = 5;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let mut journal = Journal::open(&path).unwrap();
+        let mut lines = Vec::new();
+        let ids: Vec<_> = (0..ID_COUNT).map(|index| format!("id{index}")).collect();
+        let mut seed = 20_261_113u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        let version_compares = std::cell::Cell::new(0usize);
+        let snapshot_compares = std::cell::Cell::new(0usize);
+
+        let value_at = |batch: u64, slot: usize| -> Value {
+            match (batch + slot as u64) % 6 {
+                0 => json!(batch * 10 + slot as u64),
+                1 => json!(format!("v{batch}.{slot}")),
+                2 => Value::Null,
+                3 => json!(slot % 2 == 0),
+                4 => {
+                    json!({"nested": {"n": batch, "tag": format!("t{slot}")}, "items": [batch, {"n": slot}]})
+                }
+                _ => json!([batch, {"id": slot, "ok": true}]),
+            }
+        };
+        let bounds = |batch: u64| -> [Option<u64>; BOUNDS] {
+            [
+                Some(0),
+                Some(batch.saturating_sub(1)),
+                Some(batch),
+                Some(batch.saturating_add(3)),
+                Some(u64::MAX),
+            ]
+        };
+        let compare_snapshot = |journal: &Journal,
+                                lines: &[String],
+                                seqs: Option<&BTreeSet<u64>>,
+                                until: Option<u64>| {
+            assert_eq!(
+                journal.snapshot(seqs, until),
+                replay_snapshot(lines, seqs, until)
+            );
+            snapshot_compares.set(snapshot_compares.get() + 1);
+        };
+        let compare_versions =
+            |journal: &Journal, lines: &[String], id: &str, until: Option<u64>| {
+                let actual = journal.versions(id, until);
+                let expected = replay_versions(lines, id, until);
+                assert_eq!(actual, expected);
+                assert_eq!(
+                    journal.first_commit_seq(id, until),
+                    expected.first().map(|(seq, _)| *seq)
+                );
+                version_compares.set(version_compares.get() + 1);
+            };
+
+        for batch in 1..=BATCHES {
+            let width = 1 + (random() as usize % 4);
+            let mut chosen = Vec::new();
+            while chosen.len() < width {
+                let id = ids[(random() as usize) % ids.len()].clone();
+                if !chosen.contains(&id) {
+                    chosen.push(id);
+                }
+            }
+            let changes: Vec<_> = chosen
+                .iter()
+                .enumerate()
+                .map(|(slot, id)| json!({"id": id, "value": value_at(batch, slot)}))
+                .collect();
+            lines.push(logical_line(batch, &changes));
+            journal.append(&changes).unwrap();
+            compare_snapshot(&journal, &lines, None, None);
+            compare_snapshot(&journal, &lines, Some(&BTreeSet::new()), None);
+            let mut selected = BTreeSet::new();
+            for seq in 1..=batch {
+                if random() % 10 < 3 {
+                    selected.insert(seq);
+                }
+            }
+            selected.insert(batch + 5);
+            for until in bounds(batch) {
+                compare_snapshot(&journal, &lines, None, until);
+                compare_snapshot(&journal, &lines, Some(&selected), until);
+                for id in &ids {
+                    compare_versions(&journal, &lines, id, until);
+                }
+            }
+            compare_versions(&journal, &lines, &chosen[0], None);
+            compare_versions(&journal, &lines, "missing", Some(batch));
+            if batch % 17 == 0 {
+                assert_eq!(
+                    journal
+                        .append(&[
+                            json!({"id": "bad id", "value": 1}),
+                            json!({"id": "bad id", "value": 2}),
+                        ])
+                        .unwrap_err()
+                        .code,
+                    "invalid-change"
+                );
+                compare_snapshot(&journal, &lines, None, None);
+                compare_versions(&journal, &lines, &chosen[0], None);
+            }
+        }
+
+        assert_eq!(journal.seq(), BATCHES);
+        assert_eq!(lines.len(), BATCHES as usize);
+        journal.close();
+        let cold = Journal::open(&path).unwrap();
+        compare_snapshot(&cold, &lines, None, None);
+        compare_snapshot(
+            &cold,
+            &lines,
+            Some(&BTreeSet::from([1, 20, BATCHES, 999])),
+            Some(15),
+        );
+        for id in &ids {
+            compare_versions(&cold, &lines, id, None);
+            compare_versions(&cold, &lines, id, Some(10));
+        }
+        let rejected = (1..=BATCHES).filter(|batch| batch % 17 == 0).count();
+        assert_eq!(
+            version_compares.get(),
+            BATCHES as usize * (ID_COUNT * BOUNDS + 2) + rejected + ID_COUNT * 2
+        );
+        assert_eq!(
+            snapshot_compares.get(),
+            BATCHES as usize * (2 + BOUNDS * 2) + rejected + 2
+        );
+        assert_eq!(version_compares.get(), 1_698);
+        assert_eq!(snapshot_compares.get(), 484);
+    }
+
+    /// 同一生成器的公共前缀。B 与 2B 各自查自己的末端上界;
+    /// `pinned` 只在前 4 批出现,版本数不随 B 增长。
+    #[test]
+    fn versions_cost_does_not_grow_linearly_with_batch_count() {
+        const B: u64 = 64;
+        const REPEATS: u32 = 200;
+        let (small_trace, small_once, small_repeat, small_versions) = measure_pinned(B, REPEATS);
+        let (large_trace, large_once, large_repeat, large_versions) =
+            measure_pinned(B * 2, REPEATS);
+        assert_eq!(small_versions, large_versions);
+        assert_eq!(small_versions.len(), 4);
+        assert_eq!(small_trace.slots, large_trace.slots);
+        assert_eq!(small_trace.slots, 4);
+        assert_eq!(small_trace.clones, 4);
+        assert_eq!(large_trace.clones, 4);
+        assert_eq!(small_trace.batches, 0);
+        assert_eq!(large_trace.batches, 0);
+        assert!(
+            large_trace.slots < B,
+            "slots {} must not track batch count {} / {}",
+            large_trace.slots,
+            B,
+            B * 2
+        );
+        eprintln!(
+            "VERSIONS_COST B={B} slots={} clones={} batches={} once_us={} repeat_us={}",
+            small_trace.slots,
+            small_trace.clones,
+            small_trace.batches,
+            small_once.as_micros(),
+            small_repeat.as_micros()
+        );
+        eprintln!(
+            "VERSIONS_COST 2B={} slots={} clones={} batches={} once_us={} repeat_us={}",
+            B * 2,
+            large_trace.slots,
+            large_trace.clones,
+            large_trace.batches,
+            large_once.as_micros(),
+            large_repeat.as_micros()
+        );
+    }
+
+    fn measure_pinned(
+        batches: u64,
+        repeats: u32,
+    ) -> (
+        super::ReadTrace,
+        std::time::Duration,
+        std::time::Duration,
+        Vec<(u64, Value)>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut journal = journal(directory.path());
+        extend_generated(&mut journal, batches);
+        journal.trace_reads();
+        let started = std::time::Instant::now();
+        let versions = journal.versions("pinned", Some(journal.seq()));
+        let once = started.elapsed();
+        let trace = journal.take_traced_reads();
+        journal.stop_trace();
+        let started = std::time::Instant::now();
+        for _ in 0..repeats {
+            std::hint::black_box(journal.versions("pinned", Some(journal.seq())));
+        }
+        let repeat = started.elapsed() / repeats;
+        (trace, once, repeat, versions)
+    }
+
+    fn extend_generated(journal: &mut Journal, batches: u64) {
+        for seq in 1..=batches {
+            let mut changes = vec![json!({
+                "id": format!("note:{seq}"),
+                "value": {"n": seq, "body": "x".repeat(32)}
+            })];
+            if seq <= 4 {
+                changes.push(json!({
+                    "id": "pinned",
+                    "value": {"n": seq, "body": "p".repeat(32)}
+                }));
+            }
+            journal.append(&changes).unwrap();
+        }
+    }
+
+    fn logical_line(seq: u64, changes: &[Value]) -> String {
+        serde_json::to_string(&json!({"version": 1, "seq": seq, "changes": changes})).unwrap()
+    }
+
+    fn replay_snapshot(
+        lines: &[String],
+        seqs: Option<&BTreeSet<u64>>,
+        until_seq: Option<u64>,
+    ) -> BTreeMap<String, Value> {
+        let until = until_seq.unwrap_or(lines.len() as u64);
+        let mut latest = BTreeMap::new();
+        for (index, line) in lines.iter().enumerate() {
+            let seq = index as u64 + 1;
+            if seq > until {
+                break;
+            }
+            if seqs.is_some_and(|seqs| !seqs.contains(&seq)) {
+                continue;
+            }
+            let row: Value = serde_json::from_str(line).unwrap();
+            for change in row["changes"].as_array().unwrap() {
+                latest.insert(
+                    change["id"].as_str().unwrap().to_owned(),
+                    change["value"].clone(),
+                );
+            }
+        }
+        latest
+    }
+
+    fn replay_versions(
+        lines: &[String],
+        identifier: &str,
+        until_seq: Option<u64>,
+    ) -> Vec<(u64, Value)> {
+        let until = until_seq.unwrap_or(lines.len() as u64);
+        let mut versions = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let seq = index as u64 + 1;
+            if seq > until {
+                break;
+            }
+            let row: Value = serde_json::from_str(line).unwrap();
+            for change in row["changes"].as_array().unwrap() {
+                if change["id"] == identifier {
+                    versions.push((seq, change["value"].clone()));
+                }
+            }
+        }
+        versions
     }
 }

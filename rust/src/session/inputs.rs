@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
+use crate::storage::Journal;
+
 use super::fact_read::MaterialRead;
 use super::facts::{self, ToolFactsQuery, corrupt, text};
 use super::handle::validate_input;
@@ -307,18 +309,10 @@ pub(super) fn capture(
         None
     };
     let workflow = if state.kind.is_flow() {
+        // 下一轮上界只取严格更晚的最小出生 seq。capture 不读兄弟正文;
+        // 序号列表在 birth_seqs,同一 (journal, 上界) 复用。
         let next_birth = if state.kind == SessionKind::Loop {
-            full.keys()
-                .filter(|key| key.starts_with("input:") && *key != &format!("input:{request_id}"))
-                .filter_map(|key| {
-                    state
-                        .journal
-                        .versions(key, Some(seq))
-                        .first()
-                        .map(|(seq, _)| *seq)
-                })
-                .filter(|next| next > birth_seq)
-                .min()
+            next_admitted_birth(&state.journal, full, seq, *birth_seq)
         } else {
             None
         };
@@ -445,6 +439,74 @@ fn producers(
     Ok(groups)
 }
 
+/// 严格大于 `birth_seq` 的最小 input 出生序号;没有则 `None`。
+///
+/// 同批接纳共享一个 seq,互不为上界。兄弟是否终态不参与。列表来自已发布
+/// 提交:该上界第一次按调用方给出的物理快照走一遍全部 key(不只是 input),
+/// 每个 input id 只取 `first_commit_seq`;之后同界查找是二分。冷开是新
+/// journal,列表为空,会重建。这还不是与记录总数解耦——第一次仍是
+/// O(该上界的物理 key 数)。
+fn next_admitted_birth(
+    journal: &Journal,
+    physical: &Records,
+    until: u64,
+    birth_seq: u64,
+) -> Option<u64> {
+    let seqs = birth_seqs(journal, physical, until);
+    let index = seqs.partition_point(|seq| *seq <= birth_seq);
+    seqs.get(index).copied()
+}
+
+/// 该上界上 input 的出生 seq,升序且每个 seq 只出现一次。
+fn birth_seqs(journal: &Journal, physical: &Records, until: u64) -> Vec<u64> {
+    if let Some(found) = journal.cached_seqs(until) {
+        #[cfg(test)]
+        note_birth_hit();
+        return found;
+    }
+    #[cfg(test)]
+    note_birth_walk(physical.len());
+    let mut seqs = Vec::new();
+    for id in physical.keys() {
+        if !id.starts_with("input:") {
+            continue;
+        }
+        if let Some(seq) = journal.first_commit_seq(id, Some(until)) {
+            seqs.push(seq);
+        }
+    }
+    seqs.sort_unstable();
+    seqs.dedup();
+    journal.remember_seqs(until, seqs.clone());
+    seqs
+}
+
+#[cfg(test)]
+fn note_birth_hit() {
+    BIRTH_HITS.with(|hits| hits.set(hits.get() + 1));
+}
+
+#[cfg(test)]
+fn note_birth_walk(keys: usize) {
+    BIRTH_WALKS.with(|walks| walks.set(walks.get() + 1));
+    BIRTH_KEYS.with(|seen| seen.set(seen.get() + keys as u64));
+}
+
+#[cfg(test)]
+fn take_birth_stats() -> (u64, u64, u64) {
+    let walks = BIRTH_WALKS.with(|walks| walks.replace(0));
+    let keys = BIRTH_KEYS.with(|seen| seen.replace(0));
+    let hits = BIRTH_HITS.with(|hits| hits.replace(0));
+    (walks, keys, hits)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BIRTH_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BIRTH_KEYS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BIRTH_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn clone_view(view: &HistorySnapshot) -> HistorySnapshot {
     HistorySnapshot {
         records: view.records.clone(),
@@ -489,6 +551,8 @@ fn terminal(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::has_material;
     use serde_json::json;
 
@@ -533,6 +597,153 @@ mod tests {
             &json!({"status": "running", "progress": {"phase": "conversation",
                                                       "details": {"k": 1}}})
         ));
-        assert!(!has_material(&json!({"status": "running", "progress": {"phase": "accepted"}})));
+        assert!(!has_material(
+            &json!({"status": "running", "progress": {"phase": "accepted"}})
+        ));
+    }
+
+    /// 出生上界:严格更大的最小 seq;同批不互为上界;终态不参与;历史上界排除更晚出生。
+    #[test]
+    fn next_birth_uses_scalar_commits_and_reuses_one_physical_walk() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let mut journal = crate::storage::Journal::open(&path).unwrap();
+        let body = "z".repeat(2048);
+        journal
+            .append(&[
+                json!({"id": "session", "value": {"kind": "loop"}}),
+                json!({"id": "input:a", "value": {"status": "completed", "body": body}}),
+                json!({"id": "input:b", "value": {"status": "accepted", "body": body}}),
+                json!({"id": "note:1", "value": {"body": body}}),
+            ])
+            .unwrap();
+        journal
+            .append(&[
+                json!({"id": "input:c", "value": {"status": "failed", "body": body}}),
+                json!({"id": "workflow", "value": {"round": 2}}),
+            ])
+            .unwrap();
+        journal
+            .append(&[json!({"id": "input:a", "value": {"status": "completed", "body": "later", "extra": body}})])
+            .unwrap();
+        let born_a = journal.first_commit_seq("input:a", None).unwrap();
+        let born_b = journal.first_commit_seq("input:b", None).unwrap();
+        let born_c = journal.first_commit_seq("input:c", None).unwrap();
+        assert_eq!((born_a, born_b, born_c), (1, 1, 2));
+        assert_eq!(journal.first_commit_seq("missing", None), None);
+        assert_eq!(journal.first_commit_seq("input:c", Some(1)), None);
+
+        let physical = journal.records().clone();
+        assert!(
+            physical.len() > 3,
+            "the walk includes notes and workflow, not only inputs"
+        );
+        let expected = slow_next(&physical, &journal, journal.seq(), born_a);
+
+        journal.trace_reads();
+        super::take_birth_stats();
+        let next = super::next_admitted_birth(&journal, &physical, journal.seq(), born_a);
+        let (walks, keys, hits) = super::take_birth_stats();
+        let built = journal.take_traced_reads();
+        assert_eq!(next, Some(born_c));
+        assert_eq!(next, expected);
+        assert_eq!(walks, 1);
+        assert_eq!(keys, physical.len() as u64);
+        assert_eq!(hits, 0);
+        assert_eq!(built.clones, 0);
+        assert_eq!(built.batches, 0);
+        assert!(built.versions.is_empty());
+        let mut births = built.births.clone();
+        births.sort();
+        assert_eq!(
+            births,
+            vec![
+                "input:a".to_owned(),
+                "input:b".to_owned(),
+                "input:c".to_owned()
+            ]
+        );
+
+        assert_eq!(
+            super::next_admitted_birth(&journal, &physical, journal.seq(), born_b),
+            Some(born_c),
+            "a same-batch sibling is not a birth bound"
+        );
+        assert_eq!(
+            super::next_admitted_birth(&journal, &physical, journal.seq(), born_c),
+            None
+        );
+        let (walks, keys, hits) = super::take_birth_stats();
+        let hot = journal.take_traced_reads();
+        assert_eq!(walks, 0);
+        assert_eq!(keys, 0);
+        assert_eq!(hits, 2);
+        assert_eq!(hot.ids, 0, "a repeated bound does not reread journal slots");
+        assert_eq!(
+            super::next_admitted_birth(&journal, &physical, 1, born_a),
+            None,
+            "a later sibling is outside the historical upper bound"
+        );
+        let (walks, keys, _) = super::take_birth_stats();
+        assert_eq!(walks, 1);
+        assert_eq!(keys, physical.len() as u64);
+
+        let cached_until = journal.seq();
+        journal
+            .append(&[json!({"id": "input:d", "value": {"status": "accepted", "body": "d"}})])
+            .unwrap();
+        let extended = journal.records().clone();
+        let born_d = journal.first_commit_seq("input:d", None).unwrap();
+        assert_eq!(
+            super::next_admitted_birth(&journal, &extended, cached_until, born_c),
+            None,
+            "the cached list for the old upper bound does not gain the new batch"
+        );
+        assert_eq!(
+            super::next_admitted_birth(&journal, &extended, journal.seq(), born_c),
+            Some(born_d)
+        );
+        assert_eq!(
+            super::next_admitted_birth(&journal, &extended, journal.seq(), born_a),
+            slow_next(&extended, &journal, journal.seq(), born_a)
+        );
+        journal.close();
+        super::take_birth_stats();
+
+        let cold = crate::storage::Journal::open(&path).unwrap();
+        let restored = cold.records().clone();
+        assert_eq!(cold.first_commit_seq("input:a", None), Some(born_a));
+        assert_eq!(
+            super::next_admitted_birth(&cold, &restored, cold.seq(), born_a),
+            Some(born_c)
+        );
+        assert_eq!(
+            super::next_admitted_birth(&cold, &restored, cold.seq(), born_c),
+            Some(born_d)
+        );
+        let (walks, _, _) = super::take_birth_stats();
+        assert_eq!(
+            walks, 1,
+            "a cold open is a new journal and rebuilds the list"
+        );
+    }
+
+    fn slow_next(
+        physical: &BTreeMap<String, serde_json::Value>,
+        journal: &crate::storage::Journal,
+        until: u64,
+        birth: u64,
+    ) -> Option<u64> {
+        physical
+            .keys()
+            .filter(|key| key.starts_with("input:"))
+            .filter_map(|key| {
+                journal
+                    .versions(key, Some(until))
+                    .first()
+                    .map(|(seq, _)| *seq)
+            })
+            .filter(|seq| *seq > birth)
+            .min()
     }
 }
