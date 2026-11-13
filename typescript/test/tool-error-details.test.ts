@@ -161,7 +161,7 @@ test('argument failures name the field and use a json receipt', async t => {
   assert.deepEqual(await (await session.submit('r1', 'q')).wait(), { status: 'completed', output: 'done' });
   const [typed, missing] = calls(session, 'echo');
   assert.ok(typed !== undefined && missing !== undefined);
-  assert.deepEqual([typed.status, missing.status], ['not-executed', 'not-executed']);
+  assert.deepEqual([typed.status, missing.status], ['failed', 'failed']);
   assert.deepEqual(errorOf(typed).details, { constraint: 'arguments', field: '$.word', expected: 'string' });
   assert.deepEqual(errorOf(missing).details, { constraint: 'arguments', field: '$.word', expected: 'string' });
   assert.equal(errorOf(typed).message, 'arguments.word: expected string');
@@ -333,8 +333,9 @@ test('a parallel argument failure keeps the same details', async t => {
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
   assert.equal((await (await session.submit('r1', 'q')).wait()).status, 'completed');
-  const refused = calls(session, 'echo').find(call => call.status === 'not-executed');
+  const refused = calls(session, 'echo').find(call => isRecord(call.error) && call.error.code === 'invalid-arguments');
   assert.ok(refused !== undefined);
+  assert.equal(refused.status, 'failed');
   assert.equal(errorOf(refused).details && (errorOf(refused).details as Recorded).constraint, 'arguments');
   assert.equal((errorOf(refused).details as Recorded).field, '$.word');
   const body = JSON.parse(String(receipt(session, refused).content)) as Recorded;

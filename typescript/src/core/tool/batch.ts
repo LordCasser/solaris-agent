@@ -14,9 +14,11 @@
     operation with the reader's own read arguments, then the producing call's
     original prepared value — so the operation policy and the specific material
     are each re-decided without presenting the guessed reference as a resource.
-    The saved stop is then re-read before dispatch. A parse failure or an
-    unaddressable reference stays before authorization, and a stop that landed
-    while an earlier call awaited leaves this call unexecuted.
+    The saved stop is then re-read before dispatch. A call whose arguments
+    cannot be parsed or validated was accepted and interpreted, so it closes
+    `failed`/`invalid-arguments` before authorization. An unaddressable
+    reference also stays before authorization. A stop that landed while an
+    earlier call awaited leaves this call not-executed: it was never attempted.
 
     Where the batch's facts commit follows the replay tier until execute is
     entered. A `replay: "safe"` call writes nothing through authorization, so
@@ -294,6 +296,8 @@ type PreparedCall = {
   definition?: ToolDefinition;
   prepared?: unknown;
   refusal?: { code: string; message: string; prepared?: unknown; details?: Record<string, unknown> };
+  /** The call was accepted and argument interpretation failed. That is `failed`, not a refusal. */
+  argumentFailure?: unknown;
 };
 
 /** Parallel batches own one physical receipt index; only external awaits overlap. */
@@ -337,6 +341,10 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
     if (undecided) {
       for (const call of group) {
         const item = prepared.find(candidate => candidate.entry === call);
+        if (item?.argumentFailure !== undefined) {
+          failArguments(chain, batch.draft, call, item.argumentFailure);
+          continue;
+        }
         const refusal = item?.refusal;
         refuse(chain, batch.draft, call, refusal?.code ?? 'authorization-unavailable', refusal?.message ?? 'execution undecided', item?.prepared);
       }
@@ -344,7 +352,7 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
     }
     // Persist the entire group's dispatch facts before invoking any handler.
     // A rejected append leaves all of its false declaration placeholders intact.
-    const dispatch = prepared.filter(item => item.refusal === undefined);
+    const dispatch = prepared.filter(item => item.refusal === undefined && item.argumentFailure === undefined);
     if (dispatch.length > 0) {
       chain.commit(dispatch.map(item => callChange({ ...callBase(chain, item.entry, item.prepared, item.definition?.sources), status: 'running', dispatchStarted: true } as CallRecord)));
     }
@@ -369,7 +377,8 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
         return closeParallel(chain, batch, at, stoppedAfter ?? 'cancelled', used);
       }
       for (const item of prepared) {
-        if (item.refusal !== undefined) refuse(chain, batch.draft, item.entry, item.refusal.code, item.refusal.message, item.refusal.prepared, item.refusal.details);
+        if (item.argumentFailure !== undefined) failArguments(chain, batch.draft, item.entry, item.argumentFailure);
+        else if (item.refusal !== undefined) refuse(chain, batch.draft, item.entry, item.refusal.code, item.refusal.message, item.refusal.prepared, item.refusal.details);
         else complete(chain, batch.draft, item.entry, item.definition as ToolDefinition, item.prepared, outcomeByRef.get(item.entry.callRef) as ExecutionResult, item.definition?.sources);
         const stoppedBeforePairing = parallelStop(chain, signal, controller.signal);
         if (stoppedBeforePairing !== null) {
@@ -411,7 +420,7 @@ function prepareParallel(chain: ToolChain, entry: ToolCallEntry): PreparedCall {
   try {
     item.prepared = prepare(definition, entry.arguments);
   } catch (error) {
-    item.refusal = { code: 'invalid-arguments', message: messageOf(error), details: savedDetails(detailsOf(error)) };
+    item.argumentFailure = error;
     return item;
   }
   if (oversizedPrepared(item.prepared)) {
@@ -692,7 +701,7 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   try {
     prepared = prepare(definition, entry.arguments);
   } catch (error) {
-    refuse(chain, draft, entry, 'invalid-arguments', messageOf(error), null, detailsOf(error));
+    failArguments(chain, draft, entry, error);
     return 'next';
   }
   if (oversizedPrepared(prepared)) {
@@ -1015,6 +1024,15 @@ function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definiti
   }
 }
 
+/** An accepted call whose arguments could not be interpreted is a failure.
+
+    The call was admitted and the SDK tried to parse or validate it. That is
+    not an unattempted call: `not-executed` stays with batch rejection, a
+    sibling this batch never reached, and a stop that closed the call first. */
+function failArguments(chain: ToolChain, draft: Draft, entry: ToolCallEntry, failure: unknown): void {
+  failCall(chain, draft, entry, callBase(chain, entry, null), 'invalid-arguments', failure);
+}
+
 /** Append one failed call, keeping any evidence already stored. */
 function failCall(chain: ToolChain, draft: Draft, entry: ToolCallEntry, base: Record<string, unknown>, code: string, failure: unknown): void {
   const finalCode = failure instanceof ServiceError ? failure.code : code;
@@ -1163,8 +1181,9 @@ function callBase(chain: ToolChain, entry: ToolCallEntry, prepared: unknown, sou
 
     `prepared` is the parse snapshot when the refusal happened after parsing —
     a denial, an undecided authorization, or an oversized prepared value — so
-    the record keeps the fact that was already produced; a refusal before parse
-    (an unknown tool, invalid-batch, invalid-arguments, oversized raw) has none. */
+    the record keeps the fact that was already produced; a refusal before the
+    call was attempted (an unknown tool, invalid-batch, oversized raw) has
+    none. Argument interpretation uses `failArguments`, not this path. */
 function refuse(chain: ToolChain, draft: Draft, entry: ToolCallEntry, code: string, message: string, prepared: unknown = null, details?: unknown): void {
   const error = callError(code, message, details);
   const record = { ...callBase(chain, entry, prepared), status: 'not-executed', error } as CallRecord;

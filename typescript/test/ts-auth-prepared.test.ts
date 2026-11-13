@@ -143,7 +143,7 @@ test('b) a parse result violating the declared schema is refused before dispatch
   assert.deepEqual(executed, []);
   assert.deepEqual(dispatchAsks(accesses, 'word'), []);
   const [record] = callRecords(dataDir, session);
-  assert.equal(record.status, 'not-executed');
+  assert.equal(record.status, 'failed');
   assert.equal(errorOf(record).code, 'invalid-arguments');
   assert.match(String(errorOf(record).message), /arguments\.word: expected string/);
 });

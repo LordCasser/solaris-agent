@@ -4,9 +4,11 @@
     calls. An empty id, a repeated id, or a non-string argument is still
     `invalid-stream` and dispatches nothing. Argument text is not parsed
     here, so a non-JSON string follows the same tool round as `tool_calls`
-    and is refused later as `invalid-arguments`. `length` and a plain stop
-    stay on their existing paths. Frames come from a local Chat Completions
-    server, not an injected result. */
+    and fails later as `failed`/`invalid-arguments`. A call the batch never
+    attempts — a sibling that does not reach its turn, or a rejected batch —
+    stays `not-executed`. `length` and a plain stop stay on their existing
+    paths. Frames come from a local Chat Completions server, not an injected
+    result. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -92,7 +94,11 @@ type Observed = {
 };
 
 /** One interactive turn against the real adapter. Tool inquiries are host decisions that name a tool. */
-async function turn(t: TestContext, bodies: readonly string[]): Promise<Observed> {
+async function turn(
+  t: TestContext,
+  bodies: readonly string[],
+  authorize: (access: Access) => boolean | null | undefined = () => true,
+): Promise<Observed> {
   const baseUrl = await serve(t, bodies);
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-stop-tools-'));
   let executed = 0;
@@ -116,7 +122,7 @@ async function turn(t: TestContext, bodies: readonly string[]): Promise<Observed
     registeredTools: [echo],
     authorize: access => {
       inquiries.push(access);
-      return true;
+      return authorize(access);
     },
     resolveCredential: () => 'secret',
     protocol: chatCompletions,
@@ -174,16 +180,58 @@ test('a stop with a non-string tool argument is invalid-stream and dispatches no
   assertInvalidStream(await turn(t, [frame('stop', BAD_ARGUMENT)]));
 });
 
-test('a stop with unparseable argument JSON is a tool round and does not execute', async t => {
-  const broken = {
-    tool_calls: [{ index: 0, id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{"query":' } }],
-  };
-  const seen = await turn(t, [frame('stop', broken), frame('stop', { content: 'done' })]);
+const BROKEN_ARGUMENTS = {
+  tool_calls: [{ index: 0, id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{"query":' } }],
+};
+
+function assertInvalidArguments(seen: Observed): void {
   assert.equal(seen.executed, 0);
   assert.deepEqual(seen.outcome, { status: 'completed', output: 'done' });
   assert.equal(seen.attempts.find(attempt => attempt.status === 'succeeded')?.stop, 'tools');
-  assert.equal(seen.calls[0]?.value.status, 'not-executed');
+  assert.equal(seen.calls[0]?.value.status, 'failed');
   assert.equal((seen.calls[0]?.value.error as { code?: string } | undefined)?.code, 'invalid-arguments');
+}
+
+test('a stop with unparseable argument JSON fails as invalid-arguments and does not execute', async t => {
+  assertInvalidArguments(await turn(t, [frame('stop', BROKEN_ARGUMENTS), frame('stop', { content: 'done' })]));
+});
+
+test('a tool_calls finish with unparseable argument JSON fails the same way', async t => {
+  assertInvalidArguments(await turn(t, [frame('tool_calls', BROKEN_ARGUMENTS), frame('stop', { content: 'done' })]));
+});
+
+test('a later sibling that never reaches its turn stays not-executed', async t => {
+  const pair = {
+    tool_calls: [
+      { index: 0, id: 'call-1', type: 'function', function: { name: 'echo', arguments: '{"query":"hi"}' } },
+      { index: 1, id: 'call-2', type: 'function', function: { name: 'echo', arguments: '{"query":"yo"}' } },
+    ],
+  };
+  const seen = await turn(t, [frame('stop', pair)], access => (
+    access.action === 'execute' && access.tool?.name === 'echo' ? null : true
+  ));
+  assert.equal(seen.executed, 0);
+  assert.deepEqual(seen.outcome, { status: 'blocked', code: 'authorization-unavailable' });
+  assert.deepEqual(seen.calls.map(call => [call.value.status, (call.value.error as { code?: string }).code]), [
+    ['not-executed', 'authorization-unavailable'],
+    ['not-executed', 'authorization-unavailable'],
+  ]);
+});
+
+test('a batch rejected as invalid-batch stays not-executed', async t => {
+  const mixed = {
+    tool_calls: [
+      { index: 0, id: 'call-1', type: 'function', function: { name: 'end', arguments: '{"answer":"x"}' } },
+      { index: 1, id: 'call-2', type: 'function', function: { name: 'echo', arguments: '{"query":"hi"}' } },
+    ],
+  };
+  const seen = await turn(t, [frame('stop', mixed), frame('stop', { content: 'done' })]);
+  assert.equal(seen.executed, 0);
+  assert.deepEqual(seen.outcome, { status: 'completed', output: 'done' });
+  assert.deepEqual(seen.calls.map(call => [call.value.status, (call.value.error as { code?: string }).code]), [
+    ['not-executed', 'invalid-batch'],
+    ['not-executed', 'invalid-batch'],
+  ]);
 });
 
 test('a tool_calls finish still dispatches the complete call', async t => {

@@ -473,7 +473,7 @@ test('invalid tool arguments are not executed and the error returns to the model
   assert.deepEqual(dispatches, []);
   const record = entries(journalLines(dataDir, session), 'call:').map(change => change.value)[0];
   assert.equal(record.rawArguments, '{}');
-  assert.equal(record.status, 'not-executed');
+  assert.equal(record.status, 'failed');
   assert.deepEqual(record.error, {
     code: 'invalid-arguments',
     message: 'arguments.query: required',

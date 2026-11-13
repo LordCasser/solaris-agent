@@ -218,7 +218,7 @@ test('interactive preparations authorize the same prepared objects and sources w
   assert.strictEqual(executed[1], authorized[1]);
   assert.deepEqual(calls(session).map(record => [record.status, record.error?.code]), [
     ['succeeded', undefined], ['failed', 'tool-error'], ['not-executed', 'forbidden'],
-    ['not-executed', 'invalid-arguments'], ['not-executed', 'unknown-tool'],
+    ['failed', 'invalid-arguments'], ['not-executed', 'unknown-tool'],
   ]);
   assert.deepEqual(calls(session).map(record => record.prepared), [{ n: 10 }, { n: 11 }, { n: 12 }, null, null]);
   assertPairs(session, ['work', 'work', 'work', 'work', 'missing']);
