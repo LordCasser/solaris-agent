@@ -353,3 +353,21 @@ seq 用排序后内容（不用 Set 对象身份）。正在追加的 `journal.r
 | ⑥ 生产形状验收 | **未关闭**；现有反例应先成为成本回归门禁 |
 
 **结论**：保留 T6 优化；继续处理 ① `inputProducers → captureFactScope → origin/path` 归属排除前物化、② ask 固定选区复用、③ 页内定位超容量退化。当前证据仍**不要求**先引入磁盘索引。
+
+## grok 复验材料定位复用（2026-11-13）：三个「同尺寸原地改写」反例
+
+共享 Map 上的热读、授权、rewind、淘汰都正确；但**同一张捕获 Map 在尺寸不变时被改写，定位会返回过期正文**。这些反例在 `6f91e27`（本项之前）不存在。
+
+| 场景 | `3b1e960` | 相对不缓存 |
+| --- | --- | --- |
+| `fixedPrefix` 的 Map 上 `set` 同键（尺寸不变） | 缓存 `v1`，现扫 `replaced-inplace` | **不相同** |
+| 删一个键再插入另一个（尺寸仍 3） | 缓存旧的 | **不相同** |
+| 先放 `index:99` 坏消息抛 `corrupt-session`，再换成合法 `message:1` | **分组索引仍用旧对象，继续抛 `corrupt-session`** | **不相同** |
+
+**根因**：`mapKey` 是 `fixed:${token}:${map.size}`——**同尺寸替换值不换键**。且**分组索引在校验之前就写入**，所以坏记录会留在索引里。
+
+**性质**：`src/session` 里没人再 `.set` 这些 Map（只有 `journal.ts` 写 `records` / 新建 snapshot）——**这是调用约定，不是缓存自己能发现内容变化**。前两条依赖约定；第三条是**明确的 bug**：一次损坏读之后，即使数据修好，该 Map 的后续读取仍永久 `corrupt-session`。
+
+**grok 同时确认通过**：追加后 live records 每次重扫（`map === journal.records` 不进缓存）；不同 seq / rewind / 授权 / 淘汰都没有过期或串会话；热命中下 `true→false→null→true` 四次都进宿主（`checkOpenOwner` 8 次、`guard` 8 次、`ownKeys` 4 次）；改 principal 在问宿主前就 `forbidden`；键按 Journal 实例隔离；89 项相关回归全过。
+
+**另一处须记录**：缓存里存的是解析后的消息**对象本身**（`parseMessage` 原样返回）。改返回数组里的 `content`，Map 与另一次读取都会变成 `aliased`。`clearHistoryLocations` 没有生产调用，session 关掉也不清；分组索引最多留 8 张 Map 的消息正文，**没有字节上限**。
