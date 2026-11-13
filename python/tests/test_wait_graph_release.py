@@ -18,8 +18,10 @@ from unittest import mock
 from uuid import uuid4
 
 from solaris_agent import create_agent_server, define_interactive_channel
-from solaris_agent.core.conversation.delegation import (child, message, receipts,
-                                                       state, wait_graph)
+from solaris_agent.core.conversation.delegation import (child, message, observe,
+                                                       receipts, state,
+                                                       wait_graph)
+from solaris_agent.core.tool import evidence
 from solaris_agent.errors import ServiceError
 
 from .fakes import PRINCIPAL, PROVIDER
@@ -66,6 +68,18 @@ def _end(answer):
 def _observe(conversation_id):
     return tool_result(("conversation_observe", json.dumps(
         {"conversationIds": [conversation_id], "wait": True})))
+
+
+# 合法 observe JSON 前加空白,使原文超过 64KiB 内联上限,持久化为 argumentsRef。
+_OVERSIZE = 70051
+
+
+def _oversized_observe(conversation_id):
+    """One legal observe(wait) whose raw text is stored by argumentsRef."""
+    body = json.dumps({"conversationIds": [conversation_id], "wait": True},
+                      separators=(",", ":"))
+    raw = (" " * (_OVERSIZE - len(body))) + body
+    return raw, tool_result(("conversation_observe", raw))
 
 
 class _Script:
@@ -152,6 +166,17 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
             if conversation_id in str(call.get("rawArguments", "")):
                 return call
         return None
+
+    def _observe_of(self, session, key):
+        """The observe call on one child, including a referenced argument string."""
+        carrier = next((item for item in session._children.values()
+                        if item.conversation.get("delegationKey") == key), None)
+        if carrier is None:
+            return None
+        found = [call for call in self._records(session, "call:").values()
+                 if call.get("name") == "conversation_observe"
+                 and call.get("turnId") == carrier.turn_id]
+        return found[-1] if found else None
 
     def _receipts_for(self, session, call_ref):
         """Committed tool messages paired with one call, in log order."""
@@ -556,6 +581,173 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
                        if call.get("name") == "conversation_observe"
                        and call.get("status") == "running"]
             self.assertEqual(len(running), 1)
+        finally:
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
+
+    async def _admit_oversized_wait(self, authorize=None):
+        """A has admitted an oversized wait on B; B has not answered yet."""
+        hold_b = asyncio.Event()
+        hold_after = asyncio.Event()
+        hold_main = asyncio.Event()
+        ids = {}
+        originals = {}
+
+        def create_a(request):
+            return tool_result(("conversation_create", json.dumps({
+                "key": "a", "target": "probe",
+                "material": "role=a " + _created_ids(request)[-1]})))
+
+        parent = Lane([
+            create_call("b", material="role=b"),
+            create_a,
+            (hold_main, text_result("done"))])
+
+        def children(request):
+            blob = _blob(request)
+            answered = _answered(request)
+            if "role=b" in blob:
+                if not answered:
+                    def build():
+                        raw, result = _oversized_observe(ids["a"])
+                        originals["b"] = raw
+                        return result
+                    return _later(hold_b, build)
+                return _later(hold_after, lambda: _end("b"))
+            match = _ROLE_A_ONE.search(blob)
+            self.assertIsNotNone(match)
+            if answered:
+                return _later(hold_after, lambda: _end("a"))
+            raw, result = _oversized_observe(match.group(1))
+            originals["a"] = raw
+            return _now(result)
+
+        session = self._create(RouterProtocol(
+            {PARENT_MARKER: parent, CHILD_MARKER: _Script(children)}),
+            authorize=authorize)
+        submission = await session.submit(request_id="r1", content="go")
+        await self._until(lambda: (
+            (call := self._observe_of(session, "a")) is not None
+            and call["status"] == "running"))
+        ids["a"] = self._child(session, "a").conversation["conversationId"]
+        ids["b"] = self._child(session, "b").conversation["conversationId"]
+        return (session, submission, hold_b, hold_after, hold_main, ids,
+                originals)
+
+    def _argument_kind(self, item, originals):
+        """A short label so a 70KB mismatch does not flood the assertion."""
+        if item == originals.get("a"):
+            return "original-a"
+        if item == originals.get("b"):
+            return "original-b"
+        if isinstance(item, str) and item.startswith('{"argumentsRef":'):
+            return "marker:" + str(len(item))
+        if isinstance(item, str):
+            return "other:" + str(len(item))
+        return "other:" + type(item).__name__
+
+    async def test_referenced_arguments_keep_the_cycle_edge(self):
+        """An argumentsRef marker still draws the wait, so the cycle is seen."""
+        session, submission, hold_b, hold_after, hold_main, ids, originals = \
+            await self._admit_oversized_wait()
+        try:
+            admitted = self._observe_of(session, "a")
+            self.assertEqual(len(originals["a"]), _OVERSIZE)
+            self.assertIn("argumentsRef", admitted["rawArguments"])
+            self.assertNotEqual(admitted["rawArguments"], originals["a"])
+            self.assertEqual(self._named_graph(session), {"A": ["B"]})
+            hold_b.set()
+            await self._until(lambda: (
+                (call := self._observe_of(session, "b")) is not None
+                and call["status"] == "failed"))
+            blocked = self._observe_of(session, "b")
+            self.assertEqual(blocked["error"]["code"], "wait-deadlock")
+            self.assertEqual(self._named_graph(session), {"A": ["B"]})
+            self.assertEqual(self._observe_of(session, "a")["status"],
+                             "running")
+        finally:
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
+
+    async def test_referenced_arguments_recheck_sees_the_original(self):
+        """Settling a referenced wait re-authorizes the original argument text."""
+        rechecks = []
+        phase = {"on": False}
+        seen = {}
+
+        def authorize(access):
+            tool = access.get("tool") or {}
+            if (phase["on"] and access.get("action") == "execute"
+                    and tool.get("name") == "conversation_observe"):
+                arguments = tool.get("arguments")
+                rechecks.append(arguments)
+                if arguments == seen.get("original"):
+                    return False
+            return True
+
+        session, submission, hold_b, hold_after, hold_main, ids, originals = \
+            await self._admit_oversized_wait(authorize)
+        seen["original"] = originals["a"]
+        try:
+            waiting = self._child(session, "a")
+            admitted = self._observe_of(session, "a")
+            self.assertIn("argumentsRef", admitted["rawArguments"])
+            phase["on"] = True
+            allowed = observe._execute_allowed(session, waiting, admitted)
+            kinds = [self._argument_kind(item, originals) for item in rechecks]
+            self.assertIn("original-a", kinds, kinds)
+            self.assertFalse(allowed)
+            self.assertEqual(len(rechecks[0]), _OVERSIZE)
+            rechecks.clear()
+            self._commit_hidden(session, waiting)
+            hold_b.set()
+            await self._until(lambda: (
+                (call := self._observe_of(session, "b")) is not None
+                and call["status"] in ("failed", "running")))
+            kinds = [self._argument_kind(item, originals) for item in rechecks]
+            self.assertIn("original-a", kinds, kinds)
+            self.assertNotIn("marker", ",".join(kinds))
+            matched = [item for item in rechecks if item == originals["a"]]
+            self.assertEqual(len(matched[0]), _OVERSIZE)
+            blocked = self._observe_of(session, "b")
+            self.assertEqual(blocked["status"], "failed")
+            self.assertEqual(blocked["error"]["code"], "wait-deadlock")
+            self.assertEqual(self._observe_of(session, "a")["status"],
+                             "running")
+            self.assertEqual(self._named_graph(session), {"A": ["B"]})
+        finally:
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
+
+    async def test_missing_arguments_artifact_is_corrupt(self):
+        """A missing arguments artifact fails closed; the marker is not used."""
+        seen = []
+
+        def authorize(access):
+            tool = access.get("tool") or {}
+            if access.get("action") == "execute":
+                seen.append(tool.get("arguments"))
+            return True
+
+        session, submission, hold_b, hold_after, hold_main, ids, originals = \
+            await self._admit_oversized_wait(authorize)
+        try:
+            call = self._observe_of(session, "a")
+            marker = json.loads(call["rawArguments"])
+            path = evidence.artifacts_dir(session) / (
+                marker["argumentsRef"] + ".json")
+            self.assertTrue(path.is_file())
+            path.unlink()
+            seen.clear()
+            with self.assertRaises(ServiceError) as raised:
+                wait_graph._edges(session)
+            self.assertEqual(raised.exception.code, "corrupt-session")
+            with self.assertRaises(ServiceError) as raised:
+                observe._execute_allowed(
+                    session, self._child(session, "a"), call)
+            self.assertEqual(raised.exception.code, "corrupt-session")
+            self.assertEqual(seen, [])
+            self.assertNotEqual(call["rawArguments"], originals["a"])
         finally:
             await self._finish(session, submission, hold_b, hold_after,
                                hold_main)

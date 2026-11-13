@@ -5,6 +5,7 @@ import json
 
 from ....errors import ServiceError
 from ....util.time import seconds_until
+from ...tool import evidence
 from . import message, state
 
 
@@ -108,7 +109,8 @@ def _wait_edges(session, edges, entry) -> None:
 def _wait_targets(session, entry, call) -> list:
     """Resolved targets of one admitted wait, including finished ones."""
     try:
-        args = json.loads(call["rawArguments"])
+        args = json.loads(evidence.original_arguments(
+            evidence.artifacts_dir(session), call["rawArguments"]))
     except ValueError:
         raise ServiceError("corrupt-session", 503) from None
     ids = args.get("conversationIds")

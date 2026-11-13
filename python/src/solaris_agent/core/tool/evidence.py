@@ -77,17 +77,57 @@ def owned_refs(record) -> set:
 
 def _marker_ref(value, keys) -> set:
     """The content address of one persisted marker, when it is that exact shape."""
+    parsed = _marker(value, keys)
+    if parsed is None:
+        return set()
+    ref = parsed.get(keys[0])
+    return {ref} if isinstance(ref, str) else set()
+
+
+def _marker(value, keys):
+    """The parsed marker object when `value` has exactly those keys."""
     if isinstance(value, str):
         try:
             parsed = json.loads(value)
         except ValueError:
-            return set()
+            return None
     else:
         parsed = value
     if not isinstance(parsed, dict) or set(parsed) != set(keys):
-        return set()
-    ref = parsed.get(keys[0])
-    return {ref} if isinstance(ref, str) else set()
+        return None
+    return parsed
+
+
+def original_arguments(directory, raw):
+    """The model argument string a persisted `rawArguments` value still names.
+
+    Inline text is returned unchanged. The exact ``{"argumentsRef", "bytes"}``
+    marker is the content-addressed copy of that string; it is read back and
+    decoded. Ordinary arguments that merely contain an `argumentsRef` key are
+    not markers. A marker whose artifact is missing, mismatched, or not the
+    original string is a corrupt session — the marker text is never a
+    substitute for the arguments it replaced.
+    """
+    parsed = _marker(raw, ("argumentsRef", "bytes"))
+    if parsed is None or not isinstance(raw, str):
+        return raw
+    ref = parsed.get("argumentsRef")
+    size = parsed.get("bytes")
+    if not isinstance(ref, str) or type(size) is not int or size < 0:
+        return raw
+    try:
+        data = read(directory, ref)
+    except ServiceError as error:
+        raise ServiceError("corrupt-session", 503) from error
+    if len(data) != size:
+        raise ServiceError("corrupt-session", 503)
+    try:
+        value = json.loads(data)
+    except (ValueError, UnicodeError):
+        raise ServiceError("corrupt-session", 503) from None
+    if not isinstance(value, str):
+        raise ServiceError("corrupt-session", 503)
+    return value
 
 
 def shape(value, directory) -> dict:

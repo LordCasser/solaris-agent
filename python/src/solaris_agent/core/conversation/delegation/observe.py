@@ -4,7 +4,7 @@ import asyncio
 
 from ....errors import ServiceError
 from ....util.time import expired
-from ...tool import arguments, dispatch, receipt
+from ...tool import arguments, dispatch, evidence, receipt
 from . import message, receipts, state, wait_graph
 from .specs import OBSERVE_SPEC
 
@@ -176,12 +176,16 @@ def _execute_allowed(session, actor, call) -> bool:
     """Whether this observe's current execute decision is an explicit allow.
 
     The tool name and raw arguments come from the running call record, the
-    same subject the original dispatch authorized. The actor is that wait's
-    conversation, not the admission that is trying to settle it.
+    same subject the original dispatch authorized. A persisted argumentsRef
+    marker is read back first; the marker text itself is not an argument
+    string. The actor is that wait's conversation, not the admission that
+    is trying to settle it.
     """
     try:
         dispatch.authorize(actor, "execute", {
-            "name": call["name"], "arguments": call["rawArguments"]}, [])
+            "name": call["name"],
+            "arguments": evidence.original_arguments(
+                evidence.artifacts_dir(session), call["rawArguments"])}, [])
     except ServiceError as error:
         if error.code in ("forbidden", "authorization-unavailable"):
             return False
