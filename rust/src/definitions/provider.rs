@@ -104,7 +104,7 @@ fn validate_models(models: &Value) -> Result<()> {
         positive(&entry["maxOutputTokens"], "invalid-model")?;
         if let Some(limit) = entry.get("streamByteLimit") {
             positive(limit, "invalid-model")?;
-            if safe_integer(limit).is_none_or(|value| value > MAX_STREAM_BYTES) {
+            if config_integer(limit).is_none_or(|value| value > MAX_STREAM_BYTES) {
                 return Err(Error::new("invalid-model", 400));
             }
         }
@@ -201,13 +201,23 @@ fn invalid_url() -> Error {
 }
 
 fn positive(value: &Value, code: &str) -> Result<()> {
-    match safe_integer(value).filter(|number| *number >= 1) {
+    match config_integer(value).filter(|number| *number >= 1) {
         Some(_) => Ok(()),
         None => Err(Error::new(code, 400)),
     }
 }
 
-/// 把 JSON 数值读成安全非负整数,用于限额与 usage。
+/// 声明期 JSON 整数:只接受 `as_u64` 语义的非负安全整数。
+///
+/// `8192.0` 与 `8192e0` 是浮点,不是整数。usage 回包不走这里——合同把
+/// `1`、`1.0` 与 `1e0` 视为同一个整数,仍由 [`safe_integer`] 解读。
+fn config_integer(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|number| *number <= SAFE_INTEGER)
+}
+
+/// 把 JSON 数值读成安全非负整数,供 usage 回包使用。
+///
+/// 小数部分为 0 的有限浮点与整数等价。声明期限额见 [`config_integer`]。
 pub(crate) fn safe_integer(value: &Value) -> Option<u64> {
     value
         .as_u64()
@@ -238,4 +248,81 @@ fn has_only(value: &Value, allowed: &[&str]) -> bool {
         None => return false,
     };
     keys.keys().all(|key| allowed.contains(&key.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SAFE_INTEGER, config_integer, safe_integer, validate_provider};
+
+    fn provider(field: &str, value: serde_json::Value) -> serde_json::Value {
+        let mut model = serde_json::json!({
+            "id": "text",
+            "contextTokens": 8192,
+            "maxOutputTokens": 512,
+        });
+        model[field] = value;
+        serde_json::json!({
+            "id": "prov",
+            "type": "chat-completions",
+            "baseUrl": "https://example.test/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "key"},
+            "models": [model],
+        })
+    }
+
+    fn rejected(field: &str, raw: &str) -> String {
+        let value = serde_json::from_str(raw).unwrap();
+        validate_provider(&provider(field, value)).unwrap_err().code
+    }
+
+    #[test]
+    fn model_integer_fields_reject_json_floats() {
+        assert_eq!(rejected("maxOutputTokens", "8192.0"), "invalid-model");
+        assert_eq!(rejected("contextTokens", "8192.0"), "invalid-model");
+        assert_eq!(rejected("streamByteLimit", "1024.0"), "invalid-model");
+        assert_eq!(rejected("maxOutputTokens", "8192e0"), "invalid-model");
+    }
+
+    #[test]
+    fn model_integer_fields_accept_safe_json_integers_and_reject_unsafe() {
+        let safe = SAFE_INTEGER.to_string();
+        for raw in ["1", "8192", safe.as_str()] {
+            let value = serde_json::from_str(raw).unwrap();
+            let declared = validate_provider(&provider("maxOutputTokens", value)).unwrap();
+            assert_eq!(
+                declared["models"][0]["maxOutputTokens"],
+                serde_json::from_str::<serde_json::Value>(raw).unwrap()
+            );
+        }
+        assert_eq!(
+            rejected("maxOutputTokens", &(SAFE_INTEGER + 1).to_string()),
+            "invalid-model"
+        );
+        assert_eq!(rejected("maxOutputTokens", "0"), "invalid-model");
+        assert_eq!(rejected("maxOutputTokens", "true"), "invalid-model");
+        assert_eq!(rejected("maxOutputTokens", "1.5"), "invalid-model");
+    }
+
+    #[test]
+    fn declaration_integer_includes_both_ends_and_usage_keeps_whole_floats() {
+        let whole = serde_json::json!(8192.0);
+        let exponent = serde_json::from_str("1e0").unwrap();
+        assert_eq!(config_integer(&serde_json::json!(0)), Some(0));
+        assert_eq!(
+            config_integer(&serde_json::json!(SAFE_INTEGER)),
+            Some(SAFE_INTEGER)
+        );
+        assert_eq!(config_integer(&whole), None);
+        assert_eq!(config_integer(&serde_json::json!(SAFE_INTEGER + 1)), None);
+
+        assert_eq!(safe_integer(&serde_json::json!(0)), Some(0));
+        assert_eq!(safe_integer(&whole), Some(8192));
+        assert_eq!(
+            safe_integer(&serde_json::json!(SAFE_INTEGER)),
+            Some(SAFE_INTEGER)
+        );
+        assert_eq!(safe_integer(&exponent), Some(1));
+        assert_eq!(safe_integer(&serde_json::json!(1.5)), None);
+        assert_eq!(safe_integer(&serde_json::json!(SAFE_INTEGER + 1)), None);
+    }
 }
