@@ -183,7 +183,7 @@ impl SessionState {
                         && attempt.value["status"] == "pending"
                 });
         if !pending {
-            return Err(crate::errors::Error::new("invalid-workflow-call", 409));
+            return Err(crate::errors::Error::new("invalid-workflow-call", 400));
         }
         let session = self.session.clone();
         let bound = reference.to_owned();

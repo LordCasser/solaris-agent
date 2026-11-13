@@ -825,7 +825,7 @@ fn commit_completed(
             return Ok(());
         }
         if state.turns.get(turn) != Some(&previous) {
-            return Err(Error::new("invalid-workflow-call", 409));
+            return Err(Error::new("invalid-workflow-call", 400));
         }
         let mut batch = changes.to_vec();
         push_messages(&mut batch, &mut conversation, messages.to_vec(), turn);

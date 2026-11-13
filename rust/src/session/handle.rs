@@ -1409,7 +1409,7 @@ impl Session {
                 .checkpoint
                 .as_ref()
                 .and_then(|workflow| checkpoint::entry(workflow, key))
-                .ok_or_else(|| Error::new("invalid-workflow-call", 409))?;
+                .ok_or_else(|| Error::new("invalid-workflow-call", 400))?;
             entry["conversationKey"]
                 .as_str()
                 .ok_or_else(|| Error::new("corrupt-session", 503))?
@@ -1420,7 +1420,7 @@ impl Session {
 
     /// 当前输入树或 continuation 固定祖先前缀中的原调用；定位不触发授权。
     pub(crate) fn workflow_call(&self, record: &Value, call_ref: &str) -> Result<Value> {
-        let invalid = || Error::new("invalid-workflow-call", 409);
+        let invalid = || Error::new("invalid-workflow-call", 400);
         let request_id = record["requestId"].as_str().ok_or_else(invalid)?;
         if let Some(call) = self.call(call_ref) {
             if call["requestId"] == request_id
@@ -1482,7 +1482,7 @@ impl Session {
     /// 按名字解析一个 workflow 命名配置;未声明的名字是无效调用。
     pub(crate) fn workflow_configuration(&self, name: &str) -> Result<ResolvedConfiguration> {
         self.resolved_configuration(name)
-            .ok_or_else(|| Error::new("invalid-workflow-call", 409))
+            .ok_or_else(|| Error::new("invalid-workflow-call", 400))
     }
 
     /// 按名字复制一份 workflow 命名配置的绑定。
@@ -1576,7 +1576,7 @@ impl Session {
             .last()
             .map(|(seq, _)| *seq);
         if current != Some(version) {
-            return Err(Error::new("invalid-workflow-call", 409));
+            return Err(Error::new("invalid-workflow-call", 400));
         }
         let changes = [change(checkpoint::WORKFLOW_KEY.to_owned(), prospective)];
         state.append_with_point(&changes, Some("workflow-checkpoint"))?;
@@ -1601,7 +1601,7 @@ impl Session {
     ) -> Result<()> {
         crate::core::execution::qualification::qualified(self, Some(qualification), |state| {
             if state.settled_for(request_id) {
-                return Err(Error::new("invalid-workflow-call", 409));
+                return Err(Error::new("invalid-workflow-call", 400));
             }
             let workflow = state
                 .checkpoint
@@ -1619,7 +1619,7 @@ impl Session {
                     selected.request_reference == reference && selected.number == number
                 })
                 .filter(|selected| selected.value["status"] == "pending")
-                .ok_or_else(|| Error::new("invalid-workflow-call", 409))?;
+                .ok_or_else(|| Error::new("invalid-workflow-call", 400))?;
             let original_id = original.id.to_owned();
             let changes = state.append_attempt_result(
                 request_id,

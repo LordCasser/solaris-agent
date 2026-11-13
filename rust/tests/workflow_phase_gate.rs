@@ -312,6 +312,52 @@ async fn loop_rejects_until_all_investigations_return() {
     pending_gate(true).await;
 }
 
+/// 宿主在 workflow 上下文里、调查仍在途时调用 `save`，公开错误是
+/// `invalid-workflow-call` / 400。code、details 保持原样，只核对 status。
+#[tokio::test]
+async fn save_while_an_investigation_is_in_flight_is_status_400() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let directory = tempfile::tempdir().unwrap();
+    let protocol = Arc::new(Held::default());
+    let captured = Arc::new(Mutex::new(None::<Error>));
+    let advance: Advance = {
+        let protocol = Arc::clone(&protocol);
+        let captured = Arc::clone(&captured);
+        Arc::new(move |_workflow, context| {
+            let protocol = Arc::clone(&protocol);
+            let captured = Arc::clone(&captured);
+            Box::pin(async move {
+                let pending = {
+                    let context = context.clone();
+                    tokio::spawn(async move { context.investigate("a", "probe", Some("a")).await })
+                };
+                protocol.started("a").await;
+                *captured.lock().unwrap() =
+                    Some(context.save(json!({"premature": true})).unwrap_err());
+                protocol.release("a");
+                pending.await.unwrap()?;
+                context.finish(json!({"done": true}))
+            })
+        })
+    };
+    let owner = server(
+        directory.path(),
+        channel(advance, false, None),
+        protocol,
+        Arc::new(|_| Decision::Allow),
+    );
+    let session = open(&owner).await;
+    let result = settled(&session.submit("r1", "question").unwrap()).await;
+    assert_eq!(result["status"], "completed", "{result}");
+    let error = captured.lock().unwrap().take().unwrap();
+    assert_eq!(error.code, "invalid-workflow-call");
+    assert!(error.details.is_none());
+    assert_eq!(error.status, 400);
+    owner.close().await;
+}
+
 #[derive(Default)]
 struct Reentry {
     armed: AtomicUsize,

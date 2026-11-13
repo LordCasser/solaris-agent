@@ -290,3 +290,214 @@ fn is_initial_branch(state: &SessionState, branch_id: &str) -> Result<bool> {
 fn corrupt() -> Error {
     Error::new("corrupt-session", 503)
 }
+
+#[cfg(test)]
+mod workflow_call_status {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+
+    use super::Session;
+    use crate::definitions::{
+        Advance, LoopChannel, WorkflowChannel, WorkflowConfiguration, define_loop_channel,
+        define_workflow_channel,
+    };
+    use crate::errors::Error;
+    use crate::llm::{ModelStream, Protocol};
+    use crate::server::{AgentServer, ServerOptions};
+    use crate::session::Decision;
+
+    const ID: &str = "00000000-0000-4000-8000-0000000000a1";
+
+    struct Hold {
+        started: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl Protocol for Hold {
+        async fn stream(&self, _request: Value) -> Result<ModelStream, Error> {
+            self.started.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            let result = json!({"type": "result", "text": "", "stop": "tools", "toolCalls": [
+                {"id": "end", "name": "end", "arguments": "{\"answer\":\"a\"}"}
+            ]});
+            Ok(Box::pin(futures_util::stream::once(
+                async move { Ok(result) },
+            )))
+        }
+    }
+
+    fn provider() -> Value {
+        json!({
+            "id": "prov",
+            "type": "chat-completions",
+            "baseUrl": "https://example.invalid/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "key"},
+            "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 512}]
+        })
+    }
+
+    fn server(
+        path: &std::path::Path,
+        channel: impl Into<crate::definitions::Channel>,
+        protocol: Option<Arc<Hold>>,
+    ) -> AgentServer {
+        AgentServer::create(ServerOptions {
+            data_dir: path.into(),
+            channels: vec![channel.into()],
+            providers: vec![provider()],
+            mcp_sources: Vec::new(),
+            registered_tools: Vec::new(),
+            authorize: Arc::new(|_| Decision::Allow),
+            resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+            protocol: protocol.map(|protocol| protocol as Arc<dyn Protocol>),
+        })
+        .unwrap()
+    }
+
+    async fn open(owner: &AgentServer, channel: &str) -> Arc<Session> {
+        owner
+            .create_session(
+                channel,
+                ID,
+                json!({"namespace": "test", "id": "owner"}),
+                None,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn context_status() -> u16 {
+        let directory = tempfile::tempdir().unwrap();
+        let protocol = Arc::new(Hold {
+            started: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let captured = Arc::new(Mutex::new(None::<Error>));
+        let advance: Advance = {
+            let protocol = Arc::clone(&protocol);
+            let captured = Arc::clone(&captured);
+            Arc::new(move |_workflow, context| {
+                let protocol = Arc::clone(&protocol);
+                let captured = Arc::clone(&captured);
+                Box::pin(async move {
+                    let pending = {
+                        let context = context.clone();
+                        tokio::spawn(
+                            async move { context.investigate("a", "probe", Some("a")).await },
+                        )
+                    };
+                    protocol.started.acquire().await.unwrap().forget();
+                    *captured.lock().unwrap() =
+                        Some(context.save(json!({"premature": true})).unwrap_err());
+                    protocol.release.add_permits(1);
+                    pending.await.unwrap()?;
+                    context.finish(json!({"done": true}))
+                })
+            })
+        };
+        let channel = define_workflow_channel(WorkflowChannel {
+            configuration_declaration: Default::default(),
+            knowledge: Default::default(),
+            configuration: None,
+            name: "flow".into(),
+            version: "1".into(),
+            configurations: vec![WorkflowConfiguration {
+                name: "probe".into(),
+                model: "prov/text".into(),
+                instructions: "Probe".into(),
+                end: Some(json!({
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}},
+                    "required": ["answer"]
+                })),
+                ..Default::default()
+            }],
+            progress: None,
+            initial: Arc::new(|_| Ok(json!({}))),
+            advance,
+            max_model_calls: None,
+            max_tool_calls: None,
+            max_concurrent_tools: None,
+            read_output: None,
+            delegation: None,
+        })
+        .unwrap();
+        let owner = server(directory.path(), channel, Some(protocol));
+        let session = open(&owner, "flow").await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.submit("r1", "question").unwrap().wait(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "completed", "{result}");
+        let error = captured.lock().unwrap().take().unwrap();
+        assert_eq!(error.code, "invalid-workflow-call");
+        assert!(error.details.is_none());
+        owner.close().await;
+        error.status
+    }
+
+    async fn submit_status() -> u16 {
+        let directory = tempfile::tempdir().unwrap();
+        let session_slot: Arc<Mutex<Option<Arc<Session>>>> = Arc::new(Mutex::new(None));
+        let hooked = Arc::clone(&session_slot);
+        let initial = Arc::new(move |_content: &str| {
+            let session = hooked.lock().unwrap().clone().unwrap();
+            // 公开 API 写不出「未停止、且还没有输入」的调度替换。这里只把
+            // 回调前捕获的快照换成另一份未停止记录，让 submit 走到那个分支。
+            session.lock().schedule = Some(json!({
+                "anchorAt": "2026-01-01T00:00:00.000Z",
+                "intervalMs": 3_600_000,
+                "nextAt": "2026-01-01T01:00:00.000Z",
+                "active": "ghost",
+                "rounds": 1,
+                "first": "ghost"
+            }));
+            Ok(json!({}))
+        });
+        let channel = define_loop_channel(LoopChannel {
+            configuration_declaration: Default::default(),
+            knowledge: Default::default(),
+            configuration: None,
+            name: "tick".into(),
+            version: "1".into(),
+            interval_ms: 3_600_000,
+            configurations: vec![WorkflowConfiguration {
+                name: "probe".into(),
+                model: "prov/text".into(),
+                ..Default::default()
+            }],
+            timeout_ms: None,
+            max_model_calls: None,
+            max_tool_calls: None,
+            max_concurrent_tools: None,
+            progress: None,
+            initial,
+            advance: Arc::new(|_, _| Box::pin(std::future::pending())),
+            read_output: None,
+            delegation: None,
+        })
+        .unwrap();
+        let owner = server(directory.path(), channel, None);
+        let session = open(&owner, "tick").await;
+        *session_slot.lock().unwrap() = Some(Arc::clone(&session));
+        let error = session.submit("r1", "daily").unwrap_err();
+        assert_eq!(error.code, "invalid-workflow-call");
+        assert!(error.details.is_none());
+        assert!(session.find_input("r1").unwrap().is_none());
+        owner.close().await;
+        error.status
+    }
+
+    #[tokio::test]
+    async fn submit_and_workflow_context_share_invalid_workflow_call_status() {
+        let context = context_status().await;
+        let submit = submit_status().await;
+        assert_eq!(context, submit);
+        assert_eq!(context, 400);
+    }
+}

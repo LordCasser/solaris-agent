@@ -583,5 +583,5 @@ fn stable_key(key: &str) -> Result<()> {
 }
 
 pub(crate) fn invalid() -> Error {
-    Error::new("invalid-workflow-call", 409)
+    Error::new("invalid-workflow-call", 400)
 }

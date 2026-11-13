@@ -567,7 +567,7 @@ async fn workflow_points_require_initial_or_explicit_save_after_auxiliary_work_s
         .save(json!({"phase": "investigation-pending"}))
         .unwrap_err();
     assert_eq!(pending_save_error.code, "invalid-workflow-call");
-    assert_eq!(pending_save_error.status, 409);
+    assert_eq!(pending_save_error.status, 400);
     assert_eq!(
         rows(directory.path(), "flow", &id),
         rows_before_pending_save
