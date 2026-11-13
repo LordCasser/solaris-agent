@@ -562,9 +562,13 @@ dist/sdk四个归档的 **105** 个源码文件逐字节匹配最终工作区（
 
 仍缺:配置/技能运行时选择(GET/PUT+skills+受限默认选择,interactive 引用悬空);blocked 检查点显式续行;输入树共享额度;loop 首次接纳前停止+会话级停止回执;中断摘要续做;endpoint/child 压缩的 TS 镜像(Python/Rust 触发已交付);后续轮次停止说明投影;工具声明上限/继承;停止回执 details;loop 有限轮预算;委派族四项(出生授权/材料来源/消息唤醒/ask 扣额)。误报排除 1:S7 原身份恢复累计已满足其自身条款。
 
+> **上段「仍缺」是 2026-11-10 审计当时的快照，已过时。** 该清单即 `close-contract-gaps` 收敛的 17 族 P0；全部已按「Python 先行 → TS/Rust 镜像」逐项交付并归档（2026-11-11）。当前状态见[归档 tasks](../openspec/changes/archive/2026-11-11-close-contract-gaps/tasks.md) 的逐语言状态表与门禁结论；不要据上段判断今天仍有缺口。
+
 ### P1(登记,场景驱动)
 
-answer 自动重试(attempt 序号前向合同已就绪);中断摘要恢复续做;headroom/keepRecent 可配置;全局许可池/跨会话限流;capabilities 声明位补全;后轮停止原因投影;诊断回调/导出。endpoint 超限压缩的触发已在 Python/Rust 交付,TS 镜像仍缺。
+answer 自动重试(attempt 序号前向合同已就绪);headroom/keepRecent 可配置(当前固定 H=0、近期原文至少 B/4);全局许可池/跨会话限流;capabilities 声明位补全;诊断回调/导出。
+
+> **两条已交付、不再属 P1**:「中断摘要恢复续做」已由三语交付(Python D9 后半、TS `session/session.ts`、Rust `compaction::resume_interrupted` + `tests/summary_resume.rs`);「endpoint 超限压缩的 TS 镜像」已随 `close-contract-gaps` 交付(TS `core/execution/compaction.ts` 的 endpoint `context-overflow` 与本地预算共用一次机会)。
 
 ### P2(按需/平台化)
 
