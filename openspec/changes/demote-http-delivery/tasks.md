@@ -549,3 +549,21 @@ grok 给出公开证据:vLLM PR 25054 的具名 `tool_choice` 流式响应最后
 **新增合同条款**:`e72a0d9`「宿主拒绝的参数不改成 SDK 的判定」——SDK 自己的 JSON/schema 失败用 `invalid-arguments`,宿主 `parse` 自己拒绝时**原样透传**其 code 与诊断。
 
 **读回失败的统一处理**:artifact 缺失/摘要不符/声明长度不符/内容不是字符串 → `corrupt-session`(503),**不得**静默退回用标记串继续。
+
+### 剩余两处参数还原(2026-11-13,`fd70bab`)
+
+Rust 的 `resume`(`observe.rs:155`)与 `prepared_of`(`:507`)也已接 `restore_arguments`:
+
+- `resume`:旧串行、`prepared` 不是对象 → 先还原再 `prepare`;已保存的 prepared 对象仍直接用,不读 artifact。
+- `prepared_of`:`?` 放在 `keeps_edge` 匹配之前,`corrupt-session` 上抛;`invalid-arguments` 等原有留边错误仍 `Ok(None)`。`keeps_edge` 仍只有 `authorization-unavailable`/`forbidden`/`conversation-forbidden`/`invalid-arguments`/`observation-too-large`。
+
+红证据:改前 `cold_resume_of_old_oversized_wait_keeps_target_b` 失败——标记被当成省略了 `conversationIds`,父级 observe **立刻 `succeeded`**,回执 items 同时含已失败的 A 和仍 working 的 B。改后 B 被按住时父级保持 `running`,放开后 items 只有 B。
+
+**四套门禁**(Rust 用 `--test-threads=8` 避免 `session_list_inputs` 撞工具超时):
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1609 passed / 1788 subtests / 0 failed** |
+| TypeScript | **2454 passed / 0 failed** |
+| Rust 默认 | **121 目标 / 1416 passed / 0 failed** |
+| Rust `--features mcp` | **121 目标 / 1428 passed / 0 failed** |
