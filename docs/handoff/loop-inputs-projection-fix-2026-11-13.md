@@ -674,3 +674,35 @@ const blocks = external ? readBody(path, value.resultBody) : value.result.blocks
 **候选方向**（届时评估，不预先承诺）：published 历史正文移出冷开必需集，改为读取时按需解析；缺失/损坏在**读取时**报 `corrupt-session` 而非打开时；执行必需的那部分仍同步校验。
 
 **为什么现在不做**：事故是热路径 CPU 楔死，冷开是进程启动的一次性成本；在 22MB 规模尚无证据表明它造成可观察问题。为大而未见的问题先改语义，与「不加投机性扩展」相悖。
+
+## 三语 status 映射取证（2026-11-14）
+
+起因：`demote-http-delivery` 的待办「原生语义断言补位（状态码映射）」。三语处理方式不同——Python 有集中 `ERROR_STATUS`（65 码）+ `status_for`；TS 是 `new ServiceError(code, status = 400)`（652 处抛出，约 295 处只给 code、取缺省 400）；Rust 每处 `Error::new(code, status)` 显式给数字。
+
+**取证结果**：
+
+| 类别 | 个数 |
+| --- | --- |
+| 三语**有效 status 一致** | **52** |
+| 源码 status 不一致 | **7** |
+| Rust 生产代码不构造（TS/Python 一致） | **6** |
+
+**52 个一致的码**只是写法不同（集中表 / 抛出点写数字 / TS 缺省 400），有效值相同——属风格差异。
+
+**7 个真实分歧**：
+
+| code | Python | TypeScript | Rust | 宿主可见 |
+| --- | --- | --- | --- | --- |
+| `invalid-workflow-call` | 400 | 400（缺省） | **409 与 400 并存** | **是**（workflow 上下文 `save`/`finish`） |
+| `delegation-generation-limit` | 409 | **400** | 409 | 否（工具错误，status 被丢弃） |
+| `target-finished` | 409 | **400**（缺省） | 409 | 否 |
+| `wait-deadlock` | 400 | **409** | 400 | 否 |
+| `forbidden` | 403 | 3 处三元缺省 → **400** | 403 | 否 |
+| `authorization-unavailable` | 503 | 5 处缺省 → **400** | 503 | 否 |
+| `invalid-channel` | 400 | 400 | **500**（6 处，按构造不可达） | 否 |
+
+**只有 `invalid-workflow-call` 是宿主可见的契约缺口**：宿主在 workflow 上下文调用时，Rust 得到 409、TS/Python 得到 400。而且 **Rust 自身不一致**——同码在 `session/admission.rs:160` 是 400、其余位置是 409。
+
+**词表差异（另一类）**：`server-closed` 在 TS/Python 存在（503），**Rust 生产代码里没有这个码**——因为 Rust 的 `AgentServer::close(self)` 按值消费服务，关闭后无法再调用，是**类型层面的更强保证**，不是缺口。`invalid-callbacks`/`invalid-instructions`/`invalid-read-output`/`invalid-output` 在 Rust 是类型或只在测试夹具里，同样不是缺口。
+
+**结论**：三语 status **不是**普遍不一致（52/65 一致），而是有 1 个宿主可见缺口 + 5 个当前不外泄的源码级分歧 + 1 个不可达分支。已派修 `invalid-workflow-call`（统一 400）。
