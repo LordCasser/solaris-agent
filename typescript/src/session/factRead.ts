@@ -23,6 +23,8 @@ const count = (value: unknown): value is number => typeof value === 'number' && 
 export const HISTORY_LOCATION_CAPACITY = 256;
 /** Grouped message keys kept per journal. One map is scanned once, not once per conversation. */
 export const HISTORY_INDEX_CAPACITY = 8;
+/** Target prefixes kept per journal. Eviction only recomputes; one authorize still shares. */
+export const ASK_SNAPSHOT_CAPACITY = 8;
 
 type SessionJournal = Session['journal'];
 type RawMessage = { id: string; value: unknown };
@@ -36,6 +38,7 @@ type LocatedConversation = {
   pairs: Map<string, LocatedCall>;
 };
 export type HistoryLocationWork = { entries: number; bytes: number; hits: number; misses: number };
+export type AskSnapshotWork = { maps: number; hits: number; misses: number };
 
 class Lru<K, V> {
   private readonly items = new Map<K, V>();
@@ -63,7 +66,9 @@ const mapTokens = new WeakMap<object, number>();
 let nextMapToken = 1;
 const messageIndexes = new WeakMap<SessionJournal, Lru<string, MessageGroups>>();
 const messageLocations = new WeakMap<SessionJournal, Lru<string, LocatedConversation>>();
+const askSnapshots = new WeakMap<SessionJournal, Lru<string, Map<string, unknown>>>();
 const locationWork = new WeakMap<SessionJournal, HistoryLocationWork>();
+const askWork = new WeakMap<SessionJournal, AskSnapshotWork>();
 
 function emptyWork(): HistoryLocationWork {
   return { entries: 0, bytes: 0, hits: 0, misses: 0 };
@@ -76,6 +81,27 @@ function tally(journal: SessionJournal): HistoryLocationWork {
     locationWork.set(journal, current);
   }
   return current;
+}
+
+function askTally(journal: SessionJournal): AskSnapshotWork {
+  let current = askWork.get(journal);
+  if (current === undefined) {
+    current = { maps: 0, hits: 0, misses: 0 };
+    askWork.set(journal, current);
+  }
+  return current;
+}
+
+/** Filtered ancestor seqs plus the ask upper bound.
+
+    Committed batches are immutable, so this is the version of that prefix.
+    Later appends do not change it. A null seq set is the unfiltered prefix;
+    it is not the same key as an explicit set. Members are sorted so two Set
+    objects of the same commits match. Branch, head and conversation do not. */
+function askSelectionKey(seqs: ReadonlySet<number> | null, untilCommit: number): string {
+  if (seqs === null) return `${untilCommit}*`;
+  const ordered = [...seqs].sort((left, right) => left - right);
+  return `${untilCommit}:${ordered.join(',')}`;
 }
 
 function bucket<K, V>(store: WeakMap<SessionJournal, Lru<K, V>>, journal: SessionJournal, cap: number): Lru<K, V> {
@@ -249,20 +275,43 @@ export function clearHistoryLocations(journal: SessionJournal): void {
   messageIndexes.delete(journal);
 }
 
+/** Copy and clear the ask-snapshot counters. An idle journal reports zeros. */
+export function takeAskSnapshotWork(journal: SessionJournal): AskSnapshotWork {
+  const current = askTally(journal);
+  const snapshot = { ...current };
+  current.maps = 0;
+  current.hits = 0;
+  current.misses = 0;
+  return snapshot;
+}
+
+/** Retained target prefixes. Eviction lowers this. Not a package API. */
+export function askSnapshotRetained(journal: SessionJournal): number {
+  return askSnapshots.get(journal)?.size ?? 0;
+}
+
+/** Drop retained ask prefixes for one journal. The next ask recomputes them. */
+export function clearAskSnapshots(journal: SessionJournal): void {
+  askSnapshots.delete(journal);
+}
+
 /** Parsed values, dependencies and verified message locations are retained. Authorization decisions are not.
 
     Message locations are remembered per journal for one fixed physical capture
-    and history selection. That reuse does not include the grant: every visit
-    still asks the host. A bounded consumer (the input observation) subclasses
-    this reader to charge the temporary copies it retains and to stop the
-    remaining grants of one closure once it has ended; the source, prepared
-    and closure rules stay exactly the accepted ones. */
+    and history selection. Ask target prefixes are remembered per journal for
+    one filtered ancestor set and `historyUntilCommit`. Neither reuse includes
+    the grant: every visit still asks the host. A bounded consumer (the input
+    observation) subclasses this reader to charge the temporary copies it
+    retains and to stop the remaining grants of one closure once it has ended;
+    the source, prepared and closure rules stay exactly the accepted ones. */
 export class FactRead {
   private readonly prepared = new Map<string, unknown>();
   private readonly dependencies = new Map<string, readonly FactProducer[]>();
   private readonly artifacts = new Map<string, Buffer>();
   /** Artifact values already decoded for this reader, by reference and size. */
   private readonly decoded = new Map<string, unknown>();
+  /** Target maps this authorize already built. Released when the batch ends. */
+  private askHold: Map<string, Map<string, unknown>> | null = null;
   constructor(private readonly session: Session, private readonly physical: ReadonlyMap<string, unknown>) {}
 
   checkOpenOwner(): void {
@@ -274,8 +323,14 @@ export class FactRead {
   }
 
   authorize(producers: readonly FactProducer[]): void {
-    const done = new Set<string>();
-    for (const producer of producers) this.visit(producer, new Set(), done);
+    const opened = this.askHold === null;
+    if (opened) this.askHold = new Map();
+    try {
+      const done = new Set<string>();
+      for (const producer of producers) this.visit(producer, new Set(), done);
+    } finally {
+      if (opened) this.askHold = null;
+    }
   }
 
   private visit(producer: FactProducer, visiting: Set<string>, done: Set<string>): void {
@@ -536,10 +591,40 @@ export class FactRead {
     const untilCommit = request.historyUntilCommit;
     if (!count(untilCommit) || untilCommit < 1 || untilCommit > snapshot.untilCommit || typeof prepared.conversationId !== 'string') throw corrupt();
     const seqs = snapshot.seqs === null ? null : new Set([...snapshot.seqs].filter(seq => seq <= untilCommit));
-    const original: HistorySnapshot = { ...snapshot, untilCommit, seqs,
-      records: this.session.journal.snapshot({ ...(seqs === null ? {} : { seqs }), untilSeq: untilCommit }) };
+    const original: HistorySnapshot = { ...snapshot, untilCommit, seqs, records: this.targetHistory(seqs, untilCommit) };
     const target = sourceMessages(original.records, this.historyMessages(original, prepared.conversationId), frozen.slice(0, -2), prepared.conversationId);
     checkPairing(target);
     return this.receiptProducers(original, target, prepared.conversationId);
+  }
+
+  /** One cloned prefix for this journal, seq set and upper bound.
+
+      The hold outlives LRU eviction for the rest of this authorize, so a
+      page that repeats a selection still shares one map after the bounded
+      cache has turned over. A different journal never sees it. The map is
+      read in place; ask does not copy it again. */
+  private targetHistory(seqs: ReadonlySet<number> | null, untilCommit: number): Map<string, unknown> {
+    const journal = this.session.journal;
+    const key = askSelectionKey(seqs, untilCommit);
+    const lru = bucket(askSnapshots, journal, ASK_SNAPSHOT_CAPACITY);
+    const held = this.askHold?.get(key);
+    if (held !== undefined) {
+      askTally(journal).hits += 1;
+      lru.set(key, held);
+      return held;
+    }
+    const hit = lru.get(key);
+    if (hit !== undefined) {
+      askTally(journal).hits += 1;
+      this.askHold?.set(key, hit);
+      return hit;
+    }
+    const records = journal.snapshot({ ...(seqs === null ? {} : { seqs }), untilSeq: untilCommit });
+    const work = askTally(journal);
+    work.maps += 1;
+    work.misses += 1;
+    lru.set(key, records);
+    this.askHold?.set(key, records);
+    return records;
   }
 }
