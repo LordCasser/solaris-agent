@@ -14,8 +14,11 @@ from .history import Snapshot
 
 _TERMINAL = ("completed", "failed", "cancelled", "discarded")
 # Birth seqs already derived for one published upper bound. A cold open is a
-# new journal and misses. Entries are not dropped on append: an old bound
-# still describes that prefix, and a new bound is a new key.
+# new journal and misses. Append does not invalidate a bound: that prefix is
+# still what was published. A live journal keeps only the two most recently
+# used bounds — the page being read, and the cursor from the poll before it —
+# so the entry count does not grow with every upper the session has seen.
+_BIRTH_BOUND_CAPACITY = 2
 _input_births: WeakKeyDictionary = WeakKeyDictionary()
 
 
@@ -204,16 +207,17 @@ def _birth_seqs(journal, physical, until_seq) -> tuple[int, ...]:
 
     The first read at a bound still walks every key of the caller's full
     prefix snapshot — all records, not only inputs — then one scalar lookup
-    per input id. Later reads at that bound, including another input and a
-    later page, reuse the list. This is not a split from the record count:
-    that one walk is O(records at the bound). Each projection still snapshots
-    its own path.
+    per input id. Later reads at a retained bound, including another input
+    and a later page, reuse the list. A bound that has fallen out of the two
+    most recently used is derived again and matches that walk. This is not a
+    split from the record count: that one walk is O(records at the bound).
+    Each projection still snapshots its own path.
     """
     cached = _input_births.get(journal)
-    if cached is not None:
-        found = cached.get(until_seq)
-        if found is not None:
-            return found
+    if cached is not None and until_seq in cached:
+        found = cached.pop(until_seq)
+        cached[until_seq] = found
+        return found
     seqs = []
     for key in physical:
         if not (isinstance(key, str) and key.startswith("input:")):
@@ -231,6 +235,8 @@ def _birth_seqs(journal, physical, until_seq) -> tuple[int, ...]:
         cached = {}
         _input_births[journal] = cached
     cached[until_seq] = found
+    while len(cached) > _BIRTH_BOUND_CAPACITY:
+        del cached[next(iter(cached))]
     return found
 
 

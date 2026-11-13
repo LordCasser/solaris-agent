@@ -8,7 +8,8 @@ from uuid import uuid4
 
 from solaris_agent import (ServiceError, create_agent_server, define_loop_channel,
                            define_workflow_channel)
-from solaris_agent.session.inputs import _birth_seqs, _next_admitted_birth
+from solaris_agent.session.inputs import (
+    _birth_seqs, _input_births, _next_admitted_birth)
 from solaris_agent.storage.journal import Journal
 
 from .fakes import FakeProtocol, PRINCIPAL, PROVIDER
@@ -97,6 +98,60 @@ class BirthIndexTests(unittest.TestCase):
                 self.assertEqual(hot["births"], [])
                 self.assertEqual(hot["versions"], [])
                 self.assertEqual(physical.walks, 1)
+            finally:
+                journal.close()
+
+    def test_a_live_journal_keeps_only_the_two_newest_birth_bounds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            journal = Journal(Path(temp) / "session.jsonl")
+            try:
+                for index in range(4):
+                    journal.append([
+                        {"id": f"input:n{index}", "value": {"index": index}},
+                        {"id": f"note:{index}", "value": {"n": index}},
+                    ])
+                physical = CountingDict(journal.snapshot())
+                journal.trace_reads()
+                read = {}
+                for upper in range(1, 21):
+                    read[upper] = _birth_seqs(journal, physical, upper)
+                cached = _input_births[journal]
+                self.assertLessEqual(
+                    len(cached), 2, f"retained {len(cached)} birth bounds")
+                self.assertEqual(set(cached), {19, 20})
+
+                journal.take_traced_reads()
+                seen = physical.keys_seen
+                walks = physical.walks
+                hit = _birth_seqs(journal, physical, 20)
+                self.assertEqual(hit, read[20])
+                self.assertEqual(physical.keys_seen, seen)
+                self.assertEqual(physical.walks, walks)
+                self.assertEqual(journal.take_traced_reads()["births"], [])
+
+                # The cursor from the previous poll stays hot across one new bound.
+                seen = physical.keys_seen
+                previous = _birth_seqs(journal, physical, 19)
+                self.assertEqual(previous, read[19])
+                self.assertEqual(physical.keys_seen, seen)
+                _birth_seqs(journal, physical, 21)
+                seen = physical.keys_seen
+                self.assertEqual(_birth_seqs(journal, physical, 19), read[19])
+                self.assertEqual(physical.keys_seen, seen)
+
+                before = physical.keys_seen
+                evicted = _birth_seqs(journal, physical, 1)
+                self.assertGreater(physical.keys_seen, before)
+                self.assertEqual(evicted, read[1])
+                self.assertEqual(evicted, (1,))
+                self.assertEqual(read[20], (1, 2, 3, 4))
+
+                _input_births.pop(journal, None)
+                recomputed = _birth_seqs(journal, physical, 20)
+                self.assertEqual(len(hit), len(recomputed))
+                for left, right in zip(hit, recomputed):
+                    self.assertEqual(left, right)
+                self.assertEqual(hit, recomputed)
             finally:
                 journal.close()
 
