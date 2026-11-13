@@ -269,3 +269,5 @@ TS 修好 safe 后项后（`unknown` → `not-executed`），实现者指出：*
 **门禁**:Python **1582** / TypeScript **2433** / Rust 默认 **117 目标 / 1382 passed** / 0 failed。
 
 **仍待裁决**:未轮到的 `unsafe` 后项 Python 读 `not-executed`、TS 读 `unknown`(规范只覆盖了 safe 后项)。
+
+mcp 套件补记:Rust `--features mcp` **117 目标 / 1394 passed / 0 failed**。
