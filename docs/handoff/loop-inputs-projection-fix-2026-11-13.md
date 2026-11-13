@@ -468,3 +468,12 @@ seq 用排序后内容（不用 Set 对象身份）。正在追加的 `journal.r
 | ④ 新提交后的成本 | 5 秒级已降，未关闭 | 无关 append 后复用旧终态的固定捕获，避免整页重新复制历史正文 |
 | ⑤ 大会话支持边界 | 未关闭 | 流式冷重放、有界驻留或可执行的会话容量限制 |
 | ⑥ 生产形状验收 | 补到同量级合成反例，未关闭 | 纳入门禁；补真实 artifact 分页 lineage、持续新上界、旧 cursor、淘汰、存活堆与事件循环延迟 |
+
+### 四套门禁（`7194973`）
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1628 passed / 1795 subtests / 0 failed** |
+| TypeScript | **2486 passed / 0 failed** |
+| Rust 默认 | **121 目标 / 1424 passed / 0 failed** |
+| Rust `--features mcp` | **121 目标 / 1436 passed / 0 failed** |
