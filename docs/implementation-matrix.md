@@ -83,7 +83,7 @@ Python 显式续行及相关63项/2子断言、材料执行隔离及相关50项/
 
 ## SDK P1 整改实现 待验证（2026-11-02）
 
-[repair-sdk-ownership-boundaries](../openspec/changes/repair-sdk-ownership-boundaries/proposal.md) 已写入三语言协议停止事实、rebind 前缀及原输入归属修复，收拢现有配置/记录/history 模块；Python/TS 收窄全局加载锁，Python 另修共享 resume 登记与 MCP 初始化取消。TS/Python 补保留回答的原绑定材料来源，Rust 同类路径经源码核对保持。
+[repair-sdk-ownership-boundaries](../openspec/changes/archive/2026-11-14-repair-sdk-ownership-boundaries/proposal.md) 已写入三语言协议停止事实、rebind 前缀及原输入归属修复，收拢现有配置/记录/history 模块；Python/TS 收窄全局加载锁，Python 另修共享 resume 登记与 MCP 初始化取消。TS/Python 补保留回答的原绑定材料来源，Rust 同类路径经源码核对保持。
 
 用户要求本轮暂不测试。已做源码对抗复核、Python/Rust 语法解析、TS noEmit 类型检查及静态差异检查，未执行测试、探针、共同合同或分发消费，**不登记为已验收、不归档**。既有协议测试有 stop/legacy 的旧行为断言待调整；验证矩阵见 change tasks。Rust BoundTool 跨 timeout/abort 的关闭所有权及其他 P2 仍未修复。
 

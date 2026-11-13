@@ -23,9 +23,9 @@
 
 ## 批次 4:验收与归档
 
-- [ ] 三语言全量绿;分发包外消费验证(包内无 http、examples 可编译运行)
-- [ ] docs(02-api.md、各语言 architecture/development)同步
-- [ ] 归档登记
+- [x] 三语言全量绿;分发包外消费验证(包内无 http、examples 可编译运行) —— 2026-11-14 复验（`HEAD=d61118b` + 打包修复 `8ae9d05`）：三语全量 Python **1632**／TS **2502**／Rust **1430**（mcp **1442**）零失败；三语分发包各在 `/tmp` 隔离目录内**只经包根入口**完成 define → create server → createSession → submit → wait，终态均 `completed`；Python wheel 与 Rust crate 通过「包内无 http」，**TS tarball 起初不通过**（含可直接运行的 `dist/examples/http-server.js`），已由 `files: ["dist/src"]` 修复：**936 文件 / 2,469,753 B → 238 文件 / 482,774 B**，且隔离消费复验仍通过（`dist/src/core/prompts` 围栏资产被实际读到）。三语 examples 均能构建启动，未带 token 返回 `401`/`unauthenticated`。证据见本文件下节「源码外分发包消费复验」。
+- [x] docs(02-api.md、各语言 architecture/development)同步 —— [docs/design/service/02-api.md](../../../docs/design/service/02-api.md) 头部已声明「SDK 本身只交付进程内原生 API；HTTP 路由、认证与部署归使用方」，§2.2/§2.4 明确为**参考交付层**形状；三语 `README.md` 均写明「对外 HTTP 路由、认证、部署归使用方，SDK 只提供进程内 API」。
+- [x] 归档登记 —— 2026-11-14 归档至 `openspec/changes/archive/2026-11-14-demote-http-delivery/`，并更新 `docs/implementation-matrix.md` 与 `scripts/README.md` 的指向。
 
 ## 参考层对齐结果与残余分歧(2026-11-12)
 

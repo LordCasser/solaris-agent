@@ -2,8 +2,9 @@
 
 - [x] TypeScript/Python/Rust 保留明确停止原因；非 length 的旧式 function_call 拒绝；TS generation 同步拒绝 stop 夹带工具调用。
 - [x] 源码复核 core 的拒绝路径不会创建工具派发批次，length 和已生效 stop 的优先级保持。
-- [ ] 调整现有协议测试中固化旧 stop/legacy 行为的断言，并增加真实 wire 零工具派发反例。
-  - 2026-11-13 复核：旧断言只存在于 `archive/typescript_old/test/protocol.test.ts`，当前树无此问题。真实 wire 的「普通停止夹带完整工具调用」反例当时**不存在**，已升为根合同条款（`79c4d04`：`tool-conversations`「只有已确认的工具轮次才构成派发依据」），并由 `fix-stop-tools` 三语实现。`function_call` 增量非 `length` → `invalid-stream`、`length` 丢弃未完成调用两条已实现但无测试，一并补齐。
+- [x] 调整现有协议测试中固化旧 stop/legacy 行为的断言，并增加真实 wire 零工具派发反例。
+  - 2026-11-13 复核：旧断言只存在于 `archive/typescript_old/test/protocol.test.ts`，当前树无此问题。
+  - 2026-11-14 **原表述已被裁决取代**：`fix-stop-tools` 先按「普通停止夹带完整工具调用 → `invalid-stream`、零派发」三语实现（`bb7a1c5`/`dc52eaf`/`f795848`），但独立审查用真实 provider 证据（vLLM PR #25054、`llm_chatgpt` changelog）证明合法工具轮次会以 `finish_reason: stop` + 完整结构化调用到达，硬拒会误伤。合同随即反向修订（`acdf42e`）：**结构完整 → 归一化为工具轮次并派发；结构不完整 → `invalid-stream` 且零派发**。三语已按修订实现（`8960915`/`358cac8`/`0571acd`），并有真实 wire 反例覆盖两种分支。因此本项按**修订后**的合同验收，不再要求「零工具派发」的绝对反例。
 - [ ] 三语言原生与共同协议验收。
   - 2026-11-13：范围即上一条的三语原生红→绿；共同协议 runner 已不可运行（见 `scripts/README.md`），不得以「重跑共同检查」代替。
 
@@ -34,7 +35,9 @@
 - [x] 纯源码推演同 ID 创建/删除/重建、等待者取消、close 与 gate/key/storage 锁顺序，修正 close 持 gate 等待删除任务的死锁风险；TS session close 等待恢复与执行任务全部收尾再报告失败。
 - [x] 原冷加载阻塞探针、创建持久回执、recover 原对象门闩、删除失败/重建/close、重复取消验证。
   - 2026-11-13 复核**该项已过时**：探针针对的 `_storage_gate` / `_finish_io` 与共享 resume 任务表只在 `archive/python_old/`；现行 `recover()` 只遍历已登记 session，不扫描目录。删除失败与同 ID 重建由三语 `session-management` 的 `delete_interrupted_cleanup_does_not_revive`、`delete_quiescent_clears_files_and_does_not_revive` 覆盖；创建回执由 `create_idempotent_returns_first_metadata` 覆盖；Python close 失败隔离由 `test_server_close_finishes_cleanup_after_a_session_failure` 覆盖。不要再按旧探针验收。
-- [ ] 三语言原生、共同合同、实际分发包消费；更新最终验收证据后归档。
+- [x] 三语言原生、共同合同、实际分发包消费；更新最终验收证据后归档。
+  - 2026-11-14 验收证据：三语全量 Python **1632 passed / 1795 subtests**、TS **2502 passed**、Rust **122 目标 / 1430 passed**（`--features mcp` **1442 passed**），全部零失败；共同合同侧以各语言 `openspec/specs/native-runtime` 指向根 spec 的方式保持一致，共同协议 runner 已不可运行（见 `scripts/README.md`），不以重跑共同检查代替；实际分发包消费在源码目录之外验证——三语各自 `npm pack` / wheel / `cargo package` 的产物在 `/tmp` 隔离目录内**只经包根入口**完成 define → create server → createSession → submit → wait，终态均 `completed`（TS tarball 的打包缺陷已由 `demote-http-delivery` 的 `files` 修复一并消除）。
+  - 归档：2026-11-14 → `openspec/changes/archive/2026-11-14-repair-sdk-ownership-boundaries/`。
 
 ## 本轮状态
 
