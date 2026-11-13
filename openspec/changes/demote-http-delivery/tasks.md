@@ -314,3 +314,22 @@ mcp 套件补记:Rust `--features mcp` **117 目标 / 1394 passed / 0 failed**�
 | 后续组只有声明 | 全部 `not-executed` |
 
 **TS 的旧「全 unsafe 批未轮到兄弟读作 unknown」形状本身不正确**,0.1.0 无兼容理由保留。Python/Rust 因未轮到兄弟没有记录,恢复时自然读作 `not-executed`,已符合。
+
+### grok 独立复验(同轮,detached 快照 A/B)
+
+用独立 crate / 独立 test 对 `e943f0f`(旧) 与修复提交(新) 各跑一遍探针:
+
+| 项 | 旧提交 | 新提交 |
+| --- | --- | --- |
+| R1 并发关闭 | 失败:事件只有 `["session"]`,第一次 close 在回调仍挂着时返回 | 通过:三个关闭者都排在 `child-returned` 之后,期间卷锁仍被占 |
+| R1 drop 首个 close 后再 close | 失败:后一次立即返回 | 通过:25ms 内不返回,放开回调后才返回 |
+| R2 恢复 + 已有可读邮件 | 失败:收成 `failed` | 通过:收成 `succeeded`,`reason:"message"`,账上无 `wait-deadlock` |
+| R2 wait-any 目标已终结 | 失败:`deadlockTarget` 仍返回 A | 通过:返回 `null`,提交可完成 |
+| R3 unsafe 在前 + 两个 safe | 失败:safe 后项 `dispatchStarted` 是 `undefined` | 通过:两条 `dispatchStarted:false`、冷开与 `recover()` 后均 `not-executed` |
+| R3 safe 在前 + 两个 unsafe | 失败:未执行的 unsafe 借到 `dispatchStarted:false` | 通过:`7efb03e` 后 unsafe 后项保持未标记 `running` → `unknown` |
+
+拒绝能力未被改没:解除条件不成立的真环,活路径与崩溃前缀恢复都仍是 `wait-deadlock`。
+
+**两路复验的交集与差集**:grok 的 R2 探针用的是**终态解除**(不可撤销),sol 的 R2 反例用的是**可读消息解除**(依赖当前授权、可撤销)——两者互补。grok 判「R2 通过」是在终态解除的范围内成立;sol 的反例仍有效,由 `01a1d322` 修。
+
+**R1 已确认的残余**(两路一致):100ms 窗口一旦被首次 poll 武装,即使之后没有任何 close future 存活,该窗口仍会走完;之后再 close 不会等同步回调。调用方要么把 close future 留到结束,要么在窗口内再 close 一次。
