@@ -371,3 +371,47 @@ seq 用排序后内容（不用 Set 对象身份）。正在追加的 `journal.r
 **grok 同时确认通过**：追加后 live records 每次重扫（`map === journal.records` 不进缓存）；不同 seq / rewind / 授权 / 淘汰都没有过期或串会话；热命中下 `true→false→null→true` 四次都进宿主（`checkOpenOwner` 8 次、`guard` 8 次、`ownKeys` 4 次）；改 principal 在问宿主前就 `forbidden`；键按 Journal 实例隔离；89 项相关回归全过。
 
 **另一处须记录**：缓存里存的是解析后的消息**对象本身**（`parseMessage` 原样返回）。改返回数组里的 `content`，Map 与另一次读取都会变成 `aliased`。`clearHistoryLocations` 没有生产调用，session 关掉也不清；分组索引最多留 8 张 Map 的消息正文，**没有字节上限**。
+
+## 三项后续优化落地（2026-11-13）
+
+### per-root snapshot 合并（`caaf31d`）
+
+**根因**：`inputs.ts` 的 `inputProducers` 对每个 investigation root 调 `captureFactScope`，而 `facts.ts` 的 `origin()` **先 `path()` 建 snapshot、再判归属**——每个历史 root 在 `investigation-forbidden` 之前都付了全快照成本。
+
+**修法**：复用放在 `facts.ts`（`branchId` 与页上界都属于事实路径，continuation/缺输入/损坏判断也在 `origin` 里）。`materializeRequestPath` 按「这个 request、这个上界」建一次；`captureInvestigation` 在这张 records 上做 `selectFactCalls`；`inputs.ts` 的循环只收集根、接住 `investigation-forbidden`。`path`/`captureFactScope` 的单次语义没改，ask 路径没动。
+
+**实测**（26 轮、每轮 `work(7000B)`+`end`、`listInputs({limit:200})`；本机 seq=313 / 2.36MB，审计那次 seq=1351 / 15.25MB）：
+
+| | snapshot Map | 批遍历 | clone | 冷读 median |
+| --- | --- | --- | --- | --- |
+| 改前 | 403 | 83,239 | 98,985 | 364.5ms |
+| 改后 | **52**（26 轮 × 2） | **8,476** | **11,117** | **44.6ms** |
+| 加 1 条无关记录后 | **53** | 8,790 | 11,485 | **43.3ms** |
+
+52 **不随根数涨**——多出的 351 张正是每个历史根各建一次。归属语义不变（`investigation-forbidden` / `corrupt-session` 的抛出时机与以前一致，复用路径与逐根调用的 producers SHA-256 相同）。`npm test` 2483 / 0。
+
+**剩余**：每个输入上界不同，26 张输入捕获 + 26 张事实路径仍各走一次 journal；命中的根仍 `selectFactCalls` 两次（与改前单根相同）。
+
+### ask 目标前缀复用（`1197667`）
+
+**根因**：`FactRead.ask` 对每个 ask 调一次 `journal.snapshot()`。快照内容只由三项决定：Journal 实例、父页 `seqs` 滤到 `<= historyUntilCommit` 后的祖先集合（`seqs === null` 时是不带过滤的前缀）、`request.historyUntilCommit`。`conversationKey` 只用于定位冻结的 ask；`branchId`/`head` 会抄到 `HistorySnapshot` 但不进快照。
+
+**实测**（23 批 / 约 5060 条 / 21.37MB）：
+
+| ask 数 | before Map / 值 JSON / median | after Map / 值 JSON / median |
+| --- | --- | --- |
+| 13 | 13 / 277.8MB / 160.7ms | **1 / 21.37MB / 12.8ms** |
+| 26 | 26 / 555.7MB / 326.4ms | **1 / 21.37MB / 13.6ms** |
+| 52 | 52 / 1111.4MB / 625.6ms | **1 / 21.37MB / 14.1ms** |
+
+授权仍每次执行（52 个 ask 第二轮 `hosts=52`）。容量 8；**同批共享不会被 LRU 转掉**（一次 `authorize` 临时握住本批每个不同选区）。不同上界/不同 seq 集合各建一张，不串。两个 Journal 互不复用。剩余：每 Journal、每不同 `(过滤后 seq 集合, historyUntilCommit)` 仍克隆一次约 21.4MB / 13ms。
+
+### grok 发现的三个「同尺寸原地改写」反例（待处理）
+
+`mapKey` 是 `fixed:${token}:${map.size}`——**同尺寸替换值不换键**。其中**第三条是明确 bug**：分组索引**在校验之前就写入**，所以坏结果被固化：
+
+> 先放 `index:99` 坏消息 → `corrupt-session`；换成合法 `message:1` → **仍 `corrupt-session`**，而现扫已是两条合法消息。
+
+前两条（同尺寸替换值、删一插一）依赖「捕获 Map 不再修改」这一调用约定——`src/session` 内确实无人再 `.set`，但未被测试钉住。
+
+**另一处**：缓存里存的是解析后的消息**对象本身**（`parseMessage` 原样返回）。改返回数组里的 `content`，Map 与另一次读取都会变成 `aliased`。`clearHistoryLocations` 无生产调用，session 关掉也不清；分组索引最多留 8 张 Map 的消息正文，**无字节上限**。
