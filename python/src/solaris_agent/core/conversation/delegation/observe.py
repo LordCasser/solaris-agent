@@ -149,17 +149,43 @@ def _finish_wait(session, entry) -> bool:
 
 
 def _finish_allowed(session, carrier, call) -> bool:
-    """The wait's own stop, deadline, and qualification still allow a receipt."""
+    """Stop, deadline, qualification, and current execute still allow it.
+
+    Execute is the admitted observe, asked again on the conversation that
+    owns the wait. Only an explicit allow settles. Denial or an
+    unconfirmable decision leaves the call running.
+    """
     request_id = call.get("requestId")
     if not isinstance(request_id, str) or session._input_settled(request_id):
         return False
     record = session._inputs.get(request_id) or {}
     if expired(record.get("deadlineAt")):
         return False
+    actor = _execution_carrier(carrier)
     try:
-        dispatch.check_execution(_execution_carrier(carrier))
+        dispatch.check_execution(actor)
     except ServiceError:
         return False
+    except asyncio.CancelledError:
+        _stop_wins(session)
+        return False
+    return _execute_allowed(session, actor, call)
+
+
+def _execute_allowed(session, actor, call) -> bool:
+    """Whether this observe's current execute decision is an explicit allow.
+
+    The tool name and raw arguments come from the running call record, the
+    same subject the original dispatch authorized. The actor is that wait's
+    conversation, not the admission that is trying to settle it.
+    """
+    try:
+        dispatch.authorize(actor, "execute", {
+            "name": call["name"], "arguments": call["rawArguments"]}, [])
+    except ServiceError as error:
+        if error.code in ("forbidden", "authorization-unavailable"):
+            return False
+        raise
     except asyncio.CancelledError:
         _stop_wins(session)
         return False

@@ -18,8 +18,8 @@ from unittest import mock
 from uuid import uuid4
 
 from solaris_agent import create_agent_server, define_interactive_channel
-from solaris_agent.core.conversation.delegation import (child, receipts, state,
-                                                       wait_graph)
+from solaris_agent.core.conversation.delegation import (child, message, receipts,
+                                                       state, wait_graph)
 from solaris_agent.errors import ServiceError
 
 from .fakes import PRINCIPAL, PROVIDER
@@ -152,6 +152,18 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
             if conversation_id in str(call.get("rawArguments", "")):
                 return call
         return None
+
+    def _receipts_for(self, session, call_ref):
+        """Committed tool messages paired with one call, in log order."""
+        path = self.data_dir / "chat" / (session.session_id + ".jsonl")
+        found = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            for change in json.loads(line)["changes"]:
+                value = change.get("value")
+                if (isinstance(value, dict) and value.get("role") == "tool"
+                        and value.get("callRef") == call_ref):
+                    found.append(value)
+        return found
 
     async def _until(self, predicate, timeout=3):
         deadline = asyncio.get_running_loop().time() + timeout
@@ -433,6 +445,94 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await self._finish(session, submission, hold_b, hold_after,
                                hold_main)
+
+    async def _assert_execute_gate(self, decision):
+        """A is ready to return; settling it re-asks that observe's execute."""
+        rechecks = []
+        phase = {"on": False}
+        seen = {}
+
+        def authorize(access):
+            tool = access.get("tool") or {}
+            arguments = tool.get("arguments")
+            target = seen.get("b")
+            if (phase["on"] and isinstance(target, str)
+                    and access.get("action") == "execute"
+                    and tool.get("name") == "conversation_observe"
+                    and target in str(arguments)):
+                rechecks.append({
+                    "action": access.get("action"),
+                    "tool": {"name": tool.get("name"), "arguments": arguments},
+                    "sources": list(access.get("sources") or [])})
+                return decision
+            return True
+
+        session, submission, hold_b, hold_after, hold_main, ids = \
+            await self._admit_sibling_wait(authorize)
+        seen["b"] = ids["b"]
+        try:
+            waiting = self._child(session, "a")
+            sibling = self._child(session, "b")
+            admitted = self._observe_on(session, ids["b"])
+            self.assertEqual(admitted["status"], "running")
+            self.assertEqual(self._named_graph(session), {"A": ["B"]})
+            # A readable message makes the wait ready without finishing B
+            # and without waking A's own driver, so only B's admission can
+            # settle it.
+            self._commit_hidden(session, waiting)
+            self.assertTrue(message.consumable_pending(
+                session, waiting, waiting.turn_id))
+            phase["on"] = True
+            hold_b.set()
+            await self._until(lambda: (
+                (call := self._observe_on(session, ids["a"])) is not None
+                and call["status"] in ("failed", "running")))
+            kept = self._observe_on(session, ids["b"])
+            blocked = self._observe_on(session, ids["a"])
+            self.assertGreaterEqual(
+                len(rechecks), 1,
+                f"kept={kept['status']} blocked={blocked['status']}")
+            expected = {
+                "action": "execute",
+                "tool": {"name": "conversation_observe",
+                         "arguments": admitted["rawArguments"]},
+                "sources": []}
+            self.assertEqual(rechecks, [expected] * len(rechecks))
+            if decision is True:
+                self.assertEqual(kept["status"], "succeeded")
+                self.assertEqual(blocked["status"], "running")
+                self.assertEqual(self._named_graph(session), {"B": ["A"]})
+                receipts_for_a = self._receipts_for(session, kept["callRef"])
+                self.assertEqual(
+                    [item["isError"] for item in receipts_for_a], [False])
+                return
+            self.assertEqual(
+                kept["status"], "running",
+                f"execute rechecks={len(rechecks)} "
+                f"b={blocked['status']}")
+            self.assertEqual(blocked["status"], "failed")
+            self.assertEqual(blocked["error"]["code"], "wait-deadlock")
+            self.assertEqual(blocked["error"]["details"], {
+                "constraint": "wait-cycle",
+                "conversationId": sibling.conversation["conversationId"],
+                "targetConversationId": ids["a"]})
+            self.assertEqual(self._named_graph(session), {"A": ["B"]})
+            self.assertEqual(self._receipts_for(session, kept["callRef"]), [])
+        finally:
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
+
+    async def test_denied_execute_keeps_the_ready_edge(self):
+        """A denied execute leaves the ready wait running inside the cycle."""
+        await self._assert_execute_gate(False)
+
+    async def test_unconfirmed_execute_keeps_the_ready_edge(self):
+        """An unconfirmable execute decision keeps the same edge."""
+        await self._assert_execute_gate(None)
+
+    async def test_allowed_execute_settles_the_ready_wait(self):
+        """An explicit execute allow commits A's receipt and admits B."""
+        await self._assert_execute_gate(True)
 
     async def test_unreleased_sibling_cycle_is_wait_deadlock(self):
         """Neither release holds: B waiting on A is still the same deadlock."""
