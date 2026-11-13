@@ -19,7 +19,19 @@ import { checkMetadataRead, requireMetadataOpen } from './usage.js';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'discarded']);
 const INPUT_PREFIX = 'input:';
-/** How many fixed projections one journal keeps. Eviction only recomputes. */
+/** Page upper bounds that keep their fixed projections.
+
+    Polling used to key one 256-entry LRU by `(requestId, untilSeq)`. Each new
+    commit left the previous bound's history map and its producer map resident.
+    On a 22MB loop page those two copies of every request were about 1GB, and
+    the next read kept another. A bound now owns every request captured at that
+    upper, and only the newest bounds stay: the page being polled, plus the
+    previous one so a cursor issued just before a commit still hits. History
+    and a producer snapshot of the same selection share one map, so a bound
+    keeps a single copy of that page. Evicting a bound drops its maps. A repeat
+    at a retained bound does not rebuild. */
+export const INPUT_PROJECTION_BOUND_CAPACITY = 2;
+/** How many request projections one upper bound keeps. Eviction only recomputes. */
 export const INPUT_PROJECTION_CAPACITY = 256;
 /** How many distinct record selections (untilSeq + seq set) stay memoized. */
 export const INPUT_SNAPSHOT_CAPACITY = 8;
@@ -30,12 +42,14 @@ const corrupt = () => new ServiceError('corrupt-session', 503);
 type CapturedInput = { snapshot: HistorySnapshot; workflow?: unknown; historyHead?: string };
 type Driving = ReturnType<typeof drivingRuntime>;
 
-/** Fixed capture for one `(journal, requestId, untilSeq)`.
+/** Fixed capture for one request at one page upper bound.
 
     The two views are the only runtime split: resting is "this id is not
     driving", driven is "it is". Delivery clones one of them. Grants are not
     stored. `producers` is the material closure when either view has material,
-    and is applied only for the view actually delivered. */
+    and is applied only for the view actually delivered. `history.records` and
+    every producer snapshot of the same selection alias one map owned by the
+    bound; they are not private copies. */
 type StoredProjection = {
   resting: InputView;
   driven: InputView;
@@ -43,6 +57,15 @@ type StoredProjection = {
   canonicalId: string;
   producers: readonly FactProducer[];
   history: HistorySnapshot;
+};
+
+/** One records map kept alive by the projections at a single page upper bound. */
+type HeldSelection = { records: ReadonlyMap<string, unknown>; uses: number };
+
+/** Projections and the selection maps they share, for one page upper bound. */
+type BoundCapture = {
+  projections: Lru<string, StoredProjection>;
+  selections: Map<string, HeldSelection>;
 };
 
 /** First-seen input ids. `births` is non-decreasing; same-batch births tie. */
@@ -59,8 +82,9 @@ type Admission = {
 
 class Lru<K, V> {
   private readonly items = new Map<K, V>();
-  constructor(private readonly cap: number) {}
+  constructor(private readonly cap: number, private readonly onEvict?: (key: K, value: V) => void) {}
   get size(): number { return this.items.size; }
+  values(): IterableIterator<V> { return this.items.values(); }
   get(key: K): V | undefined {
     const value = this.items.get(key);
     if (value === undefined) return undefined;
@@ -69,20 +93,31 @@ class Lru<K, V> {
     return value;
   }
   set(key: K, value: V): void {
-    if (this.items.has(key)) this.items.delete(key);
+    const previous = this.items.get(key);
+    if (previous !== undefined) {
+      this.items.delete(key);
+      if (previous !== value) this.onEvict?.(key, previous);
+    }
     this.items.set(key, value);
     while (this.items.size > this.cap) {
       const oldest = this.items.keys().next().value;
       if (oldest === undefined) break;
+      const evicted = this.items.get(oldest);
       this.items.delete(oldest);
+      if (evicted !== undefined) this.onEvict?.(oldest, evicted);
     }
   }
   deleteFrom(match: (key: K) => boolean): void {
-    for (const key of [...this.items.keys()]) if (match(key)) this.items.delete(key);
+    for (const key of [...this.items.keys()]) {
+      if (!match(key)) continue;
+      const evicted = this.items.get(key);
+      this.items.delete(key);
+      if (evicted !== undefined) this.onEvict?.(key, evicted);
+    }
   }
 }
 
-const projections = new WeakMap<Journal, Lru<string, StoredProjection>>();
+const bounds = new WeakMap<Journal, Lru<number, BoundCapture>>();
 const snapshots = new WeakMap<Journal, Lru<string, ReadonlyMap<string, unknown>>>();
 const timelines = new WeakMap<Journal, Lru<number, TimelineIndex>>();
 const carriers = new WeakMap<Journal, Lru<number, ReadonlyMap<string, unknown>>>();
@@ -105,14 +140,14 @@ function selectionKey(untilSeq: number, seqs: ReadonlySet<number> | null): strin
   return `${untilSeq}:${[...seqs].sort((left, right) => left - right).join(',')}`;
 }
 
-function projectionKey(requestId: string, commitSeq: number): string {
-  return `${commitSeq}\0${requestId}`;
-}
-
 /** Test observation: retained entries, not a package API. Eviction lowers these. */
-export function inputProjectionRetained(journal: Journal): { projections: number; snapshots: number; lists: number } {
+export function inputProjectionRetained(journal: Journal): { projections: number; bounds: number; snapshots: number; lists: number } {
+  const captured = bounds.get(journal);
+  let projections = 0;
+  if (captured !== undefined) for (const bound of captured.values()) projections += bound.projections.size;
   return {
-    projections: projections.get(journal)?.size ?? 0,
+    projections,
+    bounds: captured?.size ?? 0,
     snapshots: snapshots.get(journal)?.size ?? 0,
     lists: admissions.get(journal)?.lists.size ?? 0,
   };
@@ -125,14 +160,65 @@ export function inputIndexScans(journal: Journal): number {
 
 /** Drop fixed input captures so the next read materializes them again. Test observation only. */
 export function clearInputCaptures(journal: Journal): void {
-  projections.delete(journal);
+  bounds.delete(journal);
   snapshots.delete(journal);
   timelines.delete(journal);
   carriers.delete(journal);
 }
 
 export function hasInputProjection(journal: Journal, requestId: string, commitSeq: number): boolean {
-  return projections.get(journal)?.get(projectionKey(requestId, commitSeq)) !== undefined;
+  return bounds.get(journal)?.get(commitSeq)?.projections.get(requestId) !== undefined;
+}
+
+/** Remember one selection map and point this snapshot at it.
+
+    The first holder keeps the map it already built. A later history or
+    producer snapshot of the same `(untilSeq, seq set)` drops its private
+    copy. `uses` falls when the projection that held it is evicted. */
+function holdSelection(bound: BoundCapture, snapshot: HistorySnapshot): HistorySnapshot {
+  const key = selectionKey(snapshot.untilCommit, snapshot.seqs);
+  let held = bound.selections.get(key);
+  if (held === undefined) {
+    held = { records: snapshot.records, uses: 0 };
+    bound.selections.set(key, held);
+  }
+  held.uses += 1;
+  if (held.records === snapshot.records) return snapshot;
+  return {
+    branchId: snapshot.branchId, head: snapshot.head, untilCommit: snapshot.untilCommit,
+    seqs: snapshot.seqs, records: held.records,
+  };
+}
+
+function releaseSelection(selections: Map<string, HeldSelection>, snapshot: HistorySnapshot): void {
+  const key = selectionKey(snapshot.untilCommit, snapshot.seqs);
+  const held = selections.get(key);
+  if (held === undefined) return;
+  held.uses -= 1;
+  if (held.uses <= 0) selections.delete(key);
+}
+
+function releaseProjection(selections: Map<string, HeldSelection>, stored: StoredProjection): void {
+  releaseSelection(selections, stored.history);
+  for (const producer of stored.producers) releaseSelection(selections, producer.snapshot);
+}
+
+function freshBound(): BoundCapture {
+  const selections = new Map<string, HeldSelection>();
+  return {
+    selections,
+    projections: new Lru(INPUT_PROJECTION_CAPACITY, (_requestId, stored) => releaseProjection(selections, stored)),
+  };
+}
+
+/** The bound for this page upper, creating it and evicting the oldest bound if needed. */
+function boundAt(journal: Journal, commitSeq: number): BoundCapture {
+  const cache = bucket(bounds, journal, INPUT_PROJECTION_BOUND_CAPACITY);
+  const found = cache.get(commitSeq);
+  if (found !== undefined) return found;
+  const fresh = freshBound();
+  cache.set(commitSeq, fresh);
+  return fresh;
 }
 
 /** One isolated prefix or branch selection. A hit does not walk batches. */
@@ -330,9 +416,7 @@ export type PreparedInput = {
     only applies this call's driver set. The returned view is a new clone. */
 export function prepareInput(session: Session, physical: ReadonlyMap<string, unknown>, commitSeq: number, requestId: string,
   runtime: Driving, material: FactRead): PreparedInput {
-  const lru = bucket(projections, session.journal, INPUT_PROJECTION_CAPACITY);
-  const key = projectionKey(requestId, commitSeq);
-  const cached = lru.get(key);
+  const cached = bounds.get(session.journal)?.get(commitSeq)?.projections.get(requestId);
   if (cached !== undefined) return deliverProjection(cached, runtime);
   if (!physical.has(`${INPUT_PREFIX}${requestId}`)) return { view: null, producers: [], history: null };
   const captured = capture(session, physical, commitSeq, requestId);
@@ -356,8 +440,14 @@ export function prepareInput(session: Session, physical: ReadonlyMap<string, unk
       return { view: clone(useDriven ? driven : resting), producers: [], history: captured.snapshot };
     }
   }
-  const stored: StoredProjection = { resting, driven, fixed, canonicalId, producers, history: captured.snapshot };
-  lru.set(key, stored);
+  const bound = boundAt(session.journal, commitSeq);
+  const history = holdSelection(bound, captured.snapshot);
+  const shared = producers.map(producer => {
+    const snapshot = holdSelection(bound, producer.snapshot);
+    return snapshot === producer.snapshot ? producer : { ...producer, snapshot };
+  });
+  const stored: StoredProjection = { resting, driven, fixed, canonicalId, producers: shared, history };
+  bound.projections.set(requestId, stored);
   return deliverProjection(stored, runtime);
 }
 

@@ -8,7 +8,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { createAgentServer, defineGenerationChannel, defineInteractiveChannel, ServiceError } from '../src/index.js';
 import type { Authorize, Session } from '../src/session/session.js';
-import { admittedRequestIds, INPUT_LIST_CAPACITY, INPUT_PROJECTION_CAPACITY, INPUT_SNAPSHOT_CAPACITY, inputIndexScans, inputProjectionRetained } from '../src/session/inputs.js';
+import { admittedRequestIds, clearInputCaptures, INPUT_LIST_CAPACITY, INPUT_PROJECTION_BOUND_CAPACITY, INPUT_PROJECTION_CAPACITY, INPUT_SNAPSHOT_CAPACITY, inputIndexScans, inputProjectionRetained } from '../src/session/inputs.js';
 import type { ProviderProtocol } from '../src/llm/types.js';
 import { FakeProtocol, PendingProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
 import type { AgentServer } from '../src/server/agentServer.js';
@@ -172,14 +172,15 @@ test('evicting a bounded cache only recomputes; an old cursor stays on its fixed
   assert.deepEqual(admittedRequestIds(session.journal, firstCutoff), admittedRequestIds(session.journal, firstCutoff));
 
   const saved = session.listInputs({ limit: 1 });
-  for (let index = 0; index < INPUT_PROJECTION_CAPACITY + 5; index += 1) {
+  for (let index = 0; index < INPUT_PROJECTION_BOUND_CAPACITY + 3; index += 1) {
     session.journal.append([{ id: `pad:${index}`, value: { index } }]);
     session.listInputs({ limit: 1 });
     // Each miss clones the prefix synchronously. Yield so concurrent timers still fire.
     await new Promise<void>(resolve => setImmediate(resolve));
   }
   const retained = inputProjectionRetained(session.journal);
-  assert.equal(retained.projections, INPUT_PROJECTION_CAPACITY);
+  assert.equal(retained.bounds, INPUT_PROJECTION_BOUND_CAPACITY);
+  assert.equal(retained.projections, INPUT_PROJECTION_BOUND_CAPACITY);
   assert.ok(retained.snapshots <= INPUT_SNAPSHOT_CAPACITY);
   assert.equal(inputIndexScans(session.journal), 1);
   assert.deepEqual(session.listInputs({ limit: 1 }).items[0].requestId, saved.items[0].requestId);
@@ -235,4 +236,29 @@ test('a cache hit still applies this call\'s authority and driver, and a bad cap
   assert.equal(blocked.untilCommit, working.untilCommit);
   assert.deepEqual([blocked.items[0].requestId, blocked.items[0].status, blocked.items[0].progress.phase], ['live', 'blocked', 'blocked']);
   assert.equal(submission.requestId, 'live');
+});
+
+test('one upper bound keeps a full page hot and drops projections past its own cap', t => {
+  const { session } = workspace(t);
+  grow(session, INPUT_PROJECTION_CAPACITY + 5, 0);
+  const first = session.listInputs({ limit: 200 });
+  const second = session.listInputs({ cursor: first.nextCursor!, limit: 200 });
+  const retained = inputProjectionRetained(session.journal);
+  assert.equal(retained.bounds, 1);
+  assert.equal(retained.projections, INPUT_PROJECTION_CAPACITY);
+  const hot = traceOf(session, () => { session.listInputs({ cursor: first.nextCursor!, limit: 200 }); });
+  assert.equal(hot.batches, 0);
+  assert.equal(hot.clones, 0);
+  assert.deepEqual(hot.versions, []);
+  assert.deepEqual(session.listInputs({ cursor: first.nextCursor!, limit: 200 }).items.map(item => item.requestId), second.items.map(item => item.requestId));
+});
+
+test('clearing the capture and reading again returns the same page bytes', t => {
+  const { session } = workspace(t);
+  grow(session, 4, 2);
+  const page = session.listInputs({ limit: 4 });
+  assert.deepEqual(session.listInputs({ limit: 4 }), page);
+  clearInputCaptures(session.journal);
+  assert.equal(inputProjectionRetained(session.journal).projections, 0);
+  assert.deepEqual(session.listInputs({ limit: 4 }), page);
 });
