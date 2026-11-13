@@ -224,3 +224,27 @@
 4. **新提交后的成本**：新 upper 会让本页全部失配，旧终态项也会重建；无新提交的热读成绩覆盖不到持续写入状态。
 5. **大会话支持边界**：流式冷重放、有界驻留或明确可执行的会话容量限制，至少形成完整方案。
 6. **生产形状验收**：含真实材料与 artifact 分页 lineage 的 1351 批/26 input 样本，覆盖冷读、热读、新 upper、旧 cursor、淘汰与事件循环延迟。
+
+### 正确性评审（grok，2026-11-13）：读路径正确性可签
+
+**能区分修复前后的探针**（关键——同一断言在修复前会失败）：
+
+| 断言 | 修复后 | 修复前 |
+| --- | --- | --- |
+| TS `versions('target')` 再解析 `{"version":1…}` 批行 | **0** | **22** |
+| TS 第二次 `listInputs` 的 `trace.batches` | **0**（clones/versions/births 也 0） | **6** |
+| Python `versions` + `snapshot(until=20)` 的 `json.loads` | **0** | **22** |
+| Rust `versions('target')` 访问的批次数 | **0**（槽 2、克隆 2） | **66** |
+
+**五问结论**：
+1. **T3 缓存键通过**：同 `untilSeq` 上 driver `settling` 真→假→真，交付依次 `working`→`blocked`→`working`，`historyHead`/`commitSeq` 不变，热读 `batches/clones/versions` 全 0；选区 `Set([3,1,2])` 与 `Set([2,3,1])` 命中同一张 Map，`{1,2}` 与 `{1,3}` 不串缓存；256/8/32 淘汰后原 cursor 尾页、`fixedPrefix`、三条选区与 `admittedRequestIds` **与淘汰前逐字节相同**。
+2. **授权通过**：热读 `batches=0` 时宿主回调每次仍发生（`true` 时 `checkMetadataRead` 2 次、`qualifyInputDelivery` 1 次、`FactRead.authorize` 2 次）；`false`→`forbidden` 短路、`null`→`authorization-unavailable`；`'yes'`/`1`/`undefined`/`{allow:true}` 都是 `authorization-unavailable`。**没有记住 grant**。
+3. **复制粒度**：「clones 全 0」指**不再从 journal 克隆**，不是零复制——TS 交付视图本身仍 `JSON.parse`。
+4. **append/repair/faulted 通过**：旧上界看不见新批次；缺换行尾行补换行后序号加一；无换行残尾被截断而非 `corrupt-session`；两换行之间的坏行 `corrupt-session` 且文件字节不变；写失败后已发布事实继续可读。
+5. **三语出生边界语义一致**（r1 `working`/`round-1`、c2 `blocked`/`after-sibling-terminal`、c3 `cancelled`/`born-together`、c4 `blocked`/`correction`）；差异只在「没有下一出生」的表示（TS 用不可截住的上界，Python/Rust 用 `None`），以及成本形态。
+
+**两处实现约定（探针确认存在，但现有调用未踩破）**：
+- `snapshotAt` 命中时返回**同一张 Map**——值在建缓存时已隔离，`src/session` 里无人再 `.set`；但谁就地改这张 Map，后续命中会脏。
+- `timelineAt` 只按 `untilSeq` 缓存，`inputBirths` **没有容量上限**（与架构评审的「出生序缓存无界」是同一项）。
+
+**签核范围**：读路径正确性（固定选区、每次授权、不重解析、损坏边界、三语 `birth < nextBirth <= upper`）。**性能数字与「热读零复制」不能按字面一起签。**
