@@ -351,7 +351,7 @@ test('corrupt selections are not cached, and a paired call is checked against th
   ]);
   const material = new FactRead(session, dense);
   assert.throws(() => material.historyMessages(selection(dense), 'main'), error('corrupt-session'));
-  assert.equal(historyLocationRetained(session.journal).locations, 0);
+  assert.deepEqual(historyLocationRetained(session.journal), { locations: 0, indexes: 0 });
   assert.throws(() => material.historyMessages(selection(dense), 'main'), error('corrupt-session'));
 
   const padded = new Map<string, unknown>([
@@ -413,4 +413,63 @@ test('corrupt selections are not cached, and a paired call is checked against th
   const changed = bodies.get('message:0') as ConversationMessage;
   changed.content = 'rewritten';
   assert.throws(() => nested.historyMessages(selection(bodies), 'main'), error('corrupt-session'));
+});
+
+test('a failed read does not keep the grouping, so repairing the same map succeeds', t => {
+  const { session } = workspace(t);
+  const records = new Map<string, unknown>([
+    ['message:0', message(0, 'user', 'v2-appended')],
+    ['message:1', { index: 99, role: 'user', content: 'broken', createdAt: AT }],
+  ]);
+  const material = new FactRead(session, records);
+  assert.throws(() => material.historyMessages(selection(records), 'main'), error('corrupt-session'));
+  const afterFailure = historyLocationRetained(session.journal);
+  records.set('message:1', message(1, 'user', 'second'));
+  assert.deepEqual(material.historyMessages(selection(records), 'main').map(item => item.content), ['v2-appended', 'second']);
+  assert.deepEqual(afterFailure, { locations: 0, indexes: 0 });
+});
+
+test('a map that stays corrupt is rejected on every read', t => {
+  const { session } = workspace(t);
+  const records = new Map<string, unknown>([
+    ['message:0', message(0, 'user', 'ok')],
+    ['message:1', { index: 99, role: 'user', content: 'broken', createdAt: AT }],
+  ]);
+  const material = new FactRead(session, records);
+  clearHistoryLocations(session.journal);
+  takeHistoryLocationWork(session.journal);
+  assert.throws(() => material.historyMessages(selection(records), 'main'), error('corrupt-session'));
+  const first = takeHistoryLocationWork(session.journal);
+  assert.throws(() => material.historyMessages(selection(records), 'main'), error('corrupt-session'));
+  const second = takeHistoryLocationWork(session.journal);
+  assert.equal(first.entries, records.size);
+  assert.equal(second.entries, records.size);
+  assert.equal(first.misses, 0);
+  assert.equal(second.misses, 0);
+  assert.deepEqual(historyLocationRetained(session.journal), { locations: 0, indexes: 0 });
+});
+
+test('a second conversation reuses the grouping and does not scan the map again', t => {
+  const { session } = workspace(t);
+  const records = new Map<string, unknown>([
+    ['message:0', message(0, 'user', 'main-body')],
+    ['message:other:0', message(0, 'user', 'other-body')],
+    ['pad:0', { n: 1 }],
+  ]);
+  const material = new FactRead(session, records);
+  const snapshot = selection(records);
+  clearHistoryLocations(session.journal);
+  takeHistoryLocationWork(session.journal);
+  assert.deepEqual(material.historyMessages(snapshot, 'main').map(item => item.content), ['main-body']);
+  const cold = takeHistoryLocationWork(session.journal);
+  assert.equal(cold.entries, records.size);
+  assert.equal(cold.misses, 1);
+  assert.equal(historyLocationRetained(session.journal).indexes, 1);
+  assert.deepEqual(material.historyMessages(snapshot, 'other').map(item => item.content), ['other-body']);
+  const reuse = takeHistoryLocationWork(session.journal);
+  assert.equal(reuse.entries, 0);
+  assert.equal(reuse.misses, 1);
+  assert.equal(reuse.hits, 0);
+  assert.equal(historyLocationRetained(session.journal).indexes, 1);
+  assert.equal(historyLocationRetained(session.journal).locations, 2);
 });

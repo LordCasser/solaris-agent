@@ -167,15 +167,29 @@ function groupMessages(journal: SessionJournal, records: ReadonlyMap<string, unk
   return grouped;
 }
 
-function groupsOf(journal: SessionJournal, records: ReadonlyMap<string, unknown>): MessageGroups {
+/** Group one captured map without publishing it.
+
+    The caller stages the result and publishes it only after the selection
+    is accepted. A failed read therefore leaves no index entry, and a later
+    repair of the same map is scanned again. Two lookups of one map in the
+    same read share the staged grouping, so that map is still scanned once.
+    The live journal map has no key and is never staged. */
+function groupsOf(journal: SessionJournal, records: ReadonlyMap<string, unknown>, staged: Map<string, MessageGroups>): MessageGroups {
   const key = mapKey(journal, records);
   if (key === undefined) return groupMessages(journal, records);
-  const lru = bucket(messageIndexes, journal, HISTORY_INDEX_CAPACITY);
-  const hit = lru.get(key);
+  const hit = messageIndexes.get(journal)?.get(key);
   if (hit !== undefined) return hit;
+  const pending = staged.get(key);
+  if (pending !== undefined) return pending;
   const grouped = groupMessages(journal, records);
-  lru.set(key, grouped);
+  staged.set(key, grouped);
   return grouped;
+}
+
+function publishGroups(journal: SessionJournal, staged: Map<string, MessageGroups>): void {
+  if (staged.size === 0) return;
+  const lru = bucket(messageIndexes, journal, HISTORY_INDEX_CAPACITY);
+  for (const [key, grouped] of staged) lru.set(key, grouped);
 }
 
 function materialize(raws: readonly RawMessage[], cid: string): ConversationMessage[] {
@@ -219,7 +233,8 @@ function pairIndex(messages: readonly ConversationMessage[]): Map<string, Locate
 
     The scan of each map is shared by every conversation on that map. The
     verified list is shared by every producer of this conversation. Grants are
-    not stored. A corrupt selection is not stored, so the next read tries again. */
+    not stored. A corrupt selection is not stored, and neither is the grouping
+    of the maps this read grouped, so the next read tries again. */
 function locateConversation(journal: SessionJournal, physical: ReadonlyMap<string, unknown>, snapshot: HistorySnapshot, cid: string): LocatedConversation {
   const physicalKey = mapKey(journal, physical);
   const snapshotKey = mapKey(journal, snapshot.records);
@@ -232,10 +247,11 @@ function locateConversation(journal: SessionJournal, physical: ReadonlyMap<strin
     tally(journal).hits += 1;
     return hit;
   }
-  const physicalMessages = materialize(groupsOf(journal, physical).get(cid) ?? [], cid);
+  const staged = new Map<string, MessageGroups>();
+  const physicalMessages = materialize(groupsOf(journal, physical, staged).get(cid) ?? [], cid);
   if (physicalMessages.length === 0 || physicalMessages.some((message, at) => message.index !== at)) throw corrupt();
   const selected: ConversationMessage[] = [];
-  for (const raw of groupsOf(journal, snapshot.records).get(cid) ?? []) {
+  for (const raw of groupsOf(journal, snapshot.records, staged).get(cid) ?? []) {
     const message = parseMessage(raw.value);
     const prefix = cid === 'main' ? 'message:' : `message:${cid}:`;
     const counterpart = physicalMessages[message.index];
@@ -245,6 +261,7 @@ function locateConversation(journal: SessionJournal, physical: ReadonlyMap<strin
   selected.sort((left, right) => left.index - right.index);
   if (selected[0]?.index !== 0) throw corrupt();
   const located = { messages: selected, pairs: pairIndex(selected) };
+  publishGroups(journal, staged);
   if (key !== undefined && lru !== undefined) lru.set(key, located);
   tally(journal).misses += 1;
   return located;
