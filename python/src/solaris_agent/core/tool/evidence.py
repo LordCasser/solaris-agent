@@ -8,6 +8,7 @@ from pathlib import Path
 from ...errors import ServiceError
 
 INLINE_LIMIT = 8192
+_MAX_SAFE_INTEGER = 2**53 - 1
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -104,7 +105,10 @@ def original_arguments(directory, raw):
     Inline text is returned unchanged. The exact ``{"argumentsRef", "bytes"}``
     marker is the content-addressed copy of that string; it is read back and
     decoded. Ordinary arguments that merely contain an `argumentsRef` key are
-    not markers. A marker whose artifact is missing, mismatched, or not the
+    not markers. Those two keys with a non-string reference, or a `bytes`
+    value that is not a non-negative safe integer, are damaged persisted
+    data: prepare would have rejected them, so the marker text is not a
+    fallback. A marker whose artifact is missing, mismatched, or not the
     original string is a corrupt session — the marker text is never a
     substitute for the arguments it replaced.
     """
@@ -113,8 +117,9 @@ def original_arguments(directory, raw):
         return raw
     ref = parsed.get("argumentsRef")
     size = parsed.get("bytes")
-    if not isinstance(ref, str) or type(size) is not int or size < 0:
-        return raw
+    if (not isinstance(ref, str) or type(size) is not int or size < 0
+            or size > _MAX_SAFE_INTEGER):
+        raise ServiceError("corrupt-session", 503)
     try:
         data = read(directory, ref)
     except ServiceError as error:

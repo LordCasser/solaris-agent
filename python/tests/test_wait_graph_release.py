@@ -9,6 +9,7 @@ graph walk.
 """
 
 import asyncio
+import inspect
 import json
 import re
 import tempfile
@@ -72,6 +73,9 @@ def _observe(conversation_id):
 
 # 合法 observe JSON 前加空白,使原文超过 64KiB 内联上限,持久化为 argumentsRef。
 _OVERSIZE = 70051
+# 两键齐全、字段类型错。这种形状到不了 prepare,只可能是持久化损坏。
+_BAD_MARKER = json.dumps(
+    {"argumentsRef": "ab" * 32, "bytes": "3"}, separators=(",", ":"))
 
 
 def _oversized_observe(conversation_id):
@@ -749,6 +753,83 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(raised.exception.code, "corrupt-session")
             self.assertEqual(seen, [])
             self.assertNotEqual(call["rawArguments"], originals["a"])
+        finally:
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
+
+    async def test_bad_marker_field_fails_admission(self):
+        """A two-key marker with a bad field is corrupt, not every child.
+
+        prepare rejects this shape, so a persisted copy is damaged data.
+        Treating the missing conversationIds as omitted would wait for
+        every direct child.
+        """
+        session, submission, hold_b, hold_after, hold_main, ids = \
+            await self._admit_sibling_wait()
+        try:
+            admitted = self._observe_on(session, ids["b"])
+            live = session._calls[admitted["callRef"]]
+            self.assertEqual(self._named_graph(session), {"A": ["B"]})
+            live["rawArguments"] = _BAD_MARKER
+            from_wait = []
+            real = state.children_of
+
+            def spy(current, turn_id):
+                found = real(current, turn_id)
+                if any(frame.function == "_wait_targets"
+                       for frame in inspect.stack()):
+                    from_wait.append([
+                        item.conversation.get("delegationKey")
+                        for item in found])
+                return found
+
+            with mock.patch.object(state, "children_of", spy):
+                hold_b.set()
+                await self._until(lambda: (
+                    self._child(session, "b").conversation.get("status")
+                    == "failed"
+                    or (call := self._observe_on(session, ids["a"]))
+                    is not None and call.get("status") == "running"))
+            child_b = self._child(session, "b").conversation
+            observed = self._observe_on(session, ids["a"])
+            observed_status = None if observed is None else observed["status"]
+            self.assertEqual(
+                (child_b.get("status"), child_b.get("code"), from_wait),
+                ("failed", "corrupt-session", []))
+            self.assertNotEqual(observed_status, "running", observed_status)
+            self.assertNotEqual(live["rawArguments"], admitted["rawArguments"])
+        finally:
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
+
+    async def test_bad_marker_field_fails_execute_recheck(self):
+        """The same damaged marker is corrupt before execute is re-asked."""
+        seen = []
+        armed = {"on": False}
+
+        def authorize(access):
+            if armed["on"]:
+                seen.append(access.get("action"))
+            return True
+
+        session, submission, hold_b, hold_after, hold_main, ids = \
+            await self._admit_sibling_wait(authorize)
+        try:
+            admitted = self._observe_on(session, ids["b"])
+            live = session._calls[admitted["callRef"]]
+            saved = live["rawArguments"]
+            live["rawArguments"] = _BAD_MARKER
+            armed["on"] = True
+            try:
+                with self.assertRaises(ServiceError) as raised:
+                    observe._execute_allowed(
+                        session, self._child(session, "a"), live)
+                self.assertEqual(raised.exception.code, "corrupt-session")
+                self.assertEqual(raised.exception.status, 503)
+                self.assertEqual(seen, [])
+            finally:
+                live["rawArguments"] = saved
+                armed["on"] = False
         finally:
             await self._finish(session, submission, hold_b, hold_after,
                                hold_main)
