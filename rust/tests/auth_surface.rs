@@ -39,6 +39,8 @@ use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(5);
+/// 只防死锁的入口屏障:信号可以提前到达,时限不证明产品速度。
+const WAIT_ENTRY: Duration = Duration::from_secs(30);
 /// 每个入口可发出的完整动作词汇表(design-f12 D1)。
 const ACTIONS: [&str; 6] = ["create", "submit", "read", "execute", "cancel", "rewind"];
 
@@ -78,9 +80,9 @@ impl Hold {
     }
 
     async fn wait_started(&self) {
-        tokio::time::timeout(WAIT, self.started.acquire())
+        tokio::time::timeout(WAIT_ENTRY, self.started.acquire())
             .await
-            .unwrap()
+            .expect("held work never started")
             .unwrap()
             .forget();
     }
@@ -440,7 +442,7 @@ fn server(
 
 async fn open(owner: &AgentServer, channel: &str, id: &str) -> Arc<Session> {
     tokio::time::timeout(
-        WAIT,
+        WAIT_ENTRY,
         owner.create_session(
             channel,
             id,
@@ -454,7 +456,7 @@ async fn open(owner: &AgentServer, channel: &str, id: &str) -> Arc<Session> {
 }
 
 async fn close(owner: AgentServer) {
-    tokio::time::timeout(WAIT, owner.close())
+    tokio::time::timeout(WAIT_ENTRY, owner.close())
         .await
         .expect("server close did not settle");
 }
@@ -1963,7 +1965,7 @@ fn parked_fetch(hold: Arc<Hold>) -> solaris_agent::ToolDefinition {
             let hold = Arc::clone(&hold);
             Box::pin(async move {
                 hold.started.add_permits(1);
-                tokio::time::timeout(WAIT, hold.release.notified())
+                tokio::time::timeout(WAIT_ENTRY, hold.release.notified())
                     .await
                     .expect("parked tool was neither released nor closed");
                 Ok(json!({"data": "D"}))
@@ -2341,7 +2343,7 @@ async fn crash_while_suspended(dir: &Path, id: &str, timeout_ms: u64) -> PathBuf
     hold.wait_started().await;
     // observe 已接纳为挂起等待:prepared wait=true 的调用仍 running(与
     // suspended_wait 同一识别判据;串行批次不带 dispatchStarted)。
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(WAIT_ENTRY, async {
         loop {
             let admitted = std::fs::read_to_string(&journal)
                 .unwrap()
