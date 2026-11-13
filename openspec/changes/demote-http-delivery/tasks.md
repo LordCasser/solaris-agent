@@ -370,3 +370,31 @@ Python/Rust 普通串行批可以只有 assistant 声明而没有未轮到兄弟
 A 已接纳 wait-any(B, C),C 终态已提交,A 尚未写完成回执,B 申请等待 A:Python `wait_graph.py:103`、Rust `wait_graph.rs:241` 逐目标保留仍 working 的边,留下 A→B,误拒 B→A。TS 已整组删边。违反 `conversation-delegation:158`。
 
 **sol 认可的取舍**:严格协议守卫会拒绝终止声明不一致的兼容 provider(Ollama #16212 这类);0.1.0 范围内可接受。
+
+## 源码外分发消费验收(2026-11-13)
+
+| 语言 | 包 | 字节 | HTTP 交付层 |
+| --- | --- | --- | --- |
+| Python `09b7ba1` | `solaris_agent-0.1.0-py3-none-any.whl` | 339,627 | 无(`unzip -l` 无 `http_server`/`examples/`/`py.typed`) |
+| TypeScript `c6c0cdb` | `solaris-agent-0.1.0.tgz` | 2,373,157 | 只有 `examples/http-server.ts` 与 `dist/examples/`,文件头写明是参考交付层;`exports` 只有 `"."` |
+| Rust `c6c0cdb` | `solaris-agent-0.1.0.crate` | 1,473,002 | 无(`cargo package` 打印 `ignoring example http_server`,`include` 不含 `examples/`) |
+
+消费程序只 import 公开入口,在仓库之外安装与运行:
+
+| 行为 | Python | TypeScript | Rust |
+| --- | --- | --- | --- |
+| stop 夹带完整工具调用 | 通过 | 通过 | 通过 |
+| 未轮到的兄弟 | 通过 | 通过 | 通过(见下)* |
+| 历史来源闭包 | 间接验证 | 间接验证 | 间接验证 |
+| MCP 未连接错误 | 通过 | 通过 | 通过 |
+| 工具回执 8 字段 | 通过 | 通过 | 通过 |
+| 单 session 关闭 | 通过 | 通过 | 通过 |
+
+\* Rust crate 打自 `c6c0cdb`,**未包含** `dadc088`(冷开补未派发事实),所以冷开时只列出已进入的 `head`,后两项要等 `recover()`。这是打包时点造成的,不是缺陷;最终 HEAD 需重打复验。
+
+**只在包外暴露的三点**:
+1. **Python 默认 provider 缺依赖时报 `internal-error`**——`python/pyproject.toml` 的 `dependencies = []`,而 `llm/chat_completions.py:438` 惰性 `import aiohttp`。宿主不额外安装时,真实 SSE 一律打成 `internal-error`、SSE 命中数 0,没有任何「缺 aiohttp」的提示。对照 MCP 的既有做法(`unsupported-capability` + `install` 提示),这里应给同样可诊断的失败。
+2. **wheel 无 `py.typed`**——运行时不受影响,类型检查器不把该包当作有类型信息。已裁决推迟,不改。
+3. **主 conversationId 形态不一致**——Python/Rust 是 UUID(须从公开 `activity()` 取,传 `"main"` 得 `investigation-forbidden`/403),TypeScript 是字符串 `"main"`。无共同合同钉死该形态,但宿主跨语言改写时要多一步。待裁决。
+
+**同形性正面证据**:三语公开 `tool_facts` 在 `recover()` 之后形状一致(`head=unknown/result-unknown`,`peek`/`tail` 为 `not-executed/result-unknown`,execute 计数 0);工具回执键集恰为八项且 `callId` 等于同页 assistant `toolCalls[].id`;MCP 未连接 `details` 恰为 `{toolSource:"safe_", reason:"mcp-source-not-connected"}`,命令/环境哨兵均不出现。
