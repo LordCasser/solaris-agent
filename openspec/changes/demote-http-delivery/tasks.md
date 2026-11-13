@@ -568,15 +568,27 @@ Rust 的 `resume`(`observe.rs:155`)与 `prepared_of`(`:507`)也已接 `restore_a
 | Rust 默认 | **121 目标 / 1416 passed / 0 failed** |
 | Rust `--features mcp` | **121 目标 / 1428 passed / 0 failed** |
 
-### 为什么 TS 没有同一缺陷(自查)
+### 为什么 E 类缺陷只发生在 Python/Rust(归因更正)
 
-不是"TS 恰好没写"，而是**路径不同导致不可达**:
+**我最初的归因是错的。** 曾写「TS 从 `prepared` 读、受 `MAX_TARGETS` 约束所以不可达」——理由不成立:TS 的 `waitGraph`/`settleOne`/`resumeWait` 读的**也是 `rawArguments`**,三语读同一个字段。
 
-| 语言 | 等待目标从哪读 | 是否可超 64KiB |
+**正确的可达性论证**(由独立探针确认):
+
+| 语言 | 已接纳 `running` 记录里的 `rawArguments` | 结果 |
 | --- | --- | --- |
-| Python | `call["rawArguments"]` | **是**——那是**模型原文**,可含任意无关填充(sol 的反例就是 70KB 前导空白 + 合法结构) |
-| Rust | `call["rawArguments"]` | **是**,同上 |
-| TypeScript | `prepared.conversationIds` | **否**——`prepared` 是 `prepare()` 解析+按 schema 校验后的**干净对象**,只含 `wait` 与 `conversationIds`,且三语都有 `MAX_TARGETS = 100` 上限(100 个 UUID ≈ 3.6KB) |
+| TypeScript | `admitCall` 把首次 `original` entry 的 `arguments` **直接写入**,未经 `referenceArguments`;标记只出现在 `declareRunning(..., false)` 占位与成功终态,而占位被 `suspendedCall` 的 `prepared !== null` 排除 | **正常已接纳等待的 raw 始终是完整原文** |
+| Python | 写入时即引用化,标记进入 `rawArguments` | 缺陷成立 |
+| Rust | 同 Python | 缺陷成立 |
+
+探针证据:71,752 字节的 `observe(wait)` 接纳后,TS 的 `running.rawArguments` 等于完整原文、`history.arguments` 是 `argumentsRef`;`blockingTargets` 正确指向 B;`server.close` → 重开 → 冷读仍原文 → `recover()` 原等待 `completed`。
+
+**根本差异**:TS 是「存储层引用化、调用记录保留原文」,Python/Rust 把标记写进 `rawArguments`。附带发现(既有限制,与本轮缺陷无关):TS 的 `rawArguments` 存在**两份持久**——`running` 记录里是原文、终态里有标记。
+
+### 待收项(低,不阻断):marker 元数据类型校验三语不一致
+
+形似 `{"argumentsRef","bytes"}` 但字段类型错的输入(`bytes="3"`、`bytes:-1`、`ref:7`):**Python 当普通内容原样返回,Rust 判 `corrupt-session`**。
+
+判定:**以 Python 为准,Rust 应改成同样行为**。理由是可达性——这三种形状**不可能由崩溃产生**(journal 每批整记录落盘,崩溃不会把 `bytes` 从整数改成字符串),只能来自模型真的发出了那段 JSON(合法输入)或有人手改日志(不在保护范围)。判 `corrupt-session` 等于把模型的一次普通参数错误**误报成数据损坏**;而「原样返回」的后果有界:后续 schema 校验 → `invalid-arguments` → 零派发。
 
 所以 TS 的 `prepared` 不可能被引用化,它的 `suspendedCall`(`state.ts:385`)与 `observe.ts:35` 因此不会读到标记。TS 已有的 `ownerPrepared`(`batch.ts:842-855`)只服务 `read_artifact` 的当前 read 检查,不覆盖 delegation——但那条路不需要它。
 
