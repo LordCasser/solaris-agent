@@ -206,6 +206,63 @@ test('investigate runs the full tool chain to a validated end candidate', async 
   assert.throws(() => session.messages(), (error: unknown) => isCode(error, 'unsupported-capability'));
 });
 
+/** One investigation whose host tool returns a fixed value, then ends. */
+async function investigated(t: TestContext, returned: unknown): Promise<{ record: Recorded; text: string }> {
+  const tool = defineTool({
+    name: 'fetch',
+    description: 'Fetch material.',
+    parameters: FETCH_SCHEMA,
+    execute: () => returned,
+  });
+  const channel = workflowChannel({
+    advance: async (_progress, ctx) => {
+      ctx.finish(await ctx.investigate('lookup', 'probe', 'find the answer'));
+    },
+  });
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call('fetch', '{"q":"x"}')] },
+    { toolCalls: [call('end', '{"answer":"found"}')] },
+  ]);
+  const { dataDir, session } = start(t, protocol, { channel, tools: [tool] });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'found' } });
+  const text = readFileSync(join(dataDir, 'flow', `${session.sessionId}.jsonl`), 'utf8');
+  const lines = text.trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
+  const record = [...latest(lines, 'call:').values()].find(item => item.name === 'fetch');
+  assert.ok(record !== undefined);
+  return { record, text };
+}
+
+test('a non-finite investigation result fails before qualify materializes it as null', async t => {
+  const small = await investigated(t, { n: Number.NaN });
+  assert.equal(small.record.status, 'failed');
+  assert.equal('evidence' in small.record, false);
+  assert.deepEqual(small.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(small.text.includes('"n":null'), false);
+  assert.equal(small.text.includes('NaN'), false);
+
+  const nested = await investigated(t, { a: { b: [1, Number.POSITIVE_INFINITY] } });
+  assert.equal(nested.record.status, 'failed');
+  assert.equal('evidence' in nested.record, false);
+  assert.deepEqual(nested.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(nested.text.includes('[1,null]'), false);
+  assert.equal(nested.text.includes('"n":null'), false);
+});
+
+test('finite investigation results still persist through qualify materialization', async t => {
+  const returned = {
+    n: 1.5,
+    nil: null,
+    negZero: -0,
+    big: Number.MAX_SAFE_INTEGER,
+    deep: { a: { b: [1, null, false, 'ok'] } },
+  };
+  const { record } = await investigated(t, returned);
+  assert.equal(record.status, 'succeeded');
+  assert.deepEqual(record.evidence, {
+    value: { n: 1.5, nil: null, negZero: 0, big: Number.MAX_SAFE_INTEGER, deep: { a: { b: [1, null, false, 'ok'] } } },
+  });
+});
+
 test('a stable key reuses the same investigation instead of re-creating it', async t => {
   const channel = workflowChannel({
     advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {

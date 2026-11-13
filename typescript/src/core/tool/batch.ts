@@ -60,7 +60,7 @@ import { CONVERSATION_KEY, messageChange } from '../conversation/conversation.js
 import { COORDINATION_TOOLS } from '../conversation/delegation/specs.js';
 import type { TurnOutcome } from '../conversation/turn.js';
 import { ArgumentError, oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
-import { MAX_READ_BYTES, evidenceValue, readArtifact, storeEvidence } from './evidence.js';
+import { MAX_READ_BYTES, evidenceValue, jsonCopy, readArtifact, storeEvidence } from './evidence.js';
 import type { ArtifactPage } from './evidence.js';
 import { boundedText, errorContent, projectedContent } from './projection.js';
 import { assistantToolCallsMessage, callChange, callsAlreadyClosed, newCallRef, toolReceiptMessage } from './records.js';
@@ -1009,7 +1009,9 @@ function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definiti
   try {
     // Workflow host values may run toJSON. Materialize before the final
     // eligibility check, then evidence I/O only consumes the pure value.
-    if (chain.qualify !== undefined) { value = clone(value); chain.qualify(); }
+    // A plain clone would spell NaN / ±Infinity as null and this write would
+    // persist that stand-in; jsonCopy refuses them as invalid-tool-result.
+    if (chain.qualify !== undefined) { value = jsonCopy(value); chain.qualify(); }
     evidence = storeEvidence(value, chain.artifactsDir);
   } catch (error) {
     failCall(chain, draft, entry, base, 'invalid-evidence', error);
@@ -1127,10 +1129,20 @@ function closedEnd(chain: ToolChain, draft: Draft, used: number): BatchOutcome {
 /** Save one authorized end candidate and complete the turn through its owner. */
 async function completeEnd(chain: ToolChain, batch: Batch, prepared: unknown, candidate: unknown, used: number): Promise<BatchOutcome> {
   chain.qualify?.();
-  if (chain.qualify !== undefined) candidate = clone(candidate);
-  chain.qualify?.();
   const entry = batch.entries[0];
   const draft = batch.draft;
+  if (chain.qualify !== undefined) {
+    try {
+      // Same materialization as a host result: non-finite numbers fail the
+      // call instead of being cloned into null and then stored.
+      candidate = jsonCopy(candidate);
+    } catch (error) {
+      if (!(error instanceof ServiceError)) throw error;
+      failCall(chain, draft, entry, callBase(chain, entry, prepared), 'invalid-evidence', error);
+      return closedEnd(chain, draft, used);
+    }
+  }
+  chain.qualify?.();
   let evidence: CallEvidence;
   try {
     evidence = storeEvidence(candidate, chain.artifactsDir);

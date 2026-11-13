@@ -31,9 +31,15 @@ function invalidArguments(): ServiceError {
     The replacer runs before `JSON.stringify` unboxes `Number` objects and
     rewrites `NaN` / `±Infinity` to `null`, so both shapes have to be refused
     here. `-0` is finite and stays. */
-function nonFiniteNumber(item: unknown): boolean {
+export function nonFiniteNumber(item: unknown): boolean {
   const numeric = typeof item === 'number' ? item : item instanceof Number ? item.valueOf() : undefined;
   return typeof numeric === 'number' && !Number.isFinite(numeric);
+}
+
+/** Replacer that refuses a non-finite number instead of letting stringify spell `null`. */
+function rejectNonFinite(_key: string, item: unknown): unknown {
+  if (nonFiniteNumber(item)) throw new ServiceError('invalid-tool-result');
+  return item;
 }
 
 /** Serialize one tool value; a value JSON cannot hold is an invalid result.
@@ -47,16 +53,27 @@ function nonFiniteNumber(item: unknown): boolean {
 export function serialize(value: unknown): string {
   let text: string | undefined;
   try {
-    text = JSON.stringify(value, (_key, item: unknown) => {
-      if (nonFiniteNumber(item)) throw new ServiceError('invalid-tool-result');
-      return item;
-    });
+    text = JSON.stringify(value, rejectNonFinite);
   } catch (error) {
     if (error instanceof ServiceError) throw error;
     throw new ServiceError('invalid-tool-result');
   }
   if (text === undefined) throw new ServiceError('invalid-tool-result');
   return text;
+}
+
+/** Independent JSON copy of one host result, refusing non-finite numbers.
+
+    A workflow materializes `toJSON` once, while the invocation is still
+    valid, and only then checks eligibility and writes evidence. `clone` is
+    `JSON.parse(JSON.stringify(...))` and would hand that write a `null` where
+    the host returned `NaN` or `±Infinity`. This copy uses the same spelling
+    as `clone` for values JSON can hold, and the same `invalid-tool-result`
+    refusal as `serialize` for numbers it cannot. Other stringify failures
+    stay native, so a caller that already maps `TypeError` to
+    `invalid-evidence` keeps that code. */
+export function jsonCopy(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value, rejectNonFinite) as string) as unknown;
 }
 
 /** The content address of one serialized payload. */

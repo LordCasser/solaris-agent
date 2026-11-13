@@ -2,19 +2,13 @@
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { clone } from '../../util/json.js';
-import { materialize } from './evidence.js';
+import { materialize, nonFiniteNumber } from './evidence.js';
 import type { CallEvidence } from './records.js';
 
 /** The UTF-8 byte bound of every model-visible tool text. */
 export const MODEL_OUTPUT_BYTES = 8192;
 
 const TRUNCATED = '\n[truncated]';
-
-/** Whether one JSON.stringify input is a non-finite number, including a boxed one. */
-function nonFiniteNumber(item: unknown): boolean {
-  const numeric = typeof item === 'number' ? item : item instanceof Number ? item.valueOf() : undefined;
-  return typeof numeric === 'number' && !Number.isFinite(numeric);
-}
 
 /** JSON text of one evidence value, refusing numbers JSON cannot spell.
 
