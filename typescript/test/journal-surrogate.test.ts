@@ -8,6 +8,7 @@ import type { TestContext } from 'node:test';
 
 import { ServiceError } from '../src/errors/serviceError.js';
 import { Journal } from '../src/storage/journal.js';
+import { canPersist, clone } from '../src/util/json.js';
 
 function tempPath(t: TestContext): string {
   const directory = mkdtempSync(join(tmpdir(), 'solaris-journal-surrogate-'));
@@ -107,4 +108,91 @@ test('a lone surrogate nested in an object or array appends nothing', t => {
   rejectsUnpaired(journal, path, ['ok', { deep: ['\uDC00'] }]);
   rejectsUnpaired(journal, path, { '\uD800': 'key' });
   rejectsUnpaired(journal, path, '😀\uD800');
+});
+
+test('a boxed non-finite number is invalid-json and appends nothing', t => {
+  const { path, journal } = open(t);
+  rejectsUnpaired(journal, path, { n: new Number(Number.NaN) });
+  rejectsUnpaired(journal, path, { n: new Number(Number.NEGATIVE_INFINITY) });
+  rejectsUnpaired(journal, path, { toJSON() { return new Number(Number.NaN); } });
+  rejectsUnpaired(journal, path, { level: [{ inner: new Number(Number.POSITIVE_INFINITY) }] });
+});
+
+test('a boxed lone surrogate is invalid-json and a boxed well-formed string appends', t => {
+  const { path, journal } = open(t);
+  rejectsUnpaired(journal, path, new String('\uD800'));
+  rejectsUnpaired(journal, path, { level: [new String('no\uDC00')] });
+  rejectsUnpaired(journal, path, { [String(new String('\uD800'))]: 'key' });
+  journal.append([{ id: 'boxed', value: new String('😀') }]);
+  assert.equal(journal.seq, 2);
+  journal.close();
+  const cold = new Journal(path);
+  t.after(() => cold.close());
+  assert.deepEqual(units(cold.records.get('boxed') as string), units('😀'));
+});
+
+test('finite numbers, zero, null, false, and well-formed text still append', t => {
+  const path = tempPath(t);
+  const journal = new Journal(path);
+  t.after(() => journal.close());
+  const value = {
+    emoji: '😀',
+    pair: '\uD800\uDC00',
+    max: '\uDBFF\uDFFF',
+    bmpLow: '\u0000',
+    bmpHigh: '\uFFFF',
+    text: '中文',
+    emojiKey: { '😀': 'value' },
+    n: 1.5,
+    negZero: -0,
+    big: Number.MAX_SAFE_INTEGER,
+    nil: null,
+    no: false,
+    boxed: new Number(1.5),
+    boxedText: new String('😀'),
+    items: [1, undefined, false],
+    missing: undefined,
+    fn() {},
+    sym: Symbol('kept'),
+  };
+  journal.append([{ id: 'safe', value }]);
+  assert.equal(journal.seq, 1);
+  journal.close();
+  const cold = new Journal(path);
+  t.after(() => cold.close());
+  const read = cold.records.get('safe') as Record<string, unknown>;
+  assert.equal(read.n, 1.5);
+  assert.equal(read.negZero, 0);
+  assert.equal(read.big, Number.MAX_SAFE_INTEGER);
+  assert.equal(read.nil, null);
+  assert.equal(read.no, false);
+  assert.equal(read.boxed, 1.5);
+  assert.deepEqual(units(read.emoji as string), units('😀'));
+  assert.deepEqual(units(read.pair as string), units('\uD800\uDC00'));
+  assert.deepEqual(units(read.max as string), units('\uDBFF\uDFFF'));
+  assert.deepEqual(units(read.bmpLow as string), units('\u0000'));
+  assert.deepEqual(units(read.bmpHigh as string), units('\uFFFF'));
+  assert.deepEqual(units(read.boxedText as string), units('😀'));
+  assert.deepEqual(read.emojiKey, { '😀': 'value' });
+  assert.deepEqual(read.items, [1, null, false]);
+  assert.equal(Object.hasOwn(read, 'missing'), false);
+  assert.equal(Object.hasOwn(read, 'fn'), false);
+  assert.equal(Object.hasOwn(read, 'sym'), false);
+});
+
+test('canPersist walks the raw tree and clone still turns non-finite numbers into null', () => {
+  assert.equal(canPersist({ n: new Number(Number.NaN) }), false);
+  assert.equal(canPersist({ level: [new String('\uD800')], '\uD800': 1 }), false);
+  assert.equal(canPersist({ n: 1n }), false);
+  const cycle: { self?: unknown } = {};
+  cycle.self = cycle;
+  assert.equal(canPersist(cycle), false);
+  const shared = { emoji: '😀' };
+  assert.equal(canPersist({
+    a: shared, b: shared, n: 1.5, negZero: -0, big: Number.MAX_SAFE_INTEGER,
+    nil: null, no: false, bmp: '\u0000\uFFFF', pair: '\uD800\uDC00', max: '\uDBFF\uDFFF',
+    emojiKey: { '😀': new String('😀') }, missing: undefined, fn() {}, sym: Symbol('s'),
+  }), true);
+  assert.equal(clone(Number.NaN), null);
+  assert.deepEqual(clone({ n: new Number(Number.NaN), s: new String('\uD800') }), { n: null, s: '\ud800' });
 });

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ServiceError } from '../../errors/serviceError.js';
-import { clone } from '../../util/json.js';
+import { clone, persistableReplacer } from '../../util/json.js';
 import type { CallEvidence } from './records.js';
 
 /** Evidence at or below this serialized size stays inline in the call record. */
@@ -44,16 +44,18 @@ function rejectNonFinite(_key: string, item: unknown): unknown {
 
 /** Serialize one tool value; a value JSON cannot hold is an invalid result.
 
-    Non-finite numbers are not JSON. `JSON.stringify` would spell them as
-    `null`, and inline evidence keeps the host's original value, so the
-    journal would reject the terminal batch (`invalid-json`) while the call
-    stayed `running`. Past the inline bound that spelling is the artifact
-    body and the call would succeed with a value the host never returned.
-    Refuse before either write. Status matches Python: 400. */
+    Non-finite numbers are not JSON, and a lone surrogate has no UTF-8 form.
+    `JSON.stringify` would spell the numbers as `null` and escape the surrogate.
+    Inline evidence keeps the host's original value, so the journal would
+    reject the terminal batch (`invalid-json`) while the call stayed `running`.
+    Past the inline bound that spelling is the artifact body and the call
+    would succeed with a value the host never returned. Boxed `Number` and
+    `String` are judged before stringify unboxes them. Refuse before either
+    write. Status matches Python: 400. */
 export function serialize(value: unknown): string {
   let text: string | undefined;
   try {
-    text = JSON.stringify(value, rejectNonFinite);
+    text = JSON.stringify(value, persistableReplacer);
   } catch (error) {
     if (error instanceof ServiceError) throw error;
     throw new ServiceError('invalid-tool-result');

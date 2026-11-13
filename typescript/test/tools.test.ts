@@ -540,6 +540,25 @@ test('nested non-finite numbers and infinities fail the same way', async t => {
   assert.equal(infinity.text.includes('"lo":null'), false);
 });
 
+test('a lone surrogate tool result fails as invalid-tool-result and writes no artifact', async t => {
+  const small = await submitted(t, returning('\uD800'));
+  assert.equal(small.record.status, 'failed');
+  assert.equal('evidence' in small.record, false);
+  assert.deepEqual(small.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(small.text.includes('\\uD800'), false);
+  assert.equal(existsSync(small.artifacts), false);
+  const boxed = await submitted(t, returning(new String('\uD800')));
+  assert.equal(boxed.record.status, 'failed');
+  assert.equal('evidence' in boxed.record, false);
+  assert.equal((boxed.record.error as { code: string }).code, 'invalid-tool-result');
+  assert.equal(existsSync(boxed.artifacts), false);
+  const large = await submitted(t, returning({ text: `\uD800${'x'.repeat(9000)}` }));
+  assert.equal(large.record.status, 'failed');
+  assert.equal('evidence' in large.record, false);
+  assert.equal((large.record.error as { code: string }).code, 'invalid-tool-result');
+  assert.equal(existsSync(large.artifacts), false);
+});
+
 test('finite numbers, null, negative zero and large integers still persist', async t => {
   const returned = {
     n: 1.5,
@@ -573,6 +592,26 @@ test('serialize and toModel reject non-finite numbers before they become null', 
     return true;
   });
   assert.equal(serialize(new Number(1)), JSON.stringify(new Number(1)));
+  assert.throws(() => serialize('\uD800'), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-result');
+    assert.equal(error.status, 400);
+    return true;
+  });
+  assert.throws(() => serialize(new String('\uD800')), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-result');
+    return true;
+  });
+  assert.throws(() => serialize({ level: [{ inner: new String('no\uDC00') }], '\uD800': 'key' }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-result');
+    return true;
+  });
+  assert.equal(serialize('😀'), JSON.stringify('😀'));
+  assert.equal(serialize(new String('😀')), JSON.stringify(new String('😀')));
+  assert.equal(serialize({ emojiKey: { '😀': '\uD800\uDC00' }, bmp: '\u0000\uFFFF', n: 1.5, negZero: -0, big: Number.MAX_SAFE_INTEGER, nil: null, no: false }),
+    JSON.stringify({ emojiKey: { '😀': '\uD800\uDC00' }, bmp: '\u0000\uFFFF', n: 1.5, negZero: -0, big: Number.MAX_SAFE_INTEGER, nil: null, no: false }));
   const finite = { n: 1.5, nil: null, negZero: -0, big: Number.MAX_SAFE_INTEGER, deep: { a: { b: [1, null, false, 'ok'] } } };
   assert.equal(serialize(finite), JSON.stringify(finite));
   const seen: unknown[] = [];

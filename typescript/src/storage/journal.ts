@@ -2,7 +2,7 @@
 import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { ServiceError } from '../errors/serviceError.js';
-import { clone, isJsonObject } from '../util/json.js';
+import { clone, isJsonObject, persistableReplacer } from '../util/json.js';
 import { decodeResponses, encodeResponses } from './newresponse.js';
 
 export const MAX_RECORD_BYTES = 1024 * 1024;
@@ -42,21 +42,6 @@ function validChange(change: unknown): change is Change {
   if (!isJsonObject(change) || !('value' in change)) return false;
   if (typeof change.id !== 'string' || change.id === '.' || change.id === '..') return false;
   return VALID_ID.test(change.id);
-}
-
-/** Unpaired surrogates have no UTF-8 form. `JSON.stringify` would still escape them as `\uDXXX`. */
-function unpairedSurrogate(text: string): boolean {
-  for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
-    if (unit < 0xD800 || unit > 0xDFFF) continue;
-    const next = text.charCodeAt(index + 1);
-    if (unit <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) {
-      index += 1;
-      continue;
-    }
-    return true;
-  }
-  return false;
 }
 
 /** Parse one replayed line; any deviation from the batch shape is corruption. */
@@ -381,13 +366,7 @@ export class Journal {
     }
     let logical: string;
     try {
-      logical = JSON.stringify({ version: 1, seq: this.seq + 1, changes }, (key, value) => {
-        if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError('non-finite number');
-        if (unpairedSurrogate(key) || (typeof value === 'string' && unpairedSurrogate(value))) {
-          throw new TypeError('unpaired surrogate');
-        }
-        return value;
-      });
+      logical = JSON.stringify({ version: 1, seq: this.seq + 1, changes }, persistableReplacer);
     } catch {
       throw new ServiceError('invalid-json');
     }
