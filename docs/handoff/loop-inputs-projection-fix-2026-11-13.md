@@ -248,3 +248,14 @@
 - `timelineAt` 只按 `untilSeq` 缓存，`inputBirths` **没有容量上限**（与架构评审的「出生序缓存无界」是同一项）。
 
 **签核范围**：读路径正确性（固定选区、每次授权、不重解析、损坏边界、三语 `birth < nextBirth <= upper`）。**性能数字与「热读零复制」不能按字面一起签。**
+
+## 四套门禁（T1–T5 之后，`6f91e27`）
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1628 passed / 1795 subtests / 0 failed** |
+| TypeScript | **2472 passed / 0 failed**（连续三次通过） |
+| Rust 默认 | **121 目标 / 1424 passed / 0 failed**（`--test-threads=8`） |
+| Rust `--features mcp` | **121 目标 / 1436 passed / 0 failed** |
+
+**一次未复现的挂起**：首次串行门禁的 TS 阶段挂了 44 分钟，`node --test` 主进程 CPU 0.0%、RSS 2.5MB（等待而非计算）。kill 后直接 `node --test` 用 **71s** 通过，随后两次 `npm test` 各约 70s 也都通过（2472/0）。据此判为一次性异常并记录；**未能定位成因，也不排除是 T3 引入的间歇性等待**——若再次出现，优先怀疑 `inputList` 的固定捕获缓存与 watch/close 的交互。
