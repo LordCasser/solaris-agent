@@ -286,3 +286,31 @@ mcp 套件补记:Rust `--features mcp` **117 目标 / 1394 passed / 0 failed**�
 **影响**:`docs/implementation-matrix.md` 有多处以这些 runner 作当前证据链接(如 R02 行的「三语言HTTP/SSE」指向 `check-large-response-contract.py`)。这些是**当时**的运行记录,现在不可复现。这正是本 change 批次 3 第 1 项(「8 个 HTTP 相关 runner 改挂参考实现或标注参考契约」)的实际体量——不是改标注,是这些 runner 已经失效。
 
 **待裁决**:整体退役 vs. 逐个移植到当前 SDK。判据是这些 runner 覆盖的跨语言一致性是否已被三语原生套件覆盖;若没有,退役会丢掉「三语同形」的唯一自动化证据。
+
+## sol 复验(2026-11-13):R1/R3 通过,R2 不通过
+
+**R1 通过。** `ChildCleanup::poll` 持锁轮询同一个 future,只有 `Ready` 才转 `Done`;第二个关闭者等锁后轮询同一 future,不会误见 `Done`。独立分发消费探针验证:并发等待、drop 首个 close 后续接、完成后重复关闭、session 与 server 所有权区别,全部符合。
+- **精确表述**:「完整清理」= 同一次**有界**清理过程完成(含超界放弃),不等于所有同步宿主回调必定退出。
+- **残余**:若全部 close future 都被 drop 且 session 仍存活、无人再 close,清理停在 `Pending`。在「close 必须被 await、取消后允许后续 close 接续」的语义下可接受——保证的是**不丢失清理所有权**,不是取消后仍后台完成关闭。
+
+**R3 通过原报告场景**(unsafe 前项挂起 + 冷恢复后,safe 后项为 `not-executed`,执行次数 0)。
+
+**R2 不通过 —— 新反例:可撤销解除被用来删边。**
+`releasedWait` 把「caller 有可读 pending 消息」也当解除条件,`waitEdges` 据此删除整组边。但该条件依赖**当前授权**,可撤销。反例:A 等 B、A 有来源不可读的 pending 消息;B 申请等 A 时图遍历恰好问得「可读」→ 省略 A→B → 接纳 B→A;之后权限变拒绝,A 继续等 B,两者都 `running`、两个 waiter、无 deadline、无内部退出路径。
+**判据**:单调解除(终态/wait-any 满足,不可撤销)可以删边;可撤销解除只能决定「此刻能否返回」,SHALL NOT 参与边构造。
+
+## 新裁决:未轮到兄弟按批级规则分类(非 replay 档位)
+
+`replay` 描述**重复派发的安全性**,不能代替**这一次调用的派发证据**。已由 `d72beae` 落进 `tool-conversations` spec:
+
+> 同一模型声明批中每个调用独立区分声明事实与派发事实,该区分 SHALL NOT 由 `replay` 决定;声明/配对占位/额度预留本身不构成派发;未跨过自身线性化点的调用(含串行未轮到兄弟与尚未开始的后续组)均为 `not-executed`;并行组的一次派发提交同时构成其覆盖成员的线性化点。
+
+三类形状:
+
+| 崩溃位置 | 正确形状 |
+| --- | --- |
+| 串行全 unsafe 批,第一项派发后挂起 | 第一项 `unknown`;未轮到后项**全部 `not-executed`** |
+| 并行组准派发成员已同批提交派发事实 | 该提交覆盖的成员均已跨过线性化点;无结果者 `unknown` |
+| 后续组只有声明 | 全部 `not-executed` |
+
+**TS 的旧「全 unsafe 批未轮到兄弟读作 unknown」形状本身不正确**,0.1.0 无兼容理由保留。Python/Rust 因未轮到兄弟没有记录,恢复时自然读作 `not-executed`,已符合。
