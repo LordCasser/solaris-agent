@@ -105,11 +105,7 @@ fn source_decision(session: &Session, sources: &[String]) -> Decision {
 ///
 /// 明确拒绝记为 `conversation-forbidden` 加 `{constraint:"material-read", conversationId?}`;
 /// 授权不明原样上抛为 `authorization-unavailable`;空集合不问宿主。
-fn require_source_read(
-    session: &Session,
-    conversation_id: &str,
-    sources: &[String],
-) -> Result<()> {
+fn require_source_read(session: &Session, conversation_id: &str, sources: &[String]) -> Result<()> {
     match source_decision(session, sources) {
         Decision::Allow => Ok(()),
         Decision::Deny => Err(Error::new("conversation-forbidden", 403)
@@ -345,7 +341,10 @@ fn ask_request<'a>(
     call: &Value,
 ) -> Option<&'a Value> {
     let turn = call["turnId"].as_str().filter(|turn| !turn.is_empty())?;
-    let target = format!("call:{}", call["callRef"].as_str().filter(|r| !r.is_empty())?);
+    let target = format!(
+        "call:{}",
+        call["callRef"].as_str().filter(|r| !r.is_empty())?
+    );
     let mut candidates: Vec<&Value> = Vec::new();
     for id in order {
         if id == &target {
@@ -355,12 +354,15 @@ fn ask_request<'a>(
             continue;
         };
         if (id.starts_with("call:") && value["turnId"] == turn)
-            || (id.starts_with("message:") && value["turnId"] == turn
+            || (id.starts_with("message:")
+                && value["turnId"] == turn
                 && value["role"] == "assistant")
         {
             candidates.clear();
         }
-        if id.starts_with("request:") && value["purpose"] == "ask" && value["owner"]["turnId"] == turn
+        if id.starts_with("request:")
+            && value["purpose"] == "ask"
+            && value["owner"]["turnId"] == turn
         {
             candidates.push(value);
         }
@@ -385,7 +387,8 @@ fn ask_request_sources(
     call: &Value,
     seen: &mut BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    let request = ask_request(records, order, call).filter(|request| request.get("result").is_some());
+    let request =
+        ask_request(records, order, call).filter(|request| request.get("result").is_some());
     let Some(request) = request else {
         if is_ask(call) && call["status"] == "succeeded" {
             return Err(corrupt());
@@ -433,7 +436,9 @@ fn ask_target_sources(
     let frozen = request["messages"].as_array().ok_or_else(corrupt)?;
     if frozen.len() < 3
         || frozen[frozen.len() - 2] != json!({"role": "system", "content": ASK_INSTRUCTION})
-        || frozen.last().is_none_or(|message| message["role"] != "user")
+        || frozen
+            .last()
+            .is_none_or(|message| message["role"] != "user")
     {
         return Err(corrupt());
     }
@@ -660,7 +665,9 @@ pub(crate) fn discard_pending(state: &SessionState, changes: &mut Vec<Value>, ta
 
 /// 目标最近已闭合边界内的有效历史:未配对的工具调用之后的条目不进入。
 pub(crate) fn closed_history(session: &Session, entry: &state::Entry) -> Result<Vec<Value>> {
-    Ok(closed_messages(&session.history_of(state::target_of(entry))?))
+    Ok(closed_messages(
+        &session.history_of(state::target_of(entry))?,
+    ))
 }
 
 /// 同一闭合规则作用在一段已取出的消息上。
@@ -717,7 +724,13 @@ pub(crate) async fn run(
     }
     if prepared["mode"].as_str() == Some("send") {
         let (value, staged) = send(session, record, target, call, prepared)?;
-        return Ok((Some(Receipt { value, sources: None }), staged));
+        return Ok((
+            Some(Receipt {
+                value,
+                sources: None,
+            }),
+            staged,
+        ));
     }
     let answer = ask(session, submission, record, target, prepared, qualification).await?;
     Ok((answer, Vec::new()))
@@ -745,8 +758,7 @@ fn send(
     let delivery = inbox::deliver(
         TargetKind::NextStep,
         || {
-            let entry =
-                state::require_same_tree(session, &caller.key, &conversation_id, false)?;
+            let entry = state::require_same_tree(session, &caller.key, &conversation_id, false)?;
             if !state::working(&entry) || entry.turn_id.is_none() {
                 return Err(Error::new("target-finished", 409));
             }
@@ -1223,7 +1235,10 @@ mod tests {
             .map(|id| (*id).to_owned())
             .collect::<Vec<_>>();
         let saved = journal_records(&[
-            ("call:create", json!({"callRef":"create","turnId":"t1","name":"conversation_create"})),
+            (
+                "call:create",
+                json!({"callRef":"create","turnId":"t1","name":"conversation_create"}),
+            ),
             ("request:first", ask.clone()),
             ("call:ask-call", call.clone()),
         ]);

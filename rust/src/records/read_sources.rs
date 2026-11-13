@@ -66,8 +66,7 @@ pub(crate) fn frozen_sources(
                 .as_str()
                 .filter(|name| valid_tool_name(name))
                 .ok_or_else(corrupt_session)?;
-            tool_sources(records, name)?
-                .ok_or_else(|| Error::new("authorization-unavailable", 503))
+            tool_sources(records, name)?.ok_or_else(|| Error::new("authorization-unavailable", 503))
         }
     }
 }

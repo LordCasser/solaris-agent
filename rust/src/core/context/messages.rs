@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::prompts::foundation;
 use crate::errors::{Error, Result};
@@ -331,10 +331,12 @@ mod tests {
         assert_eq!(roles, ["system", "user", "assistant"]);
         assert_eq!(payload[1]["content"], "question-1");
         assert_eq!(payload[2]["content"], "reply-1");
-        assert!(payload[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("Chat briefly."));
+        assert!(
+            payload[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Chat briefly.")
+        );
         assert!(payload[0].get("index").is_none(), "只投影模型可见字段");
     }
 
@@ -359,7 +361,7 @@ mod tests {
 mod frozen_history_tests {
     use super::{build_interactive_messages, project_history};
     use crate::core::context::source_messages;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
     fn referenced() -> Value {
@@ -497,7 +499,7 @@ mod frozen_history_tests {
 #[cfg(test)]
 mod stop_explanation {
     use super::project_interactive_messages;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::collections::HashMap;
 
     fn history() -> Vec<Value> {
@@ -561,10 +563,12 @@ mod stop_explanation {
             projected[4],
             json!({"role": "system", "content": "停止说明 turnId=t1 code=cancelled stopReceipts=1"})
         );
-        assert!(!projected[4]["content"]
-            .as_str()
-            .unwrap()
-            .contains("CANDIDATE-ANSWER"));
+        assert!(
+            !projected[4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("CANDIDATE-ANSWER")
+        );
         let plain = project_interactive_messages(&history, None, None);
         assert_eq!(&projected[..4], &plain[..4]);
         assert_eq!(projected[5], plain[4]);

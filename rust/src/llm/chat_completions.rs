@@ -318,7 +318,9 @@ fn status_number(value: Option<&Value>) -> Option<u16> {
         Value::String(text) if text.chars().all(|c| c.is_ascii_digit()) => text.parse().ok()?,
         _ => return None,
     };
-    u16::try_from(number).ok().filter(|n| (100..=599).contains(n))
+    u16::try_from(number)
+        .ok()
+        .filter(|n| (100..=599).contains(n))
 }
 
 fn token_class(error: &Map<String, Value>) -> Option<(&'static str, bool)> {
@@ -471,28 +473,92 @@ mod non_sse {
     #[test]
     fn wire_tokens_share_the_non_2xx_status_table() {
         let cases = [
-            (json!({"error":{"code":"context_length_exceeded"}}), "context-overflow", false),
-            (json!({"error":{"code":"context_overflow"}}), "context-overflow", false),
-            (json!({"error":{"type":"authentication_error"}}), "model-auth", false),
-            (json!({"error":{"code":"invalid_api_key"}}), "model-auth", false),
-            (json!({"error":{"type":"access_denied"}}), "model-auth", false),
-            (json!({"error":{"code":"rate_limit_exceeded"}}), "rate-limit", true),
-            (json!({"error":{"type":"too_many_requests"}}), "rate-limit", true),
-            (json!({"error":{"code":"concurrency_exceeded"}}), "rate-limit", true),
-            (json!({"error":{"code":"request_concurrency_exceeded"}}), "rate-limit", true),
+            (
+                json!({"error":{"code":"context_length_exceeded"}}),
+                "context-overflow",
+                false,
+            ),
+            (
+                json!({"error":{"code":"context_overflow"}}),
+                "context-overflow",
+                false,
+            ),
+            (
+                json!({"error":{"type":"authentication_error"}}),
+                "model-auth",
+                false,
+            ),
+            (
+                json!({"error":{"code":"invalid_api_key"}}),
+                "model-auth",
+                false,
+            ),
+            (
+                json!({"error":{"type":"access_denied"}}),
+                "model-auth",
+                false,
+            ),
+            (
+                json!({"error":{"code":"rate_limit_exceeded"}}),
+                "rate-limit",
+                true,
+            ),
+            (
+                json!({"error":{"type":"too_many_requests"}}),
+                "rate-limit",
+                true,
+            ),
+            (
+                json!({"error":{"code":"concurrency_exceeded"}}),
+                "rate-limit",
+                true,
+            ),
+            (
+                json!({"error":{"code":"request_concurrency_exceeded"}}),
+                "rate-limit",
+                true,
+            ),
             (json!({"error":{"type":"server_error"}}), "transport", true),
-            (json!({"error":{"code":"engine_overloaded"}}), "transport", true),
+            (
+                json!({"error":{"code":"engine_overloaded"}}),
+                "transport",
+                true,
+            ),
             // `api_error` 同时指瞬时故障与确定性失败,不能据 token 判可重试;
             // 它是独立的不可重试桶,诊断不进非 SSE 的 details。
-            (json!({"error":{"type":"api_error","message":"sk-LEAK-MSG"}}), "model-error", false),
+            (
+                json!({"error":{"type":"api_error","message":"sk-LEAK-MSG"}}),
+                "model-error",
+                false,
+            ),
             (json!({"error":{"code":"api_error"}}), "model-error", false),
             // 类的顺序与 response_error 一致:429 桶先于 ≥500,code 先于 type。
-            (json!({"error":{"code":"rate_limit_exceeded","type":"server_error"}}), "rate-limit", true),
-            (json!({"error":{"code":"concurrency_limit","type":"api_error"}}), "rate-limit", true),
+            (
+                json!({"error":{"code":"rate_limit_exceeded","type":"server_error"}}),
+                "rate-limit",
+                true,
+            ),
+            (
+                json!({"error":{"code":"concurrency_limit","type":"api_error"}}),
+                "rate-limit",
+                true,
+            ),
             // 未命中的自由文本与空对象仍落在非 SSE 的 invalid-request。
-            (json!({"error":{"type":"invalid_request_error"}}), "invalid-request", false),
-            (json!({"error":{"type":"weird_error"}}), "invalid-request", false),
-            (json!({"error":{"code":"unknown_parameter"}}), "invalid-request", false),
+            (
+                json!({"error":{"type":"invalid_request_error"}}),
+                "invalid-request",
+                false,
+            ),
+            (
+                json!({"error":{"type":"weird_error"}}),
+                "invalid-request",
+                false,
+            ),
+            (
+                json!({"error":{"code":"unknown_parameter"}}),
+                "invalid-request",
+                false,
+            ),
             (json!({"error":{}}), "invalid-request", false),
         ];
         for (body, code, retryable) in cases {
@@ -535,8 +601,14 @@ mod non_sse {
                 br#" {"error":{"code":"rate_limit_exceeded"}}"#.to_vec(),
                 json!({"status":200}),
             ),
-            (br#"{"choices":[],"note":"sk-LEAK-BODY"}"#.to_vec(), json!({"status":200})),
-            (br#"{"error":"see sk-LEAK-PROSE"}"#.to_vec(), json!({"status":200})),
+            (
+                br#"{"choices":[],"note":"sk-LEAK-BODY"}"#.to_vec(),
+                json!({"status":200}),
+            ),
+            (
+                br#"{"error":"see sk-LEAK-PROSE"}"#.to_vec(),
+                json!({"status":200}),
+            ),
             (
                 br#"{"error":"rate_limit_exceeded"}"#.to_vec(),
                 json!({"status":200,"code":"rate_limit_exceeded"}),
@@ -557,7 +629,10 @@ mod non_sse {
             assert_eq!(error.details, Some(details), "{body:?}");
             // 正文与 message 不进错误文本,只有状态与短 code。
             let text = format!("{error:?}");
-            assert!(!text.contains("sk-LEAK") && !text.contains("see "), "{text}");
+            assert!(
+                !text.contains("sk-LEAK") && !text.contains("see "),
+                "{text}"
+            );
         }
     }
 

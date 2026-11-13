@@ -649,14 +649,7 @@ fn discard_late(
     let target = carrier.target();
     qualification::qualified(session, qualification, |state| {
         if declared {
-            tool::receipt::stage_declaration(
-                state,
-                target,
-                &carrier.turn,
-                &calls,
-                None,
-                None,
-            )?;
+            tool::receipt::stage_declaration(state, target, &carrier.turn, &calls, None, None)?;
         }
         let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
         let mut changes = Vec::new();

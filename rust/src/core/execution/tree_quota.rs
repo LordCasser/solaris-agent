@@ -482,6 +482,9 @@ mod tests {
         let same = json!({"callRef": "c1", "name": "fetch"});
         let fresh = json!({"callRef": "c2", "name": "fetch"});
         assert_eq!(projected_tools(&saved, "r1", &[same]), 1);
-        assert_eq!(projected_tools(&saved, "r1", std::slice::from_ref(&fresh)), 2);
+        assert_eq!(
+            projected_tools(&saved, "r1", std::slice::from_ref(&fresh)),
+            2
+        );
     }
 }

@@ -199,7 +199,12 @@ impl Context {
     }
 
     /// 创建 session,或按原 (channel, sessionId) 返回已登记的原对象。
-    fn create(&self, channel: &str, session_id: &str, metadata: Option<Value>) -> Result<(Arc<Session>, bool), Error> {
+    fn create(
+        &self,
+        channel: &str,
+        session_id: &str,
+        metadata: Option<Value>,
+    ) -> Result<(Arc<Session>, bool), Error> {
         let server = &self.server;
         match self.open(channel, session_id) {
             Ok(session) => Ok((session, false)),
@@ -264,7 +269,10 @@ async fn restore(context: &Context) {
         }
     }
     if restored > 0 {
-        warn(&format!("restored {restored} session(s) from {}", context.config.data_dir.display()));
+        warn(&format!(
+            "restored {restored} session(s) from {}",
+            context.config.data_dir.display()
+        ));
     }
 }
 
@@ -369,7 +377,11 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadFailure> {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    if reader.read_line(&mut line).map_err(|_| ReadFailure::Malformed)? == 0 {
+    if reader
+        .read_line(&mut line)
+        .map_err(|_| ReadFailure::Malformed)?
+        == 0
+    {
         return Err(ReadFailure::Closed);
     }
     let mut parts = line.trim_end().split(' ');
@@ -385,7 +397,11 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadFailure> {
     let mut headers = BTreeMap::new();
     loop {
         let mut header = String::new();
-        if reader.read_line(&mut header).map_err(|_| ReadFailure::Malformed)? == 0 {
+        if reader
+            .read_line(&mut header)
+            .map_err(|_| ReadFailure::Malformed)?
+            == 0
+        {
             return Err(ReadFailure::Malformed);
         }
         let header = header.trim_end();
@@ -405,8 +421,16 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadFailure> {
         return Err(ReadFailure::TooLarge);
     }
     let mut body = vec![0; length];
-    reader.read_exact(&mut body).map_err(|_| ReadFailure::Malformed)?;
-    Ok(Request { method, path, query, headers, body })
+    reader
+        .read_exact(&mut body)
+        .map_err(|_| ReadFailure::Malformed)?;
+    Ok(Request {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
 }
 
 /// 把查询串读成键值表。本层不做百分号解码:它承载的 id 与游标都是 ASCII 记号的
@@ -437,7 +461,11 @@ enum Outcome {
 }
 
 fn json_out(status: u16, body: Value) -> Outcome {
-    Outcome::Body { status, headers: Vec::new(), body }
+    Outcome::Body {
+        status,
+        headers: Vec::new(),
+        body,
+    }
 }
 
 impl Outcome {
@@ -472,7 +500,13 @@ fn reason(status: u16) -> &'static str {
 
 /// 写响应头。每个响应都带 `Cache-Control: no-store`:交付面只描述可变的已提交
 /// 事实,任何一层缓存都不该重放它。
-fn write_head(stream: &TcpStream, status: u16, content_type: &str, length: Option<usize>, headers: &[(&'static str, String)]) -> std::io::Result<()> {
+fn write_head(
+    stream: &TcpStream,
+    status: u16,
+    content_type: &str,
+    length: Option<usize>,
+    headers: &[(&'static str, String)],
+) -> std::io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nConnection: close\r\n",
         status,
@@ -490,9 +524,21 @@ fn write_head(stream: &TcpStream, status: u16, content_type: &str, length: Optio
     handle.flush()
 }
 
-fn respond_json(stream: &TcpStream, status: u16, headers: &[(&'static str, String)], body: &Value) -> std::io::Result<()> {
-    let body = serde_json::to_vec(body).unwrap_or_else(|_| b"{\"error\":{\"code\":\"internal-error\"}}".to_vec());
-    write_head(stream, status, "application/json; charset=utf-8", Some(body.len()), headers)?;
+fn respond_json(
+    stream: &TcpStream,
+    status: u16,
+    headers: &[(&'static str, String)],
+    body: &Value,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(body)
+        .unwrap_or_else(|_| b"{\"error\":{\"code\":\"internal-error\"}}".to_vec());
+    write_head(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        Some(body.len()),
+        headers,
+    )?;
     let mut handle = stream;
     handle.write_all(&body)?;
     handle.flush()
@@ -546,7 +592,11 @@ fn handle_connection(stream: TcpStream, context: Arc<Context>) {
         return;
     }
     match dispatch(&stream, &request, &context) {
-        Ok(Outcome::Body { status, headers, body }) => {
+        Ok(Outcome::Body {
+            status,
+            headers,
+            body,
+        }) => {
             let _ = respond_json(&stream, status, &headers, &body);
         }
         Ok(Outcome::Empty { status }) => {
@@ -582,15 +632,43 @@ fn authenticated(stream: &TcpStream, request: &Request, expected: &str) -> bool 
 
 /// 一条路由的形态;`Allow` 与它一一对应。
 enum Route<'a> {
-    Sessions { channel: &'a str },
-    Session { channel: &'a str, session_id: &'a str },
-    Inputs { channel: &'a str, session_id: &'a str },
-    Input { channel: &'a str, session_id: &'a str, request_id: &'a str },
-    Events { channel: &'a str, session_id: &'a str, request_id: &'a str },
-    Usage { channel: &'a str, session_id: &'a str },
-    Cancellations { channel: &'a str, session_id: &'a str },
-    SafePoints { channel: &'a str, session_id: &'a str },
-    Rewinds { channel: &'a str, session_id: &'a str },
+    Sessions {
+        channel: &'a str,
+    },
+    Session {
+        channel: &'a str,
+        session_id: &'a str,
+    },
+    Inputs {
+        channel: &'a str,
+        session_id: &'a str,
+    },
+    Input {
+        channel: &'a str,
+        session_id: &'a str,
+        request_id: &'a str,
+    },
+    Events {
+        channel: &'a str,
+        session_id: &'a str,
+        request_id: &'a str,
+    },
+    Usage {
+        channel: &'a str,
+        session_id: &'a str,
+    },
+    Cancellations {
+        channel: &'a str,
+        session_id: &'a str,
+    },
+    SafePoints {
+        channel: &'a str,
+        session_id: &'a str,
+    },
+    Rewinds {
+        channel: &'a str,
+        session_id: &'a str,
+    },
 }
 
 impl Route<'_> {
@@ -599,7 +677,10 @@ impl Route<'_> {
             Route::Sessions { .. } => &["GET"],
             Route::Session { .. } => &["GET", "PUT", "DELETE"],
             Route::Inputs { .. } | Route::Cancellations { .. } | Route::Rewinds { .. } => &["POST"],
-            Route::Input { .. } | Route::Events { .. } | Route::Usage { .. } | Route::SafePoints { .. } => &["GET"],
+            Route::Input { .. }
+            | Route::Events { .. }
+            | Route::Usage { .. }
+            | Route::SafePoints { .. } => &["GET"],
         }
     }
 }
@@ -619,14 +700,40 @@ fn resolve(path: &str) -> Option<Route<'_>> {
 
 fn resolve_rest<'a>(channel: &'a str, session_id: &'a str, rest: &[&'a str]) -> Option<Route<'a>> {
     match rest {
-        [] => Some(Route::Session { channel, session_id }),
-        ["inputs"] => Some(Route::Inputs { channel, session_id }),
-        ["usage"] => Some(Route::Usage { channel, session_id }),
-        ["cancellations"] => Some(Route::Cancellations { channel, session_id }),
-        ["safe-points"] => Some(Route::SafePoints { channel, session_id }),
-        ["rewinds"] => Some(Route::Rewinds { channel, session_id }),
-        ["inputs", request_id] => Some(Route::Input { channel, session_id, request_id }),
-        ["inputs", request_id, "events"] => Some(Route::Events { channel, session_id, request_id }),
+        [] => Some(Route::Session {
+            channel,
+            session_id,
+        }),
+        ["inputs"] => Some(Route::Inputs {
+            channel,
+            session_id,
+        }),
+        ["usage"] => Some(Route::Usage {
+            channel,
+            session_id,
+        }),
+        ["cancellations"] => Some(Route::Cancellations {
+            channel,
+            session_id,
+        }),
+        ["safe-points"] => Some(Route::SafePoints {
+            channel,
+            session_id,
+        }),
+        ["rewinds"] => Some(Route::Rewinds {
+            channel,
+            session_id,
+        }),
+        ["inputs", request_id] => Some(Route::Input {
+            channel,
+            session_id,
+            request_id,
+        }),
+        ["inputs", request_id, "events"] => Some(Route::Events {
+            channel,
+            session_id,
+            request_id,
+        }),
         _ => None,
     }
 }
@@ -644,16 +751,40 @@ fn dispatch(stream: &TcpStream, request: &Request, context: &Context) -> Result<
     }
     match route {
         Route::Sessions { channel } => list_sessions(context, request, channel),
-        Route::Session { channel, session_id } => session_root(request, context, channel, session_id),
-        Route::Inputs { channel, session_id } => submit_input(context, request, channel, session_id),
-        Route::Input { channel, session_id, request_id } => read_input(context, channel, session_id, request_id),
-        Route::Events { channel, session_id, request_id } => {
-            stream_events(stream, context, channel, session_id, request_id)
-        }
-        Route::Usage { channel, session_id } => read_usage(context, request, channel, session_id),
-        Route::Cancellations { channel, session_id } => cancel(context, request, channel, session_id),
-        Route::SafePoints { channel, session_id } => read_safe_points(context, request, channel, session_id),
-        Route::Rewinds { channel, session_id } => rewind(context, request, channel, session_id),
+        Route::Session {
+            channel,
+            session_id,
+        } => session_root(request, context, channel, session_id),
+        Route::Inputs {
+            channel,
+            session_id,
+        } => submit_input(context, request, channel, session_id),
+        Route::Input {
+            channel,
+            session_id,
+            request_id,
+        } => read_input(context, channel, session_id, request_id),
+        Route::Events {
+            channel,
+            session_id,
+            request_id,
+        } => stream_events(stream, context, channel, session_id, request_id),
+        Route::Usage {
+            channel,
+            session_id,
+        } => read_usage(context, request, channel, session_id),
+        Route::Cancellations {
+            channel,
+            session_id,
+        } => cancel(context, request, channel, session_id),
+        Route::SafePoints {
+            channel,
+            session_id,
+        } => read_safe_points(context, request, channel, session_id),
+        Route::Rewinds {
+            channel,
+            session_id,
+        } => rewind(context, request, channel, session_id),
     }
 }
 
@@ -676,7 +807,9 @@ fn list_sessions(context: &Context, request: &Request, channel: &str) -> Result<
     }
     let start = match request.query.get("cursor") {
         None => 0,
-        Some(raw) => raw.parse::<usize>().map_err(|_| fail("invalid-cursor", 400))?,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| fail("invalid-cursor", 400))?,
     };
     let views = context.server.list_sessions(channel, &principal())?;
     if start > views.len() {
@@ -690,14 +823,22 @@ fn list_sessions(context: &Context, request: &Request, channel: &str) -> Result<
 
 /// session 根路径。`GET` 是 `Session::view`;`PUT` 是 `create_session` 的幂等
 /// 创建;`DELETE` 是 `AgentServer::delete_session`(只删静止 session)。
-fn session_root(request: &Request, context: &Context, channel: &str, session_id: &str) -> Result<Outcome, Error> {
+fn session_root(
+    request: &Request,
+    context: &Context,
+    channel: &str,
+    session_id: &str,
+) -> Result<Outcome, Error> {
     match request.method.as_str() {
         "PUT" => {
             let body = read_json(request)?;
             only_keys(&body, &["metadata"])?;
             // `open_session` 是存在性探针:它从不创建,所以只有第一次 PUT 会
             // 回答 201 与 `Location`,之后的重投都是同一个对象的 200。
-            let metadata = body.get("metadata").filter(|value| !value.is_null()).cloned();
+            let metadata = body
+                .get("metadata")
+                .filter(|value| !value.is_null())
+                .cloned();
             let (session, created) = context.create(channel, session_id, metadata)?;
             let body = session_body(&session.view()?);
             Ok(json_out(if created { 201 } else { 200 }, body)
@@ -725,7 +866,12 @@ fn session_root(request: &Request, context: &Context, channel: &str, session_id:
 /// 新 requestId 是 202 + `Location <path>/<requestId>`;同一 requestId 重投是
 /// 200,返回原回执。本层只先读一次已提交的输入来决定用哪个状态码:真正的幂等
 /// 由 SDK 的接纳入口保证——同 ID 重投返回原句柄,不重新校验、不以新正文覆盖。
-fn submit_input(context: &Context, request: &Request, channel: &str, session_id: &str) -> Result<Outcome, Error> {
+fn submit_input(
+    context: &Context,
+    request: &Request,
+    channel: &str,
+    session_id: &str,
+) -> Result<Outcome, Error> {
     let session = context.open(channel, session_id)?;
     let body = read_json(request)?;
     only_keys(&body, &["requestId", "content", "mode", "branchId"])?;
@@ -769,7 +915,12 @@ fn submit_input(context: &Context, request: &Request, channel: &str, session_id:
 /// 提交后的输入仍可按原 requestId 读取最终进度:业务失败的输入是 200 + `status`/
 /// `error` 快照,只有未知输入才是 404。视图经 `input_body` 投影成三语一致的
 /// 字段集(含 `commitSeq`/`contentVersion`,终态才有 `output`)。
-fn read_input(context: &Context, channel: &str, session_id: &str, request_id: &str) -> Result<Outcome, Error> {
+fn read_input(
+    context: &Context,
+    channel: &str,
+    session_id: &str,
+    request_id: &str,
+) -> Result<Outcome, Error> {
     let session = context.open(channel, session_id)?;
     let view = session
         .find_input(request_id)?
@@ -780,7 +931,12 @@ fn read_input(context: &Context, channel: &str, session_id: &str, request_id: &s
 /// `GET .../usage[?requestId=]` —— `Session::usage`。
 ///
 /// 读取在 SDK 入口一次固定快照并按当前授权复核,本层不做预检查、不补采样。
-fn read_usage(context: &Context, request: &Request, channel: &str, session_id: &str) -> Result<Outcome, Error> {
+fn read_usage(
+    context: &Context,
+    request: &Request,
+    channel: &str,
+    session_id: &str,
+) -> Result<Outcome, Error> {
     let session = context.open(channel, session_id)?;
     for key in request.query.keys() {
         if key != "requestId" && key != "investigationRef" {
@@ -803,7 +959,12 @@ fn read_usage(context: &Context, request: &Request, channel: &str, session_id: &
 /// 取消保存停止决定并在同一批收掉被点名的输入,然后协作取消在途等待点;先提交
 /// 的终态原样返回,不回滚。`branchId` 绑定原分支,`turnId` 点名精确 turn;
 /// generation 没有 turn,也不接受 timeline 分支,两者按 kind 拒绝。
-fn cancel(context: &Context, request: &Request, channel: &str, session_id: &str) -> Result<Outcome, Error> {
+fn cancel(
+    context: &Context,
+    request: &Request,
+    channel: &str,
+    session_id: &str,
+) -> Result<Outcome, Error> {
     let session = context.open(channel, session_id)?;
     let body = read_json(request)?;
     only_keys(&body, &["turnId", "branchId"])?;
@@ -815,7 +976,10 @@ fn cancel(context: &Context, request: &Request, channel: &str, session_id: &str)
         None | Some(Value::Null) => None,
         Some(value) => Some(value.as_str().ok_or_else(invalid_input)?),
     };
-    let options = CancelOptions { branch_id: branch, ..CancelOptions::default() };
+    let options = CancelOptions {
+        branch_id: branch,
+        ..CancelOptions::default()
+    };
     let handle = &context.handle;
     let receipt = match turn {
         Some(turn) => handle.block_on(session.cancel_turn(turn, options))?,
@@ -828,7 +992,12 @@ fn cancel(context: &Context, request: &Request, channel: &str, session_id: &str)
 ///
 /// generation 没有分叉能力,SDK 在任何授权之前就按 kind 拒绝
 /// `unsupported-capability` 400,所以这里直接把它透传出去。
-fn read_safe_points(context: &Context, request: &Request, channel: &str, session_id: &str) -> Result<Outcome, Error> {
+fn read_safe_points(
+    context: &Context,
+    request: &Request,
+    channel: &str,
+    session_id: &str,
+) -> Result<Outcome, Error> {
     let session = context.open(channel, session_id)?;
     let limit = match request.query.get("limit") {
         None => None,
@@ -846,7 +1015,12 @@ fn read_safe_points(context: &Context, request: &Request, channel: &str, session
 ///
 /// `{operationId, pointId, expectedHead:{branchId, head}}`;首次 201、幂等 200。
 /// generation/loop 同样按 kind 拒绝 `unsupported-capability` 400。
-fn rewind(context: &Context, request: &Request, channel: &str, session_id: &str) -> Result<Outcome, Error> {
+fn rewind(
+    context: &Context,
+    request: &Request,
+    channel: &str,
+    session_id: &str,
+) -> Result<Outcome, Error> {
     let session = context.open(channel, session_id)?;
     let body = read_json(request)?;
     only_keys(&body, &["operationId", "pointId", "expectedHead"])?;
@@ -873,9 +1047,18 @@ fn rewind(context: &Context, request: &Request, channel: &str, session_id: &str)
 ///
 /// 首个事件在写任何响应头之前取到:未知输入或初始授权拒绝仍是一份 JSON 错误,
 /// 而不是半段 SSE。
-fn stream_events(stream: &TcpStream, context: &Context, channel: &str, session_id: &str, request_id: &str) -> Result<Outcome, Error> {
+fn stream_events(
+    stream: &TcpStream,
+    context: &Context,
+    channel: &str,
+    session_id: &str,
+    request_id: &str,
+) -> Result<Outcome, Error> {
     let session = context.open(channel, session_id)?;
-    let mut events = session.watch(WatchQuery { conversation_id: None, request_id: Some(request_id) })?;
+    let mut events = session.watch(WatchQuery {
+        conversation_id: None,
+        request_id: Some(request_id),
+    })?;
     let first = match context.handle.block_on(events.next()) {
         Some(Ok(value)) => value,
         Some(Err(error)) => return Err(error),
@@ -972,7 +1155,8 @@ fn read_json(request: &Request) -> Result<Value, Error> {
     if request.body.is_empty() {
         return Ok(json!({}));
     }
-    let value: Value = serde_json::from_slice(&request.body).map_err(|_| fail("invalid-json", 415))?;
+    let value: Value =
+        serde_json::from_slice(&request.body).map_err(|_| fail("invalid-json", 415))?;
     if !value.is_object() {
         return Err(fail("invalid-json", 415));
     }
@@ -981,7 +1165,11 @@ fn read_json(request: &Request) -> Result<Value, Error> {
 
 /// 拒绝路由没有声明的字段:交付层不把没读的输入当成已理解。
 fn only_keys(body: &Value, allowed: &[&str]) -> Result<(), Error> {
-    for key in body.as_object().into_iter().flat_map(|object| object.keys()) {
+    for key in body
+        .as_object()
+        .into_iter()
+        .flat_map(|object| object.keys())
+    {
         if !allowed.contains(&key.as_str()) {
             return Err(invalid_input());
         }
@@ -1022,7 +1210,10 @@ async fn main() -> ExitCode {
     let listener = match TcpListener::bind((context.config.host.as_str(), context.config.port)) {
         Ok(listener) => listener,
         Err(error) => {
-            warn(&format!("bind {}:{}: {error}", context.config.host, context.config.port));
+            warn(&format!(
+                "bind {}:{}: {error}",
+                context.config.host, context.config.port
+            ));
             return ExitCode::FAILURE;
         }
     };

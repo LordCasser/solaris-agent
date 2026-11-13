@@ -1,14 +1,14 @@
 //! Restore saved History coordinates and select original response producers.
 //! Session owns immutable Journal version access; context only projects values.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::Session;
 use super::fact_read::MaterialRead;
 use super::facts::{corrupt, text};
 use super::history::HistorySnapshot;
-use super::Session;
 use crate::core::context::compaction::{
     checked_compactions, replacement_block, summary_material, summary_references,
 };

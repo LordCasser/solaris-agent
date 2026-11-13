@@ -373,8 +373,7 @@ impl WorkflowContext {
         // 稳定 key 的缓存条目只在采样完成之后才出现,失败则什么都不留,冻结请求与
         // 结束它的 attempt 就是盘上仅有的身份。重入 `advance` 会重建同一份请求,
         // 命中判定就重放它——不冻结新请求、不登记 attempt、不再派发。
-        let mut identity =
-            build_request(sampling, selected.messages(), &[], attribution.clone()).1;
+        let mut identity = build_request(sampling, selected.messages(), &[], attribution.clone()).1;
         if !sources.is_empty() {
             identity["sources"] = json!(sources);
         }
@@ -476,7 +475,10 @@ impl WorkflowContext {
                 // 期限、拒权或协议失败都已落在登记之后:先用 session 自己的
                 // 收尾守卫写 terminated,不能让 invocation 的资格复核(期限
                 // 已过、句柄已关)挡住这次结算而留下 pending。
-                self.settle(&reference, &failed_attempt(&error.code, started.as_deref(), error.details.as_ref()))?;
+                self.settle(
+                    &reference,
+                    &failed_attempt(&error.code, started.as_deref(), error.details.as_ref()),
+                )?;
                 Err(error)
             }
         }

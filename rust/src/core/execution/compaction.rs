@@ -79,8 +79,16 @@ pub(crate) async fn compact_before_dispatch(
     if !compressible(request) {
         return Ok(Some(frozen));
     }
-    let conversation = request["owner"]["conversationKey"].as_str().unwrap_or_default();
-    if !unfinished(session, owner_request_id(request, submission), Some(conversation))?.is_empty() {
+    let conversation = request["owner"]["conversationKey"]
+        .as_str()
+        .unwrap_or_default();
+    if !unfinished(
+        session,
+        owner_request_id(request, submission),
+        Some(conversation),
+    )?
+    .is_empty()
+    {
         // 这个位置的一次机会已经提交且仍开放:崩溃把它留给恢复,本轮不得为同一
         // conversation 再开一次摘要。输入按自己的预算错误收尾。
         return Ok(Some(frozen));
@@ -225,10 +233,7 @@ pub(crate) async fn compact_before_dispatch(
         return Err(Error::deadline());
     }
     let changes = [
-        change(
-            compaction_key(reference),
-            adopted(&fact, &replacement_ref)?,
-        ),
+        change(compaction_key(reference), adopted(&fact, &replacement_ref)?),
         change(format!("request:{replacement_ref}"), replacement.clone()),
     ];
     if tree_quota::commit_model_changes(session, &input_id, &changes, qualification)?
@@ -398,8 +403,7 @@ async fn sample_summary(
         }
         // 摘要请求带着它服务的请求的来源,所以同一窗口一并复核:被拒的摘要
         // 不登记 pending,provider 不会收到这份原文的投影。
-        if let Err(error) =
-            crate::core::model::skill_text::authorize_request_read(session, request)
+        if let Err(error) = crate::core::model::skill_text::authorize_request_read(session, request)
         {
             let error = expiry_first(deadline, error);
             let mut terminal = failed_attempt(&error.code, None, error.details.as_ref());
@@ -925,8 +929,7 @@ fn adopt(
 
 /// 一条已提交请求是不是本输入的 conversation answer。
 fn owned_answer(request: &Value, request_id: &str) -> bool {
-    request["purpose"] == "answer"
-        && request["owner"]["submissionId"].as_str() == Some(request_id)
+    request["purpose"] == "answer" && request["owner"]["submissionId"].as_str() == Some(request_id)
 }
 
 /// 同一 conversation 的后续 answer 是否取代了这个源请求。

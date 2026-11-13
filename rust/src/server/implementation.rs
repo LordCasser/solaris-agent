@@ -406,7 +406,10 @@ mod tests {
         };
         let mut bound = binding(workflow_channel("flow"));
         bound.configurations = vec![face(configuration("main"))];
-        assert_eq!(descriptor(&bound)["configurations"]["main"]["tools"], Value::Null);
+        assert_eq!(
+            descriptor(&bound)["configurations"]["main"]["tools"],
+            Value::Null
+        );
         let omitted = hash(&bound);
 
         // 显式空集合与省略是不同的部署声明,即使解析面都是"没有用户工具"。

@@ -141,7 +141,10 @@ async fn sample(
         if !session.record_attempt(
             &submission.request_id,
             reference,
-            &with_number(failed_attempt(&error.code, started.as_deref(), error.details.as_ref()), number),
+            &with_number(
+                failed_attempt(&error.code, started.as_deref(), error.details.as_ref()),
+                number,
+            ),
         )? {
             return Ok(());
         }
@@ -155,7 +158,10 @@ async fn sample(
         if !session.record_attempt(
             &submission.request_id,
             reference,
-            &with_number(failed_attempt(&error.code, started.as_deref(), error.details.as_ref()), number),
+            &with_number(
+                failed_attempt(&error.code, started.as_deref(), error.details.as_ref()),
+                number,
+            ),
         )? {
             return Ok(());
         }
@@ -183,7 +189,10 @@ async fn sample(
             session.record_attempt(
                 &submission.request_id,
                 reference,
-                &with_number(failed_attempt(&error.code, started.as_deref(), error.details.as_ref()), number),
+                &with_number(
+                    failed_attempt(&error.code, started.as_deref(), error.details.as_ref()),
+                    number,
+                ),
             )?;
             Err(error)
         }

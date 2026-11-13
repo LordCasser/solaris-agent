@@ -51,9 +51,7 @@ pub(crate) fn model_retryable(code: &str) -> Option<bool> {
     if RETRYABLE_MODEL_CODES.contains(&code) {
         return Some(true);
     }
-    UNRETRYABLE_MODEL_CODES
-        .contains(&code)
-        .then_some(false)
+    UNRETRYABLE_MODEL_CODES.contains(&code).then_some(false)
 }
 
 /// 把一条已收尾事实投影成 `Submission::wait()` 的结果。

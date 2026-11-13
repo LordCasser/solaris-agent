@@ -1427,9 +1427,11 @@ mod tests {
                 max_concurrent_tools: None,
                 progress: None,
                 initial: Arc::new(|_content: &str| Ok(json!({}))),
-                advance: Arc::new(|_state: Value, _context: crate::core::execution::WorkflowContext| {
-                    Box::pin(async { Ok(()) })
-                }),
+                advance: Arc::new(
+                    |_state: Value, _context: crate::core::execution::WorkflowContext| {
+                        Box::pin(async { Ok(()) })
+                    },
+                ),
                 read_output: None,
                 delegation: None,
             }),
@@ -1441,10 +1443,7 @@ mod tests {
         })
     }
 
-    fn interactive(
-        tools: Option<Vec<String>>,
-        target: &WorkflowConfiguration,
-    ) -> Binding {
+    fn interactive(tools: Option<Vec<String>>, target: &WorkflowConfiguration) -> Binding {
         let delegation = Some(
             define_delegation(Delegation {
                 max_generation: 1,
@@ -1489,8 +1488,7 @@ mod tests {
         // 刷新只换解析面:省略的声明仍是省略(`null`),不因继承到名字而变成名单。
         assert!(inherited.configurations[0].configuration.tools.is_none());
         assert_eq!(
-            crate::server::implementation::descriptor(&inherited)["configurations"]["main"]
-                ["tools"],
+            crate::server::implementation::descriptor(&inherited)["configurations"]["main"]["tools"],
             Value::Null
         );
 
@@ -1509,8 +1507,7 @@ mod tests {
             Some(Vec::new())
         );
         assert_eq!(
-            crate::server::implementation::descriptor(&refreshed)["configurations"]["main"]
-                ["tools"],
+            crate::server::implementation::descriptor(&refreshed)["configurations"]["main"]["tools"],
             json!([])
         );
         assert_eq!(refreshed.available_hash, disabled.available_hash);
@@ -1553,7 +1550,10 @@ mod tests {
         // channel 面上消失的名字同时退出该 channel 与继承它的目标。
         let narrowed = refreshed_binding(&binding, &registry(&["beta", "gamma"]));
         assert_eq!(names(&narrowed.tools), ["beta"]);
-        assert_eq!(names(&narrowed.delegation.as_ref().unwrap().targets[0].tools), ["beta"]);
+        assert_eq!(
+            names(&narrowed.delegation.as_ref().unwrap().targets[0].tools),
+            ["beta"]
+        );
         assert_eq!(narrowed.available_hash, binding.available_hash);
     }
 

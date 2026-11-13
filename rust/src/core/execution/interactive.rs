@@ -18,18 +18,18 @@ use futures_util::FutureExt;
 use serde_json::Value;
 
 use super::{
-    attribution, channel_sampling, compact_before_dispatch, dispatch, expiry_first, prepare,
-    recover_overflow, stop_text, Carrier, Dispatch, Overflow,
+    Carrier, Dispatch, Overflow, attribution, channel_sampling, compact_before_dispatch, dispatch,
+    expiry_first, prepare, recover_overflow, stop_text,
 };
 use crate::core::context::project_interactive_messages;
 use crate::core::conversation::delegation;
 use crate::core::model::selection::{self, apply};
-use crate::core::model::{failed_attempt, pending_attempt, started_at, succeeded_attempt, Purpose};
+use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::core::tool::{
-    self, adopted_calls, default_parameters, request_specs, run_batch, Batch, Flow,
+    self, Batch, Flow, adopted_calls, default_parameters, request_specs, run_batch,
 };
 use crate::errors::{Error, Result};
-use crate::session::{deadline_of, Finalize, Session, Submission, Target};
+use crate::session::{Finalize, Session, Submission, Target, deadline_of};
 
 /// 把一个已接纳的 interactive turn 推进到已持久化终态。
 pub(crate) async fn run_turn(

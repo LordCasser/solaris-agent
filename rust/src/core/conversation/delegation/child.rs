@@ -1410,9 +1410,7 @@ pub(crate) async fn continue_child(
     let child_turn = {
         let state = session.lock();
         match state.child(key) {
-            Some(child)
-                if child.conversation["status"] == "working" && !has_live_driver(child) =>
-            {
+            Some(child) if child.conversation["status"] == "working" && !has_live_driver(child) => {
                 child.conversation["turnId"].as_str().map(str::to_owned)
             }
             _ => None,

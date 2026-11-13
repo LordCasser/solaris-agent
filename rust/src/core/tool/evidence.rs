@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -180,7 +180,7 @@ pub(crate) fn read(directory: &Path, artifact_ref: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{artifacts_dir, read, restore_arguments, serialize, shape, INLINE_LIMIT};
+    use super::{INLINE_LIMIT, artifacts_dir, read, restore_arguments, serialize, shape};
     use serde_json::json;
     use sha2::{Digest, Sha256};
 

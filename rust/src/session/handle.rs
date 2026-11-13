@@ -690,14 +690,9 @@ impl Session {
     async fn recover_summary(self: Arc<Self>, submission: Arc<Submission>, record: Value) {
         let request_id = submission.request_id.clone();
         let deadline = deadline_of(&self.main_turn_record(&record));
-        let verdict = resume_interrupted(
-            &self,
-            &submission,
-            &request_id,
-            deadline.as_deref(),
-        )
-        .await
-        .unwrap_or(None);
+        let verdict = resume_interrupted(&self, &submission, &request_id, deadline.as_deref())
+            .await
+            .unwrap_or(None);
         let mut resumed = false;
         if verdict == Some(Resumed::Budget) {
             // 本轮自己会以同一 code 失败:中断收尾标记让队列按判定处置。

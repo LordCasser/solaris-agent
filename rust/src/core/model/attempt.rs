@@ -192,9 +192,9 @@ const UPSTREAM_TOKEN_BYTES: usize = 64;
 fn upstream_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= UPSTREAM_TOKEN_BYTES
-        && token.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-')
-        })
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
 }
 
 /// 失败记录旁允许落盘的唯一诊断形状:`{"upstream":{"type":<合法 token>}}`。
@@ -341,7 +341,10 @@ mod tests {
             json!({"code": "model-error", "details": {"upstream": {"type": "api_error"}}})
         );
         assert_eq!(
-            (diagnosed["number"].as_u64(), diagnosed["startedAt"].as_str()),
+            (
+                diagnosed["number"].as_u64(),
+                diagnosed["startedAt"].as_str()
+            ),
             (Some(1), Some("started"))
         );
         let plain = failed_attempt("transport", None, None);

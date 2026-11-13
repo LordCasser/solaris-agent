@@ -97,13 +97,14 @@ fn own_answer(
     turn: Option<&str>,
     conversation: Option<&str>,
 ) -> crate::errors::Result<bool> {
-    if frozen["purpose"].as_str().is_some_and(|purpose| purpose != "answer") {
+    if frozen["purpose"]
+        .as_str()
+        .is_some_and(|purpose| purpose != "answer")
+    {
         return Ok(false);
     }
     let owner = request::resolved(records, frozen)?;
-    Ok(owner.submission == request_id
-        && owner.turn == turn
-        && owner.conversation == conversation)
+    Ok(owner.submission == request_id && owner.turn == turn && owner.conversation == conversation)
 }
 
 #[cfg(test)]
@@ -194,10 +195,7 @@ mod tests {
     /// 最后一个 attempt 已判定失败:code 与记录里的诊断一起回报。
     #[test]
     fn the_last_attempt_answers_with_its_recorded_diagnostic() {
-        let seeded = Seeded::new(
-            &[answer()],
-            &[attempt(1, "failed", Some("model-error"))],
-        );
+        let seeded = Seeded::new(&[answer()], &[attempt(1, "failed", Some("model-error"))]);
         assert_eq!(
             seeded.judged(),
             Some((
@@ -316,10 +314,7 @@ mod tests {
     /// 最新那条匹配请求说话:它自己的后继还在发送中时不退回上一条的判定。
     #[test]
     fn the_latest_matching_request_is_the_one_that_speaks() {
-        let mut seeded = Seeded::new(
-            &[answer()],
-            &[attempt(1, "failed", Some("model-error"))],
-        );
+        let mut seeded = Seeded::new(&[answer()], &[attempt(1, "failed", Some("model-error"))]);
         seeded.push("request:a2", answer().1);
         let pending = ("attempt:a2:1", attempt(1, "pending", None).1);
         seeded.push(pending.0, pending.1);

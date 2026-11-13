@@ -164,10 +164,12 @@ mod tests {
         let prepared = prepare(r#"{"word": "hi"}"#, &schema(), Some(&parse)).unwrap();
         assert_eq!(prepared, json!({"word": "HI"}));
         let broken: Parse = Arc::new(|_value| {
-            Err(crate::errors::Error::new("forbidden", 403).with_details(json!({
-                "constraint": "host",
-                "reason": "not-allowed",
-            })))
+            Err(
+                crate::errors::Error::new("forbidden", 403).with_details(json!({
+                    "constraint": "host",
+                    "reason": "not-allowed",
+                })),
+            )
         });
         let error = prepare(r#"{"word": "hi"}"#, &schema(), Some(&broken)).unwrap_err();
         assert_eq!(error.code, "forbidden");

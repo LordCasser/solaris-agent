@@ -312,12 +312,12 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::edges;
-    use crate::definitions::{define_generation_channel, GenerationChannel};
+    use crate::definitions::{GenerationChannel, define_generation_channel};
     use crate::llm::{ModelStream, Protocol};
-    use crate::session::{ChildState, Decision, Session, SessionParts, Submission, CHILD_PREFIX};
+    use crate::session::{CHILD_PREFIX, ChildState, Decision, Session, SessionParts, Submission};
     use crate::storage::Journal;
 
     struct Unused;
