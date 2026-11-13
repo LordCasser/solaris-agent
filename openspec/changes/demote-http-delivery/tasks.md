@@ -349,3 +349,24 @@ mcp 套件补记:Rust `--features mcp` **117 目标 / 1394 passed / 0 failed**�
 **门禁**:Python **1586** / TypeScript **2445** / Rust 默认 **118 目标 / 1386 passed** / 0 failed。
 
 mcp 套件:Rust `--features mcp` **118 目标 / 1398 passed / 0 failed**。
+
+## sol 第二轮终审:两项阻断(2026-11-13)
+
+**已关闭**:原 R2 反例(五步重跑,`waitEdges` 不再调用 `releasedWait`);`admitCall` 整段替换未造出半接纳状态(拒写探针:原 `false` 占位完整保留,随后合法接纳成功);`invalid-stream` 三语守卫位置正确,所列边界帧无绕过。
+
+**阻断 A — 冷开公开事实缺项。**
+Python/Rust 普通串行批可以只有 assistant 声明而没有未轮到兄弟的 call 记录;公开工具事实页只遍历已有 call,不从声明补出未执行项,于是那些兄弟**直接缺席**。TypeScript 有 `dispatchStarted:false` 占位,所以返回 `not-executed`。
+
+| 排列 | TS 冷开 | Python/Rust 冷开 | 恢复后 |
+| --- | --- | --- | --- |
+| 全 unsafe 串行 | 前项 `unknown`、后项 `not-executed` | 前项 `unknown`、后项**缺席** | 同形 |
+| 全 safe 串行 | 同上 | 同上 | 同形 |
+| 混合串行(两序) | 同上,与 replay 无关 | 后项缺席 | 同形 |
+| 显式并行组 | 已提交组成员 `unknown`、后组 `not-executed` | 相同 | 同形 |
+
+违反 `tool-conversations:388`「**冷开读取**与显式恢复收尾均为 `not-executed`」——缺席与返回一条 `not-executed` 是不同的公开形状。
+
+**阻断 B — Python/Rust 仍用陈旧 wait-any 边。**
+A 已接纳 wait-any(B, C),C 终态已提交,A 尚未写完成回执,B 申请等待 A:Python `wait_graph.py:103`、Rust `wait_graph.rs:241` 逐目标保留仍 working 的边,留下 A→B,误拒 B→A。TS 已整组删边。违反 `conversation-delegation:158`。
+
+**sol 认可的取舍**:严格协议守卫会拒绝终止声明不一致的兼容 provider(Ollama #16212 这类);0.1.0 范围内可接受。
