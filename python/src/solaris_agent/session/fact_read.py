@@ -21,6 +21,58 @@ def _corrupt():
     return ServiceError("corrupt-session", 503)
 
 
+def with_undeclared_calls(records) -> dict:
+    """Copy in ``not-executed`` facts for declarations that have no call record.
+
+    A serial batch can commit the assistant declaration before a sibling is
+    dispatched, so a cold read finds the declaration and no ``call:`` record.
+    The public fact page has to show that sibling as ``not-executed``. The
+    copy stays on the read snapshot: nothing here is written back, and a call
+    that already has a record — including one left ``running`` — is unchanged.
+    The stand-in carries no prepared value, sources, or evidence, so material
+    authorization treats it like any other undispatched call with nothing to
+    read.
+    """
+    extra = {}
+    for key, message in records.items():
+        if not isinstance(key, str) or not key.startswith("message:"):
+            continue
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        declared = message.get("toolCalls", [])
+        if not declared:
+            continue
+        if not isinstance(declared, list):
+            raise _corrupt()
+        turn_id = message.get("turnId")
+        turn = records.get("turn:" + turn_id) if isinstance(turn_id, str) else None
+        request_id = turn.get("requestId") if isinstance(turn, dict) else None
+        if (not isinstance(turn_id, str) or not turn_id
+                or not isinstance(request_id, str) or not request_id):
+            raise _corrupt()
+        for entry in declared:
+            if not isinstance(entry, dict):
+                raise _corrupt()
+            ref = entry.get("callRef")
+            name = entry.get("name")
+            if (not isinstance(ref, str) or not ref
+                    or not isinstance(name, str) or not name):
+                raise _corrupt()
+            call_key = "call:" + ref
+            if call_key in records:
+                continue
+            if call_key in extra:
+                raise _corrupt()
+            extra[call_key] = {"callRef": ref, "name": name,
+                               "status": "not-executed", "turnId": turn_id,
+                               "requestId": request_id}
+    if not extra:
+        return records
+    projected = dict(records)
+    projected.update(extra)
+    return projected
+
+
 def snapshot_tool_sources(records, name) -> list:
     """Copy one tool's sources from the session snapshot, not the live registry.
 

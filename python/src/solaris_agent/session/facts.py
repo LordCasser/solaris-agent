@@ -11,7 +11,7 @@ from ..core.tool.evidence import serialize
 from ..errors import ServiceError
 from ..records import checkpoint, timeline
 from . import history, usage
-from .fact_read import MaterialRead
+from .fact_read import MaterialRead, with_undeclared_calls
 
 _SAFE_INTEGER = 2**53 - 1
 _CURSOR_FIELDS = {"kind", "sessionId", "channel", "requestId", "scope",
@@ -57,6 +57,11 @@ def read(session, *, request_id, conversation_id=None, investigation_ref=None,
         if binding is not None and (binding["branchId"] != view.branch_id
                                     or binding["head"] != view.head):
             raise ServiceError("invalid-cursor", 400)
+        # A sibling named by the assistant and missing its call record is a
+        # read-side fact. The journal snapshot underneath is left untouched.
+        view = history.Snapshot(
+            with_undeclared_calls(view.records), view.branch_id, view.head,
+            view.until_commit, view.seqs)
         selected = fact_scope.selected_calls(view.records, producer_scope)
     except ServiceError as error:
         location_error = error

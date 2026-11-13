@@ -169,9 +169,10 @@ class ReplayTierTests(unittest.IsolatedAsyncioTestCase):
         ref = self._declared(session)["peek"]
 
         # Nothing was registered before the dispatch: the declaration names
-        # the call, but no call fact exists yet.
+        # the call, but no call fact exists yet. The public page still
+        # reports that declared call as not-executed.
         self.assertNotIn(ref, session._calls)
-        self.assertEqual(self._facts(session), {})
+        self.assertEqual(self._facts(session), {ref: ("not-executed", None)})
 
         self.assertTrue(session.recover())
         self.assertEqual((counted, protocol.calls), ([], 0))
@@ -193,7 +194,9 @@ class ReplayTierTests(unittest.IsolatedAsyncioTestCase):
         refs = self._declared(session)
 
         self.assertEqual(set(refs), {"fetch", "peek"})
-        self.assertEqual(self._facts(session), {refs["fetch"]: ("unknown", None)})
+        self.assertEqual(self._facts(session),
+                         {refs["fetch"]: ("unknown", None),
+                          refs["peek"]: ("not-executed", None)})
         self.assertNotIn(refs["peek"], session._calls)
 
         self.assertTrue(session.recover())
