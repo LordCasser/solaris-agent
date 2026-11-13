@@ -12,7 +12,14 @@ def succeed(carrier, record, call, prepared, value, staged=(), *, adopt=None,
     the handler had to resolve it beyond the call's declared tool sources. It
     freezes on the call record so a later re-send of the same receipt keeps
     checking the original material instead of the current declaration.
+
+    A call that already left ``running`` keeps that ending. Admission may
+    commit a ready wait before its suspended driver resumes, and the late
+    driver must not write a second receipt.
     """
+    existing = carrier._calls.get(call["callRef"])
+    if existing is not None and existing.get("status") != "running":
+        return
     dispatch.check_execution(carrier)
     directory = evidence.artifacts_dir(carrier)
     evidence_record = evidence.shape(value, directory)

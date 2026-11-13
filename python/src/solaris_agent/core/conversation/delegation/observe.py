@@ -4,7 +4,7 @@ import asyncio
 
 from ....errors import ServiceError
 from ....util.time import expired
-from ...tool import arguments, receipt
+from ...tool import arguments, dispatch, receipt
 from . import message, receipts, state, wait_graph
 from .specs import OBSERVE_SPEC
 
@@ -39,6 +39,10 @@ async def run(session, carrier, record, call, prepared, staged) -> dict:
         return {"items": _summaries(session, entries), "reason": "message"}
     if not entries or any(not state.working(entry) for entry in entries):
         return {"items": _summaries(session, entries), "reason": "completed"}
+    # Commit ready waits that would still occupy this cycle, then walk the
+    # graph those commits left. Omitting the edges first and writing the
+    # receipts later would admit the other direction of a cycle.
+    _settle_ready(session, carrier, entries)
     cycle = wait_graph.deadlock_target(session, state.entry_of(session, carrier),
                                        entries)
     if cycle is not None:
@@ -78,6 +82,173 @@ async def _await_targets(session, carrier, turn_id, entries, record) -> str:
             await wait_graph.watch(session, record.get("deadlineAt"))
         except TimeoutError:
             raise ServiceError("deadline") from None
+
+
+def _settle_ready(session, caller, targets) -> None:
+    """Commit admitted waits that can already return and sit on this path.
+
+    Only a wait that lies on a path from a candidate target to the caller
+    can change this cycle check. Its paired receipt is committed here,
+    before the graph is built. Stop, deadline, authorization, and the
+    drive's original qualification still apply. If the ending cannot be
+    committed, the wait stays running and its edges stay in the graph.
+    """
+    _stop_wins(session)
+    caller_key = state.entry_of(session, caller)["key"]
+    edges = wait_graph._edges(session)
+    committed = False
+    for entry in state.conversations(session).values():
+        if entry["key"] == caller_key:
+            continue
+        if not _on_admission_path(edges, entry["key"], caller_key, targets):
+            continue
+        if _finish_wait(session, entry):
+            committed = True
+    if committed:
+        wait_graph.notify(session)
+
+
+def _on_admission_path(edges, key, caller_key, targets) -> bool:
+    """Whether one wait lies on a path from a candidate target to the caller."""
+    return any(wait_graph._reaches(edges, target["key"], key)
+               and wait_graph._reaches(edges, key, caller_key)
+               for target in targets)
+
+
+def _finish_wait(session, entry) -> bool:
+    """Commit one ready wait. False leaves its edges in place."""
+    carrier = entry["carrier"]
+    turn_id = entry["turn_id"]
+    if carrier is None or turn_id is None:
+        return False
+    call = state.suspended_wait(session, carrier, turn_id)
+    if call is None or not _finish_allowed(session, carrier, call):
+        return False
+    ready = _ready_wait(session, carrier, turn_id, call)
+    if ready is None:
+        return False
+    _stop_wins(session)
+    call = state.suspended_wait(session, carrier, turn_id)
+    if call is None or not _finish_allowed(session, carrier, call):
+        return False
+    prepared, entries, reason = ready
+    actor = _execution_carrier(carrier)
+    try:
+        receipts.succeed(
+            actor, {"turnId": turn_id, "requestId": call["requestId"]},
+            _call_entry(actor, call["callRef"]), prepared,
+            {"items": _summaries(session, entries), "reason": reason})
+    except ServiceError as error:
+        if error.code == "corrupt-session":
+            raise
+        return False
+    except asyncio.CancelledError:
+        _stop_wins(session)
+        return False
+    return state.suspended_wait(session, carrier, turn_id) is None
+
+
+def _finish_allowed(session, carrier, call) -> bool:
+    """The wait's own stop, deadline, and qualification still allow a receipt."""
+    request_id = call.get("requestId")
+    if not isinstance(request_id, str) or session._input_settled(request_id):
+        return False
+    record = session._inputs.get(request_id) or {}
+    if expired(record.get("deadlineAt")):
+        return False
+    try:
+        dispatch.check_execution(_execution_carrier(carrier))
+    except ServiceError:
+        return False
+    except asyncio.CancelledError:
+        _stop_wins(session)
+        return False
+    return True
+
+
+def _stop_wins(session) -> None:
+    """The admitting turn's own stop or close outranks settling someone else."""
+    task = asyncio.current_task()
+    if session._closing or (task is not None and task.cancelling()):
+        raise asyncio.CancelledError
+
+
+def _ready_wait(session, carrier, turn_id, call):
+    """The completion this admitted wait would return, or None if it cannot."""
+    prepared = _stored_wait(call)
+    if prepared is None:
+        return None
+    try:
+        entries = resolve_targets(session, carrier, turn_id, prepared)
+    except ServiceError:
+        return None
+    if message.consumable_pending(session, carrier, turn_id):
+        return prepared, entries, "message"
+    if not entries or any(not state.working(entry) for entry in entries):
+        return prepared, entries, "completed"
+    return None
+
+
+def _stored_wait(call):
+    """The admitted wait arguments, including a record saved before S6."""
+    prepared = call.get("prepared")
+    if isinstance(prepared, dict) and prepared.get("wait") is True:
+        return prepared
+    if "dispatchStarted" in call:
+        return None
+    try:
+        prepared = arguments.prepare(call.get("rawArguments"),
+                                     OBSERVE_SPEC["parameters"])
+    except ServiceError:
+        return None
+    if not isinstance(prepared, dict) or prepared.get("wait") is not True:
+        return None
+    return prepared
+
+
+def _execution_carrier(carrier):
+    """The suspended drive carrier, whose qualification the receipt must use.
+
+    The index holds the persistent child. A workflow descendant's original
+    qualification lives on the run view that `drive` is suspended in, and
+    that is the carrier its own receipt path would check.
+    """
+    found = _drive_carrier(getattr(carrier, "task", None))
+    if found is not None:
+        return found
+    identity = None
+    conversation = getattr(carrier, "conversation", None)
+    if isinstance(conversation, dict):
+        identity = conversation.get("conversationId")
+    if not isinstance(identity, str):
+        return carrier
+    for task in asyncio.all_tasks():
+        found = _drive_carrier(task)
+        if found is None:
+            continue
+        other = getattr(found, "conversation", None)
+        if (isinstance(other, dict)
+                and other.get("conversationId") == identity):
+            return found
+    return carrier
+
+
+def _drive_carrier(task):
+    """The `carrier` argument of one suspended `drive`, when this task is it."""
+    if task is None or task.done():
+        return None
+    get_coro = getattr(task, "get_coro", None)
+    if get_coro is None:
+        return None
+    try:
+        coro = get_coro()
+    except (RuntimeError, asyncio.InvalidStateError):
+        return None
+    frame = getattr(coro, "cr_frame", None)
+    if frame is None or frame.f_code.co_name != "drive":
+        return None
+    found = frame.f_locals.get("carrier")
+    return found
 
 
 def _summaries(session, entries) -> list:

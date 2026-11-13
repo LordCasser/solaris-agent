@@ -85,13 +85,15 @@ def _edges(session) -> dict:
 
 
 def _wait_edges(session, edges, entry) -> None:
-    """The edges of one admitted observe(wait), or none after a release.
+    """Edges of one admitted observe(wait) whose call is still running.
 
-    The wait is one edge set. Only a monotonic release drops every edge:
-    no targets, or any wait-any target that has already left ``working``.
-    A message the caller can read right now does not. That read can be
-    revoked, and omitting the edge would admit the other direction of a
-    cycle that returns when the read is denied.
+    The wait is one edge set, drawn to every target that still resolves.
+    A finished target, an empty target list, or a message the caller can
+    read are reasons this wait may complete. None of them drops an edge:
+    a target can be written back to ``working``, and a read can be revoked.
+    The edges disappear when this call's own ending commits, because a
+    call that is no longer running is not an admitted wait. Recovery does
+    not rebuild it.
     """
     carrier = entry["carrier"]
     if carrier is None or not state.working(entry) or entry["turn_id"] is None:
@@ -99,10 +101,7 @@ def _wait_edges(session, edges, entry) -> None:
     call = state.suspended_wait(session, carrier, entry["turn_id"])
     if call is None:
         return
-    targets = _wait_targets(session, entry, call)
-    if _monotonic_release(targets):
-        return
-    for target in targets:
+    for target in _wait_targets(session, entry, call):
         edges.setdefault(entry["key"], set()).add(target["key"])
 
 
@@ -124,16 +123,6 @@ def _wait_targets(session, entry, call) -> list:
         if target is not None:
             targets.append(target)
     return targets
-
-
-def _monotonic_release(targets) -> bool:
-    """A wait-any release that cannot come back.
-
-    No targets, or any target that has already left ``working``. A
-    finished target stays finished, so dropping the whole edge set cannot
-    hide a cycle that returns later.
-    """
-    return not targets or any(not state.working(target) for target in targets)
 
 
 def deadlock_target(session, caller_entry, targets):

@@ -18,8 +18,9 @@ from unittest import mock
 from uuid import uuid4
 
 from solaris_agent import create_agent_server, define_interactive_channel
-from solaris_agent.core.conversation.delegation import (child, observe, state,
+from solaris_agent.core.conversation.delegation import (child, receipts, state,
                                                        wait_graph)
+from solaris_agent.errors import ServiceError
 
 from .fakes import PRINCIPAL, PROVIDER
 from .test_delegation import (CHILD_MARKER, DELEGATION, PARENT_MARKER, Lane,
@@ -169,10 +170,12 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(submission.wait(), 3)
 
     async def test_finished_wait_any_target_drops_the_stale_edge(self):
-        """C's terminal drops A's whole wait, even before A writes the receipt."""
+        """C finishing lets A complete, but only A's own receipt drops the edge."""
         hold_b = asyncio.Event()
         hold_c = asyncio.Event()
+        hold_a = asyncio.Event()
         hold_main = asyncio.Event()
+        ids = {}
 
         def create_a(request):
             first, second = _created_ids(request)
@@ -189,13 +192,15 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
         def children(request):
             blob = _blob(request)
             if "role=b" in blob:
+                if not _answered(request):
+                    return _later(hold_b, lambda: _observe(ids["a"]))
                 return _later(hold_b, lambda: _end("b"))
             if "role=c" in blob:
                 return _later(hold_c, lambda: _end("c"))
             match = _ROLE_A_TWO.search(blob)
             self.assertIsNotNone(match)
             if _answered(request):
-                return _now(_end("a"))
+                return _later(hold_a, lambda: _end("a"))
             return _now(tool_result(("conversation_observe", json.dumps({
                 "conversationIds": [match.group(1), match.group(2)],
                 "wait": True}))))
@@ -216,8 +221,11 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
             # C's terminal commits before A's waiter is scheduled to receipt
             # the wait. The probe is synchronous, so the running call is the
             # admission the stale edge used to survive.
-            child.close(session, finished, "completed",
-                        candidate={"answer": "c"})
+            # C's close would also wake A. Leave that waiter parked so the
+            # receipt below can only have been committed by B's admission.
+            with mock.patch.object(wait_graph, "notify"):
+                child.close(session, finished, "completed",
+                            candidate={"answer": "c"})
             admitted = self._observe_on(session, sibling.conversation[
                 "conversationId"])
             self.assertEqual(finished.conversation["status"], "completed")
@@ -225,18 +233,17 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
             # The stale edge is still there: C's terminal is only a reason
             # the wait can finish, not the fact that ends it.
             self.assertEqual(self._named_graph(session), {"A": ["B", "C"]})
-            real_run = observe.run
+            ids["a"] = waiter.conversation["conversationId"]
+            real_deadlock = wait_graph.deadlock_target
 
-            async def settling(current, carrier, record, call, prepared,
-                               staged):
-                receipt_before = self._observe_on(
+            def probing(current, caller, targets):
+                receipt = self._observe_on(
                     current, sibling.conversation["conversationId"])
-                settling.receipt_status = receipt_before["status"]
-                return await real_run(current, carrier, record, call,
-                                      prepared, staged)
+                probing.receipt_status = receipt["status"]
+                return real_deadlock(current, caller, targets)
 
-            settling.receipt_status = None
-            with mock.patch.object(observe, "run", settling):
+            probing.receipt_status = None
+            with mock.patch.object(wait_graph, "deadlock_target", probing):
                 hold_b.set()
                 await self._until(lambda: (
                     (call := self._observe_on(session, waiter.conversation[
@@ -246,12 +253,15 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
                 "conversationId"])
             settled_a = self._observe_on(session, sibling.conversation[
                 "conversationId"])
-            self.assertEqual(settling.receipt_status, "succeeded")
+            # Sampled inside the cycle walk: the receipt is already
+            # committed, and dropping the edge alone would not have written it.
+            self.assertEqual(probing.receipt_status, "succeeded")
             self.assertEqual(settled_a["status"], "succeeded")
             self.assertEqual(admitted_b["status"], "running")
-            self.assertEqual(self._named_graph(session), {})
+            self.assertEqual(self._named_graph(session), {"B": ["A"]})
         finally:
-            await self._finish(session, submission, hold_b, hold_c, hold_main)
+            await self._finish(session, submission, hold_b, hold_c, hold_a,
+                               hold_main)
 
     async def _admit_sibling_wait(self, authorize=None):
         """A has admitted a wait on B; B has not answered yet."""
@@ -292,6 +302,7 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
             and call.get("status") == "running"
             for call in self._records(session, "call:").values()))
         ids["a"] = self._child(session, "a").conversation["conversationId"]
+        ids["b"] = self._child(session, "b").conversation["conversationId"]
         return session, submission, hold_b, hold_after, hold_main, ids
 
     def _commit_hidden(self, session, target):
@@ -307,6 +318,66 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
         batch = [{"id": "inbox:" + message_id, "value": pending}]
         session._append(batch)
         session._apply_batch(batch)
+
+    async def test_committed_ending_stays_gone_when_a_target_returns(self):
+        """A finished wait does not grow edges when a target is working again."""
+        session, submission, hold_b, hold_after, hold_main, ids = \
+            await self._admit_sibling_wait()
+        try:
+            waiting = self._child(session, "a")
+            sibling = self._child(session, "b")
+            self.assertEqual(self._named_graph(session), {"A": ["B"]})
+            child.close(session, sibling, "completed", candidate={"answer": "b"})
+            await self._until(lambda: self._observe_on(
+                session, ids["b"])["status"] == "succeeded")
+            self.assertEqual(self._named_graph(session), {})
+            sibling.conversation["status"] = "working"
+            self.assertEqual(self._named_graph(session), {})
+            self.assertIsNone(state.suspended_wait(
+                session, waiting, waiting.turn_id))
+        finally:
+            sibling.conversation["status"] = "completed"
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
+
+    async def test_uncommittable_ready_wait_keeps_its_edge(self):
+        """A ready wait whose receipt cannot commit still occupies its edges."""
+        session, submission, hold_b, hold_after, hold_main, ids = \
+            await self._admit_sibling_wait()
+        try:
+            waiting = self._child(session, "a")
+            sibling = self._child(session, "b")
+            # A readable message makes A's wait ready without closing B, so
+            # B can still request the opposite edge. No wake: A's driver must
+            # not be the one that discovers the refusal.
+            self._commit_hidden(session, waiting)
+            real_succeed = receipts.succeed
+
+            def refused(carrier, record, call, prepared, value, staged=(), *,
+                        adopt=None, sources=None):
+                if call["name"] == "conversation_observe":
+                    raise ServiceError("storage-failed", 503)
+                return real_succeed(carrier, record, call, prepared, value,
+                                    staged, adopt=adopt, sources=sources)
+
+            with mock.patch.object(receipts, "succeed", refused):
+                hold_b.set()
+                await self._until(lambda: (
+                    (call := self._observe_on(session, ids["a"])) is not None
+                    and call["status"] == "failed"))
+            kept = self._observe_on(session, ids["b"])
+            blocked = self._observe_on(session, ids["a"])
+            self.assertEqual(kept["status"], "running")
+            self.assertEqual(self._named_graph(session), {"A": ["B"]})
+            self.assertEqual(blocked["status"], "failed")
+            self.assertEqual(blocked["error"]["code"], "wait-deadlock")
+            self.assertEqual(blocked["error"]["details"], {
+                "constraint": "wait-cycle",
+                "conversationId": sibling.conversation["conversationId"],
+                "targetConversationId": ids["a"]})
+        finally:
+            await self._finish(session, submission, hold_b, hold_after,
+                               hold_main)
 
     async def test_revocable_read_keeps_the_edge(self):
         """A read allowed only during the walk must not drop the cycle edge."""
