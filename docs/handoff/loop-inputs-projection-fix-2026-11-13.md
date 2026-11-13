@@ -281,3 +281,28 @@ seq 用排序后内容（不用 Set 对象身份）。正在追加的 `journal.r
 **每次仍做的**：每个 producer 的宿主 `read`、`checkOpenOwner`、`guard`、`loggedToolSources` 对整份 `toolSources` 的校验（这些不是定位）；某个固定 Map 的第一次分组与该选区第一次的消息解析/正文比对。
 
 **关键前提（待评审证伪）**：缓存键含 **Map 对象身份**。若调用方每个 producer 都克隆新的快照 Map，身份不同 → 不命中。现有列表路径共用 `fixedPrefix`/`snapshotAt` 的那一份 Map，所以页内重复扫描已去掉；但**这条依赖调用方行为，尚未用测试钉住**。
+
+## 独立审计（grok，真实公开 loop 执行）：四个新缺口
+
+**基线 `3b1e960`，真实公开 loop 执行 26 轮，每轮 `work(7000B)` + `end`，B=1351、15.25MB**（合成 fixture，非生产 22MB 样本）：
+
+| 场景 | 耗时 | 工作量 |
+| --- | --- | --- |
+| `listInputs({limit:200})` 冷读 | **2964ms** | 创建 **404 张 snapshot Map**、遍历 **124890 批**、clone **907754 记录** |
+| 新加 1 条无关记录后再读 | **3088ms** | 同上 |
+| 静止热读 | **0.58ms** | 0 clone |
+
+**缺口一：`inputProducers → captureFactScope → origin/path` 每个历史 root 全 `snapshot`。**
+归属不是「每页一次」——是**每个历史 root 在归属拒绝前先全 snapshot**。我此前把它记成「第一次投影仍各自 snapshot」并当作小残留，**低估了一个数量级**。这直接解释冷读 2964ms，并且说明「新加 1 条无关记录就打回 3088ms」——**每次新 upper 都能把成本打回去**。
+
+**缺口二：`FactRead` 的 ask 路径。** 52 个 ask 各造 22MB Map → **780ms / 1.13GB 复制**。架构评审只提到「还没计入 read_artifact、observe、ask 等闭包展开」，没有量级。与 `message.ts` 的 `readContext` 直接相关，此前未单独审过。
+
+**缺口三：257 条定位跨双轮 LRU 全 miss。** 正是容量上限 256 的边界。此前只验了「淘汰后结果不变」，**没验「超过上限时跨轮次是否退化」**——实测会退化。
+
+**缺口四：T3 只测热读。** 冷读仍走全量重放，不在 T1–T3 解耦范围内。我在 T3 验收时就写明「无新提交的热读成绩覆盖不到持续写入状态」，现在有了具体数字。
+
+### 由此修订的结论
+
+- 「本事故已闭环」**不成立**。生产形状下每次新 upper 的冷读会把成本打回秒级。
+- 材料路径的内存复用（T6）在**同页 producer 复用**上有效（遍历 8,220 / 序列化 15.4MB，不随 C 变），但**不解决 per-root snapshot** 与 **ask 路径**。
+- 需要新的修复项：`captureFactScope` 的 per-root 全 snapshot、ask 的 per-request 全 Map、定位缓存容量策略。
