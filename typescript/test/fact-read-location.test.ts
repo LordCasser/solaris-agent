@@ -473,3 +473,61 @@ test('a second conversation reuses the grouping and does not scan the map again'
   assert.equal(historyLocationRetained(session.journal).indexes, 1);
   assert.equal(historyLocationRetained(session.journal).locations, 2);
 });
+
+/** Read main first so the shared map's grouping is published, including the other conversation. */
+function publishedGrouping(t: TestContext, other: unknown) {
+  const { session } = workspace(t);
+  const records = new Map<string, unknown>([
+    ['message:0', message(0, 'user', 'main-body')],
+    ['message:other:0', other],
+    ['pad:0', { n: 1 }],
+  ]);
+  const material = new FactRead(session, records);
+  const snapshot = selection(records);
+  clearHistoryLocations(session.journal);
+  takeHistoryLocationWork(session.journal);
+  assert.deepEqual(material.historyMessages(snapshot, 'main').map(item => item.content), ['main-body']);
+  const cold = takeHistoryLocationWork(session.journal);
+  assert.equal(cold.entries, records.size);
+  assert.equal(historyLocationRetained(session.journal).indexes, 1);
+  return { session, records, material, snapshot };
+}
+
+const corruptError = (value: unknown) => {
+  assert.ok(value instanceof ServiceError);
+  assert.equal(value.code, 'corrupt-session');
+  assert.equal(value.status, 503);
+  assert.equal(value.message, 'corrupt-session');
+  return true;
+};
+
+test('repairing another conversation after the grouping is published reads the current value', t => {
+  const { session, records, material, snapshot } = publishedGrouping(t, { broken: true });
+  records.set('message:other:0', message(0, 'user', 'repaired'));
+  assert.equal(records.size, 3);
+  assert.deepEqual(material.historyMessages(snapshot, 'other').map(item => item.content), ['repaired']);
+  assert.equal(takeHistoryLocationWork(session.journal).entries, 0);
+});
+
+test('a value that becomes corrupt after the grouping is published is still rejected', t => {
+  const { session, records, material, snapshot } = publishedGrouping(t, message(0, 'user', 'other-body'));
+  records.set('message:other:0', { broken: true });
+  assert.equal(records.size, 3);
+  assert.throws(() => material.historyMessages(snapshot, 'other'), corruptError);
+  const reuse = takeHistoryLocationWork(session.journal);
+  assert.equal(reuse.entries, 0);
+  assert.equal(historyLocationRetained(session.journal).indexes, 1);
+  assert.equal(historyLocationRetained(session.journal).locations, 1);
+});
+
+test('a same-size replacement is read from the current map, not the object captured at grouping', t => {
+  const { session, records, material, snapshot } = publishedGrouping(t, message(0, 'user', 'before'));
+  const replacement = message(0, 'user', 'after');
+  records.set('message:other:0', replacement);
+  assert.equal(records.size, 3);
+  const read = material.historyMessages(snapshot, 'other');
+  assert.equal(read.length, 1);
+  assert.equal(read[0].content, 'after');
+  assert.equal(read[0], replacement);
+  assert.equal(takeHistoryLocationWork(session.journal).entries, 0);
+});

@@ -21,14 +21,14 @@ const count = (value: unknown): value is number => typeof value === 'number' && 
 
 /** Verified message lists kept per journal. Eviction only recomputes. */
 export const HISTORY_LOCATION_CAPACITY = 256;
-/** Grouped message keys kept per journal. One map is scanned once, not once per conversation. */
+/** Grouped message ids kept per journal. One map is scanned once; values are read from that map when consumed. */
 export const HISTORY_INDEX_CAPACITY = 8;
 /** Target prefixes kept per journal. Eviction only recomputes; one authorize still shares. */
 export const ASK_SNAPSHOT_CAPACITY = 8;
 
 type SessionJournal = Session['journal'];
-type RawMessage = { id: string; value: unknown };
-type MessageGroups = Map<string, RawMessage[]>;
+/** Conversation id → message ids on one map. Values stay in the map. */
+type MessageGroups = Map<string, string[]>;
 type LocatedCall = {
   declarations: { message: ConversationMessage; entry: ToolCallEntry }[];
   receipts: ConversationMessage[];
@@ -153,7 +153,7 @@ function messageConversation(id: string): string | undefined {
 function groupMessages(journal: SessionJournal, records: ReadonlyMap<string, unknown>): MessageGroups {
   const grouped: MessageGroups = new Map();
   const work = tally(journal);
-  for (const [id, value] of records) {
+  for (const [id] of records) {
     work.entries += 1;
     const cid = messageConversation(id);
     if (cid === undefined) continue;
@@ -162,18 +162,22 @@ function groupMessages(journal: SessionJournal, records: ReadonlyMap<string, unk
       bucketForCid = [];
       grouped.set(cid, bucketForCid);
     }
-    bucketForCid.push({ id, value });
+    bucketForCid.push(id);
   }
   return grouped;
 }
 
 /** Group one captured map without publishing it.
 
-    The caller stages the result and publishes it only after the selection
-    is accepted. A failed read therefore leaves no index entry, and a later
-    repair of the same map is scanned again. Two lookups of one map in the
-    same read share the staged grouping, so that map is still scanned once.
-    The live journal map has no key and is never staged. */
+    The result is conversation → message ids, not the values seen while
+    scanning. A later read resolves each id in the map as it is now, so a
+    same-size replacement is visible and a value that has become corrupt is
+    rejected. The caller stages the result and publishes it only after the
+    selection is accepted. A failed read therefore leaves no index entry, and
+    a later repair of a map that was never published is scanned again. Two
+    lookups of one map in the same read share the staged grouping, so that
+    map is still scanned once. The live journal map has no key and is never
+    staged. */
 function groupsOf(journal: SessionJournal, records: ReadonlyMap<string, unknown>, staged: Map<string, MessageGroups>): MessageGroups {
   const key = mapKey(journal, records);
   if (key === undefined) return groupMessages(journal, records);
@@ -192,12 +196,12 @@ function publishGroups(journal: SessionJournal, staged: Map<string, MessageGroup
   for (const [key, grouped] of staged) lru.set(key, grouped);
 }
 
-function materialize(raws: readonly RawMessage[], cid: string): ConversationMessage[] {
+function materialize(records: ReadonlyMap<string, unknown>, ids: readonly string[], cid: string): ConversationMessage[] {
   const prefix = cid === 'main' ? 'message:' : `message:${cid}:`;
   const messages: ConversationMessage[] = [];
-  for (const raw of raws) {
-    const message = parseMessage(raw.value);
-    if (raw.id !== `${prefix}${message.index}`) throw corrupt();
+  for (const id of ids) {
+    const message = parseMessage(records.get(id));
+    if (id !== `${prefix}${message.index}`) throw corrupt();
     messages.push(message);
   }
   messages.sort((left, right) => left.index - right.index);
@@ -248,14 +252,14 @@ function locateConversation(journal: SessionJournal, physical: ReadonlyMap<strin
     return hit;
   }
   const staged = new Map<string, MessageGroups>();
-  const physicalMessages = materialize(groupsOf(journal, physical, staged).get(cid) ?? [], cid);
+  const physicalMessages = materialize(physical, groupsOf(journal, physical, staged).get(cid) ?? [], cid);
   if (physicalMessages.length === 0 || physicalMessages.some((message, at) => message.index !== at)) throw corrupt();
   const selected: ConversationMessage[] = [];
-  for (const raw of groupsOf(journal, snapshot.records, staged).get(cid) ?? []) {
-    const message = parseMessage(raw.value);
-    const prefix = cid === 'main' ? 'message:' : `message:${cid}:`;
+  const prefix = cid === 'main' ? 'message:' : `message:${cid}:`;
+  for (const id of groupsOf(journal, snapshot.records, staged).get(cid) ?? []) {
+    const message = parseMessage(snapshot.records.get(id));
     const counterpart = physicalMessages[message.index];
-    if (raw.id !== `${prefix}${message.index}` || counterpart === undefined || !sameBody(journal, message, counterpart)) throw corrupt();
+    if (id !== `${prefix}${message.index}` || counterpart === undefined || !sameBody(journal, message, counterpart)) throw corrupt();
     selected.push(message);
   }
   selected.sort((left, right) => left.index - right.index);
