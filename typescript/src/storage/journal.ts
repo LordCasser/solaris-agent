@@ -64,7 +64,8 @@ type StoredVersion = { commitSeq: number; value: unknown };
     one record per id with its latest committed value. A committed batch never
     changes, so it is parsed once into `batches` and `versionsById` (the index
     points at the same parsed values; the JSON text is not kept). Reads clone
-    from that index instead of reparsing. Once a write or fsync fails the
+    from that index instead of reparsing. `firstCommitSeq` returns only the
+    earliest commit seq and does not clone. Once a write or fsync fails the
     journal is faulted: every later append is rejected with `storage-failed`,
     never retried or continued. */
 export class Journal {
@@ -75,6 +76,8 @@ export class Journal {
   private readonly batches: Change[][] = [];
   /** Versions of one id in ascending commit order. Values alias `batches`. */
   private readonly versionsById = new Map<string, StoredVersion[]>();
+  /** Test observation of which ids, slots, batches and clones a read touched. Production leaves this unset. */
+  private traced: { births: string[]; versions: string[]; ids: number; slots: number; batches: number; clones: number } | null = null;
   private handle: number | null = null;
   private faulted = false;
 
@@ -211,11 +214,16 @@ export class Journal {
   snapshot(options: { seqs?: ReadonlySet<number>; untilSeq?: number } = {}): Map<string, unknown> {
     const snapshot = new Map<string, unknown>();
     const untilSeq = options.untilSeq ?? this.seq;
+    const traced = this.traced;
     for (let seq = 1; seq <= this.seq && seq <= untilSeq; seq += 1) {
+      if (traced !== null) traced.batches += 1;
       if (options.seqs !== undefined && !options.seqs.has(seq)) continue;
       for (const change of this.batches[seq - 1]) snapshot.set(change.id, change.value);
     }
-    for (const [id, value] of snapshot) snapshot.set(id, isolate(value));
+    for (const [id, value] of snapshot) {
+      if (traced !== null) traced.clones += 1;
+      snapshot.set(id, isolate(value));
+    }
     return snapshot;
   }
 
@@ -224,16 +232,74 @@ export class Journal {
       Cost follows this id's version count, not the batch count. The array and
       each value are new; the index itself is not shared. */
   versions(identifier: string, options: { untilSeq?: number } = {}): readonly { commitSeq: number; value: unknown }[] {
+    const traced = this.traced;
+    if (traced !== null) {
+      traced.versions.push(identifier);
+      traced.ids += 1;
+    }
     const stored = this.versionsById.get(identifier);
     if (stored === undefined) return [];
     const untilSeq = options.untilSeq ?? this.seq;
     const versions: { commitSeq: number; value: unknown }[] = [];
     for (const version of stored) {
+      if (traced !== null) traced.slots += 1;
       // `<=` so NaN and other non-ordered bounds exclude every seq, as a scan would.
       if (!(version.commitSeq <= untilSeq)) break;
+      if (traced !== null) traced.clones += 1;
       versions.push({ commitSeq: version.commitSeq, value: isolate(version.value) });
     }
     return versions;
+  }
+
+  /** First committed seq of one id at or before `untilSeq`, without its value.
+
+      One lookup of the earliest indexed version. Unknown ids, and births after
+      the bound, return undefined — a non-ordered bound such as NaN excludes
+      every seq, matching `versions`. This knows nothing about inputs, rounds
+      or checkpoints. It is not a value read and is not exported from the
+      package root; callers that need the value use `versions`. */
+  firstCommitSeq(identifier: string, options: { untilSeq?: number } = {}): number | undefined {
+    const traced = this.traced;
+    if (traced !== null) {
+      traced.births.push(identifier);
+      traced.ids += 1;
+    }
+    const first = this.versionsById.get(identifier)?.[0];
+    if (first === undefined) return undefined;
+    if (traced !== null) traced.slots += 1;
+    const untilSeq = options.untilSeq ?? this.seq;
+    if (!(first.commitSeq <= untilSeq)) return undefined;
+    return first.commitSeq;
+  }
+
+  /** Record ids and read counts until `stopTrace`. Test observation only.
+
+      Left unset, reads allocate no trace and do not count. Not a storage
+      contract and not a package export. */
+  traceReads(): void {
+    this.traced = { births: [], versions: [], ids: 0, slots: 0, batches: 0, clones: 0 };
+  }
+
+  /** Copy and clear the trace started by `traceReads`. An idle trace is empty. */
+  takeTracedReads(): { births: readonly string[]; versions: readonly string[]; ids: number; slots: number; batches: number; clones: number } {
+    const traced = this.traced;
+    if (traced === null) return { births: [], versions: [], ids: 0, slots: 0, batches: 0, clones: 0 };
+    const snapshot = {
+      births: [...traced.births], versions: [...traced.versions],
+      ids: traced.ids, slots: traced.slots, batches: traced.batches, clones: traced.clones,
+    };
+    traced.births.length = 0;
+    traced.versions.length = 0;
+    traced.ids = 0;
+    traced.slots = 0;
+    traced.batches = 0;
+    traced.clones = 0;
+    return snapshot;
+  }
+
+  /** Drop the id trace so later reads allocate nothing. */
+  stopTrace(): void {
+    this.traced = null;
   }
 
   /** Validate one batch and append it as a single fsynced JSONL line. */

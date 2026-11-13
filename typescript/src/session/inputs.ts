@@ -6,6 +6,7 @@ import { publicDiagnostics } from '../core/model/attempt.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { checkedRecord } from '../records/checkpoint.js';
 import { checkedTimeline } from '../records/timeline.js';
+import type { Journal } from '../storage/journal.js';
 import { isJsonObject } from '../util/json.js';
 import { captureFactScope, path } from './facts.js';
 import { FactRead } from './factRead.js';
@@ -139,14 +140,11 @@ function capture(session: Session, physical: ReadonlyMap<string, unknown>, commi
   }
   let workflow: unknown;
   if (kind === 'workflow' || kind === 'loop') {
-    let nextBirth = Infinity;
-    if (kind === 'loop') {
-      for (const id of physical.keys()) {
-        if (!id.startsWith('input:') || id === `input:${requestId}`) continue;
-        const next = session.journal.versions(id, { untilSeq: commitSeq })[0];
-        if (next !== undefined && next.commitSeq > birth.commitSeq) nextBirth = Math.min(nextBirth, next.commitSeq);
-      }
-    }
+    // Workflow leaves the upper end open. Loop asks for the next admission's
+    // birth instead of scanning sibling bodies here.
+    const nextBirth = kind === 'loop'
+      ? nextAdmittedBirth(session.journal, physical, commitSeq, birth.commitSeq)
+      : Infinity;
     const choices = session.journal.versions('workflow', { untilSeq: boundary }).filter(version => version.commitSeq >= birth.commitSeq
       && version.commitSeq < nextBirth && (snapshot.seqs === null || snapshot.seqs.has(version.commitSeq)));
     if (choices.length === 0) throw corrupt();
@@ -154,6 +152,61 @@ function capture(session: Session, physical: ReadonlyMap<string, unknown>, commi
     if (kind === 'loop' && (workflow as { round?: number }).round !== checkedRecord(choices[0].value).round) throw corrupt();
   }
   return { snapshot, workflow, historyHead };
+}
+
+/** Ordered input birth seqs at one published upper bound, rebuilt on a new journal. */
+const inputBirths = new WeakMap<Journal, Map<number, readonly number[]>>();
+
+/** Smallest input birth strictly after `birthSeq` at this physical upper bound.
+
+    A later loop admission always resets the shared checkpoint, so the cut is
+    that birth even when this round never settled (the same bound as Python
+    `session/inputs.py`). Admissions in one batch share a seq and do not bound
+    each other. The ordered seqs for one `(journal, untilSeq)` are derived from
+    already published commits — one scalar lookup per input id — and reused for
+    later reads and pages at that bound. A cold open is a new journal and
+    rebuilds the list. Callers pass the full prefix snapshot at `untilSeq`. */
+function nextAdmittedBirth(journal: Journal, physical: ReadonlyMap<string, unknown>, untilSeq: number, birthSeq: number): number {
+  const seqs = birthSeqs(journal, physical, untilSeq);
+  let low = 0;
+  let high = seqs.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (seqs[mid] <= birthSeq) low = mid + 1;
+    else high = mid;
+  }
+  return low === seqs.length ? Infinity : seqs[low];
+}
+
+/** Input birth seqs at `untilSeq`, earliest first, each seq once.
+
+    The first read at a bound still walks every key of the caller's full prefix
+    snapshot — all records, not only inputs — then one scalar lookup per input
+    id. Later reads at that bound, including another input and a later page,
+    reuse the list. This is not a full split from the record count: that one
+    walk is O(records at the bound), and each projection still snapshots its
+    own path. */
+function birthSeqs(journal: Journal, physical: ReadonlyMap<string, unknown>, untilSeq: number): readonly number[] {
+  let cached = inputBirths.get(journal);
+  const found = cached?.get(untilSeq);
+  if (found !== undefined) return found;
+  const seqs: number[] = [];
+  for (const id of physical.keys()) {
+    if (!id.startsWith('input:')) continue;
+    const seq = journal.firstCommitSeq(id, { untilSeq });
+    if (seq !== undefined) seqs.push(seq);
+  }
+  seqs.sort((left, right) => left - right);
+  const unique: number[] = [];
+  for (const seq of seqs) {
+    if (unique.length === 0 || unique[unique.length - 1] !== seq) unique.push(seq);
+  }
+  if (cached === undefined) {
+    cached = new Map();
+    inputBirths.set(journal, cached);
+  }
+  cached.set(untilSeq, unique);
+  return unique;
 }
 
 function firstTerminal(versions: readonly { commitSeq: number; value: unknown }[], seqs: ReadonlySet<number> | null): number {

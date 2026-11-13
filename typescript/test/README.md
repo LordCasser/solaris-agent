@@ -57,6 +57,8 @@ node:test 测试目录。策略:每特性一个最小测试文件(F1 → generat
 - `request-budget-snapshot.test.ts` — 原请求窗口／输入估值／输出预留冻结，真实 source/summary/replacement 独立预算与重试，首批保存、wire 隔离、冷开不回填和拒写零派发。
 - `session-context.test.ts` — 原 activity requestRef 的公开 context 数字读取，缺失/partial/null预算与O一致性、安全整数损坏、原owner/summary闭包、shared steer/child/ask/恢复/旧loop/分支、当前metadata授权重入与最终拒绝、冷开目录/工具变化及零正文/artifact/业务/日志副作用。
 - `session-list-inputs.test.ts` — 公开 listInputs 的固定全物理接纳序、205真实输入与同批顺序fixture、规范 opaque cursor、跨append/rewind/冷开、原head/checkpoint/continuation/loop、多页当前runtime；只授权本页原材料与整页拒绝、来源撤权/Unknown、最终主体/关闭重入、preparedRef source-only 零提前IO与冷开零业务/日志写入。
+- `loop-next-birth.test.ts` — loop `nextBirth` 取严格更晚的最小出生 seq:未收尾旧轮仍被下一轮截断、同批出生不互为上界、round 在区间内变化仍是 corrupt-session、旧页上界不看见之后的轮;出生索引每个 input 一次标量查找,热读与续页不重建,兄弟正文不经 `versions` 复制。workflow 投影不查该索引。
+- `journal-first-commit.test.ts` — `firstCommitSeq` 与 `versions()[0]` 的上界/未知 id/同批/后续版本/拒写/冷开一致,且只碰目标 id 的首槽、不克隆、不扫批次;对照旧的逐兄弟 `versions()[0]` 给出 nextBirth 耗时曲线。
 - `session-find-input.test.ts` — 公开 findInput 的原接纳分支、首次终态 historyHead、shared steer/queued/discarded、冷开与实际驱动、generation 同步 validating/attach 前瞬时窗口、旧 loop checkpoint、continuation 原身份与已保存进度；falsey output/progress/error 材料、持久来源、relay 闭包和最终撤权/重入，零业务回调与日志写入。
 - `session-tool-value.test.ts` — 公开完整工具值的严格 UTF-8 分片、EOF 与预算、完整 bytes/sha256、原 artifact 空白/转义、原分支/continuation/loop；sources-only 在 I/O 前、当前材料闭包与损坏引用拒绝，读取零派发。
 - `input-projection.test.ts` — 纯 InputView 的原 input/canonical turn 归属、终态/queued/cold/真实驱动优先级、generation accepted/generating/validating、falsey 已提交业务进度和原停止归属。
