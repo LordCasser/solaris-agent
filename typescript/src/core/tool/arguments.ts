@@ -2,9 +2,9 @@
 
     Per call the chain is fixed: parse+schema first, then the declared `parse`
     conversion, then the same schema over its result. A result that cannot be
-    persisted fails before it is cloned, so execution only ever sees a
-    schema-conforming, independent snapshot. That snapshot is what the
-    authorization decision and the dispatch both receive.
+    persisted fails instead of being spelled as a JSON stand-in, so execution
+    only ever sees a schema-conforming, independent snapshot. That snapshot is
+    what the authorization decision and the dispatch both receive.
 
     Oversized arguments (serialized >64KB) never enter a journal batch more
     than once: their only full copy is the content-addressed artifact beside
@@ -13,7 +13,7 @@
     same artifact mechanism tool evidence uses and `read_artifact` reads back. */
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
-import { canPersist, clone, isJsonObject } from '../../util/json.js';
+import { canPersist, clone, isJsonObject, persistableReplacer } from '../../util/json.js';
 import { artifactBytes, digestOf, refFor, serialize, writeArtifact } from './evidence.js';
 import type { Schema } from './schema.js';
 import { argumentViolation } from './schema.js';
@@ -62,10 +62,31 @@ export function prepare(definition: ToolDefinition, rawArguments: string): unkno
   }
   const after = argumentViolation(definition.parameters as Schema, prepared, 'arguments', '$');
   if (after !== null) throw new ArgumentError(after.message, after.field, after.expected);
-  // Schema does not see an unconstrained field. clone would spell NaN as null;
-  // Python's prepare fails this same snapshot as invalid-arguments / schema.
+  // Schema does not see an unconstrained field. canPersist does not call toJSON;
+  // the one snapshot stringify does, and refuses what that call returns.
   if (!canPersist(prepared)) throw new ArgumentError('arguments: schema', '$', 'schema');
-  return clone(prepared);
+  return materialize(prepared);
+}
+
+/** One independent JSON snapshot of a parse result.
+
+    `clone` would spell a non-finite `toJSON` result as `null`. This stringify
+    sees that result and fails the same way as a value `canPersist` can see.
+    A legal value keeps `clone`'s spelling, including dropped `undefined`. */
+function materialize(prepared: unknown): unknown {
+  try {
+    return JSON.parse(JSON.stringify(prepared, persistableReplacer)) as unknown;
+  } catch (error) {
+    if (error instanceof TypeError && persistRefusal(error.message)) {
+      throw new ArgumentError('arguments: schema', '$', 'schema');
+    }
+    throw error;
+  }
+}
+
+/** Whether a stringify rejection is the replacer's refusal, not another TypeError. */
+function persistRefusal(message: string): boolean {
+  return message === 'non-finite number' || message === 'unpaired surrogate' || message === 'bigint';
 }
 
 /** Whether one raw argument string exceeds the pre-dispatch bound. */

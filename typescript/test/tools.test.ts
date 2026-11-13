@@ -9,8 +9,10 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { prepare } from '../src/core/tool/arguments.js';
 import { serialize } from '../src/core/tool/evidence.js';
 import { projectedContent } from '../src/core/tool/projection.js';
+import { clone } from '../src/util/json.js';
 import { createAgentServer, defineInteractiveChannel, defineTool, ServiceError } from '../src/index.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
 import type { Access } from '../src/session/session.js';
@@ -629,6 +631,82 @@ test('an explicit number or integer schema still rejects a non-finite parse resu
     message: 'arguments.n: expected integer',
     details: { constraint: 'arguments', field: '$.n', expected: 'integer' },
   });
+});
+
+const SCHEMA_ERROR = {
+  code: 'invalid-arguments',
+  message: 'arguments: schema',
+  details: { constraint: 'arguments', field: '$', expected: 'schema' },
+};
+
+test('a toJSON result of NaN is not stored as null', async t => {
+  const ran = { count: 0 };
+  const { record, text } = await submitted(t, parsedEcho(() => ({ toJSON: () => Number.NaN }), ran));
+  assert.equal(ran.count, 0);
+  assert.equal(record.status, 'failed');
+  assert.equal('evidence' in record, false);
+  assert.equal(text.includes('"saw":null'), false);
+  assert.deepEqual(record.error, SCHEMA_ERROR);
+});
+
+test('a toJSON result of a boxed non-finite number is rejected the same way', async t => {
+  const ran = { count: 0 };
+  const { record, text } = await submitted(t, parsedEcho(() => ({ toJSON: () => ({ n: new Number(Number.NaN) }) }), ran));
+  assert.equal(ran.count, 0);
+  assert.equal(record.status, 'failed');
+  assert.equal('evidence' in record, false);
+  assert.equal(text.includes('"n":null'), false);
+  assert.deepEqual(record.error, SCHEMA_ERROR);
+});
+
+test('a toJSON result of a lone surrogate is rejected the same way', async t => {
+  const ran = { count: 0 };
+  const { record, text } = await submitted(t, parsedEcho(() => ({ toJSON: () => '\uD800' }), ran));
+  assert.equal(ran.count, 0);
+  assert.equal(record.status, 'failed');
+  assert.equal('evidence' in record, false);
+  assert.equal(text.includes('\\uD800'), false);
+  assert.deepEqual(record.error, SCHEMA_ERROR);
+});
+
+test('prepare materializes a persistable parse result identically to clone', () => {
+  let toJsonCalls = 0;
+  const samples: { name: string; value: () => unknown }[] = [
+    { name: 'nested', value: () => ({ nested: { a: [1, null, false] }, nil: null, negZero: -0, n: 1.5, big: Number.MAX_SAFE_INTEGER, '😀': 'ok' }) },
+    { name: 'undefined-deep', value: () => ({ a: 1, b: undefined, c: { d: undefined, e: 2 }, f: [undefined, 1] }) },
+    { name: 'sparse', value: () => ({ sparse: [1, , 3] }) },
+    { name: 'toJSON-legal', value: () => ({ toJSON: () => { toJsonCalls += 1; return { ok: true, n: 1.5, z: -0, '😀': '😀' }; } }) },
+    { name: 'toJSON-boxed', value: () => ({ toJSON: () => ({ n: new Number(1.5), s: new String('😀'), pair: '\uD800\uDC00' }) }) },
+    { name: 'toJSON-sparse', value: () => ({ toJSON: () => [1, , 3, undefined] }) },
+    { name: 'date', value: () => ({ when: new Date('2020-01-01T00:00:00.000Z') }) },
+    { name: 'order', value: () => ({ z: 1, a: { m: 1, b: 2 }, q: [3, 4] }) },
+    { name: 'dropped', value: () => ({ a: 1, f() { return 1; }, s: Symbol('x'), b: 2 }) },
+    { name: 'boxed-finite', value: () => ({ b: new Boolean(false), n: new Number(-0), s: new String('ok') }) },
+  ];
+  const compared: string[] = [];
+  for (const sample of samples) {
+    const value = sample.value();
+    const tool = defineTool({
+      name: 'echo',
+      description: 'Return the prepared arguments.',
+      parameters: { type: 'object' },
+      parse: () => value,
+      execute: () => 1,
+    });
+    const materialized = prepare(tool, '{}');
+    if (sample.name === 'toJSON-legal') assert.equal(toJsonCalls, 1);
+    assert.equal(JSON.stringify(materialized), JSON.stringify(clone(sample.value())), sample.name);
+    assert.notEqual(materialized, value, sample.name);
+    compared.push(sample.name);
+  }
+  const plain = { nested: { a: 1 } };
+  const copy = prepare(defineTool({
+    name: 'echo', description: 'Return the prepared arguments.', parameters: { type: 'object' },
+    parse: () => plain, execute: () => 1,
+  }), '{}') as { nested: { a: number } };
+  copy.nested.a = 9;
+  assert.equal(plain.nested.a, 1);
+  assert.equal(compared.length, samples.length);
 });
 
 test('nested non-finite numbers and infinities fail the same way', async t => {
