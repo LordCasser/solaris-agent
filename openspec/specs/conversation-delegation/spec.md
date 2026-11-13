@@ -153,9 +153,23 @@ send SHALL 冻结发送方已接触的工具及转述来源，并在接纳时检
 
 ### Requirement: 等待依赖必须无环
 
-接纳阻塞等待 SHALL 在同一 session 串行提交边界核对原 caller/turn、目标及执行资格，并检测显式等待与 parent 必须等待未终结 child 收尾的隐式依赖。候选目标沿现有依赖可达 caller（包括自身）时 SHALL 返回 wait-deadlock，details 为 `{constraint:"wait-cycle",conversationId,targetConversationId}`，不挂起或停止目标。已终结目标或 caller 已有消息应立即按原条件返回，不留下等待边。
+接纳阻塞等待 SHALL 在同一 session 串行提交边界核对原 caller/turn、目标及执行资格，并检测显式等待与 parent 必须等待未终结 child 收尾的隐式依赖。候选目标沿现有依赖可达 caller（包括自身）时 SHALL 返回 wait-deadlock，details 为 `{constraint:"wait-cycle",conversationId,targetConversationId}`，不挂起或停止目标。
 
-活动等待 SHALL 从原未完成 ToolCall 派发事实和当前 turn/batch 派生，不新增通用任务或持久依赖账本。恢复 SHALL 复核相同规则；终态、工具回执、取消、失败或消息使等待条件解除后，不得用陈旧边拒绝后续合法等待。多目标 wait-any 的候选边 SHALL 全部保持图无环。
+活动等待 SHALL 从原 ToolCall 的已提交派发与结束事实，以及其所属 conversation、turn 和 batch 派生，不新增通用任务或持久依赖账本。
+
+同一已接纳且尚未持久结束的 `observe(wait)` SHALL 作为**一组**显式依赖处理。目标当前已终结、目标集合为空或调用方当前存在可投递消息，只构成该等待**可以完成**的条件，不单独构成删除其依赖边的依据——目标状态与消息可读性都不是该等待自身的结束事实。该等待的成功回执或取消、失败等配对收尾事实**持久提交后**，整组显式依赖 SHALL 消失；恢复 SHALL NOT 重建已结束调用的依赖。
+
+接纳新的阻塞等待时，服务 SHALL 在同一 session 串行接纳边界内，先结算会影响本次判环且**已满足返回条件**的既有等待，提交其配对回执，再依据最新提交事实构图并检测候选环。SHALL NOT 先省略这些等待的依赖、再异步补写回执。结算仍须服从当前授权、停止、期限及原执行资格；无法提交结束事实时，不得假定该等待已经结束。
+
+多目标 wait-any 的成功回执 SHALL 结束该次等待的整组显式依赖，不按仍 `working` 的目标逐条保留。隐式父子收尾依赖按其自身生命周期处理。
+
+#### Scenario: 已满足但尚未结算的等待
+- **WHEN** A 已接纳 `observe(wait)` 等待 (B, C)，C 已终结，而 A 的完成回执尚未提交；此时 B 申请等待 A
+- **THEN** 接纳 B 的请求前先为 A 提交完成回执，再按最新事实构图；B 的等待被正常接纳，不因 A 尚存的一条陈旧边收到 wait-deadlock
+
+#### Scenario: 结束事实提交后边不复活
+- **WHEN** 一次 `observe(wait)` 的配对回执已持久提交
+- **THEN** 该调用不再贡献任何依赖边；即使其后某目标状态再次被读作 `working`，也不重建这次等待的边
 
 #### Scenario: 同时互等
 - **WHEN** A 与 B 同时请求等待对方
