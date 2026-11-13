@@ -7,13 +7,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 
-import { createAgentServer, defineLoopChannel, defineTool, ServiceError } from '../src/index.js';
+import { createAgentServer, defineInteractiveChannel, defineLoopChannel, defineTool, ServiceError } from '../src/index.js';
 import type { WorkflowContext } from '../src/index.js';
 import { selectFactCalls } from '../src/core/surface/factScope.js';
 import type { ScopedFactCall } from '../src/core/surface/factScope.js';
 import type { ProviderProtocol } from '../src/llm/types.js';
+import { checkedTimeline } from '../src/records/timeline.js';
 import type { AgentServer } from '../src/server/agentServer.js';
-import { captureFactScope, captureInvestigation, materializeRequestPath } from '../src/session/facts.js';
+import { captureFactScope, captureInvestigation, materializeRequestPath, path } from '../src/session/facts.js';
 import type { Origin, SharedFactPath } from '../src/session/facts.js';
 import { clearInputCaptures, fixedPrefix } from '../src/session/inputs.js';
 import type { Session } from '../src/session/session.js';
@@ -21,7 +22,7 @@ import type { Submission } from '../src/session/submission.js';
 import { isJsonObject } from '../src/util/json.js';
 import { useClock } from '../src/util/time.js';
 import type { Clock, Timer } from '../src/util/time.js';
-import { PendingProtocol, PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+import { FakeProtocol, PendingProtocol, PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
 
 const ROUNDS = 26;
 const START = '2026-01-01T10:00:00.000Z';
@@ -55,7 +56,7 @@ class FakeClock implements Clock {
   }
 }
 
-type ReadCost = { maps: number; batches: number; clones: number; ms: number };
+type ReadCost = { maps: number; shared: number; batches: number; clones: number; ms: number };
 
 function quantile(samples: number[], ratio: number): number {
   const ordered = [...samples].sort((left, right) => left - right);
@@ -63,14 +64,20 @@ function quantile(samples: number[], ratio: number): number {
   return ordered[index] ?? 0;
 }
 
-/** Count journal snapshot maps, batch walks and record clones around one read. */
+/** Count isolated snapshots, shared prefixes, batch walks and record clones around one read. */
 function measure(session: Session, read: () => void): ReadCost {
   const journal = session.journal;
   const original = journal.snapshot.bind(journal);
+  const sharedOriginal = journal.sharedSnapshot.bind(journal);
   let maps = 0;
+  let shared = 0;
   journal.snapshot = options => {
     maps += 1;
     return original(options);
+  };
+  journal.sharedSnapshot = options => {
+    shared += 1;
+    return sharedOriginal(options);
   };
   journal.traceReads();
   const started = performance.now();
@@ -78,11 +85,12 @@ function measure(session: Session, read: () => void): ReadCost {
     read();
   } finally {
     journal.snapshot = original;
+    journal.sharedSnapshot = sharedOriginal;
   }
   const ms = performance.now() - started;
   const trace = journal.takeTracedReads();
   journal.stopTrace();
-  return { maps, batches: trace.batches, clones: trace.clones, ms };
+  return { maps, shared, batches: trace.batches, clones: trace.clones, ms };
 }
 
 function digestProducers(session: Session, physical: ReadonlyMap<string, unknown>, requestId: string, refs: readonly string[], shared?: SharedFactPath): string {
@@ -183,14 +191,32 @@ test('listInputs does not write the published values a shared prefix aliases', a
   const shared = session.journal.sharedSnapshot();
   assert.equal(shared.size, latest.size);
   for (const [id, value] of latest) assert.equal(Object.is(shared.get(id), value), true);
+  const index = checkedTimeline(session.journal.records);
+  const located = path(session, index, null, session.journal.seq);
+  assert.equal(located.branchId, null);
+  assert.equal(located.seqs, null);
+  for (const [id, value] of latest) assert.equal(Object.is(located.records.get(id), value), true);
+  const root = [...latest.keys()].find(id => {
+    const value = latest.get(id);
+    return id.startsWith('conversation:investigation:') && isJsonObject(value) && value.parent == null;
+  });
+  assert.ok(root);
   const message = [...latest].find(([id]) => id.startsWith('message:'));
   assert.ok(message);
   const before = JSON.stringify(message[1]);
-  // The parsed message is the batch value. Assigning message.content here, or
-  // from any listInputs path, throws and fails this test.
+  // path() aliases published batch values. Freezing them makes a field write
+  // throw in strict mode, so listInputs or toolFacts fails here instead of
+  // corrupting the journal's in-process batches.
   freezePublished(batches);
   clearInputCaptures(session.journal);
   assert.equal(JSON.stringify(session.listInputs({ limit: 200 })), page);
+  let facts = session.toolFacts({ requestId: 'r1', investigationRef: root, limit: 100 });
+  const items = [...facts.items];
+  while (facts.nextCursor !== null) {
+    facts = session.toolFacts({ requestId: 'r1', investigationRef: root, limit: 100, cursor: facts.nextCursor });
+    items.push(...facts.items);
+  }
+  assert.ok(items.length >= 1);
   assert.equal(JSON.stringify(message[1]), before);
 });
 
@@ -223,7 +249,7 @@ test('a 26-round loop cold list materializes one fact path per input, not per ro
   }
   const cold = colds[0];
   const median = quantile(colds.map(sample => sample.ms), 0.5);
-  console.log(`FACT_PATH_COLD seq=${session.journal.seq} bytes=${statSync(session.journal.path).size} roots=${roots.length} coldMaps=${cold.maps} coldBatches=${cold.batches} coldClones=${cold.clones} coldMs=${cold.ms.toFixed(1)} median=${median.toFixed(1)} samples=${colds.map(sample => sample.ms.toFixed(1)).join(',')}`);
+  console.log(`FACT_PATH_COLD seq=${session.journal.seq} bytes=${statSync(session.journal.path).size} roots=${roots.length} coldMaps=${cold.maps} coldShared=${cold.shared} coldBatches=${cold.batches} coldClones=${cold.clones} coldMs=${cold.ms.toFixed(1)} median=${median.toFixed(1)} samples=${colds.map(sample => sample.ms.toFixed(1)).join(',')}`);
   const page = session.listInputs({ limit: 200 });
   assert.equal(page.items.length, ROUNDS);
   assert.deepEqual(page.items.map(item => item.status), Array(ROUNDS).fill('completed'));
@@ -250,29 +276,35 @@ test('a 26-round loop cold list materializes one fact path per input, not per ro
   const again = measure(session, () => { session.listInputs({ limit: 200 }); });
   const prefixSeq = session.journal.seq - 1;
   const rootVisits = (ROUNDS * (ROUNDS + 1)) / 2;
-  console.log(`FACT_PATH seq=${session.journal.seq} bytes=${statSync(session.journal.path).size} roots=${roots.length} visits>=${rootVisits} coldMaps=${cold.maps} coldBatches=${cold.batches} coldClones=${cold.clones} coldMs=${cold.ms.toFixed(1)} median=${median.toFixed(1)} hotMaps=${hot.maps} hotBatches=${hot.batches} hotClones=${hot.clones} hotMs=${hot.ms.toFixed(3)} againMaps=${again.maps} againBatches=${again.batches} againClones=${again.clones} againMs=${again.ms.toFixed(1)}`);
-  // Fact paths still isolate one snapshot per input. Unfiltered prefixes go
-  // through sharedSnapshot, so they are absent from `maps` and clone nothing.
-  // The first read walks the current prefix; clearing the session LRU leaves
-  // the journal base, and the same upper walks that many fewer batches.
-  assert.equal(cold.maps, ROUNDS);
-  assert.equal(cold.batches, 8476);
-  assert.equal(cold.clones, 6124);
+  console.log(`FACT_PATH seq=${session.journal.seq} bytes=${statSync(session.journal.path).size} roots=${roots.length} visits>=${rootVisits} coldMaps=${cold.maps} coldShared=${cold.shared} coldBatches=${cold.batches} coldClones=${cold.clones} coldMs=${cold.ms.toFixed(1)} median=${median.toFixed(1)} hotMaps=${hot.maps} hotShared=${hot.shared} hotBatches=${hot.batches} hotClones=${hot.clones} hotMs=${hot.ms.toFixed(3)} againMaps=${again.maps} againShared=${again.shared} againBatches=${again.batches} againClones=${again.clones} againMs=${again.ms.toFixed(1)}`);
+  // Branchless fact paths share published batches, so this page calls snapshot
+  // zero times and clones nothing for them. Remaining clones are version reads.
+  // The first read builds the retained prefix; clearing the session LRU leaves
+  // that base, and the same upper walks that many fewer batches.
+  assert.equal(cold.maps, 0);
+  assert.equal(cold.shared, ROUNDS * 2);
+  assert.equal(cold.batches, 8163);
+  assert.equal(cold.clones, 1131);
   for (const sample of colds.slice(1)) {
-    assert.equal(sample.maps, ROUNDS);
+    assert.equal(sample.maps, 0);
+    assert.equal(sample.shared, ROUNDS * 2);
     assert.equal(sample.batches, cold.batches - prefixSeq);
     assert.equal(sample.clones, cold.clones);
   }
-  assert.ok(cold.maps * 3 < rootVisits);
+  assert.ok(ROUNDS * 3 < rootVisits);
   assert.ok(median < 1500, `cold median ${median.toFixed(1)}ms`);
   assert.equal(hot.maps, 0);
+  assert.equal(hot.shared, 0);
   assert.equal(hot.batches, 0);
   assert.equal(hot.clones, 0);
   assert.ok(hot.ms < 1, `hot read took ${hot.ms.toFixed(3)}ms`);
-  // The new batch extends the retained prefix by one walk. It does not clone
-  // that prefix or rebuild a snapshot per root.
-  assert.equal(again.maps, ROUNDS);
-  assert.equal(again.batches, cold.batches + 1);
+  // The first cold walk includes one pass over the old head. The new upper
+  // moves the retained base past that head, so the calls that sat on it are
+  // rebuilt and the new batch is applied once (cold + prefixSeq + 1). Fact
+  // paths still clone nothing.
+  assert.equal(again.maps, 0);
+  assert.equal(again.shared, ROUNDS * 2 + 1);
+  assert.equal(again.batches, cold.batches + prefixSeq + 1);
   assert.equal(again.clones, cold.clones);
   assert.ok(again.ms < 1500, `reread after an unrelated record took ${again.ms.toFixed(1)}ms`);
 });
@@ -299,4 +331,50 @@ test('a root the request does not own stays investigation-forbidden, and a broke
   const brokenPath = materializeRequestPath(session, brokenPhysical, session.journal.seq, 'r1');
   assert.throws(() => captureInvestigation(session, brokenPhysical, session.journal.seq, { requestId: 'r1', investigationRef: 'conversation:investigation:r9:bad' }, brokenPath), corrupt);
   assert.equal(submission.requestId, 'r1');
+});
+
+test('a branch path still isolates its ancestor seq set', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-fact-branch-'));
+  const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.' });
+  const server = createAgentServer({
+    dataDir, channels: [channel], providers: [PROVIDER], registeredTools: [],
+    authorize: () => true, resolveCredential: () => 'secret', protocol: new FakeProtocol(),
+  }) as AgentServer;
+  t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
+  const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL }) as Session;
+  assert.equal((await (await session.submit('one', 'go')).wait()).status, 'completed');
+  await session.whenIdle();
+  const index = checkedTimeline(session.journal.records);
+  const branchId = index.current?.branchId;
+  assert.ok(branchId);
+  const upper = session.journal.seq;
+  const journal = session.journal;
+  const snapshot = journal.snapshot.bind(journal);
+  const sharedSnapshot = journal.sharedSnapshot.bind(journal);
+  let filtered: { seqs?: ReadonlySet<number>; untilSeq?: number } | undefined;
+  let bare = 0;
+  let shared = 0;
+  journal.snapshot = options => {
+    const selected = options ?? {};
+    if (selected.seqs === undefined) bare += 1;
+    else filtered = selected;
+    return snapshot(options);
+  };
+  journal.sharedSnapshot = options => { shared += 1; return sharedSnapshot(options); };
+  const located = path(session, index, branchId, upper);
+  journal.snapshot = snapshot;
+  journal.sharedSnapshot = sharedSnapshot;
+  assert.equal(shared, 0);
+  assert.equal(bare, 0);
+  assert.ok(filtered?.seqs instanceof Set && filtered.seqs.size > 0);
+  assert.equal(filtered?.untilSeq, upper);
+  const isolated = snapshot({ seqs: filtered?.seqs, untilSeq: upper });
+  assert.deepEqual([...located.records], [...isolated]);
+  const latest = new Map<string, unknown>();
+  for (const batch of publishedBatches(session)) for (const change of batch) latest.set(change.id, change.value);
+  for (const [id, value] of located.records) {
+    if (value !== null && typeof value === 'object') assert.equal(Object.is(value, latest.get(id)), false);
+  }
+  const page = JSON.stringify(session.listInputs({ limit: 10 }));
+  assert.equal(JSON.stringify(session.listInputs({ limit: 10 })), page);
 });

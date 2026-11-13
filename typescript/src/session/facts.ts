@@ -162,7 +162,7 @@ function checkCommit(value: number | undefined, upper: number): void {
 export function path(session: Session, index: TimelineIndex, branchId: string | null, upper: number, head?: string): HistorySnapshot {
   if (branchId === null) {
     if (index.branches.size !== 0 || head !== undefined) throw corrupt();
-    return { branchId: null, head: null, untilCommit: upper, seqs: null, records: session.journal.snapshot({ untilSeq: upper }) };
+    return { branchId: null, head: null, untilCommit: upper, seqs: null, records: session.journal.sharedSnapshot({ untilSeq: upper }) };
   }
   const branch = index.branches.get(branchId);
   if (branch === undefined) throw corrupt();
