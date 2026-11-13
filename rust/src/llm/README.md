@@ -25,6 +25,10 @@ F1 已落地：
 
 语义正文（`content`、`reasoning_content`、工具 `arguments` 的 UTF-8 字节）与传输层读到的原始字节分开计量。语义上限是匹配模型的 `min(maxOutputTokens, contextTokens) × 4`，夹在 1–8 MiB；传输上限是 `max(4 MiB, 语义 × 8)`，封顶 64 MiB。模型条目的 `streamByteLimit`（正整数，≤ 64 MiB）只替换传输上限。超限分别是不可重试的 `model-output-too-large` 与 `model-stream-too-large`。单个 SSE 帧和未收齐残留超过 1 MiB 也是 `model-stream-too-large`。已解析的 usage 在失败前已经交给 attempt 观测，不因随后超限丢掉。匹配模型用请求里的 wire 名（`wireModelId`，否则 `id`）。
 
+`finish_reason` 在流结束时归一：`stop` → `stop`，`tool_calls` / `function_call` → `tools`，`length` → `length`。完整工具调用只在归一结果不是 `length` 时收集（id、name 均非空且 id 不重复）。`length` 丢弃已见到的调用片段，不把截断当普通成功，也不据此派发。
+
+`stop` 与至少一个完整调用同时出现是无效流：收集之后、产出 result 之前以不可重试的 `invalid-stream` 失败。该形状不表示模型要求执行这些调用，协议层不交出 `toolCalls`，因此不会派发、不会为这些调用授权、也不会写调用事实。`tools` 仍是正常工具轮次。旧式 `function_call` 在非 `length` 时仍按原规则拒绝。
+
 ## 流内 `error` 帧
 
 SSE 帧里 `error` 为真时整帧失败，不再读该帧的 `choices`：该帧的 delta 不进入正文、blocks 或语义字节预算，之前已交出的 usage 保留。只有对象形状的 `error` 参与分类；为真但不是对象（字符串、数组、数字、布尔等）时是不可重试的 `model-error`，不附诊断。空对象同样是 `model-error`。
@@ -66,6 +70,6 @@ SSE 帧里 `error` 为真时整帧失败，不再读该帧的 `choices`：该帧
 
 ## 共同合同
 
-- [根 openspec](../../../openspec/) · [输出正文与传输流各自有界](../../../openspec/specs/session-service/spec.md) · [generation-channel](../../../openspec/specs/generation-channel/spec.md)（Chat Completions typed reasoning 内容）
+- [根 openspec](../../../openspec/) · [输出正文与传输流各自有界](../../../openspec/specs/session-service/spec.md) · [generation-channel](../../../openspec/specs/generation-channel/spec.md)（Chat Completions typed reasoning 内容） · [tool-conversations](../../../openspec/specs/tool-conversations/spec.md)（只有已确认的工具轮次才构成派发依据）
 
 [上一级](../README.md)

@@ -1083,6 +1083,10 @@ impl Protocol for ChatCompletions {
                     complete_calls.push(json!({"id":id,"name":name,"arguments":arguments}));
                 }
             }
+            // 普通停止不构成工具轮次:夹带的完整调用不是派发依据。
+            if finish == Some("stop") && !complete_calls.is_empty() {
+                Err(model_error("invalid-stream", false))?;
+            }
             let stop = finish.unwrap();
             let mut result = json!({"type":"result","text":text,"stop":stop,"blocks":blocks});
             if !complete_calls.is_empty() { result["toolCalls"] = json!(complete_calls); }
