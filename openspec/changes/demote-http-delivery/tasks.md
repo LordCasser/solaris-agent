@@ -468,3 +468,25 @@ grok 给出公开证据:vLLM PR 25054 的具名 `tool_choice` 流式响应最后
 | `model/attempt.py:291` | 直接记录 `stop` | 是(记录归一化后的值,与 wire 意图一致) |
 
 结论:**没有下游因归一化而改变行为**;`unexpected-tool-call` 这条防护对无工具 channel 仍然必要且有效。
+
+## sol 第三轮终审:三项阻断(2026-11-13)
+
+**已确认通过**:Q1 归一化三语同形(合法参数);`stop` 字段的全部下游消费位置已逐条核对,**未发现因归一化而改变行为的路径**,workflow 的遗漏 end 纠正是先按 `toolCalls` 非空分流、不是按 `stop`;Q2 三条回执链**均无 `await`**;Q2「不再靠目标状态删边」三语均已做到,已结束的等待不会被恢复重建;包外缺陷的修法不过度——`public_diagnostics` 是**整体常量精确匹配**,上游无法注入任意文本,extra 名与 `install` 提示一致。
+
+**阻断 A — 非法 JSON 参数的公开状态三语不同。**
+`stop` + 结构完整但参数文本非法 JSON:三语协议层都不解析参数(正确),但工具层收尾不同——
+- Python `core/tool/batch.py:294` → `_fail` → **`failed/invalid-arguments`**
+- Rust `core/tool/batch.rs:526` → `fail → write_failure` → **`failed/invalid-arguments`**
+- TypeScript → **`not-executed/invalid-arguments`**(专项测试 `test/stop-with-tool-calls.test.ts:177` 明确断言)
+
+且 Python/Rust 的归一化专项测试**没覆盖**这个分支。
+
+**阻断 B — Rust 的「结算—构图—判环—接纳」不在同一互斥边界内。**
+`observe::run` 分别调用结算、`deadlock_target`、`open_running`,构图经多次独立状态读取,直到 `open_running` 才重新取提交锁。child 用 `tokio::spawn` 可在不同线程并发,于是可能:A 检查等 B 未见 B 的等待→判环通过;B 检查等 A 未见 A 的接纳→判环通过;A 提交 `running`;B 提交 `running`→**形成互等**。违反「同一 session 串行接纳」合同。本轮未做确定性竞态复现,但源码交错可成立。
+
+**阻断 C — Python/Rust 代结算未复核原 observe 的当前 `execute` 授权。**
+- TypeScript `observe.ts:122` 的 `settleOne` 重新调用原 observe 的 `toolDecision('execute')`,拒绝/未知时保留边。
+- Python `observe.py:151` 的 `_finish_allowed` 只查输入、期限与 qualification,**未调 `dispatch.authorize`**;内存探针在授权固定拒绝时取得 `_finish_allowed=True`、授权回调调用次数 0。
+- Rust `observe.rs:248` 的 `settle_one/can_finish` 同样未复核。
+
+材料 read 检查不能替代 `execute` 检查。
