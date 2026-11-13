@@ -98,10 +98,13 @@ impl<'a> MaterialRead<'a> {
         let mut done = BTreeSet::new();
         for item in items {
             let reference = text(item, "callRef")?;
-            let call = view
-                .records
-                .get(&format!("call:{reference}"))
-                .ok_or_else(corrupt)?;
+            let Some(call) = view.records.get(&format!("call:{reference}")) else {
+                // The page projected a declaration that never became a call
+                // record. It has no prepared or evidence, so it exposes
+                // metadata only and does not read sources.
+                undeclared_metadata(view, item)?;
+                continue;
+            };
             self.visit(
                 view,
                 call,
@@ -435,6 +438,56 @@ impl<'a> MaterialRead<'a> {
             until_commit: upper,
         })
     }
+}
+
+/// A read-side fact with no call record is metadata only when one assistant
+/// declaration in that turn and conversation names it and the item carries
+/// no material. Anything else is a damaged page, not a source to authorize.
+fn undeclared_metadata(view: &HistorySnapshot, item: &Value) -> Result<()> {
+    if item["status"] != "not-executed"
+        || item.get("prepared").is_some_and(|value| !value.is_null())
+        || item.get("evidence").is_some_and(|value| !value.is_null())
+        || item.get("sources").is_some()
+    {
+        return Err(corrupt());
+    }
+    let reference = text(item, "callRef")?;
+    let name = text(item, "name")?;
+    let turn = text(item, "turnId")?;
+    let conversation = text(item, "conversationId")?;
+    let mut found = false;
+    for (key, message) in view
+        .records
+        .iter()
+        .filter(|(key, _)| key.starts_with("message:"))
+    {
+        if message["role"] != "assistant" || message["turnId"] != turn {
+            continue;
+        }
+        let Some(calls) = message.get("toolCalls").filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let (id, _) = key
+            .strip_prefix("message:")
+            .and_then(|key| key.rsplit_once(':'))
+            .ok_or_else(corrupt)?;
+        if id != conversation {
+            continue;
+        }
+        for declared in calls.as_array().ok_or_else(corrupt)? {
+            if declared["callRef"] != reference {
+                continue;
+            }
+            if declared["name"] != name || found {
+                return Err(corrupt());
+            }
+            found = true;
+        }
+    }
+    if !found {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 fn absent(value: &Value, key: &str) -> bool {

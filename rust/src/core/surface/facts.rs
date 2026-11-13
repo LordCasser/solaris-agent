@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use super::fact_scope::{FactScope, corrupt, select, text, turn_owner};
+use super::fact_scope::{FactScope, Selection, corrupt, select, text, turn_owner};
 use crate::core::tool::evidence;
 use crate::errors::{Error, Result};
 
@@ -71,6 +71,11 @@ pub(crate) fn tool_facts(
             return Err(corrupt());
         }
     }
+    for (reference, item) in undeclared_calls(records, &selection, scope)? {
+        if items.insert(reference, item).is_some() {
+            return Err(corrupt());
+        }
+    }
     if cursor > items.len() {
         return Err(Error::new("invalid-fact-range", 400));
     }
@@ -79,6 +84,68 @@ pub(crate) fn tool_facts(
     Ok(json!({"untilCommit": commit_seq,
         "items": items.into_values().skip(cursor).take(limit).collect::<Vec<_>>(),
         "nextCursor": next}))
+}
+
+/// A declared call that never received a `call:` record has not crossed its
+/// own dispatch point. Project it as metadata-only `not-executed`. This does
+/// not write the journal; recovery still closes the call through the receipt
+/// path. Recorded calls, including a running dispatch, stay on their own rule.
+fn undeclared_calls<'a>(
+    records: &'a BTreeMap<String, Value>,
+    selection: &Selection<'a>,
+    scope: &FactScope<'_>,
+) -> Result<Vec<(&'a str, Value)>> {
+    let mut projected = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (key, message) in records
+        .iter()
+        .filter(|(key, _)| key.starts_with("message:"))
+    {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        let Some(calls) = message.get("toolCalls").filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let Some(turn) = message
+            .get("turnId")
+            .and_then(Value::as_str)
+            .filter(|turn| !turn.is_empty())
+        else {
+            continue;
+        };
+        let Some(&conversation_id) = selection.conversations.get(turn) else {
+            continue;
+        };
+        let calls = calls.as_array().ok_or_else(corrupt)?;
+        let pending: Vec<&Value> = calls
+            .iter()
+            .filter(|call| {
+                call.get("callRef")
+                    .and_then(Value::as_str)
+                    .filter(|reference| !reference.is_empty())
+                    .is_some_and(|reference| !records.contains_key(&format!("call:{reference}")))
+            })
+            .collect();
+        if pending.is_empty() {
+            continue;
+        }
+        check_message(key, message, conversation_id, turn)?;
+        for call in pending {
+            let reference = text(call, "callRef")?;
+            let name = text(call, "name")?;
+            if !seen.insert(reference) {
+                return Err(corrupt());
+            }
+            let mut item = json!({"callRef": reference, "name": name, "status": "not-executed",
+                "turnId": turn, "conversationId": conversation_id});
+            if let Some(root) = scope.investigation_ref {
+                item["investigationRef"] = json!(root);
+            }
+            projected.push((reference, item));
+        }
+    }
+    Ok(projected)
 }
 
 /// The shared call-status rule: persisted pairing plus actual call activity.
@@ -703,6 +770,44 @@ mod tests {
             snapshot.view("r1", Some("main-id"), None)["items"][3]["status"],
             "unknown",
             "receipt alone cannot establish its provider identity"
+        );
+    }
+
+    #[test]
+    fn facts_project_a_declared_call_without_a_record_as_not_executed() {
+        let mut snapshot = interactive();
+        snapshot.call("entered", "t1", MAIN, "main-id", "running", 2);
+        let message = snapshot.records.get_mut("message:main-id:2").unwrap();
+        message["toolCalls"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"callRef": "pending", "name": "later", "id": "provider:pending", "arguments": "{\"unread\":true}"}));
+        let before = snapshot.records.clone();
+        let view = snapshot.view("r1", Some("main-id"), None);
+        let items = view["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["callRef"], "entered");
+        assert_eq!(items[0]["status"], "unknown");
+        assert_eq!(items[0]["prepared"], json!({"value": {"q": "entered"}}));
+        assert_eq!(items[1]["callRef"], "pending");
+        assert_eq!(items[1]["name"], "later");
+        assert_eq!(items[1]["status"], "not-executed");
+        assert_eq!(items[1]["turnId"], "t1");
+        assert_eq!(items[1]["conversationId"], "main-id");
+        assert!(items[1].get("prepared").is_none());
+        assert!(items[1].get("evidence").is_none());
+        assert!(items[1].get("code").is_none());
+        assert_eq!(
+            snapshot.records, before,
+            "the projection does not invent a call record"
+        );
+        snapshot.records.get_mut("message:main-id:2").unwrap()["toolCalls"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"callRef": "pending", "name": "later", "id": "again"}));
+        assert_eq!(
+            snapshot.error("r1", Some("main-id"), None).0,
+            "corrupt-session"
         );
     }
 

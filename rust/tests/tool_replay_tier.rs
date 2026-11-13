@@ -437,20 +437,19 @@ async fn safe_entering_execute_leaves_the_crash_with_the_same_shape_as_unsafe() 
 }
 
 #[tokio::test]
-async fn safe_before_execute_leaves_no_fact_and_recovery_reads_not_executed() {
+async fn safe_before_execute_reads_not_executed_and_recovery_keeps_it() {
     let crash = crash_window(Replay::Safe, 2).await;
-    // 只有真正进入 execute 的那一项有事实;兄弟项停在派发之前。
+    // 只有真正进入 execute 的那一项写下了 call 记录;兄弟项停在派发之前。
     assert_eq!(crash.written.len(), 1);
-    assert_eq!(crash.cold.len(), 1);
     let entered = call_ref(&crash.written[0]).to_owned();
     let pending = call_ref(sibling(&crash.settled, &entered)).to_owned();
-    // 冷开:没有记录就是没有发生,兄弟项连一条事实都没有。
-    assert!(
-        crash
-            .cold
-            .iter()
-            .all(|item| item["callRef"] != pending.as_str())
-    );
+    // 冷开:没有记录不是缺席。兄弟项按声明投影为 not-executed,不带材料。
+    assert_eq!(crash.cold.len(), 2);
+    assert_eq!(of(&crash.cold, &pending)["status"], "not-executed");
+    assert!(of(&crash.cold, &pending).get("prepared").is_none());
+    assert!(of(&crash.cold, &pending).get("evidence").is_none());
+    assert!(of(&crash.cold, &pending).get("code").is_none());
+    assert_eq!(of(&crash.cold, &entered)["status"], "unknown");
     // 恢复:没有记录的那项仍是 not-executed,且没有可保留的材料。
     assert_eq!(of(&crash.recovered, &pending)["status"], "not-executed");
     assert_eq!(of(&crash.settled, &pending)["status"], "not-executed");
