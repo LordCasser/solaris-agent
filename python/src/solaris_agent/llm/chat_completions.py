@@ -2,7 +2,9 @@
 
 The stream parser comes from the archived python_old implementation and is
 intentionally not restyled. A 2xx response that is not ``text/event-stream``
-is classified from a bounded JSON error body. Real calls need aiohttp.
+is classified from a bounded JSON error body. Real calls need aiohttp,
+which is an optional extra rather than a package dependency. A missing
+import fails as ``unsupported-capability`` with a fixed install hint.
 """
 
 import codecs
@@ -15,6 +17,13 @@ from typing import Any
 from urllib.parse import urljoin
 
 from ..errors import ModelError
+
+# Persisted as-is by ``public_diagnostics``. The wording is fixed so a
+# missing import cannot carry provider text or session material.
+_AIOHTTP_DETAILS = {
+    "capability": "chat-completions",
+    "install": 'pip install "solaris-agent[aiohttp]"',
+}
 
 
 def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
@@ -435,7 +444,12 @@ class ChatCompletions:
             await self._session.close()
 
     async def stream(self, request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
-        import aiohttp
+        try:
+            import aiohttp
+        except ImportError:
+            raise ModelError(
+                "unsupported-capability", details=dict(_AIOHTTP_DETAILS),
+            ) from None
 
         if self._closing is not None:
             raise ModelError("protocol-closed")

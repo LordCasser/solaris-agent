@@ -98,11 +98,11 @@ def _has_material(result):
     """Whether this view asks about saved session material at all.
 
     Output and progress details are saved business values, so they always ask.
-    Error details ask only when they are not the token-only upstream
-    diagnostic: a controlled token cannot carry material, and it takes no part
-    in the classification, so reading it needs no `read` question. Any other
-    detail — including prose under `upstream`, and a falsey value, which is
-    present by key — keeps the previous rule.
+    Error details ask only when they are not a diagnostic the persist gate
+    accepts. A controlled upstream token cannot carry material, and the
+    missing-transport hint is a fixed install string, so neither needs a
+    `read` question. Any other detail — including prose under `upstream`,
+    and a falsey value, which is present by key — keeps the previous rule.
     """
     return ("output" in result or "details" in result["progress"]
             or _material_details(result.get("error", {})))
@@ -113,7 +113,7 @@ def _material_details(error):
 
     The persist gate owns the accepted shape, so asking it is what keeps this
     rule from drifting away from what a record may actually contain: whatever
-    it would refuse is not the token-only diagnostic and stays material.
+    it would refuse is not an accepted diagnostic and stays material.
     """
     if "details" not in error:
         return False

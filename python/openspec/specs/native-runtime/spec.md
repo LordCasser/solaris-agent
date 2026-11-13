@@ -439,11 +439,11 @@ Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversati
 
 > 来源:旧 native-runtime「HTTP 和模型协议使用原生适配边界」;改写(HTTP/SSE 交付已出包,只保留模型协议适配;删除 ASGI/OpenAI SDK 叙述)。
 
-模型接入 SHALL 经可注入的 `protocol` 完成(缺省 `llm.ChatCompletions`):一次逻辑调用 SHALL 只 `stream(request)` 一次,以异步迭代器产出 delta/usage/result 事件;`core/model/attempt.run_attempt` SHALL 只取最后一个 result 事件,并把流形状偏离、stop 不在 `stop|tools|length` 等失败归入 `ModelError`。真实发送所需的 `aiohttp` SHALL NOT 列入包运行依赖,只在 `llm/chat_completions.py` 的函数内导入;只安装默认依赖的宿主 SHALL 能装配 SDK 并以注入 protocol 执行。HTTP 服务、SSE、认证与部署不在本包内,本规格不为它们规定实现约束。
+模型接入 SHALL 经可注入的 `protocol` 完成(缺省 `llm.ChatCompletions`):一次逻辑调用 SHALL 只 `stream(request)` 一次,以异步迭代器产出 delta/usage/result 事件;`core/model/attempt.run_attempt` SHALL 只取最后一个 result 事件,并把流形状偏离、stop 不在 `stop|tools|length` 等失败归入 `ModelError`。真实发送所需的 `aiohttp` SHALL NOT 列入包运行依赖,只在 `llm/chat_completions.py` 的函数内导入;导入失败 SHALL 在发送前以 `ModelError("unsupported-capability")` 收束,`details` 恰为固定的 `{capability: "chat-completions", install}`,不得落成未分类的 `internal-error`。只安装默认依赖的宿主 SHALL 能装配 SDK 并以注入 protocol 执行。HTTP 服务、SSE、认证与部署不在本包内,本规格不为它们规定实现约束。
 
 #### Scenario: 默认安装未装 aiohttp
 - **WHEN** 宿主只安装包默认依赖,使用注入的 fake protocol 运行 generation 或工具流程
-- **THEN** 装配、执行与恢复全部正常;只有实际调用默认 Chat Completions 发送时才需要宿主另行安装 aiohttp
+- **THEN** 装配、执行与恢复全部正常;只有实际调用默认 Chat Completions 发送时才需要宿主另行安装 aiohttp,未安装时该次提交失败为 `unsupported-capability`,安装提示为 `pip install "solaris-agent[aiohttp]"`
 
 #### Scenario: 自定义协议返回非法结果
 - **WHEN** 注入 protocol 的 result 事件缺 `text`、`stop` 不在词表,或流在 result 前结束
@@ -661,7 +661,7 @@ SDK SHALL 以 ISO-8601 UTC 文本保存全部持久时间戳(记录 `createdAt`/
 
 > 来源:新增(重写后零运行依赖、aiohttp 可选、prompts 资产随包分发)。
 
-`pyproject.toml` SHALL 声明 `requires-python = ">=3.12"`、`dependencies = []`,dev extra 只含 `pytest`;运行期第三方依赖 SHALL NOT 进入包依赖,`aiohttp` 只在默认模型协议的真实发送路径内导入。`solaris_agent.core.prompts` 的 Markdown 资产 SHALL 通过 `[tool.setuptools.package-data]` 随包分发,并在运行时按包内相对路径读取(`core/context/messages.py`、`core/context/compaction.py` 在模块加载时读入)。包 SHALL 是 src 布局的纯 Python 实现,不含编译扩展或数据库引擎。
+`pyproject.toml` SHALL 声明 `requires-python = ">=3.12"`、`dependencies = []`,dev extra 只含 `pytest`,`aiohttp` extra 为 `aiohttp>=3.9`;运行期第三方依赖 SHALL NOT 进入包依赖,`aiohttp` 只在默认模型协议的真实发送路径内导入。`solaris_agent.core.prompts` 的 Markdown 资产 SHALL 通过 `[tool.setuptools.package-data]` 随包分发,并在运行时按包内相对路径读取(`core/context/messages.py`、`core/context/compaction.py` 在模块加载时读入)。包 SHALL 是 src 布局的纯 Python 实现,不含编译扩展或数据库引擎。
 
 #### Scenario: 全新环境安装
 - **WHEN** 在干净环境安装该包并 `import solaris_agent`

@@ -36,6 +36,9 @@ _MODEL_FAILURES = frozenset({
     "invalid-request", "invalid-stream", "context-overflow", "context-budget",
     "model-output-too-large", "model-stream-too-large", "protocol-closed",
     "invalid-usage", "unsupported-finish-reason",
+    # The default transport is missing: sending again in this process
+    # reproduces the failure. Installing the extra is a new runtime.
+    "unsupported-capability",
 })
 
 

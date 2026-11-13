@@ -166,6 +166,14 @@ class PublicDiagnosticsTests(unittest.TestCase):
         self.assertEqual(public_diagnostics({"upstream": {}}), None)
         self.assertEqual(public_diagnostics({"upstream": "x"}), None)
         self.assertEqual(public_diagnostics({"upstream": {"type": ""}}), None)
+        hint = {"capability": "chat-completions",
+                "install": 'pip install "solaris-agent[aiohttp]"'}
+        self.assertEqual(public_diagnostics(hint), hint)
+        self.assertEqual(public_diagnostics(public_diagnostics(hint)), hint)
+        self.assertIsNone(public_diagnostics(
+            {**hint, "body": "secret"}))
+        self.assertIsNone(public_diagnostics(
+            {"capability": "chat-completions", "install": "pip install aiohttp"}))
 
     def test_an_unknown_field_keeps_the_whole_shape_out(self):
         from solaris_agent.core.model import public_diagnostics

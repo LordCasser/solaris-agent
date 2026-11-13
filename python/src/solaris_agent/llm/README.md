@@ -4,7 +4,7 @@
 
 **架构位置与职责边界**:核心先冻结逻辑内容,协议层只负责一次发送与解码——不重读 timeline、不选择其他模型、不提交业务成功;重试由 core/model 裁决;provider 与模型目录属于 definitions。职责详情见 [arch_example/llm](../../../../arch_example/llm/README.md)。
 
-**当前功能**:`ChatCompletions`(OpenAI 兼容 SSE 流式协议)与 `estimate_input_tokens` 已从 python_old `llm.py` 搬入(仅改 ModelError 导入路径),流解析保留原风格;文本/reasoning 有序 blocks、usage 解析、工具调用解码均在。`estimate_input_tokens` 现由 [core/model](../core/model/README.md) 的最小预算检查调用(wire 输入 UTF-8 字节 / 3 向上取整)。真实发送需另行安装 `aiohttp`(运行时函数内导入,包依赖为零)。
+**当前功能**:`ChatCompletions`(OpenAI 兼容 SSE 流式协议)与 `estimate_input_tokens` 已从 python_old `llm.py` 搬入(仅改 ModelError 导入路径),流解析保留原风格;文本/reasoning 有序 blocks、usage 解析、工具调用解码均在。`estimate_input_tokens` 现由 [core/model](../core/model/README.md) 的最小预算检查调用(wire 输入 UTF-8 字节 / 3 向上取整)。真实发送需另行安装 `aiohttp`(`pip install "solaris-agent[aiohttp]"`,运行时函数内导入,包依赖为零)。导入失败是 `unsupported-capability` 且不可重试,`details` 为固定的 `{capability: "chat-completions", install}`;不会冒成 `internal-error`。
 
 流结束生成 `result` 之前,普通停止(`finish_reason` `stop`,映射 `stop`)若同时带完整工具调用(id 与 name 均非空),以 `invalid-stream` 拒绝且不可重试:不产出同时携带 `stop` 与 `toolCalls` 的结果,因此不派发、不授权、不写调用事实。`length` 仍丢弃调用(含未完成片段)且不据此派发;`tool_calls` / `function_call` 仍映射为 `tools` 并完成调用。旧式 `function_call` 字段在非 `length` 时仍是 `invalid-stream`。
 
@@ -32,6 +32,6 @@ usage 事件在本层形状归一(`_usage`:五字段映射、非负安全整数�
 **文件**
 
 - `__init__.py`:包入口,再导出 `ChatCompletions` 与 `estimate_input_tokens`。
-- `chat_completions.py`:协议实现;`stream(request)` 接受 `{provider, payload, secret}` 并产出 delta/usage/result 事件;`_usage` 形状归一 + `_fold_usage` 累计折叠(按字段覆盖、finalFields 确认集合);`_stream_limits` 按模型声明计算语义与传输上限,流内分别累计;`_read_non_sse_body` 累计读到 64KiB 界或 EOF,`_non_sse_error` 只对 2xx 非 SSE 做 64KiB 有界分类;`_token_class`/`_embedded_status` 是两处共用的 token 与数值状态查表,`_stream_error` 分类流内 `error` 帧,`_upstream_details` 只从 `error.type` 生成 `{"upstream":{"type":…}}`(token 不合法则无诊断);流结束时 `_complete_tool_calls` 完成调用,普通停止夹带完整调用则 `invalid-stream`(不可重试),`length` 丢弃调用。
+- `chat_completions.py`:协议实现;`stream(request)` 在导入 `aiohttp` 失败时以 `unsupported-capability` 与固定安装提示拒绝,否则接受 `{provider, payload, secret}` 并产出 delta/usage/result 事件;`_usage` 形状归一 + `_fold_usage` 累计折叠(按字段覆盖、finalFields 确认集合);`_stream_limits` 按模型声明计算语义与传输上限,流内分别累计;`_read_non_sse_body` 累计读到 64KiB 界或 EOF,`_non_sse_error` 只对 2xx 非 SSE 做 64KiB 有界分类;`_token_class`/`_embedded_status` 是两处共用的 token 与数值状态查表,`_stream_error` 分类流内 `error` 帧,`_upstream_details` 只从 `error.type` 生成 `{"upstream":{"type":…}}`(token 不合法则无诊断);流结束时 `_complete_tool_calls` 完成调用,普通停止夹带完整调用则 `invalid-stream`(不可重试),`length` 丢弃调用。
 
 **共同合同**:[根 openspec](../../../../openspec/) · [multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md) · [generation-channel](../../../../openspec/specs/generation-channel/spec.md)(Chat Completions typed reasoning 内容)

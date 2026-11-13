@@ -57,9 +57,11 @@ Python `async for` 的 break 本身不保证关闭观察，必须显式 finally/
 
 **公开句柄边界**:`create_session`/`open_session` 返回的就是 `Session` 本身,`submit` 返回 `Submission`,`advance` 收到 `WorkflowContext`——因此宿主可触达的名字就是支持面:`Session` 的 `submit`/`continue_workflow`/`interrupt_and_send`/`cancel`/`recover`/`close`/`when_idle`/`view`/`messages`/`find_input`/`list_inputs`/`response`/`context`/`usage`/`activity`/`watch`/`tool_facts`/`read_tool_value`/`safe_points`/`rewind`/`configure`/`configuration`/`rebind`,`Submission` 的 `wait`,以及 `WorkflowContext` 的 `finish`/`save`/`request`/`investigate`/`tool_facts`/`read_tool_value`。驱动器内部入口(接纳/提交/终态发布/调用资格)一律单下划线前缀:`_append`/`_apply_batch`/`_journal`/`_fail_input`/`_commit_workflow`/`_history` 等,`Submission` 的 `_attach`/`_finish`/`_reopen`/`_cancel`/`_join`,`WorkflowContext` 的 `_revoke`;不保留公开别名。宿主"帮忙收尾"或打日志时不会绕过授权、停止决定与终态守卫。验证见 [test_public_surface.py](tests/test_public_surface.py),边界说明见 [session](src/solaris_agent/session/README.md)。
 
+**默认 Chat Completions 传输**:真实发送依赖可选的 `aiohttp`,不在核心 `dependencies` 里。安装是 `pip install "solaris-agent[aiohttp]"`(`aiohttp` extra,`aiohttp>=3.9`)。缺这个包时,默认协议在调用传输前失败为 `unsupported-capability`(不可重试),`details` 恰为 `{"capability": "chat-completions", "install"}`,`install` 就是上面这条命令,而不是 `internal-error`。只注入自定义 protocol、不走默认传输的宿主不必安装。
+
 **文件与目录**
 
-- `pyproject.toml`:setuptools 最小构建配置(src 布局,核心零运行时依赖,`dev` 组含 pytest,`mcp` 组为 MCP 工具源可选依赖(`mcp>=2.3.0,<2.4`,随用随装),prompts 资产随包分发)。
+- `pyproject.toml`:setuptools 最小构建配置(src 布局,核心零运行时依赖,`dev` 组含 pytest,`mcp` 组为 MCP 工具源可选依赖(`mcp>=2.3.0,<2.4`,随用随装),`aiohttp` 组为默认 Chat Completions 传输的可选依赖(`aiohttp>=3.9`),prompts 资产随包分发)。
 - `src/`:源码根,见 [src/README.md](src/README.md)。
 - `tests/`:测试目录,见 [tests/README.md](tests/README.md)。
 - `examples/`:HTTP/SSE 参考交付层(标准库包装原生 API,不在包分发面内),见 [examples/README.md](examples/README.md)。

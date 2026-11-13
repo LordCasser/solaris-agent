@@ -175,7 +175,7 @@ class RetryClassificationTests(SurfaceCase):
                      "invalid-stream", "context-overflow", "context-budget",
                      "model-output-too-large", "model-stream-too-large",
                      "protocol-closed", "invalid-usage",
-                     "unsupported-finish-reason"):
+                     "unsupported-finish-reason", "unsupported-capability"):
             self.assertIs(model_retryable(code), False, code)
         # Not a verdict on the model request: no classification at all.
         for code in ("deadline", "model-limit", "model-call-limit",

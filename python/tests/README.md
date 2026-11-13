@@ -30,6 +30,8 @@ ask 登记后、派发前失败(见 `test_ask_deadline_attempt.py`):pending atte
 
 - `test_non_sse_response.py`:12 项,2xx 但 `content-type` 不是 `text/event-stream` 的有界错误体分类。`{"error":{...}}` 按 `error.code`/`error.type` 与数值状态归类(`api_error` 为 `model-error` 且不可重试),分片到达与任意切分点不改变结果;非该形状(非 JSON、`error` 是字符串、flat `code`)仍 `invalid-stream` 且 `details` 只有 `{status, code?}`;64KiB 界外的正文不读、不解码、不入诊断,非 2xx 分类保持不变。
 
+- `test_missing_transport_dependency.py`:2 项。屏蔽 `aiohttp` 后真实 generation 提交失败为 `unsupported-capability`,且 `details` 为 `{capability: "chat-completions", install}`;`pyproject.toml` 的 `dependencies` 仍为空,`aiohttp` 只在 optional extra。
+
 - `test_stream_error_frame.py`:15 项(38 子例),SSE 流内 `error` 帧的结构化分类与 token-only 诊断。`api_error` 落 `model-error`/不可重试但保留 `details.upstream.type`;语义词按流内词表归类(context/auth/429/≥5xx,先 code 后 type,顺序同 `_response_error`)且不带 `details`;数值 `error.code` 回退状态表;未知 token 与非法 token(空格/斜杠/超 64 字符/空串/换行/尾随空格)仍是 `model-error`,后者不写 `details`(不写 `{"upstream":{}}`);`{}` 与非对象不带 `upstream`;`message` 一律不进入诊断——重复请求体的散文、恰好可截断的长文本与含孤立代理项的转义都只留 token,`message` 的自然语言也不改变分类;同帧 `error`+`choices` 整帧失败且已交出的 usage 留在失败 attempt 上,失败 attempt 记录带 `code` 与同形的 `details.upstream`(仅 type)、该帧 delta 不入正文与 blocks;非 SSE 未知 token 仍 `invalid-request`(回归锁)。
 
 - `test_admission_configuration.py`:6 项,D3 接纳边界固定选择。新输入派发其选择,旧输入的后续轮与冷重开不跟随后来的 configure,rewind 继承截点显式层,清空和 rebind 只影响新输入,写入失败零部分落盘。

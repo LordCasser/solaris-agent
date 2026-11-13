@@ -1,8 +1,11 @@
-"""Wait-graph release: a monotonic wait-any drops the whole edge set.
+"""Wait-graph release follows the wait's own committed ending.
 
-A readable message can end the wait now, but that read is revocable and
-must not delete edges. These cases use the admitted observe path and the
-real graph walk.
+A finished target, an empty target list, or a message the caller can read
+right now may complete the wait. None of those facts drops its edges. The
+edges leave only after that wait's own paired receipt commits, and a later
+admission settles a ready wait inside the same serial boundary before it
+builds the graph. These cases use the admitted observe path and the real
+graph walk.
 """
 
 import asyncio
@@ -15,7 +18,8 @@ from unittest import mock
 from uuid import uuid4
 
 from solaris_agent import create_agent_server, define_interactive_channel
-from solaris_agent.core.conversation.delegation import child, state, wait_graph
+from solaris_agent.core.conversation.delegation import (child, observe, state,
+                                                       wait_graph)
 
 from .fakes import PRINCIPAL, PROVIDER
 from .test_delegation import (CHILD_MARKER, DELEGATION, PARENT_MARKER, Lane,
@@ -218,18 +222,34 @@ class WaitGraphReleaseTests(unittest.IsolatedAsyncioTestCase):
                 "conversationId"])
             self.assertEqual(finished.conversation["status"], "completed")
             self.assertEqual(admitted["status"], "running")
-            graph = self._named_graph(session)
-            caller = state.find(session, sibling.conversation["conversationId"])
-            target = state.find(session, waiter.conversation["conversationId"])
-            rejected = wait_graph.deadlock_target(session, caller, [target])
-            rejected_label = None
-            if rejected is not None:
-                rejected_label = ("A" if rejected["key"] == waiter.key
-                                  else rejected["conversationId"])
-            self.assertTrue(
-                graph == {} and rejected is None,
-                f"graph == {json.dumps(graph)} "
-                f"rejectedTarget = {rejected_label!r}")
+            # The stale edge is still there: C's terminal is only a reason
+            # the wait can finish, not the fact that ends it.
+            self.assertEqual(self._named_graph(session), {"A": ["B", "C"]})
+            real_run = observe.run
+
+            async def settling(current, carrier, record, call, prepared,
+                               staged):
+                receipt_before = self._observe_on(
+                    current, sibling.conversation["conversationId"])
+                settling.receipt_status = receipt_before["status"]
+                return await real_run(current, carrier, record, call,
+                                      prepared, staged)
+
+            settling.receipt_status = None
+            with mock.patch.object(observe, "run", settling):
+                hold_b.set()
+                await self._until(lambda: (
+                    (call := self._observe_on(session, waiter.conversation[
+                        "conversationId"])) is not None
+                    and call["status"] in ("running", "failed")))
+            admitted_b = self._observe_on(session, waiter.conversation[
+                "conversationId"])
+            settled_a = self._observe_on(session, sibling.conversation[
+                "conversationId"])
+            self.assertEqual(settling.receipt_status, "succeeded")
+            self.assertEqual(settled_a["status"], "succeeded")
+            self.assertEqual(admitted_b["status"], "running")
+            self.assertEqual(self._named_graph(session), {})
         finally:
             await self._finish(session, submission, hold_b, hold_c, hold_main)
 

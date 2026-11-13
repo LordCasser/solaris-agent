@@ -12,6 +12,7 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pytest"]
 mcp = ["mcp>=2.3.0,<2.4"]
+aiohttp = ["aiohttp>=3.9"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

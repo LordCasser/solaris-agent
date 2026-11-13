@@ -13,6 +13,13 @@ _OBSERVATION = "attemptObservation"
 # checks it before it emits; this gate is what keeps a caller that hands over
 # raw wire text from widening the record.
 _UPSTREAM_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+# Missing Chat Completions transport. Exact mapping only — the same dict
+# ``llm.chat_completions`` raises — so an install hint stays a fixed SDK
+# string and cannot become a place to hide provider or session text.
+_CHAT_COMPLETIONS_DEPENDENCY = {
+    "capability": "chat-completions",
+    "install": 'pip install "solaris-agent[aiohttp]"',
+}
 
 
 def _carry(error, snapshot):
@@ -303,15 +310,17 @@ def public_diagnostics(details) -> dict | None:
     diagnostic of a failed response is worth keeping — it is what lets a host
     tell two failures of the same code apart — while the transport's probe of
     a non-event-stream body (`status`, wire `code`) is private protocol state
-    that only describes how this SDK read one response. Only one controlled
-    token is accepted: `{"upstream": {"type": <token>}}` and nothing else.
-    Upstream prose is not kept because it cannot be redacted reliably — a
-    provider may repeat the offending request body in `error.message` — and
-    because it takes no part in the classification. Anything else, including
-    an `upstream` block with any other key, yields None so the record keeps
-    its previous code-only form instead of an empty object. A malformed
-    diagnostic is rejected whole rather than repaired, because a diagnostic
-    this layer rewrote would no longer be what the provider said.
+    that only describes how this SDK read one response. The upstream
+    diagnostic keeps one controlled token: `{"upstream": {"type": <token>}}`.
+    Upstream prose is
+    not kept because it cannot be redacted reliably — a provider may repeat
+    the offending request body in `error.message` — and because it takes no
+    part in the classification. The other accepted mapping is the fixed
+    missing-transport hint `{"capability", "install"}` and nothing wider.
+    Anything else, including an `upstream` block with any other key, yields
+    None so the record keeps its previous code-only form instead of an empty
+    object. A malformed diagnostic is rejected whole rather than repaired,
+    because a diagnostic this layer rewrote would no longer be what was said.
 
     Callers use this as the single gate before writing diagnostics, so a
     producer cannot widen what a persisted record contains; the material-read
@@ -319,6 +328,8 @@ def public_diagnostics(details) -> dict | None:
     disagree. Persisted details pass through unchanged, which is what lets
     recovery replay them.
     """
+    if details == _CHAT_COMPLETIONS_DEPENDENCY:
+        return dict(_CHAT_COMPLETIONS_DEPENDENCY)
     if not isinstance(details, dict) or set(details) != {"upstream"}:
         return None
     upstream = details["upstream"]
