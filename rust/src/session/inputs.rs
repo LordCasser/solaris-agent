@@ -1,6 +1,7 @@
 //! Original input versions and current delivery qualification; no execution or writes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -310,7 +311,7 @@ pub(super) fn capture(
     };
     let workflow = if state.kind.is_flow() {
         // 下一轮上界只取严格更晚的最小出生 seq。capture 不读兄弟正文;
-        // 序号列表在 birth_seqs,同一 (journal, 上界) 复用。
+        // 序号列表在 birth_seqs,同一 (journal, 上界) 共享,不复制整条 Vec。
         let next_birth = if state.kind == SessionKind::Loop {
             next_admitted_birth(&state.journal, full, seq, *birth_seq)
         } else {
@@ -443,8 +444,9 @@ fn producers(
 ///
 /// 同批接纳共享一个 seq,互不为上界。兄弟是否终态不参与。列表来自已发布
 /// 提交:该上界第一次按调用方给出的物理快照走一遍全部 key(不只是 input),
-/// 每个 input id 只取 `first_commit_seq`;之后同界查找是二分。冷开是新
-/// journal,列表为空,会重建。这还不是与记录总数解耦——第一次仍是
+/// 每个 input id 只取 `first_commit_seq`;之后同界查找是二分,并且共享
+/// 同一份列表。活 journal 只留最近两个上界,被换出的上界会再走一遍。冷开
+/// 是新 journal,列表为空,会重建。这还不是与记录总数解耦——第一次仍是
 /// O(该上界的物理 key 数)。
 fn next_admitted_birth(
     journal: &Journal,
@@ -458,7 +460,11 @@ fn next_admitted_birth(
 }
 
 /// 该上界上 input 的出生 seq,升序且每个 seq 只出现一次。
-fn birth_seqs(journal: &Journal, physical: &Records, until: u64) -> Vec<u64> {
+///
+/// 命中返回 Journal 持有的同一份列表。活日志只留最近两个上界;被换出的
+/// 上界在这里按调用方这份物理快照重算。返回值是共享所有权,调用方不再
+/// 持有 Journal 的借用。
+fn birth_seqs(journal: &Journal, physical: &Records, until: u64) -> Arc<Vec<u64>> {
     if let Some(found) = journal.cached_seqs(until) {
         #[cfg(test)]
         note_birth_hit();
@@ -477,7 +483,8 @@ fn birth_seqs(journal: &Journal, physical: &Records, until: u64) -> Vec<u64> {
     }
     seqs.sort_unstable();
     seqs.dedup();
-    journal.remember_seqs(until, seqs.clone());
+    let seqs = Arc::new(seqs);
+    journal.remember_seqs(until, Arc::clone(&seqs));
     seqs
 }
 
@@ -552,6 +559,7 @@ fn terminal(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use super::has_material;
     use serde_json::json;
@@ -726,6 +734,104 @@ mod tests {
             walks, 1,
             "a cold open is a new journal and rebuilds the list"
         );
+    }
+
+    /// 连续读 20 个上界后只留当前页和上一次游标;命中共享同一条 Vec,淘汰后重算。
+    #[test]
+    fn birth_seq_cache_keeps_two_bounds_and_does_not_copy_on_hit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let mut journal = crate::storage::Journal::open(&path).unwrap();
+        for index in 1..=20 {
+            journal
+                .append(&[json!({
+                    "id": format!("input:r{index}"),
+                    "value": {"status": "accepted"}
+                })])
+                .unwrap();
+        }
+        let physical = journal.records().clone();
+        super::take_birth_stats();
+        let mut evicted = None;
+        let mut cursor = None;
+        let mut page = None;
+        for until in 1..=20 {
+            let seqs = super::birth_seqs(&journal, &physical, until);
+            assert_eq!(
+                seqs.as_slice(),
+                oracle_seqs(&journal, &physical, until).as_slice(),
+                "a first read at {until} matches a versions scan"
+            );
+            assert!(
+                journal.derived_seq_entries() <= 2,
+                "bound {until} left {} entries",
+                journal.derived_seq_entries()
+            );
+            if until == 1 {
+                evicted = Some(seqs);
+            } else if until == 19 {
+                cursor = Some(seqs);
+            } else if until == 20 {
+                page = Some(seqs);
+            }
+        }
+        let (walks, _, hits) = super::take_birth_stats();
+        assert_eq!(walks, 20, "each new upper bound is computed once");
+        assert_eq!(hits, 0);
+        assert_eq!(journal.derived_seq_entries(), 2);
+
+        let page = page.unwrap();
+        let cursor = cursor.unwrap();
+        assert_eq!(
+            Arc::strong_count(&page),
+            2,
+            "the page list lives in the cache and here"
+        );
+        let page_hit = super::birth_seqs(&journal, &physical, 20);
+        assert!(
+            Arc::ptr_eq(&page_hit, &page),
+            "a hit must be the cached allocation, not a cloned Vec"
+        );
+        assert_eq!(Arc::strong_count(&page), 3);
+        assert_eq!(page_hit.as_slice(), oracle_seqs(&journal, &physical, 20));
+        let cursor_hit = super::birth_seqs(&journal, &physical, 19);
+        assert!(Arc::ptr_eq(&cursor_hit, &cursor));
+        assert_eq!(cursor_hit.as_slice(), oracle_seqs(&journal, &physical, 19));
+        let (walks, _, hits) = super::take_birth_stats();
+        assert_eq!(walks, 0);
+        assert_eq!(hits, 2, "the current page and the previous cursor both hit");
+
+        let evicted = evicted.unwrap();
+        let rebuilt = super::birth_seqs(&journal, &physical, 1);
+        assert_eq!(rebuilt.as_slice(), evicted.as_slice());
+        assert_eq!(rebuilt.as_slice(), oracle_seqs(&journal, &physical, 1));
+        assert!(
+            !Arc::ptr_eq(&rebuilt, &evicted),
+            "recomputing an evicted bound allocates a new list"
+        );
+        let (walks, _, hits) = super::take_birth_stats();
+        assert_eq!(walks, 1, "an evicted bound is recomputed");
+        assert_eq!(hits, 0);
+        assert_eq!(journal.derived_seq_entries(), 2);
+    }
+
+    fn oracle_seqs(
+        journal: &crate::storage::Journal,
+        physical: &BTreeMap<String, serde_json::Value>,
+        until: u64,
+    ) -> Vec<u64> {
+        let mut seqs = Vec::new();
+        for id in physical.keys() {
+            if !id.starts_with("input:") {
+                continue;
+            }
+            if let Some((seq, _)) = journal.versions(id, Some(until)).into_iter().next() {
+                seqs.push(seq);
+            }
+        }
+        seqs.sort_unstable();
+        seqs.dedup();
+        seqs
     }
 
     fn slow_next(

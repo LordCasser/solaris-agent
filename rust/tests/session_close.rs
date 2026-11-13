@@ -308,11 +308,7 @@ async fn a_second_closer_waits_for_the_same_child_cleanup() {
         async move { record_close(finished, "session", session.close()).await }
     });
     wait_closing(&session).await;
-    let server_close = tokio::spawn(record_close(
-        finished.clone(),
-        "server",
-        server.close(),
-    ));
+    let server_close = tokio::spawn(record_close(finished.clone(), "server", server.close()));
     let second = tokio::spawn({
         let session = Arc::clone(&session);
         let finished = finished.clone();
@@ -367,7 +363,10 @@ async fn a_second_closer_waits_for_the_same_child_cleanup() {
         order.iter().any(|event| event == "child-returned"),
         "missing child return: {order:?}"
     );
-    let child_at = order.iter().position(|event| event == "child-returned").unwrap();
+    let child_at = order
+        .iter()
+        .position(|event| event == "child-returned")
+        .unwrap();
     for name in ["session", "server", "session-again"] {
         let at = order
             .iter()
@@ -425,19 +424,23 @@ async fn dropping_the_first_close_does_not_let_the_next_close_return_early() {
         async move { record_close(finished, "later", session.close()).await }
     });
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), watch_finish(next)).await.is_err(),
+        tokio::time::timeout(Duration::from_millis(20), watch_finish(next))
+            .await
+            .is_err(),
         "the later close returned before the abandoned cleanup finished"
     );
     let early = finished.lock().unwrap().clone();
-    assert!(
-        early.is_empty(),
-        "later close finished early: {early:?}"
-    );
+    assert!(early.is_empty(), "later close finished early: {early:?}");
     assert!(!probe.released.load(Ordering::SeqCst));
     probe.release();
     tokio::time::timeout(WAIT, async {
         loop {
-            if finished.lock().unwrap().iter().any(|event| event == "later") {
+            if finished
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "later")
+            {
                 return;
             }
             tokio::task::yield_now().await;
@@ -666,12 +669,7 @@ async fn record_close(
 
 async fn create_child(server: &AgentServer) -> Arc<Session> {
     server
-        .create_session(
-            "chat",
-            &uuid::Uuid::new_v4().to_string(),
-            principal(),
-            None,
-        )
+        .create_session("chat", &uuid::Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap()
 }

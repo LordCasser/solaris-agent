@@ -340,7 +340,9 @@ fn interactive_channel(timeout_ms: Option<u64>) -> Channel {
 fn scout_advance() -> Advance {
     Arc::new(|_state: Value, ctx: WorkflowContext| {
         Box::pin(async move {
-            let candidate = ctx.investigate("k", "scout", Some("scout material")).await?;
+            let candidate = ctx
+                .investigate("k", "scout", Some("scout material"))
+                .await?;
             ctx.finish(candidate)?;
             Ok(())
         })
@@ -397,10 +399,7 @@ fn open(
 
 /// 本文件默认的注册面:计数的 `write` 与带来源的 `query`。
 fn default_tools() -> Vec<ToolDefinition> {
-    vec![
-        write_tool(Arc::new(AtomicUsize::new(0))),
-        query_tool(),
-    ]
+    vec![write_tool(Arc::new(AtomicUsize::new(0))), query_tool()]
 }
 
 fn allow_all() -> Authorize {
@@ -512,9 +511,11 @@ impl Log {
     }
 
     fn inbox_committed(&self) -> bool {
-        self.changes()
-            .into_iter()
-            .any(|change| change["id"].as_str().is_some_and(|id| id.starts_with("inbox:")))
+        self.changes().into_iter().any(|change| {
+            change["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("inbox:"))
+        })
     }
 
     fn stop_committed(&self) -> bool {
@@ -595,9 +596,7 @@ fn execute_window(
     release: impl Fn() + Send + Sync + 'static,
 ) -> Authorize {
     window_authorize(
-        move |access| {
-            dispatched(access) && access["tool"]["name"].as_str() == Some(tool)
-        },
+        move |access| dispatched(access) && access["tool"]["name"].as_str() == Some(tool),
         window,
         inside,
         release,
@@ -877,14 +876,20 @@ async fn a_locally_cancelled_child_publishes_no_candidate_from_its_late_end() {
 
     let cancelled = log.child("a").1;
     assert_eq!(cancelled["status"], "cancelled");
-    assert!(cancelled.get("candidate").is_none(), "迟到的 end 不发布候选");
+    assert!(
+        cancelled.get("candidate").is_none(),
+        "迟到的 end 不发布候选"
+    );
     let turn = cancelled["turnId"].as_str().unwrap().to_owned();
     let calls = log.calls_named(&turn, "end");
     assert_eq!(calls.len(), 1, "迟到的 end 只留一条记录");
     // 串行声明没有 `dispatchStarted` 标记(`open_running` 已把它登记成一次派发),
     // 所以收束批按 `failed` + 原因闭合;`not-executed` 的形态留给闭批之后才入史的
     // 声明([`discard_late`])。两种都不是成功终态。
-    assert_ne!(calls[0]["status"], "succeeded", "迟到的 end 不得执行完成动作");
+    assert_ne!(
+        calls[0]["status"], "succeeded",
+        "迟到的 end 不得执行完成动作"
+    );
     assert_eq!(calls[0]["error"]["code"], "cancelled");
     let receipts = log.receipts(calls[0]["callRef"].as_str().unwrap());
     assert_eq!(receipts.len(), 1, "恰一条回执");
@@ -1138,7 +1143,11 @@ async fn a_deadline_reached_in_the_completion_gate_wins() {
         submission.wait().await,
         json!({"status": "failed", "code": "deadline"})
     );
-    let input = log.latest("input:r1").pop().map(|(_, value)| value).unwrap();
+    let input = log
+        .latest("input:r1")
+        .pop()
+        .map(|(_, value)| value)
+        .unwrap();
     let turn_id = input["turnId"].as_str().unwrap().to_owned();
     let turn = log
         .latest(&format!("turn:{turn_id}"))
@@ -1167,9 +1176,11 @@ async fn a_deadline_reached_in_the_completion_gate_wins() {
         .unwrap()
         .to_owned();
     assert!(
-        !log.messages(&main_id).iter().any(|message| message["content"]
-            .as_str()
-            .is_some_and(|text| text.contains(INTERNAL))),
+        !log.messages(&main_id)
+            .iter()
+            .any(|message| message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains(INTERNAL))),
         "期限先于推迟:可投递消息不进入已失败 turn 的历史"
     );
     server.close().await;
@@ -1187,9 +1198,12 @@ async fn an_expired_turn_never_completes() {
     let log = Log::new(directory.path(), "chat", &session_id);
     let window = AuthorizeWindow::new();
     let advancing = Arc::clone(&clock);
-    let authorize = end_window("done", Arc::clone(&window), move || {
-        advancing.advance(2_000)
-    }, || {});
+    let authorize = end_window(
+        "done",
+        Arc::clone(&window),
+        move || advancing.advance(2_000),
+        || {},
+    );
     let parent = Lane::new(vec![plain(end_call("done"))]);
     let router = Router::new(vec![(PARENT_MARKER, parent)]);
     let server = open(
@@ -1208,16 +1222,20 @@ async fn an_expired_turn_never_completes() {
         submission.wait().await,
         json!({"status": "failed", "code": "deadline"})
     );
-    let input = log.latest("input:r1").pop().map(|(_, value)| value).unwrap();
+    let input = log
+        .latest("input:r1")
+        .pop()
+        .map(|(_, value)| value)
+        .unwrap();
     let turn = log
         .latest(&format!("turn:{}", input["turnId"].as_str().unwrap()))
         .pop()
         .map(|(_, value)| value)
         .unwrap();
-    assert_eq!((turn["status"].clone(), turn["code"].clone()), (
-        json!("failed"),
-        json!("deadline")
-    ));
+    assert_eq!(
+        (turn["status"].clone(), turn["code"].clone()),
+        (json!("failed"), json!("deadline"))
+    );
     server.close().await;
     use_clock(previous);
 }
@@ -1236,15 +1254,25 @@ async fn a_stop_saved_in_the_completion_gate_wins() {
     let session_slot: Arc<Mutex<Option<Arc<Session>>>> = Arc::new(Mutex::new(None));
     let current = Arc::clone(&session_slot);
     let watched = log.clone();
-    let authorize = end_window("done", Arc::clone(&window), move || {
-        let session = current.lock().unwrap().clone().expect("the session is open");
-        // 停止必须真的提交:回调阻塞到停止决定落盘为止。
-        let handle = handle.clone();
-        std::thread::spawn(move || {
-            let _ = handle.block_on(async move { session.cancel(CancelOptions::default()).await });
-        });
-        wait_for("the stop decision", || watched.stop_committed());
-    }, || {});
+    let authorize = end_window(
+        "done",
+        Arc::clone(&window),
+        move || {
+            let session = current
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("the session is open");
+            // 停止必须真的提交:回调阻塞到停止决定落盘为止。
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let _ =
+                    handle.block_on(async move { session.cancel(CancelOptions::default()).await });
+            });
+            wait_for("the stop decision", || watched.stop_committed());
+        },
+        || {},
+    );
     let parent = Lane::new(vec![
         plain(create_pair()),
         gated(Arc::clone(&complete_gate), end_call("done")),
@@ -1273,7 +1301,11 @@ async fn a_stop_saved_in_the_completion_gate_wins() {
 
     complete_gate.open();
     assert_eq!(submission.wait().await, json!({"status": "cancelled"}));
-    let input = log.latest("input:r1").pop().map(|(_, value)| value).unwrap();
+    let input = log
+        .latest("input:r1")
+        .pop()
+        .map(|(_, value)| value)
+        .unwrap();
     let turn = log
         .latest(&format!("turn:{}", input["turnId"].as_str().unwrap()))
         .pop()

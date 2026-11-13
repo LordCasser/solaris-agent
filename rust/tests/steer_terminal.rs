@@ -285,7 +285,10 @@ async fn business_failure_falls_back_steer_and_an_allowed_recover_continues_the_
                 .unwrap()
                 .to_owned();
             execute_allowed.store(true, Ordering::SeqCst);
-            assert!(session.recover().unwrap(), "the grant resumes the checkpoint");
+            assert!(
+                session.recover().unwrap(),
+                "the grant resumes the checkpoint"
+            );
             assert_eq!(
                 settled(&original).await,
                 json!({"status":"completed","output":"fallback answer"})
@@ -303,8 +306,13 @@ async fn business_failure_falls_back_steer_and_an_allowed_recover_continues_the_
             assert_eq!(current["input:steer"]["turnId"], turn_id);
             assert_eq!(current["input:steer"]["delivery"], "claimed");
             assert_eq!(current["input:steer"]["status"], "accepted");
-            let follow_turn = current["input:follow"]["turnId"].as_str().unwrap_or_default();
-            assert!(!follow_turn.is_empty(), "the queued follow up gets its own turn");
+            let follow_turn = current["input:follow"]["turnId"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                !follow_turn.is_empty(),
+                "the queued follow up gets its own turn"
+            );
             assert_ne!(follow_turn, turn_id);
             assert_eq!(script.calls(), 2);
             close(owner).await;

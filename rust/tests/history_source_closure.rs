@@ -44,7 +44,9 @@ impl Protocol for Script {
             .unwrap()
             .pop_front()
             .expect("unexpected model call");
-        Ok(Box::pin(futures_util::stream::once(async move { Ok(reply) })))
+        Ok(Box::pin(futures_util::stream::once(
+            async move { Ok(reply) },
+        )))
     }
 }
 
@@ -127,7 +129,12 @@ fn server(path: &Path, script: Arc<Script>, present: bool, authorize: Authorize)
 
 async fn open(server: &AgentServer, id: &str) -> Arc<Session> {
     server
-        .create_session("chat", id, json!({"namespace": "test", "id": "owner"}), None)
+        .create_session(
+            "chat",
+            id,
+            json!({"namespace": "test", "id": "owner"}),
+            None,
+        )
         .await
         .unwrap()
 }
@@ -160,9 +167,11 @@ async fn finish(session: &Arc<Session>, script: &Script, id: &str) {
 
 fn leaked(page: &Value) -> bool {
     page.to_string().contains(RECEIPT)
-        || page["messages"]
-            .as_array()
-            .is_some_and(|messages| messages.iter().any(|message| message.get("toolCalls").is_some()))
+        || page["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message.get("toolCalls").is_some())
+        })
 }
 
 fn tool_reads(reads: &[Value]) -> Vec<Value> {
@@ -213,7 +222,8 @@ async fn removed_tool_history_is_not_read_with_empty_sources() {
     let session = open(&reopened, &id).await;
     let error = session.messages(Default::default()).unwrap_err();
     assert_eq!(
-        error.code, "forbidden",
+        error.code,
+        "forbidden",
         "removed tool must not pass a read that only allows empty sources; asked {:?}",
         tool_reads(&denied_reads.lock().unwrap())
     );

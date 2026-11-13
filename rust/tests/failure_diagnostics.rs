@@ -27,8 +27,8 @@ use serde_json::{Value, json};
 use solaris_agent::{
     Advance, AgentServer, Authorize, Channel, Decision, Error, GenerationChannel,
     InteractiveChannel, ModelStream, Protocol, Replay, ServerOptions, Session, ToolDefinition,
-    WorkflowChannel, WorkflowConfiguration, define_generation_channel,
-    define_interactive_channel, define_tool, define_workflow_channel,
+    WorkflowChannel, WorkflowConfiguration, define_generation_channel, define_interactive_channel,
+    define_tool, define_workflow_channel,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -69,7 +69,9 @@ impl Protocol for Script {
         self.calls.fetch_add(1, Ordering::SeqCst);
         match self.steps.lock().unwrap().pop_front() {
             Some(Step::Event(event)) => {
-                Ok(Box::pin(futures_util::stream::once(async move { Ok(event) })))
+                Ok(Box::pin(futures_util::stream::once(
+                    async move { Ok(event) },
+                )))
             }
             Some(Step::Fail(error)) => Err(error),
             // 没有脚本就永不结算:期限用例靠它证明等待是被期限结束的。
@@ -414,7 +416,11 @@ async fn a_failure_without_a_diagnostic_still_names_its_class() {
         assert!(outcome.get("details").is_none(), "{code}");
         let committed = records(directory.path(), "gen", &id);
         assert!(committed["input:r1"].get("details").is_none(), "{code}");
-        assert_eq!(attempt(&committed)["error"], json!({"code": code}), "{code}");
+        assert_eq!(
+            attempt(&committed)["error"],
+            json!({"code": code}),
+            "{code}"
+        );
         server.close().await;
     }
 }
@@ -555,7 +561,10 @@ async fn a_private_details_shape_never_reaches_a_record() {
         json!({"upstream": {"type": "weird error"}}),
         json!({"upstream": {}}),
     ] {
-        let script = Script::new(vec![Step::Fail(reason("model-error", Some(details.clone())))]);
+        let script = Script::new(vec![Step::Fail(reason(
+            "model-error",
+            Some(details.clone()),
+        ))]);
         let policy = Arc::new(Policy::default());
         let server = start_server(directory.path(), generation(false), &script, &policy);
         let (id, session) = open(&server, "gen").await;
@@ -615,7 +624,10 @@ async fn a_cold_open_replays_the_failure_without_resending() {
     let cold = settled(&restored_session, "hello").await;
 
     assert_eq!(cold, hot);
-    assert_eq!(restored_session.find_input("r1").unwrap().unwrap(), hot_input);
+    assert_eq!(
+        restored_session.find_input("r1").unwrap().unwrap(),
+        hot_input
+    );
     assert_eq!(restored_script.calls(), 0, "重放不重发模型");
     restored.close().await;
 }

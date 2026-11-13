@@ -29,8 +29,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     Advance, AgentServer, Channel, Decision, Delegation, Error, GenerationChannel,
-    InteractiveChannel, LoopChannel, ModelStream, Protocol, ServerOptions, Session, WorkflowChannel,
-    WorkflowConfiguration, define_delegation, define_generation_channel,
+    InteractiveChannel, LoopChannel, ModelStream, Protocol, ServerOptions, Session,
+    WorkflowChannel, WorkflowConfiguration, define_delegation, define_generation_channel,
     define_interactive_channel, define_loop_channel, define_workflow_channel,
 };
 use tokio::sync::Notify;
@@ -75,7 +75,10 @@ enum Step {
     Event(Value),
     Fail(Error),
     /// 先打开 `started`,再一直等 `hold`:这次发送保持登记为 `pending`。
-    Hang { started: Arc<Latch>, hold: Arc<Latch> },
+    Hang {
+        started: Arc<Latch>,
+        hold: Arc<Latch>,
+    },
 }
 
 /// 一段脚本:一个对话(或整条单 lane 会话)按顺序消费的派发。
@@ -161,7 +164,9 @@ impl Protocol for Router {
         let step = lane.steps.lock().unwrap().pop_front();
         match step {
             Some(Step::Event(event)) => {
-                Ok(Box::pin(futures_util::stream::once(async move { Ok(event) })))
+                Ok(Box::pin(futures_util::stream::once(
+                    async move { Ok(event) },
+                )))
             }
             Some(Step::Fail(error)) => Err(error),
             Some(Step::Hang { started, hold }) => {
@@ -210,8 +215,10 @@ fn configuration(name: &str, instructions: &str) -> WorkflowConfiguration {
         model: PROVIDER.into(),
         instructions: instructions.into(),
         tools: Some(vec![]),
-        end: Some(json!({"type": "object", "properties": {"answer": {"type": "string"}},
-                         "required": ["answer"]})),
+        end: Some(
+            json!({"type": "object", "properties": {"answer": {"type": "string"}},
+                         "required": ["answer"]}),
+        ),
         ..Default::default()
     }
 }
@@ -484,7 +491,11 @@ fn commit_pending_failure(
             .collect::<BTreeMap<_, _>>()
     };
     let open = pending(&records(directory, channel, id));
-    assert_eq!(open.len(), 1, "exactly one send was still in flight: {open:?}");
+    assert_eq!(
+        open.len(),
+        1,
+        "exactly one send was still in flight: {open:?}"
+    );
     let (key, value) = open.into_iter().next().unwrap();
     let path = journal(directory, channel, id);
     let mut journal = rows(&path);
@@ -580,12 +591,18 @@ async fn a_generation_failure_is_replayed_instead_of_result_unknown() {
 
     let terminal = records(frozen.path(), "gen", &id);
     assert_eq!(
-        (terminal["input:r1"]["status"].as_str(), terminal["input:r1"]["code"].as_str()),
+        (
+            terminal["input:r1"]["status"].as_str(),
+            terminal["input:r1"]["code"].as_str()
+        ),
         (Some("failed"), Some("model-error"))
     );
     // 终态与 attempt 持有同一份诊断:恢复没有重新推导,也没有丢掉它。
     assert_eq!(terminal["input:r1"]["details"], judged["error"]["details"]);
-    assert_eq!(terminal["input:r1"]["details"], json!({"upstream": {"type": UPSTREAM}}));
+    assert_eq!(
+        terminal["input:r1"]["details"],
+        json!({"upstream": {"type": UPSTREAM}})
+    );
     // 零新增 attempt:判定的失败不是一条待重发的请求。
     assert_eq!(attempts(&terminal).len(), 1);
     let view = restored.find_input("r1").unwrap().unwrap();
@@ -674,13 +691,14 @@ async fn a_child_closed_by_restart_keeps_the_code_its_own_round_judged() {
     started.wait().await;
     eventually(|| {
         let committed = records(directory.path(), "chat", &id);
-        let waiting = committed
-            .iter()
-            .any(|(key, value)| key.starts_with("call:") && value["name"] == "conversation_observe"
-                && value["status"] == "running");
-        let child = committed
-            .iter()
-            .any(|(key, value)| key.starts_with("conversation:child:") && value["status"] == "working");
+        let waiting = committed.iter().any(|(key, value)| {
+            key.starts_with("call:")
+                && value["name"] == "conversation_observe"
+                && value["status"] == "running"
+        });
+        let child = committed.iter().any(|(key, value)| {
+            key.starts_with("conversation:child:") && value["status"] == "working"
+        });
         let pending = committed
             .iter()
             .any(|(key, value)| key.starts_with("attempt:") && value["status"] == "pending");
@@ -762,7 +780,10 @@ async fn a_workflow_direct_request_replays_its_judged_failure() {
 
     let before = records(directory.path(), "flow", &id);
     let judged = failed_attempt(&before);
-    assert!(before["workflow"]["requests"].get("one").is_none(), "失败没有缓存");
+    assert!(
+        before["workflow"]["requests"].get("one").is_none(),
+        "失败没有缓存"
+    );
     truncate_terminal(directory.path(), "flow", &id, "input:r1");
     let frozen = freeze(directory.path(), "flow", &id);
 
@@ -776,13 +797,19 @@ async fn a_workflow_direct_request_replays_its_judged_failure() {
 
     let terminal = records(frozen.path(), "flow", &id);
     assert_eq!(
-        (terminal["input:r1"]["status"].as_str(), terminal["input:r1"]["code"].as_str()),
+        (
+            terminal["input:r1"]["status"].as_str(),
+            terminal["input:r1"]["code"].as_str()
+        ),
         (Some("failed"), Some("model-error"))
     );
     assert_eq!(terminal["input:r1"]["details"], judged["error"]["details"]);
     // 零第二次派发:冻结请求与 attempt 都没有增加。
     assert_eq!(
-        terminal.keys().filter(|key| key.starts_with("request:")).count(),
+        terminal
+            .keys()
+            .filter(|key| key.starts_with("request:"))
+            .count(),
         1
     );
     assert_eq!(attempts(&terminal).len(), 1);
@@ -830,7 +857,10 @@ async fn a_loop_round_replays_the_same_direct_request() {
     // 这一轮失败后仍按既有结算离开活动位,只等下一个固定时点。
     let view = restored.view().unwrap();
     assert_eq!(
-        (view["loop"]["active"].is_null(), view["loop"]["status"].as_str()),
+        (
+            view["loop"]["active"].is_null(),
+            view["loop"]["status"].as_str()
+        ),
         (true, Some("waiting"))
     );
     restored_server.close().await;
@@ -860,7 +890,10 @@ async fn a_stop_unknown_attempt_is_still_resent() {
         json!({"code": "stop-unknown"})
     );
 
-    let cold = Router::new(vec![("", Lane::new(vec![Step::Event(text_result("replayed"))]))]);
+    let cold = Router::new(vec![(
+        "",
+        Lane::new(vec![Step::Event(text_result("replayed"))]),
+    )]);
     let restored_server = assemble(frozen.path(), flow(), &cold);
     let restored = reopen(&restored_server, "flow", &id).await;
     let submission = restored.submit("r1", "ignored on replay").unwrap();
@@ -872,7 +905,10 @@ async fn a_stop_unknown_attempt_is_still_resent() {
     assert_eq!(cold.calls(""), 1, "未判定的发送仍可重发");
     let terminal = records(frozen.path(), "flow", &id);
     assert_eq!(
-        terminal.keys().filter(|key| key.starts_with("request:")).count(),
+        terminal
+            .keys()
+            .filter(|key| key.starts_with("request:"))
+            .count(),
         2,
         "重发冻结了一份新请求"
     );
@@ -950,11 +986,7 @@ async fn an_already_reached_deadline_still_wins_over_the_judged_failure() {
     tokio::time::sleep(Duration::from_millis(TIMEOUT_MS + 100)).await;
 
     let cold = Router::new(vec![("", Lane::new(vec![]))]);
-    let restored_server = assemble(
-        frozen.path(),
-        generation_with(Some(TIMEOUT_MS)),
-        &cold,
-    );
+    let restored_server = assemble(frozen.path(), generation_with(Some(TIMEOUT_MS)), &cold);
     let restored = reopen(&restored_server, "gen", &id).await;
     let submission = restored.submit("r1", "ignored on replay").unwrap();
     restored_server.recover().unwrap();
@@ -965,7 +997,10 @@ async fn an_already_reached_deadline_still_wins_over_the_judged_failure() {
     assert_eq!(cold.calls(""), 0);
     let terminal = records(frozen.path(), "gen", &id);
     assert_eq!(
-        (terminal["input:r1"]["status"].as_str(), terminal["input:r1"]["code"].as_str()),
+        (
+            terminal["input:r1"]["status"].as_str(),
+            terminal["input:r1"]["code"].as_str()
+        ),
         (Some("failed"), Some("deadline"))
     );
     assert_eq!(terminal["input:r1"]["deadlineAt"], deadline);

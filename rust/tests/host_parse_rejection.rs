@@ -72,9 +72,9 @@ impl Protocol for ScriptProtocol {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| text_result("answer"));
-        Ok(Box::pin(futures_util::stream::once(async move {
-            Ok(result)
-        })))
+        Ok(Box::pin(futures_util::stream::once(
+            async move { Ok(result) },
+        )))
     }
 }
 
@@ -99,9 +99,7 @@ impl Drop for TempDir {
 }
 
 fn calls(data_dir: &Path, session_id: &str) -> Vec<Value> {
-    let path = data_dir
-        .join("chat")
-        .join(format!("{session_id}.jsonl"));
+    let path = data_dir.join("chat").join(format!("{session_id}.jsonl"));
     std::fs::read_to_string(path)
         .unwrap()
         .lines()
@@ -186,10 +184,7 @@ async fn host_parse_forbidden_is_passed_through() {
     });
     let (view, records, runs) = submit(
         parse,
-        &[
-            tool_result(r#"{"word": "hi"}"#),
-            text_result("done"),
-        ],
+        &[tool_result(r#"{"word": "hi"}"#), text_result("done")],
     )
     .await;
     assert_eq!(view, json!({"status": "completed", "output": "done"}));
@@ -226,7 +221,11 @@ async fn sdk_argument_failures_stay_invalid_arguments() {
     .await;
     assert_eq!(view, json!({"status": "completed", "output": "done"}));
     assert_eq!(runs, 0);
-    assert_eq!(seen.load(Ordering::SeqCst), 0, "schema 失败发生在宿主 parse 之前");
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "schema 失败发生在宿主 parse 之前"
+    );
     assert_eq!(records.len(), 2);
     assert_eq!(records[0]["status"], "failed");
     assert_eq!(records[0]["error"]["code"], "invalid-arguments");
@@ -252,10 +251,7 @@ async fn host_parse_invalid_arguments_stays_as_given() {
     });
     let (_view, records, runs) = submit(
         parse,
-        &[
-            tool_result(r#"{"word": "HI"}"#),
-            text_result("done"),
-        ],
+        &[tool_result(r#"{"word": "HI"}"#), text_result("done")],
     )
     .await;
     assert_eq!(runs, 0);

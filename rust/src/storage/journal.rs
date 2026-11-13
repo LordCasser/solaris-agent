@@ -1,10 +1,11 @@
 //! 追加式 JSONL 日志:打开即冷重放,损坏分级,每批落盘后序号递增。
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -13,6 +14,53 @@ use crate::errors::{Error, Result};
 use super::response;
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
+
+/// 活日志里保留的派生序号上界数。
+///
+/// 正在读的一页,加上一次提交前发出的游标。再老的上界换出后由 session 重算。
+const DERIVED_SEQ_BOUND_CAPACITY: usize = 2;
+
+/// session 按已发布上界记下的序号列表。Journal 不解释内容。
+///
+/// `order` 的队首最久未用,队尾最近使用。命中只克隆 `Arc`,不克隆 `Vec`。
+struct DerivedSeqCache {
+    order: VecDeque<u64>,
+    lists: HashMap<u64, Arc<Vec<u64>>>,
+}
+
+impl DerivedSeqCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            lists: HashMap::new(),
+        }
+    }
+
+    fn hit(&mut self, until: u64) -> Option<Arc<Vec<u64>>> {
+        let seqs = Arc::clone(self.lists.get(&until)?);
+        self.touch(until);
+        Some(seqs)
+    }
+
+    fn remember(&mut self, until: u64, seqs: Arc<Vec<u64>>) {
+        if self.lists.insert(until, seqs).is_some() {
+            self.touch(until);
+            return;
+        }
+        self.order.push_back(until);
+        while self.lists.len() > DERIVED_SEQ_BOUND_CAPACITY {
+            let oldest = self.order.pop_front().expect("order tracks every bound");
+            self.lists.remove(&oldest);
+        }
+    }
+
+    fn touch(&mut self, until: u64) {
+        if let Some(index) = self.order.iter().position(|bound| *bound == until) {
+            self.order.remove(index);
+        }
+        self.order.push_back(until);
+    }
+}
 
 /// 追加写入边界:生产实现是文件句柄,单元测试可注入失败以验证 faulted 不变量。
 trait Sink: Send {
@@ -52,8 +100,8 @@ pub struct Journal {
     /// value 仍只活在 `batches`;读路径从那里克隆,索引本身不再存一份 JSON。
     versions_by_id: HashMap<String, Vec<VersionSlot>>,
     /// session 按某个已发布上界填入的序号列表。Journal 不解释、不填充;
-    /// 冷开是新的 Journal,列表为空,由 session 从已发布提交重建。
-    derived_seqs: RefCell<BTreeMap<u64, Vec<u64>>>,
+    /// 只留最近使用的两个上界。冷开是新的 Journal,列表为空,由 session 重算。
+    derived_seqs: RefCell<DerivedSeqCache>,
     handle: Option<Box<dyn Sink>>,
     faulted: bool,
     #[cfg(test)]
@@ -131,7 +179,7 @@ impl Journal {
             order: Vec::new(),
             batches: Vec::new(),
             versions_by_id: HashMap::new(),
-            derived_seqs: RefCell::new(BTreeMap::new()),
+            derived_seqs: RefCell::new(DerivedSeqCache::new()),
             handle: None,
             faulted: false,
             #[cfg(test)]
@@ -246,13 +294,25 @@ impl Journal {
     }
 
     /// session 先前为这个上界记下的序号列表。Journal 不解释内容。
-    pub(crate) fn cached_seqs(&self, until: u64) -> Option<Vec<u64>> {
-        self.derived_seqs.borrow().get(&until).cloned()
+    ///
+    /// 命中把该上界标成最近使用,并交回同一份 `Arc`。调用方拿到的是共享
+    /// 所有权,不是 `RefCell` 借用,因此可以接着调用其它 `&self` 方法。
+    /// 没有记下、或已被换出,返回 `None`。
+    pub(crate) fn cached_seqs(&self, until: u64) -> Option<Arc<Vec<u64>>> {
+        self.derived_seqs.borrow_mut().hit(until)
+    }
+
+    /// 当前缓存的上界条目数。测试观察,不是存储合同。
+    #[cfg(test)]
+    pub(crate) fn derived_seq_entries(&self) -> usize {
+        self.derived_seqs.borrow().lists.len()
     }
 
     /// 记下 session 从已发布提交导出的序号列表。同键覆盖;Journal 不校验语义。
-    pub(crate) fn remember_seqs(&self, until: u64, seqs: Vec<u64>) {
-        self.derived_seqs.borrow_mut().insert(until, seqs);
+    ///
+    /// 超过两个上界时丢掉最久未用的一个。传入的 `Arc` 被原样保存,不复制 `Vec`。
+    pub(crate) fn remember_seqs(&self, until: u64, seqs: Arc<Vec<u64>>) {
+        self.derived_seqs.borrow_mut().remember(until, seqs);
     }
 
     #[cfg(test)]
@@ -600,6 +660,57 @@ mod tests {
 
     fn journal(directory: &Path) -> Journal {
         Journal::open(directory.join("session.jsonl")).unwrap()
+    }
+
+    #[test]
+    fn derived_seq_cache_keeps_two_recent_bounds_and_shares_the_vec() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Journal>();
+
+        let directory = tempfile::tempdir().unwrap();
+        let journal = journal(directory.path());
+        let mut retained = std::collections::HashMap::new();
+        for until in 1..=20 {
+            let seqs = std::sync::Arc::new(vec![until, until]);
+            journal.remember_seqs(until, std::sync::Arc::clone(&seqs));
+            retained.insert(until, seqs);
+            assert!(
+                journal.derived_seq_entries() <= 2,
+                "bound {until} left {} entries",
+                journal.derived_seq_entries()
+            );
+        }
+        assert_eq!(journal.derived_seq_entries(), 2);
+        assert!(journal.cached_seqs(18).is_none(), "an older bound is gone");
+
+        let page = journal.cached_seqs(20).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&page, &retained[&20]));
+        let before = std::sync::Arc::strong_count(&page);
+        let again = journal.cached_seqs(20).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&again, &page));
+        assert_eq!(std::sync::Arc::strong_count(&page), before + 1);
+        assert_eq!(again.as_slice(), &[20, 20]);
+
+        let cursor = journal.cached_seqs(19).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&cursor, &retained[&19]));
+        journal.remember_seqs(21, std::sync::Arc::new(vec![21]));
+        assert_eq!(journal.derived_seq_entries(), 2);
+        assert!(
+            journal.cached_seqs(19).is_some(),
+            "touching the previous cursor keeps it ahead of the untouched page"
+        );
+        assert!(journal.cached_seqs(20).is_none());
+        assert!(journal.cached_seqs(21).is_some());
+
+        let replaced = std::sync::Arc::new(vec![7]);
+        journal.remember_seqs(21, std::sync::Arc::clone(&replaced));
+        assert_eq!(
+            journal.derived_seq_entries(),
+            2,
+            "the same bound does not grow the cache"
+        );
+        let hit = journal.cached_seqs(21).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&hit, &replaced));
     }
 
     #[test]
