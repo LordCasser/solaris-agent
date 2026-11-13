@@ -706,3 +706,40 @@ const blocks = external ? readBody(path, value.resultBody) : value.result.blocks
 **词表差异（另一类）**：`server-closed` 在 TS/Python 存在（503），**Rust 生产代码里没有这个码**——因为 Rust 的 `AgentServer::close(self)` 按值消费服务，关闭后无法再调用，是**类型层面的更强保证**，不是缺口。`invalid-callbacks`/`invalid-instructions`/`invalid-read-output`/`invalid-output` 在 Rust 是类型或只在测试夹具里，同样不是缺口。
 
 **结论**：三语 status **不是**普遍不一致（52/65 一致），而是有 1 个宿主可见缺口 + 5 个当前不外泄的源码级分歧 + 1 个不可达分支。已派修 `invalid-workflow-call`（统一 400）。
+
+## 2026-11-14：把「新上界整页重建」改成增量推进
+
+前一轮留下的阻断是：20 次「追加一条 + 立刻读页」全部 560–643ms，没有一次热读。根因是**按 `untilSeq` 整键记忆化**——新提交推进上界，每个上界各存一张深克隆 Map。
+
+### `b28aefb`：journal 增量共享快照原语
+
+`Journal.sharedSnapshot({ untilSeq })`（内部，不进包入口）：
+
+- **只接受无 `seqs` 过滤**；带 `seqs` 的调用继续走隔离的 `snapshot()`。
+- 基座留在实例上；上界递增时只应用 `(prev, next]` 批次，返回 `new Map`（浅拷）。
+- **值与已发布批次同一引用**，不再逐值 `isolate`。
+- 已返回的 Map 停在当时前缀；尾修/截断后基座失效；冷开是新实例、无旧基座。
+- 公开 `snapshot()` 一字未改（仍逐值深克隆）。
+
+计数（20 个递增上界 1..20）：批次访问 **210 → 20**、克隆 **230 → 0**；`append` 后读到新上界只 **1** 次批次访问。
+
+### `543acfc`：`inputs.ts` 消费
+
+`snapshotAt` 只换 `seqs === null` 一支：
+
+```ts
+const fresh = seqs === null ? journal.sharedSnapshot({ untilSeq }) : journal.snapshot({ seqs, untilSeq });
+```
+
+LRU 键与容量未动；`fixedPrefix`/`fixedPath` 的 null 分支都经过它。
+
+| | 中位数 | 批次访问 | clone |
+| --- | --- | --- | --- |
+| 改前 | **598.6ms**（574–636） | 每次 +1，累计 75040…75059 | 77735 |
+| 改后 | **269.4ms**（261.9–278.7） | **73477，20 次不变** | **38624** |
+
+冷读：558.7ms / 73476 批 / 76117 clone → **293.8ms** / 73476 批 / **38624** clone。热读仍 **0 批 / 0 clone / 0.39ms**。页内容逐字节相同。
+
+**守护测试**：`listInputs does not write the published values a shared prefix aliases`——断言每个 id 的最后发布值与 `sharedSnapshot` 的值 `Object.is`，**冻结这些对象**后再跑 `listInputs`；消费侧若写 `message.content` 一类字段，严格模式赋值即抛。当前通过（`checkedTimeline`/`inputView`/`parseMessage` 都只读或另造对象）。
+
+**剩余热点已定位**：`facts.ts` 的 `path()` 第一支（`branchId === null`）仍对每个 input 做隔离 `snapshot`——22MB 页上约 **38624 次 clone 的大半**。
