@@ -2,7 +2,7 @@
 import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { ServiceError } from '../errors/serviceError.js';
-import { isJsonObject } from '../util/json.js';
+import { clone, isJsonObject } from '../util/json.js';
 import { decodeResponses, encodeResponses } from './newresponse.js';
 
 export const MAX_RECORD_BYTES = 1024 * 1024;
@@ -19,6 +19,12 @@ function corrupt(): ServiceError {
 
 function storageFailure(): ServiceError {
   return new ServiceError('storage-failed', 503);
+}
+
+/** JSON copy of one returned value. Primitives share no mutable state. */
+function isolate(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  return clone(value);
 }
 
 function isErrno(error: unknown, code: string): boolean {
@@ -49,19 +55,26 @@ function decodeRow(line: string, expectedSeq: number): JournalRow {
   return row as JournalRow;
 }
 
+type StoredVersion = { commitSeq: number; value: unknown };
+
 /** Append-only session log: replayed on open, fsynced on every append.
 
     Single process, single writer. `records` is the state rebuilt from the log
     at open time and kept current by every committed append, so readers see
-    one record per id with its latest committed value. A private logical-row
-    index retains full values at physical commits for bounded snapshots. Once a write or fsync
-    fails the journal is faulted: every later append is rejected with
-    `storage-failed`, never retried or continued. */
+    one record per id with its latest committed value. A committed batch never
+    changes, so it is parsed once into `batches` and `versionsById` (the index
+    points at the same parsed values; the JSON text is not kept). Reads clone
+    from that index instead of reparsing. Once a write or fsync fails the
+    journal is faulted: every later append is rejected with `storage-failed`,
+    never retried or continued. */
 export class Journal {
   readonly path: string;
   seq = 0;
   readonly records = new Map<string, unknown>();
-  private readonly batches: string[] = [];
+  /** Logical changes per committed seq, immutable after `remember`. */
+  private readonly batches: Change[][] = [];
+  /** Versions of one id in ascending commit order. Values alias `batches`. */
+  private readonly versionsById = new Map<string, StoredVersion[]>();
   private handle: number | null = null;
   private faulted = false;
 
@@ -152,10 +165,27 @@ export class Journal {
   }
 
   private publish(row: JournalRow): void {
-    const logical = JSON.stringify(row);
+    // Same canonical JSON the old string index stored, parsed once.
+    const canonical = JSON.parse(JSON.stringify(row)) as JournalRow;
     for (const change of row.changes) this.records.set(change.id, change.value);
-    this.batches.push(logical);
-    this.seq += 1;
+    this.remember(canonical.changes);
+  }
+
+  /** Publish one already-canonical batch. Call only after the bytes are durable. */
+  private remember(changes: readonly Change[]): void {
+    const seq = this.seq + 1;
+    const stored: Change[] = [];
+    for (const change of changes) {
+      stored.push({ id: change.id, value: change.value });
+      let versions = this.versionsById.get(change.id);
+      if (versions === undefined) {
+        versions = [];
+        this.versionsById.set(change.id, versions);
+      }
+      versions.push({ commitSeq: seq, value: change.value });
+    }
+    this.batches.push(stored);
+    this.seq = seq;
   }
 
   /** Open the append handle after the complete prefix replays cleanly. */
@@ -174,27 +204,34 @@ export class Journal {
     while (offset < buffer.length) offset += writeSync(handle, buffer, offset);
   }
 
-  /** Rebuild an isolated view from selected physical commit versions. */
+  /** Rebuild an isolated view from selected physical commit versions.
+
+      Walks the parsed batches (no JSON.parse). First-seen key order among the
+      selected commits matches a full replay. Returned values are clones. */
   snapshot(options: { seqs?: ReadonlySet<number>; untilSeq?: number } = {}): Map<string, unknown> {
     const snapshot = new Map<string, unknown>();
     const untilSeq = options.untilSeq ?? this.seq;
     for (let seq = 1; seq <= this.seq && seq <= untilSeq; seq += 1) {
       if (options.seqs !== undefined && !options.seqs.has(seq)) continue;
-      const row = JSON.parse(this.batches[seq - 1]) as JournalRow;
-      for (const change of row.changes) snapshot.set(change.id, change.value);
+      for (const change of this.batches[seq - 1]) snapshot.set(change.id, change.value);
     }
+    for (const [id, value] of snapshot) snapshot.set(id, isolate(value));
     return snapshot;
   }
 
-  /** Read isolated versions of one record through a fixed physical commit. */
+  /** Read isolated versions of one record through a fixed physical commit.
+
+      Cost follows this id's version count, not the batch count. The array and
+      each value are new; the index itself is not shared. */
   versions(identifier: string, options: { untilSeq?: number } = {}): readonly { commitSeq: number; value: unknown }[] {
-    const versions: { commitSeq: number; value: unknown }[] = [];
+    const stored = this.versionsById.get(identifier);
+    if (stored === undefined) return [];
     const untilSeq = options.untilSeq ?? this.seq;
-    for (let seq = 1; seq <= this.seq && seq <= untilSeq; seq += 1) {
-      const row = JSON.parse(this.batches[seq - 1]) as JournalRow;
-      for (const change of row.changes) {
-        if (change.id === identifier) versions.push({ commitSeq: seq, value: change.value });
-      }
+    const versions: { commitSeq: number; value: unknown }[] = [];
+    for (const version of stored) {
+      // `<=` so NaN and other non-ordered bounds exclude every seq, as a scan would.
+      if (!(version.commitSeq <= untilSeq)) break;
+      versions.push({ commitSeq: version.commitSeq, value: isolate(version.value) });
     }
     return versions;
   }
@@ -231,8 +268,7 @@ export class Journal {
       throw storageFailure();
     }
     for (const change of changes) this.records.set(change.id, change.value);
-    this.batches.push(logical);
-    this.seq += 1;
+    this.remember(row.changes);
     return this.seq;
   }
 

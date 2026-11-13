@@ -504,7 +504,7 @@ rawArguments 序列化后超过 `ARGUMENTS_INLINE_BYTES`(64 KiB)时,`core/tool/a
 
 ### Requirement: usage 固定物理快照与当前交付权限
 
-TypeScript SHALL 按共同 [usage-statistics](../../../../openspec/specs/usage-statistics/spec.md) 与 [F11 首增量](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-surface.md)，由 `Session.usage(options?:UsageQuery):UsageView` 薄转 `session/usage.ts`。同步入口 SHALL 先检查 `Session.closing || Journal.closed`，以捕获的 `journal.seq` 调用 `journal.snapshot({untilSeq})` 一次从序列化批次重建完整物理 records；SHALL NOT 使用分支 History、live records 的可变别名或授权后的 latest 来选择范围。`Journal.closed` SHALL 只反映追加句柄关闭状态，不改变其它读写入口。
+TypeScript SHALL 按共同 [usage-statistics](../../../../openspec/specs/usage-statistics/spec.md) 与 [F11 首增量](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-surface.md)，由 `Session.usage(options?:UsageQuery):UsageView` 薄转 `session/usage.ts`。同步入口 SHALL 先检查 `Session.closing || Journal.closed`，以捕获的 `journal.seq` 调用 `journal.snapshot({untilSeq})` 一次取得该上界内的完整物理 records（独立副本，不别名 live `records`，不在读取时重解析已发布批次）；SHALL NOT 使用分支 History、live records 的可变别名或授权后的 latest 来选择范围。`Journal.closed` SHALL 只反映追加句柄关闭状态，不改变其它读写入口。
 
 读取与交付前 SHALL 在同一固定 session.owner 的 namespace/id 与当前 principal 之间核对归属，并以 `sources:[]`、不带 model/tool 的基础 read 询问宿主。同步回调返回后 SHALL 再查当前主体及生命周期，不交付失权或已关闭的结果。无 owner、非对象或缺字符串 namespace/id SHALL 为 corrupt-session/503；现有 server 的无归属重开策略不在本项修改。usage 与 activity 共用 `session/usage.ts` 的 `requireMetadataOpen`/`checkMetadataRead`；旧 `Session.check` 不变。
 

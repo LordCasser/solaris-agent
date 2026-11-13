@@ -10,7 +10,7 @@
 ## 当前内容
 
 - [native-runtime](specs/native-runtime/spec.md):唯一实现能力规格,覆盖声明与回调分离、包根导出面与服务句柄、宿主回调的同步/Promise 边界、工具注册与上限、目录身份与冻结请求、单事件循环与同步提交、Journal 批次落盘与 fsync 确认、node:sqlite 卷独占锁、关闭顺序、session 绑定与显式恢复、委派载体与同树等待、调查候选与 end 纠正、工具事实归属、参数与证据唯一副本、协议正文/推理分离、模型协议适配与 Chat Completions 发送分类、attempt 计量与混键裁决、surface 纯投影、timeline 记录与派生索引、压缩纯规则、提示词资产分发、错误映射、时间戳(A2)与打包依赖边界。
-- `changes/`:语言层 change 存放位置,当前为空。
+- `changes/`:语言层 change 存放位置。当前:[journal-read-index](changes/journal-read-index/proposal.md)（Journal 读路径改为一次解析的批次与 id 索引，不改变公开语义）。
 
 `specs/` 描述当前实际状态,每条约束都以 `typescript/src/` 中现有模块为落点;实现变化时同步更新对应条款,不保留过时叙述。`changes/` 只记录**只改变 TypeScript 内部结构或依赖、不改变共同语义**的变更;一旦涉及公开字段、恢复、停止或授权语义,先在根 `openspec/changes/` 立项,再在此登记链接实现与失败/恢复验证。
 
