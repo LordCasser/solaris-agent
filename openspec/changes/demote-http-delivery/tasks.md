@@ -17,9 +17,9 @@
 
 ## 批次 3:合同 runner 与断言
 
-- [ ] 8 个 HTTP 相关 runner 改挂参考实现或标注参考契约
-- [ ] 原生语义断言补位(状态码映射/SSE 断连语义中原生部分)
-- [ ] 实现矩阵登记口径更新
+- [x] 8 个 HTTP 相关 runner 改挂参考实现或标注参考契约 —— 采「标注参考契约」：17 个 runner 中只有 `check-http-contract.py` 仍可运行（参考交付层夹具，需 Node ≥24）；其余 15 个驱动的夹具程序已随 2026-11-10 重写归档。分类与原因见 [scripts/README.md](../../../scripts/README.md)，并在 [实现矩阵](../../implementation-matrix.md) 顶部加证据时效说明。
+- [x] 原生语义断言补位(状态码映射/SSE 断连语义中原生部分) —— 两半都有原生证据：①**状态码映射**：三语 65 个码逐条对照，52 个有效值一致；7 处源码分歧中**只有 `invalid-workflow-call` 宿主可见**（Rust 409 vs TS/Python 400，且 Rust 自身在 `admission.rs` 与 workflow 上下文之间不一致），已统一为 400 并加两条断言（`workflow_phase_gate.rs`、`admission.rs` 各一条）；其余分歧的 status 在到达宿主前被丢弃，已登记为不外泄的实现差异。②**SSE 断连语义**：`python/tests/test_stream_error_frame.py`、`typescript/test/stream-error-frame.test.ts`、`rust/tests/stream_error_frame.rs` 三语各自覆盖流内 error 帧分类与有界诊断，另有 `output-stream-limits` 三语覆盖输出上限。
+- [x] 实现矩阵登记口径更新 —— [docs/implementation-matrix.md](../../implementation-matrix.md) 头部已加「证据时效」段：历史条目引用的 runner 多数已不可运行，数字是**当时的**记录；当前可运行者只有参考交付层检查，且它不是 SDK 验收门；三语同形证据以原生全量套件、参考层检查与独立审查为准。
 
 ## 批次 4:验收与归档
 
