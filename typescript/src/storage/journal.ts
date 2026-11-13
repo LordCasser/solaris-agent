@@ -27,6 +27,13 @@ function isolate(value: unknown): unknown {
   return clone(value);
 }
 
+/** Highest integer seq `snapshot` would walk for this bound. `seq <= untilSeq` on the journal's own 1..committed sequence. */
+function coveredPrefix(untilSeq: number, committed: number): number {
+  if (committed < 1 || !(untilSeq >= 1)) return 0;
+  if (untilSeq >= committed) return committed;
+  return Math.floor(untilSeq);
+}
+
 function isErrno(error: unknown, code: string): boolean {
   return (error as NodeJS.ErrnoException).code === code;
 }
@@ -63,8 +70,10 @@ type StoredVersion = { commitSeq: number; value: unknown };
     at open time and kept current by every committed append, so readers see
     one record per id with its latest committed value. A committed batch never
     changes, so it is parsed once into `batches` and `versionsById` (the index
-    points at the same parsed values; the JSON text is not kept). Reads clone
-    from that index instead of reparsing. `firstCommitSeq` returns only the
+    points at the same parsed values; the JSON text is not kept). `snapshot`
+    and `versions` clone from that index instead of reparsing.
+    `sharedSnapshot` is an internal unfiltered prefix: its map is new, but its
+    values alias the published batch objects. `firstCommitSeq` returns only the
     earliest commit seq and does not clone. Once a write or fsync fails the
     journal is faulted: every later append is rejected with `storage-failed`,
     never retried or continued. */
@@ -74,6 +83,8 @@ export class Journal {
   readonly records = new Map<string, unknown>();
   /** Logical changes per committed seq, immutable after `remember`. */
   private readonly batches: Change[][] = [];
+  /** Retained unfiltered prefix for a later, larger `sharedSnapshot`. Not returned. */
+  private sharedBase: { untilSeq: number; entries: Map<string, unknown> } | null = null;
   /** Versions of one id in ascending commit order. Values alias `batches`. */
   private readonly versionsById = new Map<string, StoredVersion[]>();
   /** Test observation of which ids, slots, batches and clones a read touched. Production leaves this unset. */
@@ -225,6 +236,46 @@ export class Journal {
       snapshot.set(id, isolate(value));
     }
     return snapshot;
+  }
+
+  /** Caller-owned prefix of every committed batch through `untilSeq`. Not a package export.
+
+      No `seqs` filter: a selected set is not a prefix of the retained base, so
+      those reads stay on `snapshot`. A bound at or above the base applies only
+      the batches after it; a shorter bound is replayed on its own and does not
+      shrink the base. Values are the objects `remember` stored. Nothing writes
+      them after that — `records` keeps a different object — so sharing them
+      does not alias the live map. The returned Map is still new: mutating it
+      does not change the base, a previously returned map, or `batches`. The
+      base belongs to this instance. It is dropped when `seq` falls below it,
+      which a new journal after tail repair never inherits. */
+  sharedSnapshot(options: { untilSeq?: number } = {}): Map<string, unknown> {
+    const untilSeq = options.untilSeq ?? this.seq;
+    const target = coveredPrefix(untilSeq, this.seq);
+    const traced = this.traced;
+    let base = this.sharedBase;
+    if (base !== null && base.untilSeq > this.seq) {
+      base = null;
+      this.sharedBase = null;
+    }
+    if (base !== null && base.untilSeq <= target) {
+      for (let seq = base.untilSeq + 1; seq <= target; seq += 1) {
+        if (traced !== null) traced.batches += 1;
+        for (const change of this.batches[seq - 1]) base.entries.set(change.id, change.value);
+      }
+      base.untilSeq = target;
+      return new Map(base.entries);
+    }
+    const rebuilt = new Map<string, unknown>();
+    for (let seq = 1; seq <= target; seq += 1) {
+      if (traced !== null) traced.batches += 1;
+      for (const change of this.batches[seq - 1]) rebuilt.set(change.id, change.value);
+    }
+    if (base === null || target > base.untilSeq) {
+      this.sharedBase = { untilSeq: target, entries: rebuilt };
+      return new Map(rebuilt);
+    }
+    return rebuilt;
   }
 
   /** Read isolated versions of one record through a fixed physical commit.
