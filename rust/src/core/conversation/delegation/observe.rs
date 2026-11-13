@@ -60,8 +60,9 @@ fn resolve_targets(
 /// 一次 conversation_observe 调用;停止信号生效时回执为 None。
 ///
 /// wait=false 从已提交事实返回快照;wait=true 先看本等待所属 turn 当前可投递的
-/// 消息,再看任一目标是否终结,否则持久挂起原 ToolCall:接纳即把调用落为
-/// running,唤醒后重读事实,不靠内存 future。
+/// 消息,再看任一目标是否终结。两者都不成立时,先结算同一 session 里其他已接纳
+/// 且已经能返回的等待(提交配对回执),再按最新事实做环检测,然后才持久挂起原
+/// ToolCall:接纳即把调用落为 running,唤醒后重读事实,不靠内存 future。
 pub(crate) async fn run(
     session: &Session,
     submission: &Submission,
@@ -83,6 +84,9 @@ pub(crate) async fn run(
     if entries.is_empty() || entries.iter().any(|entry| !state::working(entry)) {
         return Ok(Some(receipt_value(session, &entries, "completed")?));
     }
+    // 先写下已经能返回的等待的结束事实,再构图。省略边之后异步补回执会让
+    // 目标状态写回 working 时把边复活。
+    settle_ready_waits(session, qualification)?;
     if let Some(cycle) = wait_graph::deadlock_target(session, &caller, &entries) {
         return Err(Error::new("wait-deadlock", 400).with_details(json!({
             "constraint": "wait-cycle",
@@ -98,7 +102,15 @@ pub(crate) async fn run(
         return Err(Error::deadline());
     }
     // 只有实际挂起才持久接纳原调用；prepared 保留等待意图供冷恢复识别。
-    receipt::open_running(session, call, record, turn, Some(prepared), None, qualification)?;
+    receipt::open_running(
+        session,
+        call,
+        record,
+        turn,
+        Some(prepared),
+        None,
+        qualification,
+    )?;
     let reason = match await_targets(session, submission, target, turn, &entries, deadline).await? {
         Outcome::Message => "message",
         Outcome::Completed => "completed",
@@ -215,6 +227,210 @@ async fn await_targets(
             wait_graph::Wake::Stopped => return Ok(Outcome::Stopped),
         }
     }
+}
+
+/// 接纳新的阻塞等待之前,结算同一 session 里已经能返回的既有等待。
+///
+/// 每个等待的配对回执在构图前同步提交。授权、停止、期限或原执行资格使结束
+/// 事实写不下去时,这次等待保持 running,继续贡献依赖边。
+fn settle_ready_waits(session: &Session, qualification: Option<&dyn Qualification>) -> Result<()> {
+    let keys: Vec<String> = state::conversations(session)
+        .into_iter()
+        .map(|entry| entry.key)
+        .collect();
+    for key in keys {
+        settle_one(session, &key, qualification)?;
+    }
+    Ok(())
+}
+
+/// 结算一条对话上已接纳且返回条件成立的等待;没有这样的等待则什么都不写。
+fn settle_one(
+    session: &Session,
+    key: &str,
+    qualification: Option<&dyn Qualification>,
+) -> Result<()> {
+    let Some(entry) = entry_by_key(session, key) else {
+        return Ok(());
+    };
+    let Some(turn) = entry.turn_id.clone() else {
+        return Ok(());
+    };
+    let Some(call) = state::suspended_wait(session, state::target_of(&entry), &turn) else {
+        return Ok(());
+    };
+    if !can_finish(session, &entry)? {
+        return Ok(());
+    }
+    let Some(prepared) = prepared_of(&call)? else {
+        return Ok(());
+    };
+    let Some(mut reason) = release_reason(session, &entry, &turn, &prepared)? else {
+        return Ok(());
+    };
+    let model_call = match original_call(session, state::target_of(&entry), &call) {
+        Ok(model_call) => model_call,
+        Err(error) if keeps_edge(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    // 回执构建会重入宿主。提交前再看一次返回条件:读授权已经收回,或目标
+    // 不再满足 wait-any 时,不能把还没写完的等待当成已经结束。
+    for _ in 0..3 {
+        let Some(entry) = entry_by_key(session, key) else {
+            return Ok(());
+        };
+        if !can_finish(session, &entry)?
+            || state::suspended_wait(session, state::target_of(&entry), &turn).is_none()
+        {
+            return Ok(());
+        }
+        let Some(targets) = settled_targets(session, &entry, &turn, &prepared)? else {
+            return Ok(());
+        };
+        let value = match receipt_value(session, &targets, reason) {
+            Ok(value) => value,
+            Err(error) if keeps_edge(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let Some(entry) = entry_by_key(session, key) else {
+            return Ok(());
+        };
+        if !can_finish(session, &entry)? {
+            return Ok(());
+        }
+        let Some(again) = release_reason(session, &entry, &turn, &prepared)? else {
+            return Ok(());
+        };
+        if again != reason {
+            reason = again;
+            continue;
+        }
+        if state::suspended_wait(session, state::target_of(&entry), &turn).is_none() {
+            return Ok(());
+        }
+        let Some((_, input)) = owner_input(session, &entry)? else {
+            return Ok(());
+        };
+        receipts::succeed(
+            session,
+            state::target_of(&entry),
+            &input,
+            &model_call,
+            &turn,
+            &prepared,
+            &value,
+            None,
+            &[],
+            qualification,
+        )?;
+        // 兄弟占位仍由这条等待自己的 resume 收束。这里只提交结束事实；
+        // 提前闭合会把还在同一批里、尚未派发的调用写成 result-unknown。
+        wait_graph::notify(session);
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// 这条等待现在能不能写完成回执。停止、期限和已经离开 working 的对话都不能。
+fn can_finish(session: &Session, entry: &Entry) -> Result<bool> {
+    if session.closing() || !state::working(entry) {
+        return Ok(false);
+    }
+    let Some((request_id, input)) = owner_input(session, entry)? else {
+        return Ok(false);
+    };
+    if session.input_settled(&request_id) {
+        return Ok(false);
+    }
+    Ok(!crate::util::expired(input["deadlineAt"].as_str()))
+}
+
+/// 等待所属输入:没有可核对的期限与停止事实时不结算。
+fn owner_input(session: &Session, entry: &Entry) -> Result<Option<(String, Value)>> {
+    let state = session.lock();
+    let Some(conversation) = state.conversation_of(state::target_of(entry)) else {
+        return Ok(None);
+    };
+    let Some(request_id) = conversation["requestId"].as_str() else {
+        return Ok(None);
+    };
+    let request_id = request_id.to_owned();
+    Ok(state
+        .input(&request_id)
+        .cloned()
+        .map(|input| (request_id, input)))
+}
+
+/// 已保存的 prepared;旧串行记录才回退到原参数。形状不成立则不结算。
+fn prepared_of(call: &Value) -> Result<Option<Value>> {
+    if call["prepared"]["wait"].as_bool() == Some(true) {
+        return Ok(Some(call["prepared"].clone()));
+    }
+    let spec = super::specs::spec_of("conversation_observe").expect("locked spec");
+    let raw = call["rawArguments"].as_str().unwrap_or_default();
+    match tool_arguments::prepare(raw, &spec["parameters"], None) {
+        Ok(prepared) if prepared["wait"].as_bool() == Some(true) => Ok(Some(prepared)),
+        Ok(_) => Ok(None),
+        Err(error) if keeps_edge(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// 消息优先于目标终态。消息读无法确认时不当作可投递,终态仍可单独成立。
+fn release_reason(
+    session: &Session,
+    entry: &Entry,
+    turn: &str,
+    prepared: &Value,
+) -> Result<Option<&'static str>> {
+    let deliverable = match message::consumable_pending(session, state::target_of(entry), turn) {
+        Ok(pending) => !pending.is_empty(),
+        Err(error) if keeps_edge(&error) => false,
+        Err(error) => return Err(error),
+    };
+    if deliverable {
+        return Ok(Some("message"));
+    }
+    let Some(targets) = settled_targets(session, entry, turn, prepared)? else {
+        return Ok(None);
+    };
+    if targets.is_empty() || targets.iter().any(|target| !state::working(target)) {
+        Ok(Some("completed"))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 这次等待当前解析到的目标;目标不再可读时无法确认返回条件。
+fn settled_targets(
+    session: &Session,
+    entry: &Entry,
+    turn: &str,
+    prepared: &Value,
+) -> Result<Option<Vec<Entry>>> {
+    match resolve_targets(session, entry, turn, prepared) {
+        Ok(targets) => Ok(Some(targets)),
+        Err(error) if keeps_edge(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// 这些失败表示结束事实写不下去,等待仍占边;存储和会话损坏继续上抛。
+fn keeps_edge(error: &Error) -> bool {
+    matches!(
+        error.code.as_str(),
+        "authorization-unavailable"
+            | "forbidden"
+            | "conversation-forbidden"
+            | "invalid-arguments"
+            | "observation-too-large"
+    )
+}
+
+fn entry_by_key(session: &Session, key: &str) -> Option<Entry> {
+    state::conversations(session)
+        .into_iter()
+        .find(|entry| entry.key == key)
 }
 
 /// 一个 conversationId 当前是否已离开 working。

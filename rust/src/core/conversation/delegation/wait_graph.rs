@@ -1,12 +1,12 @@
 //! 等待依赖:唤醒、join、完成就绪与等待环检测。
 //!
 //! 活动等待从原未完成 ToolCall 的派发事实和当前 turn 派生,不新增持久依赖
-//! 账本;边是"谁在等谁":父 join 未收尾 child 是隐式边,已接纳的
-//! observe(wait) 是一整组显式边。只有单调解除(没有目标,或任一 wait-any
-//! 目标已离开 working)才让这组边全部消失;仍 working 的其余目标不能单独
-//! 留下。调用方当前读得到的消息只决定这次调用能否返回,不参与构边。
-//! 候选目标沿现有依赖可达调用方(含自身)即成环,返回 `wait-deadlock`,
-//! 不挂起也不停止目标。
+//! 账本;边是"谁在等谁":父 join 未收尾 child 是隐式边,已接纳且尚未持久结束的
+//! observe(wait) 是一整组显式边。目标终态、空目标或当前可读消息都不是删边
+//! 依据。该等待的配对回执提交后调用不再是 running,这组边随之消失,恢复
+//! 不会把已结束调用的依赖建回来。调用方当前读得到的消息只决定这次调用能否
+//! 返回,不参与构边。候选目标沿现有依赖可达调用方(含自身)即成环,返回
+//! `wait-deadlock`,不挂起也不停止目标。
 
 use std::collections::HashMap;
 
@@ -199,11 +199,12 @@ fn edges(session: &Session) -> HashMap<String, Vec<String>> {
     edges
 }
 
-/// 一条对话已接纳的 observe(wait) 贡献的整组显式边。
+/// 一条对话已接纳、尚未持久结束的 observe(wait) 贡献的整组显式边。
 ///
-/// 单调解除成立时这次等待不再贡献任何边,包括仍 working 的其余目标。
-/// 终态不会回到 working,删掉整组不会把以后才出现的环藏起来。调用方此刻
-/// 读得到的消息不在这里看:那次 read 能被收回,用它删边会在收回后留下真环。
+/// 调用还是 running 时,每个仍能解析到的目标都留一条边,包括已经离开 working
+/// 的目标。目标状态可以再被写成 working,用它删边不是单调的。结束事实提交后
+/// 这次调用不再被 `suspended_wait` 看见,边不会因为目标写回 working 而复活。
+/// 调用方此刻读得到的消息不在这里看:那次 read 能被收回,用它删边会在收回后留下真环。
 fn wait_edges(
     session: &Session,
     index: &[Entry],
@@ -245,31 +246,15 @@ fn wait_edges(
             }
         }
     }
-    // 整组删,不按目标逐个留。空列表也是单调解除:没有目标的等待已经能返回。
-    if monotonic_release(index, &ids) {
-        return;
-    }
+    // 空列表没有可指向的目标。解析不到的 id 沿原口径跳过,不因此丢掉同组其余目标。
     for identity in ids {
-        if let Some(target_entry) = state::find(index, &identity)
-            && state::working(target_entry)
-        {
+        if let Some(target_entry) = state::find(index, &identity) {
             edges
                 .entry(entry.key.clone())
                 .or_default()
                 .push(target_entry.key.clone());
         }
     }
-}
-
-/// 一次 wait-any 是否已被单调解除。
-///
-/// 找不到的 id 不是终态,沿原口径跳过,不因此丢掉同组里仍 working 的目标。
-/// 已经离开 working 的目标则解除整组:它不会再变回 working。
-fn monotonic_release(index: &[Entry], ids: &[String]) -> bool {
-    ids.is_empty()
-        || ids.iter().any(|identity| {
-            state::find(index, identity).is_some_and(|target| !state::working(target))
-        })
 }
 
 /// 第一个沿现有依赖可达调用方的候选目标;没有则为 None。
@@ -312,4 +297,142 @@ fn working_child(session: &Session, key: &str) -> bool {
         .lock()
         .child(key)
         .is_some_and(|child| child.conversation["status"] == "working")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+
+    use super::edges;
+    use crate::definitions::{GenerationChannel, define_generation_channel};
+    use crate::llm::{ModelStream, Protocol};
+    use crate::session::{CHILD_PREFIX, ChildState, Decision, Session, SessionParts, Submission};
+    use crate::storage::Journal;
+
+    struct Unused;
+
+    #[async_trait]
+    impl Protocol for Unused {
+        async fn stream(&self, _: Value) -> Result<ModelStream, crate::errors::Error> {
+            panic!("the wait graph does not dispatch")
+        }
+    }
+
+    fn session() -> (tempfile::TempDir, Session) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let channel = define_generation_channel(GenerationChannel {
+            name: "gen".into(),
+            version: "1".into(),
+            model: "prov/text".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .into();
+        let opened = Session::new(
+            SessionParts {
+                session_id: "wait-edge".into(),
+                channel,
+                journal: Journal::open(&path).unwrap(),
+                available_hash: "h".into(),
+                provider: Value::Null,
+                model_entry: Value::Null,
+                protocol: Arc::new(Unused),
+                authorize: Arc::new(|_| Decision::Allow),
+                resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+                principal: json!({}),
+                tools: vec![],
+                configurations: vec![],
+                delegation: None,
+            },
+            "2026-01-01T00:00:00Z".into(),
+        )
+        .unwrap();
+        (directory, opened)
+    }
+
+    fn child(id: &str, status: &str, messages: Vec<Value>) -> (String, ChildState) {
+        let key = format!("{CHILD_PREFIX}turn:{id}");
+        let conversation = json!({
+            "key": key,
+            "conversationId": id,
+            "generation": 1,
+            "status": status,
+            "turnId": "turn",
+            "requestId": "r1",
+            "target": "probe",
+            "parent": {"conversationKey": "root", "turnId": "turn"},
+        });
+        (
+            key,
+            ChildState {
+                conversation,
+                messages,
+                submission: Arc::new(Submission::new(id.into())),
+                task: None,
+            },
+        )
+    }
+
+    /// 已结束的等待不再贡献边,即使目标状态被写回 working。
+    #[test]
+    fn an_ended_wait_does_not_revive_when_its_target_returns_to_working() {
+        let (_directory, session) = session();
+        let (a_key, a) = child(
+            "a",
+            "working",
+            vec![json!({
+                "role": "assistant",
+                "turnId": "turn",
+                "toolCalls": [{
+                    "name": "conversation_observe",
+                    "callRef": "call-a",
+                    "arguments": "{\"conversationIds\":[\"b\",\"c\"],\"wait\":true}"
+                }]
+            })],
+        );
+        let (b_key, b) = child("b", "working", Vec::new());
+        let (c_key, c) = child("c", "completed", Vec::new());
+        {
+            let mut state = session.lock();
+            state.calls.insert(
+                "call-a".into(),
+                json!({
+                    "callRef": "call-a",
+                    "name": "conversation_observe",
+                    "status": "running",
+                    "turnId": "turn",
+                    "requestId": "r1",
+                    "dispatchStarted": true,
+                    "rawArguments": "{\"conversationIds\":[\"b\",\"c\"],\"wait\":true}",
+                    "prepared": {"conversationIds": ["b", "c"], "wait": true}
+                }),
+            );
+            state.children.insert(a_key.clone(), a);
+            state.children.insert(b_key.clone(), b);
+            state.children.insert(c_key.clone(), c);
+        }
+        let while_running = edges(&session);
+        let running_targets = while_running.get(&a_key).cloned().unwrap_or_default();
+        assert!(
+            running_targets.contains(&b_key) && running_targets.contains(&c_key),
+            "a running wait keeps edges to resolved targets, including one that is already terminal: {while_running:?}"
+        );
+
+        session.lock().calls.get_mut("call-a").unwrap()["status"] = json!("succeeded");
+        session
+            .lock()
+            .children
+            .get_mut(&c_key)
+            .unwrap()
+            .conversation["status"] = json!("working");
+        let revived = edges(&session);
+        assert!(
+            revived.get(&a_key).is_none(),
+            "call-a already ended; writing c back to working must not rebuild its edges: {revived:?}"
+        );
+    }
 }

@@ -1,16 +1,18 @@
-//! 等待图的解除口径:单调解除整组删边,可撤销的可读消息不参与构边。
+//! 等待图的边只随该等待自己的结束事实消失。
 //!
-//! 一次已接纳的 `observe(wait)` 是一整组边。目标列表为空,或任一 wait-any
-//! 目标已经离开 working,这次等待就不再贡献任何边——包括仍 working 的其余
-//! 目标。调用方此刻读得到的消息依赖当前授权,只能决定这次调用能否返回。
+//! 目标已经离开 working、目标列表为空、调用方此刻有可投递消息,都只说明这次
+//! 等待可以完成。接纳下一次阻塞等待时,先把这些已经能返回的等待结算成配对
+//! 回执,再按最新提交事实构图。结算不了的等待仍占着到仍可解析目标的边。
+//! 可读消息的授权能被收回,不能靠它把边删掉却不写回执。
 //!
-//! ① 陈旧边:A 已接纳 wait-any(B, C),C 的终态已提交,A 还没写完成回执。
-//!    卡住的是 A 对一条来源 read 的复查,图遍历本身不问这封信。B 再等 A
-//!    不得是 `wait-deadlock`,图里不能留下 A→B。
-//! ② 可撤销解除:A 等着 B,并有一封来源此刻不可读的 pending。图遍历若去问
-//!    这封信,窗口里恰好允许,前后都拒绝。B 等 A 仍须 `wait-deadlock`,
-//!    不能留下两个永久 running 的等待。
-//! ③ 解除都不成立的真环仍拒绝,details 形状不变。
+//! ① 陈旧边:A 已接纳 wait-any(B, C),C 已终结,A 自己的回执还卡在来源复查里。
+//!    B 申请等 A 时先提交 A 的完成回执,再接纳 B。回执的日志 seq 早于 B 的接纳。
+//! ② 边不复活:见 `wait_graph` 的同模块测试——回执已提交后,目标写回 working
+//!    也不会让该 callRef 再贡献边。
+//! ③ 已满足但无法结算:完成回执写不下去时,B 等 A 仍是 `wait-deadlock`。
+//! ④ 可撤销解除:来源读只在图检查的窗口里允许一次。没有提交回执就不能删边,
+//!    B 仍被拒绝,不能留下两个永久 running 的等待。
+//! ⑤ 解除都不成立的真环仍拒绝,details 形状不变。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -639,6 +641,44 @@ fn cycle_details(caller: &str, target: &str) -> Value {
     })
 }
 
+/// 该 call 的成功回执第一次落盘的 seq,以及回执正文。
+fn committed_receipt(rows: &[(u64, Vec<Value>)], call_ref: &str) -> Option<(u64, Value)> {
+    let record_id = format!("call:{call_ref}");
+    for (seq, changes) in rows {
+        let succeeded = changes
+            .iter()
+            .any(|change| change["id"] == record_id && change["value"]["status"] == "succeeded");
+        if !succeeded {
+            continue;
+        }
+        let body = changes.iter().find_map(|change| {
+            let message = &change["value"];
+            if message["role"] == "tool" && message["callRef"] == call_ref {
+                serde_json::from_str(message["content"].as_str().unwrap_or("")).ok()
+            } else {
+                None
+            }
+        })?;
+        return Some((*seq, body));
+    }
+    None
+}
+
+/// 该 call 第一次被接纳为真实等待(running,且不是未派发占位)的 seq。
+fn admitted_running(rows: &[(u64, Vec<Value>)], call_ref: &str) -> Option<u64> {
+    let record_id = format!("call:{call_ref}");
+    rows.iter().find_map(|(seq, changes)| {
+        changes
+            .iter()
+            .any(|change| {
+                change["id"] == record_id
+                    && change["value"]["status"] == "running"
+                    && change["value"]["dispatchStarted"].as_bool() != Some(false)
+            })
+            .then_some(*seq)
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_wait_any_edge_does_not_reject_the_sibling() {
     let directory = TempDir::new();
@@ -723,19 +763,23 @@ async fn stale_wait_any_edge_does_not_reject_the_sibling() {
     .await;
     b_observe.open();
     until(
-        "B's observe of A is decided while A's receipt is still running",
+        "B's observe of A is admitted after A's receipt is committed",
         directory.path(),
         &run.session_id,
         |facts| {
             let a_id = child(&facts.children, "a")["conversationId"]
                 .as_str()
                 .unwrap();
-            observe_on(&facts.calls, a_id)
-                .is_some_and(|call| call["status"] == "running" || call["status"] == "failed")
+            let b_id = child(&facts.children, "b")["conversationId"]
+                .as_str()
+                .unwrap();
+            observe_on(&facts.calls, b_id).is_some_and(|call| call["status"] == "succeeded")
+                && observe_on(&facts.calls, a_id).is_some_and(|call| call["status"] == "running")
         },
     )
     .await;
     let current = facts(directory.path(), &run.session_id);
+    let rows = journal_rows(directory.path(), &run.session_id);
     let a_id = child(&current.children, "a")["conversationId"]
         .as_str()
         .unwrap();
@@ -747,6 +791,10 @@ async fn stale_wait_any_edge_does_not_reject_the_sibling() {
         .unwrap();
     let a_wait = observe_on(&current.calls, b_id).expect("A's wait");
     let b_wait = observe_on(&current.calls, a_id).expect("B's wait");
+    let a_ref = a_wait["callRef"].as_str().unwrap_or_default();
+    let b_ref = b_wait["callRef"].as_str().unwrap_or_default();
+    let receipt = committed_receipt(&rows, a_ref);
+    let admitted = admitted_running(&rows, b_ref);
     let mut problems = Vec::new();
     if child(&current.children, "c")["status"] != "completed" {
         problems.push(format!(
@@ -754,19 +802,30 @@ async fn stale_wait_any_edge_does_not_reject_the_sibling() {
             child(&current.children, "c")
         ));
     }
-    if a_wait["status"] != "running" {
-        problems.push(format!("A already rewrote its receipt: {a_wait}"));
+    if a_wait["status"] != "succeeded" {
+        problems.push(format!("A was not settled before B: {a_wait}"));
     }
     if !a_wait["rawArguments"]
         .as_str()
         .is_some_and(|raw| raw.contains(b_id) && raw.contains(c_id))
     {
-        problems.push(format!("A is not waiting on B and C: {a_wait}"));
+        problems.push(format!("A is not the wait-any on B and C: {a_wait}"));
     }
-    // B 被接纳,说明从 A 走不到 B:仍 working 的 B 没有留下陈旧边。
+    match &receipt {
+        Some((_, body)) if body["reason"] == "completed" => {}
+        Some((_, body)) => problems.push(format!("A's receipt reason is not completed: {body}")),
+        None => problems.push("A's completion receipt was not committed".to_owned()),
+    }
+    // 回执先落盘,B 随后才被接纳:不能先把 A 的边拿掉再补写回执。
+    match (receipt.as_ref().map(|(seq, _)| *seq), admitted) {
+        (Some(receipt_seq), Some(admitted_seq)) if receipt_seq < admitted_seq => {}
+        (receipt_seq, admitted_seq) => problems.push(format!(
+            "A's receipt seq {receipt_seq:?} is not strictly before B's admission {admitted_seq:?}"
+        )),
+    }
     if b_wait["status"] != "running" {
         problems.push(format!(
-            "stale A→B edge rejected B: {}",
+            "settled A still rejected B: {}",
             serde_json::to_string(b_wait).unwrap_or_default()
         ));
     }
@@ -777,6 +836,154 @@ async fn stale_wait_any_edge_does_not_reject_the_sibling() {
     {
         problems.push("graph still contains a wait-cycle".to_owned());
     }
+    drop(_unblock);
+    b_after.open();
+    let completed = tokio::time::timeout(Duration::from_secs(10), run.submission.wait()).await;
+    run.server.close().await;
+    assert!(
+        problems.is_empty(),
+        "{problems:#?}\ncalls={:?}\nchildren={:?}",
+        current.calls,
+        current.children
+    );
+    assert_eq!(
+        completed.expect("submission did not finish"),
+        json!({"status": "completed", "output": "done"})
+    );
+}
+
+/// 返回条件已经成立,但完成回执的历史读无法确认:不得当成已经结束。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn satisfied_wait_that_cannot_settle_still_rejects_the_sibling() {
+    let directory = TempDir::new();
+    let parent_send = Arc::new(Latch::default());
+    let b_observe = Arc::new(Latch::default());
+    let b_after = Arc::new(Latch::default());
+    let c_release = Arc::new(Latch::default());
+    let children = children_of(
+        Arc::clone(&b_observe),
+        Arc::clone(&b_after),
+        Arc::clone(&c_release),
+    );
+    let parent = harness(
+        vec![
+            plain(create_call("b", "role=b")),
+            plain(create_call("c", "role=c")),
+            dynamic(|request| {
+                let ids = created_ids(request);
+                assert!(ids.len() >= 2, "B and C must already be created: {ids:?}");
+                create_call("a", &format!("role=a {} {}", ids[0], ids[1]))
+            }),
+            gated(Arc::clone(&parent_send), query_call()),
+            dynamic(|request| {
+                let ids = created_ids(request);
+                send_call(ids.last().expect("A was created"))
+            }),
+            plain(text_result("done")),
+        ],
+        Arc::clone(&children),
+    );
+    let freeze = Arc::new(Freeze {
+        state: Mutex::new(FreezeGate::Admit),
+        cv: Condvar::new(),
+        open: AtomicBool::new(false),
+    });
+    let block_receipt = Arc::new(AtomicBool::new(false));
+    let _unblock = Unblock(Arc::clone(&freeze));
+    let authorize = {
+        let freeze = Arc::clone(&freeze);
+        let block_receipt = Arc::clone(&block_receipt);
+        Arc::new(move |access: &Value| {
+            // 完成回执要读目标历史上的工具调用。这里无法确认时,结算必须停手。
+            if block_receipt.load(Ordering::SeqCst)
+                && access["action"] == "read"
+                && access.get("tool").is_some()
+            {
+                return Decision::Unknown;
+            }
+            freeze.decide(access)
+        }) as Authorize
+    };
+    let run = start(directory.path(), parent, authorize).await;
+    until(
+        "A admits wait-any(B, C)",
+        directory.path(),
+        &run.session_id,
+        |facts| {
+            let children = &facts.children;
+            children.iter().any(|child| child["delegationKey"] == "a")
+                && observe_on(
+                    &facts.calls,
+                    child(children, "b")["conversationId"].as_str().unwrap(),
+                )
+                .is_some_and(|call| call["status"] == "running")
+        },
+    )
+    .await;
+    publish_a(&children, &facts(directory.path(), &run.session_id));
+    parent_send.open();
+    let start = std::time::Instant::now();
+    while !freeze.is_waiting() {
+        if start.elapsed() > WAIT {
+            panic!(
+                "A never rechecked the hidden source\n{:?}",
+                facts(directory.path(), &run.session_id).calls
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    c_release.open();
+    until(
+        "C is terminal while A's observe receipt is still running",
+        directory.path(),
+        &run.session_id,
+        |facts| {
+            let b_id = child(&facts.children, "b")["conversationId"]
+                .as_str()
+                .unwrap();
+            child(&facts.children, "c")["status"] == "completed"
+                && observe_on(&facts.calls, b_id).is_some_and(|call| call["status"] == "running")
+        },
+    )
+    .await;
+    block_receipt.store(true, Ordering::SeqCst);
+    b_observe.open();
+    until(
+        "B's observe of A is rejected while A's receipt stays running",
+        directory.path(),
+        &run.session_id,
+        |facts| {
+            let a_id = child(&facts.children, "a")["conversationId"]
+                .as_str()
+                .unwrap();
+            let b_id = child(&facts.children, "b")["conversationId"]
+                .as_str()
+                .unwrap();
+            observe_on(&facts.calls, b_id).is_some_and(|call| call["status"] == "running")
+                && observe_on(&facts.calls, a_id).is_some_and(|call| call["status"] == "failed")
+        },
+    )
+    .await;
+    let current = facts(directory.path(), &run.session_id);
+    let a_id = child(&current.children, "a")["conversationId"]
+        .as_str()
+        .unwrap();
+    let b_id = child(&current.children, "b")["conversationId"]
+        .as_str()
+        .unwrap();
+    let kept = observe_on(&current.calls, b_id).expect("A's wait");
+    let blocked = observe_on(&current.calls, a_id).expect("B's wait");
+    let mut problems = Vec::new();
+    if kept["status"] != "running" {
+        problems.push(format!("unsettled A lost its edge: {kept}"));
+    }
+    if blocked["status"] != "failed" || blocked["error"]["code"] != "wait-deadlock" {
+        problems.push(format!("B was not rejected: {blocked}"));
+    }
+    if blocked["error"]["details"] != cycle_details(b_id, a_id) {
+        problems.push(format!("details changed: {}", blocked["error"]["details"]));
+    }
+    block_receipt.store(false, Ordering::SeqCst);
     drop(_unblock);
     b_after.open();
     let completed = tokio::time::timeout(Duration::from_secs(10), run.submission.wait()).await;
@@ -866,7 +1073,8 @@ async fn revocable_message_read_does_not_drop_the_cycle() {
         },
     )
     .await;
-    // 只在 B 的环检测期间把这封信读成允许。正确的构边不会去问。
+    // 只在 B 申请等待的窗口里把这封信读成允许一次。结算可以看见它,
+    // 但提交前它已经收回:没有完成回执就不能删掉 A 的边。
     mail.arm();
     b_observe.open();
     until(
