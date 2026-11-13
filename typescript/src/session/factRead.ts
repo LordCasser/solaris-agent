@@ -21,8 +21,6 @@ const count = (value: unknown): value is number => typeof value === 'number' && 
 
 /** Verified message lists kept per journal. Eviction only recomputes. */
 export const HISTORY_LOCATION_CAPACITY = 256;
-/** Grouped message ids kept per journal. One map is scanned once; values are read from that map when consumed. */
-export const HISTORY_INDEX_CAPACITY = 8;
 /** Target prefixes kept per journal. Eviction only recomputes; one authorize still shares. */
 export const ASK_SNAPSHOT_CAPACITY = 8;
 
@@ -64,7 +62,6 @@ class Lru<K, V> {
 
 const mapTokens = new WeakMap<object, number>();
 let nextMapToken = 1;
-const messageIndexes = new WeakMap<SessionJournal, Lru<string, MessageGroups>>();
 const messageLocations = new WeakMap<SessionJournal, Lru<string, LocatedConversation>>();
 const askSnapshots = new WeakMap<SessionJournal, Lru<string, Map<string, unknown>>>();
 const locationWork = new WeakMap<SessionJournal, HistoryLocationWork>();
@@ -113,10 +110,13 @@ function bucket<K, V>(store: WeakMap<SessionJournal, Lru<K, V>>, journal: Sessio
   return lru;
 }
 
-/** Identity of one captured map.
+/** Identity of one captured map for the location cache.
 
     The live journal map is rewritten in place, including by rewind, so it is
-    not a fixed selection and is never cached. Captured snapshots are not. */
+    not a fixed selection and is never cached. A captured map is named by
+    object identity plus its size. That is not a fingerprint of the entries:
+    a same-size edit keeps the name, and a location hit assumes the captured
+    map is unchanged. Grouping does not keep this name after the read. */
 function mapKey(journal: SessionJournal, map: ReadonlyMap<string, unknown>): string | undefined {
   if (map === journal.records) return undefined;
   let token = mapTokens.get(map);
@@ -167,33 +167,22 @@ function groupMessages(journal: SessionJournal, records: ReadonlyMap<string, unk
   return grouped;
 }
 
-/** Group one captured map without publishing it.
+/** Group one captured map for this read only.
 
-    The result is conversation → message ids, not the values seen while
-    scanning. A later read resolves each id in the map as it is now, so a
-    same-size replacement is visible and a value that has become corrupt is
-    rejected. The caller stages the result and publishes it only after the
-    selection is accepted. A failed read therefore leaves no index entry, and
-    a later repair of a map that was never published is scanned again. Two
-    lookups of one map in the same read share the staged grouping, so that
-    map is still scanned once. The live journal map has no key and is never
-    staged. */
+    The id list stays on the caller's staged map and is dropped when that
+    read returns, so a later call cannot reuse ids after the map's keys
+    change. Two lookups of one map in the same read share the staged
+    grouping, and that map is still scanned once. Values are read from the
+    map when a group is consumed. The live journal map has no key and is
+    never staged. */
 function groupsOf(journal: SessionJournal, records: ReadonlyMap<string, unknown>, staged: Map<string, MessageGroups>): MessageGroups {
   const key = mapKey(journal, records);
   if (key === undefined) return groupMessages(journal, records);
-  const hit = messageIndexes.get(journal)?.get(key);
-  if (hit !== undefined) return hit;
   const pending = staged.get(key);
   if (pending !== undefined) return pending;
   const grouped = groupMessages(journal, records);
   staged.set(key, grouped);
   return grouped;
-}
-
-function publishGroups(journal: SessionJournal, staged: Map<string, MessageGroups>): void {
-  if (staged.size === 0) return;
-  const lru = bucket(messageIndexes, journal, HISTORY_INDEX_CAPACITY);
-  for (const [key, grouped] of staged) lru.set(key, grouped);
 }
 
 function materialize(records: ReadonlyMap<string, unknown>, ids: readonly string[], cid: string): ConversationMessage[] {
@@ -235,11 +224,12 @@ function pairIndex(messages: readonly ConversationMessage[]): Map<string, Locate
 
 /** One conversation inside one physical capture and one history selection.
 
-    The scan of each map is shared by every conversation on that map. The
-    verified list is shared by every producer of this conversation. Grants are
-    not stored. A corrupt selection is not stored, and neither is the grouping
-    of the maps this read grouped, so the next read tries again. */
-function locateConversation(journal: SessionJournal, physical: ReadonlyMap<string, unknown>, snapshot: HistorySnapshot, cid: string): LocatedConversation {
+    `staged` is the grouping for this whole read, shared by every conversation
+    located before the read returns. Each captured map is therefore scanned
+    once. The grouping is not retained after that. The verified list is shared
+    by every producer of this conversation. Grants are not stored. A corrupt
+    selection is not stored, so the next read tries again. */
+function locateConversation(journal: SessionJournal, physical: ReadonlyMap<string, unknown>, snapshot: HistorySnapshot, cid: string, staged: Map<string, MessageGroups>): LocatedConversation {
   const physicalKey = mapKey(journal, physical);
   const snapshotKey = mapKey(journal, snapshot.records);
   const key = physicalKey === undefined || snapshotKey === undefined
@@ -251,7 +241,6 @@ function locateConversation(journal: SessionJournal, physical: ReadonlyMap<strin
     tally(journal).hits += 1;
     return hit;
   }
-  const staged = new Map<string, MessageGroups>();
   const physicalMessages = materialize(physical, groupsOf(journal, physical, staged).get(cid) ?? [], cid);
   if (physicalMessages.length === 0 || physicalMessages.some((message, at) => message.index !== at)) throw corrupt();
   const selected: ConversationMessage[] = [];
@@ -265,7 +254,6 @@ function locateConversation(journal: SessionJournal, physical: ReadonlyMap<strin
   selected.sort((left, right) => left.index - right.index);
   if (selected[0]?.index !== 0) throw corrupt();
   const located = { messages: selected, pairs: pairIndex(selected) };
-  publishGroups(journal, staged);
   if (key !== undefined && lru !== undefined) lru.set(key, located);
   tally(journal).misses += 1;
   return located;
@@ -282,18 +270,17 @@ export function takeHistoryLocationWork(journal: SessionJournal): HistoryLocatio
   return snapshot;
 }
 
-/** Retained location and index entries. Eviction lowers these. Not a package API. */
+/** Retained locations. Grouping is not kept after a read, so `indexes` stays 0. Not a package API. */
 export function historyLocationRetained(journal: SessionJournal): { locations: number; indexes: number } {
   return {
     locations: messageLocations.get(journal)?.size ?? 0,
-    indexes: messageIndexes.get(journal)?.size ?? 0,
+    indexes: 0,
   };
 }
 
 /** Drop retained locations for one journal. The next read recomputes them. */
 export function clearHistoryLocations(journal: SessionJournal): void {
   messageLocations.delete(journal);
-  messageIndexes.delete(journal);
 }
 
 /** Copy and clear the ask-snapshot counters. An idle journal reports zeros. */
@@ -333,6 +320,8 @@ export class FactRead {
   private readonly decoded = new Map<string, unknown>();
   /** Target maps this authorize already built. Released when the batch ends. */
   private askHold: Map<string, Map<string, unknown>> | null = null;
+  /** Message id groups for the read in progress. Dropped when that read returns. */
+  private grouping: Map<string, MessageGroups> | null = null;
   constructor(private readonly session: Session, private readonly physical: ReadonlyMap<string, unknown>) {}
 
   checkOpenOwner(): void {
@@ -344,13 +333,30 @@ export class FactRead {
   }
 
   authorize(producers: readonly FactProducer[]): void {
-    const opened = this.askHold === null;
-    if (opened) this.askHold = new Map();
+    this.withGrouping(() => {
+      const opened = this.askHold === null;
+      if (opened) this.askHold = new Map();
+      try {
+        const done = new Set<string>();
+        for (const producer of producers) this.visit(producer, new Set(), done);
+      } finally {
+        if (opened) this.askHold = null;
+      }
+    });
+  }
+
+  /** Share message grouping for this read only.
+
+      A nested history read joins the grouping authorize already opened.
+      The map is dropped when the outermost read returns, so a later call
+      cannot reuse an id list. */
+  private withGrouping<T>(body: () => T): T {
+    if (this.grouping !== null) return body();
+    this.grouping = new Map();
     try {
-      const done = new Set<string>();
-      for (const producer of producers) this.visit(producer, new Set(), done);
+      return body();
     } finally {
-      if (opened) this.askHold = null;
+      this.grouping = null;
     }
   }
 
@@ -510,11 +516,13 @@ export class FactRead {
       that copy; they must not treat it as a private mutable buffer of record
       objects, which still alias the captured maps. */
   historyMessages(snapshot: HistorySnapshot, cid: string): ConversationMessage[] {
-    return [...this.locate(snapshot, cid).messages];
+    return this.withGrouping(() => [...this.locate(snapshot, cid).messages]);
   }
 
   private locate(snapshot: HistorySnapshot, cid: string): LocatedConversation {
-    return locateConversation(this.session.journal, this.physical, snapshot, cid);
+    const staged = this.grouping;
+    if (staged === null) throw new Error('message grouping is only available during a read');
+    return locateConversation(this.session.journal, this.physical, snapshot, cid, staged);
   }
 
   /** Check dependency declarations/receipts without requiring a succeeded pairing.

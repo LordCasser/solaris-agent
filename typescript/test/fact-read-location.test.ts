@@ -14,7 +14,7 @@ import type { CallRecord } from '../src/core/tool/records.js';
 import type { HistorySnapshot } from '../src/session/history.js';
 import { FactRead } from '../src/session/factRead.js';
 import type { FactProducer } from '../src/session/factRead.js';
-import { HISTORY_INDEX_CAPACITY, HISTORY_LOCATION_CAPACITY, clearHistoryLocations, historyLocationRetained, takeHistoryLocationWork } from '../src/session/factRead.js';
+import { HISTORY_LOCATION_CAPACITY, clearHistoryLocations, historyLocationRetained, takeHistoryLocationWork } from '../src/session/factRead.js';
 import type { Authorize, Session } from '../src/session/session.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 import { FakeProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
@@ -131,7 +131,7 @@ test('one page scans each map once however many producers read it', t => {
     assert.equal(tier.hits, conversations * tier.perConversation * 2 - conversations);
     assert.equal(tier.hosts, conversations * tier.perConversation * 2);
     assert.equal(tier.retained.locations, conversations);
-    assert.equal(tier.retained.indexes, 2);
+    assert.equal(tier.retained.indexes, 0);
   }
   assert.equal(tiers[0].entries, tiers[1].entries);
   assert.equal(tiers[1].entries, tiers[2].entries);
@@ -269,7 +269,7 @@ test('clearing the cache recomputes the same bytes, and a hit matches that resul
   assert.equal(recomputed.bytes, cold.bytes);
 });
 
-test('evicting either cache only recomputes; a different boundary stays distinct', t => {
+test('evicting the location cache only recomputes; a different boundary stays distinct', t => {
   const { session } = workspace(t);
   const saved = session.journal.records.get('session');
   const physical = new Map<string, unknown>([['session', saved]]);
@@ -289,7 +289,7 @@ test('evicting either cache only recomputes; a different boundary stays distinct
     assert.equal(material.historyMessages(snapshots[index], `c${index}`)[0].content, expected[index]);
   }
   assert.equal(historyLocationRetained(session.journal).locations, HISTORY_LOCATION_CAPACITY);
-  assert.equal(historyLocationRetained(session.journal).indexes, HISTORY_INDEX_CAPACITY);
+  assert.equal(historyLocationRetained(session.journal).indexes, 0);
   for (let index = 0; index < total; index += 1) {
     assert.equal(material.historyMessages(snapshots[index], `c${index}`)[0].content, expected[index]);
   }
@@ -449,7 +449,7 @@ test('a map that stays corrupt is rejected on every read', t => {
   assert.deepEqual(historyLocationRetained(session.journal), { locations: 0, indexes: 0 });
 });
 
-test('a second conversation reuses the grouping and does not scan the map again', t => {
+test('a later read of another conversation scans again instead of reusing an id list', t => {
   const { session } = workspace(t);
   const records = new Map<string, unknown>([
     ['message:0', message(0, 'user', 'main-body')],
@@ -464,17 +464,77 @@ test('a second conversation reuses the grouping and does not scan the map again'
   const cold = takeHistoryLocationWork(session.journal);
   assert.equal(cold.entries, records.size);
   assert.equal(cold.misses, 1);
-  assert.equal(historyLocationRetained(session.journal).indexes, 1);
+  assert.equal(historyLocationRetained(session.journal).indexes, 0);
   assert.deepEqual(material.historyMessages(snapshot, 'other').map(item => item.content), ['other-body']);
-  const reuse = takeHistoryLocationWork(session.journal);
-  assert.equal(reuse.entries, 0);
-  assert.equal(reuse.misses, 1);
-  assert.equal(reuse.hits, 0);
-  assert.equal(historyLocationRetained(session.journal).indexes, 1);
+  const again = takeHistoryLocationWork(session.journal);
+  assert.equal(again.entries, records.size);
+  assert.equal(again.misses, 1);
+  assert.equal(again.hits, 0);
+  assert.equal(historyLocationRetained(session.journal).indexes, 0);
   assert.equal(historyLocationRetained(session.journal).locations, 2);
 });
 
-/** Read main first so the shared map's grouping is published, including the other conversation. */
+test('a same-size key swap after an earlier read is not a missing message', t => {
+  const { session } = workspace(t);
+  const records = new Map<string, unknown>([
+    ['message:0', message(0, 'user', 'main-body')],
+    ['message:other:0', message(0, 'user', 'keep')],
+    ['pad:0', { n: 1 }],
+  ]);
+  const material = new FactRead(session, records);
+  const snapshot = selection(records);
+  clearHistoryLocations(session.journal);
+  takeHistoryLocationWork(session.journal);
+  assert.deepEqual(material.historyMessages(snapshot, 'main').map(item => item.content), ['main-body']);
+  takeHistoryLocationWork(session.journal);
+  records.delete('pad:0');
+  records.set('message:other:1', message(1, 'user', 'newcomer'));
+  assert.equal(records.size, 3);
+  const read = material.historyMessages(snapshot, 'other');
+  assert.deepEqual(read.map(item => item.content), ['keep', 'newcomer']);
+  const scanned = takeHistoryLocationWork(session.journal);
+  assert.equal(scanned.entries, records.size);
+  assert.equal(scanned.hits, 0);
+});
+
+test('one authorize scans each captured map once across conversations', t => {
+  const { session } = workspace(t);
+  const saved = session.journal.records.get('session') as Record<string, unknown>;
+  const sessionRecord = { ...saved, toolSources: { echo: ['docs'] } };
+  const physical = new Map<string, unknown>([['session', sessionRecord]]);
+  const producers: FactProducer[] = [];
+  for (const cid of ['a', 'b']) {
+    const turnId = `turn-${cid}`;
+    const requestId = `req-${cid}`;
+    physical.set(`message:${cid}:0`, message(0, 'system', 'prefix', { turnId, requestId }));
+    physical.set(`message:${cid}:1`, message(1, 'assistant', '', {
+      turnId, requestId, toolCalls: [{ callRef: cid, id: cid, name: 'echo', arguments: '{}' }],
+    }));
+    physical.set(`message:${cid}:2`, message(2, 'tool', 'x', {
+      turnId, requestId, callRef: cid, name: 'echo', isError: false,
+    }));
+    producers.push({
+      snapshot: selection(new Map()),
+      conversationId: cid,
+      call: { callRef: cid, name: 'echo', rawArguments: '{}', prepared: { n: 1 }, status: 'succeeded', turnId, requestId: requestId },
+    });
+  }
+  const records = cloneMap(physical);
+  const snapshot = selection(records);
+  for (const producer of producers) producer.snapshot = snapshot;
+  const material = new FactRead(session, physical);
+  clearHistoryLocations(session.journal);
+  takeHistoryLocationWork(session.journal);
+  material.authorize(producers);
+  material.authorize(producers);
+  const work = takeHistoryLocationWork(session.journal);
+  assert.equal(work.entries, physical.size + records.size);
+  assert.equal(work.misses, producers.length);
+  assert.equal(work.hits, producers.length);
+  assert.equal(historyLocationRetained(session.journal).indexes, 0);
+});
+
+/** Read main first. The other conversation is not located yet. */
 function publishedGrouping(t: TestContext, other: unknown) {
   const { session } = workspace(t);
   const records = new Map<string, unknown>([
@@ -489,7 +549,7 @@ function publishedGrouping(t: TestContext, other: unknown) {
   assert.deepEqual(material.historyMessages(snapshot, 'main').map(item => item.content), ['main-body']);
   const cold = takeHistoryLocationWork(session.journal);
   assert.equal(cold.entries, records.size);
-  assert.equal(historyLocationRetained(session.journal).indexes, 1);
+  assert.equal(historyLocationRetained(session.journal).indexes, 0);
   return { session, records, material, snapshot };
 }
 
@@ -501,22 +561,22 @@ const corruptError = (value: unknown) => {
   return true;
 };
 
-test('repairing another conversation after the grouping is published reads the current value', t => {
+test('repairing another conversation after a different one was read still reads the current value', t => {
   const { session, records, material, snapshot } = publishedGrouping(t, { broken: true });
   records.set('message:other:0', message(0, 'user', 'repaired'));
   assert.equal(records.size, 3);
   assert.deepEqual(material.historyMessages(snapshot, 'other').map(item => item.content), ['repaired']);
-  assert.equal(takeHistoryLocationWork(session.journal).entries, 0);
+  assert.equal(takeHistoryLocationWork(session.journal).entries, records.size);
 });
 
-test('a value that becomes corrupt after the grouping is published is still rejected', t => {
+test('a value that becomes corrupt before that conversation is located is still rejected', t => {
   const { session, records, material, snapshot } = publishedGrouping(t, message(0, 'user', 'other-body'));
   records.set('message:other:0', { broken: true });
   assert.equal(records.size, 3);
   assert.throws(() => material.historyMessages(snapshot, 'other'), corruptError);
   const reuse = takeHistoryLocationWork(session.journal);
-  assert.equal(reuse.entries, 0);
-  assert.equal(historyLocationRetained(session.journal).indexes, 1);
+  assert.equal(reuse.entries, records.size);
+  assert.equal(historyLocationRetained(session.journal).indexes, 0);
   assert.equal(historyLocationRetained(session.journal).locations, 1);
 });
 
@@ -529,5 +589,5 @@ test('a same-size replacement is read from the current map, not the object captu
   assert.equal(read.length, 1);
   assert.equal(read[0].content, 'after');
   assert.equal(read[0], replacement);
-  assert.equal(takeHistoryLocationWork(session.journal).entries, 0);
+  assert.equal(takeHistoryLocationWork(session.journal).entries, records.size);
 });
