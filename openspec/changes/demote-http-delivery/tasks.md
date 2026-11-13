@@ -454,3 +454,17 @@ grok 给出公开证据:vLLM PR 25054 的具名 `tool_choice` 流式响应最后
 三语一致:**提交被拒/授权不明/停止/期限/找不到所属输入时,被结算的等待保持 `running`,边继续留着**——不靠"省略边"蒙混(③ 用例锁死)。`wait-deadlock` 的 code / status / details 形状未变。
 
 **门禁**:Python **1600** / TypeScript **2451** / Rust 默认 **120 目标 1399** / mcp **1411**,全 0 failed。
+
+### Q1 归一化的下游影响(自查)
+
+`stop` 字段被改成 `"tools"` 后,三语所有读它的位置:
+
+| 位置 | 判断 | 归一化后是否仍正确 |
+| --- | --- | --- |
+| `surface/response.py:24` | `stop not in ("stop","tools","length")` → 无效 | 是(`tools` 在允许集内) |
+| `execution/generation.py:60` | `stop == "length"` → `truncated-output` | 是 |
+| `execution/generation.py:62` | `stop != "stop" or toolCalls` → `unexpected-tool-call` | 是(**无工具 channel** 收到归一化的 `tools` 应拒绝);`stop != "stop"` 这一半在归一化后恒与「有 `toolCalls`」同真,分支未失效 |
+| TS `turn.ts:68`/`request.ts:21`/`message.ts:642`/`generation.ts:21` | 同上的 `stop !== 'stop' \|\| toolCalls` | 同上 |
+| `model/attempt.py:291` | 直接记录 `stop` | 是(记录归一化后的值,与 wire 意图一致) |
+
+结论:**没有下游因归一化而改变行为**;`unexpected-tool-call` 这条防护对无工具 channel 仍然必要且有效。
