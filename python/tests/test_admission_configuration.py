@@ -361,3 +361,27 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
             session.configuration()["values"]["conversations"]["main"]["model"],
             "prov/other")
         self.assertEqual(self.protocol.calls, 0)
+
+    async def test_undeclared_configuration_writes_no_selection(self):
+        channel = define_interactive_channel(
+            name="chat", version="1", model="prov/text",
+            instructions="Chat briefly.",
+            sampling={"maxOutputTokens": 128})
+        self.protocol = FakeProtocol(text="ok")
+        self.server = create_agent_server(
+            data_dir=self.data_dir, channels=[channel],
+            providers=[_rich_provider()], protocol=self.protocol,
+            authorize=self.authorize, resolve_credential=lambda _principal, _ref: "secret")
+        session = self.create()
+        self.assertEqual(session.configuration()["values"], {})
+        submission = await session.submit(request_id="plain", content="question")
+        self.assertEqual(await submission.wait(),
+                         {"status": "completed", "output": "ok"})
+        record = session._journal.records["input:plain"]
+        self.assertNotIn("selection", record)
+        self.assertEqual(record["content"], "question")
+        self.assertEqual(record["requestId"], "plain")
+        self.assertEqual(record["status"], "accepted")
+        self.assertNotIn(
+            '"selection"', self.path(session).read_text(encoding="utf-8"))
+        self.assertEqual(self._payload()["model"], "text")

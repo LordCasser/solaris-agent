@@ -10,7 +10,7 @@ P0 第三批回归测试(见 `test_p0c.py`,8 项,Rust F5-F7 review 证实的 Pyt
 
 P1 第二批回归测试(见 `test_p1b.py`,18 项,对应 F5/F6 review 九项):①read_artifact 原 reader 操作与原 producer 资源分别授权(未知授权 → 该调用 not-executed + 整 turn blocked,不误译为 failed);②证据读取的 access 带产生该证据工具的 sources,workflow `tool_facts`/`read_tool_value` 带 tool+sources 并绑定本 submission 归属(别处的 callRef → invalid-workflow-call 且不发起授权);③多字节内容下逐 offset/limit 读取始终前进(装不下一个完整字符即 invalid-arguments,不返回空成功分页);④`ctx.save`/`ctx.finish` 在撤权、期限已到与已保存停止决定之后都不推进检查点、不完成输入;⑤直接 request 的成功 attempt 与稳定 key 缓存同批(journal 同批断言),恢复后零模型调用;⑥内联证据被 `to_model` 放大时截断标记给出可读 artifactRef,内容是原值;⑦end 终态保存结构化候选为 evidence,interactive 的 end 参数经 `read_output` 校验、无声明时需 JSON 对象;⑧call 记录 `error` 带 message 且与回执文本一致;⑨workflow `limits.maxModelCalls`/`maxToolCalls` 使纠正循环与工具循环有界(输入 failed/model-limit|tool-limit),声明校验拒绝未知键与非正整数。每项守卫经变异验证(还原实现必红)。
 
-配置接纳(D3,见 `test_admission_configuration.py`,6 项):新输入按当时 `selection` 派发模型、额度、工具和预设前缀;同一输入的后续轮不改选;冷重开不把已接纳输入改写成后来的显式层;rewind 后新分支继承截点默认层,旧输入的 `selection` 不变;`{}` 与 rebind 只作用于其后的输入;接纳批写失败时选择与 turn 都不落盘。
+配置接纳(D3,见 `test_admission_configuration.py`,7 项):新输入按当时 `selection` 派发模型、额度、工具和预设前缀;同一输入的后续轮不改选;冷重开不把已接纳输入改写成后来的显式层;rewind 后新分支继承截点默认层,旧输入的 `selection` 不变;`{}` 与 rebind 只作用于其后的输入;接纳批写失败时选择与 turn 都不落盘;未声明 configuration 的 channel 接纳记录不写 `selection`。
 
 配置工具交集(见 `test_configuration_tool_intersection.py`,12 项):公开 `tools` 选项按装配后的有效用户工具面重建——省略 `tools` 的 target 与 workflow/loop 配置也能开放选项,显式名单按 channel 上限收窄,显式 `[]` 为空,面外名字 PUT 仍 `invalid-configuration`,输入按所选冻结对子 conversation 生效;generation 仍无工具选择器;重建不改原 channel 声明与 availableHash。MCP 刷新按刷新后的面重建,只影响其后新建 session(旧 session 保持快照),失败保持已提交的面。
 
@@ -34,7 +34,7 @@ ask 登记后、派发前失败(见 `test_ask_deadline_attempt.py`):pending atte
 
 - `test_stream_error_frame.py`:15 项(38 子例),SSE 流内 `error` 帧的结构化分类与 token-only 诊断。`api_error` 落 `model-error`/不可重试但保留 `details.upstream.type`;语义词按流内词表归类(context/auth/429/≥5xx,先 code 后 type,顺序同 `_response_error`)且不带 `details`;数值 `error.code` 回退状态表;未知 token 与非法 token(空格/斜杠/超 64 字符/空串/换行/尾随空格)仍是 `model-error`,后者不写 `details`(不写 `{"upstream":{}}`);`{}` 与非对象不带 `upstream`;`message` 一律不进入诊断——重复请求体的散文、恰好可截断的长文本与含孤立代理项的转义都只留 token,`message` 的自然语言也不改变分类;同帧 `error`+`choices` 整帧失败且已交出的 usage 留在失败 attempt 上,失败 attempt 记录带 `code` 与同形的 `details.upstream`(仅 type)、该帧 delta 不入正文与 blocks;非 SSE 未知 token 仍 `invalid-request`(回归锁)。
 
-- `test_admission_configuration.py`:6 项,D3 接纳边界固定选择。新输入派发其选择,旧输入的后续轮与冷重开不跟随后来的 configure,rewind 继承截点显式层,清空和 rebind 只影响新输入,写入失败零部分落盘。
+- `test_admission_configuration.py`:7 项,D3 接纳边界固定选择。新输入派发其选择,旧输入的后续轮与冷重开不跟随后来的 configure,rewind 继承截点显式层,清空和 rebind 只影响新输入,写入失败零部分落盘;channel 不声明 configuration 时接纳记录与日志都不写 `selection`,仍按 channel 绑定派发。
 
 - `test_mcp_tools.py`:23 项(close-contract-gaps A)——MCP 双路注册与重连刷新:mcp 2.3.0 官方内存 transport(`create_client_server_memory_streams`)+ 真实低层 `Server` runner 与真实 `ClientSession`,仅替换 `core/tool/mcp._stdio_transport` seam;装配前 `await source.connect()`,同步 `create_agent_server` 消费已列工具。覆盖转换规则(name 前缀/schema 0.1.0 子集拒绝超集并报字段/sources=`mcp:<命令>:<工具>`/replay=unsafe)、保留名与冲突拒绝、未连接源 invalid-channel 且零 session、连接失败 invalid-channel 且不留半连接(公开 details 只含声明 name_prefix 与阶段 token:启动命令/参数/env 值即使出现在命令或异常原文里也不进 details,原文只在 `__cause__`;握手与列举失败各报自己的 token)、未装依赖时 connect 报 unsupported-capability 而本地装配不受影响;完整执行事实路径(prepared 授权/撤权 not-executed/证据与回执/MCP error→tool-failed/非 text→invalid-tool-result/本地工具并行全绿);refresh(源移除→面移除+tool-not-allowed、重加→面恢复、schema 变化跟随、断连失败旧面保持、未刷新调用按执行如实失败、未装依赖刷新失败旧面保持、未知源拒绝);已冻结请求沿轮首捕获面执行、刷新不静默改参、下一轮用新面。
 
@@ -200,6 +200,7 @@ ask 登记后、派发前失败(见 `test_ask_deadline_attempt.py`):pending atte
 - `test_session_tool_facts.py`:公开事实读取使用固定 scope 与分页,并按当前原材料闭包复核。
 - `test_session_watch_messages.py`:真实 input watch 的消息交付保持顺序、原前缀与整组预算;工具声明、回执与回答使用公开 blocks,旧分支组固定,child 消息不进父输入,每条交付前复核前缀材料。
 - `test_skills.py`:D4 skills 只在新会话扫描声明目录一次,公开配置只留 id,正文是私有快照;open、recover 与 rebind 不再读目录,journal 不存正文。选中 skill 作为来源在发送时注入,未选中不要求 read。
+- `test_knowledge_prefix_sources.py`:2 项,knowledge 0/1/3 条不改变历史前缀长度,技能正文只出现在协议副本末尾,后一次选择不改写已冻结请求;已完成回答在当前选择换成别的技能并拒绝 `read` 后,`response` 仍按冻结的旧 `skill:<id>` 返回 `forbidden`。
 - `test_tool_context.py`:工具执行上下文的 configuration、generation 与 parent 读自实际拥有该调用的 conversation 记录,不进入授权 access。interactive 根没有 configuration 与 parent,workflow 调查报告其 configuration,委派 child 报告 parent 与 generation。
 
 **共同合同**:[根 openspec](../../openspec/)
