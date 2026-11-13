@@ -498,9 +498,9 @@ function returning(value: unknown): ToolDefinition {
 }
 
 /** The latest call record and the raw journal text of one finished submit. */
-async function submitted(t: TestContext, tool: ToolDefinition, valueName = 'echo'): Promise<{ record: Record<string, unknown>; text: string; artifacts: string }> {
+async function submitted(t: TestContext, tool: ToolDefinition, valueName = 'echo', rawArguments = '{}'): Promise<{ record: Record<string, unknown>; text: string; artifacts: string }> {
   const protocol = new ScriptedProtocol([
-    { toolCalls: [call({ id: 'c1', name: valueName, arguments: '{}' })] },
+    { toolCalls: [call({ id: 'c1', name: valueName, arguments: rawArguments })] },
     { text: 'continued' },
   ]);
   const { dataDir, session } = start(t, protocol, { tools: [tool] });
@@ -526,6 +526,109 @@ test('a non-finite tool result fails as invalid-tool-result and is not stored as
   assert.equal((large.record.error as { code: string }).code, 'invalid-tool-result');
   assert.equal(large.text.includes('"n":null'), false);
   assert.equal(existsSync(large.artifacts), false);
+});
+
+/** One tool whose `parse` replaces the model object and whose execute echoes it. */
+function parsedEcho(parse: () => unknown, ran: { count: number }): ToolDefinition {
+  return defineTool({
+    name: 'echo',
+    description: 'Return the prepared arguments.',
+    parameters: { type: 'object' },
+    parse: () => parse(),
+    execute: args => {
+      ran.count += 1;
+      return { saw: args };
+    },
+  });
+}
+
+test('an unconstrained parse result with non-finite numbers is not stored as null', async t => {
+  const ran = { count: 0 };
+  const { record, text } = await submitted(t, parsedEcho(() => ({ n: Number.NaN, extra: Number.POSITIVE_INFINITY }), ran));
+  assert.deepEqual({ status: record.status, evidence: record.evidence, journalNull: text.includes('"n":null'), ran: ran.count }, {
+    status: 'failed',
+    evidence: undefined,
+    journalNull: false,
+    ran: 0,
+  });
+  assert.equal(text.includes('"extra":null'), false);
+  assert.deepEqual(record.error, {
+    code: 'invalid-arguments',
+    message: 'arguments: schema',
+    details: { constraint: 'arguments', field: '$', expected: 'schema' },
+  });
+});
+
+test('a boxed non-finite parse result is rejected the same way', async t => {
+  const ran = { count: 0 };
+  const { record, text } = await submitted(t, parsedEcho(() => ({ n: new Number(Number.NaN) }), ran));
+  assert.equal(record.status, 'failed');
+  assert.equal('evidence' in record, false);
+  assert.equal(text.includes('"n":null'), false);
+  assert.equal(ran.count, 0);
+  assert.deepEqual(record.error, {
+    code: 'invalid-arguments',
+    message: 'arguments: schema',
+    details: { constraint: 'arguments', field: '$', expected: 'schema' },
+  });
+});
+
+test('a persistable parse result still succeeds, including nested null, zero and emoji keys', async t => {
+  const ran = { count: 0 };
+  const { record } = await submitted(t, parsedEcho(() => ({
+    nested: { a: [1, null, false] },
+    nil: null,
+    negZero: -0,
+    n: 1.5,
+    big: Number.MAX_SAFE_INTEGER,
+    '😀': 'ok',
+  }), ran));
+  assert.equal(ran.count, 1);
+  assert.equal(record.status, 'succeeded');
+  assert.deepEqual(record.evidence, {
+    value: {
+      saw: {
+        nested: { a: [1, null, false] },
+        nil: null,
+        negZero: 0,
+        n: 1.5,
+        big: Number.MAX_SAFE_INTEGER,
+        '😀': 'ok',
+      },
+    },
+  });
+});
+
+test('an explicit number or integer schema still rejects a non-finite parse result as that field', async t => {
+  const numberTool = defineTool({
+    name: 'echo',
+    description: 'Accept one number.',
+    parameters: { type: 'object', properties: { n: { type: 'number' } }, required: ['n'] },
+    parse: () => ({ n: Number.NaN }),
+    execute: () => ({ ok: true }),
+  });
+  const numberCall = await submitted(t, numberTool, 'echo', '{"n":1}');
+  assert.equal(numberCall.record.status, 'failed');
+  assert.equal('evidence' in numberCall.record, false);
+  assert.deepEqual(numberCall.record.error, {
+    code: 'invalid-arguments',
+    message: 'arguments.n: expected number',
+    details: { constraint: 'arguments', field: '$.n', expected: 'number' },
+  });
+  const integerTool = defineTool({
+    name: 'echo',
+    description: 'Accept one integer.',
+    parameters: { type: 'object', properties: { n: { type: 'integer' } }, required: ['n'] },
+    parse: () => ({ n: Number.NaN }),
+    execute: () => ({ ok: true }),
+  });
+  const integerCall = await submitted(t, integerTool, 'echo', '{"n":1}');
+  assert.equal(integerCall.record.status, 'failed');
+  assert.deepEqual(integerCall.record.error, {
+    code: 'invalid-arguments',
+    message: 'arguments.n: expected integer',
+    details: { constraint: 'arguments', field: '$.n', expected: 'integer' },
+  });
 });
 
 test('nested non-finite numbers and infinities fail the same way', async t => {

@@ -1,8 +1,9 @@
 /** Tool arguments: the validated snapshot and its single persisted copy.
 
     Per call the chain is fixed: parse+schema first, then the declared `parse`
-    conversion, then the same schema over its result — execution only ever sees
-    a schema-conforming, independent snapshot, and the snapshot is what the
+    conversion, then the same schema over its result. A result that cannot be
+    persisted fails before it is cloned, so execution only ever sees a
+    schema-conforming, independent snapshot. That snapshot is what the
     authorization decision and the dispatch both receive.
 
     Oversized arguments (serialized >64KB) never enter a journal batch more
@@ -12,7 +13,7 @@
     same artifact mechanism tool evidence uses and `read_artifact` reads back. */
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
-import { clone, isJsonObject } from '../../util/json.js';
+import { canPersist, clone, isJsonObject } from '../../util/json.js';
 import { artifactBytes, digestOf, refFor, serialize, writeArtifact } from './evidence.js';
 import type { Schema } from './schema.js';
 import { argumentViolation } from './schema.js';
@@ -61,6 +62,9 @@ export function prepare(definition: ToolDefinition, rawArguments: string): unkno
   }
   const after = argumentViolation(definition.parameters as Schema, prepared, 'arguments', '$');
   if (after !== null) throw new ArgumentError(after.message, after.field, after.expected);
+  // Schema does not see an unconstrained field. clone would spell NaN as null;
+  // Python's prepare fails this same snapshot as invalid-arguments / schema.
+  if (!canPersist(prepared)) throw new ArgumentError('arguments: schema', '$', 'schema');
   return clone(prepared);
 }
 
