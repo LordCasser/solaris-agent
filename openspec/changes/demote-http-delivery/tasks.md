@@ -593,3 +593,21 @@ Rust 的 `resume`(`observe.rs:155`)与 `prepared_of`(`:507`)也已接 `restore_a
 所以 TS 的 `prepared` 不可能被引用化,它的 `suspendedCall`(`state.ts:385`)与 `observe.ts:35` 因此不会读到标记。TS 已有的 `ownerPrepared`(`batch.ts:842-855`)只服务 `read_artifact` 的当前 read 检查,不覆盖 delegation——但那条路不需要它。
 
 **`tool_events` 的 `argsDigest` 是刻意不还原**:三语 README 均写明「原 canonical `argumentsRef`/`bytes` 标记串未保存独立 raw 摘要时返回 null,不用 artifact 地址或标记文本冒充原摘要」。活动事件不应因读不到 artifact 而失败,也不该伪造摘要——这不是遗漏。
+
+## 相邻事故(2026-11-13,另一 session 报告,不在本 change 范围)
+
+宏观金融参考应用(`examples/macro-observatory`,部署在 ori5)的 loop 频道**运行 8.5 小时后被 SDK 的输入投影路径以纯 CPU 同步计算占死事件循环**,单次 `listInputs` ≥ **47 分钟**。
+
+根因三层,全部在 SDK:
+
+| 层 | 位置 | 问题 |
+| --- | --- | --- |
+| 1 | `typescript/src/storage/journal.ts` | `snapshot()`/`versions()` 每次从 `seq=1` **全量 JSON.parse**,无解析缓存、无 id 索引 |
+| 2 | `typescript/src/session/inputs.ts` | `capture()` 的 loop 分支对每个 input **遍历全部 N 个兄弟**逐一 `versions()` |
+| 3 | `typescript/src/session/inputList.ts` | 游标按**全历史位置**分页,最老 inputs 每页重投影 |
+
+对照 `docs/design/runtime/16-timeline-branches.md`:16.1 规划的增量读取索引(`historyRef` + 分块序列索引)在 TS **未落地**;合同 `timeline-branches@0.1.0` 把它写成 **MAY**,TS 用全量重放满足等价语义。Python 已有 `_versions` id 索引、Rust 有解析缓存,但**三语共有「投影 1 个 input = 全状态物化 × N 兄弟」的乘性结构**。
+
+另一 session 计划在 TS 语言目录内派发修复(批次解析缓存 + id→versions 索引 + `snapshot` 按 `untilSeq` 记忆化 + `capture` 兄弟扫描改索引查找),验收标准是「单页 `listInputs` 成本与 journal 批次数/input 数解耦」,用 22MB 真实 journal 作回归样本。**与本 change 的文件无交集**(本 change 未触碰 `storage/`、`session/inputs.ts`、`session/inputList.ts`),可并行。
+
+**但本 change 新增的一条读取侧投影是同类结构**:冷开时为「已声明但无 call 记录」的调用补 `not-executed` 事实(Python `session/facts.py`、Rust `core/surface/facts.rs`)——**每次读都扫描同 turn 的 assistant 声明**。已提示对方一并观察。
