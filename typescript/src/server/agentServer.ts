@@ -226,7 +226,8 @@ function adoptSurfaces(bindings: ReadonlyMap<string, Binding>, surfaces: Readonl
 /** Convert each already-connected MCP source. Assembly does not connect.
 
     An unconnected source or a non-source refuses before any session exists.
-    Nothing here opens or closes a connection. */
+    Nothing here opens or closes a connection. Public details name the
+    declared prefix, not the launch command. */
 function mcpRegistration(sources: readonly McpToolSource[]): Map<McpToolSource, McpFace> {
   const registered = new Map<McpToolSource, McpFace>();
   for (const source of sources) {
@@ -234,7 +235,7 @@ function mcpRegistration(sources: readonly McpToolSource[]): Map<McpToolSource, 
     const connection = source.connection;
     if (connection === null) {
       throw new ServiceError('invalid-channel', 400, {
-        toolSource: source.command.join(' '),
+        toolSource: source.namePrefix,
         reason: 'mcp-source-not-connected',
       });
     }

@@ -368,16 +368,69 @@ test('reserved names and duplicate registrations refuse assembly', async t => {
 });
 
 test('an unconnected source refuses assembly and creates no session file', async t => {
-  const source = defineMcpTools({ command: COMMAND });
+  const commandSentinel = 'argv-marker-unconnected';
+  const envSentinel = 'env-unconnected-8a42d1';
+  const messageSentinel = 'msg-unconnected-9b53e2';
+  const source = defineMcpTools({
+    command: ['python', '-m', 'mcp_demo', commandSentinel],
+    env: { MCP_TOKEN: envSentinel },
+    namePrefix: 'safe_',
+  });
+  // Assembly raises this itself. The child transcript still sits on the source
+  // the registration reads, beside the command and env, so copying the
+  // declaration or that message into details fails the assertion below.
+  Object.assign(source, { message: new Error(`source not connected ${messageSentinel}`).message });
   const dataDir = tempDir(t, 'solaris-mcp-');
-  assert.throws(() => assemble(dataDir, new ScriptedProtocol([]), ['mcp_greet'], { mcpSources: [source] }), (error: unknown) => {
+  assert.throws(() => assemble(dataDir, new ScriptedProtocol([]), ['safe_greet'], { mcpSources: [source] }), (error: unknown) => {
     assert.ok(error instanceof ServiceError);
     assert.equal(error.code, 'invalid-channel');
-    assert.equal(error.details?.reason, 'mcp-source-not-connected');
-    assert.equal(error.details?.toolSource, 'python -m mcp_demo');
+    assert.deepStrictEqual(error.details, { toolSource: 'safe_', reason: 'mcp-source-not-connected' });
+    const published = JSON.stringify(error.details);
+    assert.ok(!published.includes(commandSentinel));
+    assert.ok(!published.includes(envSentinel));
+    assert.ok(!published.includes(messageSentinel));
     return true;
   });
   assert.equal(source.connection, null);
+  assert.equal(jsonlFiles(dataDir).length, 0);
+});
+
+test('a connected tool without a name refuses assembly and does not echo launch parameters', async t => {
+  const commandSentinel = 'argv-marker-nameless';
+  const envSentinel = 'env-nameless-2b5d81';
+  const messageSentinel = 'msg-nameless-3c6e92';
+  const mcp = new McpServer();
+  t.after(() => mcp.stop());
+  const held = hold(t);
+  installTransport(t, memoryFactory(mcp));
+  const source = defineMcpTools({
+    command: ['python', '-m', 'mcp_demo', commandSentinel],
+    env: { MCP_TOKEN: envSentinel },
+    namePrefix: 'safe_',
+  });
+  held.source = source;
+  await source.connect();
+  const connection = source.connection;
+  assert.ok(connection !== null);
+  const failure = new Error(`listed tool has no name ${messageSentinel}`);
+  connection.tools = [{
+    name: '',
+    description: 'Nameless.',
+    inputSchema: structuredClone(ECHO_SCHEMA),
+    message: failure.message,
+  }];
+  const dataDir = tempDir(t, 'solaris-mcp-');
+  assert.throws(() => assemble(dataDir, new ScriptedProtocol([]), ['safe_greet'], { mcpSources: [source] }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-channel');
+    assert.deepStrictEqual(error.details, { toolSource: 'safe_', reason: 'mcp-tool-without-name' });
+    const published = JSON.stringify(error.details);
+    assert.ok(!published.includes(commandSentinel));
+    assert.ok(!published.includes(envSentinel));
+    assert.ok(!published.includes(messageSentinel));
+    return true;
+  });
+  assert.equal(source.connection, connection);
   assert.equal(jsonlFiles(dataDir).length, 0);
 });
 

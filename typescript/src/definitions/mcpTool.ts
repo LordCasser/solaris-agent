@@ -182,7 +182,9 @@ function executeOf(connection: McpConnection, mcpName: string): ToolDefinition['
 /** Convert one connection's listed tools into registered definitions.
 
     Names gain the declared prefix. Reserved names and registration conflicts
-    keep their existing local refusals. `sources` carries the stable
+    keep their existing local refusals. A listed tool with no name refuses
+    with that prefix and `mcp-tool-without-name`; `serverId` stays on the
+    `sources` identity only. `sources` carries the stable
     `mcp:<launch command>:<tool name>` identity — identical across refreshes
     of the same declaration — and `replay` is `unsafe`. `parse` stays unset.
     String results pass through `toModel` as text, matching the joined MCP
@@ -193,7 +195,7 @@ export function convertFace(connection: McpConnection, source: McpToolSource): T
     const mcpName = tool.name;
     if (typeof mcpName !== 'string' || mcpName.length === 0) {
       throw new ServiceError('invalid-channel', 400, {
-        toolSource: connection.serverId,
+        toolSource: source.namePrefix,
         reason: 'mcp-tool-without-name',
       });
     }
