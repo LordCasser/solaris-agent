@@ -259,3 +259,25 @@
 | Rust `--features mcp` | **121 目标 / 1436 passed / 0 failed** |
 
 **一次未复现的挂起**：首次串行门禁的 TS 阶段挂了 44 分钟，`node --test` 主进程 CPU 0.0%、RSS 2.5MB（等待而非计算）。kill 后直接 `node --test` 用 **71s** 通过，随后两次 `npm test` 各约 70s 也都通过（2472/0）。据此判为一次性异常并记录；**未能定位成因，也不排除是 T3 引入的间歇性等待**——若再次出现，优先怀疑 `inputList` 的固定捕获缓存与 watch/close 的交互。
+
+## T6（内存级）：材料定位复用（2026-11-13，`3b1e960`）
+
+针对架构评审实测的材料路径残留（520 producers 227.7ms、1040 producers 895.8ms）。
+
+**缓存**：Journal 实例的 WeakMap，不落盘、不存 grant。键为
+`物理 Map 身份 + 快照 Map 身份 + branchId + head + untilCommit + 排序后的 seq 集合 + conversation`。
+seq 用排序后内容（不用 Set 对象身份）。正在追加的 `journal.records` 不进缓存。容量 256 条定位 + 8 份分组索引，淘汰只重算；损坏结果不写入。`checkPair` 消费缓存好的声明/回执。
+
+**实测**（26 conversations、每条工具回执 7000 字节、双轮 `authorize`）：
+
+| producers | Map 遍历 before → after | serialize 字节 before → after | median before → after | 宿主回调 |
+| --- | --- | --- | --- | --- |
+| 130 | 2,137,200 → **8,220** | 153.5MB → **15.4MB** | 96.8ms → **7.4ms** | 260 |
+| 520 | 8,548,800 → **8,220** | 614.1MB → **15.4MB** | 380.3ms → **8.0ms** | 1040 |
+| 1040 | 17,097,600 → **8,220** | 1,228.3MB → **15.4MB** | 754.6ms → **9.2ms** | 2080 |
+
+**after 的遍历次数与字节数不随 C 变化**（8,220 = 两份 Map 各走一遍；未选中的 10 万字节正文不再序列化）。授权 `true→false→null→true` 四次都进回调，后三次遍历 0、序列化 0。清空缓存后重算逐字节相同。超过 256 条后淘汰再读正文不变。`npm test` **2478 passed / 0 failed**。
+
+**每次仍做的**：每个 producer 的宿主 `read`、`checkOpenOwner`、`guard`、`loggedToolSources` 对整份 `toolSources` 的校验（这些不是定位）；某个固定 Map 的第一次分组与该选区第一次的消息解析/正文比对。
+
+**关键前提（待评审证伪）**：缓存键含 **Map 对象身份**。若调用方每个 producer 都克隆新的快照 Map，身份不同 → 不命中。现有列表路径共用 `fixedPrefix`/`snapshotAt` 的那一份 Map，所以页内重复扫描已去掉；但**这条依赖调用方行为，尚未用测试钉住**。
