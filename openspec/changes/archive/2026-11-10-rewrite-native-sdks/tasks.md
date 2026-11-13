@@ -493,3 +493,23 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 - [ ] 三语言 openspec/changes/ 目录重建(空,供后续语言级 change)
 
 - [ ] 收尾:根 README 版本表/实现矩阵更新;`*_old` 处置(保留参考或删除,届时定);分发包外消费验证;归档
+
+## 2026-11-14 复核：剩余 10 个未勾选项的当前状态
+
+以下为**当前代码**的复核结论，不改写上方原始记录。判定：已关闭 3、仍开放（宿主可见）5、仍开放（内部/低影响）2、不适用/已过时 1。
+
+| # | 项 | 判定 | 证据 |
+| --- | --- | --- | --- |
+| 1 | L 系列（分页形状 / view 词汇 / queue-full / blocked resume / 双写窗口） | **已关闭** | 三语 `messages()` 都是 `{messages, nextCursor}`、limit 1..200、越界 `invalid-input`、游标不符 `invalid-cursor`；`view` 的 running/blocked/accepted 与 `timeline-branches` 一致；`maxQueuedInputs`/`queue-full` 429 三语都有；blocked resume 三语都有。仅剩**内部**差异：Py/Rust 投递态落 `accepted`、TS 落 `included`，公开 InputView 都收成 `delivery: included`。 |
+| 2 | M1/M2 变异负控 | **仍开放（内部）** | 守卫都在（`handle.rs:1215`、`investigation.rs:749-759`、`child.rs:816-818`），Python 有直接负控；但 Rust 缺少「删掉守卫就变红」的判别性用例。 |
+| 3 | A3 孤立 surrogate | **仍开放（宿主可见）** | 流帧路径已三语对齐；**日志路径仍分叉**：Python `invalid-json`（`journal.py:190-197`），TS 落成 `\uDXXX` 转义（`journal.ts:369-374`）。Rust 天然安全。 |
+| 4 | A4 clone NaN → null | **仍开放（宿主可见）** | TS `clone` 是 `JSON.parse(JSON.stringify())`（`util/json.ts:5-6`）、证据序列化无 replacer（`evidence.ts:29-38`）；工具返回 `{n:NaN}` 时 TS 持久化为 `{"n":null}` 且**调用成功**，Python 是 `invalid-tool-result`。 |
+| 5 | A5 protocol 流健壮性 4 处 | **仍开放（宿主可见）** | 3 处已对齐（null 元素、错误体首 chunk、空 blocks）；仍分叉的是 **delta 原始类型**：Python 非 dict 即 `invalid-stream`（`chat_completions.py:565-567`），TS/Rust 把字符串/数字 delta 当成「没有增量」并完成。 |
+| 6 | A7 宿主回调 panic | **仍开放（宿主可见）** | 「Python 只留内存」已过时——两语都会落盘。真正的差异是**码**：Python 凭证异常 `invalid-credential`、end 校验 `invalid-output`、工具 `tool-failed`；Rust 驱动内 panic 一律 `internal-error`（`driver.rs:43-46`）。TS 与 Python 同侧。 |
+| 7 | A8 装配校验差 | **仍开放（宿主可见）** | 浮点限额：Python 要求 `int`、拒 `8192.0`；TS `Number.isSafeInteger(8192.0)` 为真、Rust `safe_integer` 接受。零宽字符：只有 Rust 拒（`provider.rs:153-159` 的 U+200B–U+200E/U+FEFF），Py/TS 接受。baseUrl 的 C0/反斜杠/DEL–C1/NBSP/坏百分号转义三语都拒。 |
+| 8 | A10-3 Python「待解禁」diff | **已关闭** | 那份 `/tmp` diff 不在树里，但对应行为已落在三语活查找里且是**首个匹配、不是并集**（`session.py:792-814`、`session.ts:754-761`、`handle.rs:1344-1359`）。只在委派面上的工具不再被读成 `[]`。 |
+| 9 | A6 测试缺口对称补 | **仍开放（内部）** | 四项都还在：`read_output` 第二参被断言丢弃、无「prompts 资产缺失则失败」用例、execute 拒绝路径缺三语对称终态断言、TS journal replacer 无非有限数的直测。 |
+| 10a | 三语 `openspec/changes/` 目录重建 | **已关闭** | `python/openspec/changes/journal-read-index/`、`typescript/openspec/changes/{journal-read-index,loop-input-birth-index}/`、`rust/openspec/changes/` 均已存在。 |
+| 10b | 收尾（README 版本表 / 矩阵 / `*_old` / 分发消费 / 归档） | **不适用（除 `*_old`）** | 本 change 已归档；根 `README.md` 有 0.1.0 版本表与 schema 映射；矩阵已标注 2026-11-10 快照过时并记录多次源码外消费。唯一无裁决的是 `archive/{python,typescript,rust}_old/` 的去留——登记原文即「保留或删除，届时定」，不是行为缺陷。 |
+
+**修复顺序（按数据完整性优先）**：A4（TS 静默把 NaN 写成 null——持久事实被篡改，非拒绝码差异）→ A3（同一 JSON 边界，可与 A4 并列）→ A8（装配期拒绝，不改已写下的事实）。M1/M2 与 A6 只缺判别性测试，不先开修复批。
