@@ -513,3 +513,15 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 | 10b | 收尾（README 版本表 / 矩阵 / `*_old` / 分发消费 / 归档） | **不适用（除 `*_old`）** | 本 change 已归档；根 `README.md` 有 0.1.0 版本表与 schema 映射；矩阵已标注 2026-11-10 快照过时并记录多次源码外消费。唯一无裁决的是 `archive/{python,typescript,rust}_old/` 的去留——登记原文即「保留或删除，届时定」，不是行为缺陷。 |
 
 **修复顺序（按数据完整性优先）**：A4（TS 静默把 NaN 写成 null——持久事实被篡改，非拒绝码差异）→ A3（同一 JSON 边界，可与 A4 并列）→ A8（装配期拒绝，不改已写下的事实）。M1/M2 与 A6 只缺判别性测试，不先开修复批。
+
+### 2026-11-14 修复进度
+
+| 项 | 状态 | 提交 | 关键证据 |
+| --- | --- | --- | --- |
+| A4 TS `NaN`→`null` | **已修** | `e5cf2ba` | 证据序列化与模型投影在非有限数上抛 `invalid-tool-result` / `invalid-tool-projection`。**大证据（>8KB）路径原先调用成功且 artifact 正文是 `{"n":null}`**——宿主从未返回过的值被持久化；现两路都拒。 |
+| A3 孤立 surrogate | **已修** | `5639305` | `append` 的 replacer 检测未配对代理并抛 `invalid-json`/400，写在 `encodeResponses`/`writeAll` 之前，拒绝时字节与 `seq` 均不变。合法代理对（`😀`、`\uD800\uDC00`、`\uDBFF\uDFFF`）、BMP 极值、emoji 键均正常往返。 |
+| A4 残留：workflow `qualify` 先 `clone` | **已修** | `4a9b5a0` | `complete`/`completeEnd` 改用 `jsonCopy`（非有限数抛 `invalid-tool-result`，其它 stringify 失败仍落原码），`toJSON` 仍只跑一次、资格检查仍在物化之后。`end` 有同一结构性洞，一并收口。通用 `clone` 刻意未改。 |
+| 夹具连带缺陷 | **已修** | `5639305` | `history-response-metadata.test.ts` 与 `summary-material.test.ts` 用 `text.slice(0,2)` 把 🙂 切成孤立高位代理——夹具在写非法输入，改按码点切（`Array.from`），**未放宽守卫**。 |
+| A8a Rust 配置接受浮点 | **在办** | — | 合同 `session-configuration:40` 明文「不接受布尔、浮点或不安全整数」；Rust `safe_integer` 接受 `8192.0`。TS 因 `JSON.parse` 无法区分整数与浮点，此项在 TS 不可强制。 |
+
+四套门禁（`4a9b5a0`）：Python **1632**、TypeScript **2512**、Rust **1430**、`--features mcp` **1442**，全 0 failed。
