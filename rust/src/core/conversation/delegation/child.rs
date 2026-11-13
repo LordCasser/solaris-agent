@@ -1225,7 +1225,8 @@ fn stage_terminal_at(
 }
 
 /// 取消一个 turn 子树(或全部)child 的驱动任务并发出协作取消。
-/// 句柄留在原 slot,由 quiesce_input 或 join_tasks 领取并有界等待。
+/// 句柄留在原 slot。quiesce_input 按输入领取;关闭的 join_tasks 只领取一次,
+/// 并把完成信号交给并发的关闭者。
 pub(crate) fn cancel_tasks(session: &Session, turn_id: Option<&str>) {
     let roots: Vec<String> = match turn_id {
         None => session.lock().children.keys().cloned().collect(),
@@ -1282,17 +1283,25 @@ pub(crate) async fn quiesce_input(session: &Session, request_id: &str) {
     abort_and_join(tasks).await;
 }
 
-/// 停止/关闭前领取全部 child 驱动任务,在一个有限窗口内等待结算。
+/// 停止/关闭前等待全部 child 驱动任务在同一个有限窗口内结算。
+///
+/// 句柄只领取一次,放进 session 持有的清理 future。每个关闭者轮询它;
+/// 丢掉其中一个关闭 future 不会丢掉句柄,后来的关闭者继续等同一次清理。
 pub(crate) async fn join_tasks(session: &Session) {
-    let tasks = {
-        let mut state = session.lock();
-        state
-            .children
-            .values_mut()
-            .filter_map(|child| child.task.take())
-            .collect()
-    };
-    abort_and_join(tasks).await;
+    std::future::poll_fn(|cx| {
+        session.poll_child_cleanup(cx, || {
+            let tasks = {
+                let mut state = session.lock();
+                state
+                    .children
+                    .values_mut()
+                    .filter_map(|child| child.task.take())
+                    .collect()
+            };
+            Box::pin(abort_and_join(tasks))
+        })
+    })
+    .await;
 }
 
 /// Await all owned handles concurrently within the existing local cleanup budget.

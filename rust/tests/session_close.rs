@@ -6,17 +6,23 @@
 
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use futures_util::StreamExt;
+use futures_util::stream;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServer, Authorize, Decision, Error, GenerationChannel, ModelStream, Protocol, ReadOutput,
-    ServerOptions, Session, WatchQuery, define_generation_channel,
+    AgentServer, Authorize, Channel, Decision, Delegation, Error, GenerationChannel,
+    InteractiveChannel, ModelStream, Protocol, ReadOutput, ServerOptions, Session, UsageQuery,
+    WatchQuery, WorkflowConfiguration, define_delegation, define_generation_channel,
+    define_interactive_channel,
 };
 use tokio::sync::Notify;
 
@@ -280,4 +286,410 @@ async fn an_active_watch_ends_with_session_closed() {
         Ok(_) => panic!("a new watch must not hang on a closed session"),
     }
     server.close().await;
+}
+
+/// 第二个关闭者必须等第一次已经开始的 child 清理结束，不能看到空句柄就返回。
+///
+/// 顺序只看 child 同步回调自己记下的点：清理窗口内两个关闭都不得先于它返回。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_closer_waits_for_the_same_child_cleanup() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let probe = Arc::new(HeldChild::default());
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    let _release = ReleaseOnDrop(probe.clone());
+    let server = child_server_with(data_dir.path(), probe.clone(), finished.clone());
+    let session = create_child(&server).await;
+    session.submit("r1", "hello").unwrap();
+    probe.entered.wait().await;
+
+    let first = tokio::spawn({
+        let session = Arc::clone(&session);
+        let finished = finished.clone();
+        async move { record_close(finished, "session", session.close()).await }
+    });
+    wait_closing(&session).await;
+    let server_close = tokio::spawn(record_close(
+        finished.clone(),
+        "server",
+        server.close(),
+    ));
+    let second = tokio::spawn({
+        let session = Arc::clone(&session);
+        let finished = finished.clone();
+        async move { record_close(finished, "session-again", session.close()).await }
+    });
+
+    // One window inside the 100ms child budget. Waiting on each close in
+    // turn would let that budget expire and detach the callback.
+    let still_held = tokio::time::timeout(Duration::from_millis(30), async {
+        loop {
+            if first.is_finished() || server_close.is_finished() || second.is_finished() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let early = finished.lock().unwrap().clone();
+    assert!(
+        still_held.is_err(),
+        "a closer returned while the child callback was still held: {early:?}"
+    );
+    assert!(
+        early.is_empty(),
+        "a closer returned before the child callback: {early:?}"
+    );
+    assert!(
+        !probe.released.load(Ordering::SeqCst),
+        "the child callback released itself"
+    );
+
+    probe.release();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if first.is_finished() && server_close.is_finished() && second.is_finished() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both session closes and AgentServer::close must finish");
+    first.await.expect("first close panicked");
+    server_close.await.expect("server close panicked");
+    second.await.expect("second close panicked");
+    assert!(
+        probe.released.load(Ordering::SeqCst),
+        "closes finished before the child callback recorded its return"
+    );
+    let order = finished.lock().unwrap().clone();
+    assert!(
+        order.iter().any(|event| event == "child-returned"),
+        "missing child return: {order:?}"
+    );
+    let child_at = order.iter().position(|event| event == "child-returned").unwrap();
+    for name in ["session", "server", "session-again"] {
+        let at = order
+            .iter()
+            .position(|event| event == name)
+            .unwrap_or_else(|| panic!("{name} did not finish: {order:?}"));
+        assert!(
+            child_at < at,
+            "{name} finished before the child callback returned: {order:?}"
+        );
+    }
+    closed(&session.find_input("r1").unwrap_err());
+}
+
+/// 丢掉第一个关闭 future 不能把 child 清理留成「已经没有人等」：后来的 close 仍等到它结束。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_the_first_close_does_not_let_the_next_close_return_early() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let probe = Arc::new(HeldChild::default());
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    let _release = ReleaseOnDrop(probe.clone());
+    let server = child_server_with(data_dir.path(), probe.clone(), finished.clone());
+    let session = create_child(&server).await;
+    session.submit("r1", "hello").unwrap();
+    probe.entered.wait().await;
+
+    {
+        let closing = session.close();
+        tokio::pin!(closing);
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if std::future::poll_fn(|cx| Poll::Ready(closing.as_mut().poll(cx))).await
+                    == Poll::Pending
+                    && session.usage(UsageQuery::default()).unwrap_err().code == "session-closed"
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the dropped close must reach the closing gate");
+        // Parent cancellation is async; the child join starts only after it.
+        // Staying pending here means this future now owns that join.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            std::future::poll_fn(|cx| Poll::Ready(closing.as_mut().poll(cx))).await,
+            Poll::Pending,
+            "the first close finished before it could be dropped"
+        );
+    }
+
+    let next = tokio::spawn({
+        let session = Arc::clone(&session);
+        let finished = finished.clone();
+        async move { record_close(finished, "later", session.close()).await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), watch_finish(next)).await.is_err(),
+        "the later close returned before the abandoned cleanup finished"
+    );
+    let early = finished.lock().unwrap().clone();
+    assert!(
+        early.is_empty(),
+        "later close finished early: {early:?}"
+    );
+    assert!(!probe.released.load(Ordering::SeqCst));
+    probe.release();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if finished.lock().unwrap().iter().any(|event| event == "later") {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the later close must return after the child callback");
+    let order = finished.lock().unwrap().clone();
+    let child_at = order
+        .iter()
+        .position(|event| event == "child-returned")
+        .expect("child callback did not record its return");
+    let later_at = order.iter().position(|event| event == "later").unwrap();
+    assert!(
+        child_at < later_at,
+        "the later close finished before the child callback: {order:?}"
+    );
+    server.close().await;
+}
+
+const CHILD_MARK: &str = "SESSION_CLOSE_CHILD";
+
+struct HeldChild {
+    entered: Flag,
+    released: AtomicBool,
+    gate: (Mutex<bool>, Condvar),
+    parents: AtomicU64,
+}
+
+impl Default for HeldChild {
+    fn default() -> Self {
+        Self {
+            entered: Flag::default(),
+            released: AtomicBool::new(false),
+            gate: (Mutex::new(false), Condvar::new()),
+            parents: AtomicU64::new(0),
+        }
+    }
+}
+
+impl HeldChild {
+    fn release(&self) {
+        *self.gate.0.lock().unwrap() = true;
+        self.gate.1.notify_all();
+    }
+
+    fn note(&self, finished: &Mutex<Vec<String>>) {
+        self.released.store(true, Ordering::SeqCst);
+        finished.lock().unwrap().push("child-returned".into());
+    }
+}
+
+struct ReleaseOnDrop(Arc<HeldChild>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct Flag {
+    set: AtomicBool,
+    notify: Notify,
+}
+
+impl Default for Flag {
+    fn default() -> Self {
+        Self {
+            set: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+}
+
+impl Flag {
+    fn set(&self) {
+        self.set.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn get(&self) -> bool {
+        self.set.load(Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let notified = self.notify.notified();
+                if self.get() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("child callback did not start")
+    }
+}
+
+struct HeldStream {
+    probe: Arc<HeldChild>,
+    finished: Arc<Mutex<Vec<String>>>,
+    sent: bool,
+}
+
+impl futures_util::Stream for HeldStream {
+    type Item = Result<Value, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.probe.entered.set();
+        if self.sent {
+            return Poll::Ready(None);
+        }
+        let held = self.probe.gate.0.lock().unwrap();
+        let (held, _) = self
+            .probe
+            .gate
+            .1
+            .wait_timeout_while(held, WAIT, |released| !*released)
+            .unwrap();
+        drop(held);
+        self.probe.note(&self.finished);
+        self.sent = true;
+        Poll::Ready(Some(Ok(json!({
+            "type": "result",
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "end-1",
+                "name": "end",
+                "arguments": "{\"answer\":\"held\"}",
+            }],
+        }))))
+    }
+}
+
+struct ChildProtocol {
+    probe: Arc<HeldChild>,
+    finished: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Protocol for ChildProtocol {
+    async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+        let content = request["payload"]["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        if content.contains(CHILD_MARK) {
+            return Ok(Box::pin(HeldStream {
+                probe: Arc::clone(&self.probe),
+                finished: Arc::clone(&self.finished),
+                sent: false,
+            }));
+        }
+        if self.probe.parents.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(Box::pin(stream::once(async {
+                Ok(json!({
+                    "type": "result",
+                    "text": "",
+                    "stop": "tools",
+                    "toolCalls": [{
+                        "id": "create-1",
+                        "name": "conversation_create",
+                        "arguments": "{\"key\":\"child\",\"target\":\"probe\",\"material\":\"held\"}",
+                    }],
+                }))
+            })));
+        }
+        Ok(Box::pin(stream::pending()))
+    }
+}
+
+fn child_channel() -> Channel {
+    let delegation = Some(
+        define_delegation(Delegation {
+            max_generation: 1,
+            max_children: 2,
+            targets: vec![WorkflowConfiguration {
+                name: "probe".into(),
+                instructions: CHILD_MARK.into(),
+                model: "prov/text".into(),
+                end: Some(json!({"type": "object"})),
+                ..Default::default()
+            }],
+        })
+        .unwrap(),
+    );
+    define_interactive_channel(InteractiveChannel {
+        name: "chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Create one child.".into(),
+        delegation,
+        ..Default::default()
+    })
+    .unwrap()
+    .into()
+}
+
+fn child_server_with(
+    data_dir: &Path,
+    probe: Arc<HeldChild>,
+    finished: Arc<Mutex<Vec<String>>>,
+) -> AgentServer {
+    AgentServer::create(ServerOptions {
+        data_dir: data_dir.to_path_buf(),
+        channels: vec![child_channel()],
+        providers: vec![provider()],
+        authorize: allow_all(),
+        resolve_credential: Arc::new(|_principal: &Value, _reference: &str| Ok("secret".into())),
+        protocol: Some(Arc::new(ChildProtocol { probe, finished })),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
+    })
+    .unwrap()
+}
+
+async fn record_close(
+    finished: Arc<Mutex<Vec<String>>>,
+    name: &'static str,
+    close: impl std::future::Future<Output = ()>,
+) {
+    close.await;
+    finished.lock().unwrap().push(name.into());
+}
+
+async fn create_child(server: &AgentServer) -> Arc<Session> {
+    server
+        .create_session(
+            "chat",
+            &uuid::Uuid::new_v4().to_string(),
+            principal(),
+            None,
+        )
+        .await
+        .unwrap()
+}
+
+async fn wait_closing(session: &Session) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match session.usage(UsageQuery::default()) {
+                Err(error) if error.code == "session-closed" => return,
+                Ok(_) => tokio::task::yield_now().await,
+                Err(error) => panic!("unexpected usage failure: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("close did not reach the closing gate");
+}
+
+async fn watch_finish(task: tokio::task::JoinHandle<()>) {
+    task.await.expect("close task panicked");
 }

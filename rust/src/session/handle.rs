@@ -8,8 +8,10 @@
 //! [workflow](workflow.rs),loop 的调度接纳与唤醒在 [loop](r#loop.rs);
 //! 执行策略在 [driver](driver.rs)。
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -154,6 +156,11 @@ pub struct Session {
     /// 关闭之后都不提交(等价于 TS 的 `closing` 闸门),否则会留下"父调查已
     /// completed 而 child 仍 working"的重放形态,把一次关闭变成不可恢复的损坏。
     closing: AtomicBool,
+    /// 同一次 child 驱动清理。
+    ///
+    /// future 归 session 所有,由每个关闭者轮询。丢掉其中一个关闭 future
+    /// 不会丢掉句柄;后来的关闭者接着轮询同一次清理。
+    child_cleanup: Arc<ChildCleanup>,
     /// 等待方唤醒信号:每次终态提交后递增,等待点重新读取已提交事实。
     wake: watch::Sender<u64>,
     state: Mutex<SessionState>,
@@ -207,6 +214,7 @@ impl Session {
             }),
             flow,
             closing: AtomicBool::new(false),
+            child_cleanup: Arc::new(ChildCleanup::new()),
             wake: watch::Sender::new(0),
             state: Mutex::new(SessionState::new(parts.journal, kind)),
             skill_snapshot,
@@ -1700,6 +1708,18 @@ impl Session {
         self.closing.store(true, Ordering::SeqCst);
     }
 
+    /// 轮询 session 持有的那一次 child 清理。
+    ///
+    /// `start` 只在清理尚未开始时调用,用来领取句柄并建立 future。并发调用
+    /// 和前一个关闭 future 被 drop 之后的调用都轮询同一个 future。
+    pub(crate) fn poll_child_cleanup(
+        &self,
+        cx: &mut Context<'_>,
+        start: impl FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>>,
+    ) -> Poll<()> {
+        self.child_cleanup.poll(cx, start)
+    }
+
     /// 向宿主索取给定 provider 在本 session 主体上的凭证。
     ///
     /// 宿主返回的 code 原样上抛:它是宿主声明过的稳定错误,这里不重写。
@@ -1734,6 +1754,87 @@ impl Session {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// 一次关闭共享的 child 驱动清理。
+struct ChildCleanup {
+    state: Mutex<ChildCleanupState>,
+    fanout: Arc<CleanupFanout>,
+}
+
+enum ChildCleanupState {
+    Idle,
+    Running(Pin<Box<dyn Future<Output = ()> + Send>>),
+    Done,
+}
+
+struct CleanupFanout {
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl ChildCleanup {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ChildCleanupState::Idle),
+            fanout: Arc::new(CleanupFanout {
+                wakers: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    fn poll(
+        &self,
+        cx: &mut Context<'_>,
+        start: impl FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>>,
+    ) -> Poll<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(*state, ChildCleanupState::Idle) {
+            *state = ChildCleanupState::Running(start());
+        }
+        match &mut *state {
+            ChildCleanupState::Done => Poll::Ready(()),
+            ChildCleanupState::Idle => unreachable!("cleanup leaves idle in this poll"),
+            ChildCleanupState::Running(work) => {
+                self.fanout
+                    .wakers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(cx.waker().clone());
+                let waker = Waker::from(Arc::clone(&self.fanout));
+                let mut inner = Context::from_waker(&waker);
+                match work.as_mut().poll(&mut inner) {
+                    Poll::Ready(()) => {
+                        *state = ChildCleanupState::Done;
+                        drop(state);
+                        CleanupFanout::wake_by_ref(&self.fanout);
+                        Poll::Ready(())
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+    }
+}
+
+impl Wake for CleanupFanout {
+    fn wake(self: Arc<Self>) {
+        Self::wake_by_ref(&self);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let wakers = std::mem::take(
+            &mut *self
+                .wakers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for waker in wakers {
+            waker.wake();
+        }
     }
 }
 

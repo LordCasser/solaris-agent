@@ -610,10 +610,11 @@ impl Session {
     /// [`AgentServer::close`](crate::AgentServer::close)：那个入口按值消耗整个服务。
     ///
     /// 本句柄在关闭后拒绝再读写，返回 `session-closed`。排队输入从未开始执行，
-    /// 因此不需要收尾。委派 child 的驱动任务先协作取消并 abort，句柄留给原
-    /// quiesce/child join 领取，每次领取的集合共用 100ms 结算窗口。超界可放弃
-    /// 仍在同步回调中的任务；closing/原 invocation 与 Journal 关闭守卫阻止其
-    /// 迟到采用。
+    /// 因此不需要收尾。委派 child 的驱动任务先协作取消并 abort。关闭的 child
+    /// 清理只启动一次：句柄放进 session 持有的 future，在 100ms 窗口内并发
+    /// 结算。这次关闭、并发的另一次关闭，以及丢掉前一个关闭 future 之后才到来
+    /// 的关闭，都轮询并等到这次清理结束。超界可放弃仍在同步回调中的任务；
+    /// closing/原 invocation 与 Journal 关闭守卫阻止其迟到采用。
     ///
     /// 关闭先立起 `closing` 闸门：结算中的调查因此只做有限的本地收尾，不再提交
     /// 候选或 workflow 终态——否则会留下"父调查已 completed 而 child 仍 working"
