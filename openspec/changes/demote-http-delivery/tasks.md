@@ -398,3 +398,18 @@ A 已接纳 wait-any(B, C),C 终态已提交,A 尚未写完成回执,B 申请等
 3. **主 conversationId 形态不一致**——Python/Rust 是 UUID(须从公开 `activity()` 取,传 `"main"` 得 `investigation-forbidden`/403),TypeScript 是字符串 `"main"`。无共同合同钉死该形态,但宿主跨语言改写时要多一步。待裁决。
 
 **同形性正面证据**:三语公开 `tool_facts` 在 `recover()` 之后形状一致(`head=unknown/result-unknown`,`peek`/`tail` 为 `not-executed/result-unknown`,execute 计数 0);工具回执键集恰为八项且 `callId` 等于同页 assistant `toolCalls[].id`;MCP 未连接 `details` 恰为 `{toolSource:"safe_", reason:"mcp-source-not-connected"}`,命令/环境哨兵均不出现。
+
+## grok 第二轮终审:两项发现(2026-11-13)
+
+**A. `monotonicRelease` 不是单调的(性质被证伪)。**
+活会话探针:关闭 child C 之前边在 → `closeChild(C, completed)` 之后边消失 → 再经会话 `commit` 把 C 写回 `working`,边**立刻回来**。另有 `mainStatus`:`interactive.active !== null` 时主会话会重新变成 `working`。
+即「终态不会回来」只对**写入端**成立,图每次现读 `status !== "working"`,不记住「已经放过」。
+**但未能构造出线上死锁**:释放条件成立与 A 写完成回执在同一轮里完成,窗口在实践上不存在。所以这是**不变量被证伪**,不是已复现的环。
+**正确做法**:把「删边」的条件从「此刻目标不在 working」收紧为「该等待已提交完成回执」——边只随等待自身结束而消失,天然单调;或在同一串行段内完成「判定 + 写回执」并把这个前提写进 README 与测试。
+
+**B. stop 守卫会误伤真实 provider(合同与现实的冲突)。**
+grok 给出公开证据:vLLM PR 25054 的具名 `tool_choice` 流式响应最后一帧是 `finish_reason=stop`;`llm_chatgpt` 0.6.0 变更说明记录 OpenAI 会**间歇性**、兼容服务会**稳定地**用 `stop` 结束一个完整工具调用。这些是**合法工具轮次**,不是畸形帧。
+即签收该守卫 = 接受 vLLM 具名工具流、间歇性 OpenAI 与同类兼容服务的工具轮次变成**不可重试的 `invalid-stream`**。
+说明:严格拒绝并非本轮发明——`workflow-channel/spec` 原本就有「正常停止标记夹带工具调用 → 按无效结果拒绝,不派发工具」。本轮把它提升为协议级规则。冲突在合同本身:合同按协议本意写,现实按兼容惯例发。
+
+**grok 同时确认**:三语在 `stop`+完整调用、`null` 后 `stop`、`finish_reason:"tool_calls"`、legacy `function_call`+`stop`、空 id、双 `finish_reason`、只有 `null` 等全部边界帧上**同码且零派发**;`admitCall` 没有第三种公开状态(TS 用缺省键、Python/Rust 把 `false` 翻成 `true`,公开读都是 `running`,冷读都是 `unknown`,恢复都续等);批级四排列三语同形。
