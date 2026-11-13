@@ -333,3 +333,17 @@ mcp 套件补记:Rust `--features mcp` **117 目标 / 1394 passed / 0 failed**�
 **两路复验的交集与差集**:grok 的 R2 探针用的是**终态解除**(不可撤销),sol 的 R2 反例用的是**可读消息解除**(依赖当前授权、可撤销)——两者互补。grok 判「R2 通过」是在终态解除的范围内成立;sol 的反例仍有效,由 `01a1d322` 修。
 
 **R1 已确认的残余**(两路一致):100ms 窗口一旦被首次 poll 武装,即使之后没有任何 close future 存活,该窗口仍会走完;之后再 close 不会等同步回调。调用方要么把 close future 留到结束,要么在窗口内再 close 一次。
+
+## 第二轮修复完成(2026-11-13)
+
+| 项 | 提交 | 修复方式 | 红证据 |
+| --- | --- | --- | --- |
+| 普通 stop 夹带完整工具调用(Python) | `bb7a1c5` | 协议层 `finish == "stop"` 且 `completed` 非空 → `invalid-stream` | **改动前 `execute` 计数为 1**:该帧确实派发了工具,输入还被判 `completed` |
+| 同上(TypeScript) | `dc52eaf` | `protocol.ts` 同位置 | 改动前 `execute` 为 1、终态 `{status:'completed'}`,工具派发后还吃了下一帧的普通停止 |
+| 同上(Rust) | `f795848` | `chat_completions.rs` 收集 `complete_calls` 后 | 改动前 `execute` 为 1 |
+| 未轮到兄弟按批级规则分类(TS) | `482ece8` | `declareUnrecorded` 一律写 `dispatchStarted:false`;协调等待占位同样;`admitCall` 整段替换去掉 `false`;`admittedWait` 要求 `dispatchStarted !== false` | ①③ 改前第二/三项读 `unknown`;④ 并行组仍 `unknown`;⑤ 已接纳 observe 仍可续等 |
+| 可撤销解除不得删边(TS) | `d17cad0` | `waitEdges` 的删边条件从 `releasedWait(...) !== null` 改为 `monotonicRelease(targets)`;可读消息只决定「此刻能否返回」 | 探针改前 `{bothObserveStillRunning:true, waiters:2, deadline:null}`、`reads:[false,true,false,false]`;改后 B 的 observe 为 `failed`/`wait-deadlock`(409,`constraint:"wait-cycle"`) |
+
+三语 `invalid-stream` 守卫都落在**协议适配层**,结果类型此后不可能同时携带普通停止与工具调用;下游没有再加重守卫(不可达)。
+
+**门禁**:Python **1586** / TypeScript **2445** / Rust 默认 **118 目标 / 1386 passed** / 0 failed。
