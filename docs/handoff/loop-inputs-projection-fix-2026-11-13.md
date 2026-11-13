@@ -477,3 +477,25 @@ seq 用排序后内容（不用 Set 对象身份）。正在追加的 `journal.r
 | TypeScript | **2486 passed / 0 failed** |
 | Rust 默认 | **121 目标 / 1424 passed / 0 failed** |
 | Rust `--features mcp` | **121 目标 / 1436 passed / 0 failed** |
+
+## grok 终审（2026-11-13）：核心声明可签，5 条反例仍在
+
+**已确认正确**：
+- `caaf31d` 三个场景都靠**同一张 snapshot 对象**，不是各建一份碰巧相同：同请求两个根共用 `shared.snapshot`（期间 `journal.snapshot` **0 次**）；26 轮里第 13 轮根用第 26 轮请求查 → `investigation-forbidden/403`；continuation 落到另一 head → 对象不同、另取 **3** 次前缀。之后的 append 不会进入已物化的 Map。
+- `1197667` 的键**没有漏掉 snapshot 实际使用的维度**（`Journal.snapshot` 只看 `seqs`/`untilSeq`）。rewind 后旧分支只含 `ONLY-A-BODY`、新分支只含 `ONLY-B-BODY`，各建一张；两边都滤到分叉点时只建 1 张，里面既无 A 也无 B。
+- `7194973` 修好了「坏记录固化」：`b7e21b4` 上失败后 `indexes:1`、换合法仍 503；`7194973` 上 `indexes:0/locations:0`、换合法返回 `v2-appended|second`。**收益还在**：26 会话 × C=5/20/40 遍历都是 **8220**，不随 C 变。
+
+**未封住的边（新）**：先成功读 `main`（分组索引已发布，里面还有**未校验过的** `other`），再 `set` 掉 `other` 的坏值 → 读 `other` **仍 `corrupt-session`**。索引存的是**当时的对象引用**，不是 Map 里的当前值。
+
+**剩余 5 条反例**：
+1. 捕获 Map 同尺寸替换值 → 定位仍返回旧正文。
+2. 删一键再插一键（size 不变）→ 定位仍返回旧正文。
+3. 同一 Map 上另一会话已成功读过之后，再 `set` 修复本会话 → 分组索引仍用旧对象，继续 `corrupt-session`。
+4. 返回数组里的消息对象与分组索引、ask 前缀 Map 是**同一引用**——改返回元素的 `content`，原 Map、同次缓存的下一次读取、另一个 `FactRead` 都变成 `aliased`；ask 缓存里的正文同样如此。
+5. 分组索引 8 张、ask 前缀 8 张**都没有字节上限**；200 万字符的正文读完后索引仍留着**原字符串引用**；`session.close()` 不清这两级缓存；`clearHistoryLocations` / `clearAskSnapshots` 仍无生产调用。
+
+**另一处别名风险**：把共享 Map 里第 1 轮 opening 的 `requestId` 改成最后一轮的 id 后，异根查询会**成功**（scope 变成最后一轮，调用集 `[]`）。当前不触发，因为 `inputProducers` 不写这张 Map。
+
+**回归**：`stop` 归一、等待边、MCP 脱敏、单 session 关闭共 74 项全过。
+
+**可签范围**：`7194973` 的声明单独可签。若要把「同尺寸改写不再读旧值」与「缓存正文有界、不互别名」一起签，**证据不够**。
