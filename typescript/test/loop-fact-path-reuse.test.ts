@@ -152,6 +152,48 @@ async function fireDue(session: Session, clock: FakeClock): Promise<Submission[]
   return [...session.submissions].filter(([id]) => !known.has(id)).map(([, submission]) => submission);
 }
 
+function publishedBatches(session: Session): { id: string; value: unknown }[][] {
+  return (session.journal as unknown as { batches: { id: string; value: unknown }[][] }).batches;
+}
+
+/** Freeze every published value. A later write to a message field throws. */
+function freezePublished(batches: readonly { value: unknown }[][]): void {
+  const seen = new Set<object>();
+  const freeze = (value: unknown): void => {
+    if (value === null || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    for (const child of Object.values(value as Record<string, unknown>)) freeze(child);
+    Object.freeze(value);
+  };
+  for (const batch of batches) for (const change of batch) freeze(change.value);
+}
+
+test('listInputs does not write the published values a shared prefix aliases', async t => {
+  const steps = [
+    { toolCalls: [{ id: 'w1', name: 'work', arguments: JSON.stringify({ value: PAYLOAD }) }] },
+    { toolCalls: [{ id: 'e1', name: 'end', arguments: '{"answer":"ok"}' }] },
+  ];
+  const { session } = workspace(t, new ScriptedProtocol(steps));
+  assert.equal((await (await session.submit('r1', 'go')).wait()).status, 'completed');
+  await session.whenIdle();
+  const page = JSON.stringify(session.listInputs({ limit: 200 }));
+  const batches = publishedBatches(session);
+  const latest = new Map<string, unknown>();
+  for (const batch of batches) for (const change of batch) latest.set(change.id, change.value);
+  const shared = session.journal.sharedSnapshot();
+  assert.equal(shared.size, latest.size);
+  for (const [id, value] of latest) assert.equal(Object.is(shared.get(id), value), true);
+  const message = [...latest].find(([id]) => id.startsWith('message:'));
+  assert.ok(message);
+  const before = JSON.stringify(message[1]);
+  // The parsed message is the batch value. Assigning message.content here, or
+  // from any listInputs path, throws and fails this test.
+  freezePublished(batches);
+  clearInputCaptures(session.journal);
+  assert.equal(JSON.stringify(session.listInputs({ limit: 200 })), page);
+  assert.equal(JSON.stringify(message[1]), before);
+});
+
 test('a 26-round loop cold list materializes one fact path per input, not per root', async t => {
   const steps = [];
   for (let round = 1; round <= ROUNDS; round += 1) {
@@ -206,27 +248,32 @@ test('a 26-round loop cold list materializes one fact path per input, not per ro
 
   session.journal.append([{ id: 'note:unrelated', value: { n: 1 } }]);
   const again = measure(session, () => { session.listInputs({ limit: 200 }); });
+  const prefixSeq = session.journal.seq - 1;
   const rootVisits = (ROUNDS * (ROUNDS + 1)) / 2;
   console.log(`FACT_PATH seq=${session.journal.seq} bytes=${statSync(session.journal.path).size} roots=${roots.length} visits>=${rootVisits} coldMaps=${cold.maps} coldBatches=${cold.batches} coldClones=${cold.clones} coldMs=${cold.ms.toFixed(1)} median=${median.toFixed(1)} hotMaps=${hot.maps} hotBatches=${hot.batches} hotClones=${hot.clones} hotMs=${hot.ms.toFixed(3)} againMaps=${again.maps} againBatches=${again.batches} againClones=${again.clones} againMs=${again.ms.toFixed(1)}`);
-  for (const sample of colds) {
-    assert.equal(sample.maps, cold.maps);
-    assert.equal(sample.batches, cold.batches);
+  // Fact paths still isolate one snapshot per input. Unfiltered prefixes go
+  // through sharedSnapshot, so they are absent from `maps` and clone nothing.
+  // The first read walks the current prefix; clearing the session LRU leaves
+  // the journal base, and the same upper walks that many fewer batches.
+  assert.equal(cold.maps, ROUNDS);
+  assert.equal(cold.batches, 8476);
+  assert.equal(cold.clones, 6124);
+  for (const sample of colds.slice(1)) {
+    assert.equal(sample.maps, ROUNDS);
+    assert.equal(sample.batches, cold.batches - prefixSeq);
     assert.equal(sample.clones, cold.clones);
   }
-  // One capture plus one fact path per input. The same page used to build 403
-  // snapshots (83239 batch walks, 98985 clones), one per historical root visit.
-  assert.equal(cold.maps, ROUNDS * 2);
   assert.ok(cold.maps * 3 < rootVisits);
-  assert.equal(cold.batches, 8476);
-  assert.equal(cold.clones, 11117);
   assert.ok(median < 1500, `cold median ${median.toFixed(1)}ms`);
   assert.equal(hot.maps, 0);
   assert.equal(hot.batches, 0);
   assert.equal(hot.clones, 0);
-  // The new record only adds the page prefix. It does not rebuild a snapshot per root.
-  assert.equal(again.maps, ROUNDS * 2 + 1);
-  assert.equal(again.batches, cold.batches + session.journal.seq);
-  assert.equal(again.clones, 11485);
+  assert.ok(hot.ms < 1, `hot read took ${hot.ms.toFixed(3)}ms`);
+  // The new batch extends the retained prefix by one walk. It does not clone
+  // that prefix or rebuild a snapshot per root.
+  assert.equal(again.maps, ROUNDS);
+  assert.equal(again.batches, cold.batches + 1);
+  assert.equal(again.clones, cold.clones);
   assert.ok(again.ms < 1500, `reread after an unrelated record took ${again.ms.toFixed(1)}ms`);
 });
 

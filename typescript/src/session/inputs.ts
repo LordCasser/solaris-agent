@@ -221,13 +221,18 @@ function boundAt(journal: Journal, commitSeq: number): BoundCapture {
   return fresh;
 }
 
-/** One isolated prefix or branch selection. A hit does not walk batches. */
+/** One memoized selection. A hit does not walk batches.
+
+    A null seq set is an unfiltered prefix. `sharedSnapshot` returns a new Map
+    and only replays batches after its retained base when the bound moves up.
+    The values are the published batch objects, so a caller must not write
+    them. A seq set is not a prefix and stays an isolated `snapshot` clone. */
 function snapshotAt(journal: Journal, untilSeq: number, seqs: ReadonlySet<number> | null): ReadonlyMap<string, unknown> {
   const key = selectionKey(untilSeq, seqs);
   const lru = bucket(snapshots, journal, INPUT_SNAPSHOT_CAPACITY);
   const hit = lru.get(key);
   if (hit !== undefined) return hit;
-  const fresh = seqs === null ? journal.snapshot({ untilSeq }) : journal.snapshot({ seqs, untilSeq });
+  const fresh = seqs === null ? journal.sharedSnapshot({ untilSeq }) : journal.snapshot({ seqs, untilSeq });
   lru.set(key, fresh);
   return fresh;
 }
@@ -262,6 +267,7 @@ function fixedPath(session: Session, index: TimelineIndex, branchId: string | nu
   const journal = session.journal;
   if (branchId === null) {
     if (index.branches.size !== 0 || head !== undefined) throw corrupt();
+    // Prefix values alias published batches. The map itself is memoized and not mutated.
     return { branchId: null, head: null, untilCommit: upper, seqs: null, records: snapshotAt(journal, upper, null) };
   }
   const branch = index.branches.get(branchId);

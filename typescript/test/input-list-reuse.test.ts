@@ -175,7 +175,7 @@ test('evicting a bounded cache only recomputes; an old cursor stays on its fixed
   for (let index = 0; index < INPUT_PROJECTION_BOUND_CAPACITY + 3; index += 1) {
     session.journal.append([{ id: `pad:${index}`, value: { index } }]);
     session.listInputs({ limit: 1 });
-    // Each miss clones the prefix synchronously. Yield so concurrent timers still fire.
+    // Each miss still rebuilds synchronously. Yield so concurrent timers still fire.
     await new Promise<void>(resolve => setImmediate(resolve));
   }
   const retained = inputProjectionRetained(session.journal);
@@ -251,6 +251,53 @@ test('one upper bound keeps a full page hot and drops projections past its own c
   assert.equal(hot.clones, 0);
   assert.deepEqual(hot.versions, []);
   assert.deepEqual(session.listInputs({ cursor: first.nextCursor!, limit: 200 }).items.map(item => item.requestId), second.items.map(item => item.requestId));
+});
+
+test('an unfiltered prefix shares published values; a branch selection still isolates', async t => {
+  const linear = workspace(t);
+  grow(linear.session, 3, 2);
+  const journal = linear.session.journal;
+  let shared = 0;
+  let filtered = 0;
+  let bare = 0;
+  const sharedSnapshot = journal.sharedSnapshot.bind(journal);
+  const snapshot = journal.snapshot.bind(journal);
+  journal.sharedSnapshot = options => { shared += 1; return sharedSnapshot(options); };
+  journal.snapshot = options => {
+    if (options?.seqs === undefined) bare += 1;
+    else filtered += 1;
+    return snapshot(options);
+  };
+  const page = JSON.stringify(linear.session.listInputs({ limit: 10 }));
+  journal.sharedSnapshot = sharedSnapshot;
+  journal.snapshot = snapshot;
+  assert.ok(shared >= 1);
+  assert.equal(filtered, 0);
+  assert.equal(bare, 0);
+  assert.equal(JSON.stringify(linear.session.listInputs({ limit: 10 })), page);
+
+  const chat = workspace(t, () => true, 'chat');
+  assert.equal((await (await chat.session.submit('one', 'go')).wait()).status, 'completed');
+  await chat.session.whenIdle();
+  shared = 0;
+  filtered = 0;
+  bare = 0;
+  const branched = chat.session.journal;
+  const branchShared = branched.sharedSnapshot.bind(branched);
+  const branchSnapshot = branched.snapshot.bind(branched);
+  branched.sharedSnapshot = options => { shared += 1; return branchShared(options); };
+  branched.snapshot = options => {
+    if (options?.seqs === undefined) bare += 1;
+    else filtered += 1;
+    return branchSnapshot(options);
+  };
+  const chatPage = JSON.stringify(chat.session.listInputs({ limit: 10 }));
+  branched.sharedSnapshot = branchShared;
+  branched.snapshot = branchSnapshot;
+  assert.ok(shared >= 1);
+  assert.ok(filtered >= 1);
+  assert.equal(bare, 0);
+  assert.equal(JSON.stringify(chat.session.listInputs({ limit: 10 })), chatPage);
 });
 
 test('clearing the capture and reading again returns the same page bytes', t => {
