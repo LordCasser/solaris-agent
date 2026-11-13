@@ -255,3 +255,17 @@ TS 修好 safe 后项后（`unknown` → `not-executed`），实现者指出：*
 - 规范目前只写了「尚未轮到的 **safe** 后项」必须 `not-executed`，未覆盖 unsafe 后项。
 
 实现者选择不跟 Python（改成 `not-executed` 会改变既有「全 unsafe 批崩溃」形状，而那可能与并行组语义相关）。**待下一轮 sol 裁决**：未轮到的 unsafe 后项应该是 `not-executed`（它确实没跨过自己的线性化点）还是 `unknown`（保守，且与并行组占位一致）。若定为 `not-executed`，需同时决定全 unsafe 批的崩溃形状是否随之改变。
+
+### 返工完成(2026-11-13)
+
+| 项 | 提交 | 修复方式 | 红→绿证据 |
+| --- | --- | --- | --- |
+| R1 Rust 并发关闭越过未完成清理 | `2c668da` | `Session` 持有 `ChildCleanup` future;首次 `join_tasks` 把任务收进它,后续关闭者轮询同一个 future;drop 不丢句柄(挂在 session 上,不 spawn) | 修前第二个关闭者在 child 回调仍挂起时返回 `["session-again"]`;修后两个关闭都晚于 `child-returned`。drop 首个 close 后,后续 close 同样等满 |
+| R2 TS observe 两处误拒绝 | `e943f0f` | 抽出共用的 `releasedWait`(可投递消息→`message`,无目标或任一 wait-any 目标已不 working→`completed`,否则 null);现场入口、`awaitTargets`、`resumeWait` 都先看解除条件再判环;`waitEdges` 在解除条件成立时不再贡献任何边(含仍 working 的其余目标) | 修前 5 通过 2 失败(恢复后是 `failed` 而非 `succeeded`;`deadlockTarget` 仍返回 A);修后 7 项全过。真环仍拒绝 |
+| R3 TS 混合批后项分类 | `7efb03e` | `declareUnrecorded` 按**每个兄弟自己的** `replay` 决定占位,不再借用当前执行项 | 修前第 2 项公开状态 `unknown`;修后 `not-executed`,`execute` 计数 0、无 prepared/sources |
+
+顺带修掉噪声源:`955777f` 把 3 个亚秒墙钟期限用例改为「先等进入屏障,再由注入时钟推进」,断言数量未放宽;负载下(同时跑 Rust 474 项)5 连跑全过。
+
+**门禁**:Python **1582** / TypeScript **2433** / Rust 默认 **117 目标 / 1382 passed** / 0 failed。
+
+**仍待裁决**:未轮到的 `unsafe` 后项 Python 读 `not-executed`、TS 读 `unknown`(规范只覆盖了 safe 后项)。
