@@ -359,7 +359,9 @@ export function callRecord(state: DelegationState, callRef: string): CallRecord 
     turn may carry several inputs, and only the turn identity is shared. A
     `running` record without a prepared snapshot is not such a wait — the
     batch declaration of a mixed batch marks its calls before parse runs — so
-    only a persisted admission resumes; the marker is closed by recovery. */
+    only a persisted admission resumes. `dispatchStarted: false` is still that
+    placeholder even if a snapshot were attached; admission drops the flag.
+    The marker is closed by recovery. */
 export function suspendedCall(state: DelegationState, caller: Caller): CallRecord | undefined {
   for (const message of [...caller.history()].reverse()) {
     if (message.turnId !== undefined && message.turnId !== caller.turnId) continue;
@@ -374,7 +376,11 @@ export function suspendedCall(state: DelegationState, caller: Caller): CallRecor
   return undefined;
 }
 
-/** Whether one running call record is an admitted wait rather than a dispatch marker. */
+/** Whether one running call record is an admitted wait rather than a placeholder.
+
+    A prepared snapshot is necessary but not sufficient: `dispatchStarted: false`
+    means the call has not crossed its own linearization point. Admission
+    replaces that placeholder and leaves the flag absent. */
 function admittedWait(record: CallRecord): boolean {
-  return record.status === 'running' && record.prepared !== null && record.prepared !== undefined;
+  return record.status === 'running' && record.prepared !== null && record.prepared !== undefined && record.dispatchStarted !== false;
 }

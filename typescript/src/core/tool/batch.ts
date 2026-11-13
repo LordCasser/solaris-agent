@@ -27,12 +27,12 @@
     same running marker with the prepared snapshot and frozen sources. The
     commit also carries the assistant declaration and a record for every
     sibling, because a durable declaration cannot leave a call with no record.
-    Each sibling's own replay chooses that placeholder, not the call being
-    entered. A safe sibling this serial batch has not entered is
-    `dispatchStarted: false`; an unsafe sibling stays an unmarked running
-    record. A crash after entry reopens as dispatched, outcome unconfirmed,
-    and closes through recovery as `failed`/`result-unknown` — never as a
-    call that never ran, and never by running the call again.
+    A sibling this serial batch has not entered is `dispatchStarted: false`
+    whatever its own replay says. Only the call that just crossed its
+    linearization point is an unmarked running record. A crash after entry
+    reopens that call as dispatched, outcome unconfirmed, and closes it
+    through recovery as `failed`/`result-unknown`. Siblings that have not
+    crossed their own point close as not-executed, and nothing is run again.
 
     An early exit — an undecided
     authorization or the turn's stop signal — commits what the batch already
@@ -41,9 +41,11 @@
 
     A batch holding a coordination call cannot wait for that boundary: the call
     may suspend on a wait, so the declaration commits ahead of dispatch together
-    with a running marker for every call the batch names. A crash in between then
-    replays as declared-but-unconfirmed and closes through recovery, never as a
-    declaration whose calls have no record at all. */
+    with a `dispatchStarted: false` placeholder for every call the batch names.
+    That placeholder is not a dispatch. Admission of a wait, or entry into
+    `execute`, replaces it for that call alone. A crash before either point
+    reads the call as not-executed, never as a declaration whose calls have
+    no record at all. */
 import type { ToolAccess, ToolContext, ToolDefinition } from '../../definitions/tool.js';
 import { COORDINATION_TOOL_NAMES } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
@@ -239,7 +241,7 @@ export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls:
   // reserve inside their own declaration; a mixed end batch is refused
   // synchronously and does not need a placeholder.
   if (reservesSharedQuota(pinned, calls)) {
-    declareRunning(pinned, batch, false);
+    declareRunning(pinned, batch);
     flush(pinned, batch.draft);
   }
   pinned.qualify?.();
@@ -296,7 +298,7 @@ type PreparedCall = {
 
 /** Parallel batches own one physical receipt index; only external awaits overlap. */
 async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, used: number): Promise<BatchOutcome> {
-  declareRunning(chain, batch, false);
+  declareRunning(chain, batch);
   flush(chain, batch.draft);
   const entries = batch.entries;
   const limit = chain.maxConcurrentTools as number;
@@ -511,20 +513,22 @@ function begin(chain: ToolChain, calls: readonly ModelToolCall[], response?: Too
 
 /** Mark every call of a batch that commits its declaration ahead of dispatch.
 
-    A batch holding a coordination call persists its declaration before the
-    first call runs, so each declared call is marked in that same commit: a
-    crash before the batch's own flush then replays as "declared, dispatch
-    unconfirmed" and closes through the recovery path as `result-unknown`,
-    instead of leaving a declaration whose calls have no record at all. Replay
-    reads that recordless shape as damage, because no receipt can ever pair it.
+    A batch holding a coordination call, a shared-quota reservation, or a
+    parallel group persists its declaration before the first call runs. Each
+    declared call is `dispatchStarted: false` in that same commit: the
+    placeholder keeps the history pairable, and it is not a dispatch. A crash
+    before that call's own linearization point — admission for a wait, the
+    group commit for a parallel member, `execute` for a serial call — reads
+    as not-executed. Replay would treat a declaration with no call record as
+    damage, because no receipt can ever pair it.
 
-    The marker carries no prepared snapshot: parse has not run yet. That is the
-    same state a refusal before parse persists, and it is what separates this
-    marker from an admitted coordination wait — `admitCall` persists the parsed
-    wait, and only such an admission is resumed after a restart. */
-function declareRunning(chain: ToolChain, batch: Batch, waitingToDispatch = true): void {
+    The marker carries no prepared snapshot: parse has not run yet. That is
+    what separates it from an admitted coordination wait — `admitCall` replaces
+    this call's record with the parsed wait and drops `false`, and only such
+    an admission is resumed after a restart. */
+function declareRunning(chain: ToolChain, batch: Batch): void {
   for (const entry of batch.entries) {
-    batch.draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running', ...(waitingToDispatch ? {} : { dispatchStarted: false }) } as CallRecord));
+    batch.draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running', dispatchStarted: false } as CallRecord));
   }
 }
 
@@ -555,13 +559,10 @@ function alreadyRunning(chain: ToolChain, callRef: string): boolean {
 
     The dispatching call already has its real prepared snapshot. Siblings with
     no fact yet receive only the pre-parse running shape; staged successes or
-    refusals remain untouched. The shape follows that sibling's own replay
-    declaration, not the call that just committed. An unsafe sibling stays an
-    unmarked running record, so restart closes it through the existing
-    result-unknown path. A safe sibling has not crossed its own linearization
-    point — serial execution is still on the call that just committed — so it
-    is `dispatchStarted: false` and restart reads it as not-executed instead
-    of an unknown external effect. */
+    refusals remain untouched. Replay does not choose the shape. A sibling
+    this serial batch has not entered has not crossed its own linearization
+    point, so it is `dispatchStarted: false` and restart reads it as
+    not-executed instead of an unknown external effect. */
 function declareUnrecorded(chain: ToolChain, draft: Draft, entries: readonly ToolCallEntry[]): void {
   const recorded = new Set<string>();
   for (const key of chain.records.keys()) {
@@ -573,8 +574,7 @@ function declareUnrecorded(chain: ToolChain, draft: Draft, entries: readonly Too
   for (const entry of entries) {
     const id = `call:${entry.callRef}`;
     if (recorded.has(id)) continue;
-    const safe = chain.definitions.get(entry.name)?.replay === 'safe';
-    draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running', ...(safe ? { dispatchStarted: false } : {}) } as CallRecord));
+    draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running', dispatchStarted: false } as CallRecord));
     recorded.add(id);
   }
 }

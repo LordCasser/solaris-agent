@@ -18,9 +18,12 @@ export type CallEvidence =
 /** One tool call's persisted dispatch facts and eventual terminal receipt.
 
     `running` represents an admitted coordination wait, a serial dispatch
-    entered for either replay tier, or a parallel declaration. For parallel
-    groups and safe siblings not yet entered, `dispatchStarted: false`
-    distinguishes unstarted positions from calls whose outcome may be unknown.
+    entered for either replay tier, or a parallel declaration.
+    `dispatchStarted: false` is a declaration, pairing placeholder, or quota
+    reservation that has not crossed its own linearization point — any replay
+    tier. `true` is a parallel group's dispatch commit. An absent flag is a
+    serial entry or an admitted wait, and keeps the older unknown-dispatch
+    meaning.
 
     `rawArguments` is the model's original string, or its `argumentsRef`
     marker when the serialized text outgrew the inline bound; `prepared` is

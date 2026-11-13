@@ -30,7 +30,12 @@ function base(caller: Caller, entry: ToolCallEntry, prepared: unknown, status: s
   };
 }
 
-/** Persist one call as admitted: its wait may suspend after this batch. */
+/** Persist one call as admitted: its wait may suspend after this batch.
+
+    Admission is this call's dispatch linearization point. The replacement
+    omits `dispatchStarted`, so a coordination placeholder of `false` does not
+    survive: a cold read is an admitted wait, not not-executed. Siblings keep
+    the records this commit does not touch, including their `false` markers. */
 export function admitCall(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: unknown): void {
   caller.qualify?.();
   state.commit([{ id: `call:${entry.callRef}`, value: base(caller, entry, prepared, 'running') }]);

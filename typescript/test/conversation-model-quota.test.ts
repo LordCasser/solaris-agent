@@ -384,10 +384,9 @@ test('a child ask spends the same conversation ceiling', async t => {
   assert.deepEqual(protocol.requests.filter(request => questionOf(request) !== undefined), []);
   const ask = callNamed(session, 'conversation_message');
   assert.ok(ask !== undefined && isRecord(ask.error));
-  // TS 的协调批次会在首个调用前声明整批 running(等待可能挂起),所以未回执的
-  // ask 按保守形状以同一原因收束为 failed;闭合原因与 Python 的 not-executed
-  // 同码,ask 本身仍未冻结、未派发。
-  assert.deepEqual([ask.status, ask.error.code], ['failed', 'model-limit']);
+  // 协调批次的占位是 dispatchStarted:false。ask 没跨过自己的派发点,
+  // 所以按 not-executed 收束,原因仍是 model-limit;它没有冻结,也没有外呼。
+  assert.deepEqual([ask.status, ask.error.code], ['not-executed', 'model-limit']);
   assert.equal(chargedAttempts(session, child.key as string), 2);
 });
 

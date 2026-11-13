@@ -215,11 +215,13 @@ test('a mixed batch killed inside its ordinary call reopens as a recoverable clo
   // was unopenable forever; the shape now closes as "dispatch unconfirmed".
   assert.equal(session.view().status, 'running');
   assert.equal(session.recover(), true);
-  const statuses = declared.map(call => workspace.calls().get(`call:${call.callRef}`));
-  for (const [at, record] of statuses.entries()) {
-    assert.equal(record?.status, 'failed', `declared call ${String(at)} closes as failed`);
-    assert.deepEqual((record?.error as Recorded).code, 'result-unknown', 'an unconfirmed dispatch is result-unknown, never a silent absence');
-  }
+  const byName = new Map(declared.map(call => [call.name, workspace.calls().get(`call:${call.callRef}`)]));
+  const entered = byName.get('crash');
+  const unreached = byName.get('conversation_observe');
+  assert.equal(entered?.status, 'failed', 'the call that entered execute closes as failed');
+  assert.deepEqual((entered?.error as Recorded).code, 'result-unknown', 'an unconfirmed dispatch is result-unknown, never a silent absence');
+  assert.equal(unreached?.status, 'not-executed', 'a sibling that never reached its own dispatch is not-executed');
+  assert.equal(unreached?.prepared, null);
   const receipts = session.messages({ limit: 20 }).messages.filter(item => item.role === 'tool');
   assert.equal(receipts.length, 2, 'every declared call carries exactly one receipt');
   assert.equal(protocol.calls, 0, 'recovery re-dispatches nothing');
@@ -245,13 +247,13 @@ test('a declared batch killed during its admitted wait resumes the wait and clos
   assert.equal(first.session.recover(), true);
   const observeRef = declared.find(call => call.name === 'conversation_observe')?.callRef ?? '';
   const siblingRef = declared.find(call => call.name === 'crash')?.callRef ?? '';
-  // Recovery re-enters the admitted wait instead of dropping it, and the tool
-  // the crash caught is closed as an unconfirmed dispatch in the same recovery.
+  // Recovery re-enters the admitted wait instead of dropping it. The tool
+  // declared beside it never reached its own dispatch, so it closes not-executed.
   await until(() => workspace.receiptRefs().includes(observeRef) && workspace.receiptRefs().includes(siblingRef));
   assert.equal(workspace.calls().get(`call:${observeRef}`)?.status, 'succeeded', 'the resumed wait returns its own result');
   const closed = workspace.calls().get(`call:${siblingRef}`);
-  assert.equal(closed?.status, 'failed', 'the sibling never confirms, so it closes as failed');
-  assert.deepEqual((closed?.error as Recorded).code, 'result-unknown');
+  assert.equal(closed?.status, 'not-executed', 'the sibling never reached its own dispatch');
+  assert.equal(closed?.prepared, null);
   assert.deepEqual((workspace.child()?.code), 'result-unknown', 'the watched child closes with the existing subtree semantics');
   assert.equal(first.session.view().status, 'completed', 'the recovered turn carries on to its answer');
   // Nothing is left dangling: every declared call of every batch has a receipt.

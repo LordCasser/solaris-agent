@@ -99,9 +99,9 @@ test('unsafe dispatch accounts for every declared call before external work and 
       assert.deepEqual([future.status, future.prepared], ['running', null]);
       assert.deepEqual([...session.activeToolCalls], [firstRef]);
       const live = toolFacts(fixed.records, fixed.untilCommit, { scope, runtime: { activeToolCalls: [...session.activeToolCalls] } });
-      assert.deepEqual(Object.fromEntries(live.items.map(item => [item.callRef, item.status])), { [firstRef]: 'running', [futureRef]: 'unknown' });
+      assert.deepEqual(Object.fromEntries(live.items.map(item => [item.callRef, item.status])), { [firstRef]: 'running', [futureRef]: 'not-executed' });
       const cold = toolFacts(fixed.records, fixed.untilCommit, { scope });
-      assert.deepEqual(Object.fromEntries(cold.items.map(item => [item.callRef, item.status])), { [firstRef]: 'unknown', [futureRef]: 'unknown' });
+      assert.deepEqual(Object.fromEntries(cold.items.map(item => [item.callRef, item.status])), { [firstRef]: 'unknown', [futureRef]: 'not-executed' });
       return { first: true };
     } catch (error) {
       readError = error;
@@ -122,7 +122,7 @@ test('unsafe dispatch accounts for every declared call before external work and 
   assert.equal(result.status, 'completed');
   assert.deepEqual(executed, ['first', 'second']);
   assert.ok(fixed);
-  assert.deepEqual(Object.fromEntries(toolFacts(fixed.records, fixed.untilCommit, { scope }).items.map(item => [item.callRef, item.status])), { [firstRef]: 'unknown', [futureRef]: 'unknown' });
+  assert.deepEqual(Object.fromEntries(toolFacts(fixed.records, fixed.untilCommit, { scope }).items.map(item => [item.callRef, item.status])), { [firstRef]: 'unknown', [futureRef]: 'not-executed' });
   assert.deepEqual((fixed.records.get(`call:${futureRef}`) as CallRecord).prepared, null);
   const closed = captureHistory(session);
   assert.deepEqual(Object.fromEntries(toolFacts(closed.records, closed.untilCommit, { scope }).items.map(item => [item.name, item.status])), { first: 'completed', second: 'completed' });
