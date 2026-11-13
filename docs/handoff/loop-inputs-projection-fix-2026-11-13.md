@@ -853,3 +853,26 @@ B=1351 的 `messages` 拆分：
 ### 由此发现的新二次项：`safePoints` 的 `creatingBranch`
 
 `safePoints` 比 `messages` 多出的部分随 B 增长更快（7.1ms → 20ms）。定位到 `timeline.ts` 的 `creatingBranch`：**对每个 point 各走一遍长度为 B 的 `chain`**，161 个 point × 1351 步 = **217,511 步**。即 O(points × B)——与本次事故同型（只读、纯 CPU、同步）。已派修。
+
+### `0a480a5`：`safePoints` 的 point×chain 二次项
+
+改动前：对**每个 point** 各走一遍长度为 B 的 `chain`。改动后：按本次读取的 `head` 只走**一遍**祖先链，建 `nodeId → {branchId, createdSeq}` 表，point 改查表。表只活在这一次 `checkedTimeline(snapshot.records)` 上；`head` 不同即另一份快照，不共用。链上的分支只扫自己前缀，**头不在这条链上的分支仍单独走自己的 `chain`**，所以「最大 `createdSeq` 且 `createdSeq ≤ node.seq`」的旧规则不变。
+
+| 规模 | points | chain 步 | `safePoints` 中位 |
+| --- | --- | --- | --- |
+| B=187 | 22 | 4,114 → **187** | 0.393ms → 0.429ms（噪声带） |
+| B=1351 | 161 | **217,511 → 1,351** | **7.425ms → 2.232ms** |
+| B=2702 | 322 | 870,044 → **2,702** | **27.675ms → 4.261ms** |
+
+改后每节点 0.00229 / 0.00165 / 0.00158 ms——**回到线性**。三档各 3 页逐字节相同；`npm test` 2502 / 0。
+
+**已登记未改**：多分支时建表是「每分支前缀扫一遍」→ 数百分支叠在同一条头上是 O(分支数 × 链长)；当前无此量级。单页仍先物化整条链再切片（B=1351 的 2.232ms 里 `snapshot` 深克隆占 48%、`captureHistory` 占 68%）。
+
+### 四套门禁（`0a480a5`）
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1632 passed / 1795 subtests / 0 failed** |
+| TypeScript | **2502 passed / 0 failed** |
+| Rust 默认 | **122 目标 / 1430 passed / 0 failed** |
+| Rust `--features mcp` | **122 目标 / 1442 passed / 0 failed** |
