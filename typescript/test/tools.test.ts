@@ -9,6 +9,8 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { serialize } from '../src/core/tool/evidence.js';
+import { projectedContent } from '../src/core/tool/projection.js';
 import { createAgentServer, defineInteractiveChannel, defineTool, ServiceError } from '../src/index.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
 import type { Access } from '../src/session/session.js';
@@ -483,4 +485,125 @@ test('invalid tool arguments are not executed and the error returns to the model
   assert.equal(receipt?.isError, true);
   const carried = protocol.requests[1].payload.messages.at(-1);
   assert.deepEqual(carried, { role: 'tool', content: receipt?.content, callId: 'c1' });
+});
+
+/** One echo whose execute returns a fixed host value. Schema accepts `{}`. */
+function returning(value: unknown): ToolDefinition {
+  return defineTool({
+    name: 'echo',
+    description: 'Return one host value.',
+    parameters: { type: 'object' },
+    execute: () => value,
+  });
+}
+
+/** The latest call record and the raw journal text of one finished submit. */
+async function submitted(t: TestContext, tool: ToolDefinition, valueName = 'echo'): Promise<{ record: Record<string, unknown>; text: string; artifacts: string }> {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: valueName, arguments: '{}' })] },
+    { text: 'continued' },
+  ]);
+  const { dataDir, session } = start(t, protocol, { tools: [tool] });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'continued' });
+  const text = readFileSync(join(dataDir, 'chat', `${session.sessionId}.jsonl`), 'utf8');
+  const record = [...latest(text.trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine), 'call:').values()][0];
+  assert.ok(record !== undefined);
+  return { record, text, artifacts: join(dataDir, 'chat', session.sessionId, 'artifacts') };
+}
+
+test('a non-finite tool result fails as invalid-tool-result and is not stored as null', async t => {
+  const small = await submitted(t, returning({ n: Number.NaN }));
+  assert.equal(small.record.status, 'failed');
+  assert.equal('evidence' in small.record, false);
+  assert.deepEqual(small.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(small.text.includes('"n":null'), false);
+  assert.equal(small.text.includes('NaN'), false);
+  assert.equal(existsSync(small.artifacts), false);
+  // Above the inline bound the old serializer wrote {"n":null} into the artifact and the call succeeded.
+  const large = await submitted(t, returning({ n: Number.NaN, pad: 'x'.repeat(9000) }));
+  assert.equal(large.record.status, 'failed');
+  assert.equal('evidence' in large.record, false);
+  assert.equal((large.record.error as { code: string }).code, 'invalid-tool-result');
+  assert.equal(large.text.includes('"n":null'), false);
+  assert.equal(existsSync(large.artifacts), false);
+});
+
+test('nested non-finite numbers and infinities fail the same way', async t => {
+  const nested = await submitted(t, returning({ a: { b: [1, Number.NaN] } }));
+  assert.equal(nested.record.status, 'failed');
+  assert.deepEqual(nested.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(nested.text.includes('[1,null]'), false);
+  const infinity = await submitted(t, returning({ hi: Number.POSITIVE_INFINITY, lo: Number.NEGATIVE_INFINITY }));
+  assert.equal(infinity.record.status, 'failed');
+  assert.equal((infinity.record.error as { code: string }).code, 'invalid-tool-result');
+  assert.equal(infinity.text.includes('"hi":null'), false);
+  assert.equal(infinity.text.includes('"lo":null'), false);
+});
+
+test('finite numbers, null, negative zero and large integers still persist', async t => {
+  const returned = {
+    n: 1.5,
+    nil: null,
+    negZero: -0,
+    big: Number.MAX_SAFE_INTEGER,
+    deep: { a: { b: [1, null, false, 'ok'] } },
+  };
+  const { record } = await submitted(t, returning(returned));
+  assert.equal(record.status, 'succeeded');
+  assert.deepEqual(record.evidence, {
+    value: { n: 1.5, nil: null, negZero: 0, big: Number.MAX_SAFE_INTEGER, deep: { a: { b: [1, null, false, 'ok'] } } },
+  });
+});
+
+test('serialize and toModel reject non-finite numbers before they become null', () => {
+  assert.throws(() => serialize({ n: Number.NaN }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-result');
+    assert.equal(error.status, 400);
+    return true;
+  });
+  assert.throws(() => serialize({ a: { b: [1, Number.POSITIVE_INFINITY] } }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-result');
+    return true;
+  });
+  assert.throws(() => serialize({ n: new Number(Number.NaN) }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-result');
+    return true;
+  });
+  assert.equal(serialize(new Number(1)), JSON.stringify(new Number(1)));
+  const finite = { n: 1.5, nil: null, negZero: -0, big: Number.MAX_SAFE_INTEGER, deep: { a: { b: [1, null, false, 'ok'] } } };
+  assert.equal(serialize(finite), JSON.stringify(finite));
+  const seen: unknown[] = [];
+  const tool = defineTool({
+    name: 'echo',
+    description: 'Project one value.',
+    parameters: { type: 'object' },
+    execute: () => 1,
+    toModel: value => {
+      seen.push(value);
+      return 'projected';
+    },
+  });
+  assert.throws(() => projectedContent(tool, { value: { n: Number.NaN } }, { n: Number.NaN }, '/tmp/unused'), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-projection');
+    assert.equal(error.status, 400);
+    return true;
+  });
+  assert.throws(() => projectedContent(tool, { value: { a: { b: [1, Number.NaN] } } }, { a: { b: [1, Number.NaN] } }, '/tmp/unused'), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-projection');
+    return true;
+  });
+  const plain = defineTool({ name: 'echo', description: 'Project JSON.', parameters: { type: 'object' }, execute: () => 1 });
+  assert.throws(() => projectedContent(plain, { value: { n: Number.NEGATIVE_INFINITY } }, { n: Number.NEGATIVE_INFINITY }, '/tmp/unused'), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-projection');
+    return true;
+  });
+  assert.deepEqual(seen, []);
+  assert.equal(projectedContent(tool, { value: finite }, finite, '/tmp/unused'), 'projected');
+  assert.deepEqual(seen, [JSON.parse(JSON.stringify(finite))]);
 });

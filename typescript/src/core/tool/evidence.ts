@@ -26,12 +26,33 @@ function invalidArguments(): ServiceError {
   return new ServiceError('invalid-arguments');
 }
 
-/** Serialize one tool value; a value JSON cannot hold is an invalid result. */
+/** Whether one JSON.stringify input is a non-finite number, including a boxed one.
+
+    The replacer runs before `JSON.stringify` unboxes `Number` objects and
+    rewrites `NaN` / `±Infinity` to `null`, so both shapes have to be refused
+    here. `-0` is finite and stays. */
+function nonFiniteNumber(item: unknown): boolean {
+  const numeric = typeof item === 'number' ? item : item instanceof Number ? item.valueOf() : undefined;
+  return typeof numeric === 'number' && !Number.isFinite(numeric);
+}
+
+/** Serialize one tool value; a value JSON cannot hold is an invalid result.
+
+    Non-finite numbers are not JSON. `JSON.stringify` would spell them as
+    `null`, and inline evidence keeps the host's original value, so the
+    journal would reject the terminal batch (`invalid-json`) while the call
+    stayed `running`. Past the inline bound that spelling is the artifact
+    body and the call would succeed with a value the host never returned.
+    Refuse before either write. Status matches Python: 400. */
 export function serialize(value: unknown): string {
   let text: string | undefined;
   try {
-    text = JSON.stringify(value);
-  } catch {
+    text = JSON.stringify(value, (_key, item: unknown) => {
+      if (nonFiniteNumber(item)) throw new ServiceError('invalid-tool-result');
+      return item;
+    });
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
     throw new ServiceError('invalid-tool-result');
   }
   if (text === undefined) throw new ServiceError('invalid-tool-result');

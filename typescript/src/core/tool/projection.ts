@@ -1,5 +1,6 @@
 /** Model-visible projection of one tool result: bounded text derived from evidence. */
 import type { ToolDefinition } from '../../definitions/tool.js';
+import { ServiceError } from '../../errors/serviceError.js';
 import { clone } from '../../util/json.js';
 import { materialize } from './evidence.js';
 import type { CallEvidence } from './records.js';
@@ -9,10 +10,32 @@ export const MODEL_OUTPUT_BYTES = 8192;
 
 const TRUNCATED = '\n[truncated]';
 
+/** Whether one JSON.stringify input is a non-finite number, including a boxed one. */
+function nonFiniteNumber(item: unknown): boolean {
+  const numeric = typeof item === 'number' ? item : item instanceof Number ? item.valueOf() : undefined;
+  return typeof numeric === 'number' && !Number.isFinite(numeric);
+}
+
+/** JSON text of one evidence value, refusing numbers JSON cannot spell.
+
+    `clone` is `JSON.parse(JSON.stringify(...))` and would hand `toModel` a
+    `null` where the host returned `NaN`. The same spelling would become the
+    default projection. Status matches Python: 400. */
+function jsonText(value: unknown): string | undefined {
+  return JSON.stringify(value, (_key, item: unknown) => {
+    if (nonFiniteNumber(item)) throw new ServiceError('invalid-tool-projection');
+    return item;
+  });
+}
+
 /** The base text of one projection: the host callback, else bounded JSON. */
 function baseText(tool: ToolDefinition, value: unknown): string {
-  if (tool.toModel === undefined) return JSON.stringify(value);
-  const text = tool.toModel(clone(value));
+  const encoded = jsonText(value);
+  if (tool.toModel === undefined) return encoded as string;
+  // A root `undefined` or function has no JSON text. `clone` throws on that
+  // input; keep the same failure instead of inventing a copy.
+  const copy = encoded === undefined ? clone(value) : JSON.parse(encoded) as unknown;
+  const text = tool.toModel(copy);
   if (typeof text !== 'string') throw new Error('toModel must return text');
   return text;
 }
