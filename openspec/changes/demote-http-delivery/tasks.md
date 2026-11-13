@@ -426,3 +426,19 @@ grok 给出公开证据:vLLM PR 25054 的具名 `tool_choice` 流式响应最后
 - 接纳新阻塞等待时,在**同一串行接纳段内先结算**已满足返回条件的既有等待(提交其配对回执),再按最新提交事实构图;不得先省略边再异步补回执。
 - sol 不接受「同一轮里完成」作为替代——TS 的 `resumeWait` 明确让 `completed` 分支经过 `await` 后才补回执,不能据此声称「判定与写回执必在同一串行段」。
 - 登记为**不变量缺口**,不是已复现的线上死锁。
+
+### Q1 归一化落地(2026-11-13)
+
+| 语言 | 提交 | 归一化后 |
+| --- | --- | --- |
+| Python | `8960915` | `execute` 1、`stop == "tools"`、终态 completed；改动前是 `invalid-stream`/计数 0 |
+| TypeScript | `358cac8` | 同上；全量 2450 / 0 |
+| Rust | `0571acd` | 同上；测试文件改名 `normalize_stop_tool_calls.rs`；两套 1397 / 1409、0 failed |
+
+**三语一致保留结构拒绝**：id/name 为空、重复 id、参数增量非字符串 → 不可重试 `invalid-stream`、零派发。
+**一处刻意不统一在协议层**：参数文本不是合法 JSON 时，三语都与 `tool_calls` 路径一致——先成为工具轮次，再由工具层记 `not-executed`/`invalid-arguments`、零派发。在协议层改成 `invalid-stream` 会连带改变 `tool_calls` 路径，超出本项。
+
+### Python 缺依赖可诊断(包外暴露)
+
+`322bd41`：缺 `aiohttp` 时抛 `unsupported-capability`，`details` 为固定常量 `{"capability":"chat-completions","install":"pip install \"solaris-agent[aiohttp]\""}`；`pyproject.toml` 新增可选组 `aiohttp = ["aiohttp>=3.9"]`，`dependencies` 仍为空。
+**持久化闸门的放宽方式**:`public_diagnostics` 对 `_CHAT_COMPLETIONS_DEPENDENCY` 做**常量精确匹配**,不是形状匹配——上游无法用 `{capability, install}` 注入任意文本。改动前同一场景是 `internal-error`。
