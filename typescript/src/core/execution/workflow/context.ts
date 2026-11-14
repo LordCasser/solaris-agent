@@ -25,7 +25,7 @@ import { consume, pendingFor } from '../../conversation/delegation/message.js';
 import type { Investigation } from './investigation.js';
 import type { WorkflowPort } from './port.js';
 import { invocationPort } from './invocation.js';
-import { sampleDirect } from './request.js';
+import { sampleDirect, stringMaterial } from './request.js';
 import { runFrozenRound, runRound } from './round.js';
 import type { FrozenAnswer } from '../compaction.js';
 
@@ -308,10 +308,17 @@ export class WorkflowInvocation implements WorkflowContext {
     }
   }
 
-  /** Adopt the live carrier of an active investigation, else open a fresh one. */
+  /** Adopt the live carrier of an active investigation, else open a fresh one.
+
+      A completed cache and a live carrier never read this material. A missing
+      end schema is still that configuration's own refusal. Only a new
+      investigation judges the slot, and it does so before the opening batch
+      exists: a non-string is `invalid-input` and is not written. */
   private reuseOrOpen(key: string, binding: WorkflowBinding, material: string | undefined): Investigation {
     const live = this.port.carrier(key);
     if (live !== undefined) return live;
+    if (binding.configuration.end === undefined) throw new ServiceError('missing-end-schema');
+    stringMaterial(material);
     const { carrier, changes } = openInvestigation(this.port, binding, key, material ?? '');
     this.check();
     this.port.append(changes);

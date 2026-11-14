@@ -1,4 +1,4 @@
-/** Direct-sample material must not be frozen as a null stand-in for NaN. */
+/** Direct-sample and investigation material must be a string or omitted. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -66,58 +66,47 @@ function userSpelling(journal: string): string {
 const ask = (ctx: WorkflowContext, key: string, material?: unknown): Promise<string> =>
   (ctx.request as (key: string, configuration: string, material?: unknown) => Promise<string>)(key, 'ask', material);
 
-test('a non-finite direct sample is not frozen as null', async t => {
-  const nan = await run(t, async ctx => { ctx.finish(await ask(ctx, 'k1', { n: Number.NaN })); });
-  assert.deepEqual(nan.outcome, { status: 'failed', code: 'invalid-json' });
-  assert.equal(nan.journal.includes('"n":null'), false);
-  assert.equal(nan.journal.includes('request:'), false);
-  assert.equal(nan.calls, 0);
+const probe = (ctx: WorkflowContext, key: string, material?: unknown): Promise<unknown> =>
+  (ctx.investigate as (key: string, configuration: string, material?: unknown) => Promise<unknown>)(key, 'probe', material);
 
-  const infinite = await run(t, async ctx => { ctx.finish(await ask(ctx, 'k1', { n: Number.POSITIVE_INFINITY })); });
-  assert.deepEqual(infinite.outcome, { status: 'failed', code: 'invalid-json' });
-  assert.equal(infinite.journal.includes('"n":null'), false);
-  assert.equal(infinite.calls, 0);
-});
+/** A non-string is `invalid-input` / 400, with no model call and no frozen user body. */
+function refused(error: unknown): boolean {
+  assert.ok(error instanceof ServiceError);
+  assert.equal(error.code, 'invalid-input');
+  assert.equal(error.status, 400);
+  return true;
+}
 
-test('boxed, nested, and toJSON material are refused before the request freezes', async t => {
-  const boxed = await run(t, async ctx => { ctx.finish(await ask(ctx, 'k', new Number(Number.NaN))); });
-  assert.deepEqual(boxed.outcome, { status: 'failed', code: 'invalid-json' });
-  assert.equal(boxed.journal.includes('"content":null'), false);
-  assert.equal(boxed.calls, 0);
+/** No user message was persisted without a content field, and no empty-object stand-in. */
+function clean(journal: string): void {
+  assert.equal(journal.includes('request:'), false);
+  assert.equal(journal.includes('"content":{}'), false);
+  assert.equal(journal.includes('"role":"user"'), false);
+}
 
-  const nested = await run(t, async ctx => { ctx.finish(await ask(ctx, 'k', { a: { b: [1, Number.POSITIVE_INFINITY] } })); });
-  assert.deepEqual(nested.outcome, { status: 'failed', code: 'invalid-json' });
-  assert.equal(nested.journal.includes('[1,null]'), false);
+const NON_STRINGS = [
+  ['map', new Map([['a', 1]])],
+  ['date', new Date('2020-01-02T03:04:05.000Z')],
+  ['toJSON undefined', { secret: 'keep', toJSON: () => undefined }],
+  ['toJSON function', { secret: 'keep', toJSON: () => function hidden() { return 'x'; } }],
+  ['nan object', { n: Number.NaN }],
+  ['infinity object', { n: Number.POSITIVE_INFINITY }],
+  ['boxed number', new Number(Number.NaN)],
+  ['nested infinity', { a: { b: [1, Number.POSITIVE_INFINITY] } }],
+  ['toJSON nan', { toJSON: () => Number.NaN }],
+  ['persistable object', { n: 1.5, ok: true }],
+] as const;
 
-  const rewritten = await run(t, async ctx => { ctx.finish(await ask(ctx, 'k', { toJSON: () => Number.NaN })); });
-  assert.deepEqual(rewritten.outcome, { status: 'failed', code: 'invalid-json' });
-  assert.equal(rewritten.journal.includes('"content":null'), false);
-  assert.equal(rewritten.calls, 0);
-});
-
-test('persistable direct-sample material keeps the previous user content bytes', async t => {
-  const legal = {
-    n: 1.5,
-    z: -0,
-    big: Number.MAX_SAFE_INTEGER,
-    nil: null,
-    deep: { a: [1, false, 'ok'] },
-    '😀': 'kept',
-  };
-  const object = await run(t, async ctx => { ctx.finish(await ask(ctx, 'obj', legal)); });
-  assert.deepEqual(object.outcome, { status: 'completed', output: 'direct' });
-  assert.equal(userSpelling(object.journal), `"role":"user","content":${JSON.stringify(JSON.parse(JSON.stringify(legal)))}`);
-
-  const text = await run(t, async ctx => { ctx.finish(await ask(ctx, 'text', 'plain')); });
-  assert.deepEqual(text.outcome, { status: 'completed', output: 'direct' });
-  assert.equal(userSpelling(text.journal), '"role":"user","content":"plain"');
-
-  let spelled = 0;
-  const viaToJSON = { toJSON: () => { spelled += 1; return { n: 1, ok: true }; } };
-  const rewritten = await run(t, async ctx => { ctx.finish(await ask(ctx, 'json', viaToJSON)); });
-  assert.equal(spelled, 1);
-  assert.deepEqual(rewritten.outcome, { status: 'completed', output: 'direct' });
-  assert.equal(userSpelling(rewritten.journal), '"role":"user","content":{"n":1,"ok":true}');
+test('a non-string direct sample is invalid-input before the request freezes', async t => {
+  for (const [name, material] of NON_STRINGS) {
+    const result = await run(t, async ctx => {
+      await assert.rejects(ask(ctx, 'k', material), refused, name);
+      ctx.finish('stopped');
+    });
+    assert.deepEqual(result.outcome, { status: 'completed', output: 'stopped' }, name);
+    assert.equal(result.calls, 0, name);
+    clean(result.journal);
+  }
 });
 
 test('key, configuration, execute, and cache checks still precede material', async t => {
@@ -140,12 +129,35 @@ test('key, configuration, execute, and cache checks still precede material', asy
   assert.equal(denied.calls, 0);
 });
 
-test('an investigation still rejects non-finite material at the journal', async t => {
-  const investigated = await run(t, async ctx => {
-    await (ctx.investigate as (key: string, configuration: string, material?: unknown) => Promise<unknown>)('k', 'probe', { n: Number.NaN });
-  });
-  assert.deepEqual(investigated.outcome, { status: 'failed', code: 'invalid-json' });
-  assert.equal(investigated.journal.includes('"n":null'), false);
-  assert.equal(investigated.journal.includes('message:'), false);
-  assert.equal(investigated.calls, 0);
+test('string material keeps the previous user content bytes', async t => {
+  const samples: [string, string | undefined, string][] = [
+    ['omitted', undefined, ''],
+    ['empty', '', ''],
+    ['plain', 'plain', 'plain'],
+    ['emoji', '界😀', '界😀'],
+    ['surrogate', 'a\uD83D\uDE00b', 'a\uD83D\uDE00b'],
+    ['multiline', 'one\ntwo\r\nthree', 'one\ntwo\r\nthree'],
+    ['large', 'x'.repeat(100_000), 'x'.repeat(100_000)],
+  ];
+  for (const [name, material, expected] of samples) {
+    const result = await run(t, async ctx => { ctx.finish(await ask(ctx, name, material)); });
+    assert.deepEqual(result.outcome, { status: 'completed', output: 'direct' }, name);
+    assert.equal(result.calls, 1, name);
+    assert.equal(requestUser(result.journal), expected, name);
+    assert.equal(userSpelling(result.journal), `"role":"user","content":${JSON.stringify(expected)}`, name);
+  }
+});
+
+test('a non-string investigation is invalid-input before it is opened', async t => {
+  for (const [name, material] of NON_STRINGS) {
+    const result = await run(t, async ctx => {
+      await assert.rejects(probe(ctx, 'k', material), refused, name);
+      ctx.finish('stopped');
+    });
+    assert.deepEqual(result.outcome, { status: 'completed', output: 'stopped' }, name);
+    assert.equal(result.calls, 0, name);
+    clean(result.journal);
+    assert.equal(result.journal.includes('message:'), false, name);
+    assert.equal(result.journal.includes('conversation:'), false, name);
+  }
 });
