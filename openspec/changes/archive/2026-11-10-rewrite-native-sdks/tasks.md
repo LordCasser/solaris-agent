@@ -879,3 +879,28 @@ new Proxy({0:'a',1:'b'}, { ownKeys: () => ['1','0'] })
 | `A8a` 浮点限额 | **已修（`3ed6ee6`）** | 合同 `session-configuration:40` 明文「不接受布尔、浮点」，而 `usage-statistics` 明文「`1`/`1.0`/`1e0` 同一个整数」——只在声明期收紧。 |
 | `M1`/`M2` 变异负控 | **记录，暂不做** | 守卫存在且正确；缺的是「删掉守卫就变红」的判别性用例。属测试质量，不是功能缺陷。 |
 | `A6` 测试缺口 | **部分已由本轮覆盖** | execute 拒绝路径的三语对称终态断言与 TS journal replacer 直测已随本轮修复补齐；`read_output` 第二参与「prompts 资产缺失」仍是缺口，属测试补强。 |
+
+### 四套门禁（`ff00784`）
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1644 passed / 1803 subtests / 0 failed** |
+| TypeScript | **2600 passed / 0 failed** |
+| Rust 默认 | **122 目标 / 1438 passed / 0 failed** |
+| Rust `--features mcp` | **122 目标 / 1450 passed / 0 failed** |
+
+### `ff00784`：Python 那条 20ms 期限测试
+
+`test_a_deadline_generation_persists_its_observed_usage` 用 `timeoutMs: 20`。在负载 18–20 的一次全量里失败，隔离跑 3/3 通过（0.1–0.4s）。
+
+**它压的不是功能，是机器**：断言是「期限到达时，此前已观测到的 usage 仍被持久化」；20ms 让**调度速度**决定 usage 事件是否已经消费。改为 `500ms` 后语义**未削弱**——`HangingProtocol` 永不完成，期限仍在流**中途**触发，所以「中途到期 + 已观测 usage 被持久化」这条仍被真正覆盖，只是不再与调度赛跑。
+
+### 本阶段小结：JS 值边界的处理原则
+
+从「为对抗性输入建一整套机制」收回到**三条规则 + 原生语义**。判据从「预测 `JSON.stringify` 会怎么做」变为「拆箱后看结果」——钩子返回合法值就接受（原生也会接受），返回 `NaN`/孤立代理项就拒绝。
+
+**留下的已知边界（明确记录，不再追）**：
+- `canPersist` 对自身带可调用 `toJSON` 的对象直接放行；此后真实转换由 replacer 兜住，可能拒（安全）也可能通过（与原生一致）——不再试图在判定阶段预知 `toJSON` 的结果。
+- 内部 `ToolChain` 端口上 `turnId` getter 抛错 → 已进入执行的调用停在 `running`、零回执；**公开宿主 API 能否安装该访问器未证明**。
+- Rust 的 `internal-error` 与 Python 的 `invalid-credential`/`invalid-output` 分别对应**宿主 panic** 与**宿主领域错误**，不是同一输入的不同结论。
+- baseUrl 零宽字符只有 Rust 拒；跨语言差异登记待合同裁决。
