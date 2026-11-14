@@ -196,7 +196,11 @@ for (const stop of ['cancel', 'close', 'deadline'] as const) {
       detached = [ctx.investigate('a', 'probe'), ctx.investigate('b', 'probe')];
       await host.promise;
       ctx.save({ late: true });
-    }, { kind: stop === 'deadline' ? 'loop' : 'workflow', timeoutMs: 150 });
+    // The deadline variant must reach its deadline *after* both investigations
+    // have started, otherwise `until(signals.length === 2)` races the deadline
+    // and can never finish on a loaded machine. What this asserts is the
+    // terminal status, not that the deadline fires at 150ms.
+    }, { kind: stop === 'deadline' ? 'loop' : 'workflow', timeoutMs: 1_500 });
     const submission = await session.submit('r1', 'question');
     await until(() => signals.length === 2);
     if (stop === 'cancel') await bounded(session.cancel());
