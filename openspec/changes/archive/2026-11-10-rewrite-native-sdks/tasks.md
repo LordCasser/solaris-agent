@@ -623,3 +623,21 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 | `material` 的三种标准 JSON 改写 | **已修** | `5cf46cf` | 公开签名本就是 `material?: string`，现在运行时执行它：非字符串 → `invalid-input`/400、模型 0 次、零写入。顺带发现 `ctx.investigate` 原先会**先写下垃圾开口消息**（`{}` / ISO 字符串 / 无 `content`）再以 `corrupt-session` 失败——现在在写入前就拒。合法字符串（`''`、emoji、合法代理对、100KB）逐字节不变。 |
 
 **实现方自报的已知边界**（尚未覆盖，需判定可达性）：workflow 恢复批里的 checkpoint 记录未计入预检；`delegation !== null` 走 `stageOpenClosures` 子树收尾时估算偏小；`carryExplicitLayer` 整层抄写 >64 字节余量；本次之前已落盘的旧 `running` 不会被重写；`cancel`/`interrupt_and_send` 可能把 stop 与新接纳并入收口批。
+
+### 2026-11-14 四轮终审与预检的正确化
+
+**四轮判定**：R3 那四类串行收口已关上（探针有判别力），但预检**低估了两类公开恢复批**，`running` 仍会被留下：
+
+| 阻断 | 形状 | 实测 |
+| --- | --- | --- |
+| ① workflow 恢复批的 checkpoint 未计入 | state 400,000 + sources 700,000 | `running` 行 701,202；`recover()` 两次 `record-too-large`；call 仍 `running`（state 20,000 + sources 1,000,000 则成功） |
+| ② `delegation !== null` 的 child 子树收口未计入 | child material 8,000、sources 1,040,000 | 最大行 1,041,849；`recover()` 两次超限；echo 仍 `running`（sources 1,030,000 则成功） |
+| ③ 降级阶梯顺序错（诊断保真度） | 串行两 call、sources 524,000 | 合批超 1 MiB → **先改成 `internal-error` 再拆**；拆开后单行只有 525,850，**本可保留 `tool-error` 与原 message**。Python 按 call 提交，不先改码 |
+
+**① ② 的修法（`0d580bb`）**：不再用近似公式，改为**量真实恢复批**——`runningBudget` 把 `running` 标记交给会话，在一份记录副本上调用与 `recover()` **同一套** closure 构造器组批，再用 `JSON.stringify` 量那一行；放不下就 `not-executed`/`record-too-large`，不进入 `execute`。为此 `WorkflowPort`/`DelegationPort` 增加只读的 `recoveryBytes(pending)`，预检用固定宽度的 `PREVIEW_STAMP` 而不调用时钟。边界：workflow state 20,000 + sources 1,000,000 仍执行、state 400,000 + sources 700,000 被拒；interactive + working child 的 sources 1,030,000 仍执行、1,040,000 被拒。**性质**：任何走这些构造器的新增收口记录都会自动计入，不再依赖手写公式。
+
+**代价（须记录）**：每次派发现在同步 stringify 一次恢复批（workflow 含整份 checkpoint）。有界，但大 checkpoint 下是可见的常数开销。
+
+**③ 在办**：阶梯改为「先拆批保留原码 → 单条仍拒才 `{code}` → 再拒才换安全码」。
+
+**TS 门禁**：`0d580bb` 自报 **2561 passed / 0 failed**。此前出现过一次 `host own await ends finitely on deadline`（约 3294ms 撞 3s 看门狗）——**隔离跑该文件 33/33 连过 3 次**，确认是并发跑多份 `npm test` 时的调度饥饿，不是代码回归；已把该文件的看门狗从 3s 提到 15s（`c613e95`，注释写明「只防挂死、不是产品时延」，产品终态断言未动）。
