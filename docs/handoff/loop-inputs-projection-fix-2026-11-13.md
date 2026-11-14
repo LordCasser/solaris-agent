@@ -886,3 +886,19 @@ B=1351 的 `messages` 拆分：
 - **步数与耗时**（干净的 `/tmp` 夹具，无 fsync）：B=1351 归属链步 217,511 → 1,351、5.752ms → 1.514ms；B=2702 870,044 → 2,702、22.176ms → 3.537ms。**精确纠正**：改后单分支整个 `safePoints` 仍有 **5 次链走**（其余 4 次在既有的 `checkedBase`/默认 head/`visible`），B=1351 总步数 **6,755**，不是 1,351。归属表本身确实只有一遍。
 - **多分支不重演事故**：反复 rewind 到尖端（200 分支 / 链长 203）→ 表只走 203 步，改前归属扫描 1,414,309 步 / 19.2ms → 改后 **1.08ms**；合成 800 分支叠在 1351 尖端 → 改前 2904ms → **57ms**，且**公开 `rewind` 无法把 800 个 head 同时写进这条可见链**。剩余代价是 O(分支数 × 该分支自己的链长)，乘的是分支数、不再乘 point 数。
 - **回归**：`rewind`、`branch-*`、`timeline-*`、`input-list-reuse`、`loop-fact-path-reuse`、`safe-point-*` 共 **82 / 0**。
+
+## 2026-11-15：真实事故 journal 上的最终对照（关闭「仅合成夹具」限制）
+
+journal：`macro-hourly/f16b87f3-…`（现役 ori5 容器 `/data/runtime/` 下；交接文档所记隔离目录 `runtime-before-fix-20261113/` 实际不存在）。取回为 gitignore 的 `fixtures/macro-hourly/` 快照（journal 23,100,312 字节 + `.artifacts/`），**不进仓库**。注意：打开该 journal 需连同 `.artifacts/` 目录（`newresponse.readBody` 校验响应正文的 sha256 与字节数），且 channel 名 `macro-hourly`、principal `{solaris, macro-observatory, research}`、配置 `analyst`、模型 `primary/glm-5.3-flash`（contextTokens 1,000,000 / maxOutputTokens 131,072）须照 journal 装配——binding 哈希漂移不阻读（`compatible:false` 只进视图）。
+
+实测（探针经公开入口 `defineLoopChannel`+`createAgentServer`+`openSession`，页 `listInputs({limit:200})` 返回 53 项；测量时 load 18–30，两组相近负载下依次执行；旧版为 `126ecc2^` 快照、新版为 `HEAD=4dfe5e6`）：
+
+| 模式 | 修复前 | 当前 HEAD | 倍率 |
+| --- | --- | --- | --- |
+| 冷开 + 首次整页 | **151,587.7ms** | **133.7ms** | ~1,133× |
+| 热读（5 样本） | 139,463.9–161,127.0ms | **1.574–2.092ms** | ~7×10⁴ |
+| 追加一条 + 再读整页 | **168,879.0ms** | **51.7ms** | ~3,268× |
+
+修复前每批约 100ms——正是 O(N²) 物化（1,525 批 × 每批逐值深克隆）在真实数据上的形状；事故报告的「单次 `listInputs` ≥47 分钟」发生在更大的负载与更旧的状态下，量级同族。修复后冷读 ~134ms、热读 ~2ms，与合成夹具（sol：14.96ms/0.676ms，21.6MB/1,351 批）同阶。
+
+**附带确认（N1 的真实形状）**：`openSession` 冷开需读全部 4 个 artifact 正文（该会话 `.artifacts/` 共 64KB；历史更长的会话线性更多）——即冷开「读全部历史大响应正文」在真实数据上同样存在，与已登记的 N1 语义决策项一致。
