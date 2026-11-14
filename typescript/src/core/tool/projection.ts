@@ -1,7 +1,7 @@
 /** Model-visible projection of one tool result: bounded text derived from evidence. */
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
-import { clone } from '../../util/json.js';
+import { canPersist, clone } from '../../util/json.js';
 import { materialize, nonFiniteNumber } from './evidence.js';
 import type { CallEvidence } from './records.js';
 
@@ -31,6 +31,12 @@ function baseText(tool: ToolDefinition, value: unknown): string {
   const copy = encoded === undefined ? clone(value) : JSON.parse(encoded) as unknown;
   const text = tool.toModel(copy);
   if (typeof text !== 'string') throw new Error('toModel must return text');
+  // The running mark is already durable. A lone surrogate cannot be spelled
+  // as UTF-8; leaving it for the terminal batch makes Journal refuse that
+  // batch (`invalid-json`) and the call stays `running`. Judge the host text
+  // with the same rule as evidence, before the receipt is staged. A non-string
+  // stays the projection failure it already is (`toModel must return text`).
+  if (!canPersist(text)) throw new ServiceError('invalid-tool-result');
   return text;
 }
 

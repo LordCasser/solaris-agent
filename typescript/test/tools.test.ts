@@ -740,6 +740,104 @@ test('a lone surrogate tool result fails as invalid-tool-result and writes no ar
   assert.equal(existsSync(large.artifacts), false);
 });
 
+/** One echo whose `toModel` returns a fixed projection. Execute evidence stays legal. */
+function projecting(project: () => unknown): ToolDefinition {
+  return defineTool({
+    name: 'echo',
+    description: 'Project one host value.',
+    parameters: { type: 'object' },
+    execute: () => ({ ok: true }),
+    toModel: project as (evidence: { ok: boolean }) => string,
+  });
+}
+
+/** Submit one projecting tool and return the settled call, turn, journal and receipt. */
+async function projected(t: TestContext, project: () => unknown): Promise<{
+  outcome: { status: string; code?: string; output?: unknown };
+  record: Record<string, unknown>;
+  turn: Record<string, unknown>;
+  text: string;
+  receipt: { role: string; content: string; callRef?: string; isError?: boolean; name?: string } | undefined;
+  session: Session;
+  dataDir: string;
+}> {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: 'echo', arguments: '{}' })] },
+    { text: 'continued' },
+  ]);
+  const { dataDir, session } = start(t, protocol, { tools: [projecting(project)] });
+  const outcome = await (await session.submit('r1', 'hello')).wait();
+  const text = readFileSync(join(dataDir, 'chat', `${session.sessionId}.jsonl`), 'utf8');
+  const lines = text.trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
+  const record = [...latest(lines, 'call:').values()][0];
+  assert.ok(record !== undefined);
+  const receipt = session.messages().messages.find(item => item.role === 'tool');
+  return { outcome, record, turn: turnOf(lines, 'r1'), text, receipt, session, dataDir };
+}
+
+test('a lone surrogate from toModel fails the call instead of leaving it running', async t => {
+  const seen = await projected(t, () => '\uD800');
+  assert.deepEqual(seen.outcome, { status: 'completed', output: 'continued' });
+  assert.equal(seen.record.status, 'failed');
+  assert.deepEqual(seen.record.evidence, { value: { ok: true } });
+  assert.deepEqual(seen.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(seen.turn.status, 'completed');
+  assert.equal(seen.turn.code, undefined);
+  assert.equal(seen.text.includes('\\uD800'), false);
+  assert.equal(seen.text.includes('\uD800'), false);
+  assert.equal(seen.receipt?.isError, true);
+  assert.equal(seen.receipt?.content, 'invalid-tool-result: invalid-tool-result');
+  assert.equal(seen.receipt?.callRef, seen.record.callRef);
+  assert.equal(seen.receipt?.name, 'echo');
+  const assistant = seen.session.messages().messages.find(item => item.toolCalls !== undefined);
+  assert.equal(assistant?.toolCalls?.[0].callRef, seen.record.callRef);
+  // A surrogate past the model byte bound is still the host text, not something truncation may drop.
+  const tail = await projected(t, () => `${'x'.repeat(9000)}\uD800`);
+  assert.equal(tail.record.status, 'failed');
+  assert.deepEqual(tail.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(tail.turn.status, 'completed');
+  assert.equal(tail.text.includes('\\uD800'), false);
+  assert.equal(tail.text.includes('\uD800'), false);
+});
+
+test('a boxed surrogate and a toJSON surrogate from toModel still close as projection failures', async t => {
+  for (const project of [() => new String('\uD800'), () => ({ toJSON: () => '\uDC00' })]) {
+    const seen = await projected(t, project);
+    assert.deepEqual(seen.outcome, { status: 'completed', output: 'continued' });
+    assert.equal(seen.record.status, 'failed');
+    assert.deepEqual(seen.record.error, { code: 'invalid-projection', message: 'toModel must return text' });
+    assert.equal(seen.turn.status, 'completed');
+    assert.equal(seen.receipt?.callRef, seen.record.callRef);
+    assert.equal(seen.text.includes('\\uD800'), false);
+    assert.equal(seen.text.includes('\\uDC00'), false);
+    assert.equal(seen.text.includes('\uD800'), false);
+    assert.equal(seen.text.includes('\uDC00'), false);
+  }
+});
+
+test('NaN and a boxed NaN from toModel stay invalid projections', async t => {
+  for (const project of [() => Number.NaN, () => new Number(Number.NaN)]) {
+    const seen = await projected(t, project);
+    assert.equal(seen.record.status, 'failed');
+    assert.deepEqual(seen.record.error, { code: 'invalid-projection', message: 'toModel must return text' });
+    assert.deepEqual(seen.record.evidence, { value: { ok: true } });
+    assert.equal(seen.turn.status, 'completed');
+    assert.equal(seen.text.includes('NaN'), false);
+  }
+});
+
+test('emoji, a surrogate pair and BMP extremes from toModel still succeed', async t => {
+  const text = '😀\uD800\uDC00\u0000\uFFFF';
+  const seen = await projected(t, () => text);
+  assert.deepEqual(seen.outcome, { status: 'completed', output: 'continued' });
+  assert.equal(seen.record.status, 'succeeded');
+  assert.deepEqual(seen.record.evidence, { value: { ok: true } });
+  assert.equal(seen.receipt?.isError, false);
+  assert.equal(seen.receipt?.content, text);
+  assert.equal(seen.receipt?.callRef, seen.record.callRef);
+  assert.equal(seen.turn.status, 'completed');
+});
+
 test('finite numbers, null, negative zero and large integers still persist', async t => {
   const returned = {
     n: 1.5,
@@ -826,4 +924,21 @@ test('serialize and toModel reject non-finite numbers before they become null', 
   assert.deepEqual(seen, []);
   assert.equal(projectedContent(tool, { value: finite }, finite, '/tmp/unused'), 'projected');
   assert.deepEqual(seen, [JSON.parse(JSON.stringify(finite))]);
+  const surrogate = defineTool({
+    name: 'echo',
+    description: 'Project one value.',
+    parameters: { type: 'object' },
+    execute: () => 1,
+    toModel: () => '\uD800',
+  });
+  let qualified = false;
+  assert.throws(() => projectedContent(surrogate, { value: { ok: true } }, { ok: true }, '/tmp/unused', () => { qualified = true; }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-result');
+    assert.equal(error.status, 400);
+    return true;
+  });
+  assert.equal(qualified, false);
+  assert.equal(projectedContent(tool, { value: { ok: true } }, { ok: true }, '/tmp/unused', () => { qualified = true; return undefined; }), 'projected');
+  assert.equal(qualified, true);
 });
