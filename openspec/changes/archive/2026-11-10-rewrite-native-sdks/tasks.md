@@ -973,3 +973,18 @@ new Proxy({0:'a',1:'b'}, { ownKeys: () => ['1','0'] })
 **残留的定向验证（8/8）**：同一箱子先 `canPersist`（消耗第一次合法转换、答 true）再 append——replacer 消耗第二次、发现非法即抛，journal 逐字节不变、零新增、无 `null`/`\ud800`。确认「写盘只经 replacer 那一次、非法不可写出」的论证成立。
 
 **本阶段收束**：sol 与 grok 独立发现同一阻断（双转换），修复经 sol 复核关闭。JS 值边界工作就此定稿——三条规则（非有限数、未配对代理项、`bigint` 不得被换成另一个值）+ 原生语义，`json.ts` 386 → ~190 行，已知边界全部显式登记。
+
+### 2026-11-15 M1/M2 与 A6 收口（本阶段实现项全部完成）
+
+**M1/M2（`39070f1`）**：三处终态守卫的判别性负控——
+- `publish_terminal_qualified` 早退：`late_success_after_cancel_does_not_rewrite_the_generation_input`，变异后红（`left:2 right:1 迟到成功不得再写一版 input`）；
+- `commit_completed` 非 working 早退：`late_end_after_cancel_does_not_revive_the_child`，变异后红（`left:2 right:1 迟到 end 不得再写一版 child`）；
+- `commit_candidate` 闭包（`!active || turn 已变化`）：**公开路径不可达**——停止批把输入 `cancelled` 与调查 `failed` 同批落盘，资格锁内 `check_live` 先失败、闭包不执行。属纵深防御而非缺口；最接近的公开判据 `late_candidate_after_stop_does_not_rewrite_the_investigation` 已加（断言迟到 `end` 后检查点无 `candidate`），但它不具判别力，如实记录。
+- 两套全量 **1441 / 1453 passed**（基线 1438/1450 + 3）。
+
+**A6（`76a4938`）**：
+- prompts 资产缺失：TS 与 Python 各一条用例，反方向验证（资产在→过、缺失→失败、恢复→再过）。实际行为为 **fail-loud**（TS `ENOENT`→`internal-error`、协议 0 次、journal 只有接纳+失败两批；Python `FileNotFoundError` 同形；Python 的 `summary.md` 是**导入期 fail-fast**，`import solaris_agent` 即抛，启动不了进程）。无静默空串、无未接住崩溃——不是缺陷，仅无专用码（按「不过度防御」不新增）。Rust 的 prompts 是 `include_str!` 编译期内联，运行期不可达，无需用例。
+- `read_output` 第二参：TS/Python 各一条断言**整份 state**（`question`/`ticket:0`/`nested.ok:false`/`note:null`）进入完成结果。
+- 门禁：TS **2604**、Python **1646 / 1803 子例**。
+
+**真实事故 journal 取回与对照（`4dfe5e6`/`db726fa`）**：交接文档所记隔离目录在容器内实际不存在；journal 就在现役 `runtime/`。取回 23,100,312 字节 + `.artifacts/`（64KB）到 gitignore 的 `fixtures/`。实测见 handoff：冷读 151,587.7ms → 133.7ms（~1,133×）、热读 139–161s → 1.57–2.09ms、追加+再读 168.9s → 51.7ms。**「仅合成夹具」限制关闭**。
