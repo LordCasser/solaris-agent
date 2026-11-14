@@ -821,3 +821,23 @@ new Proxy({0:'a',1:'b'}, { ownKeys: () => ['1','0'] })
 **记为已知限制（不修）— 6 组同源**：`toJSON` 会丢掉非法自有属性时，`canPersist` 仍看到它们而返回 `false`，但两侧文本相同、replacer 也不抛。方向是**误拒**（可用性），不是写错数据；修它需要让 `canPersist` 调用 `toJSON`，与「判据不调用宿主回调」的既有约定冲突。
 
 **54 组「过度拒绝」绝大多数是设计如此**：`NaN`/`±Infinity`/孤立代理项被拒而不是按原生写成 `null`/`\uXXXX`——这正是本轮要的「宁可拒绝也不替换」。少数非同向不一致（`canPersist` 为 true 而 replacer 抛）也落在「拒绝」侧，不产生错误数据。
+
+### 2026-11-14 用户裁定：不要过度防御，回到功能正确
+
+用户指示「不要进行过度防御，确保功能正确即可」。据此撤回并调整：
+
+**停止**：
+- `A4u` 的 `callBase`/`turnId` 加固（已决定不改，理由成立）；
+- 在办的「数组长度不可表示时拒绝」（Proxy `length=Infinity`）——典型的对抗性输入建模；
+- B1（Proxy `ownKeys` 顺序）与 B3（`toJSON` 隐藏非法属性导致的误拒）作为缺陷继续追。
+
+**已识别的过度防御代价**（这正是用户指出的问题）：`json.ts` 长到 **386 行**，其中 `boxedValue`/`ownPrimitiveHook`/`callableToJSON`/`toPrimitive`/`engineText`/`unboxedText`/`boxRefusal`/`trap`/`readProperty`/`applyToJSON`/`convert`/`embed` 都在建模对抗性 JS 输入。独立评审实测 **168 组输入里 54 组合法值被拒**——**误拒是真实的可用性损失**，而它换来的只是对「宿主故意构造 Proxy/改内建」的防御，那不是本仓库的威胁模型。
+
+**真正的规则只有三条**（写入磁盘或交给模型的值不得被 `JSON.stringify` 换成另一个值）：
+1. `NaN`/`±Infinity`（含装箱 `Number`）不得写成 `null`；
+2. 未配对代理项（字符串值与对象键）不得写成 `\uDXXX` 转义；
+3. `bigint` 不得被吞掉。
+
+其余一律按**原生** `JSON.stringify`：`Date` 转 ISO、`Map`/`Set` 为 `{}`、`-0` 写 `0`、键序与稀疏语义由引擎决定。replacer 通过后**返回原始值**（不重建对象），这样 Proxy `ownKeys` 顺序与 `length` 语义自动回到原生行为，B1/B2 两个怪例随之消失。
+
+**保留不动**：`clone`、`isJsonObject`、`onlyKeys`、`canonicalJson`、`sameJson`。
