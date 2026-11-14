@@ -749,3 +749,33 @@ grok 已审到 `b6e5eb1`；sol 恢复后分两路独立复核。**sol 找到了 
 | `A8b` baseUrl 零宽字符 | 只有 Rust 拒（U+200B–U+200E、U+FEFF）；Python/TS 接受 | 同一地址三语接受度不同 |
 | `M1`/`M2` 变异负控 | 守卫都在，但缺「删掉守卫就变红」的判别性用例（Rust `handle.rs:1215`、`investigation.rs:749-759`、`child.rs:816-818`） | 守卫可能被静默移除 |
 | `A6` 测试缺口 | `read_output` 第二参被断言丢弃、无「prompts 资产缺失则失败」用例、execute 拒绝路径缺三语对称终态断言、TS journal replacer 无非有限数直测（后两项已由本轮 `tools`/`journal-surrogate` 部分补上） | 覆盖缺口 |
+
+### 2026-11-14 sol 序列化契约复验（`6152cf7` / `39c318f` / `81fe6a9`）
+
+**契约 1（写入值与宿主值语义一致）：不成立，1 项阻断。**
+
+最小复现（新旧版可区分，旧版退出码 0、当前退出码 1）：
+
+```js
+const value = { a: { toJSON() { return new Proxy({ b: 1, toJSON() { return null; } }, {}); } } };
+canPersist(value);   // true
+JSON.stringify(value) // '{"a":{"b":1}}'
+journal.append([{ id: 'value', value }]);
+// 当前实际落盘 {"a":null}
+```
+
+根因（`json.ts` 约 292 行）：`embed` 手动跑了子节点 `toJSON`，`convert` 复制其返回值时**保留了可枚举的 `toJSON`**，外层引擎再遍历时**第二次调用**。另有一处同类不一致：Proxy 数组 `length` 为 `1.5` 时，`canPersist` 用 `index < length` 访问索引 1（判不可持久化），实际转换先 `ToLength` 截断、只写索引 0。
+
+**通过的部分**（同一实验，共 14 种形态）：vm 装箱有限数/`NaN`/`±Infinity`/未配对代理项、继承的 `valueOf`、继承的 `Symbol.toPrimitive`、`toJSON` 返回安全 Proxy 或有限装箱值、深层混合、稀疏数组、延长/截短 `length`、数组原型索引 getter——判定与落盘一致。**注意**：继承的转换方法返回合法值时当前**接受**（旧版拒绝），这是收紧后的正确放宽，不是退化。
+
+**契约 2（已进入执行必有配对回执）：错误码两项成立；`turnId` 一项在内部端口下仍不成立。**
+- `code` 为字符串化抛错的对象 → 净化为 `internal-error`、配对（旧版也通过）；
+- `error.code` getter 抛错 → `failed/tool-error`、唯一回执（**旧版串行永久 `running`、0 回执**，即本轮修复生效）；
+- **`record.turnId` getter 抛错 → 执行后仍 `running`、0 回执、冷恢复不补**（当前与旧版均失败）。边界在 `batch.ts:1486`：`complete` 先调 `callBase`，`turnId` 读取发生在 `stageDiagnosed` 保护之前。
+- **范围限制（必须保留）**：该实验经真实会话的内部 `ToolChain` 端口注入；正常 interactive driver 的 `chainWithFace` 会提前展开固定该值。**公开宿主 API 能否安装这个访问器未证明**——按公开入口签字时，此项应写「无法确认」，不能写「已通过」。
+
+**契约 3（性能测试的不变量应是确定性计数）：放宽合理，但四项计数不能证明「没有全量重放」。** 实测热读 `hotMs=1.337`，原 `<1ms` 界确实测机器。但 sol 用插桩证明两个盲区：清掉历史定位缓存后热读重扫 **4,993 个 entries、26 次 miss**，四项计数仍全 0；在热读闭包内新建 `Journal` 完整重放 **313 批 / 约 2.36MB**，原 Journal 计数仍全 0，且 `<20ms` 断言以 **9.65ms 通过**。**源码审查未发现正常热读有这条路径**，所以是**测试观测覆盖的边界**，不是产品缺陷——但不得据这四项计数签署「任何全量重放都会被检测到」。
+
+**契约 4（`39c318f` 的时间戳替换）：成立。** 被替换的是工具回执的 `createdAt`；期限读原 `deadlineAt` 并经独立 `now()` 判定，停止读 AbortSignal/持久停止决定、`whenIdle` 读 `openWork` 与已 attach 的 Submission、恢复读调用配对与 turn/input 状态——均不读该 `createdAt`。
+
+**回归**：343 项通过 / 0 失败（指定 9 组 + `closing-construction`）。
