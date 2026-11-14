@@ -10,7 +10,7 @@ import { buildRequest, requestAttribution } from '../../model/request.js';
 import { applySelection, attachSources } from '../../model/selection.js';
 import type { FrozenRequest, RequestSource } from '../../model/request.js';
 import type { ProviderModel } from '../../../definitions/provider.js';
-import { isJsonObject, sameJson } from '../../../util/json.js';
+import { canPersist, isJsonObject, persistableReplacer, sameJson } from '../../../util/json.js';
 import { MODEL_CODE } from '../treeQuota.js';
 import { cancelledAttempt } from '../dispatch.js';
 import type { WorkflowPort } from './port.js';
@@ -153,20 +153,74 @@ function replayedFailure(records: ReadonlyMap<string, unknown>, request: FrozenR
   return judged === undefined ? null : new ServiceError(judged.code, 400, judged.details);
 }
 
+/** Whether `value` or something it contains names `toJSON`.
+
+    `canPersist` does not call `toJSON`. A tree that is persistable until that
+    call, or illegal only until that call replaces it, has to be judged by the
+    one stringify below. Cycles are not followed: a repeated object has already
+    been seen, and `JSON.stringify` reports a real cycle itself. */
+function namesToJSON(value: unknown, stack = new Set<object>()): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return true;
+  if (stack.has(value)) return false;
+  stack.add(value);
+  try {
+    const entries = Array.isArray(value) ? value : Object.values(value as Record<string, unknown>);
+    return entries.some(entry => namesToJSON(entry, stack));
+  } finally {
+    stack.delete(value);
+  }
+}
+
+/** The user content of one direct sample, or a refusal to spell it as JSON.
+
+    `buildRequest` freezes messages with `clone`, and `clone` writes `NaN` and
+    `±Infinity` as `null`. Judge the raw tree with `canPersist` before that
+    freeze. A value that becomes illegal only inside `toJSON` — or that
+    `toJSON` replaces with a legal tree — is spelled once here, with
+    `persistableReplacer`, and that result is what the freeze copies. A tree
+    with no `toJSON` is returned as itself, so a legal value still takes the
+    old `clone` path. `undefined` stays the empty content this sample already
+    sends. The refusal is `invalid-json`: the same code the journal uses when
+    an investigation's material cannot be written. */
+function directMaterial(material: string | undefined): unknown {
+  if (material === undefined) return '';
+  if (!namesToJSON(material)) {
+    if (!canPersist(material)) throw new ServiceError('invalid-json');
+    return material;
+  }
+  try {
+    const spelled = JSON.stringify(material, persistableReplacer);
+    if (spelled === undefined) return undefined;
+    const parsed: unknown = JSON.parse(spelled);
+    if (!canPersist(parsed)) throw new ServiceError('invalid-json');
+    return parsed;
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    throw new ServiceError('invalid-json');
+  }
+}
+
 /** Run one direct no-tool sample and cache its text under the stable key.
 
     The successful attempt and the stable-key cache commit in one batch, so a
     crash can never leave an answered request the next phase re-samples. This
     phase's own stop and deadline gates have already run (the context's
     `execute` check and the round's out-of-time check), so they keep deciding
-    before an already judged failure replaces the freeze and the dispatch. */
+    before an already judged failure replaces the freeze and the dispatch.
+    Material is judged after those gates and after the configuration binding:
+    a bad key, a missing configuration, a cache hit, or a refused `execute`
+    still reports its own code. */
 export async function sampleDirect(port: WorkflowPort, key: string, configuration: string, material: string | undefined): Promise<string> {
   port.check('execute');
   const binding = port.binding(configuration);
+  const content = directMaterial(material);
   const selection = port.selection();
   const selected = applySelection(selection.host, {
     record: selection.record, selector: configuration, source: binding.configuration,
-    entry: binding.model, messages: buildGenerationMessages(binding.configuration.instructions, material ?? ''),
+    // The slot is typed as text. A tree with no toJSON is still the host's
+    // object, so clone spells it once; a toJSON result is already plain JSON.
+    entry: binding.model, messages: buildGenerationMessages(binding.configuration.instructions, content as string),
   });
   const frozen = freeze(port, selected.source, selected.entry, selected.messages);
   attachSources(frozen.record, selection.record);
