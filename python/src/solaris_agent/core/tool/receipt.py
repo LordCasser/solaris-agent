@@ -13,7 +13,6 @@ import json
 from ...errors import ServiceError
 from ...records import checkpoint
 from ...util.json_copy import clone
-from ...util.time import now
 from ..conversation import append_messages, closed_turn
 from . import evidence
 
@@ -30,6 +29,11 @@ _DIAGNOSTIC_REJECTION = ("invalid-json", "record-too-large")
 # downgrade. The preflight uses it so the measured line is not smaller than
 # the batch `recover()` has to append.
 _RECOVERY_CODE = "result-unknown"
+# Widest ISO-8601 text `datetime.isoformat()` emits for a UTC instant with
+# microseconds (`YYYY-MM-DDTHH:MM:SS.ffffff+00:00`). The preflight stamps
+# every clock field with this instead of reading the host clock. A shorter
+# stand-in would admit a close the real clock writes past the line limit.
+_PREFLIGHT_AT = "1970-01-01T00:00:00.000000+00:00"
 
 
 def error_message(code) -> str:
@@ -233,7 +237,12 @@ def _require_closable(carrier, record, updates) -> None:
     measured followup is the recovery close of those calls, not the smaller
     `{code}` downgrade `commit_closed` may retry: recovery stores the full
     `{code, message}` object, and an interactive turn close also carries the
-    turn and its point. A batch that still fits keeps the existing path.
+    turn, its point, and — when the session declares delegation — the working
+    child subtree that close writes into the same batch. A process close
+    settles pending model attempts as `stop-unknown` before `recover()` runs,
+    so that batch is projected between the running mark and the close: it
+    advances the sequence the close line is numbered with. A batch that still
+    fits keeps the existing path.
     """
     session = _root_session(carrier)
     measure = getattr(session, "_followup_exceeds", None)
@@ -241,17 +250,25 @@ def _require_closable(carrier, record, updates) -> None:
         return
     predecessor = [{"id": "call:" + ref, "value": base}
                    for ref, base in updates.items()]
+    abandoned = _abandoned_attempts(session)
     followup = _recovery_followup(carrier, record, updates)
     point = None
     owns_journal = getattr(carrier, "session", None) is None
     if session.kind == "interactive" and owns_journal:
         point = "interactive-turn"
-    if measure(predecessor, [followup], point_kind=point):
+    if measure(predecessor, [abandoned, followup], point_kind=point):
         raise ServiceError("record-too-large")
 
 
 def _recovery_followup(carrier, record, updates) -> list:
-    """The uncommitted close batch a cold `recover()` would append."""
+    """The uncommitted close batch a cold `recover()` would append.
+
+    Child subtree records are staged by the same `stage_turn_closures` a
+    turn or investigation close uses, against the live carriers. That call
+    only appends to this local batch: it does not write, advance a revision,
+    or touch the checkpoint. Timestamps are the fixed-width stand-in, so the
+    measurement does not read the host clock.
+    """
     session = _root_session(carrier)
     code = _RECOVERY_CODE
     turn_id = record["turnId"]
@@ -262,7 +279,7 @@ def _recovery_followup(carrier, record, updates) -> list:
     if session.kind == "interactive" and not delegated:
         turn = session._turns.get(turn_id)
         if isinstance(turn, dict):
-            terminal = closed_turn(turn, "failed", code=code)
+            terminal = closed_turn(turn, "failed", code=code, at=_PREFLIGHT_AT)
             batch.append({"id": "turn:" + terminal["turnId"],
                           "value": terminal})
     elif session.kind in ("workflow", "loop"):
@@ -270,10 +287,48 @@ def _recovery_followup(carrier, record, updates) -> list:
         if terminal is not None:
             batch.append({"id": "input:" + request_id, "value": terminal})
     batch.extend(_closure_batch(carrier, turn_id, request_id, code, updates))
+    # Interactive closes the children of the turn being closed. Workflow and
+    # loop do the same inside `stage_closures`, whose turn and checkpoint the
+    # tail below already carries, so only the subtree is added here.
+    _stage_child_closures(session, batch, turn_id, code)
     if session.kind in ("workflow", "loop"):
         batch.extend(_workflow_tail(
             session, carrier, turn_id, request_id, code, terminal))
     return batch
+
+
+def _abandoned_attempts(session) -> list:
+    """The `stop-unknown` batch a process close writes before recovery.
+
+    `Session.close` abandons every still-pending model attempt, and that
+    append lands before `recover()` numbers the close. The preflight reads
+    the committed attempts and restamps them with the fixed-width instant;
+    it does not freeze live observations or call the host clock.
+    """
+    pending = getattr(session, "_pending_attempts", None)
+    if pending is None:
+        return []
+    batch = []
+    for key, _reference, attempt in pending():
+        if attempt.get("status") != "pending":
+            continue
+        terminal = {**attempt, "status": "failed",
+                    "error": {"code": "stop-unknown"},
+                    "finishedAt": _PREFLIGHT_AT}
+        batch.append({"id": key, "value": terminal})
+    return batch
+
+
+def _stage_child_closures(session, batch, turn_id, code) -> None:
+    """Stage working children the same way the real close batch does.
+
+    Imported lazily: the child driver already imports this module.
+    """
+    if getattr(session, "delegation", None) is None:
+        return
+    from ..conversation.delegation import child as delegation_child
+    delegation_child.stage_turn_closures(
+        session, batch, turn_id, code, at=_PREFLIGHT_AT)
 
 
 def _failed_input(session, request_id, code):
@@ -283,7 +338,7 @@ def _failed_input(session, request_id, code):
         return None
     terminal = {key: value for key, value in current.items()
                 if key not in ("code", "details")}
-    terminal.update(status="failed", code=code, failedAt=now())
+    terminal.update(status="failed", code=code, failedAt=_PREFLIGHT_AT)
     return terminal
 
 
@@ -293,7 +348,7 @@ def _workflow_tail(session, carrier, turn_id, request_id, code, terminal):
     turn = session._turns.get(turn_id)
     if isinstance(turn, dict):
         batch.append({"id": "turn:" + turn_id,
-                      "value": closed_turn(turn, "failed")})
+                      "value": closed_turn(turn, "failed", at=_PREFLIGHT_AT)})
     workflow = getattr(session, "_workflow", None)
     key = getattr(carrier, "key", None)
     investigations = (workflow.get("investigations")

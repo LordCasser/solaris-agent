@@ -608,8 +608,12 @@ def close_subtree(session, carrier, status, code) -> None:
     wait_graph.notify(session)
 
 
-def stage_cascade(session, batch, root, status, code) -> list:
-    """Stage the terminal closure of one child subtree, deepest first."""
+def stage_cascade(session, batch, root, status, code, *, at=None) -> list:
+    """Stage the terminal closure of one child subtree, deepest first.
+
+    `at` fixes each closed turn's endedAt. Omitting it keeps the host clock
+    for a batch that is about to be committed.
+    """
     ordered = [root]
     index = 0
     while index < len(ordered):
@@ -618,15 +622,21 @@ def stage_cascade(session, batch, root, status, code) -> list:
     for carrier in reversed(ordered):
         if carrier.conversation.get("status") == "working":
             _stage_closure(session, batch, carrier, status, code)
-            _terminal(batch, session, carrier, status, code, None)
+            _terminal(batch, session, carrier, status, code, None, at=at)
     return ordered
 
 
-def stage_turn_closures(session, batch, turn_id, code) -> None:
-    """Stage the closure of every working child created by one turn."""
+def stage_turn_closures(session, batch, turn_id, code, *, at=None) -> None:
+    """Stage the closure of every working child created by one turn.
+
+    `at` fixes the child turns' endedAt. Callers that commit the batch omit
+    it and keep the host clock. The recovery preflight passes a fixed-width
+    instant so the measurement does not read the clock and cannot be shorter
+    than the line `recover()` writes.
+    """
     for carrier in state.children_of(session, turn_id):
         if carrier.conversation.get("status") == "working":
-            stage_cascade(session, batch, carrier, "cancelled", code)
+            stage_cascade(session, batch, carrier, "cancelled", code, at=at)
 
 
 def _stage_closure(session, batch, carrier, status, code) -> None:
@@ -636,7 +646,8 @@ def _stage_closure(session, batch, carrier, status, code) -> None:
     message.discard_pending(session, batch, carrier)
 
 
-def _terminal(batch, session, carrier, status, code, candidate) -> None:
+def _terminal(batch, session, carrier, status, code, candidate, *,
+              at=None) -> None:
     """Stage the child's turn close and its conversation terminal record.
 
     A batch entry staged earlier (an end receipt or a closure bump) may
@@ -644,7 +655,8 @@ def _terminal(batch, session, carrier, status, code, candidate) -> None:
     terminal fields merge into that entry instead of duplicating the id.
     """
     batch.append({"id": "turn:" + carrier.turn_id,
-                  "value": closed_turn(session._turns[carrier.turn_id], status)})
+                  "value": closed_turn(session._turns[carrier.turn_id], status,
+                                       at=at)})
     bump = next((change for change in reversed(batch) if change["id"] == carrier.key),
                 None)
     value = dict(bump["value"]) if bump is not None else dict(carrier.conversation)
