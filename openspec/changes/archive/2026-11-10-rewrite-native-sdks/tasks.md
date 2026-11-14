@@ -584,3 +584,13 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 **查过且无替身成功的路径**（不算缺口）：session `metadata`（`invalid-json`，0 字节，session 未注册）、generation `readOutput`（`failed`/`invalid-json`，`output` 未写）、interactive `end` 的 `readOutput`（call `failed`/`invalid-tool-result`，无 `{n:null}`）。
 
 **处置**：两条各派一任务（`ctx.request` 的 material；`toModel` 的非法内容）。**在两条落地并复验前，本阶段仍不得宣称完成。**
+
+### 2026-11-14 复验后两条的收口
+
+| 项 | 状态 | 提交 | 证据 |
+| --- | --- | --- | --- |
+| `ctx.request` 的 material | **已修** | `181b76a` | 评审给的 `request.ts:120` 是近似位置；真正物化在 **`core/model/request.ts:120`** 的 `messages: clone(messages)`。`material` 虽声明为 `string`，但 TS 类型在运行时被擦除，`requestOnce`/`sampleDirect` 都不检查 `typeof`，宿主传对象确实可达。选 `invalid-json`（与 `ctx.investigate` 的同类拒绝一致）。实测 `{n:NaN}`／`{n:+Infinity}`／`new Number(NaN)`／`{a:{b:[1,Infinity]}}`／`{toJSON:()=>NaN}` 均 `failed`/`invalid-json`、**模型未调用**、journal 无 `"n":null`。校验顺序未变（句柄→`validKey`→configuration→缓存命中→`execute`→material）。 |
+| `toModel` 返回非法内容 | **已修** | `a9d9ad3` | `projection.ts` 的 `baseText` 对字符串返回值用 `canPersist`，不通过抛 `invalid-tool-result`。**改前**：`wait()` 为 `failed`/`invalid-json`、call 只有 `running`、0 条回执；**改后**：call `failed`/`invalid-tool-result`、回执与 `callRef` 配对、turn `completed`。落在 8KiB 截断之外的尾部 surrogate 同样失败，不会被截掉后当成功。 |
+| 失败回执自身带非法内容 | **在办** | — | `toModel` 抛 `Error('\uD800')` 或抛带 `{text:'\uD800'}` details 的 `ServiceError` 时，失败回执的 `message`/`details` 自身非法 → 终态批仍被 journal 拒 → call 停在 `running`。处置方向：失败回执在进终态批前自检，非法则**降级为只带 code 的安全形态**，优先保证「call 一定有终态」。 |
+
+`181b76a` 时 TS **2542 passed / 0 failed**。
