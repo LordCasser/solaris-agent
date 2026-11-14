@@ -21,7 +21,7 @@ import {
 import type { InvestigationEntry, WorkflowRecord } from '../records/checkpoint.js';
 import type { Change } from '../storage/journal.js';
 import { attemptKey } from '../records/attempt.js';
-import { clone, isJsonObject } from '../util/json.js';
+import { canPersist, isJsonObject, persistableReplacer } from '../util/json.js';
 import { now } from '../util/time.js';
 import { newRef } from '../util/ids.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
@@ -52,10 +52,15 @@ import { evaluateProgress } from './progress.js';
 /** Run the host initial callback; its parsed value becomes the workflow state.
 
     A loop channel calls this once per round, so a round's state is always a
-    fresh parse of the fixed input instead of a saved earlier round's state. */
+    fresh parse of the fixed input instead of a saved earlier round's state.
+    `canPersist` judges the raw tree before it is spelled. A value that is
+    illegal only after `toJSON` is judged by this one stringify. Either
+    refusal is `invalid-input` and stages no input or checkpoint. */
 export function parseInitial(channel: RoundChannel, content: string): unknown {
   try {
-    return clone(channel.initial(content));
+    const value = channel.initial(content);
+    if (!canPersist(value)) throw new ServiceError('invalid-input');
+    return JSON.parse(JSON.stringify(value, persistableReplacer)) as unknown;
   } catch (error) {
     if (error instanceof ServiceError) throw error;
     throw new ServiceError('invalid-input');
