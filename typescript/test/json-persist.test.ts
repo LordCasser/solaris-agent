@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 
+import { prepare } from '../src/core/tool/arguments.js';
+import { jsonCopy, serialize } from '../src/core/tool/evidence.js';
 import { ServiceError } from '../src/errors/serviceError.js';
 import { Journal } from '../src/storage/journal.js';
 import { canPersist, persistableReplacer } from '../src/util/json.js';
@@ -33,6 +35,36 @@ function sameJson(make: () => unknown): void {
   const native = nativeText(make());
   const persisted = persistedText(make());
   assert.equal(persisted, native);
+}
+
+/** A fresh box on every `toJSON`, so each stringify converts its own box. */
+function hookedToJSON(kind: 'number' | 'string', first: number | string, second: number | string): { toJSON(): { n: Number } | { s: String } } {
+  return {
+    toJSON() {
+      let calls = 0;
+      if (kind === 'number') {
+        const n = new Number(0);
+        n.valueOf = () => (++calls === 1 ? first : second) as number;
+        return { n };
+      }
+      const s = new String('');
+      s.toString = () => (++calls === 1 ? first : second) as string;
+      return { s };
+    },
+  };
+}
+
+/** A raw box already in the tree. One stringify must convert it once. */
+function hookedBox(kind: 'number' | 'string', first: number | string, second: number | string): { n: Number } | { s: String } {
+  let calls = 0;
+  if (kind === 'number') {
+    const n = new Number(0);
+    n.valueOf = () => (++calls === 1 ? first : second) as number;
+    return { n };
+  }
+  const s = new String('');
+  s.toString = () => (++calls === 1 ? first : second) as string;
+  return { s };
 }
 
 function fractional(length: number, items: readonly unknown[]): unknown[] {
@@ -396,6 +428,18 @@ test('legal values match JSON.stringify byte for byte and illegal values throw',
         pair: '\uD800\uDC00',
       }),
     },
+    { name: 'hook-1-nan', make: () => hookedToJSON('number', 1, Number.NaN) },
+    { name: 'hook-1-posinf', make: () => hookedToJSON('number', 1, Number.POSITIVE_INFINITY) },
+    { name: 'hook-1-neginf', make: () => hookedToJSON('number', 1, Number.NEGATIVE_INFINITY) },
+    { name: 'hook-ok-surrogate', make: () => hookedToJSON('string', 'ok', '\uD800') },
+    { name: 'hook-1-2', make: () => hookedToJSON('number', 1, 2) },
+    { name: 'hook-one-two', make: () => hookedToJSON('string', 'one', 'two') },
+    { name: 'raw-1-nan', make: () => hookedBox('number', 1, Number.NaN) },
+    { name: 'raw-1-posinf', make: () => hookedBox('number', 1, Number.POSITIVE_INFINITY) },
+    { name: 'raw-1-neginf', make: () => hookedBox('number', 1, Number.NEGATIVE_INFINITY) },
+    { name: 'raw-ok-surrogate', make: () => hookedBox('string', 'ok', '\uD800') },
+    { name: 'raw-1-2', make: () => hookedBox('number', 1, 2) },
+    { name: 'raw-one-two', make: () => hookedBox('string', 'one', 'two') },
   ];
   const diffs: string[] = [];
   for (const sample of legal) {
@@ -455,6 +499,95 @@ test('legal values match JSON.stringify byte for byte and illegal values throw',
     }
   }
   assert.deepEqual(illegalDiffs, []);
-  assert.equal(legal.length, 31);
+  assert.equal(legal.length, 43);
   assert.equal(illegal.length, 13);
+});
+
+const HOOK_ROWS: ReadonlyArray<{ name: string; first: number | string; second: number | string; kind: 'number' | 'string' }> = [
+  { name: '1 → NaN', kind: 'number', first: 1, second: Number.NaN },
+  { name: '1 → +Infinity', kind: 'number', first: 1, second: Number.POSITIVE_INFINITY },
+  { name: '1 → -Infinity', kind: 'number', first: 1, second: Number.NEGATIVE_INFINITY },
+  { name: 'ok → unpaired', kind: 'string', first: 'ok', second: '\uD800' },
+  { name: '1 → 2', kind: 'number', first: 1, second: 2 },
+  { name: 'one → two', kind: 'string', first: 'one', second: 'two' },
+];
+
+test('a stateful boxed conversion is written from the same call JSON.stringify makes', t => {
+  const number = () => hookedToJSON('number', 1, Number.NaN);
+  const text = () => hookedToJSON('string', 'ok', '\uD800');
+  assert.equal(canPersist(number()), true);
+  assert.equal(canPersist(text()), true);
+  assert.equal(nativeText(number()), '{"n":1}');
+  assert.equal(persistedText(number()), '{"n":1}');
+  assert.equal(nativeText(text()), '{"s":"ok"}');
+  assert.equal(persistedText(text()), '{"s":"ok"}');
+  assert.equal(serialize(number()), '{"n":1}');
+  assert.equal(serialize(text()), '{"s":"ok"}');
+  assert.deepEqual(jsonCopy(number()), { n: 1 });
+  assert.deepEqual(jsonCopy(text()), { s: 'ok' });
+  const definition = {
+    name: 'echo',
+    description: 'echo',
+    parameters: { type: 'object' },
+    execute: () => undefined,
+    sources: [] as const,
+    replay: 'safe' as const,
+  };
+  assert.deepEqual(prepare({ ...definition, parse: () => number() }, '{}'), { n: 1 });
+  assert.deepEqual(prepare({ ...definition, parse: () => text() }, '{}'), { s: 'ok' });
+
+  const rows = HOOK_ROWS.map(row => {
+    const make = () => hookedToJSON(row.kind, row.first, row.second);
+    return { name: row.name, native: nativeText(make()), persisted: persistedText(make()) };
+  });
+  assert.deepEqual(rows.map(row => row.persisted), rows.map(row => row.native));
+
+  const path = tempPath(t);
+  const journal = new Journal(path);
+  t.after(() => journal.close());
+  journal.append([{ id: 'value', value: number() }]);
+  journal.append([{ id: 'text', value: text() }]);
+  const lines = readFileSync(path, 'utf8').split('\n').filter(line => line.length > 0);
+  assert.deepEqual(lines, [
+    '{"version":1,"seq":1,"changes":[{"id":"value","value":{"n":1}}]}',
+    '{"version":1,"seq":2,"changes":[{"id":"text","value":{"s":"ok"}}]}',
+  ]);
+});
+
+test('non-finite numbers, unpaired surrogates, and bigints still append nothing', t => {
+  const path = tempPath(t);
+  const journal = new Journal(path);
+  t.after(() => journal.close());
+  journal.append([{ id: 'seed', value: { ok: 1 } }]);
+  const refused = [
+    { n: new Number(Number.NaN) },
+    { n: new Number(Number.POSITIVE_INFINITY) },
+    { n: new Number(Number.NEGATIVE_INFINITY) },
+    { s: new String('\uD800') },
+    { n: 1n },
+    { level: [{ inner: new Number(Number.NaN) }] },
+    { toJSON() { return new Number(Number.POSITIVE_INFINITY); } },
+    { toJSON() { return { s: new String('\uD800') }; } },
+    { '\uD800': 1 },
+    hookedToJSON('number', Number.NaN, 1),
+    hookedToJSON('number', Number.POSITIVE_INFINITY, 1),
+    hookedToJSON('number', Number.NEGATIVE_INFINITY, 1),
+    hookedToJSON('string', '\uD800', 'ok'),
+    hookedBox('number', Number.NaN, 1),
+    hookedBox('string', '\uDC00', 'ok'),
+  ];
+  for (const value of refused) {
+    const before = readFileSync(path);
+    const seq = journal.seq;
+    assert.throws(
+      () => journal.append([{ id: 'bad', value }]),
+      (error: unknown) => error instanceof ServiceError && error.code === 'invalid-json',
+    );
+    assert.equal(journal.seq, seq);
+    assert.deepEqual(readFileSync(path), before);
+  }
+  const body = readFileSync(path, 'utf8');
+  assert.equal(body.includes('"n":null'), false);
+  assert.equal(body.includes('\\uD800'), false);
+  assert.equal(body.includes('\uD800'), false);
 });

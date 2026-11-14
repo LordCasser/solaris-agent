@@ -41,15 +41,15 @@ function boxedKind(value: object): 'number' | 'string' | 'boolean' | undefined {
 /** One node `JSON.stringify` is about to spell.
 
     Only three results are refused: a non-finite number (including a boxed
-    `Number` after the `ToNumber` the engine will apply), an unpaired
-    surrogate (a string, a boxed `String` after `ToString`, or an enumerable
-    key of a plain object), and a `bigint`. A hook that still produces a
-    finite number or a well-formed string is the native spelling, so it is
-    not a reason. Arrays and boxes are leaves here: the engine unboxes a box
-    and visits array indexes by `ToLength`, ignoring any other own keys.
-    `descend` means this walk still has to look at the object's own values;
-    a box does not. */
-function judge(key: string, value: unknown): { reason?: string; descend: boolean } {
+    `Number` after one `ToNumber`), an unpaired surrogate (a string, a boxed
+    `String` after one `ToString`, or an enumerable key of a plain object),
+    and a `bigint`. A hook that still produces a finite number or a
+    well-formed string is the native spelling, so it is not a reason.
+    `spelled` is that one conversion. Arrays and boxes are leaves here: a
+    box is written as `spelled`, and array indexes are visited by `ToLength`,
+    ignoring any other own keys. `descend` means this walk still has to look
+    at the object's own values; a box does not. */
+function judge(key: string, value: unknown): { reason?: string; descend: boolean; spelled?: number | string } {
   if (unpairedSurrogate(key)) return { reason: 'unpaired surrogate', descend: false };
   if (typeof value === 'number') return { reason: Number.isFinite(value) ? undefined : 'non-finite number', descend: false };
   if (typeof value === 'string') return { reason: unpairedSurrogate(value) ? 'unpaired surrogate' : undefined, descend: false };
@@ -59,10 +59,11 @@ function judge(key: string, value: unknown): { reason?: string; descend: boolean
   const kind = boxedKind(value);
   if (kind === 'number') {
     const spelled = Number(value);
-    return { reason: typeof spelled === 'number' && Number.isFinite(spelled) ? undefined : 'non-finite number', descend: false };
+    return { reason: typeof spelled === 'number' && Number.isFinite(spelled) ? undefined : 'non-finite number', descend: false, spelled };
   }
   if (kind === 'string') {
-    return { reason: unpairedSurrogate(String(value)) ? 'unpaired surrogate' : undefined, descend: false };
+    const spelled = String(value);
+    return { reason: unpairedSurrogate(spelled) ? 'unpaired surrogate' : undefined, descend: false, spelled };
   }
   if (kind === 'boolean') return { descend: false };
   for (const child of Object.keys(value)) {
@@ -130,14 +131,18 @@ export function canPersist(value: unknown): boolean {
 
 /** Replacer that refuses one node `JSON.stringify` would replace.
 
-    Stringify calls `toJSON`, then this function. A value that passes is
-    returned as itself, so key order, holes, and `length` stay with the
-    engine. A non-finite number, an unpaired surrogate, or a `bigint`
-    throws here; a length the engine cannot spell throws its `RangeError`. */
+    Stringify calls `toJSON`, then this function. A boxed `Number` or
+    `String` is converted once in {@link judge}. That primitive is what is
+    judged and, when it passes, what this function returns, so the engine
+    writes it and does not convert the box again. Any other value that
+    passes is returned as itself, so key order, holes, and `length` stay
+    with the engine. A non-finite number, an unpaired surrogate, or a
+    `bigint` throws here; a length the engine cannot spell throws its
+    `RangeError`. */
 export function persistableReplacer(key: string, value: unknown): unknown {
-  const reason = judge(key, value).reason;
-  if (reason !== undefined) throw new TypeError(reason);
-  return value;
+  const judgment = judge(key, value);
+  if (judgment.reason !== undefined) throw new TypeError(judgment.reason);
+  return judgment.spelled !== undefined ? judgment.spelled : value;
 }
 
 /** Narrow an untrusted value to a JSON object (arrays and null are not objects). */
