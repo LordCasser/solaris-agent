@@ -612,3 +612,14 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 **跨语核实**：**Rust 结构上安全**（`String` 必为合法 UTF-8，`serde_json::Value` 装不进孤立 surrogate 或非有限数）。**Python 有同一处洞**且更窄：`_fail` 的收口批若因宿主 `ServiceError` 的 `code`/`details` 含孤立 surrogate 或 `NaN` 被 journal 拒（`allow_nan=False`），call 同样停在 `running`、`recover()` 不补（`core/tool/batch.py:121-132`）。
 
 **处置**：TS 与 Python 各派一条（串行收口的不可失败化）；`directMaterial` 的三处标准 JSON 语义改写另行定级。
+
+### 2026-11-14 配对不变量的收口（R3 阻断及其旁证）
+
+| 项 | 状态 | 提交 | 证据 |
+| --- | --- | --- | --- |
+| 串行收口可失败丢终态（TS） | **已修** | `2420191` | `code` 也过 `canPersist`（非法→`internal-error`）；`messageOf` 包住 `String`/`toString`；收口走 `commitDraft` 并逐层降级（整批只留 `{code}` → 换安全码 → 按调用拆单条）。四类载荷（`ServiceError('\uD800')`、1.2MB message/details、`toString()` 抛出、同批第二个 call）均得到失败终态并配对；`recover()` 返回 `false` 是「已配对」而非「无事可做」。 |
+| 同上（Python） | **已修** | `511c7e2` | 同类降级。并纠正一个前提：surrogate 情形原本**不会**停在 `running`（外层失败路径把它改写成 `failed`/`invalid-json`，只是丢了原诊断）。 |
+| 基记录贴近 1 MiB 时无法配对 | **已修** | `6f5b408`（Py）/ `8009419`（TS） | 新增**提交前预检**：估算 `recover()` 那批（比 `{code}` 降级更大），放不下就不写 `running`、不进入 `execute`，call 收成 `not-executed`/`record-too-large`。记录超限不再合成 `storage-failed`（只有 write/fsync 失败才走 faulted）。边界——Python：`sources` 1,046,135 派发（恢复行正好 1,048,576）、1,046,136 被拒；TS：1,046,199 执行（`running` 行余量 841）、1,046,200 被拒；几十 KB 不受影响。 |
+| `material` 的三种标准 JSON 改写 | **已修** | `5cf46cf` | 公开签名本就是 `material?: string`，现在运行时执行它：非字符串 → `invalid-input`/400、模型 0 次、零写入。顺带发现 `ctx.investigate` 原先会**先写下垃圾开口消息**（`{}` / ISO 字符串 / 无 `content`）再以 `corrupt-session` 失败——现在在写入前就拒。合法字符串（`''`、emoji、合法代理对、100KB）逐字节不变。 |
+
+**实现方自报的已知边界**（尚未覆盖，需判定可达性）：workflow 恢复批里的 checkpoint 记录未计入预检；`delegation !== null` 走 `stageOpenClosures` 子树收尾时估算偏小；`carryExplicitLayer` 整层抄写 >64 字节余量；本次之前已落盘的旧 `running` 不会被重写；`cancel`/`interrupt_and_send` 可能把 stop 与新接纳并入收口批。
