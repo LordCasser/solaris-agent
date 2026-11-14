@@ -558,3 +558,5 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 四套门禁在 `b6b78be` 之后仍需复跑；`214c433` 时 TS 为 **2517 passed**，`d26ea94` **2521**，`016da58` **2529**，`b6b78be` **2529**。
 
 **另一条已裁决的分歧（A8a）**：合同 `session-configuration:40` 要求整数字段「不接受布尔、浮点或不安全整数」，而 `usage-statistics` 合同明文「JSON 的 `1`、`1.0`、`1e0` 是同一个整数」。因此 Rust 只在**声明期**收紧（新增 `config_integer`，只认 `as_u64`），`safe_integer` 的浮点回退**保留**给 usage 回包。`3ed6ee6`，两套 1433 / 1445。TypeScript 因 `JSON.parse` 无法区分整数与浮点，此项在 TS **不可强制**。
+
+**四套门禁（`cb75bc1`）**：Python **1632 passed / 1795 subtests**、TypeScript **2533 passed**、Rust **122 目标 / 1433 passed**、`--features mcp` **1445 passed**，全部 0 failed。
