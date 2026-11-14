@@ -560,3 +560,27 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 **另一条已裁决的分歧（A8a）**：合同 `session-configuration:40` 要求整数字段「不接受布尔、浮点或不安全整数」，而 `usage-statistics` 合同明文「JSON 的 `1`、`1.0`、`1e0` 是同一个整数」。因此 Rust 只在**声明期**收紧（新增 `config_integer`，只认 `as_u64`），`safe_integer` 的浮点回退**保留**给 usage 回包。`3ed6ee6`，两套 1433 / 1445。TypeScript 因 `JSON.parse` 无法区分整数与浮点，此项在 TS **不可强制**。
 
 **四套门禁（`cb75bc1`）**：Python **1632 passed / 1795 subtests**、TypeScript **2533 passed**、Rust **122 目标 / 1433 passed**、`--features mcp` **1445 passed**，全部 0 failed。
+
+### 2026-11-14 复验（grok，`cb75bc1`）：5 条旧阻断全部收口，但发现 1 个新阻断
+
+**已确认收口**（逐条探针，且探针在 `4a9b5a0` 上是红的）：
+
+| 条 | 复验结果 |
+| --- | --- |
+| 1 `prepare` 原始结果 | `ArgumentError`，`details {constraint:'arguments',field:'$',expected:'schema'}`；`execute` 0 次；call `failed`/`invalid-arguments`；journal 无 `"n":null`、无 `\udXXX` |
+| 2 `prepare` 的 `toJSON` | `toJSON` 只进 1 次，同一 `ArgumentError`，无改写 |
+| 3 `save` / `finish` | 非有限数 `internal-error`、surrogate `invalid-json`、`finish` 全 `invalid-json`；`revision` 仍 0、`saved` 仍 `{}`；合法值仍完成（`-0` 落 `0`） |
+| 4 workflow `parseInitial` | `invalid-input`/400，journal 字节与 `seq` 不变，无 `input:`/`workflow` 记录 |
+| 5 loop `parseInitial` | 同上，且 `advance` 为 0 |
+
+**判据本身通过**：`-0`/`1.5`/`MAX_SAFE_INTEGER`/`null`/`false`/合法代理对/emoji 键/装箱有限数均与 `JSON.stringify` 逐字节相同；共享引用通过；环是拒绝而非栈溢出；`canPersist` 测到 **8192 层**、replacer **5611 层**才抛；装箱 `Boolean(false)` 落 `false`；`undefined`/函数/`Symbol` 的省略与 `JSON.stringify` 一致；`toJSON` 各调用一次。**原子性**：`prepare` 不派发；`save`/`finish` 不推进 revision、不写 completed output；`parseInitial` 连失败记录都不写。
+
+**错误码判定**：四个码按入口分开，与既有合同一致，不是同一入口上的冲突——`prepare`→`invalid-arguments`、`save` 非有限数→`internal-error`、`save` surrogate→`invalid-json`、`finish`/`readOutput`/环→`invalid-json`、`parseInitial`→`invalid-input`、`serialize`→`invalid-tool-result`、`jsonCopy` 的 `bigint`→`invalid-evidence`、journal→`invalid-json`。
+
+**新阻断（唯一）**：`ctx.request(key, configuration, material)` 的 `material` 原样进 user content，再由冻结请求用 `clone` 物化（`core/execution/workflow/request.ts:120`，content 组装在 `core/context/messages.ts:35`）。`{n:NaN}`、`{n:+Infinity}`、`new Number(NaN)` 都让 workflow **completed** 且冻结请求的 user content 是 `{"n":null}`。对照 `ctx.investigate`：它不走这个 `clone`，`NaN` 在 journal 被拒、输入 `failed`/`invalid-json`，**无 `null` 替身**——两条路径不一致。
+
+**同类缺口（非「写成替身且成功」）**：`toModel` 返回 `'\uD800'` 时证据合法、`running` 已落盘（`core/tool/batch.ts:765-768`），但终态批到 journal 才被拒 → turn `failed`/`invalid-json` 而 **call 永久停在 `running`**。这违反「未配对调用必须闭合」；`execute` 返回值非法时会先失败，只有 `toModel` 漏了这一步。
+
+**查过且无替身成功的路径**（不算缺口）：session `metadata`（`invalid-json`，0 字节，session 未注册）、generation `readOutput`（`failed`/`invalid-json`，`output` 未写）、interactive `end` 的 `readOutput`（call `failed`/`invalid-tool-result`，无 `{n:null}`）。
+
+**处置**：两条各派一任务（`ctx.request` 的 material；`toModel` 的非法内容）。**在两条落地并复验前，本阶段仍不得宣称完成。**
