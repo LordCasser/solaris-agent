@@ -23,6 +23,8 @@ ask 登记后、派发前失败(见 `test_ask_deadline_attempt.py`):pending atte
 
 **文件**
 
+- `test_prompt_assets.py`:围栏 `baseline.md` 在运行期按次读取,缺失时 `load_fence`/`build_generation_messages` 为 `FileNotFoundError`(errno 2,不是 `ServiceError`),generation 提交为 `failed`/`internal-error`,协议零调用,journal 只有 session/binding 与 input 的 accepted→failed,无 request/attempt;恢复文件后 generation 再次完成。摘要 `summary.md` 在导入 `compaction` 时绑定:缺失使导入以同一个 `FileNotFoundError` 失败且不建 journal;导入之后再删文件不改变已绑定的 `summary_input`。
+- `test_read_output_state.py`:workflow `read_output` 的第二参是完整 checkpoint state(含 `0`/`False`/`None`),原样进入完成结果。
 - `test_stop_explanation.py`:取消收尾后的下一 turn 在模型消息间隙投影一条停止说明(turnId、停止 code、停止回执数);正常/失败/未收尾历史不插入,discarded 输入与候选回答不进入说明,冷重开后同一快照的消息字节一致。
 - `test_stop_note_sources.py`:8 项,停止说明是投影注入而不是原文——`is_stop_explanation` 只认本投影生成的 system 正文,正文恰好相同的用户输入仍是原文;`source_messages` 在带说明、不带说明、用户输入等同说明文本、压缩块与说明同时存在及前缀止于间隙五种情形下还原同一批原消息,前缀游标与覆盖范围不移动;真实链路(取消 → 下一轮冻结含说明的请求 → `Session.response`)修复前为 `corrupt-session`,修复后返回原回答并从原快照读回原消息。
 
