@@ -20,9 +20,48 @@ ARGUMENTS_INLINE_LIMIT = 64 * 1024
 ARGUMENTS_MAX_BYTES = 1024 * 1024
 
 
+# A host-supplied code the journal cannot store is not a vocabulary token.
+# `tool-failed` is the existing cause for an execute that produced no result.
+_SAFE_CODE = "tool-failed"
+_DIAGNOSTIC_REJECTION = ("invalid-json", "record-too-large")
+
+
 def error_message(code) -> str:
     """The stable sentence stored on a call that has no richer receipt."""
     return f"Tool error: {code}."
+
+
+def _persistable(value) -> bool:
+    """Whether one JSON value survives the journal's encode, unchanged."""
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError):
+        return False
+    return True
+
+
+def _durable_code(code) -> str:
+    """A non-empty UTF-8 string, or the fixed safe code.
+
+    An empty code is not a call reason: fact reads treat it as corruption.
+    Lone surrogates encode to nothing the journal can append.
+    """
+    if isinstance(code, str) and code and _persistable(code):
+        return code
+    return _SAFE_CODE
+
+
+def _durable_details(details):
+    """A copy of one diagnostic object, or None when it cannot be stored.
+
+    The whole object is omitted. A partial scrub would invent a diagnostic
+    the host did not report. Non-finite numbers and lone surrogates are not
+    JSON the journal accepts, and neither is a non-serializable value.
+    """
+    if (not isinstance(details, dict) or not details
+            or not _persistable(details)):
+        return None
+    return clone(details)
 
 
 def error_text(code, details=None) -> str:
@@ -30,10 +69,12 @@ def error_text(code, details=None) -> str:
 
     Details stay out of `message`. A call that has them gives the model one
     JSON object `{error:{code,message,details}}`; every other call keeps the
-    original sentence.
+    original sentence. A diagnostic the journal would reject is not rendered,
+    so building the sentence cannot fail the receipt.
     """
+    code = _durable_code(code)
     message = error_message(code)
-    if not details:
+    if not details or not _persistable(details):
         return message
     return json.dumps({"error": {"code": code, "message": message,
                                  "details": details}},
@@ -45,17 +86,50 @@ def failure(code, message=None, details=None) -> dict:
 
     `code` is the stable vocabulary a caller branches on; `message` stays the
     human-readable sentence. `details` is copied only when it is a non-empty
-    JSON object, so an absent diagnostic is not stored as `{}`.
+    JSON object the journal can store, so an absent or unstorable diagnostic
+    is not stored as `{}` and does not discard the failure itself. A code
+    that cannot be stored becomes `tool-failed`, and a sentence built from
+    the rejected code is not kept beside it.
     """
-    failure = {"code": code, "message": message or error_message(code)}
-    if isinstance(details, dict) and details:
-        try:
-            failure["details"] = clone(details)
-        except (TypeError, ValueError):
-            # A diagnostic that is not JSON is not a public fact. Keep the
-            # code and message rather than failing the call a second time.
-            pass
+    kept = _durable_code(code)
+    if kept != code or (message is not None and not _persistable(message)):
+        message = None
+    failure = {"code": kept, "message": message or error_message(kept)}
+    saved = _durable_details(details)
+    if saved:
+        failure["details"] = saved
     return failure
+
+
+def _commit_call(carrier, base, status, error, call, turn_id,
+                 evidence) -> None:
+    """Commit one closed call record and the receipt text of its error."""
+    terminal = {**base, "status": status, "error": error}
+    if evidence is not None:
+        terminal["evidence"] = evidence
+    text = error_text(error["code"], error.get("details"))
+    commit(carrier, terminal, tool_value(turn_id, call, text, True))
+
+
+def commit_closed(carrier, base, status, code, details, call, turn_id, *,
+                  evidence=None) -> None:
+    """Commit one failed or refused call so its diagnostic cannot drop it.
+
+    The full error keeps a persistable code, its sentence and any persistable
+    details. When that batch is still rejected, one retry stores `{code}`
+    alone: the sentence stays the receipt text and the oversized diagnostic
+    stays out of the record. A second rejection is the call base or the
+    journal, not the diagnostic, and propagates.
+    """
+    error = failure(code, details=details)
+    try:
+        _commit_call(carrier, base, status, error, call, turn_id, evidence)
+        return
+    except ServiceError as caught:
+        if caught.code not in _DIAGNOSTIC_REJECTION:
+            raise
+    _commit_call(carrier, base, status, {"code": error["code"]}, call,
+                 turn_id, evidence)
 
 
 def _store(directory, data) -> None:
@@ -267,10 +341,11 @@ def close_undispatched(carrier, record, calls, outcomes) -> None:
         value = {**existing, "status": status, "error": failure(code, details=details)}
         if prepared is not None:
             value["prepared"] = reference_prepared(prepared, directory)
+        saved = value["error"]
         batch.append({"id": "call:" + call["callRef"], "value": value})
-        messages.append(tool_value(record["turnId"], call,
-                                   error_text(code, value["error"].get("details")),
-                                   True))
+        messages.append(tool_value(
+            record["turnId"], call,
+            error_text(saved["code"], saved.get("details")), True))
     if batch:
         append_messages(batch, carrier.conversation, messages)
         carrier._append(batch)

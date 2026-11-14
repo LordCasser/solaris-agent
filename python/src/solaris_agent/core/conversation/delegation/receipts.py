@@ -45,7 +45,7 @@ def fail(carrier, record, call, error) -> None:
     terminal = {**base, "status": "failed", "error": failure}
     batch = [{"id": "call:" + call["callRef"], "value": terminal}]
     _pair(batch, carrier, record, call,
-          receipt.error_text(error.code, failure.get("details")), True)
+          receipt.error_text(failure["code"], failure.get("details")), True)
     carrier._append(batch)
     carrier._apply_batch(batch)
 

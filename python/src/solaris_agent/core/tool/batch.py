@@ -109,27 +109,17 @@ def _terminal_base(carrier, record, call, opened) -> dict:
 
 def _reject(carrier, record, call, code, details=None, *, opened=None) -> None:
     """Commit one never-dispatched call as not-executed with its receipt."""
-    error = receipt.failure(code, details=details)
-    terminal = {**_terminal_base(carrier, record, call, opened),
-                "status": "not-executed", "error": error}
-    receipt.commit(carrier, terminal,
-                   receipt.tool_value(record["turnId"], call,
-                                      receipt.error_text(code, error.get("details")),
-                                      True))
+    receipt.commit_closed(
+        carrier, _terminal_base(carrier, record, call, opened), "not-executed",
+        code, details, call, record["turnId"])
 
 
 def _fail(carrier, record, call, code, evidence_record=None, details=None,
           *, opened=None) -> None:
     """Commit one processed call that produced no usable result."""
-    error = receipt.failure(code, details=details)
-    terminal = {**_terminal_base(carrier, record, call, opened),
-                "status": "failed", "error": error}
-    if evidence_record is not None:
-        terminal["evidence"] = evidence_record
-    receipt.commit(carrier, terminal,
-                   receipt.tool_value(record["turnId"], call,
-                                      receipt.error_text(code, error.get("details")),
-                                      True))
+    receipt.commit_closed(
+        carrier, _terminal_base(carrier, record, call, opened), "failed",
+        code, details, call, record["turnId"], evidence=evidence_record)
 
 
 def _settle(carrier, record, call, definition, value, *, opened=None) -> None:
