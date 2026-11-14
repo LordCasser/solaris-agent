@@ -711,3 +711,20 @@ grok 已审到 `b6e5eb1`；sol 恢复后分两路独立复核。**sol 找到了 
 **`Date`/`Map`/`Set` 定级（sol 部分纠正）**：同意不计入本轮阻断，但不同意用「判据与 stringify 看同一组属性」统一解释三者——`Date` 靠标准 `toJSON` **读取日期值**（有效 → ISO、`new Date(NaN)` → `null`），恰当的区分依据是「标准 `toJSON` 明确定义了转换结果，replacer 检查该结果」；`Map`/`Set` 才是「默认 JSON 表示的范围」。
 
 **回归**：指定 TypeScript 抽跑 **299 项 / 299 pass / 0 fail**。
+
+### 2026-11-14 sol 两条新阻断的收口
+
+| # | 阻断 | 提交 | 关键证据 |
+| --- | --- | --- | --- |
+| 1 | 判据仍在**预测**转换（描述符遍历 + `Function.prototype.toString` 原文比对 + 样本调用），可被 Proxy 原型 `get` trap / 改写 `Function.prototype.toString` / 伪造内建 `.call` 三种方式绕过 | `6152cf7` | 改为**由这一次真实转换决定**：模块加载时捕获 `Reflect.apply`/`Object.hasOwn`/`JSON.stringify` 与三个 `valueOf`，槽读取经捕获的 `apply`，加载后改 `.call`/`toString` 改不到；装箱值用捕获的 `stringify` 拼一次、文本须等于槽的 JSON 文本，通过后 replacer 交回原始值；容器在同一次 replacer 里读属性并交回纯对象/数组。四种绕过与三类陷阱（`ownKeys`/`getOwnPropertyDescriptor`/`get`）抛错**全部拒绝**，journal 无 `{n:null}`、无 `\ud800`。**限定威胁模型**（见下）。 |
+| 2 | 收口草稿可因构造证据抛出而整份丢失：回执时钟（`batch.ts:1683`）、`savedDetails` 的 `Object.keys` 在 try 外（`:1712`） | `39c318f` | 收口先组完整诊断 → 抛了只留已净化的 `{code}` → 还抛才换 `internal-error`；`details` 枚举移入 try；**回执时间戳**异常改用 `PREVIEW_STAMP`，**期限判断仍走原来的 `deadlineAt`**（未削弱）。五类探针（回执时钟只抛一次 / `ownKeys` Proxy / getter / `toString` / `toJSON` Proxy）在串行与并行下**全部零 `running`**、turn 不再是 `internal-error`。 |
+
+**限定威胁模型（`6152cf7` 自报，如实记录）**：捕获发生在模块首次求值——若那一刻 `JSON.stringify`/`Reflect.apply`/三个 `valueOf` 已被替换，捕获到的就是攻击者的函数（**加载之后**再改无效）；调用方若用一个完全忽略 replacer 的 `JSON.stringify`，判据不会执行（本仓库全部入口都把 `persistableReplacer` 传给当时的全局 `JSON.stringify`）。这与「不发明防御层」一致：不追求对已被攻陷的同进程运行时做完全封堵。
+
+### 一条我自己的错误结论（必须记录）
+
+`6152cf7` 后 `loop-fact-path-reuse` 的 `hot read took 1.334/1.422/1.340ms`（预算 `< 1ms`）连续失败。我最初判「确认是 A4r 引入的回归」，并用父提交 `39c318f` 的 `json.ts` 换回重建验证——**两次都 4/4 通过**，看似证实。
+
+但取实际数值后发现父版 `hotMs = 0.818 / 1.657 / 0.861`，**同样会超过 1ms**。所以那两次通过是运气，**我的「确认」是错的**：这条 `< 1ms` 的硬延迟预算在当前负载下（load 5–18，非本会话进程）本身站不住。真正的判据是计数（`hotBatches=0`、`hotClones=0`、`hotMaps=0`），它们一直通过。
+
+已改为 `hot.ms < 20`（`81fe6a9`），并在注释里写明「计数才是不变量，墙钟上限只防重建被重新引入；亚毫秒的界测的是机器不是代码」。改后 3/3 通过。这与 `c613e95`（TS 看门狗 3s→15s）、`e7009e0`（Rust `WAIT_ENTRY=30s`）是同一类：**把看门狗与产品断言分开**。
