@@ -680,3 +680,34 @@ grok 已审到 `b6e5eb1`；sol 恢复后分两路独立复核。**sol 找到了 
 - **两路一致**：`safePoints` 链步优化正确（grok 27 组 / sol 2396 组逐字节对照，夹具不同）；事故已闭环（sol 旧版 17,730.91ms / 10,555.14ms → 14.959ms / 0.676ms，旧版两条性能门禁均 false）。
 
 **必须保留的限定**：热读仍有 **338 次实际 `JSON.parse`**（Journal 的 0 clone 不等于整次调用零复制）；冷开仍读取全部 26 份历史响应附件（235,265B）；「`history.ts` 深克隆占 93%」这一精确比例**未被 sol 独立复现**；LRU2 在交错访问下**不保证**上一物理上界必然命中（1 命中 / 18 重算，结果仍正确）；全部性能数字来自**合成夹具**，无真实事故 journal 可读。
+
+### 2026-11-14 sol 复验（`7c0b49b`）：第 3 条关闭，第 1、2 条仍有新绕过
+
+**关闭的**：TS 出生序缓存（21 条/546 标量 → **2 条/52 标量**）；前五条探针在旧基线 **0 pass / 5 fail**、HEAD **5 pass / 0 fail**，证明探针有判别力。
+
+**第 1 条仍可绕过（判据仍在「预测」转换，而非由转换结果决定）**：
+
+| 绕过 | 结果 |
+| --- | --- |
+| **装箱值用带 `get` trap 的 Proxy 原型**（**无须改写任何全局内建**） | `canPersist === true`；`serialize`/`jsonCopy` 产出 `{n:null}`；interactive `execute`、`parse`、workflow `execute` 均 **succeeded**；装箱 String 版 **journal 真的写入 `\ud800`** |
+| 模块加载后改写 `Function.prototype.toString` | 绕过，`execute` succeeded / `{n:null}` |
+| 内建函数自有 `.call` 伪造样本结果 | 绕过，`execute`/`parse` 均 succeeded / `null` |
+
+根因：描述符遍历（`util/json.ts:76`）、动态源码读取（`:57`）、样本调用（`:112`）三层都在**猜** `JSON.stringify` 会怎么做，而实际转换稍后由引擎执行——Proxy 陷阱与宿主可改写的内建让预测与实际读取时序不一致。
+
+**第 2 条仍留永久 `running`**：
+
+| 探针 | 结果 |
+| --- | --- |
+| 串行两 call，第二次预检 `refuse`；随后 `receiptChange` 的时钟**只抛一次** | `executed=1`，turn `failed`/`internal-error`，**2 `running`、0 回执**；热/冷 `recover()` 均不补 |
+| `execute` 抛 `ServiceError`，`details` 是 `ownKeys` 抛错的 `Proxy` | 串行 **2 `running`、0 回执**；热/冷均不补 |
+
+成因：回执构造仍调用宿主时钟（`batch.ts:1683`）、`savedDetails` 的 `Object.keys` 在 try 外（`batch.ts:1712`）——两者都会让**未提交的收口草稿整份丢失**。两条在旧基线也失败，属**尚未关闭的同类路径**，非本轮回归。
+
+**「允许偏大」的代价已量化**（sol 实测，普通工具、未放大 sources）：loop + 200,000 字符固定输入 + 大 `initial` state 时，**847,181 字节 state 仍执行、847,182 被拒**（navy 恢复行 1,048,576 / 1,048,577），而存活恢复行只有 848,151/848,152、正常成功路径最大 journal 行 1,047,823——本来放得下。保守估计多算 **200,425 字节**（到期收口多带原 input 与 loop 调度记录）。**不列为阻断**（这是「未来到期后也能恢复」的可解释成本），但不得声称对正常大 checkpoint 派发无影响。
+
+**LRU=2 的命中率已实测（纠正我方措辞）**：保留的是**两个最近使用的上界**，不是「当前页 + 上一次提交前游标」。交错「新上界 → 重读当前 → 上一次游标」在预热后每轮都是**未命中/命中/未命中**，该类操作总体命中率 **1/3**、**上一物理上界命中率 0%**（每次重做 26 次 birth 查询，页内容逐字节相同）。
+
+**`Date`/`Map`/`Set` 定级（sol 部分纠正）**：同意不计入本轮阻断，但不同意用「判据与 stringify 看同一组属性」统一解释三者——`Date` 靠标准 `toJSON` **读取日期值**（有效 → ISO、`new Date(NaN)` → `null`），恰当的区分依据是「标准 `toJSON` 明确定义了转换结果，replacer 检查该结果」；`Map`/`Set` 才是「默认 JSON 表示的范围」。
+
+**回归**：指定 TypeScript 抽跑 **299 项 / 299 pass / 0 fail**。
