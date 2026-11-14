@@ -17,7 +17,10 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-const WAIT: Duration = Duration::from_secs(10);
+/// Hang watchdog only: every wrapped wait is a signal or an async settle, and
+/// none asserts product latency. A busy `yield_now` spin can be starved well
+/// past 10s on a loaded machine, so this stays generous like `WAIT_ENTRY`.
+const WAIT: Duration = Duration::from_secs(30);
 const WINDOW: u64 = 2_000_000;
 /// 全局时钟只在关闭用例里安装;同文件用例串行,避免互相观测到闸门。
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
