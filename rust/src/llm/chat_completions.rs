@@ -1108,6 +1108,12 @@ impl Protocol for ChatCompletions {
                     for choice in choices {
                         if choice.get("index") != Some(&json!(0)) || finish.is_some() { Err(model_error("invalid-stream", false))?; }
                         let delta = choice.get("delta").unwrap_or(&Value::Null);
+                        // 缺省与 JSON null 是空增量。其余非对象与 Python
+                        // `delta is not None and not isinstance(delta, dict)` 相同,
+                        // 不能让 `Value::get` 的 None 把畸形帧当成没有增量。
+                        if !delta.is_null() && !delta.is_object() {
+                            Err(model_error("invalid-stream", false))?;
+                        }
                         if let Some(calls) = delta.get("tool_calls") {
                             for fragment in append_tool_deltas(calls, &mut tools)? {
                                 semantic = add_semantic(semantic, &fragment, semantic_limit)?;
@@ -1335,5 +1341,177 @@ mod protocol_limits {
         let error = error.expect("transport overflow");
         assert_eq!(error.code, "model-stream-too-large");
         assert!(!error.retryable);
+    }
+
+    fn choice_frame(choice: Value) -> String {
+        format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [choice]})
+        )
+    }
+
+    async fn read_all(choice: Value) -> Vec<Result<Value, crate::errors::Error>> {
+        let base = serve(choice_frame(choice));
+        let mut stream = ChatCompletions
+            .stream(request(&base, 128))
+            .await
+            .expect("stream opens");
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event);
+        }
+        events
+    }
+
+    fn assert_invalid_stream(events: &[Result<Value, crate::errors::Error>]) {
+        assert!(
+            events.iter().all(|event| match event {
+                Ok(value) => value["type"] != "result",
+                Err(_) => true,
+            }),
+            "must not complete: {events:?}"
+        );
+        match events.last() {
+            Some(Err(error)) => {
+                assert_eq!(error.code, "invalid-stream");
+                assert!(!error.retryable);
+            }
+            other => panic!("expected invalid-stream, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_string_delta_is_invalid_stream_and_does_not_complete() {
+        let events = read_all(json!({"index": 0, "delta": "x", "finish_reason": "stop"})).await;
+        assert_invalid_stream(&events);
+    }
+
+    #[tokio::test]
+    async fn number_bool_and_array_deltas_are_invalid_stream() {
+        for delta in [json!(42), json!(true), json!([])] {
+            let events = read_all(json!({"index": 0, "delta": delta, "finish_reason": "stop"})).await;
+            assert_invalid_stream(&events);
+        }
+    }
+
+    #[tokio::test]
+    async fn null_and_missing_deltas_still_finish() {
+        let null_delta = read_all(json!({"index": 0, "delta": null, "finish_reason": "stop"})).await;
+        let missing = read_all(json!({"index": 0, "finish_reason": "stop"})).await;
+        let expected = json!({"type": "result", "text": "", "stop": "stop", "blocks": []});
+        assert_eq!(null_delta.last().unwrap().as_ref().unwrap(), &expected);
+        assert_eq!(missing.last().unwrap().as_ref().unwrap(), &expected);
+    }
+
+    #[tokio::test]
+    async fn object_deltas_still_complete() {
+        let text = read_all(json!({
+            "index": 0,
+            "delta": {"content": "ok"},
+            "finish_reason": "stop"
+        }))
+        .await;
+        assert_eq!(
+            text.last().unwrap().as_ref().unwrap(),
+            &json!({
+                "type": "result",
+                "text": "ok",
+                "stop": "stop",
+                "blocks": [{"type": "text", "text": "ok"}]
+            })
+        );
+
+        let empty = read_all(json!({"index": 0, "delta": {}, "finish_reason": "stop"})).await;
+        assert_eq!(
+            empty.last().unwrap().as_ref().unwrap(),
+            &json!({"type": "result", "text": "", "stop": "stop", "blocks": []})
+        );
+
+        let tools = read_all(json!({
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call-1",
+                "function": {"name": "lookup", "arguments": "{}"}
+            }]},
+            "finish_reason": "tool_calls"
+        }))
+        .await;
+        assert_eq!(
+            tools.last().unwrap().as_ref().unwrap(),
+            &json!({
+                "type": "result",
+                "text": "",
+                "stop": "tools",
+                "blocks": [],
+                "toolCalls": [{"id": "call-1", "name": "lookup", "arguments": "{}"}]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_string_delta_fails_the_call() {
+        let base = serve(choice_frame(json!({
+            "index": 0,
+            "delta": "x",
+            "finish_reason": "stop"
+        })));
+        let directory = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let server = crate::AgentServer::create(crate::ServerOptions {
+            data_dir: directory.path().into(),
+            channels: vec![crate::define_generation_channel(crate::GenerationChannel {
+                name: "gen".into(),
+                version: "1".into(),
+                model: "prov/text".into(),
+                instructions: "Answer".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .into()],
+            providers: vec![json!({
+                "id": "prov",
+                "type": "chat-completions",
+                "baseUrl": base,
+                "auth": {"scheme": "bearer", "credentialRef": "key"},
+                "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 128}],
+            })],
+            authorize: std::sync::Arc::new(|_| crate::Decision::Allow),
+            resolve_credential: std::sync::Arc::new(|_, _| Ok("secret".into())),
+            protocol: None,
+            registered_tools: vec![],
+            mcp_sources: vec![],
+        })
+        .unwrap();
+        let session = server
+            .create_session("gen", &id, json!({"namespace": "test", "id": "alice"}), None)
+            .await
+            .unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            session.submit("r1", "hello").unwrap().wait(),
+        )
+        .await
+        .expect("call should settle");
+        let path = directory.path().join("gen").join(format!("{id}.jsonl"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut attempt = None;
+        for line in text.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            for change in row["changes"].as_array().unwrap() {
+                let change_id = change["id"].as_str().unwrap_or_default();
+                if change_id.starts_with("attempt:") && change["value"]["status"] != "pending" {
+                    attempt = Some(change["value"].clone());
+                }
+            }
+        }
+        let attempt = attempt.expect("terminal attempt");
+        assert_eq!(
+            outcome,
+            json!({"status": "failed", "code": "invalid-stream", "retryable": false})
+        );
+        assert_eq!(attempt["status"], "failed");
+        assert_eq!(attempt["error"], json!({"code": "invalid-stream"}));
+        server.close().await;
     }
 }
