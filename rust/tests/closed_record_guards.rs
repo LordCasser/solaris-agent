@@ -5,10 +5,17 @@
 //! 取消写完终态后才放行迟到成功。断言读日志版本,不读 `wait()`:停止批已经
 //! 发布过终态,后一次投影不会覆盖它。
 //!
-//! 调查 `commit_candidate` 闭包里的 `!active || turn 已变化` 没有这样的窗口。
-//! 停止批把输入收尾和调查条目写在同一批;闭包拿到锁之前,`check_live` 已经因
-//! 输入不再是 `accepted` 拒绝。删掉闭包里的那一处条件,本文件的调查用例仍然通过。
-//! 它只锁定公开可观察的结果:条目保持 failed/cancelled,没有候选,也没有 completed 版本。
+//! 调查的停止路径没有那样的窗口。停止批把输入收尾和调查条目写在同一批;
+//! 闭包拿到锁之前,`check_live` 已经因输入不再是 `accepted` 拒绝。删掉闭包里的
+//! `!active || turn 已变化`,`late_candidate_after_stop_does_not_rewrite_the_investigation`
+//! 仍然通过。它只锁定公开结果:条目保持 failed/cancelled,没有候选,也没有 completed 版本。
+//!
+//! 并发恢复不是这条路径。慢 `recover` 在 `workflow::settle` 读到 recovering
+//! 上下文和输入之后、单独闭合调查并取走恢复槽位之前停住。另一路 `recover`
+//! 取走槽位,启动新的 advance 与 active 调查。放行后,慢恢复者仍用先前捕获的
+//! 上下文执行 `close_investigations`,把新调查单独写成 failed/result-unknown,
+//! 输入保持 accepted,自己返回 `Ok(false)`。迟到候选过得了 `check_live`,
+//! 由闭包守卫拒绝。删掉 `!active || turn 已变化` 会把该调查再写成 completed。
 //!
 //! 时钟是进程级的,本文件用例持 `CLOCK_LOCK` 串行。在 worker 上等待使用
 //! `block_in_place`,避免终态时钟堵住同一个 worker 上的取消。
@@ -22,9 +29,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     Advance, AgentServer, Authorize, CancelOptions, Clock, Decision, Delegation, Error,
-    GenerationChannel, Initial, InteractiveChannel, ModelStream, Protocol, ReadOutput,
+    GenerationChannel, Initial, InteractiveChannel, LoopChannel, ModelStream, Protocol, ReadOutput,
     ServerOptions, Session, WorkflowChannel, WorkflowConfiguration, WorkflowContext,
-    define_delegation, define_generation_channel, define_interactive_channel,
+    define_delegation, define_generation_channel, define_interactive_channel, define_loop_channel,
     define_workflow_channel, use_clock,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -646,4 +653,185 @@ fn journal_values_with_prefix(path: &Path, prefix: &str) -> Vec<(String, Vec<Val
         .into_iter()
         .filter_map(|id| grouped.remove(&id).map(|values| (id, values)))
         .collect()
+}
+
+/// 原轮的模型调用不返回,留下等待恢复的活动调查。
+struct PendingModel(Arc<AtomicBool>);
+
+#[async_trait]
+impl Protocol for PendingModel {
+    async fn stream(&self, _request: Value) -> Result<ModelStream, Error> {
+        self.0.store(true, Ordering::SeqCst);
+        Ok(Box::pin(futures_util::stream::pending()))
+    }
+}
+
+const SLOW_RECOVER: &str = "slow-stale-recover";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn late_candidate_after_stale_recover_does_not_rewrite_the_investigation() {
+    let _serial = CLOCK_LOCK.lock().await;
+    let data_dir = TempDir::new("recover-guard");
+    let session_id = Uuid::new_v4().to_string();
+    let slow_reads = Arc::new(AtomicUsize::new(0));
+    let slow_held = Arc::new(AtomicBool::new(false));
+    let slow_release = Arc::new(AtomicBool::new(false));
+    let slow_done = Arc::new(AtomicBool::new(false));
+    let candidate_arm = Arc::new(AtomicBool::new(false));
+    let candidate_held = Arc::new(AtomicBool::new(false));
+    let previous = use_clock(Arc::new(Clock::new(
+        {
+            let (slow_reads, slow_held, slow_release, slow_done, candidate_arm, candidate_held) = (
+                Arc::clone(&slow_reads),
+                Arc::clone(&slow_held),
+                Arc::clone(&slow_release),
+                Arc::clone(&slow_done),
+                Arc::clone(&candidate_arm),
+                Arc::clone(&candidate_held),
+            );
+            move || {
+                // 慢线程的第 1 次读时钟是入口的期限判定。第 2 次是 settle 里、
+                // 捕获 recovering 与输入之后的同一次判定:调查尚未闭合,槽位也还在。
+                if std::thread::current().name() == Some(SLOW_RECOVER) {
+                    let count = slow_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count == 2 {
+                        slow_held.store(true, Ordering::SeqCst);
+                        block_until(|| slow_release.load(Ordering::SeqCst));
+                        assert!(slow_release.load(Ordering::SeqCst), "慢恢复未在期限内放行");
+                    }
+                }
+                // end 的 execute 授权之后的下一次读时钟,停到慢恢复返回。
+                // 这一次是候选提交前的期限复核,闭包守卫还没执行。
+                if candidate_arm.swap(false, Ordering::SeqCst) {
+                    candidate_held.store(true, Ordering::SeqCst);
+                    block_until(|| slow_done.load(Ordering::SeqCst));
+                    assert!(slow_done.load(Ordering::SeqCst), "迟到候选未等到慢恢复返回");
+                }
+                FIXED_MS
+            }
+        },
+        |_delay, _wake| Box::new(|| {}),
+    )));
+    let _restore = RestoreClock(previous);
+    let advance: Advance = Arc::new(|_state: Value, ctx: WorkflowContext| {
+        Box::pin(async move {
+            let result = ctx.investigate("k", "probe", Some("material")).await?;
+            ctx.finish(result)?;
+            Ok(())
+        })
+    });
+    let flow = workflow_channel(advance);
+    let channel = define_loop_channel(LoopChannel {
+        name: "tick".into(),
+        version: "1".into(),
+        interval_ms: 3_600_000,
+        timeout_ms: Some(3_000_000),
+        configurations: flow.configurations,
+        max_model_calls: None,
+        max_tool_calls: None,
+        max_concurrent_tools: None,
+        initial: flow.initial,
+        advance: flow.advance,
+        progress: None,
+        read_output: None,
+        delegation: None,
+        configuration: None,
+        configuration_declaration: Default::default(),
+        knowledge: Default::default(),
+    })
+    .unwrap();
+    let entered = Arc::new(AtomicBool::new(false));
+    let first = server(
+        data_dir.path(),
+        channel.clone(),
+        Arc::new(PendingModel(Arc::clone(&entered))),
+        allow(),
+    );
+    let original = first
+        .create_session("tick", &session_id, principal(), None)
+        .await
+        .unwrap();
+    original.submit("r1", "{}").unwrap();
+    wait_until("original model entered", move || {
+        entered.load(Ordering::SeqCst)
+    })
+    .await;
+    first.close().await;
+
+    let authorize: Authorize = {
+        let candidate_arm = Arc::clone(&candidate_arm);
+        Arc::new(move |access: &Value| {
+            if access["action"] == "execute" && access["tool"]["name"] == "end" {
+                candidate_arm.store(true, Ordering::SeqCst);
+            }
+            Decision::Allow
+        })
+    };
+    let reopened = server(
+        data_dir.path(),
+        channel,
+        Script::new(vec![tool_result(&[("end", r#"{"answer":"late"}"#)])]),
+        authorize,
+    );
+    let restored = reopened
+        .create_session("tick", &session_id, principal(), None)
+        .await
+        .unwrap();
+    assert_eq!(restored.view().unwrap()["status"], "accepted");
+    let slow = {
+        let restored = Arc::clone(&restored);
+        let slow_done = Arc::clone(&slow_done);
+        let handle = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name(SLOW_RECOVER.into())
+            .spawn(move || {
+                let _runtime = handle.enter();
+                let result = restored.recover();
+                slow_done.store(true, Ordering::SeqCst);
+                result
+            })
+            .unwrap()
+    };
+    wait_until("slow recover captured context", move || {
+        slow_held.load(Ordering::SeqCst)
+    })
+    .await;
+    assert!(restored.recover().unwrap(), "新恢复没有取走槽位并重开调查");
+    wait_until("new candidate held", move || {
+        candidate_held.load(Ordering::SeqCst)
+    })
+    .await;
+    slow_release.store(true, Ordering::SeqCst);
+    let slow_result = tokio::task::block_in_place(|| slow.join()).unwrap();
+    assert_eq!(slow_result.unwrap(), false, "慢恢复失去了恢复槽位");
+    let submission = restored.submit("r1", "{}").unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(8), submission.wait())
+        .await
+        .expect("stale recover wait");
+    let workflows = journal_values(
+        &journal_path(data_dir.path(), "tick", &session_id),
+        "workflow",
+    );
+    let statuses: Vec<_> = workflows
+        .iter()
+        .filter_map(|workflow| {
+            workflow["investigations"]["k"]["status"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(statuses.len() >= 4, "调查版本不足: {statuses:?}");
+    assert_eq!(
+        &statuses[..4],
+        ["active", "failed", "active", "failed"],
+        "应先收掉被打断的调查,再用陈旧上下文单独收掉新调查"
+    );
+    assert!(
+        !statuses.iter().any(|status| status == "completed"),
+        "迟到候选不得覆盖恢复失败: {statuses:?}"
+    );
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["code"], "invalid-workflow-call");
+    assert!(result.get("output").is_none(), "迟到候选不得成为轮次输出");
+    reopened.close().await;
 }
