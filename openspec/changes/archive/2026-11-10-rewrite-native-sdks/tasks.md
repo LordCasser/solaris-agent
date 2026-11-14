@@ -793,3 +793,31 @@ journal.append([{ id: 'value', value }]);
 **结论：收益不可证、风险可证，不动。** 记为已知边界：
 
 > 内部 `ToolChain` 端口上 `turnId` getter 抛错时，已进入执行的调用停在 `running`、零回执、冷恢复不补；**公开宿主 API 能否安装该访问器未证明**。
+
+### 2026-11-14 grok 窄范围审「判据与真实转换一致」（`5e3d17b`）
+
+168 组有效输入：**101 通过 / 12 阻断 / 54 过度拒绝**。分三类处理：
+
+**必须修（写错数据）— 1 处，5 组同源**：`arrayLength` 把 `+Infinity` 收成 `0`（规范 `ToLength(+∞)` 是 `2^53-1`），于是
+
+```js
+const value = new Proxy([1], { get: (t, p, r) => p === 'length' ? Infinity : Reflect.get(t, p, r) });
+canPersist(value);                          // true
+JSON.stringify(value, persistableReplacer); // "[]"      ← 虚出错误的值
+JSON.stringify(value);                      // RangeError
+```
+
+同为 `length` 为 `"Infinity"`/`"1e309"`/`valueOf(){return Infinity}`/`new Number(Infinity)`；包在对象里写成 `{"a":[]}`。**这是「与宿主输入无关的空数组被落盘」，比拒绝严重。**
+
+**记为已知限制（不修）— 1 处**：`convert` 把键抄到普通对象，**整数键会自动升序**，因此 Proxy 的 `ownKeys` 顺序丢失：
+
+```js
+new Proxy({0:'a',1:'b'}, { ownKeys: () => ['1','0'] })
+// 原生 {"1":"b","0":"a"}  vs  replacer 后 {"0":"a","1":"b"}
+```
+
+无法用普通对象保留该顺序（JS 规范：整数键枚举恒按升序），要保留只能自写序列化器——**代价与收益不成比例**。JSON 对象键序无语义，故记为限制而非缺陷。
+
+**记为已知限制（不修）— 6 组同源**：`toJSON` 会丢掉非法自有属性时，`canPersist` 仍看到它们而返回 `false`，但两侧文本相同、replacer 也不抛。方向是**误拒**（可用性），不是写错数据；修它需要让 `canPersist` 调用 `toJSON`，与「判据不调用宿主回调」的既有约定冲突。
+
+**54 组「过度拒绝」绝大多数是设计如此**：`NaN`/`±Infinity`/孤立代理项被拒而不是按原生写成 `null`/`\uXXXX`——这正是本轮要的「宁可拒绝也不替换」。少数非同向不一致（`canPersist` 为 true 而 replacer 抛）也落在「拒绝」侧，不产生错误数据。
