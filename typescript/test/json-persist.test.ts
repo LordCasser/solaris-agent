@@ -151,6 +151,105 @@ test('a fractional array length is judged and written with the same truncation',
   assert.deepEqual(readFileSync(path), before);
 });
 
+/** `ToLength(+∞)` is `2^53−1`. The walk refuses that instead of spelling `[]`. */
+function infiniteLength(length: unknown, items: readonly unknown[] = [1]): unknown[] {
+  return new Proxy(items.slice(), {
+    get(target, prop, receiver) {
+      if (prop === 'length') return length;
+      return Reflect.get(target, prop, receiver);
+    },
+  }) as unknown[];
+}
+
+test('an infinite array length is refused instead of being written as an empty array', t => {
+  const value = infiniteLength(Number.POSITIVE_INFINITY);
+  assert.equal(canPersist(value), false);
+  assert.throws(() => persistedText(value), RangeError);
+  const path = tempPath(t);
+  const journal = new Journal(path);
+  t.after(() => journal.close());
+  journal.append([{ id: 'seed', value: { ok: 1 } }]);
+  const before = readFileSync(path);
+  const seq = journal.seq;
+  assert.throws(
+    () => journal.append([{ id: 'bad', value }]),
+    (error: unknown) => error instanceof ServiceError && error.code === 'invalid-json',
+  );
+  assert.equal(journal.seq, seq);
+  assert.deepEqual(readFileSync(path), before);
+  assert.equal(before.includes(Buffer.from('[]')), false);
+});
+
+test('every spelling of an infinite array length is refused with no write', t => {
+  const lengths = [
+    'Infinity',
+    '1e309',
+    { valueOf() { return Number.POSITIVE_INFINITY; } },
+    new Number(Number.POSITIVE_INFINITY),
+  ];
+  const path = tempPath(t);
+  const journal = new Journal(path);
+  t.after(() => journal.close());
+  journal.append([{ id: 'seed', value: { ok: 1 } }]);
+  for (const length of lengths) {
+    const value = infiniteLength(length);
+    assert.equal(canPersist(value), false);
+    assert.throws(() => persistedText(value), RangeError);
+    const before = readFileSync(path);
+    const seq = journal.seq;
+    assert.throws(
+      () => journal.append([{ id: 'bad', value }]),
+      (error: unknown) => error instanceof ServiceError && error.code === 'invalid-json',
+    );
+    assert.equal(journal.seq, seq);
+    assert.deepEqual(readFileSync(path), before);
+  }
+});
+
+test('an infinite array length nested in an object is refused and not written as an empty array', t => {
+  const value = { a: infiniteLength(Number.POSITIVE_INFINITY) };
+  assert.equal(canPersist(value), false);
+  assert.throws(() => persistedText(value), RangeError);
+  const path = tempPath(t);
+  const journal = new Journal(path);
+  t.after(() => journal.close());
+  journal.append([{ id: 'seed', value: { ok: 1 } }]);
+  const before = readFileSync(path);
+  const seq = journal.seq;
+  assert.throws(
+    () => journal.append([{ id: 'bad', value }]),
+    (error: unknown) => error instanceof ServiceError && error.code === 'invalid-json',
+  );
+  assert.equal(journal.seq, seq);
+  assert.deepEqual(readFileSync(path), before);
+  assert.equal(before.includes(Buffer.from('{"a":[]}')), false);
+});
+
+test('ordinary array lengths stay persistable, including a long array at the enumeration bound', t => {
+  assert.equal(canPersist([1, 2, 3]), true);
+  assert.equal(persistedText([1, 2, 3]), '[1,2,3]');
+  const sparse: unknown[] = [1, , 3];
+  assert.equal(canPersist(sparse), true);
+  assert.equal(persistedText(sparse), nativeText(sparse));
+  const empty = infiniteLength(0, [Number.NaN]);
+  assert.equal(canPersist(empty), true);
+  assert.equal(persistedText(empty), '[]');
+  const fractional = infiniteLength(1.5, [1, Number.NaN]);
+  assert.equal(canPersist(fractional), true);
+  assert.equal(persistedText(fractional), '[1]');
+
+  const long = Array.from({ length: 100_000 }, (_, index) => index % 2);
+  assert.equal(canPersist(long), true);
+  assert.equal(persistedText(long), nativeText(long));
+  const bound = 2 ** 20;
+  const atBound = infiniteLength(bound, [1]);
+  assert.equal(canPersist(atBound), true);
+  assert.equal(persistedText(atBound), nativeText(atBound));
+  const pastBound = infiniteLength(bound + 1, [1]);
+  assert.equal(canPersist(pastBound), true);
+  assert.equal(persistedText(pastBound), nativeText(pastBound));
+});
+
 test('an inherited array index getter is still read inside the truncated length', () => {
   let reads = 0;
   const proto = Object.create(Array.prototype) as object;
@@ -246,6 +345,38 @@ test('legal values match JSON.stringify byte for byte and illegal values throw',
     { name: 'proxy-array-return', make: () => ({ a: { toJSON() { return new Proxy([1, { toJSON() { return { b: 1, toJSON() { return null; } } } }], {}); } } }) },
     { name: 'empty', make: () => ({ items: [], obj: {} }) },
     {
+      name: 'own-valueOf-finite',
+      make: () => {
+        const boxed = new Number(5);
+        boxed.valueOf = () => 5;
+        return { n: boxed };
+      },
+    },
+    {
+      name: 'proto-toPrimitive-string',
+      make: () => {
+        const text = new String('x');
+        Object.setPrototypeOf(text, new Proxy(String.prototype, {
+          get(target, key, receiver) {
+            if (key === Symbol.toPrimitive) return () => 'x';
+            return Reflect.get(target, key, receiver);
+          },
+        }));
+        return { s: text };
+      },
+    },
+    { name: 'toJSON-hides-nan', make: () => ({ toJSON() { return { a: 1 }; }, hidden: Number.NaN }) },
+    {
+      name: 'proxy-ownKeys-order',
+      make: () => new Proxy({ 0: 'a', 1: 'b' }, {
+        ownKeys() { return ['1', '0']; },
+        getOwnPropertyDescriptor(target, key) {
+          if (key === '0' || key === '1') return { enumerable: true, configurable: true, value: target[key as '0' | '1'] };
+          return undefined;
+        },
+      }),
+    },
+    {
       name: 'mixed',
       make: () => ({
         emoji: '😀',
@@ -324,6 +455,6 @@ test('legal values match JSON.stringify byte for byte and illegal values throw',
     }
   }
   assert.deepEqual(illegalDiffs, []);
-  assert.equal(legal.length, 27);
+  assert.equal(legal.length, 31);
   assert.equal(illegal.length, 13);
 });

@@ -72,12 +72,14 @@ export function prepare(definition: ToolDefinition, rawArguments: string): unkno
 
     `clone` would spell a non-finite `toJSON` result as `null`. This stringify
     sees that result and fails the same way as a value `canPersist` can see.
-    A legal value keeps `clone`'s spelling, including dropped `undefined`. */
+    A legal value keeps `clone`'s spelling, including dropped `undefined`.
+    `RangeError` is the engine refusing a length it cannot spell; it is the
+    same arguments failure, not an internal error. */
 function materialize(prepared: unknown): unknown {
   try {
     return JSON.parse(JSON.stringify(prepared, persistableReplacer)) as unknown;
   } catch (error) {
-    if (error instanceof TypeError && persistRefusal(error.message)) {
+    if (error instanceof RangeError || (error instanceof TypeError && persistRefusal(error.message))) {
       throw new ArgumentError('arguments: schema', '$', 'schema');
     }
     throw error;

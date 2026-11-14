@@ -66,8 +66,10 @@ function spell(value: unknown): unknown {
     `invalid-json` (`context.py`). A phase `save` lets that failure propagate,
     and the driver records `internal-error`, except an unpaired surrogate:
     Python's clone keeps the string and the journal then rejects it as
-    `invalid-json`. */
+    `invalid-json`. A `RangeError` is the engine refusing a length it cannot
+    spell; both entries record `invalid-json` rather than `internal-error`. */
 function hostRefusal(finish: boolean, error: unknown): unknown {
+  if (error instanceof RangeError) return new ServiceError('invalid-json');
   if (!(error instanceof TypeError)) return error;
   if (finish || error.message === 'unpaired surrogate') return new ServiceError('invalid-json');
   return error;

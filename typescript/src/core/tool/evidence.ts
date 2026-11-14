@@ -94,7 +94,16 @@ export function serialize(value: unknown): string {
     `TypeError` stays native, so a caller that already maps `TypeError` to
     `invalid-evidence` keeps that code. */
 export function jsonCopy(value: unknown): unknown {
-  return JSON.parse(JSON.stringify(value, rejectNonFinite) as string) as unknown;
+  try {
+    return JSON.parse(JSON.stringify(value, rejectNonFinite) as string) as unknown;
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    // `bigint` stays a native `TypeError` for the caller that already maps
+    // it. A length the engine cannot spell is the same refusal as a number
+    // `serialize` cannot store.
+    if (error instanceof RangeError) throw new ServiceError('invalid-tool-result');
+    throw error;
+  }
 }
 
 /** The content address of one serialized payload. */

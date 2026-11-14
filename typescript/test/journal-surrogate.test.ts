@@ -10,7 +10,7 @@ import vm from 'node:vm';
 
 import { ServiceError } from '../src/errors/serviceError.js';
 import { Journal } from '../src/storage/journal.js';
-import { canPersist, clone } from '../src/util/json.js';
+import { canPersist, clone, persistableReplacer } from '../src/util/json.js';
 
 function tempPath(t: TestContext): string {
   const directory = mkdtempSync(join(tmpdir(), 'solaris-journal-surrogate-'));
@@ -215,14 +215,23 @@ test('cross-realm boxes and overridden primitive hooks cannot be persisted', t =
   const toPrimitive = hooked(new Number(1), Symbol.toPrimitive, () => Number.NaN);
   assert.equal(canPersist({ n: toPrimitive }), false);
   assert.equal(canPersist(hooked(new Number(1), 'valueOf', () => Number.NaN)), false);
-  assert.equal(canPersist(hooked(new Number(1), 'valueOf', () => 1)), false);
-  assert.equal(canPersist(hooked(new Number(1), 'toString', () => '1')), false);
   assert.equal(canPersist(hooked(new String('ok'), 'toString', () => '\uD800')), false);
-  assert.equal(canPersist(hooked(new String('ok'), 'valueOf', () => 'ok')), false);
-  assert.equal(canPersist(hooked(new String('ok'), 'toString', () => 'ok')), false);
+  // A hook that still spells the finite slot or the well-formed string is the
+  // native value. Refusing it wrote nothing where `JSON.stringify` writes the
+  // number or the string, which is not one of the three persistence rules.
+  for (const legal of [
+    hooked(new Number(1), 'valueOf', () => 1),
+    hooked(new Number(1), 'toString', () => '1'),
+    hooked(new String('ok'), 'valueOf', () => 'ok'),
+    hooked(new String('ok'), 'toString', () => 'ok'),
+  ]) {
+    assert.equal(canPersist(legal), true);
+    assert.equal(JSON.stringify(legal, persistableReplacer), JSON.stringify(legal));
+  }
   const accessor = new Number(1);
   Object.defineProperty(accessor, 'valueOf', { get: () => () => 1 });
-  assert.equal(canPersist(accessor), false);
+  assert.equal(canPersist(accessor), true);
+  assert.equal(JSON.stringify(accessor, persistableReplacer), JSON.stringify(accessor));
 
   // Ordinary values, including hooks JSON does not consult, stay persistable.
   const plain = { a: 1, [Symbol.toPrimitive]() { return Number.NaN; }, valueOf() { return Number.NaN; }, toString() { return '\uD800'; } };

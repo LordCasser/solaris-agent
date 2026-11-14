@@ -16,10 +16,19 @@ const TRUNCATED = '\n[truncated]';
     `null` where the host returned `NaN`. The same spelling would become the
     default projection. Status matches Python: 400. */
 function jsonText(value: unknown): string | undefined {
-  return JSON.stringify(value, (_key, item: unknown) => {
-    if (nonFiniteNumber(item)) throw new ServiceError('invalid-tool-projection');
-    return item;
-  });
+  try {
+    return JSON.stringify(value, (_key, item: unknown) => {
+      if (nonFiniteNumber(item)) throw new ServiceError('invalid-tool-projection');
+      return item;
+    });
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    // A length the engine cannot spell is the same projection failure as a
+    // non-finite number: the model must not see a stand-in, and the call
+    // must not close as `internal-error`.
+    if (error instanceof RangeError) throw new ServiceError('invalid-tool-projection');
+    throw error;
+  }
 }
 
 /** The base text of one projection: the host callback, else bounded JSON. */
