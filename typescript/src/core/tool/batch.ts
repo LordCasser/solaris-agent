@@ -41,6 +41,15 @@
     produced *before* it settles, because external actions already happened and
     the persistence layer must not read as if they never did.
 
+    A serial close that pairs a call already marked `running` cannot fail open.
+    The receipt code is judged with the same persistability rule as its message,
+    and a thrown value that cannot be read becomes a fixed sentence. If the
+    journal still rejects that closing batch with `invalid-json` or
+    `record-too-large`, the batch is retried with only the sanitized code, then
+    with `internal-error`, then one call at a time. Anything else, including a
+    single bounded call that still cannot be written, propagates as a journal
+    failure instead of leaving the call `running`.
+
     A batch holding a coordination call cannot wait for that boundary: the call
     may suspend on a wait, so the declaration commits ahead of dispatch together
     with a `dispatchStarted: false` placeholder for every call the batch names.
@@ -182,6 +191,12 @@ const TOO_LARGE = 'arguments exceed the persisted bound';
 /** The stop signal abandoned this call; its external outcome is unconfirmed. */
 const ABANDONED = new Error('stopped before the outcome was confirmed');
 
+/** Code stored when the caller's code cannot be persisted, or cannot fit in the closing batch. */
+const SAFE_CODE = 'internal-error';
+
+/** Sentence stored when the thrown value cannot be read as text. */
+const UNREADABLE = 'unreadable error';
+
 /** Failures that belong to the whole input or the storage itself; they
     propagate past the per-call receipt boundary instead of becoming one. */
 const PASSTHROUGH: readonly string[] = [
@@ -285,9 +300,9 @@ async function driveBatch(chain: ToolChain, signal: AbortSignal, calls: readonly
   }
   for (const [at, entry] of batch.entries.entries()) {
     const flow = await runOne(chain, signal, batch.draft, entry, batch.entries);
-    if (flow !== 'next') return exitEarly(chain, batch, at, flow, total);
+    if (flow !== 'next') return exitEarly(chain, batch, at, flow, total, true);
   }
-  flush(chain, batch.draft);
+  commitDraft(chain, batch.draft);
   return { done: false, used: total };
 }
 
@@ -485,14 +500,133 @@ function flush(chain: ToolChain, draft: Draft): void {
   draft.changes = [];
 }
 
+/** Commit one serial draft, and do not leave an already-running call without a terminal.
+
+    Parallel batches keep {@link flush}. A dispatch batch that has not yet
+    marked any call running still fails atomically: there is no orphan to
+    pair. Once a call is running, a journal rejection of `invalid-json` or
+    `record-too-large` is a property of this closing payload. The same calls
+    are written again with only a sanitized code, then with `internal-error`,
+    then one call at a time. A single bounded call that still cannot be
+    written, or any other rejection, is a journal failure. */
+function commitDraft(chain: ToolChain, draft: Draft): void {
+  if (draft.changes.length === 0) return;
+  if (callsAlreadyClosed(chain.records, draft.changes)) {
+    draft.changes = [];
+    return;
+  }
+  commitClosing(chain, draft.changes);
+  draft.changes = [];
+}
+
+/** Write `changes`, degrading only a closing batch that would orphan a running call. */
+function commitClosing(chain: ToolChain, changes: readonly Change[]): void {
+  try {
+    chain.commit(changes);
+    return;
+  } catch (error) {
+    if (!closingRejection(error) || !runningAlready(chain, changes)) throw error;
+  }
+  try {
+    chain.commit(minimizeClosing(changes, false));
+    return;
+  } catch (error) {
+    if (!closingRejection(error)) throw error;
+  }
+  const safe = minimizeClosing(changes, true);
+  try {
+    chain.commit(safe);
+    return;
+  } catch (error) {
+    if (!closingRejection(error)) throw error;
+  }
+  commitEach(chain, safe);
+}
+
+/** Whether the journal rejected the payload itself and left the session writable. */
+function closingRejection(error: unknown): boolean {
+  return error instanceof ServiceError && (error.code === 'invalid-json' || error.code === 'record-too-large');
+}
+
+/** Whether one of these calls is already `running` in the journal. */
+function runningAlready(chain: ToolChain, changes: readonly Change[]): boolean {
+  return changes.some(change => {
+    if (!change.id.startsWith('call:')) return false;
+    const committed = chain.records.get(change.id);
+    return isJsonObject(committed) && committed.status === 'running';
+  });
+}
+
+/** One call's record beside its receipt, or a single other change, in batch order. */
+function groupsOf(changes: readonly Change[]): Change[][] {
+  const groups: Change[][] = [];
+  for (let index = 0; index < changes.length; index += 1) {
+    const change = changes[index];
+    const callRef = change.id.startsWith('call:') ? change.id.slice('call:'.length) : undefined;
+    const next = changes[index + 1];
+    if (callRef !== undefined && next !== undefined && isToolReceipt(next, callRef)) {
+      groups.push([change, next]);
+      index += 1;
+      continue;
+    }
+    groups.push([change]);
+  }
+  return groups;
+}
+
+/** Whether `change` is the tool receipt for `callRef`. */
+function isToolReceipt(change: Change, callRef: string): boolean {
+  return isJsonObject(change.value) && change.value.role === 'tool' && change.value.callRef === callRef;
+}
+
+/** Drop message, details and the receipt projection. `forceSafe` also replaces the code. */
+function minimizeClosing(changes: readonly Change[], forceSafe: boolean): Change[] {
+  const codes = new Map<string, string>();
+  const records = changes.map(change => {
+    if (!change.id.startsWith('call:') || !isJsonObject(change.value)) return change;
+    if (change.value.status !== 'failed' && change.value.status !== 'not-executed') return change;
+    const error = isJsonObject(change.value.error) ? change.value.error : undefined;
+    const original = typeof error?.code === 'string' ? error.code : SAFE_CODE;
+    const code = forceSafe ? SAFE_CODE : persistedCode(original);
+    codes.set(change.id.slice('call:'.length), code);
+    return { ...change, value: { ...change.value, error: { code } } };
+  });
+  return records.map(change => {
+    if (!isJsonObject(change.value) || change.value.role !== 'tool' || change.value.isError !== true) return change;
+    const callRef = change.value.callRef;
+    if (typeof callRef !== 'string') return change;
+    const code = codes.get(callRef);
+    if (code === undefined) return change;
+    return { ...change, value: { ...change.value, content: errorContent(code, code) } };
+  });
+}
+
+/** Commit one minimized call at a time. A bounded call that still cannot be written is a journal failure. */
+function commitEach(chain: ToolChain, changes: readonly Change[]): void {
+  for (const group of groupsOf(changes)) {
+    try {
+      chain.commit(group);
+    } catch (error) {
+      if (closingRejection(error)) throw new ServiceError('storage-failed', 503);
+      throw error;
+    }
+  }
+}
+
+/** A failure code the journal can store. Anything else becomes {@link SAFE_CODE}. */
+function persistedCode(code: string): string {
+  return typeof code === 'string' && canPersist(code) ? code : SAFE_CODE;
+}
+
 /** Pair one early exit's open calls, commit the produced facts, then settle.
 
     The already-executed calls of this batch happened externally, so their
     records and receipts commit before the settling terminal instead of being
     dropped with the draft; a stop needs no settle, the stop side owns it. */
-function exitEarly(chain: ToolChain, batch: Batch, at: number, flow: 'blocked' | 'stopped', used: number): BatchOutcome {
+function exitEarly(chain: ToolChain, batch: Batch, at: number, flow: 'blocked' | 'stopped', used: number, durable = false): BatchOutcome {
   closeRemaining(chain, batch.draft, batch.entries, at, flow);
-  flush(chain, batch.draft);
+  if (durable) commitDraft(chain, batch.draft);
+  else flush(chain, batch.draft);
   if (flow === 'blocked') chain.settle({ status: 'blocked', code: 'authorization-unavailable' });
   return { done: true, used };
 }
@@ -662,7 +796,8 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
       throw error;
     }
     failCall(chain, draft, entry, callBase(chain, entry, null), 'tool-error', error);
-    commitCoordination(chain, draft);
+    if (parallel) commitCoordination(chain, draft);
+    else commitDraft(chain, draft);
     return 'next';
   }
   if (parallel && parallelStop(chain, signal) !== null) {
@@ -765,7 +900,7 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   if (!parallel && !alreadyRunning(chain, entry.callRef)) {
     markDispatch(chain, draft, entry, prepared, sources);
     declareUnrecorded(chain, draft, entries);
-    flush(chain, draft);
+    commitDraft(chain, draft);
   }
   const outcome = await executeCall(chain, signal, definition, entry, prepared, draft.cleanup);
   if ('stopped' in outcome) {
@@ -1040,7 +1175,7 @@ function failCall(chain: ToolChain, draft: Draft, entry: ToolCallEntry, base: Re
   const finalCode = failure instanceof ServiceError ? failure.code : code;
   const error = callError(finalCode, messageOf(failure), detailsOf(failure));
   const record = { ...base, status: 'failed', error } as CallRecord;
-  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(finalCode, error.message, error.details), true));
+  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(error.code, error.message, error.details), true));
 }
 
 /** Close the call the stop signal abandoned, so the history stays pairable.
@@ -1081,7 +1216,7 @@ async function endBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, use
   if (decision === null) {
     // The whole turn blocks; the undecided end call still pairs as not-executed.
     refuse(chain, draft, entry, 'authorization-unavailable', 'execution undecided', prepared);
-    return exitEarly(chain, batch, 0, 'blocked', used);
+    return exitEarly(chain, batch, 0, 'blocked', used, true);
   }
   if (decision === false) {
     refuse(chain, draft, entry, 'forbidden', 'execution denied', prepared);
@@ -1089,7 +1224,7 @@ async function endBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, use
   }
   if (signal.aborted || chain.dispatchOpen?.() === false) {
     refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran', prepared);
-    return exitEarly(chain, batch, 0, 'stopped', used);
+    return exitEarly(chain, batch, 0, 'stopped', used, true);
   }
   const release = chain.trackTool(entry.callRef);
   try {
@@ -1120,8 +1255,7 @@ function endCandidate(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prep
     The receipt is already paired, so the model can correct the candidate
     inside its original budget instead of leaving the history unpairable. */
 function closedEnd(chain: ToolChain, draft: Draft, used: number): BatchOutcome {
-  chain.commit(draft.changes);
-  draft.changes = [];
+  commitDraft(chain, draft);
   return { done: false, used };
 }
 
@@ -1198,7 +1332,7 @@ function callBase(chain: ToolChain, entry: ToolCallEntry, prepared: unknown, sou
 function refuse(chain: ToolChain, draft: Draft, entry: ToolCallEntry, code: string, message: string, prepared: unknown = null, details?: unknown): void {
   const error = callError(code, message, details);
   const record = { ...callBase(chain, entry, prepared), status: 'not-executed', error } as CallRecord;
-  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(code, error.message, error.details), true));
+  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(error.code, error.message, error.details), true));
 }
 
 /** Append one terminal call record and its paired receipt to the batch. */
@@ -1213,9 +1347,19 @@ function receiptChange(chain: ToolChain, draft: Draft, entry: ToolCallEntry, con
   return messageChange(message, chain.conversationId);
 }
 
-/** A stable bounded message for any thrown value. */
+/** A stable bounded message for any thrown value.
+
+    `Error.message` and `toString` are host-controlled. Either one throwing, or
+    a message that is not a string, must not escape the receipt: the running
+    mark is already durable, and this function runs before that close is staged. */
 function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  try {
+    const message = error instanceof Error ? error.message : String(error);
+    if (typeof message === 'string') return message;
+    return String(message);
+  } catch {
+    return UNREADABLE;
+  }
 }
 
 /** A non-empty JSON object, or nothing when this failure has no diagnostic.
@@ -1245,14 +1389,16 @@ function detailsOf(error: unknown): unknown {
 
 /** The persisted error. An empty object is not stored as a diagnostic.
 
-    A message the journal cannot store is omitted, and its details go with it:
-    the record keeps the code the caller already chose. Illegal details are
-    omitted on their own, without a `null` stand-in, while a persistable message
-    stays. Dropping the diagnostic does not change which failure closed the call. */
+    A message the journal cannot store is omitted, and its details go with it.
+    Illegal details are omitted on their own, without a `null` stand-in, while
+    a persistable message stays. A code the journal cannot store is replaced
+    with {@link SAFE_CODE}; every other code is kept. Dropping the diagnostic
+    does not change which failure closed the call, except for that replacement. */
 function callError(code: string, message: string, details: unknown): { code: string; message?: string; details?: Record<string, unknown> } {
-  if (!canPersist(message)) return { code };
+  const safeCode = persistedCode(code);
+  if (typeof message !== 'string' || !canPersist(message)) return { code: safeCode };
   const saved = savedDetails(details);
-  return saved === undefined ? { code, message } : { code, message, details: saved };
+  return saved === undefined ? { code: safeCode, message } : { code: safeCode, message, details: saved };
 }
 
 /** Model text: JSON when the call has details, otherwise the original sentence.

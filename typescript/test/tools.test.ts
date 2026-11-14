@@ -895,6 +895,140 @@ test('a thrown ServiceError with persistable diagnostics keeps the receipt bytes
   assert.equal(plain.turn.status, 'completed');
 });
 
+/** One serial echo batch. The first dispatch throws; a second call, when asked, succeeds. */
+async function runClosing(t: TestContext, execute: () => unknown, options: { replay?: 'safe'; sibling?: boolean } = {}): Promise<{
+  outcome: { status: string; code?: string; output?: unknown };
+  lines: JournalLine[];
+  calls: Record<string, unknown>[];
+  turn: Record<string, unknown>;
+  text: string;
+  session: Session;
+  dataDir: string;
+}> {
+  let dispatched = 0;
+  const tool = defineTool({
+    name: 'echo',
+    description: 'Echo the query back.',
+    parameters: ECHO_SCHEMA,
+    ...(options.replay === undefined ? {} : { replay: options.replay }),
+    execute: () => {
+      dispatched += 1;
+      if (dispatched === 1) return execute();
+      return { echoed: 'b' };
+    },
+  });
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [
+      call({ id: 'c1', name: 'echo', arguments: '{"query":"a"}' }),
+      ...(options.sibling === true ? [call({ id: 'c2', name: 'echo', arguments: '{"query":"b"}' })] : []),
+    ] },
+    { text: 'continued' },
+  ]);
+  const { dataDir, session } = start(t, protocol, { tools: [tool] });
+  const outcome = await (await session.submit('r1', 'hello')).wait();
+  const text = readFileSync(join(dataDir, 'chat', `${session.sessionId}.jsonl`), 'utf8');
+  const lines = text.trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
+  return { outcome, lines, calls: [...latest(lines, 'call:').values()], turn: turnOf(lines, 'r1'), text, session, dataDir };
+}
+
+/** Every latest call is terminal and paired with exactly one receipt. */
+function assertPaired(session: Session, calls: readonly Record<string, unknown>[]): void {
+  for (const record of calls) {
+    assert.notEqual(record.status, 'running');
+    const callRef = record.callRef;
+    assert.equal(typeof callRef, 'string');
+    const receipts = session.messages().messages.filter(message => message.role === 'tool' && message.callRef === callRef);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0]?.isError, record.status !== 'succeeded');
+  }
+}
+
+function assertClosedHistory(seen: { lines: JournalLine[]; calls: Record<string, unknown>[]; turn: Record<string, unknown>; session: Session; dataDir: string }): void {
+  assert.equal(seen.turn.status, 'completed');
+  assert.equal(seen.turn.code, undefined);
+  assert.equal(seen.calls.some(record => record.status === 'running'), false);
+  assertPaired(seen.session, seen.calls);
+  // The history is already paired, so recover has nothing to close.
+  assert.equal(seen.session.recover(), false);
+  const after = [...latest(journalLines(seen.dataDir, seen.session), 'call:').values()];
+  assert.equal(after.some(record => record.status === 'running'), false);
+  assert.equal(after.some(record => record.status === 'running' && seen.turn.status !== 'running'), false);
+}
+
+test('a serial ServiceError whose code is a lone surrogate closes the call instead of invalid-json', async t => {
+  for (const details of [undefined, { note: 'kept' }] as const) {
+    for (const replay of [undefined, 'safe'] as const) {
+      const seen = await runClosing(t, () => { throw new ServiceError('\uD800', 400, details); }, { replay });
+      assert.deepEqual(seen.outcome, { status: 'completed', output: 'continued' });
+      assert.equal(seen.calls.length, 1);
+      assert.equal(seen.calls[0]?.status, 'failed');
+      assert.deepEqual(seen.calls[0]?.error, { code: 'internal-error' });
+      assert.equal(seen.text.includes('\\uD800'), false);
+      assert.equal(seen.text.includes('\uD800'), false);
+      assertClosedHistory(seen);
+    }
+  }
+});
+
+test('an oversized failure message or details closes the serial call instead of record-too-large', async t => {
+  const huge = 'x'.repeat(1_200_000);
+  const message = await runClosing(t, () => { throw new Error(huge); });
+  assert.deepEqual(message.outcome, { status: 'completed', output: 'continued' });
+  assert.equal(message.calls.length, 1);
+  assert.equal(message.calls[0]?.status, 'failed');
+  assert.deepEqual(message.calls[0]?.error, { code: 'tool-error' });
+  assert.equal(message.text.includes(huge), false);
+  assert.equal(message.turn.code, undefined);
+  assertClosedHistory(message);
+  const details = await runClosing(t, () => { throw new ServiceError('upstream-invalid', 400, { blob: huge }); });
+  assert.deepEqual(details.outcome, { status: 'completed', output: 'continued' });
+  assert.equal(details.calls[0]?.status, 'failed');
+  assert.deepEqual(details.calls[0]?.error, { code: 'upstream-invalid' });
+  assert.equal(details.text.includes(huge), false);
+  assert.equal(details.text.includes('record-too-large'), false);
+  assertClosedHistory(details);
+});
+
+test('a thrown value whose toString throws, or whose message is not JSON, still closes the serial call', async t => {
+  const unreadable = await runClosing(t, () => {
+    throw { toString() { throw new Error('nope'); } };
+  });
+  assert.deepEqual(unreadable.outcome, { status: 'completed', output: 'continued' });
+  assert.equal(unreadable.calls[0]?.status, 'failed');
+  assert.deepEqual(unreadable.calls[0]?.error, { code: 'tool-error', message: 'unreadable error' });
+  assert.notEqual(unreadable.turn.code, 'internal-error');
+  assertClosedHistory(unreadable);
+  const poisoned = await runClosing(t, () => {
+    const error = new Error('plain');
+    Object.defineProperty(error, 'message', { configurable: true, value: { toJSON() { return Number.NaN; } } });
+    throw error;
+  });
+  assert.deepEqual(poisoned.outcome, { status: 'completed', output: 'continued' });
+  assert.equal(poisoned.calls[0]?.status, 'failed');
+  assert.deepEqual(poisoned.calls[0]?.error, { code: 'tool-error', message: '[object Object]' });
+  assert.equal(poisoned.text.includes('NaN'), false);
+  assert.notEqual(poisoned.turn.code, 'invalid-json');
+  assertClosedHistory(poisoned);
+});
+
+test('a sibling that has not been dispatched is not left running when the first close is hostile', async t => {
+  const seen = await runClosing(t, () => { throw new ServiceError('\uD800'); }, { sibling: true });
+  assert.deepEqual(seen.outcome, { status: 'completed', output: 'continued' });
+  assert.deepEqual(seen.calls.map(record => record.status), ['failed', 'succeeded']);
+  assert.deepEqual(seen.calls[0]?.error, { code: 'internal-error' });
+  assert.deepEqual(seen.calls[1]?.evidence, { value: { echoed: 'b' } });
+  assert.equal(seen.turn.status, 'completed');
+  assert.equal(seen.text.includes('\\uD800'), false);
+  assertClosedHistory(seen);
+  const huge = 'y'.repeat(1_200_000);
+  const sized = await runClosing(t, () => { throw new Error(huge); }, { sibling: true });
+  assert.deepEqual(sized.calls.map(record => record.status), ['failed', 'succeeded']);
+  assert.deepEqual(sized.calls[0]?.error, { code: 'tool-error' });
+  assert.equal(sized.text.includes(huge), false);
+  assert.equal(sized.turn.code, undefined);
+  assertClosedHistory(sized);
+});
+
 test('a thrown lone surrogate from execute closes the call the same way', async t => {
   const protocol = new ScriptedProtocol([
     { toolCalls: [call({ id: 'c1', name: 'echo', arguments: '{"query":"a"}' })] },
