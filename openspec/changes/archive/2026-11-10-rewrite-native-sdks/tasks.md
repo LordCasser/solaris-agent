@@ -660,3 +660,23 @@ grok 已审到 `b6e5eb1`；sol 恢复后分两路独立复核。**sol 找到了 
 **一段必须记录的口径**：sol 追问是否有真实 journal 可用。**没有**——唯一已知位置是 ori5 容器 `/data/runtime-before-fix-20261113/`，从未被 `docker cp` 取回。因此**本会话所有性能/内存数字（含 `f2214d1` 的内存平台值、`b28aefb` 的批次/clone 计数、`0a480a5` 的链步、以及 sol 新测的 15.1/14.1/15.0ms 冷读）都是合成夹具**，形状与事故吻合，但**正文分布与 lineage 密度是合成的**，不得当作生产测量。
 
 **sol 的合格 fixture 复测（B=1351 / N=26 / 21,596,101B，断言 26 completed + 持久 work 130）**：冷读 15.116/14.075/14.959ms；热 median 0.696ms；`append+read`×20 median 7.672ms；冷 36867 批 / 1131 clone / 0 isolated + 53 shared Maps；热 0 批 / 0 Journal clone；GC 后 50.77MB → 54.35MB（200 次热读后）。`safePoints` **2396 组逐字节差分全等**；冻结读路径首组 **116 PASS / 0**；三语实际分发包公开 generation + prompt PASS。
+
+### 2026-11-14 sol 三条阻断的收口
+
+| # | 阻断 | 提交 | 关键证据 |
+| --- | --- | --- | --- |
+| 1 | `canPersist` 用 `instanceof` 识别装箱值，跨 realm / `Symbol.toPrimitive` 可绕过 | `0d1a558` | 改用**内部槽 brand check**（`Number/String/Boolean.prototype.valueOf.call`），不看可伪造的 `Symbol.toStringTag`；`Symbol.toPrimitive`/`valueOf`/`toString` 非内建即不可持久化，内建认定用 `Function.prototype.toString` 原文比对（跨 realm 真内建仍可识别）；`Boolean` 例外——`JSON.stringify` 覆写后仍写 `[[BooleanData]]`，拒了会误伤。跨 realm `Number(NaN)` → `invalid-tool-result`（原 succeeded/`{n:null}`）；跨 realm `String('\ud800')` → 同上、journal 无孤立 surrogate；`Symbol.toPrimitive` 覆写经 `execute`/`parse` 分别 `invalid-tool-result` / `invalid-arguments`。顺带把 `evidence.ts` 的 `jsonCopy` 也改走同一 replacer（原 `instanceof` 会把跨 realm `NaN` 先抄成 `null`）。 |
+| 2 | 预检自身抛出 → 两 call 停 `running`、0 回执、`internal-error`，热/冷 `recover()` 都不补 | `3c0b1fb` | 测量抛出一律等于「放不下」→ `refuse`（`not-executed`/`record-too-large`），不再进入 `execute`。预检**不再读宿主时钟**（`previewNow=0`）：interactive 有期限按更长的 `result-unknown` 计，workflow/loop 取两种形状较大者（**允许偏大，不允许偏小**）。实测：原 7 行 / 两 call `running` / 0 回执 / `internal-error` → 12 行 / 两 call `succeeded` / 2 回执 / `completed`；`recoveryBytes` 抛错样本 → 11 行 / `succeeded` + `not-executed` / 2 回执 / `completed`。 |
+| 3 | TS `inputBirths` 无界，未镜像 Python/Rust 的 LRU=2 | `7c0b49b` | 改为 `INPUT_BIRTH_CAPACITY = 2` 的**真 LRU**（命中提升），复用文件里已有的 `Lru`。21 个上界：**21 条 / 546 标量 → 2 条 / 52 标量**；21 个上界的续页 `JSON.stringify` 逐字节相同；淘汰后重算的批次遍历数不变（1326），只增加标量查找（`births` 0→26）。 |
+
+**`Date`/`Map`/`Set` 的定级（实现者判定，待 sol 复核）**：属**标准 JSON 语义**，不是同类静默改写。区分依据可检验——旧缺陷是「判据没看见内部槽，`JSON.stringify` 却按槽拆箱」；这三者是「判据与 `stringify` 看到同一组属性」（`Date` 走规范 `toJSON`，`Map`/`Set` 条目不是可枚举属性）。
+
+**四套门禁（`7c0b49b`）**：Python **1644 passed / 1803 subtests**、TypeScript **2573 passed**、Rust **122 目标 / 1433 passed**、`--features mcp` **1445 passed**，全 0 failed。
+
+### 双评审一致性（本轮首次成立）
+
+- **grok 找到、sol 未提及**：R1–R4 的整条 JSON 边界链（5→2→1 条阻断、预检低估、降级阶梯顺序）。
+- **sol 找到、grok 与我方都漏掉**：判据的跨 realm 绕过、预检自身抛出、TS 出生序缓存无界。
+- **两路一致**：`safePoints` 链步优化正确（grok 27 组 / sol 2396 组逐字节对照，夹具不同）；事故已闭环（sol 旧版 17,730.91ms / 10,555.14ms → 14.959ms / 0.676ms，旧版两条性能门禁均 false）。
+
+**必须保留的限定**：热读仍有 **338 次实际 `JSON.parse`**（Journal 的 0 clone 不等于整次调用零复制）；冷开仍读取全部 26 份历史响应附件（235,265B）；「`history.ts` 深克隆占 93%」这一精确比例**未被 sol 独立复现**；LRU2 在交错访问下**不保证**上一物理上界必然命中（1 命中 / 18 重算，结果仍正确）；全部性能数字来自**合成夹具**，无真实事故 journal 可读。
