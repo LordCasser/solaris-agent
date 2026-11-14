@@ -1,5 +1,6 @@
 /** Journal append rejects unpaired surrogates and keeps well-formed UTF-16 text. */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -252,4 +253,120 @@ test('cross-realm boxes and overridden primitive hooks cannot be persisted', t =
   rejectsUnpaired(journal, path, { toJSON() { return vm.runInNewContext('new Number(NaN)'); } });
   assert.equal(readFileSync(path, 'utf8').includes('"n":null'), false);
   assert.equal(readFileSync(path, 'utf8').includes('\uD800'), false);
+});
+
+/** A boxed primitive whose prototype `get` supplies the hook stringify will call. */
+function proxyBox(box: Number | String, prototype: object, primitive: () => unknown): Number | String {
+  Object.setPrototypeOf(box, new Proxy(prototype, {
+    get(target, key, receiver) {
+      if (key === Symbol.toPrimitive) return primitive;
+      return Reflect.get(target, key, receiver);
+    },
+  }));
+  return box;
+}
+
+test('a prototype get trap cannot spell a boxed number as null or a boxed string as a lone surrogate', t => {
+  const number = proxyBox(new Number(1), Number.prototype, () => Number.NaN);
+  const text = proxyBox(new String('ok'), String.prototype, () => '\uD800');
+  assert.equal(canPersist({ n: number }), false);
+  assert.equal(canPersist({ s: text }), false);
+  const { path, journal } = open(t);
+  rejectsUnpaired(journal, path, { n: number });
+  rejectsUnpaired(journal, path, { s: text });
+  const body = readFileSync(path, 'utf8');
+  assert.equal(body.includes('"n":null'), false);
+  assert.equal(body.includes('\\uD800'), false);
+  assert.equal(body.includes('\uD800'), false);
+});
+
+test('rewriting Function.prototype.toString or a builtin call does not make a bad box persistable', () => {
+  const script = `
+    import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { join } from 'node:path';
+    import { canPersist, persistableReplacer } from ${JSON.stringify(new URL('../src/util/json.js', import.meta.url).href)};
+    import { Journal } from ${JSON.stringify(new URL('../src/storage/journal.js', import.meta.url).href)};
+    import { ServiceError } from ${JSON.stringify(new URL('../src/errors/serviceError.js', import.meta.url).href)};
+
+    const directory = mkdtempSync(join(tmpdir(), 'solaris-journal-bypass-'));
+    const path = join(directory, 'session.jsonl');
+    const journal = new Journal(path);
+    journal.append([{ id: 'kept', value: 'seed' }]);
+    const before = readFileSync(path);
+    const seq = journal.seq;
+
+    const victim = new Number(1);
+    const malicious = function () { return this === victim ? NaN : 1; };
+    const realToString = Function.prototype.toString;
+    const want = realToString.call(Date.prototype[Symbol.toPrimitive]);
+    Function.prototype.toString = function () {
+      if (this === malicious) return want;
+      return realToString.call(this);
+    };
+    Object.defineProperty(victim, Symbol.toPrimitive, { value: malicious });
+
+    const valueOf = Number.prototype.valueOf;
+    const toString = Number.prototype.toString;
+    valueOf.call = () => 1;
+    toString.call = () => '1';
+    const datePrimitive = Date.prototype[Symbol.toPrimitive];
+    datePrimitive.call = () => 1;
+
+    const boxed = new Number(1);
+    Object.setPrototypeOf(boxed, new Proxy(Number.prototype, {
+      get(target, key, receiver) {
+        if (key === Symbol.toPrimitive) return () => NaN;
+        return Reflect.get(target, key, receiver);
+      },
+    }));
+
+    const samples = { victim: { n: victim }, nan: { n: new Number(NaN) }, proxy: { n: boxed } };
+    for (const value of Object.values(samples)) {
+      if (canPersist(value) !== false) throw new Error('canPersist accepted a bad box');
+      try {
+        JSON.stringify(value, persistableReplacer);
+        throw new Error('stringify wrote a bad box');
+      } catch (error) {
+        if (!(error instanceof TypeError) || error.message !== 'non-finite number') throw error;
+      }
+      try {
+        journal.append([{ id: 'bad', value }, { id: 'also', value: 'not-written' }]);
+        throw new Error('append wrote a bad box');
+      } catch (error) {
+        if (!(error instanceof ServiceError) || error.code !== 'invalid-json' || error.status !== 400) throw error;
+      }
+    }
+    if (journal.seq !== seq) throw new Error('seq moved');
+    if (journal.records.get('kept') !== 'seed') throw new Error('kept lost');
+    if (journal.records.has('bad') || journal.records.has('also')) throw new Error('rejected batch published');
+    const body = readFileSync(path);
+    if (!body.equals(before)) throw new Error('journal bytes changed');
+    if (body.includes('"n":null')) throw new Error('null stand-in');
+    journal.close();
+    rmSync(directory, { recursive: true, force: true });
+    console.log('refused');
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+  assert.match(result.stdout, /refused/);
+});
+
+test('a proxy whose get, ownKeys, or getOwnPropertyDescriptor throws is refused', t => {
+  const getting = new Proxy({ a: 1 }, {
+    get() { throw new Error('get'); },
+  });
+  const ownKeys = new Proxy({ a: 1 }, { ownKeys() { throw new Error('own'); } });
+  const descriptor = new Proxy({ a: 1 }, {
+    ownKeys() { return ['a']; },
+    getOwnPropertyDescriptor() { throw new Error('desc'); },
+  });
+  assert.equal(canPersist(getting), false);
+  assert.equal(canPersist(ownKeys), false);
+  assert.equal(canPersist(descriptor), false);
+  const { path, journal } = open(t);
+  rejectsUnpaired(journal, path, getting);
+  rejectsUnpaired(journal, path, ownKeys);
+  rejectsUnpaired(journal, path, descriptor);
+  assert.equal(journal.records.get('kept'), 'seed');
 });

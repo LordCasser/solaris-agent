@@ -1,11 +1,20 @@
 /** JSON value helpers that carry no business rules of their own. */
-import { isProxy } from 'node:util/types';
 import { ServiceError } from '../errors/serviceError.js';
 
 /** Return an independent copy of a JSON-compatible value. */
 export function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
+
+/** Intrinsics captured at load. Later assignment to `Function.prototype.toString`
+    or an own `.call` on these functions cannot retarget the slot read: the
+    check calls the captured function via the captured `Reflect.apply`. */
+const apply = Reflect.apply;
+const hasOwn = Object.hasOwn;
+const stringify = JSON.stringify;
+const numberValueOf = Number.prototype.valueOf;
+const stringValueOf = String.prototype.valueOf;
+const booleanValueOf = Boolean.prototype.valueOf;
 
 /** Unpaired surrogates have no UTF-8 form. `JSON.stringify` would still escape them as `\uDXXX`. */
 function unpairedSurrogate(text: string): boolean {
@@ -25,131 +34,127 @@ function unpairedSurrogate(text: string): boolean {
 /** A boxed primitive, identified by its internal slot rather than `instanceof`. */
 type Boxed = { brand: 'number'; value: number } | { brand: 'string'; value: string } | { brand: 'boolean'; value: boolean };
 
-/** One step of a prototype walk: a data property, a missing name, or a hook we will not call. */
-type Slot = { state: 'missing' } | { state: 'unusable' } | { state: 'data'; value: unknown };
+/** The boxed number, string, or boolean `value` is, across realms.
 
-/** Read one internal slot. A throw means `value` does not have that brand.
-
-    `Number.prototype.valueOf` / `String.prototype.valueOf` /
-    `Boolean.prototype.valueOf` check the slot. They do not call the object's
-    own `valueOf`, `toString`, or `Symbol.toPrimitive`, and they do not consult
-    `Symbol.toStringTag`, so a forged tag is not a number or a string. */
-function readSlot(value: object, read: (this: object) => unknown): unknown {
-  try {
-    return read.call(value);
-  } catch {
-    return undefined;
-  }
-}
-
-/** The boxed number, string, or boolean `value` is, across realms. */
+    The captured `valueOf` reads the internal slot and does not consult
+    `Symbol.toStringTag`, an own `valueOf`, or `Symbol.toPrimitive`. A throw
+    means `value` does not have that brand. */
 function boxedValue(value: object): Boxed | undefined {
-  const numeric = readSlot(value, Number.prototype.valueOf);
-  if (typeof numeric === 'number') return { brand: 'number', value: numeric };
-  const text = readSlot(value, String.prototype.valueOf);
-  if (typeof text === 'string') return { brand: 'string', value: text };
-  const flag = readSlot(value, Boolean.prototype.valueOf);
-  if (typeof flag === 'boolean') return { brand: 'boolean', value: flag };
+  try {
+    const numeric = apply(numberValueOf, value, []);
+    if (typeof numeric === 'number') return { brand: 'number', value: numeric };
+  } catch { /* not a Number */ }
+  try {
+    const text = apply(stringValueOf, value, []);
+    if (typeof text === 'string') return { brand: 'string', value: text };
+  } catch { /* not a String */ }
+  try {
+    const flag = apply(booleanValueOf, value, []);
+    if (typeof flag === 'boolean') return { brand: 'boolean', value: flag };
+  } catch { /* not a Boolean */ }
   return undefined;
 }
 
-/** The source `Function.prototype.toString` gives a real function, never a proxy or a fake `toString`. */
-function nativeSource(fn: unknown): string | undefined {
-  if (typeof fn !== 'function' || isProxy(fn)) return undefined;
+/** Whether this box carries its own primitive hook.
+
+    `JSON.stringify` unboxes a `Number` or `String` through `ToPrimitive`, so an
+    own `Symbol.toPrimitive`, `valueOf`, or `toString` is the conversion, not
+    the slot. A getter is an own property too. A throw while asking is treated
+    as a hook: the trap must not be persisted. Inherited hooks are not visible
+    here; the engine's spelling decides those. */
+function ownPrimitiveHook(value: object): boolean {
   try {
-    return Function.prototype.toString.call(fn);
+    return hasOwn(value, 'valueOf') || hasOwn(value, 'toString') || hasOwn(value, Symbol.toPrimitive);
+  } catch {
+    return true;
+  }
+}
+
+/** `toJSON` if reading it succeeds. `'throw'` means the read itself failed. */
+function callableToJSON(value: object): boolean | 'throw' {
+  try {
+    return typeof (value as { toJSON?: unknown }).toJSON === 'function';
+  } catch {
+    return 'throw';
+  }
+}
+
+/** The primitive `JSON.stringify` would unbox this to, after `toJSON` has already run.
+
+    Hint matches the engine: `ToNumber` asks for a number, `ToString` for a
+    string. A trap that throws fails the conversion. This is only used when
+    `toJSON` returned the box itself — a fresh `JSON.stringify` would call
+    `toJSON` again and recurse. */
+function toPrimitive(value: object, hint: 'number' | 'string'): unknown {
+  const exotic = (value as { [Symbol.toPrimitive]?: unknown })[Symbol.toPrimitive];
+  if (exotic !== undefined && exotic !== null) {
+    if (typeof exotic !== 'function') throw new TypeError('unbox');
+    const result = apply(exotic as (this: object, hint: string) => unknown, value, [hint]);
+    if (result !== null && typeof result === 'object') throw new TypeError('unbox');
+    return result;
+  }
+  const names = hint === 'string' ? ['toString', 'valueOf'] as const : ['valueOf', 'toString'] as const;
+  for (const name of names) {
+    const method = (value as Record<string, unknown>)[name];
+    if (typeof method !== 'function') continue;
+    const result = apply(method as (this: object) => unknown, value, []);
+    if (result === null || typeof result !== 'object') return result;
+  }
+  throw new TypeError('unbox');
+}
+
+/** JSON text of one value, or `undefined` when the engine cannot spell it. */
+function engineText(value: unknown): string | undefined {
+  try {
+    const text = stringify(value);
+    return typeof text === 'string' ? text : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** `Function.prototype.toString` spelling of a real builtin, captured from this realm.
-
-    The text is implementation-defined, so it is not hardcoded. It is also not
-    proof on its own: `String.prototype.valueOf` and `Object.prototype.valueOf`
-    share it. A later probe tells those apart. */
-const VALUE_OF_SOURCE = nativeSource(Number.prototype.valueOf);
-const TO_STRING_SOURCE = nativeSource(Number.prototype.toString);
-const TO_PRIMITIVE_SOURCE = nativeSource(Date.prototype[Symbol.toPrimitive]);
-
-/** The data property `key` resolves to, without invoking a getter. */
-function slot(object: object, key: PropertyKey): Slot {
-  const seen = new Set<object>();
-  let current: object | null = object;
-  while (current !== null) {
-    if (seen.has(current)) return { state: 'unusable' };
-    seen.add(current);
-    let descriptor: PropertyDescriptor | undefined;
-    try {
-      descriptor = Object.getOwnPropertyDescriptor(current, key);
-    } catch {
-      return { state: 'unusable' };
-    }
-    if (descriptor !== undefined) {
-      if ('value' in descriptor && descriptor.get === undefined && descriptor.set === undefined) {
-        return { state: 'data', value: descriptor.value };
-      }
-      return { state: 'unusable' };
-    }
-    try {
-      current = Object.getPrototypeOf(current);
-    } catch {
-      return { state: 'unusable' };
-    }
-  }
-  return { state: 'missing' };
-}
-
-/** Whether `fn` is that builtin and returns `expected` for a fresh sample.
-
-    The sample is ours, not the host value, and the function is only called
-    after its source matches a builtin. A host `valueOf` / `toString` is never
-    called. Cross-realm builtins match the source and still read the sample's
-    slot; a different native (`Object.prototype.valueOf`, a bound function)
-    does not return that primitive. `hint` is only for `Symbol.toPrimitive`.
-    `Number.prototype.toString` treats a first argument as a radix, so `valueOf`
-    and `toString` are called with no arguments. */
-function builtinResult(fn: unknown, source: string | undefined, sample: object, expected: unknown, hint?: unknown): boolean {
-  if (source === undefined || nativeSource(fn) !== source) return false;
+/** JSON text of the unbox `JSON.stringify` performs on a box `toJSON` handed back. */
+function unboxedText(value: object, brand: 'number' | 'string'): string | undefined {
   try {
-    const read = fn as (this: object, hint?: unknown) => unknown;
-    const result = hint === undefined ? read.call(sample) : read.call(sample, hint);
-    return result === expected;
+    return engineText(toPrimitive(value, brand === 'string' ? 'string' : 'number'));
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-/** Whether stringify will unbox this number or string with the builtin hooks.
+/** Why this boxed number or string cannot be persisted.
 
-    `JSON.stringify` unboxes a `Number` or `String` through `ToPrimitive`.
-    A host `Symbol.toPrimitive`, `valueOf`, or `toString` decides the spelling,
-    and calling it would run that host code. Anything other than the builtin
-    is therefore not persistable. A missing `Symbol.toPrimitive` is the
-    builtin on engines that do not put one on `Number.prototype` /
-    `String.prototype`. A `Boolean` is not checked here: stringify reads
-    `[[BooleanData]]` and ignores these hooks. `toJSON` is not read. */
-function builtinHooks(object: object, brand: 'number' | 'string'): boolean {
-  const primitive = slot(object, Symbol.toPrimitive);
-  const sample = brand === 'number' ? new Number(1) : new String('ok');
-  const expected = brand === 'number' ? 1 : 'ok';
-  if (primitive.state === 'unusable') return false;
-  if (primitive.state === 'data' && !builtinResult(primitive.value, TO_PRIMITIVE_SOURCE, sample, expected, 'default')) return false;
-  const valueOf = slot(object, 'valueOf');
-  const toString = slot(object, 'toString');
-  if (valueOf.state !== 'data' || toString.state !== 'data') return false;
-  return builtinResult(valueOf.value, VALUE_OF_SOURCE, sample, expected)
-    && builtinResult(toString.value, TO_STRING_SOURCE, sample, brand === 'number' ? '1' : 'ok');
+    The slot is the value. `JSON.stringify` then unboxes through whatever
+    `ToPrimitive` reads at that moment, and a non-finite result becomes the
+    text `null`. Comparing that text with the slot's own JSON text is the
+    decision: a prototype `get` trap that returns `NaN` or a lone surrogate
+    spells something else and is refused. Descriptors and a sample call are
+    not consulted, because they are not the read the engine performs.
+    `canPersist` (`raw`) does not call `toJSON`; a box that has one is judged
+    when the real stringify has already called it (`spelled`). */
+function boxRefusal(value: object, boxed: Exclude<Boxed, { brand: 'boolean' }>, phase: 'raw' | 'spelled'): string | undefined {
+  const reason = boxed.brand === 'string' ? 'unpaired surrogate' : 'non-finite number';
+  if (ownPrimitiveHook(value)) return reason;
+  if (boxed.brand === 'number' && !Number.isFinite(boxed.value)) return 'non-finite number';
+  if (boxed.brand === 'string' && unpairedSurrogate(boxed.value)) return 'unpaired surrogate';
+  const toJSON = callableToJSON(value);
+  if (toJSON === 'throw') return reason;
+  if (toJSON === true && phase === 'raw') return undefined;
+  const text = toJSON === true ? unboxedText(value, boxed.brand) : engineText(value);
+  return text === stringify(boxed.value) ? undefined : reason;
 }
 
-/** Why this node cannot be persisted, after `toJSON` and before unboxing.
+/** Why this node cannot be persisted.
 
     `undefined`, functions, and symbols are not reasons: `JSON.stringify` already
     drops them from objects and writes `null` for array holes. Refusing them
     would reject values that persist today, including an enumerable `toJSON`.
     `bigint` is not dropped — stringify throws — so it cannot be persisted.
-    `-0` is finite and stays. This does not call `toJSON` or a host hook. */
-function refusal(key: string, value: unknown): string | undefined {
+    `-0` is finite and stays. `raw` does not call `toJSON`. A `Boolean` box is
+    a leaf: stringify reads `[[BooleanData]]` and ignores primitive hooks.
+    Reading `toJSON` is not calling it; a trap that throws while reading is a
+    refusal, because the engine's `Get` would throw too. */
+function refusal(key: string, value: unknown, phase: 'raw' | 'spelled' = 'raw'): string | undefined {
   if (unpairedSurrogate(key)) return 'unpaired surrogate';
   if (typeof value === 'number') return Number.isFinite(value) ? undefined : 'non-finite number';
   if (typeof value === 'string') return unpairedSurrogate(value) ? 'unpaired surrogate' : undefined;
@@ -157,13 +162,8 @@ function refusal(key: string, value: unknown): string | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   const boxed = boxedValue(value);
   if (boxed === undefined) return undefined;
-  if (boxed.brand === 'boolean') return undefined;
-  if (!builtinHooks(value, boxed.brand)) {
-    return boxed.brand === 'string' ? 'unpaired surrogate' : 'non-finite number';
-  }
-  if (boxed.brand === 'number' && !Number.isFinite(boxed.value)) return 'non-finite number';
-  if (boxed.brand === 'string' && unpairedSurrogate(boxed.value)) return 'unpaired surrogate';
-  return undefined;
+  if (boxed.brand === 'boolean') return callableToJSON(value) === 'throw' ? 'non-finite number' : undefined;
+  return boxRefusal(value, boxed, phase);
 }
 
 /** An array or plain object. Boxed primitives are leaves: stringify unboxes them and ignores extra fields. */
@@ -175,12 +175,13 @@ function container(value: unknown): value is object {
 
     Walks arrays and objects, including keys. Rejects non-finite numbers
     (`NaN`, `±Infinity`, boxed `Number`), lone surrogates (strings, boxed
-    `String`, and keys), `bigint`, and cycles. A boxed number or string whose
-    `Symbol.toPrimitive`, `valueOf`, or `toString` is not the builtin is
-    rejected too: stringify unboxes through those hooks. Does not call `toJSON`
-    and does not change `clone`. A value that becomes illegal only inside
-    `toJSON` is judged by {@link persistableReplacer} during the one stringify
-    that writes it, after `toJSON` and before `Number` / `String` unboxing. */
+    `String`, and keys), `bigint`, and cycles. A boxed number or string is
+    refused when its own primitive hook replaces the slot, or when a real
+    `JSON.stringify` of that box does not spell the slot. Does not call
+    `toJSON` and does not change `clone`. A value that becomes illegal only
+    inside `toJSON` is judged by {@link persistableReplacer} during the one
+    stringify that writes it. A trap that throws while reading is a refusal,
+    not an exception for the caller to lose. */
 export function canPersist(value: unknown): boolean {
   const stack = new Set<object>();
   const visit = (item: unknown): boolean => {
@@ -189,29 +190,120 @@ export function canPersist(value: unknown): boolean {
     if (stack.has(item)) return false;
     stack.add(item);
     try {
-      if (Array.isArray(item)) return item.every(entry => visit(entry));
+      if (Array.isArray(item)) {
+        const length = item.length;
+        for (let index = 0; index < length; index += 1) {
+          if (!visit(item[index])) return false;
+        }
+        return true;
+      }
       const record = item as Record<string, unknown>;
       for (const key of Object.keys(record)) {
         if (unpairedSurrogate(key) || !visit(record[key])) return false;
       }
       return true;
+    } catch {
+      return false;
     } finally {
       stack.delete(item);
     }
   };
-  return visit(value);
+  try {
+    return visit(value);
+  } catch {
+    return false;
+  }
+}
+
+/** Re-throw a refusal or a cycle. Any other failure is a trap and is refused. */
+function trap(error: unknown): never {
+  if (error instanceof TypeError && (error.message === 'non-finite number' || error.message === 'unpaired surrogate' || error.message === 'bigint' || error.message.startsWith('Converting circular structure'))) {
+    throw error;
+  }
+  throw new TypeError('non-finite number');
+}
+
+/** Read one property. A throwing `get` becomes the same refusal as a bad number. */
+function readProperty<T>(get: () => T): T {
+  try {
+    return get();
+  } catch (error) {
+    trap(error);
+  }
+}
+
+/** `toJSON(key)` when this child has one. The engine already called it for the node it handed the replacer. */
+function applyToJSON(key: string, value: unknown): unknown {
+  if (typeof value !== 'object' || value === null) return value;
+  const method = readProperty(() => (value as { toJSON?: unknown }).toJSON);
+  if (typeof method !== 'function') return value;
+  return apply(method as (this: object, property: string) => unknown, value, [key]);
+}
+
+/** The length `JSON.stringify` would walk. A throwing length is a refusal. */
+function arrayLength(value: object): number {
+  return readProperty(() => {
+    const raw = (value as { length?: unknown }).length;
+    const numeric = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+    return Math.min(Math.trunc(numeric), Number.MAX_SAFE_INTEGER);
+  });
+}
+
+/** One node, after `toJSON`, as plain JSON.
+
+    Property reads happen here and the returned value is plain data, so the
+    surrounding `JSON.stringify` does not read the host object again. A trap
+    that throws, or a boxed number or string whose own spelling is not the
+    slot, refuses this conversion. `bigint` stays a leaf so the caller that
+    already maps stringify's bigint error still sees it. Nested `toJSON` runs
+    once, from this walk; the node the engine just converted does not run again. */
+function convert(key: string, value: unknown, stack: Set<object>): unknown {
+  const reason = refusal(key, value, 'spelled');
+  if (reason !== undefined) throw new TypeError(reason);
+  if (typeof value !== 'object' || value === null) return value;
+  const boxed = boxedValue(value);
+  if (boxed !== undefined) return boxed.value;
+  if (stack.has(value)) throw new TypeError('Converting circular structure to JSON');
+  stack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const copy: unknown[] = [];
+      const length = arrayLength(value);
+      for (let index = 0; index < length; index += 1) {
+        const child = readProperty(() => (value as unknown[])[index]);
+        copy.push(embed(String(index), child, stack));
+      }
+      return copy;
+    }
+    const keys = readProperty(() => Object.keys(value));
+    const copy = Object.create(null) as Record<string, unknown>;
+    for (const childKey of keys) {
+      const child = readProperty(() => (value as Record<string, unknown>)[childKey]);
+      copy[childKey] = embed(childKey, child, stack);
+    }
+    return copy;
+  } finally {
+    stack.delete(value);
+  }
+}
+
+/** A child the engine has not converted yet: its `toJSON`, then {@link convert}. */
+function embed(key: string, value: unknown, stack: Set<object>): unknown {
+  const next = applyToJSON(key, value);
+  if (typeof next === 'bigint') return next;
+  return convert(key, next, stack);
 }
 
 /** Replacer that refuses one node `JSON.stringify` would otherwise corrupt.
 
-    Stringify calls `toJSON`, then this function, then unboxes `Number` and
-    `String` and spells non-finite numbers as `null`. Checking the node here
-    sees the `toJSON` result, including a boxed number or string, without
-    walking children that their own `toJSON` has not replaced yet. */
+    Stringify calls `toJSON`, then this function. The value returned is the
+    plain JSON read during this call: a boxed number or string whose spelling
+    matches its slot becomes that slot, and a container becomes the properties
+    this call just read. The engine then spells that plain value and does not
+    unbox or enumerate the host value again. */
 export function persistableReplacer(key: string, value: unknown): unknown {
-  const reason = refusal(key, value);
-  if (reason !== undefined) throw new TypeError(reason);
-  return value;
+  return convert(key, value, new Set());
 }
 
 /** Narrow an untrusted value to a JSON object (arrays and null are not objects). */

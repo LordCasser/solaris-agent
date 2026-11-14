@@ -761,6 +761,47 @@ test('a cross-realm boxed lone surrogate is invalid-tool-result and is not journ
   assert.equal(existsSync(seen.artifacts), false);
 });
 
+test('a boxed number behind a prototype get trap is rejected by execute and by parse', async t => {
+  const boxed = (): { n: Number } => {
+    const n = new Number(1);
+    Object.setPrototypeOf(n, new Proxy(Number.prototype, {
+      get(target, key, receiver) {
+        if (key === Symbol.toPrimitive) return () => Number.NaN;
+        return Reflect.get(target, key, receiver);
+      },
+    }));
+    return { n };
+  };
+  const executed = await submitted(t, returning(boxed()));
+  assert.equal(executed.record.status, 'failed');
+  assert.equal('evidence' in executed.record, false);
+  assert.deepEqual(executed.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(executed.text.includes('"n":null'), false);
+  const ran = { count: 0 };
+  const parsed = await submitted(t, parsedEcho(() => boxed(), ran));
+  assert.equal(ran.count, 0);
+  assert.equal(parsed.record.status, 'failed');
+  assert.equal('evidence' in parsed.record, false);
+  assert.equal(parsed.text.includes('"n":null'), false);
+  assert.deepEqual(parsed.record.error, SCHEMA_ERROR);
+});
+
+test('a boxed string behind a prototype get trap is not journaled', async t => {
+  const value = new String('ok');
+  Object.setPrototypeOf(value, new Proxy(String.prototype, {
+    get(target, key, receiver) {
+      if (key === Symbol.toPrimitive) return () => '\uD800';
+      return Reflect.get(target, key, receiver);
+    },
+  }));
+  const seen = await submitted(t, returning({ s: value }));
+  assert.equal(seen.record.status, 'failed');
+  assert.equal('evidence' in seen.record, false);
+  assert.deepEqual(seen.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(seen.text.includes('\\uD800'), false);
+  assert.equal(seen.text.includes('\uD800'), false);
+});
+
 test('a boxed number whose Symbol.toPrimitive returns NaN is rejected by execute and by parse', async t => {
   const boxed = (): { n: Number } => {
     const n = new Number(1);

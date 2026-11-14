@@ -232,6 +232,22 @@ async function investigated(t: TestContext, returned: unknown): Promise<{ record
   return { record, text };
 }
 
+test('a prototype get trap on a boxed investigation result is invalid-tool-result', async t => {
+  const n = new Number(1);
+  Object.setPrototypeOf(n, new Proxy(Number.prototype, {
+    get(target, key, receiver) {
+      if (key === Symbol.toPrimitive) return () => Number.NaN;
+      return Reflect.get(target, key, receiver);
+    },
+  }));
+  const seen = await investigated(t, { n });
+  assert.equal(seen.record.status, 'failed');
+  assert.equal('evidence' in seen.record, false);
+  assert.deepEqual(seen.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(seen.text.includes('"n":null'), false);
+  assert.equal(seen.text.includes('\uD800'), false);
+});
+
 test('a non-finite investigation result fails before qualify materializes it as null', async t => {
   const small = await investigated(t, { n: Number.NaN });
   assert.equal(small.record.status, 'failed');
