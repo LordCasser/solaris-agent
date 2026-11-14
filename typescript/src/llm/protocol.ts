@@ -426,6 +426,9 @@ export const chatCompletions: ProviderProtocol = {
           }
           for(const choice of raw.choices) {
             if(choice.index!==0 || finish)throw new ModelError('invalid-stream');
+            // Missing and null are empty increments. Any other non-object is the
+            // frame Python rejects before reading tool or content fields.
+            if(choice.delta!==undefined && choice.delta!==null && !isRecord(choice.delta))throw new ModelError('invalid-stream');
             if(choice.delta?.tool_calls !== undefined) {
               for(const fragment of appendToolDeltas(choice.delta.tool_calls, toolCalls)) semantic=countSemantic(semantic,fragment,semanticLimit);
             }

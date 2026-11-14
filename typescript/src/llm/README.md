@@ -33,6 +33,7 @@ Chat Completions wire 实现已从 `typescript_old/src/llm/protocol.ts` 原样�
 | usage 事件形状违例(负数/非整数/超精度/未知字段) | `invalid-usage` | false |
 | 流内正文/推理/工具参数文本超过语义上限 | `model-output-too-large` | false |
 | 非 `length` 的工具调用 id/name 为空、id 重复,或参数增量不是字符串 | `invalid-stream` | false |
+| `delta` 为字符串、数字、布尔或数组;缺省与 `null` 仍是空增量 | `invalid-stream` | false |
 | 原始流字节超过传输上限,或单帧/未收齐残留超过 1 MiB | `model-stream-too-large` | false |
 
 **普通停止夹带完整工具调用**。`finish_reason` 为 `stop`、流已完整结束,且合并出的调用通过与 `tool_calls` 相同的结构校验并形成非空列表时,适配器把该轮的 `stop` 归一化为 `tools`,然后与 `finish_reason: tool_calls` / `function_call` 走同一条结果路径:保留原调用身份、顺序与参数文本,交由既有工具批次派发。结果因此不会同时是普通停止和工具调用。参数文本在这一层不解析;无法解析的 JSON 字符串不是协议结构错误,与 `tool_calls` 一样留到工具参数校验。id 或 name 为空、id 重复,以及参数增量不是字符串,仍是不可重试的 `invalid-stream`,不产出 result、不派发。`length` 仍丢弃调用(含未完成片段)而不因此拒绝。
@@ -72,7 +73,7 @@ Chat Completions wire 实现已从 `typescript_old/src/llm/protocol.ts` 原样�
 
 ## 文件
 
-- `protocol.ts`:搬入的 Chat Completions 适配器与 `estimateInputTokens`;`stream(request, signal)` 产出 delta/usage/result 事件,普通停止若带通过结构校验的完整工具调用则把 `stop` 归一化为 `tools`,usage 块经 `usage()` 形状归一与 `foldUsage` 累计折叠后以 `usage` 事件产出;`streamLimits` 按模型声明计算语义与传输上限,流内分别累计原始字节、已解码帧字节和正文/推理/工具参数文本字节;`boundedBody` 只对 2xx 非 SSE 读 64KiB 有界样本,`nonSseError` 从 `{"error":{...}}` 归类,其余仍是 `invalid-stream`;`fromErrorObject`(非 SSE 正文)与 `streamError`(流内帧)共用 `TOKEN_CLASSES`,后者经 `upstreamDiagnostic`/`utf8Prefix` 写有界 `details.upstream`。
+- `protocol.ts`:搬入的 Chat Completions 适配器与 `estimateInputTokens`;`stream(request, signal)` 产出 delta/usage/result 事件,普通停止若带通过结构校验的完整工具调用则把 `stop` 归一化为 `tools`,usage 块经 `usage()` 形状归一与 `foldUsage` 累计折叠后以 `usage` 事件产出;choice 的 `delta` 缺省或 `null` 当空增量,其余非对象(字符串、数字、布尔、数组)在读 `tool_calls`/`function_call` 之前拒绝为 `invalid-stream`;`streamLimits` 按模型声明计算语义与传输上限,流内分别累计原始字节、已解码帧字节和正文/推理/工具参数文本字节;`boundedBody` 只对 2xx 非 SSE 读 64KiB 有界样本,`nonSseError` 从 `{"error":{...}}` 归类,其余仍是 `invalid-stream`;`fromErrorObject`(非 SSE 正文)与 `streamError`(流内帧)共用 `TOKEN_CLASSES`,后者经 `upstreamDiagnostic`/`utf8Prefix` 写有界 `details.upstream`。
 - `types.ts`:`ModelRequest`/`ModelPayload`/`ModelEvent`/`ModelResult`/`ModelMessage`/`ContentBlock`/`Usage`/`ProviderProtocol` 等 wire 词汇。
 - `usage.ts`:`usage()` 归一化 provider 用量,未知字段或非计数拒绝(invalid-usage);`usageFields` 字段序(同时是 `foldUsage` 的确认集合序)。
 
