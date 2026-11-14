@@ -779,3 +779,17 @@ journal.append([{ id: 'value', value }]);
 **契约 4（`39c318f` 的时间戳替换）：成立。** 被替换的是工具回执的 `createdAt`；期限读原 `deadlineAt` 并经独立 `now()` 判定，停止读 AbortSignal/持久停止决定、`whenIdle` 读 `openWork` 与已 attach 的 Submission、恢复读调用配对与 turn/input 状态——均不读该 `createdAt`。
 
 **回归**：343 项通过 / 0 失败（指定 9 组 + `closing-construction`）。
+
+### `A4t` 修复与 `A4u` 的「不改」决定
+
+**`A4t`（`5e3d17b`）修掉语义污染**：`convert` 复制容器时不再带走可枚举的 `toJSON`（它已在 `embed` 里执行过），数组走新数组；`canPersist` 与转换共用 `arrayLength`（`ToLength` 截断）。最小复现从落盘 `{"a":null}` 变为 `{"a":{"b":1}}`（等于原生 `JSON.stringify`）。**合法 27 组与原生逐字节相同、差异清单为空；非法 13 组全部由 replacer 抛错**，没有「既要一致又无法拒绝」的类别。TS **2592 passed / 0 failed**。
+
+**`A4u`（`callBase` 的 `turnId` getter）决定不改**，理由经核实成立：
+
+- `callBase` **不能整段移入** `stageDiagnosed`——它同时给 `markDispatch`、`declareRunning`、`declareUnrecorded` 与并行派发写 `running` 标记，不是单条终态；成功收口走 `appendTerminal`、不进这条失败阶梯，硬塞会把**已成功的调用收成 `failed`**，违反「不改错误码语义」。
+- 窄修法（`turnId`/`requestId` 各读一次、抛了记 `''`）虽能保住配对（`checkPairing` 只比 `callRef`、不比 `turnId`），但会往**持久记录**写空 `turnId`，给 activity 投影与 delegation 归属引入新的不确定面。
+- 公开可达性两路评审都证不出（interactive 的 `toolChain` 写的是数据属性，`chainWithFace` 只重装 `deadlineAt`）。
+
+**结论：收益不可证、风险可证，不动。** 记为已知边界：
+
+> 内部 `ToolChain` 端口上 `turnId` getter 抛错时，已进入执行的调用停在 `running`、零回执、冷恢复不补；**公开宿主 API 能否安装该访问器未证明**。
