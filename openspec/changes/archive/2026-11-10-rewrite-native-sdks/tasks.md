@@ -728,3 +728,24 @@ grok 已审到 `b6e5eb1`；sol 恢复后分两路独立复核。**sol 找到了 
 但取实际数值后发现父版 `hotMs = 0.818 / 1.657 / 0.861`，**同样会超过 1ms**。所以那两次通过是运气，**我的「确认」是错的**：这条 `< 1ms` 的硬延迟预算在当前负载下（load 5–18，非本会话进程）本身站不住。真正的判据是计数（`hotBatches=0`、`hotClones=0`、`hotMaps=0`），它们一直通过。
 
 已改为 `hot.ms < 20`（`81fe6a9`），并在注释里写明「计数才是不变量，墙钟上限只防重建被重新引入；亚毫秒的界测的是机器不是代码」。改后 3/3 通过。这与 `c613e95`（TS 看门狗 3s→15s）、`e7009e0`（Rust `WAIT_ENTRY=30s`）是同一类：**把看门狗与产品断言分开**。
+
+### 四套门禁（`81fe6a9`）
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1644 passed / 1803 subtests / 0 failed** |
+| TypeScript | **2586 passed / 0 failed**（exit 0） |
+| Rust 默认 | **122 目标 / 1433 passed / 0 failed** |
+| Rust `--features mcp` | **122 目标 / 1445 passed / 0 failed** |
+
+### 2026-11-10 审计的剩余宿主可见项（尚未处理）
+
+`A4`（TS `NaN`→`null`）、`A3`（TS 孤立 surrogate）、`A8a`（Rust 声明期整数拒浮点）已修。**仍开放**：
+
+| 项 | 三语现状 | 影响 |
+| --- | --- | --- |
+| `A5` delta 原始类型 | Python 非 dict 即 `invalid-stream`（`chat_completions.py:565-567`）；TS/Rust 把字符串/数字 delta 当成「没有增量」并完成 | 同一 wire 帧三语结果不同 |
+| `A7` 宿主回调失败的码 | Python 凭证 `invalid-credential`、end 校验 `invalid-output`、工具 `tool-failed`；Rust 驱动内 panic 一律 `internal-error`；TS 与 Python 同侧 | 同一类宿主失败给出不同码 |
+| `A8b` baseUrl 零宽字符 | 只有 Rust 拒（U+200B–U+200E、U+FEFF）；Python/TS 接受 | 同一地址三语接受度不同 |
+| `M1`/`M2` 变异负控 | 守卫都在，但缺「删掉守卫就变红」的判别性用例（Rust `handle.rs:1215`、`investigation.rs:749-759`、`child.rs:816-818`） | 守卫可能被静默移除 |
+| `A6` 测试缺口 | `read_output` 第二参被断言丢弃、无「prompts 资产缺失则失败」用例、execute 拒绝路径缺三语对称终态断言、TS journal replacer 无非有限数直测（后两项已由本轮 `tools`/`journal-surrogate` 部分补上） | 覆盖缺口 |
