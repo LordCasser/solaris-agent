@@ -40,8 +40,11 @@ function start(t: TestContext, protocol: ProviderProtocol, advance: Advance, opt
   t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
   return { server, session: server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL }) };
 }
-/** Hang watchdog only: rejects a stuck wait. It is not a product latency bound; terminal-status assertions stay unchanged. */
-const HANG_WATCHDOG_MS = 15_000;
+/** Hang watchdog only: rejects a stuck wait. It is not a product latency bound;
+    terminal-status assertions stay unchanged. The deadline variant polls with
+    setImmediate while two investigations start, which a saturated machine can
+    stretch past any short bound, so this stays deliberately generous. */
+const HANG_WATCHDOG_MS = 60_000;
 
 async function bounded<T>(promise: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
