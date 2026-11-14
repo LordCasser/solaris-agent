@@ -37,6 +37,12 @@ export const INPUT_PROJECTION_CAPACITY = 256;
 export const INPUT_SNAPSHOT_CAPACITY = 8;
 /** How many distinct admission prefixes one journal keeps. */
 export const INPUT_LIST_CAPACITY = 32;
+/** Published upper bounds that keep a derived input-birth seq list.
+
+    A poll only needs the page being read and the cursor issued before the
+    last commit. A hit moves that bound to newest. Dropping an older bound
+    only makes the next read there derive the same list again. */
+export const INPUT_BIRTH_CAPACITY = 2;
 const TIMELINE_CAPACITY = 8;
 const corrupt = () => new ServiceError('corrupt-session', 503);
 type CapturedInput = { snapshot: HistorySnapshot; workflow?: unknown; historyHead?: string };
@@ -115,6 +121,8 @@ class Lru<K, V> {
       if (evicted !== undefined) this.onEvict?.(key, evicted);
     }
   }
+  /** Oldest first. A hit has already moved its key to the end. */
+  entries(): IterableIterator<[K, V]> { return this.items.entries(); }
 }
 
 const bounds = new WeakMap<Journal, Lru<number, BoundCapture>>();
@@ -122,8 +130,8 @@ const snapshots = new WeakMap<Journal, Lru<string, ReadonlyMap<string, unknown>>
 const timelines = new WeakMap<Journal, Lru<number, TimelineIndex>>();
 const carriers = new WeakMap<Journal, Lru<number, ReadonlyMap<string, unknown>>>();
 const admissions = new WeakMap<Journal, Admission>();
-/** Ordered input birth seqs at one published upper bound. Distinct from admission order. */
-const inputBirths = new WeakMap<Journal, Map<number, readonly number[]>>();
+/** Derived input-birth seqs at one published upper bound, oldest first. Distinct from admission order. */
+const inputBirths = new WeakMap<Journal, Lru<number, readonly number[]>>();
 
 function bucket<K, V>(store: WeakMap<Journal, Lru<K, V>>, journal: Journal, cap: number): Lru<K, V> {
   let lru = store.get(journal);
@@ -156,6 +164,19 @@ export function inputProjectionRetained(journal: Journal): { projections: number
 /** How many times this journal rebuilt input admission from `records` keys. */
 export function inputIndexScans(journal: Journal): number {
   return admissions.get(journal)?.scans ?? 0;
+}
+
+/** Retained input-birth bounds, oldest first. Test observation, not a package API. */
+export function inputBirthRetained(journal: Journal): { bounds: number; scalars: number; uppers: readonly number[] } {
+  const cached = inputBirths.get(journal);
+  if (cached === undefined) return { bounds: 0, scalars: 0, uppers: [] };
+  const uppers: number[] = [];
+  let scalars = 0;
+  for (const [upper, seqs] of cached.entries()) {
+    uppers.push(upper);
+    scalars += seqs.length;
+  }
+  return { bounds: uppers.length, scalars, uppers };
 }
 
 /** Drop fixed input captures so the next read materializes them again. Test observation only. */
@@ -559,10 +580,13 @@ function nextAdmittedBirth(journal: Journal, untilSeq: number, birthSeq: number)
     Ids born after the bound are not looked up, so an older page does not
     trace later admissions. The list is not the admission-order cache: that
     one is for paging, and this one stays a scalar index so the first
-    projection at a new bound still records each visible input id. */
+    projection at a new bound still records each visible input id. A live
+    journal keeps the `INPUT_BIRTH_CAPACITY` most recently used bounds; a hit
+    moves that bound to newest and returns the same array. A bound that has
+    fallen out is derived again and matches this walk. */
 function birthSeqs(journal: Journal, untilSeq: number): readonly number[] {
-  let cached = inputBirths.get(journal);
-  const found = cached?.get(untilSeq);
+  const cached = bucket(inputBirths, journal, INPUT_BIRTH_CAPACITY);
+  const found = cached.get(untilSeq);
   if (found !== undefined) return found;
   const index = ensureAdmission(journal);
   const seqs: number[] = [];
@@ -575,10 +599,6 @@ function birthSeqs(journal: Journal, untilSeq: number): readonly number[] {
   const unique: number[] = [];
   for (const seq of seqs) {
     if (unique.length === 0 || unique[unique.length - 1] !== seq) unique.push(seq);
-  }
-  if (cached === undefined) {
-    cached = new Map();
-    inputBirths.set(journal, cached);
   }
   cached.set(untilSeq, unique);
   return unique;
