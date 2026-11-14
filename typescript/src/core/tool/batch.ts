@@ -46,9 +46,15 @@
     and a thrown value that cannot be read becomes a fixed sentence. If the
     journal still rejects that closing batch with `invalid-json` or
     `record-too-large`, the batch is retried with only the sanitized code, then
-    with `internal-error`, then one call at a time. Anything else, including a
-    single bounded call that still cannot be written, propagates as a journal
-    failure instead of leaving the call `running`.
+    with `internal-error`, then one call at a time. A `record-too-large` or
+    `invalid-json` that still rejects that bounded call stays that input
+    error. It is not rewritten into `storage-failed`, and it is not a reason
+    to commit `running` in the first place: the dispatch mark is written only
+    when the minimum recovery close — the call base, `{code:'result-unknown'}`,
+    the fixed recovery receipt, and the timeline node — still fits in one
+    journal line. Otherwise the call closes `not-executed`/`record-too-large`
+    and `execute` is not entered. A real write or fsync failure is still
+    `storage-failed` and still faults the journal.
 
     A batch holding a coordination call cannot wait for that boundary: the call
     may suspend on a wait, so the declaration commits ahead of dispatch together
@@ -61,19 +67,20 @@ import type { ToolAccess, ToolContext, ToolDefinition } from '../../definitions/
 import { COORDINATION_TOOL_NAMES } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelToolCall } from '../../llm/types.js';
-import type { Change } from '../../storage/journal.js';
+import { MAX_RECORD_BYTES, type Change } from '../../storage/journal.js';
 import { canPersist, clone, isJsonObject, persistableReplacer } from '../../util/json.js';
 import { callLater, expired, millisecondsUntil, now } from '../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
 import { CONVERSATION_KEY, messageChange } from '../conversation/conversation.js';
 import { COORDINATION_TOOLS } from '../conversation/delegation/specs.js';
-import type { TurnOutcome } from '../conversation/turn.js';
-import { ArgumentError, oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
+import { terminalTurn, turnChange, type TurnOutcome, type TurnRecord } from '../conversation/turn.js';
+import { ARGUMENTS_INLINE_BYTES, ArgumentError, oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
 import { MAX_READ_BYTES, evidenceValue, jsonCopy, readArtifact, storeEvidence } from './evidence.js';
 import type { ArtifactPage } from './evidence.js';
 import { boundedText, errorContent, projectedContent } from './projection.js';
 import { assistantToolCallsMessage, callChange, callsAlreadyClosed, newCallRef, toolReceiptMessage } from './records.js';
 import type { CallEvidence, CallRecord, ToolBatchResponse } from './records.js';
+import { BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, type PointKind } from '../../records/timeline.js';
 import { callSources, toolSources } from '../../records/readSources.js';
 import { MODEL_CODE, TOOL_CODE } from '../execution/treeQuota.js';
 import type { TreeAdmission } from '../execution/treeQuota.js';
@@ -187,6 +194,21 @@ type Scope = ToolAction;
 
 /** The receipt text of one refused oversized-argument call. */
 const TOO_LARGE = 'arguments exceed the persisted bound';
+
+/** Refusal text when the running mark could be stored but its recovery close could not. */
+const UNPAIRABLE = 'the dispatch record cannot be paired';
+
+/** Code and sentence `recover()` writes for an interrupted dispatched call. */
+const RECOVERY_CODE = 'result-unknown';
+const RECOVERY_REASON = 'the interrupted turn never confirmed this call';
+
+/** `Date.toISOString()` width. The recovery close uses one stamp of this length. */
+const STAMP = '9999-12-31T23:59:59.999Z';
+const BOUND_NODE = 'ffffffff-ffff-ffff-ffff-ffffffffffff';
+const BOUND_POINT = '00000000-0000-0000-0000-000000000000';
+
+/** Headroom so a seq a few digits ahead of the node, or a small carried record, still refuses. */
+const PAIRING_SLACK = 64;
 
 /** The stop signal abandoned this call; its external outcome is unconfirmed. */
 const ABANDONED = new Error('stopped before the outcome was confirmed');
@@ -367,9 +389,20 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
     }
     // Persist the entire group's dispatch facts before invoking any handler.
     // A rejected append leaves all of its false declaration placeholders intact.
+    // The mark is skipped when the minimum recovery close would not fit: a
+    // durable `running` record promises a later pairing batch.
     const dispatch = prepared.filter(item => item.refusal === undefined && item.argumentFailure === undefined);
+    let runnable = dispatch;
     if (dispatch.length > 0) {
-      chain.commit(dispatch.map(item => callChange({ ...callBase(chain, item.entry, item.prepared, item.definition?.sources), status: 'running', dispatchStarted: true } as CallRecord)));
+      const budget = runningBudget(chain, batch.draft, dispatch.map(item => ({
+        entry: item.entry, prepared: item.prepared, sources: item.definition?.sources, parallel: true,
+      })));
+      if (budget === 'refuse') {
+        for (const item of dispatch) item.refusal = { code: 'record-too-large', message: UNPAIRABLE, prepared: item.prepared };
+        runnable = [];
+      } else {
+        chain.commit(dispatch.map(item => callChange({ ...callBase(chain, item.entry, item.prepared, item.definition?.sources), status: 'running', dispatchStarted: true } as CallRecord)));
+      }
     }
     const results = new Map<string, Promise<ExecutionOutcome>>();
     const deadline = chain.deadlineAt;
@@ -377,7 +410,7 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
     const timer = deadline === undefined ? undefined : callLater(Math.max(0, millisecondsUntil(deadline)), () => controller.abort());
     const runningSignal = deadline === undefined ? signal : AbortSignal.any([signal, controller.signal]);
     try {
-      for (const item of dispatch) {
+      for (const item of runnable) {
         if (parallelStop(chain, signal, controller.signal) !== null) break;
         // An owning port may decline a commit after a synchronous close. No
         // handler may run without its actual durable dispatch marker.
@@ -388,7 +421,10 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
       const finished = await Promise.all([...results].map(async ([ref, result]) => [ref, await result] as const));
       const outcomeByRef = new Map(finished);
       const stoppedAfter = parallelStop(chain, signal, controller.signal);
-      if (stoppedAfter !== null || results.size !== dispatch.length || [...outcomeByRef.values()].some(value => 'stopped' in value)) {
+      // `runnable` is the subset actually marked running. A group refused by
+      // the pairing budget has an empty runnable set and must close here as
+      // not-executed, not as a cancelled batch that never settles the turn.
+      if (stoppedAfter !== null || results.size !== runnable.length || [...outcomeByRef.values()].some(value => 'stopped' in value)) {
         return closeParallel(chain, batch, at, stoppedAfter ?? 'cancelled', used);
       }
       for (const item of prepared) {
@@ -507,8 +543,10 @@ function flush(chain: ToolChain, draft: Draft): void {
     pair. Once a call is running, a journal rejection of `invalid-json` or
     `record-too-large` is a property of this closing payload. The same calls
     are written again with only a sanitized code, then with `internal-error`,
-    then one call at a time. A single bounded call that still cannot be
-    written, or any other rejection, is a journal failure. */
+    then one call at a time. A rejection that survives that stays the journal's
+    own `invalid-json` or `record-too-large`; it is not rewritten into
+    `storage-failed`. The running mark itself is withheld when that minimum
+    close would not fit. */
 function commitDraft(chain: ToolChain, draft: Draft): void {
   if (draft.changes.length === 0) return;
   if (callsAlreadyClosed(chain.records, draft.changes)) {
@@ -601,16 +639,14 @@ function minimizeClosing(changes: readonly Change[], forceSafe: boolean): Change
   });
 }
 
-/** Commit one minimized call at a time. A bounded call that still cannot be written is a journal failure. */
+/** Commit one minimized call at a time.
+
+    A payload the journal rejects as `invalid-json` or `record-too-large` keeps
+    that code. Rewriting it into `storage-failed` would claim a faulted volume
+    for an input that is simply too large. The dispatch preflight is what
+    keeps that rejection from landing on a call already marked `running`. */
 function commitEach(chain: ToolChain, changes: readonly Change[]): void {
-  for (const group of groupsOf(changes)) {
-    try {
-      chain.commit(group);
-    } catch (error) {
-      if (closingRejection(error)) throw new ServiceError('storage-failed', 503);
-      throw error;
-    }
-  }
+  for (const group of groupsOf(changes)) chain.commit(group);
 }
 
 /** A failure code the journal can store. Anything else becomes {@link SAFE_CODE}. */
@@ -673,6 +709,262 @@ function declareRunning(chain: ToolChain, batch: Batch): void {
   for (const entry of batch.entries) {
     batch.draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running', dispatchStarted: false } as CallRecord));
   }
+}
+
+type DispatchCandidate = {
+  entry: ToolCallEntry;
+  prepared: unknown;
+  sources?: readonly string[];
+  parallel: boolean;
+};
+
+/** The argument text a call record stores: inline, or the fixed-width artifact marker. */
+function persistedRaw(rawArguments: string): string {
+  if (Buffer.byteLength(rawArguments, 'utf8') <= ARGUMENTS_INLINE_BYTES) return rawArguments;
+  return JSON.stringify({ argumentsRef: 'a'.repeat(64), bytes: Buffer.byteLength(rawArguments, 'utf8') });
+}
+
+/** The prepared snapshot a call record stores. Oversized values keep only the marker. */
+function persistedPrepared(prepared: unknown): unknown {
+  if (prepared === null || prepared === undefined) return null;
+  let text: string;
+  try {
+    text = JSON.stringify(prepared);
+  } catch {
+    return prepared;
+  }
+  if (text === undefined || Buffer.byteLength(text, 'utf8') <= ARGUMENTS_INLINE_BYTES) return prepared;
+  return { preparedRef: 'a'.repeat(64), bytes: Buffer.byteLength(text, 'utf8') };
+}
+
+/** One digit past the next node seq, so a journal seq slightly ahead of the node still counts. */
+function envelopeSeq(records: ReadonlyMap<string, unknown>): number {
+  const current = records.get(CURRENT_KEY);
+  const parent = isJsonObject(current) && typeof current.head === 'string' ? records.get(`${NODE_PREFIX}${current.head}`) : undefined;
+  const next = isJsonObject(parent) && typeof parent.seq === 'number' ? parent.seq + 1 : 1;
+  const digits = String(Math.max(1, next)).length + 1;
+  return Math.min(10 ** digits - 1, Number.MAX_SAFE_INTEGER);
+}
+
+/** Interactive recovery closes the turn in the same batch; other kinds do not. */
+function recoveryIncludesTurn(records: ReadonlyMap<string, unknown>): boolean {
+  const session = records.get('session');
+  if (!isJsonObject(session)) return true;
+  return session.kind === 'interactive';
+}
+
+/** The point kind a later timeline commit of this session would use, when it has one. */
+function recoveryPointKind(records: ReadonlyMap<string, unknown>): PointKind | undefined {
+  const session = records.get('session');
+  if (!isJsonObject(session)) return 'interactive-turn';
+  if (session.kind === 'interactive') return 'interactive-turn';
+  if (session.kind === 'workflow') return 'workflow-checkpoint';
+  return undefined;
+}
+
+/** Node, branch head and current marker. Recovery of an interactive or workflow session also takes a point. */
+function withTimeline(records: ReadonlyMap<string, unknown>, changes: readonly Change[], point: boolean, seq: number): Change[] | undefined {
+  const current = records.get(CURRENT_KEY);
+  if (!isJsonObject(current) || typeof current.head !== 'string' || typeof current.branchId !== 'string') return [...changes];
+  const parent = records.get(`${NODE_PREFIX}${current.head}`);
+  const branch = records.get(`${BRANCH_PREFIX}${current.branchId}`);
+  if (!isJsonObject(parent) || typeof parent.seq !== 'number' || typeof parent.depth !== 'number' || !isJsonObject(branch)) return undefined;
+  const node = { nodeId: BOUND_NODE, parent: current.head, seq, depth: parent.depth + 1 };
+  const decorated: Change[] = [
+    ...changes,
+    { id: `${NODE_PREFIX}${BOUND_NODE}`, value: node },
+    { id: `${BRANCH_PREFIX}${current.branchId}`, value: { ...branch, head: BOUND_NODE } },
+    { id: CURRENT_KEY, value: { branchId: current.branchId, head: BOUND_NODE } },
+  ];
+  if (!point) return decorated;
+  const kind = recoveryPointKind(records);
+  if (kind === undefined) return decorated;
+  decorated.push({ id: `${POINT_PREFIX}${BOUND_POINT}`, value: { pointId: BOUND_POINT, nodeId: BOUND_NODE, kind } });
+  return decorated;
+}
+
+/** UTF-8 bytes of one journal line, or infinity when the line cannot be spelled. */
+function lineBytes(records: ReadonlyMap<string, unknown>, changes: readonly Change[], point: boolean): number {
+  const seq = envelopeSeq(records);
+  const decorated = withTimeline(records, changes, point, seq);
+  if (decorated === undefined) return Number.POSITIVE_INFINITY;
+  try {
+    const text = `${JSON.stringify({ version: 1, seq, changes: decorated }, persistableReplacer)}\n`;
+    return Buffer.byteLength(text, 'utf8');
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
+/** Whether this conversation already has a tool receipt for `callRef`. */
+function receipted(chain: ToolChain, callRef: string): boolean {
+  return chain.messages().some(message => message.role === 'tool' && message.callRef === callRef);
+}
+
+/** Tool receipts already staged in this draft. They commit with the running mark, so recovery will not close them. */
+function draftReceipts(draft: Draft): Set<string> {
+  const refs = new Set<string>();
+  for (const change of draft.changes) {
+    if (isJsonObject(change.value) && change.value.role === 'tool' && typeof change.value.callRef === 'string') refs.add(change.value.callRef);
+  }
+  return refs;
+}
+
+/** Calls this draft already closes. They are not part of the recovery batch. */
+function draftTerminals(draft: Draft): Set<string> {
+  const refs = new Set<string>();
+  for (const change of draft.changes) {
+    if (!change.id.startsWith('call:') || !isJsonObject(change.value) || change.value.status === 'running') continue;
+    refs.add(change.id.slice('call:'.length));
+  }
+  return refs;
+}
+
+/** The running record `markDispatch` would push, without writing artifacts. */
+function runningValue(chain: ToolChain, candidate: DispatchCandidate): Record<string, unknown> {
+  return {
+    callRef: candidate.entry.callRef,
+    name: candidate.entry.name,
+    rawArguments: persistedRaw(candidate.entry.arguments),
+    prepared: persistedPrepared(candidate.prepared),
+    ...(candidate.sources === undefined ? {} : { sources: [...candidate.sources] }),
+    turnId: chain.turnId,
+    requestId: chain.requestId,
+    status: 'running',
+    ...(candidate.parallel ? { dispatchStarted: true } : {}),
+  };
+}
+
+/** The minimum failed record recovery writes for one dispatched call: base fields plus `{code}` only. */
+function recoveryValue(chain: ToolChain, candidate: DispatchCandidate): Record<string, unknown> {
+  const { status: _status, ...identity } = runningValue(chain, candidate);
+  return { ...identity, status: 'failed', error: { code: RECOVERY_CODE } };
+}
+
+/** The minimum close of a call that is already `running` in the journal. */
+function recoveryFromStored(record: Record<string, unknown>): Record<string, unknown> {
+  const neverDispatched = record.dispatchStarted === false;
+  return {
+    callRef: record.callRef,
+    name: record.name,
+    rawArguments: record.rawArguments,
+    prepared: record.prepared ?? null,
+    ...(record.dispatchStarted === true || record.dispatchStarted === false ? { dispatchStarted: record.dispatchStarted } : {}),
+    ...(Array.isArray(record.sources) ? { sources: record.sources } : {}),
+    turnId: record.turnId ?? '',
+    requestId: record.requestId,
+    status: neverDispatched ? 'not-executed' : 'failed',
+    error: { code: RECOVERY_CODE },
+  };
+}
+
+/** A sibling this serial commit would declare but not dispatch. Recovery closes it as not-executed. */
+function recoverySibling(chain: ToolChain, entry: ToolCallEntry): Record<string, unknown> {
+  return {
+    callRef: entry.callRef,
+    name: entry.name,
+    rawArguments: persistedRaw(entry.arguments),
+    prepared: null,
+    dispatchStarted: false,
+    turnId: chain.turnId,
+    requestId: chain.requestId,
+    status: 'not-executed',
+    error: { code: RECOVERY_CODE },
+  };
+}
+
+/** The interactive turn terminal that shares the recovery batch. */
+function recoveryTurn(chain: ToolChain): Change | undefined {
+  if (!recoveryIncludesTurn(chain.records)) return undefined;
+  const value = chain.records.get(`turn:${chain.turnId}`);
+  if (!isJsonObject(value) || value.status !== 'running') return undefined;
+  if (typeof value.turnId !== 'string' || typeof value.requestId !== 'string' || typeof value.startedAt !== 'string') return undefined;
+  return turnChange(terminalTurn(value as TurnRecord, { status: 'failed', code: RECOVERY_CODE }, STAMP));
+}
+
+/** One minimum tool receipt: the fixed recovery sentence, no projection and no details. */
+function recoveryReceipt(chain: ToolChain, index: number, callRef: string, name: string): Change {
+  const message = toolReceiptMessage(index, callRef, name, errorContent(RECOVERY_CODE, RECOVERY_REASON), true, STAMP, chain.requestId, chain.turnId);
+  return messageChange(message, chain.conversationId);
+}
+
+/** Business changes of the smallest batch that can pair every call this dispatch would leave running. */
+function recoveryBusiness(chain: ToolChain, draft: Draft, candidates: readonly DispatchCandidate[], siblings?: readonly ToolCallEntry[]): Change[] {
+  const changes: Change[] = [];
+  const turn = recoveryTurn(chain);
+  if (turn !== undefined) changes.push(turn);
+  const skip = new Set([...draftTerminals(draft), ...draftReceipts(draft)]);
+  const pending = new Map(candidates.map(candidate => [candidate.entry.callRef, candidate]));
+  const closing: { callRef: string; name: string; value: Record<string, unknown> }[] = [];
+  for (const [id, value] of chain.records) {
+    if (!id.startsWith('call:') || !isJsonObject(value) || value.status !== 'running') continue;
+    const callRef = id.slice('call:'.length);
+    if (skip.has(callRef) || receipted(chain, callRef)) continue;
+    const candidate = pending.get(callRef);
+    if (candidate !== undefined) {
+      closing.push({ callRef, name: candidate.entry.name, value: recoveryValue(chain, candidate) });
+      pending.delete(callRef);
+      continue;
+    }
+    closing.push({ callRef, name: typeof value.name === 'string' ? value.name : '', value: recoveryFromStored(value) });
+  }
+  for (const candidate of pending.values()) {
+    closing.push({ callRef: candidate.entry.callRef, name: candidate.entry.name, value: recoveryValue(chain, candidate) });
+  }
+  if (siblings !== undefined) {
+    const seen = new Set(closing.map(item => item.callRef));
+    for (const entry of siblings) {
+      if (seen.has(entry.callRef) || skip.has(entry.callRef) || receipted(chain, entry.callRef) || chain.records.has(`call:${entry.callRef}`)) continue;
+      closing.push({ callRef: entry.callRef, name: entry.name, value: recoverySibling(chain, entry) });
+    }
+  }
+  let index = chain.messages().length;
+  for (const change of draft.changes) if (change.id.startsWith('message:')) index += 1;
+  for (const item of closing) {
+    changes.push({ id: `call:${item.callRef}`, value: item.value }, recoveryReceipt(chain, index, item.callRef, item.name));
+    index += 1;
+  }
+  return changes;
+}
+
+/** The line that would commit these running marks, including serial siblings declared in that same line. */
+function runningBusiness(chain: ToolChain, draft: Draft, candidates: readonly DispatchCandidate[], siblings?: readonly ToolCallEntry[]): Change[] {
+  if (siblings === undefined) {
+    return candidates.map(candidate => ({ id: `call:${candidate.entry.callRef}`, value: runningValue(chain, candidate) }));
+  }
+  const changes = [...draft.changes];
+  const recorded = new Set<string>();
+  for (const key of chain.records.keys()) if (key.startsWith('call:')) recorded.add(key);
+  for (const change of changes) if (change.id.startsWith('call:')) recorded.add(change.id);
+  for (const candidate of candidates) {
+    const id = `call:${candidate.entry.callRef}`;
+    if (recorded.has(id)) continue;
+    changes.push({ id, value: runningValue(chain, candidate) });
+    recorded.add(id);
+  }
+  for (const entry of siblings) {
+    const id = `call:${entry.callRef}`;
+    if (recorded.has(id)) continue;
+    changes.push({ id, value: {
+      callRef: entry.callRef, name: entry.name, rawArguments: persistedRaw(entry.arguments), prepared: null,
+      turnId: chain.turnId, requestId: chain.requestId, status: 'running', dispatchStarted: false,
+    } });
+  }
+  return changes;
+}
+
+/** Whether the running mark may be committed.
+
+    `refuse` means the mark itself would fit but the minimum recovery close
+    would not, so the caller pairs the call as not-executed instead.
+    `record-too-large` is thrown when the mark's own line cannot be stored:
+    that is the existing size rejection, and nothing here is marked running. */
+function runningBudget(chain: ToolChain, draft: Draft, candidates: readonly DispatchCandidate[], siblings?: readonly ToolCallEntry[]): 'commit' | 'refuse' {
+  const recovery = lineBytes(chain.records, recoveryBusiness(chain, draft, candidates, siblings), true) + PAIRING_SLACK;
+  if (recovery <= MAX_RECORD_BYTES) return 'commit';
+  const running = lineBytes(chain.records, runningBusiness(chain, draft, candidates, siblings), false);
+  if (running > MAX_RECORD_BYTES) throw new ServiceError('record-too-large', 413);
+  return 'refuse';
 }
 
 /** Persist one replay-unsafe call's running dispatch marker ahead of its dispatch.
@@ -773,6 +1065,10 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
     if (parallelStop(chain, signal) !== null) {
       refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran');
       return 'stopped';
+    }
+    if (runningBudget(chain, draft, [{ entry, prepared: null, parallel: true }]) === 'refuse') {
+      refuse(chain, draft, entry, 'record-too-large', UNPAIRABLE);
+      return 'next';
     }
     markDispatch(chain, draft, entry, null, undefined, true);
     flush(chain, draft);
@@ -883,6 +1179,10 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   // System artifact reads form their own dispatch boundary in a parallel
   // declaration. Its false placeholder must change before any read can run.
   if (parallel) {
+    if (runningBudget(chain, draft, [{ entry, prepared, sources, parallel: true }]) === 'refuse') {
+      refuse(chain, draft, entry, 'record-too-large', UNPAIRABLE, prepared);
+      return 'next';
+    }
     markDispatch(chain, draft, entry, prepared, sources, true);
     flush(chain, draft);
     if (parallelStop(chain, signal) !== null) {
@@ -898,6 +1198,10 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   // declaration whose calls have no record. A call that already carries its
   // parsed running snapshot is left as declared.
   if (!parallel && !alreadyRunning(chain, entry.callRef)) {
+    if (runningBudget(chain, draft, [{ entry, prepared, sources, parallel: false }], entries) === 'refuse') {
+      refuse(chain, draft, entry, 'record-too-large', UNPAIRABLE, prepared);
+      return 'next';
+    }
     markDispatch(chain, draft, entry, prepared, sources);
     declareUnrecorded(chain, draft, entries);
     commitDraft(chain, draft);
