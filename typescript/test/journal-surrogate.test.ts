@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
+import vm from 'node:vm';
 
 import { ServiceError } from '../src/errors/serviceError.js';
 import { Journal } from '../src/storage/journal.js';
@@ -195,4 +196,60 @@ test('canPersist walks the raw tree and clone still turns non-finite numbers int
   }), true);
   assert.equal(clone(Number.NaN), null);
   assert.deepEqual(clone({ n: new Number(Number.NaN), s: new String('\uD800') }), { n: null, s: '\ud800' });
+});
+
+/** A boxed primitive whose hooks are not the ones JSON will call. */
+function hooked(box: Number | String, key: PropertyKey, hook: () => unknown): Number | String {
+  Object.defineProperty(box, key, { value: hook });
+  return box;
+}
+
+test('cross-realm boxes and overridden primitive hooks cannot be persisted', t => {
+  const crossNaN = vm.runInNewContext('new Number(NaN)');
+  const crossInfinity = vm.runInNewContext('new Number(Infinity)');
+  const crossSurrogate = vm.runInNewContext("new String('\\ud800')");
+  assert.equal(canPersist({ n: crossNaN }), false);
+  assert.equal(canPersist({ n: crossInfinity }), false);
+  assert.equal(canPersist({ s: crossSurrogate }), false);
+  const toPrimitive = hooked(new Number(1), Symbol.toPrimitive, () => Number.NaN);
+  assert.equal(canPersist({ n: toPrimitive }), false);
+  assert.equal(canPersist(hooked(new Number(1), 'valueOf', () => Number.NaN)), false);
+  assert.equal(canPersist(hooked(new Number(1), 'valueOf', () => 1)), false);
+  assert.equal(canPersist(hooked(new Number(1), 'toString', () => '1')), false);
+  assert.equal(canPersist(hooked(new String('ok'), 'toString', () => '\uD800')), false);
+  assert.equal(canPersist(hooked(new String('ok'), 'valueOf', () => 'ok')), false);
+  assert.equal(canPersist(hooked(new String('ok'), 'toString', () => 'ok')), false);
+  const accessor = new Number(1);
+  Object.defineProperty(accessor, 'valueOf', { get: () => () => 1 });
+  assert.equal(canPersist(accessor), false);
+
+  // Ordinary values, including hooks JSON does not consult, stay persistable.
+  const plain = { a: 1, [Symbol.toPrimitive]() { return Number.NaN; }, valueOf() { return Number.NaN; }, toString() { return '\uD800'; } };
+  assert.equal(canPersist({
+    plain, items: [1, null, false, 'ok'], nil: null, no: false, yes: true,
+    n: 1.5, negZero: -0, big: Number.MAX_SAFE_INTEGER,
+    pair: '\uD800\uDC00', emojiKey: { '😀': 'ok' },
+    boxed: new Number(1.5), boxedText: new String('😀'), boxedFlag: new Boolean(false),
+    crossN: vm.runInNewContext('new Number(1.5)'),
+    crossS: vm.runInNewContext("new String('ok')"),
+    crossB: vm.runInNewContext('new Boolean(true)'),
+    tagged: { [Symbol.toStringTag]: 'Number', a: 1 },
+    when: new Date('2020-01-01T00:00:00.000Z'),
+    map: new Map([['a', 1]]),
+    set: new Set([1]),
+    missing: undefined,
+    fn() {},
+    sym: Symbol('s'),
+  }), true);
+  const overriddenFlag = new Boolean(false);
+  overriddenFlag.toString = () => 'nope';
+  assert.equal(canPersist(overriddenFlag), true);
+
+  const { path, journal } = open(t);
+  rejectsUnpaired(journal, path, { n: crossNaN });
+  rejectsUnpaired(journal, path, { s: crossSurrogate });
+  rejectsUnpaired(journal, path, { n: toPrimitive });
+  rejectsUnpaired(journal, path, { toJSON() { return vm.runInNewContext('new Number(NaN)'); } });
+  assert.equal(readFileSync(path, 'utf8').includes('"n":null'), false);
+  assert.equal(readFileSync(path, 'utf8').includes('\uD800'), false);
 });

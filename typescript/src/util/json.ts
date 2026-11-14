@@ -1,4 +1,5 @@
 /** JSON value helpers that carry no business rules of their own. */
+import { isProxy } from 'node:util/types';
 import { ServiceError } from '../errors/serviceError.js';
 
 /** Return an independent copy of a JSON-compatible value. */
@@ -21,37 +22,165 @@ function unpairedSurrogate(text: string): boolean {
   return false;
 }
 
+/** A boxed primitive, identified by its internal slot rather than `instanceof`. */
+type Boxed = { brand: 'number'; value: number } | { brand: 'string'; value: string } | { brand: 'boolean'; value: boolean };
+
+/** One step of a prototype walk: a data property, a missing name, or a hook we will not call. */
+type Slot = { state: 'missing' } | { state: 'unusable' } | { state: 'data'; value: unknown };
+
+/** Read one internal slot. A throw means `value` does not have that brand.
+
+    `Number.prototype.valueOf` / `String.prototype.valueOf` /
+    `Boolean.prototype.valueOf` check the slot. They do not call the object's
+    own `valueOf`, `toString`, or `Symbol.toPrimitive`, and they do not consult
+    `Symbol.toStringTag`, so a forged tag is not a number or a string. */
+function readSlot(value: object, read: (this: object) => unknown): unknown {
+  try {
+    return read.call(value);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The boxed number, string, or boolean `value` is, across realms. */
+function boxedValue(value: object): Boxed | undefined {
+  const numeric = readSlot(value, Number.prototype.valueOf);
+  if (typeof numeric === 'number') return { brand: 'number', value: numeric };
+  const text = readSlot(value, String.prototype.valueOf);
+  if (typeof text === 'string') return { brand: 'string', value: text };
+  const flag = readSlot(value, Boolean.prototype.valueOf);
+  if (typeof flag === 'boolean') return { brand: 'boolean', value: flag };
+  return undefined;
+}
+
+/** The source `Function.prototype.toString` gives a real function, never a proxy or a fake `toString`. */
+function nativeSource(fn: unknown): string | undefined {
+  if (typeof fn !== 'function' || isProxy(fn)) return undefined;
+  try {
+    return Function.prototype.toString.call(fn);
+  } catch {
+    return undefined;
+  }
+}
+
+/** `Function.prototype.toString` spelling of a real builtin, captured from this realm.
+
+    The text is implementation-defined, so it is not hardcoded. It is also not
+    proof on its own: `String.prototype.valueOf` and `Object.prototype.valueOf`
+    share it. A later probe tells those apart. */
+const VALUE_OF_SOURCE = nativeSource(Number.prototype.valueOf);
+const TO_STRING_SOURCE = nativeSource(Number.prototype.toString);
+const TO_PRIMITIVE_SOURCE = nativeSource(Date.prototype[Symbol.toPrimitive]);
+
+/** The data property `key` resolves to, without invoking a getter. */
+function slot(object: object, key: PropertyKey): Slot {
+  const seen = new Set<object>();
+  let current: object | null = object;
+  while (current !== null) {
+    if (seen.has(current)) return { state: 'unusable' };
+    seen.add(current);
+    let descriptor: PropertyDescriptor | undefined;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(current, key);
+    } catch {
+      return { state: 'unusable' };
+    }
+    if (descriptor !== undefined) {
+      if ('value' in descriptor && descriptor.get === undefined && descriptor.set === undefined) {
+        return { state: 'data', value: descriptor.value };
+      }
+      return { state: 'unusable' };
+    }
+    try {
+      current = Object.getPrototypeOf(current);
+    } catch {
+      return { state: 'unusable' };
+    }
+  }
+  return { state: 'missing' };
+}
+
+/** Whether `fn` is that builtin and returns `expected` for a fresh sample.
+
+    The sample is ours, not the host value, and the function is only called
+    after its source matches a builtin. A host `valueOf` / `toString` is never
+    called. Cross-realm builtins match the source and still read the sample's
+    slot; a different native (`Object.prototype.valueOf`, a bound function)
+    does not return that primitive. `hint` is only for `Symbol.toPrimitive`.
+    `Number.prototype.toString` treats a first argument as a radix, so `valueOf`
+    and `toString` are called with no arguments. */
+function builtinResult(fn: unknown, source: string | undefined, sample: object, expected: unknown, hint?: unknown): boolean {
+  if (source === undefined || nativeSource(fn) !== source) return false;
+  try {
+    const read = fn as (this: object, hint?: unknown) => unknown;
+    const result = hint === undefined ? read.call(sample) : read.call(sample, hint);
+    return result === expected;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether stringify will unbox this number or string with the builtin hooks.
+
+    `JSON.stringify` unboxes a `Number` or `String` through `ToPrimitive`.
+    A host `Symbol.toPrimitive`, `valueOf`, or `toString` decides the spelling,
+    and calling it would run that host code. Anything other than the builtin
+    is therefore not persistable. A missing `Symbol.toPrimitive` is the
+    builtin on engines that do not put one on `Number.prototype` /
+    `String.prototype`. A `Boolean` is not checked here: stringify reads
+    `[[BooleanData]]` and ignores these hooks. `toJSON` is not read. */
+function builtinHooks(object: object, brand: 'number' | 'string'): boolean {
+  const primitive = slot(object, Symbol.toPrimitive);
+  const sample = brand === 'number' ? new Number(1) : new String('ok');
+  const expected = brand === 'number' ? 1 : 'ok';
+  if (primitive.state === 'unusable') return false;
+  if (primitive.state === 'data' && !builtinResult(primitive.value, TO_PRIMITIVE_SOURCE, sample, expected, 'default')) return false;
+  const valueOf = slot(object, 'valueOf');
+  const toString = slot(object, 'toString');
+  if (valueOf.state !== 'data' || toString.state !== 'data') return false;
+  return builtinResult(valueOf.value, VALUE_OF_SOURCE, sample, expected)
+    && builtinResult(toString.value, TO_STRING_SOURCE, sample, brand === 'number' ? '1' : 'ok');
+}
+
 /** Why this node cannot be persisted, after `toJSON` and before unboxing.
 
     `undefined`, functions, and symbols are not reasons: `JSON.stringify` already
     drops them from objects and writes `null` for array holes. Refusing them
     would reject values that persist today, including an enumerable `toJSON`.
     `bigint` is not dropped — stringify throws — so it cannot be persisted.
-    `-0` is finite and stays. */
+    `-0` is finite and stays. This does not call `toJSON` or a host hook. */
 function refusal(key: string, value: unknown): string | undefined {
   if (unpairedSurrogate(key)) return 'unpaired surrogate';
-  const numeric = typeof value === 'number' ? value : value instanceof Number ? value.valueOf() : undefined;
-  if (typeof numeric === 'number' && !Number.isFinite(numeric)) return 'non-finite number';
-  const text = typeof value === 'string' ? value : value instanceof String ? value.valueOf() : undefined;
-  if (text !== undefined && unpairedSurrogate(text)) return 'unpaired surrogate';
+  if (typeof value === 'number') return Number.isFinite(value) ? undefined : 'non-finite number';
+  if (typeof value === 'string') return unpairedSurrogate(value) ? 'unpaired surrogate' : undefined;
   if (typeof value === 'bigint') return 'bigint';
+  if (typeof value !== 'object' || value === null) return undefined;
+  const boxed = boxedValue(value);
+  if (boxed === undefined) return undefined;
+  if (boxed.brand === 'boolean') return undefined;
+  if (!builtinHooks(value, boxed.brand)) {
+    return boxed.brand === 'string' ? 'unpaired surrogate' : 'non-finite number';
+  }
+  if (boxed.brand === 'number' && !Number.isFinite(boxed.value)) return 'non-finite number';
+  if (boxed.brand === 'string' && unpairedSurrogate(boxed.value)) return 'unpaired surrogate';
   return undefined;
 }
 
 /** An array or plain object. Boxed primitives are leaves: stringify unboxes them and ignores extra fields. */
 function container(value: unknown): value is object {
-  return typeof value === 'object' && value !== null
-    && !(value instanceof Number) && !(value instanceof String) && !(value instanceof Boolean);
+  return typeof value === 'object' && value !== null && boxedValue(value) === undefined;
 }
 
 /** Whether `value` can be persisted as JSON without silent loss.
 
     Walks arrays and objects, including keys. Rejects non-finite numbers
     (`NaN`, `±Infinity`, boxed `Number`), lone surrogates (strings, boxed
-    `String`, and keys), `bigint`, and cycles. Does not call `toJSON` and does
-    not change `clone`. A value that becomes illegal only inside `toJSON` is
-    judged by {@link persistableReplacer} during the one stringify that writes
-    it, after `toJSON` and before `Number` / `String` unboxing. */
+    `String`, and keys), `bigint`, and cycles. A boxed number or string whose
+    `Symbol.toPrimitive`, `valueOf`, or `toString` is not the builtin is
+    rejected too: stringify unboxes through those hooks. Does not call `toJSON`
+    and does not change `clone`. A value that becomes illegal only inside
+    `toJSON` is judged by {@link persistableReplacer} during the one stringify
+    that writes it, after `toJSON` and before `Number` / `String` unboxing. */
 export function canPersist(value: unknown): boolean {
   const stack = new Set<object>();
   const visit = (item: unknown): boolean => {

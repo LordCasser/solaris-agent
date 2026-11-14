@@ -14,7 +14,7 @@ F1–F3 实际用到的叶子已实现:JSON 值深拷贝、JSON 对象形状判�
 
 ## 文件
 
-- `json.ts`:`clone` JSON 值深拷贝(非有限数仍按 JSON 往返变成 `null`,不在这里拒绝);`canPersist` 判断一个值能否原样持久化(递归检查数组、对象和键;拒绝非有限数、装箱 `Number`、孤立 surrogate、装箱 `String`、`bigint` 与环;`undefined`/函数/symbol 按 JSON 省略保留);`persistableReplacer` 把同一节点规则交给 `JSON.stringify`,从而看见 `toJSON` 的结果;`isJsonObject` 排除 null/数组的对象窄化;`onlyKeys` 拒绝声明中的未知键;`canonicalJson` 一个 JSON 值的规范拼写(排序键、无空白,非有限数拒绝);`sameJson` 按该拼写比较两个 JSON 值,用于 journal 中同一逻辑值的两份独立对象。
+- `json.ts`:`clone` JSON 值深拷贝(非有限数仍按 JSON 往返变成 `null`,不在这里拒绝);`canPersist` 判断一个值能否原样持久化(递归检查数组、对象和键;拒绝非有限数、装箱 `Number`、孤立 surrogate、装箱 `String`、`bigint` 与环;`undefined`/函数/symbol 按 JSON 省略保留)。装箱值靠 `Number`/`String`/`Boolean.prototype.valueOf` 的内部槽识别,不用 `instanceof`(跨 realm 会漏)也不用 `Object.prototype.toString`(`Symbol.toStringTag` 可伪造)。装箱 `Number`/`String` 的 `Symbol.toPrimitive`、`valueOf` 或 `toString` 不是内建时拒绝,因为 `JSON.stringify` 会经这些钩子拆箱,而判据不调用宿主钩子、也不调用 `toJSON`。装箱 `Boolean` 仍是叶子:序列化读的是 `[[BooleanData]]`,不看这些钩子。`persistableReplacer` 把同一节点规则交给 `JSON.stringify`,从而看见 `toJSON` 的结果;`isJsonObject` 排除 null/数组的对象窄化;`onlyKeys` 拒绝声明中的未知键;`canonicalJson` 一个 JSON 值的规范拼写(排序键、无空白,非有限数拒绝);`sameJson` 按该拼写比较两个 JSON 值,用于 journal 中同一逻辑值的两份独立对象。
 - `ids.ts`:`newRef` 生成小写 UUID 记录引用;`isUuid` 判断小写 UUID 字符串。
 - `time.ts`:`Clock`/`Timer` 类型与 `clock()`/`useClock()`(可注入时钟);`now()` 返回当前 UTC 时间的 ISO-8601 字符串;`epochMs(iso)`/`isoAt(ms)` 时点与 epoch 毫秒互转;`deadlineAfter(ms)` 给出该毫秒数之后的绝对时刻;`millisecondsUntil(iso)` 返回剩余毫秒数;`expired(iso)` 判断期限是否已到(缺省期限为未到);`callLater(ms, cb)` 在安装的时钟上装上一次性唤醒。
 

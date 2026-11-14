@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import vm from 'node:vm';
 
 import { prepare } from '../src/core/tool/arguments.js';
 import { serialize } from '../src/core/tool/evidence.js';
@@ -738,6 +739,95 @@ test('a lone surrogate tool result fails as invalid-tool-result and writes no ar
   assert.equal('evidence' in large.record, false);
   assert.equal((large.record.error as { code: string }).code, 'invalid-tool-result');
   assert.equal(existsSync(large.artifacts), false);
+});
+
+test('a cross-realm boxed non-finite number is invalid-tool-result and is not stored as null', async t => {
+  const seen = await submitted(t, returning({ n: vm.runInNewContext('new Number(NaN)') }));
+  assert.equal(seen.record.status, 'failed');
+  assert.equal('evidence' in seen.record, false);
+  assert.deepEqual(seen.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(seen.text.includes('"n":null'), false);
+  assert.equal(seen.text.includes('NaN'), false);
+  assert.equal(existsSync(seen.artifacts), false);
+});
+
+test('a cross-realm boxed lone surrogate is invalid-tool-result and is not journaled', async t => {
+  const seen = await submitted(t, returning({ s: vm.runInNewContext("new String('\\ud800')") }));
+  assert.equal(seen.record.status, 'failed');
+  assert.equal('evidence' in seen.record, false);
+  assert.deepEqual(seen.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(seen.text.includes('\\uD800'), false);
+  assert.equal(seen.text.includes('\uD800'), false);
+  assert.equal(existsSync(seen.artifacts), false);
+});
+
+test('a boxed number whose Symbol.toPrimitive returns NaN is rejected by execute and by parse', async t => {
+  const boxed = (): { n: Number } => {
+    const n = new Number(1);
+    Object.defineProperty(n, Symbol.toPrimitive, { value: () => Number.NaN });
+    return { n };
+  };
+  const executed = await submitted(t, returning(boxed()));
+  assert.equal(executed.record.status, 'failed');
+  assert.equal('evidence' in executed.record, false);
+  assert.deepEqual(executed.record.error, { code: 'invalid-tool-result', message: 'invalid-tool-result' });
+  assert.equal(executed.text.includes('"n":null'), false);
+  const ran = { count: 0 };
+  const parsed = await submitted(t, parsedEcho(() => boxed(), ran));
+  assert.equal(ran.count, 0);
+  assert.equal(parsed.record.status, 'failed');
+  assert.equal('evidence' in parsed.record, false);
+  assert.equal(parsed.text.includes('"n":null'), false);
+  assert.deepEqual(parsed.record.error, SCHEMA_ERROR);
+});
+
+test('cross-realm finite boxes and ordinary JSON values still succeed', async t => {
+  const flag = new Boolean(false);
+  flag.toString = () => 'nope';
+  const seen = await submitted(t, returning({
+    nested: { a: [1, null, false] },
+    nil: null,
+    no: false,
+    n: 1.5,
+    negZero: -0,
+    big: Number.MAX_SAFE_INTEGER,
+    pair: '\uD800\uDC00',
+    '😀': 'ok',
+    boxed: new Number(1.5),
+    boxedText: new String('😀'),
+    boxedFlag: flag,
+    crossN: vm.runInNewContext('new Number(1.5)'),
+    crossS: vm.runInNewContext("new String('ok')"),
+    crossB: vm.runInNewContext('new Boolean(true)'),
+    when: new Date('2020-01-01T00:00:00.000Z'),
+    map: new Map([['a', 1]]),
+    set: new Set([1]),
+    missing: undefined,
+    fn() {},
+    sym: Symbol('s'),
+  }));
+  assert.equal(seen.record.status, 'succeeded');
+  assert.deepEqual(seen.record.evidence, {
+    value: {
+      nested: { a: [1, null, false] },
+      nil: null,
+      no: false,
+      n: 1.5,
+      negZero: 0,
+      big: Number.MAX_SAFE_INTEGER,
+      pair: '\uD800\uDC00',
+      '😀': 'ok',
+      boxed: 1.5,
+      boxedText: '😀',
+      boxedFlag: false,
+      crossN: 1.5,
+      crossS: 'ok',
+      crossB: true,
+      when: '2020-01-01T00:00:00.000Z',
+      map: {},
+      set: {},
+    },
+  });
 });
 
 /** One echo whose `toModel` returns a fixed projection. Execute evidence stays legal. */

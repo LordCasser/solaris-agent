@@ -30,16 +30,34 @@ function invalidArguments(): ServiceError {
 
     The replacer runs before `JSON.stringify` unboxes `Number` objects and
     rewrites `NaN` / `±Infinity` to `null`, so both shapes have to be refused
-    here. `-0` is finite and stays. */
+    here. `-0` is finite and stays. The check is the shared one: `instanceof`
+    misses a boxed number from another realm, and a host `valueOf` is not what
+    stringify calls when `Symbol.toPrimitive` is set. */
 export function nonFiniteNumber(item: unknown): boolean {
-  const numeric = typeof item === 'number' ? item : item instanceof Number ? item.valueOf() : undefined;
-  return typeof numeric === 'number' && !Number.isFinite(numeric);
+  try {
+    persistableReplacer('', item);
+    return false;
+  } catch (error) {
+    return error instanceof TypeError && error.message === 'non-finite number';
+  }
 }
 
-/** Replacer that refuses a non-finite number instead of letting stringify spell `null`. */
-function rejectNonFinite(_key: string, item: unknown): unknown {
-  if (nonFiniteNumber(item)) throw new ServiceError('invalid-tool-result');
-  return item;
+/** Replacer that refuses a value stringify would corrupt, before it unboxes.
+
+    A workflow copies the host value before evidence is written. This copy has
+    to use the same node rule as {@link persistableReplacer}: a cross-realm
+    boxed `NaN` or a boxed string with a host hook would otherwise become
+    `null` or a different string inside the copy, and the later serialize would
+    only see the stand-in. `bigint` is left for stringify's own `TypeError`,
+    which callers already map to `invalid-evidence`. */
+function rejectNonFinite(key: string, item: unknown): unknown {
+  try {
+    return persistableReplacer(key, item);
+  } catch (error) {
+    if (error instanceof TypeError && error.message === 'bigint') return item;
+    if (error instanceof TypeError) throw new ServiceError('invalid-tool-result');
+    throw error;
+  }
 }
 
 /** Serialize one tool value; a value JSON cannot hold is an invalid result.
@@ -64,15 +82,16 @@ export function serialize(value: unknown): string {
   return text;
 }
 
-/** Independent JSON copy of one host result, refusing non-finite numbers.
+/** Independent JSON copy of one host result, refusing values JSON would corrupt.
 
     A workflow materializes `toJSON` once, while the invocation is still
     valid, and only then checks eligibility and writes evidence. `clone` is
     `JSON.parse(JSON.stringify(...))` and would hand that write a `null` where
     the host returned `NaN` or `±Infinity`. This copy uses the same spelling
     as `clone` for values JSON can hold, and the same `invalid-tool-result`
-    refusal as `serialize` for numbers it cannot. Other stringify failures
-    stay native, so a caller that already maps `TypeError` to
+    refusal as `serialize` for numbers and lone surrogates it cannot, including
+    a boxed value whose primitive hooks are not the builtins. A `bigint`
+    `TypeError` stays native, so a caller that already maps `TypeError` to
     `invalid-evidence` keeps that code. */
 export function jsonCopy(value: unknown): unknown {
   return JSON.parse(JSON.stringify(value, rejectNonFinite) as string) as unknown;
