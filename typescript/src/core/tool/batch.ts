@@ -53,7 +53,7 @@ import { COORDINATION_TOOL_NAMES } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelToolCall } from '../../llm/types.js';
 import type { Change } from '../../storage/journal.js';
-import { clone, isJsonObject } from '../../util/json.js';
+import { canPersist, clone, isJsonObject, persistableReplacer } from '../../util/json.js';
 import { callLater, expired, millisecondsUntil, now } from '../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
 import { CONVERSATION_KEY, messageChange } from '../conversation/conversation.js';
@@ -1038,10 +1038,9 @@ function failArguments(chain: ToolChain, draft: Draft, entry: ToolCallEntry, fai
 /** Append one failed call, keeping any evidence already stored. */
 function failCall(chain: ToolChain, draft: Draft, entry: ToolCallEntry, base: Record<string, unknown>, code: string, failure: unknown): void {
   const finalCode = failure instanceof ServiceError ? failure.code : code;
-  const message = messageOf(failure);
-  const error = callError(finalCode, message, detailsOf(failure));
+  const error = callError(finalCode, messageOf(failure), detailsOf(failure));
   const record = { ...base, status: 'failed', error } as CallRecord;
-  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(finalCode, message, error.details), true));
+  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(finalCode, error.message, error.details), true));
 }
 
 /** Close the call the stop signal abandoned, so the history stays pairable.
@@ -1199,7 +1198,7 @@ function callBase(chain: ToolChain, entry: ToolCallEntry, prepared: unknown, sou
 function refuse(chain: ToolChain, draft: Draft, entry: ToolCallEntry, code: string, message: string, prepared: unknown = null, details?: unknown): void {
   const error = callError(code, message, details);
   const record = { ...callBase(chain, entry, prepared), status: 'not-executed', error } as CallRecord;
-  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(code, message, error.details), true));
+  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(code, error.message, error.details), true));
 }
 
 /** Append one terminal call record and its paired receipt to the batch. */
@@ -1219,11 +1218,20 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** A non-empty JSON object, or nothing when this failure has no diagnostic. */
+/** A non-empty JSON object, or nothing when this failure has no diagnostic.
+
+    `clone` would spell a non-finite number as `null` and would keep an unpaired
+    surrogate. The terminal batch would then either store the stand-in or be
+    rejected by the journal, leaving a call that already committed `running`
+    without a receipt. This snapshot uses the journal replacer, so a value that
+    becomes illegal only inside `toJSON` is dropped before the receipt is staged.
+    A legal value keeps `clone`'s spelling, including dropped `undefined`. */
 function savedDetails(details: unknown): Record<string, unknown> | undefined {
   if (!isJsonObject(details) || Object.keys(details).length === 0) return undefined;
   try {
-    return clone(details);
+    const spelled = JSON.stringify(details, persistableReplacer);
+    if (spelled === undefined) return undefined;
+    return JSON.parse(spelled) as Record<string, unknown>;
   } catch {
     return undefined;
   }
@@ -1235,16 +1243,27 @@ function detailsOf(error: unknown): unknown {
   return undefined;
 }
 
-/** The persisted error. An empty object is not stored as a diagnostic. */
-function callError(code: string, message: string, details: unknown): { code: string; message: string; details?: Record<string, unknown> } {
+/** The persisted error. An empty object is not stored as a diagnostic.
+
+    A message the journal cannot store is omitted, and its details go with it:
+    the record keeps the code the caller already chose. Illegal details are
+    omitted on their own, without a `null` stand-in, while a persistable message
+    stays. Dropping the diagnostic does not change which failure closed the call. */
+function callError(code: string, message: string, details: unknown): { code: string; message?: string; details?: Record<string, unknown> } {
+  if (!canPersist(message)) return { code };
   const saved = savedDetails(details);
   return saved === undefined ? { code, message } : { code, message, details: saved };
 }
 
-/** Model text: JSON when the call has details, otherwise the original sentence. */
-function receiptText(code: string, message: string, details: Record<string, unknown> | undefined): string {
-  if (details === undefined) return errorContent(code, message);
-  return boundedText(JSON.stringify({ error: { code, message, details } }));
+/** Model text: JSON when the call has details, otherwise the original sentence.
+
+    `message` is the sentence `callError` kept. When that sentence was dropped,
+    the receipt repeats the code, so the model still sees which failure closed
+    the call and neither field can carry a value the journal would reject. */
+function receiptText(code: string, message: string | undefined, details: Record<string, unknown> | undefined): string {
+  const sentence = message ?? code;
+  if (details === undefined) return errorContent(code, sentence);
+  return boundedText(JSON.stringify({ error: { code, message: sentence, details } }));
 }
 
 /** The carrier conversation id, when the record actually has one. */

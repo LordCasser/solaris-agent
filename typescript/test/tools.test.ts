@@ -826,6 +826,103 @@ test('NaN and a boxed NaN from toModel stay invalid projections', async t => {
   }
 });
 
+/** A failed call must not stay `running` under an already failed turn. */
+function assertSettledCall(seen: { record: Record<string, unknown>; turn: Record<string, unknown> }): void {
+  assert.equal(seen.record.status === 'running' && seen.turn.status === 'failed', false);
+  assert.notEqual(seen.record.status, 'running');
+  assert.notEqual(seen.turn.code, 'invalid-json');
+}
+
+test('a thrown lone surrogate from toModel closes the call instead of invalid-json', async t => {
+  const seen = await projected(t, () => { throw new Error('\uD800'); });
+  assert.deepEqual(seen.outcome, { status: 'completed', output: 'continued' });
+  assertSettledCall(seen);
+  assert.equal(seen.record.status, 'failed');
+  assert.deepEqual(seen.record.evidence, { value: { ok: true } });
+  assert.deepEqual(seen.record.error, { code: 'invalid-projection' });
+  assert.equal(seen.turn.status, 'completed');
+  assert.equal(seen.turn.code, undefined);
+  assert.equal(seen.text.includes('\\uD800'), false);
+  assert.equal(seen.text.includes('\uD800'), false);
+  assert.equal(seen.receipt?.isError, true);
+  assert.equal(seen.receipt?.content, 'invalid-projection: invalid-projection');
+  assert.equal(seen.receipt?.callRef, seen.record.callRef);
+});
+
+test('a ServiceError whose details hold a lone surrogate keeps the code and drops the details', async t => {
+  const seen = await projected(t, () => { throw new ServiceError('upstream-invalid', 400, { text: '\uD800' }); });
+  assert.deepEqual(seen.outcome, { status: 'completed', output: 'continued' });
+  assertSettledCall(seen);
+  assert.equal(seen.record.status, 'failed');
+  assert.deepEqual(seen.record.error, { code: 'upstream-invalid', message: 'upstream-invalid' });
+  assert.equal(seen.turn.status, 'completed');
+  assert.equal(seen.turn.code, undefined);
+  assert.equal(seen.text.includes('\\uD800'), false);
+  assert.equal(seen.text.includes('\uD800'), false);
+  assert.equal(seen.receipt?.content, 'upstream-invalid: upstream-invalid');
+});
+
+test('non-finite and bigint failure details close the call without a null stand-in', async t => {
+  const details = [
+    { n: Number.NaN },
+    { n: new Number(Number.NaN) },
+    { n: 1n },
+  ];
+  for (const body of details) {
+    const seen = await projected(t, () => { throw new ServiceError('upstream-invalid', 400, body as Record<string, unknown>); });
+    assert.deepEqual(seen.outcome, { status: 'completed', output: 'continued' });
+    assertSettledCall(seen);
+    assert.equal(seen.record.status, 'failed');
+    assert.deepEqual(seen.record.error, { code: 'upstream-invalid', message: 'upstream-invalid' });
+    assert.equal(seen.text.includes('"n":null'), false);
+    assert.equal(seen.text.includes('NaN'), false);
+    assert.equal(seen.turn.status, 'completed');
+    assert.equal(seen.turn.code, undefined);
+  }
+});
+
+test('a thrown ServiceError with persistable diagnostics keeps the receipt bytes', async t => {
+  const seen = await projected(t, () => { throw new ServiceError('upstream-invalid', 400, { constraint: 'projection', note: 'kept' }); });
+  const error = { code: 'upstream-invalid', message: 'upstream-invalid', details: { constraint: 'projection', note: 'kept' } };
+  assert.deepEqual(seen.outcome, { status: 'completed', output: 'continued' });
+  assert.equal(seen.record.status, 'failed');
+  assert.deepEqual(seen.record.error, error);
+  assert.equal(seen.receipt?.content, JSON.stringify({ error }));
+  assert.equal(seen.turn.status, 'completed');
+  const plain = await projected(t, () => { throw new Error('projection failed'); });
+  assert.deepEqual(plain.record.error, { code: 'invalid-projection', message: 'projection failed' });
+  assert.equal(plain.receipt?.content, 'invalid-projection: projection failed');
+  assert.equal(plain.turn.status, 'completed');
+});
+
+test('a thrown lone surrogate from execute closes the call the same way', async t => {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: 'echo', arguments: '{"query":"a"}' })] },
+    { text: 'continued' },
+  ]);
+  const tool = defineTool({
+    name: 'echo',
+    description: 'Echo the query back.',
+    parameters: ECHO_SCHEMA,
+    execute: () => { throw new Error('\uD800'); },
+  });
+  const { dataDir, session } = start(t, protocol, { tools: [tool] });
+  const outcome = await (await session.submit('r1', 'hello')).wait();
+  const text = readFileSync(join(dataDir, 'chat', `${session.sessionId}.jsonl`), 'utf8');
+  const lines = text.trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
+  const record = [...latest(lines, 'call:').values()][0];
+  assert.ok(record !== undefined);
+  const turn = turnOf(lines, 'r1');
+  assert.deepEqual(outcome, { status: 'completed', output: 'continued' });
+  assertSettledCall({ record, turn });
+  assert.equal(record.status, 'failed');
+  assert.deepEqual(record.error, { code: 'tool-error' });
+  assert.equal(turn.status, 'completed');
+  assert.equal(turn.code, undefined);
+  assert.equal(text.includes('\\uD800'), false);
+  assert.equal(text.includes('\uD800'), false);
+});
+
 test('emoji, a surrogate pair and BMP extremes from toModel still succeed', async t => {
   const text = '😀\uD800\uDC00\u0000\uFFFF';
   const seen = await projected(t, () => text);
