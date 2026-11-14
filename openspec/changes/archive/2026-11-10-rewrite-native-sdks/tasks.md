@@ -948,3 +948,12 @@ new Proxy({0:'a',1:'b'}, { ownKeys: () => ['1','0'] })
 ### `f0bb536`：`workflow-invocation` 的竞态
 
 `stop === 'deadline'` 那一档原 `timeoutMs: 150`，而测试用 `until(() => signals.length === 2)` 等两个调查启动——**负载下期限先到，两个流永远起不来**，看门狗再长也无用（修 watchdog 解决不了竞态）。改为 `1_500`：期限仍在两个流启动**之后**触发，断言的是终态 `failed`/`deadline`，不是「在 150ms 触发」。隔离跑 3/3 通过。
+
+### 四套门禁（`f0bb536`，最终）
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1644 passed / 1803 subtests / 0 failed** |
+| TypeScript | **2602 passed / 0 failed**（较 `ff00784` +2，即双转换的回归用例） |
+| Rust 默认 | **122 目标 / 1438 passed / 0 failed** |
+| Rust `--features mcp` | **122 目标 / 1450 passed / 0 failed** |
