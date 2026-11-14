@@ -57,6 +57,17 @@
     an internal assertion — is the same refusal: the call closes
     `not-executed` and `execute` is not entered. The measurement itself does
     not read the host clock.
+    Building the close is not allowed to drop the draft either. The receipt
+    stamp reads the host clock, but a throw there is replaced with
+    {@link PREVIEW_STAMP} and the same diagnosis is still staged: the clock
+    changes timestamp precision only, and it does not become the turn's
+    `internal-error`. Deadline checks keep reading `deadlineAt` through their
+    own `now()`; they do not read the receipt stamp. Details whose keys or
+    getter cannot be read are omitted, and the code and message stay. Any
+    other throw while a failure record or its receipt is built stages that
+    call with its code alone, then with `internal-error`, and still submits.
+    The only close that may still fail the turn is a journal write the ladder
+    below cannot store.
     The owner builds that line with the same closure constructors the recovery
     close uses — the call terminals and receipts, a working child's subtree,
     a workflow checkpoint revision, the turn or input terminal, and the
@@ -81,6 +92,7 @@ import { canPersist, clone, isJsonObject, persistableReplacer } from '../../util
 import { callLater, expired, millisecondsUntil, now } from '../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
 import { CONVERSATION_KEY, messageChange } from '../conversation/conversation.js';
+import { PREVIEW_STAMP } from '../conversation/delegation/receipts.js';
 import { COORDINATION_TOOLS } from '../conversation/delegation/specs.js';
 import { terminalTurn, turnChange, type TurnOutcome, type TurnRecord } from '../conversation/turn.js';
 import { ARGUMENTS_INLINE_BYTES, ArgumentError, oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
@@ -217,8 +229,6 @@ const UNPAIRABLE = 'the dispatch record cannot be paired';
 const RECOVERY_CODE = 'result-unknown';
 const RECOVERY_REASON = 'the interrupted turn never confirmed this call';
 
-/** `Date.toISOString()` width. The recovery close uses one stamp of this length. */
-const STAMP = '9999-12-31T23:59:59.999Z';
 const BOUND_NODE = 'ffffffff-ffff-ffff-ffff-ffffffffffff';
 const BOUND_POINT = '00000000-0000-0000-0000-000000000000';
 
@@ -901,12 +911,12 @@ function recoveryTurn(chain: ToolChain): Change | undefined {
   const value = chain.records.get(`turn:${chain.turnId}`);
   if (!isJsonObject(value) || value.status !== 'running') return undefined;
   if (typeof value.turnId !== 'string' || typeof value.requestId !== 'string' || typeof value.startedAt !== 'string') return undefined;
-  return turnChange(terminalTurn(value as TurnRecord, { status: 'failed', code: RECOVERY_CODE }, STAMP));
+  return turnChange(terminalTurn(value as TurnRecord, { status: 'failed', code: RECOVERY_CODE }, PREVIEW_STAMP));
 }
 
 /** One minimum tool receipt: the fixed recovery sentence, no projection and no details. */
 function recoveryReceipt(chain: ToolChain, index: number, callRef: string, name: string): Change {
-  const message = toolReceiptMessage(index, callRef, name, errorContent(RECOVERY_CODE, RECOVERY_REASON), true, STAMP, chain.requestId, chain.turnId);
+  const message = toolReceiptMessage(index, callRef, name, errorContent(RECOVERY_CODE, RECOVERY_REASON), true, PREVIEW_STAMP, chain.requestId, chain.turnId);
   return messageChange(message, chain.conversationId);
 }
 
@@ -1509,12 +1519,18 @@ function failArguments(chain: ToolChain, draft: Draft, entry: ToolCallEntry, fai
   failCall(chain, draft, entry, callBase(chain, entry, null), 'invalid-arguments', failure);
 }
 
-/** Append one failed call, keeping any evidence already stored. */
+/** Append one failed call, keeping any evidence already stored.
+
+    Building the record is not allowed to discard the draft. The full
+    diagnosis is staged first; a throw keeps the code that was already read
+    and drops the message and details; a second throw stores
+    {@link SAFE_CODE}. The journal ladder still runs when this payload is
+    committed. */
 function failCall(chain: ToolChain, draft: Draft, entry: ToolCallEntry, base: Record<string, unknown>, code: string, failure: unknown): void {
-  const finalCode = failure instanceof ServiceError ? failure.code : code;
-  const error = callError(finalCode, messageOf(failure), detailsOf(failure));
-  const record = { ...base, status: 'failed', error } as CallRecord;
-  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(error.code, error.message, error.details), true));
+  stageDiagnosed(chain, draft, entry, base, 'failed', code, () => {
+    const finalCode = failure instanceof ServiceError ? failure.code : code;
+    return callError(finalCode, messageOf(failure), detailsOf(failure));
+  });
 }
 
 /** Close the call the stop signal abandoned, so the history stays pairable.
@@ -1669,9 +1685,61 @@ function callBase(chain: ToolChain, entry: ToolCallEntry, prepared: unknown, sou
     call was attempted (an unknown tool, invalid-batch, oversized raw) has
     none. Argument interpretation uses `failArguments`, not this path. */
 function refuse(chain: ToolChain, draft: Draft, entry: ToolCallEntry, code: string, message: string, prepared: unknown = null, details?: unknown): void {
-  const error = callError(code, message, details);
-  const record = { ...callBase(chain, entry, prepared), status: 'not-executed', error } as CallRecord;
-  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(error.code, error.message, error.details), true));
+  let identity: Record<string, unknown>;
+  try {
+    identity = callBase(chain, entry, prepared);
+  } catch {
+    // The snapshot is part of the evidence, not of the call's identity. A
+    // throw while copying it must not drop the refusal or a sibling already
+    // staged in this draft.
+    identity = {
+      callRef: entry.callRef,
+      name: entry.name,
+      rawArguments: entry.arguments,
+      prepared: null,
+      turnId: chain.turnId,
+      requestId: chain.requestId,
+    };
+  }
+  stageDiagnosed(chain, draft, entry, identity, 'not-executed', code, () => callError(code, message, details));
+}
+
+/** Stage one failure with its diagnosis, then without it, then with the safe code.
+
+    The first attempt keeps the code, message and details `diagnose` built.
+    A throw after that code was read retries with `{code}` only. A throw that
+    prevents even that read uses `fallback`. Neither attempt commits; a journal
+    rejection of the staged line stays on {@link commitClosing}. */
+function stageDiagnosed(
+  chain: ToolChain,
+  draft: Draft,
+  entry: ToolCallEntry,
+  identity: Record<string, unknown>,
+  status: 'failed' | 'not-executed',
+  fallback: string,
+  diagnose: () => { code: string; message?: string; details?: Record<string, unknown> },
+): void {
+  let kept = fallback;
+  try {
+    const error = diagnose();
+    kept = error.code;
+    const record = { ...identity, status, error } as CallRecord;
+    draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(error.code, error.message, error.details), true));
+  } catch {
+    stageCodeOnly(chain, draft, entry, identity, status, kept);
+  }
+}
+
+/** Stage `{code}` only, then {@link SAFE_CODE} if that record cannot be built. */
+function stageCodeOnly(chain: ToolChain, draft: Draft, entry: ToolCallEntry, identity: Record<string, unknown>, status: 'failed' | 'not-executed', code: string): void {
+  const kept = persistedCode(code);
+  try {
+    const record = { ...identity, status, error: { code: kept } } as CallRecord;
+    draft.changes.push(callChange(record), receiptChange(chain, draft, entry, errorContent(kept, kept), true));
+  } catch {
+    const record = { ...identity, status, error: { code: SAFE_CODE } } as CallRecord;
+    draft.changes.push(callChange(record), receiptChange(chain, draft, entry, errorContent(SAFE_CODE, SAFE_CODE), true));
+  }
 }
 
 /** Append one terminal call record and its paired receipt to the batch. */
@@ -1679,9 +1747,23 @@ function appendTerminal(chain: ToolChain, draft: Draft, entry: ToolCallEntry, re
   draft.changes.push(callChange(record as CallRecord), receiptChange(chain, draft, entry, content, isError));
 }
 
+/** The receipt's timestamp. A throwing host clock does not fail the close.
+
+    Deadline judgments read `deadlineAt` through their own `now()`. This stamp
+    is not one of them, so a failure here only loses precision: the receipt
+    keeps {@link PREVIEW_STAMP}, the same width as a real timestamp, and the
+    call still pairs. */
+function receiptStamp(): string {
+  try {
+    return now();
+  } catch {
+    return PREVIEW_STAMP;
+  }
+}
+
 /** Build one receipt message change and advance the physical index. */
 function receiptChange(chain: ToolChain, draft: Draft, entry: ToolCallEntry, content: string, isError: boolean): Change {
-  const message = toolReceiptMessage(draft.index, entry.callRef, entry.name, content, isError, now(), chain.requestId, chain.turnId);
+  const message = toolReceiptMessage(draft.index, entry.callRef, entry.name, content, isError, receiptStamp(), chain.requestId, chain.turnId);
   draft.index += 1;
   return messageChange(message, chain.conversationId);
 }
@@ -1708,10 +1790,12 @@ function messageOf(error: unknown): string {
     rejected by the journal, leaving a call that already committed `running`
     without a receipt. This snapshot uses the journal replacer, so a value that
     becomes illegal only inside `toJSON` is dropped before the receipt is staged.
-    A legal value keeps `clone`'s spelling, including dropped `undefined`. */
+    A legal value keeps `clone`'s spelling, including dropped `undefined`.
+    Enumerating the keys is part of that attempt: `ownKeys` throwing means the
+    diagnostic cannot be stored, so it is omitted and the code and message stay. */
 function savedDetails(details: unknown): Record<string, unknown> | undefined {
-  if (!isJsonObject(details) || Object.keys(details).length === 0) return undefined;
   try {
+    if (!isJsonObject(details) || Object.keys(details).length === 0) return undefined;
     const spelled = JSON.stringify(details, persistableReplacer);
     if (spelled === undefined) return undefined;
     return JSON.parse(spelled) as Record<string, unknown>;
@@ -1720,9 +1804,16 @@ function savedDetails(details: unknown): Record<string, unknown> | undefined {
   }
 }
 
-/** Details a caught failure already made public, if any. */
+/** Details a caught failure already made public, if any.
+
+    A throwing getter is the same as details that cannot be stored: the code
+    and message of this failure stay, and the diagnostic is omitted. */
 function detailsOf(error: unknown): unknown {
-  if (error instanceof ServiceError || error instanceof ArgumentError) return error.details;
+  try {
+    if (error instanceof ServiceError || error instanceof ArgumentError) return error.details;
+  } catch {
+    return undefined;
+  }
   return undefined;
 }
 
