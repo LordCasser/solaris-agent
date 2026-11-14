@@ -904,3 +904,19 @@ new Proxy({0:'a',1:'b'}, { ownKeys: () => ['1','0'] })
 - 内部 `ToolChain` 端口上 `turnId` getter 抛错 → 已进入执行的调用停在 `running`、零回执；**公开宿主 API 能否安装该访问器未证明**。
 - Rust 的 `internal-error` 与 Python 的 `invalid-credential`/`invalid-output` 分别对应**宿主 panic** 与**宿主领域错误**，不是同一输入的不同结论。
 - baseUrl 零宽字符只有 Rust 拒；跨语言差异登记待合同裁决。
+
+### 2026-11-14 sol 终审（`7eafbf5`）：1 项阻断（「检查一次、转换两次」）
+
+**通过的**：39 组「`NaN`/`±Infinity`/未配对代理项/`bigint` 藏在对象/数组/深层/装箱/`toJSON` 返回值」**全部拒绝、journal 0 字节**；非对象 `delta` 三语同解（字符串/数字/布尔/数组 → `invalid-stream`；`null`/缺省 → 正常完成，且 TS 对照旧版有判别力）；`ff00784` 的 500ms **未削弱断言**——运行时观测到约 4.6ms 消费 usage、约 505ms 写 `deadline` 终态且保留同一 usage，且**给 Journal 写入注入「删掉 usage」的负控后该测试以 `KeyError: 'usage'` 失败**。
+
+**阻断根因**：`judge` 先执行一次 `Number(value)`/`String(value)` 检查，`persistableReplacer` 随后**返回原对象**，引擎**再转换一次**——第二次的结果未经检查。
+
+| 钩子第一次 → 第二次 | 原生 | 当前落盘 |
+| --- | --- | --- |
+| `1 → NaN` / `1 → ±Infinity` | `1` | `null` |
+| `'ok' → '\ud800'` | `'ok'` | `'\ud800'` |
+| `1 → 2` / `'one' → 'two'` | `1` / `'one'` | `2` / `'two'` |
+
+同样输入经 `serialize`、`jsonCopy`、`prepare` 也得到 `{"n":null}` 或含未配对代理项的结果且不抛错。**新旧差分可区分**：`a0c854a^` 的实现对六组全部拒绝、零写入。
+
+**修法（不恢复已删除的机制）**：replacer 遇到装箱 `Number`/`String` 时**只转换一次**，用这次结果判定，通过后**返回那个原始值**——引擎写的就是已检查的值，不会再调第二次钩子。
