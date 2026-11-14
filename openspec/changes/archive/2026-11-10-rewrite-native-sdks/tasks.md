@@ -1007,3 +1007,30 @@ new Proxy({0:'a',1:'b'}, { ownKeys: () => ['1','0'] })
 **真实 journal 双路独立复核（关闭「仅合成夹具」）**：sol 实跑旧版冷开+首屏 **178,019.6ms**（与自报 151,587.7ms 同量级），新版 **196.3–218.0ms**，**新旧整页 JSON SHA-256 完全相同**，provider 0 次调用，fixtures 确被 gitignore。旧版热读/追加 sol 未跑（写「无法确认」，但 grok 已独立复现新版热读 1.46–2.12ms）。
 
 **处置**：① 把评审的竞态测试移植入库为第三守卫判别用例（在办）；② 纠正本文件中「公开路径不可达」的错误记录——上节 M1/M2 表内第三条的「公开路径不可达」结论**不成立**，取消路径论证仅适用于取消；③ 完成后本阶段才可宣称关闭。
+
+### 2026-11-15 阻断收口：第三守卫的竞态判别用例（`eb96054`）
+
+`late_candidate_after_stale_recover_does_not_rewrite_the_investigation` 追加进 `closed_record_guards.rs`（移植 sol 的复现，命名与注释按仓库风格改写；文件头与 README 写明「停止批那条仍不判别闭包条件，这一条才判别」）。
+
+**变异证据**：删 `investigation.rs` 的 `if !active || state.turns.get(turn) != Some(&previous)` → 红：
+
+```
+迟到候选不得覆盖恢复失败: ["active", "failed", "active", "failed", "completed"]
+```
+
+还原 → 4 项全绿（含既有三条）。两套全量 **1442 / 1454 passed**（基线 1441/1453 各 +1）。
+
+**本阶段关闭条件核对**（sol 的两条处置）：
+1. ✅ 第三守卫判别用例（本笔，变异红→绿）；
+2. ✅ 台账纠正（`c41dced`：推翻「公开不可达」，取消路径论证限定于取消）。
+
+grok 已签通过（最小阻断集空）；sol 的其余各项（A6、前两守卫、真实数据）均已签过，唯一阻断即上述两条。**本阶段就此关闭。**
+
+### 阶段五门禁汇总
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1646 passed / 1803 subtests / 0 failed**（`76a4938`） |
+| TypeScript | **2604 passed / 0 failed**（`76a4938`） |
+| Rust 默认 | **122 目标 / 1442 passed / 0 failed**（`eb96054`） |
+| Rust `--features mcp` | **122 目标 / 1454 passed / 0 failed**（`eb96054`） |
