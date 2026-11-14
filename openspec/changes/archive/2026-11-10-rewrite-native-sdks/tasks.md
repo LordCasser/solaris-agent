@@ -841,3 +841,21 @@ new Proxy({0:'a',1:'b'}, { ownKeys: () => ['1','0'] })
 其余一律按**原生** `JSON.stringify`：`Date` 转 ISO、`Map`/`Set` 为 `{}`、`-0` 写 `0`、键序与稀疏语义由引擎决定。replacer 通过后**返回原始值**（不重建对象），这样 Proxy `ownKeys` 顺序与 `length` 语义自动回到原生行为，B1/B2 两个怪例随之消失。
 
 **保留不动**：`clone`、`isJsonObject`、`onlyKeys`、`canonicalJson`、`sameJson`。
+
+### 2026-11-14 判据收回本质规则（`a0c854a`）
+
+`json.ts`：**386 → 181 行**。删除 `boxedValue`、`ownPrimitiveHook`、`callableToJSON`、`toPrimitive`、`engineText`、`unboxedText`、`boxRefusal`、`refusal`、`container`、`trap`、`readProperty`、`applyToJSON`、`arrayLength`、`MAX_ENUMERABLE_ARRAY_LENGTH`、`convert`、`embed`，以及加载时捕获的 `Reflect.apply`/`valueOf`。
+
+留下的共用判定 `judge` 只做三件事：非有限数（含装箱 `Number` 经 `ToNumber` 后的结果）抛、未配对代理项（字符串值、装箱 `String` 经 `ToString` 后的结果、对象**自己的可枚举键**）抛、`bigint` 抛；其余**返回原值**（不复制、不重建、不自己跑 `toJSON`）。
+
+**关键简化**：不再检测「钩子是否存在」，而是**拆箱后看结果**——钩子返回有限数就接受（原生也会接受），返回 `NaN`/孤立代理项就拒绝。这既正确又免掉整套对抗性建模。
+
+**修掉的问题**：
+- **误拒消除**（3 类）：装箱 `Number(5)` 自带 `valueOf` 现接受（与原生逐字节相同）；`{toJSON:()=>({a:1}), hidden:NaN}` 现在 `canPersist` 为 true 且落盘 `{"a":1}`（`toJSON` 只跑一次）。
+- **B1 消失**：replacer 返回原值后，Proxy `ownKeys` 顺序与原生一致。
+- **B2 消失**：`length` 不可表示时由引擎抛 `RangeError`，journal 收成 `invalid-json`，**不再写出 `[]`**；`save` 上以前会漏成 `internal-error`，现也收成 `invalid-json`。
+- **原生等价性**：31 组合法输入 `JSON.stringify(v, persistableReplacer)` 与 `JSON.stringify(v)` **逐字节相同，差异清单为空**。
+
+**改动过的既有断言（2 处，均不放宽三条规则）**：`length` 为 `+∞` 时期望引擎 `RangeError` 而非自造 `TypeError`（journal 仍 `invalid-json`、零写入）；自带 `valueOf`/`toString` 但返回合法值的装箱值改为接受——旧断言拒的是「钩子存在」，那会丢掉原生本可原样持久化的值。
+
+**四套门禁（`a0c854a`）**：Python **1644 / 1803 子例**、TypeScript **2596**、Rust **1433**、`--features mcp` **1445**，全 0 failed。
