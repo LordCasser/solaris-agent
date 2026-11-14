@@ -53,6 +53,10 @@
     rewritten into `storage-failed`, and it is not a reason
     to commit `running` in the first place: the dispatch mark is written only
     when the journal line `recover()` would append after that mark still fits.
+    A measurement that throws — the host clock, a constructor, serialization,
+    an internal assertion — is the same refusal: the call closes
+    `not-executed` and `execute` is not entered. The measurement itself does
+    not read the host clock.
     The owner builds that line with the same closure constructors the recovery
     close uses — the call terminals and receipts, a working child's subtree,
     a workflow checkpoint revision, the turn or input terminal, and the
@@ -974,7 +978,10 @@ function runningBusiness(chain: ToolChain, draft: Draft, candidates: readonly Di
 /** Whether the running mark may be committed.
 
     `refuse` means the mark itself would fit but the recovery close would
-    not, so the caller pairs the call as not-executed instead.
+    not, so the caller pairs the call as not-executed instead. A thrown
+    measurement is that same refusal: the preflight is only a judgment about
+    whether dispatch is safe, and a judgment that fails is "not safe". It
+    must not escape onto a sibling already marked `running`.
     `record-too-large` is thrown when the mark's own line cannot be stored:
     that is the existing size rejection, and nothing here is marked running.
     The recovery size is the line `recover()` would append after this mark,
@@ -982,8 +989,13 @@ function runningBusiness(chain: ToolChain, draft: Draft, candidates: readonly Di
     falls back to the call, receipt and timeline estimate. */
 function runningBudget(chain: ToolChain, draft: Draft, candidates: readonly DispatchCandidate[], siblings?: readonly ToolCallEntry[]): 'commit' | 'refuse' {
   const pending = runningBusiness(chain, draft, candidates, siblings);
-  const recovery = chain.recoveryBytes?.(pending)
-    ?? lineBytes(chain.records, recoveryBusiness(chain, draft, candidates, siblings), true) + PAIRING_SLACK;
+  let recovery: number;
+  try {
+    recovery = chain.recoveryBytes?.(pending)
+      ?? lineBytes(chain.records, recoveryBusiness(chain, draft, candidates, siblings), true) + PAIRING_SLACK;
+  } catch {
+    return 'refuse';
+  }
   if (recovery <= MAX_RECORD_BYTES) return 'commit';
   const running = lineBytes(chain.records, pending, false);
   if (running > MAX_RECORD_BYTES) throw new ServiceError('record-too-large', 413);

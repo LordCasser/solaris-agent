@@ -1464,7 +1464,7 @@ export class Session implements SessionHandle {
       A stop record written before decisions named their input has no
       `requestId`; it then addresses every unfinished input of the session,
       the only recoverable reading of that older shape. */
-  private stoppedTerminal(record: InputRecord): TerminalInput | null {
+  private stoppedTerminal(record: InputRecord, at?: string): TerminalInput | null {
     const stop = this.stop;
     if (stop === null || record.status === 'cancelled') return null;
     if (!this.stopAddresses(record.requestId)) return null;
@@ -1473,7 +1473,7 @@ export class Session implements SessionHandle {
       content: record.content,
       status: 'cancelled',
       acceptedAt: record.acceptedAt,
-      cancelledAt: stop.requestedAt || now(),
+      cancelledAt: stop.requestedAt || at || now(),
       ...(record.deadlineAt === undefined ? {} : { deadlineAt: record.deadlineAt }),
     };
     // A stop closes the input, not the selection it had already fixed.
@@ -2262,7 +2262,9 @@ export class Session implements SessionHandle {
       The running mark is applied to a copy, then the same closure constructors
       `recover()` uses stage the close against that copy. Nothing is written
       and no carrier, checkpoint or revision is changed. A line that cannot be
-      spelled does not fit. */
+      spelled does not fit. The measurement does not read the host clock. A
+      stored workflow or loop deadline would choose between two closes; both
+      are measured and the larger line wins. */
   previewRecoveryBytes(pending: readonly Change[]): number {
     const kind = this.channel.kind;
     if (kind !== 'interactive' && kind !== 'workflow' && kind !== 'loop') return 0;
@@ -2270,34 +2272,47 @@ export class Session implements SessionHandle {
     const running = this.decorateCommitted(this.journal.records, runningSeq, pending);
     const after = new Map(this.journal.records);
     for (const change of running) after.set(change.id, change.value);
-    const business = kind === 'interactive'
-      ? this.interactiveState().previewRecovery(after, pending)
-      : this.workflowRecoveryChanges(after, pending);
-    if (business.length === 0) return 0;
+    const shapes = kind === 'interactive'
+      ? [this.interactiveState().previewRecovery(after, pending)]
+      : this.workflowRecoveryShapes(after, pending);
     const seq = runningSeq + 1;
     const point: PointKind | undefined = kind === 'interactive' ? 'interactive-turn' : undefined;
-    return journalLineBytes(seq, this.decorateCommitted(after, seq, business, point));
+    let largest = 0;
+    for (const business of shapes) {
+      if (business.length === 0) continue;
+      const bytes = journalLineBytes(seq, this.decorateCommitted(after, seq, business, point));
+      if (bytes > largest) largest = bytes;
+    }
+    return largest;
   }
 
-  /** The workflow or loop close `recover()` would commit, including an expired input's terminal. */
-  private workflowRecoveryChanges(records: ReadonlyMap<string, unknown>, pending: readonly Change[]): Change[] {
+  /** The workflow or loop closes `recover()` might commit, without reading the clock.
+
+      A saved stop is one close. With no deadline the live `result-unknown`
+      close is the only one. A stored deadline is not compared with `now()`:
+      the live close omits the input terminal and the schedule, while the
+      expired close adds both and stamps `deadline`. Neither shape contains
+      the other, so the caller keeps the larger byte count. */
+  private workflowRecoveryShapes(records: ReadonlyMap<string, unknown>, pending: readonly Change[]): Change[][] {
     const workflow = this.workflow;
-    if (workflow === null || workflow.requestId === '') return [];
+    if (workflow === null || workflow.requestId === '') return [[]];
     const record = this.inputs.get(workflow.requestId);
     const preview = { records, pending };
-    if (record === undefined) return workflow.closureChanges('result-unknown', true, preview);
-    const saved = this.stoppedTerminal(record);
-    if (saved !== null) return this.finishPreview(saved, preview);
-    if (expired(this.deadlineOf(record.requestId))) {
-      const failed: TerminalInput = { ...record, status: 'failed', code: 'deadline', failedAt: PREVIEW_STAMP };
-      return this.finishPreview(failed, preview);
-    }
-    return workflow.closureChanges('result-unknown', true, preview);
+    if (record === undefined) return [workflow.closureChanges('result-unknown', true, preview)];
+    const saved = this.stoppedTerminal(record, PREVIEW_STAMP);
+    if (saved !== null) return [this.finishPreview(saved, preview)];
+    const live = workflow.closureChanges('result-unknown', true, preview);
+    if (this.deadlineOf(record.requestId) === undefined) return [live];
+    const failed: TerminalInput = { ...record, status: 'failed', code: 'deadline', failedAt: PREVIEW_STAMP };
+    return [live, this.finishPreview(failed, preview)];
   }
 
-  /** The input-terminal batch `finishInput` commits for a recovery close, without writing it. */
+  /** The input-terminal batch `finishInput` commits for a recovery close, without writing it.
+
+      An empty saved `requestedAt` is stamped with {@link PREVIEW_STAMP}, the
+      same width as `now()`, so this preview does not read the host clock. */
   private finishPreview(terminal: TerminalInput, preview: { records: ReadonlyMap<string, unknown>; pending: readonly Change[] }): Change[] {
-    const stopped = this.stoppedTerminal(terminal) ?? terminal;
+    const stopped = this.stoppedTerminal(terminal, PREVIEW_STAMP) ?? terminal;
     const cause = stopped.status === 'cancelled' ? 'cancelled' : closureCode(stopped);
     const closures = this.workflow?.closureChanges(cause, true, preview) ?? [];
     const schedule = this.loop?.terminalChanges(stopped, PREVIEW_STAMP) ?? [];

@@ -1204,10 +1204,20 @@ export class InteractiveSession {
     const turn = this.runningTurn();
     if (turn === undefined) return [];
     const delegation = this.session.delegation;
-    if (delegation !== null && !expired(this.inputs.get(turn.requestId)?.deadlineAt) && suspendedCall(delegation, this.mainCaller(turn)) !== undefined) {
+    const inputDeadline = this.inputs.get(turn.requestId)?.deadlineAt;
+    // No input deadline: `expired(undefined)` is false and does not read the
+    // clock, so a suspended wait is still revived and recover writes nothing.
+    if (inputDeadline === undefined && delegation !== null && suspendedCall(delegation, this.mainCaller(turn)) !== undefined) {
       return [];
     }
-    const code = expired(this.effectiveDeadline(turn.requestId)) ? 'deadline' : 'result-unknown';
+    // A stored deadline is judged by the host clock. That callback can throw,
+    // and the answer picks the close: a live suspended wait recovers as
+    // nothing, an expired turn closes as `deadline`, and a live one closes as
+    // `result-unknown`. The full close stamped `result-unknown` is at least as
+    // large as the same close stamped `deadline` — the code is longer and the
+    // records match — and larger than the empty revival. Counting it does not
+    // read `now()`.
+    const code = 'result-unknown';
     const history = overlayMessages(this.history, undefined, pending);
     const view: ClosureView = {
       records,
