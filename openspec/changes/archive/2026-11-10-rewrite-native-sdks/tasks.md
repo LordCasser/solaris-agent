@@ -1034,3 +1034,23 @@ grok 已签通过（最小阻断集空）；sol 的其余各项（A6、前两守
 | TypeScript | **2604 passed / 0 failed**（`76a4938`） |
 | Rust 默认 | **122 目标 / 1442 passed / 0 failed**（`eb96054`） |
 | Rust `--features mcp` | **122 目标 / 1454 passed / 0 failed**（`eb96054`） |
+
+### 最终门禁（`12bae35`）
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1646 passed / 1803 subtests / 0 failed** |
+| TypeScript | **2604 passed / 0 failed** |
+| Rust 默认 | **123 目标 / 1442 passed / 0 failed** |
+| Rust `--features mcp` | **123 目标 / 1454 passed / 0 failed** |
+
+`12bae35`：`correction_response_workflow` 的 `WAIT` 10s→30s——该文件 10 处 `timeout(WAIT, ...)` 全是挂死看门狗（信号自旋与异步收尾），无一是延迟断言；唯一一次失败（`close_before_adoption…` 的 `Elapsed`）发生在 load 9–20 的门禁并发下，隔离复跑 6/6 通过，与 `c613e95`/`e7009e0`/`acf3371` 同类：**看门狗与产品断言分离**。
+
+## 总结：审计遗留项全部收束
+
+2026-11-10 复核的 10 项 + 后续各轮评审发现的所有可执行项均已完成并经双路独立评审关闭：
+- **已修**：L 系列、A3、A4 全链（含判据简化与双转换收口）、A5（delta）、A8a、M1/M2（含竞态判别）、A6、性能事故全链（T1–T5 及后续），真实 journal 前后对照关闭「仅合成夹具」限制。
+- **裁定非缺陷**：A7（panic 码差异系语言机制不同）、A10-3（本已正确）。
+- **登记不实现（按仓库政策与「不过度防御」裁定）**：A8b（零宽字符，等合同裁决）、N1（冷开全量读历史正文，带触发条件）、P1/P2 各项（场景驱动，出现真实场景再立项）。
+
+每一阶段均以独立 grok + gpt-6.1-sol 双路评审收尾；sol 配额中断期间的缺口在其恢复后全部补审并关闭。
