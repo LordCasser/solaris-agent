@@ -545,3 +545,16 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 **侧面记录（非阻断）**：`-0` 三语拼写不同（TS 落 `0`、Python/Rust 落 `-0.0`），是本轮之前就有的差异，既有测试断言解析后为 `0`。
 
 **处置**：按根因分三条独立任务收口——① 抽出唯一「可持久化」判据并补齐 journal 与 `serialize` 两处守卫（含装箱数与装箱字符串）；② `prepare` 物化消费该判据；③ workflow `initial`/`save`/`finish` 消费该判据。**在三条全部落地并复验前，本阶段不得宣称完成。**
+
+### 2026-11-14 评审阻断的收口进度
+
+| 阻断 | 状态 | 提交 | 对齐依据与关键证据 |
+| --- | --- | --- | --- |
+| ①`prepare` 末尾 `clone` | **已修** | `d26ea94` + `016da58` | Python 实测：未约束字段上的 `NaN` 在 `clone`（`allow_nan=False`）失败、被收成 `_reject("$","schema")` → `invalid-arguments`/400，details `{constraint:"arguments",field:"$",expected:"schema"}`。TS 同码同 details。`toJSON` 残留一并收口：`prepare` 的那一次物化改走 `persistableReplacer`，10 组输入与 `clone` **逐字节相同**，合法 `toJSON` 只调用 1 次。 |
+| ②workflow `save`/`finish` | **已修** | `b6b78be` | Python 实测：`save({n:NaN})` → `failed`/`internal-error`（`clone` 的 `ValueError` 非 `ServiceError`，`session.py:893`）；`finish({n:NaN})` 与 `readOutput` 返回 `NaN` → `failed`/`invalid-json`（`context.py:159-162` 捕获 `TypeError`/`ValueError`）。TS 分别对齐这两个码，`output` 不再是 `{n:null}`。 |
+| ②`initial` | **在办** | — | Python 在 `submit` 就拒：`invalid-input`/400，**零记录**（`session/workflow.py:33-47`）。TS 的 `parseInitial`（`session/workflow.ts:56-63`）仍用 `clone`，实测 `initial: () => ({n:NaN})` → completed、`state:{"n":null}`。 |
+| ③journal 装箱数漏检 + `serialize` 不扫 surrogate | **已修** | `214c433` | 判据收成 `util/json.ts` 的 `canPersist` / `persistableReplacer`：非有限数（含装箱 `Number`）、孤立 surrogate（含装箱 `String` 与对象键）、`bigint` 一律拒；`undefined`/函数/symbol **不拒**（JSON 会丢弃，拒绝会让今天能落盘的值开始失败）。`clone` 未改。 |
+
+四套门禁在 `b6b78be` 之后仍需复跑；`214c433` 时 TS 为 **2517 passed**，`d26ea94` **2521**，`016da58` **2529**，`b6b78be` **2529**。
+
+**另一条已裁决的分歧（A8a）**：合同 `session-configuration:40` 要求整数字段「不接受布尔、浮点或不安全整数」，而 `usage-statistics` 合同明文「JSON 的 `1`、`1.0`、`1e0` 是同一个整数」。因此 Rust 只在**声明期**收紧（新增 `config_integer`，只认 `as_u64`），`safe_integer` 的浮点回退**保留**给 usage 回包。`3ed6ee6`，两套 1433 / 1445。TypeScript 因 `JSON.parse` 无法区分整数与浮点，此项在 TS **不可强制**。
