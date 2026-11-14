@@ -45,10 +45,12 @@
     The receipt code is judged with the same persistability rule as its message,
     and a thrown value that cannot be read becomes a fixed sentence. If the
     journal still rejects that closing batch with `invalid-json` or
-    `record-too-large`, the batch is retried with only the sanitized code, then
-    with `internal-error`, then one call at a time. A `record-too-large` or
-    `invalid-json` that still rejects that bounded call stays that input
-    error. It is not rewritten into `storage-failed`, and it is not a reason
+    `record-too-large`, the batch is split one call at a time — each call with
+    its receipt — and the original code, message and details stay. Only a
+    single call the journal still rejects is retried with the sanitized code
+    alone, then with `internal-error`. A `record-too-large` or `invalid-json`
+    that still rejects that bounded call stays that input error. It is not
+    rewritten into `storage-failed`, and it is not a reason
     to commit `running` in the first place: the dispatch mark is written only
     when the journal line `recover()` would append after that mark still fits.
     The owner builds that line with the same closure constructors the recovery
@@ -550,10 +552,12 @@ function flush(chain: ToolChain, draft: Draft): void {
     Parallel batches keep {@link flush}. A dispatch batch that has not yet
     marked any call running still fails atomically: there is no orphan to
     pair. Once a call is running, a journal rejection of `invalid-json` or
-    `record-too-large` is a property of this closing payload. The same calls
-    are written again with only a sanitized code, then with `internal-error`,
-    then one call at a time. A rejection that survives that stays the journal's
-    own `invalid-json` or `record-too-large`; it is not rewritten into
+    `record-too-large` is a property of this closing payload. The calls are
+    written again one at a time, still with the original diagnostic. Only a
+    call whose own line is still rejected loses its message and details, and
+    only a call that still does not fit is rewritten to `internal-error`.
+    A rejection that survives that stays the journal's own `invalid-json` or
+    `record-too-large`; it is not rewritten into
     `storage-failed`. The running mark itself is withheld when that minimum
     close would not fit. */
 function commitDraft(chain: ToolChain, draft: Draft): void {
@@ -566,7 +570,12 @@ function commitDraft(chain: ToolChain, draft: Draft): void {
   draft.changes = [];
 }
 
-/** Write `changes`, degrading only a closing batch that would orphan a running call. */
+/** Write `changes`, degrading only a single call that still will not fit.
+
+    The whole line is tried first, so a batch that fits stays one append.
+    A rejection splits before any diagnostic is rewritten: another call in the
+    same draft may still fit with its original code, message and details.
+    Each append is still atomic. The turn terminal is not in this draft. */
 function commitClosing(chain: ToolChain, changes: readonly Change[]): void {
   try {
     chain.commit(changes);
@@ -574,20 +583,30 @@ function commitClosing(chain: ToolChain, changes: readonly Change[]): void {
   } catch (error) {
     if (!closingRejection(error) || !runningAlready(chain, changes)) throw error;
   }
+  for (const group of groupsOf(changes)) commitGroup(chain, group);
+}
+
+/** Commit one call with its receipt, or one other change, then degrade that group alone.
+
+    A payload the journal rejects as `invalid-json` or `record-too-large` keeps
+    that code. Rewriting it into `storage-failed` would claim a faulted volume
+    for an input that is simply too large. The dispatch preflight is what
+    keeps that rejection from landing on a call already marked `running`. */
+function commitGroup(chain: ToolChain, group: readonly Change[]): void {
+  if (accepted(chain, group)) return;
+  if (accepted(chain, minimizeClosing(group, false))) return;
+  chain.commit(minimizeClosing(group, true));
+}
+
+/** Whether this payload committed. A payload rejection returns false; any other error escapes. */
+function accepted(chain: ToolChain, changes: readonly Change[]): boolean {
   try {
-    chain.commit(minimizeClosing(changes, false));
-    return;
+    chain.commit(changes);
+    return true;
   } catch (error) {
     if (!closingRejection(error)) throw error;
+    return false;
   }
-  const safe = minimizeClosing(changes, true);
-  try {
-    chain.commit(safe);
-    return;
-  } catch (error) {
-    if (!closingRejection(error)) throw error;
-  }
-  commitEach(chain, safe);
 }
 
 /** Whether the journal rejected the payload itself and left the session writable. */
@@ -646,16 +665,6 @@ function minimizeClosing(changes: readonly Change[], forceSafe: boolean): Change
     if (code === undefined) return change;
     return { ...change, value: { ...change.value, content: errorContent(code, code) } };
   });
-}
-
-/** Commit one minimized call at a time.
-
-    A payload the journal rejects as `invalid-json` or `record-too-large` keeps
-    that code. Rewriting it into `storage-failed` would claim a faulted volume
-    for an input that is simply too large. The dispatch preflight is what
-    keeps that rejection from landing on a call already marked `running`. */
-function commitEach(chain: ToolChain, changes: readonly Change[]): void {
-  for (const group of groupsOf(changes)) chain.commit(group);
 }
 
 /** A failure code the journal can store. Anything else becomes {@link SAFE_CODE}. */

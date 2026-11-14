@@ -1011,6 +1011,119 @@ test('a thrown value whose toString throws, or whose message is not JSON, still 
   assertClosedHistory(poisoned);
 });
 
+/** Call-bearing journal lines, in commit order, with the physical line size. */
+function callBatches(text: string): { bytes: number; calls: { ref: string; status: unknown; error: unknown }[] }[] {
+  return text.trimEnd().split('\n').flatMap(line => {
+    const parsed = JSON.parse(line) as JournalLine;
+    const calls = parsed.changes.filter(change => change.id.startsWith('call:')).map(change => ({
+      ref: change.id,
+      status: change.value.status,
+      error: change.value.error ?? null,
+    }));
+    return calls.length === 0 ? [] : [{ bytes: Buffer.byteLength(`${line}\n`, 'utf8'), calls }];
+  });
+}
+
+/** Two serial calls whose terminals share the draft until the next commit. */
+async function runPair(t: TestContext, first: () => unknown, sibling: string, sources?: readonly string[]): Promise<{
+  calls: Record<string, unknown>[];
+  batches: { bytes: number; calls: { ref: string; status: unknown; error: unknown }[] }[];
+  text: string;
+  session: Session;
+  lines: JournalLine[];
+  turn: Record<string, unknown>;
+  dataDir: string;
+}> {
+  let dispatched = 0;
+  const tool = defineTool({
+    name: 'echo',
+    description: 'Echo the query back.',
+    parameters: ECHO_SCHEMA,
+    ...(sources === undefined ? {} : { sources }),
+    execute: () => {
+      dispatched += 1;
+      if (dispatched === 1) return first();
+      return { echoed: 'b' };
+    },
+  });
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [
+      call({ id: 'c1', name: 'echo', arguments: '{"query":"a"}' }),
+      call({ id: 'c2', name: 'echo', arguments: sibling }),
+    ] },
+    { text: 'continued' },
+  ]);
+  const { dataDir, session } = start(t, protocol, { tools: [tool] });
+  const outcome = await (await session.submit('r1', 'hello')).wait();
+  assert.deepEqual(outcome, { status: 'completed', output: 'continued' });
+  const text = readFileSync(join(dataDir, 'chat', `${session.sessionId}.jsonl`), 'utf8');
+  const lines = text.trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
+  const calls = [...latest(lines, 'call:').values()];
+  return { calls, batches: callBatches(text), text, session, lines, turn: turnOf(lines, 'r1'), dataDir };
+}
+
+test('serial closing ladder: a combined line that still fits keeps the original failure', async t => {
+  const seen = await runPair(t, () => { throw new Error('first-failed'); }, '{"query":"b"}', ['s'.repeat(522_000)]);
+  assert.deepEqual(seen.calls.map(record => record.status), ['failed', 'succeeded']);
+  assert.deepEqual(seen.calls[0]?.error, { code: 'tool-error', message: 'first-failed' });
+  assert.deepEqual(seen.calls[1]?.evidence, { value: { echoed: 'b' } });
+  const first = `call:${seen.calls[0]?.callRef as string}`;
+  const second = `call:${seen.calls[1]?.callRef as string}`;
+  const shared = seen.batches.find(batch => batch.calls.some(call => call.ref === first && call.status === 'failed'));
+  assert.ok(shared !== undefined);
+  assert.ok(shared.calls.some(call => call.ref === second && call.status === 'running'));
+  assert.ok(shared.bytes <= 1024 * 1024, `shared line ${shared.bytes}`);
+  assert.equal(seen.session.messages().messages.find(message => message.callRef === seen.calls[0]?.callRef)?.content, 'tool-error: first-failed');
+  assertClosedHistory(seen);
+});
+
+test('serial closing ladder: a combined line that does not fit is split before the code is rewritten', async t => {
+  const seen = await runPair(t, () => { throw new Error('first-failed'); }, '{"query":"b"}', ['s'.repeat(524_000)]);
+  assert.deepEqual(seen.calls.map(record => record.status), ['failed', 'succeeded']);
+  assert.deepEqual(seen.calls[0]?.error, { code: 'tool-error', message: 'first-failed' });
+  assert.deepEqual(seen.calls[1]?.evidence, { value: { echoed: 'b' } });
+  const first = `call:${seen.calls[0]?.callRef as string}`;
+  const second = `call:${seen.calls[1]?.callRef as string}`;
+  const failed = seen.batches.find(batch => batch.calls.some(call => call.ref === first && call.status === 'failed'));
+  assert.ok(failed !== undefined);
+  assert.deepEqual(failed.calls.map(call => call.ref), [first]);
+  assert.deepEqual(failed.calls[0]?.error, { code: 'tool-error', message: 'first-failed' });
+  assert.ok(failed.bytes <= 1024 * 1024, `split line ${failed.bytes}`);
+  assert.equal(seen.batches.some(batch => batch.calls.some(call => call.ref === first && call.status === 'failed') && batch.calls.some(call => call.ref === second)), false);
+  const marked = seen.batches.find(batch => batch.calls.length === 1 && batch.calls[0]?.ref === second && batch.calls[0]?.status === 'running');
+  assert.ok(marked !== undefined && seen.batches.indexOf(failed) < seen.batches.indexOf(marked));
+  assert.equal(seen.session.messages().messages.find(message => message.callRef === seen.calls[0]?.callRef)?.content, 'tool-error: first-failed');
+  assert.equal(seen.session.messages().messages.filter(message => message.role === 'tool').length, 2);
+  assertClosedHistory(seen);
+});
+
+test('serial closing ladder: only the call whose own message does not fit drops that diagnostic', async t => {
+  const huge = 'x'.repeat(1_200_000);
+  const seen = await runPair(t, () => { throw new Error(huge); }, '{}');
+  assert.deepEqual(seen.calls.map(record => record.status), ['failed', 'failed']);
+  assert.deepEqual(seen.calls[0]?.error, { code: 'tool-error' });
+  assert.deepEqual(seen.calls[1]?.error, {
+    code: 'invalid-arguments',
+    message: 'arguments.query: required',
+    details: { constraint: 'arguments', field: '$.query', expected: 'string' },
+  });
+  assert.equal(seen.text.includes(huge), false);
+  const first = `call:${seen.calls[0]?.callRef as string}`;
+  const second = `call:${seen.calls[1]?.callRef as string}`;
+  const degraded = seen.batches.find(batch => batch.calls.some(call => call.ref === first && call.status === 'failed'));
+  const kept = seen.batches.find(batch => batch.calls.some(call => call.ref === second && call.status === 'failed'));
+  assert.ok(degraded !== undefined && kept !== undefined);
+  assert.notEqual(degraded, kept);
+  assert.deepEqual(degraded.calls.map(call => call.ref), [first]);
+  assert.deepEqual(kept.calls.map(call => ({ ref: call.ref, error: call.error })), [{
+    ref: second,
+    error: seen.calls[1]?.error,
+  }]);
+  assert.equal(seen.session.messages().messages.find(message => message.callRef === seen.calls[1]?.callRef)?.content,
+    JSON.stringify({ error: seen.calls[1]?.error }));
+  assertClosedHistory(seen);
+});
+
 test('a sibling that has not been dispatched is not left running when the first close is hostile', async t => {
   const seen = await runClosing(t, () => { throw new ServiceError('\uD800'); }, { sibling: true });
   assert.deepEqual(seen.outcome, { status: 'completed', output: 'continued' });
