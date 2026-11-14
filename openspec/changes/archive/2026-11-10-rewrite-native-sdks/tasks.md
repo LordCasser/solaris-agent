@@ -859,3 +859,23 @@ new Proxy({0:'a',1:'b'}, { ownKeys: () => ['1','0'] })
 **改动过的既有断言（2 处，均不放宽三条规则）**：`length` 为 `+∞` 时期望引擎 `RangeError` 而非自造 `TypeError`（journal 仍 `invalid-json`、零写入）；自带 `valueOf`/`toString` 但返回合法值的装箱值改为接受——旧断言拒的是「钩子存在」，那会丢掉原生本可原样持久化的值。
 
 **四套门禁（`a0c854a`）**：Python **1644 / 1803 子例**、TypeScript **2596**、Rust **1433**、`--features mcp` **1445**，全 0 failed。
+
+### 2026-11-14 `A5` 修复：非对象 `delta` 三语同解
+
+| 语言 | 改动 | 结果 |
+| --- | --- | --- |
+| Python | 无（本就正确） | `delta is not None and not isinstance(delta, dict)` → `invalid-stream`（`chat_completions.py:565-567`） |
+| TypeScript | `624805e` | `protocol.ts:431` 新增 `!isRecord(choice.delta)` → `ModelError('invalid-stream')`。`delta:"x"` 从「完成成空 result」变为 `failed`/`invalid-stream`；`null` 与缺省仍是空增量。**2600 passed** |
+| Rust | `53017fa` + README | `chat_completions.rs:1110-1116` 新增 `!delta.is_null() && !delta.is_object()` → `invalid-stream`。`delta:"x"` 从 `completed`/空 output 变为 `failed`/`invalid-stream`。**1438 / 1450 passed** |
+
+判据三语同一句：**非 null 且非对象即拒绝**。为什么是功能问题而非防御：畸形帧原本被当成「没有增量」，让这一轮**成功结束**——一个坏帧产出了一个成功结果。
+
+### 按「不要过度防御」对其余审计项的裁定
+
+| 项 | 裁定 | 依据 |
+| --- | --- | --- |
+| `A7` 宿主回调失败的码 | **不是缺陷** | Rust 的 `internal-error` 对应**宿主 panic**；Python 的 `invalid-credential`/`invalid-output` 对应**宿主抛出的领域错误**。两者是不同机制，用各自的码是语言惯例差异，不是同一输入的不同结论。 |
+| `A8b` baseUrl 零宽字符 | **记录为已知分歧** | 只有 Rust 拒（U+200B–U+200E、U+FEFF）。按「不过度防御」不往 Python/TS 增加拒绝规则；若将来合同明确要求，再一次性三语对齐。 |
+| `A8a` 浮点限额 | **已修（`3ed6ee6`）** | 合同 `session-configuration:40` 明文「不接受布尔、浮点」，而 `usage-statistics` 明文「`1`/`1.0`/`1e0` 同一个整数」——只在声明期收紧。 |
+| `M1`/`M2` 变异负控 | **记录，暂不做** | 守卫存在且正确；缺的是「删掉守卫就变红」的判别性用例。属测试质量，不是功能缺陷。 |
+| `A6` 测试缺口 | **部分已由本轮覆盖** | execute 拒绝路径的三语对称终态断言与 TS journal replacer 直测已随本轮修复补齐；`read_output` 第二参与「prompts 资产缺失」仍是缺口，属测试补强。 |
