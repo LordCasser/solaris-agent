@@ -594,3 +594,21 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 | 失败回执自身带非法内容 | **在办** | — | `toModel` 抛 `Error('\uD800')` 或抛带 `{text:'\uD800'}` details 的 `ServiceError` 时，失败回执的 `message`/`details` 自身非法 → 终态批仍被 journal 拒 → call 停在 `running`。处置方向：失败回执在进终态批前自检，非法则**降级为只带 code 的安全形态**，优先保证「call 一定有终态」。 |
 
 `181b76a` 时 TS **2542 passed / 0 failed**。
+
+### 2026-11-14 三轮终审（grok，`382cb68`）：仍不能签，定位到一条结构性阻断
+
+**上轮两条已收口**（探针能区分 `cb75bc1` 与 `HEAD`）：`ctx.request` 的 material 对 `NaN`/`+Infinity`/装箱/`bigint`/孤立代理/`toJSON→NaN` 全部 `failed`/`invalid-json`、模型 0 次、无 `request:` 记录；`toModel` 返回孤立代理 → call `failed`/`invalid-tool-result`、回执配对、turn `completed`。`seq` 连续、文件以换行结尾。
+
+**唯一阻断：串行 `driveBatch` 的收口可以失败到丢失终态。**
+
+`markDispatch` 在 `execute` **之前**单独提交 `running`；失败回执在之后的 `flush` 才写。若该次 `flush` 被 journal 拒（`invalid-json` 或 `record-too-large`，**journal 并不 faulted**），轮次以该码收尾而 **call 仍是 `running`**、无回执；`recover()` 只结未收尾的 turn，返回 `false`，**不补**。并行路径有 `closeFailedParallel` 兜底，串行没有。
+
+实测触发组合（串行）：`execute`/`toModel` 抛 `ServiceError('\uD800')`（带不带 details、`replay:'safe'` 同样）→ call `running`、同批第二个 call 也 `running`；`Error` 的 `message` 为 `{toJSON(){return NaN}}` → 同上；message/details 约 **1.2MB** → `record-too-large`；抛出的值 `toString()` 再抛 → `internal-error`。卡住那次是 7 行：seq 6 同批写 assistant 声明与 `call:running`，seq 7 只把 turn 写 `failed`。
+
+**`382cb68` 为何没盖住**：它只净化 `message`/`details`，**没检查 `code`**，也没有「收口失败再写一条最小回执」的第二个动作。
+
+**同一根因的另外三处（`directMaterial`，非阻断但需定级）**：`new Map`/`new Set` 的 `canPersist` 为真、`clone` 写成 `{}`；`Date` 写成 ISO 字符串；`toJSON` 返回 `undefined`/函数时 `directMaterial` 返回 `undefined`，冻结后的 user 消息直接没有 `content`——这三种都仍在「模型被调用、input `completed`」的前提下发生，属标准 JSON 语义而非发明值，但 `{}`/缺字段确实是宿主内容丢失。
+
+**跨语核实**：**Rust 结构上安全**（`String` 必为合法 UTF-8，`serde_json::Value` 装不进孤立 surrogate 或非有限数）。**Python 有同一处洞**且更窄：`_fail` 的收口批若因宿主 `ServiceError` 的 `code`/`details` 含孤立 surrogate 或 `NaN` 被 journal 拒（`allow_nan=False`），call 同样停在 `running`、`recover()` 不补（`core/tool/batch.py:121-132`）。
+
+**处置**：TS 与 Python 各派一条（串行收口的不可失败化）；`directMaterial` 的三处标准 JSON 语义改写另行定级。
