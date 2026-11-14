@@ -178,7 +178,9 @@ function container(value: unknown): value is object {
     `String`, and keys), `bigint`, and cycles. A boxed number or string is
     refused when its own primitive hook replaces the slot, or when a real
     `JSON.stringify` of that box does not spell the slot. Does not call
-    `toJSON` and does not change `clone`. A value that becomes illegal only
+    `toJSON` and does not change `clone`. Arrays use the same truncated
+    length as the conversion, so a fractional `length` does not judge an
+    index the write will not visit. A value that becomes illegal only
     inside `toJSON` is judged by {@link persistableReplacer} during the one
     stringify that writes it. A trap that throws while reading is a refusal,
     not an exception for the caller to lose. */
@@ -191,7 +193,7 @@ export function canPersist(value: unknown): boolean {
     stack.add(item);
     try {
       if (Array.isArray(item)) {
-        const length = item.length;
+        const length = arrayLength(item);
         for (let index = 0; index < length; index += 1) {
           if (!visit(item[index])) return false;
         }
@@ -240,7 +242,12 @@ function applyToJSON(key: string, value: unknown): unknown {
   return apply(method as (this: object, property: string) => unknown, value, [key]);
 }
 
-/** The length `JSON.stringify` would walk. A throwing length is a refusal. */
+/** The length both the walk and the conversion visit.
+
+    `JSON.stringify` applies `ToLength` before reading indexes. A fractional
+    length therefore loses the indexes past the truncation, and judging the
+    raw `length` would disagree with the bytes actually written. A throwing
+    length is a refusal. */
 function arrayLength(value: object): number {
   return readProperty(() => {
     const raw = (value as { length?: unknown }).length;
@@ -257,7 +264,8 @@ function arrayLength(value: object): number {
     that throws, or a boxed number or string whose own spelling is not the
     slot, refuses this conversion. `bigint` stays a leaf so the caller that
     already maps stringify's bigint error still sees it. Nested `toJSON` runs
-    once, from this walk; the node the engine just converted does not run again. */
+    once, from this walk. The copy must not carry that callable `toJSON`:
+    the engine later walks the copy and would call an enumerable one again. */
 function convert(key: string, value: unknown, stack: Set<object>): unknown {
   const reason = refusal(key, value, 'spelled');
   if (reason !== undefined) throw new TypeError(reason);
@@ -268,6 +276,8 @@ function convert(key: string, value: unknown, stack: Set<object>): unknown {
   stack.add(value);
   try {
     if (Array.isArray(value)) {
+      // A fresh array has no `toJSON` of its own. Index reads still see holes
+      // and getters inherited from the source's prototype.
       const copy: unknown[] = [];
       const length = arrayLength(value);
       for (let index = 0; index < length; index += 1) {
@@ -280,7 +290,11 @@ function convert(key: string, value: unknown, stack: Set<object>): unknown {
     const copy = Object.create(null) as Record<string, unknown>;
     for (const childKey of keys) {
       const child = readProperty(() => (value as Record<string, unknown>)[childKey]);
-      copy[childKey] = embed(childKey, child, stack);
+      const embedded = embed(childKey, child, stack);
+      // Already applied. An enumerable function would run again when the
+      // engine spells this copy as a property of its parent.
+      if (childKey === 'toJSON' && typeof embedded === 'function') continue;
+      copy[childKey] = embedded;
     }
     return copy;
   } finally {
