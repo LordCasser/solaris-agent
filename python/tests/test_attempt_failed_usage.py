@@ -292,8 +292,10 @@ class ReplayedGenerationFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts[-1]["finalFields"], ["input", "output"])
 
     async def test_a_deadline_generation_persists_its_observed_usage(self) -> None:
+        # The model never answers, so the deadline always fires; 20ms only made
+        # the *machine* decide whether the observed usage had been recorded yet.
         session = self._start(HangingProtocol(usage_event({"input": 9, "output": 1})),
-                              limits={"timeoutMs": 20})
+                              limits={"timeoutMs": 500})
         submission = await session.submit(request_id="r1", content="hi")
 
         self.assertEqual(await submission.wait(),
