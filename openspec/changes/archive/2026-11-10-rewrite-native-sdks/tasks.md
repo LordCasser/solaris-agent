@@ -641,3 +641,22 @@ operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边�
 **③ 在办**：阶梯改为「先拆批保留原码 → 单条仍拒才 `{code}` → 再拒才换安全码」。
 
 **TS 门禁**：`0d580bb` 自报 **2561 passed / 0 failed**。此前出现过一次 `host own await ends finitely on deadline`（约 3294ms 撞 3s 看门狗）——**隔离跑该文件 33/33 连过 3 次**，确认是并发跑多份 `npm test` 时的调度饥饿，不是代码回归；已把该文件的看门狗从 3s 提到 15s（`c613e95`，注释写明「只防挂死、不是产品时延」，产品终态断言未动）。
+
+### 2026-11-14 sol 恢复后的独立复核（双评审重新成立）
+
+grok 已审到 `b6e5eb1`；sol 恢复后分两路独立复核。**sol 找到了 grok 与我方都漏掉的东西**，这正是双评审的价值。
+
+**sol 的阻断 1（判据可绕过）**：`canPersist` 用 `instanceof Number`/`instanceof String` 识别装箱值，可被绕过——
+- `vm.runInNewContext('new Number(NaN)')` → 调用 **succeeded**、evidence `{n:null}`；
+- 跨 realm `new String('\ud800')` → **succeeded**，journal 存了孤立 surrogate；
+- 本 realm `new Number(1)` 加 `Symbol.toPrimitive: () => NaN` → `execute` 与 `parse` 均 **succeeded**/`null`。
+
+**sol 的阻断 2（预检自身会抛）**：串行两 call，第二次 `recoveryBytes` 抛 `Error` → turn `failed`/`internal-error`，**两 call 都停在 `running`、零回执，热与冷 `recover()` 都不抛也不补**。成因之一：预检路径的 `expired(deadline)` 仍调用**注入时钟**（宿主时钟可抛），已用「`now` 在 stack 含 `previewRecovery` 时第二次抛」复现。
+
+**sol 的阻断 3（漏掉的语言镜像）**：TS `session/inputs.ts:563–584` 的 `inputBirths` 是无界 WeakMap——连续 21 个上界保留 **21 个数组 / 546 个标量**；Python `_BIRTH_BOUND_CAPACITY = 2`（`e6a2b39`）、Rust 同为 2 且用 `Arc` 共享（`0c0da0f`），**TS 从未镜像**。
+
+**sol 的旁证（已确认成立）**：`f2214d1` 按页上界把**投影**缓存收到 2，但 `inputBirths` 是另一张表，那次没被一起收。
+
+**一段必须记录的口径**：sol 追问是否有真实 journal 可用。**没有**——唯一已知位置是 ori5 容器 `/data/runtime-before-fix-20261113/`，从未被 `docker cp` 取回。因此**本会话所有性能/内存数字（含 `f2214d1` 的内存平台值、`b28aefb` 的批次/clone 计数、`0a480a5` 的链步、以及 sol 新测的 15.1/14.1/15.0ms 冷读）都是合成夹具**，形状与事故吻合，但**正文分布与 lineage 密度是合成的**，不得当作生产测量。
+
+**sol 的合格 fixture 复测（B=1351 / N=26 / 21,596,101B，断言 26 completed + 持久 work 130）**：冷读 15.116/14.075/14.959ms；热 median 0.696ms；`append+read`×20 median 7.672ms；冷 36867 批 / 1131 clone / 0 isolated + 53 shared Maps；热 0 批 / 0 Journal clone；GC 后 50.77MB → 54.35MB（200 次热读后）。`safePoints` **2396 组逐字节差分全等**；冻结读路径首组 **116 PASS / 0**；三语实际分发包公开 generation + prompt PASS。
