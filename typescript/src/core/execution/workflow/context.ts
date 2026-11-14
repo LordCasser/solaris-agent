@@ -14,7 +14,7 @@ import { ServiceError } from '../../../errors/serviceError.js';
 import { WORKFLOW_KEY, validKey, withInvestigation, withSaved } from '../../../records/checkpoint.js';
 import type { InvestigationEntry } from '../../../records/checkpoint.js';
 import type { Change } from '../../../storage/journal.js';
-import { clone, isJsonObject } from '../../../util/json.js';
+import { canPersist, clone, isJsonObject, persistableReplacer } from '../../../util/json.js';
 import { callLater, expired, millisecondsUntil } from '../../../util/time.js';
 import type { Timer } from '../../../util/time.js';
 import type { TurnOutcome } from '../../conversation/turn.js';
@@ -48,6 +48,47 @@ function preparedValue(port: WorkflowPort, call: CallRecord): unknown {
     return evidenceValue(artifactsDirOf(port.journalPath), { artifactRef: value.preparedRef, bytes: value.bytes as number });
   }
   return value;
+}
+
+/** Whether stringify will replace this value by its own `toJSON` before walking it. */
+function hasToJSON(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && typeof (value as { toJSON?: unknown }).toJSON === 'function';
+}
+
+/** One stringify of a host value. `undefined` matches `clone` and fails at parse. */
+function spell(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value, persistableReplacer) as string) as unknown;
+}
+
+/** Map one materialization failure onto the code Python records for that entry.
+
+    `finish` catches every `TypeError` and `ValueError` from `clone` as
+    `invalid-json` (`context.py`). A phase `save` lets that failure propagate,
+    and the driver records `internal-error`, except an unpaired surrogate:
+    Python's clone keeps the string and the journal then rejects it as
+    `invalid-json`. */
+function hostRefusal(finish: boolean, error: unknown): unknown {
+  if (!(error instanceof TypeError)) return error;
+  if (finish || error.message === 'unpaired surrogate') return new ServiceError('invalid-json');
+  return error;
+}
+
+/** Copy one host value into pure JSON, or refuse a value JSON would corrupt.
+
+    `clone` spells `NaN` and `±Infinity` as `null`. `canPersist` judges the raw
+    tree first, except a root `toJSON`: that call is the host's spelling and
+    must still run once, inside this stringify. The replacer judges a result
+    that becomes illegal only there, including a boxed number. A nested `toJSON`
+    that already produced a legal value is kept; it is not spelled a second time. */
+function hostJson(value: unknown, finish: boolean): unknown {
+  const rawOk = hasToJSON(value) || canPersist(value);
+  try {
+    const spelled = spell(value);
+    if (!rawOk && !canPersist(spelled)) throw new TypeError('non-finite number');
+    return spelled;
+  } catch (error) {
+    throw hostRefusal(finish, error);
+  }
 }
 
 /** The business calls one `advance` invocation may make through its handle. */
@@ -212,7 +253,7 @@ export class WorkflowInvocation implements WorkflowContext {
   /** Persist one phase result as the next checkpoint revision. */
   save(value: unknown): void {
     this.admissible();
-    const prepared = clone(value);
+    const prepared = hostJson(value, false);
     this.port.save(latest => withSaved(latest, prepared), () => this.qualifyPhase());
     this.changed = true;
   }
@@ -221,7 +262,7 @@ export class WorkflowInvocation implements WorkflowContext {
   finish(output: unknown): void {
     this.admissible();
     const readOutput: WorkflowReadOutput | undefined = this.port.channel.readOutput;
-    const final = clone(readOutput === undefined ? output : this.validate(readOutput, output));
+    const final = hostJson(readOutput === undefined ? output : this.validate(readOutput, output), true);
     this.port.complete(final, () => this.qualifyPhase());
     this.changed = true;
   }
