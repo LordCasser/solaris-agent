@@ -27,6 +27,8 @@ F1 已落地：
 
 `finish_reason` 在流结束时归一：`stop` → `stop`，`tool_calls` / `function_call` → `tools`，`length` → `length`。完整工具调用只在归一结果不是 `length` 时收集（id、name 均非空且 id 不重复）。`length` 丢弃已见到的调用片段，不把截断当普通成功，也不据此派发。
 
+每个 choice 的 `delta` 只接受缺省、`null` 或对象；其余形状（字符串、数字、布尔、数组）是不可重试的 `invalid-stream`，不交出正文或调用。缺省与 `null` 是空增量。判据与 Python `chat_completions.py`、TypeScript `protocol.ts` 同一句：非 null 且非对象即拒绝——否则畸形帧会被当成「没有增量」而让这一轮**成功结束**。
+
 `stop` 与至少一个通过上述结构校验的完整调用同时出现时，协议层把该轮次收成 `tools`，随后与 `finish_reason: tool_calls` 走同一条结果路径：结果的 `stop` 是 `tools`，并交出原顺序的 `toolCalls`。结构不完整（调用 id 或 name 为空、id 重复）仍是不可重试的 `invalid-stream`，不交出调用。旧式 `function_call` 在非 `length` 时仍按原规则拒绝。
 
 ## 流内 `error` 帧
