@@ -50,11 +50,14 @@
     `invalid-json` that still rejects that bounded call stays that input
     error. It is not rewritten into `storage-failed`, and it is not a reason
     to commit `running` in the first place: the dispatch mark is written only
-    when the minimum recovery close — the call base, `{code:'result-unknown'}`,
-    the fixed recovery receipt, and the timeline node — still fits in one
-    journal line. Otherwise the call closes `not-executed`/`record-too-large`
-    and `execute` is not entered. A real write or fsync failure is still
-    `storage-failed` and still faults the journal.
+    when the journal line `recover()` would append after that mark still fits.
+    The owner builds that line with the same closure constructors the recovery
+    close uses — the call terminals and receipts, a working child's subtree,
+    a workflow checkpoint revision, the turn or input terminal, and the
+    timeline node — against the journal as it will be once the mark commits.
+    Otherwise the call closes `not-executed`/`record-too-large` and `execute`
+    is not entered. A real write or fsync failure is still `storage-failed`
+    and still faults the journal.
 
     A batch holding a coordination call cannot wait for that boundary: the call
     may suspend on a wait, so the declaration commits ahead of dispatch together
@@ -130,6 +133,12 @@ export type ToolChain = {
   completeEnd?(candidate: unknown, extra: readonly Change[]): Promise<boolean | void>;
   /** False defers a successful end at its owner's final synchronous boundary. */
   settle(outcome: TurnOutcome): boolean | void;
+  /** Bytes of the journal line `recover()` would append after `pending` commits.
+
+      The owner stages that line with the same closure constructors the
+      recovery close uses, and does not write, advance a revision, or mutate
+      session state. A chain with no session keeps the call-only estimate. */
+  recoveryBytes?(pending: readonly Change[]): number;
 };
 
 /** The authorization fact of one tool action: what is used, and its material scope.
@@ -955,14 +964,19 @@ function runningBusiness(chain: ToolChain, draft: Draft, candidates: readonly Di
 
 /** Whether the running mark may be committed.
 
-    `refuse` means the mark itself would fit but the minimum recovery close
-    would not, so the caller pairs the call as not-executed instead.
+    `refuse` means the mark itself would fit but the recovery close would
+    not, so the caller pairs the call as not-executed instead.
     `record-too-large` is thrown when the mark's own line cannot be stored:
-    that is the existing size rejection, and nothing here is marked running. */
+    that is the existing size rejection, and nothing here is marked running.
+    The recovery size is the line `recover()` would append after this mark,
+    built by the session's own closure constructors. A chain that has none
+    falls back to the call, receipt and timeline estimate. */
 function runningBudget(chain: ToolChain, draft: Draft, candidates: readonly DispatchCandidate[], siblings?: readonly ToolCallEntry[]): 'commit' | 'refuse' {
-  const recovery = lineBytes(chain.records, recoveryBusiness(chain, draft, candidates, siblings), true) + PAIRING_SLACK;
+  const pending = runningBusiness(chain, draft, candidates, siblings);
+  const recovery = chain.recoveryBytes?.(pending)
+    ?? lineBytes(chain.records, recoveryBusiness(chain, draft, candidates, siblings), true) + PAIRING_SLACK;
   if (recovery <= MAX_RECORD_BYTES) return 'commit';
-  const running = lineBytes(chain.records, runningBusiness(chain, draft, candidates, siblings), false);
+  const running = lineBytes(chain.records, pending, false);
   if (running > MAX_RECORD_BYTES) throw new ServiceError('record-too-large', 413);
   return 'refuse';
 }

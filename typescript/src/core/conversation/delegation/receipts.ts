@@ -93,6 +93,35 @@ export type ClosureScope = {
   message?: string;
 };
 
+/** Fixed-width stand-in for `now()` when a preflight builds a closure it must not stamp.
+
+    A hooked clock is a host callback. The measurement has to stay pure, and a
+    real timestamp is the same width, so the byte count does not change. */
+export const PREVIEW_STAMP = '9999-12-31T23:59:59.999Z';
+
+/** A non-mutating view of the journal after a not-yet-committed dispatch.
+
+    Recovery staging reads it instead of the live journal when a preflight
+    measures the close that would follow that dispatch. Absent means the
+    live records and the history's own committed length. */
+export type ClosureView = {
+  records: ReadonlyMap<string, unknown>;
+  history?(scope: string | undefined): readonly ConversationMessage[] | undefined;
+};
+
+/** Messages `pending` would append to one conversation, without copying the base when there are none. */
+export function overlayMessages(base: readonly ConversationMessage[], scope: string | undefined, pending: readonly Change[]): readonly ConversationMessage[] {
+  const added: ConversationMessage[] = [];
+  const prefix = scope === undefined ? undefined : `message:${scope}:`;
+  for (const change of pending) {
+    const main = prefix === undefined && /^message:\d+$/.test(change.id);
+    if (!main && (prefix === undefined || !change.id.startsWith(prefix))) continue;
+    if (!isJsonObject(change.value)) continue;
+    added.push(change.value as ConversationMessage);
+  }
+  return added.length === 0 ? base : [...base, ...added];
+}
+
 /** The closing conversation's identity: the input and turn the closures belong to.
 
     A closure receipt is written by the turn that ends the conversation, so it
@@ -108,8 +137,13 @@ type ClosureCaller = { requestId: string; turnId: string; scope?: string };
     or legacy unknown dispatch fails with the given code and paired receipt.
     The resumed wait of an interrupted batch keeps its record open, because
     the caller is about to write its own result for that same callRef. */
-export function stageOpenClosures(batch: Change[], state: DelegationState, history: readonly ConversationMessage[], caller: ClosureCaller, code: string, scope: ClosureScope = {}): void {
-  closeUnreceipted(batch, state.port.records, history, caller, historyLength(state, caller.scope), code, scope.keep ?? new Set<string>(), scope.message ?? 'conversation closed');
+export function stageOpenClosures(batch: Change[], state: DelegationState, history: readonly ConversationMessage[], caller: ClosureCaller, code: string, scope: ClosureScope = {}, view?: ClosureView, at?: string): void {
+  const records = view?.records ?? state.port.records;
+  // A preview history already includes the dispatch that has not landed, so
+  // its length is the committed length recover() will see. The live path
+  // keeps the carrier's own count.
+  const length = view === undefined ? historyLength(state, caller.scope) : history.length;
+  closeUnreceipted(batch, records, history, caller, length, code, scope.keep ?? new Set<string>(), scope.message ?? 'conversation closed', at);
 }
 
 /** Close the unpaired running calls of one conversation outside the delegation tree.
@@ -118,8 +152,8 @@ export function stageOpenClosures(batch: Change[], state: DelegationState, histo
     history and journal records carry the same rule: every dispatch marker a
     crash left without a receipt closes as failed with the given code and its
     paired receipt, and the history stays pairable. */
-export function stageRunningClosures(batch: Change[], history: readonly ConversationMessage[], records: ReadonlyMap<string, unknown>, caller: ClosureCaller, committedLength: number, code: string, reason = 'conversation closed'): void {
-  closeUnreceipted(batch, records, history, caller, committedLength, code, new Set<string>(), reason);
+export function stageRunningClosures(batch: Change[], history: readonly ConversationMessage[], records: ReadonlyMap<string, unknown>, caller: ClosureCaller, committedLength: number, code: string, reason = 'conversation closed', at?: string): void {
+  closeUnreceipted(batch, records, history, caller, committedLength, code, new Set<string>(), reason, at);
 }
 
 /** The committed length of one conversation's history inside the tree. */
@@ -140,7 +174,7 @@ function historyLength(state: DelegationState, scope: string | undefined): numbe
     Receipts append at the conversation's own tail — the committed length plus
     the messages this batch already staged for the same conversation — so each
     new receipt advances one index past the previous one. */
-function closeUnreceipted(batch: Change[], records: ReadonlyMap<string, unknown>, history: readonly ConversationMessage[], caller: ClosureCaller, committedLength: number, code: string, kept: ReadonlySet<string>, reason: string): void {
+function closeUnreceipted(batch: Change[], records: ReadonlyMap<string, unknown>, history: readonly ConversationMessage[], caller: ClosureCaller, committedLength: number, code: string, kept: ReadonlySet<string>, reason: string, at?: string): void {
   const receipts = new Set(history.filter(item => item.role === 'tool').map(item => item.callRef));
   const prefix = caller.scope === undefined ? 'message:' : `message:${caller.scope}:`;
   let index = committedLength + batch.filter(change => change.id.startsWith(prefix)).length;
@@ -152,7 +186,7 @@ function closeUnreceipted(batch: Change[], records: ReadonlyMap<string, unknown>
       const neverDispatched = open.dispatchStarted === false;
       batch.push(
         { id: `call:${call.callRef}`, value: { ...open, status: neverDispatched ? 'not-executed' : 'failed', error: { code } } },
-        messageChange(toolReceiptMessage(index, call.callRef, call.name, errorContent(code, reason), true, now(), caller.requestId, caller.turnId), caller.scope),
+        messageChange(toolReceiptMessage(index, call.callRef, call.name, errorContent(code, reason), true, at ?? now(), caller.requestId, caller.turnId), caller.scope),
       );
       index += 1;
     }

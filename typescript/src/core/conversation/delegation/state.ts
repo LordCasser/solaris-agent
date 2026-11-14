@@ -137,6 +137,8 @@ export type DelegationPort = ObservationPort & {
   outbound(request: FrozenRequest): FrozenRequest;
   /** Check the whole source set one frozen request is about to send. */
   authorizeSources(request: FrozenRequest): void;
+  /** Bytes of the journal line `recover()` would append after `pending` commits. Pure. */
+  recoveryBytes(pending: readonly Change[]): number;
 };
 
 /** One accepted internal message; `messageId` is the sending callRef.

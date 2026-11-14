@@ -193,6 +193,16 @@ test('serial critical sources do not leave a running call', async t => {
   }
 });
 
+test('four hundred kilobytes of sources still pairs running to a terminal', async t => {
+  for (const concurrent of [1, 2]) {
+    const seen = await trial(t, 400_000, concurrent, 'finish');
+    assert.equal(seen.executed, 1);
+    assertPaired(seen, 'succeeded');
+    assert.equal(seen.outcome?.status, 'completed');
+    assert.ok(seen.runningSources >= 1);
+  }
+});
+
 test('a few dozen kilobytes of sources still pairs running to a terminal', async t => {
   for (const concurrent of [1, 2]) {
     const seen = await trial(t, 20_000, concurrent, 'finish');

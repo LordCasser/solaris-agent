@@ -173,12 +173,12 @@ export class LoopSession {
       schedule until a host decision. Another round's terminal is not this
       schedule's fact. A `current-turn` cancel reaches this very revision: that
       round ends and the schedule stays armed for its next fixed point. */
-  terminalChanges(terminal: TerminalInput): Change[] {
+  terminalChanges(terminal: TerminalInput, at?: string): Change[] {
     const record = this.record;
     if (record === null || !isAdmitted(record) || record.active !== terminal.requestId) return [];
     if (record.stoppedAt !== undefined) return [];
     if (terminal.status === 'blocked') return [change(blockedRecord(record, terminal.code))];
-    if (FINISHED.includes(terminal.status)) return [change(settledRecord(record, now()))];
+    if (FINISHED.includes(terminal.status)) return [change(settledRecord(record, at ?? now()))];
     return [];
   }
 

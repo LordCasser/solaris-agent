@@ -31,7 +31,7 @@ import { adoptChildren, continueChild, hasParkedChild, resumeParked } from '../c
 import { notify } from '../core/conversation/delegation/waitGraph.js';
 import type { DelegationBinding } from '../definitions/delegation.js';
 import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
-import { isJsonObject, clone, sameJson } from '../util/json.js';
+import { isJsonObject, clone, persistableReplacer, sameJson } from '../util/json.js';
 import type { Change, Journal } from '../storage/journal.js';
 import { deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
 import { resolveSecret } from './credential.js';
@@ -60,6 +60,7 @@ import { rewind as rewindBranch, safePoints as safePointPage, expectedHead, open
 import type { BranchRef, RewindReceipt, RewindRequest, SafePointPage, SafePointQuery } from './timeline.js';
 import { checkedTimeline, CURRENT_KEY, hasOpenWork, visible } from '../records/timeline.js';
 import type { PointKind } from '../records/timeline.js';
+import { PREVIEW_STAMP } from '../core/conversation/delegation/receipts.js';
 import { decorateTimeline } from './timelineCommit.js';
 import { captureHistory, historyConversations, readContext, readHistory } from './history.js';
 import { captureSkills, loadSnapshot } from './skills.js';
@@ -330,6 +331,16 @@ function validInputRecord(record: unknown, requestId: string): boolean {
 }
 
 /** The cause one workflow terminal gives its interrupted investigations. */
+/** UTF-8 bytes of one journal line, or infinity when it cannot be spelled. */
+function journalLineBytes(seq: number, changes: readonly Change[]): number {
+  try {
+    const text = `${JSON.stringify({ version: 1, seq, changes }, persistableReplacer)}\n`;
+    return Buffer.byteLength(text, 'utf8');
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
 function closureCode(terminal: TerminalInput): string {
   if (terminal.status === 'failed' || terminal.status === 'blocked') return terminal.code;
   return terminal.status;
@@ -560,6 +571,7 @@ export class Session implements SessionHandle {
       blockOwner: requestId => this.blockOwnedInput(requestId),
       outbound: request => skillOutbound(this, request),
       authorizeSources: request => authorizeRequestRead(this, request),
+      recoveryBytes: pending => this.previewRecoveryBytes(pending),
     };
   }
 
@@ -2243,6 +2255,62 @@ export class Session implements SessionHandle {
     const workflow = this.workflow;
     if (workflow === null) throw new ServiceError('invalid-channel');
     return workflow;
+  }
+
+  /** Bytes of the journal line `recover()` would append after `pending` commits.
+
+      The running mark is applied to a copy, then the same closure constructors
+      `recover()` uses stage the close against that copy. Nothing is written
+      and no carrier, checkpoint or revision is changed. A line that cannot be
+      spelled does not fit. */
+  previewRecoveryBytes(pending: readonly Change[]): number {
+    const kind = this.channel.kind;
+    if (kind !== 'interactive' && kind !== 'workflow' && kind !== 'loop') return 0;
+    const runningSeq = this.journal.seq + 1;
+    const running = this.decorateCommitted(this.journal.records, runningSeq, pending);
+    const after = new Map(this.journal.records);
+    for (const change of running) after.set(change.id, change.value);
+    const business = kind === 'interactive'
+      ? this.interactiveState().previewRecovery(after, pending)
+      : this.workflowRecoveryChanges(after, pending);
+    if (business.length === 0) return 0;
+    const seq = runningSeq + 1;
+    const point: PointKind | undefined = kind === 'interactive' ? 'interactive-turn' : undefined;
+    return journalLineBytes(seq, this.decorateCommitted(after, seq, business, point));
+  }
+
+  /** The workflow or loop close `recover()` would commit, including an expired input's terminal. */
+  private workflowRecoveryChanges(records: ReadonlyMap<string, unknown>, pending: readonly Change[]): Change[] {
+    const workflow = this.workflow;
+    if (workflow === null || workflow.requestId === '') return [];
+    const record = this.inputs.get(workflow.requestId);
+    const preview = { records, pending };
+    if (record === undefined) return workflow.closureChanges('result-unknown', true, preview);
+    const saved = this.stoppedTerminal(record);
+    if (saved !== null) return this.finishPreview(saved, preview);
+    if (expired(this.deadlineOf(record.requestId))) {
+      const failed: TerminalInput = { ...record, status: 'failed', code: 'deadline', failedAt: PREVIEW_STAMP };
+      return this.finishPreview(failed, preview);
+    }
+    return workflow.closureChanges('result-unknown', true, preview);
+  }
+
+  /** The input-terminal batch `finishInput` commits for a recovery close, without writing it. */
+  private finishPreview(terminal: TerminalInput, preview: { records: ReadonlyMap<string, unknown>; pending: readonly Change[] }): Change[] {
+    const stopped = this.stoppedTerminal(terminal) ?? terminal;
+    const cause = stopped.status === 'cancelled' ? 'cancelled' : closureCode(stopped);
+    const closures = this.workflow?.closureChanges(cause, true, preview) ?? [];
+    const schedule = this.loop?.terminalChanges(stopped, PREVIEW_STAMP) ?? [];
+    return [{ id: `input:${stopped.requestId}`, value: stopped }, ...closures, ...schedule];
+  }
+
+  /** Timeline decoration of one business batch, the same shape `appendBusiness` commits. */
+  private decorateCommitted(before: ReadonlyMap<string, unknown>, seq: number, changes: readonly Change[], pointKind?: PointKind): readonly Change[] {
+    let decorated: readonly Change[] = changes;
+    this.attemptObservations.append(changes, merged => {
+      decorated = decorateTimeline(this.channel.kind, before, seq, this.carryExplicitLayer(merged), pointKind);
+    });
+    return decorated;
   }
 
   /** Append one business batch with its timeline facts, without mirroring it.

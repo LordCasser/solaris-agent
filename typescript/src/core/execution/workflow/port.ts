@@ -55,6 +55,8 @@ export type WorkflowPort = ObservationPort & {
   record(): WorkflowRecord;
   /** Append one auxiliary batch and mirror it into the live projections. */
   append(changes: readonly Change[]): void;
+  /** Bytes of the journal line `recover()` would append after `pending` commits. Pure. */
+  recoveryBytes(pending: readonly Change[]): number;
   /** Qualify at the final append, then derive the save from the latest checkpoint. */
   save(revise: (latest: WorkflowRecord) => WorkflowRecord, qualify: () => void): void;
   /** Resolve one configuration name to its frozen runtime binding. */

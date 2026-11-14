@@ -34,7 +34,8 @@ import type { RoundChannel, WorkflowPort } from '../core/execution/workflow/port
 import type { Investigation } from '../core/execution/workflow/investigation.js';
 import { loadMessages, parseConversation, restoreInvestigation } from '../core/execution/workflow/investigation.js';
 import type { ConversationEntry, ConversationSource, ConversationStatus, DelegationState } from '../core/conversation/delegation/state.js';
-import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
+import { overlayMessages, PREVIEW_STAMP, stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
+import type { ClosureView } from '../core/conversation/delegation/receipts.js';
 import { resumeAfterRestart, stageTurnClosures } from '../core/conversation/delegation/child.js';
 import { CHILD_PREFIX } from '../core/conversation/delegation/state.js';
 import { captureHistory, readContext, readHistory } from './history.js';
@@ -244,27 +245,48 @@ export class WorkflowSession implements WorkflowPort {
     subtree of its turn in the same batch. Only the reopened session closes
     the plain investigations' unpaired dispatch markers: a live stop must
     not, the tool batch closes its own dispatched calls after it. */
-  closureChanges(code: string, recover = false): Change[] {
+  closureChanges(code: string, recover = false, preview?: { records: ReadonlyMap<string, unknown>; pending: readonly Change[] }): Change[] {
     const current = this.checkpoint;
     if (current === null) return [];
     const delegation = this.session.delegation;
+    const records = preview?.records ?? this.records;
     const changes: Change[] = [];
     const entries: Record<string, InvestigationEntry> = {};
     for (const [key, entry] of Object.entries(current.investigations)) {
       if (entry.status !== 'active') continue;
       const carrier = this.carriers.get(key);
       if (carrier === undefined) throw new ServiceError('corrupt-session', 503);
+      const history = preview === undefined
+        ? carrier.messages
+        : overlayMessages(carrier.messages, carrier.conversation.conversationId, preview.pending);
+      const caller = { requestId: this.requestId, turnId: carrier.conversation.turnId, scope: carrier.conversation.conversationId };
+      // A preflight stamp is not `now()`: a hooked clock is a host callback,
+      // and the measurement must not close the invocation it is sizing.
+      const at = preview === undefined ? undefined : PREVIEW_STAMP;
       if (delegation !== null) {
-        stageOpenClosures(changes, delegation, carrier.messages, { requestId: this.requestId, turnId: carrier.conversation.turnId, scope: carrier.conversation.conversationId }, code);
-        stageTurnClosures(delegation, changes, carrier.conversation.turnId, code);
+        const view: ClosureView | undefined = preview === undefined ? undefined : {
+          records,
+          history: scope => {
+            if (scope === undefined || scope === carrier.conversation.conversationId) return history;
+            const child = [...delegation.children.values()].find(item => item.record.conversationId === scope);
+            return child === undefined ? undefined : overlayMessages(child.messages, scope, preview.pending);
+          },
+        };
+        stageOpenClosures(changes, delegation, history, caller, code, {}, view, at);
+        stageTurnClosures(delegation, changes, carrier.conversation.turnId, code, view, at);
       } else if (recover) {
-        stageRunningClosures(changes, carrier.messages, this.records, { requestId: this.requestId, turnId: carrier.conversation.turnId, scope: carrier.conversation.conversationId }, carrier.messages.length, code);
+        stageRunningClosures(changes, history, records, caller, history.length, code, 'conversation closed', at);
       }
       entries[key] = { ...entry, status: 'failed', code };
     }
     if (Object.keys(entries).length === 0) return [];
     changes.push({ id: WORKFLOW_KEY, value: withInvestigations(current, entries) });
     return changes;
+  }
+
+  /** Bytes of the journal line `recover()` would append after `pending` commits. Pure. */
+  recoveryBytes(pending: readonly Change[]): number {
+    return this.session.previewRecoveryBytes(pending);
   }
 
   /** Rebase only this staged closure's investigation patches after qualification.

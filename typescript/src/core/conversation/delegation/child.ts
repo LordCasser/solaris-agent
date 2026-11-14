@@ -52,6 +52,7 @@ import { completionError, completionGate, discardPending, unjudgedPending } from
 import { beforeRound } from './observe.js';
 import { readyToFinish, notify } from './waitGraph.js';
 import { stageOpenClosures } from './receipts.js';
+import type { ClosureView } from './receipts.js';
 import { runCoordination } from './tools.js';
 
 const KEY_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -660,6 +661,7 @@ function childChain(state: DelegationState, child: Child, escalate: () => void):
       ceiling: () => state.port.toolCeiling(child.record.requestId),
       fail: code => state.port.failTree(child.record.requestId, code),
     },
+    recoveryBytes: pending => state.port.recoveryBytes(pending),
     commit: changes => {
       if (child.invocationBound) {
         child.qualify();
@@ -794,19 +796,23 @@ export function closeSubtree(state: DelegationState, root: Child, status: Conver
   notify(state);
 }
 
-/** Stage the closure of every working child created by one turn. */
-export function stageTurnClosures(state: DelegationState, batch: Change[], turnId: string, code: string): void {
+/** Stage the closure of every working child created by one turn.
+
+    `view` is the preflight's picture of the journal after the dispatch
+    commits. Live closures omit it and read the carriers as they are. */
+export function stageTurnClosures(state: DelegationState, batch: Change[], turnId: string, code: string, view?: ClosureView, at?: string): void {
   for (const child of childrenOf(state, turnId)) {
     if (child.record.status !== 'working') continue;
-    stageCascade(state, batch, child, 'cancelled', code);
+    stageCascade(state, batch, child, 'cancelled', code, view, at);
   }
 }
 
 /** Stage the terminal closure of one child subtree, deepest first. */
-function stageCascade(state: DelegationState, batch: Change[], root: Child, status: ConversationStatus, code: string): void {
+function stageCascade(state: DelegationState, batch: Change[], root: Child, status: ConversationStatus, code: string, view?: ClosureView, at?: string): void {
   for (const child of subtree(state, root).reverse()) {
     if (child.record.status !== 'working') continue;
-    stageOpenClosures(batch, state, child.messages, { requestId: child.record.requestId, turnId: child.record.turnId, scope: child.record.conversationId }, code);
+    const history = view?.history?.(child.record.conversationId) ?? child.messages;
+    stageOpenClosures(batch, state, history, { requestId: child.record.requestId, turnId: child.record.turnId, scope: child.record.conversationId }, code, {}, view, at);
     discardPending(state, batch, child.record.key);
     batch.push({ id: child.record.key, value: terminal(child.record, status, code, undefined) });
   }

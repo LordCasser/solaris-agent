@@ -35,7 +35,8 @@ import { assertAdmissionBranch, currentBranch } from './branchAdmission.js';
 import { requireCurrentBranch } from './branchControl.js';
 import type { Caller, DelegationState } from '../core/conversation/delegation/state.js';
 import { suspendedCall } from '../core/conversation/delegation/state.js';
-import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
+import { overlayMessages, PREVIEW_STAMP, stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
+import type { ClosureView } from '../core/conversation/delegation/receipts.js';
 import { resumeAfterRestart, hasParkedChild, resumeParked, stageTurnClosures } from '../core/conversation/delegation/child.js';
 import { beforeRound as delegationBeforeRound } from '../core/conversation/delegation/observe.js';
 import { discardClosedTurn, completionError, completionGate, unjudgedPending } from '../core/conversation/delegation/message.js';
@@ -538,20 +539,12 @@ export class InteractiveSession {
     // A resume that ended on its own budget failure names that code here; an
     // interrupted turn otherwise lands the deadline it reached or result-unknown.
     const code = failure ?? (expired(this.effectiveDeadline(turn.requestId)) ? 'deadline' : 'result-unknown');
-    const failed = terminalTurn(turn, { status: 'failed', code }, now());
-    const draft: Draft = { changes: [turnChange(failed)], nextIndex: this.history.length };
-    // Only the reopened session closes what a crash left unpaired. A live
-    // stop must not: the tool batch closes its own dispatched calls after
-    // the stop decision, per the committed order (05-conversations §5.5).
-    if (delegation === null) {
-      stageRunningClosures(draft.changes, this.history, this.session.journal.records, { requestId: turn.requestId, turnId: turn.turnId }, this.history.length, code, 'the interrupted turn never confirmed this call');
-    }
-    this.stageClosures(draft.changes, turn, code);
+    const staged = this.stageRecovery(turn, code);
     if (this.session.closing || (delegation?.closing ?? false) || this.turns.get(turnId)?.status !== 'running') return () => false;
     const branchId = this.inputs.get(turn.requestId)!.branchId;
     requireCurrentBranch(this.session.journal.records, branchId);
-    settleQueued(this, draft.changes, branchId, code, failed.finishedAt!, !this.session.stopPreservesQueue(turn.requestId, 'interrupted'));
-    this.commit(draft.changes, 'interactive-turn');
+    settleQueued(this, staged.changes, branchId, code, staged.finishedAt, !this.session.stopPreservesQueue(turn.requestId, 'interrupted'));
+    this.commit(staged.changes, 'interactive-turn');
     this.discardExpiredHeads();
     this.unfinished = null;
     if (delegation !== null) notify(delegation);
@@ -1035,6 +1028,7 @@ export class InteractiveSession {
       commit: changes => this.appendBatchFacts(requestId, changes),
       settle: outcome => this.settle(requestId, outcome),
       readyToFinish: () => this.readyToFinish(requestId),
+      recoveryBytes: pending => session.previewRecoveryBytes(pending),
     };
     if (delegation !== null && turn !== undefined) {
       const caller = () => this.mainCaller(turn);
@@ -1192,6 +1186,70 @@ export class InteractiveSession {
       else if (outcome.status !== 'blocked') this.resumeQueue();
       return true;
     }
+  }
+
+  /** The open main turn, if this session is inside one. */
+  private runningTurn(): TurnRecord | undefined {
+    if (this.active === null) return undefined;
+    const turn = this.turnOf(this.active);
+    return turn?.status === 'running' ? turn : undefined;
+  }
+
+  /** Changes `recover()` would stage for the open turn after `pending` commits.
+
+      A live suspended wait is revived instead of closed, so that recover
+      writes nothing here. Anything else is the same turn terminal, call
+      closures, discarded inbox and queue disposal `settleRecovery` commits. */
+  previewRecovery(records: ReadonlyMap<string, unknown>, pending: readonly Change[]): Change[] {
+    const turn = this.runningTurn();
+    if (turn === undefined) return [];
+    const delegation = this.session.delegation;
+    if (delegation !== null && !expired(this.inputs.get(turn.requestId)?.deadlineAt) && suspendedCall(delegation, this.mainCaller(turn)) !== undefined) {
+      return [];
+    }
+    const code = expired(this.effectiveDeadline(turn.requestId)) ? 'deadline' : 'result-unknown';
+    const history = overlayMessages(this.history, undefined, pending);
+    const view: ClosureView = {
+      records,
+      history: scope => {
+        if (scope === undefined) return history;
+        const child = [...(delegation?.children.values() ?? [])].find(item => item.record.conversationId === scope);
+        return child === undefined ? undefined : overlayMessages(child.messages, scope, pending);
+      },
+    };
+    const staged = this.stageRecovery(turn, code, { records, history, view });
+    const input = this.inputs.get(turn.requestId);
+    if (input === undefined) return staged.changes;
+    settleQueued(this, staged.changes, input.branchId, code, staged.finishedAt, !this.session.stopPreservesQueue(turn.requestId, 'interrupted'));
+    return staged.changes;
+  }
+
+  /** Stage the turn terminal and the call closures that share its batch.
+
+      Only the reopened session closes what a crash left unpaired. A live
+      stop must not: the tool batch closes its own dispatched calls after
+      the stop decision, per the committed order (05-conversations §5.5).
+      `preview` supplies the journal as it will be once the dispatch commits;
+      the live path reads the carriers that are already there. */
+  private stageRecovery(turn: TurnRecord, code: string, preview?: { records: ReadonlyMap<string, unknown>; history: readonly ConversationMessage[]; view: ClosureView }): { changes: Change[]; finishedAt: string } {
+    // The preview must not call `now()`: a hooked clock is a host callback
+    // and would revoke the invocation whose recovery line is being measured.
+    const finishedAt = preview === undefined ? now() : PREVIEW_STAMP;
+    const changes: Change[] = [turnChange(terminalTurn(turn, { status: 'failed', code }, finishedAt))];
+    const delegation = this.session.delegation;
+    const history = preview?.history ?? this.history;
+    const records = preview?.records ?? this.session.journal.records;
+    const caller = { requestId: turn.requestId, turnId: turn.turnId };
+    if (delegation === null) {
+      stageRunningClosures(changes, history, records, caller, history.length, code, 'the interrupted turn never confirmed this call', preview === undefined ? undefined : PREVIEW_STAMP);
+    } else if (preview === undefined) {
+      this.stageClosures(changes, turn, code);
+    } else {
+      stageOpenClosures(changes, delegation, history, caller, code, {}, preview.view, PREVIEW_STAMP);
+      discardClosedTurn(delegation, changes, this.mainCaller(turn));
+      stageTurnClosures(delegation, changes, turn.turnId, code, preview.view, PREVIEW_STAMP);
+    }
+    return { changes, finishedAt };
   }
 
   /** Stage the open-call pairings and child closures of one ending turn.

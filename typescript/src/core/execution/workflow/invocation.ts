@@ -29,6 +29,8 @@ export function invocationPort(source: WorkflowPort, signal: AbortSignal, qualif
     readContext: key => { live(); const history = source.readContext(key); live(); return { ...history, recheck: () => { live(); history.recheck(); live(); } }; },
     appendContext: changes => { if (settled()) return false; live(); return source.appendContext(changes); },
     append: changes => { live(); source.append(changes); },
+    // A size preview must not requalify or write. It only asks the source.
+    recoveryBytes: pending => source.recoveryBytes(pending),
     cleanupTool: (batch, carrier) => {
       if (!isJsonObject(batch.declaration.value) || batch.declaration.value.requestId !== requestId) throw new ServiceError('invalid-workflow-call');
       source.cleanupTool(batch, carrier);
