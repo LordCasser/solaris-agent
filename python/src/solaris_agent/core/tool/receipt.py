@@ -11,8 +11,10 @@ import hashlib
 import json
 
 from ...errors import ServiceError
+from ...records import checkpoint
 from ...util.json_copy import clone
-from ..conversation import append_messages
+from ...util.time import now
+from ..conversation import append_messages, closed_turn
 from . import evidence
 
 # 序列化后不超过 64KB 的参数原样入记录;超过则引用化,超大批次前拒绝派发。
@@ -24,6 +26,10 @@ ARGUMENTS_MAX_BYTES = 1024 * 1024
 # `tool-failed` is the existing cause for an execute that produced no result.
 _SAFE_CODE = "tool-failed"
 _DIAGNOSTIC_REJECTION = ("invalid-json", "record-too-large")
+# Cold recovery closes a dispatched call with this cause, not a one-letter
+# downgrade. The preflight uses it so the measured line is not smaller than
+# the batch `recover()` has to append.
+_RECOVERY_CODE = "result-unknown"
 
 
 def error_message(code) -> str:
@@ -214,6 +220,146 @@ def rejected(call, record, code, directory=None) -> dict:
             "error": failure(code)}
 
 
+def _root_session(carrier):
+    """The session that owns the journal this carrier appends to."""
+    session = getattr(carrier, "session", None)
+    return carrier if session is None else session
+
+
+def _require_closable(carrier, record, updates) -> None:
+    """Refuse a running write whose cold close cannot fit on one line.
+
+    `updates` is the callRef-to-record map this write would commit. The
+    measured followup is the recovery close of those calls, not the smaller
+    `{code}` downgrade `commit_closed` may retry: recovery stores the full
+    `{code, message}` object, and an interactive turn close also carries the
+    turn and its point. A batch that still fits keeps the existing path.
+    """
+    session = _root_session(carrier)
+    measure = getattr(session, "_followup_exceeds", None)
+    if measure is None or not updates:
+        return
+    predecessor = [{"id": "call:" + ref, "value": base}
+                   for ref, base in updates.items()]
+    followup = _recovery_followup(carrier, record, updates)
+    point = None
+    owns_journal = getattr(carrier, "session", None) is None
+    if session.kind == "interactive" and owns_journal:
+        point = "interactive-turn"
+    if measure(predecessor, [followup], point_kind=point):
+        raise ServiceError("record-too-large")
+
+
+def _recovery_followup(carrier, record, updates) -> list:
+    """The uncommitted close batch a cold `recover()` would append."""
+    session = _root_session(carrier)
+    code = _RECOVERY_CODE
+    turn_id = record["turnId"]
+    request_id = record["requestId"]
+    delegated = getattr(carrier, "session", None) is not None
+    batch = []
+    terminal = None
+    if session.kind == "interactive" and not delegated:
+        turn = session._turns.get(turn_id)
+        if isinstance(turn, dict):
+            terminal = closed_turn(turn, "failed", code=code)
+            batch.append({"id": "turn:" + terminal["turnId"],
+                          "value": terminal})
+    elif session.kind in ("workflow", "loop"):
+        terminal = _failed_input(session, request_id, code)
+        if terminal is not None:
+            batch.append({"id": "input:" + request_id, "value": terminal})
+    batch.extend(_closure_batch(carrier, turn_id, request_id, code, updates))
+    if session.kind in ("workflow", "loop"):
+        batch.extend(_workflow_tail(
+            session, carrier, turn_id, request_id, code, terminal))
+    return batch
+
+
+def _failed_input(session, request_id, code):
+    """One input terminal shaped the way a workflow failure close writes it."""
+    current = session._inputs.get(request_id)
+    if not isinstance(current, dict):
+        return None
+    terminal = {key: value for key, value in current.items()
+                if key not in ("code", "details")}
+    terminal.update(status="failed", code=code, failedAt=now())
+    return terminal
+
+
+def _workflow_tail(session, carrier, turn_id, request_id, code, terminal):
+    """Investigation turn, checkpoint revision, and loop schedule, when present."""
+    batch = []
+    turn = session._turns.get(turn_id)
+    if isinstance(turn, dict):
+        batch.append({"id": "turn:" + turn_id,
+                      "value": closed_turn(turn, "failed")})
+    workflow = getattr(session, "_workflow", None)
+    key = getattr(carrier, "key", None)
+    investigations = (workflow.get("investigations")
+                      if isinstance(workflow, dict) else None)
+    if isinstance(investigations, dict) and isinstance(key, str) \
+            and key in investigations:
+        entry = {**investigations[key], "status": "failed", "code": code}
+        revised = checkpoint.with_investigations(workflow, {key: entry})
+        batch.append({"id": checkpoint.WORKFLOW_KEY, "value": revised})
+    if session.kind == "loop" and terminal is not None:
+        batch.extend(session._loop_terminal(terminal))
+    return batch
+
+
+def _closure_batch(carrier, turn_id, request_id, code, updates) -> list:
+    """Call closures and receipts, with `updates` standing in for unsaved bases."""
+    closures = []
+    receipts = []
+    seen = set()
+    for message in carrier._messages:
+        if message.get("turnId") != turn_id or message.get("role") != "assistant":
+            continue
+        for call in message.get("toolCalls", []):
+            staged = _pending_closure(
+                carrier, call, turn_id, request_id, code, updates)
+            if staged is None:
+                continue
+            closures.append(staged[0])
+            receipts.append(staged[1])
+            seen.add(call["callRef"])
+    for ref, base in updates.items():
+        if ref in seen or _receipted(carrier, ref):
+            continue
+        call = {"callRef": ref, "id": base.get("name", ""),
+                "name": base.get("name", "")}
+        staged = _pending_closure(
+            carrier, call, turn_id, request_id, code, updates)
+        if staged is not None:
+            closures.append(staged[0])
+            receipts.append(staged[1])
+    batch = list(closures)
+    append_messages(batch, dict(carrier.conversation), receipts)
+    return batch
+
+
+def _pending_closure(carrier, call, turn_id, request_id, code, updates):
+    """One closure shaped as `stage_open_closures` would see it after the write."""
+    ref = call["callRef"]
+    if _receipted(carrier, ref):
+        return None
+    existing = updates.get(ref)
+    if existing is None:
+        existing = carrier._calls.get(ref)
+    if existing is None:
+        value = rejected(call, {"turnId": turn_id, "requestId": request_id},
+                         code, evidence.artifacts_dir(carrier))
+    elif existing.get("status") == "running":
+        status = ("not-executed" if existing.get("dispatchStarted") is False
+                  else "failed")
+        value = {**existing, "status": status, "error": failure(code)}
+    else:
+        return None
+    return ({"id": "call:" + ref, "value": value},
+            tool_value(turn_id, call, error_text(code), True))
+
+
 def open_running(carrier, call, record, prepared=None, *, sources=None) -> None:
     """Persist a serial/system call without reopening or erasing its facts.
 
@@ -222,7 +368,10 @@ def open_running(carrier, call, record, prepared=None, *, sources=None) -> None:
     the original prepared snapshot and the dispatch fact in that case. A
     supplied `sources` list is the material set in effect for this dispatch;
     it is frozen on the call record so a later tool-face refresh cannot change
-    what this call already read.
+    what this call already read. An unchanged running record is not written
+    again. A record that would change is written only when the cold-recovery
+    close of that record still fits in one journal line; otherwise this raises
+    `record-too-large` and leaves the journal untouched.
     """
     existing = carrier._calls.get(call["callRef"])
     if existing is not None and existing.get("status") != "running":
@@ -237,6 +386,7 @@ def open_running(carrier, call, record, prepared=None, *, sources=None) -> None:
         base = {**base, "dispatchStarted": True}
     if existing == base:
         return
+    _require_closable(carrier, record, {call["callRef"]: base})
     change = {"id": "call:" + call["callRef"], "value": base}
     carrier._append([change])
     carrier._apply_batch([change])
@@ -303,6 +453,8 @@ def commit_dispatch_group(carrier, record, ready) -> bool:
 
     `ready` contains only the calls authorized on their current prepared
     values. A rejected Journal append leaves every member undispatched.
+    The same is true when their cold-recovery close would not fit: this
+    raises `record-too-large` before the append.
     """
     directory = evidence.artifacts_dir(carrier)
     batch = []
@@ -310,12 +462,15 @@ def commit_dispatch_group(carrier, record, ready) -> bool:
         existing = carrier._calls[call["callRef"]]
         if existing["status"] != "running":
             return False
-        batch.append({"id": "call:" + call["callRef"],
-                      "value": {**existing,
-                                "prepared": reference_prepared(prepared, directory),
-                                "sources": list(_definition.sources),
-                                "dispatchStarted": True}})
+        value = {**existing,
+                 "prepared": reference_prepared(prepared, directory),
+                 "sources": list(_definition.sources),
+                 "dispatchStarted": True}
+        batch.append({"id": "call:" + call["callRef"], "value": value})
     if batch:
+        _require_closable(carrier, record,
+                          {change["id"][len("call:"):]: change["value"]
+                           for change in batch})
         carrier._append(batch)
         carrier._apply_batch(batch)
     return True

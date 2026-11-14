@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 from contextlib import contextmanager
 
 from ..core.conversation import RECORD_KEY, read_messages
@@ -19,6 +20,8 @@ from ..core.tool import receipt as tool_receipt
 from ..definitions.configuration import (EXPLICIT_KEY, accept_explicit,
                                          branch_explicit_id, project_values)
 from ..errors import ServiceError
+from ..storage import response as response_body
+from ..storage.journal import MAX_RECORD_BYTES
 from ..records import binding as binding_records
 from ..records import checkpoint
 from ..records import loop as loop_records
@@ -346,6 +349,58 @@ class Session:
         self._settle_previews(batch)
         self._notify_watchers(seq, batch)
         return seq
+
+    def _followup_exceeds(self, predecessor, followups, *,
+                          point_kind=None) -> bool:
+        """Whether a later batch would exceed one journal line after `predecessor`.
+
+        Neither batch is written. The predecessor is projected first — the
+        explicit layer, the timeline node, and the same JSONL line
+        `Journal.append` builds — and each followup is measured against that
+        projected head. `point_kind` applies only to followups, matching a
+        close that asks for a point. A batch that cannot be encoded is
+        already too large to commit.
+        """
+        records = self._journal.records
+        seq = self._journal.seq + 1
+        _size, records, absorbed = self._projected_line(
+            predecessor, records, seq, carry=True)
+        carry = not absorbed
+        for changes in followups:
+            seq += 1
+            size, records, absorbed = self._projected_line(
+                changes, records, seq, carry=carry, point_kind=point_kind)
+            if size > MAX_RECORD_BYTES:
+                return True
+            if absorbed:
+                carry = False
+        return False
+
+    def _projected_line(self, changes, records, seq, *, carry,
+                        point_kind=None):
+        """Return size, projected records, and whether the layer was absorbed."""
+        staged = self._carry_explicit_layer(changes) if carry else changes
+        batch = decorate_timeline(
+            self.kind, records, seq, staged, point_kind)
+        try:
+            isolated = json.loads(json.dumps(
+                batch, ensure_ascii=False, allow_nan=False,
+                separators=(",", ":")))
+            physical = response_body.encode(
+                isolated, records, self._journal.path,
+                snapshot=self._journal.snapshot)
+            text = json.dumps(
+                {"version": 1, "seq": seq, "changes": physical},
+                ensure_ascii=False, allow_nan=False,
+                separators=(",", ":")) + "\n"
+            size = len(text.encode("utf-8"))
+        except (TypeError, ValueError, UnicodeError):
+            return MAX_RECORD_BYTES + 1, records, False
+        projected = dict(records)
+        for change in batch:
+            projected[change["id"]] = change["value"]
+        absorbed = any(change["id"] == EXPLICIT_KEY for change in batch)
+        return size, projected, absorbed
 
     def _settle_previews(self, batch) -> None:
         """Resolve the preview drafts this committed batch decides about.
