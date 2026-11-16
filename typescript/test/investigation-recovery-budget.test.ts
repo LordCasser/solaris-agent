@@ -37,6 +37,8 @@ async function until(predicate: () => boolean): Promise<void> {
 }
 
 function requests(session: Session): [string, FrozenRequest][] {
+  // 片 4 hydrate：先翻转恢复窗口（一次公开读），再取与 dense 一致的逻辑记录。
+  session.journal.snapshot();
   return [...session.journal.records].filter(([id]) => id.startsWith('request:')) as [string, FrozenRequest][];
 }
 

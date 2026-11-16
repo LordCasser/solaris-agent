@@ -54,8 +54,11 @@ function fixture(result = response(), kind = 'workflow', inputRef = 'A', ref = '
 function rows(path: string): Row[] { return readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as Row); }
 function values(changes: readonly Change[]): Map<string, unknown> { return new Map(changes.map(change => [change.id, structuredClone(change.value)])); }
 function coldEquals(path: string, expected: Map<string, unknown>): void {
+  // 片 4 hydrate 路径：有 manifest 的 loop journal 打开为按需物化的记录视图
+  //（LazyRecords）。恢复窗口内的整表迭代给出物理值，因此先做一次公开读
+  //（snapshot，同时断言与 dense 值一致）翻转到稳态，再比较物化后的记录序列。
   const cold = new Journal(path);
-  try { assert.deepEqual(cold.records, expected); assert.deepEqual(cold.snapshot(), expected); }
+  try { assert.deepEqual(cold.snapshot(), expected); assert.deepEqual([...cold.records], [...expected]); }
   finally { cold.close(); }
 }
 function noIo<T>(t: TestContext, operation: () => T): T {

@@ -39,6 +39,8 @@ class Script implements ProviderProtocol {
   }
 }
 function requests(session: Session): Map<string, Request> {
+  // 片 4 hydrate：先翻转恢复窗口（一次公开读），再取与 dense 一致的逻辑记录。
+  session.journal.snapshot();
   return new Map([...session.journal.records].filter(([id]) => id.startsWith('request:')).map(([id, value]) => [id.slice(8), value as Request]));
 }
 function harness(t: TestContext, kind: 'interactive' | 'workflow' | 'loop', protocol: Script) {

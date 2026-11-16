@@ -51,6 +51,8 @@ function channels(parsed: () => void = () => undefined): Channel[] {
 }
 
 function facts(session: Session) {
+  // 片 4 hydrate：先翻转恢复窗口（见 loop-admission-reentry 的同注），再取逻辑记录。
+  session.journal.snapshot();
   return {
     bytes: readFileSync(session.journal.path),
     seq: session.journal.seq,

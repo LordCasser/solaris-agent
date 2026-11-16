@@ -483,6 +483,11 @@ function fork(session: Session, index: TimelineIndex, current: CurrentMarker, po
     branch: { branchId, head: point.nodeId },
     commitSeq: session.journal.seq + 1,
   };
+  // Slice 5: these four records are one atomic batch. Request publication before
+  // the commit so the batch is in the generation file and the state fold when
+  // append returns, and the manifest frontier moves past it. A publication
+  // failure does not roll back the canonical rewind. replay never reaches here.
+  session.journal.requestForcedPublication();
   session.commitChanges([
     { id: `${BRANCH_PREFIX}${current.branchId}`, value: freeze(old) },
     { id: `${BRANCH_PREFIX}${branchId}`, value: newBranch(branchId, point.nodeId, point.nodeId, receipt.commitSeq) },

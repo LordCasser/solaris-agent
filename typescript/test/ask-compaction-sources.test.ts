@@ -202,10 +202,13 @@ function contextValue(prepared: ContextHistory): Omit<ContextHistory, 'recheck'>
 }
 
 function originalMessages(session: Session) {
+  // 片 4 hydrate：先翻转恢复窗口（一次公开读），再取与 dense 一致的逻辑记录。
+  session.journal.snapshot();
   return structuredClone(new Map([...session.journal.records].filter(([id]) => id.startsWith('message:'))));
 }
 
 function frozenRequests(session: Session) {
+  session.journal.snapshot();
   return structuredClone(new Map([...session.journal.records].filter(([id]) => id.startsWith('request:'))));
 }
 

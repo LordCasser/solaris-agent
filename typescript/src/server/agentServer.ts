@@ -324,7 +324,9 @@ function metadataValue(metadata: unknown): unknown {
     Called only after the removal is committed (the tombstone is already in
     the journal), so a failure here leaves an already-removed session whose
     leftover files no entry presents as valid. Stored response bodies and
-    tool evidence keep two artifact roots in this implementation; both clear. */
+    tool evidence keep two artifact roots in this implementation; both clear.
+    The derived publication sidecar clears with them: a same-id recreate is a
+    new object and must never inherit the old object's `.index/`. */
 function clearSessionFiles(journal: Journal): void {
   const stem = journal.path.slice(0, -'.jsonl'.length);
   journal.close();
@@ -333,7 +335,7 @@ function clearSessionFiles(journal: Journal): void {
   } catch {
     throw new ServiceError('storage-failed', 503);
   }
-  for (const directory of [`${stem}.artifacts`, join(stem, 'artifacts')]) {
+  for (const directory of [`${stem}.artifacts`, join(stem, 'artifacts'), `${stem}.index`]) {
     try {
       rmSync(directory, { recursive: true, force: true });
     } catch {

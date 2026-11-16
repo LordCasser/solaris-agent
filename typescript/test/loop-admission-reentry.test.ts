@@ -14,6 +14,9 @@ import { PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 
 function snapshot(session: Session) {
+  // 片 4 hydrate：冷开的记录视图在恢复窗口内迭代给出物理值，先做一次公开读
+  // 翻转到稳态，再取与 dense 一致的逻辑记录。
+  session.journal.snapshot();
   return {
     bytes: readFileSync(session.journal.path),
     seq: session.journal.seq,

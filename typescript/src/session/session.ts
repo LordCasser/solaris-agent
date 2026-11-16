@@ -645,10 +645,16 @@ export class Session implements SessionHandle {
     if (this.delegation !== null) adoptChildren(this.delegation);
   }
 
-  /** Adopt every replayed input record under its own journal key. */
+  /** Adopt every replayed input record under its own journal key.
+
+      Walk keys first and materialize only `input:` records. A hydrate-path
+      open keeps closed history physical until a value is touched; iterating
+      the whole map would parse every latest line and put the dense replay
+      cost back on the open path. Key order is unchanged. */
   private adoptInputs(options: RestoreOptions): void {
-    for (const [key, record] of options.journal.records) {
-      if (key.startsWith('input:')) this.adoptInput(key.slice('input:'.length), record);
+    for (const key of options.journal.records.keys()) {
+      if (!key.startsWith('input:')) continue;
+      this.adoptInput(key.slice('input:'.length), options.journal.records.get(key));
     }
   }
 
