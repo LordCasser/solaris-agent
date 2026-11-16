@@ -140,7 +140,7 @@ impl AgentServer {
         }
         let path = self.journal_path(channel, session_id);
         let mut journal = Journal::open(&path)?;
-        let session = if removed(journal.records()) {
+        let session = if removed(&journal) {
             // 墓碑残件:先补完被中断的清理,再在同一 ID 上初始化新对象。
             journal.close();
             clear_session_files(&path)?;
@@ -196,7 +196,7 @@ impl AgentServer {
             return Err(session_not_found());
         }
         let journal = Journal::open(path)?;
-        if removed(journal.records()) || !journal.records().contains_key("session") {
+        if removed(&journal) || !journal.contains_record("session") {
             return Err(session_not_found());
         }
         let session =
@@ -283,11 +283,12 @@ impl AgentServer {
         caller: Option<(&str, &str)>,
         principal: &Value,
     ) -> Result<Option<Value>> {
-        let journal = Journal::open(path)?;
-        if removed(journal.records()) || !journal.records().contains_key("session") {
+        let mut journal = Journal::open(path)?;
+        if removed(&journal) || !journal.contains_record("session") {
             return Ok(None);
         }
-        let record = logged_record(journal.records().get("session"), channel)?;
+        let session_record = journal.materialize("session")?;
+        let record = logged_record(session_record.as_ref(), channel)?;
         let owner = principal_key(&record["owner"]);
         if owner.is_some() && owner != caller {
             return Ok(None);
@@ -382,14 +383,15 @@ impl AgentServer {
             return Err(session_not_found());
         }
         let mut journal = Journal::open(path)?;
-        if removed(journal.records()) {
+        if removed(&journal) {
             // 已接受删除的残件:补完清理;对象不再作为有效 session 出现。
             journal.close();
             clear_session_files(path)?;
             return Err(session_not_found());
         }
         let owner = {
-            let record = logged_record(journal.records().get("session"), channel)?;
+            let session_record = journal.materialize("session")?;
+            let record = logged_record(session_record.as_ref(), channel)?;
             record["owner"].clone()
         };
         require_authority(&self.authorize, "delete", channel, Some(session_id), &owner)?;
@@ -489,12 +491,13 @@ impl AgentServer {
             return Err(session_not_found());
         }
         let mut journal = Journal::open(path)?;
-        if removed(journal.records()) {
+        if removed(&journal) {
             // 已接受删除的残件:对象不再作为有效 session 出现。
             journal.close();
             return Err(session_not_found());
         }
-        let owner = logged_record(journal.records().get("session"), channel)?["owner"].clone();
+        let session_record = journal.materialize("session")?;
+        let owner = logged_record(session_record.as_ref(), channel)?["owner"].clone();
         let sessions = self.registry();
         if let Some(session) = sessions.get(key).map(Arc::clone) {
             drop(sessions);
@@ -789,9 +792,11 @@ impl AgentServer {
         channel: &str,
         session_id: &str,
         principal: &Value,
-        journal: Journal,
+        mut journal: Journal,
     ) -> Result<Session> {
-        let session_record = journal.records().get("session").cloned();
+        // 按 id 取 session。records() 会把 hydrate 前缀整份解码,冷开就把
+        // 已闭合历史正文读进来。
+        let session_record = journal.materialize("session")?;
         verify_logged(session_record.as_ref(), channel, principal)?;
         let mut frozen_binding = binding.clone();
         frozen_binding.channel = channel_from_snapshot(
@@ -888,8 +893,8 @@ fn metadata_value(metadata: Option<Value>) -> Result<Option<Value>> {
 }
 
 /// 这份日志是否属于已被接受的删除:墓碑在,文件清理就可能曾被中断。
-fn removed(records: &std::collections::BTreeMap<String, Value>) -> bool {
-    records.contains_key(DELETED_KEY)
+fn removed(journal: &Journal) -> bool {
+    journal.contains_record(DELETED_KEY)
 }
 
 /// 已接受删除的墓碑记录:先于文件清理提交,清理中断的残件不再作为有效
@@ -963,6 +968,7 @@ fn capture_skills(channel: &Channel, record: &mut Value, journal_path: &Path) ->
 fn clear_session_files(journal_path: &Path) -> Result<()> {
     let artifacts = artifacts_dir(journal_path);
     std::fs::remove_file(journal_path).map_err(|_| storage_failed())?;
+    crate::storage::remove_index_directory(journal_path)?;
     crate::session::skills::remove_snapshot(journal_path)?;
     match std::fs::remove_dir_all(&artifacts) {
         Ok(()) => Ok(()),

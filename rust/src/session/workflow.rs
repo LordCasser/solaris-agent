@@ -5,6 +5,7 @@
 //! 上写哪些事实。检查点是恢复锚:失败或停止把活动调查与未配对调用同批闭合,
 //! 输入本身只按它自己的终态收尾。
 
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -13,11 +14,11 @@ use serde_json::{Value, json};
 use super::CancelScope;
 use super::handle::{Resume, Session};
 use super::state::{
-    InvestigationState, SessionState, change, deadline_of, input_id, settled_as, settled_record,
-    stopped_terminal, turn_id,
+    CALL_PREFIX, CALL_STATUSES, InvestigationState, SessionState, change, deadline_of, input_id,
+    settled_as, settled_record, stopped_terminal, turn_id,
 };
 use super::submission::Submission;
-use crate::core::conversation::{append_messages, closed_turn, read_messages};
+use crate::core::conversation::{append_messages, closed_turn, message_id, read_messages};
 use crate::core::surface::submission_view;
 use crate::core::tool::stage_open_closures;
 use crate::definitions::{Channel, WorkflowChannel};
@@ -214,7 +215,14 @@ pub(crate) fn close_investigations(session: &Session, request_id: &str, code: &s
 ///
 /// 还没有被接纳过输入的 session 没有检查点,这不是损坏;已有检查点但形状
 /// 不符、或活动条目找不回它的对话/turn/配置名,才是会话损坏,不猜测。
+///
+/// workflow 通道不装 hydrate,这里克隆整份投影(活动调查的历史与 TS
+/// `captureHistory` 一样要全量)。loop 的 hydrate 前缀只按 id 取检查点、
+/// 活动调查和它的 turn/call,不解码已闭合历史正文。
 pub(crate) fn adopt(session: &Session) -> Result<()> {
+    if session.lock().journal.prefix_lazy() {
+        return adopt_lazy(session);
+    }
     let (value, records, turns) = {
         let state = session.lock();
         (
@@ -273,6 +281,132 @@ pub(crate) fn adopt(session: &Session) -> Result<()> {
         state.investigations.insert(record_id, record);
     }
     Ok(())
+}
+
+/// loop/generation hydrate 恢复:不克隆整份 records。
+fn adopt_lazy(session: &Session) -> Result<()> {
+    let (workflow, revived) = {
+        let mut state = session.lock();
+        let Some(value) = state.journal.materialize(checkpoint::WORKFLOW_KEY)? else {
+            return Ok(());
+        };
+        let workflow = checkpoint::checked(&value)?;
+        let mut revived = Vec::new();
+        let entries: Vec<Value> = workflow["investigations"]
+            .as_object()
+            .into_iter()
+            .flat_map(|items| items.values().cloned())
+            .filter(|entry| entry["status"] == "active")
+            .collect();
+        for entry in entries {
+            let conversation_key = entry["conversationKey"]
+                .as_str()
+                .ok_or_else(corrupt)?
+                .to_owned();
+            let conversation = state
+                .journal
+                .materialize(&conversation_key)?
+                .filter(|value| value.is_object())
+                .ok_or_else(corrupt)?;
+            let turn = conversation["turnId"]
+                .as_str()
+                .filter(|turn| !turn.is_empty())
+                .ok_or_else(corrupt)?
+                .to_owned();
+            let turn_record = state
+                .journal
+                .materialize(&turn_id(&turn))?
+                .ok_or_else(corrupt)?;
+            let configuration = conversation["configuration"]
+                .as_str()
+                .ok_or_else(corrupt)?
+                .to_owned();
+            let conversation_id = conversation["conversationId"]
+                .as_str()
+                .ok_or_else(corrupt)?
+                .to_owned();
+            let count = conversation["messageCount"]
+                .as_u64()
+                .filter(|count| *count >= 1)
+                .ok_or_else(corrupt)?;
+            let mut messages_by_id = BTreeMap::new();
+            for index in 0..count as usize {
+                let id = message_id(&conversation_id, index);
+                let message = state.journal.materialize(&id)?.ok_or_else(corrupt)?;
+                messages_by_id.insert(id, message);
+            }
+            let messages = read_messages(&messages_by_id, &conversation)?;
+            let call_keys: Vec<String> = state
+                .journal
+                .record_keys()
+                .iter()
+                .filter(|id| id.starts_with(CALL_PREFIX))
+                .cloned()
+                .collect();
+            let mut call_ids = Vec::new();
+            for id in call_keys {
+                let same_turn = state
+                    .journal
+                    .peek_record(&id)
+                    .and_then(|record| record["turnId"].as_str())
+                    == Some(turn.as_str());
+                if same_turn {
+                    call_ids.push(id);
+                }
+            }
+            let mut calls = Vec::new();
+            for id in call_ids {
+                let record = state.journal.materialize(&id)?.ok_or_else(corrupt)?;
+                let call_ref = id.strip_prefix(CALL_PREFIX).unwrap_or_default();
+                if record["callRef"].as_str() != Some(call_ref)
+                    || !CALL_STATUSES.contains(&record["status"].as_str().unwrap_or_default())
+                    || record["turnId"].as_str().is_none()
+                {
+                    return Err(corrupt());
+                }
+                calls.push((call_ref.to_owned(), record));
+            }
+            revived.push(Revived {
+                record_id: conversation_key,
+                conversation,
+                messages,
+                turn_id: turn,
+                turn: turn_record,
+                calls,
+                configuration,
+            });
+        }
+        (workflow, revived)
+    };
+    for item in &revived {
+        session.workflow_configuration(&item.configuration)?;
+    }
+    let mut state = session.lock();
+    for item in revived {
+        state.turns.insert(item.turn_id, item.turn);
+        for (call_ref, record) in item.calls {
+            state.calls.insert(call_ref, record);
+        }
+        state.investigations.insert(
+            item.record_id,
+            InvestigationState {
+                conversation: item.conversation,
+                messages: item.messages,
+            },
+        );
+    }
+    state.checkpoint = Some(workflow);
+    Ok(())
+}
+
+struct Revived {
+    record_id: String,
+    conversation: Value,
+    messages: Vec<Value>,
+    turn_id: String,
+    turn: Value,
+    calls: Vec<(String, Value)>,
+    configuration: String,
 }
 
 /// 恢复的收尾段:已保存停止决定的收尾与被打断调查的闭合,在任何门裁决下

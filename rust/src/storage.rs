@@ -5,8 +5,10 @@
 //! 裁决归 session。
 
 mod journal;
+mod journal_index;
 mod lock;
 mod response;
 
 pub use journal::Journal;
+pub(crate) use journal_index::remove_index_directory;
 pub use lock::VolumeLock;

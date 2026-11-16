@@ -677,6 +677,23 @@ fn body_sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+#[cfg(test)]
+thread_local! {
+    static BODY_READ_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 测试观察:自上次重置以来,正文附件实际读入的字节数。
+#[cfg(test)]
+pub(crate) fn reset_body_read_bytes() {
+    BODY_READ_BYTES.with(|cell| cell.set(0));
+}
+
+/// 测试观察:见 [`reset_body_read_bytes`]。
+#[cfg(test)]
+pub(crate) fn body_read_bytes() -> u64 {
+    BODY_READ_BYTES.with(|cell| cell.get())
+}
+
 fn read_body(path: &Path, descriptor: &Value) -> Result<Value> {
     exact_fields(descriptor, &["artifactRef", "bytes"])?;
     let hash = descriptor["artifactRef"]
@@ -693,6 +710,8 @@ fn read_body(path: &Path, descriptor: &Value) -> Result<Value> {
         .filter(|bytes| *bytes <= MAX_SAFE_INTEGER)
         .ok_or_else(corrupt)?;
     let body = fs::read(body_path(path, hash)).map_err(|_| corrupt())?;
+    #[cfg(test)]
+    BODY_READ_BYTES.with(|cell| cell.set(cell.get().saturating_add(body.len() as u64)));
     if body.len() as u64 != bytes || digest(&body) != hash {
         return Err(corrupt());
     }

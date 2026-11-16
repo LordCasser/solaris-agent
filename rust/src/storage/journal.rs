@@ -1,7 +1,7 @@
 //! 追加式 JSONL 日志:打开即冷重放,损坏分级,每批落盘后序号递增。
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
 
+use super::journal_index::{self, ClassifyOptions, IndexRow, SourceVerdict};
 use super::response;
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
@@ -78,6 +79,40 @@ impl Sink for File {
     }
 }
 
+/// 写侧未发布记账。前沿来自上次接受的 manifest；没有 sidecar 时从 0 起算。
+struct Derived {
+    frontier_seq: u64,
+    frontier_offset: u64,
+    published: bool,
+    pending_rows: Vec<IndexRow>,
+    pending_bytes: u64,
+    pending_batches: u64,
+    force: bool,
+}
+
+impl Default for Derived {
+    fn default() -> Self {
+        Self {
+            frontier_seq: 0,
+            frontier_offset: 0,
+            published: false,
+            pending_rows: Vec::new(),
+            pending_bytes: 0,
+            pending_batches: 0,
+            force: false,
+        }
+    }
+}
+
+/// loop/generation 冷开的已验证前缀。`logical` 为假时，前缀批次仍是物理行，
+/// 值按需解码；interactive/workflow 不装这条路径。
+struct FastPrefix {
+    rows: Vec<IndexRow>,
+    frontier_seq: u64,
+    frontier_offset: u64,
+    logical: Cell<bool>,
+}
+
 /// 一个 session 的追加日志:打开时重放完整行,之后只追加。
 ///
 /// 单进程单写者。`records` 是当前记录状态:打开时由日志重建,之后每次成功
@@ -91,19 +126,27 @@ impl Sink for File {
 pub struct Journal {
     path: PathBuf,
     seq: u64,
-    records: BTreeMap<String, Value>,
+    /// 当前投影。hydrate 完成前，前缀里还没被点名的记录可能仍是物理值；
+    /// `ensure_logical` 之后与 dense 重放逐值相同。
+    records: UnsafeCell<BTreeMap<String, Value>>,
     order: Vec<String>,
-    /// 已提交批次的完整逻辑版本:下标 `seq - 1`,值是批内 changes 的独立克隆。
-    /// 与 `records` 的当前投影分开,只由成功提交或重放的批次追加。
-    batches: Vec<Vec<(String, Value)>>,
-    /// id → 已发布版本槽,按 commit seq 升序。槽是 `(seq, 批下标, 批内下标)`,
-    /// value 仍只活在 `batches`;读路径从那里克隆,索引本身不再存一份 JSON。
+    /// 已提交批次的完整版本:下标 `seq - 1`。dense 路径上从一开始就是逻辑值；
+    /// hydrate 路径上前缀先放物理行，第一次逻辑读再整行换掉。
+    batches: UnsafeCell<Vec<Vec<(String, Value)>>>,
+    /// id → 已发布版本槽,按 commit seq 升序。
     versions_by_id: HashMap<String, Vec<VersionSlot>>,
     /// session 按某个已发布上界填入的序号列表。Journal 不解释、不填充;
     /// 只留最近使用的两个上界。冷开是新的 Journal,列表为空,由 session 重算。
     derived_seqs: RefCell<DerivedSeqCache>,
     handle: Option<Box<dyn Sink>>,
     faulted: bool,
+    size: u64,
+    derived: Derived,
+    fast: Option<FastPrefix>,
+    /// 最新值已经是逻辑值的 id。物理前缀不在这里。
+    logical_ids: HashSet<String>,
+    in_materialization: Cell<bool>,
+    index_observations: u32,
     #[cfg(test)]
     trace: RefCell<Option<ReadTrace>>,
 }
@@ -175,13 +218,19 @@ impl Journal {
         let mut journal = Self {
             path,
             seq: 0,
-            records: BTreeMap::new(),
+            records: UnsafeCell::new(BTreeMap::new()),
             order: Vec::new(),
-            batches: Vec::new(),
+            batches: UnsafeCell::new(Vec::new()),
             versions_by_id: HashMap::new(),
             derived_seqs: RefCell::new(DerivedSeqCache::new()),
             handle: None,
             faulted: false,
+            size: 0,
+            derived: Derived::default(),
+            fast: None,
+            logical_ids: HashSet::new(),
+            in_materialization: Cell::new(false),
+            index_observations: 0,
             #[cfg(test)]
             trace: RefCell::new(None),
         };
@@ -200,8 +249,125 @@ impl Journal {
     }
 
     /// 重放重建的记录快照:变更 id → 最新 value。
+    ///
+    /// hydrate 前缀在第一次要整份投影时解码成与 dense 相同的逻辑值。
+    /// 冷开恢复不要走这里:整份投影会读已闭合历史正文。用 [`record_keys`]
+    /// 与 [`materialize`]。
     pub fn records(&self) -> &BTreeMap<String, Value> {
-        &self.records
+        if !self.in_materialization.get() {
+            if let Err(error) = self.ensure_logical() {
+                panic!("{}", error.code);
+            }
+        }
+        self.records_raw()
+    }
+
+    fn records_raw(&self) -> &BTreeMap<String, Value> {
+        unsafe { &*self.records.get() }
+    }
+
+    /// 首插键序。不解码值,hydrate 前缀也不把物理行换成逻辑值。
+    pub(crate) fn record_keys(&self) -> &[String] {
+        &self.order
+    }
+
+    /// 已发布前缀是否仍有未整份解码的物理值。
+    ///
+    /// interactive/workflow 不装快速路径,恒为 false,恢复继续克隆整份投影。
+    pub(crate) fn prefix_lazy(&self) -> bool {
+        self.fast
+            .as_ref()
+            .is_some_and(|fast| !fast.logical.get())
+    }
+
+    /// 当前内存里的值,不解码。物理前缀记录仍是日志原文。
+    pub(crate) fn peek_record(&self, id: &str) -> Option<&Value> {
+        self.records_raw().get(id)
+    }
+
+    /// 键是否存在。不解码值。
+    pub(crate) fn contains_record(&self, id: &str) -> bool {
+        self.records_raw().contains_key(id)
+    }
+
+    /// 按 id 取一份逻辑值。
+    ///
+    /// hydrate 前缀只解码这一条及其同行引用闭包,其余已发布值保持物理惰性。
+    /// 值摘要不符则整份回退 dense,与 [`ensure_logical`] 相同。
+    pub(crate) fn materialize(&mut self, id: &str) -> Result<Option<Value>> {
+        if self.prefix_lazy() && !self.logical_ids.contains(id) && self.records_raw().contains_key(id)
+        {
+            if let Err(error) = self.logicalize(id, &mut Vec::new()) {
+                if error.code == "digest-drift" {
+                    self.fallback_dense_shared()?;
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(self.records_raw().get(id).cloned())
+    }
+
+    fn records_mut(&self) -> &mut BTreeMap<String, Value> {
+        unsafe { &mut *self.records.get() }
+    }
+
+    fn batches(&self) -> &[Vec<(String, Value)>] {
+        unsafe { &*self.batches.get() }
+    }
+
+    fn batches_mut(&self) -> &mut Vec<Vec<(String, Value)>> {
+        unsafe { &mut *self.batches.get() }
+    }
+
+    /// 把 hydrate 前缀换成与 dense 重放相同的逻辑值。没有快速路径时是空操作。
+    ///
+    /// 值摘要对不上是内部 `digest-drift`（调用方整份回退 dense）；行摘要或
+    /// 正文损坏仍是 `corrupt-session`。已经对齐之后不再读正文。
+    pub(crate) fn ensure_logical(&self) -> Result<()> {
+        let Some(frontier) = self
+            .fast
+            .as_ref()
+            .filter(|fast| !fast.logical.get())
+            .map(|fast| fast.frontier_seq)
+        else {
+            return Ok(());
+        };
+        if self.in_materialization.get() {
+            return Ok(());
+        }
+        self.in_materialization.set(true);
+        let rebuilt = self.rebuild_logical_prefix(frontier);
+        self.in_materialization.set(false);
+        match rebuilt {
+            Ok(()) => {
+                if let Some(fast) = self.fast.as_ref() {
+                    fast.logical.set(true);
+                }
+                Ok(())
+            }
+            Err(error) if error.code == "digest-drift" => self.fallback_dense_shared(),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 本次 load 观察索引源的次数。尾修和同一句柄上的第二次读取都不该再加。
+    #[cfg(test)]
+    pub(crate) fn index_observations(&self) -> u32 {
+        self.index_observations
+    }
+
+    /// hydrate 路径是否装上了。interactive/workflow 和任何分类失败都是 false。
+    #[cfg(test)]
+    pub(crate) fn fast_installed(&self) -> bool {
+        self.fast.is_some()
+    }
+
+    /// rewind 提交前调用:下一次成功追加无视 1MiB/128 批阈值发布。
+    ///
+    /// 只置位。幂等重放不调用。发布失败不回滚已经落下的 canonical 批次。
+    pub(crate) fn request_forced_publication(&mut self) {
+        self.derived.force = true;
     }
 
     /// 记录 id 的首插顺序:重放序即文件序,此后新 id 追加、覆盖原位保留。
@@ -224,9 +390,22 @@ impl Journal {
         seqs: Option<&BTreeSet<u64>>,
         until_seq: Option<u64>,
     ) -> BTreeMap<String, Value> {
+        if !self.in_materialization.get() {
+            if let Err(error) = self.ensure_logical() {
+                panic!("{}", error.code);
+            }
+        }
+        self.snapshot_from(seqs, until_seq)
+    }
+
+    fn snapshot_from(
+        &self,
+        seqs: Option<&BTreeSet<u64>>,
+        until_seq: Option<u64>,
+    ) -> BTreeMap<String, Value> {
         let until = until_seq.unwrap_or(self.seq);
         let mut latest = BTreeMap::new();
-        for (index, changes) in self.batches.iter().enumerate() {
+        for (index, changes) in self.batches().iter().enumerate() {
             let seq = index as u64 + 1;
             if seq > until {
                 break;
@@ -247,6 +426,11 @@ impl Journal {
     /// 缺失 id、或上界早于首版,为空。关闭追加句柄不影响读取。返回值和
     /// `snapshot` 一样是克隆,不与 `batches` 共享可变 JSON。
     pub(crate) fn versions(&self, identifier: &str, until_seq: Option<u64>) -> Vec<(u64, Value)> {
+        if !self.in_materialization.get() {
+            if let Err(error) = self.ensure_logical() {
+                panic!("{}", error.code);
+            }
+        }
         #[cfg(test)]
         self.trace_id(false, identifier);
         let until = until_seq.unwrap_or(self.seq);
@@ -266,7 +450,7 @@ impl Journal {
             if let Some(trace) = self.trace.borrow_mut().as_mut() {
                 trace.clones += 1;
             }
-            let value = self.batches[slot.batch][slot.change].1.clone();
+            let value = self.batches()[slot.batch][slot.change].1.clone();
             versions.push((slot.seq, value));
         }
         versions
@@ -377,23 +561,39 @@ impl Journal {
     }
 
     /// 重放完整行,再修复或丢弃一段没有换行结尾的尾字节。
+    ///
+    /// 索引源在这次 load 里只观察一次。loop/generation 且整份分类通过时，
+    /// 已发布前缀不重放，只留下偏移表；未发布尾部和尾修仍走现有解码。
     fn load(&mut self) -> Result<()> {
         let data = match fs::read(&self.path) {
             Ok(data) => data,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(_) => return Err(storage_failed()),
         };
+        self.size = data.len() as u64;
         let complete = data
             .iter()
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |last| last + 1);
-        self.replay(&data[..complete])?;
+        let verdict = self.observe_index(&data);
+        let installed = if let Some(SourceVerdict::Accept(accepted)) = verdict.as_ref() {
+            self.try_fast(&data, accepted, complete)?
+        } else {
+            false
+        };
+        if !installed {
+            self.replay(&data[..complete])?;
+        }
         let writer = self.open_writer()?;
         self.handle = Some(writer);
+        if let Ok(metadata) = fs::metadata(&self.path) {
+            self.size = metadata.len();
+        }
         let tail = &data[complete..];
         if !tail.is_empty() {
             self.repair_tail(tail, complete as u64)?;
         }
+        self.settle_derived(verdict.as_ref());
         Ok(())
     }
 
@@ -425,16 +625,21 @@ impl Journal {
             Err(_) => return self.truncate_tail(size),
         };
         // A complete outer batch must hydrate before even its newline is repaired.
+        self.prepare_changes(changes_of(&row))?;
         let batch = self.logical_batch(&row)?;
         self.write_line(b"\n")?;
-        self.publish(batch);
+        let mut line = tail.to_vec();
+        line.push(b'\n');
+        self.publish(batch.clone());
+        self.record_pending(size, &line, &batch);
+        self.size = size + line.len() as u64;
         Ok(())
     }
 
     fn logical_batch(&self, row: &Value) -> Result<Vec<(String, Value)>> {
         let changes = row["changes"].as_array().ok_or_else(corrupt_session)?;
-        let logical = response::decode(changes, &self.records, &self.path, |seqs, upper| {
-            self.snapshot(seqs, upper)
+        let logical = response::decode(changes, self.records(), &self.path, |seqs, upper| {
+            self.snapshot_from(seqs, upper)
         })?;
         Ok(logical
             .into_iter()
@@ -448,13 +653,15 @@ impl Journal {
     }
 
     /// 尾修:按最后一个完整行截断并落盘。
-    fn truncate_tail(&self, size: u64) -> Result<()> {
+    fn truncate_tail(&mut self, size: u64) -> Result<()> {
         let handle = OpenOptions::new()
             .write(true)
             .open(&self.path)
             .map_err(|_| storage_failed())?;
         handle.set_len(size).map_err(|_| storage_failed())?;
-        handle.sync_all().map_err(|_| storage_failed())
+        handle.sync_all().map_err(|_| storage_failed())?;
+        self.size = size;
+        Ok(())
     }
 
     /// 追加句柄:单写者,生命周期跟随本次打开。
@@ -479,8 +686,10 @@ impl Journal {
             return Err(storage_failed());
         }
         validate_changes(changes)?;
-        let physical = response::encode(changes, &self.records, &self.path, |seqs, upper| {
-            self.snapshot(seqs, upper)
+        self.ensure_logical()?;
+        self.prepare_changes(changes)?;
+        let physical = response::encode(changes, self.records(), &self.path, |seqs, upper| {
+            self.snapshot_from(seqs, upper)
         })?;
         let mut line = encode_line(self.seq + 1, &physical)?;
         line.push('\n');
@@ -490,7 +699,7 @@ impl Journal {
             self.faulted = true;
             return Err(storage_failed());
         }
-        let batch = changes
+        let batch: Vec<(String, Value)> = changes
             .iter()
             .map(|change| {
                 (
@@ -499,16 +708,19 @@ impl Journal {
                 )
             })
             .collect();
-        self.publish(batch);
+        let offset = self.size;
+        self.publish(batch.clone());
+        self.record_pending(offset, line.as_bytes(), &batch);
+        self.advance_publication(line.len() as u64);
         Ok(self.seq)
     }
 
     /// 以首插位保置覆盖一条记录:新 id 追加进插入序,已有 id 原位更新。
     fn upsert(&mut self, id: &str, value: Value) {
-        if !self.records.contains_key(id) {
+        if !self.records().contains_key(id) {
             self.order.push(id.to_owned());
         }
-        self.records.insert(id.to_owned(), value);
+        self.records_mut().insert(id.to_owned(), value);
     }
 
     /// 发布一个已落盘批次:更新当前投影,追加不可变版本索引并递增序号。
@@ -516,7 +728,7 @@ impl Journal {
     /// 只在写入落盘成功或冷重放确认批次后调用。id 版本槽与 `batches` 一起
     /// 延长;拒写、faulted 和损坏行不会到这里,因此读路径只消费已验证数据。
     fn publish(&mut self, changes: Vec<(String, Value)>) {
-        let batch_index = self.batches.len();
+        let batch_index = self.batches().len();
         let seq = self.seq + 1;
         for (change_index, (id, value)) in changes.iter().enumerate() {
             self.upsert(id, value.clone());
@@ -531,8 +743,20 @@ impl Journal {
                 self.versions_by_id.insert(id.clone(), vec![slot]);
             }
         }
-        self.batches.push(changes);
+        self.batches_mut().push(changes);
         self.seq = seq;
+        if self.fast.is_some() {
+            let ids: Vec<String> = self
+                .batches()
+                .last()
+                .into_iter()
+                .flatten()
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                self.logical_ids.insert(id);
+            }
+        }
     }
 
     /// Whether the append handle has been closed; reading this never changes the journal.
@@ -542,8 +766,12 @@ impl Journal {
 
     /// 关闭追加句柄;之后追加返回 `session-closed`。
     ///
+    /// 未发布尾部先尝试发布。发布失败留下旧 manifest，不成为 close 的新错误。
     /// 句柄由 `File` 的 drop 关闭,std 无法回报 close 错误。
     pub fn close(&mut self) {
+        if self.handle.is_some() && self.ensure_logical().is_ok() {
+            self.publish_derived();
+        }
         self.handle = None;
     }
 
@@ -556,6 +784,645 @@ impl Journal {
     }
 }
 
+impl Journal {
+    fn observe_index(&mut self, data: &[u8]) -> Option<SourceVerdict> {
+        self.index_observations += 1;
+        let (stat, _) = journal_index::observe_source(&self.path, Some(data));
+        Some(journal_index::classify_source(
+            &self.path,
+            &stat,
+            ClassifyOptions {
+                verify_index: true,
+                stat_signals: true,
+                logged_channel: None,
+                from: Some(data),
+            },
+        ))
+    }
+
+    fn settle_derived(&mut self, verdict: Option<&SourceVerdict>) {
+        if let Some(SourceVerdict::Accept(accepted)) = verdict {
+            self.derived.published = true;
+            self.derived.frontier_seq = accepted.frontier_seq;
+            self.derived.frontier_offset = accepted.frontier_offset;
+        }
+        let (frontier_offset, frontier_seq) = if self.derived.published {
+            (self.derived.frontier_offset, self.derived.frontier_seq)
+        } else {
+            (0, 0)
+        };
+        self.derived.pending_bytes = self.size.saturating_sub(frontier_offset);
+        self.derived.pending_batches = self.seq.saturating_sub(frontier_seq);
+    }
+
+    fn try_fast(
+        &mut self,
+        data: &[u8],
+        accepted: &journal_index::AcceptedSource,
+        complete: usize,
+    ) -> Result<bool> {
+        if !fast_eligible(data) {
+            return Ok(false);
+        }
+        match self.install_fast(data, accepted, complete) {
+            Ok(()) => Ok(true),
+            Err(error) if error.code == "digest-drift" => {
+                self.reset_projection();
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn install_fast(
+        &mut self,
+        data: &[u8],
+        accepted: &journal_index::AcceptedSource,
+        complete: usize,
+    ) -> Result<()> {
+        let rows: Vec<IndexRow> = accepted
+            .rows
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| row.seq <= accepted.frontier_seq)
+            .collect();
+        if rows.len() as u64 != accepted.frontier_seq {
+            return Err(corrupt_session());
+        }
+        for row in &rows {
+            let start = row.offset as usize;
+            let end = start + row.length as usize;
+            let line = data.get(start..end).ok_or_else(corrupt_session)?;
+            if line.last() != Some(&b'\n') || journal_index::sha256_hex(line) != row.digest {
+                return Err(corrupt_session());
+            }
+            let text = std::str::from_utf8(&line[..line.len() - 1]).map_err(|_| corrupt_session())?;
+            let parsed = decode(text, row.seq)?;
+            let batch = physical_batch(&parsed)?;
+            self.publish(batch);
+        }
+        self.fast = Some(FastPrefix {
+            rows,
+            frontier_seq: accepted.frontier_seq,
+            frontier_offset: accepted.frontier_offset,
+            logical: Cell::new(false),
+        });
+        if complete > accepted.frontier_offset as usize {
+            let tail = data
+                .get(accepted.frontier_offset as usize..complete)
+                .ok_or_else(corrupt_session)?;
+            self.replay_region(tail)?;
+        }
+        // 只解码 workflow 检查点闭包(最新缓存点名的正文)。records() 会把
+        // 整份前缀换成逻辑值,打开时就把已闭合历史正文读进来。
+        if self.records_raw().contains_key("workflow") && !self.logical_ids.contains("workflow") {
+            self.logicalize("workflow", &mut Vec::new())?;
+        }
+        Ok(())
+    }
+
+    fn replay_region(&mut self, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let text = std::str::from_utf8(data).map_err(|_| corrupt_session())?;
+        if !text.ends_with('\n') {
+            return Err(corrupt_session());
+        }
+        for line in text[..text.len() - 1].split('\n') {
+            let row = decode(line, self.seq + 1)?;
+            self.prepare_changes(changes_of(&row))?;
+            let batch = self.logical_batch(&row)?;
+            self.publish(batch);
+        }
+        Ok(())
+    }
+
+    fn reset_projection(&mut self) {
+        *self.records_mut() = BTreeMap::new();
+        self.order.clear();
+        *self.batches_mut() = Vec::new();
+        self.versions_by_id.clear();
+        self.seq = 0;
+        self.fast = None;
+        self.logical_ids.clear();
+    }
+
+    /// `&self` 读路径上的整份回退。Journal 不是 `Sync`，这次重建期间没有别的借用。
+    #[allow(invalid_reference_casting)]
+    fn fallback_dense_shared(&self) -> Result<()> {
+        let data = fs::read(&self.path).map_err(|_| storage_failed())?;
+        let complete = data
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |last| last + 1);
+        let journal = unsafe { &mut *(self as *const Journal as *mut Journal) };
+        journal.reset_projection();
+        journal.replay(&data[..complete])
+    }
+
+    fn prepare_changes(&mut self, changes: &[Value]) -> Result<()> {
+        if self.fast.is_none() {
+            return Ok(());
+        }
+        let (refs, timeline) = collect_codec_refs(changes);
+        let mut stack = Vec::new();
+        for id in refs {
+            self.logicalize(&id, &mut stack)?;
+        }
+        if timeline {
+            let timeline_ids = self.timeline_ids();
+            for id in timeline_ids {
+                self.logicalize(&id, &mut stack)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn logicalize(&mut self, id: &str, stack: &mut Vec<String>) -> Result<()> {
+        if self.fast.as_ref().is_some_and(|fast| fast.logical.get()) || self.logical_ids.contains(id) {
+            return Ok(());
+        }
+        if stack.iter().any(|seen| seen == id) {
+            return Ok(());
+        }
+        let frontier = self.fast.as_ref().map(|fast| fast.frontier_seq).unwrap_or(0);
+        let Some(seq) = self.latest_prefix_seq(id, frontier) else {
+            return Ok(());
+        };
+        stack.push(id.to_owned());
+        let parsed = self.read_prefix_changes(seq)?;
+        let closure = closure_ids(&parsed, id);
+        let subset: Vec<Value> = parsed
+            .iter()
+            .filter(|change| closure.contains(change["id"].as_str().unwrap_or_default()))
+            .cloned()
+            .collect();
+        let (refs, timeline) = collect_codec_refs(&subset);
+        let cross: Vec<String> = refs.into_iter().filter(|ref_id| !closure.contains(ref_id)).collect();
+        for ref_id in cross {
+            self.logicalize(&ref_id, stack)?;
+        }
+        if timeline {
+            let timeline_ids = self.timeline_ids();
+            for ref_id in timeline_ids {
+                if !closure.contains(&ref_id) {
+                    self.logicalize(&ref_id, stack)?;
+                }
+            }
+        }
+        stack.pop();
+        let logical = self.decode_subset(&subset)?;
+        self.apply_logical(seq, &logical)
+    }
+
+    fn latest_prefix_seq(&self, id: &str, frontier: u64) -> Option<u64> {
+        self.versions_by_id
+            .get(id)?
+            .iter()
+            .rev()
+            .map(|slot| slot.seq)
+            .find(|seq| *seq <= frontier)
+    }
+
+    fn read_prefix_changes(&self, seq: u64) -> Result<Vec<Value>> {
+        let row = self
+            .fast
+            .as_ref()
+            .and_then(|fast| fast.rows.get(seq as usize - 1))
+            .filter(|row| row.seq == seq)
+            .ok_or_else(corrupt_session)?;
+        let file = File::open(&self.path).map_err(|_| corrupt_session())?;
+        let mut buffer = vec![0; row.length as usize];
+        let read = read_exact_at(&file, &mut buffer, row.offset).map_err(|_| corrupt_session())?;
+        if read != buffer.len() || journal_index::sha256_hex(&buffer) != row.digest {
+            return Err(corrupt_session());
+        }
+        let text = std::str::from_utf8(&buffer[..buffer.len() - 1]).map_err(|_| corrupt_session())?;
+        let parsed = decode(text, seq)?;
+        let changes = parsed["changes"].as_array().ok_or_else(corrupt_session)?;
+        Ok(changes.clone())
+    }
+
+    fn decode_subset(&self, subset: &[Value]) -> Result<Vec<(String, Value)>> {
+        self.in_materialization.set(true);
+        let decoded = response::decode(subset, self.records(), &self.path, |seqs, upper| {
+            self.snapshot_from(seqs, upper)
+        });
+        self.in_materialization.set(false);
+        Ok(decoded?
+            .into_iter()
+            .map(|change| {
+                (
+                    change["id"].as_str().unwrap_or_default().to_owned(),
+                    change["value"].clone(),
+                )
+            })
+            .collect())
+    }
+
+    fn apply_logical(&mut self, seq: u64, logical: &[(String, Value)]) -> Result<()> {
+        let row = self
+            .fast
+            .as_ref()
+            .and_then(|fast| fast.rows.get(seq as usize - 1))
+            .cloned()
+            .ok_or_else(corrupt_session)?;
+        for (id, value) in logical {
+            let expected = row.ids.get(id).ok_or_else(corrupt_session)?;
+            if &journal_index::value_digest(value)? != expected {
+                return Err(Error::new("digest-drift", 503));
+            }
+        }
+        {
+            let batch = &mut self.batches_mut()[seq as usize - 1];
+            for (id, value) in logical {
+                if let Some(slot) = batch.iter_mut().find(|(existing, _)| existing == id) {
+                    slot.1 = value.clone();
+                }
+            }
+        }
+        for (id, value) in logical {
+            let latest = self
+                .versions_by_id
+                .get(id)
+                .and_then(|slots| slots.last())
+                .map(|slot| slot.seq);
+            if latest == Some(seq) {
+                self.records_mut().insert(id.clone(), value.clone());
+                self.logical_ids.insert(id.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn timeline_ids(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|id| {
+                id.starts_with("node:")
+                    || id.starts_with("branch:")
+                    || id.starts_with("point:")
+                    || *id == "current"
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn rebuild_logical_prefix(&self, frontier: u64) -> Result<()> {
+        let mut scratch = BTreeMap::new();
+        for seq in 1..=frontier {
+            let changes = self.read_prefix_changes(seq)?;
+            let decoded = response::decode(&changes, &scratch, &self.path, |seqs, upper| {
+                self.snapshot_from(seqs, upper)
+            })?;
+            let pairs: Vec<(String, Value)> = decoded
+                .into_iter()
+                .map(|change| {
+                    (
+                        change["id"].as_str().unwrap_or_default().to_owned(),
+                        change["value"].clone(),
+                    )
+                })
+                .collect();
+            let row = self
+                .fast
+                .as_ref()
+                .and_then(|fast| fast.rows.get(seq as usize - 1))
+                .ok_or_else(corrupt_session)?;
+            for (id, value) in &pairs {
+                let expected = row.ids.get(id).ok_or_else(corrupt_session)?;
+                if &journal_index::value_digest(value)? != expected {
+                    return Err(Error::new("digest-drift", 503));
+                }
+            }
+            // 先写入已解码前缀，后面的 snapshot 才能看见逻辑历史。
+            unsafe {
+                let batches = &mut *self.batches.get();
+                batches[seq as usize - 1] = pairs.clone();
+            }
+            for (id, value) in pairs {
+                scratch.insert(id, value);
+            }
+        }
+        let tail: Vec<Vec<(String, Value)>> = self.batches().iter().skip(frontier as usize).cloned().collect();
+        let records = unsafe { &mut *self.records.get() };
+        records.clear();
+        records.extend(scratch);
+        for batch in tail {
+            for (id, value) in batch {
+                records.insert(id, value);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_pending(&mut self, offset: u64, line: &[u8], batch: &[(String, Value)]) {
+        let mut ids = BTreeMap::new();
+        for (id, value) in batch {
+            let Ok(digest) = journal_index::value_digest(value) else {
+                return;
+            };
+            ids.insert(id.clone(), digest);
+        }
+        self.derived.pending_rows.push(IndexRow {
+            seq: self.seq,
+            offset,
+            length: line.len() as u64,
+            digest: journal_index::sha256_hex(line),
+            ids,
+        });
+    }
+
+    fn advance_publication(&mut self, bytes: u64) {
+        self.size += bytes;
+        self.derived.pending_bytes += bytes;
+        self.derived.pending_batches += 1;
+        if !self.derived.force
+            && self.derived.pending_bytes < journal_index::PUBLISH_PENDING_BYTES
+            && self.derived.pending_batches < journal_index::PUBLISH_PENDING_BATCHES
+        {
+            return;
+        }
+        self.publish_derived();
+    }
+
+    fn publish_derived(&mut self) {
+        if self.faulted || self.handle.is_none() {
+            return;
+        }
+        if !self.derived.force && self.derived.pending_batches == 0 {
+            return;
+        }
+        self.derived.force = false;
+        let _ = self.publish_derived_inner();
+    }
+
+    fn publish_derived_inner(&mut self) -> Result<()> {
+        self.seam("journal-fsynced");
+        let (rows, bytes) = self.build_publication()?;
+        let (stat, _) = journal_index::observe_source(&self.path, None);
+        let manifest = journal_index::build_manifest(&self.path, &rows, &bytes, &stat)
+            .map_err(|_| storage_failed())?;
+        let index_dir = journal_index::index_directory_for(&self.path);
+        journal_index::write_generation_file(&index_dir, &manifest.index.generation, &bytes)
+            .map_err(|_| storage_failed())?;
+        self.seam("generation-written");
+        journal_index::publish_manifest_file(&index_dir, &manifest).map_err(|_| storage_failed())?;
+        self.seam("manifest-renamed");
+        journal_index::cleanup_generations(&index_dir, &manifest.index.generation);
+        self.derived.published = true;
+        self.derived.frontier_seq = manifest.frontier.seq;
+        self.derived.frontier_offset = manifest.frontier.offset;
+        self.derived.pending_rows.clear();
+        self.derived.pending_bytes = 0;
+        self.derived.pending_batches = 0;
+        if let Some(fast) = self.fast.as_mut() {
+            fast.rows = rows;
+            fast.frontier_seq = manifest.frontier.seq;
+            fast.frontier_offset = manifest.frontier.offset;
+            fast.logical.set(true);
+        }
+        Ok(())
+    }
+
+    fn build_publication(&mut self) -> Result<(Vec<IndexRow>, Vec<u8>)> {
+        let (stat, _) = journal_index::observe_source(&self.path, None);
+        let logged = self
+            .records()
+            .get("session")
+            .and_then(|record| record["channel"].as_str())
+            .map(str::to_owned);
+        let mut prefix = Vec::new();
+        let mut start_seq = 0u64;
+        let mut start_offset = 0u64;
+        if self.derived.published {
+            let verdict = journal_index::classify_source(
+                &self.path,
+                &stat,
+                ClassifyOptions {
+                    verify_index: true,
+                    stat_signals: true,
+                    logged_channel: logged.as_deref(),
+                    from: None,
+                },
+            );
+            if let SourceVerdict::Accept(accepted) = verdict {
+                prefix = accepted
+                    .rows
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|row| row.seq <= accepted.frontier_seq)
+                    .collect();
+                start_seq = accepted.frontier_seq;
+                start_offset = accepted.frontier_offset;
+            }
+        }
+        if start_seq == 0
+            && self.fast.as_ref().is_some_and(|fast| !fast.logical.get())
+        {
+            self.ensure_logical()?;
+        }
+        let mut rows = prefix;
+        rows.extend(self.scan_region(start_seq, start_offset)?);
+        rows.extend(self.derived.pending_rows.iter().cloned());
+        let bytes = journal_index::serialize_rows(&rows);
+        Ok((rows, bytes))
+    }
+
+    fn scan_region(&self, start_seq: u64, start_offset: u64) -> Result<Vec<IndexRow>> {
+        let end = self
+            .derived
+            .pending_rows
+            .first()
+            .map(|row| row.offset)
+            .unwrap_or(self.size);
+        if end <= start_offset {
+            return Ok(Vec::new());
+        }
+        let file = File::open(&self.path).map_err(|_| storage_failed())?;
+        let mut region = vec![0; (end - start_offset) as usize];
+        let read = read_exact_at(&file, &mut region, start_offset).map_err(|_| storage_failed())?;
+        if read != region.len() {
+            return Err(storage_failed());
+        }
+        let mut rows = Vec::new();
+        let mut line_start = 0usize;
+        while line_start < region.len() {
+            let Some(relative_end) = region[line_start..].iter().position(|byte| *byte == b'\n') else {
+                break;
+            };
+            let line_end = line_start + relative_end + 1;
+            let line = &region[line_start..line_end];
+            let seq = start_seq + rows.len() as u64 + 1;
+            let batch = self.batches().get(seq as usize - 1).ok_or_else(storage_failed)?;
+            let mut ids = BTreeMap::new();
+            for (id, value) in batch {
+                ids.insert(id.clone(), journal_index::value_digest(value)?);
+            }
+            rows.push(IndexRow {
+                seq,
+                offset: start_offset + line_start as u64,
+                length: line.len() as u64,
+                digest: journal_index::sha256_hex(line),
+                ids,
+            });
+            line_start = line_end;
+        }
+        Ok(rows)
+    }
+
+    fn seam(&self, point: &str) {
+        let _ = point;
+        #[cfg(test)]
+        if std::env::var("SOLARIS_PUBLISH_SEAM").ok().as_deref() == Some(point) {
+            unsafe {
+                kill(getpid(), 9);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+unsafe extern "C" {
+    fn getpid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn fast_eligible(data: &[u8]) -> bool {
+    let Some(end) = data.iter().position(|byte| *byte == b'\n') else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&data[..end]) else {
+        return false;
+    };
+    let Ok(row) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    row["changes"].as_array().is_some_and(|changes| {
+        changes.iter().any(|change| {
+            change["id"] == "session"
+                && matches!(change["value"]["kind"].as_str(), Some("loop" | "generation"))
+        })
+    })
+}
+
+fn physical_batch(row: &Value) -> Result<Vec<(String, Value)>> {
+    let changes = row["changes"].as_array().ok_or_else(corrupt_session)?;
+    Ok(changes
+        .iter()
+        .map(|change| {
+            (
+                change["id"].as_str().unwrap_or_default().to_owned(),
+                change["value"].clone(),
+            )
+        })
+        .collect())
+}
+
+fn closure_ids(changes: &[Value], id: &str) -> HashSet<String> {
+    let mut closure = HashSet::from([id.to_owned()]);
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for change in changes {
+            let change_id = change["id"].as_str().unwrap_or_default();
+            if !closure.contains(change_id) {
+                continue;
+            }
+            let (refs, _) = collect_codec_refs(std::slice::from_ref(change));
+            for ref_id in refs {
+                if changes.iter().any(|candidate| candidate["id"] == ref_id) && closure.insert(ref_id) {
+                    grew = true;
+                }
+            }
+        }
+    }
+    closure
+}
+
+fn collect_codec_refs(changes: &[Value]) -> (HashSet<String>, bool) {
+    let mut ids = HashSet::new();
+    let mut timeline = false;
+    for change in changes {
+        let id = change["id"].as_str().unwrap_or_default();
+        let value = &change["value"];
+        if !value.is_object() {
+            continue;
+        }
+        if let Some(rest) = id.strip_prefix("request:") {
+            let _ = rest;
+            let Some(messages) = value.get("messages").and_then(Value::as_array) else {
+                continue;
+            };
+            let source = value.get("historySource").filter(|source| source.is_object());
+            let source_key = source.and_then(|source| nonempty(source.get("conversationKey")));
+            let source_cid = source.and_then(|source| nonempty(source.get("conversationId")));
+            for message in messages {
+                let Some(reference) = message.as_object().and_then(|message| nonempty(message.get("responseRef"))) else {
+                    continue;
+                };
+                if let (Some(key), Some(cid), Some(index)) = (
+                    source_key,
+                    source_cid,
+                    message.get("index").and_then(Value::as_u64),
+                ) {
+                    let message_id = if key == "conversation" {
+                        format!("message:{index}")
+                    } else {
+                        format!("message:{cid}:{index}")
+                    };
+                    ids.insert(message_id);
+                }
+                ids.insert(format!("request:{reference}"));
+            }
+        } else if let Some(rest) = id.strip_prefix("attempt:") {
+            if value.get("responseRef").is_some() {
+                let reference = rest.rsplit_once(':').map(|(head, _)| head).unwrap_or(rest);
+                ids.insert(format!("request:{reference}"));
+            }
+        } else if id.starts_with("message:") || id.starts_with("turn:") {
+            if let Some(reference) = nonempty(value.get("responseRef")) {
+                ids.insert(format!("request:{reference}"));
+            }
+        } else if id == "workflow" {
+            if let Some(requests) = value.get("requests").and_then(Value::as_object) {
+                for entry in requests.values() {
+                    if let Some(reference) = nonempty(entry.get("responseRef")) {
+                        ids.insert(format!("request:{reference}"));
+                        timeline = true;
+                    }
+                }
+            }
+            if let Some(reference) = nonempty(value.get("inputRef")) {
+                ids.insert(format!("input:{reference}"));
+            }
+            ids.insert("session".to_owned());
+        }
+    }
+    (ids, timeline)
+}
+
+fn nonempty(value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str).filter(|text| !text.is_empty())
+}
+
+fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buffer, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = file.try_clone()?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read(buffer)
+    }
+}
+
 /// 一次写入加落盘;两步任一失败都不算这一批已提交。
 fn write_batch(handle: &mut Box<dyn Sink>, bytes: &[u8]) -> io::Result<()> {
     handle.write_all(bytes)?;
@@ -563,6 +1430,10 @@ fn write_batch(handle: &mut Box<dyn Sink>, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// 解析一行重放记录;任何偏离批次形状都按损坏处理。
+fn changes_of(row: &Value) -> &[Value] {
+    row["changes"].as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
 fn decode(line: &str, expected_seq: u64) -> Result<Value> {
     let row: Value = serde_json::from_str(line).map_err(|_| corrupt_session())?;
     if row["version"].as_u64() != Some(1) || row["seq"].as_u64() != Some(expected_seq) {
@@ -631,6 +1502,7 @@ fn storage_failed() -> Error {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
+    use std::process::Command;
 
     use serde_json::{Value, json};
 
@@ -893,7 +1765,7 @@ mod tests {
         assert_eq!(journal.append(&changes).unwrap_err().code, "storage-failed");
         assert_eq!(journal.seq(), 0);
         assert!(journal.records().is_empty());
-        assert!(journal.batches.is_empty());
+        assert!(journal.batches().is_empty());
         assert!(journal.versions("request:r", None).is_empty());
         let bytes = std::fs::read(&path).unwrap();
         assert!(!bytes.is_empty());
@@ -909,7 +1781,7 @@ mod tests {
         let cold = Journal::open(&path).unwrap();
         assert_eq!(cold.seq(), 1);
         assert_eq!(
-            cold.batches[0],
+            cold.batches()[0],
             changes
                 .iter()
                 .map(|change| (
@@ -942,7 +1814,7 @@ mod tests {
             } else {
                 assert_eq!(appended.unwrap_err().code, "record-too-large");
                 assert_eq!(journal.seq(), 0);
-                assert!(journal.batches.is_empty());
+                assert!(journal.batches().is_empty());
                 assert!(std::fs::read(&path).unwrap().is_empty());
             }
         }
@@ -1163,7 +2035,7 @@ mod tests {
         returned[0].1["nested"]["count"] = json!(8);
         returned[0].1["items"][0] = json!(8);
         journal
-            .records
+            .records_mut()
             .insert("shared".into(), json!("projection changed"));
         journal
             .append(&[json!({"id": "shared", "value": {"next": true}})])
@@ -1217,7 +2089,7 @@ mod tests {
             3
         );
 
-        journal.records.get_mut("value").unwrap()["nested"]["count"] = json!(4);
+        journal.records_mut().get_mut("value").unwrap()["nested"]["count"] = json!(4);
         assert_eq!(
             journal.snapshot(Some(&BTreeSet::from([1])), None)["value"],
             expected
@@ -1727,5 +2599,357 @@ mod tests {
             }
         }
         versions
+    }
+
+    fn loop_journal(dir: &Path) -> (std::path::PathBuf, Journal) {
+        let path = dir.join("tick").join("s1.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        (path.clone(), Journal::open(&path).unwrap())
+    }
+
+    fn session_change(kind: &str) -> Value {
+        json!({"id":"session","value":{"kind":kind,"channel":"tick","createdAt":"t0","sessionId":"s1"}})
+    }
+
+    #[test]
+    fn loop_publish_and_hydrate_match_dense_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut journal) = loop_journal(dir.path());
+        journal.append(&[session_change("loop")]).unwrap();
+        journal.append(&[json!({"id":"input:r","value":{"status":"completed","n":1}})]).unwrap();
+        journal
+            .append(&[json!({"id":"note","value":{"ok":true,"n":2}})])
+            .unwrap();
+        assert!(
+            !super::super::journal_index::index_directory_for(&path)
+                .join("manifest.json")
+                .exists(),
+            "under the threshold a live append does not publish"
+        );
+        journal.close();
+        let index = super::super::journal_index::index_directory_for(&path);
+        assert!(index.join("manifest.json").is_file());
+        let generations = std::fs::read_dir(index.join("g")).unwrap().count();
+        assert_eq!(generations, 1);
+
+        let hydrated = Journal::open(&path).unwrap();
+        assert!(hydrated.fast_installed());
+        assert_eq!(hydrated.index_observations(), 1);
+        let snapshot = hydrated.snapshot(None, None);
+        let versions = hydrated.versions("note", None);
+        assert!(hydrated.versions("missing", None).is_empty());
+        assert!(hydrated.records().get("missing").is_none());
+        let digest =
+            super::super::journal_index::state_digest_of_records(hydrated.records()).unwrap();
+        drop(hydrated);
+
+        super::super::journal_index::remove_index_directory(&path).unwrap();
+        let dense = Journal::open(&path).unwrap();
+        assert!(!dense.fast_installed());
+        assert_eq!(dense.snapshot(None, None), snapshot);
+        assert_eq!(dense.versions("note", None), versions);
+        assert_eq!(
+            super::super::journal_index::state_digest_of_records(dense.records()).unwrap(),
+            digest
+        );
+    }
+
+    #[test]
+    fn interactive_close_publishes_but_reopen_stays_dense() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut journal) = loop_journal(dir.path());
+        journal.append(&[session_change("interactive")]).unwrap();
+        journal.close();
+        let reopened = Journal::open(&path).unwrap();
+        assert!(!reopened.fast_installed());
+        assert_eq!(reopened.seq(), 1);
+        assert_eq!(reopened.index_observations(), 1);
+    }
+
+    #[test]
+    fn forced_publication_covers_the_tail_below_the_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut journal) = loop_journal(dir.path());
+        journal.append(&[session_change("loop")]).unwrap();
+        journal.request_forced_publication();
+        journal
+            .append(&[json!({"id":"rewind","value":{"ok":true}})])
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(
+            &std::fs::read(
+                super::super::journal_index::index_directory_for(&path).join("manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["frontier"]["seq"], 2);
+        let cold = Journal::open(&path).unwrap();
+        assert!(cold.fast_installed());
+        assert_eq!(cold.records()["rewind"]["ok"], true);
+    }
+
+    fn artifact_files(path: &Path) -> Vec<std::path::PathBuf> {
+        let dir = path.with_file_name(format!(
+            "{}.artifacts",
+            path.file_stem().unwrap().to_string_lossy()
+        ));
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|file| file.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn cached_round(round: u64, chars: usize) -> Vec<Value> {
+        let text = "字".repeat(chars);
+        let request_id = format!("in{round}");
+        let reference = format!("r{round}");
+        vec![
+            json!({"id": format!("input:{request_id}"), "value": {
+                "requestId": request_id, "content": "c", "status": "completed",
+                "admittedSeq": round, "round": round
+            }}),
+            json!({"id": format!("request:{reference}"), "value": {
+                "requestRef": reference, "purpose": "answer", "origin": "loop-round",
+                "owner": {"submissionId": request_id},
+                "result": {"text": text, "blocks": [{"type": "text", "text": text}], "stop": "stop"}
+            }}),
+            json!({"id": "workflow", "value": {
+                "inputRef": request_id, "round": round,
+                "requests": {"stable": {
+                    "status": "completed", "responseRef": reference, "text": text
+                }},
+                "investigations": {}, "state": {}, "saved": {}
+            }}),
+        ]
+    }
+
+    #[test]
+    fn hydrate_open_leaves_closed_bodies_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut journal) = loop_journal(dir.path());
+        journal.append(&[session_change("loop")]).unwrap();
+        for (round, chars) in [(1_u64, 4000_usize), (2, 6000), (3, 8000)] {
+            journal.append(&cached_round(round, chars)).unwrap();
+        }
+        journal.close();
+        let files = artifact_files(&path);
+        assert_eq!(files.len(), 3);
+        let sizes: Vec<u64> = files
+            .iter()
+            .map(|file| std::fs::metadata(file).unwrap().len())
+            .collect();
+        assert_eq!(
+            sizes.iter().collect::<std::collections::HashSet<_>>().len(),
+            3
+        );
+
+        super::super::response::reset_body_read_bytes();
+        let mut opened = Journal::open(&path).unwrap();
+        let read = super::super::response::body_read_bytes();
+        assert!(opened.fast_installed());
+        assert!(opened.prefix_lazy());
+        assert_eq!(sizes.iter().filter(|size| **size == read).count(), 1);
+        let keys = opened.record_keys().to_vec();
+        for id in &keys {
+            let needed = id == "session"
+                || id == "workflow"
+                || id == "loop"
+                || id == "stop"
+                || id == "binding"
+                || id.starts_with("input:")
+                || id.starts_with("inbox:");
+            if needed {
+                opened.materialize(id).unwrap();
+            }
+        }
+        assert_eq!(super::super::response::body_read_bytes(), read);
+        assert!(opened.prefix_lazy());
+        drop(opened);
+
+        let essential = files
+            .iter()
+            .find(|file| std::fs::metadata(file).unwrap().len() == read)
+            .unwrap()
+            .clone();
+        for file in &files {
+            if file != &essential {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        super::super::response::reset_body_read_bytes();
+        let reopened = Journal::open(&path).unwrap();
+        assert!(reopened.prefix_lazy());
+        assert_eq!(super::super::response::body_read_bytes(), read);
+        let full = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = reopened.records();
+        }));
+        assert!(full.is_err(), "整份解码必须碰到已删除的闭合正文");
+
+        std::fs::remove_file(&essential).unwrap();
+        match Journal::open(&path) {
+            Ok(_) => panic!("缺正文必须拒绝打开"),
+            Err(error) => assert_eq!(error.code, "corrupt-session"),
+        }
+    }
+
+    #[test]
+    fn hydrate_cold_open_skips_the_dense_body_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut journal) = loop_journal(dir.path());
+        journal.append(&[session_change("loop")]).unwrap();
+        journal.append(&cached_round(1, 4000)).unwrap();
+        for n in 0..1000 {
+            if n % 50 == 0 {
+                journal
+                    .append(&cached_round((n as u64) + 2, 20_000))
+                    .unwrap();
+            } else {
+                journal
+                    .append(&[json!({"id": format!("note:{n}"), "value": {"n": n}})])
+                    .unwrap();
+            }
+        }
+        journal.close();
+        let started = std::time::Instant::now();
+        let hydrated = Journal::open(&path).unwrap();
+        let hydrate_ms = started.elapsed().as_millis();
+        assert!(hydrated.fast_installed());
+        assert!(hydrated.prefix_lazy());
+        drop(hydrated);
+        super::super::journal_index::remove_index_directory(&path).unwrap();
+        let started = std::time::Instant::now();
+        let dense = Journal::open(&path).unwrap();
+        let dense_ms = started.elapsed().as_millis();
+        assert!(!dense.fast_installed());
+        eprintln!("hydrate_open_ms={hydrate_ms} dense_open_ms={dense_ms}");
+        assert!(
+            hydrate_ms < dense_ms,
+            "hydrate {hydrate_ms}ms should be cheaper than dense {dense_ms}ms"
+        );
+    }
+
+    #[test]
+    fn a_broken_manifest_reopens_dense_and_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut journal) = loop_journal(dir.path());
+        journal.append(&[session_change("loop")]).unwrap();
+        journal.append(&[json!({"id":"note","value":{"n":1}})]).unwrap();
+        journal.close();
+        let manifest = super::super::journal_index::index_directory_for(&path).join("manifest.json");
+        std::fs::write(&manifest, b"{not json").unwrap();
+        let hydrated = Journal::open(&path).unwrap();
+        assert!(!hydrated.fast_installed());
+        super::super::journal_index::remove_index_directory(&path).unwrap();
+        let dense = Journal::open(&path).unwrap();
+        assert_eq!(hydrated.snapshot(None, None), dense.snapshot(None, None));
+    }
+
+    #[test]
+    fn faulted_journal_does_not_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut journal) = loop_journal(dir.path());
+        journal.append(&[session_change("loop")]).unwrap();
+        journal.fail_append(false);
+        assert_eq!(
+            journal
+                .append(&[json!({"id":"note","value":true})])
+                .unwrap_err()
+                .code,
+            "storage-failed"
+        );
+        journal.close();
+        assert!(
+            !super::super::journal_index::index_directory_for(&path)
+                .join("manifest.json")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn publication_failure_keeps_the_committed_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut journal) = loop_journal(dir.path());
+        journal.append(&[session_change("loop")]).unwrap();
+        let index = super::super::journal_index::index_directory_for(&path);
+        std::fs::write(&index, b"not-a-directory").unwrap();
+        journal.request_forced_publication();
+        journal
+            .append(&[json!({"id":"note","value":{"kept":true}})])
+            .unwrap();
+        assert_eq!(journal.seq(), 2);
+        assert_eq!(journal.records()["note"]["kept"], true);
+        journal.close();
+        let cold = Journal::open(&path).unwrap();
+        assert_eq!(cold.seq(), 2);
+        assert!(!cold.fast_installed());
+    }
+
+    #[test]
+    fn mtime_change_at_the_frontier_falls_back_to_dense() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut journal) = loop_journal(dir.path());
+        journal.append(&[session_change("loop")]).unwrap();
+        journal.close();
+        let touched = Command::new("touch").arg(&path).status().unwrap();
+        assert!(touched.success());
+        let hydrated = Journal::open(&path).unwrap();
+        assert!(!hydrated.fast_installed());
+        assert_eq!(hydrated.snapshot(None, None)["session"]["kind"], "loop");
+    }
+
+    fn run_publish_child(dir: &Path, seam: &str) -> std::process::ExitStatus {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.env("SOLARIS_PUBLISH_CHILD", seam);
+        child.env("SOLARIS_PUBLISH_SEAM", seam);
+        child.env("SOLARIS_PUBLISH_DIR", dir);
+        child.args([
+            "--exact",
+            "storage::journal::tests::publish_crash_windows_replay_the_batch_once",
+            "--test-threads",
+            "1",
+        ]);
+        child.status().unwrap()
+    }
+
+    #[test]
+    fn publish_crash_windows_replay_the_batch_once() {
+        if let Ok(seam) = std::env::var("SOLARIS_PUBLISH_CHILD") {
+            let dir = std::env::var("SOLARIS_PUBLISH_DIR").unwrap();
+            let path = Path::new(&dir).join("tick").join("s1.jsonl");
+            let mut journal = Journal::open(&path).unwrap();
+            journal.request_forced_publication();
+            journal
+                .append(&[json!({"id":"note","value":{"seam":seam}})])
+                .unwrap();
+            return;
+        }
+        for seam in ["journal-fsynced", "generation-written", "manifest-renamed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, mut journal) = loop_journal(dir.path());
+            journal.append(&[session_change("loop")]).unwrap();
+            journal.close();
+            let before = std::fs::read(
+                super::super::journal_index::index_directory_for(&path).join("manifest.json"),
+            )
+            .unwrap();
+            let status = run_publish_child(dir.path(), seam);
+            assert!(!status.success(), "{seam} child should die at the seam");
+            let cold = Journal::open(&path).unwrap();
+            assert_eq!(cold.seq(), 2, "{seam}");
+            assert_eq!(cold.versions("note", None).len(), 1, "{seam}");
+            let after = std::fs::read(
+                super::super::journal_index::index_directory_for(&path).join("manifest.json"),
+            )
+            .unwrap();
+            if seam == "manifest-renamed" {
+                assert_ne!(after, before, "{seam}");
+                assert!(cold.fast_installed(), "{seam}");
+            } else {
+                assert_eq!(after, before, "{seam}");
+            }
+        }
     }
 }

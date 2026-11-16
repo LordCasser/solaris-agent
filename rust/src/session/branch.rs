@@ -135,6 +135,9 @@ impl Session {
         )?;
         let receipt = receipt(operation_id, point_id, &current, &branch, commit_seq);
         let changes = switch(frozen, &branch, operation_id, &receipt);
+        // 回绕提交无视阈值，把这一批收进同一代索引。幂等重放在此之前返回，
+        // 不会置位。发布失败不回滚已经落下的 canonical 批次。
+        state.journal.request_forced_publication();
         state.append_raw(&changes)?;
         state.apply(&changes);
         Ok(created(receipt))

@@ -242,34 +242,35 @@ impl Session {
     /// 的检查点,loop 另收养它的调度记录——收养不装定时器,唤醒只在宿主显式
     /// `recover` 或下一次提交之后派生。收件箱只按 journal 当前 `inbox:` 值重建内存投影，
     /// 不在恢复时追加记录或驱动材料消费。
-    pub(crate) fn restore(parts: SessionParts) -> Result<Self> {
-        let created_at = parts
-            .journal
-            .records()
-            .get("session")
-            .and_then(|value| value["createdAt"].as_str())
-            .map(str::to_owned);
+    pub(crate) fn restore(mut parts: SessionParts) -> Result<Self> {
+        // loop/generation 的 hydrate 前缀仍是物理值。records() 会整份解码,
+        // 打开就把已闭合历史正文读进来。这里只按 id 取恢复必需的记录。
+        // interactive 与 workflow 不装快速路径,继续走整份投影:workflow 的
+        // 恢复要检查点以外的历史(对应 TS captureHistory),保持 dense。
+        let lazy = parts.journal.prefix_lazy();
+        let created_at = Self::restored_record(&mut parts.journal, lazy, "session")?
+            .and_then(|value| value["createdAt"].as_str().map(str::to_owned));
         let Some(created_at) = created_at else {
             return Err(Error::new("corrupt-session", 503));
         };
         // 绑定指纹取持久 `binding` 记录的最新 revision;写入 binding 之前的旧
         // 日志没有它,保持原行为:无 implementation 视图段、无恢复门、不虚构
         // 绑定。形状偏离是会话损坏。
-        let bound_hash = match parts
-            .journal
-            .records()
-            .get(crate::records::binding::BINDING_KEY)
-        {
+        let bound_hash = match Self::restored_record(
+            &mut parts.journal,
+            lazy,
+            crate::records::binding::BINDING_KEY,
+        )? {
             None => None,
-            Some(record) => Some(crate::records::binding::checked_bound(record)?),
+            Some(record) => Some(crate::records::binding::checked_bound(&record)?),
         };
-        let record = parts.journal.records().get(schedule::LOOP_KEY).cloned();
+        let record = Self::restored_record(&mut parts.journal, lazy, schedule::LOOP_KEY)?;
         let kind = SessionKind::of(&parts.channel);
         let session = Self::new(parts, created_at)?;
         session.lock().bound_hash = bound_hash;
         session.adopt_stop()?;
         session.adopt_inputs()?;
-        session.adopt_inbox();
+        session.adopt_inbox()?;
         if session.channel.is_flow() {
             workflow::adopt(&session)?;
         }
@@ -277,16 +278,40 @@ impl Session {
             loop_session::adopt(&session, record.as_ref())?;
         }
         if session.channel.is_interactive() || session.channel.is_flow() {
-            crate::core::conversation::delegation::adopt_children(&session)?;
+            // 没有 child 键时不要为了确认空集去解码整份前缀。有 child 时
+            // 收养仍走原整份投影(对话消息在闭包里)。
+            let skip_children = session.lock().journal.prefix_lazy()
+                && !session
+                    .lock()
+                    .journal
+                    .record_keys()
+                    .iter()
+                    .any(|id| id.starts_with(super::state::CHILD_PREFIX));
+            if !skip_children {
+                crate::core::conversation::delegation::adopt_children(&session)?;
+            }
         }
         Ok(session)
+    }
+
+    /// 恢复时取一条记录。hydrate 前缀按 id 解码;dense 走整份投影。
+    fn restored_record(journal: &mut Journal, lazy: bool, id: &str) -> Result<Option<Value>> {
+        if lazy {
+            journal.materialize(id)
+        } else {
+            Ok(journal.records().get(id).cloned())
+        }
     }
 
     /// 收养重放出的停止决定;形状不对是会话损坏。
     fn adopt_stop(&self) -> Result<()> {
         let stop = {
-            let state = self.lock();
-            state.journal.records().get("stop").cloned()
+            let mut state = self.lock();
+            if state.journal.prefix_lazy() {
+                state.journal.materialize("stop")?
+            } else {
+                Some(state.journal.records().get("stop").cloned()).flatten()
+            }
         };
         let stop = match stop {
             Some(stop) if !stop.is_object() => return Err(Error::new("corrupt-session", 503)),
@@ -306,29 +331,63 @@ impl Session {
     /// 终态归 turn;排队投递没有 turn,也不是待恢复工作。
     fn adopt_inputs(&self) -> Result<()> {
         let (mut adopted, turns, calls) = {
-            let state = self.lock();
-            let records = state.journal.records();
-            let adopted: Vec<(String, Value)> = records
-                .iter()
-                .filter_map(|(id, record)| {
-                    Some((id.strip_prefix(INPUT_PREFIX)?.to_owned(), record.clone()))
-                })
-                .collect();
-            let turns: Vec<Value> = records
-                .iter()
-                .filter(|(id, _)| id.starts_with(super::state::TURN_PREFIX))
-                .map(|(_, turn)| turn.clone())
-                .collect();
-            let calls: Vec<(String, Value)> = records
-                .iter()
-                .filter_map(|(id, record)| {
-                    Some((
-                        id.strip_prefix(super::state::CALL_PREFIX)?.to_owned(),
-                        record.clone(),
-                    ))
-                })
-                .collect();
-            (adopted, turns, calls)
+            let mut state = self.lock();
+            if state.journal.prefix_lazy() {
+                // 键序不解码。只把 input: 收成逻辑值;turn/call 抄物理值,
+                // 不顺着 responseRef 去读已闭合正文。活动调查要的那几条由
+                // workflow::adopt 按 id 另取。
+                let keys = state.journal.record_keys().to_vec();
+                let mut adopted = Vec::new();
+                let mut turns = Vec::new();
+                let mut calls = Vec::new();
+                for id in keys {
+                    if let Some(request_id) = id.strip_prefix(INPUT_PREFIX) {
+                        let record = state
+                            .journal
+                            .materialize(&id)?
+                            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                        adopted.push((request_id.to_owned(), record));
+                    } else if id.starts_with(super::state::TURN_PREFIX) {
+                        let turn = state
+                            .journal
+                            .peek_record(&id)
+                            .cloned()
+                            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                        turns.push(turn);
+                    } else if let Some(call_ref) = id.strip_prefix(super::state::CALL_PREFIX) {
+                        let record = state
+                            .journal
+                            .peek_record(&id)
+                            .cloned()
+                            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                        calls.push((call_ref.to_owned(), record));
+                    }
+                }
+                (adopted, turns, calls)
+            } else {
+                let records = state.journal.records();
+                let adopted: Vec<(String, Value)> = records
+                    .iter()
+                    .filter_map(|(id, record)| {
+                        Some((id.strip_prefix(INPUT_PREFIX)?.to_owned(), record.clone()))
+                    })
+                    .collect();
+                let turns: Vec<Value> = records
+                    .iter()
+                    .filter(|(id, _)| id.starts_with(super::state::TURN_PREFIX))
+                    .map(|(_, turn)| turn.clone())
+                    .collect();
+                let calls: Vec<(String, Value)> = records
+                    .iter()
+                    .filter_map(|(id, record)| {
+                        Some((
+                            id.strip_prefix(super::state::CALL_PREFIX)?.to_owned(),
+                            record.clone(),
+                        ))
+                    })
+                    .collect();
+                (adopted, turns, calls)
+            }
         };
         adopted.sort_by_key(|(_, record)| record["admittedSeq"].as_u64().unwrap_or_default());
         let mut state = self.lock();
@@ -408,16 +467,35 @@ impl Session {
     }
 
     /// 把日志当前保存的收件箱记录原样收养进运行期投影，不提交或消费材料。
-    fn adopt_inbox(&self) {
+    fn adopt_inbox(&self) -> Result<()> {
         let mut state = self.lock();
-        let changes: Vec<Value> = state
-            .journal
-            .records()
-            .iter()
-            .filter(|(id, _)| id.starts_with(INBOX_PREFIX))
-            .map(|(id, record)| change(id.clone(), record.clone()))
-            .collect();
+        let changes: Vec<Value> = if state.journal.prefix_lazy() {
+            let keys: Vec<String> = state
+                .journal
+                .record_keys()
+                .iter()
+                .filter(|id| id.starts_with(INBOX_PREFIX))
+                .cloned()
+                .collect();
+            let mut changes = Vec::new();
+            for id in keys {
+                let Some(record) = state.journal.materialize(&id)? else {
+                    continue;
+                };
+                changes.push(change(id, record));
+            }
+            changes
+        } else {
+            state
+                .journal
+                .records()
+                .iter()
+                .filter(|(id, _)| id.starts_with(INBOX_PREFIX))
+                .map(|(id, record)| change(id.clone(), record.clone()))
+                .collect()
+        };
         state.apply(&changes);
+        Ok(())
     }
 
     /// 主 conversation 记录与它的物理消息历史:interactive 首建即写入。
