@@ -113,10 +113,22 @@ function bucket<K, V>(store: WeakMap<SessionJournal, Lru<K, V>>, journal: Sessio
 /** Identity of one captured map for the location cache.
 
     The live journal map is rewritten in place, including by rewind, so it is
-    not a fixed selection and is never cached. A captured map is named by
-    object identity plus its size. That is not a fingerprint of the entries:
-    a same-size edit keeps the name, and a location hit assumes the captured
-    map is unchanged. Grouping does not keep this name after the read. */
+    not a fixed selection and is never cached. No other map that reaches here
+    is written after construction, so identity plus size cannot go stale:
+
+    * `snapshot` returns a new map of isolated clones the journal keeps no
+      reference to; `sharedSnapshot` returns a copy and never the retained
+      base itself, so extending that base for a later bound cannot touch a
+      map already handed out.
+    * The maps reused across reads are the content-keyed memoized ones — the
+      input selection maps (`snapshotAt`, held by the active bounds) and the
+      ask target prefixes — and no caller writes a captured records map.
+    * Committed batches are immutable, so one content key always rebuilds the
+      same entries; a same-size rewrite of a captured map would need a caller
+      mutation no production path performs. The size suffix only makes a
+      size-changing rewrite of a caller-held map miss as well.
+
+    Grouping does not keep this name after the read. */
 function mapKey(journal: SessionJournal, map: ReadonlyMap<string, unknown>): string | undefined {
   if (map === journal.records) return undefined;
   let token = mapTokens.get(map);
