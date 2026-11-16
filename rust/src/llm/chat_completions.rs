@@ -4,6 +4,7 @@
 //! 传输层读到的原始字节另计;单帧与未收齐残留另有 1 MiB 上限。
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use async_stream::try_stream;
 use async_trait::async_trait;
@@ -14,6 +15,7 @@ use reqwest::{
 };
 use serde_json::{Map, Value, json};
 
+use super::transport_diagnostics::{TransportExtra, emit_transport_diagnostic};
 use crate::{
     definitions::provider::safe_integer,
     errors::{Error, Result},
@@ -33,8 +35,29 @@ const STREAM_CHUNK: usize = 8192;
 #[derive(Default)]
 pub struct ChatCompletions;
 
+fn protocol_client() -> Result<Client> {
+    // 归因描述到上游的这一跳。环境代理会把连接拒绝改写成自己的 5xx。
+    Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|_| model_error("transport", true))
+}
+
 fn model_error(code: &str, retryable: bool) -> Error {
     Error::model(code, retryable)
+}
+
+/// 一条 transport 归并。只交来源和数字;错误文本、异常种类和 URL 没有参数位。
+fn note_transport(source: &str, started: Instant, bytes: Option<u64>, status: Option<u16>) {
+    emit_transport_diagnostic(
+        source,
+        started,
+        TransportExtra {
+            bytes: bytes.and_then(|value| i64::try_from(value).ok()),
+            status: status.map(i64::from),
+        },
+    );
 }
 
 fn declared_int(value: &Value) -> Option<u64> {
@@ -338,13 +361,25 @@ fn token_class(error: &Map<String, Value>) -> Option<(&'static str, bool)> {
 }
 
 /// 已解析的 `{"error":{...}}` 沿用非 2xx 的状态表;词未命中时看 `code` 里的状态。
-fn error_object(status: u16, error: &Map<String, Value>) -> Error {
+///
+/// transport 词表和内嵌 5xx 是两条诊断,都不是这一次 HTTP 响应的状态。
+fn error_object(status: u16, error: &Map<String, Value>, started: Instant, bytes: u64) -> Error {
     if let Some((code, retryable)) = token_class(error) {
+        if code == "transport" {
+            note_transport("non-sse-error-token", started, Some(bytes), None);
+        }
         return model_error(code, retryable);
     }
-    let embedded = status_number(error.get("code"))
-        .filter(|status| matches!(status, 401 | 403 | 429) || *status >= 500);
-    response_error(embedded.unwrap_or(status), None)
+    if let Some(embedded) = status_number(error.get("code"))
+        .filter(|status| matches!(status, 401 | 403 | 429) || *status >= 500)
+    {
+        let failure = response_error(embedded, None);
+        if failure.code == "transport" {
+            note_transport("non-sse-embedded-status", started, Some(bytes), Some(embedded));
+        }
+        return failure;
+    }
+    response_error(status, None)
 }
 
 /// 流内 `error` 帧的分类。对象形状与 2xx 非 SSE 共用 [`TOKEN_CLASSES`]:
@@ -352,7 +387,7 @@ fn error_object(status: u16, error: &Map<String, Value>) -> Error {
 /// `error.code` 里的 401/403/429/≥500 回退状态表。其余形状和未命中 token
 /// 都是不可重试的 `model-error`,不是非 SSE 的 `invalid-request` 形状失败;
 /// 能收到诊断的帧另附 token-only 的 `details.upstream`。
-fn stream_error(value: &Value) -> Error {
+fn stream_error(value: &Value, started: Instant, bytes: u64) -> Error {
     let Some(error) = value.as_object() else {
         return model_error("model-error", false);
     };
@@ -362,11 +397,18 @@ fn stream_error(value: &Value) -> Error {
             if let Some(status) = status_number(error.get("code"))
                 .filter(|status| matches!(status, 401 | 403 | 429) || *status >= 500)
             {
-                return response_error(status, None);
+                let failure = response_error(status, None);
+                if failure.code == "transport" {
+                    note_transport("sse-embedded-status", started, Some(bytes), Some(status));
+                }
+                return failure;
             }
             ("model-error", false)
         }
     };
+    if code == "transport" {
+        note_transport("sse-error-token", started, Some(bytes), None);
+    }
     let classified = model_error(code, retryable);
     if code != "model-error" {
         return classified;
@@ -447,14 +489,20 @@ fn first_json_value(text: &str) -> Option<Value> {
 
 /// 2xx 但不是 `text/event-stream`:开头一个完整 JSON 值且是 `{"error":{...}}`
 /// 时按状态表分类,其余形状仍是不可重试的 `invalid-stream`。
-fn non_sse_error(status: u16, sample: &[u8], truncated: bool) -> Error {
+fn non_sse_error(
+    status: u16,
+    sample: &[u8],
+    truncated: bool,
+    started: Instant,
+    bytes: u64,
+) -> Error {
     let parsed = bounded_text(sample, truncated).and_then(first_json_value);
     match parsed
         .as_ref()
         .and_then(|value| value.get("error"))
         .and_then(Value::as_object)
     {
-        Some(error) => error_object(status, error),
+        Some(error) => error_object(status, error, started, bytes),
         None => invalid_stream_seen(status, parsed.as_ref()),
     }
 }
@@ -463,11 +511,13 @@ fn non_sse_error(status: u16, sample: &[u8], truncated: bool) -> Error {
 mod non_sse {
     use serde_json::{Value, json};
 
+    use std::time::Instant;
+
     use super::{NON_SSE_LIMIT, non_sse_error};
     use crate::errors::Error;
 
     fn classify(body: &[u8]) -> Error {
-        non_sse_error(200, body, false)
+        non_sse_error(200, body, false, Instant::now(), body.len() as u64)
     }
 
     #[test]
@@ -647,7 +697,7 @@ mod non_sse {
     #[test]
     fn a_value_cut_by_the_bound_stays_invalid_stream() {
         let body = br#"{"error":{"code":"rate_limit_exceeded""#;
-        let error = non_sse_error(200, body, true);
+        let error = non_sse_error(200, body, true, Instant::now(), body.len() as u64);
         assert_eq!(error.code, "invalid-stream");
         assert_eq!(error.details, Some(json!({"status":200})));
     }
@@ -660,7 +710,10 @@ mod non_sse {
         body.extend_from_slice("汉".as_bytes());
         body.extend_from_slice(b"tail");
         assert!(body.len() > NON_SSE_LIMIT);
-        assert_eq!(non_sse_error(200, &body, true).code, "rate-limit");
+        assert_eq!(
+            non_sse_error(200, &body, true, Instant::now(), body.len() as u64).code,
+            "rate-limit"
+        );
     }
 
     #[test]
@@ -672,7 +725,7 @@ mod non_sse {
         let mut early = br#"{"error":{"code":"rate_limit_exceeded"}}"#.to_vec();
         early.extend_from_slice(&[0xff, 0xfe]);
         early.resize(NON_SSE_LIMIT + 8, b'a');
-        let error = non_sse_error(200, &early, true);
+        let error = non_sse_error(200, &early, true, Instant::now(), early.len() as u64);
         assert_eq!(error.code, "invalid-stream");
         assert_eq!(error.details, Some(json!({"status":200})));
     }
@@ -682,11 +735,13 @@ mod non_sse {
 mod stream_error_frame {
     use serde_json::{Value, json};
 
+    use std::time::Instant;
+
     use super::stream_error;
     use crate::errors::Error;
 
     fn classify(error: Value) -> Error {
-        stream_error(&error)
+        stream_error(&error, Instant::now(), 0)
     }
 
     #[test]
@@ -971,10 +1026,12 @@ impl Protocol for ChatCompletions {
         let url = Url::parse(&base)
             .and_then(|u| u.join("chat/completions"))
             .map_err(|_| model_error("invalid-request", false))?;
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .build()
-            .map_err(|_| model_error("transport", true))?;
+        // 归因从这次发送起算。更早的声明错误不是 transport,不记。
+        let started = Instant::now();
+        let client = protocol_client().map_err(|error| {
+            note_transport("send-exception", started, None, None);
+            error
+        })?;
         let mut body = Map::new();
         body.insert(
             "model".into(),
@@ -1010,10 +1067,10 @@ impl Protocol for ChatCompletions {
         } else {
             builder.header("x-api-key", secret)
         };
-        let response = builder
-            .send()
-            .await
-            .map_err(|_| model_error("transport", true))?;
+        let response = builder.send().await.map_err(|_| {
+            note_transport("send-exception", started, None, None);
+            model_error("transport", true)
+        })?;
         let status = response.status().as_u16();
         if !response.status().is_success() {
             let mut error_body = response.bytes_stream();
@@ -1027,7 +1084,12 @@ impl Protocol for ChatCompletions {
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                 });
-            return Err(response_error(status, code.as_deref()));
+            let failure = response_error(status, code.as_deref());
+            // 只有真实 HTTP 5xx。被错误体先收成 context-overflow 的 5xx 不是 transport。
+            if failure.code == "transport" {
+                note_transport("http-response-5xx", started, None, Some(status));
+            }
+            return Err(failure);
         }
         if !response
             .headers()
@@ -1047,7 +1109,13 @@ impl Protocol for ChatCompletions {
                 sample.extend_from_slice(&chunk[..chunk.len().min(room)]);
             }
             let truncated = sample.len() > NON_SSE_LIMIT;
-            return Err(non_sse_error(status, &sample, truncated));
+            return Err(non_sse_error(
+                status,
+                &sample,
+                truncated,
+                started,
+                sample.len() as u64,
+            ));
         }
         let mut bytes = response.bytes_stream();
         let (semantic_limit, stream_limit) = stream_limits(provider, payload);
@@ -1063,7 +1131,13 @@ impl Protocol for ChatCompletions {
             let mut tools = BTreeMap::new();
             let mut final_usage: Option<(Value, Value)> = None;
             while let Some(chunk) = futures_util::StreamExt::next(&mut bytes).await {
-                let chunk = chunk.map_err(|_| model_error("transport", true))?;
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        note_transport("stream-read-exception", started, Some(total), None);
+                        Err(model_error("transport", true))?
+                    }
+                };
                 let mut offset = 0;
                 while offset < chunk.len() {
                 let end = (offset + STREAM_CHUNK).min(chunk.len());
@@ -1089,14 +1163,22 @@ impl Protocol for ChatCompletions {
                     if frame.len() as u64 > FRAME_LIMIT {
                         Err(model_error("model-stream-too-large", false))?;
                     }
-                    let lines = parse_frame(&frame)?;
+                    let lines = match parse_frame(&frame) {
+                        Ok(lines) => lines,
+                        Err(error) => {
+                            if error.code == "transport" {
+                                note_transport("stream-read-exception", started, Some(total), None);
+                            }
+                            Err(error)?
+                        }
+                    };
                     if lines.is_empty() { continue; }
                     let encoded = lines.join("\n");
                     if done { Err(model_error("invalid-stream", false))?; }
                     if encoded == "[DONE]" { done = true; continue; }
                     let raw: Value = serde_json::from_str(&encoded).map_err(|_| model_error("invalid-stream", false))?;
                     if let Some(error) = raw.get("error").filter(|value| truthy(value)) {
-                        Err(stream_error(error))?;
+                        Err(stream_error(error, started, total))?;
                     }
                     let choices = raw.get("choices").and_then(Value::as_array).ok_or_else(|| model_error("invalid-stream", false))?;
                     if let Some(usage) = raw.get("usage").filter(|v| !v.is_null()) {
@@ -1153,7 +1235,13 @@ impl Protocol for ChatCompletions {
             if buffer.len() as u64 > FRAME_LIMIT {
                 Err(model_error("model-stream-too-large", false))?;
             }
-            let trailing = std::str::from_utf8(&buffer).map_err(|_| model_error("transport", true))?;
+            let trailing = match std::str::from_utf8(&buffer) {
+                Ok(trailing) => trailing,
+                Err(_) => {
+                    note_transport("stream-read-exception", started, Some(total), None);
+                    Err(model_error("transport", true))?
+                }
+            };
             if !done || finish.is_none() || !trailing.trim().is_empty() { Err(model_error("incomplete-stream", true))?; }
             if saw_legacy && finish != Some("length") { Err(model_error("invalid-stream", false))?; }
             let mut complete_calls = Vec::new();

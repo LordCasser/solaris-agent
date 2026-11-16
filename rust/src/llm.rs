@@ -2,8 +2,10 @@
 //!
 //! 协议层只负责一次发送与解码:不重读历史、不选择其他模型、不提交业务
 //! 成功;重试裁决与 attempt 计量归 core/model。测试通过注入实现替换 wire。
+//! `transport` 归因 seam 留在本模块内,不进 crate 根。
 
 pub(crate) mod chat_completions;
+pub(crate) mod transport_diagnostics;
 
 pub use chat_completions::ChatCompletions;
 
