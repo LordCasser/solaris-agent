@@ -42,12 +42,12 @@ npm run demo
 ## Updating an existing deployment
 
 - The directory move does not migrate persistent state.
-- For the existing ori5 deployment, retain Compose project `solaris-macro` and volume `solaris-macro_macro-data`.
+- For an existing deployment, retain the Compose project name and the persistent volume already in use.
 - Do not create a fresh volume merely because the source directory moved.
 - The current main SDK explicitly does not migrate older internal Runtime logs.
 - Back up the entire volume and preserve the old Runtime separately before a deployment handoff.
 - The application SQLite archive, issued forecasts and calibration records must stay intact.
-- This repository reorganization does not itself update the running ori5 service.
+- This repository reorganization does not itself update a running deployment.
 - News collection uses DeepSeek Search (`DEEPSEEK_API_KEY`); the analysis model uses its existing independent model configuration.
 - Search results retain original URLs and publication times.
 - The example no longer requires a Tavily credential.

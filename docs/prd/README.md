@@ -41,7 +41,7 @@ channel 决定下一步由谁推进：
 
 四种 channel 不共用一条执行结构，因为“下一步是谁的”不一样。生成没有队列和工具循环。workflow 的阶段提交在程序手里。interactive 的队列和 turn 在主 conversation 上。loop 的下一轮来自已经提交的时间点，不是用户又发了一条消息。
 
-持久事实在 session 日志里。模型调用和工具的外部动作发生在这次提交之外：日志写成功之前，内存和观察者都不算数。外部动作和本地日志不是同一个事务。崩溃不承诺断电零丢失，也不恢复调用栈或 MCP 连接代次。
+持久事实在 session 日志里。模型调用和工具的外部动作发生在这次提交之外：日志写成功之前，内存和观察者都不算数。外部动作和本地日志不是同一个事务。崩溃不承诺断电零丢失，也不恢复调用栈或还没写完的外部调用。
 
 授权在当前时刻重查。session ID 不是权限。模型输出、摘要和工具正文不能给自己授权。
 
@@ -49,9 +49,9 @@ channel 决定下一步由谁推进：
 
 需求按要解决的问题写，不按语言模块拆。编号仍用原来的 C/G/W/I/L/M/U/R，归档 change 还指着这些编号。
 
-已经是当前产品行为的：持久接纳与显式 `recover`、四类 channel、工具事实与有界并行、受监督委派、同一阶段里不同 key 的并行调查、steer、事务化打断、阻塞压缩、timeline rewind、模型目录身份、session 内用量、活动与正文观察、会话元数据与删除、interactive 在 turn 边界上的显式 rebind。
+已经按当前源码写进需求的：持久接纳与显式 `recover`、四类 channel、宿主注册工具的事实与有界并行、受监督委派、同一阶段里不同 key 的并行调查、steer、事务化打断、阻塞压缩、timeline rewind、模型目录身份、session 内用量、活动与正文观察。会话元数据、列举、删除和 interactive rebind 也在三种语言的源码里，但对应 change 还没归档，不能当成已验收。
 
-还不是产品行为的：动态调查计划、手动或提前压缩、权限自动分类、`load_skill`、Chat Completions 以外的协议、跨 session report、feedback，以及生产 IAM、真实 MCP、真实 provider 的联调。清单在 [交付记录](delivery-plan.md)。业务合同还没定的部分在 [待确认事项](deferred-decisions.md)，骨架测通不等于 core 功能。
+还不是产品行为的：动态调查计划、手动或提前压缩、权限自动分类、`load_skill`、Chat Completions 以外的协议、跨 session report、feedback、把 MCP 服务器装配进工具表、授权恢复后继续原来的 blocked 请求。生产 IAM 和真实 provider 也没有联调。清单在 [交付记录](delivery-plan.md)。业务合同还没定的部分在 [待确认事项](deferred-decisions.md)，骨架测通不等于 core 功能。
 
 ## 固定约束
 

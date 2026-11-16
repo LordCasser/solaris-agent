@@ -61,6 +61,8 @@
 
 原先表里的“I-03 插入与打断”和“W-08 工具批次并行”已经交付，不能再当成待办。I-04 和权限分类仍是独立项，做完一项只关掉那一项。
 
+[close-contract-gaps](../../openspec/changes/close-contract-gaps/proposal.md) 还没归档。当前工作区里已经有会话 metadata、open、list、delete 和 interactive rebind 的源码，验收记录仍以实施矩阵为准，不要提前写成三种语言已验收。同一份矩阵还记着这些没做的合同缺口：MCP 服务器装配、blocked 检查点在授权恢复后继续原请求、session 视图上 steer 等 capability 声明位。根 spec 里 MCP 和 blocked 续行的句子，在这个 change 收口前不能当成现在的 SDK 行为。
+
 旁路问答、回顾、自动标题、原生结构化输出、工具发现、命令转后台和费用对账继续待排期，见 [deferred-features](../design/validation/deferred-features.md)。插件化明确不做。
 
 规格和代码还有两处恢复语义没对齐：授权恢复后继续 blocked 请求，以及 generation 重启后重发未保存请求。当前 SDK 都不这样做。见 [基础服务](core-service.md)。在规格改写或实现补齐之前，不要按规格那两句排实现。

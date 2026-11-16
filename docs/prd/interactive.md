@@ -2,7 +2,7 @@
 
 interactive 解决的是连续追问：下一问要沿用已经提交的历史，忙的时候不能把当前 turn 悄悄改掉，调用方还得分清“补充这一轮”和“停掉这一轮”。
 
-followUp 队列、取消、分支历史、受监督委派、steer 和事务化 `interruptAndSend` 都已经是当前行为。手动压缩和提前压缩仍没有。SDK 提供观察和正文增量；HTTP/SSE 仍由宿主适配，不在 SDK 里。
+followUp 队列、取消、分支历史、受监督委派、steer 和事务化 `interruptAndSend` 都已经是当前行为。session 视图上的 `capabilities` 目前只声明 `rewind`，没有 steer、interrupt、manualCompact 这几个开关。手动压缩和提前压缩仍没有。SDK 提供观察和正文增量；HTTP/SSE 仍由宿主适配，不在 SDK 里。
 
 ## 威胁狩猎只说明用法
 
