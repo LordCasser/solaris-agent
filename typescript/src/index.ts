@@ -1,4 +1,4 @@
-/** Public package entry: assembly, channel/tool declarations and the two stable errors. */
+/** Public package entry: assembly, channel/tool declarations, and the two stable errors. */
 export { createAgentServer } from './server/agentServer.js';
 export { defineGenerationChannel } from './definitions/generationChannel.js';
 export { defineInteractiveChannel } from './definitions/interactiveChannel.js';

@@ -3,6 +3,7 @@ import type { Provider } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
 import type { ModelErrorDetails, UpstreamDiagnostic } from '../errors/modelError.js';
 import { usage, usageFields } from './usage.js';
+import { emitTransportDiagnostic } from './transportDiagnostics.js';
 
 function normalized(raw: Record<string, any>): Usage {
   if(!raw||typeof raw!=='object'||Array.isArray(raw))throw new ModelError('invalid-usage');
@@ -33,7 +34,7 @@ function foldUsage(previous: UsageTally, block: Usage, confirming: boolean): { t
   return { tally: { usage: values, final }, finalFields };
 }
 
-function responseError(status: number, code?: string) {
+function responseError(status: number, code: string | undefined) {
   if (code === 'context_length_exceeded' || code === 'context_overflow') return new ModelError('context-overflow');
   if (status === 401 || status === 403) return new ModelError('model-auth');
   if (status === 429) return new ModelError('rate-limit',true);
@@ -93,13 +94,21 @@ function embeddedStatus(error: Record<string, unknown>): number | undefined {
 /** Map a parsed `{"error":{...}}` with the wire token table, then the status.
 
     The retained message stays with a stream frame; a non-SSE body copies
-    neither its body nor its `message`. */
-function fromErrorObject(status: number, error: Record<string, unknown>): ModelError {
+    neither its body nor its `message`. A transport token and an embedded 5xx
+    are different diagnostic sources; neither is the HTTP response status. */
+function fromErrorObject(status: number, error: Record<string, unknown>, started: number, bytes: number): ModelError {
   const placed = tokenClass(error);
-  if (placed) return new ModelError(placed.code, placed.retryable);
+  if (placed) {
+    if (placed.code==='transport') emitTransportDiagnostic('non-sse-error-token', started, { bytes });
+    return new ModelError(placed.code, placed.retryable);
+  }
   const embedded = embeddedStatus(error);
-  if (embedded!==undefined) return responseError(embedded);
-  return responseError(status);
+  if (embedded!==undefined) {
+    const failure = responseError(embedded, undefined);
+    if (failure.code==='transport') emitTransportDiagnostic('non-sse-embedded-status', started, { bytes, status: embedded });
+    return failure;
+  }
+  return responseError(status, undefined);
 }
 
 /** A retained diagnostic token: a code shape, never prose, at most 64 chars. */
@@ -146,16 +155,26 @@ function upstreamDiagnostic(error: Record<string, unknown>): ModelErrorDetails |
     already started, so this is an upstream failure this protocol cannot place,
     not the non-SSE shape failure `invalid-request`, and it is not retried. What
     no bucket placed keeps `details.upstream`, so a host can still tell a known
-    cause from an unknown one; a placed frame adds nothing. */
-function streamError(value: unknown): ModelError {
+    cause from an unknown one; a placed frame adds nothing. A transport-bucket
+    hit records `sse-error-token` and still adds no details — the token text
+    stays off the event. A miss is not `transport`; its label, if a host reads
+    the error, is the `upstream.type` this function already stored. The
+    diagnostic does not build a second token table. An embedded 5xx is
+    `sse-embedded-status`, not the HTTP response status. */
+function streamError(value: unknown, started: number, bytes: number): ModelError {
   if (!isRecord(value)) return new ModelError('model-error');
   const placed = tokenClass(value);
   if (!placed) {
     const embedded = embeddedStatus(value);
-    if (embedded!==undefined) return responseError(embedded);
+    if (embedded!==undefined) {
+      const failure = responseError(embedded, undefined);
+      if (failure.code==='transport') emitTransportDiagnostic('sse-embedded-status', started, { bytes, status: embedded });
+      return failure;
+    }
     return new ModelError('model-error',false,0,upstreamDiagnostic(value));
   }
   const details = placed.code==='model-error' ? upstreamDiagnostic(value) : undefined;
+  if (placed.code==='transport') emitTransportDiagnostic('sse-error-token', started, { bytes });
   return new ModelError(placed.code,placed.retryable,0,details);
 }
 
@@ -206,19 +225,19 @@ function firstJsonObject(text: string | undefined): Record<string, unknown> | un
 /** Classify a 2xx body that is not `text/event-stream` from its bounded error
     object. Any other shape stays `invalid-stream`; neither the body nor its
     `message` is copied onto the error. */
-function nonSseError(status: number, sample: Buffer, truncated: boolean): ModelError {
+function nonSseError(status: number, sample: Buffer, truncated: boolean, started: number, bytes: number): ModelError {
   const parsed = firstJsonObject(boundedText(sample,truncated));
   const error = parsed?.error;
-  if (isRecord(error)) return fromErrorObject(status,error);
+  if (isRecord(error)) return fromErrorObject(status,error,started,bytes);
   return new ModelError('invalid-stream');
 }
 
 /** Read no more than the bounded sample of a 2xx body that is not an event
     stream. One extra byte is read only to notice truncation; it is neither
     decoded nor retained. */
-async function boundedBody(response: Response): Promise<{ sample: Buffer; truncated: boolean }> {
+async function boundedBody(response: Response): Promise<{ sample: Buffer; truncated: boolean; bytes: number }> {
   const reader = response.body?.getReader();
-  if (!reader) return { sample: Buffer.alloc(0), truncated: false };
+  if (!reader) return { sample: Buffer.alloc(0), truncated: false, bytes: 0 };
   const chunks: Buffer[] = [];
   let total = 0;
   try {
@@ -231,7 +250,7 @@ async function boundedBody(response: Response): Promise<{ sample: Buffer; trunca
     }
   } finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }
   const body = Buffer.concat(chunks);
-  return { sample: body.subarray(0,NON_SSE_LIMIT), truncated: body.length>NON_SSE_LIMIT };
+  return { sample: body.subarray(0,NON_SSE_LIMIT), truncated: body.length>NON_SSE_LIMIT, bytes: total };
 }
 
 type PartialToolCall = { id: string; name: string; arguments: string };
@@ -342,6 +361,8 @@ function completeToolCalls(calls: Map<number, PartialToolCall>): ModelToolCall[]
 export const chatCompletions: ProviderProtocol = {
   async *stream(request: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelEvent> {
     const { provider, payload, secret } = request;
+    // Duration of every diagnostic is from this call, including the stderr default.
+    const started = Date.now();
     // `validateProvider` refused every address that does not resolve here (scheme, host,
     // userinfo, query, fragment, C0 control or space), so this build cannot throw on a
     // declaration that came through assembly; it stays outside the `try` on purpose.
@@ -355,7 +376,7 @@ export const chatCompletions: ProviderProtocol = {
         'content-type':'application/json',accept:'text/event-stream',
         ...(provider.auth.scheme==='bearer' ? {authorization:`Bearer ${secret}`} : {'x-api-key':secret}),
       }, body:JSON.stringify({model:payload.model,...wireInput(payload),stream:true,stream_options:{include_usage:true},[provider.outputLimitField ?? 'max_completion_tokens']:payload.maxOutputTokens}) });
-    } catch { signal.throwIfAborted(); throw new ModelError('transport',true); }
+    } catch { signal.throwIfAborted(); emitTransportDiagnostic('send-exception', started); throw new ModelError('transport',true); }
     if (!response.ok) {
       let code: string|undefined;
       // Never persist or expose the provider's error body, which may echo secrets or inputs.
@@ -366,11 +387,14 @@ export const chatCompletions: ProviderProtocol = {
           if(first.value && first.value.byteLength<=8192) code=JSON.parse(new TextDecoder().decode(first.value))?.error?.code;
         }
       } catch { /* Status still determines the safe error. */ }
-      throw responseError(response.status,code);
+      const failure = responseError(response.status,code);
+      // Only a real HTTP 5xx. A 5xx sampled down to context-overflow is not transport.
+      if (failure.code==='transport') emitTransportDiagnostic('http-response-5xx', started, { status: response.status });
+      throw failure;
     }
     if (!response.headers.get('content-type')?.includes('text/event-stream')) {
-      const { sample, truncated } = await boundedBody(response);
-      throw nonSseError(response.status,sample,truncated);
+      const { sample, truncated, bytes } = await boundedBody(response);
+      throw nonSseError(response.status,sample,truncated,started,bytes);
     }
     if (!response.body) throw new ModelError('invalid-stream');
     const reader=response.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true});
@@ -414,7 +438,7 @@ export const chatCompletions: ProviderProtocol = {
           try { raw=JSON.parse(encoded); } catch { throw new ModelError('invalid-stream'); }
           // An `error` frame fails as a whole: its choices never enter the body,
           // and usage the stream already reported stays with the attempt.
-          if(raw.error)throw streamError(raw.error);
+          if(raw.error)throw streamError(raw.error,started,total);
           if(!Array.isArray(raw.choices))throw new ModelError('invalid-stream');
           if(raw.usage!==undefined&&raw.usage!==null) {
             const block=normalized(raw.usage);
@@ -471,7 +495,7 @@ export const chatCompletions: ProviderProtocol = {
         ...(completedCalls.length ? { toolCalls: completedCalls } : {}),
         ...(finalUsage?{usage:finalUsage,finalFields}:{}),
       };
-    } catch(error) { signal.throwIfAborted(); if(error instanceof ModelError)throw error; throw new ModelError('transport',true); }
+    } catch(error) { signal.throwIfAborted(); if(error instanceof ModelError)throw error; emitTransportDiagnostic('stream-read-exception', started, { bytes: total }); throw new ModelError('transport',true); }
     finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }
   },
 };
