@@ -902,3 +902,23 @@ journal：`macro-hourly/f16b87f3-…`（现役 ori5 容器 `/data/runtime/` 下�
 修复前每批约 100ms——正是 O(N²) 物化（1,525 批 × 每批逐值深克隆）在真实数据上的形状；事故报告的「单次 `listInputs` ≥47 分钟」发生在更大的负载与更旧的状态下，量级同族。修复后冷读 ~134ms、热读 ~2ms，与合成夹具（sol：14.96ms/0.676ms，21.6MB/1,351 批）同阶。
 
 **附带确认（N1 的真实形状）**：`openSession` 冷开需读全部 4 个 artifact 正文（该会话 `.artifacts/` 共 64KB；历史更长的会话线性更多）——即冷开「读全部历史大响应正文」在真实数据上同样存在，与已登记的 N1 语义决策项一致。
+
+## 2026-11-16：T6 实施记录（片 0/3/4 已验收，片 5 见文末）
+
+- **片 0（测量协议，触发判定）**：探针 `typescript/test/cold-open-probe.test.ts` + 报告 `docs/reviews/t6-cold-open-probe-results-2026-11-16.md`。门跑前写死；形状 R 的 2B 由真实 journal（指纹验证 availableHash=boundHash 后）经公开写路径续写 12 轮至 2.0016×。**判定：触发 T6（并列绝对门）**——合并 E1 p95=272.3ms>250ms，2B 的 E1 95.4% 在 dense 重放（S2+S3）；主门比值 1.959>1.5 成立但绝对段 264.1ms≤500ms 未越；N1 门（S3 占比 13.9%）与字符串门（最大 46.2MB 解码）未中——片 2（根句子）与片 1（流式重放）不由本轮建立。
+- **片 3（发布但不切读路径）**：`storage/journalIndex.ts`（不可变生成文件 `g/<sha256>.idx` + `manifest.json` 绑四样 + `classifySource` 源状态判定表）+ journal 写侧发布（canonical→index→manifest 顺序，1MiB/128 批阈值，`requestForcedPublication()` 片 5 钩子，close 补发布，faulted 不发布）。容器形态按 D1 取「不可变生成文件 + 小 manifest」并经裁决方确认。2627 测试全绿含 3 个真实 SIGKILL 窗口。
+- **片 4（hydrate + 尾部等价）**：manifest 通过完整分类的 loop/generation 打开不再重放已发布前缀——前沿内值按行按需物化（行摘要核对 + valueDigest 对账 + DigestDrift 整体回退 dense），未发布尾部逐批走 dense decodeResponses；interactive/workflow 及一切失配整体回退 dense。差分 oracle/损坏矩阵/covered miss/驻留断言在 `typescript/test/journal-hydrate.test.ts`。`Session.adoptInputs` 改为 keys()+按 id 取值，只物化 `input:` 记录。
+- **片 4 真实 journal 复测（5 对，B/2B 交替）**：冷开 E1 中位 B 140.7→**12.4ms**、2B 270.2→**16.6ms**（hydrate 臂 replay 段=0，分类 accept 尾部候选）；分组全量回归 24 组 2635 项 0 失败。
+- **实施中发现并修复的两个缺陷**（记录为后续复查要点）：①探针 worker 守卫写在 `test()` 注册之后且不 `process.exit`——Node 26 直接执行测试文件会自动跑已注册 `test()`，worker 递归重跑整份文件并再 spawn，104 个进程同时存活造成宿主内存压力；修复=守卫前置于一切 `test()` 注册 + `process.exit(0)` + 不继承 `NODE_CHANNEL_FD`/`NODE_TEST_CONTEXT`。②dense 臂 close 会把 manifest 发布到文件末尾，hydrate 臂随后截掉末换行使前沿落到文件外，分类拒绝、复测退化为同路径自比；修复=hydrate 样本截尾后把前沿收回尾部两批之前（`retargetHydrate`）。
+- **运行纪律**：全量 `npm test` 单进程曾造成极端内存压力；回归改为分组（≤8 文件/组、组间串行），探针单独跑并配 worker 数量监控。此纪律写入探针文件头注释。
+- **片 5（rewind 同代发布，grok-4.7-fast 实施）**：`timeline.fork` 在四记录 `commitChanges` 前调用 `requestForcedPublication()`，rewind 批进入生成文件与 state 折叠、manifest 前沿越过 rewind 批；`replay` 幂等路径不置位。新测试 `typescript/test/rewind-publication.test.ts`（8 项）：rewind 后冷开 hydrate 与 dense 逐字节相同、空分支共享 head 不被合并、回执幂等零 journal 写入、rename 两侧崩溃窗口（真实子进程 kill）恰一次接纳、发布后 rewind 批在折叠内、回退后读取不触 A4 正文（residency）。复测无回归：B 136.8→12.8ms、2B 265.1→15.9ms。全量分组回归 25 组 2643 项 0 失败。
+- **T6 第一版验收状态**：TS 侧片 0/3/4/5 完成（片 1/2 未由本轮门建立，维持不做）。已知边界：interactive/workflow 打开仍走 dense（打开期读整历史，属既有行为）；同长度同 mtime 前缀中间改写是单写者已知残留（读取时摘要不符回退 dense）。**Python/Rust 镜像未做**——T6 为语言内 change，跨语言移植由实现 session 另行排期（禁按语言打包派发）。
+
+## 2026-11-16（续）：三语言收口、ori5 缺陷落地与文档同步
+
+- **Python/Rust T6 镜像已完成**（上段「未做」已被本日工作取代）：Python `python/openspec/changes/journal-publication/`（1666→1682 项全绿；child 会话索引已收窄，打开期已闭合正文 0 字节）；Rust `rust/openspec/changes/journal-publication/`（1473 项全绿；驻留收窄后 hydrate 41ms vs dense 207ms；`target/` 已清、Cargo.lock 保留）。Rust 已知边界：workflow 通道仍整份克隆；`conversation:child:` 形状仍整份解码。
+- **ori5 transport 缺陷双路研判并落地**：sol/grok 独立报告（`docs/reviews/ori5-transport-defects-analysis-{sol,grok}-2026-11-16.md`）一致——归因诊断立项（三语言 `transport-attribution-diagnostics`：七类封闭来源枚举、默认 stderr 单行 ≤256B、不导出包根/crate 根、attempt 形状与 secrets 边界零变化）；`retryable` 轮内重试不立项。TS 初版经双路评审修三缺陷（补非 SSE 两路、禁 `Error.name`、收回包根导出）；Python/Rust 镜像同标准。测试：TS transport 16、Python 1682 全量、Rust 1473 全量。
+- **宿主侧缓解（macro-observatory）**：裁决 A——失败轮 stderr 告警（`retryable` 经同 requestId 幂等 `submit+wait` 读公开分类）；补偿提交因 loop 单外部输入 `input-limit` 409 不可行，另起 generation 留作业务需要时的升级路径；120 项测试过。
+- **审计收口**：`factRead.mapKey`「同尺寸改写→静默丢行」**证伪**（论证入模块注释 + `test/fact-location-cache.test.ts` 生产路径钉子）；N2 残留实测线性（B/2B 单页 2.57→5.18ms，`snapshot({seqs})` 克隆占 52–54%），无超线性、不立项。
+- **最终回归**：TS 分组 2660/0（deadline 时序断言改为不变量断言后三连绿）、Python 1682/0、Rust 1473/0；TS 探针复测 hydrate 12–17ms 维持。
+- **文档同步**：04-storage §4.1 补派生读索引授权边界与两处冷开措辞、16-timeline §16.1 更新、native-sdk-audit 加日期注记（历史不改写）、development.md 退役脚本加时效注、typescript/README 片 4 化、12 个模块 README 修正（断链/文件介绍）、实施矩阵新增本节。**全部未提交**；版本 0.1.0 不变；`docs/prd/*` 与 `examples/macro-observatory/{docs,vendor,package-lock.json}` 为另一 session 未提交工作，未触碰。

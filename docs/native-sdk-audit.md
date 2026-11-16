@@ -103,7 +103,7 @@
 | 旧消息与来源 | Python 阻止新 history 重新占有旧请求前缀。Rust 的旧消息槽别名、摘要输入/turn 别名、旧 compaction 等变化必须进入 full 回退。 | 各语言合法与损坏批次逐批对照、独立文件重建 |
 | 持久确认与恢复 | 半行失败不能发布候选；完整行失去回执由原所有者完成或由重开恢复。中间行改写后在末行恢复原值也必须拒绝。 | 原生故障/取消/close 测试；[共同 Journal 六场景](../scripts/check-journal-contract.py) |
 
-共同 Journal 检查只证明安全点类型/来源伪造被拒绝；完整父子采用约束仍由原生 workflow 安全点测试覆盖。小写集计数、真实文件耗时和 cold 成本分别记录在语言文档；Rust 仍保留主表和相关索引首写 O(N)，三语言 cold 仍逐批完整验证。
+共同 Journal 检查只证明安全点类型/来源伪造被拒绝；完整父子采用约束仍由原生 workflow 安全点测试覆盖。小写集计数、真实文件耗时和 cold 成本分别记录在语言文档；Rust 仍保留主表和相关索引首写 O(N)，三语言 cold 仍逐批完整验证（**2026-11-16 注**：本句为 D-J01 时点记录；其后 T6 派生发布落地，loop/generation 冷开可按需物化已发布前缀，见[实施矩阵](implementation-matrix.md)）。
 
 另发现 Python 基线已有的同值旧 node 重写问题：full/hot 都接受，但发布会重绑定旧 head 的版本，旧 payload 和 cold 随后失败。公开 runtime 当前不重写旧 node，复现使用内部 Journal 批次。该问题单列 [D-J02：preserve-frozen-node-versions](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md)，本轮仅登记，未混入 D-J01 或宣称修复。模型身份与 usage 两个 change 也保持设计状态。
 
