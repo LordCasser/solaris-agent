@@ -12,11 +12,13 @@ import asyncio
 import json
 import math
 import re
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urljoin
 
 from ..errors import ModelError
+from .transport_diagnostics import emit_transport_diagnostic
 
 # Persisted as-is by ``public_diagnostics``. The wording is fixed so a
 # missing import cannot carry provider text or session material.
@@ -115,7 +117,7 @@ def _response_error(status: int, code: str | None = None) -> ModelError:
 _NON_SSE_LIMIT = 64 * 1024
 
 
-async def _read_non_sse_body(stream: Any) -> tuple[bytes, bool]:
+async def _read_non_sse_body(stream: Any) -> tuple[bytes, bool, int]:
     """Read a 2xx non-SSE body up to the bound, accumulating across reads.
 
     `stream` is the aiohttp response content reader. Its `read(n)` returns
@@ -130,10 +132,12 @@ async def _read_non_sse_body(stream: Any) -> tuple[bytes, bool]:
         if not chunk:
             break
         sample += chunk
-    truncated = len(sample) > _NON_SSE_LIMIT
+    # Bytes the protocol actually read, including the probe it is about to drop.
+    nbytes = len(sample)
+    truncated = nbytes > _NON_SSE_LIMIT
     # The probe byte has done its job; only the first 64KiB can be decoded.
     del sample[_NON_SSE_LIMIT:]
-    return bytes(sample), truncated
+    return bytes(sample), truncated, nbytes
 
 
 # Wire `error.code` / `error.type` tokens, in the same order `_response_error`
@@ -201,14 +205,24 @@ def _embedded_status(error: dict) -> int | None:
     return None
 
 
-def _from_error_object(status: int, error: dict) -> ModelError:
-    """Map a parsed `{"error":{...}}` with the wire token table, then the status."""
+def _from_error_object(status: int, error: dict, started: float, nbytes: int) -> ModelError:
+    """Map a parsed ``{"error":{...}}`` with the wire token table, then the status.
+
+    A transport token and an embedded 5xx are different diagnostic sources.
+    Neither is the HTTP response status, and the token text stays off the event.
+    """
     placed = _token_class(error)
     if placed is not None:
+        if placed[0] == "transport":
+            emit_transport_diagnostic("non-sse-error-token", started, {"bytes": nbytes})
         return ModelError(*placed)
     embedded = _embedded_status(error)
     if embedded is not None:
-        return _response_error(embedded, None)
+        failure = _response_error(embedded, None)
+        if failure.code == "transport":
+            emit_transport_diagnostic(
+                "non-sse-embedded-status", started, {"bytes": nbytes, "status": embedded})
+        return failure
     return _response_error(status, None)
 
 
@@ -226,7 +240,7 @@ def _upstream_details(error: dict) -> dict[str, Any] | None:
     return None
 
 
-def _stream_error(value: Any) -> ModelError:
+def _stream_error(value: Any, started: float, nbytes: int) -> ModelError:
     """Classify one stream frame's non-empty `error` value.
 
     Only an object carries something to classify, and it is read as a token:
@@ -238,7 +252,9 @@ def _stream_error(value: Any) -> ModelError:
     place, not the non-SSE shape failure `invalid-request`, and it is not
     retried. What no bucket placed keeps its `error.type` token in
     `details.upstream` so the host can still tell a known cause from an unknown
-    one; a placed frame adds nothing.
+    one; a placed frame adds nothing. A transport-bucket hit records
+    ``sse-error-token`` and still adds no details. An embedded 5xx is
+    ``sse-embedded-status``, not the HTTP response status.
     """
     if not isinstance(value, dict):
         return ModelError("model-error")
@@ -246,10 +262,16 @@ def _stream_error(value: Any) -> ModelError:
     if placed is None:
         embedded = _embedded_status(value)
         if embedded is not None:
-            return _response_error(embedded, None)
+            failure = _response_error(embedded, None)
+            if failure.code == "transport":
+                emit_transport_diagnostic(
+                    "sse-embedded-status", started, {"bytes": nbytes, "status": embedded})
+            return failure
         return ModelError("model-error", details=_upstream_details(value))
     code, retryable = placed
     details = _upstream_details(value) if code == "model-error" else None
+    if code == "transport":
+        emit_transport_diagnostic("sse-error-token", started, {"bytes": nbytes})
     return ModelError(code, retryable, details=details)
 
 
@@ -290,7 +312,8 @@ def _invalid_stream_seen(status: int, parsed: Any) -> ModelError:
     return ModelError("invalid-stream", details=details)
 
 
-def _non_sse_error(status: int, sample: bytes, truncated: bool) -> ModelError:
+def _non_sse_error(status: int, sample: bytes, truncated: bool,
+                   started: float, nbytes: int) -> ModelError:
     """Classify a 2xx body that is not `text/event-stream`.
 
     The sample is the first 64KiB. One complete JSON value at the start is
@@ -307,7 +330,7 @@ def _non_sse_error(status: int, sample: bytes, truncated: bool) -> ModelError:
     if isinstance(parsed, dict):
         error = parsed.get("error")
         if isinstance(error, dict):
-            return _from_error_object(status, error)
+            return _from_error_object(status, error, started, nbytes)
     return _invalid_stream_seen(status, parsed)
 
 
@@ -468,12 +491,18 @@ class ChatCompletions:
         except (TypeError, ValueError):
             raise ModelError("invalid-request") from None
 
+        # Duration of every diagnostic is from this send, including the stderr default.
+        started = time.monotonic()
+        # ``send`` until a response is entered; a later non-ModelError is a read.
+        phase = "send"
+        stream_bytes: int | None = None
         try:
             if self._session is None:
                 self._session = aiohttp.ClientSession(
                     connector=aiohttp.TCPConnector(limit=0),
                     timeout=aiohttp.ClientTimeout(total=None), cookie_jar=aiohttp.DummyCookieJar())
             async with self._session.post(url, data=encoded_body.encode("utf-8"), headers=headers, allow_redirects=False) as response:
+                phase = "response"
                 if response.status < 200 or response.status >= 300:
                     code = None
                     try:
@@ -482,16 +511,22 @@ class ChatCompletions:
                             code = json.loads(sample.decode("utf-8")).get("error", {}).get("code")
                     except Exception:
                         pass
-                    raise _response_error(response.status, code if isinstance(code, str) else None)
+                    failure = _response_error(response.status, code if isinstance(code, str) else None)
+                    # Only a real HTTP 5xx. A 5xx sampled down to context-overflow is not transport.
+                    if failure.code == "transport":
+                        emit_transport_diagnostic(
+                            "http-response-5xx", started, {"status": response.status})
+                    raise failure
                 if "text/event-stream" not in response.headers.get("content-type", ""):
-                    sample, truncated = await _read_non_sse_body(response.content)
-                    raise _non_sse_error(response.status, sample, truncated)
+                    sample, truncated, nbytes = await _read_non_sse_body(response.content)
+                    raise _non_sse_error(response.status, sample, truncated, started, nbytes)
 
                 decoder = codecs.getincrementaldecoder("utf-8")("strict")
                 buffer = ""
                 buffer_bytes = 0
                 # Raw stream bytes and decoded response text are separate ceilings.
                 total = 0
+                stream_bytes = 0
                 semantic = 0
                 semantic_limit, stream_limit = _stream_limits(provider, payload)
                 text = ""
@@ -506,11 +541,14 @@ class ChatCompletions:
 
                 async for chunk in response.content.iter_chunked(8192):
                     total += len(chunk)
+                    stream_bytes = total
                     if total > stream_limit:
                         raise ModelError("model-stream-too-large")
                     try:
                         decoded = decoder.decode(chunk, final=False)
                     except UnicodeDecodeError:
+                        emit_transport_diagnostic(
+                            "stream-read-exception", started, {"bytes": total})
                         raise ModelError("transport", True) from None
                     buffer += decoded
                     buffer_bytes += len(decoded.encode("utf-8"))
@@ -545,7 +583,7 @@ class ChatCompletions:
                         if "error" in raw and raw["error"] is not None and raw["error"] is not False and raw["error"] != 0 and raw["error"] != "":
                             # The frame fails as a whole: its choices never
                             # enter the body, and usage already yielded stays.
-                            raise _stream_error(raw["error"])
+                            raise _stream_error(raw["error"], started, total)
                         choices = raw.get("choices")
                         if not isinstance(choices, list):
                             raise _invalid_stream()
@@ -606,6 +644,8 @@ class ChatCompletions:
                 try:
                     tail = decoder.decode(b"", final=True)
                 except UnicodeDecodeError:
+                    emit_transport_diagnostic(
+                        "stream-read-exception", started, {"bytes": total})
                     raise ModelError("transport", True) from None
                 buffer += tail
                 buffer_bytes += len(tail.encode("utf-8"))
@@ -630,8 +670,14 @@ class ChatCompletions:
                     result["finalFields"] = final_fields
                 yield result
         except asyncio.CancelledError:
+            # Caller cancellation and a deadline both arrive as CancelledError.
             raise
         except ModelError:
             raise
         except Exception:
+            if phase == "send":
+                emit_transport_diagnostic("send-exception", started)
+            else:
+                extra = None if stream_bytes is None else {"bytes": stream_bytes}
+                emit_transport_diagnostic("stream-read-exception", started, extra)
             raise ModelError("transport", True) from None
