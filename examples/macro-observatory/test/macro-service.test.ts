@@ -11,7 +11,7 @@ import { createMacroHttpServer } from '../src/macro/http.js';
 import { demoStore } from '../src/macro/demo.js';
 import { createFinanceKnowledgeServer } from '../src/macro/knowledge.js';
 import type { Draft, Snapshot } from '../src/macro/types.js';
-import type { InputView } from 'solaris-agent';
+import { ModelError, type InputView } from 'solaris-agent';
 import type { ModelEvent, ProviderProtocol } from '../src/macro/protocol.js';
 
 const finish=(text:string):ModelEvent=>({type:'result',stop:'tools',text:'',toolCalls:[{id:'finish',name:'end',arguments:JSON.stringify({text})}]});
@@ -541,6 +541,44 @@ test('web API requires bearer auth, rejects parameterized reads and bad paginati
   assert.equal((await (await fetch(`${base}/api/status`,{headers})).json()).mode,'live');
   assert.equal(statusCalls,1);
   await assert.rejects(createMacroHttpServer({store,status:async()=>({})}),/invalid-access-token/);
+});
+
+test('a failed round warns with the public retryable class and does not admit another input',async t=>{
+  const lines:string[]=[];
+  const original=console.error;
+  console.error=(...args:unknown[])=>{
+    const line=args.map(String).join(' ');
+    if(line.startsWith('macro-observatory failed round '))lines.push(line);
+    else original.apply(console,args);
+  };
+  t.after(()=>{console.error=original;});
+  const failing:ProviderProtocol={async *stream(request){
+    const task=request.payload.messages.find(message=>message.role==='user')?.content.match(/"task":"(hourly|daily)"/)?.[1];
+    if(task==='hourly')throw new ModelError('transport',true);
+    if(task==='daily')throw new ModelError('model-error');
+    throw new ModelError('model-error');
+  }};
+  const f=await fixture(t,{protocol:failing});
+  const first=await f.open();
+  await settle(first);
+  const hourly=first.sessions.get('hourly')!,daily=first.sessions.get('daily')!;
+  assert.equal(hourly.listInputs().items.length,1);
+  assert.equal(daily.listInputs().items.length,1);
+  const hourlyLine=lines.filter(line=>line.includes(`sessionId=${hourly.sessionId}`));
+  const dailyLine=lines.filter(line=>line.includes(`sessionId=${daily.sessionId}`));
+  assert.equal(hourlyLine.length,1);
+  assert.equal(dailyLine.length,1);
+  assert.match(hourlyLine[0],/requestId=hourly-start code=transport scheduledAt=\d{4}-\d{2}-\d{2}T\S+ retryable=true$/);
+  assert.match(dailyLine[0],/requestId=daily-start code=model-error scheduledAt=\d{4}-\d{2}-\d{2}T\S+ retryable=false$/);
+  await first.close();
+  lines.length=0;
+  const second=await f.open();
+  await settle(second);
+  const nextHourly=second.sessions.get('hourly')!,nextDaily=second.sessions.get('daily')!;
+  assert.equal(nextHourly.listInputs().items.length,1);
+  assert.equal(nextDaily.listInputs().items.length,1);
+  assert.equal(lines.filter(line=>line.includes(`sessionId=${nextHourly.sessionId}`)&&line.includes('code=transport')).length,1);
+  assert.equal(lines.filter(line=>line.includes(`sessionId=${nextDaily.sessionId}`)&&line.includes('code=model-error')).length,1);
 });
 
 function postJson(base:string,headers:Record<string,string>,path:string,body:unknown) {

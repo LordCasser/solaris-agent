@@ -207,6 +207,7 @@ export async function createMacroService(options:MacroOptions) {
         const key=`${session.sessionId}:${input.requestId}`;
         if(imported.has(key))continue;
         if(!['completed','failed','cancelled','discarded'].includes(input.status))return;
+        if(input.status==='failed')await noteFailure(session,input);
         if(input.status==='completed'&&input.scheduledAt!==undefined) {
           const scheduledAt=Date.parse(input.scheduledAt);
           const id=snapshotId(session.sessionId,scheduledAt);
@@ -234,6 +235,16 @@ export async function createMacroService(options:MacroOptions) {
         }
         imported.add(key);
     }
+  }
+  // A loop session admits one external input. A second submit is input-limit and cannot reuse this round's scheduledAt, so a retryable failure is only reported; the next fixed point is the recovery.
+  async function noteFailure(session:MacroSession,input:InputView) {
+    const code=input.error?.code??'unknown';
+    let retryable:boolean|undefined;
+    try {
+      const result=await (await session.submit(input.requestId,'.')).wait();
+      if(result.status==='failed')retryable=result.retryable;
+    } catch { /* a refused classification read must not stall the archive pass */ }
+    console.error(`macro-observatory failed round sessionId=${session.sessionId} requestId=${input.requestId} code=${code} scheduledAt=${input.scheduledAt??''} retryable=${retryable===undefined?'absent':String(retryable)}`);
   }
   function sync() {
     if(!syncing)syncing=(async()=>{for(const session of sessions.values())await syncSession(session);publicationErrors.delete('archive');})().finally(()=>{syncing=undefined;});
