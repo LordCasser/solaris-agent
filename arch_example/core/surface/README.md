@@ -4,7 +4,12 @@
 
 # Trajectory：从事实派生的活动视图
 
-trajectory 在读取时从提交记录和必要的本地活动摘要派生阶段/活动/工具事实；它不自己追加持久事件，不拥有执行任务，也不等同于完整 transcript。其公共边界由 session 的 activity/events、tool facts、response、reasoning、context budget 等分资源读取构成，每种资源有独立 scope 和授权。当前没有完整 transcript/export API；完整 transcript 是未来诊断视图，不能从现有 trajectory 文件名推断已交付。
+## 职责
+
+- trajectory 在读取时从提交记录和必要的本地活动摘要派生阶段/活动/工具事实。
+- 它不自己追加持久事件，不拥有执行任务，也不等同于完整 transcript。
+- 其公共边界由 session 的 activity/events、tool facts、response、reasoning、context budget 等分资源读取构成，每种资源有独立 scope 和授权。
+- 当前没有完整 transcript/export API；完整 transcript 是未来诊断视图，不能从现有 trajectory 文件名推断已交付。
 
 当前 Python 对应 [`core/surface/activity.py`](../../../python/src/solaris_agent/core/projection/activity.py) 和 [`core/surface/facts.py`](../../../python/src/solaris_agent/core/projection/facts.py)，watch 和交付在 [`core/session/_watch.py`](../../../python/src/solaris_agent/core/session/_watch.py)。设计边界见[观察设计第 14 章](../../../docs/design/service/14-observability.md)。
 

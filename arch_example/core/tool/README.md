@@ -1,8 +1,23 @@
 # Tool：从模型调用到可审计回执
 
-`tool/` 管理模型 ToolCall 的准备、授权、派发、证据保存、模型可见投影、回执配对和恢复。原 ToolCall 身份由模型响应和所属 request 决定；`evidence.py` 保存宿主执行的原始结果，`model_projection.py` 派生有界模型可见内容，`receipt.py` 再把 assistant tool-call message 与该调用终态配对。三者是“证据—投影—配对”的单向链：投影不是新证据，配对回执也不能替代原结果。
+## 职责
 
-调用路径：registry 选择已注册且在 channel/conversation 上限内的工具 → arguments 固定原始与解析参数 → dispatch 再检查当前执行权并派发 → evidence 保存返回值或附件 → model_projection 按输出预算生成结果视图 → receipt 与原 ToolCall 成对提交 → conversation 再推进下一次模型请求。batch 负责调用顺序和 end 独占；失败恢复不得猜测未确认的副作用。
+- `tool/` 管理模型 ToolCall 的准备、授权、派发、证据保存、模型可见投影、回执配对和恢复。
+- 原 ToolCall 身份由模型响应和所属 request 决定。
+- `evidence.py` 保存宿主执行的原始结果，`model_projection.py` 派生有界模型可见内容，`receipt.py` 再把 assistant tool-call message 与该调用终态配对。
+- 三者是“证据—投影—配对”的单向链：投影不是新证据，配对回执也不能替代原结果。
+
+## 调用路径
+
+- registry 选择已注册且在 channel/conversation 上限内的工具。
+- arguments 固定原始与解析参数。
+- dispatch 再检查当前执行权并派发。
+- evidence 保存返回值或附件。
+- model_projection 按输出预算生成结果视图。
+- receipt 与原 ToolCall 成对提交。
+- conversation 再推进下一次模型请求。
+- batch 负责调用顺序和 end 独占。
+- 失败恢复不得猜测未确认的副作用。
 
 ## 文件职责
 
@@ -24,6 +39,8 @@
 
 ## 失败例
 
-工具执行已产生外部副作用，但进程在证据/回执提交前退出。若工具声明不可安全重放，`recovery.py` 必须将原调用标为未知或沿既定失败路径收尾，不能再次 dispatch；否则一次调用可能造成两次外部变更。模型可见截断也不能损坏事实：证据仍保存原值，projection 只影响模型本轮能看到的片段。
+- 工具执行已产生外部副作用，但进程在证据/回执提交前退出。
+- 若工具声明不可安全重放，`recovery.py` 必须将原调用标为未知或沿既定失败路径收尾，不能再次 dispatch；否则一次调用可能造成两次外部变更。
+- 模型可见截断也不能损坏事实：证据仍保存原值，projection 只影响模型本轮能看到的片段。
 
 [上一级模块](../README.md) · [完整文件索引](../../DIRECTORY.md)

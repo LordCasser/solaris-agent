@@ -2,9 +2,21 @@
 
 # Server 进程边界
 
-`server/` 装配部署资源并管理跨 session 生命周期。它读取 channel/provider/tool 定义和宿主授权、凭证回调，创建或打开存储句柄并返回公开 `AgentServer`。每个 session 的记录状态由 session 句柄及 storage 管理；server 持有 registry、服务级模型/工具许可和数据卷生命周期，不持有另一份 session 状态副本。
+## 职责
 
-创建路径先验证部署定义和 implementation identity，再按 channel/session 身份串行初始化；open 只加载已有对象；list 和 delete 都检查当前主体权限；恢复扫描固定原对象并显式恢复；close 等待工作及 I/O 收尾后释放卷所有权。server 不替代 session 的输入提交边界，也不因 HTTP 断连关闭活动 session。
+- `server/` 装配部署资源并管理跨 session 生命周期。
+- 它读取 channel/provider/tool 定义和宿主授权、凭证回调，创建或打开存储句柄并返回公开 `AgentServer`。
+- 每个 session 的记录状态由 session 句柄及 storage 管理。
+- server 持有 registry、服务级模型/工具许可和数据卷生命周期，不持有另一份 session 状态副本。
+
+## 生命周期路径
+
+- 创建路径先验证部署定义和 implementation identity，再按 channel/session 身份串行初始化。
+- open 只加载已有对象。
+- list 和 delete 都检查当前主体权限。
+- 恢复扫描固定原对象并显式恢复。
+- close 等待工作及 I/O 收尾后释放卷所有权。
+- server 不替代 session 的输入提交边界，也不因 HTTP 断连关闭活动 session。
 
 ## 文件
 
@@ -19,8 +31,18 @@
 - [`recovery_scan.py`](recovery_scan.py) · [文件设计](recovery_scan.md)　扫描已持久 session 并对每个固定对象显式发起恢复。
 - [`implementation_hash.py`](implementation_hash.py) · [文件设计](implementation_hash.md)　为被 session 引用的实现生成/选取内容身份。
 
-共同约束见 [session-service](../../openspec/specs/session-service/spec.md)、[session-configuration](../../openspec/specs/session-configuration/spec.md)、[model-catalog](../../openspec/specs/model-catalog/spec.md) 和 [multilanguage-sdk](../../openspec/specs/multilanguage-sdk/spec.md)。当前实现边界可对照 [TypeScript](../../typescript/src/core.ts)、[Python server](../../python/src/solaris_agent/core/_server.py)、[Rust server](../../rust/src/core/server.rs) 及各语言[架构文档](../../typescript/docs/architecture.md)。本目录是职责示意，不是新增的公开模块 API。
+## 合同与实现对照
 
-可核验的服务竞争：两个并发 create 使用同一 `{channel,sessionId}` 时只能初始化一个持久对象，响应丢失后的重试要取回原对象；delete 与活动输入/loop 接纳竞争时，若 session 非静止必须拒绝删除，旧句柄不能在删除后重新指向同 ID 新对象。实现需用同身份并发屏障检查 registry/生命周期锁，而非只验证单次调用。对应 [session-service](../../openspec/specs/session-service/spec.md) 的持久接纳、创建/打开、静止删除和恢复扫描；测试导航：[TypeScript storage ownership](../../typescript/test/storage-ownership.test.ts)、[Python storage ownership](../../python/tests/test_storage_ownership.py)、[Rust storage ownership](../../rust/tests/storage_ownership.rs)。
+- 共同约束见 [session-service](../../openspec/specs/session-service/spec.md)、[session-configuration](../../openspec/specs/session-configuration/spec.md)、[model-catalog](../../openspec/specs/model-catalog/spec.md) 和 [multilanguage-sdk](../../openspec/specs/multilanguage-sdk/spec.md)。
+- 当前实现边界可对照 [TypeScript](../../typescript/src/core.ts)、[Python server](../../python/src/solaris_agent/core/_server.py)、[Rust server](../../rust/src/core/server.rs) 及各语言[架构文档](../../typescript/docs/architecture.md)。
+- 本目录是职责示意，不是新增的公开模块 API。
+
+## 可核验的服务竞争
+
+- 两个并发 create 使用同一 `{channel,sessionId}` 时只能初始化一个持久对象，响应丢失后的重试要取回原对象。
+- delete 与活动输入/loop 接纳竞争时，若 session 非静止必须拒绝删除，旧句柄不能在删除后重新指向同 ID 新对象。
+- 实现需用同身份并发屏障检查 registry/生命周期锁，而非只验证单次调用。
+- 对应 [session-service](../../openspec/specs/session-service/spec.md) 的持久接纳、创建/打开、静止删除和恢复扫描。
+- 测试导航：[TypeScript storage ownership](../../typescript/test/storage-ownership.test.ts)、[Python storage ownership](../../python/tests/test_storage_ownership.py)、[Rust storage ownership](../../rust/tests/storage_ownership.rs)。
 
 [上一级模块](../README.md) · [完整文件索引](../DIRECTORY.md)

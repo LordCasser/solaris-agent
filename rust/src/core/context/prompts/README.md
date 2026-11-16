@@ -15,11 +15,15 @@
 
 占位（如 `{tools}`、`{targets}`、`{identity}`）没有填充方：`assembly` L0→L3 分层经评审判定不立项，上下文组装在 [../messages.rs](../messages.rs)，没有读取方把这些占位写进请求。资产只含文本，不含逻辑。
 
-上一级职责见 [context/README.md](../README.md)。三语言从同一资产文件加载是 arch_example 记录的目标约束；Rust 树现已有 foundation 与 compaction 两组资产及其 `include_str!` 读取方，L2 sections 资产不在计划内。
+上一级职责见 [context/README.md](../README.md)。三语言从同一资产文件加载是 `arch_example` 记录的目标约束；Rust 树现已有 foundation 与 compaction 两组资产及其 `include_str!` 读取方，L2 sections 资产不在计划内。
 
 ## 当前功能
 
-已拷入 L0 foundation 资产两份（F1）：`foundation/baseline.md`（无工具围栏，generation 经 [../messages.rs](../messages.rs) 以 `include_str!` 读取）与 `foundation/guard.md`（材料隔离围栏，当前无读取方，随 L0 资产对一起搬运以保持三语言同源）。F10-1 另拷入 `compaction/summary.md` 并由 [compaction.rs](compaction.rs) 读取，供 [../compaction.rs](../compaction.rs) 的冻结摘要请求作 system 消息。资产都从 [arch_example/core/context/prompts](../../../../../arch_example/core/context/prompts/README.md) 逐字节拷入，单一来源。L2 sections 模板与占位填充不在计划内（`assembly` 分层不立项）。
+- 已拷入 L0 foundation 资产两份（F1）：
+  - `foundation/baseline.md`（无工具围栏，generation 经 [../messages.rs](../messages.rs) 以 `include_str!` 读取）与 `foundation/guard.md`（材料隔离围栏，当前无读取方，随 L0 资产对一起搬运以保持三语言同源）。
+  - F10-1 另拷入 `compaction/summary.md` 并由 [compaction.rs](compaction.rs) 读取，供 [../compaction.rs](../compaction.rs) 的冻结摘要请求作 system 消息。
+  - 资产都从 [arch_example/core/context/prompts](../../../../../arch_example/core/context/prompts/README.md) 逐字节拷入，单一来源。
+  - L2 sections 模板与占位填充不在计划内（`assembly` 分层不立项）。
 
 ## 文件
 

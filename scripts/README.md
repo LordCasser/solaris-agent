@@ -8,7 +8,11 @@
 | --- | --- |
 | [check-http-contract.py](check-http-contract.py) | 三语言 `examples/` 里的参考 HTTP 交付层 |
 
-`check-http-contract.py` 是**参考契约夹具，不是 SDK 验收门**。SDK 只交付原生函数 API；`examples/` 里的服务是把原生 API 包成 HTTP/SSE 的参考实现，这个检查确认「照该参考实现的宿主在三语言上看到相同的可观察交付」。
+`check-http-contract.py` 是**参考契约夹具，不是 SDK 验收门**。
+
+- SDK 只交付原生函数 API。
+- `examples/` 里的服务是把原生 API 包成 HTTP/SSE 的参考实现。
+- 这个检查确认「照该参考实现的宿主在三语言上看到相同的可观察交付」。
 
 运行需要 Node.js ≥ 24（TypeScript 侧依赖 `node:sqlite`，在 Node 22 下会以 `ERR_UNKNOWN_BUILTIN_MODULE` 直接退出，看起来像服务启动失败）：
 
@@ -19,6 +23,10 @@ cd .. && PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py pyt
 ```
 
 最近一次在 `HEAD` 上跑通的结果：`3 implementations: 15 observable results match`。
+
+## 发布前版本核对
+
+[check-release.py](check-release.py) 核对根 README 的整体版本、三语言包版本、共同 schema 映射，以及 npm/uv/cargo 锁里的包版本。不驱动会话夹具。可选 `--tag vX.Y.Z`，要求标签与整体版本一致。
 
 ## 已退役（重写前实现）
 

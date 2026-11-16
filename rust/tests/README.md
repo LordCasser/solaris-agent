@@ -1,143 +1,654 @@
 # tests：测试目录
 
-**用途**：`solaris-agent` 的集成测试目录，验证入口 `cd rust && cargo test`。需要替换 crate 私有测试缝的用例放在源码模块内，随 `cargo test --lib` 运行，下表按「源码模块」标注。
+## 用途：
 
-**架构位置与职责边界**：只测试本语言包；共同行为的跨语言验收以根 [openspec](../../openspec/) 合同为准，不在此复制。
+- `solaris-agent` 的集成测试目录，验证入口 `cd rust && cargo test`。
+- 需要替换 crate 私有测试缝的用例放在源码模块内，随 `cargo test --lib` 运行，下表按「源码模块」标注。
 
-**当前功能**：generation 最小闭环端到端测试（注入 fake protocol：completed+output 断言、JSONL 逐行可解析与序号连续、同 requestId 二次 submit 返回原 Submission 且协议只调用一次、ModelError 失败终态与 attempt 失败记录、同 sessionId 幂等 create、第二个输入 409、execute 拒绝不发送且不记 attempt、凭证解析错误码原样上抛、驱动任务 panic 仍以 internal-error 收尾、read_output 失败不伪装成功）；F2 恢复端到端测试（对齐 python/tests/test_recovery.py 五场景：已完成 input 重启后同 ID 返回原结果且协议不重跑、未终态 input 经 `recover()` 以 result-unknown 失败收尾（这一轮已判定失败的例外见 `recover_failure_replay.rs`）且 seq 连续、残缺尾行重开时截断尾修、中间坏行拒绝 corrupt-session 503 且文件字节不变、双 server 同卷拒绝 volume-already-open 409 + storage-owner 详情且 close 后可重新取得）；F3 停止/期限/blocked 授权端到端测试（对齐 python/tests/test_cancel.py 八场景）；F4 interactive 端到端测试（对齐 python/tests/test_interactive.py 十一场景与其五个 D2 用例——turn 延迟创建与终态单所有者，另加重启后沿用历史场景）；interactive 队列期限回归（真实接纳 + 可注入时钟 + preserve 停止后停机恢复：过期队首 discarded/`deadline` 且不建 turn、全过期完成等待方、到期 blocked turn 按 deadline 收尾且不启动队列）；D5 blocked 显式续行（`blocked_resume.rs`，四类 kind）；F5 工具端到端测试（对齐 python/tests/test_tools.py 十六场景，见 `tools.rs`）；S6工具并发上限配置验证（`tool_concurrency_limit.rs`）；`replay` 声明的派发前登记时机与崩溃/停止窗口的两档形状（`tool_replay_tier.rs`）；F6 workflow 端到端测试（对齐 python/tests/test_workflow.py，见 `workflow.rs`）；F7 委派端到端测试（十二场景，含冷重开后原 pending send 在后续安全边界仅消费一次，见 `delegation.rs`）；F7b workflow 调查与 loop 轮调查作为委派父级的测试（对齐 `typescript/test/workflow.test.ts` 的 F7 组与 `typescript/test/loop.test.ts` 的委派用例，见 `workflow_delegation.rs`、声明/装配的 `workflow_delegation_decl.rs` 与 `loop.rs` 的委派组）；F8 loop 端到端测试（对齐 python/tests/test_loop.py 十四场景 + 同批/授权/执行中 blocked 三条补强 + F7b 委派接线四场景，假时钟注入，见 `loop.rs`）；首次接纳前停止（D6，见 `loop_stop_before_first.rs`）；loop 定时接纳与停止的提交锁竞态回归（真实 API、多线程与有界 Clock/Authorize/initial 屏障，见 `loop_stop_race.rs`）；P0 持久不变量回归测试（对齐 python/tests/test_p0_regressions.py，见下）；F9-2a safePoints 只读查询端到端测试（十六场景，见 `timeline_safe_points.rs`，其 S3 分页补强见 `safe_point_pages.rs`）；S1 turn 级取消与停稳等待测试（六场景，见 `s1.rs`）；S2-a 取消的 `scope`/`queue` 参数测试（六场景，见 `s2.rs`）；以及 S3 branch admission 回归（真实 `submit`/`submit_on_branch`：interactive stale-branch 零写入、跨分支旧 requestId 返回原句柄、input 持久原 branchId；workflow initial 单次限制及 rewind branch 普通正文拒绝且不调用 initial；generation/loop 显式 branch 返回 unsupported-capability）；2xx 非 SSE 响应体的稳定码分类（见 `non_sse_response.rs`）；以及 crate 编译冒烟测试。
+## 架构位置与职责边界：
 
-**文件**
+只测试本语言包；共同行为的跨语言验收以根 [openspec](../../openspec/) 合同为准，不在此复制。
 
-- `tree_limits.rs`：D7 输入树共享额度。selection 上的 `maxModelCalls` / `maxToolCalls` 由根采样、调查、child、ask 与摘要共用；未声明时仍是 conversation 的 `model-limit` / `tool-limit`。同一 callRef 的纯计数在 `tree_quota` 模块测试里。
+## 当前功能：
 
-- `conversation_model_quota.rs`：conversation 自己的 channel `maxModelCalls` 覆盖它的 answer、ask 与 summary。child 两轮 answer 后第三轮不冻结、child `failed/model-limit` 而接纳它的输入 completed；child 的 ask 与两轮 answer 同一本账（ask 不冻结，调用记 not-executed/model-limit）；调查四轮 answer 后摘要 attempt 被拒、无第 5 次外呼；摘要 transport 重试的两个 attempt 各计一次；输入 selection 的树额度仍走 `model-call-limit`（child 随树 cancelled），与 `model-limit` 不互吞；未声明上限的 child 四轮正常完成。attempt 计数、冻结未派发与 turn 范围在 `tree_quota` 模块测试。
+- generation 最小闭环端到端测试（注入 fake protocol：completed+output 断言、
+- JSONL 逐行可解析与序号连续、同 `requestId` 二次 submit 返回原 Submission 且协议只调用一次、
+- `ModelError` 失败终态与 attempt 失败记录、
+- 同 `sessionId` 幂等 create、第二个输入 409、
+- execute 拒绝不发送且不记 attempt、凭证解析错误码原样上抛、
+- 驱动任务 panic 仍以 `internal-error` 收尾、`read_output` 失败不伪装成功）；
+- F2 恢复端到端测试（对齐 `python/tests/test_recovery.py` 五场景：已完成 input 重启后同 ID 返回原结果且协议不重跑、
+- 未终态 input 经 `recover()` 以 `result-unknown` 失败收尾（这一轮已判定失败的例外见 `recover_failure_replay.rs`）且 seq 连续、
+- 残缺尾行重开时截断尾修、中间坏行拒绝 `corrupt-session` 503 且文件字节不变、
+- 双 server 同卷拒绝 `volume-already-open` 409 + `storage-owner` 详情且 close 后可重新取得）；
+- F3 停止/期限/blocked 授权端到端测试（对齐 `python/tests/test_cancel.py` 八场景）；
+- F4 interactive 端到端测试（对齐 `python/tests/test_interactive.py` 十一场景与其五个 D2 用例——turn 延迟创建与终态单所有者，另加重启后沿用历史场景）；
+- interactive 队列期限回归（真实接纳 + 可注入时钟 + preserve 停止后停机恢复：过期队首 discarded/`deadline` 且不建 turn、全过期完成等待方、到期 blocked turn 按 deadline 收尾且不启动队列）；
+- D5 blocked 显式续行（`blocked_resume.rs`，四类 kind）；
+- F5 工具端到端测试（对齐 `python/tests/test_tools.py` 十六场景，见 `tools.rs`）；
+- S6工具并发上限配置验证（`tool_concurrency_limit.rs`）；
+- `replay` 声明的派发前登记时机与崩溃/停止窗口的两档形状（`tool_replay_tier.rs`）；
+- F6 workflow 端到端测试（对齐 `python/tests/test_workflow.py`，见 `workflow.rs`）；
+- F7 委派端到端测试（十二场景，含冷重开后原 pending send 在后续安全边界仅消费一次，见 `delegation.rs`）；
+- F7b workflow 调查与 loop 轮调查作为委派父级的测试（对齐 `typescript/test/workflow.test.ts` 的 F7 组与 `typescript/test/loop.test.ts` 的委派用例，见 `workflow_delegation.rs`、声明/装配的 `workflow_delegation_decl.rs` 与 `loop.rs` 的委派组）；
+- F8 loop 端到端测试（对齐 `python/tests/test_loop.py` 十四场景 + 同批/授权/执行中 blocked 三条补强 + F7b 委派接线四场景，假时钟注入，见 `loop.rs`）；
+- 首次接纳前停止（D6，见 `loop_stop_before_first.rs`）；
+- loop 定时接纳与停止的提交锁竞态回归（真实 API、多线程与有界 Clock/Authorize/initial 屏障，见 `loop_stop_race.rs`）；
+- P0 持久不变量回归测试（对齐 `python/tests/test_p0_regressions.py`，见下）；
+- F9-2a `safePoints` 只读查询端到端测试（十六场景，见 `timeline_safe_points.rs`，其 S3 分页补强见 `safe_point_pages.rs`）；
+- S1 turn 级取消与停稳等待测试（六场景，见 `s1.rs`）；
+- S2-a 取消的 `scope`/`queue` 参数测试（六场景，见 `s2.rs`）；
+- 以及 S3 branch admission 回归（真实 `submit`/`submit_on_branch`：interactive `stale-branch` 零写入、跨分支旧 `requestId` 返回原句柄、input 持久原 `branchId`；
+- workflow initial 单次限制及 rewind branch 普通正文拒绝且不调用 initial；
+- generation/loop 显式 branch 返回 `unsupported-capability`）；
+- 2xx 非 SSE 响应体的稳定码分类（见 `non_sse_response.rs`）；
+- 以及 crate 编译冒烟测试。
 
-- `skills.rs`：D4 skills 目录发现与私有快照（5 项，镜像 `python/tests/test_skills.py`）。新 session 只扫描一次；公开视图、journal 与观察都不含正文或目录；发送时才把选中正文附到协议副本。`open`/`recover`/`rebind` 在目录被移走后仍用原快照。未选中的 skill 不要求 `read`；选中项在接纳时按当前 `read` 拒绝则零写入。
+- 冷开驻留在源码模块 `storage::journal`：
+  - `hydrate_open_leaves_closed_bodies_unread` 断言打开只读最新 workflow 点名的正文，删掉其余附件仍能打开，整份 `records` 才失败；`hydrate_cold_open_skips_the_dense_body_scan` 对比 hydrate 与删 `.index` 后的 dense 打开。
+  - 私有计数不进集成测试。
+
+## 文件
+
+- `tree_limits.rs`：D7 输入树共享额度。selection 上的 `maxModelCalls` / `maxToolCalls` 由根采样、调查、child、ask 与摘要共用；未声明时仍是 conversation 的 `model-limit` / `tool-limit`。同一 `callRef` 的纯计数在 `tree_quota` 模块测试里。
+
+- `conversation_model_quota.rs`：conversation 自己的 channel `maxModelCalls` 覆盖它的 answer、ask 与 summary。
+  - child 两轮 answer 后第三轮不冻结、child `failed/model-limit` 而接纳它的输入 completed；
+  - child 的 ask 与两轮 answer 同一本账（ask 不冻结，调用记 `not-executed`/model-limit）；
+  - 调查四轮 answer 后摘要 attempt 被拒、无第 5 次外呼；
+  - 摘要 transport 重试的两个 attempt 各计一次；
+  - 输入 selection 的树额度仍走 `model-call-limit`（child 随树 cancelled），与 `model-limit` 不互吞；
+  - 未声明上限的 child 四轮正常完成。
+  - attempt 计数、冻结未派发与 turn 范围在 `tree_quota` 模块测试。
+
+- `skills.rs`：D4 skills 目录发现与私有快照（5 项，镜像 `python/tests/test_skills.py`）。
+  - 新 session 只扫描一次；公开视图、journal 与观察都不含正文或目录；发送时才把选中正文附到协议副本。
+  - `open`/`recover`/`rebind` 在目录被移走后仍用原快照。
+  - 未选中的 skill 不要求 `read`；选中项在接纳时按当前 `read` 拒绝则零写入。
 - `knowledge_prefix_sources.rs`：knowledge 为 0、1、3 条时，历史前缀长度不变，已冻结请求的 `messages` 不被后来的选择改写，技能正文只在协议副本末尾；已保留回答在旧 `skill:<id>` 撤权后读取被拒，授权问询仍带该冻结来源而不是当前 knowledge。
-- `failure_diagnostics.rs`：模型失败的持久诊断与公开投影（11 项）——真实 `AgentServer`／`submit`／`wait`／`find_input`：带 `upstream` 的失败在 attempt 与终态写同一份 `details` 且 `wait()` 与 InputView 深相等；`model-output-too-large`/`invalid-stream`/`incomplete-stream` 有 `retryable` 无 `details`，`deadline`/`forbidden`/`storage-failed` 两者都不写；私有 `{status, code?}` 与带 `message` 的 `upstream` 被 `public_diagnostics` 整体过滤；冷重开按记录重放且零重发；workflow 直接采样与 interactive turn 同样落盘；token-only 诊断不触发材料 read，冷用例注入带 `message` 的形状仍触发并被拒。表与协议层字面码的比对在 [`../src/core/surface/views.rs`](../src/core/surface/views.rs) 的枚举测试。
+- `failure_diagnostics.rs`：模型失败的持久诊断与公开投影（11 项）——真实 `AgentServer`／`submit`／`wait`／`find_input`：带 `upstream` 的失败在 attempt 与终态写同一份 `details` 且 `wait()` 与 `InputView` 深相等；
+  - `model-output-too-large`/`invalid-stream`/`incomplete-stream` 有 `retryable` 无 `details`，`deadline`/`forbidden`/`storage-failed` 两者都不写；
+  - 私有 `{status, code?}` 与带 `message` 的 `upstream` 被 `public_diagnostics` 整体过滤；
+  - 冷重开按记录重放且零重发；workflow 直接采样与 interactive turn 同样落盘；
+  - `token-only` 诊断不触发材料 read，冷用例注入带 `message` 的形状仍触发并被拒。
+  - 表与协议层字面码的比对在 [`../src/core/surface/views.rs`](../src/core/surface/views.rs) 的枚举测试。
 
-- `output_stream_limits.rs`：默认 Chat Completions 经真实 `AgentServer` 验证语义正文与传输流双上限（分帧大流、300KB 与精确 1 MiB 正文、语义/传输超限及 usage 保留、`streamByteLimit`、单帧 1 MiB、推理与工具参数共享额度、wire 名匹配、非法声明 `invalid-model`）。公式本身在 `llm/chat_completions.rs` 的单元测试。
+- `output_stream_limits.rs`：默认 Chat Completions 经真实 `AgentServer` 验证语义正文与传输流双上限（分帧大流、300KB 与精确 1 MiB 正文、语义/传输超限及 usage 保留、`streamByteLimit`、单帧 1 MiB、推理与工具参数共享额度、wire 名匹配、非法声明 `invalid-model`）。
+  - 公式本身在 `llm/chat_completions.rs` 的单元测试。
 
-- `non_sse_response.rs`：2xx 非 SSE 响应体的稳定码（9 项，镜像 `python/tests/test_non_sse_response.py`）——真实 `AgentServer`／默认 Chat Completions 与本地 HTTP：`{"error":{"code":"rate_limit_exceeded"}}` 落可重试桶 `rate-limit`、`error.type` 的 `invalid_request_error` 与未知 `weird_error` 落 `invalid-request`、`api_error` 不再进 `transport` 而是不可重试的 `model-error`（正文与 message 不泄露）、非 JSON／无 `error` 对象／扁平 `code` 仍 `invalid-stream` 且不可重试、超 64 KiB 只读上限（服务器只发前 64 KiB+1 字节，客户端必须先断开）、限内的错误对象加超限尾巴仍按错误对象分类、成功 SSE（含 charset）不受影响、非 2xx 七例分类不变。公开面另有派生 `retryable`（`rate-limit`/`transport` 为 true，其余模型码 false），2xx 非 SSE 的私有 `{status, code?}` 不落盘——attempt 与终态都只有 code 与分类，见 `failure_diagnostics.rs`。
+- `non_sse_response.rs`：2xx 非 SSE 响应体的稳定码（9 项，镜像 `python/tests/test_non_sse_response.py`）——
+  - 真实 `AgentServer`／默认 Chat Completions 与本地 HTTP：
+  - `{"error":{"code":"rate_limit_exceeded"}}` 落可重试桶 `rate-limit`、
+  - `error.type` 的 `invalid_request_error` 与未知 `weird_error` 落 `invalid-request`、
+  - `api_error` 不再进 `transport` 而是不可重试的 `model-error`（正文与 message 不泄露）、
+  - 非 JSON／无 `error` 对象／扁平 `code` 仍 `invalid-stream` 且不可重试、
+  - 超 64 KiB 只读上限（服务器只发前 64 KiB+1 字节，客户端必须先断开）、
+  - 限内的错误对象加超限尾巴仍按错误对象分类、成功 SSE（含 charset）不受影响、非 2xx 七例分类不变。
+  - 公开面另有派生 `retryable`（`rate-limit`/`transport` 为 true，其余模型码 false），2xx 非 SSE 的私有 `{status, code?}` 不落盘——attempt 与终态都只有 code 与分类，见 `failure_diagnostics.rs`。
 
-- `stream_error_frame.rs`：6 项真实 `AgentServer`／默认 Chat Completions 的 SSE 流内 `error` 帧公开稳定码——网关 `api_error` 帧与自然语言不改变分类、`server_error`/`rate_limit`/`context_length_exceeded`/`authentication_error` 各自落桶、未知/非法 token 不可重试 `model-error`、非对象与 `{}` 都是 `model-error`，以及同帧 `error`+`choices` 整帧失败：该帧 400 字节 delta 不先触发语义超限、此前 usage 保留、正文与 blocks 不出现。流内未分桶的帧另在服务终态带上 token-only 的 `details.upstream`（合法 `error.type` 才写，散文一律不复制）与派生 `retryable`；token 形状与非法值的省略由 [`../src/llm/chat_completions.rs`](../src/llm/chat_completions.rs) 的 `stream_error_frame` 单元测试在协议错误上验。
+- `stream_error_frame.rs`：6 项真实 `AgentServer`／默认 Chat Completions 的 SSE 流内 `error` 帧公开稳定码——
+  - 网关 `api_error` 帧与自然语言不改变分类、`server_error`/`rate_limit`/`context_length_exceeded`/`authentication_error` 各自落桶、未知/非法 token 不可重试 `model-error`、非对象与 `{}` 都是 `model-error`，
+  - 以及同帧 `error`+`choices` 整帧失败：该帧 400 字节 delta 不先触发语义超限、此前 usage 保留、正文与 blocks 不出现。
+  - 流内未分桶的帧另在服务终态带上 `token-only` 的 `details.upstream`（合法 `error.type` 才写，散文一律不复制）与派生 `retryable`；token 形状与非法值的省略由 [`../src/llm/chat_completions.rs`](../src/llm/chat_completions.rs) 的 `stream_error_frame` 单元测试在协议错误上验。
 
-- `correction_response_workflow.rs`、`correction_response_child.rs`：各6项真实调查／子对话缺end纠正；本次实际采用ref和完整有序blocks进入原assistant＋runtime反馈批，canonical先批／原index／可信owner、下一冻结payload与物理单份表示、350000 UTF-8 bytes单artifact、cold零采样及采用前取消／关闭／资格撤销。workflow包含loop原轮和默认本地HTTP wire／E；child覆盖interactive与qualified workflow父链。父代两链＋delegation／workflow_delegation31项、独立12项通过，已接受组合链；采用后停止窗口为最终qualification／state锁静态论证，新目标未重复length与全部既有adapter矩阵。
+- `transport_diagnostics.rs`：默认 stderr 上的 transport 归因（真实 `AgentServer`／默认 Chat Completions）。
+  - 发送拒绝、HTTP 503、SSE transport 词、读流 UTF-8、HTTP 200 非 SSE `server_error`、SSE 与非 SSE 内嵌 `error.code=503` 各恰好一行且来源正确；泄漏样串不出现在该行；attempt 与终态仍只有公开码。
+  - 5xx 被收成 `context-overflow` 时不写行。
+  - crate 根不导出 seam。
+  - 替换 sink、panic 与脏来源在 [`../src/llm/transport_diagnostics.rs`](../src/llm/transport_diagnostics.rs)（seam 是 `pub(crate)`，集成测试看不见）。
 
-- `main_plain_response.rs`：10项真实public主普通回答，actual adopted ref与完整有序blocks经原完成门进入同批assistant/turn；Unicode／空块／provider伪ref、450000 UTF-8 bytes正文三轮单artifact、下一冻结payload与默认本地HTTP wire/E、cold零采样/凭证、原两批queue promotion、steer推迟、nonplain隔离、真实cancel/close及replacement ref。两个旧终态／真实压缩cap夹具同步后，父代interactive19＋compaction13＋main10共42项全过，独立main10＋terminal codec9通过，已验收此生产链。
+- `correction_response_workflow.rs`、`correction_response_child.rs`：各6项真实调查／子对话缺end纠正；
+  - 本次实际采用ref和完整有序blocks进入原assistant＋runtime反馈批，canonical先批／原index／可信owner、下一冻结payload与物理单份表示、350000 UTF-8 bytes单artifact、cold零采样及采用前取消／关闭／资格撤销。
+  - workflow包含loop原轮和默认本地HTTP wire／E；child覆盖interactive与qualified workflow父链。
+  - 父代两链＋delegation／`workflow_delegation31`项、独立12项通过，已接受组合链；采用后停止窗口为最终qualification／state锁静态论证，新目标未重复length与全部既有adapter矩阵。
 
-- `storage::response::response_terminal_tests`（源码模块 [`../src/storage/response_terminal_tests.rs`](../src/storage/response_terminal_tests.rs)）：9组真实Journal显式主completed turn引用，原key/turn/input/主key/opaque CID/stop/output核对、同批两序/跨批/无assistant或独立input、300KB单artifact和零引用追加/查询I/O、原版本与独立克隆、坏批I/O前零发布、完整坏LF/no-LF保字节与合法尾修、body故障小failed及1MiB原行cap。旧opaque turn夹具按显式边界同步后，父代storage65项全过；随后actual main producer与两个旧夹具组合42项通过，独立main10＋terminal9复核通过，具体边界见相邻生产链测试。
+- `main_plain_response.rs`：10项真实public主普通回答，actual adopted ref与完整有序blocks经原完成门进入同批assistant/turn；
+  - Unicode／空块／provider伪ref、450000 UTF-8 bytes正文三轮单artifact、下一冻结payload与默认本地HTTP wire/E、cold零采样/凭证、原两批queue promotion、steer推迟、nonplain隔离、真实cancel/close及replacement ref。
+  - 两个旧终态／真实压缩cap夹具同步后，父代interactive19＋compaction13＋main10共42项全过，独立main10＋terminal codec9通过，已验收此生产链。
 
-- `child_close_join.rs`：6项实际public主对话/workflow调查创建child后关闭：预算内同步回调释放须等Drop，超100ms有限返回后同卷cold零派发、释放后Weak归零且零迟到Journal/result，pure async pending关闭时回收；原accepted input/working child/workflow checkpoint及stop-unknown原attempt保持，反复cold close零写。child.rs另1个private slot所有权回归，重复cancel保原handle、按input领取及重复quiesce/join/close；父代已亲核句柄所有权及真实关闭入口，独立fresh target公开6项与private1项全过，已接受局部修复。
+- `storage::response::response_terminal_tests`（源码模块 [`../src/storage/response_terminal_tests.rs`](../src/storage/response_terminal_tests.rs)）：9组真实Journal显式主completed turn引用，
+  - 原key/turn/input/主key/opaque CID/stop/output核对、同批两序/跨批/无assistant或独立input、300KB单artifact和零引用追加/查询I/O、原版本与独立克隆、坏批I/O前零发布、完整坏LF/no-LF保字节与合法尾修、body故障小failed及1MiB原行cap。
+  - 旧opaque turn夹具按显式边界同步后，父代storage65项全过；随后actual main producer与两个旧夹具组合42项通过，独立main10＋terminal9复核通过，具体边界见相邻生产链测试。
 
-- `response_cache_producer.rs`：8组／17场景通过实际WorkflowContext.request验证本次冻结ref进入request.result／succeeded／稳定cache原成功批；Unicode/空正文、workflow/loop新轮、350KB单artifact、精确A3排A4/B→C原ref与新key、真实成功prefix冷recover零采样、业务拒绝保结果、late cancel/close/invocation、body失败/真实非正文cap、两个成功时钟与逆序不同key latest合并。旧归属、direct计量和response采用夹具按逻辑/物理新合同同步后，父代六target52项全通过；独立实际producer8＋归属9＋cachecodec10合计27项全过，组合链已验收。
-- `storage::response::response_cache_tests`（源码模块 [`../src/storage/response_cache_tests.rs`](../src/storage/response_cache_tests.rs)）：10组真实Journal显式cache原input／loop轮、own零snapshot、完整candidate与两序、精确不连续A3排A4／兄弟／异key及B→C完整metadata继承，300KB单artifact、逻辑版本与查询／cache-only追加零正文I/O，LF／无LF完整坏尾拒绝及合法尾修、正文失败小批、faulted与原行cap。actual direct producer另项，不以合成记录代替公开执行链。
-- `checkpoint_input_ref.rs`：9组真实 workflow/loop direct 原成功批绑定 checkpoint 当前inputRef，save/finish/cache/cold保持、legacy缺省不回填、旧A3排A4及B→C精确source、显式损坏503、当前授权拒绝/Unknown和重入winner、真实Journal超限零采用、finishedAt/最终资格时钟重入save保latest、cancel/close/invocation迟到零缓存；纯完整JSON clone和显式坏值在records/checkpoint模块另验。此增量不生产cache responseRef或实现物理编码。
-- `response_close_adoption.rs`：真实 AgentServer 关闭与宿主 finishedAt 时钟阻塞交错，generation／主回答／主工具批／ordinary ask 的原采用在 closing 先行时拒绝；不进入 validator、消息、工具或回答，原 pending 由 close 记 stop-unknown，number/start/usage/finalFields 保持，所有握手有界并恢复全局 Clock。修复前 finishedAt 四例全红、修复后四例全绿；另覆盖原响应已合法采用后，终态 now／输出回调成功或失败期间 close 先行不发布 input 终态，Journal 完全保持已采用前缀，未关闭对照仍保正常 completed／业务错误和原计量。
-- `response_adoption.rs`：真实 AgentServer/Protocol 的 generation/main/direct/investigation/loop/child/ask/summary 原结果采用；request.result、succeeded responseRef 与稳定缓存同 seq，原 metadata 不改，业务拒绝保协议结果；正文目录失败、child 收尾、summary 不重采样、30万转义正文及小业务 output、取消/关闭与冷开零派发。Session state/handle 内补原 legacy 键、真实非正文超限重试及两个采用入口的 body/Journal write/fsync 定向故障证据。
+- `child_close_join.rs`：6项实际public主对话/workflow调查创建child后关闭：
+  - 预算内同步回调释放须等Drop，超100ms有限返回后同卷cold零派发、释放后Weak归零且零迟到Journal/result，pure async pending关闭时回收；原accepted input/working child/workflow checkpoint及`stop-unknown`原attempt保持，反复cold close零写。
+  - `child.rs`另1个private slot所有权回归，重复cancel保原handle、按input领取及重复quiesce/join/close；父代已亲核句柄所有权及真实关闭入口，独立fresh target公开6项与private1项全过，已接受局部修复。
+
+- `response_cache_producer.rs`：8组／17场景通过实际`WorkflowContext`.request验证本次冻结ref进入request.result／succeeded／稳定cache原成功批；
+  - Unicode/空正文、workflow/loop新轮、350KB单artifact、精确A3排A4/B→C原ref与新key、真实成功prefix冷recover零采样、业务拒绝保结果、late cancel/close/invocation、body失败/真实非正文cap、两个成功时钟与逆序不同key latest合并。
+  - 旧归属、direct计量和response采用夹具按逻辑/物理新合同同步后，父代六target52项全通过；独立实际producer8＋归属9＋cachecodec10合计27项全过，组合链已验收。
+- `storage::response::response_cache_tests`（源码模块 [`../src/storage/response_cache_tests.rs`](../src/storage/response_cache_tests.rs)）：10组真实Journal显式cache原input／loop轮、own零snapshot、完整candidate与两序、精确不连续A3排A4／兄弟／异key及B
+  - →C完整metadata继承，300KB单artifact、逻辑版本与查询／`cache-only`追加零正文I/O，LF／无LF完整坏尾拒绝及合法尾修、正文失败小批、faulted与原行cap。
+  - actual direct producer另项，不以合成记录代替公开执行链。
+- `checkpoint_input_ref.rs`：9组真实 workflow/loop direct 原成功批绑定 checkpoint 当前`inputRef`，save/finish/cache/cold保持、legacy缺省不回填、旧A3排A4及B
+  - →C精确source、显式损坏503、当前授权拒绝/Unknown和重入winner、真实Journal超限零采用、`finishedAt`/最终资格时钟重入save保latest、cancel/close/invocation迟到零缓存；
+  - 纯完整JSON clone和显式坏值在records/checkpoint模块另验。
+  - 此增量不生产cache `responseRef`或实现物理编码。
+- `response_close_adoption.rs`：真实 `AgentServer` 关闭与宿主 `finishedAt` 时钟阻塞交错，generation／主回答／主工具批／ordinary ask 的原采用在 closing 先行时拒绝；
+  - 不进入 validator、消息、工具或回答，原 pending 由 close 记 `stop-unknown`，number/start/usage/finalFields 保持，所有握手有界并恢复全局 Clock。
+  - 修复前 `finishedAt` 四例全红、修复后四例全绿；另覆盖原响应已合法采用后，终态 now／输出回调成功或失败期间 close 先行不发布 input 终态，Journal 完全保持已采用前缀，未关闭对照仍保正常 completed／业务错误和原计量。
+- `response_adoption.rs`：真实 `AgentServer`/Protocol 的 generation/main/direct/investigation/loop/child/ask/summary 原结果采用；
+  - request.result、succeeded `responseRef` 与稳定缓存同 seq，原 metadata 不改，业务拒绝保协议结果；
+  - 正文目录失败、child 收尾、summary 不重采样、30万转义正文及小业务 output、取消/关闭与冷开零派发。
+  - Session state/handle 内补原 legacy 键、真实非正文超限重试及两个采用入口的 body/Journal write/fsync 定向故障证据。
 - `attempt_response_blocks.rs`：真实协议结果的有序 text/reasoning blocks、缺省合成及显式非法内容拒绝；验证原 pending→terminal、失败计量、冷热一致与零重采样。独立 clone、known stop 与 helper fallback 的模块测试在 `core/model/attempt.rs`。
-- `storage::response::response_message_tests`（源码模块 [`../src/storage/response_message_tests.rs`](../src/storage/response_message_tests.rs)）：9组真实 Journal API 验证显式 assistant 原 key/CID/turn/input 与 ordered blocks、同批两序、跨批旧版本、300KB 单附件、查询和追加引用零正文附件 I/O、坏批零发布、完整损坏尾保留及合法尾修。仅证明 codec，实际消息 producer 另项接线。
-- `storage::response::response_payload_tests`（源码模块 [`../src/storage/response_payload_tests.rs`](../src/storage/response_payload_tests.rs)）：9组真实 Journal 验证冻结 messages 第一层显式引用的原 source/消息/完整 metadata、同批反序及 result/history 同时编码、跨 turn/ask、跨批旧版本、300KB 双 payload 单附件、零查询/仅引用追加正文 I/O、完整损坏尾拒绝与合法尾修；旧 opaque 夹具另保第一层坏 ref 整批零发布负例。
-- `tool_response_message.rs`：7组真实 main／workflow／loop 调查及 ordinary／workflow child 工具声明，验证实际采用结果的完整正文与本地最终 ref、原 CID／owner、声明先提交、safe／unsafe／parallel／end／invalid 配对、下一冻结请求与 replacement 身份；warm/cold 当前 model／producer read 三态、360KB 文本经默认本地 HTTP adapter 进入实际下一 wire／E、单 canonical artifact 与物理行上限。receipt 模块另有两项独立 clone／None 不采信伪 ref 规则测试；不证明 plain／纠正／终态或缓存生产链完成。
-- `history_response_metadata.rs`：3项受控历史→真实下一 Session 冻结、原全 metadata 严格来源、warm/cold 当前 producer read，以及默认 adapter 本地 HTTP 完整 wire／冻结 E 检查；私有身份、callRef 和 blocks 不入端点 JSON，metadata-only 变更不改变 wire/E。原消息及嵌套物理表示仅省正文、全部 metadata 精确保留，真实 Protocol 与原 source 的完整逻辑消息逐值相同；嵌套 metadata 损坏在 cold open 以503拒绝且不改字节。受控补入不代替实际 producer 验收。
-- `summary_material.rs`：真实 Session／Journal 受控完整 blocks 历史在原6000窗口、200输出预留下触发摘要，冻结 wire/E 与逻辑内容一致，旧重复表示超预算且读侧拒绝；原消息／请求、工具来源和 summary／replacement 权限保持，冷开后隐藏附件仍读逻辑原值、零模型／工具／凭证／时钟／Journal 变化。5组纯规则在 compaction 模块；fixture 不代表消息生产者已接完整引用链。
-- `session_response.rs`：公开原 response 的七字段固定物理投影，原完整 model 与 raw producer 双重复核；四通道及 direct、child／双向 ask（含自身回执前的真实已提交前缀）、summary／replacement／滚动及旧根 CID，原 prepared／sources-only 授权先于附件读取。覆盖重入 submit／rewind、每次授权处线程关闭无锁死、缺来源与矛盾来源、无 result、冷移除模型／工具目录、已打开后的正文附件不重读及零时钟／业务／执行／写入；本文件不覆盖 loop 轮委派（那归 `loop.rs` 委派组）。
-- `session_context.rs`：公开 `Session::context` 从 activity 原 requestRef 读取固定物理预算；覆盖四通道、直接请求、child/ask/共享 turn、旧分支/loop/恢复换根及 summary/replacement；未知/部分依据、原归属和数值损坏、基础拒绝优先及最终撤权/Unknown/close、submit/rewind 重入，冷开零派发/凭证/业务/时钟/写入。真实工具附件删除与 toolSources 移除不阻数值查询；canonical requestRef 冷损坏在打开时拒绝且保留字节，同代无引用完整逻辑表示继续覆盖读侧 metadata403先于归属损坏503、零追加；正文 response/preview 不在范围。
-- `ask_material_snapshot.rs`：main／workflow 双向 ask 首批冻结实际目标 History 的五字段来源，保发送方 owner/origin 与相同 historyUntilCommit；未配对目标尾部排除、read 重入旧窗口、原 result 已采用而自身 call/evidence 尚未提交、wire/预算隔离及冷移除目录／旧来源缺省不回填。
-- `child_material_snapshot.rs`：真实 interactive／workflow child 原 answer 首批保存自身 History key／CID、固定上界与 payload；读取重入、撤权零派发、停止窗口及冷热／旧来源缺省保持。本文件不覆盖 loop child（`LoopChannel` 已可声明 delegation，轮内 child 来源沿同一机制，端到端验收归 `loop.rs` 委派组）。
+- `storage::response::response_message_tests`（源码模块 [`../src/storage/response_message_tests.rs`](../src/storage/response_message_tests.rs)）：
+  - 9组真实 Journal API 验证显式 assistant 原 key/CID/turn/input 与 ordered blocks、同批两序、跨批旧版本、300KB 单附件、查询和追加引用零正文附件 I/O、坏批零发布、完整损坏尾保留及合法尾修。
+  - 仅证明 codec，实际消息 producer 另项接线。
+- `storage::response::response_payload_tests`（源码模块 [`../src/storage/response_payload_tests.rs`](../src/storage/response_payload_tests.rs)）：
+  - 9组真实 Journal 验证冻结 messages 第一层显式引用的原 source/消息/完整 metadata、同批反序及 result/history 同时编码、跨 turn/ask、跨批旧版本、300KB 双 payload 单附件、零查询/仅引用追加正文 I/O、完整损坏尾拒绝与合法尾修；
+  - 旧 opaque 夹具另保第一层坏 ref 整批零发布负例。
+- `tool_response_message.rs`：7组真实 main／workflow／loop 调查及 ordinary／workflow child 工具声明，验证实际采用结果的完整正文与本地最终 ref、原 CID／owner、声明先提交、safe／unsafe／parallel／end／invalid 配对、下一冻结请求与 replacement 身份；
+  - warm/cold 当前 model／producer read 三态、360KB 文本经默认本地 HTTP adapter 进入实际下一 wire／E、单 canonical artifact 与物理行上限。
+  - receipt 模块另有两项独立 clone／None 不采信伪 ref 规则测试；不证明 plain／纠正／终态或缓存生产链完成。
+- `history_response_metadata.rs`：3项受控历史→真实下一 Session 冻结、原全 metadata 严格来源、warm/cold 当前 producer read，以及默认 adapter 本地 HTTP 完整 wire／冻结 E 检查；私有身份、`callRef` 和 blocks 不入端点 JSON，`metadata-only` 变更不改变 wire/E。
+  - 原消息及嵌套物理表示仅省正文、全部 metadata 精确保留，真实 Protocol 与原 source 的完整逻辑消息逐值相同；嵌套 metadata 损坏在 cold open 以503拒绝且不改字节。
+  - 受控补入不代替实际 producer 验收。
+- `summary_material.rs`：真实 Session／Journal 受控完整 blocks 历史在原6000窗口、200输出预留下触发摘要，冻结 wire/E 与逻辑内容一致，旧重复表示超预算且读侧拒绝；原消息／请求、工具来源和 summary／replacement 权限保持，冷开后隐藏附件仍读逻辑原值、零模型／工具／凭证／时钟／Journal 变化。
+  - 5组纯规则在 compaction 模块；fixture 不代表消息生产者已接完整引用链。
+- `session_response.rs`：公开原 response 的七字段固定物理投影，原完整 model 与 raw producer 双重复核；四通道及 direct、child／双向 ask（含自身回执前的真实已提交前缀）、summary／replacement／滚动及旧根 CID，原 prepared／`sources-only` 授权先于附件读取。
+  - 覆盖重入 submit／rewind、每次授权处线程关闭无锁死、缺来源与矛盾来源、无 result、冷移除模型／工具目录、已打开后的正文附件不重读及零时钟／业务／执行／写入；本文件不覆盖 loop 轮委派（那归 `loop.rs` 委派组）。
+- `session_context.rs`：公开 `Session::context` 从 activity 原 `requestRef` 读取固定物理预算；覆盖四通道、直接请求、child/ask/共享 turn、旧分支/loop/恢复换根及 summary/replacement；未知/部分依据、原归属和数值损坏、基础拒绝优先及最终撤权/Unknown/close、submit/rewind 重入，冷开零派发/凭证/业务/时钟/写入。
+  - 真实工具附件删除与 `toolSources` 移除不阻数值查询；canonical `requestRef` 冷损坏在打开时拒绝且保留字节，同代无引用完整逻辑表示继续覆盖读侧 metadata403先于归属损坏503、零追加；正文 response/preview 不在范围。
+- `ask_material_snapshot.rs`：main／workflow 双向 ask 首批冻结实际目标 History 的五字段来源，保发送方 owner/origin 与相同 `historyUntilCommit`；未配对目标尾部排除、read 重入旧窗口、原 result 已采用而自身 call/evidence 尚未提交、wire/预算隔离及冷移除目录／旧来源缺省不回填。
+- `child_material_snapshot.rs`：真实 interactive／workflow child 原 answer 首批保存自身 History key／CID、固定上界与 payload；读取重入、撤权零派发、停止窗口及冷热／旧来源缺省保持。
+  - 本文件不覆盖 loop child（`LoopChannel` 已可声明 delegation，轮内 child 来源沿同一机制，端到端验收归 `loop.rs` 委派组）。
 - `request_material_snapshot.rs`：原 answer 首批 History 来源、授权重入与 rewind、summary 实际 range／重试／replacement、同 key 冷恢复 CID 和旧记录缺省的八项真实入口回归；generation 与 direct 不臆造 conversation 来源，私有坐标不进 wire／估值。
 - `request_budget_snapshot.rs`：原请求四值预算随首批冻结，五类真实采样入口、压缩 source/summary/replacement 独立估值与同 ref 重试、wire 无私有元数据、超限 request 批零采用/派发，以及旧记录冷开不回填和新目录不改原依据；公开 reader 另见 `session_context.rs`。
 
-- `progress_declaration.rs`：F11 同步 `Progress` 的 crate root 声明、None/Some、Clone 与 workflow/loop flow 转换保留原 Arc、Debug 只显示存在性；真实 `AgentServer::create` / `create_session` 装配保留原 Arc 且零 progress 调用。不验证 initial/save writer，initial 的独立验证见下一项。
-- `progress_save.rs`：显式 save 在原 gate→state 准备 prospective saved/cache/candidate 和 workflow 最后版本，两锁外同步投影，最终资格+同 record 版本原批采用；null/false/0、多 save point、nested save/finish/cancel/close/investigate/最终 Clock 重入、并发缓存修订与无 workflow 的 pending request/attempt 区别、Error/panic/真实 >1 MiB 拒写无 half checkpoint/changed/point 与小值重试、None 原最新合并；loop 旧轮 find/list 与 cold/recover/continuation 不重算，只有新合法 save 更新。handle 内 `checkpoint_progress_tests` 用真实 Journal 的同内容 workflow 重写验证 seq 门，源码外包与三语阶段审查另行执行。
-- `progress_initial.rs`：F11 workflow 首输入及 loop 每轮锁外 initial/progress，同批 input/checkpoint/progress/schedule；None/null/false/0、副本与私有字段隔离、稳定 Error/panic 与真实 >1 MiB 拒写零采用/小值重试，initial/progress/接纳时钟重入的同 ID 优先和当前 read 三态、竞争名额/分支/关闭；原 waiting schedule 的取消/关闭/recover/另一 wake 优先及迟到错误不覆盖，定时失败只阻塞原 schedule；旧轮 find、cold/显式恢复/continuation 不重算，direct request/调查候选/finish 保留投影，显式 save 现在会更新投影（本文件按 initial+save 两次求值验收，独立 save 行为见 `progress_save.rs`）。
+- `progress_declaration.rs`：F11 同步 `Progress` 的 crate root 声明、None/Some、Clone 与 workflow/loop flow 转换保留原 Arc、Debug 只显示存在性；真实 `AgentServer::create` / `create_session` 装配保留原 Arc 且零 progress 调用。
+  - 不验证 initial/save writer，initial 的独立验证见下一项。
+- `progress_save.rs`：显式 save 在原 gate→state 准备 prospective saved/cache/candidate 和 workflow 最后版本，两锁外同步投影，最终资格+同 record 版本原批采用；
+  - null/false/0、多 save point、nested save/finish/cancel/close/investigate/最终 Clock 重入、并发缓存修订与无 workflow 的 pending request/attempt 区别、Error/panic/真实 >1 MiB 拒写无 half checkpoint/changed/point 与小值重试、None 原最新合并；
+  - loop 旧轮 find/list 与 cold/recover/continuation 不重算，只有新合法 save 更新。
+  - handle 内 `checkpoint_progress_tests` 用真实 Journal 的同内容 workflow 重写验证 seq 门，源码外包与三语阶段审查另行执行。
+- `progress_initial.rs`：F11 workflow 首输入及 loop 每轮锁外 initial/progress，同批 input/checkpoint/progress/schedule；
+  - None/null/false/0、副本与私有字段隔离、稳定 Error/panic 与真实 >1 MiB 拒写零采用/小值重试，initial/progress/接纳时钟重入的同 ID 优先和当前 read 三态、竞争名额/分支/关闭；
+  - 原 waiting schedule 的取消/关闭/recover/另一 wake 优先及迟到错误不覆盖，定时失败只阻塞原 schedule；
+  - 旧轮 find、cold/显式恢复/continuation 不重算，direct request/调查候选/finish 保留投影，显式 save 现在会更新投影（本文件按 initial+save 两次求值验收，独立 save 行为见 `progress_save.rs`）。
 
-- `session_list_inputs.rs`：公开全物理 InputView 固定分页；205次真实逆ID接纳的1/50/200页、同批changes reader fixture原序、canonical cursor形状/身份/上界/位置、append/rewind/cold固定、shared steer/queued/cancel/discard、每页真实driver变化、loop旧轮和真实同key recovery后旧材料、逐页source隔离/整页失败、来源缺失和preparedRef source-only零IO、最终撤权/Unknown/重入close；fixture只验证reader，不代表progress writer交付。
-- `session_find_input.rs`：原输入 InputView 的真实公开读取，验证 generation 相位／业务结果、冷开 blocked、shared steer／queued／discarded 原身份、首次终态 historyHead 配套 messages、旧 branch 与 loop 轮 checkpoint、continuation 固定继承范围、falsey 材料资格、持久来源及最终撤权／Unknown／重入关闭；读取不派发或写日志，进度 fixture 不代表 writer 已实施。
-- `session_watch_input.rs`：公开 `Session::watch` 的固定 `request_id` InputView 状态与主 turn 消息观察（17项）。scope 互斥/空 ID/未知输入先基础 read 后 404；忽略 commitSeq 的 JSON 身份（`1`==`1.0`、bool≠number）、request cache 与调查候选的新 seq 不造进度、终态同 seq 先状态后 result 再关流、blocked 保持打开；interactive 状态事件显式 `partial: null` 而 result 不带该字段；queued→included 与 shared steer 各保自己的 requestId 和同一 turn 结果、discarded 终态、old A 在 current B 下仍可寻址；Deny/Unknown/close、32 通知溢出、drop 注销零后续读、generation/loop/冷开只读且 Journal 字节不变。1 MiB 预算按 Python/TS 同口径只计本次交付物化的临时正文副本（InputView 正文 + 材料读取唯一 raw+decoded artifact），边界用真实 preparedRef artifact 验证：500 KiB 通过、530 KiB 以 slow-observer 结束；另以删除原 artifact 证明材料读取真实发生（`retained_bytes>0` 路径）。已知限制：Rust 无 principal rebind API，主体变化用例不可直接测。主 turn 消息事件：同一 claim 批的多条消息按物理 index 升序交付（同 commitSeq）后随同 seq snapshot 清 partial，终态批先消息后 snapshot+result；注册前不重放、claim 前其他 turn 的消息不交付、queued→claim 只收自己的新消息；每条消息交付重新构造"不晚于该消息"的前缀闭包并重新授权（逐条撤权 → forbidden 一次）、消息前缀物化副本计入 1 MiB 预算（携带超大 preparedRef artifact 的消息首条 slow-observer）、授权回调中重入接纳只进后续队列且同组先完整交付、close 从组交付中途失效一次 session-closed；选择规则（主 conversation 前缀/数字后缀/去重/0 号/别的 turn/兄弟分支版本/system）在 [`../src/session/watch.rs`](../src/session/watch.rs) 模块内单测。
-- `watch_watermark.rs`：观察缓冲耗尽与观察失败携交付水位的真实入口验收（5 项，公开入口部分镜像 `python/tests/test_watch_resubscribe.py`）——真实 `AgentServer`/`Session`/Journal 下 32 条溢出与 panicking 读取回调；队列溢出报告最后一次实际交付的 commitSeq（排队项不算）、从未交付时等于注册快照 `until_commit`、`observation-failed` 在交付前后分别报告注册边界与已交付边界、正常观察与 close 行为不变（session-closed 不携 details）。
-- `session_watch_activity.rs`：session/conversation 已提交活动观察与惰性工具 metadata 事件（17项）：注册先登记后固定边界、初始 snapshot 先于读回调重入的提交、原 seq/runtime 恢复与 conversation scope 收窄、真实 model/tool driver 与终态批不重复取锁、拒写零通知、32 通知溢出不阻塞提交、panicking 回调只结束一次、rewind 控制批沿冻结路径、loop 调度 revision、冷开零派发/凭证/时钟/写入、空闲 close 先于业务 join；工具组：初始项按原 call 首插序交付全部可见工具且与 snapshot 同 seq、changed 通知按原序 changed ids 交付（声明与回执两批各一次、组内同 seq、末项交付后额度释放才到下一通知）、status 配对/活性（completed 只在有 evidence 配对时出现）、startedAt/finishedAt 缺失为 null、argsDigest 三态（内联原串 SHA-256、保存摘要原样复用、引用标记 null）、逐项撤权（工具项交付前 read 被拒 → forbidden 一次后结束）、loop 只选当前轮可见调查的调用（前一轮 echo+end 不再出现）；纯选择/digest/身份损伤单测在 `core/surface/tool_events.rs`。
-- `session_watch_preview.rs`：F11 真实预览的公开入口验收（11 项，镜像 `python/tests/test_watch_preview.py`）——generation delta 身份/序号/reasoning 顺序与无 conversation 显式 null、input delta 逐 chunk 计序且消息批先 message 后清 partial 的 snapshot、合并规则与非法已知字段沿 invalid-stream 结束 attempt（句柄折叠规则与迟到流不可复活在 `core/model/observation.rs` 单测）、活动 partials 真实投影（steer 接纳批携带、claim 同批失效清空）、并行 child 交错保持块身份且 child 不进 input watch、summary 失败即弃草稿且重试计序从 1 重启（input 无 delta）、cancel 的结算前重连读合法草稿与结算后清除、plain 回答已采用未写消息的保留窗口重连可读（input partial 不混 child 草稿、消息先于清除后于 result）、pending ask 按原模型与原材料闭包授权（model+tool read 证据）与业务完成后撤权 → 排队预览交付 forbidden、delta 交付撤权/Unknown 各结束观察一次而业务照常完成、32 条与 1 MiB 预算把 delta 计入且业务不阻塞。语言差异：Rust `abandon` 在驱动退出与 stop-unknown 结算之间无让出点（tokio LIFO 让 driver 先行），cancel 窗口一的重连观测点取在停止决定之前，窗口二由保留窗口用例确定性覆盖；Rust 无 principal rebind API，主体变化子项由既有固定 owner 核对测试覆盖同一 forbidden 路径；ask 场景给两个相同 chunk 规避 state 锁竞争下单次非阻塞唤醒的偶发丢失（设计允许丢弃，序列号暴露丢失的 chunk）。
-- `session_tool_value.rs`：公开原 scope 工具值的 UTF-8 连续还原、完整内容地址、inline null/false/Unicode、preparedRef/大证据、EOF/严格字节位置与预算；旧分支、嵌套 continuation、loop 旧轮、持久来源与 source-only 零 I/O、最终撤权/Unknown/重入关闭、三类系统 relay 原 producer 闭包和 artifact 字节/JSON 损坏拒绝。原引用值保留经校验的原字节，facts 原 canonical 检查另保留。
+- `session_list_inputs.rs`：公开全物理 `InputView` 固定分页；
+  - 205次真实逆ID接纳的1/50/200页、同批changes reader fixture原序、
+  - canonical cursor形状/身份/上界/位置、
+  - append/rewind/cold固定、shared steer/queued/cancel/discard、
+  - 每页真实driver变化、loop旧轮和真实同key recovery后旧材料、
+  - 逐页source隔离/整页失败、来源缺失和`preparedRef` `source-only`零IO、最终撤权/Unknown/重入close；
+  - fixture只验证reader，不代表progress writer交付。
+- `session_find_input.rs`：原输入 `InputView` 的真实公开读取，
+  - 验证 generation 相位／业务结果、冷开 blocked、shared steer／queued／discarded 原身份、首次终态 `historyHead` 配套 messages、旧 branch 与 loop 轮 checkpoint、continuation 固定继承范围、falsey 材料资格、持久来源及最终撤权／Unknown／重入关闭；
+  - 读取不派发或写日志，进度 fixture 不代表 writer 已实施。
+- `session_watch_input.rs`：公开 `Session::watch` 的固定 `request_id` `InputView` 状态与主 turn 消息观察（17项）。
+  - scope 互斥/空 ID/未知输入先基础 read 后 404；
+  - 忽略 `commitSeq` 的 JSON 身份（`1`==`1.0`、bool≠number）、request cache 与调查候选的新 seq 不造进度、终态同 seq 先状态后 result 再关流、blocked 保持打开；
+  - interactive 状态事件显式 `partial: null` 而 result 不带该字段；
+  - queued→included 与 shared steer 各保自己的 `requestId` 和同一 turn 结果、discarded 终态、old A 在 current B 下仍可寻址；
+  - Deny/Unknown/close、32 通知溢出、drop 注销零后续读、generation/loop/冷开只读且 Journal 字节不变。
+  - 1 MiB 预算按 Python/TS 同口径只计本次交付物化的临时正文副本（`InputView` 正文 + 材料读取唯一 raw+decoded artifact），边界用真实 `preparedRef` artifact 验证：500 KiB 通过、530 KiB 以 `slow-observer` 结束；另以删除原 artifact 证明材料读取真实发生（`retained_bytes>0` 路径）。
+  - 已知限制：Rust 无 principal rebind API，主体变化用例不可直接测。
+  - 主 turn 消息事件：同一 claim 批的多条消息按物理 index 升序交付（同 `commitSeq`）后随同 seq snapshot 清 partial，终态批先消息后 snapshot+result；
+  - 注册前不重放、claim 前其他 turn 的消息不交付、queued→claim 只收自己的新消息；
+  - 每条消息交付重新构造"不晚于该消息"的前缀闭包并重新授权（逐条撤权 → forbidden 一次）、消息前缀物化副本计入 1 MiB 预算（携带超大 `preparedRef` artifact 的消息首条 `slow-observer`）、授权回调中重入接纳只进后续队列且同组先完整交付、close 从组交付中途失效一次 `session-closed`；
+  - 选择规则（主 conversation 前缀/数字后缀/去重/0 号/别的 turn/兄弟分支版本/system）在 [`../src/session/watch.rs`](../src/session/watch.rs) 模块内单测。
+- `watch_watermark.rs`：观察缓冲耗尽与观察失败携交付水位的真实入口验收（5 项，公开入口部分镜像 `python/tests/test_watch_resubscribe.py`）——真实 `AgentServer`/`Session`/Journal 下 32 条溢出与 panicking 读取回调；
+  - 队列溢出报告最后一次实际交付的 `commitSeq`（排队项不算）、从未交付时等于注册快照 `until_commit`、`observation-failed` 在交付前后分别报告注册边界与已交付边界、正常观察与 close 行为不变（`session-closed` 不携 details）。
+- `session_watch_activity.rs`：session/conversation 已提交活动观察与惰性工具 metadata 事件（17项）：
+  - 注册先登记后固定边界、初始 snapshot 先于读回调重入的提交、原 seq/runtime 恢复与 conversation scope 收窄、真实 model/tool driver 与终态批不重复取锁、拒写零通知、32 通知溢出不阻塞提交、panicking 回调只结束一次、rewind 控制批沿冻结路径、loop 调度 revision、冷开零派发/凭证/时钟/写入、空闲 close 先于业务 join；
+  - 工具组：初始项按原 call 首插序交付全部可见工具且与 snapshot 同 seq、
+  - changed 通知按原序 changed ids 交付（声明与回执两批各一次、组内同 seq、末项交付后额度释放才到下一通知）、
+  - status 配对/活性（completed 只在有 evidence 配对时出现）、
+  - `startedAt`/finishedAt 缺失为 null、
+  - `argsDigest` 三态（内联原串 SHA-256、保存摘要原样复用、引用标记 null）、
+  - 逐项撤权（工具项交付前 read 被拒 → forbidden 一次后结束）、
+  - loop 只选当前轮可见调查的调用（前一轮 echo+end 不再出现）；
+  - 纯选择/digest/身份损伤单测在 `core/surface/tool_events.rs`。
+- `session_watch_preview.rs`：F11 真实预览的公开入口验收（11 项，镜像 `python/tests/test_watch_preview.py`）——
+  - generation delta 身份/序号/reasoning 顺序与无 conversation 显式 null、
+  - input delta 逐 chunk 计序且消息批先 message 后清 partial 的 snapshot、
+  - 合并规则与非法已知字段沿 `invalid-stream` 结束 attempt（句柄折叠规则与迟到流不可复活在 `core/model/observation.rs` 单测）、
+  - 活动 partials 真实投影（steer 接纳批携带、claim 同批失效清空）、
+  - 并行 child 交错保持块身份且 child 不进 input watch、
+  - summary 失败即弃草稿且重试计序从 1 重启（input 无 delta）、
+  - cancel 的结算前重连读合法草稿与结算后清除、plain 回答已采用未写消息的保留窗口重连可读（input partial 不混 child 草稿、消息先于清除后于 result）、
+  - pending ask 按原模型与原材料闭包授权（model+tool read 证据）与业务完成后撤权
+  - → 排队预览交付 forbidden、delta 交付撤权/Unknown 各结束观察一次而业务照常完成、32 条与 1 MiB 预算把 delta 计入且业务不阻塞。
+  - 语言差异：Rust `abandon` 在驱动退出与 `stop-unknown` 结算之间无让出点（tokio LIFO 让 driver 先行），cancel 窗口一的重连观测点取在停止决定之前，窗口二由保留窗口用例确定性覆盖；
+  - Rust 无 principal rebind API，主体变化子项由既有固定 owner 核对测试覆盖同一 forbidden 路径；
+  - ask 场景给两个相同 chunk 规避 state 锁竞争下单次非阻塞唤醒的偶发丢失（设计允许丢弃，序列号暴露丢失的 chunk）。
+- `session_tool_value.rs`：公开原 scope 工具值的 UTF-8 连续还原、完整内容地址、inline null/false/Unicode、`preparedRef`/大证据、EOF/严格字节位置与预算；
+  - 旧分支、嵌套 continuation、loop 旧轮、持久来源与 `source-only` 零 I/O、最终撤权/Unknown/重入关闭、三类系统 relay 原 producer 闭包和 artifact 字节/JSON 损坏拒绝。
+  - 原引用值保留经校验的原字节，facts 原 canonical 检查另保留。
 - `content_version_snapshot.rs`：原 session 初始化批保存内容配置版本，真实热读/冷开不随新 channel 定义重写，未保存的旧版本不回填；包和 schema 版本不变。
-- `session_tool_facts.rs`：F11 公开 `Session::tool_facts` 的真实 Session/Journal 定向验收：旧主 turn、共享 steer 与 child 实际身份，原分支与追加/rewind/cold 的固定 cursor，canonical token 绑定/位置错误，整页实际 token 与 UTF-8 预算、forceRefs/减尾/too-small，原 source 工具移除与 preparedRef 的 sources-only 拒绝零 IO、实际 prepared 问询、当前 Deny/Unknown/final revoke/可重入 close；原 head completed 调查的嵌套 continuation 与兄弟/后缀拒绝，恢复更换 root 后原调用与 child 保留，loop 固定范围、零工具页；单项系统事实沿 read_artifact 最早原 producer、observe 原计数前缀、同 turn 两次 ask 唯一冻结窗口、真实采用摘要后的原压缩来源及递归 artifact 闭包复核，后来无关来源不扩大读取。初始化来源缺失/损坏/未声明的失败用真实 Journal 的受控冷文件故障注入。定向命令使用 `CARGO_TARGET_DIR=/tmp/solaris-f11-rust-target cargo test --test session_tool_facts`，不代表全量/分发消费/独立 review 已完成。
+- `session_tool_facts.rs`：F11 公开 `Session::tool_facts` 的真实 Session/Journal 定向验收：
+  - 旧主 turn、共享 steer 与 child 实际身份，
+  - 原分支与追加/rewind/cold 的固定 cursor，
+  - canonical token 绑定/位置错误，
+  - 整页实际 token 与 UTF-8 预算、`forceRefs`/减尾/too-small，
+  - 原 source 工具移除与 `preparedRef` 的 `sources-only` 拒绝零 IO、实际 prepared 问询、当前 Deny/Unknown/final revoke/可重入 close；
+  - 原 head completed 调查的嵌套 continuation 与兄弟/后缀拒绝，恢复更换 root 后原调用与 child 保留，loop 固定范围、零工具页；
+  - 单项系统事实沿 `read_artifact` 最早原 producer、observe 原计数前缀、同 turn 两次 ask 唯一冻结窗口、真实采用摘要后的原压缩来源及递归 artifact 闭包复核，后来无关来源不扩大读取。
+  - 初始化来源缺失/损坏/未声明的失败用真实 Journal 的受控冷文件故障注入。
+  - 定向命令使用 `CARGO_TARGET_DIR=/tmp/solaris-f11-rust-target cargo test --test session_tool_facts`，不代表全量/分发消费/独立 review 已完成。
 - `session_usage.rs`：公开 usage 的真实固定提交、当前读取授权、原输入／调查／child 范围、恢复同逻辑根后旧调用保留、loop、rewind 和冷开零派发；纯计量规则另在 surface/usage 模块内验证。
-- `session_activity.rs`：F11 经公开 Session API 读取 activity 的固定事实、真实 driver 与当前 read。覆盖无 conversation 的 generation 且 read 不派发、主 driver 与冷开 pending 的 unknown blocked 且不恢复、普通失败与取消后的终态、root／child／ask 的真实计数和公开 usage 引用、rewind 后固定 branch／head 排除兄弟、回调重入 view／submit／rewind 不移动快照、工具与 child／协调等待按真实生命周期分开，以及 loop 只显示活动或最近接纳的轮。
-- `session_management.rs`：close-contract-gaps B 会话管理面的真实 `AgentServer` 入口验收（12 项，镜像 `python/tests/test_session_management.py`）——create metadata 三态（object 原子首存进首批 session 记录、省略/显式 null 保持缺省、非 object `invalid-metadata`/400 零文件零追加、已存在重试带非法 metadata 零字节变化）与幂等首存（热同 Arc、冷重开返回首存值）；open 的 404 零新建（缺失/撕裂尾修为空/空文件、未知 channel、非法 id）、冷开不调度（协议零调用、字节不变、活句柄同 Arc、手写中断输入显式 recover 后 replay 得 `result-unknown`）与 read 三态先于存在性；list 的入口三态、逐项 read 复核计数（`["read","read","read"]`）、受限条目停止交付、主体隔离、冷 session 只投影不登记（列出的中断输入随后 `recover()` 零字节变化，显式 open 后才收尾）、孤儿跳过与损坏日志 `corrupt-session`；delete 的三态（拒绝后对象仍在：同 ID open 同 Arc）、缺失 404 无 delete 回调、忙碌 409 不隐式取消（在途调用与排队投递原状、迟到结果仍被采用、释放后可删）、活动 loop 调度挡删且显式停止后可删、静止删除清 journal+artifacts 不复活（recover/list/open 均不重现、同 ID 全新对象）、清理中断（真实只读目录注入 unlink 失败 → `storage-failed`/503，墓碑落盘、registry 已移出，重复 delete 补完清理后 404，同 ID create 全新对象）。语言差异见文件头：取消由等待点丢弃流观察、忙碌断言用公开投影、清理中断用真实文件系统注入、loop 用一小时真实间隔不装假时钟（不按 SERIAL 串行）。
-- `server::configuration_tool_intersection_tests`（源码模块 [`../src/server/configuration_tool_intersection_tests.rs`](../src/server/configuration_tool_intersection_tests.rs)）：公开配置面的 `tools` 选项跟随装配后的有效用户工具面（默认 5 项，`--features mcp` 另 3 项，镜像 `python/tests/test_configuration_tool_intersection.py`）。省略 `tools` 的委派目标与 workflow 命名配置在声明期只有空投影（不再拒绝声明），装配后选项与默认都是继承面；显式名单按 channel 上限收窄，面内但未声明的名字与面外名字 PUT 都是 `invalid-configuration`；显式 `[]` 的选项与默认都为空且形状失败零写入；重建只改采纳副本，availableHash 不动；MCP 刷新增删工具后新 session 用新面、已有 session 保持创建快照、失败的重连保持已提交的面，PUT 跟随刷新面并在接纳时冻结。MCP 刷新要换进程级传输槽（crate 私有缝），因此整个模块与被测入口同在 crate 内。
-- `session_configuration.rs`：close-contract-gaps D1/D2 的公开入口验收（20 项，镜像 `python/tests/test_session_configuration.py`）——创建快照的公开投影（指令仅 `{label}`、knowledge 仅 ID、私有正文与目录不外泄）、声明后与重开成另一份声明都不改快照、旧日志无该字段读成空配置面、声明期未知字段/未声明选择器/容纳不下默认值的范围 `invalid-configuration`/400、workflow 用自己的命名配置位置；`read` 三态只带 `{action,channel,sessionId,principal}` 且零字节变化/零派发、冷开同视图；PUT 的完整替换（显式层原样落盘、`configuration:<branchId>` 同批、新时间线节点与 head 推进、binding 版本不变、零派发、零业务事实、授权序列 `configure→model→sources` 且无 `tool`）、`{}` 回默认、形状失败零写入零授权、`configure` 三态先于分支、分支缺失/空 `invalid-branch-id` 与过期 `stale-branch`、generation 无分支（`unsupported-capability` 且批次只有该记录）、同值零追加、所选模型无权限零写入、同一 head 两个 PUT 只有一个提交（授权回调内重入）与运行中的 turn 不受打扰。同批 rebind 清空见 `session_rebind.rs` 的 `rebind_clears_the_explicit_layer`。
-- `admission_configuration.rs`：close-contract-gaps D3 的十项真实入口验收（镜像 `python/tests/test_admission_configuration.py` 并补 generation/loop/continuation 的接纳镜像）——新输入按自己的 `selection` 派发（`prov/other`、输出 32、普通工具收窄、`main` 预设前缀、`skill:` 来源、`timeoutMs` 覆盖期限、副本不是指针）；工具执行里 configure 不改本 turn 后续轮、之后新输入才用新层；冷开与 `recover` 沿用 running/queued 的原副本且恢复零派发、`after` 用新层；rewind 新分支继承截点 head 的层而旧输入保留；`{}` 只影响其后输入；`interrupt_and_send` 的新输入同批带选择；选择与 input/turn 同一 JSONL 批；generation 唯一输入按 `generate` 选择器取模型/额度/预设前缀/来源；workflow continuation 作为新输入按自己的选择派发；loop 后续定时轮取该轮接纳时的选择。语言差异：中途 configure 由工具回调触发、无写入失败注入故"同批"直接读日志断言。
+- `session_activity.rs`：F11 经公开 Session API 读取 activity 的固定事实、真实 driver 与当前 read。
+  - 覆盖无 conversation 的 generation 且 read 不派发、主 driver 与冷开 pending 的 unknown blocked 且不恢复、普通失败与取消后的终态、root／child／ask 的真实计数和公开 usage 引用、rewind 后固定 branch／head 排除兄弟、回调重入 view／submit／rewind 不移动快照、工具与 child／协调等待按真实生命周期分开，
+  - 以及 loop 只显示活动或最近接纳的轮。
+- `session_management.rs`：`close-contract-gaps` B 会话管理面的真实 `AgentServer` 入口验收（12 项，镜像 `python/tests/test_session_management.py`）——
+  - create metadata 三态（object 原子首存进首批 session 记录、省略/显式 null 保持缺省、非 object `invalid-metadata`/400 零文件零追加、已存在重试带非法 metadata 零字节变化）与幂等首存（热同 Arc、冷重开返回首存值）；
+  - open 的 404 零新建（缺失/撕裂尾修为空/空文件、未知 channel、非法 id）、冷开不调度（协议零调用、字节不变、活句柄同 Arc、手写中断输入显式 recover 后 replay 得 `result-unknown`）与 read 三态先于存在性；
+  - list 的入口三态、逐项 read 复核计数（`["read","read","read"]`）、受限条目停止交付、主体隔离、冷 session 只投影不登记（列出的中断输入随后 `recover()` 零字节变化，显式 open 后才收尾）、孤儿跳过与损坏日志 `corrupt-session`；
+  - delete 的三态（拒绝后对象仍在：同 ID open 同 Arc）、
+  - 缺失 404 无 delete 回调、忙碌 409 不隐式取消（在途调用与排队投递原状、迟到结果仍被采用、释放后可删）、
+  - 活动 loop 调度挡删且显式停止后可删、静止删除清 journal+artifacts 不复活（recover/list/open 均不重现、同 ID 全新对象）、
+  - 清理中断（真实只读目录注入 unlink 失败 → `storage-failed`/503，墓碑落盘、registry 已移出，重复 delete 补完清理后 404，同 ID create 全新对象）。
+  - 语言差异见文件头：取消由等待点丢弃流观察、忙碌断言用公开投影、清理中断用真实文件系统注入、loop 用一小时真实间隔不装假时钟（不按 SERIAL 串行）。
+- `server::configuration_tool_intersection_tests`（源码模块 [`../src/server/configuration_tool_intersection_tests.rs`](../src/server/configuration_tool_intersection_tests.rs)）：
+  - 公开配置面的 `tools` 选项跟随装配后的有效用户工具面（默认 5 项，`--features mcp` 另 3 项，镜像 `python/tests/test_configuration_tool_intersection.py`）。
+  - 省略 `tools` 的委派目标与 workflow 命名配置在声明期只有空投影（不再拒绝声明），装配后选项与默认都是继承面；
+  - 显式名单按 channel 上限收窄，面内但未声明的名字与面外名字 PUT 都是 `invalid-configuration`；
+  - 显式 `[]` 的选项与默认都为空且形状失败零写入；
+  - 重建只改采纳副本，`availableHash` 不动；
+  - MCP 刷新增删工具后新 session 用新面、已有 session 保持创建快照、失败的重连保持已提交的面，PUT 跟随刷新面并在接纳时冻结。
+  - MCP 刷新要换进程级传输槽（crate 私有缝），因此整个模块与被测入口同在 crate 内。
+- `session_configuration.rs`：`close-contract-gaps` D1/D2 的公开入口验收（20 项，镜像 `python/tests/test_session_configuration.py`）——
+  - 创建快照的公开投影（指令仅 `{label}`、knowledge 仅 ID、私有正文与目录不外泄）、声明后与重开成另一份声明都不改快照、旧日志无该字段读成空配置面、声明期未知字段/未声明选择器/容纳不下默认值的范围 `invalid-configuration`/400、workflow 用自己的命名配置位置；
+  - `read` 三态只带 `{action,channel,sessionId,principal}` 且零字节变化/零派发、冷开同视图；
+  - PUT 的完整替换（显式层原样落盘、`configuration:<branchId>` 同批、新时间线节点与 head 推进、binding 版本不变、零派发、零业务事实、授权序列 `configure→model→sources` 且无 `tool`）、
+  - `{}` 回默认、形状失败零写入零授权、`configure` 三态先于分支、
+  - 分支缺失/空 `invalid-branch-id` 与过期 `stale-branch`、
+  - generation 无分支（`unsupported-capability` 且批次只有该记录）、
+  - 同值零追加、所选模型无权限零写入、同一 head 两个 PUT 只有一个提交（授权回调内重入）与运行中的 turn 不受打扰。
+  - 同批 rebind 清空见 `session_rebind.rs` 的 `rebind_clears_the_explicit_layer`。
+- `admission_configuration.rs`：`close-contract-gaps` D3 的十项真实入口验收（镜像 `python/tests/test_admission_configuration.py` 并补 generation/loop/continuation 的接纳镜像）——
+  - 新输入按自己的 `selection` 派发（`prov/other`、输出 32、普通工具收窄、`main` 预设前缀、`skill:` 来源、`timeoutMs` 覆盖期限、副本不是指针）；
+  - 工具执行里 configure 不改本 turn 后续轮、之后新输入才用新层；
+  - 冷开与 `recover` 沿用 running/queued 的原副本且恢复零派发、`after` 用新层；
+  - rewind 新分支继承截点 head 的层而旧输入保留；
+  - `{}` 只影响其后输入；`interrupt_and_send` 的新输入同批带选择；
+  - 选择与 input/turn 同一 JSONL 批；
+  - generation 唯一输入按 `generate` 选择器取模型/额度/预设前缀/来源；
+  - workflow continuation 作为新输入按自己的选择派发；
+  - loop 后续定时轮取该轮接纳时的选择。
+  - 语言差异：中途 configure 由工具回调触发、无写入失败注入故"同批"直接读日志断言。
 - `direct_attempt_accounting.rs`：直接请求的协议成功与业务接受分离；截断／非法工具完成保存原 attempt 计量但不缓存无效正文，有效回答继续与稳定 key 缓存同批，资格撤销和真实拒写不产生迟到成功。
 
-- `modelobs.rs`：F11 真实 Protocol 独立 usage 与 result 观测写侧，覆盖累计修正、finalFields 并集、错误/取消/close/deadline/外层 future drop、S7 并发兄弟身份、summary 第二 attempt、直接 request 缓存同批和冷开零派发；短锁冻结与真实 Journal 拒写单元测试在 [`../src/core/model/observation.rs`](../src/core/model/observation.rs)。
+- `modelobs.rs`：F11 真实 Protocol 独立 usage 与 result 观测写侧，覆盖累计修正、`finalFields` 并集、错误/取消/close/deadline/外层 future drop、S7 并发兄弟身份、summary 第二 attempt、直接 request 缓存同批和冷开零派发；
+  - 短锁冻结与真实 Journal 拒写单元测试在 [`../src/core/model/observation.rs`](../src/core/model/observation.rs)。
 - `parallel_investigations.rs`：S7 workflow/loop 的 K2/K4 外部等待重叠、逆序完成与兄弟候选保留；同 key 在途拒绝、完成缓存、future drop 释放，创建与候选真实 Journal 拒写。guard panic 释放另由 context 文件内测试验证。
 - `parallel_attempt_stop.rs`：S7 双调查同时等待时取消与关闭结算全部原 pending attempt，冷开读取保持；归属隔离、字段保留、settled 不遮蔽与真实 Journal 拒写由 stop 文件内测试覆盖。
 - `workflow_invocation.rs`：S7 提前返回、Err／panic／drop、cancel／close／原期限撤销，宿主阻塞回调后零迟到事实、旧 direct sample、Clock 同 key 重入、独立 provider 迟到，以及 child／孙级 Unknown 有限退出和冷开零派发。
-- `investigation_recovery_budget.rs`：S7 root／loop 的真实关闭、冷开及显式恢复；pending／stop-unknown 持续计费，旧 answer turn 工具调用与 invalid-arguments 调用计费，剩余额度和 completed sibling 缓存保持。权威 legacy／suffix 身份、prefix 相近 reference、范围隔离和冲突由 handle 文件内真实 Journal 测试覆盖。
+- `investigation_recovery_budget.rs`：S7 root／loop 的真实关闭、冷开及显式恢复；pending／`stop-unknown` 持续计费，旧 answer turn 工具调用与 `invalid-arguments` 调用计费，剩余额度和 completed sibling 缓存保持。
+  - 权威 legacy／suffix 身份、prefix 相近 reference、范围隔离和冲突由 handle 文件内真实 Journal 测试覆盖。
 - `workflow_phase_gate.rs`：S7 调查未全返回时 save/finish 零提交及零初门授权；跨线程授权/输出/最终时钟重入、原期限、缓存读取在途、直接 request 原用法、真实拒写 changed 不设置、loop 成功同批与 rearm panic 的已提交结果。
 
-- `steer_terminal.rs`：S5 未 claim 终态 fallback 的七项真实 Session 验收：cancel discard/preserve 混合 FIFO；业务失败 fallback 与宿主 `execute` 门 Unknown→blocked 后放行 `recover` 续行原 turn（同一 turn、steer 被 claim 进那一 step、follow 随后成 turn）；close/cold 只还原、recover 同批 fallback 且恰好一次、原期限过期无消息；真实 Journal 1 MiB 拒绝停止/组合接纳时零部分事实；interrupt 的存活 steer + 新输入候选容量拒绝及同 ID 可重试；有界多线程 cancel 授权窗口接纳 steer 后的最终停止/容量复查；discard 达容量时保留 steer 并按原序先于新输入推进。定向命令：`cd rust && CARGO_TARGET_DIR=/tmp/solaris-s5-rust-target cargo test --test steer_terminal --test steer_admission --test steer_consumption --test queue_expiry --test interrupt_admission --test s2`。
-- `steer_consumption.rs`：S5 主 step 消费九项真实 Session 场景——held 原答案与 steer 共用原 turn/结果且冻结请求不改；standalone end 的原回执先于多个 steer 用户消息，原 turn 工具额度不重置；固定并行工具批配齐后按接纳序一次 claim；已 claim 输入共享 blocked/cancel、冷开不重复消息或派发；child 仍 working 时主完成门被 pending 唤醒并继续原模型，最终仍等待 child；hot/cold 已接纳 observe 不因 steer 通知解除，显式 recover 先补原 callRef 与未派发兄弟回执，再只 claim 尚未绑定的输入，已 claim 成员不重复消息且共享原 turn 结果；过期 pending 无消息丢弃、已 claim 期限只收紧且原 input 不改；停止优先不 claim 到旧 turn，后续按 fallback 进入新 turn；真实 Journal 1 MiB 拒绝合并 claim 时旧 turn 零部分绑定/消息（后续大输入仍受原 context 预算限制）。定向验收：`cd rust && CARGO_TARGET_DIR=/tmp/solaris-s5-rust-target cargo test --test steer_consumption --test steer_admission`。完整终态 fallback 与 FIFO 由 `steer_terminal.rs` 验收。
-- `steer_admission.rs`：S5 durable steer 接纳的七项公开 Tier 3 场景——held 主模型期间只持久 queued/next-step，不绑定 turn 或写用户消息、不丢弃原流或派发第二模型；空闲两入口沿原普通接纳；hot/cold running 和 blocked turn 均按持久事实保持 pending，冷开零派发；旧 ID 跨分支带坏正文/branch 仍优先按当前 read 三态返回原 Arc，回调有界线程重入 view；followUp/steer 两种先后顺序共用容量；generation/workflow/loop 新 steer 按 kind 拒绝、旧 ID 优先于 kind；真实 Journal 1 MiB 上限在 idle/busy 两入口拒写后日志/head/消息与旧工作不变、无新身份或死句柄、同 ID 小正文可重新接纳。只验接纳，claim、终态 fallback 与 steer 消费不在本文件验收范围。
-- `compaction_trigger.rs`：S4真实入口回归，interactive跨turn、workflow/loop同一running调查的闭合step压缩、两次滚动摘要、原始消息与冻结请求保持、start/adopt分别同批、取消迟到与当前read/execute拒绝/不明、原绝对期限、无选区与严格预算错误、真实Journal 1MiB开始批拒写以及旧ID冷开零派发。期限用现有Clock seam确定推进，避免前三轮落盘耗尽短墙钟窗口；并行用例与该时钟隔离。History/ask固定来源的文件内测试见 [session/history.rs](../src/session/history.rs)，含真实workflow分支与内部线性loop绑定；loop 轮调查声明委派后的公开配置验收归 `loop.rs` 委派组。
+- `steer_terminal.rs`：S5 未 claim 终态 fallback 的七项真实 Session 验收：
+  - cancel discard/preserve 混合 FIFO；
+  - 业务失败 fallback 与宿主 `execute` 门 Unknown→blocked 后放行 `recover` 续行原 turn（同一 turn、steer 被 claim 进那一 step、follow 随后成 turn）；
+  - close/cold 只还原、recover 同批 fallback 且恰好一次、原期限过期无消息；
+  - 真实 Journal 1 MiB 拒绝停止/组合接纳时零部分事实；
+  - interrupt 的存活 steer + 新输入候选容量拒绝及同 ID 可重试；
+  - 有界多线程 cancel 授权窗口接纳 steer 后的最终停止/容量复查；
+  - discard 达容量时保留 steer 并按原序先于新输入推进。
+  - 定向命令：`cd rust && CARGO_TARGET_DIR=/tmp/solaris-s5-rust-target cargo test --test steer_terminal --test steer_admission --test steer_consumption --test queue_expiry --test interrupt_admission --test s2`。
+- `steer_consumption.rs`：S5 主 step 消费九项真实 Session 场景——held 原答案与 steer 共用原 turn/结果且冻结请求不改；
+  - standalone end 的原回执先于多个 steer 用户消息，原 turn 工具额度不重置；
+  - 固定并行工具批配齐后按接纳序一次 claim；
+  - 已 claim 输入共享 blocked/cancel、冷开不重复消息或派发；
+  - child 仍 working 时主完成门被 pending 唤醒并继续原模型，最终仍等待 child；
+  - hot/cold 已接纳 observe 不因 steer 通知解除，显式 recover 先补原 `callRef` 与未派发兄弟回执，再只 claim 尚未绑定的输入，已 claim 成员不重复消息且共享原 turn 结果；
+  - 过期 pending 无消息丢弃、已 claim 期限只收紧且原 input 不改；
+  - 停止优先不 claim 到旧 turn，后续按 fallback 进入新 turn；
+  - 真实 Journal 1 MiB 拒绝合并 claim 时旧 turn 零部分绑定/消息（后续大输入仍受原 context 预算限制）。
+  - 定向验收：`cd rust && CARGO_TARGET_DIR=/tmp/solaris-s5-rust-target cargo test --test steer_consumption --test steer_admission`。
+  - 完整终态 fallback 与 FIFO 由 `steer_terminal.rs` 验收。
+- `steer_admission.rs`：S5 durable steer 接纳的七项公开 Tier 3 场景——held 主模型期间只持久 queued/next-step，不绑定 turn 或写用户消息、不丢弃原流或派发第二模型；
+  - 空闲两入口沿原普通接纳；hot/cold running 和 blocked turn 均按持久事实保持 pending，冷开零派发；
+  - 旧 ID 跨分支带坏正文/branch 仍优先按当前 read 三态返回原 Arc，回调有界线程重入 view；
+  - `followUp`/steer 两种先后顺序共用容量；
+  - generation/workflow/loop 新 steer 按 kind 拒绝、旧 ID 优先于 kind；
+  - 真实 Journal 1 MiB 上限在 idle/busy 两入口拒写后日志/head/消息与旧工作不变、无新身份或死句柄、同 ID 小正文可重新接纳。
+  - 只验接纳，claim、终态 fallback 与 steer 消费不在本文件验收范围。
+- `compaction_trigger.rs`：S4真实入口回归，interactive跨turn、workflow/loop同一running调查的闭合step压缩、两次滚动摘要、原始消息与冻结请求保持、start/adopt分别同批、取消迟到与当前read/execute拒绝/不明、原绝对期限、无选区与严格预算错误、真实Journal 1MiB开始批拒写以及旧ID冷开零派发。
+  - 期限用现有Clock seam确定推进，避免前三轮落盘耗尽短墙钟窗口；并行用例与该时钟隔离。
+  - History/ask固定来源的文件内测试见 [session/history.rs](../src/session/history.rs)，含真实workflow分支与内部线性loop绑定；loop 轮调查声明委派后的公开配置验收归 `loop.rs` 委派组。
 - `compaction_triggers.rs`：预算与 endpoint `context-overflow` 共用一次压缩机会。覆盖溢出后一次压缩成功、再溢出收成 `context-budget` 且不第二次摘要、调查与 child 同入口，以及 summary attempt 计入调查既有 `maxModelCalls`。
 - `generation.rs`：generation 最小闭环端到端测试（`#[tokio::test]` + `FakeProtocol` 替身 + 一次性数据目录）。
 - `generation_reauthorize.rs`：generation 在 attempt 登记之后、发送之前重查 execute。登记不是发送许可：凭证阶段撤权不发出模型请求，也不把 pending attempt 留在日志里；未确认的 execute 保持阻塞，重查前停止仍是 cancelled，放行重查只发送一次。
-- `blocked_resume.rs`：D5 blocked 检查点显式续行（对齐 `python/tests/test_blocked_resume.py` 七项）——generation 重发同一冻结请求且 attempt 从 1 的 failed 增到 2 的 succeeded、不开 conversation、期限不动；interactive 续原 turn，恢复窗口内后继仍 queued；workflow 从已保存 phase 续且检查点写入次数不变；loop 活动轮续完后清掉调度 `blocked`，没有活动轮的调度级受阻零写入；拒绝续行零写入且额度不变；到期检查点在 execute 仍未知时先落 `failed`/`deadline` 再报 `authorization-unavailable`；冷重开后同 requestId 先返回 blocked，`recover` 才用同一 requestRef 发出第二次 attempt。
+- `blocked_resume.rs`：D5 blocked 检查点显式续行（对齐 `python/tests/test_blocked_resume.py` 七项）——generation 重发同一冻结请求且 attempt 从 1 的 failed 增到 2 的 succeeded、不开 conversation、期限不动；
+  - interactive 续原 turn，恢复窗口内后继仍 queued；
+  - workflow 从已保存 phase 续且检查点写入次数不变；
+  - loop 活动轮续完后清掉调度 `blocked`，没有活动轮的调度级受阻零写入；
+  - 拒绝续行零写入且额度不变；到期检查点在 execute 仍未知时先落 `failed`/`deadline` 再报 `authorization-unavailable`；
+  - 冷重开后同 `requestId` 先返回 blocked，`recover` 才用同一 `requestRef` 发出第二次 attempt。
 - `recovery.rs`：恢复端到端测试（同一份替身与临时目录，自带手工写入的 JSONL 批次构造损坏与中断现场）。
-- `recover_failure_replay.rs`：恢复重放已判定失败的定向验收（8 项，镜像 `python/tests/test_recover_failure_replay.py` 与 `test_direct_request_failure_replay.py` 的同一组行为）。每个用例都先让失败真实发生，再从日志里删掉提交终态的那一批、把这一卷冻结成独立目录——冷服务器看到的正是被杀进程留下的「失败 attempt 已落盘、终态未提交」。① generation 与 ② interactive turn：`recover()` 以该 attempt 的 `code` 收尾，`details` 与记录深相等、`wait()` 与 InputView 同形，冷协议调用数 0、attempt 零新增；③ 委派 child：停在采样中的 child 在冷开前把它的 pending attempt 改写成已落盘的判定，`resume_after_restart` 的终态是那个 `code` 而不是 `result-unknown`，child 终态不带 `details`、诊断仍留在 attempt 上，child lane 零派发；④ workflow 与 ⑤ loop 的直接请求：同一份冻结请求按自身语义（除 `frozenAt` 外全部字段）重放，调用数保持 1、`request:`/`attempt:` 都不新增，轮失败后仍按既有结算离开活动位；⑥ `stop-unknown` 不是判定，照旧重发并冻结新请求；⑦ 已保存停止决定仍以自己的 `cancelled` 收尾，不带 `code` 与重放的诊断；⑧ 已到期的原期限同样先于重放（`deadline`、无诊断，`deadlineAt` 原样）。先红后绿：①–⑤ 在旧行为上分别得到 `result-unknown` 与被冷 lane 记为 `resend` 的终态（即真的又派发了一次），⑦ 在旧 `stopped_terminal` 上留下 `details`、旧 `publish_terminal` 更会把终态整条丢掉让等待方永不结算；⑥ 与 ⑧ 是既有优先序的回归守门（改动前就应通过）。
-- `cancel.rs`：停止优先/期限/blocked 授权端到端测试（自带 `FakeProtocol`/`PendingProtocol` 替身：在途取消后停止决定保持、pending attempt 结果记为 stop-unknown、provider 观察到流被丢弃；先完成后取消；等待期与派发前期限（pending 先登记、到期终态同 id 补全）；Unknown blocked、Deny forbidden、blocked 后取消；close 结算在途（stop-unknown）并保留 accepted 检查点）。
-- `interactive.rs`：interactive 端到端测试（F4 + D2，十七场景：对齐 `python/tests/test_interactive.py` 十一场景与其中五个 D2 用例，另加重启后已提交轮次不重跑且下一轮沿用历史，对齐 `typescript/test/interactive.test.ts`）——两轮对话 payload 历史（第二轮含第一轮 assistant、前缀恰好一次）、首建批次含 conversation + 0 号前缀、followUp 排队 FIFO（`input:r2` 状态序列 queued→accepted，终态在 turn 上，turn 时序保序）、**排队投递没有 turnId 且丢弃不产生 turn（D2-1）**、**启动批同批创建 running turn、绑定与用户消息（D2-2）**、**终态唯一在 turn：input 不写终态状态与 output/code（D2-3）**、**取消后实时与重开都从 turn 读 cancelled（D2-4）**、**重放队列无 turn、取消后仍按接纳顺序推进（D2-5）**、messages 物理下标分页与 turn 身份、cancel 关闭活动 turn 并同批 discarded 排队输入（排队输入只写投递态、新输入仍可接纳并沿用历史；下一轮冻结消息在间隙插入一条停止说明，公开历史不含该说明）、turn 失败同因丢弃队列、blocked 头保留队列、声明 `max_queued_inputs` 的 queue-full 429、重启后 recover 以 result-unknown 关闭被打断 turn（终态写在 turn）并丢弃队列、generation 读 messages 拒绝 unsupported-capability、interactive channel 声明校验。语言差异：`submit` 立即返回句柄，`cancel`/`close` 为 async，`recover` 需要 `Arc<Session>`。
-- `stop_explanation.rs`：取消收尾后的下一 turn 在模型消息间隙投影一条停止说明（turnId、停止 code、按 call 记录 `error.code` 计数的停止回执数，不读回执正文）。冷重开后同一说明进入冻结请求且不出现在公开历史；完成或失败的上一 turn 不插入；只解释紧邻的那个取消 turn。取消后的新 turn 读取该冻结 answer 时不因说明报 `corrupt-session`，工具来源仍含说明之后的原调用。纯规则还在 `core/context/messages.rs` 的 `stop_explanation` 测试组。
-- `queue_expiry.rs`：interactive 队列期限回归（三场景，从真实 `submit` 接纳的持久前缀与可注入 `use_clock` 构造 preserve 停止后停机再 `recover()` 的真实失败路径，全部等待有界）——①停机跨过队首期限但未跨过后续项：过期队首先按记录形状 `discarded`/`deadline`（无 turn、无用户消息、不进模型上下文），第一个有效项按原 `acceptedAt`/`deadlineAt` 晋升并跑完，恢复后只有它发起模型调用；②队列全部过期：只提交丢弃批，不启动任何 turn，每个等待方都拿到 discarded；③到期的 blocked turn 自己按 `failed`/`deadline` 收尾，队列随这次失败丢弃，不建后继 turn、不调用模型，原 `deadlineAt` 不变。旧实现下前两项为红（过期队首被晋升成 turn 后以 `failed`/`deadline` 收尾）。
-- `tool_context.rs`：工具执行上下文的 configurationKey、generation 与 parentConversationId（四场景，对齐 `python/tests/test_tool_context.py`）——根 interactive 三者为 0/null/null、workflow 调查取配置名、调查 child 取 target 与真实代数及调查父 id、interactive 委派 child 取 target；原标识不变且三者不进入授权。
-- `tool_error_details.rs`：SDK 可判定的工具失败把非空 `details` 与原 call、配对回执和 `tool_facts` 一起保存（对齐 `python/tests/test_tool_error_details.py`）——参数字段、来源 `material-read`、面外名字、并行参数失败、冷重开、未声明目标、容量、代数，以及交付读取拒绝；无 details 的 `tool-failed` 仍是短句。
-- `tools.rs`：工具层端到端测试（F5，十六场景：对齐 `python/tests/test_tools.py`）——请求冻结工具 schema（用户工具 + 注入 read_artifact/end）、成功链路（声明 `replay: safe` 的 echo 派发前不登记、进入 `execute` 的那一刻写一条 `running` 派发事实，终态再覆盖成 `succeeded`；rawArguments/prepared/evidence、执行上下文、回执与下一轮 payload 配对、跨进程重开历史不变）、拒绝零外部调用（not-executed/forbidden 与授权 access 形状）、授权不明整 turn blocked（toolCalls 已入史、取消后闭合配对）、end 混批整批 invalid-batch、单独 end 以参数完成 turn、超限证据 artifact 化 + read_artifact 有界读取、工具预算 tool-limit、参数校验失败不派发、toModel 只影响视图、批中取消闭合配对且下一轮沿用历史、重启恢复 result-unknown 配对重放、未注册名 tool-not-allowed、无工具 channel 拒绝模型工具调用、工具声明校验、channel/server 装配校验。替身：`ScriptProtocol`（脚本化 result 事件）与 `Gate`（阻塞 execute，用于取消/重启现场）。
-- `normalize_stop_tool_calls.rs`：普通停止夹带完整工具调用的协议归一化（对齐根 [tool-conversations](../../openspec/specs/tool-conversations/spec.md) 的「工具派发以协议适配层接纳并归一化的轮次为依据」）——真实 SSE 帧上 `finish_reason` 为 `stop` 且同帧带完整 `tool_calls` 时，该轮归一化为工具派发，`execute` 计数为 1，attempt 的 `stop` 为 `tools`；调用 id 为空或重复仍是不可重试的 `invalid-stream` 且 `execute` 为 0。回归锁覆盖 `tool_calls` 正常派发、`length` 丢弃未完成调用不派发、无工具的普通 `stop` 正常完成。先红后绿：归一化前同一完整帧以 `invalid-stream` 失败、不派发。
-- `tool_replay_tier.rs`：`replay` 声明的派发前登记时机（Tier 3，六项，对齐根 [tool-conversations](../../openspec/specs/tool-conversations/spec.md) 的「派发前登记时机由 replay 声明决定」）——真实 `AgentServer`/`submit` 让普通工具进入 `execute` 后挂起，再分别用 `close`（崩溃窗口：取消在途执行并等待结算，但不写停止裁决也不写终态）与 `cancel`（停止窗口）收尾，随后只读公开工具事实与卷上记录。崩溃窗口：声明 `unsafe` 的调用在盘上已是 `running`、冷开读到"结果未知"，恢复后仍是 `failed`/`result-unknown`；声明 `safe` 的同形状调用在进入 `execute` 之前没有任何记录、冷开无调用事实、恢复后为 `not-executed`，而**已经进入 `execute`** 的那一项与 `unsafe` 同形（盘上 `running`、冷开"结果未知"、恢复 `failed`/`result-unknown`）。停止窗口：`safe` 在进入 `execute` 之后被取消，收尾留下 `failed`/`cancelled` 与这次派发的 `prepared`/`sources`，公开事实为已派发而非 `not-executed`；同一批里停在派发之前的兄弟项仍是 `not-executed` 且没有材料；`unsafe` 的停止形状保持不变。两档的取数工具真实执行计数保持 1、冷服务器协议调用为 0，证明收尾既不重采样也不重派发。先红后绿：旧实现下两项 `unsafe` 回归通过、其余四项失败——`safe` 进入 `execute` 后的崩溃冷开无记录，取消后收成 `not-executed` 且不带材料。
-- `core::tool::mcp::mcp_tests`（源码模块 [`../src/core/tool/mcp_tests.rs`](../src/core/tool/mcp_tests.rs)）：MCP 双路注册（`--features mcp`）——内存双工上的真实 rmcp 握手/列出/调用、未连接与连接失败、schema 超集与保留名、刷新增删、失败刷新保持旧面、未知来源、撤权零调用、冻结请求与下一轮新 schema。传输工厂与依赖钩子是 crate 私有进程槽，用例因此与被测入口同在 crate 内，并共用 [`seam_guard`](../src/core/tool/mcp.rs) 串行换槽。
-- `parallel_tools.rs`：S6批调度Tier 3真实AgentServer测试——缺省/显式1原串行；N2T5固定组重叠、倒序完成与原序回执；workflow/loop调查及child共用消费者；read_artifact/conversation系统单屏障、end混批/全批额度；prepared+sources、拒绝/非法/授权不明和同步重入取消；真实Journal派发组拒写零外部动作；原deadline四边界、组内等待drop/迟到不改、close/cold/explicitrecover的false/true区别；未派发observe不续等、snapshot/省略wait/空targets的真实commit前缀恢复不虚构等待，旧串行null prepared接纳事实仍续等；已接纳observe用原prepared（raw引用化仍可恢复）、保持原callRef并在下一模型前配齐未启动兄弟；参数artifact唯一引用与派发前大小预算、结果齐备后配对前取消。
-- `tool_concurrency_limit.rs`：S6配置Tier 2测试——interactive/workflow/loop声明允许缺省、1与安全整数上界并拒绝0/越界，Channel访问器将缺省解释为1、loop的flow投影保留声明；真实AgentServer创建session写入 `limits.maxConcurrentTools`，关闭后以同名channel的不同部署上限重开，持久快照仍为原值。
+- `recover_failure_replay.rs`：恢复重放已判定失败的定向验收（8 项，镜像 `python/tests/test_recover_failure_replay.py` 与 `test_direct_request_failure_replay.py` 的同一组行为）。
+  - 每个用例都先让失败真实发生，再从日志里删掉提交终态的那一批、把这一卷冻结成独立目录——冷服务器看到的正是被杀进程留下的「失败 attempt 已落盘、终态未提交」。
+  - ① generation 与 ② interactive turn：`recover()` 以该 attempt 的 `code` 收尾，`details` 与记录深相等、`wait()` 与 `InputView` 同形，冷协议调用数 0、attempt 零新增；
+  - ③ 委派 child：停在采样中的 child 在冷开前把它的 pending attempt 改写成已落盘的判定，`resume_after_restart` 的终态是那个 `code` 而不是 `result-unknown`，child 终态不带 `details`、诊断仍留在 attempt 上，child lane 零派发；
+  - ④ workflow 与 ⑤ loop 的直接请求：同一份冻结请求按自身语义（除 `frozenAt` 外全部字段）重放，调用数保持 1、`request:`/`attempt:` 都不新增，轮失败后仍按既有结算离开活动位；
+  - ⑥ `stop-unknown` 不是判定，照旧重发并冻结新请求；
+  - ⑦ 已保存停止决定仍以自己的 `cancelled` 收尾，不带 `code` 与重放的诊断；
+  - ⑧ 已到期的原期限同样先于重放（`deadline`、无诊断，`deadlineAt` 原样）。
+  - 先红后绿：①–⑤ 在旧行为上分别得到 `result-unknown` 与被冷 lane 记为 `resend` 的终态（即真的又派发了一次），⑦ 在旧 `stopped_terminal` 上留下 `details`、旧 `publish_terminal` 更会把终态整条丢掉让等待方永不结算；⑥ 与 ⑧ 是既有优先序的回归守门（改动前就应通过）。
+- `cancel.rs`：停止优先/期限/blocked 授权端到端测试（自带 `FakeProtocol`/`PendingProtocol` 替身：在途取消后停止决定保持、pending attempt 结果记为 `stop-unknown`、provider 观察到流被丢弃；
+  - 先完成后取消；等待期与派发前期限（pending 先登记、到期终态同 id 补全）；
+  - Unknown blocked、Deny forbidden、blocked 后取消；
+  - close 结算在途（`stop-unknown`）并保留 accepted 检查点）。
+- `interactive.rs`：interactive 端到端测试（F4 + D2，十七场景：对齐 `python/tests/test_interactive.py` 十一场景与其中五个 D2 用例，另加重启后已提交轮次不重跑且下一轮沿用历史，对齐 `typescript/test/interactive.test.ts`）——
+  - 两轮对话 payload 历史（第二轮含第一轮 assistant、前缀恰好一次）、
+  - 首建批次含 conversation + 0 号前缀、`followUp` 排队 FIFO（`input:r2` 状态序列 queued→accepted，终态在 turn 上，turn 时序保序）、
+  - **排队投递没有 `turnId` 且丢弃不产生 turn（D2-1）**、
+  - **启动批同批创建 running turn、绑定与用户消息（D2-2）**、**终态唯一在 turn：
+  - input 不写终态状态与 output/code（D2-3）**、
+  - **取消后实时与重开都从 turn 读 cancelled（D2-4）**、
+  - **重放队列无 turn、取消后仍按接纳顺序推进（D2-5）**、
+  - messages 物理下标分页与 turn 身份、cancel 关闭活动 turn 并同批 discarded 排队输入（排队输入只写投递态、新输入仍可接纳并沿用历史；下一轮冻结消息在间隙插入一条停止说明，公开历史不含该说明）、
+  - turn 失败同因丢弃队列、blocked 头保留队列、
+  - 声明 `max_queued_inputs` 的 `queue-full` 429、
+  - 重启后 recover 以 `result-unknown` 关闭被打断 turn（终态写在 turn）并丢弃队列、
+  - generation 读 messages 拒绝 `unsupported-capability`、interactive channel 声明校验。
+  - 语言差异：`submit` 立即返回句柄，`cancel`/`close` 为 async，`recover` 需要 `Arc<Session>`。
+- `stop_explanation.rs`：取消收尾后的下一 turn 在模型消息间隙投影一条停止说明（`turnId`、停止 code、按 call 记录 `error.code` 计数的停止回执数，不读回执正文）。
+  - 冷重开后同一说明进入冻结请求且不出现在公开历史；完成或失败的上一 turn 不插入；只解释紧邻的那个取消 turn。
+  - 取消后的新 turn 读取该冻结 answer 时不因说明报 `corrupt-session`，工具来源仍含说明之后的原调用。
+  - 纯规则还在 `core/context/messages.rs` 的 `stop_explanation` 测试组。
+- `queue_expiry.rs`：interactive 队列期限回归（三场景，从真实 `submit` 接纳的持久前缀与可注入 `use_clock` 构造 preserve 停止后停机再 `recover()` 的真实失败路径，全部等待有界）——
+  - ①停机跨过队首期限但未跨过后续项：过期队首先按记录形状 `discarded`/`deadline`（无 turn、无用户消息、不进模型上下文），第一个有效项按原 `acceptedAt`/`deadlineAt` 晋升并跑完，恢复后只有它发起模型调用；
+  - ②队列全部过期：只提交丢弃批，不启动任何 turn，每个等待方都拿到 discarded；
+  - ③到期的 blocked turn 自己按 `failed`/`deadline` 收尾，队列随这次失败丢弃，不建后继 turn、不调用模型，原 `deadlineAt` 不变。
+  - 旧实现下前两项为红（过期队首被晋升成 turn 后以 `failed`/`deadline` 收尾）。
+- `tool_context.rs`：工具执行上下文的 `configurationKey`、generation 与 `parentConversationId`（四场景，对齐 `python/tests/test_tool_context.py`）——
+  - 根 interactive 三者为 0/null/null、workflow 调查取配置名、调查 child 取 target 与真实代数及调查父 id、interactive 委派 child 取 target；原标识不变且三者不进入授权。
+- `tool_error_details.rs`：SDK 可判定的工具失败把非空 `details` 与原 call、配对回执和 `tool_facts` 一起保存（对齐 `python/tests/test_tool_error_details.py`）——参数字段、来源 `material-read`、面外名字、并行参数失败、冷重开、未声明目标、容量、代数，以及交付读取拒绝；
+  - 无 details 的 `tool-failed` 仍是短句。
+- `tools.rs`：工具层端到端测试（F5，十六场景：对齐 `python/tests/test_tools.py`）——
+  - 请求冻结工具 schema（用户工具 + 注入 `read_artifact`/end）、
+  - 成功链路（声明 `replay: safe` 的 echo 派发前不登记、进入 `execute` 的那一刻写一条 `running` 派发事实，终态再覆盖成 `succeeded`；`rawArguments`/prepared/evidence、执行上下文、回执与下一轮 payload 配对、跨进程重开历史不变）、
+  - 拒绝零外部调用（`not-executed`/forbidden 与授权 access 形状）、
+  - 授权不明整 turn blocked（`toolCalls` 已入史、取消后闭合配对）、
+  - end 混批整批 `invalid-batch`、单独 end 以参数完成 turn、
+  - 超限证据 artifact 化 + `read_artifact` 有界读取、
+  - 工具预算 `tool-limit`、参数校验失败不派发、
+  - `toModel` 只影响视图、批中取消闭合配对且下一轮沿用历史、
+  - 重启恢复 `result-unknown` 配对重放、未注册名 `tool-not-allowed`、
+  - 无工具 channel 拒绝模型工具调用、工具声明校验、channel/server 装配校验。
+  - 替身：`ScriptProtocol`（脚本化 result 事件）与 `Gate`（阻塞 execute，用于取消/重启现场）。
+- `normalize_stop_tool_calls.rs`：普通停止夹带完整工具调用的协议归一化（对齐根 [tool-conversations](../../openspec/specs/tool-conversations/spec.md) 的「工具派发以协议适配层接纳并归一化的轮次为依据」）——
+  - 真实 SSE 帧上 `finish_reason` 为 `stop` 且同帧带完整 `tool_calls` 时，该轮归一化为工具派发，`execute` 计数为 1，attempt 的 `stop` 为 `tools`；
+  - 调用 id 为空或重复仍是不可重试的 `invalid-stream` 且 `execute` 为 0。
+  - 回归锁覆盖 `tool_calls` 正常派发、`length` 丢弃未完成调用不派发、无工具的普通 `stop` 正常完成。
+  - 先红后绿：归一化前同一完整帧以 `invalid-stream` 失败、不派发。
+- `tool_replay_tier.rs`：`replay` 声明的派发前登记时机（Tier 3，六项，对齐根 [tool-conversations](../../openspec/specs/tool-conversations/spec.md) 的「派发前登记时机由 replay 声明决定」）——
+  - 真实 `AgentServer`/`submit` 让普通工具进入 `execute` 后挂起，再分别用 `close`（崩溃窗口：取消在途执行并等待结算，但不写停止裁决也不写终态）与 `cancel`（停止窗口）收尾，随后只读公开工具事实与卷上记录。
+  - 崩溃窗口：声明 `unsafe` 的调用在盘上已是 `running`、冷开读到"结果未知"，恢复后仍是 `failed`/`result-unknown`；
+  - 声明 `safe` 的同形状调用在进入 `execute` 之前没有任何记录、冷开无调用事实、恢复后为 `not-executed`，而**已经进入 `execute`** 的那一项与 `unsafe` 同形（盘上 `running`、冷开"结果未知"、恢复 `failed`/`result-unknown`）。
+  - 停止窗口：`safe` 在进入 `execute` 之后被取消，收尾留下 `failed`/`cancelled` 与这次派发的 `prepared`/`sources`，公开事实为已派发而非 `not-executed`；同一批里停在派发之前的兄弟项仍是 `not-executed` 且没有材料；`unsafe` 的停止形状保持不变。
+  - 两档的取数工具真实执行计数保持 1、冷服务器协议调用为 0，证明收尾既不重采样也不重派发。
+  - 先红后绿：旧实现下两项 `unsafe` 回归通过、其余四项失败——`safe` 进入 `execute` 后的崩溃冷开无记录，取消后收成 `not-executed` 且不带材料。
+- `core::tool::mcp::mcp_tests`（源码模块 [`../src/core/tool/mcp_tests.rs`](../src/core/tool/mcp_tests.rs)）：MCP 双路注册（`--features mcp`）——内存双工上的真实 rmcp 握手/列出/调用、未连接与连接失败、schema 超集与保留名、刷新增删、失败刷新保持旧面、未知来源、撤权零调用、冻结请求与下一轮新 schema。
+  - 传输工厂与依赖钩子是 crate 私有进程槽，用例因此与被测入口同在 crate 内，并共用 [`seam_guard`](../src/core/tool/mcp.rs) 串行换槽。
+- `parallel_tools.rs`：S6批调度Tier 3真实`AgentServer`测试——缺省/显式1原串行；
+  - N2T5固定组重叠、倒序完成与原序回执；
+  - workflow/loop调查及child共用消费者；
+  - `read_artifact`/conversation系统单屏障、end混批/全批额度；
+  - prepared+sources、拒绝/非法/授权不明和同步重入取消；
+  - 真实Journal派发组拒写零外部动作；
+  - 原deadline四边界、组内等待drop/迟到不改、close/cold/explicitrecover的false/true区别；
+  - 未派发observe不续等、snapshot/省略wait/空targets的真实commit前缀恢复不虚构等待，旧串行null prepared接纳事实仍续等；
+  - 已接纳observe用原prepared（raw引用化仍可恢复）、保持原`callRef`并在下一模型前配齐未启动兄弟；
+  - 参数artifact唯一引用与派发前大小预算、结果齐备后配对前取消。
+- `tool_concurrency_limit.rs`：S6配置Tier 2测试——interactive/workflow/loop声明允许缺省、1与安全整数上界并拒绝0/越界，Channel访问器将缺省解释为1、loop的flow投影保留声明；真实`AgentServer`创建session写入 `limits.maxConcurrentTools`，关闭后以同名channel的不同部署上限重开，持久快照仍为原值。
 - `workflow.rs`：workflow 端到端测试（F6，十七场景：对齐 `python/tests/test_workflow.py` 十四场景，另加单次输入上限、无进度保护、空 session 重开三条本语言补强；场景与语言差异见文件头）。
-- `workflow_continuation.rs`：S3 显式 workflow continuation 的六项真实 API 场景——保存点推进且 initial 仅一次、原终态保全与按物理顺序继承来源；旧 ID 优先与 read 三态、无效分支/root/名额拒绝、授权重入切分支或抢名额；缓存继承与短 UUID scope 隔离；固定祖先工具事实可读、A4 兄弟拒绝先于授权、preparedRef 原参数及 sources 撤权；空 B 冷恢复零派发、已接纳 B 的 scope/时间/两种额度跨恢复保持；实际 Journal >1 MiB 整行拒写（原 content 与 checkpoint 各批可提交、continuation 合并后超限）与关闭追加拒绝后不发布事实、head 或登记死句柄，同一拒写 ID 可从较小真实 checkpoint 再续行。恢复场景包含模型 pending 后 maxModelCalls=1，以及 fetch 成功后 next model pending 的 maxToolCalls=1 两种反例。只用公开 Session API，无生产注入钩子。
-- `workflow_fact_access.rs`：workflow 事实读取的归属绑定与来源授权回归（A10，三场景，对齐 `python/tests/test_p1b.py` 与 `typescript/test/ts-fact-ownership.test.ts`）——别的输入（或自称本输入却挂在别人 turn 上）的已提交 call 记录按 `invalid-workflow-call` 拒绝且 `tool_facts`/`read_tool_value` 调用窗口内零 read 问询（冷重放旧 ID 与调查 History 的合法 read 分别独立观察）、本调查产出的调用可读且授权带产出工具 `name`+`prepared` 与其声明 `sources`、宿主拒 read 时两个入口都是 `forbidden` 且值不返回。语言差异见文件头（单输入 session 用重放形状的追加批次构造"别人的已提交记录"，崩溃用 `drop(server)` 模拟）。
-- `workflow_delegation_decl.rs`：workflow 与 loop 委派的**声明与装配**测试（F7b，九场景）：合法声明装配成功且 session 可创建、调查照常完成并注入四个 `conversation_*` 协调工具、未注册目标工具名与目录外 provider 在装配期拒绝、`maxGeneration`/`maxChildren` 非法与 interactive 同码 `invalid-delegation`、目标形状复用同一份 `define_delegation` 规则、`Channel::delegation()` 与 interactive 同形、loop 声明与 workflow 同形同码（统一访问器与 `as_workflow()` 投影都透出，未声明仍是 `None`）、无委派声明的 workflow 行为不变（工具面与基准逐项相等）。装配层不断言委派运行语义，那由 [`workflow_delegation.rs`](workflow_delegation.rs) 与 [`loop.rs`](loop.rs) 验收。
-- `workflow_delegation.rs`：workflow 调查**作为委派父级**的端到端测试(F7b 执行接线,七场景):调查内 create + observe(wait) 等 child 收尾(child 记录归属调查、第 1 代、候选来自它的 end;`observe` 回执是 completed 原因的有界摘要)、join 闸门(end 候选不先于 child 收尾提交,按 journal seq 断言次序)、child 以显式 id 观察父调查(第 0 代、working 的 snapshot)、workflow 取消级联调查子树(同一批携带 stop/input/child/workflow,条目落 `failed`/`cancelled` 且无候选)、恢复收束被打断的调查子树(`result-unknown` 级联 + 检查点重建调查并完成)、child 的 `send` 材料在调查的下一个安全边界被消费(轮前钩子),以及无委派声明时调查的工具面不含 `conversation_*`。语言差异见文件头(`Router`/`Lane` 按系统前缀路由并以闩锁建模在途采样;取消走 `Arc<Session>::cancel()`)。
-- `delegation.rs`：委派端到端测试（F7，十二场景：对齐 `python/tests/test_delegation.py`——创建/观察等待、互等死锁拒绝、ask 闭合快照、send 边界消费、冷重开后原 pending send 在下一安全边界仅消费一次、代数上限、容量上限、父级 join 时序、取消级联、恢复续等、同 key 幂等与冲突、声明校验与保留工具名）。语言差异见文件头：协议替身按系统前缀路由各对话 lane，多级子树用第二个委派目标区分路由；互等断言按"恰一方失败且细节自洽"书写；孙级"在途"用开工闩锁与门控采样建模；声明校验只覆盖 Rust 类型可表达的形状错误。
-- `child_recovery_edges.rs`：child 恢复边界（五项，镜像 `python/tests/test_child_recovery_edges.py` 的两组位置）——child 的完成门来源复查不可确认时不是它自己的终态：`end` 回执照常配对、消息保持 `pending`、child 保持 `working`，检查点落在创建它的输入上（`blocked/authorization-unavailable`，零内部历史），获准 `recover()` 后只重开该位置并重新驱动同一 child conversation/turn，消息在下一边界恰好消费一次、child `completed` 且候选只由恢复后的 end 产生；明确拒绝仍是 child `failed/conversation-forbidden` 且 entry 落 `discarded`。冷开：child 摘要仍在途且有 working 孙级时，续行先按同一重启规则处置子树——没有已接纳等待的孙级以 `result-unknown` 收束，有已接纳等待的孙级重建驱动并由曾孙的 `result-unknown` 释放原等待——child 以 replacement 的 end 候选完成、原 conversation/turn 与候选不被改写、摘要只沿原请求续做一次（第 1 次 `stop-unknown`、第 2 次 succeeded）、已保存候选零重采样、零新增逻辑 answer、父 observe 以 `completed` 唤醒、不留 working 后代。先红后绿：四项在改动前的实现上分别红在归属输入未落检查点、child 被 `result-unknown` 收束与摘要从未续做。
-- `send_source_closure.rs`：send 材料来源闭包（九项，对齐 `python/tests/test_send_source_closure.py` 与 `test_send_material_sources.py` 的对应场景）——ask 回答把目标材料闭包写进 call 记录、send 冻结发送方全部已提交回执/转述/`skill:` 来源并在接纳时按同一份来源检查接收方当前 `read`（无读权 → `conversation-forbidden` + `{constraint:"material-read", conversationId}` 且零收件）、有读权时 entry 冻结 `sources` 并在消费后保留、`read_artifact` 回执按产出来源检查、判定后来刷新/删除定义仍沿 call 记录或日志 `toolSources`（编辑真实日志行构造旧记录）、旧 ask 缺自身闭包时从 `historySource`/`historyUntilCommit` 还原目标材料、空来源零宿主回调、消费复查与完成门三态（可投递推迟完成、明确拒绝让接收 child `failed/conversation-forbidden` 并把 entry 落 `discarded`、不可确认让接收主 turn `blocked/authorization-unavailable` 且 entry 保持 `pending`）。先红后绿：同一份用例在改动前的实现上 9 项全红。
-- `observe_message_wake.rs`：send 接纳唤醒 observe(wait)（七项，镜像 `python/tests/test_observe_message_wake.py`）——父级挂起等 B 时收到 A 的 send，在 B 终结前以 `message` 返回真实 working 摘要，消息在下一轮恰消费一次；接纳后、唤醒前撤权 → 复查不可投递，继续等 B `completed`，拒绝消息不进历史；冷开恢复的挂起等待先看当前可投递 pending → 直接 `message`（目标已在恢复时收束为 failed）且不重新挂起；父级与 child 的挂起等待同时恢复时，父 turn 的 pending 只解除父级等待，child 仍只认自己 turn 并按目标终态完成；无消息按目标终态 `completed`；拒绝的 send 零收件且不唤醒；`wait:false` 仍返回 working 快照且不接纳可续等调用。先红后绿：改动前四项因缺少唤醒/消息优先而超时失败。
-- `delegation_birth_tools.rs`：委派 child 出生工具上限（D8，八场景，对齐 `python/tests/test_delegation_birth_tools.py`）——channel 上限 ∩ 目标配置 ∩ 输入冻结选择 ∩ 创建时授权，与 turn/开口消息同批写入 `birthTools`；冻结选择单独收窄；channel 上限按目标声明顺序排除未声明的名字；授权放宽不扩张已在的 child，只作用于之后创建的 child；冷重开按记录恢复且当前授权放行不能把当时拒绝的工具加回；空交集仍完成并只留系统工具；出生面含某工具不等于之后的 execute 许可（撤销后 `not-executed`/`forbidden`，回调不执行）；缺失或重复的 `birthTools` 冷开为 `corrupt-session`。channel 声明随实现指纹冻结，活体放宽只翻授权，冷重开保持同一份声明。
-- `loop.rs`：loop 端到端测试（F8，二十一场景：逐条对齐 `python/tests/test_loop.py` 十四场景，另加同批持久性、定时接纳授权与执行中 blocked 三条本语言补强，以及 F7b 委派接线四场景）——首轮外部接纳立即执行且锚点/`nextAt` 由该次接纳决定、两轮从空检查点开始且 `conversation:investigation:r1:k` 与 `r2:k` 互不覆盖、本轮在 11:20 收尾时下一时点是 12:00（不在 11:20/11:30 补跑）、时钟向后只重装原 `nextAt`（提前到达的唤醒被强行触发时也不接纳轮次、不退回调度位置）、向前跨过多个时点只取最近已到点（`rounds` 与 `nextAt` 都只前进一格）、取消同批停未来触发并让本轮 cancelled（调查条目与在途调用按 cancelled 闭合、`stoppedAt` 落盘、唤醒被撤、跨过下一时点不产生新输入）、只是等待时取消只保存调度结束事实并返回原输入结果、重启在下一时点之前保留原等待、离线跨过两个时点只留未来那一个且重复 `recover` 不重复注册唤醒、重启续行被打断的轮（不重新接纳同一时点、不重跑 `initial`、`rounds` 仍为 1）、单轮失败只等下一时点且调度继续、单轮期限到点为 failed/`deadline` 并继续等下一时点、空 session 重开无调度段且首次接纳才建锚点、`loop-` 前缀外部提交 `invalid-request-id` 且第二条外部输入 `input-limit`（同 ID 幂等只返回原记录、固定输入正文不被改写）、第二轮 `initial` 失败保存 `loop.blocked = invalid-input`（不产生半初始化轮次、撤掉唤醒、重启后仍受阻且可查询/取消）、loop 声明校验、**轮终态与它留下的调度 revision 落在同一 JSONL 批次**（按批次边界断言，不是只看最后值）、**定时时点上 execute 返回 Unknown 时保存 `authorization-unavailable` 受阻且不产生半初始化轮次**（授权恢复后仍不自动重试，查询与取消可用）、**已接纳轮次执行途中撤权时该轮落 blocked 检查点且同一批带上调度受阻 revision，调度保持 blocked 不推进、不装定时器、到期也不派发新轮，显式取消才收尾**。F7b 委派组——轮调查监督 child（create + child send 材料 + observe(wait) 等收尾 + parent 的 end 候选在 child 收尾后提交，child 记录归属本轮调查且为第 1 代，投递材料在轮调查边界消费、收件箱转 consumed）、停止级联收束轮内 child 子树（取消批同批携带 stop/轮终态/child/调查闭合/调度结束，child 落 cancelled）、冷恢复收养轮内 child（重开收养 working child，recover 以 result-unknown 级联收束后轮从检查点续行完成、下一时点照常装表）、未声明委派的轮调查拒绝委派调用（伪造 `conversation_create` 按 `tool-not-allowed` 拒绝、无 child、轮照常完成）。时间来源经 crate 根的 `use_clock` 注入（`FakeClock` 可拨动时刻并显式触发/撤销唤醒，对齐 Python 的 `fireDue`/`alive`）；时钟是进程级单点，用例按 `CLOCK_LOCK` 串行安装。语言差异见文件头。
-- `loop_stop_race.rs`：loop 接纳与停止竞态回归（四项，四线程 runtime、真实 Session API、有界宿主屏障）：execute 授权等待时取消/关闭先提交，迟到 Allow/Unknown 零接纳或阻塞；initial 锁外等待时先完成取消再释放回调，返回原首轮 completed、迟到轮零 input/advance/protocol/日志；已提交 active 轮仍由原取消批同时闭合 input 和停止 schedule；另一唤醒先采用同一时点后旧唤醒不重新 initial/替换句柄/增加轮序。提前唤醒读时钟时关闭也不重新装 timer。锁外 initial 的时序是 F11 有意变更，不再假设取消必定晚于接纳。
-- `p0_regressions.rs`：P0 持久不变量回归，十条（卷所有权在显式 close 前保持，drop 后释放；持有者 panic 展开时锁也被释放——对应 Python `try/finally` 的非 `ServiceError` 收尾；close 消费 self 后只有新实例可接管该卷；关闭的 Journal 不再扩展日志；已提交尾批缺 `\n` 时补终止符并按原结果发布、协议不重跑；registry 按 `(channel, sessionId)` 隔离；放错 channel 目录的记录为 corrupt-session 503；其他主体热/冷路径都 forbidden 403 且不泄露存在性、原主体仍可重开；`owner` 随首批记录持久化）。语言差异适配见文件头注释：Python 的 `O_EXCL`/`_FailingWrite` 注入在 Rust 分别是 `File::try_lock` 与 `Journal` 私有 `Sink`，故写失败 faulted 场景的注入测试位于 [`src/storage/journal.rs`](../src/storage/journal.rs) 的单元测试。
-- `closed_record_guards.rs`：三处已收尾记录不被迟到成功改写。generation 在 `read_output` 中等公开 cancel 落盘后再返回输出，`input:r1` 仍只有一条 `cancelled` 且保留 `cancelledAt`、没有 `output`；删掉 `publish_terminal_qualified` 的 settled 早退会写成第二版。child 的 `end` 授权后，下一次终态时钟停到父级 `conversation_cancel` 把 child 写成 `cancelled`，随后迟到 end 不增加 child 版本、不写 candidate；删掉 `commit_completed` 的非 `working` 早退会留下第二版终态。workflow 调查在同样的终态时钟上等停止批：条目保持 `failed`/`cancelled` 且无候选。停止这一条不是 `commit_candidate` 闭包条件的判别用例——停止批同时收尾输入，闭包前的 `check_live` 已拒绝，删掉 `!active || turn 已变化` 后该用例仍绿。判别用例是并发恢复：带期限、等待恢复的 loop 上，慢 `recover` 在 `workflow::settle` 捕获 recovering 上下文和输入之后、单独闭合调查并取走恢复槽位之前停住；另一路 `recover` 取走槽位并启动新调查，候选提交前再停住。放行后慢恢复者用陈旧上下文把新调查单独收成 `failed`/`result-unknown`（输入仍 `accepted`，慢调用返回 `false`），迟到候选由闭包守卫拒绝：调查版本为 `active→failed→active→failed`，轮次为 `failed`/`invalid-workflow-call`，没有 `completed` 也没有候选输出。删掉 `!active || turn 已变化` 会多一版 `completed` 并把轮次写成完成。
-- `f5_regressions.rs`：F5 修复批回归（P0/P1 + B），十九场景，与 reviewer 探针一一对应的正向断言——授权看 prepared 值（parse 改写后宿主按执行值裁决）、停止窗口（工具授权期间停止：零执行、单条回执；end 授权窗口迟到：调用保持闭合、下一 wire 可配对；conversation_create 授权窗口期间停止：零 child 创建、调用闭合为 not-executed/cancelled 且冷重开不再 corrupt-session）、已收束 turn 下残留 running 调用的扫清、迟到的 end 不覆盖已取消的调查/child、>64KB 参数引用化为 artifact 全文唯一、>1MiB 派发前 `tool-arguments-too-large`、read_artifact 的产出工具 sources/跨对话归属拒绝/字符边界分片、save/finish 撤权后 `forbidden`、attempt 与稳定 key 缓存同批（崩溃后复用原回答）、内联放大投影携带可读 artifactRef、end 候选作为证据可读回、error 对象带 message、调查 `maxModelCalls`/`maxToolCalls` 限额。其中 `stop_during_tool_authorization_*` 与 `late_end_after_stop_*` 是迟到结果路径的负控（M1=移除派发前 settled 复查、M2=移除 open_running/commit 守卫，二者变异下必红，见文件头注释）；`create_in_the_stop_window_*` 同样只在移除 run_tool 授权后的收束复查时必红（M1'），因为委派调用的收束复查在授权之后而非批次入口。
-- `branch_view.rs`：S3 当前分支摘要两项真实 API 测试——①interactive 完成 A 后从其安全点 rewind 到空 B，B 返回 `open`/`active:false` 且 branch 与持久 current 一致，原 A Submission 结果不变、view 零写入；B 的模型 turn held 时为 `running`/active，cancel 后 terminal/inactive；②workflow 完成 A 后 rewind 到空 B，关闭并冷重开后 recover/view 零派发、`open`/inactive，continue B 后 held request 为 accepted/active，完成后 completed/inactive，`initial` 只调用一次且 A 原结果不变；同一项还断言 generation 的基础 view 仍恰为 `sessionId/channel/kind/status/createdAt` 五字段。workflow 创建时已有 committed current 的初始空 view 返回该真实 branch；无 current 则由实现返回 `branch:null`。两项使用真实 Session API 与受控 Protocol，查询前后逐字节比较 JSONL。
-- `branch_cancel.rs`：S3 分支绑定取消的三项真实 API 回归——①活 A 的错误 branch 零批 stale、正确 branch 的精确取消复用停止批；有界宿主授权屏障中另一线程从 idle A rewind 并接纳 B，外层默认取消 stale 且 B 仍 running，授权回调重入 `view()` 证明锁已释放；②A turn 终态后 rewind 到 B，显式 A+turnA 在当前 cancel 权成立时零追加返回原回执，B+turnA、默认 B+turnA、真实 child 与未知 turn 为 nothing-to-cancel，Deny/Unknown 不交付旧回执；③workflow 空 B 不取祖先 A 终态，B continuation 只取消自身输入且 A 原结果不变，generation/loop 显式 branch 拒绝、默认取消仍可用并保留 loop 调度停止。
-- `branch_interrupt.rs`：S3 分支绑定组合打断的三项真实 API 回归——①open A 的新 input 固定 captured branchId，与 stop/旧 turn 终态同一 JSONL 行；discard 满队列只丢旧排队项，preserve 按 FIFO 先完成旧队首，新 input 从不 discarded 且最终完成；②A 旧 requestId 在 B 携带坏 branch/content/turn 时，当前 cancel 与 read 允许才返同 Arc，Deny/Unknown 零追加且 B 仍 running，read 回调有界线程重入 view；cancel 回调接纳同 ID 后外层重新查表，冷开旧 ID 不派发；③有界 cancel 授权 Barrier 中另一线程从 idle A rewind 并 submit B，外层默认 stale 且零额外批；附带精确 wrong branch/unknown turn、idle 与 terminal 纯接纳、workflow fork content 拒绝及 generation/loop 默认退化和显式 branch 拒绝。所有模型/回调等待有 5 秒上界，保持三项测试。
-- `branch_admission.rs`：S3 普通输入接纳的三项真实 API 回归——interactive 在 A rewind 到 B 后，A 新 ID 返回 `stale-branch` 且日志、模型调用不变，B 接纳后 input 持久 branchId，旧 A requestId 点名 A 仍返回原 `Arc<Submission>` 且不追加、不派发；workflow root 仅一次 initial、fork branch 普通正文在调用 initial 前以 `invalid-input` 拒绝；generation 与 loop 的显式 branch 入口返回 `unsupported-capability`。
-- `input_replay_authority.rs`：旧 requestId 重放的当前读取权回归（Tier 3，一项，覆盖四个断言组：放行时非法目标 branch 与不同正文都返回同一原 `Arc<Submission>` 且日志字节、协议调用不变；`Deny`→`forbidden` 403 与 `Unknown`→`authorization-unavailable` 503 都零追加、不返回句柄、零派发；授予时宿主 `read` 回调重入公开 `session.view()`，主线程以 `recv_timeout` 有界等待证明询问宿主时 state 锁已释放；被拒的旧 ID 重放不占名额，随后 `b1` 照常接纳并按自己的分支完成）。旧实现（命中即持锁返回原句柄）下撤权断言必红。
-- `cancel_deferred_messages.rs`：局部取消的迟到工具、推迟完成的回执重排与完成门回调后的复核（7 项）。①② 在 `write`/`end` 的宿主 `execute` 授权窗口里提交父级 `conversation_cancel`：零外部派发、迟到的调用不成成功终态、恰一条回执、被取消 child 只有一版终态且无候选、兄弟照常完成（改动前 `conversation_cancel` 连兄弟的驱动一起 abort，父级 join 永远等不到终态，整项挂死——先红后绿，这也是本文件唯一改变运行语义的修复）。③④ 让一条 send 先被接纳、child/调查的 `end` 因此推迟：内部消息与推迟的 `end` 回执都入史，物理 index 连续、`messageCount` 与消息数一致、每个 `end` 恰一条回执（Rust 的计数只有 `append_messages` 一个所有者，所以这两项是对“按消费后的当前计数重排”的回归锁）。⑤ 在完成门的来源 `read` 回调里把假时钟推过期限：候选按 `deadline` 失败，可投递消息不进入已失败 turn 的历史（改动前先消费再推迟，先红后绿）；⑥ 在同一回调里保存停止：终态是 `cancelled`，候选不成为 turn 结果。时钟经 crate 根 `use_clock` 注入，相关用例持 `CLOCK_LOCK` 串行；语言差异见文件头（Python 的传输层可以吞掉协作取消，Rust 的驱动任务被 abort，同一保证由“声明先入史 + 取消批闭合 + carrier 终态门”共同成立）。
-- `source_window_final.rs`：请求来源的登记前检查与最后派发窗口（7 项，对齐 `python/tests/test_source_window_final.py` 与 `test_dispatch_source_accounting.py` 的共同语义）——answer 第二轮、ask、summary 在最后一次宿主回调之后、pending 登记之前按当前 `read` 复核冻结请求整份 `sources`：deny → failed/forbidden、unknown → blocked/authorization-unavailable，provider 零调用且不留 pending（ask/summary 的请求来源分别是发送方选中的 `skill:` 与摘要沿用来源）；generation 在凭证回调撤权时零 attempt，在登记后的最后 execute 回调撤权时 pending→failed 同号同 startedAt、无 usage；loop direct 在登记后到期时先写 failed/deadline 而不是遗留 pending 或 stop-unknown；未撤权路径两次派发各留同号 succeeded attempt 与 usage。先红后绿：改动前 answer/ask/summary/generation 登记前/loop direct 五项分别以 pending 泄漏、ask 实际外呼、压缩继续、多余 attempt、stop-unknown 失败。
-- `auth_surface.rs`：F12 授权动作面端到端测试（23 项，对齐 `python/tests/test_auth_surface.py` 十项 + Rust steer 补齐 + D4 派发前窗口四用例 + B3 收尾段拆分与复审用例 + F12 复审第四轮 loop 恢复定时器两项）——新 ID 的 submit/steer 三态在真实公开入口上验收（拒绝恰好一次 `submit` 询问、零追加、零宿主 staging 回调：workflow/loop 以 `initial` 调用计数证明），replay 在被拒的 submit 下保持 `read` 并返回原句柄（含 steer 的 replay 补齐）；continuation 门先于一切 staging（放行序列 `["submit","read"]`）；`interrupt_and_send` 的 submit 门先于它携带的 cancel（拒绝零接纳零停止、原 turn 不被打断；放行一次合并批含 `stop` 与 `input:next`，空闲退化双记 submit）；`when_idle` 三态（入口 `read`，等待零写入）；`recover` 三态——generation 手写中断夹具下拒绝仍收尾 result-unknown 且零派发（收尾在任何裁决下执行）、workflow gate 夹具下被拒零写入、输入保持中断、获准恢复同一输入到完成（续行门与重驱动 finish 各一次 `execute`）；action vocabulary 逐入口核对词汇表 `{create,submit,read,execute,cancel,rewind}`；D4 窗口——最后一次宿主回调（execute 授权翻转点）之后对同一冻结 History 复核一次，deny→failed/unknown→blocked、第二轮 provider 零调用、动作序列恰以 `[read,execute,read]` 收尾，压缩轮（大 reasoning 块超小窗口预算触发摘要）撤权插在摘要派发处恰一次拒绝、replacement 零派发，调查轮同样走窗口。F12 复审第四轮补 loop 恢复收尾的定时器边界（透明记录时钟,对并行用例零行为影响,无需串行）：deny 的到期轮收尾批落终态、调查闭合与调度修订但不重装定时器——走过下一时点零派发、零 execute 询问（第四轮修复前收尾经 `apply` 重装,先红后绿）；allow 的首次恢复即在门后经 `ScheduleWait`/`resume_wait` 重装等待调度,下一时点恰派发一次（第五轮修复前需二次恢复才装表,先红后绿）；对照普通轮转的终态批照旧自动调度。挂起恢复用例的入口屏障（child 已进入、observe 已接纳、session 创建与关闭、被闩住的工具等待释放或被 close 打断）用 30 秒死锁看门狗；期限终态、未到期仍挂起、以及复活后的完成结果仍用原来的短时限，不放宽产品断言。
+- `workflow_continuation.rs`：S3 显式 workflow continuation 的六项真实 API 场景——保存点推进且 initial 仅一次、原终态保全与按物理顺序继承来源；
+  - 旧 ID 优先与 read 三态、无效分支/root/名额拒绝、授权重入切分支或抢名额；
+  - 缓存继承与短 UUID scope 隔离；
+  - 固定祖先工具事实可读、A4 兄弟拒绝先于授权、`preparedRef` 原参数及 sources 撤权；
+  - 空 B 冷恢复零派发、已接纳 B 的 scope/时间/两种额度跨恢复保持；
+  - 实际 Journal >1 MiB 整行拒写（原 content 与 checkpoint 各批可提交、continuation 合并后超限）与关闭追加拒绝后不发布事实、head 或登记死句柄，同一拒写 ID 可从较小真实 checkpoint 再续行。
+  - 恢复场景包含模型 pending 后 `maxModelCalls`=1，以及 fetch 成功后 next model pending 的 `maxToolCalls`=1 两种反例。
+  - 只用公开 Session API，无生产注入钩子。
+- `workflow_fact_access.rs`：workflow 事实读取的归属绑定与来源授权回归（A10，三场景，对齐 `python/tests/test_p1b.py` 与 `typescript/test/ts-fact-ownership.test.ts`）——
+  - 别的输入（或自称本输入却挂在别人 turn 上）的已提交 call 记录按 `invalid-workflow-call` 拒绝且 `tool_facts`/`read_tool_value` 调用窗口内零 read 问询（冷重放旧 ID 与调查 History 的合法 read 分别独立观察）、
+  - 本调查产出的调用可读且授权带产出工具 `name`+`prepared` 与其声明 `sources`、
+  - 宿主拒 read 时两个入口都是 `forbidden` 且值不返回。
+  - 语言差异见文件头（单输入 session 用重放形状的追加批次构造"别人的已提交记录"，崩溃用 `drop(server)` 模拟）。
+- `workflow_delegation_decl.rs`：workflow 与 loop 委派的**声明与装配**测试（F7b，九场景）：
+  - 合法声明装配成功且 session 可创建、调查照常完成并注入四个 `conversation_*` 协调工具、
+  - 未注册目标工具名与目录外 provider 在装配期拒绝、
+  - `maxGeneration`/`maxChildren` 非法与 interactive 同码 `invalid-delegation`、
+  - 目标形状复用同一份 `define_delegation` 规则、
+  - `Channel::delegation()` 与 interactive 同形、
+  - loop 声明与 workflow 同形同码（统一访问器与 `as_workflow()` 投影都透出，未声明仍是 `None`）、
+  - 无委派声明的 workflow 行为不变（工具面与基准逐项相等）。
+  - 装配层不断言委派运行语义，那由 [`workflow_delegation.rs`](workflow_delegation.rs) 与 [`loop.rs`](loop.rs) 验收。
+- `workflow_delegation.rs`：workflow 调查**作为委派父级**的端到端测试(F7b 执行接线,七场景):
+  - 调查内 create + observe(wait) 等 child 收尾(child 记录归属调查、第 1 代、候选来自它的 end;`observe` 回执是 completed 原因的有界摘要)、
+  - join 闸门(end 候选不先于 child 收尾提交,按 journal seq 断言次序)、
+  - child 以显式 id 观察父调查(第 0 代、working 的 snapshot)、
+  - workflow 取消级联调查子树(同一批携带 stop/input/child/workflow,条目落 `failed`/`cancelled` 且无候选)、
+  - 恢复收束被打断的调查子树(`result-unknown` 级联 + 检查点重建调查并完成)、
+  - child 的 `send` 材料在调查的下一个安全边界被消费(轮前钩子),
+  - 以及无委派声明时调查的工具面不含 `conversation_*`。
+  - 语言差异见文件头(`Router`/`Lane` 按系统前缀路由并以闩锁建模在途采样;取消走 `Arc<Session>::cancel()`)。
+- `delegation.rs`：委派端到端测试（F7，十二场景：对齐 `python/tests/test_delegation.py`——创建/观察等待、互等死锁拒绝、ask 闭合快照、send 边界消费、冷重开后原 pending send 在下一安全边界仅消费一次、代数上限、容量上限、父级 join 时序、取消级联、恢复续等、同 key 幂等与冲突、声明校验与保留工具名）。
+  - 语言差异见文件头：协议替身按系统前缀路由各对话 lane，多级子树用第二个委派目标区分路由；互等断言按"恰一方失败且细节自洽"书写；孙级"在途"用开工闩锁与门控采样建模；声明校验只覆盖 Rust 类型可表达的形状错误。
+- `child_recovery_edges.rs`：child 恢复边界（五项，镜像 `python/tests/test_child_recovery_edges.py` 的两组位置）——
+  - child 的完成门来源复查不可确认时不是它自己的终态：`end` 回执照常配对、消息保持 `pending`、child 保持 `working`，
+  - 检查点落在创建它的输入上（`blocked/authorization-unavailable`，零内部历史），
+  - 获准 `recover()` 后只重开该位置并重新驱动同一 child conversation/turn，
+  - 消息在下一边界恰好消费一次、child `completed` 且候选只由恢复后的 end 产生；
+  - 明确拒绝仍是 child `failed/conversation-forbidden` 且 entry 落 `discarded`。
+  - 冷开：child 摘要仍在途且有 working 孙级时，续行先按同一重启规则处置子树——
+  - 没有已接纳等待的孙级以 `result-unknown` 收束，有已接纳等待的孙级重建驱动并由曾孙的 `result-unknown` 释放原等待——
+  - child 以 replacement 的 end 候选完成、原 conversation/turn 与候选不被改写、摘要只沿原请求续做一次（第 1 次 `stop-unknown`、第 2 次 succeeded）、已保存候选零重采样、零新增逻辑 answer、父 observe 以 `completed` 唤醒、不留 working 后代。
+  - 先红后绿：四项在改动前的实现上分别红在归属输入未落检查点、child 被 `result-unknown` 收束与摘要从未续做。
+- `send_source_closure.rs`：send 材料来源闭包（九项，对齐 `python/tests/test_send_source_closure.py` 与 `test_send_material_sources.py` 的对应场景）——
+  - ask 回答把目标材料闭包写进 call 记录、send 冻结发送方全部已提交回执/转述/`skill:` 来源并在接纳时按同一份来源检查接收方当前 `read`（无读权 → `conversation-forbidden` + `{constraint:"material-read", conversationId}` 且零收件）、
+  - 有读权时 entry 冻结 `sources` 并在消费后保留、
+  - `read_artifact` 回执按产出来源检查、判定后来刷新/删除定义仍沿 call 记录或日志 `toolSources`（编辑真实日志行构造旧记录）、
+  - 旧 ask 缺自身闭包时从 `historySource`/`historyUntilCommit` 还原目标材料、
+  - 空来源零宿主回调、消费复查与完成门三态（可投递推迟完成、明确拒绝让接收 child `failed/conversation-forbidden` 并把 entry 落 `discarded`、不可确认让接收主 turn `blocked/authorization-unavailable` 且 entry 保持 `pending`）。
+  - 先红后绿：同一份用例在改动前的实现上 9 项全红。
+- `observe_message_wake.rs`：send 接纳唤醒 observe(wait)（七项，镜像 `python/tests/test_observe_message_wake.py`）——父级挂起等 B 时收到 A 的 send，在 B 终结前以 `message` 返回真实 working 摘要，消息在下一轮恰消费一次；
+  - 接纳后、唤醒前撤权 → 复查不可投递，继续等 B `completed`，拒绝消息不进历史；
+  - 冷开恢复的挂起等待先看当前可投递 pending → 直接 `message`（目标已在恢复时收束为 failed）且不重新挂起；
+  - 父级与 child 的挂起等待同时恢复时，父 turn 的 pending 只解除父级等待，child 仍只认自己 turn 并按目标终态完成；
+  - 无消息按目标终态 `completed`；
+  - 拒绝的 send 零收件且不唤醒；
+  - `wait:false` 仍返回 working 快照且不接纳可续等调用。
+  - 先红后绿：改动前四项因缺少唤醒/消息优先而超时失败。
+- `delegation_birth_tools.rs`：委派 child 出生工具上限（D8，八场景，对齐 `python/tests/test_delegation_birth_tools.py`）——channel 上限 ∩ 目标配置 ∩ 输入冻结选择 ∩ 创建时授权，与 turn/开口消息同批写入 `birthTools`；
+  - 冻结选择单独收窄；channel 上限按目标声明顺序排除未声明的名字；
+  - 授权放宽不扩张已在的 child，只作用于之后创建的 child；
+  - 冷重开按记录恢复且当前授权放行不能把当时拒绝的工具加回；
+  - 空交集仍完成并只留系统工具；出生面含某工具不等于之后的 execute 许可（撤销后 `not-executed`/`forbidden`，回调不执行）；
+  - 缺失或重复的 `birthTools` 冷开为 `corrupt-session`。
+  - channel 声明随实现指纹冻结，活体放宽只翻授权，冷重开保持同一份声明。
+- `loop.rs`：loop 端到端测试（F8，二十一场景：逐条对齐 `python/tests/test_loop.py` 十四场景，另加同批持久性、定时接纳授权与执行中 blocked 三条本语言补强，以及 F7b 委派接线四场景）——
+  - 首轮外部接纳立即执行且锚点/`nextAt` 由该次接纳决定、
+  - 两轮从空检查点开始且 `conversation:investigation:r1:k` 与 `r2:k` 互不覆盖、
+  - 本轮在 11:20 收尾时下一时点是 12:00（不在 11:20/11:30 补跑）、
+  - 时钟向后只重装原 `nextAt`（提前到达的唤醒被强行触发时也不接纳轮次、不退回调度位置）、
+  - 向前跨过多个时点只取最近已到点（`rounds` 与 `nextAt` 都只前进一格）、
+  - 取消同批停未来触发并让本轮 cancelled（调查条目与在途调用按 cancelled 闭合、`stoppedAt` 落盘、唤醒被撤、跨过下一时点不产生新输入）、
+  - 只是等待时取消只保存调度结束事实并返回原输入结果、重启在下一时点之前保留原等待、
+  - 离线跨过两个时点只留未来那一个且重复 `recover` 不重复注册唤醒、
+  - 重启续行被打断的轮（不重新接纳同一时点、不重跑 `initial`、`rounds` 仍为 1）、
+  - 单轮失败只等下一时点且调度继续、单轮期限到点为 failed/`deadline` 并继续等下一时点、
+  - 空 session 重开无调度段且首次接纳才建锚点、`loop-` 前缀外部提交 `invalid-request-id` 且第二条外部输入 `input-limit`（同 ID 幂等只返回原记录、固定输入正文不被改写）、
+  - 第二轮 `initial` 失败保存 `loop.blocked = invalid-input`（不产生半初始化轮次、撤掉唤醒、重启后仍受阻且可查询/取消）、
+  - loop 声明校验、**轮终态与它留下的调度 revision 落在同一 JSONL 批次**（按批次边界断言，不是只看最后值）、
+  - **定时时点上 execute 返回 Unknown 时保存 `authorization-unavailable` 受阻且不产生半初始化轮次**（授权恢复后仍不自动重试，查询与取消可用）、
+  - **已接纳轮次执行途中撤权时该轮落 blocked 检查点且同一批带上调度受阻 revision，
+  - 调度保持 blocked 不推进、不装定时器、到期也不派发新轮，显式取消才收尾**。
+  - F7b 委派组——轮调查监督 child（create + child send 材料 + observe(wait) 等收尾 + parent 的 end 候选在 child 收尾后提交，child 记录归属本轮调查且为第 1 代，投递材料在轮调查边界消费、收件箱转 consumed）、
+  - 停止级联收束轮内 child 子树（取消批同批携带 stop/轮终态/child/调查闭合/调度结束，child 落 cancelled）、
+  - 冷恢复收养轮内 child（重开收养 working child，recover 以 `result-unknown` 级联收束后轮从检查点续行完成、下一时点照常装表）、
+  - 未声明委派的轮调查拒绝委派调用（伪造 `conversation_create` 按 `tool-not-allowed` 拒绝、无 child、轮照常完成）。
+  - 时间来源经 crate 根的 `use_clock` 注入（`FakeClock` 可拨动时刻并显式触发/撤销唤醒，对齐 Python 的 `fireDue`/`alive`）；时钟是进程级单点，用例按 `CLOCK_LOCK` 串行安装。
+  - 语言差异见文件头。
+- `loop_stop_race.rs`：loop 接纳与停止竞态回归（四项，四线程 runtime、真实 Session API、有界宿主屏障）：
+  - execute 授权等待时取消/关闭先提交，迟到 Allow/Unknown 零接纳或阻塞；initial 锁外等待时先完成取消再释放回调，返回原首轮 completed、迟到轮零 input/advance/protocol/日志；已提交 active 轮仍由原取消批同时闭合 input 和停止 schedule；另一唤醒先采用同一时点后旧唤醒不重新 initial/替换句柄/增加轮序。
+  - 提前唤醒读时钟时关闭也不重新装 timer。
+  - 锁外 initial 的时序是 F11 有意变更，不再假设取消必定晚于接纳。
+- `p0_regressions.rs`：P0 持久不变量回归，
+  - 十条（卷所有权在显式 close 前保持，drop 后释放；
+  - 持有者 panic 展开时锁也被释放——对应 Python `try/finally` 的非 `ServiceError` 收尾；
+  - close 消费 self 后只有新实例可接管该卷；
+  - 关闭的 Journal 不再扩展日志；
+  - 已提交尾批缺 `\n` 时补终止符并按原结果发布、协议不重跑；
+  - registry 按 `(channel, sessionId)` 隔离；
+  - 放错 channel 目录的记录为 `corrupt-session` 503；
+  - 其他主体热/冷路径都 forbidden 403 且不泄露存在性、原主体仍可重开；
+  - `owner` 随首批记录持久化）。
+  - 语言差异适配见文件头注释：Python 的 `O_EXCL`/`_FailingWrite` 注入在 Rust 分别是 `File::try_lock` 与 `Journal` 私有 `Sink`，故写失败 faulted 场景的注入测试位于 [`src/storage/journal.rs`](../src/storage/journal.rs) 的单元测试。
+- `closed_record_guards.rs`：三处已收尾记录不被迟到成功改写。
+  - generation 在 `read_output` 中等公开 cancel 落盘后再返回输出，`input:r1` 仍只有一条 `cancelled` 且保留 `cancelledAt`、没有 `output`；删掉 `publish_terminal_qualified` 的 settled 早退会写成第二版。
+  - child 的 `end` 授权后，下一次终态时钟停到父级 `conversation_cancel` 把 child 写成 `cancelled`，随后迟到 end 不增加 child 版本、不写 candidate；删掉 `commit_completed` 的非 `working` 早退会留下第二版终态。
+  - workflow 调查在同样的终态时钟上等停止批：条目保持 `failed`/`cancelled` 且无候选。
+  - 停止这一条不是 `commit_candidate` 闭包条件的判别用例——停止批同时收尾输入，闭包前的 `check_live` 已拒绝，删掉 `!active || turn 已变化` 后该用例仍绿。
+  - 判别用例是并发恢复：带期限、等待恢复的 loop 上，慢 `recover` 在 `workflow::settle` 捕获 recovering 上下文和输入之后、单独闭合调查并取走恢复槽位之前停住；另一路 `recover` 取走槽位并启动新调查，候选提交前再停住。
+  - 放行后慢恢复者用陈旧上下文把新调查单独收成 `failed`/`result-unknown`（输入仍 `accepted`，慢调用返回 `false`），迟到候选由闭包守卫拒绝：调查版本为 `active→failed→active→failed`，轮次为 `failed`/`invalid-workflow-call`，没有 `completed` 也没有候选输出。
+  - 删掉 `!active || turn 已变化` 会多一版 `completed` 并把轮次写成完成。
+- `f5_regressions.rs`：F5 修复批回归（P0/P1 + B），十九场景，与 reviewer 探针一一对应的正向断言——
+  - 授权看 prepared 值（parse 改写后宿主按执行值裁决）、
+  - 停止窗口（工具授权期间停止：零执行、单条回执；end 授权窗口迟到：调用保持闭合、下一 wire 可配对；`conversation_create` 授权窗口期间停止：零 child 创建、调用闭合为 `not-executed`/cancelled 且冷重开不再 `corrupt-session`）、
+  - 已收束 turn 下残留 running 调用的扫清、迟到的 end 不覆盖已取消的调查/child、
+  - >64KB 参数引用化为 artifact 全文唯一、>1MiB 派发前 `tool-arguments-too-large`、
+  - `read_artifact` 的产出工具 sources/跨对话归属拒绝/字符边界分片、
+  - save/finish 撤权后 `forbidden`、
+  - attempt 与稳定 key 缓存同批（崩溃后复用原回答）、
+  - 内联放大投影携带可读 `artifactRef`、end 候选作为证据可读回、
+  - error 对象带 message、调查 `maxModelCalls`/`maxToolCalls` 限额。
+  - 其中 `stop_during_tool_authorization_*` 与 `late_end_after_stop_*` 是迟到结果路径的负控（M1=移除派发前 settled 复查、M2=移除 `open_running`/commit 守卫，二者变异下必红，见文件头注释）；
+  - `create_in_the_stop_window_*` 同样只在移除 `run_tool` 授权后的收束复查时必红（M1'），因为委派调用的收束复查在授权之后而非批次入口。
+- `branch_view.rs`：S3 当前分支摘要两项真实 API 测试——①interactive 完成 A 后从其安全点 rewind 到空 B，B 返回 `open`/`active:false` 且 branch 与持久 current 一致，原 A Submission 结果不变、view 零写入；
+  - B 的模型 turn held 时为 `running`/active，cancel 后 terminal/inactive；
+  - ②workflow 完成 A 后 rewind 到空 B，关闭并冷重开后 recover/view 零派发、`open`/inactive，continue B 后 held request 为 accepted/active，完成后 completed/inactive，`initial` 只调用一次且 A 原结果不变；
+  - 同一项还断言 generation 的基础 view 仍恰为 `sessionId/channel/kind/status/createdAt` 五字段。
+  - workflow 创建时已有 committed current 的初始空 view 返回该真实 branch；无 current 则由实现返回 `branch:null`。
+  - 两项使用真实 Session API 与受控 Protocol，查询前后逐字节比较 JSONL。
+- `branch_cancel.rs`：S3 分支绑定取消的三项真实 API 回归——①活 A 的错误 branch 零批 stale、正确 branch 的精确取消复用停止批；
+  - 有界宿主授权屏障中另一线程从 idle A rewind 并接纳 B，外层默认取消 stale 且 B 仍 running，授权回调重入 `view()` 证明锁已释放；
+  - ②A turn 终态后 rewind 到 B，显式 A+turnA 在当前 cancel 权成立时零追加返回原回执，B+turnA、默认 B+turnA、真实 child 与未知 turn 为 `nothing-to-cancel`，Deny/Unknown 不交付旧回执；
+  - ③workflow 空 B 不取祖先 A 终态，B continuation 只取消自身输入且 A 原结果不变，generation/loop 显式 branch 拒绝、默认取消仍可用并保留 loop 调度停止。
+- `branch_interrupt.rs`：S3 分支绑定组合打断的三项真实 API 回归——①open A 的新 input 固定 captured `branchId`，与 stop/旧 turn 终态同一 JSONL 行；
+  - discard 满队列只丢旧排队项，preserve 按 FIFO 先完成旧队首，新 input 从不 discarded 且最终完成；
+  - ②A 旧 `requestId` 在 B 携带坏 branch/content/turn 时，当前 cancel 与 read 允许才返同 Arc，Deny/Unknown 零追加且 B 仍 running，read 回调有界线程重入 view；
+  - cancel 回调接纳同 ID 后外层重新查表，冷开旧 ID 不派发；
+  - ③有界 cancel 授权 Barrier 中另一线程从 idle A rewind 并 submit B，外层默认 stale 且零额外批；
+  - 附带精确 wrong branch/unknown turn、idle 与 terminal 纯接纳、workflow fork content 拒绝及 generation/loop 默认退化和显式 branch 拒绝。
+  - 所有模型/回调等待有 5 秒上界，保持三项测试。
+- `branch_admission.rs`：S3 普通输入接纳的三项真实 API 回归——interactive 在 A rewind 到 B 后，A 新 ID 返回 `stale-branch` 且日志、模型调用不变，B 接纳后 input 持久 `branchId`，旧 A `requestId` 点名 A 仍返回原 `Arc<Submission>` 且不追加、不派发；
+  - workflow root 仅一次 initial、fork branch 普通正文在调用 initial 前以 `invalid-input` 拒绝；
+  - generation 与 loop 的显式 branch 入口返回 `unsupported-capability`。
+- `input_replay_authority.rs`：
+  - 旧 `requestId` 重放的当前读取权回归（Tier 3，一项，覆盖四个断言组：放行时非法目标 branch 与不同正文都返回同一原 `Arc<Submission>` 且日志字节、协议调用不变；
+  - `Deny`→`forbidden` 403 与 `Unknown`→`authorization-unavailable` 503 都零追加、不返回句柄、零派发；
+  - 授予时宿主 `read` 回调重入公开 `session.view()`，主线程以 `recv_timeout` 有界等待证明询问宿主时 state 锁已释放；
+  - 被拒的旧 ID 重放不占名额，随后 `b1` 照常接纳并按自己的分支完成）。
+  - 旧实现（命中即持锁返回原句柄）下撤权断言必红。
+- `cancel_deferred_messages.rs`：局部取消的迟到工具、推迟完成的回执重排与完成门回调后的复核（7 项）。
+  - ①② 在 `write`/`end` 的宿主 `execute` 授权窗口里提交父级 `conversation_cancel`：零外部派发、迟到的调用不成成功终态、恰一条回执、被取消 child 只有一版终态且无候选、兄弟照常完成（改动前 `conversation_cancel` 连兄弟的驱动一起 abort，父级 join 永远等不到终态，整项挂死——先红后绿，这也是本文件唯一改变运行语义的修复）。
+  - ③④ 让一条 send 先被接纳、child/调查的 `end` 因此推迟：内部消息与推迟的 `end` 回执都入史，物理 index 连续、`messageCount` 与消息数一致、每个 `end` 恰一条回执（Rust 的计数只有 `append_messages` 一个所有者，所以这两项是对“按消费后的当前计数重排”的回归锁）。
+  - ⑤ 在完成门的来源 `read` 回调里把假时钟推过期限：候选按 `deadline` 失败，可投递消息不进入已失败 turn 的历史（改动前先消费再推迟，先红后绿）；⑥ 在同一回调里保存停止：终态是 `cancelled`，候选不成为 turn 结果。
+  - 时钟经 crate 根 `use_clock` 注入，相关用例持 `CLOCK_LOCK` 串行；语言差异见文件头（Python 的传输层可以吞掉协作取消，Rust 的驱动任务被 abort，同一保证由“声明先入史 + 取消批闭合 + carrier 终态门”共同成立）。
+- `source_window_final.rs`：请求来源的登记前检查与最后派发窗口（7 项，对齐 `python/tests/test_source_window_final.py` 与 `test_dispatch_source_accounting.py` 的共同语义）——
+  - answer 第二轮、ask、summary 在最后一次宿主回调之后、pending 登记之前按当前 `read` 复核冻结请求整份 `sources`：deny → failed/forbidden、unknown → blocked/authorization-unavailable，provider 零调用且不留 pending（ask/summary 的请求来源分别是发送方选中的 `skill:` 与摘要沿用来源）；
+  - generation 在凭证回调撤权时零 attempt，在登记后的最后 execute 回调撤权时 pending→failed 同号同 `startedAt`、无 usage；
+  - loop direct 在登记后到期时先写 failed/deadline 而不是遗留 pending 或 `stop-unknown`；
+  - 未撤权路径两次派发各留同号 succeeded attempt 与 usage。
+  - 先红后绿：改动前 answer/ask/summary/generation 登记前/loop direct 五项分别以 pending 泄漏、ask 实际外呼、压缩继续、多余 attempt、`stop-unknown` 失败。
+- `auth_surface.rs`：F12 授权动作面端到端测试（23 项，对齐 `python/tests/test_auth_surface.py` 十项 + Rust steer 补齐 + D4 派发前窗口四用例 + B3 收尾段拆分与复审用例 + F12 复审第四轮 loop 恢复定时器两项）——
+  - 新 ID 的 submit/steer 三态在真实公开入口上验收（拒绝恰好一次 `submit` 询问、零追加、零宿主 staging 回调：workflow/loop 以 `initial` 调用计数证明），replay 在被拒的 submit 下保持 `read` 并返回原句柄（含 steer 的 replay 补齐）；
+  - continuation 门先于一切 staging（放行序列 `["submit","read"]`）；
+  - `interrupt_and_send` 的 submit 门先于它携带的 cancel（拒绝零接纳零停止、原 turn 不被打断；放行一次合并批含 `stop` 与 `input:next`，空闲退化双记 submit）；
+  - `when_idle` 三态（入口 `read`，等待零写入）；
+  - `recover` 三态——generation 手写中断夹具下拒绝仍收尾 `result-unknown` 且零派发（收尾在任何裁决下执行）、workflow gate 夹具下被拒零写入、输入保持中断、获准恢复同一输入到完成（续行门与重驱动 finish 各一次 `execute`）；
+  - action vocabulary 逐入口核对词汇表 `{create,submit,read,execute,cancel,rewind}`；
+  - D4 窗口——最后一次宿主回调（execute 授权翻转点）之后对同一冻结 History 复核一次，deny→failed/unknown→blocked、第二轮 provider 零调用、动作序列恰以 `[read,execute,read]` 收尾，压缩轮（大 reasoning 块超小窗口预算触发摘要）撤权插在摘要派发处恰一次拒绝、replacement 零派发，调查轮同样走窗口。
+  - F12 复审第四轮补 loop 恢复收尾的定时器边界（透明记录时钟,对并行用例零行为影响,无需串行）：deny 的到期轮收尾批落终态、调查闭合与调度修订但不重装定时器——走过下一时点零派发、零 execute 询问（第四轮修复前收尾经 `apply` 重装,先红后绿）；
+  - allow 的首次恢复即在门后经 `ScheduleWait`/`resume_wait` 重装等待调度,下一时点恰派发一次（第五轮修复前需二次恢复才装表,先红后绿）；
+  - 对照普通轮转的终态批照旧自动调度。
+  - 挂起恢复用例的入口屏障（child 已进入、observe 已接纳、session 创建与关闭、被闩住的工具等待释放或被 close 打断）用 30 秒死锁看门狗；期限终态、未到期仍挂起、以及复活后的完成结果仍用原来的短时限，不放宽产品断言。
 - `branch_artifact.rs`：S3 材料执行隔离的三项真实模型工具链回归——A4 兄弟引用在 B 返回有界 `artifact-not-found` 且零读取授权、零证据读取；继承引用沿原读取操作及产出工具的 prepared/sources 两项授权，拒绝与授权不明分别保持 forbidden/blocked；同批先产出后读取成功，物理消息下标递增且不覆盖 A4。
-- `artifact_history.rs`：History 原材料闭包的一项真实模型工具链测试，分别经 ask 冻结历史与 observe 已消费回执导入 read_artifact；按 producer 的 preparedRef 原资源与 sources 复核当前 read，静态 Deny/Unknown 拒绝，缺 evidence 的失败 read_artifact 不扩来源。完整导入前缀本来包含原 producer，不新增重复授权层；与 branch_history 六项分工。
-- `rewind_id.rs`：三项真实 SDK 身份回归——从真实提交产生的 safePoints 以 1/120/121/128 字符 operationId 分叉，回执与 `rewind:<原 ID>` 完整持久化、只写四条控制事实且零新接纳/派发；129、空串、非法首字符、斜线、空格、Unicode、内部或末尾换行均为 `invalid-request-id`/400，日志/head/receipt/派发保持不变；已提交 128 ID 同参重试逐次检查当前 rewind/read 的 Allow/Deny/Unknown，冷开后返回原回执且不切走后来 current，换 point/branch/head 保持原授权与冲突顺序。不手写 timeline 或 receipt，新增三个测试函数。
-- `rewind_authority.rs`：S3 rewind 目标授权的三项真实 API 场景——interactive 的 A3 producer 与 A4 sibling 使用不同 prepared 资源和声明 sources，真实 70KB preparedRef 按原值授权，A4 撤权不阻 A3，新操作与旧 receipt 重试在 A3 Deny/Unknown 时零字节追加、零 current 改写、零派发；workflow 仅授权 save checkpoint 已采用调查的原 conversationKey，续行缓存保留原身份，零调查的 workflow-start 也检查 read；read 回调重入 view 后通过有界 Barrier 与另一线程竞争切换/接纳及同 operationId，最终返回 stale 或原 receipt/conflict，不覆盖赢家 current。所有历史均经真实入口生成，不手写 journal；压缩运行时的独立范围见 `compaction_trigger.rs`。
-- `branch_history.rs`：S3 固定分支 History 的六项真实 Session 场景——A1..A4 → rewind A3 → B4 的消息页与模型 payload 排除 A4、冻结 A 和旧 until 前缀可读、物理下标只增且冻结 request 不改写；cursor 跨切换/追加/冷开固定边界、参数与绑定错误及耗尽空页；共享前缀与兄弟工具资源撤权、Unknown 阻塞、prepared artifact 和失败调用复核；授权回调切换 current 不改变已捕获页；child 来源按同 snapshot 的已配对回执展开，observe 只取原计数前缀且未配对声明不导入 later prepared/result，已知兄弟 childId 不授予跨分支读取权。所有异步等待有界；摘要运行和采用投影由 `compaction_trigger.rs` 与 session/history 文件内用例分别验收。
-- `timeline_business.rs`：S3 业务提交接线（五项真实 API 场景）——interactive create/submit/工具批的逐 seq node/head、queued/stop/recovery 无不完整 point、workflow initial/save 与 request/调查/finish 的区分、真实 record-too-large 后 head/检查点不发布、child/inbox 辅助批共用 timeline；冷开 safePoints 与 rewind 四条控制批保持，所有 gate 等待有界。
+- `artifact_history.rs`：History 原材料闭包的一项真实模型工具链测试，分别经 ask 冻结历史与 observe 已消费回执导入 `read_artifact`；按 producer 的 `preparedRef` 原资源与 sources 复核当前 read，静态 Deny/Unknown 拒绝，缺 evidence 的失败 `read_artifact` 不扩来源。
+  - 完整导入前缀本来包含原 producer，不新增重复授权层；与 `branch_history` 六项分工。
+- `rewind_id.rs`：三项真实 SDK 身份回归——从真实提交产生的 `safePoints` 以 1/120/121/128 字符 `operationId` 分叉，回执与 `rewind:<原 ID>` 完整持久化、只写四条控制事实且零新接纳/派发；
+  - 129、空串、非法首字符、斜线、空格、Unicode、内部或末尾换行均为 `invalid-request-id`/400，日志/head/receipt/派发保持不变；
+  - 已提交 128 ID 同参重试逐次检查当前 rewind/read 的 Allow/Deny/Unknown，冷开后返回原回执且不切走后来 current，换 point/branch/head 保持原授权与冲突顺序。
+  - 不手写 timeline 或 receipt，新增三个测试函数。
+- `rewind_authority.rs`：S3 rewind 目标授权的三项真实 API 场景——interactive 的 A3 producer 与 A4 sibling 使用不同 prepared 资源和声明 sources，真实 70KB `preparedRef` 按原值授权，A4 撤权不阻 A3，新操作与旧 receipt 重试在 A3 Deny/Unknown 时零字节追加、零 current 改写、零派发；
+  - workflow 仅授权 save checkpoint 已采用调查的原 `conversationKey`，续行缓存保留原身份，零调查的 `workflow-start` 也检查 read；
+  - read 回调重入 view 后通过有界 Barrier 与另一线程竞争切换/接纳及同 `operationId`，最终返回 stale 或原 receipt/conflict，不覆盖赢家 current。
+  - 所有历史均经真实入口生成，不手写 journal；压缩运行时的独立范围见 `compaction_trigger.rs`。
+- `branch_history.rs`：S3 固定分支 History 的六项真实 Session 场景——A1..A4 → rewind A3 → B4 的消息页与模型 payload 排除 A4、冻结 A 和旧 until 前缀可读、物理下标只增且冻结 request 不改写；
+  - cursor 跨切换/追加/冷开固定边界、参数与绑定错误及耗尽空页；
+  - 共享前缀与兄弟工具资源撤权、Unknown 阻塞、prepared artifact 和失败调用复核；
+  - 授权回调切换 current 不改变已捕获页；
+  - child 来源按同 snapshot 的已配对回执展开，observe 只取原计数前缀且未配对声明不导入 later prepared/result，已知兄弟 `childId` 不授予跨分支读取权。
+  - 所有异步等待有界；摘要运行和采用投影由 `compaction_trigger.rs` 与 session/history 文件内用例分别验收。
+- `timeline_business.rs`：S3 业务提交接线（五项真实 API 场景）——
+  - interactive create/submit/工具批的逐 seq node/head、queued/stop/recovery 无不完整 point、workflow initial/save 与 request/调查/finish 的区分、真实 `record-too-large` 后 head/检查点不发布、child/inbox 辅助批共用 timeline；
+  - 冷开 `safePoints` 与 rewind 四条控制批保持，所有 gate 等待有界。
 - `safe_point_fields.rs`：安全点 item 保留创建该 node 的分支，以及该 node 自己的提交序号。`page.branch` 仍是这次查询选中的分支，`requestId` 不在这次派生里；单分支盖的是各 node 的 seq 而不是页上界，分叉后各点保留创建它的分支，后续页与冷开仍保持每点字段。
-- `safe_point_pages.rs`：S3 safePoints 分页的真实记录级测试（三项，与 `timeline_safe_points.rs` 分工：那份验点资格与公开错误，这里验固定快照与游标合同）——①真 create + 两轮的首页在追加一轮、从中段点 rewind 出 B 并在 B 上再提交一轮、冷重开之后仍返回原快照的剩余点，`branch`/`untilCommit` 保持原绑定，重复读同一页结果相等，且冷开后的 `current` 不向续页注入新分支的点；②真在途 turn（`{"type":"wait"}` 闩住第三步模型请求）下已提交的旧点照列、不给新游标，同一快照的 `rewind` 仍 `rewind-busy` 409，查询与被拒命令的日志字节不变；③opaque 游标绑定 session/channel/kind/branch/head/untilCommit，位置恰好等于点数与超过点数都返回空页 + `null` 游标，逐页重新过 `read` 授权（问询次数递增），伪造 `kind`/`sessionId`/`channel`/`untilCommit`/`nextPosition`/`branchId`/`head` 与显式分支矛盾各有 `invalid-cursor`。所有异步等待有界。
+- `safe_point_pages.rs`：S3 `safePoints` 分页的真实记录级测试（三项，与 `timeline_safe_points.rs` 分工：那份验点资格与公开错误，这里验固定快照与游标合同）——
+  - ①真 create + 两轮的首页在追加一轮、从中段点 rewind 出 B 并在 B 上再提交一轮、冷重开之后仍返回原快照的剩余点，`branch`/`untilCommit` 保持原绑定，重复读同一页结果相等，且冷开后的 `current` 不向续页注入新分支的点；
+  - ②真在途 turn（`{"type":"wait"}` 闩住第三步模型请求）下已提交的旧点照列、不给新游标，同一快照的 `rewind` 仍 `rewind-busy` 409，查询与被拒命令的日志字节不变；
+  - ③opaque 游标绑定 session/channel/kind/branch/head/untilCommit，位置恰好等于点数与超过点数都返回空页 + `null` 游标，逐页重新过 `read` 授权（问询次数递增），伪造 `kind`/`sessionId`/`channel`/`untilCommit`/`nextPosition`/`branchId`/`head` 与显式分支矛盾各有 `invalid-cursor`。
+  - 所有异步等待有界。
 - `timeline_rewind.rs`：rewind 命令端到端测试（F9-2b）；首项用真实 SDK 连续完成 A1/A2/A3，冷重开后从 A2 分叉，验证初始化与共享前缀、恰四条控制事实的原子批、零接纳/零派发及再次冷开后的分支与回执一致；其余场景仍用手工日志构造幂等、忙态和写入中断现场。
-- `timeline_safe_points.rs`：safePoints 只读查询端到端测试（F9-2a，十七项）——创建批的真实 root/start point、固定快照按根在前顺序列点且逐项等于日志里的 point 记录、`untilCommit` 取那次物理提交序号、重复查询结果相等且零写入、四类 kind 各出现一次（interactive 与 workflow 两条路径）、缺省只列当前分支路径（`p3` 属于被分叉掉的 A3 因而不出现）而显式点名冻结分支仍可列、未知分支 `invalid-branch-id`、坏时间线记录 `corrupt-session`（不降级成空页）、有界分页（默认 50、1–200、`cursor` 只前进、位置达到或超过点数都按耗尽给空页与 `null` 游标、坏 limit `invalid-input`）、七种未闭合工作各与"没有它"的同一份日志对照：busy 时 safePoints 精确返回当时已提交的合法点，且不产生新点；同一快照的 rewind 为 `rewind-busy` 409、忙时批次零新点而同一快照的 rewind 为 `rewind-busy` 409（在途工具调用/在途模型 attempt/排队输入/未终结输入/未收尾 child/待消费收件/活动 loop 调度）、child 换成收尾状态后不再挡住分叉、已收尾事实不挡路、`blocked` 检查点不是收尾、关闭已开始仍列出已提交的点且 `untilCommit` 不前进、generation/loop 按 kind 拒 `unsupported-capability` 且零授权问询、`read` 授权逐次发起（Deny→403、Unknown→503，描述带 action/channel/sessionId/principal）、被拒与成功的查询都零写入且不切换 `current`。时间线批次由测试按记录合同手工追加（写这些记录的命令层归 F9-2b），冷重放后经公开入口读取。语言差异见文件头。
-- `s1.rs`：turn 级取消与停稳等待端到端测试（S1，六场景对齐 `python/tests/test_s1.py`，语言差异见文件头：两个入口都是 `Arc<Session>` 上的 async 方法，`when_idle` 的等待形态与 `cancel`/`close` 同族）——①点名 turn 的取消走同一停止批（停止决定点名该 turn 的输入、cancelled 终态与排队丢弃同批、停止后不再派发模型）；②已终结 turn 的重试只读返回原结果、日志零新增且不波及之后的 turn；③未知 turnId 与真实委派 child turn 同为 `nothing-to-cancel` 409 且零写入、不落停止决定（child turn 与主 turn 共享 `requestId`，只按 turn 表解析会误停父输入）；④空闲与已收尾的 session 立即返回且日志零新增；⑤等待跟随在途取消走到驱动任务结算，迟到结果不改写停止决定；⑥blocked 检查点的驱动任务已结算，等待返回而不重数空转。「不返回」的断言用「先跑任务、再休眠、查任务是否结束」而不是超时包裹，因此任何卡死形态都是断言失败而非测试挂死。
-- `s2.rs`：取消的 `scope`/`queue` 端到端测试（S2-a，六场景对齐 `python/tests/test_s2.py`，语言差异见文件头）——①`queue=preserve` 写进停止决定、排队输入不进停止批且不被任何收尾路径丢弃、由停止收尾之后的提升跑完（断言落在写下的批次上，故"先丢弃再重新接纳"分得开）；②保留的队首在停止返回内已启动，而被放弃的那次调用写账为 `stop-unknown`（断言 attempt 状态历史 `pending → stop-unknown`，证明提升排在写账之后）；③两条崩溃形态（`turn` 仍 `running` 走 `close_turn`／只剩队列走 `recover`）都按持久化的选择处置队列，反方向证明纯业务失败仍按缺省丢弃（豁免以 `stopped_turn` 命中为前提）；④`scope=current-turn` 停本轮而调度仍 `waiting` 且下一时点照常接纳，等待中 loop 的 `current-turn` 为 `nothing-to-cancel` 409；⑤显式 `discard` 不写字段且不推进队列；⑥`scope=session` 结束未来触发且停止后不再接纳新轮。替身 `ScriptProtocol`/`Hold` 按步骤给出被闩住的调用，loop 场景用注入的 `FakeClock`（对齐 `loop.rs` 的同名替身）拨动时点。
+- `timeline_safe_points.rs`：`safePoints` 只读查询端到端测试（F9-2a，十七项）——
+  - 创建批的真实 root/start point、固定快照按根在前顺序列点且逐项等于日志里的 point 记录、
+  - `untilCommit` 取那次物理提交序号、重复查询结果相等且零写入、
+  - 四类 kind 各出现一次（interactive 与 workflow 两条路径）、
+  - 缺省只列当前分支路径（`p3` 属于被分叉掉的 A3 因而不出现）而显式点名冻结分支仍可列、
+  - 未知分支 `invalid-branch-id`、坏时间线记录 `corrupt-session`（不降级成空页）、
+  - 有界分页（默认 50、1–200、`cursor` 只前进、位置达到或超过点数都按耗尽给空页与 `null` 游标、坏 limit `invalid-input`）、七种未闭合工作各与"没有它"的同一份日志对照：
+  - busy 时 `safePoints` 精确返回当时已提交的合法点，且不产生新点；
+  - 同一快照的 rewind 为 `rewind-busy` 409、
+  - 忙时批次零新点而同一快照的 rewind 为 `rewind-busy` 409（在途工具调用/在途模型 attempt/排队输入/未终结输入/未收尾 child/待消费收件/活动 loop 调度）、
+  - child 换成收尾状态后不再挡住分叉、已收尾事实不挡路、
+  - `blocked` 检查点不是收尾、关闭已开始仍列出已提交的点且 `untilCommit` 不前进、
+  - generation/loop 按 kind 拒 `unsupported-capability` 且零授权问询、
+  - `read` 授权逐次发起（Deny→403、Unknown→503，描述带 action/channel/sessionId/principal）、被拒与成功的查询都零写入且不切换 `current`。
+  - 时间线批次由测试按记录合同手工追加（写这些记录的命令层归 F9-2b），冷重放后经公开入口读取。
+  - 语言差异见文件头。
+- `s1.rs`：turn 级取消与停稳等待端到端测试（S1，六场景对齐 `python/tests/test_s1.py`，语言差异见文件头：两个入口都是 `Arc<Session>` 上的 async 方法，`when_idle` 的等待形态与 `cancel`/`close` 同族）——①点名 turn 的取消走同一停止批（停止决定点名该 turn 的输入、cancelled 终态与排队丢弃同批、停止后不再派发模型）；
+  - ②已终结 turn 的重试只读返回原结果、日志零新增且不波及之后的 turn；
+  - ③未知 `turnId` 与真实委派 child turn 同为 `nothing-to-cancel` 409 且零写入、不落停止决定（child turn 与主 turn 共享 `requestId`，只按 turn 表解析会误停父输入）；
+  - ④空闲与已收尾的 session 立即返回且日志零新增；
+  - ⑤等待跟随在途取消走到驱动任务结算，迟到结果不改写停止决定；
+  - ⑥blocked 检查点的驱动任务已结算，等待返回而不重数空转。
+  - 「不返回」的断言用「先跑任务、再休眠、查任务是否结束」而不是超时包裹，因此任何卡死形态都是断言失败而非测试挂死。
+- `s2.rs`：取消的 `scope`/`queue` 端到端测试（S2-a，六场景对齐 `python/tests/test_s2.py`，语言差异见文件头）——①`queue=preserve` 写进停止决定、排队输入不进停止批且不被任何收尾路径丢弃、由停止收尾之后的提升跑完（断言落在写下的批次上，故"先丢弃再重新接纳"分得开）；
+  - ②保留的队首在停止返回内已启动，而被放弃的那次调用写账为 `stop-unknown`（断言 attempt 状态历史 `pending → stop-unknown`，证明提升排在写账之后）；
+  - ③两条崩溃形态（`turn` 仍 `running` 走 `close_turn`／只剩队列走 `recover`）都按持久化的选择处置队列，反方向证明纯业务失败仍按缺省丢弃（豁免以 `stopped_turn` 命中为前提）；
+  - ④`scope=current-turn` 停本轮而调度仍 `waiting` 且下一时点照常接纳，等待中 loop 的 `current-turn` 为 `nothing-to-cancel` 409；
+  - ⑤显式 `discard` 不写字段且不推进队列；
+  - ⑥`scope=session` 结束未来触发且停止后不再接纳新轮。
+  - 替身 `ScriptProtocol`/`Hold` 按步骤给出被闩住的调用，loop 场景用注入的 `FakeClock`（对齐 `loop.rs` 的同名替身）拨动时点。
 - `cancel_queue_order.rs`：真实 `Session::cancel_turn` 点名当前 turn 并保留队列，以字典序相反的两条输入验证接纳 FIFO、停止批不丢弃输入、原 `acceptedAt`/`deadlineAt` 不变及逐项完成。
-- `request_id_length.rs`：四项公开 SDK 长度回归——四类 channel 普通 submit 的 122/123/128 成功及 129 `invalid-request-id` 零新事实；128 ID 冷重试按当前 read Allow/Deny/Unknown 返回原结果或稳定拒绝，initial 不重解析、模型不重派发、日志字节不变；真实 busy interactive 的 128 interrupt 把新 input 与 stop 同批保存，129 拒绝零 stop；workflow 以 128 operationId 真实 rewind 后，128 continuation 继承原输入并运行新 scope 的 64 字符稳定 key 调查，129 先拒绝，冷重试保持原结果。直接 Journal 的长多段 ASCII 键 append/snapshot/冷重放与坏形状、批内重复、超大键的整行上限回归在 [`src/storage/journal.rs`](../src/storage/journal.rs) 内，长度修复合计新增或修改六个测试函数。
-- `interrupt_admission.rs`：真实 Journal 1 MiB 上限拒绝合并批时，日志字节不变、无新 input/stop、旧 turn 继续完成；同 requestId 改为有效正文后可接纳，证明未留下死句柄。
+- `request_id_length.rs`：四项公开 SDK 长度回归——四类 channel 普通 submit 的 122/123/128 成功及 129 `invalid-request-id` 零新事实；
+  - 128 ID 冷重试按当前 read Allow/Deny/Unknown 返回原结果或稳定拒绝，initial 不重解析、模型不重派发、日志字节不变；
+  - 真实 busy interactive 的 128 interrupt 把新 input 与 stop 同批保存，129 拒绝零 stop；
+  - workflow 以 128 `operationId` 真实 rewind 后，128 continuation 继承原输入并运行新 scope 的 64 字符稳定 key 调查，129 先拒绝，冷重试保持原结果。
+  - 直接 Journal 的长多段 ASCII 键 append/snapshot/冷重放与坏形状、批内重复、超大键的整行上限回归在 [`src/storage/journal.rs`](../src/storage/journal.rs) 内，长度修复合计新增或修改六个测试函数。
+- `interrupt_admission.rs`：真实 Journal 1 MiB 上限拒绝合并批时，日志字节不变、无新 input/stop、旧 turn 继续完成；同 `requestId` 改为有效正文后可接纳，证明未留下死句柄。
 - `skeleton.rs`：冒烟测试，断言 crate 可编译。
-- `request_attribution.rs`：冻结请求执行归属的写侧测试（A16，三场景表驱动，对齐 `python/tests/test_request_attribution.py` 的写侧部分）——generation 输入 / workflow 直接请求 / loop 轮三类直接采样的 `owner` 只有 `submissionId`（不合成 turn 与 conversation 键）、interactive 主 turn 与 workflow 调查轮点名自己的 `turnId` 与 `conversationKey` 且两条输入互不串入、委派 child 记 `child-interactive` 并带自己的对话键而 `conversation_message` 的 ask 归发送方输入与主 conversation 且角色为 `ask`。每条已提交请求都断言三个归属字段齐备（缺一即写侧欠账）；本测试只覆盖写侧。读侧聚合已由 `Session::usage` 交付，此处不驱动该投影。替身 `RouterProtocol` 按系统前缀分流到各对话 lane，ask 的 `conversationId` 由前一步创建回执现场构造。
-- `provider_baseurl.rs`：A8-Rust baseUrl 取值集契约测试（十二场景，对齐根 [model-catalog](../../openspec/specs/model-catalog/spec.md) 的「baseUrl 的可观察取值集合」）：C0/空格、缺 authority、零宽字符、反斜杠/DEL/C1/NBSP、非法百分号转义、userinfo/query/fragment（含空的）、端口与 scheme、非字符串逐条以 `invalid-provider-url` 400 拒绝且不创建数据目录；IDN 地址保持可接受；合法地址原样保留、组合出声明路径、并原样到达协议层；另有一条语料测试对每个被接受的取值断言协议层组合不失败（含 `http://h ` 这类"解析成功、组合却抛"的正控）。断言经真实装配入口 `AgentServer::create` 观察，语言差异是用 `url` crate 复述协议层实际组合出的地址。
+- `request_attribution.rs`：冻结请求执行归属的写侧测试（A16，三场景表驱动，对齐 `python/tests/test_request_attribution.py` 的写侧部分）——
+  - generation 输入 / workflow 直接请求 / loop 轮三类直接采样的 `owner` 只有 `submissionId`（不合成 turn 与 conversation 键）、
+  - interactive 主 turn 与 workflow 调查轮点名自己的 `turnId` 与 `conversationKey` 且两条输入互不串入、
+  - 委派 child 记 `child-interactive` 并带自己的对话键而 `conversation_message` 的 ask 归发送方输入与主 conversation 且角色为 `ask`。
+  - 每条已提交请求都断言三个归属字段齐备（缺一即写侧欠账）；本测试只覆盖写侧。
+  - 读侧聚合已由 `Session::usage` 交付，此处不驱动该投影。
+  - 替身 `RouterProtocol` 按系统前缀分流到各对话 lane，ask 的 `conversationId` 由前一步创建回执现场构造。
+- `provider_baseurl.rs`：
+  - A8-Rust `baseUrl` 取值集契约测试（十二场景，对齐根 [model-catalog](../../openspec/specs/model-catalog/spec.md) 的「`baseUrl` 的可观察取值集合」）：
+  - C0/空格、缺 authority、零宽字符、反斜杠/DEL/C1/NBSP、非法百分号转义、userinfo/query/fragment（含空的）、端口与 scheme、非字符串逐条以 `invalid-provider-url` 400 拒绝且不创建数据目录；
+  - IDN 地址保持可接受；合法地址原样保留、组合出声明路径、并原样到达协议层；
+  - 另有一条语料测试对每个被接受的取值断言协议层组合不失败（含 `http://h ` 这类"解析成功、组合却抛"的正控）。
+  - 断言经真实装配入口 `AgentServer::create` 观察，语言差异是用 `url` crate 复述协议层实际组合出的地址。
 
-**共同合同**：[根 openspec](../../openspec/) · [conversation-delegation](../../openspec/specs/conversation-delegation/spec.md) · [loop-channel](../../openspec/specs/loop-channel/spec.md)
+## 共同合同：
+
+[根 openspec](../../openspec/) · [conversation-delegation](../../openspec/specs/conversation-delegation/spec.md) · [loop-channel](../../openspec/specs/loop-channel/spec.md)

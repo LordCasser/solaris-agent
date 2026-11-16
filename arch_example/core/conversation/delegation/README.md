@@ -1,6 +1,14 @@
 # 委派与同树通信
 
-interactive 的主 conversation 和 workflow 发起的调查都是第 0 代。二者都可以在已配置 delegation 的前提下，通过系统 ToolCall 创建 child；loop 的调查复用相同机制。child 是同一个 session、同一个外部输入下独立推进的 conversation，拥有自己的历史、工具集和结束条件。一棵树内的模型请求可以并发；父和子采用结果时仍须经过一个 session 的串行提交边界。生成或直接请求没有 conversation 工具循环，也就没有委派入口。[共同合同](../../../../openspec/specs/conversation-delegation/spec.md) · [conversation 的继续条件](../README.md)
+## 边界
+
+- interactive 的主 conversation 和 workflow 发起的调查都是第 0 代。
+- 二者都可以在已配置 delegation 的前提下，通过系统 ToolCall 创建 child；loop 的调查复用相同机制。
+- child 是同一个 session、同一个外部输入下独立推进的 conversation，拥有自己的历史、工具集和结束条件。
+- 一棵树内的模型请求可以并发；父和子采用结果时仍须经过一个 session 的串行提交边界。
+- 生成或直接请求没有 conversation 工具循环，也就没有委派入口。
+
+[共同合同](../../../../openspec/specs/conversation-delegation/spec.md) · [conversation 的继续条件](../README.md)
 
 ## 每个文件处理哪一部分
 
@@ -46,8 +54,17 @@ conversation_message 的 mode 选择 ask 或 send。 [文件设计](message.md)
 
 ## 一个重启例
 
-父调查创建 A/B，用 send 把 A 发现的来源交给 B。若进程在 send 接纳后退出，重开读取原调用与 B 的收件事实。显式恢复后，B 在安全边界处理消息；若来源已经撤权，就按原来源授权规则处理，不能把“过去已接纳”解释为许可仍然有效。若 B 已读且 consumed 已提交，恢复只继续 B 的下一请求。父级的观察等待从原 ToolCall 重新挂起；最终由 workflow 决定是否采用调查产物。
+- 父调查创建 A/B，用 send 把 A 发现的来源交给 B。
+- 若进程在 send 接纳后退出，重开读取原调用与 B 的收件事实。
+- 显式恢复后，B 在安全边界处理消息；若来源已经撤权，就按原来源授权规则处理，不能把“过去已接纳”解释为许可仍然有效。
+- 若 B 已读且 consumed 已提交，恢复只继续 B 的下一请求。
+- 父级的观察等待从原 ToolCall 重新挂起；最终由 workflow 决定是否采用调查产物。
 
-核对实现可从 Python 的 dispatch、consume、observe 与委派用量用例入手。完整的异常分支以共同合同和执行设计为准。[Python 委派实现](../../../../python/src/solaris_agent/core/execution/_delegation.py) · [委派用量用例](../../../../python/tests/test_delegation_usage.py) · [对话通信](../../../../docs/design/runtime/12-agent-communication.md) · [等待合同用例](../../../../scripts/conversation-wait-fixture.md)
+## 核对入口
+
+- 核对实现可从 Python 的 dispatch、consume、observe 与委派用量用例入手。
+- 完整的异常分支以共同合同和执行设计为准。
+
+[Python 委派实现](../../../../python/src/solaris_agent/core/execution/_delegation.py) · [委派用量用例](../../../../python/tests/test_delegation_usage.py) · [对话通信](../../../../docs/design/runtime/12-agent-communication.md) · [等待合同用例](../../../../scripts/conversation-wait-fixture.md)
 
 [上一级模块](../README.md) · [完整文件索引](../../../DIRECTORY.md)

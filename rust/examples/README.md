@@ -93,7 +93,7 @@ SOLARIS_MODEL=chat SOLARIS_DATA_DIR=./data ./target/debug/examples/http_server
   `turnId` 取消)只有 kind 分派与错误透传。
 - 不用 axum/hyper 之类的框架:`std::net::TcpListener` + 每条连接一条标准库线程,
   只实现本文件需要的 HTTP/1.x 片段(一行请求行、若干头、`Content-Length` 正文),
-  且总是答 `Connection: close`。没有 keep-alive、管道、TLS、gzip。
+  且总是答 `Connection: close`。没有 `keep-alive`、管道、TLS、gzip。
 - 查询串不做百分号解码;`cursor` 是偏移量而不是绑定原快照的不透明游标。
 - 没有信号处理:进程收到 `SIGTERM` 直接退出。卷锁由 OS 释放,下一次启动按日志重放。
 

@@ -1,14 +1,38 @@
 # Session：持久接纳与执行生命周期
 
-`session/` 负责单个 session 的写入协调和生命周期：它把调用主体、channel 实例、Journal 和单一活动执行连接起来。它不拥有模型协议、工具实现或 HTTP 连接。首次接纳、业务采用、停止与分支切换都要进入该 session 的串行提交边界；授权和远端调用在提交锁外等待，受控文件 I/O 按本语言的写入所有权收尾，但提交时要重新确认原 epoch、head 和资格。当前可运行的 Python 实现位于 [`core/_state.py`](../../python/src/solaris_agent/core/_state.py)、[`core/session/`](../../python/src/solaris_agent/core/session) 和 [`core/storage/journal.py`](../../python/src/solaris_agent/core/storage/journal.py)；本目录只是职责示例，文件均为空。
+## 职责
+
+- `session/` 负责单个 session 的写入协调和生命周期：它把调用主体、channel 实例、Journal 和单一活动执行连接起来。
+- 它不拥有模型协议、工具实现或 HTTP 连接。
+- 首次接纳、业务采用、停止与分支切换都要进入该 session 的串行提交边界。
+- 授权和远端调用在提交锁外等待。
+- 受控文件 I/O 按本语言的写入所有权收尾，但提交时要重新确认原 epoch、head 和资格。
+- 当前可运行的 Python 实现位于 [`core/_state.py`](../../python/src/solaris_agent/core/_state.py)、[`core/session/`](../../python/src/solaris_agent/core/session) 和 [`core/storage/journal.py`](../../python/src/solaris_agent/core/storage/journal.py)。
+- 本目录只是职责示例，文件均为空。
 
 ## 数据流和状态所有者
 
-入口从 [`handle.py`](handle.py) 取得已绑定主体的句柄。写操作先经当前授权，再由 [`admission.py`](admission.py)、[`configuration.py`](configuration.py)、[`rebind.py`](rebind.py) 或 [`rewind.py`](rewind.py) 准备本次候选；[`commit.py`](commit.py) 在同一串行边界核对 stop/head/epoch，调用记录候选校验并交给 storage 追加完整批次。只有批次确认持久后，`state.py` 才发布新 records、索引并通知观察者。`state.py` 是活动 session 的本地协调者，Journal 是持久事实的所有者；缓存、通知、worker 和 timer 不是恢复事实。
+- 入口从 [`handle.py`](handle.py) 取得已绑定主体的句柄。
+- 写操作先经当前授权，再由 [`admission.py`](admission.py)、[`configuration.py`](configuration.py)、[`rebind.py`](rebind.py) 或 [`rewind.py`](rewind.py) 准备本次候选。
+- [`commit.py`](commit.py) 在同一串行边界核对 stop/head/epoch，调用记录候选校验并交给 storage 追加完整批次。
+- 只有批次确认持久后，`state.py` 才发布新 records、索引并通知观察者。
+- `state.py` 是活动 session 的本地协调者，Journal 是持久事实的所有者。
+- 缓存、通知、worker 和 timer 不是恢复事实。
 
-已接纳 input 固定原始内容、解析结果、requestId、配置/实现 binding、分支和期限。driver 根据已提交 input 调用 channel；执行层把模型 request、attempt、tool call、配对回执和业务结果交回 commit。成功结果或失败终态由原调用者决定是否采用，迟到结果不能绕过 stop。关闭使本地 epoch 失效并停掉唤醒，不等于业务取消；显式 `resume` 才能按原检查点、期限、实现和当前授权恢复。
+- 已接纳 input 固定原始内容、解析结果、requestId、配置/实现 binding、分支和期限。
+- driver 根据已提交 input 调用 channel。
+- 执行层把模型 request、attempt、tool call、配对回执和业务结果交回 commit。
+- 成功结果或失败终态由原调用者决定是否采用，迟到结果不能绕过 stop。
+- 关闭使本地 epoch 失效并停掉唤醒，不等于业务取消。
+- 显式 `resume` 才能按原检查点、期限、实现和当前授权恢复。
 
-读取与观察经 [read 子目录](read/README.md) 确定并授权读取范围，再交给纯投影函数；附件分片还可能涉及受控 I/O；校验从 [records 子目录](../records/README.md) 处理记录约束。查询、重连或观察断开都不得恢复、取消或重做业务。读权限在建立范围和交付时都要检查；执行资格不等于读取资格，过去的授权也不替代当前授权。相关共同合同：[session-service](../../openspec/specs/session-service/spec.md)、[session-configuration](../../openspec/specs/session-configuration/spec.md)、[timeline-branches](../../openspec/specs/timeline-branches/spec.md)。
+- 读取与观察经 [read 子目录](read/README.md) 确定并授权读取范围，再交给纯投影函数。
+- 附件分片还可能涉及受控 I/O。
+- 校验从 [records 子目录](../records/README.md) 处理记录约束。
+- 查询、重连或观察断开都不得恢复、取消或重做业务。
+- 读权限在建立范围和交付时都要检查。
+- 执行资格不等于读取资格，过去的授权也不替代当前授权。
+- 相关共同合同：[session-service](../../openspec/specs/session-service/spec.md)、[session-configuration](../../openspec/specs/session-configuration/spec.md)、[timeline-branches](../../openspec/specs/timeline-branches/spec.md)。
 
 ## 竞争与失败边界
 
@@ -42,11 +66,21 @@
 | [shared_budget.py](shared_budget.py) · [文件设计](shared_budget.md) | 在接纳请求或工具批次的同一提交中，按原输入的监督调用树核对共享额度；将额度约束与易变执行计数分开，避免并发调用超额。 |
 | [watch.py](watch.py) · [文件设计](watch.md) | 建立 input/activity 观察、发送首快照和后续事件，并在每项交付前重新授权；清理订阅但不驱动 session。 |
 
-`read/` 下的文件只读固定快照并投影公开视图；`records/` 下的文件解释及校验已提交候选。当前 Python 用 [`_commands.py`](../../python/src/solaris_agent/core/session/_commands.py)、[`_lifecycle.py`](../../python/src/solaris_agent/core/session/_lifecycle.py)、[`_queries.py`](../../python/src/solaris_agent/core/session/_queries.py)、[`_watch.py`](../../python/src/solaris_agent/core/session/_watch.py) 合并承载这些职责；公开 server/session 装配见 [`_server.py`](../../python/src/solaris_agent/core/_server.py)。对应关系见各子目录 README。本示例小文件不代表已逐文件实现。
+## 与当前实现的对应
+
+- `read/` 下的文件只读固定快照并投影公开视图。
+- `records/` 下的文件解释及校验已提交候选。
+- 当前 Python 用 [`_commands.py`](../../python/src/solaris_agent/core/session/_commands.py)、[`_lifecycle.py`](../../python/src/solaris_agent/core/session/_lifecycle.py)、[`_queries.py`](../../python/src/solaris_agent/core/session/_queries.py)、[`_watch.py`](../../python/src/solaris_agent/core/session/_watch.py) 合并承载这些职责。
+- 公开 server/session 装配见 [`_server.py`](../../python/src/solaris_agent/core/_server.py)。
+- 对应关系见各子目录 README。
+- 本示例小文件不代表已逐文件实现。
 
 [上一级模块](../README.md) · [完整文件索引](../DIRECTORY.md)
 
 ## 当前授权(横切,原 core/permission/)
 
-authorize/execution_access/read_sources/tool_scope 的裁决发生在提交、派发、材料采用与读取交付的边界处;本树不设独立 permission 目录——目录由实际复用和依赖决定。操作边界调用宿主授权回调，共同来源解析和裁决可以复用。
+- authorize/execution_access/read_sources/tool_scope 的裁决发生在提交、派发、材料采用与读取交付的边界处。
+- 本树不设独立 permission 目录——目录由实际复用和依赖决定。
+- 操作边界调用宿主授权回调，共同来源解析和裁决可以复用。
+
 > driver 选择原输入的职责归 core/execution/driver.py(唯一唤醒点);session 管资格与提交。

@@ -6,9 +6,10 @@
 
 ## 阅读导航
 
-系统阅读先看[从 Web 输入到最终输出](input-to-completion.md)：由真实组件和 remote command 开始，沿完整执行与 UI 回流链追踪。插件的实际启动/注册/卸载接线见 [Cordis 应用执行链](../cordis/application-execution-chain.md)。
-
-建议先读 2026-10-16 补充的[请求执行链与控制边界](runtime-mechanisms.md)：把 turn/step/attempt、权限、压缩、子任务、ACP 串成同一条现态调用链，再按下面专题追踪历史问题。特别注意：自动压缩在 pre-step/retry 上被 await，不等于同一个 Agent 在前台继续生成时的后台压缩。
+- 系统阅读先看[从 Web 输入到最终输出](input-to-completion.md)：由真实组件和 remote command 开始，沿完整执行与 UI 回流链追踪。
+- 插件的实际启动/注册/卸载接线见 [Cordis 应用执行链](../cordis/application-execution-chain.md)。
+- 建议先读 2026-10-16 补充的[请求执行链与控制边界](runtime-mechanisms.md)：把 turn/step/attempt、权限、压缩、子任务、ACP 串成同一条现态调用链，再按下面专题追踪历史问题。
+- 特别注意：自动压缩在 pre-step/retry 上被 await，不等于同一个 Agent 在前台继续生成时的后台压缩。
 
 | 专题 | 主要分析对象 |
 |---|---|
@@ -28,35 +29,47 @@
 
 ### 1. “一切插件化”并不意味着“一切可回滚”
 
-DSH曾实现过广义Loader事务更新，随后撤销。现态的parse/schema拦截、特定应用层补偿、模块HMR局部恢复与任意activation副作用的回滚，是不同层次的承诺。看到一个rollback函数不能外推全树事务。详见Cordis专题C6及reload承诺表。
+- DSH曾实现过广义Loader事务更新，随后撤销。
+- 现态的parse/schema拦截、特定应用层补偿、模块HMR局部恢复与任意activation副作用的回滚，是不同层次的承诺。
+- 看到一个rollback函数不能外推全树事务。详见Cordis专题C6及reload承诺表。
 
 ### 2. 清理最终结束，不代表清理过程中依赖一直可用
 
-同级disposer并发启动时，一个provider仍在等待consumer，而另一个资源closer可能已经关闭底层句柄。DSH vendored Cordis与本次对照的当前上游Cordis实现不相同；已知清理审计提案不是已落地的全面修复。详见C14，及上游/内置版本对照。
+- 同级disposer并发启动时，一个provider仍在等待consumer，而另一个资源closer可能已经关闭底层句柄。
+- DSH vendored Cordis与本次对照的当前上游Cordis实现不相同；已知清理审计提案不是已落地的全面修复。详见C14，及上游/内置版本对照。
 
 ### 3. 上下文至少存在三种不同口径
 
-实际接纳请求的输入、用于压缩决策的预算、为UI快速呈现而维护的有界投影，不能当作同一个数字。usage锚过早、没扣输出reserve、忽略图片口径，都可能让“显示未满”与“provider已拒绝”同时成立。详见上下文专题1—3、11。
+- 实际接纳请求的输入、用于压缩决策的预算、为UI快速呈现而维护的有界投影，不能当作同一个数字。
+- usage锚过早、没扣输出reserve、忽略图片口径，都可能让“显示未满”与“provider已拒绝”同时成立。详见上下文专题1—3、11。
 
 ### 4. 压缩是日志与重试协议，不只是生成一段summary
 
-工具结果裁剪、摘要、图片offload可能在不同提交点生效。摘要失败不一定代表没有获得可用空间；取消发生在持久提交前后也有不同后果。需要明确什么已成为历史事实、什么还可以不接纳，以及重试是否有进展证据。详见上下文专题4—10。
+- 工具结果裁剪、摘要、图片offload可能在不同提交点生效。
+- 摘要失败不一定代表没有获得可用空间；取消发生在持久提交前后也有不同后果。
+- 需要明确什么已成为历史事实、什么还可以不接纳，以及重试是否有进展证据。详见上下文专题4—10。
 
 ### 5. 插件描述、运行事实与授权决定具有不同的采样时点
 
-Prompt assembly选择工具与指导，request admission刷新某些事实，真正执行时权限还可能重新检查。不可用“这一轮snapshot已冻结”推断后续所有安全政策已冻结。详见提示词P-03和权限专题。
+- Prompt assembly选择工具与指导，request admission刷新某些事实，真正执行时权限还可能重新检查。
+- 不可用“这一轮snapshot已冻结”推断后续所有安全政策已冻结。详见提示词P-03和权限专题。
 
 ### 6. 同名子Agent接口未必有相同权限与生命周期
 
-in-process、外部CLI、SDK、ACP的配置与终止语义需要分别证明；approval='never'、continuable child、一次work item的完成，也不能仅按名字理解。内部部署策略不是跨provider通用capability证明。详见权限与Subagent专题。
+- in-process、外部CLI、SDK、ACP的配置与终止语义需要分别证明。
+- approval='never'、continuable child、一次work item的完成，也不能仅按名字理解。
+- 内部部署策略不是跨provider通用capability证明。详见权限与Subagent专题。
 
 ### 7. 协议适配应尽量不破坏原始历史
 
-有真实修复先清理空文本，随后补救为只在目标wire编码层处理，保留provider reasoning/signature等历史数据。工具调用则必须闭合为对应结果，即使executor在真正执行前失败；“未执行”与“结果未知”不能随意合并。详见核心运行专题。
+- 有真实修复先清理空文本，随后补救为只在目标wire编码层处理，保留provider reasoning/signature等历史数据。
+- 工具调用则必须闭合为对应结果，即使executor在真正执行前失败；“未执行”与“结果未知”不能随意合并。详见核心运行专题。
 
 ### 8. 修复可被撤销；提交可达不等于保证仍存在
 
-本研究同时检查引入、后续修复、revert和HEAD现态。一个过往fix标题、甚至对应的历史测试，不足以证明现版行为。各专题对明确回撤的事务Loader、effect ownership、后台shutdown registry，以及仍为proposal的清理策略单列说明。
+- 本研究同时检查引入、后续修复、revert和HEAD现态。
+- 一个过往fix标题、甚至对应的历史测试，不足以证明现版行为。
+- 各专题对明确回撤的事务Loader、effect ownership、后台shutdown registry，以及仍为proposal的清理策略单列说明。
 
 ## 二、研究方法与覆盖边界
 
@@ -66,7 +79,8 @@ in-process、外部CLI、SDK、ACP的配置与终止语义需要分别证明；a
 4. 对关键引用确认是否为固定HEAD祖先，同时继续检查后续是否revert或被替代。
 5. 这里的“测试证据”表示已读到真实测试及断言，**本轮没有执行上游测试、重新复现安全缺陷或运行性能实验**。文档引用的实验数据归属于其原始提交/公开报告，不是本轮实测。
 
-这不是对22,273个commit逐个完整diff审阅，也不是全部安全漏洞审计。“所有角度”落实为Agent核心子系统的覆盖地图与高价值问题链，不声称所有实现路径都已穷尽。
+- 这不是对22,273个commit逐个完整diff审阅，也不是全部安全漏洞审计。
+- “所有角度”落实为Agent核心子系统的覆盖地图与高价值问题链，不声称所有实现路径都已穷尽。
 
 ## 三、材料如何复核
 

@@ -1,6 +1,15 @@
 # Records:已提交事实的解释层
 
-持久记录的**语义规则**族:归属解析、绑定、校验、timeline 结构、各 channel 的记录形状。它们冷重放可重建、不持运行态、被 context(投影)与 surface(用户视图)消费——依赖方向永远从本层流向消费方,不反向。
+## 语义规则
+
+持久记录的**语义规则**族:
+
+- 归属解析、绑定、校验、timeline 结构、各 channel 的记录形状。
+- 它们冷重放可重建、不持运行态。
+- 被 context(投影)与 surface(用户视图)消费。
+- 依赖方向永远从本层流向消费方,不反向。
+
+## 目录与文件
 
 | 目录/文件 | 职责 |
 |---|---|
@@ -13,4 +22,9 @@
 | `queue/` | interactive 排队输入(持久业务队列) |
 | `schedule/` | loop 轮锚点(每轮独立 submission 边界) |
 
-物理索引的不可变实现归 `storage/`(JSONL 层);本层只定义"这些字节意味着什么"。终审依据:提交历史与派生投影分开(timeline-branches spec);原骨架将 timeline 置于 context 下、turn/checkpoint/queue/schedule 散落 session 与 channel,均归位于此。
+## 与 storage 的分界
+
+- 物理索引的不可变实现归 `storage/`(JSONL 层)。
+- 本层只定义"这些字节意味着什么"。
+- 终审依据:提交历史与派生投影分开(timeline-branches spec)。
+- 原骨架将 timeline 置于 context 下、turn/checkpoint/queue/schedule 散落 session 与 channel,均归位于此。

@@ -12,9 +12,13 @@
 
 实际用到的叶子：JSON 值深拷贝、UUID 引用生成与小写 UUID 形状判断，以及一个可注入的时间来源。
 
-`time` 是本 crate 唯一的时刻出处：持久时间戳 `now()`、epoch 毫秒与 ISO 文本互转（`epoch_ms`/`iso_at`，毫秒精度由 `chrono` 渲染）、绝对期限（F3：从接纳起算的 `deadline_after`、剩余时长 `remaining` 与到期判断 `expired`；无法解析的持久值按已到期处理——停发优于无限等待），加 F8 需要的延时唤醒 `call_later`。时钟本身是普通数据（`Clock::new(now_fn, arm_fn)` 两个回调），默认装在系统时钟（真实墙钟 + tokio 定时器）上；`use_clock` 与 `Clock` 经 crate 根公开，宿主可换上自己的时间来源，测试据此确定地验证 loop 的固定节拍与期限竞争，而不必等真实时间流过。唤醒句柄（`Timer`）交回调用方后随时可撤销，已撤销的句柄不再触发。时间来源是进程级单点，换装须串行进行。
+- `time` 是本 crate 唯一的时刻出处：
+  - 持久时间戳 `now()`、epoch 毫秒与 ISO 文本互转（`epoch_ms`/`iso_at`，毫秒精度由 `chrono` 渲染）、绝对期限（F3：从接纳起算的 `deadline_after`、剩余时长 `remaining` 与到期判断 `expired`；无法解析的持久值按已到期处理——停发优于无限等待），加 F8 需要的延时唤醒 `call_later`。
+  - 时钟本身是普通数据（`Clock::new(now_fn, arm_fn)` 两个回调），默认装在系统时钟（真实墙钟 + tokio 定时器）上；`use_clock` 与 `Clock` 经 crate 根公开，宿主可换上自己的时间来源，测试据此确定地验证 loop 的固定节拍与期限竞争，而不必等真实时间流过。
+  - 唤醒句柄（`Timer`）交回调用方后随时可撤销，已撤销的句柄不再触发。
+  - 时间来源是进程级单点，换装须串行进行。
 
-未实现：有界等待、UTF-8 边界等 arch_example 列出的其余叶子（无当前使用者）。
+未实现：有界等待、UTF-8 边界等 `arch_example` 列出的其余叶子（无当前使用者）。
 
 ## 文件
 

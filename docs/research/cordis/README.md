@@ -4,15 +4,16 @@
 
 ## 导航
 
-- [应用执行接线](application-execution-chain.md)：从 DSH 的真实启动配置，追到插件激活、工具注册、一次调用的 hook/dispatch，再到重载与释放；独立上游和 DSH vendor 分别核对。
-- [架构概览](architecture-overview.md)：此前按固定源码整理的机制说明；下面两篇进一步追踪提交历史和失败边界。
-
-- [核心生命周期历史](core-lifecycle-history.md)：Context/Service/Fiber、注入身份、scope/isolate、注册effect、清理与事件语义。
-- [Loader、配置与HMR历史](loader-config-hmr-history.md)：配置图、表达式、module identity、热替换时序、Node私有API与失败恢复边界。
-- [历史范围](history-scope.json)：600个可达提交，历史起于2022-05-18；本基线非merge与first-parent均600，不能据压平历史虚构每个PR的完整开发过程。
-- [引用提交索引](referenced-commits.json)：本专题实际引用的上游commit。
-- [DSH中的Cordis问题链](../deepseek-harness/cordis-lifecycle-and-reload.md)：另一代码基线的应用与vendor补丁。
-- [软件工程/接口组织对照](../../comparisons/software-engineering/README.md)：真实接口、模块树和代码片段。
+| 文档 | 一句话定位 |
+|---|---|
+| [应用执行接线](application-execution-chain.md) | 从 DSH 的真实启动配置，追到插件激活、工具注册、一次调用的 hook/dispatch，再到重载与释放；独立上游和 DSH vendor 分别核对。 |
+| [架构概览](architecture-overview.md) | 此前按固定源码整理的机制说明；下面两篇进一步追踪提交历史和失败边界。 |
+| [核心生命周期历史](core-lifecycle-history.md) | Context/Service/Fiber、注入身份、scope/isolate、注册effect、清理与事件语义。 |
+| [Loader、配置与HMR历史](loader-config-hmr-history.md) | 配置图、表达式、module identity、热替换时序、Node私有API与失败恢复边界。 |
+| [历史范围](history-scope.json) | 600个可达提交，历史起于2022-05-18；本基线非merge与first-parent均600，不能据压平历史虚构每个PR的完整开发过程。 |
+| [引用提交索引](referenced-commits.json) | 本专题实际引用的上游commit。 |
+| [DSH中的Cordis问题链](../deepseek-harness/cordis-lifecycle-and-reload.md) | 另一代码基线的应用与vendor补丁。 |
+| [软件工程/接口组织对照](../../comparisons/software-engineering/README.md) | 真实接口、模块树和代码片段。 |
 
 ## 三层证据必须分开
 
@@ -24,7 +25,10 @@
 
 DSH [vendor来源清单](https://github.com/deepseek-ai/deepseek-harness/blob/571902028a75c64c1d767f4ae5fd099485f0ddf0/vendor/README.md)记录了各组件上游基线和本地修改；这不表示当前vendor与任一上游tag完全相同。
 
-典型差异是provider-cleanup屏障：上游 [9cad5e8e03ac718c2033ed0f17a744735daac152](https://github.com/cordiverse/cordis/commit/9cad5e8e03ac718c2033ed0f17a744735daac152)把已登记依赖关系的等待提前到Fiber自身清理之前；固定DSH基线没有同一实现。不能用上游测试为DSH的root shutdown作担保，反过来也不能把DSH的局部补偿当成上游已有功能。
+典型差异是 provider-cleanup 屏障：
+
+- 上游 [9cad5e8e03ac718c2033ed0f17a744735daac152](https://github.com/cordiverse/cordis/commit/9cad5e8e03ac718c2033ed0f17a744735daac152)把已登记依赖关系的等待提前到Fiber自身清理之前；固定DSH基线没有同一实现。
+- 不能用上游测试为DSH的root shutdown作担保，反过来也不能把DSH的局部补偿当成上游已有功能。
 
 ## 读这些案例时需要追问
 
@@ -39,4 +43,6 @@ DSH [vendor来源清单](https://github.com/deepseek-ai/deepseek-harness/blob/57
 
 ## 验证边界
 
-本轮读取真实parent diff、HEAD源码及测试断言，不安装依赖、不执行Cordis代码。若某项是静态发现而非历史已确认修复，正文单列为“待复现”，不把推断写成已运行故障。链接固定commit；每条结论应结合其条件、失败路径和测试覆盖阅读。
+- 本轮读取真实parent diff、HEAD源码及测试断言，不安装依赖、不执行Cordis代码。
+- 若某项是静态发现而非历史已确认修复，正文单列为“待复现”，不把推断写成已运行故障。
+- 链接固定commit；每条结论应结合其条件、失败路径和测试覆盖阅读。
