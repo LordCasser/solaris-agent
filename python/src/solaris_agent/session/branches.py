@@ -476,6 +476,10 @@ def _commit(session, index, current, point, operation_id, branch_id, head) -> di
                                            receipt["commitSeq"])},
              {"id": CURRENT_KEY, "value": timeline.new_current(new_id, node_id)},
              {"id": RECEIPT_PREFIX + operation_id, "value": receipt}]
+    # The four records are one batch. Arm publication before that commit so
+    # the rewind crosses the frontier in the same generation. Failure of the
+    # publication does not roll this commit back. Replay never reaches here.
+    session._journal.request_forced_publication()
     seq = session._journal.append(batch)
     session._notify_watchers(seq, batch)
     session._apply_batch(batch)

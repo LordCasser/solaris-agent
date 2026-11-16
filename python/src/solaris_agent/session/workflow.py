@@ -75,6 +75,7 @@ def stage_closures(session, batch, request_id, code, skip=()) -> None:
     recovery that resumes a suspended wait); their children stay untouched
     here and follow the resume decision instead.
     """
+    session._ensure_child_carriers()
     entries = session._workflow.get("investigations", {})
     closed = {}
     for key, entry in entries.items():
@@ -195,6 +196,7 @@ async def continue_investigation(session, submission, record, position) -> None:
     the workflow from its saved checkpoint as it does for any interrupted
     input.
     """
+    session._ensure_child_carriers()
     carrier = session._investigations.get(position["conversationKey"])
     if carrier is None:
         raise ServiceError("corrupt-session", 503)
@@ -253,6 +255,7 @@ def settle(session):
         if session._recovering is None:
             return False
         session._recovering = None
+        session._ensure_child_carriers()
         for key in keep:
             carrier = session._investigations[
                 session._workflow["investigations"][key]["conversationKey"]]

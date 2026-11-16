@@ -234,6 +234,9 @@ class Session:
         self._workflow = None
         self._investigations = {}
         self._children = {}
+        # Live sessions adopt children as they are created. Restore clears
+        # this for loop/generation so a cold open does not build the index.
+        self._children_ready = True
         self._inbox = {}
         self._waiters = []
         self._loop = None
@@ -266,10 +269,15 @@ class Session:
         session.bound_hash = (None if binding is None
                               else binding_records.checked_binding(binding)["boundHash"])
         session._stop = _adopted_stop(journal.records.get("stop"))
-        for key, record in journal.records.items():
+        # Turns first, then inputs. An interrupted input is recoverable only
+        # once its turn is already adopted. Both walks happen inside the
+        # hydrate restore window, so they see digest-checked physical values
+        # and do not decode closed bodies.
+        restored = list(journal.records.items())
+        for key, record in restored:
             if key.startswith("turn:"):
                 session._adopt_turn(key, record)
-        for key, record in journal.records.items():
+        for key, record in restored:
             if key.startswith("input:"):
                 session._adopt_input(key[len("input:"):], record)
             elif key.startswith("call:"):
@@ -292,8 +300,32 @@ class Session:
             workflow.adopt(session, journal.records.get(checkpoint.WORKFLOW_KEY))
         if session.kind == "loop":
             loop_session.adopt(session, journal.records.get(loop_records.LOOP_KEY))
-        delegation_child.adopt_children(session)
+        # Building the child index snapshots the journal and decodes closed
+        # bodies. Interactive and workflow stay dense and adopt now. Loop and
+        # generation do not: a cold open must not read those bodies, and a
+        # loop rebuilds carriers the first time recover or cancel needs them.
+        # Generation never claims children.
+        if session.kind in ("generation", "loop"):
+            session._children_ready = False
+        elif any(key.startswith(delegation_state.CHILD_PREFIX) for key in journal.records):
+            delegation_child.adopt_children(session)
         return session
+
+    def _ensure_child_carriers(self) -> None:
+        """Adopt replayed loop children once, off the cold-open path.
+
+        Generation has nothing to adopt. Loop waits until recover or cancel
+        actually disposes of a child, so opening does not snapshot closed
+        bodies just to index conversations this open does not read.
+        """
+        if self._children_ready:
+            return
+        if self.kind == "generation":
+            self._children_ready = True
+            return
+        if any(key.startswith(delegation_state.CHILD_PREFIX) for key in self._journal.records):
+            delegation_child.adopt_children(self)
+        self._children_ready = True
 
     def _adopt_conversation(self) -> None:
         """Load the replayed main conversation and its physical history."""
@@ -1597,6 +1629,7 @@ class Session:
         conversation and turn. Each drive returns once its own carrier reaches
         a terminal; the input's settlement stays with `_recovery_resume`.
         """
+        self._ensure_child_carriers()
         key = position["conversationKey"]
         if key == RECORD_KEY:
             await interactive.continue_turn(self, submission, record, position)
@@ -1689,6 +1722,7 @@ class Session:
                 if self._recovering is None:
                     return False
                 self._recovering = None
+                self._ensure_child_carriers()
                 delegation_child.resume_after_restart(self, record["turnId"])
                 self._drive(submission, record)
                 return True
@@ -1833,6 +1867,7 @@ class Session:
                 continue
             task = submission._task
             if task is not None and not task.done():
+                self._ensure_child_carriers()
                 self._reopen_parked(submission, record)
                 resumed = True
                 continue
@@ -1852,6 +1887,7 @@ class Session:
             # 崩溃前挂在该位置上的 child 与这里重开的驱动一样没有活驱动:
             # 同一判定只重驱仍 working、无驱动且无 pending attempt 的 parked
             # child;已终结的不动,留在在途轮上的按重启规则收束而不是重派发。
+            self._ensure_child_carriers()
             delegation_child.resume_parked(self, record["requestId"])
             resumed = True
         return resumed
@@ -1872,6 +1908,7 @@ class Session:
             submission._reopen()
         else:
             self._reopen_input(submission, record)
+        self._ensure_child_carriers()
         delegation_child.resume_parked(self, record["requestId"])
 
     def _reopen_input(self, submission, record) -> dict:
