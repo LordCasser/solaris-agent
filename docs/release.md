@@ -4,8 +4,9 @@
 
 ## 当前状态
 
-- `0.1.0` 是首个正式发布版本，源码基线已冻结；本轮只完成本地构建、分发产物和源码外消费验证。
-- 尚未创建 `v0.1.0` tag，尚未上传任何 registry。
+- `0.1.0` 是首个正式发布版本，源码基线已冻结并提交为 `4a8f68f`。
+- 附注 tag `v0.1.0` 已创建并指向 `4a8f68f`，尚未推送；尚未上传任何 registry。
+- 本页所在的文档提交在 tag 之后，只记录发布状态，不改变被 tag 的内容。
 - 许可证为 **Proprietary / All rights reserved**，见[根 LICENSE](../LICENSE)。三个包只允许私有 registry 或单独书面许可下的交付，不发布到公共 npm、PyPI 或 crates.io。
 - 正式发布时整体版本与 TypeScript、Python、Rust 三个包版本统一递增；共同 schema 仅在结构或语义变化时独立递增。
 
@@ -84,22 +85,26 @@ shasum -a 256 dist/sdk/*   # Linux 可用 sha256sum
 | Rust crate | `0.1.0` |
 | 共同 schema | `session-service`、`session-configuration`、`generation-channel`、`workflow-channel`、`interactive-channel`、`loop-channel`、`tool-conversations`、`timeline-branches`、`model-catalog`、`usage-statistics`、`conversation-delegation`，均为 `0.1.0` |
 | 许可证 | Proprietary / All rights reserved |
-| Tag | `v0.1.0`（拟用，尚未创建） |
-| 发布状态 | 源码基线已冻结；本地产物已核验；registry 上传待执行 |
-| 发布提交 | 本页所在发布整理提交（发布操作时记录实际 commit） |
+| Tag | `v0.1.0`（附注 tag，已创建，指向 `4a8f68f`，尚未推送） |
+| 发布状态 | 源码基线已冻结并提交；干净工作区产物已核验；registry 上传待执行 |
+| 发布提交 | `4a8f68f` `chore(release): freeze 0.1.0 as the first published baseline` |
 
 发布完成后，在本表追加日期、实际 commit、tag、三个产物文件名/大小/SHA-256、目标 registry 和安装复核结果；同时保留上述 schema 映射，不原地改写旧记录。
 
-### 本地预检产物（2026-11-17，工作区未提交）
+### 发布提交的干净构建产物
 
-以下产物用于本轮发布前验证，不是 registry 发布记录。Rust `.crate` 的 `.cargo_vcs_info.json` 会随最终提交变化，正式发布时应从干净发布提交重新构建并记录新哈希。
+从 `4a8f68f` 在干净工作区构建（`cargo package --locked`，不带 `--allow-dirty`）。这是产物记录，不是 registry 发布记录。
 
 | 产物 | 大小（bytes） | SHA-256 |
 | --- | ---: | --- |
 | `solaris-agent-0.1.0.tgz` | 531,796 | `0fbd1b13d30ce5cbf703f7455d27c8cd5ce71d079705df776b1cf4cf3e27dc19` |
-| `solaris_agent-0.1.0-py3-none-any.whl` | 394,831 | `0fffc3748f1e7fbf19863b4d116597f1ab195e7ebec6b34db9ba5e0efcfb6042` |
-| `solaris_agent-0.1.0.tar.gz` | 1,039,170 | `250b31558cbb29d12e82adb367b9453a358a9cc4c834e95b38e76660dab22a37` |
-| `solaris-agent-0.1.0.crate` | 1,561,759 | `20d92543d7bbc633609e7454c6fb8dc9c1bfa39a1b8f4881db86a988a19878c7` |
+| `solaris_agent-0.1.0-py3-none-any.whl` | 394,831 | `2a5c335df798d84c93a4360bd1e380d7766a9f0e04e766a2b8a6ba6d2f79252c` |
+| `solaris_agent-0.1.0.tar.gz` | 1,039,144 | `7b20fe0b17a157762df10d75590f1e8d08969662ff034dee0e07c19ae05a0ba4` |
+| `solaris-agent-0.1.0.crate` | 1,561,747 | `56412f0ac1ed6211da2b934482cfe5cdc9f5dbf54fe888a1d7b172a268054c33` |
+
+- npm tarball 在相同 `dist/` 下重建逐字节相同；wheel 与 sdist 内嵌构建时间戳，因此哈希只标识本次构建。
+- crate 解包后的文件内容只差 `.cargo_vcs_info.json` 里的提交 sha1；该差异会改变归档压缩后的大小（同一工作树在 `4a8f68f` 上为 1,561,747 B，在后续文档提交上重建为 1,561,752 B）。所以 crate 的字节数不是版本常量，发布身份以 tag 与提交为准，不以哈希或大小反推版本。
+- 本轮整理的早期产物来自未提交工作区，哈希已废弃，不再作为证据。
 
 ### 本轮验证证据（2026-11-17）
 
@@ -112,16 +117,16 @@ shasum -a 256 dist/sdk/*   # Linux 可用 sha256sum
 | Python `.venv/bin/python -m pytest -q tests` | 1682 项、1803 subtests 通过 |
 | Python 包消费（默认与 `--mcp`） | wheel 135 条目、394,831 B；两种模式均 generation 完成、冷开重放 0 次 |
 | Rust `cargo test --locked` 与 `--all-features` | 两轮均通过、0 失败；`cargo check --all-features --examples` 通过 |
-| Rust crate 消费 | 300 文件、1,561,759 B；独立 consumer 首次 1 次模型调用、冷开重放 0 次；保留 4 条既有 `dead_code` 与 1 条 example 忽略 warning |
+| Rust crate 消费 | 300 文件全部落在 include 白名单；独立 consumer 首次 1 次模型调用、冷开重放 0 次；保留 4 条既有 `dead_code` 与 1 条 example 忽略 warning。归档字节数随内嵌提交变化，不作为验收常量 |
 | `scripts/check-http-contract.py` | TypeScript、Rust、Python 三实现 15 项可观察结果一致 |
 
 受控协议、本地 HTTP、临时数据卷和源码外分发包通过，不表述为真实 provider、业务 MCP、生产 IAM 或主机断电验收。TS 类型检查复用仓库 `npm ci` 的 `typescript`/`@types/node`；Python `--mcp` 安装需要网络；Rust crate 的本轮 SHA-256 受未提交工作区影响，正式发布需从干净提交重建。
 
 ## 外部发布步骤（本轮未执行）
 
-以下步骤需要额外的 registry 地址、权限和书面许可，本轮没有执行，也不构成已发布：
+以下步骤需要额外的 registry 地址、权限和书面许可。tag 已创建，其余未执行，不构成已发布：
 
-1. 在最终验收提交上创建附注 tag：`git tag -a v0.1.0 -m "Solaris Agent 0.1.0"`，推送 tag。
+1. ~~在最终验收提交上创建附注 tag~~：已完成，`v0.1.0` → `4a8f68f`。**推送仍未执行**：`git push origin v0.1.0`。
 2. 将三个产物上传到私有 registry：
    - npm：按目标 registry 配置 `publishConfig` 后执行 `npm publish`；
    - Python：`twine upload --repository-url <private-index> dist/sdk/*.whl dist/sdk/*.tar.gz`；
