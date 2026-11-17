@@ -14,13 +14,25 @@
 
 Rust SHALL 由私有 `storage/response.rs` 在原整candidate前置校验中，核 `turn:<turnId>` 第一层显式responseRef与原answer的turn/input/主key、原非空opaque CID及stop正文；主CID不使用固定字面值或最新镜像。物理只省output，冷开在canonical之后与原message/attempt同阶段还原，再继续nested/cache。具体归属、无配对消息约束、整批I/O先后和完整坏尾语义链接根[F11 主终态合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#主对话纯文本终态的显式引用)。无ref旧turn与深层业务JSON保持opaque。storage 不决定完成或生产引用。实际主普通回答 SHALL 沿 `core/execution/interactive.rs::after_result` 在原 attempt 采用成功后，把本次 `(result, final reference)` 借用交给 `session/interactive/coord.rs::complete_turn`；`close_turn` 在原同一 SessionState 锁内复核 running、closing、停止与 pending，只有这次 effective completed 终态保存 ref，assistant 在原批保存独立完整 blocks 与同 ref。claim 推迟时不发布旧候选引用；end、failure、generation、host finish 不推断 plain 引用。完成后 `pump` 保持原独立提升批。该生产链已通过父代42项组合与独立 main10／terminal9复核；调查和child纠正的当前生产约束见下条。
 
+#### Scenario: 主终态引用冷开还原
+- **WHEN** interactive 普通回答带显式 turn.responseRef 提交，随后冷开读取
+- **THEN** storage 在正文 I/O 前核验原 turn/input/主 key，冷开还原 output；坏引用整批拒绝，无 ref 旧 turn 保持原形状
+
 ### Requirement: 显式直接缓存引用由storage核固定继承成员
 
 Rust SHALL 在私有 `storage/response.rs` 对 workflow.requests 第一层显式 responseRef 核对 canonical 正文、direct原归属、checkpoint 当前 input及loop轮身份。跨input SHALL 单向复用纯 records/timeline 的 checked_timeline/visible，将精确head祖先seq集合及上界交Journal提供的必需只读snapshot闭包；只接受source input及checkpoint匹配、同stable key完整逻辑条目，不以latest singleton或连续区间推断。具体身份及损坏语义链接根[F11 缓存合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。整candidate在正文I/O前校验，物理只省text，冷开canonical／原消息attempt／嵌套／cache四阶段还原并保changes顺序；无ref旧条目和深层业务JSON opaque，不引入Session/History依赖或新账本。实际direct生产者 SHALL 从本次prepare得到的reference沿原Context.sample交commit_sample，并传 `checkpoint::with_request(..., Some(reference))`，不采信provider同名字段或相等正文。
 
+#### Scenario: 直接缓存按精确祖先复用
+- **WHEN** workflow.requests 引用跨 input 缓存且 source input、checkpoint 或 stable key 不匹配
+- **THEN** 引用被拒绝或回退 canonical，不按 latest 或连续区间推断；合法引用保持原 changes 顺序
+
 ### Requirement: 直接缓存checkpoint绑定当前input
 
 Rust SHALL 由纯 `records/checkpoint::bind_input` 校验并完整克隆可选内部 inputRef；正常首次成功缓存绑定 canonical requestId，已有字段须相同。`session/handle::commit_sample` SHALL 在原 qualified gate→state 闭包内，从最新 checkpoint 绑定后合并稳定 key，继续与原 attempt/result 一批采用。`session/continuation` SHALL 捕获固定 head 实际所选 source.requestId，在原 staging 中只对已有字段核对后重绑定，legacy 缺省不回填。原归属、完整 metadata、loop 空 maps 和拒写语义链接根[F11 缓存设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。不添加 revision、宿主回调、时钟或第二份状态；显式ref编码与真实生产已沿同一合同接通，缓存命中仍复用原text，不重新求progress。
+
+#### Scenario: 首次绑定与 continuation 重绑
+- **WHEN** 首次成功缓存或 continuation 在固定 head 上恢复 checkpoint
+- **THEN** bind_input 只接受与 canonical requestId 相同的已有 inputRef；legacy 缺省不回填，坏值拒绝
 
 ### Requirement: 普通文本纠正在原反馈批消费本次已采用响应
 
@@ -28,25 +40,49 @@ Rust SHALL 由纯 `records/checkpoint::bind_input` 校验并完整克隆可选�
 
 身份、物理去重与冻结payload的可逆展开沿既有storage合同；caller不取provider自报ref，不按相等正文或latest记录推断。父代两链与原委派入口31项组合、独立新目标12项通过，默认HTTP wire／E、大正文350000 UTF-8 bytes单artifact和cold零采样有定向证据。新停止用例覆盖采用前；采用后窗口由原qualification和最终同state锁裁决，未在这对新目标强行加入测试入口。
 
+#### Scenario: 纠正只在采用成功时保存引用
+- **WHEN** 调查或 child 的普通文本纠正拿到 adopted=true 与本地 final reference
+- **THEN** assistant 与 FEEDBACK 同两消息批保存原 text、blocks 与 ref，反馈 user 不携模型内容；未采用保持原纯文本
+
 ### Requirement: 工具声明在原提交路径消费已采用响应
 
 Rust SHALL 由实际执行 caller 把 `Option<(&Value, &str)>`（已采用 result、实际最终 requestRef）传到 `core/tool/batch.rs` 与 `receipt.rs` 的原声明提交路径。主执行与 child 只在原采用成功分支传值，workflow／loop 调查依据原采用 bool 选择；receipt SHALL 克隆正文和有序 blocks，ref 只使用独立参数，不采信 provider JSON 的同名字段。缺省保持原空正文声明；replacement 只传实际派发的最终 ref，不反查最新请求。原声明先提交、parallel 占位、资格与停止边界保持，正文和归属校验仍归 storage。共享可观察语义链接根[F11 响应设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#assistant-消息引用的下一增量)，plain主终态和纠正消息的实际生产见本规格对应条款；直接缓存的当前实现见本规格对应条款。
+
+#### Scenario: 工具声明使用实际最终引用
+- **WHEN** 主执行、child 或调查在采用成功后提交工具声明
+- **THEN** receipt 克隆正文与有序 blocks，ref 只取独立参数；缺省保持空正文，不反查最新请求
 
 ### Requirement: 原assistant引用由storage按保存生命周期可逆编码
 
 Rust SHALL 在私有 `storage/response.rs` 中核对显式 `message:<CID>:<index>` 引用的原 request.historySource key/CID 与 owner turn/input，复用 canonical result 内容校验；消息正文与 blocks、反序同批、字段省略与损坏语义链接根[F11 消息引用合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#assistant-消息引用的下一增量)。storage 不使用最新 conversation 镜像重绑旧 CID，不执行消息业务采用或授权。逻辑 snapshot／versions 仍完整且零正文附件 I/O，原 helper 的单元模块用真实 Journal 证明持久边界；实际消息 producer 另项接线。
 
+#### Scenario: 消息引用按原生命周期还原
+- **WHEN** message:<CID>:<index> 引用原 request.historySource 与 owner turn/input
+- **THEN** storage 只复用 canonical result 并核对原 CID，不按最新 conversation 重绑；逻辑 snapshot 仍完整
+
 ### Requirement: 冻结payload按原消息身份可逆编码
 
 Rust SHALL 在同一私有 `storage/response.rs` 对 `request.messages` 第一层显式 assistant 引用，复用原消息生命周期规则，并按新旧 source key/CID、实际原消息与除正文外全部 metadata 核对；物理只省 content/blocks。冷重放 SHALL 按 canonical request、原消息/attempt、嵌套消息三阶段还原后，按原 changes 顺序发布。具体归属、完整批候选、I/O 顺序与损坏语义链接根[F11 冻结引用合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#冻结-payload-中的-assistant-引用)，不在此增加 purpose 策略或业务采用。纯 `core/context/messages.rs` 保留显式引用 assistant 的完整原 JSON，无引用 assistant 保留旧投影及显式 blocks；实际端点白名单与唯一 estimator 仍归 Chat Completions adapter。真实 Protocol 和本地 HTTP 验证这条冻结/存储/wire 边界，不代替实际消息生产者验收。
+
+#### Scenario: 冻结 payload 分段还原
+- **WHEN** request.messages 第一层显式 assistant 引用与新旧 source key/CID、原消息 metadata 一致
+- **THEN** 冷重放按 canonical request、原消息/attempt、嵌套消息三阶段还原并保持 changes 顺序；不符为损坏
 
 ### Requirement: 摘要writer与reader共享纯材料规则
 
 Rust SHALL 在 `core/context/compaction.rs` 的原范围与滚动选择之后使用 crate 内 `summary_material`，由 `session/request_material.rs` 的冻结 summary body 核对复用。表示与已知损坏语义链接根[F11 单份正文合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#摘要请求中的单份正文)，reader 仍按原完整范围选择 producer 并在锁外进行当前授权，不用较短材料替代原来源。该纯规则不读 Journal／资产／时钟，不改变预算门或共同 schema；受控完整历史 fixture 的通过不能代替后续 producer 和冻结消息引用集成。
 
+#### Scenario: 摘要材料规则单一来源
+- **WHEN** 摘要 writer 与 reader 处理同一闭合范围
+- **THEN** 两者使用同一 summary_material 纯规则，reader 按原完整范围授权，不读 Journal/资产/时钟或替换原来源
+
 ### Requirement: 原响应读取由Session固定快照并在锁外授权
 
 Rust SHALL 在 `session/response.rs` 提供 `Session::response(&str) -> Result<Value>`，由 `core/surface/response.rs` 纯投影原 result，`session/request_material.rs` 恢复原请求的固定材料窗口，`session/fact_read.rs` 复用原 producer 当前 read。原 SessionState 短锁只捕获完整物理 records/order/seq 与 committed owner；宿主回调和附件读取 SHALL 在锁外执行，使用捕获的 timeline 关系及原不可变版本，不能在回调后重绑 latest head 或 conversation 身份。模型 read 使用现有 JSON access 的可选 model 传原完整 key、空 sources、无 tool。返回字段、材料选取与错误语义链接根[受控响应合同](../../../../openspec/specs/session-service/spec.md#requirement-已提交模型响应的受控读取)和[F11 响应设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md)，不另造公共响应类型、执行句柄或授权动作；不访问当前目录、执行 History 准备、时钟、业务或 recover，不写 Journal。
+
+#### Scenario: 响应读取固定原版本
+- **WHEN** 冷开或 live session 读取原 requestRef 的完整响应
+- **THEN** 短锁捕获原 records/order/seq 与 owner，锁外按该版本授权并投影，不重绑 latest head、不派发模型或写 Journal
 
 ### Requirement: 原请求数值预算的固定读取落点
 
@@ -55,7 +91,6 @@ Rust SHALL 在 `session/context.rs` 提供 `Session::context(&str) -> Result<Val
 #### Scenario: 数值查询不依赖可执行实现
 - **WHEN** 冷开原请求后当前模型目录与工具实现已改变，调用方读取原 requestRef 的预算
 - **THEN** 从原物理记录返回同一冻结数值，经当前基础 read 交付，不派发模型/工具、读取材料附件、调用时钟或回填日志
-
 
 ### Requirement: 同阶段调查资格由原 Context 共享门裁决
 
@@ -117,7 +152,7 @@ Rust SHALL 在 `core/tool/parallel.rs` 消费根 [工具批合同](../../../../o
 
 > 来源:旧 native-runtime「单个 journal 的同步提交边界」;改写(新树 `Journal` 是同步类型、无 crate 内公开入口、无 `spawn_blocking` 承接,并补齐逐行重放与批次级校验规则)。
 
-`src/storage/journal.rs` 的 `Journal` SHALL 是每 session 一个追加式 JSONL 文件(`server/agent_server.rs` 按 `data_dir/<channel>/<sessionId>.jsonl` 打开),每批一行 `{version:1, seq, changes}`,不引入数据库、索引文件或跨 session 日志。`append` SHALL 依次:句柄存在性检查(关闭后 `session-closed`/503)→ faulted 检查 → `validate_changes`(非空、每个变更是带合法 id 与 value 的对象、批内 id 唯一,否则 `invalid-change`/400;id 只校验非空、ASCII 字母数字起始、后续允许 ASCII 字母数字与 `-`/`_`/`.`/`:`,不设字符数上限、不解释业务前缀;公开 requestId 长度仍由 session 入口校验,内部命名空间不缩短根 [session-service 持久接纳](../../../../openspec/specs/session-service/spec.md#requirement-持久接纳与原-id-去重) 的身份范围)→ `encode_line`(`serde_json::to_string` 失败 → `invalid-json`/400,单行 >1 MiB → `record-too-large`/413)→ `write_all` + `sync_all`。写入或落盘任一失败 SHALL 置 `faulted` 并以 `storage-failed`/503 拒绝本次及全部后续追加,坏写不占 `seq`、不提交记录;成功后 SHALL 先更新 `records`(变更 id → 最新 value)与 `seq` 再返回该序号。冷重放 SHALL 只读最后一个换行之前的完整区域,逐行以"下一批的完整判据"校验 `version`、`seq` 从 1 连续与变更形状,任何偏离(含 UTF-8 解码失败)SHALL 以 `corrupt-session`/503 拒绝且不修改文件。`Journal` 只校验批次形状,不解释记录语义;记录关系的校验归 `src/records/` 与 `src/core/context/compaction.rs`。
+`src/storage/journal.rs` 的 `Journal` SHALL 是每 session 一个追加式 JSONL 文件(`server/agent_server.rs` 按 `data_dir/<channel>/<sessionId>.jsonl` 打开),每批一行 `{version:1, seq, changes}`,不引入数据库、作为第二权威的索引或跨 session 日志。Journal MAY 另行发布由 canonical JSONL 重建、可整体删除的派生读索引;索引缺失、版本不识、前沿或摘要失配时 SHALL 整体回退到日志重放,不得部分采用或把索引当作提交权威。`append` SHALL 依次:句柄存在性检查(关闭后 `session-closed`/503)→ faulted 检查 → `validate_changes`(非空、每个变更是带合法 id 与 value 的对象、批内 id 唯一,否则 `invalid-change`/400;id 只校验非空、ASCII 字母数字起始、后续允许 ASCII 字母数字与 `-`/`_`/`.`/`:`,不设字符数上限、不解释业务前缀;公开 requestId 长度仍由 session 入口校验,内部命名空间不缩短根 [session-service 持久接纳](../../../../openspec/specs/session-service/spec.md#requirement-持久接纳与原-id-去重) 的身份范围)→ `encode_line`(`serde_json::to_string` 失败 → `invalid-json`/400,单行 >1 MiB → `record-too-large`/413)→ `write_all` + `sync_all`。写入或落盘任一失败 SHALL 置 `faulted` 并以 `storage-failed`/503 拒绝本次及全部后续追加,坏写不占 `seq`、不提交记录;成功后 SHALL 先更新 `records`(变更 id → 最新 value)与 `seq` 再返回该序号。冷重放 SHALL 只读最后一个换行之前的完整区域,逐行以"下一批的完整判据"校验 `version`、`seq` 从 1 连续与变更形状,任何偏离(含 UTF-8 解码失败)SHALL 以 `corrupt-session`/503 拒绝且不修改文件。`Journal` 只校验批次形状,不解释记录语义;记录关系的校验归 `src/records/` 与 `src/core/context/compaction.rs`。
 
 `src/llm.rs` 的 `Protocol::stream` SHALL 每逻辑调用恰好被 `core/model/attempt.rs` 调用一次;crate SHALL NOT 隐藏重发。默认 `ChatCompletions` 使用 `reqwest`,该依赖 SHALL 只经 `src/llm/chat_completions.rs` 触达(全树唯一使用点),其余模块只依赖标准库、`serde_json`、`sha2`、`uuid`、`chrono`、`futures-util`/`async-stream`/`async-trait` 与 `tokio` 的已声明 feature。
 
@@ -130,6 +165,10 @@ Rust SHALL 在 `core/tool/parallel.rs` 消费根 [工具批合同](../../../../o
 #### Scenario: 冷日志中间坏行
 - **WHEN** 完整区域中间存在坏行,而其后还有合法行
 - **THEN** 冷重放以 `corrupt-session`/503 拒绝整份日志,不跳过坏行、不按最终记录表掩盖中间损坏
+
+#### Scenario: 派生读索引失配
+- **WHEN** 派生读索引缺失、版本不识,或其前沿/摘要与 canonical JSONL 不一致
+- **THEN** 打开整体回退为从日志重放,公开读结果与索引存在时逐字节相同;不修改日志、不采用部分索引
 
 #### Scenario: 默认构建不编译可选 MCP 客户端
 - **WHEN** 下游 crate 以默认依赖构建本 crate
@@ -561,6 +600,10 @@ workflow 调查与委派 child SHALL 复用 `core/tool/batch.rs` 的 `run_batch`
 
 真实入口验证位于 `tests/session_rebind.rs`(10 项,逐 Scenario 镜像 `python/tests/test_session_rebind.py`)。
 
+#### Scenario: 显式重绑只影响后续输入
+- **WHEN** 当前部署 hash 与 session 绑定不一致，调用方以正确 expected_head 和 hash 重绑
+- **THEN** 成功追加新 binding 并返回更新视图，既有 input/历史/冻结请求/检查点不变；错 head/hash 或忙时 409
+
 ### Requirement: 阻塞摘要在短提交锁内采用,来源按原版本复查
 
 来源:[共同闭合 step 合同](../../../../openspec/specs/tool-conversations/spec.md)与[S4 设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s4-closure.md)。`core/execution/compaction.rs` SHALL 在 interactive 主轮、workflow/loop 调查及委派 child answer pending 前消费 `ContextHistory` 的同一 records/order/original,摘要沿原模型/owner/期限且不带工具。本地 `P >= B` 与 endpoint `context-overflow` SHALL 共用该准备位置的一次机会;已有 `compactionAttempted` 或无法采用时输入以 `context-budget` 收尾,失败 attempt 保留 `context-overflow`,不得第二次摘要或重发同一 payload。start 三事实与采用/replacement 两事实 SHALL 各在同步短锁内 append/apply,锁不得跨模型等待或宿主授权。失败最多两个真实编号 attempt,无效结构不修复。调查与 loop 的既有 `maxModelCalls` SHALL 把本 conversation 的 answer 与 summary attempt 一起计数。共享 `execution::dispatch` SHALL 在声明窗口下以严格 `P < W-O` 检查冻结请求,W≤O拒派;generation/direct 只消费预算门,不新增压缩。中断摘要 SHALL 在 `Session::recover` 上续做:已提交但未采用的压缩沿用原 `request:<summary>` 与 `compaction:<source>`,已保存候选只复核后采用,否则先把遗留 pending attempt 按原身份记 `stop-unknown`,再以同一下一 attempt 序号(至多两次、原期限、原 execute 权与来源复核)重发;不得新建第二个摘要请求或第二条压缩记录,恢复 SHALL NOT 新增逻辑模型调用。同一输入已有仍开放的压缩时,新轮 SHALL NOT 再开第二次摘要。可配置 headroom/`keepRecent` 不在本要求内。
@@ -605,11 +648,19 @@ Rust SHALL 按根 [workflow 进度合同](../../../../openspec/specs/workflow-ch
 
 声明增量只验证装配传递，不在构造期求值；initial 与显式 save writer 的实现边界见下列两条。初次 0.1.0 正式发布前已允许新增公开 struct 字段的 source-breaking 适配，现有 literals 填 `progress: None`，不递增包/schema 版本。真实声明及零调用装配验证在 `tests/progress_declaration.rs`。
 
+#### Scenario: 装配保留 progress 而不求值
+- **WHEN** workflow/loop 声明同步 progress 并被 clone、转换为 flow 或装配
+- **THEN** 原 Arc 保留、Debug 只显示存在性，声明冻结与装配都不调用 progress 或读取结果
+
 ### Requirement: initial 业务投影锁外求值并沿原批接纳
 
 workflow 首输入和 loop 首轮/定时每轮 SHALL 先在短 SessionState 锁内捕获原 branch/head、唯一外部名额或原 waiting schedule、轮序、固定输入与 admittedSeq 等普通 staging 值，释放锁后执行 initial、接纳时刻/期限回调及完整 checkpoint 的同步 progress，不复制整个 SessionState、不预占 input、不登记中间句柄。progress 和 advance SHALL 共用 `records::checkpoint::callback_view` 独立 Value 副本，仅剔除顶层私有 progress，保留 state/saved/requests/investigations/scope/round/schedule。None 不写键；JSON null/false/0 保留；Result 的 Error 原样传播，仅 progress panic 以原生 catch_unwind 映射 invalid-progress/400；Initial 的 invalid-input 与 panic 契约不变。
 
 最终回到原接纳锁 SHALL 优先取同 requestId 的原 Submission，再锁外按当前 read Allow/Deny/Unknown 交付；新 ID SHALL 复查唯一输入名额、root/current/原 head 或原 schedule 相等且 waiting、未 closing、原 due point 仍有效。通过后 input、checkpoint 私有 progress 与 loop schedule SHALL 一次 append，并在原锁完成 apply/句柄登记/start，取消或关闭不能漏等新轮。拒写零采用，不发布 input/检查点/句柄/驱动。定时 staging 返回错误时，blocked 也只可修改同一原 waiting schedule；重入停止、关闭、恢复或另一唤醒先提交则丢弃旧 staging，不再运行回调、不覆盖新事实。取消在锁外 initial/progress 期间先提交时沿等待回执返回上一轮结果，迟到轮零接纳；已接纳 active 轮仍沿原批取消闭合。
+
+#### Scenario: initial 与 progress 在锁外求值
+- **WHEN** workflow 首输入或 loop 首轮在短锁捕获 staging 后执行 initial 与 progress
+- **THEN** 回调在锁外运行，最终锁内复核名额、head/current 或 schedule，并将 input/checkpoint/schedule 一次 append；拒写零采用
 
 ### Requirement: 显式 save 的锁外投影与单检查点版本采用
 
@@ -618,6 +669,10 @@ workflow 首输入和 loop 首轮/定时每轮 SHALL 先在短 SessionState 锁�
 版本变化 SHALL 以 invalid-workflow-call 拒绝旧投影，不重跑 callback；同内容重写仍是不同版本，不能只比较 Value 内容；没有 workflow 修订的 request/attempt 批不影响 basis，不能比较 session 全局 seq。不新增 counter、ledger 或 Journal API。无 progress 声明 SHALL 继续原单次 gate→state latest 合并路径，不增加时间、授权或版本读取。任何回调或拒写失败不得部分采用 checkpoint/progress、设置 changed 或发布 point。
 
 request 缓存、调查候选与 finish 保留最近投影；cold/read/恢复准备/continuation 不求值，只有新合法 save 更新。真实公开验证在 `tests/progress_save.rs`，同内容 workflow 替换由 `session/handle.rs::checkpoint_progress_tests` 通过真实 Journal 验证。观察流、独立三语 milestone/full/package 仍另门。
+
+#### Scenario: save 的版本基线不被普通批移动
+- **WHEN** 显式 save 声明 progress，期间只有 request/attempt 批提交而无 workflow 修订
+- **THEN** 最终仍以原 workflow 版本为基线；版本变化以 invalid-workflow-call 拒绝，不重跑 callback 或部分采用
 
 ### Requirement: Session find_input 固定原输入版本和当前材料资格
 

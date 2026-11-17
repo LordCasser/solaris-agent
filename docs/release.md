@@ -1,0 +1,138 @@
+# 发布流程与版本记录
+
+本页记录 Solaris Agent 的正式发布边界、版本递增规则、发布前检查和当前发布记录。版本政策的事实来源是[根 README](../README.md#版本与兼容性)与[共同 SDK 规格](../openspec/specs/multilanguage-sdk/spec.md)；本页只描述操作步骤和本次发布状态。
+
+## 当前状态
+
+- `0.1.0` 是首个正式发布版本，源码基线已冻结；本轮只完成本地构建、分发产物和源码外消费验证。
+- 尚未创建 `v0.1.0` tag，尚未上传任何 registry。
+- 许可证为 **Proprietary / All rights reserved**，见[根 LICENSE](../LICENSE)。三个包只允许私有 registry 或单独书面许可下的交付，不发布到公共 npm、PyPI 或 crates.io。
+- 正式发布时整体版本与 TypeScript、Python、Rust 三个包版本统一递增；共同 schema 仅在结构或语义变化时独立递增。
+
+## 版本模型
+
+| 变更类型 | 整体版本 | 三语言包 | 共同 schema |
+| --- | --- | --- | --- |
+| 只改语言内部实现、兼容修复或文档，共同合同不变 | patch | 同步 patch | 不变 |
+| 0.x 新增公开能力 | minor | 同步 minor | 仅在合同变化时递增 minor |
+| 0.x 破坏性变化 | minor | 同步 minor | 受影响 schema 递增 minor |
+| 1.0.0 起的兼容修复 | patch | 同步 patch | 不变 |
+| 1.0.0 起的破坏性变化 | 下一个 major | 同步 major | 按合同独立递增 major |
+
+- `0.1.0` 之后不得原地修改已发布内容。需要修正时发布更高版本，并在 [CHANGELOG](../CHANGELOG.md) 中写明受影响公开 API、schema、执行语义、持久数据和升级动作。
+- 开发分支可以暂时保留未发布改动；正式发布前必须一次性完成版本、锁文件、README 映射和 CHANGELOG 的同步更新。
+- 不以 `channel.version`、`contentVersion`、JSONL 内部 `version` 或 `implementationHash` 代替包版本或 schema 版本。
+
+## 发布前检查清单
+
+在拟发布的干净提交上执行，工作区不得含未提交改动：
+
+```sh
+git status --short
+python/.venv/bin/python scripts/check-release.py
+for directory in . typescript python rust; do
+  (cd "$directory" && openspec validate --all --strict --no-interactive)
+done
+```
+
+三语言回归与源码外消费：
+
+```sh
+cd typescript && PATH=/opt/homebrew/bin:$PATH npm test && npm run check && npm run test:package
+cd ../python && .venv/bin/python -m pytest -q tests
+cd ../python && .venv/bin/python scripts/check-package.py
+cd ../python && .venv/bin/python scripts/check-package.py --mcp
+cd ../rust && cargo test --locked && cargo test --locked --all-features
+cd ../rust && ../python/.venv/bin/python scripts/check-package.py
+```
+
+参考 HTTP 交付层对照（需要先构建三语言示例）：
+
+```sh
+cd typescript && npm run build
+cd ../rust && cargo build --locked --example http_server
+cd .. && PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py
+```
+
+生成并记录最终分发产物：
+
+```sh
+mkdir -p dist/sdk
+npm pack ./typescript --pack-destination dist/sdk
+python/.venv/bin/python -m build python --outdir dist/sdk
+cargo package --manifest-path rust/Cargo.toml --locked
+cp rust/target/package/solaris-agent-*.crate dist/sdk/
+shasum -a 256 dist/sdk/*   # Linux 可用 sha256sum
+```
+
+检查项：
+
+- `scripts/check-release.py` 必须通过；拟用 tag 加 `--tag vX.Y.Z` 时也必须通过。
+- 四份 `openspec` 严格校验必须通过。
+- 三语言全量测试、类型检查/编译检查和源码外包消费必须通过；包消费脚本从实际 tarball、wheel、crate 安装，不得从仓库源码导入。
+- 产物只含声明的运行时内容；TypeScript tarball 不含 `src/test/openspec`，Python wheel 不含 tests/examples，Rust crate 只含 `Cargo.toml` 白名单内容。
+- 文档已同步：根 README 版本映射、语言 README、相关 spec、CHANGELOG 和本页发布记录。
+- 受控协议、本地 HTTP 和临时数据卷通过，不能表述为真实 provider、业务 MCP、IAM 或主机断电验收。
+
+## 当前发布记录
+
+| 项目 | 值 |
+| --- | --- |
+| 整体版本 | `0.1.0` |
+| TypeScript 包 | `0.1.0` |
+| Python 包 | `0.1.0` |
+| Rust crate | `0.1.0` |
+| 共同 schema | `session-service`、`session-configuration`、`generation-channel`、`workflow-channel`、`interactive-channel`、`loop-channel`、`tool-conversations`、`timeline-branches`、`model-catalog`、`usage-statistics`、`conversation-delegation`，均为 `0.1.0` |
+| 许可证 | Proprietary / All rights reserved |
+| Tag | `v0.1.0`（拟用，尚未创建） |
+| 发布状态 | 源码基线已冻结；本地产物已核验；registry 上传待执行 |
+| 发布提交 | 本页所在发布整理提交（发布操作时记录实际 commit） |
+
+发布完成后，在本表追加日期、实际 commit、tag、三个产物文件名/大小/SHA-256、目标 registry 和安装复核结果；同时保留上述 schema 映射，不原地改写旧记录。
+
+### 本地预检产物（2026-11-17，工作区未提交）
+
+以下产物用于本轮发布前验证，不是 registry 发布记录。Rust `.crate` 的 `.cargo_vcs_info.json` 会随最终提交变化，正式发布时应从干净发布提交重新构建并记录新哈希。
+
+| 产物 | 大小（bytes） | SHA-256 |
+| --- | ---: | --- |
+| `solaris-agent-0.1.0.tgz` | 531,796 | `0fbd1b13d30ce5cbf703f7455d27c8cd5ce71d079705df776b1cf4cf3e27dc19` |
+| `solaris_agent-0.1.0-py3-none-any.whl` | 394,831 | `0fffc3748f1e7fbf19863b4d116597f1ab195e7ebec6b34db9ba5e0efcfb6042` |
+| `solaris_agent-0.1.0.tar.gz` | 1,039,170 | `250b31558cbb29d12e82adb367b9453a358a9cc4c834e95b38e76660dab22a37` |
+| `solaris-agent-0.1.0.crate` | 1,561,759 | `20d92543d7bbc633609e7454c6fb8dc9c1bfa39a1b8f4881db86a988a19878c7` |
+
+### 本轮验证证据（2026-11-17）
+
+| 检查 | 结果 |
+| --- | --- |
+| `scripts/check-release.py --tag v0.1.0` | 通过；版本、锁文件、11 个 schema 映射和许可证一致 |
+| `openspec validate --all --strict --no-interactive`（四目录） | 根 12、TypeScript 5、Python 4、Rust 3 项全部通过 |
+| TypeScript `npm test` / `npm run check` | 2663 项通过；`tsc --noEmit` 干净 |
+| TypeScript `npm run test:package` | tarball 243 条目、519.3 KiB；源码外 ESM consumer 首次 1 次模型调用、冷开重放 0 次；严格类型检查从包内 `dist/src/index.d.ts` 解析 |
+| Python `.venv/bin/python -m pytest -q tests` | 1682 项、1803 subtests 通过 |
+| Python 包消费（默认与 `--mcp`） | wheel 135 条目、394,831 B；两种模式均 generation 完成、冷开重放 0 次 |
+| Rust `cargo test --locked` 与 `--all-features` | 两轮均通过、0 失败；`cargo check --all-features --examples` 通过 |
+| Rust crate 消费 | 300 文件、1,561,759 B；独立 consumer 首次 1 次模型调用、冷开重放 0 次；保留 4 条既有 `dead_code` 与 1 条 example 忽略 warning |
+| `scripts/check-http-contract.py` | TypeScript、Rust、Python 三实现 15 项可观察结果一致 |
+
+受控协议、本地 HTTP、临时数据卷和源码外分发包通过，不表述为真实 provider、业务 MCP、生产 IAM 或主机断电验收。TS 类型检查复用仓库 `npm ci` 的 `typescript`/`@types/node`；Python `--mcp` 安装需要网络；Rust crate 的本轮 SHA-256 受未提交工作区影响，正式发布需从干净提交重建。
+
+## 外部发布步骤（本轮未执行）
+
+以下步骤需要额外的 registry 地址、权限和书面许可，本轮没有执行，也不构成已发布：
+
+1. 在最终验收提交上创建附注 tag：`git tag -a v0.1.0 -m "Solaris Agent 0.1.0"`，推送 tag。
+2. 将三个产物上传到私有 registry：
+   - npm：按目标 registry 配置 `publishConfig` 后执行 `npm publish`；
+   - Python：`twine upload --repository-url <private-index> dist/sdk/*.whl dist/sdk/*.tar.gz`；
+   - Rust：在私有 registry 配置下执行 `cargo publish --registry <name>`。
+3. 在干净环境按目标 registry 安装三个包，重复包消费检查；记录实际下载的版本和摘要。
+4. 更新本页发布记录、根 README 映射和 CHANGELOG，确认发布版本不可变。
+
+公共 npm、PyPI、crates.io 与当前 Proprietary 许可证不兼容，不应作为本版本的发布目标。
+
+## 失败与回滚
+
+- 版本号和已上传产物不可原地重用。发布错误通过更高 patch/minor 版本修正，不移动已推送 tag。
+- registry 的 yank/删除只用于阻止继续安装，不改变本地证据和 tag 指向。
+- 若只是本地验证失败，修正后重新生成产物和摘要，不更新发布记录中的“已发布”状态。

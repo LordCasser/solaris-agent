@@ -8,8 +8,8 @@
 
 - 与 `../typescript/`、`../python/` 并列的三语言原生实现之一,消费根 [openspec](../openspec/) 共同合同;对外 HTTP 路由、认证、部署归使用方,SDK 只提供进程内 API([目标结构示例](../arch_example/README.md))。
 - 模块树按 `arch_example` 的职责位置映射,不含该设计材料中的 `proposals`、HTTP 适配和 skill 目录。
-- 旧实现整体存档于 [`../rust_old/`](../rust_old/),只读参考,不再维护。
-- 版本遵循仓库规则:首次正式发布前统一为 `0.1.0`。
+- 旧实现整体存档于 [`../archive/rust_old/`](../archive/rust_old/),只读参考,不再维护。
+- 版本遵循仓库规则:`0.1.0` 是首个正式发布基线;后续正式发布时三语言包统一递增,schema 仅在共同结构或语义变化时独立递增。
 
 ### MCP 工具（feature `mcp`，默认关闭）：
 

@@ -12,18 +12,19 @@
 
 ## 版本与兼容性
 
-当前整体开发版本为 **`0.1.0`**，TypeScript、Python、Rust 包版本均为 `0.1.0`。这里记录仓库开发基线，不表示这些包已经发布到 registry。
+当前整体版本为 **`0.1.0`**，TypeScript、Python、Rust 包版本均为 `0.1.0`。`0.1.0` 是首个正式发布版本；本轮只完成源码基线冻结与本地分发产物验证，registry 上传和 tag 由发布操作单独执行。
 
-首次正式打包发布前的所有修改均归入 `0.1.0` 初始版本，不因内部重构、接口调整或本地打包验证递增整体、包或 schema 版本。首次正式发布后，才按以下规则递增版本；已发布版本及其 schema 定义不再原地修改。
+`0.1.0` 基线之后的修改不再归入该版本。正式发布时三语言包统一递增；共同 schema 仅在结构或语义变化时独立递增。已发布版本及其 schema 定义不得原地修改。
 
 | 整体版本 | TypeScript 包 | Python 包 | Rust crate | 状态 |
 |---|---|---|---|---|
-| `0.1.0` | `0.1.0` | `0.1.0` | `0.1.0` | 初始版本开发中，尚未正式打包发布 |
+| `0.1.0` | `0.1.0` | `0.1.0` | `0.1.0` | 首个正式发布版本；源码基线已冻结，产物待发布 |
 
-- **`0.x.x` 快速开发期**：允许明确声明破坏性更新，不要求后向兼容。变更说明须列出受影响的公开 API、共同 schema、执行语义或持久数据，以及下游需要采取的升级动作；不为旧版本预建兼容层。
+- **`0.x.x` 快速开发期**：允许明确声明破坏性更新，不要求后向兼容。发布时按 SemVer 递增：兼容修复或内部调整递增 patch，新公开能力或破坏性变化递增 minor。变更说明须列出受影响的公开 API、共同 schema、执行语义或持久数据，以及下游需要采取的升级动作；不为旧版本预建兼容层。
 - **从 `1.0.0` 起**：必须评估并维护兼容性，同一大版本内默认保持兼容，常规破坏性更新尽量延期到下一个大版本边界。确实无法延期时，须明确说明原因、影响、升级路径和兼容性验证，不能以小版本更新隐藏破坏性变化。
+- **统一发包**：正式发布时整体版本与三个语言包版本同步递增；未发布的单语言改动不单独改版本，随下一次正式发布一起递增。schema 版本按共同合同变化独立判断。
 
-共同数据契约各自使用独立的 schema 版本，标注在对应根 spec 中。以下是本次首次登记的 schema 基线，不追认历史归档为带 schema 版本的发布；同一整体版本可包含多个不同版本的 schema。
+共同数据契约各自使用独立的 schema 版本，标注在对应根 spec 中。以下是 `0.1.0` 登记的首个正式 schema 基线；历史归档不追认为带 schema 版本的发布。同一整体版本可包含多个不同版本的 schema。
 
 | 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
 |---|---|---|---|
@@ -45,12 +46,12 @@ schema 版本的边界：
 - 它标识共同数据结构及其语义，不统一三种语言的类、函数或内部记录编码。
 - `channel.version` 与响应中的 `contentVersion` 是应用内容配置版本，JSONL 的 `version` 是语言内部记录格式，`implementationHash` 是执行代码依赖标识，均不能代替 schema 版本。
 
-首次正式发布后，整体版本、语言包版本与 schema 版本分别管理：
+自 `0.1.0` 发布基线起，整体版本、语言包版本与 schema 版本分别管理：
 
-- 只修复语言内部实现且合同不变时，schema 不升版；共同结构或语义变化时更新受影响的 schema。
-- `0.x` schema 发生破坏性变化时递增次版本。
+- 只修复语言内部实现且合同不变时，schema 不升版；三个语言包随下一次正式发布统一递增 patch。
+- 共同结构或语义变化时更新受影响的 schema；`0.x` schema 发生破坏性变化时递增次版本。
 - 从整体 `1.0.0` 起，纳入稳定承诺的 schema 使用 `1.0.0` 或更高版本，兼容新增递增次版本，不兼容变化递增主版本，并遵守整体版本的兼容性约束。
-- 发布时追加整体版本、三语言包版本及 schema 的明确映射，保留旧发布记录，历史合同链接到对应发布 tag，不通过版本号相等推断对应关系。完整规则见[共同 SDK 规格](openspec/specs/multilanguage-sdk/spec.md)。
+- 发布时追加整体版本、三语言包版本及 schema 的明确映射，保留旧发布记录，历史合同链接到对应发布 tag，不通过版本号相等推断对应关系。完整规则见[共同 SDK 规格](openspec/specs/multilanguage-sdk/spec.md)，操作步骤见[发布流程](docs/release.md)。
 
 兼容性承诺不绕过当前授权、冻结请求或实现依赖检查；现阶段代码升级仍遵循[既有工作处理与恢复规则](docs/design/runtime/04-storage.md#45-恢复过程)。
 
@@ -74,7 +75,7 @@ workflow 与 interactive 共用父子 conversation 委派；loop 的委派支持
 
 [有限配置与 skills 共同合同](openspec/specs/session-configuration/spec.md)描述公开选择与冻结规则。该目标合同中的 HTTP `/configuration`、skills 选择和原输入树共享预算不能据此视为重写原生包已提供；当前声明与额度以语言公开 API 为准。
 
-初始版本的公共入口：
+当前公开入口：
 
 - TypeScript 通过 `createAgentServer` 创建服务，`AgentServer`、`Session`、`Submission` 为类型入口。
 - Python 运行态属性使用私有约定。
@@ -156,7 +157,13 @@ S7 已完成三语言同一 advance 的原生异步调查组合：
 - 事务化 interruptAndSend 已在 S2 实现，S3 为其补充分支绑定。
 - [服务 API](docs/design/service/02-api.md)记录应用适配层的共同目标。
 
-本地验证使用 npm tarball、Python wheel/sdist 与 Rust crate。[SDK 验证与打包流程](docs/development.md#sdk-包消费与发布检查)说明独立安装、版本/schema 检查和 CI 产物。实际 registry 地址、访问权限及许可证由项目发布配置确定，本地打包不构成正式发布。
+本地验证使用 npm tarball、Python wheel/sdist 与 Rust crate。[SDK 验证与打包流程](docs/development.md#sdk-包消费与发布检查)说明独立安装、版本/schema 检查和 CI 产物。许可证固定为 Proprietary / All rights reserved；registry 地址、访问权限和 tag 由[发布流程](docs/release.md)单独执行，本地打包不构成 registry 发布。
+
+## 许可证与分发
+
+本项目及其三个语言包采用 **Proprietary / All rights reserved**，完整条款见 [LICENSE](LICENSE)。未经版权持有人书面许可，不得使用、复制、修改、发布或分发；授权交付须附带单独的书面许可协议。
+
+因此三个包只适用于私有 registry 或授权交付，不发布到公共 npm、PyPI 或 crates.io。第三方依赖仍遵循各自许可证。
 
 ## 文档与当前实现
 
@@ -176,7 +183,7 @@ S7 已完成三语言同一 advance 的原生异步调查组合：
 
 > 2026-11-02 起三语言按 [rewrite-native-sdks](openspec/changes/archive/2026-11-10-rewrite-native-sdks/proposal.md) 从核心逐特性重写;F1–F12 已全部交付验收,change 于 2026-11-10 归档(遗留对齐项保留在其 tasks.md)。旧实现存档于 `archive/typescript_old/`、`archive/rust_old/`、`archive/python_old/`(只读参考)。各语言 docs/openspec 随重写进度重建;当前语言层文档以各 README 为准。
 
-当前重写按逐项合同推进，状态与证据见[实现矩阵](docs/implementation-matrix.md)。
+当前重写按逐项合同推进，状态与证据见[实现矩阵](docs/implementation-matrix.md)。发布基线、版本递增和产物核验步骤见[发布流程](docs/release.md)，版本变更摘要见 [CHANGELOG](CHANGELOG.md)。
 
 - 重写前的 TypeScript 基线 `9253eaf` 曾通过持久生成、workflow、interactive、loop 与 W-05 压缩共 179 项测试；这是旧实现的验收记录。
 - BigModel 真实 BYOK 联调也只留有 TypeScript 历史证据，不能代替当前三语言的实际 provider 联调。

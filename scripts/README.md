@@ -24,9 +24,19 @@ cd .. && PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py pyt
 
 最近一次在 `HEAD` 上跑通的结果：`3 implementations: 15 observable results match`。
 
-## 发布前版本核对
+## 发布前版本核对与包消费
 
-[check-release.py](check-release.py) 核对根 README 的整体版本、三语言包版本、共同 schema 映射，以及 npm/uv/cargo 锁里的包版本。不驱动会话夹具。可选 `--tag vX.Y.Z`，要求标签与整体版本一致。
+[check-release.py](check-release.py) 核对根 README 的整体版本、三语言包版本、共同 schema 映射，npm/uv/cargo 锁里的包版本，以及根和三个包内的 LICENSE/发布元数据。不驱动会话夹具。可选 `--tag vX.Y.Z`，要求标签与整体版本一致；脚本不创建 tag，也不发布。
+
+包消费检查必须从实际分发产物在源码目录之外安装，再通过公开入口装配：
+
+| 语言 | 入口 | 覆盖 |
+| --- | --- | --- |
+| TypeScript | `npm --prefix typescript run test:package` | npm tarball、运行时树白名单、严格类型消费、generation 重开 |
+| Python | `python/.venv/bin/python python/scripts/check-package.py [--mcp]` | wheel、默认无 MCP、显式 `[mcp]`、generation 重开 |
+| Rust | `python/.venv/bin/python rust/scripts/check-package.py` | `.crate` 解包、path 依赖消费、generation 重开 |
+
+这些检查已接入 CI；受控协议和临时数据卷通过不代表真实 provider/MCP 或 registry 发布完成。
 
 ## 已退役（重写前实现）
 

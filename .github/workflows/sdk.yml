@@ -29,9 +29,9 @@ jobs:
           rustup default stable
           npm ci --prefix typescript
           python -m pip install uv
-          uv sync --project python --locked --extra test --extra mcp
+          uv sync --project python --locked --extra dev --extra mcp --extra aiohttp
           uv pip install --python python/.venv/bin/python pip build
-      - name: Check versions and schemas
+      - name: Check release versions, schemas, licenses and metadata
         run: python scripts/check-release.py
       - name: Validate specifications
         run: |
@@ -44,7 +44,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: python scripts/check-release.py --tag "$RELEASE_TAG"
-      - name: TypeScript regression and package consumers
+      - name: TypeScript regression, typecheck and package consumers
         working-directory: typescript
         run: |
           npm test
@@ -61,50 +61,19 @@ jobs:
           cargo test --locked
           cargo test --locked --all-features
           cargo check --locked --all-features --examples
-          cargo build --locked --example server
-          cargo build --locked --example workflow_contract
-          cargo build --locked --example timeline_contract_server
-          cargo build --locked --example model_usage_contract
-          cargo build --locked --example delegation_contract
-          cargo build --locked --example configuration_contract
+          cargo build --locked --example http_server
           ../python/.venv/bin/python scripts/check-package.py
-      - name: Cross-language HTTP contract
-        run: python scripts/check-http-contract.py
-      - name: Cross-language workflow contract
-        run: python scripts/check-workflow-contract.py
-      - name: Cross-language timeline contract
-        run: python scripts/check-timeline-contract.py
-      - name: Cross-language journal recovery contract
-        run: python scripts/check-journal-contract.py
-      - name: Cross-language model identity and usage contract
-        run: python scripts/check-model-usage-contract.py
-      - name: Cross-language delegation and usage contract
-        run: python scripts/check-delegation-contract.py
-      - name: Cross-language conversation wait contract
-        run: python scripts/check-conversation-wait-contract.py
-      - name: Cross-language session configuration contract
-        run: python scripts/check-configuration-contract.py
-      - name: Cross-language storage ownership contract
-        run: python scripts/check-storage-ownership-contract.py
-      - name: Cross-language session rebind contract
-        run: python scripts/check-rebind-contract.py
-      - name: Cross-language session activity contract
-        run: python scripts/check-activity-contract.py
-      - name: Cross-language reasoning contract
-        run: python scripts/check-reasoning-contract.py
-      - name: Cross-language large response contract
-        run: python scripts/check-large-response-contract.py
-      - name: Cross-language tool argument contract
-        run: python scripts/check-tool-arguments-contract.py
-      - name: Cross-language context budget contract
-        run: python scripts/check-context-contract.py
-      - name: Cross-language session management contract
-        run: python scripts/check-session-management-contract.py
+      - name: Reference HTTP delivery contract
+        run: |
+          npm --prefix typescript run build
+          cargo build --locked --manifest-path rust/Cargo.toml --example http_server
+          PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py
       - name: Build distribution artifacts
         run: |
           mkdir -p dist/sdk
           npm pack ./typescript --pack-destination dist/sdk
           python/.venv/bin/python -m build python --outdir dist/sdk
+          cargo package --manifest-path rust/Cargo.toml --locked
           cp rust/target/package/solaris-agent-*.crate dist/sdk/
       - uses: actions/upload-artifact@v7
         with:

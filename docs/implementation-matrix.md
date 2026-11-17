@@ -1,12 +1,14 @@
 # 跨语言实施与验收
 
 > **证据时效**：本页历史条目里引用的 `scripts/check-*-contract.py` 多数在 2026-11-10 重写后已不可运行（其夹具程序已归档）——那些数字是**当时的**运行记录。当前可运行的只有 [参考交付层检查](../scripts/check-http-contract.py)，且它是参考契约夹具、不是 SDK 验收门。分类见 [scripts/README.md](../scripts/README.md)。当前三语同形证据以各语言原生全量套件、参考层检查与独立审查为准。
+>
+> 历史条目中“已接入 CI”指当时的工作流；当前 CI 已在 2026-11-17 发布整理中按可执行入口重写，不再运行上述已退役检查。历史条目中的“首次正式发布前”指当时阶段；`0.1.0` 现为首个正式发布基线，发布状态与版本映射以[发布流程](release.md)为准。
 
-## 冷开投影修复与 T6 派生索引（2026-11-13→16，三语言已验收，未提交）
+## 冷开投影修复与 T6 派生索引（2026-11-13→16，三语言已验收，已提交）
 
 [11-13 事故](../reviews/loop-inputs-projection-wedge-2026-11-13.md)（macro-observatory loop 输入投影 O(N²·S) 楔死）后分两层收口。**热路径（T1–T5，已先行提交）**：三语言 journal 读索引、TS loop 出生序号、listInputs 记忆化、sharedSnapshot、safePoints 归属表——真实 23MB journal 冷开+整页 151,587.7→133.7ms、热读 ~2ms（证据见[交接](../handoff/loop-inputs-projection-fix-2026-11-13.md)）。**冷开层（T6，本轮三语言落地）**：[片 0 测量协议](../reviews/t6-cold-open-probe-results-2026-11-16.md)以预写门判定触发（合并 E1 p95=272.3ms>250ms，2B 冷开 95.4% 在 dense 重放；N1 与字符串门未中，流式重放与正文校验时机根句子不由本轮建立）；随后按[双路指南合成](../reviews/t6-dual-review-synthesis-2026-11-14.md)实施为各语言语言内 change `journal-publication`（TS 片 3/4/5 + Python/Rust 镜像 + 驻留收窄）：写侧发布派生索引（内容寻址生成文件+manifest 绑四样，canonical→index→manifest 顺序，1MiB/128 批推进，rewind 同代强制发布，删除清理 `.index/`）；loop/generation 冷开在 manifest 完整分类通过时按需物化已发布前缀（行摘要+值摘要对账，失配整体回退 dense），未发布尾部恒 dense，interactive/workflow 恒 dense。实测：TS 真实 journal 冷开 E1 B 140.7→**12.4ms**、2B(46MB) 270.2→**16.6ms**；Rust ≥1k 批 hydrate 41ms vs dense 207ms；Python/TS 驻留断言打开期已闭合正文读取 0 字节（Python 含 child 记录会话经收窄后成立）。崩溃验收含 manifest rename 两侧真实 SIGKILL（三语言）。[04-storage](../design/runtime/04-storage.md) §4.1 已补授权性边界（派生读索引≠通用执行 sidecar）。测试基线：**TS 分组 2660、Python 1682、Rust 1473 全绿**（时序脆弱的 deadline 断言已改为不变量断言）。
 
-**transport 归因诊断（ori5 R10 瞬断，双路研判立项）**：[sol](../reviews/ori5-transport-defects-analysis-sol-2026-11-16.md)/[grok](../reviews/ori5-transport-defects-analysis-grok-2026-11-16.md) 独立分析一致——transport 四路（实为七路出口）归并同码的归因缺口立项为三语言语言内 change `transport-attribution-diagnostics`：七类封闭来源枚举、默认 stderr 单行有界事件（≤256B）、不导出包根/crate 根（公开入口须根合同+三语言一致）、attempt 形状与 secrets 边界零变化；`retryable` 轮内重试不立项（合同明文取舍），macro-observatory 宿主侧按裁决 A 落地失败轮告警（`retryable` 经同 requestId 幂等 `submit+wait` 读公开分类；补偿提交因 loop `input-limit` 409 不可行，另起 generation 留作业务需要时的升级路径）。审计收口：factRead `mapKey`「同尺寸改写」隐患**证伪**（论证入模块注释并以生产路径钉子测试固定）；N2 残留实测线性（B/2B 单页 2.57→5.18ms，`snapshot({seqs})` 克隆占 52–54%）。全部未提交，版本保持 0.1.0。
+**transport 归因诊断（ori5 R10 瞬断，双路研判立项）**：[sol](../reviews/ori5-transport-defects-analysis-sol-2026-11-16.md)/[grok](../reviews/ori5-transport-defects-analysis-grok-2026-11-16.md) 独立分析一致——transport 四路（实为七路出口）归并同码的归因缺口立项为三语言语言内 change `transport-attribution-diagnostics`：七类封闭来源枚举、默认 stderr 单行有界事件（≤256B）、不导出包根/crate 根（公开入口须根合同+三语言一致）、attempt 形状与 secrets 边界零变化；`retryable` 轮内重试不立项（合同明文取舍），macro-observatory 宿主侧按裁决 A 落地失败轮告警（`retryable` 经同 requestId 幂等 `submit+wait` 读公开分类；补偿提交因 loop `input-limit` 409 不可行，另起 generation 留作业务需要时的升级路径）。审计收口：factRead `mapKey`「同尺寸改写」隐患**证伪**（论证入模块注释并以生产路径钉子测试固定）；N2 残留实测线性（B/2B 单页 2.57→5.18ms，`snapshot({seqs})` 克隆占 52–54%）。相关实现与记录已提交（功能提交 `48d052a`、`d4620de`、`cf10b2b`、`faafb7f`、`4d7b45b`、`0326517`，记录提交 `6ec62d6`、`4eb2149`）；版本进入 `0.1.0` 首个正式发布基线。
 
 
 ## F12 权限完整化（2026-11-09，已验收）
@@ -45,7 +47,7 @@ interactive、workflow、loop 的宿主 `limits.maxConcurrentTools`（Rust `max_
 
 最终全量为 **Python554项／512子例、TypeScript518项、Rust521项（223单元+298集成）**。实际wheel/tarball/crate均在源码外通过公开入口验证五工具N2、固定分组、倒序完成仍原序回执和cold零重派发；归档运行文件逐字匹配最终候选，hash与日志见[当前tasks](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)。根12项spec、三语言各1项spec、change和diff空白检查通过；整体、包及schema仍0.1.0，未正式发布。
 
-独立审查揭示并关闭三类恢复组合缺口：原wait之后false尾项漏配对/乱序，Rust及Python snapshot observe误续等，以及TS原有恢复/child额度重置。均有真实入口红→绿与原审查者限定复核；后续全量与产物已重建，首轮551/515/519仅保留历史证据。本轮使用受控protocol与真实Journal，未宣称外部模型/MCP联调；release脚本缺失python/uv.lock的环境边界另记tasks。S6 验收时 S5/S7 尚未实施；当前进度见上方阶段记录，S0.9 原型仍是独立研究结果。
+独立审查揭示并关闭三类恢复组合缺口：原wait之后false尾项漏配对/乱序，Rust及Python snapshot observe误续等，以及TS原有恢复/child额度重置。均有真实入口红→绿与原审查者限定复核；后续全量与产物已重建，首轮551/515/519仅保留历史证据。本轮使用受控protocol与真实Journal，未宣称外部模型/MCP联调；当时 release 脚本缺失 `python/uv.lock` 的环境边界已在 0.1.0 发布整理中补齐。S6 验收时 S5/S7 尚未实施；当前进度见上方阶段记录，S0.9 原型仍是独立研究结果。
 
 ## S0.9 并行收益实测（2026-11-05，已验收）
 

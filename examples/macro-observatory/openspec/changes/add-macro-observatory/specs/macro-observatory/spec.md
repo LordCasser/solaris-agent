@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: 独立 SDK 包消费
-金融宿主 SHALL 通过安装的 `solaris-agent` 包公开入口装配 channel、工具与服务；源码相对导入及内部运行状态 SHALL 不成为金融应用的依赖。实现摘要 SHALL 覆盖应用产物、实际安装的 SDK 运行文件与锁文件。SDK 尚未正式发布时 MAY 使用标准打包的本地产物，包版本保持初始 `0.1.0`。
+金融宿主 SHALL 通过安装的 `solaris-agent` 包公开入口装配 channel、工具与服务；源码相对导入及内部运行状态 SHALL 不成为金融应用的依赖。实现摘要 SHALL 覆盖应用产物、实际安装的 SDK 运行文件与锁文件。SDK 产物 SHALL 来自 registry 或经核验的本地分发包；本地包不得冒充 registry 发布，包版本与校验记录 SHALL 明确。
 
 #### Scenario: 只有金融产物与生产依赖
 - **WHEN** 独立目录只包含金融编译产物、静态页面及安装的生产依赖，没有仓库核心源码

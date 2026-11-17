@@ -4,7 +4,7 @@
 
 2026-11-15 同步基线为当前工作区 `6ec62d6`（`typescript/` 标准构建后 `npm pack`，未改包内产物）。此前 2026-11-12 基线是 `22d9f6f`（SHA-256 `4d8148496c5e64aa01cc2e49c3ebecb011627abb3d017d8413405dc0d02d672a`），2026-11-11 基线是 `2fa284b`，2026-11-10 基线是 `0af0cfb`，2026-10-31 基线是 `cd49e18`。示例仍用自己的 `src/macro/protocol.ts` 做流式输出预算，只从 `solaris-agent` 公开入口导入。公开入口仍是 11 个值导出；本次新增 `AgentServerHandle`、`SessionHandle`、`SubmissionHandle` 类型导出并把 `WorkflowContext` 改为纯类型导出，没有改应用调用点。
 
-- 版本：`0.1.0`（首次正式发布前保持初始版本）
+- 版本：`0.1.0`（首个正式发布基线；此示例固定 2026-11-15 的包消费基线，不随发布自动更新）
 - SHA-256：`01de99062e1ee35d804043bf34c59bbd25756c60dcc71aafa0bc1f6f94803b1b`
 - SDK 源码验收：`typescript/` 下 2604 项测试通过。示例验收：`npm run check`、`npm test`（119 项）与 `test:package`（119 项）通过。
 

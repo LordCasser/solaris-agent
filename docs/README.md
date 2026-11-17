@@ -24,6 +24,7 @@
 ## 当前状态入口
 
 - 当前原生重写的代码与文档对应关系、历史审查闭环和 S 系列验收见[实施与验收矩阵](implementation-matrix.md)。
+- `0.1.0` 首个正式发布基线、版本递增规则、发布检查与产物记录见[发布流程](release.md)；版本摘要见[CHANGELOG](../CHANGELOG.md)。
 - 可用 SDK API 以各语言 README 和公开入口为准。
 - [服务接口](design/service/02-api.md)描述应用适配层的共同目标，不能视为重写包已经提供 HTTP 路由。
 - research、sources、archive 和历史审查保留当时证据；重写前的语言 `docs/` 与 examples 不再作为当前入口。
@@ -33,6 +34,7 @@
 | 想看什么 | 入口 |
 |---|---|
 | 当前实现如何运行、已验证什么、还缺什么 | [本地开发与验收](development.md) |
+| 0.1.0 发布基线、版本递增和发布操作 | [发布流程与版本记录](release.md) |
 | 核心需求、次要需求及用户场景 | [产品需求 PRD](prd/README.md) |
 | NL2SQL、告警研判、威胁狩猎、固定间隔 loop 的使用过程及架构差异 | [场景对照](prd/README.md#四个使用场景) |
 | 已交付范围、仍未做的项和 OpenSpec 对应 | [交付记录](prd/delivery-plan.md) |

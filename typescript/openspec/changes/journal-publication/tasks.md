@@ -14,3 +14,4 @@
 - [x] 片 5：`timeline.fork` 在 rewind 四记录批次提交前调用 `requestForcedPublication()`。幂等 `replay` 不置位、不提交、不发布。发布失败不回滚 canonical rewind，不升级错误。interactive/workflow 冷开仍 dense；manifest 前沿不是 current/分支权威。
 - [x] `test/rewind-publication.test.ts` 与 `test/fixtures/rewind-publication-child.ts`：前沿覆盖 rewind 批次且 stateDigest 与 records 折叠一致；空分支 B 与 A 共 head、不并入 A 的 point 归属；冷开同 operationId 回放零写入，冲突码保持 `rewind-id-conflict`/`stale-branch`/`rewind-busy`；发布失败保留旧 manifest；丢弃的 A4 正文不进生成文件，workflow 缺正文仍 `corrupt-session`；interactive 冷开仍 dense；两个真实 SIGKILL 窗口（fsync 后 rename 前旧 manifest + 尾部恰好一次回执，rename 后新前沿且不二次执行）。
 - [x] 片 5 复测 `cold-open-probe` 片 4 臂（5 对）：B dense E1 中位 136.8ms → hydrate 12.8ms；2B 265.1ms → 15.9ms；hydrate replay 0，分类 `accept`。
+- [x] 语言 `native-runtime` 的存储条款已同步为允许可重建、非权威的派生读索引；canonical JSONL 仍是唯一权威，失配整体回退 dense。

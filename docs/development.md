@@ -21,36 +21,15 @@
 openspec validate --specs
 ```
 
-TypeScript 需要 Node >=24；本机旧 Node 在 PATH 前方时须显式选择合格运行时。Rust 的本项目 `target/` 按本次用户要求保留，不能以历史清理配方覆盖当前指令。
+TypeScript 需要 Node >=24；本机旧 Node 在 PATH 前方时须显式选择合格运行时。Rust 的本项目 `target/` 属可清理构建产物；发布验证使用独立 `CARGO_TARGET_DIR`，结束后清理本项目 `target/`，保留锁文件与全局依赖缓存。
 
 数据卷由一个 server 生命周期独占。读取、等待和观察不等于业务取消，恢复由宿主显式触发；新分支的准备与输入接纳分开。各语言内部 JSONL、记录类型和投影不是公共 API，不能让业务消费者通过读取它们实现分支状态。
 
 ## SDK 包消费与发布检查
 
-包消费必须在源码目录之外安装实际 tarball、wheel 或解包后的 crate，再通过公开入口装配。S3 的消费检查覆盖保存检查点、rewind 到空分支、原 requestId 幂等、显式 continuation 和冷重开结果；源码测试与该检查分开记录。S4 消费检查进一步覆盖同一running调查三次工具后压缩并完成，实际wheel/tarball/crate各经workflow与loop验证，冷重开旧ID零派发；与阶段全量及源码边界检查分别记录。S6 消费检查使用五普通工具、N=2的workflow，验证固定分组、倒序完成仍原序回执，以及冷重开旧ID零派发；三个实际归档的运行文件与最终源码候选逐字核对，产物hash和受控验证范围详见[当前tasks](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)。以下命令只生成本地产物，不发布 registry，也不递增首次正式发布前的 `0.1.0`：
+包消费必须在源码目录之外安装实际 tarball、wheel 或解包后的 crate，再通过公开入口装配。`0.1.0` 是首个正式发布基线，源码基线与分发产物已冻结；后续发布必须使用递增后的版本。完整规则和操作清单见[发布流程](release.md)。
 
-```sh
-npm --prefix typescript run build
-npm pack ./typescript --pack-destination /tmp
-python/.venv/bin/python -m build python --wheel --outdir /tmp
-cargo package --manifest-path rust/Cargo.toml --locked --allow-dirty --no-verify
-```
-
-`--no-verify` 只跳过 Cargo 自带的包校验；它不能替代独立消费者编译与运行。TypeScript 消费者须安装 tarball，Python 使用独立 venv 安装 wheel，Rust 消费者只依赖从 `.crate` 解包出的目录。验证完成后保留锁文件；正式发布的版本、schema 与授权规则见[根 README](../README.md#版本与兼容性)。
-
-2026-11-04 接纳身份批的实际包检查发现：Rust crate 包含仓库原有且受 Git 跟踪的 `check2` Mach-O 探测产物和 `check2.rs` 源码，TypeScript tarball 包含源码、测试和编译后的测试。公开消费者没有执行该探测程序，身份链验收不受影响。本次保留现有文件与打包策略；正式发布前须独立核定包内容，清理开发探测产物及不需要分发的文件，不能把本地消费通过当作发布内容已清理。
-
-## 旧实现验证配方（历史）
-
-下面保留重写前的 HTTP 宿主、可选 MCP、共同对照脚本和打包 CI 配方，便于定位当时的证据与目标验收。它们依赖的语言 `scripts/`、`docs/`、examples、HTTP 入口和 npm 子命令已随原生重写移入旧实现或尚待重新接入，**不能作为当前三个原生包的可执行验证入口或已交付清单**。当前命令使用上面的原生入口；历史结果使用矩阵相应批次，不追认本轮已经执行。
-
-### 历史包消费与发布检查
-
-业务项目通过公开包入口装配 SDK，自己的 channel、工具和授权代码随应用维护。下游不依赖源码相对路径或继承 runtime；正式发布后升级依赖和锁文件、验证业务，再重新部署。一个数据卷仍只交给一个进程，旧工作按实现摘要及原恢复条件处理，更新包不自动迁移执行中的工作。
-
-当前处于首次正式发布前，整体、三语言包与已登记 schema 均为 `0.1.0`。本地测试包和 CI artifacts 是消费验证产物，不构成正式发布或触发版本递增。完整政策和映射在[根 README](../README.md#版本与兼容性)。
-
-完成各语言开发依赖安装后，从根目录执行版本检查及包消费验证：
+从仓库根运行当前包消费检查（会构建、打包并在临时目录安装）：
 
 ```sh
 python/.venv/bin/python scripts/check-release.py
@@ -60,11 +39,16 @@ python/.venv/bin/python python/scripts/check-package.py --mcp
 python/.venv/bin/python rust/scripts/check-package.py
 ```
 
-TypeScript 在临时消费者安装 npm tarball，验证默认无 MCP、类型边界、generation 与 workflow/native tool、已保存结果重开及原 ID 去重。Python 在临时独立 venv 安装 wheel；Rust 解包实际 crate，由独立消费者依赖解包后的包，不依赖仓库路径。语言内部测试仍可访问实现用于故障注入，不能因此扩大公共入口。各语言开发指南记录实际验证范围。
+- TypeScript：`npm pack` 触发 `prepack` 构建，检查 tarball 只含运行时树、README 与 LICENSE；独立 consumer 从 tarball 安装并做严格类型检查。
+- Python：在临时 venv 安装实际 wheel，检查默认无 MCP 与显式 `[mcp]` 两种装配。
+- Rust：`cargo package` 后解包 crate，独立 consumer 只以解包目录为 path 依赖编译并执行。
+- 三语言 consumer 都覆盖 generation 完成、同 requestId 重开原结果与零重复模型调用；受控协议不代表真实 provider/MCP 联调。
 
-[版本检查脚本](../scripts/check-release.py)核对三语言 manifest/锁文件、README 整体与包版本映射及已登记 schema 的 spec 声明；可加 `--tag v0.1.0` 核对拟用 tag，不会创建 tag 或发布。共同 schema 未改变时可继续使用原版本，不能把包版本自动当作 schema 版本。
+2026-11-04 发现的 Rust `check2` 探测产物和 TypeScript 源码/测试进入 tarball 的问题已在正式发布整理中关闭：Rust 使用显式 include 白名单，TypeScript 使用 `files` 与 `prepack`，当前产物检查会拒绝非白名单条目。
 
-[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行语言回归、规格检查、包消费及共同 HTTP、workflow、timeline、Journal、模型用量、委派、等待、配置、卷锁、rebind、activity、reasoning、context、metadata/delete、大正文及工具参数对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及许可证，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充外部发布完成。
+[版本检查脚本](../scripts/check-release.py)核对三语言 manifest/锁文件、README 整体与包版本映射、已登记 schema 的 spec 声明及许可证元数据；可加 `--tag v0.1.0` 核对拟用 tag，不会创建 tag 或发布。共同 schema 未改变时保持原版本，不能把包版本自动当作 schema 版本。
+
+[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行当前三语言回归、规格检查、发布检查、包消费和参考 HTTP 对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及书面许可，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充 registry 发布。
 
 本地生成验证产物的标准命令：
 
@@ -76,7 +60,13 @@ cargo package --manifest-path rust/Cargo.toml --locked --allow-dirty
 cp rust/target/package/solaris-agent-*.crate dist/sdk/
 ```
 
-`--allow-dirty` 用于尚未提交的本地验证；正式发布应从经过验收的提交构建。Rust 验证完成并保留所需 crate 后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本项目编译残留，保留锁文件和全局依赖缓存。
+`--allow-dirty` 只用于尚未提交的本地检查；正式发布应从经过验收的提交构建，并去掉该参数。Rust 验证完成并保留所需 crate 后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本项目编译残留，保留锁文件和全局依赖缓存。
+
+## 旧实现验证配方（历史）
+
+下面保留重写前的 HTTP 宿主、可选 MCP、共同对照脚本和打包 CI 配方，便于定位当时的证据与目标验收。它们依赖的语言 `scripts/`、`docs/`、examples、HTTP 入口和 npm 子命令已随原生重写移入旧实现或归档，**不能作为当前三个原生包的可执行验证入口或已交付清单**。当前命令使用上面的原生入口；历史结果使用矩阵相应批次，不追认本轮已经执行。
+
+历史消费记录只作为当时的证据，不能按旧命令重跑。业务项目通过公开包入口装配 SDK，自己的 channel、工具和授权代码随应用维护；下游不依赖源码相对路径或继承 runtime，升级时更新依赖和锁文件、验证业务，再重新部署。一个数据卷仍只交给一个进程，旧工作按实现摘要及原恢复条件处理，更新包不自动迁移执行中的工作。
 
 ## 修改与验证
 
@@ -153,7 +143,7 @@ python3 scripts/check-model-usage-contract.py
 
 ## 委派与用量集成对照
 
-构建 Rust 的 `delegation_contract` example 后运行 `python3 scripts/check-delegation-contract.py`。可指定语言单独定位；两种模式分别核对父子并行、ask/代数边界，以及 provider/model、7/3/2 最终计量、父输入/根调查子树、用途与缓存覆盖、无目录冷读取和日志不变。统计原语与旧 65 项共同检查分别保留，不把调度时序当成固定 parent 采样次数。该步骤已接入 CI。
+构建 Rust 的 `delegation_contract` example 后运行 `python3 scripts/check-delegation-contract.py`。可指定语言单独定位；两种模式分别核对父子并行、ask/代数边界，以及 provider/model、7/3/2 最终计量、父输入/根调查子树、用途与缓存覆盖、无目录冷读取和日志不变。统计原语与旧 65 项共同检查分别保留，不把调度时序当成固定 parent 采样次数。该历史步骤已退役，不在当前 CI 中。
 
 ## 会话配置共同检查
 
@@ -167,6 +157,6 @@ python3 scripts/check-configuration-contract.py
 
 ## SDK 更新的共同回归
 
-现有CI还执行 storage-ownership、rebind、activity、reasoning、context、session-management、conversation-wait、large-response 和 tool-arguments 对照，均由根 scripts/check-*-contract.py 驱动各语言公开宿主。新增宿主工具只用于受控夹具，不是产品默认工具。全部16组为152项结果，历史完整验收和本轮针对性复核分别记录于实现矩阵，不将文档检查记作运行测试。
+当时的 CI 还执行 storage-ownership、rebind、activity、reasoning、context、session-management、conversation-wait、large-response 和 tool-arguments 对照，均由根 `scripts/check-*-contract.py` 驱动各语言公开宿主。这些检查已在 2026-11-10 重写后退役，当前 CI 只运行当前可执行入口；历史完整验收和本轮针对性复核分别记录于实现矩阵，不将文档检查记作运行测试。
 
 大正文和大参数用真实本机SSE核对原wire上限、冻结payload、cold read与恢复；Journal单批仍限1MiB。工具值通过公开facts/value权限与分片读取，不让应用读取私有日志字段作为API。Rust验证后保留需要的crate，再cargo clean；锁文件、分发产物和全局依赖缓存保留。

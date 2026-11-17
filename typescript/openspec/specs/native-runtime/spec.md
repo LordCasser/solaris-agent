@@ -16,41 +16,81 @@
 
 scope 在注册前规范化为普通 scalar 或待交付形状错误，随后重核生命周期；登记及初始 seq／owner／branch／runtime 捕获在无宿主回调同步段完成。双 metadata read、原 owner 和当前主体、单 next、32 含初始与组内项的通知预算，以及 return／close／溢出优先级链接根 [原生观察设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-watch.md)。当前实际交付的失败只抛一次，随后 done；close／overflow 的排队原因留待 pending 或下次 next 消费一次。活动 `partials` 显式为空，request scope、工具事件、消息与真实预览分别验收，不从已存在类型推断交付。
 
+#### Scenario: 观察只消费已提交批次
+- **WHEN** 一个业务批次成功提交并唤醒活动观察者
+- **THEN** 通知只携原 seq、原序 changed IDs 与固定运行摘要；Journal 不反向依赖 Session，关闭或缓冲溢出只结束观察一次
+
 ### Requirement: 直接request生产者传递实际frozen响应引用
 
 TypeScript SHALL 由 `core/execution/workflow/request.sampleDirect` 在原 succeededAttempt 的宿主时钟返回后，从最新 checkpoint 绑定 canonical inputRef，并把这一次实际 `frozen.requestRef` 交纯 `records/checkpoint.withRequest`。原 Session commitSample 的最终资格与单批采用 SHALL 同时保存 request.result、succeeded attempt及完整逻辑cache；私有类型 RequestEntry 的可选 responseRef 只表达原引用，未传引用的旧纯调用保持原形状。停止、业务拒绝、正文故障、继承与去重语义链接根[F11 缓存合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)，协议字段和相等正文不得决定引用，不新增成功批或progress求值。
+
+#### Scenario: 直接采样采用实际冻结引用
+- **WHEN** workflow 直接采样拿到宿主时钟后的 succeeded attempt
+- **THEN** checkpoint 写入的 inputRef 与 requestRef 来自本次实际冻结请求，相等正文或 provider 同名字段不参与决定
 
 ### Requirement: 显式主turn终态引用由storage可逆编码
 
 TypeScript SHALL 在私有 `storage/newresponse.ts` 中核显式 turn.responseRef 的原purpose=answer、主conversation key/CID、turn/input身份及完整canonical result，物理只省output，冷开先canonical后还原output。身份、正文与完整损坏尾语义链接根[F11 主终态合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#主对话纯文本终态的显式引用)。整candidate校验在任何正文I/O前完成；不要求配对assistant存在、不从相等文字猜引用，无引用及深层业务JSON保持原表示。实际主普通回答 SHALL 由 `core/execution/interactive.accept` 消费已采用DispatchResult的真实ref及独立完整blocks，过原readyToFinish与Session settle的claim/live/seq重建最终门后，同批追加assistant、纯completed turn及原queued promotion。内部TurnOutcome.response不进入公开turnView；structured end、generation与host finish不推断plain引用。父代六codec目标673项通过，物理夹具保无引用及深层opaque，第一层显式坏turn引用仍原子拒写。
 
+#### Scenario: 冷开还原主终态正文
+- **WHEN** interactive 普通回答以显式 turn.responseRef 提交，随后冷开读取
+- **THEN** storage 在正文 I/O 前校验原归属，冷开先还原 canonical 再还原 output；第一层坏引用整批拒写
+
 ### Requirement: 显式直接缓存引用由storage核固定继承成员
 
 TypeScript SHALL 在私有 `storage/newresponse.ts` 中解释 workflow.requests 第一层显式 responseRef，复用 canonical result 并核 direct 原归属、checkpoint 当前input与loop轮身份。跨input SHALL 单向调用纯records/timeline.checkedTimeline/visible，把精确head的祖先seq集合及untilSeq交由Journal传入的必需只读snapshot回调；只接受同stable key完整逻辑JSON条目，不借latest singleton或连续区间推断。具体身份、legacy与错误语义链接根[F11 缓存合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。整批纯校验先于正文I/O，物理只省text，冷开先canonical再还原cache并保持changes原序；不引入Session依赖或新账本，不在codec补生产引用。
+
+#### Scenario: 跨 input 缓存只认固定祖先
+- **WHEN** workflow.requests 引用另一 input 的缓存，精确 head 的祖先集合外或 stable key 不符
+- **THEN** 该引用被拒绝或回退 dense，不按 latest singleton 或连续区间猜缓存；合法引用冷开保持原 changes 顺序
 
 ### Requirement: 调查纠正消息在原反馈批保存已采用响应
 
 TypeScript SHALL 在 `core/execution/workflow/round.ts` 的无工具分支直接消费实际 `DispatchResult`；只有显式采用 ref 时，把完整有序 blocks 的独立副本及该 ref 交原 `investigation.appendChange`。该 helper SHALL 仅复制 body 白名单，身份仍由原 index／时间／input／turn 参数确定。assistant 与运行时反馈保持原两消息批和资格，反馈 user 不携模型 blocks/ref；缺采用 ref 时保留原 assistant 形状。共享正文与身份语义链接根[F11 消息引用合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#assistant-消息引用的下一增量)，不改工具循环、额度或业务完成条件；主 turn 的实际终态接线见上文。child 的无工具纠正分支 SHALL 在 `delegation/child.rememberPlainText` 消费本次 DispatchResult，沿同一规则保存独立 blocks/ref，反馈 user 保原形状；全部原宿主回调和 invocation qualify 返回后，紧邻 commit 复核 working 且未 closing。同步 cancel/close 先行就不写整批，不撤销已采用的 request.result 与原 attempt；该本地门不得吞掉原 invocation 的资格错误。
 
+#### Scenario: 纠正批次保留已采用块
+- **WHEN** workflow 调查或 child 的无工具纠正拿到显式采用 ref
+- **THEN** assistant 与运行时反馈仍同两消息批，assistant 保存独立 blocks/ref，反馈 user 不携模型内容；无 ref 保持原形状
+
 ### Requirement: 直接缓存checkpoint记录当前input归属
 
 TypeScript SHALL 在纯 `records/checkpoint.bindInput` 校验并复制可选内部 `inputRef`，由 `core/execution/workflow/request.sampleDirect` 在 succeededAttempt 的宿主时钟返回后，从最新 checkpoint 和 Context 已捕获的 canonical requestId 绑定，再交原 `withRequest`／`commitSample` 一次提交。`session/continuation` SHALL 在原 staging 中核对固定 head 实际 source.requestId，只对已有字段重绑定；缺字段旧 checkpoint 保持缺省。显式坏值、精确继承与拒写语义链接根[F11 缓存设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。本 metadata 不改变 revision、progress 求值时点、初始 loop 空 maps 或原接纳资格；cache ref 编码及真实 ref 生产分项交付。
+
+#### Scenario: 只重绑已有 inputRef
+- **WHEN** 直接缓存成功或 continuation 在固定 head 上恢复 checkpoint
+- **THEN** 只有 checkpoint 已有 inputRef 时才按 canonical requestId 重绑；缺字段旧值保持缺省，显式坏值拒绝整批
 
 ### Requirement: 工具声明在原批消费实际已采用响应
 
 TypeScript SHALL 从原 `dispatchAttempt` 的 `DispatchResult` 沿 main、workflow/loop 调查和 child 的既有工具分支，将实际结果传给 `core/tool/batch.runToolBatch`；`core/tool/records.assistantToolCallsMessage` 只在该结果显式携内部 responseRef 时复制原 text、完整有序 blocks 和引用。工具配对、safe/unsafe/parallel/coordination/end/cleanup 的声明与提交时序沿原模块所有权保持，不依赖 execution runtime、不搜索相等正文或最新请求。缺引用的旧/迟到配对保留空 content，不附 blocks/ref。原采用、身份与损坏语义链接根[F11 生产交接](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#assistant-消息引用的下一增量)；plain、纠正与终态生产者分别接线。
 
+#### Scenario: 工具回执配对使用实际引用
+- **WHEN** dispatchAttempt 返回显式 responseRef 并进入主、调查或 child 工具批
+- **THEN** assistant 工具声明复制原 text、有序 blocks 与 ref；缺引用保留空 content，工具配对与回执顺序不变
+
 ### Requirement: 冻结payload的原assistant引用由storage两层还原
 
 TypeScript SHALL 在 `storage/newresponse.ts` 中复用原 message 校验，并将冻结 `request.messages` 第一层显式引用与 candidate 中原消息的全部 metadata 及 canonical 正文核对；新旧请求的来源 key/CID 须一致，旧 turn 不改绑新 owner。Journal 仍持完整逻辑批次，codec 先还原 canonical requests，再原消息／attempt，再嵌套消息并保原 change 顺序；物理只省 content/blocks，完整损坏尾不修补。范围与错误语义链接根[F11 冻结引用合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#冻结-payload-中的-assistant-引用)，业务采用、原材料权限与 source 坐标全校验仍归 Session。legacy 无引用与深层业务 JSON 不递归处理；独立 codec fixture 与真实 producer 派发分别验收。
+
+#### Scenario: 冻结请求按原消息身份还原
+- **WHEN** request.messages 第一层携带显式 assistant 引用，candidate 原消息 metadata 与 canonical 正文一致
+- **THEN** codec 按 canonical request、原消息/attempt、嵌套消息顺序还原并保持 changes 顺序；身份不符为损坏
 
 ### Requirement: 冻结逻辑assistant保原身份而端点仅投影wire字段
 
 TypeScript SHALL 在 `core/context/messages.ts` 的显式 `responseRef` assistant 分支深拷贝完整原 JSON，保留原消息身份、完整 blocks 与工具配对 metadata；无引用分支保持原字段投影并复制显式 blocks。内部 `HistoryMessage.blocks?:unknown` SHALL 能表达供既有规则校验的损坏值与其他角色不透明值，本模块不新增引用归属或 blocks 校验。`llm/protocol.ts` SHALL 继续在唯一 wire 投影中过滤内部字段并生成实际 reasoning_content，唯一 estimator 消费同一 wire。该纯交接与嵌套引用物理去重、消息 producer 分别验收，完整合同见根[F11 冻结引用](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#冻结-payload-中的-assistant-引用)。
 
+#### Scenario: 逻辑消息保真而 wire 过滤内部字段
+- **WHEN** context 读取带 responseRef 的 assistant 消息并生成下一次模型请求
+- **THEN** 逻辑副本保留原身份、blocks 与工具 metadata，wire 投影只发送协议字段并保留 reasoning_content
+
 ### Requirement: 摘要材料由context纯投影且reader复用
 
 TypeScript SHALL 在 `core/context/compaction.ts` 的原选区与滚动 slice 完成后调用纯 `summaryMaterial`，由 `session/requestMaterial.ts` 的 summary body 核对复用；两者不共享授权决定。材料表示与损坏语义链接根[F11 单份正文合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#摘要请求中的单份正文)，原来源权限继续从完整原消息范围展开。读取端不得为核对 body 调用 `summaryInput` 或加载指令资产；估值仍消费实际新 wire，原预算门不变。受控历史 fixture 的验收不代替实际消息引用生产者的集成验收。
+
+#### Scenario: 摘要读取不重跑选择规则
+- **WHEN** 已选区摘要请求进入 reader 核对
+- **THEN** reader 复用 summaryMaterial 的同一纯投影，不调用 summaryInput、不加载指令资产，来源授权仍单独判定
 
 ### Requirement: 并行调查由原 Context 登记且 Session 串行提交
 
@@ -266,7 +306,7 @@ noninteractive SHALL 以原 captured branch 转交 submit;workflow fork 正文�
 
 > 来源:旧 native-runtime「Node 文件提交与历史引用」;改写(删除候选 root、写集热校验与共享不可变树;新增损坏分级与尾修判据)。
 
-存储引擎 SHALL 是每 session 一个追加式 JSONL 文件 `dataDir/<channel>/<sessionId>.jsonl`(`storage/journal.ts`),每批一行 `{version:1, seq, changes:[{id,value}]}`;不引入数据库承载业务记录、独立索引文件或跨 session 日志。`Journal.append` SHALL 在写入前校验:批次非空、变更 id 匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]*$` 且非 `.`/`..`(不另设总长上限)、批内 id 唯一(违者 `invalid-change`),JSON 不可编码、含非有限数字或孤立 surrogate → `invalid-json`,单行超过 `MAX_RECORD_BYTES`(1 MiB)→ `record-too-large`/413。公开 requestId 的 1..128 字符限制 SHALL 仍由 `session/input.ts` 校验;Journal SHALL 保留调用方的 id 字面值,不解释 `input`/`rewind` 等前缀,内部组键不得消耗公开 requestId 的长度额度(共同合同见根 [session-service](../../../../openspec/specs/session-service/spec.md)「持久接纳与原 ID 去重」)。写入成功后 SHALL 才更新 `records` 与 `seq`;`writeSync`/`fsyncSync` 任一失败 SHALL 置 faulted,并以 `storage-failed`/503 拒绝本次及全部后续 append,不以旧内存快照继续确认成功。冷重放 SHALL 逐行校验 `version`、`seq` 自 1 连续与批次形状,UTF-8 解码失败或完整区域内任何坏行(含中间坏行)SHALL 以 `corrupt-session`/503 拒绝且不修改文件;末行缺换行符时 SHALL 先按完整批次判据尝试保留并补写换行,解析失败才 `ftruncate` 截断尾修。`session/session.ts` SHALL 只在 append 返回后 adopt。
+存储引擎 SHALL 是每 session 一个追加式 JSONL 文件 `dataDir/<channel>/<sessionId>.jsonl`(`storage/journal.ts`),每批一行 `{version:1, seq, changes:[{id,value}]}`;不引入数据库承载业务记录、作为第二权威的独立索引或跨 session 日志。Journal MAY 另行发布由 canonical JSONL 重建、可整体删除的派生读索引;索引缺失、版本不识、前沿或摘要失配时 SHALL 整体回退到日志重放,不得部分采用或把索引当作提交权威。`Journal.append` SHALL 在写入前校验:批次非空、变更 id 匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]*$` 且非 `.`/`..`(不另设总长上限)、批内 id 唯一(违者 `invalid-change`),JSON 不可编码、含非有限数字或孤立 surrogate → `invalid-json`,单行超过 `MAX_RECORD_BYTES`(1 MiB)→ `record-too-large`/413。公开 requestId 的 1..128 字符限制 SHALL 仍由 `session/input.ts` 校验;Journal SHALL 保留调用方的 id 字面值,不解释 `input`/`rewind` 等前缀,内部组键不得消耗公开 requestId 的长度额度(共同合同见根 [session-service](../../../../openspec/specs/session-service/spec.md)「持久接纳与原 ID 去重」)。写入成功后 SHALL 才更新 `records` 与 `seq`;`writeSync`/`fsyncSync` 任一失败 SHALL 置 faulted,并以 `storage-failed`/503 拒绝本次及全部后续 append,不以旧内存快照继续确认成功。冷重放 SHALL 逐行校验 `version`、`seq` 自 1 连续与批次形状,UTF-8 解码失败或完整区域内任何坏行(含中间坏行)SHALL 以 `corrupt-session`/503 拒绝且不修改文件;末行缺换行符时 SHALL 先按完整批次判据尝试保留并补写换行,解析失败才 `ftruncate` 截断尾修。`session/session.ts` SHALL 只在 append 返回后 adopt。
 
 #### Scenario: 批次追加抛错
 - **WHEN** 写入或 fsync 失败,或只完成部分追加
@@ -279,6 +319,10 @@ noninteractive SHALL 以原 captured branch 转交 submit;workflow fork 正文�
 #### Scenario: 冷日志中间坏行
 - **WHEN** 完整区域中间存在坏行,而其后还有合法行
 - **THEN** 冷重放以 `corrupt-session` 拒绝整份日志,不跳过坏行、不按最终记录表掩盖中间损坏
+
+#### Scenario: 派生读索引失配
+- **WHEN** 派生读索引缺失、版本不识,或其前沿/摘要与 canonical JSONL 不一致
+- **THEN** 打开整体回退为从日志重放,公开读结果与索引存在时逐字节相同;不修改日志、不采用部分索引
 
 ### Requirement: 批次确认以 fsync 为前提
 

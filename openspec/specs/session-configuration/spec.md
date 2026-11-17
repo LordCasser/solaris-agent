@@ -1,6 +1,6 @@
 # session-configuration Specification
 
-共同 Schema：`session-configuration@0.1.0`，属于尚未正式发布的 `0.1.0` 初始版本。配置能力只开放宿主声明的选择，不开放完整 channel 或任意 JSON 路径。
+共同 Schema：`session-configuration@0.1.0`，属于 `0.1.0` 首个正式发布基线。配置能力只开放宿主声明的选择，不开放完整 channel 或任意 JSON 路径。
 
 ## Purpose
 

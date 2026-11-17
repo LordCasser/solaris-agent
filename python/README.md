@@ -7,8 +7,8 @@ solaris-agent monorepo 的 Python 原生实现分包,交付进程内 agent SDK(`
 ## 架构位置与职责边界:
 
 - 与 `typescript/`、`rust/` 并列的三语言原生实现之一,消费根 [openspec](../openspec/) 共同合同;对外 HTTP 路由、认证、部署归使用方,SDK 只提供进程内 API([目标结构示例](../arch_example/README.md))。
-  - 旧实现(含全部代码、测试与文档)已于 2026-11-02 整体存档至 [`python_old/`](../python_old/),本目录按 arch_example 目标十目录结构(无 http/skill/proposals/adapters)从零重建。
-  - 版本遵循仓库规则:首次正式发布前统一为 `0.1.0`。
+  - 旧实现(含全部代码、测试与文档)已于 2026-11-02 整体存档至 [`archive/python_old/`](../archive/python_old/),本目录按 arch_example 目标十目录结构(无 http/skill/proposals/adapters)从零重建。
+  - 版本遵循仓库规则:`0.1.0` 是首个正式发布基线;后续正式发布时三语言包统一递增,schema 仅在共同结构或语义变化时独立递增。
 
 ## 当前功能:
 

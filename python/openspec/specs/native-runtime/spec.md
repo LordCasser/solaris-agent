@@ -18,35 +18,75 @@ Python SHALL 由 `session/watch.py` 为 `Session.watch(*, request_id=None, conve
 
 `_Watch._last_delivered_seq` 只在 advancer 成功交付后更新，不在入队时更新。`slow-observer` 与 `observation-failed` 经 `_bounded_error` 附上根 [session-service](../../../../openspec/specs/session-service/spec.md)「观察缓冲有界且结束后可续订」的 details；从未交付时用注册快照的 `until_commit`。缓冲丢弃仍在 `_finish` 内于结束之后进行，不阻塞写入方。续订不新增重放路径。
 
+#### Scenario: 水位只在成功交付后前进
+
+- **WHEN** 通知已入队但尚未被 advancer 交付，或观察在首次交付前因 slow-observer 或 observation-failed 结束
+- **THEN** `_last_delivered_seq` 不因入队更新；从未交付时 `lastCommitSeq` 取注册快照的 until_commit，续订只取当前快照而不重放已丢弃通知
+
 ### Requirement: 原input状态观察复用固定版本与当前材料资格
 
 `watch.py::_InputWatch` SHALL 使用同一Session注册表，按原通知seq与`inputs.driving_runtime`副本调用`inputs.prepare`，不调用公开find重取latest。原birth branch、terminal head和loop checkpoint沿`inputs.capture`，每event沿`inputs.qualify_delivery`重新检查材料→metadata→材料和owner/lifecycle；普通准备值可复用，grant不能缓存。非interactive只在公开InputView除commitSeq之外按JSON身份变化时发progress，内部cache/candidate修订不制造阶段；terminal先snapshot/progress再同seq result并退出，blocked保持开放。消息与preview的顺序链接根[观察设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-watch.md#事件与顺序)，当前交付仅状态部分。
 
 本地`_InputMaterial` SHALL 在每次宿主材料read前后核观察结束状态；同一个已验证artifact在当前组内只保留一个raw值和一个解码对象，多callRef和evidence解析复用该纯值。临时材料按saved UTF-8 bytes对实际保留副本分别计量，超过1MiB以slow-observer结束且不先发布当前项；整个组结束或退出即释放，不更改公共MaterialRead的授权行为。32条通知包括初始和组内未交result，后项仍可能因当前撤权或退出而被抑止。
 
+#### Scenario: 超限临时材料不先发布当前项
+
+- **WHEN** 同一 input 观察组要保留的临时材料按 saved UTF-8 字节超过 1MiB，包括共享 preparedRef 的一份 raw 与一份解码对象
+- **THEN** 观察以 slow-observer 结束且不发布当前 snapshot 或 result；已提交 input 仍可经 find_input 读到原输出
+
 ### Requirement: 工具观察metadata由surface惰性解释
 
 `core/surface/tool_events.iter_tool_events(records, seq, *, runtime=None, conversation_id=None, call_refs=None)` SHALL 仅消费Session已固定的普通值，逐项生成根[观察设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-watch.md#事件与顺序)的11字段工具metadata。原call首插序和通知refs原序首次去重分别沿既有记录与通知，真实CID/turn/input复用activity冻结身份与loop原轮规则；状态复用facts唯一配对/实际活性判据。metadata SHALL 只核evidence容器，不序列化或复制prepared/evidence正文；facts值输出继续完整校验原JSON。argsDigest只取合法已存摘要或原raw UTF-8，已引用化且无独立原摘要为null；时间只取同名原保存字段，缺失为null。已知身份/字段矛盾按503，未知scope404，非法scope400。Session观察 SHALL 使用同一surface所有者的内部 `_ToolEventCursor`，在每条通知的activity之后逐项交付工具；游标只选择原ref/CID/turn标量并延迟解释后项字段，`remaining`使空组和末项交付立即释放整条通知预算，无事件预读。初始选择全部原可见call，后续仅按通知changed IDs原序首次去重；整组复用同次固定records/seq/runtime，每项独立双metadata read。通知、授权、预算与退出仍归Session，投影失败不回写业务。
+
+#### Scenario: 冷开工具事件不读正文
+
+- **WHEN** 冷开后观察已完成、参数已引用化且没有独立原摘要的工具
+- **THEN** 事件只含约定的工具 metadata 字段且 argsDigest 为 null；不序列化 prepared 或 evidence 正文，不读 artifact，不执行工具，也不追加 Journal
 
 ### Requirement: 直接采样在原成功批生产实际缓存引用
 
 Python SHALL 仅由 `core/execution/workflow/context._sample` 把本次本地冻结并实际发送的 request_ref 交纯 `records/checkpoint.with_request(..., response_ref=...)`；helper 只构造完整 status/text/ref 条目，缺省保留旧形状。原 stop_text 验证、成功时间、invocation 最终检查、latest bind_input 与唯一 Session._commit_sample 的顺序保持，request.result、succeeded attempt 和稳定缓存继续同批采用。原停止、业务拒绝、存储失败、loop 与精确 continuation 语义链接根[F11 缓存合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。不采信协议同名 ref、不按相等正文推断，不改变公开 str 返回或 progress 求值；物理去重由既有 storage codec 负责。
 
+#### Scenario: 实际发送引用同批采用
+
+- **WHEN** workflow 或 loop 的直接 request 成功返回正文，且协议结果自带同名 responseRef
+- **THEN** 缓存 responseRef 取本次实际发送并成功采用的请求，不采信协议同名值；succeeded attempt、request.result 与去掉 text 的缓存条目处在同一已发布批次
+
 ### Requirement: 显式直接缓存引用由storage核原input与固定继承版本
 
 Python SHALL 在私有 `storage/response.py` 只解释 `workflow.requests` 第一层显式 responseRef 条目，复用 canonical result 校验；物理只省 text，恢复后仍为完整逻辑条目。跨 input 继承 SHALL 单向复用纯 `records.timeline`，由 `storage/journal.py` 在原 encode/decode 调用传已有只读 snapshot，只取 continuation 精确 head 的节点 seq 集合及同 stable key 完整条目，不使用 latest 镜像或连续区间、不新增历史账本。具体原归属、loop round、完整 JSON 身份及损坏语义链接根[F11 缓存合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。整批纯验证先于正文写入，冷重放先还原 canonical 再恢复缓存，原 changes 顺序和 Journal 发布边界保持。该 codec 的受控 Journal 验证不代替真实采样生产者验收。
+
+#### Scenario: 精确 head 之外的缓存条目被拒
+
+- **WHEN** continuation 的 workflow 缓存含精确 head 祖先 seq 之外的同 key 替换、兄弟条目或不相等 metadata
+- **THEN** 整批在正文写入与发布之前拒绝，已发布前缀不变；接受的继承只取该 head 节点 seq 集合上同 stable key 的完整条目，冷重放不改用 latest 镜像
 
 ### Requirement: 显式冻结消息metadata按JSON类型核对
 
 Python SHALL 在私有 `storage/response.py` 比较显式冻结 assistant 与实际原消息的全部非正文 metadata 时，区分 JSON boolean 与 number；对象键集合与递归值、数组原序均须匹配，数值1与1.0维持同义。该规则只服务根[F11 两层引用身份](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#冻结-payload-中的-assistant-引用)，不扫描其他业务 JSON。encode 与 cold decode 共享同一纯比较，坏批在正文 I/O 和发布之前拒绝，完整损坏尾不截断。
 
+#### Scenario: boolean 与 number 不是同一 metadata
+
+- **WHEN** 显式冻结 assistant 与原消息的 metadata 只把 false/true 换成 0/1，或把数值 1 写成 1.0
+- **THEN** 前者在正文读写与发布之前以 corrupt-session 拒绝整批且 Journal 字节不变；后者在键集合与数组原序一致时往返保持原 metadata
+
 ### Requirement: 直接缓存checkpoint记录当前input归属
 
 Python SHALL 在纯 `records/checkpoint.bind_input` 解释可选内部 `inputRef`，由 `core/execution/workflow/context._sample` 在原成功提交前从捕获的 canonical requestId 绑定最新检查点；原 `_commit_sample` 继续一次采用 attempt、result 与 cache。`session/continuation._stage` SHALL 只在原字段存在时，核对固定 head 实际 source.requestId 后重绑定新 ID。legacy 缺省、显式损坏、精确继承和失败语义链接根[F11 缓存设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。本 metadata 不改变原 revision／progress 求值／loop 初始空 maps；cache responseRef 与物理去重由后续存储、采样采用增量兑现，不将 metadata 单项登记为该链完成。
 
+#### Scenario: 仅已有 inputRef 才重绑新输入
+
+- **WHEN** 显式 continuation 的固定 head 带有与 source.requestId 相符的 inputRef，或该 checkpoint 没有 inputRef
+- **THEN** 前者只把 inputRef 改到新 input，requests 与 saved 保持 head 原样；后者保持缺省且不回填，显式非法 inputRef 以 corrupt-session 拒绝
+
 ### Requirement: response 从原结果和固定材料交付
 
 Python SHALL 在 `session/response.py` 提供 `Session.response(request_ref) -> dict` 的同步协调，由 `core/surface/response.py` 纯投影原 result，`session/request_material.py` 恢复原冻结 History 来源，`session/fact_read.py` 复用原 producer 当前授权。原 Session 在首个 callback 前固定物理 snapshot/seq 与 committed owner，逐次问询均复查当前主体和生命周期；模型 read 仅携原完整 model key、空 sources、无 tool，不查询当前模型目录。材料选取、错误优先、交付顺序和返回字段 SHALL 链接根[受控响应合同](../../../../openspec/specs/session-service/spec.md#requirement-已提交模型响应的受控读取)与[F11 响应设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md)，不在语言层另定义业务语义。读取不得调用执行 History 准备、业务函数、模型、工具、凭证、时钟或 recover，也不追加 Journal。
+
+#### Scenario: 固定原结果不随回调后的 latest 交付
+
+- **WHEN** response 的授权回调中 rewind 或改写已捕获的 call，或任一次回调拒绝、返回 Unknown、变更主体或关闭
+- **THEN** 授权仍有效时返回首个回调前固定的原 result、producer 与 commitSeq，模型 read 只用原 model key 且 sources 为空；资格失效则零交付且不写 Journal
 
 ### Requirement: context 读取原请求数值预算与冻结归属
 
@@ -369,7 +409,7 @@ Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversati
 
 > 来源:旧 native-runtime「日志单写者提交是发布边界」与「Python Journal 候选按写集验证受影响约束」的冷重放场景;改写(删除候选 root、写集热校验与线程追加语句;新树 Journal 只校验批次与逐行重放)。
 
-存储引擎 SHALL 是每 session 一个追加式 JSONL 文件 `data_dir/<channel>/<sessionId>.jsonl`(`storage/journal.py`),每批一行 `{version:1, seq, changes}`,不引入数据库、独立索引文件或跨 session 日志。`Journal.append` SHALL 在写入前校验批次:变更 id 形状与批内唯一 → `invalid-change`,JSON 不可编码或含 NaN → `invalid-json`,单行超过 1 MiB → `record-too-large`;内部记录 id SHALL 是非空字符串,以 ASCII 字母数字起始,其余字符只允许 `[A-Za-z0-9_.:-]`,不另设长度上限,也不解释业务前缀;公开 requestId 的 128 字符上限 SHALL 留在入口 validator,内部命名空间不得缩短其可接纳范围(见[根 session-service「持久接纳」](../../../../openspec/specs/session-service/spec.md#requirement-持久接纳与原-id-去重));写入成功后才 SHALL 更新 `records` 与 `seq`;`write`/`flush`/`os.fsync` 任一失败 SHALL 置 faulted,并以 `storage-failed` 拒绝本次及全部后续 append。冷重放 SHALL 逐行校验 `version`、`seq` 从 1 连续与批次形状;完整区域内任何坏行(含中间坏行与 UTF-8 解码失败)SHALL 以 `corrupt-session` 拒绝且不修改文件;末行缺换行符时 SHALL 先按完整批次判据尝试保留并补写换行,解析失败才截断尾修。`session/session.py` SHALL 只在 append 返回后调用 `_apply_batch`。
+存储引擎 SHALL 是每 session 一个追加式 JSONL 文件 `data_dir/<channel>/<sessionId>.jsonl`(`storage/journal.py`),每批一行 `{version:1, seq, changes}`,不引入数据库、作为第二权威的独立索引或跨 session 日志。Journal MAY 另行发布由 canonical JSONL 重建、可整体删除的派生读索引;索引缺失、版本不识、前沿或摘要失配时 SHALL 整体回退到日志重放,不得部分采用或把索引当作提交权威。`Journal.append` SHALL 在写入前校验批次:变更 id 形状与批内唯一 → `invalid-change`,JSON 不可编码或含 NaN → `invalid-json`,单行超过 1 MiB → `record-too-large`;内部记录 id SHALL 是非空字符串,以 ASCII 字母数字起始,其余字符只允许 `[A-Za-z0-9_.:-]`,不另设长度上限,也不解释业务前缀;公开 requestId 的 128 字符上限 SHALL 留在入口 validator,内部命名空间不得缩短其可接纳范围(见[根 session-service「持久接纳」](../../../../openspec/specs/session-service/spec.md#requirement-持久接纳与原-id-去重));写入成功后才 SHALL 更新 `records` 与 `seq`;`write`/`flush`/`os.fsync` 任一失败 SHALL 置 faulted,并以 `storage-failed` 拒绝本次及全部后续 append。冷重放 SHALL 逐行校验 `version`、`seq` 从 1 连续与批次形状;完整区域内任何坏行(含中间坏行与 UTF-8 解码失败)SHALL 以 `corrupt-session` 拒绝且不修改文件;末行缺换行符时 SHALL 先按完整批次判据尝试保留并补写换行,解析失败才截断尾修。`session/session.py` SHALL 只在 append 返回后调用 `_apply_batch`。
 
 已发布的逻辑值 SHALL 在冷重放、完整尾修或 fsync 成功时解析一次,放进按 id 的 `_versions`(升序 `(commitSeq, value)`),不保留第二份 JSON 文本。`snapshot`/`versions` SHALL 从该索引取上界内的最后值或该 id 的版本,并返回本次调用的新 dict/list 与可变值副本;当前末端上界只取每个 id 的最新缓存值,`seqs` 与更早上界仍在该 id 的版本里选择,键序保持首次发布插入序。重复读取 SHALL NOT 重解析已发布的值。`Journal.first_commit_seq(identifier, *, until_seq=None)` SHALL 只返回该 id 在上界内的首次提交序号,不复制 value、不扫描其他 id,不解释 `input:`/round/workflow,且不得加入包入口导出。校验仍只在打开与 append;拒写与 faulted SHALL NOT 发布索引。`trace_reads` 缺省关闭,不是存储合同。
 
@@ -388,6 +428,10 @@ Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversati
 #### Scenario: 已发布值的重复读取
 - **WHEN** 同一 journal 追加新批次后再次 `snapshot`/`versions`,且调用方改写此前返回的可变值
 - **THEN** 旧返回值不含新批次,新读取含新批次并与全量重放逐项一致;返回值不与索引或 `records` 共享可变实例。损坏的完整行打开仍是 `corrupt-session` 且不改文件
+
+#### Scenario: 派生读索引失配
+- **WHEN** 派生读索引缺失、版本不识,或其前沿/摘要与 canonical JSONL 不一致
+- **THEN** 打开整体回退为从日志重放,公开读结果与索引存在时逐字节相同;不修改日志、不采用部分索引
 
 ### Requirement: 批次确认以落盘为前提
 
@@ -551,7 +595,7 @@ rawArguments 序列化后超过 64 KiB 时,`core/tool/receipt.py` SHALL 把 assi
 
 #### Scenario: 同一批记录重建两次
 - **WHEN** 对同一份已提交记录调用两次 `checked_timeline`
-- **THEN** 两次的 `chain` 与 `visible` 相等,且数据卷内没有新增索引文件或原地修改的记录
+- **THEN** 两次的 `chain` 与 `visible` 相等,该记录层不新增文件,canonical JSONL 未被原地修改;Journal 的派生读索引不在本检查范围
 
 ### Requirement: 压缩记录与采用一次
 
@@ -654,6 +698,11 @@ SDK SHALL 以 ISO-8601 UTC 文本保存全部持久时间戳(记录 `createdAt`/
 ### Requirement: skills 私有快照
 
 `definitions/configuration.py` 的 `capture_knowledge` SHALL 只保留宿主目录和是否省略 `ids`,声明期不读目录。`server/agent_server.py` 的新 session 初始化 SHALL 调用 `session/skills.py` 扫描一次:不跟随符号链接,根目录上的普通 `SKILL.md`、非文件或非 UTF-8 正文拒绝 `invalid-configuration`,省略 `ids` 时公开目录为发现到的全部 id,指定 `ids` 时缺一不可且不扩入未声明 id。正文 SHALL 写入 journal 旁的 `<sessionId>.skills`,不进入 session 记录、公开 configuration、活动或观察流。`open`/`recover`/`rebind` SHALL 只读取该快照。`session/selection.py` 在接纳提交前、各发送点在实际发送前(attempt 登记之前,经 `core/model/skill_text.authorize_request_read` 检查请求完整的 `sources`,含已选 `skill:<id>`)、`response.read` 与 `authorize_preview` 在读取衍生成果时、以及 blocked 恢复 SHALL 按当前 `read` 检查该输入已选的 `skill:<id>`;未选中的不检查。PUT 仍只检查本次显式层选中项。发送时从快照把正文附在协议 payload 的消息副本上,冻结 request 的 messages 不保存正文。正文投影 SHALL 使用持有快照的 session:child 与调查轮次从创建它的输入继承 `skill:<id>` 时仍取同一 session 快照,不要求 carrier 自带副本,也不把正文写入 child。
+
+#### Scenario: 打开后仍用创建时的私有正文
+
+- **WHEN** 新会话扫描并选中 skill 后，宿主改写或移走目录中的 SKILL.md，再经 open、recover 或 rebind 发送
+- **THEN** 发送副本仍是 `<sessionId>.skills` 中创建时的正文；冻结 request 的 messages、session 记录、公开 configuration 与观察流都不含正文
 
 ### Requirement: MCP 工具源的模块落点
 

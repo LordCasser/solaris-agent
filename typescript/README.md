@@ -2,7 +2,7 @@
 
 Solaris Agent 的 TypeScript 实现。本包是 SDK 内部组件:使用方在自己的服务里装配 channel、模型、工具和授权/凭证回调,通过原生函数 API 管理 session 并读取结果或观察异步事件;对外交付(HTTP 路由、SSE 编码、鉴权暴露、端口监听)由使用方自行包装,不属于本包职责。
 
-共同功能、公开接口与可观察执行语义由根 [OpenSpec](../openspec/README.md) 定义,模块划分参照 [arch_example](../arch_example/README.md) 的目标结构;内部实现按 TypeScript/Node 惯例设计,不照译其他语言。包版本 `0.1.0`,尚未正式发布。
+共同功能、公开接口与可观察执行语义由根 [OpenSpec](../openspec/README.md) 定义,模块划分参照 [arch_example](../arch_example/README.md) 的目标结构;内部实现按 TypeScript/Node 惯例设计,不照译其他语言。包版本 `0.1.0`,是首个正式发布基线;本轮只完成源码基线与分发产物验证,registry 上传由[发布流程](../docs/release.md)单独执行。
 
 ## 目录总表
 
@@ -514,7 +514,7 @@ S7 并行调查：
 - model/origin/purpose 都取请求冻结的原值,request 缺这些字段即整次读 corrupt-session(无法归因的 attempt 落不进任何分区,不能悄悄少计)。
 - 按 `owner` 解析输入/调查范围与 `activity.requests` 的 purpose/conversationId 未在 E3 本项做；
 - 现由 [usageScope.ts](src/core/surface/usageScope.ts) 与 activity 读取冻结归属。
-- 0.x 未正式发布、无兼容义务(spec 无旧 journal 兼容要求),旧记录由测试夹具补齐字段,不加读取兼容层。
+- 0.x 阶段按仓库版本规则声明破坏性更新(spec 无旧 journal 兼容要求),旧记录由测试夹具补齐字段,不加读取兼容层。
 - **唯一改动的既有断言**是 `test/surface-projections.test.ts` 的字段对齐用例——它原本钉住"`byPurpose` 缺失",现改为钉住三个分组都在。
 - `npx tsc --noEmit` 干净;
 - `npm test` **335 项通过**(330 基线零其它断言修改 + 本项 5 项);
@@ -793,4 +793,4 @@ F7 的已知偏离(相对共同合同全量语义):
 - `src`、`test`、`examples`、`openspec` 以及 `dist/test`、`dist/examples` 不进入包。
 - 本地 `npm test` 与 `node dist/examples/http-server.js` 仍用工作区构建产物。
 
-重建前的旧实现(含旧 docs 与 OpenSpec)整体存档于仓库根 `typescript_old/`,只作只读参考,不属于本包,也不随包分发;`src/llm/protocol.ts` 是唯一按原样搬入的旧实现(仅改 import 路径,wire 解析未重构)。
+重建前的旧实现(含旧 docs 与 OpenSpec)整体存档于仓库根 `archive/typescript_old/`,只作只读参考,不属于本包,也不随包分发;`src/llm/protocol.ts` 是唯一按原样搬入的旧实现(仅改 import 路径,wire 解析未重构)。
