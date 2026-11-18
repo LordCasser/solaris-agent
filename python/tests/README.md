@@ -15,6 +15,7 @@
   - interactive 端到端测试(见 `test_interactive.py`:两轮历史、followUp 队列、messages 分页、停止级联与恢复丢弃),
   - 工具层端到端测试(见 `test_tools.py`:批次/证据/配对/预算/end 语义),
   - workflow 端到端测试(见 `test_workflow.py`:检查点/调查/稳定 key/直接采样/终验/恢复/取消),
+  - workflow 期限声明(见 `test_workflow_deadline.py`:声明后接纳写 `deadlineAt` 且 live save/finish/采样按 deadline 拒绝、未声明缺省、崩溃跨期限 recover 为 failed/deadline 且零派发不刷新、blocked 到期收尾与未到期原地续行、过期父流程续行取新窗口、配置面只收紧已声明 ceiling、停止优先于同时到期的期限、无 `deadlineAt` 旧卷冷开不回填),
   - loop 端到端测试(见 `test_loop.py`:假时钟驱动的固定节拍/轮次隔离/严格晚于收尾/停止/重启重算),
   - 以及包导入冒烟测试。
   - 恢复端到端测试:完成后新 server 同 data_dir 重开→submit 同 ID 返回原结果且协议调用为 0、

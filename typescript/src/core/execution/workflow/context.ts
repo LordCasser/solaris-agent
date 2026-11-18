@@ -97,8 +97,11 @@ function hostJson(value: unknown, finish: boolean): unknown {
 export interface WorkflowContext {
   /** One direct no-tool sample; its text is cached under the stable key.
 
-      The configuration name is resolved before the cache shortcut: a wrong
-      name is invalid even when this key already has a saved answer. */
+      A second call with the same key while the first is still in flight is
+      `invalid-workflow-call`, before the configuration resolves — mirroring
+      `investigate`. The configuration name is resolved before the cache
+      shortcut: a wrong name is invalid even when this key already has a
+      saved answer. */
   request(key: string, configuration: string, material?: string): Promise<string>;
   /** Create or reuse the isolated investigation addressed by the stable key. */
   investigate(key: string, configuration: string, material?: string): Promise<unknown>;
@@ -117,6 +120,13 @@ export class WorkflowInvocation implements WorkflowContext {
   private closed = false;
   /** Invocation-local driving eligibility only; committed facts stay on the port. */
   private readonly active = new Set<string>();
+  /** In-flight direct request keys; a duplicate is refused before any external action.
+
+      Deliberately separate from the investigation set above: a waiting direct
+      sample never gates `save`/`finish` or the advance-return verdict, a
+      `request` and an `investigate` may share one key string, and every exit
+      of `requestOnce` releases the key. Invocation memory only, never persisted. */
+  private readonly activeRequests = new Set<string>();
   private readonly requestId: string;
   private readonly port: WorkflowPort;
   private readonly controller = new AbortController();
@@ -179,8 +189,8 @@ export class WorkflowInvocation implements WorkflowContext {
       longer allows execution — a local success must not advance the flow once
       the surrounding decision already settled it. The raised code reaches the
       driver, which maps an unknown authorization to `blocked` rather than to a
-      failed flow. A loop round's deadline bounds the whole round, so no phase
-      result and no final output may commit after it passed. */
+      failed flow. The admitted input's deadline bounds the whole input, so no
+      phase result and no final output may commit after it passed. */
   private admissible(): void {
     this.check();
     if (this.active.size > 0) throw new ServiceError('invalid-workflow-call');
@@ -211,8 +221,11 @@ export class WorkflowInvocation implements WorkflowContext {
 
   /** One direct no-tool sample; its text is cached under the stable key.
 
-      The configuration name is resolved before the cache shortcut: a wrong
-      name is invalid even when this key already has a saved answer. */
+      A second call with the same key while the first is still in flight is
+      `invalid-workflow-call`, before the configuration resolves — mirroring
+      `investigate`. The configuration name is resolved before the cache
+      shortcut: a wrong name is invalid even when this key already has a
+      saved answer. */
   request(key: string, configuration: string, material?: string): Promise<string> {
     return this.track(this.requestOnce(key, configuration, material));
   }
@@ -220,13 +233,21 @@ export class WorkflowInvocation implements WorkflowContext {
   private async requestOnce(key: string, configuration: string, material?: string): Promise<string> {
     this.check();
     validKey(key);
-    this.port.binding(configuration);
-    const cached = this.port.record().requests[key];
-    if (cached !== undefined) return cached.text;
-    const text = await sampleDirect(this.port, key, configuration, material);
-    this.check();
-    this.changed = true;
-    return text;
+    // Check-then-add stays synchronous: no await may open a window in which a
+    // second host call with the same key also passes as the first.
+    if (this.activeRequests.has(key)) throw new ServiceError('invalid-workflow-call');
+    this.activeRequests.add(key);
+    try {
+      this.port.binding(configuration);
+      const cached = this.port.record().requests[key];
+      if (cached !== undefined) return cached.text;
+      const text = await sampleDirect(this.port, key, configuration, material);
+      this.check();
+      this.changed = true;
+      return text;
+    } finally {
+      this.activeRequests.delete(key);
+    }
   }
 
   /** Create or reuse the isolated investigation addressed by the stable key. */

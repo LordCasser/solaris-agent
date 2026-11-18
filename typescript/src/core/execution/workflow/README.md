@@ -22,7 +22,7 @@ core 不反向导入 session：
 与 loop 的关系（F8）：
 - [loop](../loop/README.md) 的一轮就是这个模块的一次完整输入——同一 `advance`/调查/直接请求/检查点语义。
 - 两处不同全在记录层：loop 轮的检查点额外携带 `round` 与 `schedule`（本轮可信的 `source`/`scheduledAt`/`deadlineAt`，宿主可读），调查 conversation 记录 id 因此带轮序前缀（`conversation:investigation:r<n>:<key>`，见 [records](../../../records/README.md)），所以同 session 的多个轮次不会互相覆盖同名 stable key。
-- channel 声明的 `limits` 也不再恒为空：loop 的 `timeoutMs` 是本轮期限，`maxModelCalls`/`maxToolCalls` 是本轮各调查的预算，因此本模块的端口多了一个 `deadline()`（普通 workflow 返回 undefined，语义与 F6 相同）。
+- channel 声明的 `limits` 也不再恒为空：workflow 与 loop 的 `timeoutMs` 都是该输入（loop 为该轮）从接纳起算的期限，`maxModelCalls`/`maxToolCalls` 是调查预算。端口 `deadline()` 读这条已持久的期限；workflow 未声明时仍返回 undefined。
 
 ## 当前能力
 
@@ -30,6 +30,8 @@ core 不反向导入 session：
 
 - `ctx.request(key, configuration, material?)`：
   - 一次无工具直接采样（`tools` 不进入请求），文本按稳定 key 缓存进检查点 `requests`，同 key 再调用直接返回原文本、不再采样，不再看这次的 material。
+  - 同一 invocation 内同 key 在途唯一：第一条调用从登记到成功或失败退出的整个窗口内，第二条同 key 调用在命名配置解析、缓存查找与任何宿主回调/外部派发之前拒绝为 `invalid-workflow-call`（镜像 `investigate` 的同 key 在途唯一），不冻结新请求、不登记 attempt、不调用 provider；key 随原调用退出释放，后续顺序调用仍按既有语义返回完成缓存正文或重放已判定失败。
+  - 该在途集合是本 invocation 的内存态，独立于调查在途集合：不阻塞 `save`/`finish`、不参与 advance 返回时的在途裁决与 close 记账、不进任何持久记录，恢复的新 invocation 不继承；`request` 与 `investigate` 使用同一 key 字符串互不干涉（`requests` 与 `investigations` 是不同持久存储）。
   - 公开类型是 `string`，运行时同样只接受字符串或省略：非字符串在冻结之前拒绝为 `invalid-input`（400），不派发模型、不写 `request:`。
   - 字符串仍用 `canPersist` 拒绝孤立 surrogate（`invalid-json`）并原样进入 user content，不再经 `toJSON` 物化，因此不会拼出没有 `content` 的 user 消息。
   - key、configuration、缓存命中和 `execute` 授权仍先于这次判定，各自保持原来的码。
@@ -215,14 +217,14 @@ core 不反向导入 session：
 
 - 工具批次的提交纪律统一见 [core/tool](../../tool/README.md)：缺省1保留 safe 批原子与 unsafe 逐调用 running；显式大于1先声明未派发标记，再按组持久派发与原序配对。被打断的 false 项收尾为未执行，true/旧 absent 为结果未知。
 - 恢复**不续等**调查上已接纳的委派等待：被打断的调查连同其委派子树以 `result-unknown`/`cancelled` 收尾后重建重跑；Python 保留原调查位置并续等（见其 `recover` 的 keep 集）。
-- 普通 workflow 接受 `maxModelCalls`/`maxToolCalls` 调查额度与显式普通工具批并发 `maxConcurrentTools`，没有 timeoutMs 或额外 transition 配置；只有 loop 轮会因原 `timeoutMs` 到期（阶段提交、调查轮、工具等待及派发边界复查）以 `deadline` 收尾。
+- 普通 workflow 接受 `timeoutMs`（接纳起算的输入期限）、`maxModelCalls`/`maxToolCalls` 调查额度与显式普通工具批并发 `maxConcurrentTools`，没有额外 transition 配置。声明了期限的 workflow 与 loop 轮一样，到期后阶段提交、调查轮、工具等待及派发边界复查以 `deadline` 收尾；未声明则没有期限。同输入恢复不刷新 `deadlineAt`。
 - `ctx.finish` 之后不再检查 `readOutput` 之外的业务条件；F11 已接入 initial/save details、find/list，以及 `Session.watch` 对非 interactive 输入的 `progress` 事件（[session/watch.ts](../../../session/watch.ts)）。
 - 未实现：end 候选的压缩后恢复、跨进程恢复。
 
 ## 文件
 
 - `context.ts` — 
-  - `WorkflowContext`（宿主可用的业务接口：`request`/`investigate`/`save`/`finish`/`toolFacts`/`readToolValue`）与实现它的 `WorkflowInvocation`（句柄有效期、本 invocation AbortController／relay／deadline timer、公有 Promise 和原 child drive 的有界 drain、在途 key 资格与 `changed` 标记；
+  - `WorkflowContext`（宿主可用的业务接口：`request`/`investigate`/`save`/`finish`/`toolFacts`/`readToolValue`）与实现它的 `WorkflowInvocation`（句柄有效期、本 invocation AbortController／relay／deadline timer、公有 Promise 和原 child drive 的有界 drain、调查与直接请求两组互不读取的在途 key 资格（`active`/`activeRequests`）与 `changed` 标记；
   - `check` 管原 input 与句柄有效性，`admissible` 初门检查在途调查、期限与当前 execute 授权，`qualifyPhase` 供原 Session 最终 append 前复核 invocation 资格）、`ToolFacts`；
   - 事实归属委托 port.call，原 preparedRef 在资源授权前物化，已完成调查缓存交付委托 port.readInvestigation；
   - 创建先 append 后 register，候选最后同步复核当前 active key/carrier，合并最新 checkpoint 与 end facts；

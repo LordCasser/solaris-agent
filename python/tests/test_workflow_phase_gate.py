@@ -474,10 +474,13 @@ class WorkflowPhaseGateTests(unittest.IsolatedAsyncioTestCase):
                     try:
                         await asyncio.wait_for(protocol.entered["K2"].wait(), 1)
                         self.assertEqual(ctx._active_investigations, set())
+                        # 在途直接请求落在自己的集合里,save/finish 的门不看它。
+                        self.assertEqual(ctx._active_requests, {"direct"})
                         ctx.save({"phase": "direct request remains allowed"})
                     finally:
                         protocol.release["K2"].set()
                     await request
+                    self.assertEqual(ctx._active_requests, set())
                     ctx.finish({"answer": "ready"})
 
                 # Direct requests consume ordinary text completions.

@@ -49,6 +49,12 @@
   - direct request 不加入调查屏障，但旧 token 完成不得覆盖新 phase；成功缓存与最新 checkpoint 在同门合批，计量从 Session 持有的真实 attempt 观测句柄冻结进该批；外层 request future drop 只撤销本地 dispatch active，由原 invocation 清理结算已观测值。
   - 真实入口覆盖见 [`tests/workflow_invocation.rs`](../../../../tests/workflow_invocation.rs)，含含孙级 held 后 Unknown 和冷开零派发；正常 join/显式恢复仍由原委派测试验证。
 
+- 直接请求同 key 在途唯一：
+  - `request` 在稳定 key 校验后、命名配置解析与缓存查找之前经 `register_request` 登记；本次 advance 内同 key 只允许一个在途请求，第二条以 `invalid-workflow-call` 拒绝，不冻结新请求、不登记 attempt、provider 零调用、不触发宿主回调；完成后同 key 的顺序调用仍按原语义走完成缓存或已判定失败重放。
+  - 在途集合是 invocation 内存态（`Gate::active_requests`），与调查集合（`active_keys`）并列且互不读取：在途直接请求不阻塞 `save`/`finish`，不参与 advance 返回时的在途裁决与 close 记账，`request` 与 `investigate` 同名 key 互不干涉，恢复的新 invocation 不继承。
+  - RAII guard 覆盖成功、错误、panic 展开与 future drop 的 key 释放；登记沿用 gate→`SessionState` 锁序，不持锁跨 await；不同 key 并发派发、缓存与 attempt 身份保持独立。
+  - 定向验证见 [`tests/unique_direct_request.rs`](../../../../tests/unique_direct_request.rs)：同 key 第二条在途拒绝与零外部动作、释放后顺序调用返回缓存正文且 provider 计数不变、在途期间 `save` 仍可提交、不同 key 并发重叠与后提交者保留先提交者的检查点项。
+
 - S4 阻塞压缩：
   - 调查每个 answer 准备只调用一次 `Session::history_context(target)`，冻结其已授权模型投影后，在 answer pending 前等待共享 [`execution/compaction.rs`](../compaction.rs)。
   - 原 answer 首批通过共享 prepare 显式复制同次 History 的五字段 `history_source`，其中 loop 的 branch/head 保持 null；summary 从原 answer 复制同一来源并附实际半开物理 `range:{from,to}`，replacement 沿原 answer clone 保留五字段且不带 summary range。
@@ -95,7 +101,7 @@ F6:
 - `run_workflow(session, submission, record)`:每轮读最后一份检查点、把副本与新上下文交给宿主 `advance`;`advance` 返回后先看停止信号(取消或关闭生效即不做任何收尾写入),否则按错误上抛;输入未收尾且本次没有提交任何进度时以 `workflow-no-progress` 失败。
   - 阶段失败映射为输入终态(`deadline`、模型 code、服务 code),宿主 panic 由 [驱动护栏](../../../session/driver.rs) 收为 `internal-error`。
 - [`WorkflowContext`](context.rs):公开句柄(经包根导出),只属于它那一次 `advance` 调用,关闭或输入收尾后所有方法以 `invalid-workflow-call` 拒绝。
-  - 方法:`request`(无工具直接采样,按本输入在该命名配置上的 `selection` 取模型、额度与 `skill:` 来源;凭证之后、登记 pending 之前按当前 `read` 复核整份请求来源,被拒/不明零 attempt、provider 零调用;登记后到实际 stream 前的停止/期限/拒权先把该 attempt 按原身份写成 `stop-unknown` 或 failed 再传播,不遗留 pending；
+  - 方法:`request`(无工具直接采样,本次 advance 内同 key 在途唯一、重复调用在配置解析与缓存查找之前拒绝;按本输入在该命名配置上的 `selection` 取模型、额度与 `skill:` 来源;凭证之后、登记 pending 之前按当前 `read` 复核整份请求来源,被拒/不明零 attempt、provider 零调用;登记后到实际 stream 前的停止/期限/拒权先把该 attempt 按原身份写成 `stop-unknown` 或 failed 再传播,不遗留 pending；
   - 协议成功但正文截断或含工具时，经原 invocation 资格门保存 succeeded attempt 与已观测计量、返回原业务错误，不缓存稳定 key；
   - 有效正文的成功 attempt 与同 key 缓存仍**同批**提交，存储失败直接传播，定向验证见 [`tests/direct_attempt_accounting.rs`](../../../../tests/direct_attempt_accounting.rs)；
   - 崩溃后重入同一阶段时，先按「这份冻结请求除 `frozenAt` 外的全部字段」在已提交日志里找回同一请求的 attempt：命中已判定的失败（`stop-unknown` 不算判定）就以该 code 与它保留的诊断立即返回，不冻结新请求、不消耗额度、不登记 attempt、provider 零调用；
@@ -152,12 +158,12 @@ channel 声明 `delegation` 时,装配把解析好的绑定交进 session,调查
   - 连接 context/investigation/invocation/run,导出 `WorkflowContext` 与 `run_workflow`。
 - [`context.rs`](context.rs)
   - `WorkflowContext` 句柄:
-  - invocation gate 的关闭事实与同 key 调查 RAII 在途资格、`save` 的 prospective progress 两锁外求值与单 record 版本门、`save`/`finish` 的停止/期限/授权复查、直接请求采样(pending 登记 + attempt 与缓存同批)、调查入口、调用按 `callRef` 在当前输入树或固定继承前缀定位，
+  - invocation gate 的关闭事实与同 key 调查/直接请求各自的 RAII 在途资格、`save` 的 prospective progress 两锁外求值与单 record 版本门、`save`/`finish` 的停止/期限/授权复查、直接请求采样(pending 登记 + attempt 与缓存同批)、调查入口、调用按 `callRef` 在当前输入树或固定继承前缀定位，
   - `preparedRef` 还原原参数后按产出工具来源逐次授权、停止信号。
 - [`investigation.rs`](investigation.rs)
   - 隔离调查的创建/复用、模型轮次上限、工具循环、首批保存实际 History 来源及同一固定 History 上的共享阻塞压缩、迟到结果丢弃、active 守卫下的候选提交、普通文本反馈(已采用时 assistant 消息带原正文、完整有序 blocks 与本地 ref,运行时反馈不带);声明委派时:调查自己的执行者记录(`owner_record`)、轮前协调钩子(续行等待 + 消费消息)、end 前的 join/消息闸门与完成唤醒。
 - [`invocation.rs`](invocation.rs)
-  - 本次 advance 的唯一 gate/通知、key RAII、原 input 资格实现与关闭 guard；不持业务事实。
+  - 本次 advance 的唯一 gate/通知、调查与直接请求各自的 key RAII（两个独立在途集合）、原 input 资格实现与关闭 guard；不持业务事实。
 - [`run.rs`](run.rs)
   - `advance` 推进循环:
   - 普通检查点独立副本（剔除私有 progress）、cancel/原期限、正常返回关闭与 active 裁决、子项本地收尾、停止优先及无进度保护。

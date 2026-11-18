@@ -26,7 +26,7 @@ F6 workflow 执行策略——按持久检查点驱动宿主 `advance` 阶段循
   - cause 自带的 `details` 一并交给终态(`Session._fail_input`/`_block_input` 用同一 `public_diagnostics` 过滤,无诊断时仍只有 `code`),
   - 宿主未预期异常由 session 驱动兜底落 internal-error;
   - 每次退出先撤销 ctx，再错误组批与有限回收(句柄只在本次 advance 内有效)。
-- `context.WorkflowContext`(包根导出):`request(key, configuration, material?)` 无工具单采样(走 generation 消息组装与 attempt 语义,结果文本按稳定 key 缓存进检查点 `requests`,同 key 二次调用直接返回已保存文本;有效文本的 attempt 与缓存**同批提交**,崩溃窗口内不会出现「已作答但未缓存」而重采样;协议成功但文本因 length/工具调用被拒绝时,原 invocation 仍合格才单独保存 succeeded attempt 及已观测 usage/finalFields,不缓存无效文本,输入保留原业务失败码;失败 sample 先按原编号结算 attempt 再抛出,该 attempt 已判定的失败在重驱时按请求自身语义身份找回——冻结请求除 `frozenAt` 外的字段即稳定 key 的身份,恢复续行重建同一请求后直接以记录里的 `code` 与 `public_diagnostics` 过滤后的 `details` 离开本层,不冻结新请求、不派发、不重读时钟;`stop-unknown` 是丢失的结局而非判定,仍按既有规则重发);
+- `context.WorkflowContext`(包根导出):`request(key, configuration, material?)` 无工具单采样(走 generation 消息组装与 attempt 语义,结果文本按稳定 key 缓存进检查点 `requests`,同 key 二次调用直接返回已保存文本;同 key 在途时(缓存尚不存在的窗口)第二条在本 invocation 的在途集合处先于配置解析与缓存查找以 `invalid-workflow-call` 拒绝,被拒调用零外部动作,原调用任何退出路径释放 key,完成后顺序调用仍走缓存/失败重放;有效文本的 attempt 与缓存**同批提交**,崩溃窗口内不会出现「已作答但未缓存」而重采样;协议成功但文本因 length/工具调用被拒绝时,原 invocation 仍合格才单独保存 succeeded attempt 及已观测 usage/finalFields,不缓存无效文本,输入保留原业务失败码;失败 sample 先按原编号结算 attempt 再抛出,该 attempt 已判定的失败在重驱时按请求自身语义身份找回——冻结请求除 `frozenAt` 外的字段即稳定 key 的身份,恢复续行重建同一请求后直接以记录里的 `code` 与 `public_diagnostics` 过滤后的 `details` 离开本层,不冻结新请求、不派发、不重读时钟;`stop-unknown` 是丢失的结局而非判定,仍按既有规则重发);
   - `investigate(key, configuration, material?)` 创建/复用隔离调查(completed 条目交付原候选前复用 `session._history_context(existing["conversationKey"])` 复核原 conversation 的当前来源闭包;拒绝/未知沿既有 workflow driver 映射为 failed/forbidden 与 blocked/authorization-unavailable,不重采样;active 条目续跑;否则新建 conversation 并登记);
   - `save(value)` 以顺序键 `"1","2",...` 存入 `saved` 并落新 revision;
   - `finish(output)` 经 channel `read_output(output, state)` 终验(非 ServiceError 异常 → failed/`invalid-output`)后完成输入;
@@ -87,7 +87,7 @@ F6 workflow 执行策略——按持久检查点驱动宿主 `advance` 阶段循
 ## S7 阶段提交门：
 
 - `save`/`finish` 初门在问 execute 授权前拒绝本 invocation 仍未返回的调查，错误为 `invalid-workflow-call`，不等待、不写阶段或成功。
-  - 已完成缓存读取也在原 History 授权返回后才从集合释放；直接 `request` 不加入此集合。
+  - 已完成缓存读取也在原 History 授权返回后才从集合释放；直接 `request` 不加入此集合,它有自己的在途集合(见「直接请求同 key 在途唯一」),不参与 save/finish 门与 advance 返回时的在途裁决。
   - 保存值及最终输出先克隆为纯 JSON，避免容器子类在 Journal 序列化期间重新进入宿主；最终输出的 JSON 非法仍报 `invalid-json`。
   - 授权、`read_output`、最终时间戳与 loop 调度 staging 后，
   - Session 在原 append 前调用 Context 的 `_qualify`：先读原 deadline 的当前时钟，
@@ -114,6 +114,14 @@ F6 workflow 执行策略——按持久检查点驱动宿主 `advance` 阶段循
   - 撤销只撤掉新动作和成功写入，原 attempt 未知结算、停止/恢复配对继续由 Session 负责；Unknown 保留 blocked 与原 child 持久事实，本地 task 仍有限退出。
   - 真实 workflow/loop 数量为 2/4 的重叠逆序成功、detached 返回、host park、局部期限、吞取消迟到、回调 close/大投影、委派 ask/child 与冷开验证见 [test_workflow_invocation.py](../../../../../tests/test_workflow_invocation.py)。
 
+## 直接请求同 key 在途唯一：
+
+- 稳定 key 的缓存条目只在采样完成时与成功 attempt 同批提交,在途期间必然缺失;宿主在原生异步组合的 key 列表里写重 key 会让两条同 key 调用都派发——双倍计费、后提交者静默覆盖前者缓存,且无任何错误表面化。
+  - `request` 在稳定 key 校验后、命名配置解析与缓存查找前对本 invocation 做 check-then-add(两步之间无 await),第二条同 key 调用以 `invalid-workflow-call` 拒绝:不冻结新请求、不登记 attempt、provider 零调用、不触发宿主回调。
+  - 原调用成功、失败或被取消都经 `finally` 与 task 登记一并释放 key;完成后同 key 的顺序调用仍按既有语义返回完成缓存正文或重放已判定失败(`stop-unknown` 不算判定)。
+  - 该集合与 `_active_investigations` 互不读取:save/finish 的门与 advance 返回时的在途裁决只数调查;集合是 invocation 内存态,不进 Journal、不进 checkpoint,恢复的新 invocation 不继承;不同 key 并发与 `request`/`investigate` 同名 key 互不干涉(不同持久存储)。
+  - 定向验收见 [test_direct_request_uniqueness.py](../../../../../tests/test_direct_request_uniqueness.py);在途直接请求不阻塞 save 的显式回归见 [test_workflow_phase_gate.py](../../../../../tests/test_workflow_phase_gate.py)。本模块的受控验证不替代跨语言里程碑,合同见根 [workflow-channel spec](../../../../../../openspec/specs/workflow-channel/spec.md)。
+
 调查的成功只能来自有效 end 调用;`missing-end-schema`(配置无 end schema 即用于调查)在模型调用前拒绝。直接 request 与纯程序流程不属于该完成合同。
 
 调查 carrier 与 `ConversationRun` 薄转发原 Session 的同步 `_track_tool(call_ref)`，使真实用户工具和协调等待登记到同一 `_active_tool_calls`；本包不创建活动状态，不把端口当作资格。工具消费者在实际调用边界登记与释放，调查冷恢复仍由新 Session 初始化空集合。
@@ -125,7 +133,7 @@ F6 workflow 执行策略——按持久检查点驱动宿主 `advance` 阶段循
 
 - `__init__.py`:包入口,再导出 `run_workflow` 与 `WorkflowContext`。
 - `run.py`:阶段循环、原 driver 持有的宿主 await、先撤销的错误映射及原任务/后代有限回收；advance 经 records 的 `callback_view` 取得独立普通 checkpoint，只排除私有已提交 `progress`，其余原字段（含 continuation scope）保持不变。
-- `context.py`:`WorkflowContext` 公开句柄、原 invocation 资格与原 task 登记、直接 request 采样链；
+- `context.py`:`WorkflowContext` 公开句柄、原 invocation 资格与原 task 登记、直接 request 采样链(含 `_active_requests` 在途 key 集合的登记与释放,与 `_active_investigations` 互不读取);
   - 直接 request 的模型失败先按原编号结算 attempt(带 cause 允许的诊断),再以 `ServiceError(code, details=public_diagnostics(...))` 离开本层,使同一条 `details` 到达 `run_workflow` 的终态映射;
   - 同一请求已判定的失败由 `_failed_sample` 在读日志时找回:它把本次待派发请求与 `snapshot.requests`/`snapshot.attempts` 的已提交事实按除 `frozenAt` 外的冻结值比较,
   - 命中 `failed` attempt 即以该记录的 `code` 与过滤后的 `details` 返回一个 `ServiceError`,

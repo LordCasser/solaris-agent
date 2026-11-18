@@ -74,7 +74,10 @@ impl WorkflowContext {
 
     /// 一次直接的无工具采样;正文按稳定 key 缓存进检查点。
     ///
-    /// 同一 key 的已完成请求直接返回原正文,不再采样。
+    /// 同一 key 的已完成请求直接返回原正文,不再采样。不同 key 可由原生
+    /// future 组合重叠等待;本次 advance 内同 key 只允许一个在途请求,重复
+    /// 调用在配置解析与缓存查找之前拒绝。在途请求集合独立于调查,不阻塞
+    /// `save`/`finish`。
     pub async fn request(
         &self,
         key: &str,
@@ -83,6 +86,7 @@ impl WorkflowContext {
     ) -> Result<String> {
         self.check()?;
         stable_key(key)?;
+        let _active = self.invocation.register_request(key)?;
         let resolved = self.session.workflow_configuration(configuration)?;
         if let Some(text) = self.session.cached_request(key) {
             return Ok(text);
@@ -130,8 +134,9 @@ impl WorkflowContext {
 
     /// 把一次阶段结果保存为下一个检查点 revision。
     ///
-    /// 提交前复查停止、期限与执行授权:宿主停止、期限已过或撤权之后,本地
-    /// 成功不能再推进流程。
+    /// 追加为 `saved` 的下一个编号条目(`"1"`、`"2"`…),不更新 `state`;
+    /// `state` 只由 initial 写入。提交前复查停止、期限与执行授权:宿主
+    /// 停止、期限已过或撤权之后,本地成功不能再推进流程。
     pub fn save(&self, value: Value) -> Result<()> {
         self.admissible()?;
         if self

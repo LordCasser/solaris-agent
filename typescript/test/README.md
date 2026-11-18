@@ -303,6 +303,7 @@ node:test 测试目录。
   - pending、stop-unknown、mixed-key 身份去重，close/cold/显式 recover 不刷新额度，兄弟候选复用且消耗互不串入。
 - `workflow-invocation.test.ts` — S7 原 invocation 的 abort／有限回收、实际数量2/4并发、旧phase迟到与宿主回调重入；safe原批首次声明及停止配对、原argumentsRef／preparedRef快照保留与真实整批拒写、summary／ask／child与孙级等待退出、创建回执时钟撤销零幽灵载体及冷开零执行。
 - `workflow-phase-gate.test.ts` — S7 save/finish 在调查在途时拒绝；授权、输出校验、JSON clone 与最终时钟回调后于 append 复查资格，从最新 checkpoint 派生 saved，拒写不设 changed、不采用业务成功。
+- `workflow-request-unique.test.ts` — 直接请求同 key 在途唯一：第一条阻塞时第二条 `invalid-workflow-call` 且零外部动作（不冻结请求、不登记 attempt、provider 恰一次），释放后顺序调用走缓存；在途直接请求不阻塞 save；不同 key 并发独立缓存；`request` 与 `investigate` 同名 key 互不干涉。
 
 - `generation.test.ts` — 
   - F1 generation 最小闭环 8 项:完成态输出与 JSONL(逐行 parse、seq 连续、request/attempt 记录;P1-3 起 attempt 为 pending→succeeded 两条且 startedAt 贯穿)、声明期拒绝工具配置、requestId 幂等(协议只调用一次)、ModelError 失败与 failed attempt 记录(pending→failed)、第二输入 input-limit 409、sessionId 幂等、截断/工具调用失败路径、readOutput 缺省原文与 invalid-output/ServiceError 透传。
@@ -745,6 +746,7 @@ node:test 测试目录。
   - 同步 initial 内接纳不同 ID inner 后,默认/显式 outer 按 input-limit 拒绝,仅保留一个 input 与一个 workflow-start;
   - ③ generation/loop 显式 branch unsupported,默认仍完成/维持原输入上限与 loop waiting 调度,所有旧 ID 重查当前 read;
   - ④ workflow `initial` 同步重入后若内层已接纳同 ID,外层按当前 read 返回相同句柄,read 拒绝/不明仍保留内层成功输入与初始 checkpoint,acceptedAt 不变,不追加第二接纳或再次驱动。
+- `workflow-deadline.test.ts` — workflow 期限声明 8 项,时钟注入,经真实 `createAgentServer` 与 submit/recover/continueWorkflow:① 声明后接纳写 `deadlineAt`,跨过期限的下一阶段零派发并以 deadline 收尾;② 未声明无该字段,时钟跳跃仍完成,0/非整数拒绝;③ 崩溃后跨期限 recover 为 failed/deadline 且不刷新、零派发;④ blocked 到期先收 deadline,未到期续行并保留原期限;⑤ 已过期父流程的续行按新接纳时刻取新窗口,原输入终态不变;⑥ 配置面只收紧已声明上限,越界与未声明该键都拒绝;⑦ 停止决定与到期同时成立时停止胜出;⑧ 无 `deadlineAt` 的旧卷冷开后仍无期限并续行完成。
 - `workflow-continuation.test.ts` — 
   - S3 Tier 3 显式 workflow 续行 6 项,全部从真实 SDK 接纳/rewind/recover 与已提交 Journal 验证,协议为受控替身,等待上界 3s:① A3 save/A4 finish→B continue 固定 checkpoint,initial 总计一次、旧 A 结果保持、接纳 input/checkpoint/node 同批且无新 workflow-start;
   - ② 旧 ID 全 session read 三态优先,root/name/branch/options 拒绝,真实 read 回调重入切 branch/占名额/同 ID 接纳无 partial,execute 拒绝/不明仍先持久接纳后由原 driver failed/blocked;

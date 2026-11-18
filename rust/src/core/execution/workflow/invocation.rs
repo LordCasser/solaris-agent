@@ -14,6 +14,9 @@ use tokio::sync::watch;
 pub(super) struct Gate {
     pub closed: bool,
     pub active_keys: HashSet<String>,
+    // 直接请求的在途 key,与 active_keys 并列且互不读取:S7 决定在途请求
+    // 不阻塞 save/finish,也不参与 advance 返回时的在途裁决。
+    pub active_requests: HashSet<String>,
 }
 
 pub(crate) struct Invocation {
@@ -53,6 +56,27 @@ impl Invocation {
             return Err(invalid());
         }
         let active = InvestigationGuard {
+            invocation: Arc::clone(self),
+            key: key.into(),
+        };
+        drop(gate);
+        crate::core::execution::qualification::check(&self.session, Some(self.as_ref()))?;
+        Ok(active)
+    }
+    /// 直接请求的同 key 在途登记,镜像 [`Self::register`] 但落在独立的
+    /// `active_requests` 集合:与调查集合互不读取,重复同 key 在任何宿主回调
+    /// 与外部派发之前拒绝。
+    pub(super) fn register_request(self: &Arc<Self>, key: &str) -> Result<RequestGuard> {
+        // Session liveness and key admission share phase commit's gate→state order.
+        let mut gate = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+        if gate.closed {
+            return Err(invalid());
+        }
+        self.check_live(&self.session.lock())?;
+        if !gate.active_requests.insert(key.into()) {
+            return Err(invalid());
+        }
+        let active = RequestGuard {
             invocation: Arc::clone(self),
             key: key.into(),
         };
@@ -149,6 +173,20 @@ impl Drop for InvestigationGuard {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .active_keys
+            .remove(&self.key);
+    }
+}
+pub(super) struct RequestGuard {
+    invocation: Arc<Invocation>,
+    key: String,
+}
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        self.invocation
+            .gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_requests
             .remove(&self.key);
     }
 }

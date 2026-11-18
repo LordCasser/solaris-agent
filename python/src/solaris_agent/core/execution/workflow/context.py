@@ -35,6 +35,7 @@ class WorkflowContext:
         self._closed = False
         self._changed = False
         self._active_investigations = set()
+        self._active_requests = set()
         self._tasks = {}
         self._revoked = asyncio.get_running_loop().create_future()
 
@@ -88,9 +89,17 @@ class WorkflowContext:
             raise ServiceError("invalid-workflow-call")
 
     async def request(self, key, configuration, material=None):
-        """One direct no-tool sample; its text is cached under the stable key."""
+        """One direct no-tool sample; its text is cached under the stable key.
+
+        The cache entry only lands with the sample's completion, so a second
+        call of the same key is rejected while the first is still in flight.
+        This invocation's own gate: it never blocks `save`/`finish`.
+        """
         self._check()
         checkpoint.valid_key(key)
+        if key in self._active_requests:
+            raise ServiceError("invalid-workflow-call")
+        self._active_requests.add(key)
         task = self._track()
         try:
             config, entry, provider, _tools = self._session.configuration(configuration)
@@ -99,6 +108,7 @@ class WorkflowContext:
                 return cached["text"]
             return await _sample(self, key, config, entry, provider, material)
         finally:
+            self._active_requests.remove(key)
             self._release(task)
 
     async def investigate(self, key, configuration, material=None):
