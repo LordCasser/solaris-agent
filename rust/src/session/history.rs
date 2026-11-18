@@ -1619,6 +1619,7 @@ mod ask_compaction_sources {
                     })
                     .unwrap(),
                 ),
+                timeout_ms: None,
             })
             .unwrap()
             .into()

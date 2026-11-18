@@ -1583,6 +1583,7 @@ fn flow_channel(looped: bool) -> Channel {
             advance,
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
         .unwrap()
         .into()

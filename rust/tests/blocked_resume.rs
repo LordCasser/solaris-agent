@@ -555,6 +555,7 @@ async fn workflow_blocked_resumes_the_original_checkpoint() {
         advance,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap()
     .into();

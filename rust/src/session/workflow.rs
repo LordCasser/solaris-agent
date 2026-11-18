@@ -6,18 +6,18 @@
 //! 输入本身只按它自己的终态收尾。
 
 use std::collections::BTreeMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use super::CancelScope;
 use super::handle::{Resume, Session};
 use super::state::{
-    CALL_PREFIX, CALL_STATUSES, InvestigationState, SessionState, change, deadline_of, input_id,
-    settled_as, settled_record, stopped_terminal, turn_id,
+    change, deadline_of, input_id, settled_as, settled_record, stopped_terminal, turn_id,
+    InvestigationState, SessionState, CALL_PREFIX, CALL_STATUSES,
 };
 use super::submission::Submission;
+use super::CancelScope;
 use crate::core::conversation::{append_messages, closed_turn, message_id, read_messages};
 use crate::core::surface::submission_view;
 use crate::core::tool::stage_open_closures;
@@ -25,7 +25,7 @@ use crate::definitions::{Channel, WorkflowChannel};
 use crate::errors::{Error, Result};
 use crate::records::{checkpoint, r#loop as loop_schedule};
 use crate::session::Target;
-use crate::util::{expired, now};
+use crate::util::{deadline_after, expired, now};
 
 /// 组装 workflow 接纳批:已接纳输入与首个检查点同批提交。
 ///
@@ -41,6 +41,8 @@ pub(crate) fn admission(
         .flow()
         .ok_or_else(|| Error::new("invalid-channel", 500))?;
     let parsed = (workflow.initial)(content).map_err(|_| Error::new("invalid-input", 400))?;
+    // 与 loop 轮记录同形:只在声明了期限时写 deadlineAt,从这次接纳起算。
+    let deadline = channel.timeout_ms().map(deadline_after);
     let mut record = json!({
         "requestId": request_id,
         "content": content,
@@ -49,6 +51,9 @@ pub(crate) fn admission(
         "admittedSeq": admitted_seq,
     });
     record["branchId"] = json!(branch_id);
+    if let Some(deadline) = deadline {
+        record["deadlineAt"] = json!(deadline);
+    }
     let changes = vec![
         change(input_id(request_id), record.clone()),
         change(

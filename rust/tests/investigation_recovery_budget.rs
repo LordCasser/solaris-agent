@@ -147,6 +147,7 @@ fn channel(looping: bool, boundary: Boundary, model_allowance: u64, advance: Adv
             max_concurrent_tools: None,
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
         .unwrap()
         .into()

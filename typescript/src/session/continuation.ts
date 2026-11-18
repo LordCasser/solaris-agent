@@ -5,7 +5,7 @@ import { bindInput, checkedRecord, WORKFLOW_KEY } from '../records/checkpoint.js
 import { checkedTimeline } from '../records/timeline.js';
 import { newRef } from '../util/ids.js';
 import { clone, isJsonObject } from '../util/json.js';
-import { now } from '../util/time.js';
+import { deadlineAfter, now } from '../util/time.js';
 import { captureHistory, readHistory } from './history.js';
 import type { HistorySnapshot } from './history.js';
 import { validateInput } from './input.js';
@@ -77,6 +77,9 @@ export function continueWorkflow(session: Session, requestId: string, options: {
       requestId, content: location.source.content, status: 'accepted', acceptedAt: now(), branchId,
       continuation: { requestId: location.source.requestId, head: location.head },
     };
+    // The continuation's own acceptance, not the source input's deadline.
+    const timeout = session.channel.limits.timeoutMs;
+    if (typeof timeout === 'number') record.deadlineAt = deadlineAfter(timeout);
     return { changes: [{ id: `input:${requestId}`, value: record }, { id: WORKFLOW_KEY, value: checkpoint }], record };
   });
   // Every host callback has returned. Reentrant admission may have claimed this

@@ -397,6 +397,7 @@ fn flow_channel(
             advance,
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
         .unwrap()
         .into()
@@ -1682,6 +1683,7 @@ async fn investigation_round_window_refusal_fails_workflow_input() {
             advance,
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
         .unwrap()
         .into()

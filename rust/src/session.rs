@@ -204,6 +204,7 @@ mod tests {
             advance: advance.clone(),
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         });
         let looped = Channel::Loop(LoopChannel {
             configuration: None,

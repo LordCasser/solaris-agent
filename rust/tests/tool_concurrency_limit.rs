@@ -55,6 +55,7 @@ fn workflow(limit: Option<u64>) -> Channel {
         advance: advance(),
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
 }
 

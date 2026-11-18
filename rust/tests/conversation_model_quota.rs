@@ -296,6 +296,7 @@ async fn open(
         max_concurrent_tools: None,
         read_output: None,
         delegation,
+        timeout_ms: None,
     })
     .unwrap();
     let server = AgentServer::create(ServerOptions {

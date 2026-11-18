@@ -40,10 +40,10 @@ export function readSampling(value: unknown): Sampling {
 
     Each channel kind passes the limit keys it consumes: generation declares
     only `timeoutMs`; interactive adds `maxToolCalls`, `maxQueuedInputs` and
-    `maxConcurrentTools`; workflow adds its investigation budgets and
-    `maxConcurrentTools`; loop adds its round deadline and investigation
-    budgets plus `maxConcurrentTools`. Any other key is rejected with
-    `invalid-limits`. */
+    `maxConcurrentTools`; workflow adds its input deadline, investigation
+    budgets and `maxConcurrentTools`; loop adds its round deadline and
+    investigation budgets plus `maxConcurrentTools`. Any other key is rejected
+    with `invalid-limits`. */
 export function readLimits(value: unknown, allowed: readonly string[]): Limits {
   if (value === undefined) return {};
   if (!isJsonObject(value)) throw new ServiceError('invalid-limits');

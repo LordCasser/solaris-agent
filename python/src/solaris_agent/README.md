@@ -57,7 +57,7 @@ S4已接通running step的阻塞压缩、固定采用投影与ask原来源；执
   - generation `limits` 错误码为 invalid-limits;
   - 派发前最小上下文预算检查(`contextTokens` + wire 估算 + 输出预留)并按采样与模型上限的较小值冻结 maxOutputTokens。
   - F6(workflow):`define_workflow_channel(name, version, execute, initial, advance, read_output?, delegation?, limits?)` 声明程序驱动单输入流程(channel `limits.maxModelCalls`/
-  - `maxToolCalls` 可选限定单个调查的模型轮与工具调用数)——`execute.configurations[name]={model,instructions,sampling?,tools?,end?}`,
+  - `maxToolCalls` 可选限定单个调查的模型轮与工具调用数,`limits.timeoutMs` 可选作为该输入接纳起算的期限并写入 `deadlineAt`,缺省不写)——`execute.configurations[name]={model,instructions,sampling?,tools?,end?}`,
   - 每配置独立解析 provider/model/工具;
   - submit 即建检查点(`workflow` 记录 `{state, saved{}, investigations{}, requests{}}`,state=initial(content) 解析产物),
   - 宿主 `advance(checkpoint, ctx)` 每阶段一次:阶段结果经 `ctx.save` 落新 revision(顺序键),

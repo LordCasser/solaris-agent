@@ -365,6 +365,7 @@ fn workflow_channel(
         advance,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     }
 }
 

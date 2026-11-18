@@ -147,6 +147,7 @@ fn flow(advance: Advance) -> Channel {
         max_concurrent_tools: None,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap()
     .into()

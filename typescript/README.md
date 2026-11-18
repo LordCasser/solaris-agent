@@ -210,7 +210,7 @@ S7 并行调查：
 
 - (`test/workflow.test.ts` 27 项):`defineWorkflowChannel({name, version, execute:{configurations}, initial, advance, readOutput?, delegation?})` 声明程序控制的单次流程;
 - `execute.configurations[name]={model, instructions, sampling?, tools?, end?}` 是冻结的命名配置(`model`/`sampling` 同 channel 规则,`tools` 为该配置的三态用户工具声明——省略继承全部注册用户工具、`[]` 无用户工具、显式名单与该面求交并在装配时解析,`end` 为调查完成候选的 object 根 schema,未知键 `invalid-channel`),`delegation` 与 interactive 同形同校验并让调查成为委派父级(见 F7)。
-- server 逐配置解析 `provider/model` 与工具,workflow 的 `limits` 接受 `maxModelCalls`/`maxToolCalls` 与 S6 宿主 `maxConcurrentTools`,不接受 timeoutMs。
+- server 逐配置解析 `provider/model` 与工具,workflow 的 `limits` 接受 `timeoutMs`(本输入接纳起算并持久 `deadlineAt`;省略则无期限)、`maxModelCalls`/`maxToolCalls` 与 S6 宿主 `maxConcurrentTools`。
 - 接纳时同批提交「accepted 输入 + `workflow` 首检查点(revision 0)」——`initial(content)` 的解析值即 `state`;
 - 宿主异常,或 `canPersist`/`toJSON` 判定不能原样持久化的值,在落盘前 → `invalid-input`/400 且不写 input 与检查点;
 - 普通正文限初建 branch 的一次 initial,root 第二输入为 `input-limit`/409,rewind fork 普通正文为 `invalid-input` 且不再次 initial(见 S3 普通输入分支接纳)。
@@ -406,7 +406,7 @@ S7 并行调查：
 - 真实 Journal 拒写不发布 input/checkpoint/handle/head。
 - 空 B 冷 recover 零派发,B 接纳后只恢复 B;
 - scope/接纳时间保持,同 B/同 scoped key 的 answer attempts（含 pending/stop-unknown）与原 turn calls 跨调查重建继续累计两项已声明额度,不扣祖先或其他 key/ask/child/summary。
-- workflow 无 timeoutMs 或新增 transitions 配置。
+- 续行在自己的接纳时刻起算新 `deadlineAt`(channel 声明了 `timeoutMs` 时),不继承源输入期限;没有新增 transitions 配置。
 - 此处 6 项为受控真实 SDK/Journal 验证,跨语言里程碑与独立三模型 review 由根 S3 任务记录。
 
 ### **S3 固定分支消息历史**
@@ -766,7 +766,7 @@ F4 的已知偏离:
 F6 的已知偏离(相对共同合同全量语义):
 - 工具批次提交粒度按 `replay` 分档(D1,F5 同段)——被打断的调查里 unsafe 派发的 running 记录由此前的"不留部分 call 记录(批落盘前无事实)"改为"由恢复收束为 failed/`result-unknown` 后重建调查"(Python 保留 `running→failed` 两段);
 - 恢复不续等调查上已接纳的委派等待,调查连同其委派子树整体收尾后重建重跑(Python 保留原调查位置续等);
-- workflow channel 只接受 model/tool 调查次数额度而没有 timeoutMs,阶段与工具执行不在每次派发前检查期限,运行到 `finish` 或宿主停止为止;
+- workflow channel 可声明 `timeoutMs`,从该输入接纳起算并在派发与阶段提交前复查;未声明时没有期限,运行到 `finish` 或宿主停止为止;
 - 宿主 `progress` 返回值已在 initial/save 同批保存（[session/workflow.ts](src/session/workflow.ts)、[session/loop.ts](src/session/loop.ts)）并进入 InputView.details，没有单独的总阶段数字段；
 - 观察面（activity、工具事实页、usage、`Session.watch` 的 progress）已接线,显式分支续行与安全点调查继承已由 S3 实现;
 - `ctx` 无并发调用约束的显式声明。

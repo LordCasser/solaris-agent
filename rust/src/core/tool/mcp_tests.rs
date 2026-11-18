@@ -875,6 +875,7 @@ async fn refresh_keeps_available_hash_and_idle_recovery() {
                 advance: Arc::clone(&advance),
                 read_output: None,
                 delegation: None,
+                timeout_ms: None,
             })
             .unwrap()
             .into(),

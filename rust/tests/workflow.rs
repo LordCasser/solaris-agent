@@ -189,6 +189,7 @@ fn channel(advance: Advance, read_output: Option<ValidateOutput>) -> Channel {
         advance,
         read_output,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap()
     .into()
@@ -218,6 +219,7 @@ fn bare_channel(advance: Advance) -> Channel {
         advance,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap()
     .into()
@@ -1224,6 +1226,7 @@ fn workflow_channel_declaration_validation() {
         advance: Arc::clone(&advance),
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     };
     let error = |channel: WorkflowChannel| define_workflow_channel(channel).unwrap_err().code;
     assert_eq!(error(declared(Vec::new())), "invalid-channel");

@@ -5,7 +5,7 @@ from ..errors import ServiceError
 from ..records import checkpoint, timeline
 from ..util.ids import new_ref
 from ..util.json_copy import clone
-from ..util.time import now
+from ..util.time import deadline_after, now
 from . import history
 from .admission import _lookup_submission, _validate
 from .selection import stamp
@@ -64,6 +64,11 @@ def _stage(session, request_id, location):
               "branchId": location["branchId"],
               "continuation": {"requestId": source["requestId"],
                                "head": location["head"]}}
+    # A continuation is a new input: its deadline starts at this admission,
+    # not at the source input's deadlineAt.
+    timeout = session.channel.limits.get("timeoutMs")
+    if timeout is not None:
+        record["deadlineAt"] = deadline_after(timeout)
     return ([{"id": "input:" + request_id, "value": record},
              {"id": checkpoint.WORKFLOW_KEY, "value": workflow}], record)
 

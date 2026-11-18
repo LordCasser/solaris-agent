@@ -101,6 +101,7 @@ impl LoopChannel {
             configuration: self.configuration.clone(),
             configuration_declaration: self.configuration_declaration.clone(),
             knowledge: self.knowledge.clone(),
+            timeout_ms: None,
         }
     }
 }

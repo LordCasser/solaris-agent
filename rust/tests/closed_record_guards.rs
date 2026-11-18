@@ -390,6 +390,7 @@ fn workflow_channel(advance: Advance) -> WorkflowChannel {
         advance,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap()
 }

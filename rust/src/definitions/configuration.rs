@@ -20,10 +20,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
+use super::provider::{split_model, SAFE_INTEGER};
 use super::Channel;
-use super::provider::{SAFE_INTEGER, split_model};
 use crate::errors::{Error, Result};
 use crate::util::clone;
 
@@ -223,6 +223,7 @@ fn limits(channel: &Channel) -> BTreeMap<&'static str, u64> {
             limits.extend(declared.max_tool_calls.map(|value| ("maxToolCalls", value)));
         }
         Channel::Workflow(declared) => {
+            limits.extend(declared.timeout_ms.map(|value| ("timeoutMs", value)));
             limits.extend(
                 declared
                     .max_model_calls

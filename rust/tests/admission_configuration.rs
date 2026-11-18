@@ -928,6 +928,7 @@ fn workflow_channel() -> WorkflowChannel {
         delegation: None,
         configuration: Some(workflow_configuration()),
         configuration_declaration: Default::default(),
+        timeout_ms: None,
     }
 }
 

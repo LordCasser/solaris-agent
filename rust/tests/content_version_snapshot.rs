@@ -55,6 +55,7 @@ fn channels(version: &str) -> Vec<Channel> {
             max_tool_calls: None,
             max_concurrent_tools: None,
             delegation: None,
+            timeout_ms: None,
         }
         .into(),
         LoopChannel {

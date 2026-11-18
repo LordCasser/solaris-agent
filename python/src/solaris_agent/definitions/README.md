@@ -26,7 +26,9 @@
   - `advance(checkpoint, ctx)` 每阶段一次驱动(同步或协程,收最新检查点克隆与 `WorkflowContext`);
   - `read_output(output, state)` 可选终验(非 ServiceError 异常 → failed/invalid-output)。
   - `limits` 可声明 `maxModelCalls`/`maxToolCalls` 限定**单个调查**的模型轮与工具调用数(未声明即不限;超出使输入 failed/`model-limit`|`tool-limit`,遗漏 end 的纠正与被禁 end 的循环因此有界),
+  - `timeoutMs`(该输入自己的接纳起算期限,正安全整数,`0` 拒绝;缺省不写 `deadlineAt`),
   - 以及 `maxConcurrentTools`(正安全整数,会话级固定,缺省 absent)。
+  - 配置面只有 channel 声明了的限额才能开放,`timeoutMs` 的 ceiling 就是该声明值;未声明时配置该键为 `invalid-configuration`。
   - 声明形状错误报 invalid-channel / invalid-model / invalid-instructions / invalid-sampling / invalid-read-output / invalid-limits。
   - 每个配置在装配时独立解析 provider/model 目录与工具名单(见 [server](../server/README.md));带 `end` 的配置才能用于调查(运行时缺 end → missing-end-schema);`delegation` 同 interactive(F7)。
 - `delegation` 声明(`delegation.py`):`{"maxGeneration": ≥0, "maxChildren": ≥1, "targets": {name: 配置}}`——target 即一个普通 conversation 配置(`configuration.py` 共享冻结:同 workflow 配置形状)且**必须**声明 `end` schema(child 完成只能来自有效 end 候选);
@@ -111,7 +113,7 @@
 - `delegation.py`:delegation 声明冻结(边界、target 名与配置形状,end 必填)。
 - `interactive_channel.py`:`InteractiveChannel` 声明值与 `define_interactive_channel` 工厂(含 limits:timeoutMs/maxQueuedInputs/maxToolCalls/maxConcurrentTools、tools 名单、`read_output` 终验回调与 delegation 校验)。
 - `loop_channel.py`:`LoopChannel` 声明值与 `define_loop_channel` 工厂(interval_ms 正整数、execute 复用 workflow 冻结、limits 仅 timeoutMs/maxModelCalls/maxToolCalls/maxConcurrentTools 且为正安全整数)。
-- `workflow_channel.py`:`WorkflowChannel` 声明值与 `define_workflow_channel` 工厂(execute.configurations 逐项经共享冻结;`limits` 冻结 maxModelCalls/maxToolCalls/maxConcurrentTools 为正安全整数)。
+- `workflow_channel.py`:`WorkflowChannel` 声明值与 `define_workflow_channel` 工厂(execute.configurations 逐项经共享冻结;`limits` 冻结 timeoutMs/maxModelCalls/maxToolCalls/maxConcurrentTools 为正安全整数,`timeoutMs` 缺省不设期限)。
 - `provider.py`:`validate_provider` 校验并克隆 provider 声明(含 `_http_url` 的 baseUrl 取值集校验);`split_model` 拆分目录身份。
 - `tool.py`:`ToolDefinition` 声明值与 `define_tool` 工厂(保留名、schema/callbacks/sources/replay 校验)。
 - `mcp_tool.py`:`McpToolSource` 声明值、

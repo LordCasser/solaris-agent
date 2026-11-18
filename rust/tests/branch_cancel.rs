@@ -488,6 +488,7 @@ async fn workflow_cancellation_uses_own_inputs_and_nonbranch_kinds_keep_default_
         max_concurrent_tools: None,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap();
     let generation = define_generation_channel(GenerationChannel {

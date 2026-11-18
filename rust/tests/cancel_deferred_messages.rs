@@ -372,6 +372,7 @@ fn scout_channel() -> Channel {
         configuration: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
+        timeout_ms: None,
     })
     .unwrap()
     .into()

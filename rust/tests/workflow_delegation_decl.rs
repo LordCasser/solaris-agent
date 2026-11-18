@@ -184,6 +184,7 @@ fn workflow_channel(
         advance: idle_advance(),
         read_output: None,
         delegation,
+        timeout_ms: None,
     }
 }
 

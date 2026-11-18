@@ -185,6 +185,7 @@ fn channel(flow: bool) -> Channel {
             }),
             read_output: None,
             delegation,
+            timeout_ms: None,
         })
         .unwrap()
         .into()

@@ -40,6 +40,7 @@ fn channels(progress: Option<Progress>) -> Vec<Channel> {
             panic!("assembly must not call read_output")
         })),
         delegation: None,
+        timeout_ms: None,
     };
     let looped = LoopChannel {
         configuration_declaration: Default::default(),

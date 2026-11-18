@@ -350,6 +350,7 @@ fn workflow(configurations: Vec<WorkflowConfiguration>, delegation: Option<Deleg
         advance,
         read_output: None,
         delegation,
+        timeout_ms: None,
     })
     .unwrap()
     .into()

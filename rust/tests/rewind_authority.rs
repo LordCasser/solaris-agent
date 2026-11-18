@@ -413,6 +413,7 @@ fn workflow(initial_calls: Arc<AtomicUsize>) -> Channel {
         }),
         advance, read_output: None, delegation: None, max_model_calls: None, max_tool_calls: None,
         max_concurrent_tools: None,
+        timeout_ms: None,
     }).unwrap().into()
 }
 

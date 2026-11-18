@@ -18,8 +18,11 @@ class WorkflowChannel:
     `limits.maxModelCalls` bounds the model rounds of one investigation and
     `limits.maxToolCalls` bounds its tool calls, while
     `limits.maxConcurrentTools` declares the per-conversation batch ceiling
-    (default 1). The budgets are optional and a workflow declaring neither
-    stays unbounded until the program finishes or the host stops the session.
+    (default 1). `limits.timeoutMs` is the input deadline measured from that
+    input's own admission, including an explicit continuation; omitting it
+    leaves the input without `deadlineAt`. The budgets are optional and a
+    workflow declaring none of them stays unbounded until the program
+    finishes or the host stops the session.
     `delegation` declares supervised child targets the channel's investigations
     may create through the
     conversation_create system tool.
@@ -41,14 +44,16 @@ class WorkflowChannel:
 
 
 def _limits(limits) -> dict:
-    """Freeze investigation budgets and the tool-batch concurrency ceiling.
+    """Freeze investigation budgets, the tool-batch ceiling, and the deadline.
 
     The correction loop that feeds a missing `end` back to the model and the
     loop where `end` is never allowed both stay bounded only if a ceiling
     exists, so a declared budget is what makes the contract's "耗尽额度"
-    reachable instead of an unbounded model call loop.
+    reachable instead of an unbounded model call loop. `timeoutMs` uses the
+    same positive safe-integer rule as a loop round; `0` is not a deadline.
     """
-    allowed = {"maxModelCalls", "maxToolCalls", "maxConcurrentTools"}
+    allowed = {"timeoutMs", "maxModelCalls", "maxToolCalls",
+               "maxConcurrentTools"}
     if limits is None:
         return {}
     if not isinstance(limits, dict) or set(limits) - allowed:
@@ -82,10 +87,16 @@ def define_workflow_channel(*, name, version, execute, initial, advance,
     `initial` parses the admitted input into the workflow state, `advance`
     drives one phase per invocation through the WorkflowContext handle, and
     the optional `read_output` validates the finished output against the
-    state before the input completes. `limits` optionally bounds each
-    investigation's model rounds and tool calls, and its tool-batch concurrency.
-    `progress(checkpoint)` optionally declares a synchronous JSON business
-    projection. Declaration retains it without calling or checking its result.
+    state before the input completes. The checkpoint handed to `advance`
+    carries `state` (parsed once by `initial`, never rewritten afterwards)
+    and `saved` (each `save` appends the phase result as the next
+    sequentially keyed entry, rather than updating `state`), plus the
+    stable-key `investigations`/`requests` maps and a `revision` counter.
+    `limits` optionally bounds each investigation's model rounds and tool
+    calls, its tool-batch concurrency, and the input deadline (`timeoutMs`,
+    counted from that input's admission). `progress(checkpoint)` optionally
+    declares a synchronous JSON business projection. Declaration retains it
+    without calling or checking its result.
     """
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ServiceError("invalid-channel-id")

@@ -73,7 +73,7 @@ F1 的服务入口、F2 的卷所有权与恢复入口、P0 批的归属与 regi
   - 输入集是该 channel 声明冻结面中影响执行与恢复的部分——
   - kind、声明指令、解析后的目录模型身份（provider id + 目录条目）、
   - 排序去重后的声明工具名（interactive 取 `channel.tools`，省略由 channel 自身归一为“没有用户工具”、描述符因此恒为名单；workflow/loop 配置与委派目标取各自 `tools` 声明并保留声明三态——省略为 `null`、显式空集合为 `[]`、名单为排序去重数组，省略继承与显式空是两种部署声明、哈希必须分开；不取注册求交后的解析面，注册面增减与 MCP 刷新都不移动该标识）、
-  - 采样声明（输出 token 上限）、影响恢复的上限子集（`maxModelCalls`/`maxToolCalls`——恢复续行的轮次/调查按原事实对新部署上限重查;`timeoutMs`/`maxQueuedInputs` 只在接纳时生效、`maxConcurrentTools` 创建即随 session 快照固化,三者不影响既有 session 的执行与恢复,不入哈希）、
+  - 采样声明（输出 token 上限）、影响恢复的上限子集（`maxModelCalls`/`maxToolCalls`——恢复续行的轮次/调查按原事实对新部署上限重查;`timeoutMs` 含 workflow 新声明的输入期限与 loop 的单轮期限,和 `maxQueuedInputs` 一样只在接纳时生效、`maxConcurrentTools` 创建即随 session 快照固化,三者不影响既有 session 的执行与恢复,不入哈希）、
   - workflow/loop 各命名配置的同形声明、delegation 目标与 loop `intervalMs`。
   - provider 传输字段（`baseUrl`/auth）、凭证、回调与其他 channel 的声明不入哈希——无关 channel 或无关装配变化不判不兼容。
   - 序列化取 canonical JSON（`serde_json` 键字典序、紧凑）后 sha256,同声明跨重启逐字节稳定;哈希只在本语言声明面内比较,不承诺与其他语言对同一声明逐字节相同。

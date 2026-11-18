@@ -22,7 +22,7 @@ import type { InvestigationEntry, WorkflowRecord } from '../records/checkpoint.j
 import type { Change } from '../storage/journal.js';
 import { attemptKey } from '../records/attempt.js';
 import { canPersist, isJsonObject, persistableReplacer } from '../util/json.js';
-import { now } from '../util/time.js';
+import { deadlineAfter, now } from '../util/time.js';
 import { newRef } from '../util/ids.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { authorizeRequestRead, skillOutbound } from '../core/model/skillText.js';
@@ -68,9 +68,16 @@ export function parseInitial(channel: RoundChannel, content: string): unknown {
   }
 }
 
-/** Stage the workflow admission: the accepted input record and its first checkpoint. */
+/** Stage the workflow admission: the accepted input record and its first checkpoint.
+
+    A loop round does not come through here. Its own `roundInput` already writes
+    that round's deadline, so this function must not be given a loop admission
+    or the same record would receive two deadlines. A declared `timeoutMs`
+    starts this input's deadline at this acceptance. */
 export function stageAdmission(channel: RoundChannel, requestId: string, content: string): { changes: Change[]; record: InputRecord } {
   const record: InputRecord = { requestId, content, status: 'accepted', acceptedAt: now() };
+  const timeout = channel.limits.timeoutMs;
+  if (typeof timeout === 'number') record.deadlineAt = deadlineAfter(timeout);
   const checkpoint = initialRecord(parseInitial(channel, content));
   if (channel.progress !== undefined) checkpoint.progress = evaluateProgress(channel, checkpoint);
   return {

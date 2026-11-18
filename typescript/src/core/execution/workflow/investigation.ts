@@ -142,8 +142,9 @@ export class Investigation {
 
 /** The coordination caller view of one investigation's own conversation.
 
-    Plain workflow inputs carry no deadline. Loop investigations retain the
-    original round deadline for coordination waits as well as ordinary tools. */
+    The caller keeps the deadline the admitted input persisted, when it has one.
+    An undeclared workflow still has none; a declared workflow and a loop round
+    both keep the original admission deadline for coordination waits and tools. */
 export function coordinationCaller(state: DelegationState, port: WorkflowPort, carrier: Investigation): Caller {
   return {
     conversationId: carrier.conversation.conversationId,

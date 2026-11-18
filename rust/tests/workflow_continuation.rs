@@ -54,6 +54,7 @@ fn channel(initial_calls: Arc<AtomicUsize>, advance: Advance) -> Channel {
             Ok(json!({"body": content}))
         }), advance, max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,
         read_output: None, delegation: None,
+        timeout_ms: None,
     }).unwrap().into()
 }
 

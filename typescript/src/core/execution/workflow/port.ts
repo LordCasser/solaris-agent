@@ -77,7 +77,7 @@ export type WorkflowPort = ObservationPort & {
   authorizeSources(request: FrozenRequest): void;
   /** Report whether the admitted input already reached a terminal or checkpoint state. */
   settled(): boolean;
-  /** The absolute deadline this input persisted at admission; a plain workflow has none. */
+  /** The absolute deadline this input persisted at admission, when one was declared. */
   deadline(): string | undefined;
   check(action: 'read' | 'execute'): void;
   toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;

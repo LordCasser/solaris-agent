@@ -1577,6 +1577,7 @@ async fn loop_channel_declaration_validation() {
             advance: idle,
             read_output: Some(read_output),
             delegation: None,
+            timeout_ms: None,
         })
         .is_ok()
     );

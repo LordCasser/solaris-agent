@@ -292,6 +292,7 @@ fn channel(kind: &str, executable: bool, policy: &Arc<Policy>) -> Channel {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            timeout_ms: None,
         }
         .into(),
     }

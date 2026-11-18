@@ -198,6 +198,7 @@ impl Fixture {
                 advance,
                 read_output: None,
                 delegation,
+                timeout_ms: None,
             }
             .into(),
             "loop" => LoopChannel {

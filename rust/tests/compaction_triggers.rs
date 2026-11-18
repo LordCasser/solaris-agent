@@ -229,6 +229,7 @@ fn investigation(
         max_concurrent_tools: None,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap();
     AgentServer::create(ServerOptions {

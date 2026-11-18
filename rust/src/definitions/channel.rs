@@ -2,10 +2,10 @@
 
 use serde_json::Value;
 
-use super::generation_channel::{GenerationChannel, ReadOutput, define_generation_channel};
-use super::interactive_channel::{InteractiveChannel, define_interactive_channel};
+use super::generation_channel::{define_generation_channel, GenerationChannel, ReadOutput};
+use super::interactive_channel::{define_interactive_channel, InteractiveChannel};
 use super::loop_channel::LoopChannel;
-use super::workflow_channel::{WorkflowChannel, define_workflow_channel};
+use super::workflow_channel::{define_workflow_channel, WorkflowChannel};
 use crate::errors::Result;
 
 /// 一份已冻结的 channel 声明。
@@ -193,14 +193,14 @@ impl Channel {
         }
     }
 
-    /// 期限上限(毫秒)。generation/interactive 从每条输入接纳起算,loop 从
-    /// **每一轮**接纳起算;workflow 没有 channel 级期限。
+    /// 期限上限(毫秒)。generation/interactive/workflow 从每条输入自己的接纳起算
+    /// (workflow 的显式续行按新接纳时刻重算),loop 从**每一轮**接纳起算。
     pub fn timeout_ms(&self) -> Option<u64> {
         match self {
             Self::Generation(channel) => channel.timeout_ms,
             Self::Interactive(channel) => channel.timeout_ms,
             Self::Loop(channel) => channel.timeout_ms,
-            Self::Workflow(_) => None,
+            Self::Workflow(channel) => channel.timeout_ms,
         }
     }
 
@@ -316,7 +316,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Channel, define_channel};
+    use super::{define_channel, Channel};
     use crate::definitions::generation_channel::GenerationChannel;
     use crate::definitions::interactive_channel::InteractiveChannel;
     use crate::definitions::loop_channel::LoopChannel;
@@ -369,6 +369,7 @@ mod tests {
             advance: Arc::new(|_state, _context| Box::pin(async { Ok(()) })),
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
     }
 

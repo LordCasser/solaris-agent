@@ -261,7 +261,7 @@
 - staging 共用 `inbox::deliver(NextTurn)`，input 与 checkpoint 同批 append/apply，成功后才登记并锁外启动；真实 Journal 拒绝不发布投影或句柄。
 - 原 state/saved/requests/investigations 原样继承，source input 按 `journal.order()` 筛选 snapshot 后取最后一条，input 保存 `branchId` 与 `continuation:{requestId,head}`，接纳时间和 `admittedSeq` 使用本次新值。
 - checkpoint 新 UUID scope 只隔离新调查，继承 `conversationKey` 保持原值；若有内部 `inputRef`，先核它等于固定 head 实际选中的 source.requestId，再由纯 `bind_input` 重绑定新 input，legacy 缺省不回填，缓存完整条目原样保留。
-- workflow 无 timeout 声明，不额外生成 deadline 字段；恢复只登记 current 分支已接纳的新输入，空分支不会启动祖先 accepted 版本，旧 submissions 保全原结果。
+- 声明了 `timeout_ms` 时，续行记录按**这次接纳时刻**写入 `deadlineAt`（与 loop 轮记录同形，不读原输入的期限）；未声明则不写该字段。恢复只登记 current 分支已接纳的新输入，空分支不会启动祖先 accepted 版本，旧 submissions 保全原结果。
 
 - `MessageQuery { branch_id, head, cursor, limit, until_commit }` 是 crate 根导出的查询参数，`Session::messages(query)` 返回精确 `{messages,nextCursor,branchId,head,untilCommit}`，0 号私有前缀不公开。
 - History 在同一锁内固定 branch/head/物理上界，按祖先 node 的 seq 集合调用 `Journal::snapshot` 取每 id 版本；head 缺省配旧 until 时选择该上界内的前缀，until 不早于 head/branch 创建且不超日志，limit 缺省 50、范围 1..=200。
@@ -418,7 +418,7 @@ F1 generation 最小生命周期、F2 恢复语义、F3 错误与停止、F4 int
   - 冷 session 可直接 rebind(不经 open,不进 registry,冷路径与并发 create 在同一把 registry 锁下串行)。
   - 真实入口与逐 Scenario 验证见 [test_session_rebind.rs](../../tests/session_rebind.rs)。
 - **workflow 输入（F6）**（[`workflow.rs`](workflow.rs)）：
-  - `submit` 把已接纳输入与首个检查点（`state`/`saved`/`investigations`/`requests`）同批写入，`initial` 的解析结果即流程状态；
+  - `submit` 把已接纳输入与首个检查点（`state`/`saved`/`investigations`/`requests`）同批写入，`initial` 的解析结果即流程状态；声明了 `timeout_ms` 时输入记录带从这次接纳起算的 `deadlineAt`（仅 `Some` 时写字段），未声明则记录没有该字段，期限机器不判期限；
   - 失败终态与停止批同批闭合活动调查及其未配对调用（调查 turn 按 failed、条目记 code），回执进入调查自己的对话；
   - `recover()` 不把未到期的被打断 workflow 输入判失败——检查点是恢复锚，它以 `result-unknown` 闭合被打断的调查后从最后 revision 重入 `advance`；
   - 已保存的停止决定优先按 cancelled 收尾，已过原期限的中断输入沿既有 deadline 终态收尾、被打断调查保持 `result-unknown` 同批闭合（见 recover 段）；

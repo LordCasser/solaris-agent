@@ -145,6 +145,7 @@ fn channel(probe: &Arc<Probe>, looped: bool) -> Channel {
         max_concurrent_tools: None,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     };
     if looped {
         LoopChannel {

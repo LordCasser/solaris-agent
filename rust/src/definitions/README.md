@@ -23,7 +23,7 @@ F1 的 generation、F4 的 interactive、F6 的 workflow 与 F8 的 loop 四种 
   - 装配路径用 `define_channel` 按 kind 再校验一次。
   - `From<GenerationChannel>`/`From<InteractiveChannel>`/`From<WorkflowChannel>`/`From<LoopChannel>` 让调用方用 `.into()` 交给 `ServerOptions`。
   - `model()` 返回 `Option`：流程 kind 没有 channel 级模型，采样身份在各命名配置里；`instructions()` 对流程 kind 为空串（每条调查的前缀自带配置指令）。
-  - `is_flow()` 归并"检查点驱动的流程 kind"，`flow()` 交回执行链需要的那份声明（workflow 用自己的，loop 由 `LoopChannel::as_workflow` 投影出同形的一个，不带间隔与期限，委派声明跟进去），`timeout_ms()` 对 loop 是**单轮**期限。
+  - `is_flow()` 归并"检查点驱动的流程 kind"，`flow()` 交回执行链需要的那份声明（workflow 用自己的，loop 由 `LoopChannel::as_workflow` 投影出同形的一个，不带间隔与期限——投影的 `timeout_ms` 固定为 `None`，单轮期限仍只从 `Loop` 变体读取，委派声明跟进去），`timeout_ms()` 对 generation/interactive/workflow 是该输入自己的期限，对 loop 是**单轮**期限。
   - `max_concurrent_tools()` 对 interactive/workflow/loop 返回有效值（缺省为1），generation 为 `None`；loop 的 `flow()` 投影保留其声明。
   - `delegation()` 是三种声明委派的 kind（interactive/workflow/loop）共用的委派声明入口（同形；generation 恒为 `None`）。
 - `define_generation_channel(channel)`：无工具单次 channel。
@@ -49,7 +49,7 @@ F1 的 generation、F4 的 interactive、F6 的 workflow 与 F8 的 loop 四种 
   - 配置名唯一且合法、每个配置的 `provider/model`、
   - `sampling.maxOutputTokens`（`invalid-sampling`）、
   - `tools`（三态：省略继承可继承面、`[]` 没有用户工具、显式名单唯一且各自合法；未注册名在装配时 `invalid-channel`）、
-  - `end`（候选 schema 必须是 `type:"object"`，否则 `invalid-channel`）与调查限额 `max_model_calls`/`max_tool_calls`（正的安全整数，否则 `invalid-limits`；缺省不限）及 `max_concurrent_tools`（一个普通工具批的并发上限，正安全整数或省略、缺省有效值为1，否则 `invalid-limits`）。
+  - `end`（候选 schema 必须是 `type:"object"`，否则 `invalid-channel`）、`timeout_ms`（一条输入的期限，正的安全整数或省略，否则 `invalid-limits`；缺省不设期限，接纳与显式续行都不写 `deadlineAt`）与调查限额 `max_model_calls`/`max_tool_calls`（正的安全整数，否则 `invalid-limits`；缺省不限）及 `max_concurrent_tools`（一个普通工具批的并发上限，正安全整数或省略、缺省有效值为1，否则 `invalid-limits`）。
   - 可选 `delegation` 字段声明本 channel 的委派目标与递归上限：**复用** `define_delegation` 那一份规则（不在此复制目标形状规则），因此上限错误与 interactive 同码 `invalid-delegation`，未注册的目标工具名在装配时同 interactive 以 `invalid-channel` 拒绝；
   - 装配出的绑定交给 session，调查因此成为委派树的第 0 代父级；
   - 缺省（`None`）与未声明时行为完全不变。

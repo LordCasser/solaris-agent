@@ -245,6 +245,7 @@ impl Fixture {
                 advance,
                 read_output: None,
                 delegation: Some(delegation),
+                timeout_ms: None,
             }
             .into(),
             _ => unreachable!(),

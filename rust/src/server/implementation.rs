@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::agent_server::Binding;
@@ -107,7 +107,7 @@ fn sampling(max_output_tokens: Option<u64>) -> Value {
 
 /// 恢复查查的上限子集:只有声明了至少一项才携带该段。
 ///
-/// `timeoutMs`/`maxQueuedInputs` 只在输入接纳时生效,`maxConcurrentTools` 创建
+/// `timeoutMs`（workflow 与 loop 的声明一样）/`maxQueuedInputs` 只在输入接纳时生效,`maxConcurrentTools` 创建
 /// 即随 session 快照固化——改变其中任何一个都无法改变既有 session 的执行或
 /// 恢复方式,所以不入哈希。
 fn recovery_limits(max_model_calls: Option<u64>, max_tool_calls: Option<u64>) -> Value {
@@ -194,13 +194,13 @@ mod tests {
     use std::sync::Arc;
 
     use futures_util::future::BoxFuture;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     use super::{descriptor, hash};
     use crate::definitions::{
-        Channel, GenerationChannel, InteractiveChannel, LoopChannel, Replay, ToolDefinition,
-        WorkflowChannel, WorkflowConfiguration, define_generation_channel, define_loop_channel,
-        define_workflow_channel,
+        define_generation_channel, define_loop_channel, define_workflow_channel, Channel,
+        GenerationChannel, InteractiveChannel, LoopChannel, Replay, ToolDefinition,
+        WorkflowChannel, WorkflowConfiguration,
     };
     use crate::server::agent_server::Binding;
 
@@ -276,6 +276,7 @@ mod tests {
             advance,
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
     }
 

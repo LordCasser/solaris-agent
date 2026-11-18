@@ -17,7 +17,7 @@ from ..core.tool import receipt
 from ..errors import ServiceError
 from ..records import checkpoint
 from ..util.json_copy import clone
-from ..util.time import expired, now
+from ..util.time import deadline_after, expired, now
 from . import progress
 from .status import SETTLED
 
@@ -49,9 +49,16 @@ def parse_initial(channel, content):
 
 
 def stage_admission(session, request_id, content) -> tuple[list, dict]:
-    """Stage the workflow admission: the accepted input and its checkpoint."""
+    """Stage the workflow admission: the accepted input and its checkpoint.
+
+    A declared `timeoutMs` is this input's own deadline, read once here.
+    The admission stamp may tighten it afterwards; recovery never rereads it.
+    """
     record = {"requestId": request_id, "content": content, "status": "accepted",
               "acceptedAt": now()}
+    timeout = session.channel.limits.get("timeoutMs")
+    if timeout is not None:
+        record["deadlineAt"] = deadline_after(timeout)
     if session.kind == "workflow":
         record["branchId"] = session._journal.records["current"]["branchId"]
     workflow = checkpoint.initial_record(parse_initial(session.channel, content))

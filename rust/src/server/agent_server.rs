@@ -1440,6 +1440,7 @@ mod tests {
                 ),
                 read_output: None,
                 delegation: None,
+                timeout_ms: None,
             }),
             provider: json!({"id": "prov"}),
             model_entry: json!({"id": "text"}),

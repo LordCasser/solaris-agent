@@ -68,7 +68,7 @@ definitions 描述使用方能够装配什么:channel 定义工厂、配置选�
   - 显式名单按声明序与该面求交),装配解析未注册名 → `invalid-channel`,刷新只丢弃已不在注册面的名字(见 [core/tool](../core/tool/README.md)),`end` 是调查完成候选的 object 根 JSON Schema(`invalid-channel`);
   - `initial(content)` 解析接纳正文为流程 state,`advance(progress, ctx)` 每次推进一个阶段(`WorkflowProgress` 携带 `state`/`saved`/`investigations`/`requests`/`revision`),`readOutput(output, state)` 可选校验最终输出(`invalid-read-output` 拒绝非函数);
   - `delegation` 与 interactive 同形同校验(`parseDelegation`,`invalid-delegation`),声明后该 channel 的调查以第 0 代身份获得四个协调工具并成为委派父级(见 [core/conversation/delegation](../core/conversation/delegation/README.md))。
-  - workflow channel 的 `limits` 接受调查预算 `maxModelCalls`/`maxToolCalls` 与每工具批并发上限 `maxConcurrentTools`,其中并发上限为正安全整数且省略时消费者默认1。
+  - workflow channel 的 `limits` 接受 `timeoutMs`(本输入接纳起算的绝对期限;省略则记录不写 `deadlineAt`)、调查预算 `maxModelCalls`/`maxToolCalls` 与每工具批并发上限 `maxConcurrentTools`。期限与预算均为正安全整数,0 与越界为 `invalid-limits`;并发上限省略时消费者默认 1。
 - **loop**:
   - `defineLoopChannel({name, version, intervalMs, execute, initial, advance, progress?, readOutput?, delegation?, limits?, configuration?})`——固定间隔 loop 声明。
   - `intervalMs` 为固定时间点间隔(正安全整数,否则 `invalid-channel`);
@@ -151,7 +151,7 @@ definitions 描述使用方能够装配什么:channel 定义工厂、配置选�
   - `WorkflowProgress`(loop 轮另带可选 `round`/`schedule`)/`WorkflowProgressProjection`/
   - `WorkflowAdvance`/
   - `WorkflowInitial`/
-  - `WorkflowReadOutput` 类型与 `defineWorkflowChannel` 工厂(命名配置校验、`end` schema 与三态 `tools` 声明读取、内嵌 `delegation` 的读取、`configurationDeclaration`,并导出 loop 复用的 `readExecute`/`readConversationConfiguration`,channel limits 含调查预算与 `maxConcurrentTools`)。
+  - `WorkflowReadOutput` 类型与 `defineWorkflowChannel` 工厂(命名配置校验、`end` schema 与三态 `tools` 声明读取、内嵌 `delegation` 的读取、`configurationDeclaration`,并导出 loop 复用的 `readExecute`/`readConversationConfiguration`,channel limits 含 `timeoutMs`、调查预算与 `maxConcurrentTools`)。
 - `provider.ts`:`Provider`/`ProviderModel` 类型、`validateProvider` 声明校验(含 `httpUrl` 的 baseUrl 取值集,原始串判定面见 `HIDDEN_BY_PARSING`/`BAD_PERCENT_ESCAPE`/`RAW_AUTHORITY`)、`splitModel` 目录身份拆分。
 - `tool.ts`:`ToolDefinition`/`ToolInput`/`ToolContext` 类型、`TOOL_NAME`/`RESERVED_TOOL_NAMES` 与 `defineTool` 工厂。
 - `mcpTool.ts`:

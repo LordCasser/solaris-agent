@@ -316,6 +316,7 @@ fn channels_declaring(tools: &[&str]) -> Vec<solaris_agent::Channel> {
             advance: Arc::clone(&advance),
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
         .unwrap()
         .into(),
@@ -923,6 +924,7 @@ async fn rebind_only_interactive_other_kinds_unsupported() {
             advance: advance.clone(),
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
         .unwrap()
         .into(),

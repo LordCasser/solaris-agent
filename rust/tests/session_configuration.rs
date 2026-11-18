@@ -750,6 +750,7 @@ async fn a_workflow_selector_uses_its_own_host_model() {
         advance,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap();
     let server = server(

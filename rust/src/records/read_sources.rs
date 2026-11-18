@@ -205,6 +205,7 @@ mod tests {
                 max_tool_calls: None,
                 max_concurrent_tools: None,
                 delegation,
+                timeout_ms: None,
             }
             .into(),
             LoopChannel {

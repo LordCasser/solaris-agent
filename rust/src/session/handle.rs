@@ -2060,6 +2060,7 @@ mod checkpoint_progress_tests {
                     advance: Arc::new(|_, _| Box::pin(std::future::pending())),
                     read_output: None,
                     delegation: None,
+                    timeout_ms: None,
                 }
                 .into(),
             ],
@@ -2198,6 +2199,7 @@ mod response_adoption_fault_tests {
                 max_concurrent_tools: None,
                 read_output: None,
                 delegation: None,
+                timeout_ms: None,
             }
             .into()
         } else {
@@ -2676,6 +2678,7 @@ mod tool_activity_liveness_tests {
             max_tool_calls: None,
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
         .unwrap();
         let server = fixture_channel(

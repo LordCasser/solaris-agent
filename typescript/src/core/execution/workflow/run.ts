@@ -6,8 +6,8 @@
     forever: the input fails with `workflow-no-progress`. A saved stop decision
     or a hosting close ends the loop without writing anything — the decision
     already won, and a close keeps the checkpoint recoverable. A declared
-    deadline (a loop round's own) bounds the whole round: once it passed, no
-    further phase starts and the round closes with `deadline`. */
+    deadline (the admitted input's own) bounds the whole input: once it passed,
+    no further phase starts and the input closes with `deadline`. */
 import { ServiceError } from '../../../errors/serviceError.js';
 import { callbackView } from '../../../records/checkpoint.js';
 import { expired } from '../../../util/time.js';

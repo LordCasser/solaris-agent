@@ -83,6 +83,7 @@
   - generation 保持单输入(不同新 ID 返回 input-limit 409);
   - interactive 每个被纳入的输入在其启动批次获得一个 turn——空闲即接纳为 accepted 并同批写入 running turn 与用户消息,活动 turn 未终态时只接纳为 queued、不建 turn(声明 `limits.maxQueuedInputs` 时超容拒绝 queue-full 429);
   - 每输入的 `limits.timeoutMs` 在各自接纳时起算绝对期限,排队不延长原期限。
+  - workflow 同样只在 channel 声明了 `limits.timeoutMs` 时,于接纳记录写绝对 `deadlineAt`;未声明不写该字段,同输入恢复不刷新,停止决定仍先于期限。
   - **投递分层(F8.5)**:人的输入按 next-turn 语义经 `core/conversation/inbox.deliver` 接纳(定位→授权→接纳→唤醒;接纳段自身不加授权检查点,F12 起 submit 门位于接纳边界的 staging 之前,create 在 `create_session`、execute 在每轮派发);
   - 队首推进在 turn 启动这个 claim 边界经共享 `inbox.claim` 同批释放输入/turn 修订与用户消息。
   - `Submission.wait()` 返回终态投影(completed/failed/cancelled/blocked,另有 discarded——排队输入随主 turn 失败/取消被同批丢弃;终态唯一归 turn,输入只保留 queued/accepted/discarded 投递态;interactive 的 end 收束 output 为校验后的 end 参数),
@@ -126,7 +127,7 @@
   - 若存在内部 inputRef，先核它等于原 head 所选 source.requestId，再由 records.bind_input 重绑定新 continuation ID，缺字段 legacy 不回填；
   - 其余旧条目/缓存身份、revision 和已提交 progress 不改写，新调查按 scope 建键。
   - 冷恢复只选 current branch 的新 accepted 输入,空新分支不驱动祖先;同一新 submission 的 scope/acceptedAt 保持,调查重建后的额度由原 scoped 请求/调用事实延续。
-  - Python workflow 当前只有既有 maxModelCalls/maxToolCalls 配置,本项不添加 timeoutMs/deadline 或 maxTransitions。
+  - 声明了 `limits.timeoutMs` 时,续行按自己的接纳时刻重算 `deadlineAt`,不读原输入的期限;未声明则新记录也不写该字段。原输入终态与其期限保持不变。
 - 队列推进:活动 turn 终态后沿原 pump 启动队首一项(FIFO,持久 input 记录即队列);
   - 失败/取消同批把未 claim steer 退化为 next-turn并保留,普通 followUp 在 failed 时丢弃(discarded,带原原因 code),取消则按 `queue` 参数(缺省丢弃,`preserve` 保留并继续推进);
   - blocked 检查点保留队列原地等待。
@@ -732,7 +733,7 @@
   - expired-only 不提交 extra,仍由原终态成功批保存。
   - `effective_record` 为下轮模型/工具/join 派生原 turn 的有效期限;`publish` 将原 turn 视图发给全部已绑定输入,`canonical_record` 找回原驱动句柄的 owner。
   - 它不持有状态、任务或队列副本;`stage_fallback` 在终态全部宿主回调之后选择当前 branch 的未绑定 next-step,纯同步把 next-turn 修订放入调用方原批次。
-- `continuation.py`:显式 workflow 续行的同步定位、继承 staging 与接纳;复用 inbox/History/Session._append,授权重入后复查目标,不拥有第二套锁、回滚或恢复层。
+- `continuation.py`:显式 workflow 续行的同步定位、继承 staging 与接纳;复用 inbox/History/Session._append,授权重入后复查目标,不拥有第二套锁、回滚或恢复层。声明了 `timeoutMs` 时按本次接纳时刻写新的 `deadlineAt`,不继承原输入。
   - F12 起新 ID 在格式校验后、staging 前过 `submit` 门(replay 保持 read,staging 内采纳事实 read+history 授权保留)。
 - `branch_view.py`:interactive/workflow view 的纯派生层——以已提交 current 拷贝 branchId/head,按输入原 branchId 筛选首插序 inputs,复用 turn/input 终态规则推导 status 与 active;不读写 Journal、不复用祖先 input 作为当前结果。
 - `branch_control.py`:供 `Session.cancel` 与 `Session.interrupt_and_send` 共用的分支绑定边界——在授权前捕获显式 branch/current,精确 turn 与主 input 原 branch 比较,并在停止/组合批 append 前复核 current;不拥有新的授权或停止状态。
@@ -810,7 +811,7 @@
   - 队列容量检查、队首推进(promote 以 turn 启动为 claim 边界,经共享 `inbox.claim` 同批创建 turn 并释放输入修订与用户消息;resume/pump 在启动前将过期 queued 输入记为 discarded/deadline 并继续扫描 FIFO,不创建 turn);
   - `continue_turn` 在恢复的 `execute` 放行后以原 turn、原期限与已采用 replacement 续行(`run_turn(..., resume=...)`),不另开 turn、不启动排队输入,并先经 `delegation_child.resume_after_restart` 重建挂起 child、收束其余中断 child。
 - `progress.py`:同步业务进度 evaluator，只向宿主交付剔除私有 progress 的普通 checkpoint 独立副本、校验/复制JSON结果；不拥有状态或提交。当前用于 workflow/loop initial 和显式 save 的同批写入，原资格和 checkpoint 未变化检查仍归 Session 提交所有者。
-- `workflow.py`:workflow 的 session 侧协调——接纳批次(input+首版检查点及可选initial progress,宿主 `initial` 调用与 JSON 克隆校验)、
+- `workflow.py`:workflow 的 session 侧协调——接纳批次(input+首版检查点及可选initial progress,宿主 `initial` 调用与 JSON 克隆校验;声明 `timeoutMs` 时在该 input 上写 `deadlineAt`,缺省不写)、
   - 活动调查收束 staging(未配对调用闭合+该调查 conversation 的 pending inbox 消息按 `delegation.message.discard_pending` 同批显式丢弃(只作用于它自己的 key,成功完成路径不经过这里)+turn 关闭+检查点登记+child 级联,可跳过续等中的调查,供失败/取消/恢复批次复用)、
   - workflow 取消批次(停止决定+cancelled 终态+收束;`scope=session` 才带调度停止,`current-turn` 带本轮自己的调度修订以让下一固定点照常触发)、
   - 恢复拆 settle/resume 两段(F12/B3:settle=停止决定收尾、原期限已到中断输入的 deadline 收尾(调查仍 result-unknown 同批)与 result-unknown 收束、挂起 observe 的调查保持 active,不受续行门约束;resume=挂起续等+重驱动 advance,以及 blocked 检查点在 execute 放行后原地续行(拒绝不写),经 `execute` 门,停止决定优先;settle 段的两处 `close_input` 收尾以 `rearm_loop=False` 提交——批内调度修订照常落盘,进程内定时器不随批重装)、

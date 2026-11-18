@@ -180,6 +180,7 @@ fn channel(advance: Advance) -> Channel {
         advance,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap()
     .into()

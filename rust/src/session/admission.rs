@@ -423,6 +423,7 @@ mod workflow_call_status {
             max_concurrent_tools: None,
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
         .unwrap();
         let owner = server(directory.path(), channel, Some(protocol));

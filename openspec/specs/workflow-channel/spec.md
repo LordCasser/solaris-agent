@@ -57,6 +57,46 @@ save/finish SHALL 在存在本 invocation 在途调查时以 invalid-workflow-ca
 - **WHEN** 本 invocation 的调查已创建仍在等待的 child，随后执行资格变为 authorization-unavailable
 - **THEN** 父输入保持 blocked 检查点及原子项持久事实，本 invocation 及其后代的本地等待有限退出；迟到结果不追加请求、反馈、证据或候选，冷开零执行，显式恢复不复用旧进程资格
 
+### Requirement: 直接请求同 key 在途唯一
+
+宿主 MAY 在一次 advance 中以原生异步组合同时等待不同稳定 key 的直接请求，各请求保持独立的冻结请求、attempt 与预算身份。同一 invocation 内同 key 的在途直接请求 SHALL 唯一：第二条调用在命名配置解析、缓存查找与第二次外部动作之前以 `invalid-workflow-call` 拒绝，不冻结新请求、不登记 attempt、不产生第二次 provider 调用。原调用完成后，同 key 的后续顺序调用仍按既有语义返回完成缓存正文或重放已判定失败。直接请求在途集合 SHALL 独立于调查在途集合：在途直接请求不阻塞 `save`/`finish`，不改变 advance 返回时的在途调查裁决，恢复的新 invocation 不继承在途集合。loop 单轮沿用同一消费者。
+
+#### Scenario: 同 key 第二次在途直接请求
+- **WHEN** 第一次 `request(key)` 尚在等待模型，宿主以原生异步组合再次调用同 key `request`
+- **THEN** 第二次返回 `invalid-workflow-call`，不冻结新请求、不登记 attempt，provider 只收到第一次的调用；第一次完成后同 key 的顺序调用返回缓存正文，provider 调用数不再增加
+
+#### Scenario: 在途直接请求不阻塞阶段提交
+- **WHEN** 一条直接请求仍在途，宿主调用 `save` 保存阶段结果
+- **THEN** `save` 按既有语义提交，不因在途直接请求被拒绝
+
+#### Scenario: 不同 key 直接请求重叠
+- **WHEN** 宿主同时等待 K1 与 K2 两条直接请求
+- **THEN** 两次外部等待可重叠，缓存条目各按自身 key 提交，后提交者保留先提交者的检查点项
+
+### Requirement: workflow 期限声明
+
+workflow channel MAY 声明 `timeout_ms`（正整数，同一安全整数上界，0 拒绝），与 generation/interactive/loop 同形。声明后，服务 SHALL 在 workflow 输入接纳时把按该值计算的绝对期限写入输入记录；未声明时输入记录不带期限字段，行为与既有缺省一致。各执行门、停止收尾与恢复对 workflow 输入 SHALL 沿用与其他 kinds 相同的期限语义：已保存决定优先，过期中断在续行裁决前按 `deadline` 收尾且不再派发，同一输入的恢复不刷新其期限。rewind 后的显式续行 SHALL 按新接纳时刻计算自己的期限，不继承原输入（见 [timeline-branches](../timeline-branches/spec.md)）。session 配置面的 `limits.timeoutMs` SHALL 以 channel 声明值为上限对 workflow 开放；channel 未声明时配置面不接受该键。声明期限能拒绝逾期的成功提交，不承诺停机期间按时交付。
+
+#### Scenario: 声明期限后的接纳与过期
+- **WHEN** workflow channel 声明 `timeout_ms` 并接纳输入，执行跨过该期限
+- **THEN** 输入记录携带按接纳时刻计算的绝对期限；过期后的阶段提交、完成与采样按 `deadline` 拒绝，已保存决定优先于期限收尾
+
+#### Scenario: 未声明的缺省行为
+- **WHEN** workflow channel 未声明 `timeout_ms`
+- **THEN** 输入记录不带期限字段，接纳、推进与恢复行为与既有缺省一致
+
+#### Scenario: 崩溃跨期限的恢复
+- **WHEN** 已接纳输入的执行被中断，期限在其后过期，宿主显式 recover
+- **THEN** 该输入按 `deadline` 收尾且不再派发；不因恢复重新计算期限
+
+#### Scenario: 从已过期流程建立续行
+- **WHEN** 原输入已过期收尾，调用方从其合法安全点显式接纳新 requestId 续行
+- **THEN** 新输入按自己的接纳时刻计算新期限与预算，原输入终态不变
+
+#### Scenario: 配置面只收紧
+- **WHEN** channel 声明 `timeout_ms` 并开放配置面 `limits.timeoutMs`（上限为声明值），会话选取了一个不大于上限的值
+- **THEN** 该输入的期限按选取值计算且不晚于按声明值计算的期限；channel 未声明时配置面拒绝该键
+
 ### Requirement: 进度来自已提交事实
 
 workflow 的业务 input 进度／结果观察 SHALL 与检查点同批保存的公开进度一致；进度与最终结果交付时均按 session-service 检查当前读取权限，不透传内部模型正文增量。独立的 session／conversation 观察按 [session-service「会话范围的模型内容预览」](../session-service/spec.md#requirement-会话范围的模型内容预览) 交付该范围获准的真实预览，不将其当作业务阶段或结果。宿主可声明同步 `progress(checkpoint)` 生成 JSON 业务投影；服务 SHALL 仅在原 initial 和显式 save 边界求值并与对应 checkpoint 同批保存。finish 沿用最近已提交 details，终态 phase 表达业务完成；内部请求缓存或调查候选的更新不自行发布阶段进度。读取及冷开 SHALL 不重新调用 progress。回调重入或并发修改了本次投影所依据的 checkpoint 时，本次 save SHALL 拒绝提交旧投影；停止、原期限和 invocation 资格仍按原最终提交门裁决。固定流程可显示程序已确定的总阶段数，但不得声称存在模型动态计划。不以模型叙述或网络流结束作为阶段或业务完成证明。

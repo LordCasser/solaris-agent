@@ -17,13 +17,14 @@ const INPUT_KEYS = ['name', 'version', 'execute', 'initial', 'advance', 'progres
 const EXECUTE_KEYS = ['configurations'];
 const CONFIGURATION_KEYS = ['model', 'instructions', 'sampling', 'tools', 'end'];
 
-/** The declared investigation budgets of one workflow: model rounds and tool calls.
+/** The declared budgets of one workflow: its deadline and its investigation ceilings.
 
     The correction loop that feeds a missing `end` back to the model, and a
     loop where `end` is never authorized, both stay bounded only if a ceiling
-    exists; a workflow declaring none stays unbounded. A deadline belongs to a
-    loop round, so this channel kind rejects it. */
-const INVESTIGATION_LIMITS: readonly string[] = ['maxModelCalls', 'maxToolCalls', 'maxConcurrentTools'];
+    exists; a workflow declaring none stays unbounded. `timeoutMs` is the
+    absolute deadline of each admitted input, counted from that admission.
+    Omitting it leaves the input without a deadline. */
+const INVESTIGATION_LIMITS: readonly string[] = ['timeoutMs', 'maxModelCalls', 'maxToolCalls', 'maxConcurrentTools'];
 
 /** One frozen named configuration: what a direct request or an investigation samples. */
 export type WorkflowConfiguration = {
@@ -39,9 +40,12 @@ export type WorkflowConfiguration = {
 
 /** The checkpoint one `advance` invocation reads: parsed state plus committed progress.
 
-    `saved` holds the sequentially keyed phase results, `investigations` and
-    `requests` the stable-key entries, and `revision` counts committed changes.
-    A loop round also reads its ordinal and its trusted schedule. */
+    `state` is parsed once by `initial` and never rewritten afterwards; each
+    `save` appends the phase result as the next sequentially keyed entry of
+    `saved` (`"1"`, `"2"`, …) rather than updating `state`.
+    `investigations` and `requests` hold the stable-key entries, and `revision`
+    counts committed changes. A loop round also reads its ordinal and its
+    trusted schedule. */
 export type WorkflowProgress = {
   state: unknown;
   saved: Record<string, unknown>;
@@ -79,7 +83,7 @@ export type WorkflowChannel = {
   initial: WorkflowInitial;
   advance: WorkflowAdvance;
   progress?: WorkflowProgressProjection;
-  /** The declared investigation budgets; an undeclared one stays unbounded. */
+  /** The declared deadline and investigation budgets; an omitted one stays off. */
   limits: Limits;
   readOutput?: WorkflowReadOutput;
   /** The supervised delegation declaration; absent keeps F6 semantics. */
@@ -194,9 +198,10 @@ export function readExecute(value: unknown): { configurations: Readonly<Record<s
     `initial` parses the admitted input into the workflow state, `advance`
     drives one phase per invocation through its WorkflowContext handle, the
     optional `readOutput` validates the finished output against the state
-    before the input completes, `limits` optionally bounds each investigation's
-    model rounds and tool calls, and the optional `delegation` declares the
-    supervised child targets of the channel's investigations. */
+    before the input completes, `limits` optionally sets the input deadline and
+    bounds each investigation's model rounds and tool calls, and the optional
+    `delegation` declares the supervised child targets of the channel's
+    investigations. */
 export function defineWorkflowChannel(input: WorkflowChannelInput): WorkflowChannel {
   const raw = input as unknown;
   if (!isJsonObject(raw)) throw new ServiceError('invalid-channel');

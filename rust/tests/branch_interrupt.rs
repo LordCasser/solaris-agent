@@ -457,6 +457,7 @@ async fn authorization_switch_cannot_retarget_an_interrupt_and_idle_paths_keep_a
         max_concurrent_tools: None,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap();
     let generation = define_generation_channel(GenerationChannel {

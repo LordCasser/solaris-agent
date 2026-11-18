@@ -511,6 +511,7 @@ F1+F2+F3 的 generation 路径、F4 的 interactive 路径、F5 的工具链、F
   - 普通 `submit` 仅允许当前初建 branch 的一次正文输入:branch 的 base node 须为 parent=null 的 root,且 branch.createdSeq 等于 root.seq;
   - root 已有输入为 `input-limit`/409,rewind fork 的普通正文为 `invalid-input`,均在 `initial` 前拒绝。
   - 首次仍由原 `initial(content)` 解析流程 state(宿主抛错,或值不能原样持久化——非有限数、装箱 `Number`、环、bigint、孤立 surrogate,以及只在 `toJSON` 之后才非法的结果——都在落盘前成为 `invalid-input`/400,不写 input 与 workflow),同批提交「带原 branchId 的 accepted 输入 + `workflow` 首检查点(revision 0)」并显式申请 `workflow-start`,再按原 register/drive 顺序执行;
+  - 声明了 `limits.timeoutMs` 时,这次接纳写入 `deadlineAt`(从本次 `acceptedAt` 起算);未声明则记录没有该字段,各门不判期限。同输入 recover 不重算。配置面只有 channel 声明了该键才开放,且既有 bounds 只允许不晚于该上限的值;`stampSelection` 仍只在记录已有 `deadlineAt` 时覆盖。
   - 同 ID 在当前 read 成立时返回原 Submission。
   - 若 `initial` 同步重入已接纳同 ID,外层在最终 branch/名额断言前按当前 `read` 返回原 Submission,不覆盖原输入/checkpoint 或重复驱动;
   - 不同 ID 仍由原断言拒绝(名额为 `input-limit`,branch 变化为 `stale-branch`)。
@@ -524,6 +525,7 @@ F1+F2+F3 的 generation 路径、F4 的 interactive 路径、F5 的工具链、F
   - root 为 `invalid-input`,重复名额为 `input-limit`/409,非 current 为 `stale-branch`/409。
   - 经共享 `deliver('next-turn')` 同步定位和组批,接纳只保留原材料 read 检查,执行授权仍归原 driver。
   - 它从固定 History snapshot 复制原 state/saved/requests/investigations/revision 与正文,新接纳时间、branchId 和 `continuation:{requestId,head}` 指向原输入/固定截点,不再 parse 或调用 initial。
+  - 续行在自己的接纳时刻起算新的 `deadlineAt`(channel 声明了 `timeoutMs` 时),不读取原输入的期限;原输入终态不变。
   - 源输入按 Journal 物理首插顺序筛选快照键后取最后一项。
   - 若检查点带 `inputRef`，在原 staging 中核对它等于该 source.requestId 后重绑定新输入；
   - 缺字段旧检查点不回填，继承条目和其他字段原样保存。
@@ -990,7 +992,7 @@ F1+F2+F3 的 generation 路径、F4 的 interactive 路径、F5 的工具链、F
 - `branchView.ts`:interactive/workflow `Session.view()` 的纯分支摘要——只消费 current branch 的固定记录快照,按输入绑定筛选主 turns,推导 status/active 与独立 branch 副本;不访问执行对象、不写 Journal。
 - `continuation.ts`:
   - 显式 workflow 续行(所有宿主回调后按当时层 stamp `selection`,见上方 D3)——固定所选 rewind branch/baseHead 的 History、按物理首插序定位源输入、经共享 next-turn deliver 与原调查 History 复核当前材料 read、克隆 checkpoint 并分配新 UUID scope,所有宿主回调后重查同 ID/current/head/名额,复用原 admission/register/driver;
-  - 不 initial、不发布 workflow-start、不另建提交框架。
+  - 不 initial、不发布 workflow-start、不另建提交框架;声明了 `timeoutMs` 时按本次接纳时刻写入新 `deadlineAt`,不继承源输入期限。
 - `input.ts`:`SubmitMode`/`SubmitOptions` 接纳类型(包根仅 type export)、`validateInput` 外部 requestId 形状与正文非空校验。
 - `status.ts`:`TERMINAL`/`FINISHED`/`SETTLED` 三套输入状态词表(终态、含 interactive discarded 的已结束、含 blocked 检查点的已定局)。
 - `history.ts`:
@@ -1021,7 +1023,7 @@ F1+F2+F3 的 generation 路径、F4 的 interactive 路径、F5 的工具链、F
 - `progress.ts`：`evaluateProgress` 同步求值 initial 与显式 save 的业务投影，使用 callbackView 副本，严格复制普通 JSON 并拒绝非法结果／异步返回；不追加 Journal、不决定接纳资格。
 - `workflow.ts`:
   - workflow 的可重建状态与提交端口——`parseInitial`(落盘前用 `canPersist` 与一次 `persistableReplacer` 拒绝不可持久化的 initial;loop 首轮与后续轮复用它)、
-  - `stageAdmission`(输入 + 带可选 initial progress 的首检查点)、
+  - `stageAdmission`(输入 + 带可选 initial progress 的首检查点;声明了 `timeoutMs` 时写入本输入 `deadlineAt`。loop 轮不走这里,轮期限仍由 `roundInput` 单写)、
   - `WorkflowSession`(检查点 adopt 并把非 workflow 记录路由进委派树,`carrier` 按 checkpoint 条目名定位、`investigationByHistory` 按请求里冻结的 History key 定位(恢复续做摘要用)、声明 delegation 时作为委派提交边界(`bindBoundary`)、active carrier 在创建 append 成功后注册并从已保存开口消息采用、
   - 冷开从重放重建；
   - `save/complete` 的 `qualifyPhase` 把 Context 资格与原 input/session/branch 的最终复查接到原 Session append，`refreshClosureCheckpoint` 在成功最终资格后从最新 checkpoint 纯合并本批匹配的调查失败修订；调查收尾与委派子树级联(`closureChanges`/`stageOpenClosures`/`stageTurnClosures`；

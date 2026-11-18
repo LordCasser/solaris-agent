@@ -214,6 +214,7 @@ fn flow(advance: Advance, child: bool) -> Channel {
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
+        timeout_ms: None,
     })
     .unwrap()
     .into()

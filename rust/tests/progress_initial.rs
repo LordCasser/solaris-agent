@@ -153,6 +153,7 @@ fn channel(probe: &Arc<Probe>, looped: bool, declared: bool, advance: Advance) -
         advance,
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     };
     if looped {
         LoopChannel {

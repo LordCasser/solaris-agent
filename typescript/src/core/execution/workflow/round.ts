@@ -175,8 +175,8 @@ function committedCalls(port: WorkflowPort, carrier: Investigation): number {
 /** Run one frozen round; true keeps the investigation loop going.
 
     A round whose own deadline passed closes the input with `deadline` before
-    any request is frozen: a loop round's deadline bounds the whole round, so
-    no model call may start past it. */
+    any request is frozen: the admitted input's deadline bounds the whole
+    input, so no model call may start past it. */
 export async function runRound(port: WorkflowPort, carrier: Investigation, chain: ToolChain): Promise<boolean> {
   if (expired(port.deadline())) {
     port.fail('deadline');

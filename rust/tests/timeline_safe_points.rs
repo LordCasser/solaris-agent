@@ -192,6 +192,7 @@ fn flow_channel() -> Channel {
         advance: idle_advance(),
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap()
     .into()

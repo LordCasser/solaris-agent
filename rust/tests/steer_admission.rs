@@ -665,6 +665,7 @@ fn other_channels() -> Vec<Channel> {
             advance: Arc::clone(&advance),
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         })
         .unwrap()
         .into(),

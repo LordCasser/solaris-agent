@@ -133,6 +133,7 @@ fn channel(advance: Advance, looping: bool, read_output: Option<ValidateOutput>)
             max_concurrent_tools: None,
             read_output,
             delegation: None,
+            timeout_ms: None,
         })
         .unwrap()
         .into()

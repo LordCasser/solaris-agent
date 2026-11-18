@@ -164,6 +164,7 @@ fn flow(configuration: Option<Value>, tools: Option<Vec<String>>) -> WorkflowCha
         configuration,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
+        timeout_ms: None,
     }
 }
 

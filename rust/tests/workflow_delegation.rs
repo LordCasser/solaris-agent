@@ -291,6 +291,7 @@ fn declared_channel(delegation: Option<Delegation>) -> Channel {
         advance: scout_advance(),
         read_output: None,
         delegation,
+        timeout_ms: None,
     })
     .unwrap()
     .into()

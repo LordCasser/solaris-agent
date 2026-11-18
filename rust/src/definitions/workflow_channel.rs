@@ -10,10 +10,10 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 
-use super::delegation::{Delegation, define_delegation};
+use super::delegation::{define_delegation, Delegation};
 use super::generation_channel::valid_name;
 use super::interactive_channel::valid_tool_name;
-use super::provider::{SAFE_INTEGER, split_model, valid_max_concurrent_tools};
+use super::provider::{split_model, valid_max_concurrent_tools, SAFE_INTEGER};
 use crate::core::execution::WorkflowContext;
 use crate::errors::{Error, Result};
 
@@ -23,10 +23,16 @@ pub type Initial = Arc<dyn Fn(&str) -> Result<Value> + Send + Sync>;
 pub type Progress = Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>;
 /// `advance` 回调:收当前检查点副本与本次调用的上下文,推进一个阶段。
 ///
-/// 阶段进度只经上下文的 `save`/`finish` 提交;返回值不携带业务结果。
+/// 检查点副本的形状:`state` 是 `initial` 解析的业务输入状态,**此后永不改写**;
+/// `save` 的每次调用把阶段结果**追加**为 `saved["1"]`、`saved["2"]`… 的下一个
+/// 编号条目,而不是更新 `state`;`investigations`/`requests` 按稳定 key 存放,
+/// `revision` 计数已提交变更。阶段进度只经上下文的 `save`/`finish` 提交;返回值不携带业务结果。
 pub type Advance =
     Arc<dyn Fn(Value, WorkflowContext) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 /// `read_output` 回调:用流程状态校验最终输出,返回交付给调用方的结果。
+///
+/// 两个参数在签名上同为 `&Value`,按调用顺序是`(输出, 状态)`:第一个是
+/// `finish` 收到的候选输出,第二个是 initial 锚定的业务输入状态。
 pub type ValidateOutput = Arc<dyn Fn(&Value, &Value) -> Result<Value> + Send + Sync>;
 
 /// 一个冻结的命名采样配置。
@@ -70,6 +76,11 @@ pub struct WorkflowChannel {
     pub max_tool_calls: Option<u64>,
     /// 一个普通工具批的并发上限;缺省时有效值为 1。
     pub max_concurrent_tools: Option<u64>,
+    /// 一条输入的期限(毫秒),从该输入自己的接纳起算;缺省不设期限。
+    ///
+    /// 显式续行按新接纳时刻重算,不继承原输入的 `deadlineAt`。同输入恢复沿用
+    /// 记录上已经写下的期限,不因重启重新计时。
+    pub timeout_ms: Option<u64>,
     pub initial: Initial,
     /// 可选同步业务投影;`None` 表示未声明,不在装配时调用。
     pub progress: Option<Progress>,
@@ -116,6 +127,7 @@ impl std::fmt::Debug for WorkflowChannel {
             .field("version", &self.version)
             .field("configurations", &self.configurations)
             .field("max_concurrent_tools", &self.max_concurrent_tools)
+            .field("timeout_ms", &self.timeout_ms)
             .field("delegation", &self.delegation)
             .field("progress", &self.progress.is_some())
             .field("read_output", &self.read_output.is_some())
@@ -132,7 +144,8 @@ pub fn define_workflow_channel(mut channel: WorkflowChannel) -> Result<WorkflowC
     if channel.version.is_empty() || channel.configurations.is_empty() {
         return Err(invalid());
     }
-    if !valid_limit(channel.max_model_calls)
+    if !valid_limit(channel.timeout_ms)
+        || !valid_limit(channel.max_model_calls)
         || !valid_limit(channel.max_tool_calls)
         || !valid_max_concurrent_tools(channel.max_concurrent_tools)
     {
@@ -217,7 +230,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Initial, WorkflowChannel, WorkflowConfiguration, define_workflow_channel};
+    use super::{define_workflow_channel, Initial, WorkflowChannel, WorkflowConfiguration};
 
     fn advance() -> super::Advance {
         Arc::new(|_state, _context| Box::pin(async { Ok(()) }))
@@ -252,6 +265,7 @@ mod tests {
             advance: advance(),
             read_output: None,
             delegation: None,
+            timeout_ms: None,
         }
     }
 
@@ -297,6 +311,9 @@ mod tests {
         let mut zero_tools = channel(vec![configuration("probe")]);
         zero_tools.max_tool_calls = Some(0);
         assert_eq!(error(zero_tools), "invalid-limits");
+        let mut zero_timeout = channel(vec![configuration("probe")]);
+        zero_timeout.timeout_ms = Some(0);
+        assert_eq!(error(zero_timeout), "invalid-limits");
     }
 
     #[test]
@@ -305,8 +322,11 @@ mod tests {
         probe.max_output_tokens = Some(64);
         probe.tools = Some(vec!["fetch".into()]);
         probe.end = Some(json!({"type": "object"}));
-        let defined = define_workflow_channel(channel(vec![probe, configuration("ask")])).unwrap();
+        let mut declared = channel(vec![probe, configuration("ask")]);
+        declared.timeout_ms = Some(30_000);
+        let defined = define_workflow_channel(declared).unwrap();
         assert_eq!(defined.kind(), "workflow");
+        assert_eq!(defined.timeout_ms, Some(30_000));
         assert_eq!(
             defined.configuration("probe").unwrap().max_output_tokens,
             Some(64)

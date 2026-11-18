@@ -161,6 +161,7 @@ fn channel(probe: &Arc<Probe>, looped: bool, declared: bool) -> Channel {
         advance: probe.advance(),
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     };
     if looped {
         LoopChannel {

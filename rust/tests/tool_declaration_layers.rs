@@ -247,6 +247,7 @@ fn workflow(configuration: WorkflowConfiguration, delegation: Option<Delegation>
         advance,
         read_output: None,
         delegation,
+        timeout_ms: None,
     })
     .unwrap()
     .into()
@@ -736,6 +737,7 @@ fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
         advance: Arc::new(|_state: Value, _context: WorkflowContext| Box::pin(async { Ok(()) })),
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap();
     assert_eq!(
@@ -759,6 +761,7 @@ fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
         advance: Arc::new(|_state: Value, _context: WorkflowContext| Box::pin(async { Ok(()) })),
         read_output: None,
         delegation: None,
+        timeout_ms: None,
     })
     .unwrap();
     assert_eq!(
@@ -784,6 +787,7 @@ fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
         advance: Arc::new(|_state: Value, _context: WorkflowContext| Box::pin(async { Ok(()) })),
         read_output: None,
         delegation: delegation(configuration("helper", CHILD, target_tools)),
+        timeout_ms: None,
     };
     assert_eq!(
         define_workflow_channel(delegating(None))

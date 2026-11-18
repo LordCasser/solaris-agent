@@ -2,16 +2,16 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use super::handle::{Session, start, validate_input};
+use super::handle::{start, validate_input, Session};
 use super::history::{HistorySnapshot, MessageQuery};
-use super::state::{INPUT_PREFIX, SessionState, change, input_id};
+use super::state::{change, input_id, SessionState, INPUT_PREFIX};
 use super::{SessionKind, Submission, Target};
 use crate::core::conversation::inbox::{self, TargetKind};
 use crate::errors::{Error, Result};
 use crate::records::{checkpoint, timeline};
-use crate::util::{new_ref, now};
+use crate::util::{deadline_after, new_ref, now};
 
 #[derive(Clone, PartialEq, Eq)]
 struct Location {
@@ -106,7 +106,9 @@ pub(super) fn continue_workflow(
         .find_map(|id| snapshot.records.get(id))
         .ok_or_else(corrupt)?;
     let source_id = source["requestId"].as_str().ok_or_else(corrupt)?.to_owned();
-    let record = json!({
+    // 续行是新窗口:按这次接纳时刻重算,不读原输入的 deadlineAt。
+    let deadline = session.channel().timeout_ms().map(deadline_after);
+    let mut record = json!({
         "requestId": request_id,
         "content": source["content"],
         "status": "accepted",
@@ -115,6 +117,9 @@ pub(super) fn continue_workflow(
         "branchId": expected.branch,
         "continuation": {"requestId": source["requestId"], "head": expected.head},
     });
+    if let Some(deadline) = deadline {
+        record["deadlineAt"] = json!(deadline);
+    }
     let inherited: Vec<(String, Vec<Value>)> = workflow["investigations"]
         .as_object()
         .into_iter()
