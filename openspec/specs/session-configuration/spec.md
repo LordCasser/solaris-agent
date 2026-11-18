@@ -1,6 +1,6 @@
 # session-configuration Specification
 
-共同 Schema：`session-configuration@0.1.0`，属于 `0.1.0` 首个正式发布基线。配置能力只开放宿主声明的选择，不开放完整 channel 或任意 JSON 路径。
+共同 Schema：`session-configuration@0.2.0`（`0.2.0` 起向声明了期限的 workflow 开放 `limits.timeoutMs`）。配置能力只开放宿主声明的选择，不开放完整 channel 或任意 JSON 路径。
 
 ## Purpose
 
@@ -39,7 +39,7 @@ channel SHALL 可选声明 `configuration`。未声明的字段不可通过 API 
 
 所有字段均可省略。conversation 选择器为 generation 的 `generate`、interactive 的 `main`、workflow/loop 的 `execute.configurations` 名称，以及已声明委派模板的 `delegate:<target>`；它绑定确定的配置位置，不创建 agent 实体，不改变其他 conversation 的指令或模型。`instructions` 为非空命名预设，`label` 可省略并以 ID 为显示名；API 只接受预设 ID，不接受原始指令正文。`model` 是非空精确模型 ID 列表。整数范围包含两端，不接受布尔、浮点或不安全整数。工具列表只含该位置原先允许的普通工具；选择进一步收紧 `tools`，持续主 conversation 保留初始化时的普通工具能力上限，不能移除必需的 end 协议或取得系统工具权限。系统创建工具的提示暴露与实际调用均按所属输入的委派代数限制检查。
 
-`limits` 只开放上述每输入预算；generation 只支持 `timeoutMs`，interactive 不支持 `maxTransitions`。范围最大值不能超过 channel 的有效宿主上限。`maxOutputTokens` 同时受所选模型上限与上下文预算约束。委派范围不得超过宿主上限，目标只能是已声明目标的子集；没有 delegation 的 channel 不可声明对应选项。全局并发、普通工具批的 `limits.maxConcurrentTools`、队列、重试、凭据、provider 连接、工具实现、回调、结束 schema 和 loop 间隔保持宿主私有。`maxConcurrentTools` 的声明、session 冻结和默认串行规则见 [tool-conversations](../tool-conversations/spec.md)，不属于 `configuration.limits` 的每输入选择。
+`limits` 只开放上述每输入预算；generation 只支持 `timeoutMs`，workflow/loop 的 `timeoutMs` 仅在 channel 声明该期限时开放且上限为声明值（覆盖只收紧），interactive 不支持 `maxTransitions`。范围最大值不能超过 channel 的有效宿主上限。`maxOutputTokens` 同时受所选模型上限与上下文预算约束。委派范围不得超过宿主上限，目标只能是已声明目标的子集；没有 delegation 的 channel 不可声明对应选项。全局并发、普通工具批的 `limits.maxConcurrentTools`、队列、重试、凭据、provider 连接、工具实现、回调、结束 schema 和 loop 间隔保持宿主私有。`maxConcurrentTools` 的声明、session 冻结和默认串行规则见 [tool-conversations](../tool-conversations/spec.md)，不属于 `configuration.limits` 的每输入选择。
 
 通过 `configuration.limits` 声明的 `maxModelCalls`、`maxToolCalls` SHALL 是单次外部输入及其全部后代共享的额度，缺省选择使用该输入固定的宿主值。没有开放这些字段的 channel 保持既有 conversation 限额。原 turn 限额仍使用 session 初始化的宿主上限；所选共享额度独立约束逻辑调用，不能通过创建子项重置。模型额度按首次冻结的逻辑请求计数，包含 ask 和压缩摘要；同一冻结请求的传输重试及压缩后的替代请求不重复扣逻辑额度。工具额度按已接纳的 ToolCall 计数，包含系统工具、end 和无效调用；同一 ToolCall 的传输重试受原重试上限约束，不产生第二个逻辑调用。计数从既有请求和工具事实派生，恢复、取消子项或变更后续默认值均不返还额度。
 

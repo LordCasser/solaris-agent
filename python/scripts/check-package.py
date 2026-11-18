@@ -31,7 +31,12 @@ import zipfile
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_VERSION = "0.1.0"
+# 期望版本从 pyproject 派生，避免每次发布手工同步本脚本。
+EXPECTED_VERSION = re.search(
+    r'^version = "([^"]+)"',
+    (PROJECT_ROOT / "pyproject.toml").read_text(),
+    re.M,
+).group(1)
 BUILD_TIMEOUT = 600
 INSTALL_TIMEOUT = 900
 CONSUMER_TIMEOUT = 180

@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-- `0.1.0` 是首个正式发布版本，源码基线已冻结并提交为 `4a8f68f`。
-- 附注 tag `v0.1.0` 已创建并指向 `4a8f68f`，尚未推送；尚未上传任何 registry。
-- 本页所在的文档提交在 tag 之后，只记录发布状态，不改变被 tag 的内容。
+- `0.2.0` 是当前正式发布版本：直接请求同 key 在途唯一 + workflow 期限声明，三语言包统一递增；`workflow-channel` 与 `session-configuration` schema 升 `0.2.0`，其余 9 项维持 `0.1.0`。
+- `0.1.0` 是首个正式发布版本，源码基线冻结于 `4a8f68f`，附注 tag `v0.1.0` 已创建、未推送；registry 上传待执行。
+- `v0.2.0` 的 tag 与干净产物记录见[当前发布记录](#当前发布记录)；文档提交在 tag 之后，只记录发布状态，不改变被 tag 的内容。
 - 许可证为 **Proprietary / All rights reserved**，见[根 LICENSE](../LICENSE)。三个包只允许私有 registry 或单独书面许可下的交付，不发布到公共 npm、PyPI 或 crates.io。
 - 正式发布时整体版本与 TypeScript、Python、Rust 三个包版本统一递增；共同 schema 仅在结构或语义变化时独立递增。
 

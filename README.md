@@ -12,33 +12,34 @@
 
 ## 版本与兼容性
 
-当前整体版本为 **`0.1.0`**，TypeScript、Python、Rust 包版本均为 `0.1.0`。`0.1.0` 是首个正式发布版本；本轮只完成源码基线冻结与本地分发产物验证，registry 上传和 tag 由发布操作单独执行。
+当前整体版本为 **`0.2.0`**，TypeScript、Python、Rust 包版本均为 `0.2.0`。`0.1.0` 是首个正式发布版本；`0.2.0` 在其上交付直接请求同 key 在途唯一与 workflow 期限声明两项公开能力，未改变任何共同数据契约（全部 schema 维持 `0.1.0`）。registry 上传和 tag 推送由发布操作单独执行。
 
 `0.1.0` 基线之后的修改不再归入该版本。正式发布时三语言包统一递增；共同 schema 仅在结构或语义变化时独立递增。已发布版本及其 schema 定义不得原地修改。
 
 | 整体版本 | TypeScript 包 | Python 包 | Rust crate | 状态 |
 |---|---|---|---|---|
-| `0.1.0` | `0.1.0` | `0.1.0` | `0.1.0` | 首个正式发布版本；源码基线已冻结，产物待发布 |
+| `0.2.0` | `0.2.0` | `0.2.0` | `0.2.0` | 第二次正式发布：request 同 key 在途唯一、workflow 期限声明；`workflow-channel` 与 `session-configuration` schema 升 `0.2.0`，其余维持 `0.1.0` |
+| `0.1.0` | `0.1.0` | `0.1.0` | `0.1.0` | 首个正式发布版本（tag `v0.1.0`，本地基线） |
 
 - **`0.x.x` 快速开发期**：允许明确声明破坏性更新，不要求后向兼容。发布时按 SemVer 递增：兼容修复或内部调整递增 patch，新公开能力或破坏性变化递增 minor。变更说明须列出受影响的公开 API、共同 schema、执行语义或持久数据，以及下游需要采取的升级动作；不为旧版本预建兼容层。
 - **从 `1.0.0` 起**：必须评估并维护兼容性，同一大版本内默认保持兼容，常规破坏性更新尽量延期到下一个大版本边界。确实无法延期时，须明确说明原因、影响、升级路径和兼容性验证，不能以小版本更新隐藏破坏性变化。
 - **统一发包**：正式发布时整体版本与三个语言包版本同步递增；未发布的单语言改动不单独改版本，随下一次正式发布一起递增。schema 版本按共同合同变化独立判断。
 
-共同数据契约各自使用独立的 schema 版本，标注在对应根 spec 中。以下是 `0.1.0` 登记的首个正式 schema 基线；历史归档不追认为带 schema 版本的发布。同一整体版本可包含多个不同版本的 schema。
+共同数据契约各自使用独立的 schema 版本，标注在对应根 spec 中。下表是 `0.2.0` 发布的当前快照（`0.1.0` 基线的历史映射见 [CHANGELOG](CHANGELOG.md) 与[发布流程](docs/release.md)）。同一整体版本可包含多个不同版本的 schema。
 
 | 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
 |---|---|---|---|
-| `0.1.0` | `session-service` | `0.1.0` | [session、输入、观察与结构化错误的共同数据及语义](openspec/specs/session-service/spec.md) |
-| `0.1.0` | `session-configuration` | `0.1.0` | [有限配置选项、skills 目录选择、输入冻结与共享执行预算](openspec/specs/session-configuration/spec.md) |
-| `0.1.0` | `generation-channel` | `0.1.0` | [generation channel 的共同定义、输入输出约束](openspec/specs/generation-channel/spec.md) |
-| `0.1.0` | `workflow-channel` | `0.1.0` | [workflow 定义、必备 end、工具事实读取、检查点与进度](openspec/specs/workflow-channel/spec.md) |
-| `0.1.0` | `interactive-channel` | `0.1.0` | [interactive channel 的共同定义、消息历史与正文事件](openspec/specs/interactive-channel/spec.md) |
-| `0.1.0` | `loop-channel` | `0.1.0` | [loop channel 的共同定义、调度视图与轮次输入](openspec/specs/loop-channel/spec.md) |
-| `0.1.0` | `tool-conversations` | `0.1.0` | [本机/MCP 工具定义、结构化执行事实与结果配对](openspec/specs/tool-conversations/spec.md) |
-| `0.1.0` | `timeline-branches` | `0.1.0` | [同文件分支、安全点、rewind、固定历史与显式续行](openspec/specs/timeline-branches/spec.md) |
-| `0.1.0` | `model-catalog` | `0.1.0` | [provider/model 唯一身份、wire 映射、冻结请求与授权](openspec/specs/model-catalog/spec.md) |
-| `0.1.0` | `usage-statistics` | `0.1.0` | [逐字段确认、token 与缓存覆盖、session 只读统计](openspec/specs/usage-statistics/spec.md) |
-| `0.1.0` | `conversation-delegation` | `0.1.0` | [父子并行、事件驱动观测、局部取消、ask/send 与权限及代数边界](openspec/specs/conversation-delegation/spec.md) |
+| `0.2.0` | `session-service` | `0.1.0` | [session、输入、观察与结构化错误的共同数据及语义](openspec/specs/session-service/spec.md) |
+| `0.2.0` | `session-configuration` | `0.2.0` | [有限配置选项、skills 目录选择、输入冻结与共享执行预算](openspec/specs/session-configuration/spec.md)；`0.2.0` 起向声明了期限的 workflow 开放 `limits.timeoutMs` |
+| `0.2.0` | `generation-channel` | `0.1.0` | [generation channel 的共同定义、输入输出约束](openspec/specs/generation-channel/spec.md) |
+| `0.2.0` | `workflow-channel` | `0.2.0` | [workflow 定义、必备 end、工具事实读取、检查点与进度](openspec/specs/workflow-channel/spec.md)；`0.2.0` 增直接请求同 key 在途唯一与 workflow 期限声明 |
+| `0.2.0` | `interactive-channel` | `0.1.0` | [interactive channel 的共同定义、消息历史与正文事件](openspec/specs/interactive-channel/spec.md) |
+| `0.2.0` | `loop-channel` | `0.1.0` | [loop channel 的共同定义、调度视图与轮次输入](openspec/specs/loop-channel/spec.md) |
+| `0.2.0` | `tool-conversations` | `0.1.0` | [本机/MCP 工具定义、结构化执行事实与结果配对](openspec/specs/tool-conversations/spec.md) |
+| `0.2.0` | `timeline-branches` | `0.1.0` | [同文件分支、安全点、rewind、固定历史与显式续行](openspec/specs/timeline-branches/spec.md) |
+| `0.2.0` | `model-catalog` | `0.1.0` | [provider/model 唯一身份、wire 映射、冻结请求与授权](openspec/specs/model-catalog/spec.md) |
+| `0.2.0` | `usage-statistics` | `0.1.0` | [逐字段确认、token 与缓存覆盖、session 只读统计](openspec/specs/usage-statistics/spec.md) |
+| `0.2.0` | `conversation-delegation` | `0.1.0` | [父子并行、事件驱动观测、局部取消、ask/send 与权限及代数边界](openspec/specs/conversation-delegation/spec.md) |
 
 schema 版本的边界：
 

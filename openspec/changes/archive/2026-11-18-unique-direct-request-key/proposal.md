@@ -23,6 +23,6 @@
 
 - 公开行为变化：以前会双采样双计费的同 key 并发调用，现在第二条被拒绝——新公开保证，属 0.x 新增公开能力。
 - 版本：下次正式发布时三语言包统一递增至 **`0.2.0`**（整体版本同步）；树内版本字段、README 映射与 CHANGELOG 按发布流程在正式发布时一次性同步，本 change 先行登记目标版本。
-- schema：`workflow-channel` 保持 `0.1.0`（评估与理由见 design.md「schema 评估」）。
+- schema：`workflow-channel` 随 0.2.0 发布升 `0.2.0`。**更正（2026-11-19 发布评审）**：本 change 初步裁定"维持 `0.1.0`"过窄——版本合同（multilanguage-sdk「共同数据契约显式版本化」）明文"共同结构**或语义**变化 SHALL 更新受影响的 schema 版本"，本 change 的公开行为语义变更与同期 workflow 期限声明 change 的合同变化由同一 `workflow-channel@0.2.0` 覆盖。
 - 受影响文档：根 spec（本 change delta）、三语言 workflow 模块 README、[实现矩阵](../../../docs/implementation-matrix.md)。
 - 验证等级 Tier 2：公开契约行为，经各语言真实入口覆盖主路径与边界（见 tasks）。

@@ -64,8 +64,9 @@ impl Invocation {
         Ok(active)
     }
     /// 直接请求的同 key 在途登记,镜像 [`Self::register`] 但落在独立的
-    /// `active_requests` 集合:与调查集合互不读取,重复同 key 在任何宿主回调
-    /// 与外部派发之前拒绝。
+    /// `active_requests` 集合:与调查集合互不读取,重复同 key 在配置解析、
+    /// 缓存查找与第二次外部派发之前拒绝(与 `register` 一样,入口的
+    /// `check` 已读一次时钟)。
     pub(super) fn register_request(self: &Arc<Self>, key: &str) -> Result<RequestGuard> {
         // Session liveness and key admission share phase commit's gate→state order.
         let mut gate = self.gate.lock().unwrap_or_else(|p| p.into_inner());

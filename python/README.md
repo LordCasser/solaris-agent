@@ -492,7 +492,7 @@ Python `async for` 的 break 本身不保证关闭观察，必须显式 finally/
   - 继承工具事实只允许固定前缀,每次按 producer 原 prepared/sources 重授权,兄弟 A4 不可寻址。
   - 已完成调查候选的缓存命中也在交付时复用原 conversation 的 History 闭包；接纳时的 read 不替代该检查，拒绝沿既有路径 failed/forbidden、未知为 blocked/authorization-unavailable，且不重采样。
   - 空新分支 query/recover 零调用,接纳后冷恢复只驱动新 submission,scope/acceptedAt 与同稳定调查的原 attempt/call 额度保持;
-  - 当前 workflow 声明有 maxModelCalls/maxToolCalls 与 S6 宿主 maxConcurrentTools，不新增 timeoutMs、deadline 或 maxTransitions。
+  - 当前 workflow 可声明 `limits.timeoutMs`（输入期限，显式续行按新接纳时刻重算）、`maxModelCalls`/`maxToolCalls` 与 S6 宿主 `maxConcurrentTools`；不新增 maxTransitions。
   - 真实入口验证见 [test_workflow_continuation.py](tests/test_workflow_continuation.py)(6 项),实现归 [session/continuation.py](src/solaris_agent/session/continuation.py)。
 
 ## 公开句柄边界:

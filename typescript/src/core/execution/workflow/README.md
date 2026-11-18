@@ -237,7 +237,7 @@ core 不反向导入 session：
   - 停止 attempt／工具批通过原 Session 专用清理 sink，不复制记录。
 - `port.ts` — 
   - `WorkflowPort`：策略需要的全部提交能力（增加固定 `readContext`、停止/当前分支守卫的 `appendContext` 和摘要 attempt sink；
-  - 检查点、batch 追加、配置 binding、carrier 注册、attempt、request 持久化、终态、授权、凭证、`deadline()`（本轮期限，普通 workflow 恒为 undefined），以及声明时的 `DelegationState`）；
+  - 检查点、batch 追加、配置 binding、carrier 注册、attempt、request 持久化、终态、授权、凭证、`deadline()`（本轮期限；workflow 未声明 `timeoutMs` 时为 undefined，loop 轮按其声明写入），以及声明时的 `DelegationState`）；
   - `save/complete` 传递阶段成功专用资格函数到原 Session 最终 append；
   - `call` 由 session 选择本树/继承固定前缀,`readInvestigation` 复核已采用候选的原 History 当前授权；
   - `RoundChannel` 是 workflow 与 loop 两种轮次 channel。

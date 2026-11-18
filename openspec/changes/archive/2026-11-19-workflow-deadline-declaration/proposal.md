@@ -22,6 +22,6 @@
 
 - 公开行为变化：声明了 `timeout_ms` 的 workflow channel，其输入（含续行）获得持久 `deadlineAt`；过期成功被各门拒绝，同输入 recover 不刷新期限（跨重启硬上限：能拒绝逾期成功，不承诺停机期间按时送达）。
 - 版本：随下次正式发布统一 `0.2.0`（与 request 同 key 唯一同一批次）。
-- schema：`workflow-channel` 维持 `0.1.0`（评估见 design.md「schema 评估」）。
+- schema：`workflow-channel` 与 `session-configuration` 随 0.2.0 发布升 `0.2.0`（声明面新增结构 + 可观察语义变化 + 配置面按 kind 开放变化；其余 schema 不受影响）。**更正（2026-11-19 发布评审）**：design「schema 评估」中"维持 `0.1.0`"的初步裁定被评审推翻——版本合同明文"共同结构或语义变化 SHALL 更新受影响的 schema 版本"，以该合同为准。
 - 受影响文档：根 workflow-channel spec、三语言 workflow/definitions 模块 README、实现矩阵。
 - 验证：Tier 2 + 强制停止/期限竞争与恢复组合场景（清单见 design.md），时钟注入确定性验证；真实杀进程与源码外分发消费归 0.2.0 发布门禁。
