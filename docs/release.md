@@ -79,6 +79,40 @@ shasum -a 256 dist/sdk/*   # Linux 可用 sha256sum
 
 | 项目 | 值 |
 | --- | --- |
+| 整体版本 | `0.2.0` |
+| TypeScript 包 | `0.2.0` |
+| Python 包 | `0.2.0` |
+| Rust crate | `0.2.0` |
+| 共同 schema | `workflow-channel`、`session-configuration` 为 `0.2.0`；`session-service`、`generation-channel`、`interactive-channel`、`loop-channel`、`tool-conversations`、`timeline-branches`、`model-catalog`、`usage-statistics`、`conversation-delegation` 维持 `0.1.0` |
+| 许可证 | Proprietary / All rights reserved |
+| Tag | `v0.2.0`（附注 tag，已创建，指向 `ffc4342`，尚未推送） |
+| 发布状态 | 源码基线已提交；干净工作区产物已核验；registry 上传待执行 |
+| 发布提交 | `ffc4342` `chore(release): publish 0.2.0` |
+
+发布完成后，在本表追加日期、实际 commit、tag、三个产物文件名/大小/SHA-256、目标 registry 和安装复核结果；同时保留上述 schema 映射，不原地改写旧记录。
+
+### v0.2.0 发布提交的干净构建产物
+
+从 `ffc4342` 在干净工作区构建。这是产物记录，不是 registry 发布记录；crate 的字节数随内嵌提交变化，不作为版本常量（同 `0.1.0` 记录的说明）。
+
+| 产物 | 大小（bytes） | SHA-256 |
+| --- | ---: | --- |
+| `solaris-agent-0.2.0.tgz` | 532,847 | `2935fefb0657b9e302274fe158b8a8bc9b9c60dfc0264d252e4bda405a9d359e` |
+| `solaris_agent-0.2.0-py3-none-any.whl` | 395,500 | `c6a50739f3c7fc7c7bc5a48a8163e0936030bd4c6a34d4cd7c6833ac0d555469` |
+| `solaris_agent-0.2.0.tar.gz` | 1,045,490 | `a1a12328a3188893d6dca9bf01fce7a800dfbde9b300bf24469a65fc6e47829e` |
+| `solaris-agent-0.2.0.crate` | 1,569,722 | `2105bbe196f944310f2fc7261fe453fe4fe04564d086d29545d7b7ce0fd7e93e` |
+
+### v0.2.0 验证证据（2026-11-19）
+
+| 检查 | 结果 |
+| --- | --- |
+| 发布评审 | grok-4.7 与 gpt-6.2-sol 独立审查两笔 change 提交；6 项发现全部处置（语言 spec/README 同步、矩阵死链、schema 升版裁定翻转、CHANGELOG 迁移说明、Python README、注释精化），3 项经核实为既有跨 kind 行为或等价保护未改动（配置覆盖二次读钟、TS 期限定时器与 Rust 预取时钟等价、超大 timeoutMs 的既有边界） |
+| `scripts/check-release.py` | 通过；版本、锁文件、11 个 schema 映射和许可证一致（Python 包检查器改为从 pyproject 派生期望版本） |
+| `openspec validate --all --strict --no-interactive`（四目录） | 根 12、TypeScript 5、Python 4、Rust 3 项全部通过 |
+| 三语言全量 | TypeScript **2678/2678**、Python **1694 passed / 1822 subtests**、Rust 全量 exit 0（新场景定向 9+3 项在内） |
+| 分包消费 | tarball 243 条目/520.4 KiB、wheel 135 条目（默认与 `[mcp]` 双模式）、crate 302 文件；三个源码外 consumer 均首次恰 1 次模型调用、冷开重放 0 次 |
+
+### 0.1.0 发布记录（历史）
 | 整体版本 | `0.1.0` |
 | TypeScript 包 | `0.1.0` |
 | Python 包 | `0.1.0` |
@@ -91,7 +125,21 @@ shasum -a 256 dist/sdk/*   # Linux 可用 sha256sum
 
 发布完成后，在本表追加日期、实际 commit、tag、三个产物文件名/大小/SHA-256、目标 registry 和安装复核结果；同时保留上述 schema 映射，不原地改写旧记录。
 
-### 发布提交的干净构建产物
+### 0.1.0 发布记录（历史）
+
+| 项目 | 值 |
+| --- | --- |
+| 整体版本 | `0.1.0` |
+| TypeScript 包 | `0.1.0` |
+| Python 包 | `0.1.0` |
+| Rust crate | `0.1.0` |
+| 共同 schema | 11 项均为 `0.1.0` |
+| 许可证 | Proprietary / All rights reserved |
+| Tag | `v0.1.0`（附注 tag，已创建，指向 `4a8f68f`，尚未推送） |
+| 发布状态 | 源码基线已冻结并提交；干净工作区产物已核验；registry 上传待执行 |
+| 发布提交 | `4a8f68f` `chore(release): freeze 0.1.0 as the first published baseline` |
+
+### 0.1.0 发布提交的干净构建产物
 
 从 `4a8f68f` 在干净工作区构建（`cargo package --locked`，不带 `--allow-dirty`）。这是产物记录，不是 registry 发布记录。
 
