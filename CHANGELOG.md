@@ -12,7 +12,7 @@
 - **F · COMPATIBLE**　支持 `manualCompact` 的空闲 interactive 会话可按分支头和 `operationId` 幂等提交手动压缩，后续主轮可召回被压缩的证据。[空闲手动压缩](openspec/changes/archive/2026-11-22-manual-idle-compaction/proposal.md)
 - **G · BREAKING**　`interrupt` 可在原 `turnId` 内打断主回答采样并保留已取得的证据和子调查；开放入口前须升级写卷运行时，并让客户端识别 `pending` 投递态及打断说明。[同轮原位打断](openspec/changes/archive/2026-11-22-interrupt-in-turn/proposal.md)
 
-三语言包统一升至 `0.3.0`。六项共同 schema 的新版本及其余五项的映射见[根 README](README.md#版本与兼容性)。本版还包含以下模型接入变更。
+三语言包统一升至 `0.3.0`。七项共同 schema 的新版本及其余四项的映射见[根 README](README.md#版本与兼容性)。本版还包含以下模型接入变更。
 
 - 选中模型的完整目录 key 贯穿授权、凭证和派发。请求级绑定漂移时拒绝恢复发送。同 wire 名目录项各自使用其流上限，技能正文计入冻结请求的上下文预算。 [执行绑定与预算变更](openspec/changes/bind-model-execution/design.md)
 - TypeScript、Python 和 Rust 的内置 Chat Completions 支持精确 POST 地址、query、普通 header 与单凭证自定义认证头。自定义网关的有效配置进入已有恢复绑定检查，凭证值仍可轮换。本版采用工作树中已有的 `model-catalog@0.2.0`。 [配置与恢复变更](openspec/changes/configure-chat-gateway/proposal.md)

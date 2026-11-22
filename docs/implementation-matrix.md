@@ -11,7 +11,7 @@
 
 | 共同规格 | Schema 版本 | TypeScript | Rust | Python | 核心覆盖与验证入口 |
 |---|---|---|---|---|---|
-| [session-service](../openspec/specs/session-service/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | 持久接纳、按 `requestId` 幂等返回、三态授权、停止优先、显式 `recover`、元数据/列表/静止删除、实现绑定与 `rebind`、有界 `watch` 观察流 |
+| [session-service](../openspec/specs/session-service/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 持久接纳、按 `requestId` 幂等返回、三态授权、停止优先、显式 `recover`、元数据/列表/静止删除、实现绑定与 `rebind`、有界 `watch` 观察流 |
 | [session-configuration](../openspec/specs/session-configuration/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 有限配置选项暴露与修改、`skills` 目录扫描与冻结、输入树共享执行预算、声明期限的 workflow `limits.timeoutMs` |
 | [generation-channel](../openspec/specs/generation-channel/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 单会话单输入、无工具生成、输出结构校验、流式过程不泄露未校验正文 |
 | [workflow-channel](../openspec/specs/workflow-channel/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | `initial`/`advance` 检查点、稳定 key 缓存、直接请求同 key 在途唯一、同阶段并行子调查、必备 `end` 工具与漏调纠正、通道级 `timeoutMs` |

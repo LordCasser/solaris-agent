@@ -80,7 +80,7 @@ shasum -a 256 dist/sdk/*
 | 项目 | 记录 |
 |---|---|
 | 整体与语言包版本 | 整体、TypeScript、Python、Rust 均为 `0.3.0` |
-| 共同 schema 升至 `0.3.0` | `tool-conversations`、`session-configuration`、`interactive-channel` |
+| 共同 schema 升至 `0.3.0` | `tool-conversations`、`session-configuration`、`interactive-channel`、`session-service` |
 | 共同 schema 升至 `0.2.0` | `timeline-branches`、`usage-statistics`、`conversation-delegation` |
 | 发布范围 | 七项共同 change 已归档并合入主规格，完整版本映射及升级动作见[根 README](../README.md#版本与兼容性) 和 [CHANGELOG](../CHANGELOG.md) |
 | 交付状态 | 本地源码版本基线。附注 tag、正式分发产物与 registry 上传待执行 |

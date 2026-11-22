@@ -15,7 +15,7 @@ OpenSpec 分为两层：根目录 `openspec/specs/` 定义 TypeScript、Rust、P
 
 | 共同规格 / Schema 标识 | 当前 Schema 版本 | 核心约束范围 |
 |---|---|---|
-| [session-service](specs/session-service/spec.md) | `0.2.0` | 会话创建与打开、可信提交者、按 `requestId` 持久幂等接纳、三态授权、停止优先、显式 `recover`、元数据与静止删除、只读 `watch` 观察流 |
+| [session-service](specs/session-service/spec.md) | `0.3.0` | 会话创建与打开、可信提交者、按 `requestId` 持久幂等接纳、三态授权、停止优先、同轮打断的 `pending` 投递与打断说明、显式 `recover`、元数据与静止删除、只读 `watch` 观察流 |
 | [session-configuration](specs/session-configuration/spec.md) | `0.3.0` | 有限配置选项、会话技能快照与可发现目录、输入树共享预算和声明期限的 workflow `limits.timeoutMs` |
 | [generation-channel](specs/generation-channel/spec.md) | `0.1.0` | 单会话单输入、无工具单次生成、输出结构校验与结果交付 |
 | [workflow-channel](specs/workflow-channel/spec.md) | `0.2.0` | `initial`/`advance` 阶段检查点、稳定调用 key、必备 `end` 工具与漏调纠正、已提交工具事实读取；`0.2.0` 起包含直接请求同 key 在途唯一与通道级 `timeoutMs` |

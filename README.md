@@ -35,7 +35,7 @@ Solaris Agent 是面向云端 AI 服务的进程内 Agent SDK。业务应用负�
 
 | 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
 |---|---|---|---|
-| `0.3.0` | `session-service` | `0.2.0` | [持久接纳、投递状态、停止与显式恢复](openspec/specs/session-service/spec.md) |
+| `0.3.0` | `session-service` | `0.3.0` | [持久接纳、投递状态（含同轮打断的 `pending`）、停止与显式恢复](openspec/specs/session-service/spec.md) |
 | `0.3.0` | `session-configuration` | `0.3.0` | [配置选项、输入树预算与可发现技能目录](openspec/specs/session-configuration/spec.md) |
 | `0.3.0` | `generation-channel` | `0.1.0` | [单次无工具生成与输出校验](openspec/specs/generation-channel/spec.md) |
 | `0.3.0` | `workflow-channel` | `0.2.0` | [阶段检查点、稳定调用 key、工具事实与期限](openspec/specs/workflow-channel/spec.md) |
