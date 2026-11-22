@@ -116,7 +116,7 @@ class AdmissionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         names = [tool["name"] for tool in payload["tools"]]
         self.assertIn("read", names)
         self.assertNotIn("search", names)
-        self.assertIn("end", names)
+        self.assertNotIn("end", names)
         self.assertIn("PRIVATE_REVIEW", payload["messages"][0]["content"])
         self.assertNotIn("Chat briefly.", payload["messages"][0]["content"])
         record = session._journal.records["input:new"]

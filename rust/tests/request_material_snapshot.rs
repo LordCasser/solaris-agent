@@ -123,6 +123,7 @@ fn channel(kind: &str) -> Channel {
         }
         .into(),
         "loop" => LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -142,6 +143,7 @@ fn channel(kind: &str) -> Channel {
         }
         .into(),
         _ => WorkflowChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -668,7 +670,7 @@ async fn interactive_summary_retries_share_range_and_replacement_keeps_original_
                 .push_back(Err(Error::model("model-network", true)));
         }
         f.script.push(text(&summary()));
-        f.script.push(call("end"));
+        f.script.push(text("done"));
         assert_eq!(
             done(&session, "r2", &"u".repeat(6000)).await["status"],
             "completed"

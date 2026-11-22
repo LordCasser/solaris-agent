@@ -78,15 +78,34 @@ def deliver_input(session, request_id, content, *, mode="followUp") -> dict:
     def locate():
         if session.interactive:
             require_queue_capacity(session)
-        return not next_step and session._active is None
+        return (not next_step and session._active is None
+                and (not session.interactive or not _has_open_main_turn(session)))
 
     def accept(active):
         batch, record = stage_admission(session, request_id, content, active)
         if next_step:
             record["delivery"] = inbox.NEXT_STEP
-        return batch, record
+        # locate() ran before new_turn / accepted clocks. A different id
+        # submitted inside those callbacks can already own the slot.
+        return _yield_taken_slot(session, batch, record)
 
     return inbox.deliver(target, locate=locate, accept=accept)
+
+
+def _yield_taken_slot(session, batch, record) -> tuple[list, dict]:
+    """Queue a next-turn candidate whose idle slot a reentry already took.
+
+    The original acceptedAt and deadline stay. The candidate turn and user
+    message are dropped, leaving this input as one queued change. Admission's
+    pre-commit capacity check still applies to that queued record.
+    """
+    if (record.get("status") != "accepted" or "turnId" not in record
+            or record.get("delivery") == inbox.NEXT_STEP
+            or session._active is None):
+        return batch, record
+    queued = {key: value for key, value in record.items() if key != "turnId"}
+    queued["status"] = "queued"
+    return [{"id": "input:" + queued["requestId"], "value": queued}], queued
 
 
 def relocate_steer(session, batch, record) -> tuple[list, dict, bool]:
@@ -290,10 +309,15 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
     Only a confirmed successful terminal asks what it can still deliver: a
     message the receiver's current read allows defers the completion to the
     next boundary, a decided refusal fails the turn, and an unavailable
-    decision blocks it. That source check reenters the host, so the stop,
-    close, deadline, competing-terminal and newly accepted facts it can change
-    are read again inside this function and win over the candidate when they
-    moved.
+    decision blocks it. That source check reenters the host even when it
+    judged nothing, so the live turn, close, persisted stop and real deadline
+    are read again before a success commit and win over the candidate. The
+    deadline uses a clock sample taken before those reads: the sample itself
+    can save a stop, and the completed value from before it must not
+    overwrite that decision. Steer admitted by the same callback is claimed
+    again before that commit; only the candidate still successful after that
+    claim is checked for a consumable or still-unjudged message, then for
+    the original refusal or unavailable error.
     """
     current = session._turns.get(turn["turnId"])
     if current is None or current["status"] not in ("running", "blocked"):
@@ -330,21 +354,38 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
             # own; the message then leaves through that terminal's own path.
             gate = delegation.message.completion_pending(
                 session, session, turn["turnId"])
-            if gate.judged():
-                # The source check reentered the host. A stop, close,
-                # deadline or competing terminal saved during it wins over
-                # this candidate, and a message accepted meanwhile is not
-                # bypassed by it.
+            # The source check reentered the host even when it judged
+            # nothing. Sample the clock before the live turn and closing
+            # reads when a deadline is in force: that read can itself save
+            # a stop, and the completed candidate from before it must not
+            # be the value that gets committed.
+            deadline = session._effective_record(owner).get("deadlineAt")
+            instant = now() if deadline is not None else None
+            current = session._turns.get(turn["turnId"])
+            if current is None or current["status"] != "running":
+                return True
+            if session._closing:
+                return False
+            terminal = session._stopped_turn(current) or terminal
+            deadline = session._effective_record(owner).get("deadlineAt")
+            if (terminal["status"] == "completed" and instant is not None
+                    and deadline is not None
+                    and parse(deadline) <= parse(instant)):
+                raise ServiceError("deadline")
+            if terminal["status"] != "completed":
+                extra = None
+            elif session._claim_steer(owner, extra=extra):
+                return False
+            else:
+                # The claim's clock read can save a stop or accept a send.
+                # Re-read the live turn after it. Only a candidate that is
+                # still successful asks what it can still deliver.
                 current = session._turns.get(turn["turnId"])
                 if current is None or current["status"] != "running":
                     return True
                 if session._closing:
                     return False
                 terminal = session._stopped_turn(current) or terminal
-                deadline = session._effective_record(owner).get("deadlineAt")
-                if (terminal["status"] == "completed" and deadline is not None
-                        and parse(deadline) <= parse(now())):
-                    raise ServiceError("deadline")
                 if terminal["status"] != "completed":
                     extra = None
                 elif gate.consumable or delegation.message.unjudged_pending(
@@ -439,6 +480,9 @@ def reopen_turn(session, record) -> None:
     batch = [{"id": "turn:" + opened["turnId"], "value": opened}]
     session._append(batch)
     apply_changes(session, batch)
+    for item in session._inputs.values():
+        if item.get("turnId") == opened["turnId"] and item["status"] == "accepted":
+            session._submissions[item["requestId"]]._reopen()
 
 
 def stage_cancel(session, record, queue="discard", keep=(),

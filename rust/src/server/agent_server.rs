@@ -6,7 +6,7 @@
 //! 显式收尾中断输入,`close` 先结算全部在途执行再关闭全部 Journal 并释放卷
 //! 所有权。并发许可未实现。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -25,7 +25,7 @@ use crate::definitions::{
     define_channel, freeze_surface, split_model, validate_provider,
 };
 use crate::errors::{Error, Result};
-use crate::llm::{ChatCompletions, Protocol};
+use crate::llm::Protocol;
 use crate::records::binding as binding_records;
 use crate::records::r#loop as loop_records;
 use crate::session::{
@@ -51,6 +51,8 @@ pub(crate) struct Binding {
     pub channel: Channel,
     pub provider: Value,
     pub model_entry: Value,
+    /// 当前已发布的 server 级工具注册表快照。
+    pub registry: Arc<Registry>,
     pub tools: Vec<Arc<ToolDefinition>>,
     /// workflow 的命名配置绑定;其他 kind 为空。
     pub configurations: Vec<ResolvedConfiguration>,
@@ -71,7 +73,8 @@ pub struct AgentServer {
     mcp: Mutex<HashMap<usize, (Arc<McpConnection>, Vec<Arc<ToolDefinition>>)>>,
     authorize: Authorize,
     resolve_credential: ResolveCredential,
-    protocol: Arc<dyn Protocol>,
+    /// 注入协议。`None` 表示派发走内置 Chat，并由 attempt 按所选目录项解码。
+    protocol: Option<Arc<dyn Protocol>>,
     sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
     /// 数据卷所有权;显式关闭时最后释放,服务被 drop 时随文件描述一起释放。
     lock: VolumeLock,
@@ -85,6 +88,7 @@ impl AgentServer {
     pub fn create(options: ServerOptions) -> Result<Self> {
         let catalog = catalog(options.providers)?;
         let (registry, mcp) = mcp_registration(&options.registered_tools, &options.mcp_sources)?;
+        let registry = Arc::new(registry);
         let bindings = bindings(&catalog, options.channels, &registry)?;
         std::fs::create_dir_all(&options.data_dir)?;
         let lock = VolumeLock::acquire(&options.data_dir)?;
@@ -95,9 +99,7 @@ impl AgentServer {
             mcp: Mutex::new(mcp),
             authorize: options.authorize,
             resolve_credential: options.resolve_credential,
-            protocol: options
-                .protocol
-                .unwrap_or_else(|| Arc::new(ChatCompletions)),
+            protocol: options.protocol,
             sessions: Mutex::new(HashMap::new()),
             lock,
         })
@@ -604,6 +606,7 @@ impl AgentServer {
                     continue;
                 };
                 session.adopt_registration(
+                    Arc::clone(&binding.registry),
                     binding.tools.clone(),
                     binding.configurations.clone(),
                     binding.delegation.clone(),
@@ -662,7 +665,7 @@ impl AgentServer {
             }
         }
         drop(mcp);
-        let registry = build_registry(registered)?;
+        let registry = Arc::new(build_registry(registered)?);
         let current = self
             .bindings
             .lock()
@@ -707,6 +710,9 @@ impl AgentServer {
         });
         if let Some(max_concurrent_tools) = binding.channel.max_concurrent_tools() {
             session_snapshot["limits"] = json!({"maxConcurrentTools": max_concurrent_tools});
+        }
+        if !matches!(binding.channel, Channel::Generation(_)) {
+            session_snapshot["recall"] = json!({"synthesis": binding.channel.recall().synthesis});
         }
         if let Some(metadata) = metadata {
             session_snapshot["metadata"] = clone(&metadata);
@@ -759,10 +765,11 @@ impl AgentServer {
             model_entry: binding.model_entry.clone(),
             available_hash: binding.available_hash.clone(),
             journal,
-            protocol: Arc::clone(&self.protocol),
+            protocol: self.protocol.clone(),
             authorize: Arc::clone(&self.authorize),
             resolve_credential: Arc::clone(&self.resolve_credential),
             principal: principal.clone(),
+            registry: Arc::clone(&binding.registry),
             tools: binding.tools.clone(),
             configurations: binding.configurations.clone(),
             delegation: binding.delegation.clone(),
@@ -840,14 +847,7 @@ fn tool_sources_snapshot(binding: &Binding) -> Value {
     {
         sources.insert(tool.name.clone(), json!(tool.sources.clone()));
     }
-    for name in [
-        "end",
-        "read_artifact",
-        "conversation_create",
-        "conversation_observe",
-        "conversation_cancel",
-        "conversation_message",
-    ] {
+    for name in crate::definitions::RESERVED_TOOL_NAMES {
         sources.insert(name.to_owned(), json!([]));
     }
     Value::Object(sources)
@@ -925,36 +925,75 @@ fn delete_busy(state: &SessionState, closing: bool) -> bool {
             .is_some_and(|schedule| !loop_records::holds_no_wait(schedule))
 }
 
-/// 新 session 扫描一次声明的 skills 目录,正文写到 journal 旁。
+/// 新 session 扫描一次声明的 skills 目录,正文与可发现元数据写到 journal 旁。
 ///
-/// 省略 `ids` 时用发现到的 id 替换本批公开目录;指定列表缺一不可且不扩入
-/// 未声明文件。没有目录、或这份 channel 没有配置快照时什么都不写。
-/// 扫描失败发生在初始化批之前。
+/// 省略 `knowledge.ids` 时用发现到的 id 替换本批公开目录;指定列表与可发现条目缺一不可,
+/// 不扩入未声明文件。两者并集共用同一份正文。扫描失败发生在初始化批之前。
 fn capture_skills(channel: &Channel, record: &mut Value, journal_path: &Path) -> Result<()> {
     let knowledge = channel.knowledge();
-    let Some(directory) = knowledge
+    let has_knowledge = knowledge
         .directory
         .as_deref()
-        .filter(|directory| !directory.is_empty())
-    else {
+        .is_some_and(|directory| !directory.is_empty());
+    let entries = knowledge.discoverable_entries.as_deref();
+    if !has_knowledge && entries.is_none() {
         return Ok(());
+    }
+    let directory = if has_knowledge {
+        knowledge.directory.as_deref()
+    } else {
+        knowledge.discoverable_directory.as_deref()
+    };
+    let Some(directory) = directory.filter(|directory| !directory.is_empty()) else {
+        return Err(Error::new("invalid-configuration", 400));
     };
     if !record
         .get(crate::definitions::SNAPSHOT_FIELD)
         .is_some_and(Value::is_object)
     {
-        return Ok(());
+        return Err(Error::new("invalid-configuration", 400));
     }
-    let (catalog, bodies) =
-        crate::session::skills::scan_skills(directory, knowledge.ids.as_deref())?;
-    if knowledge.ids.is_none() {
-        let options = record
-            .get_mut(crate::definitions::SNAPSHOT_FIELD)
-            .and_then(Value::as_object_mut)
-            .and_then(|configuration| configuration.get_mut("options"))
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| Error::new("invalid-configuration", 400))?;
-        options.insert("knowledge".to_owned(), json!(catalog));
+    let (catalog, scanned_bodies) = crate::session::skills::scan_skills(directory, None)?;
+    let mut bodies = std::collections::BTreeMap::new();
+    if has_knowledge {
+        let ids: &[String] = match knowledge.ids.as_deref() {
+            Some(ids) => ids,
+            None => {
+                let options = record
+                    .get_mut(crate::definitions::SNAPSHOT_FIELD)
+                    .and_then(Value::as_object_mut)
+                    .and_then(|configuration| configuration.get_mut("options"))
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| Error::new("invalid-configuration", 400))?;
+                options.insert("knowledge".to_owned(), json!(catalog));
+                &catalog
+            }
+        };
+        for id in ids {
+            let Some(body) = scanned_bodies.get(id) else {
+                return Err(Error::new("invalid-configuration", 400));
+            };
+            bodies.insert(id.clone(), body.clone());
+        }
+    }
+    if let Some(entries) = entries {
+        for entry in entries {
+            let Some(body) = scanned_bodies.get(&entry.id) else {
+                return Err(Error::new("invalid-configuration", 400));
+            };
+            bodies.insert(entry.id.clone(), body.clone());
+        }
+        if !entries.is_empty() {
+            let budget = knowledge
+                .catalog_budget_tokens
+                .unwrap_or(crate::definitions::DEFAULT_CATALOG_BUDGET);
+            return crate::session::skills::write_catalog_snapshot(
+                journal_path,
+                &bodies,
+                entries,
+                budget,
+            );
+        }
     }
     crate::session::skills::write_snapshot(journal_path, &bodies)
 }
@@ -1016,6 +1055,25 @@ fn channel_from_snapshot(channel: &Channel, record: &Value) -> Result<Channel> {
     } else if channel.max_concurrent_tools().is_some() {
         channel.set_max_concurrent_tools(1);
     }
+    match record.get("recall") {
+        Some(recall) => {
+            if matches!(channel, Channel::Generation(_)) {
+                return Err(corrupt_session());
+            }
+            let object = recall.as_object().ok_or_else(corrupt_session)?;
+            if object.len() != 1 {
+                return Err(corrupt_session());
+            }
+            let synthesis = object
+                .get("synthesis")
+                .and_then(Value::as_bool)
+                .ok_or_else(corrupt_session)?;
+            channel.set_recall(crate::definitions::RecallDeclaration { synthesis });
+        }
+        None => {
+            channel.set_recall(crate::definitions::RecallDeclaration { synthesis: false });
+        }
+    }
     Ok(channel)
 }
 
@@ -1073,7 +1131,7 @@ async fn mcp_connect(source: &McpToolSource) -> Result<McpConnection> {
 /// 注册面;interactive 目标以重新解析的 channel 面为上限),显式名单与新注册
 /// 求交。注册面不再列出的名字直接退出,不拒绝刷新。availableHash 只读声明,
 /// 解析结果变了也不动。
-fn refreshed_binding(binding: &Binding, registry: &Registry) -> Binding {
+fn refreshed_binding(binding: &Binding, registry: &Arc<Registry>) -> Binding {
     let tools = if binding.channel.is_interactive() {
         resolved_tools(binding.channel.tool_names(), registry)
     } else {
@@ -1120,6 +1178,7 @@ fn refreshed_binding(binding: &Binding, registry: &Registry) -> Binding {
         channel: binding.channel.clone(),
         provider: binding.provider.clone(),
         model_entry: binding.model_entry.clone(),
+        registry: Arc::clone(registry),
         tools,
         configurations,
         delegation,
@@ -1150,7 +1209,7 @@ fn catalog(providers: Vec<Value>) -> Result<HashMap<String, Value>> {
 fn bindings(
     catalog: &HashMap<String, Value>,
     channels: Vec<Channel>,
-    registry: &Registry,
+    registry: &Arc<Registry>,
 ) -> Result<HashMap<String, Binding>> {
     let mut bindings: HashMap<String, Binding> = HashMap::new();
     for channel in channels {
@@ -1220,7 +1279,7 @@ fn rebuild_surface(binding: &mut Binding) -> Result<()> {
 fn bind(
     catalog: &HashMap<String, Value>,
     channel: Channel,
-    registry: &Registry,
+    registry: &Arc<Registry>,
 ) -> Result<Binding> {
     let Some(flow) = channel.flow() else {
         let model = channel
@@ -1232,7 +1291,9 @@ fn bind(
             .ok_or_else(|| Error::new("unknown-provider", 400))?;
         let entry = model_entry(provider, model_id)?;
         let tools = if channel.is_interactive() {
-            channel_tools(channel.tool_names(), registry)?
+            let tools = channel_tools(channel.tool_names(), registry)?;
+            require_deferred(channel.deferred_tools(), &tools, registry)?;
+            tools
         } else {
             Vec::new()
         };
@@ -1252,6 +1313,7 @@ fn bind(
             channel,
             provider: provider.clone(),
             model_entry: entry,
+            registry: Arc::clone(registry),
             tools,
             configurations: Vec::new(),
             delegation,
@@ -1272,6 +1334,7 @@ fn bind(
         channel,
         provider: Value::Null,
         model_entry: Value::Null,
+        registry: Arc::clone(registry),
         tools: Vec::new(),
         configurations,
         delegation,
@@ -1282,6 +1345,29 @@ fn bind(
 fn with_available_hash(mut binding: Binding) -> Binding {
     binding.available_hash = implementation::hash(&binding);
     binding
+}
+
+/// 拒绝重复、保留、未注册或超出该位置静态普通工具上限的延迟工具名。
+fn require_deferred(
+    names: Option<&[String]>,
+    face: &[Arc<ToolDefinition>],
+    registry: &Registry,
+) -> Result<()> {
+    let Some(names) = names else {
+        return Ok(());
+    };
+    let allowed: HashSet<&str> = face.iter().map(|tool| tool.name.as_str()).collect();
+    let mut seen = HashSet::with_capacity(names.len());
+    for name in names {
+        if !seen.insert(name.as_str())
+            || crate::definitions::RESERVED_TOOL_NAMES.contains(&name.as_str())
+            || !registry.contains_key(name)
+            || !allowed.contains(name.as_str())
+        {
+            return Err(Error::new("invalid-channel", 400));
+        }
+    }
+    Ok(())
 }
 
 /// interactive/workflow/loop 委派目标的绑定:每个目标解析自己的 provider、
@@ -1301,11 +1387,13 @@ fn delegation_binding(
         let provider = catalog
             .get(provider_id)
             .ok_or_else(|| Error::new("unknown-provider", 400))?;
+        let tools = conversation_tools(target.tools.as_deref(), registry, ceiling)?;
+        require_deferred(target.deferred_tools.as_deref(), &tools, registry)?;
         targets.push(ResolvedConfiguration {
             configuration: target.clone(),
             provider: provider.clone(),
             model_entry: model_entry(provider, model_id)?,
-            tools: conversation_tools(target.tools.as_deref(), registry, ceiling)?,
+            tools,
         });
     }
     Ok(DelegationBinding {
@@ -1329,11 +1417,13 @@ fn configurations(
         let provider = catalog
             .get(provider_id)
             .ok_or_else(|| Error::new("unknown-provider", 400))?;
+        let tools = conversation_tools(configuration.tools.as_deref(), registry, None)?;
+        require_deferred(configuration.deferred_tools.as_deref(), &tools, registry)?;
         resolved.push(ResolvedConfiguration {
             configuration: configuration.clone(),
             provider: provider.clone(),
             model_entry: model_entry(provider, model_id)?,
-            tools: conversation_tools(configuration.tools.as_deref(), registry, None)?,
+            tools,
         });
     }
     Ok(resolved)
@@ -1382,8 +1472,8 @@ mod tests {
         }
     }
 
-    fn registry(names: &[&str]) -> Registry {
-        build_registry(names.iter().map(|name| probe(name)).collect()).unwrap()
+    fn registry(names: &[&str]) -> Arc<Registry> {
+        Arc::new(build_registry(names.iter().map(|name| probe(name)).collect()).unwrap())
     }
 
     fn names(tools: &[Arc<ToolDefinition>]) -> Vec<String> {
@@ -1422,6 +1512,7 @@ mod tests {
         with_available_hash(Binding {
             available_hash: String::new(),
             channel: Channel::Workflow(WorkflowChannel {
+                recall: None,
                 knowledge: Default::default(),
                 configuration: None,
                 configuration_declaration: Default::default(),
@@ -1444,6 +1535,7 @@ mod tests {
             }),
             provider: json!({"id": "prov"}),
             model_entry: json!({"id": "text"}),
+            registry: Arc::new(Registry::new()),
             tools: Vec::new(),
             configurations: vec![resolved(configuration.clone())],
             delegation,
@@ -1472,6 +1564,7 @@ mod tests {
             }),
             provider: json!({"id": "prov"}),
             model_entry: json!({"id": "text"}),
+            registry: Arc::new(Registry::new()),
             tools: Vec::new(),
             configurations: Vec::new(),
             delegation: delegation.map(|delegation| DelegationBinding {

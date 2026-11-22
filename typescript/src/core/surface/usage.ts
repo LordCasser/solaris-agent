@@ -35,8 +35,12 @@ const COMPONENTS: readonly (readonly [UsageField, UsageField])[] = [
   ['cacheWrite', 'input'],
   ['reasoning', 'output'],
 ];
-/** Attempt statuses a committed attempt may carry; anything else is damage. */
-const ATTEMPT_STATUSES: readonly string[] = ['pending', 'succeeded', 'failed'];
+/** Attempt statuses a committed attempt may carry; anything else is damage.
+
+    `cancelled` is the settled in-turn interrupt. Its observed usage and
+    final fields stay in the totals; cancellation itself does not add an
+    incomplete attempt when both totals were already confirmed. */
+const ATTEMPT_STATUSES: readonly string[] = ['pending', 'succeeded', 'failed', 'cancelled'];
 /** The fields a complete total is built from. */
 const TOTALS: readonly UsageField[] = ['input', 'output'];
 /** The cache sample: a hit rate needs both the full input and its read part. */

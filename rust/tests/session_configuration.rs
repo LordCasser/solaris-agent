@@ -726,6 +726,7 @@ async fn a_workflow_selector_uses_its_own_host_model() {
         Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), solaris_agent::Error>>
     });
     let channel = define_workflow_channel(WorkflowChannel {
+        recall: None,
         knowledge: Default::default(),
         configuration: Some(json!({"conversations": {"investigate": {
             "model": ["prov/text"],

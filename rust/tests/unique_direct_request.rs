@@ -89,6 +89,7 @@ impl Protocol for Held {
 
 fn channel(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,

@@ -49,6 +49,9 @@ pub(super) fn select<'a>(records: &'a Records, scope: &FactScope<'_>) -> Result<
     if text(input, "requestId")? != scope.request_id {
         return Err(corrupt());
     }
+    if kind == "interactive" && unbound_interactive(input)? {
+        return Err(forbidden());
+    }
     let main_turn = optional_text(input, "turnId")?;
     if kind == "interactive" && main_turn.is_none() {
         return Err(forbidden());
@@ -112,6 +115,31 @@ pub(super) fn select<'a>(records: &'a Records, scope: &FactScope<'_>) -> Result<
     })
 }
 
+/// pending / queued / 认领前 discarded 不进入工具事实。
+///
+/// 只有 `pending`，或带非空 `interrupt` 的记录，必须有目标 turnId。
+/// 旧 queued / discarded 缺省或 `null` turnId 仍合法；queued 写了非空 turnId 是损坏。
+/// 空串或其他类型仍是损坏（`optional_text`）。
+fn unbound_interactive(input: &Value) -> Result<bool> {
+    let status = text(input, "status")?;
+    let turn = optional_text(input, "turnId")?;
+    let interrupted = input.get("interrupt").is_some_and(|value| !value.is_null());
+    if (status == "pending" || interrupted) && turn.is_none() {
+        return Err(corrupt());
+    }
+    match status {
+        "pending" => Ok(true),
+        "queued" => {
+            if turn.is_some() {
+                return Err(corrupt());
+            }
+            Ok(true)
+        }
+        "discarded" => Ok(true),
+        _ => Ok(false),
+    }
+}
+
 fn nodes<'a>(
     records: &'a Records,
     submission: &str,
@@ -146,12 +174,16 @@ fn nodes<'a>(
         .iter()
         .filter(|(key, _)| key.starts_with("request:"))
     {
-        agrees(
-            value,
-            "requestRef",
-            key.strip_prefix("request:").ok_or_else(corrupt)?,
-        )?;
+        let reference = key.strip_prefix("request:").ok_or_else(corrupt)?;
+        agrees(value, "requestRef", reference)?;
+        if value["origin"] == "manual-compaction" {
+            super::request::manual_owner(records, reference, value)?;
+            continue;
+        }
         let owner = value.get("owner").ok_or_else(corrupt)?;
+        if owner.get("operationId").is_some() {
+            return Err(corrupt());
+        }
         let owner_submission = text(owner, "submissionId")?;
         let turn = optional_text(owner, "turnId")?;
         let conversation = optional_text(owner, "conversationKey")?;

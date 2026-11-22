@@ -355,9 +355,13 @@ pub(crate) fn parse_generation(bytes: &[u8]) -> std::result::Result<Vec<IndexRow
     for line in text[..text.len() - 1].split('\n') {
         let value: Value = serde_json::from_str(line).map_err(|_| ())?;
         let object = value.as_object().ok_or(())?;
-        let seq = safe_u64(object.get("seq")).filter(|seq| *seq >= 1).ok_or(())?;
+        let seq = safe_u64(object.get("seq"))
+            .filter(|seq| *seq >= 1)
+            .ok_or(())?;
         let offset = safe_u64(object.get("offset")).ok_or(())?;
-        let length = safe_u64(object.get("length")).filter(|length| *length >= 2).ok_or(())?;
+        let length = safe_u64(object.get("length"))
+            .filter(|length| *length >= 2)
+            .ok_or(())?;
         let digest = object.get("digest").and_then(Value::as_str).ok_or(())?;
         if !is_hex64(digest) {
             return Err(());
@@ -368,7 +372,10 @@ pub(crate) fn parse_generation(bytes: &[u8]) -> std::result::Result<Vec<IndexRow
             if id.is_empty() {
                 return Err(());
             }
-            let digest = digest.as_str().filter(|digest| is_hex64(digest)).ok_or(())?;
+            let digest = digest
+                .as_str()
+                .filter(|digest| is_hex64(digest))
+                .ok_or(())?;
             ids.insert(id.clone(), digest.to_owned());
         }
         rows.push(IndexRow {
@@ -388,7 +395,10 @@ fn safe_u64(value: Option<&Value>) -> Option<u64> {
 }
 
 fn is_hex64(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn manifest_shape(manifest: &Manifest) -> bool {
@@ -404,7 +414,10 @@ fn manifest_shape(manifest: &Manifest) -> bool {
         && is_hex64(&manifest.verification.state_digest)
 }
 
-pub(crate) fn observe_source(journal_path: &Path, from: Option<&[u8]>) -> (SourceObservation, Option<String>) {
+pub(crate) fn observe_source(
+    journal_path: &Path,
+    from: Option<&[u8]>,
+) -> (SourceObservation, Option<String>) {
     let observation = match fs::metadata(journal_path) {
         Ok(metadata) => {
             let (mtime_ns, ctime_ns) = timestamps(&metadata);
@@ -507,7 +520,8 @@ pub(crate) fn classify_source(
         }
         Err(_) => return SourceVerdict::Reject(RejectReason::MalformedManifest),
     };
-    if manifest.index_version != INDEX_VERSION || manifest.verification.family != VALIDATION_FAMILY {
+    if manifest.index_version != INDEX_VERSION || manifest.verification.family != VALIDATION_FAMILY
+    {
         return SourceVerdict::Reject(RejectReason::UnsupportedVersion);
     }
     let (channel, session_id) = source_identity(journal_path);
@@ -542,21 +556,30 @@ pub(crate) fn classify_source(
         return SourceVerdict::Reject(RejectReason::InitializationMismatch);
     }
     if observation.size == manifest.frontier.offset && options.stat_signals {
-        if !same_timestamp(observation.mtime_ns.as_deref(), manifest.frontier.mtime_ns.as_deref()) {
+        if !same_timestamp(
+            observation.mtime_ns.as_deref(),
+            manifest.frontier.mtime_ns.as_deref(),
+        ) {
             return SourceVerdict::Reject(RejectReason::MtimeChanged);
         }
-        if !same_timestamp(observation.ctime_ns.as_deref(), manifest.frontier.ctime_ns.as_deref()) {
+        if !same_timestamp(
+            observation.ctime_ns.as_deref(),
+            manifest.frontier.ctime_ns.as_deref(),
+        ) {
             return SourceVerdict::Reject(RejectReason::CtimeChanged);
         }
     }
     let mut rows = None;
     if options.verify_index {
-        let path = index_dir.join("g").join(format!("{}.idx", manifest.index.generation));
+        let path = index_dir
+            .join("g")
+            .join(format!("{}.idx", manifest.index.generation));
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(_) => return SourceVerdict::Reject(RejectReason::GenerationMissing),
         };
-        if bytes.len() as u64 != manifest.index.bytes || sha256_hex(&bytes) != manifest.index.sha256 {
+        if bytes.len() as u64 != manifest.index.bytes || sha256_hex(&bytes) != manifest.index.sha256
+        {
             return SourceVerdict::Reject(RejectReason::GenerationDigestMismatch);
         }
         let parsed = match parse_generation(&bytes) {
@@ -656,11 +679,19 @@ pub(crate) fn build_manifest(
     })
 }
 
-pub(crate) fn write_generation_file(index_dir: &Path, generation: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_generation_file(
+    index_dir: &Path,
+    generation: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
     let directory = index_dir.join("g");
     fs::create_dir_all(&directory)?;
     let target = directory.join(format!("{generation}.idx"));
-    let mut file = match OpenOptions::new().write(true).create_new(true).open(&target) {
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+    {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
         Err(error) => return Err(error),

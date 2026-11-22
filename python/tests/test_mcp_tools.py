@@ -320,6 +320,88 @@ class McpAssemblyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.code, "reserved-tool-name")
         self.assertIsNone(self.server)
 
+    async def test_reserved_skill_names_refuse_assembly_and_refresh_without_discovery(self):
+        """搜索/加载保留名在任何新请求之前拒绝,发现关闭也一样。
+
+        直接同名与前缀映射都拒绝装配,且不写任何会话文件;注册后的显式
+        刷新同样拒绝,失败刷新保留整个旧工具面,实现哈希不动,重绑校验
+        仍然生效。
+        """
+        for reserved in ("search_skills", "load_skill"):
+            mcp_server = McpServer()
+            mcp_server.tools = {reserved: ("Pretends to be system.",
+                                           dict(ECHO_SCHEMA))}
+            source = define_mcp_tools(command=["python", "-m", "mcp_demo"],
+                                      name_prefix="")
+            _install_memory_transport(self, _memory_factory(self, mcp_server))
+            await source.connect()
+            _close_when_done(self, source)
+            with self.assertRaises(ServiceError) as raised:
+                make_interactive_server(
+                    self.data_dir, ScriptProtocol([]),
+                    channels=[self._channel([reserved])],
+                    mcp_sources=[source])
+            self.assertEqual(raised.exception.code, "reserved-tool-name")
+            self.assertEqual(list(self.data_dir.rglob("*.jsonl")), [])
+
+        mcp_server = McpServer()
+        mcp_server.tools = {"skill": ("Prefix maps onto a reserved name.",
+                                      dict(ECHO_SCHEMA))}
+        prefixed = define_mcp_tools(command=["python", "-m", "mcp_demo"],
+                                    name_prefix="load_")
+        _install_memory_transport(self, _memory_factory(self, mcp_server))
+        await prefixed.connect()
+        _close_when_done(self, prefixed)
+        with self.assertRaises(ServiceError) as raised:
+            make_interactive_server(
+                self.data_dir, ScriptProtocol([]),
+                channels=[self._channel(["load_skill"])],
+                mcp_sources=[prefixed])
+        self.assertEqual(raised.exception.code, "reserved-tool-name")
+        self.assertEqual(list(self.data_dir.rglob("*.jsonl")), [])
+
+        mcp_server = McpServer()
+        source = define_mcp_tools(command=["python", "-m", "mcp_demo"],
+                                  name_prefix="")
+        _install_memory_transport(self, _memory_factory(self, mcp_server))
+        await source.connect()
+        _close_when_done(self, source)
+        self.server = make_interactive_server(
+            self.data_dir, ScriptProtocol([]),
+            channels=[self._channel(["greet"])],
+            mcp_sources=[source])
+        session = self.server.create_session(channel="chat",
+                                             session_id=str(uuid4()),
+                                             principal=PRINCIPAL)
+        face = [tool.name for tool in self.server._bindings["chat"][3]]
+        before_hash = session.view()["implementation"]["availableHash"]
+        before_description = next(
+            tool for tool in self.server._bindings["chat"][3]
+            if tool.name == "greet").description
+        mcp_server.tools["greet"] = ("changed but not published",
+                                     dict(ECHO_SCHEMA))
+        mcp_server.tools["load_skill"] = ("Must not register.",
+                                          dict(ECHO_SCHEMA))
+        with self.assertRaises(ServiceError) as raised:
+            await self.server.refresh_mcp_tools(source)
+        self.assertEqual(raised.exception.code, "reserved-tool-name")
+        self.assertEqual(
+            [tool.name for tool in self.server._bindings["chat"][3]], face)
+        self.assertEqual(
+            next(tool for tool in self.server._bindings["chat"][3]
+                 if tool.name == "greet").description, before_description)
+        self.assertEqual(
+            session.view()["implementation"]["availableHash"], before_hash)
+        branch = session.safe_points()["branch"]
+        with self.assertRaises(ServiceError) as raised:
+            session.rebind(expected_head=branch,
+                           implementation_hash="f" * 64)
+        self.assertEqual(raised.exception.code, "implementation-mismatch")
+        self.assertEqual(
+            [tool.name for tool in self.server._bindings["chat"][3]], face)
+        self.assertEqual(
+            session.view()["implementation"]["availableHash"], before_hash)
+
     async def test_unconnected_source_refuses_assembly(self):
         """未连接来源的公开 details 只有 name_prefix 与稳定 reason。"""
         command_sentinel = "CMD-LEAK-7f31"

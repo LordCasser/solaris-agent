@@ -117,10 +117,10 @@ class TimelineBusinessTests(unittest.IsolatedAsyncioTestCase):
             name="chat", version="1", model="prov/text", instructions="Chat.",
             tools=["fetch"])
         protocol = ScriptProtocol([tool_result(("fetch", "{}")),
-                                   tool_result(("end", '{"done":true}'))])
+                                   text_result("done")])
         session = self.create(protocol, channel, [tool])
         result = await (await session.submit(request_id="r1", content="fetch")).wait()
-        self.assertEqual(result, {"status": "completed", "output": {"done": True}})
+        self.assertEqual(result, {"status": "completed", "output": "done"})
         self.assert_business_nodes(session)
         prefixes = {change["id"].split(":")[0]
                     for row in self.rows(session) for change in row["changes"]}
@@ -128,12 +128,12 @@ class TimelineBusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([point["kind"] for point in self.points(session)],
                          ["interactive-start", "interactive-turn"])
         terminal = self.rows(session)[-1]["changes"]
-        self.assertTrue(any(change["id"].startswith("call:")
-                            and change["value"]["name"] == "end"
-                            for change in terminal))
-        self.assertTrue(any(change["id"].startswith("message:")
-                            and change["value"].get("role") == "tool"
-                            for change in terminal))
+        messages = [change["value"] for change in terminal
+                    if change["id"].startswith("message:")]
+        self.assertEqual([item.get("role") for item in messages], ["assistant"])
+        self.assertFalse(any(change["id"].startswith("call:")
+                             and change["value"].get("name") == "end"
+                             for change in terminal))
         self.assertTrue(any(change["id"].startswith("point:")
                             for change in terminal))
 

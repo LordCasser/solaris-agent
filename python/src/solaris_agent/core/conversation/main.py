@@ -96,5 +96,11 @@ def read_messages(records: dict, conversation: dict) -> list[dict]:
         message = records.get(message_key(conversation_id, index))
         if not isinstance(message, dict) or message.get("index") != index:
             raise ServiceError("corrupt-session", 503)
+        if message.get("kind") == "interrupt" and (
+                message.get("role") != "system"
+                or records.get(RECORD_KEY, {}).get("conversationId") != conversation_id
+                or not isinstance(message.get("requestId"), str)
+                or not isinstance(message.get("turnId"), str)):
+            raise ServiceError("corrupt-session", 503)
         messages.append(message)
     return messages

@@ -1,162 +1,82 @@
-# 开发与验收入口
+# 本地开发与验证指南
 
-三种原生 SDK 独立构建，共同实现根 [OpenSpec](../openspec/README.md)。宿主应用装配 channel、模型、工具、授权与凭证回调；HTTP/SSE、业务客户端与部署由应用负责。当前实现入口和模块说明如下：
+TypeScript、Rust、Python 三套原生 SDK 各自独立构建，共同满足根 [OpenSpec](../openspec/README.md) 合同。业务应用在进程内装配 channel、模型目录、工具、授权回调与凭证解析器；对外 HTTP/SSE 路由、认证中间件与容器部署由宿主应用负责。
 
-| 语言 | 实现约束 | API、模块与验证入口 |
+| 语言 | 原生实现规格 | 包文档与源码导航 |
 |---|---|---|
-| TypeScript | [原生规格](../typescript/openspec/specs/native-runtime/spec.md) | [包 README](../typescript/README.md) · [源码模块](../typescript/src/README.md) |
-| Rust | [原生规格](../rust/openspec/specs/native-runtime/spec.md) | [包 README](../rust/README.md) · [源码模块](../rust/src/README.md) |
-| Python | [原生规格](../python/openspec/specs/native-runtime/spec.md) | [包 README](../python/README.md) · [源码模块](../python/src/README.md) |
+| TypeScript | [native-runtime](../typescript/openspec/specs/native-runtime/spec.md) | [typescript/README.md](../typescript/README.md) · [typescript/src/README.md](../typescript/src/README.md) |
+| Rust | [native-runtime](../rust/openspec/specs/native-runtime/spec.md) | [rust/README.md](../rust/README.md) · [rust/src/README.md](../rust/src/README.md) |
+| Python | [native-runtime](../python/openspec/specs/native-runtime/spec.md) | [python/README.md](../python/README.md) · [python/src/README.md](../python/src/README.md) |
 
-## 当前范围与验证
+## 原生测试与规格校验
 
-重写后的原生包提供 generation、interactive、workflow、loop，以及工具会话、受监督委派和持久恢复。S3 把业务提交、安全点、固定分支历史、显式 workflow continuation 和分支控制接入现有执行链；完成状态与本轮证据以[矩阵顶部](implementation-matrix.md)和 [S3 tasks](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)为准。根设计包含目标能力，不能据此假设当前包已提供相应字段或路由。S4 已完成闭合 step 的阻塞压缩及固定来源读取，三语言回归、实际包消费与独立审查见同一台账；HTTP 适配和观察流等未交付项仍须分别查语言 README。S5 steer 已完成三语言接纳、主 step 消费、终态 fallback、全量与实际分发消费，独立审查范围及产物证据见台账。S6 已完成三语言普通工具批显式有界并行、session 固定上限、停止与恢复；最终全量、源码外实际包消费及独立审查均已验收，证据与受控验证边界见同一台账。[S6 设计与阶段门](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s6-tools.md)列明合同，S0.9 的性能原型仍只作为研究证据。
-
-从仓库根运行当前原生验证入口：
+在仓库根目录可直接运行三语言原生测试套件与四目录 OpenSpec 严格校验：
 
 ```sh
 (cd typescript && PATH=/opt/homebrew/bin:$PATH npm test)
 (cd python && .venv/bin/python -m pytest -q tests)
-(cd rust && cargo test)
-openspec validate --specs
+(cd rust && cargo test --locked && cargo test --locked --all-features)
+for dir in . typescript python rust; do
+  (cd "$dir" && openspec validate --all --strict --no-interactive)
+done
 ```
 
-TypeScript 需要 Node >=24；本机旧 Node 在 PATH 前方时须显式选择合格运行时。Rust 的本项目 `target/` 属可清理构建产物；发布验证使用独立 `CARGO_TARGET_DIR`，结束后清理本项目 `target/`，保留锁文件与全局依赖缓存。
+环境与资源注意事项：
 
-数据卷由一个 server 生命周期独占。读取、等待和观察不等于业务取消，恢复由宿主显式触发；新分支的准备与输入接纳分开。各语言内部 JSONL、记录类型和投影不是公共 API，不能让业务消费者通过读取它们实现分支状态。
+- **TypeScript 运行时要求 Node.js >= 24**：`src/storage/lock.ts` 使用内置 `node:sqlite` 模块。若系统默认 `node` 为 Node 22，直接运行 `npm test` 会因 `ERR_UNKNOWN_BUILTIN_MODULE` 报错，需在命令前显式设置 `PATH=/opt/homebrew/bin:$PATH`。
+- **Rust 构建目录清理**：Rust 编译产物占用空间较大，完成本地验证或打包检查后应执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本项目 `target/`，保留 `Cargo.lock` 与全局 Cargo 缓存。
+- **数据卷单写者约束**：同一 `dataDir` 同时只能由一个 `AgentServer` 实例持有卷锁。读取、等待与观察流断开不会取消已接纳工作；进程重启后需由宿主显式调用 `recover` 推进未完结工作。
 
 ## SDK 包消费与发布检查
 
-包消费必须在源码目录之外安装实际 tarball、wheel 或解包后的 crate，再通过公开入口装配。`0.1.0` 是首个正式发布基线，源码基线与分发产物已冻结；后续发布必须使用递增后的版本。完整规则和操作清单见[发布流程](release.md)。
-
-从仓库根运行当前包消费检查（会构建、打包并在临时目录安装）：
+业务项目只通过公开包入口消费 SDK，不直接引用仓库源码树或内部模块。包消费验证必须在源码目录之外安装实际打包产物（npm tarball、Python wheel、Rust `.crate`），再通过公开导出接口运行装配、生成与冷重开幂等检查：
 
 ```sh
 python/.venv/bin/python scripts/check-release.py
-npm --prefix typescript run test:package
+PATH=/opt/homebrew/bin:$PATH npm --prefix typescript run test:package
 python/.venv/bin/python python/scripts/check-package.py
 python/.venv/bin/python python/scripts/check-package.py --mcp
 python/.venv/bin/python rust/scripts/check-package.py
 ```
 
-- TypeScript：`npm pack` 触发 `prepack` 构建，检查 tarball 只含运行时树、README 与 LICENSE；独立 consumer 从 tarball 安装并做严格类型检查。
-- Python：在临时 venv 安装实际 wheel，检查默认无 MCP 与显式 `[mcp]` 两种装配。
-- Rust：`cargo package` 后解包 crate，独立 consumer 只以解包目录为 path 依赖编译并执行。
-- 三语言 consumer 都覆盖 generation 完成、同 requestId 重开原结果与零重复模型调用；受控协议不代表真实 provider/MCP 联调。
+各脚本验证范围：
 
-2026-11-04 发现的 Rust `check2` 探测产物和 TypeScript 源码/测试进入 tarball 的问题已在正式发布整理中关闭：Rust 使用显式 include 白名单，TypeScript 使用 `files` 与 `prepack`，当前产物检查会拒绝非白名单条目。
+- [scripts/check-release.py](../scripts/check-release.py)：核对根 `README.md` 的整体版本、三语言包版本映射、11 项共同 schema 版本与各 `openspec/specs/*/spec.md` 声明一致，检查 `package-lock.json`、`uv.lock`、`Cargo.lock` 版本同步，并校验根与三语言目录的 `LICENSE` 及发布元数据。支持传入 `--tag vX.Y.Z` 校验拟发布标签。
+- [typescript/scripts/check-package.mjs](../typescript/scripts/check-package.mjs)：执行 `npm pack`（触发 `prepack` 构建 `dist/`），校验归档仅包含 `package.json`、`README.md`、`LICENSE` 与 `dist/src/**`，在临时目录安装 tarball 后运行 ESM 运行时消费与 `tsc --noEmit --strict` 类型声明解析检查。
+- [python/scripts/check-package.py](../python/scripts/check-package.py)：在临时目录构建 wheel 并安装到独立虚拟环境，验证默认安装不含可选 `mcp` 依赖、`--mcp` 模式正确安装并暴露 `define_mcp_tools`。
+- [rust/scripts/check-package.py](../rust/scripts/check-package.py)：在独立 `CARGO_TARGET_DIR` 中执行 `cargo package --locked`，校验 `.crate` 归档严格落在 `Cargo.toml` 的 `include` 白名单内，并在源码外构造独立 consumer crate 执行编译与运行验证。
 
-[版本检查脚本](../scripts/check-release.py)核对三语言 manifest/锁文件、README 整体与包版本映射、已登记 schema 的 spec 声明及许可证元数据；可加 `--tag v0.1.0` 核对拟用 tag，不会创建 tag 或发布。共同 schema 未改变时保持原版本，不能把包版本自动当作 schema 版本。
-
-[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行当前三语言回归、规格检查、发布检查、包消费和参考 HTTP 对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及书面许可，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充 registry 发布。
-
-本地生成验证产物的标准命令：
+本地生成三语言标准分发产物的命令如下（正式发布构建需在干净工作树上去掉 `--allow-dirty`，详见 [发布流程](release.md)）：
 
 ```sh
 mkdir -p dist/sdk
-npm pack ./typescript --pack-destination dist/sdk
+PATH=/opt/homebrew/bin:$PATH npm pack ./typescript --pack-destination dist/sdk
 python/.venv/bin/python -m build python --outdir dist/sdk
 cargo package --manifest-path rust/Cargo.toml --locked --allow-dirty
 cp rust/target/package/solaris-agent-*.crate dist/sdk/
 ```
 
-`--allow-dirty` 只用于尚未提交的本地检查；正式发布应从经过验收的提交构建，并去掉该参数。Rust 验证完成并保留所需 crate 后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本项目编译残留，保留锁文件和全局依赖缓存。
+[GitHub Actions CI](../.github/workflows/sdk.yml) 在每次推送或 PR 时执行上述三语言测试、OpenSpec 校验、`check-release.py`、源码外包消费及参考 HTTP 交付层对照，并上传构建产物 artifact（不自动向外部 registry 发布）。
 
-## 旧实现验证配方（历史）
+## 参考 HTTP 交付层跨语言对照
 
-下面保留重写前的 HTTP 宿主、可选 MCP、共同对照脚本和打包 CI 配方，便于定位当时的证据与目标验收。它们依赖的语言 `scripts/`、`docs/`、examples、HTTP 入口和 npm 子命令已随原生重写移入旧实现或归档，**不能作为当前三个原生包的可执行验证入口或已交付清单**。当前命令使用上面的原生入口；历史结果使用矩阵相应批次，不追认本轮已经执行。
-
-历史消费记录只作为当时的证据，不能按旧命令重跑。业务项目通过公开包入口装配 SDK，自己的 channel、工具和授权代码随应用维护；下游不依赖源码相对路径或继承 runtime，升级时更新依赖和锁文件、验证业务，再重新部署。一个数据卷仍只交给一个进程，旧工作按实现摘要及原恢复条件处理，更新包不自动迁移执行中的工作。
-
-## 修改与验证
-
-共同功能先更新根 spec，再分别实现和验证三种语言。语言内部调整只维护本语言 spec/docs，但仍须满足根合同。根 change 记录逐语言验收结果并链接本地证据，不能用一个实现通过来替代另外两个。
-
-对抗性验证至少覆盖：持久接纳和原 ID 去重、当前授权、停止与成功的提交顺序、冻结请求及原期限恢复、工具配对与结果未知、明确恢复和观察的只读性。锁、队列、任务取消与文件写入的具体测试安排由语言层说明。
-
-受控测试、真实 provider/MCP 联调、Docker 和 IAM 验收分别记录。现有真实 BYOK 证据仅覆盖 TypeScript 的限定 BigModel endpoint，原始过程保存在 [TypeScript 开发记录](../typescript/docs/development.md)。此前文档整理没有重新执行运行时测试；后续语言实现调整和五项架构债务的受控验收见[实现矩阵](implementation-matrix.md#五项架构债务处理2026-10-26)，各轮证据分别记录。
-
-## 同一 HTTP 合同的三语言检查
-
-[check-http-contract.py](../scripts/check-http-contract.py) 使用标准库启动三个语言现有的 `text` 示例服务和本地模型 fixture。先按各语言开发指南完成依赖安装、TypeScript 构建及 Rust server 示例构建，再从仓库根目录运行：
+SDK 本体不内置 HTTP 服务器；各语言 `examples/` 提供了将原生 SDK 包装为 HTTP/SSE 服务的参考实现。[scripts/check-http-contract.py](../scripts/check-http-contract.py) 启动三语言的参考 HTTP 示例服务与本地受控模型协议，验证三语言在相同 HTTP 请求下的可观察响应一致：
 
 ```sh
-python3 scripts/check-http-contract.py
+cd typescript && PATH=/opt/homebrew/bin:$PATH npm run build
+cd ../rust && cargo build --locked --example http_server
+cd .. && PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py python typescript rust
 ```
 
-也可在命令后指定 `typescript`、`rust` 或 `python` 单独定位失败。脚本检查公开状态码与错误、接纳回执和原 ID 去重、generation 不交付正文增量、观察断开不取消业务、取消与成功先后，以及 SIGKILL 后的已完成结果和冻结请求恢复。最后比较各实现的稳定公开结果及模型调用次数。
+该检查覆盖 15 项可观察结果：公开状态码与错误结构、输入接纳回执、同 `requestId` 幂等重提、generation 不暴露未校验流式正文、观察流断开不取消业务、取消与完成的提交竞争，以及进程 `SIGKILL` 后重开时的已完成结果保留与在途请求冻结恢复。
 
-fixture 只使用临时数据卷、测试凭证和本地 HTTP；退出清理子进程及数据。它验证 generation 的共同 HTTP 边界，不替代各语言的 workflow、interactive、loop、MCP、授权竞争和日志故障测试，也不代表真实 provider 或主机断电验收。
+## 修改流程与验证要求
 
-## 同一 Workflow 合同的三语言检查
+1. **共同语义变更**：修改公开接口、错误码、持久语义或执行边界时，先更新根 `openspec/` 规格与对应设计文档，再同步实现并验证 TypeScript、Rust、Python 三套 SDK。三语言全部通过后才可宣称跨语言完成。
+2. **单语言内部变更**：仅调整某一语言的内部结构、并发原语或性能优化且不改变公开行为时，在该语言的 `openspec/` 与模块 `README.md` 记录并运行该语言全量验证。
+3. **对抗性边界验证**：新增或修改核心流程时，测试需覆盖持久接纳幂等、三态授权（含 `unknown` 阻塞与撤权）、停止决定优先于迟到成功、冻结请求与原期限恢复、工具配对与 `result-unknown` 恢复、观察流只读隔离。
+4. **证据边界说明**：本地受控模型协议、临时数据卷与子进程 `SIGKILL` 测试不得表述为外部真实大模型 provider、生产 IAM、远端业务 MCP 或物理主机断电验收。
 
-[check-workflow-contract.py](../scripts/check-workflow-contract.py) 将[同一组受控模型响应](../scripts/workflow-contract-cases.json)分别交给三个只使用公开 SDK 的适配程序，比较 end 完成、工具事实和重开只读行为。当前 15 个场景包含取证前后遗漏 end、连续/空正文纠正、原调用额度耗尽及畸形停止；适配器还从实际模型 payload 取得原回答与运行时反馈的顺序，不用 fixture 的期望值构造结果。构建 TypeScript 及 Rust 对照示例后执行：
+## 历史共同对照脚本说明
 
-```sh
-npm --prefix typescript run build
-cargo build --manifest-path rust/Cargo.toml --locked --example workflow_contract
-python3 scripts/check-workflow-contract.py
-```
-
-场景还覆盖直接 end、明确工具错误、外部结果未知、参数纠正、混合及多个 end、缺少 schema 和 end 授权拒绝。比较结果状态、结构化候选、调用来源、工具事实原因、模型/工具次数，以及关闭重开后读取原提交边界不触发执行。SDK 类型、内部标识及日志提交粒度不要求相同。
-
-该对照使用受控协议；各语言测试另覆盖可选 MCP 传输、取消与撤权竞争、提交中断、分页和大值。源码目录外的实际分发包消费仍独立执行，不由这个检查替代。
-
-## 同一 Timeline 合同的三语言检查
-
-[check-timeline-contract.py](../scripts/check-timeline-contract.py) 通过三个公开 HTTP 适配器运行同一组 interactive/workflow 操作；[fixture 约定](../scripts/timeline-contract-fixture.md) 只装配公开 SDK，不另存分支状态。先构建再运行：
-
-```sh
-npm --prefix typescript run build
-cargo build --manifest-path rust/Cargo.toml --locked --example timeline_contract_server
-python3 scripts/check-timeline-contract.py
-```
-
-四组场景覆盖共享前缀与二次分叉、同 head 不同 branch 的 CAS、并发 rewind、跨 session 点拒绝、原 operationId 回执、旧分页/SSE、取消与队列收尾、workflow 父检查点及显式续行、滚动压缩后分叉再压缩，以及真实 SIGKILL 后重建。检查实际模型 payload、原输入与结果、工具事实名称和调用次数，不只比较页面消息数量。可用 `--case interactive|cancellation|workflow|compaction` 单独定位。
-
-该脚本使用本地受控模型协议与实际服务进程；压缩通过受控 provider overflow 触发现有路径。授权等待、存储故障、索引访问与分配计数仍由原生测试验证。它不代表真实 provider、业务 MCP、IAM 或主机断电验收。
-
-## Journal 优化与恢复对照
-
-> **时效（2026-11-16）**：本节所列 `check-*-contract.py` 对照脚本多数已随 2026-11-10 重写退役（夹具程序归档，不可直接运行），分类见 [scripts/README.md](../scripts/README.md)；下述反例语义现由各语言原生套件覆盖。本节保留为当时的检查设计记录。
-
-[check-journal-contract.py](../scripts/check-journal-contract.py) 复用 timeline 的公开 HTTP 适配器，构建连续压缩、rewind 和新分支的真实日志，再分别注入冻结请求改写、中间消息改写后在尾部还原、伪造安全点、错误 rewind 来源及缺失原消息。D-J03/D-J04 另加入已采用摘要改指另一已保存摘要、同正文但不同输入身份复用 turn 两个反例。每种损坏都必须在启动时返回 `corrupt-session`，且不能发起模型调用。最后追加未完成尾行，验证修复后旧分支、新分支、原回执及日志字节保持一致，共八组。
-
-```sh
-python3 scripts/check-journal-contract.py
-```
-
-构建要求同上，可在命令后指定语言。内部 JSONL 编码只在 fixture 中适配，不是跨语言共享格式。热写集与完整校验的逐批差分、失败候选不发布、旧快照、取消和资源所有权由各语言原生测试验证；成本测量分别见 [TypeScript](../typescript/docs/journal-candidate-validation.md)、[Python](../python/docs/journal-candidate-validation.md) 和 [Rust](../rust/docs/journal-candidate-validation.md)。
-
-## 模型身份与用量对照
-
-[check-model-usage-contract.py](../scripts/check-model-usage-contract.py) 通过公开 SDK、HTTP 和真实 JSONL 对比 23 组模型身份与数值案例；输入、输出和验收边界见 [fixture 约定](../scripts/model-usage-contract-fixture.md)。
-
-```sh
-npm --prefix typescript run build
-cargo build --manifest-path rust/Cargo.toml --locked --example model_usage_contract
-python3 scripts/check-model-usage-contract.py
-```
-
-脚本核对同 wire 的不同目录 key、授权身份、逐字段确认、未知与明确零、累计修正、非法更新原子拒绝、缓存分母/覆盖、安全整数与 UTF-8 排序；查询及无目录冷打开不能改变原文件或派发模型。HTTP/timeline 共同对照另核对重启后的未知 attempt、rewind 全分支统计及摘要归属；原生测试承担 loop、并发授权、关闭和写入故障验证。
-
-
-## 委派与用量集成对照
-
-构建 Rust 的 `delegation_contract` example 后运行 `python3 scripts/check-delegation-contract.py`。可指定语言单独定位；两种模式分别核对父子并行、ask/代数边界，以及 provider/model、7/3/2 最终计量、父输入/根调查子树、用途与缓存覆盖、无目录冷读取和日志不变。统计原语与旧 65 项共同检查分别保留，不把调度时序当成固定 parent 采样次数。该历史步骤已退役，不在当前 CI 中。
-
-## 会话配置共同检查
-
-[check-configuration-contract.py](../scripts/check-configuration-contract.py) 对照公开选项脱敏、非法更新原子拒绝、排队输入采用原选择、后续输入采用新选择，以及重开只读。另用并行子项竞争模型额度、子项工具超额的场景验证整棵输入树共享预算与恢复结果。先构建 TypeScript 及 Rust 的 `configuration_contract` example，再执行：
-
-```sh
-python3 scripts/check-configuration-contract.py
-```
-
-[fixture 约定](../scripts/configuration-contract-fixture.md) 固定共同输出；各语言的 tarball、wheel、crate 消费检查也在源码目录外运行该公开 SDK 适配程序。默认及可选 MCP 依赖分别验证，受控协议结果不代表真实 provider 联调。
-
-## SDK 更新的共同回归
-
-当时的 CI 还执行 storage-ownership、rebind、activity、reasoning、context、session-management、conversation-wait、large-response 和 tool-arguments 对照，均由根 `scripts/check-*-contract.py` 驱动各语言公开宿主。这些检查已在 2026-11-10 重写后退役，当前 CI 只运行当前可执行入口；历史完整验收和本轮针对性复核分别记录于实现矩阵，不将文档检查记作运行测试。
-
-大正文和大参数用真实本机SSE核对原wire上限、冻结payload、cold read与恢复；Journal单批仍限1MiB。工具值通过公开facts/value权限与分片读取，不让应用读取私有日志字段作为API。Rust验证后保留需要的crate，再cargo clean；锁文件、分发产物和全局依赖缓存保留。
+仓库 `scripts/` 目录下除 `check-release.py` 与 `check-http-contract.py` 外的 15 个 `check-*-contract.py` 脚本（如 `check-workflow-contract.py`、`check-timeline-contract.py`、`check-journal-contract.py` 等），是 2026-11-02 原生重写之前用于驱动旧实现夹具服务的跨语言检查器。对应夹具已随旧实现归档至 `archive/`，这些脚本对应的边界与反例现已全部内化到三语言各自的原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）中。具体脚本状态分类见 [scripts/README.md](../scripts/README.md)，各阶段历史运行记录见 [跨语言实施与验收矩阵](implementation-matrix.md)。

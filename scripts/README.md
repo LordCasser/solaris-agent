@@ -1,56 +1,53 @@
-# 共同合同检查器
+# 跨语言检查与发布核对脚本
 
-本目录的 `check-*-contract.py` 分两类，**只有第一类当前可运行**。
+`scripts/` 目录包含当前可运行的发布基线检查、参考 HTTP 交付层跨语言对照脚本、提交者断言 MCP 回归端点，以及 2026-11-02 原生重写前留存的历史契约夹具脚本。
 
-## 可运行（当前代码）
+## 当前可运行脚本
 
-| 检查 | 驱动对象 |
-| --- | --- |
-| [check-http-contract.py](check-http-contract.py) | 三语言 `examples/` 里的参考 HTTP 交付层 |
+| 脚本 | 用途 | 运行命令 |
+|---|---|---|
+| [check-release.py](check-release.py) | 核对根 `README.md` 版本与共同 schema 映射、三语言 manifest 与锁文件版本、各 spec 的 schema 声明及 `LICENSE` 一致性 | `python/.venv/bin/python scripts/check-release.py [--tag v0.2.0]` |
+| [check-http-contract.py](check-http-contract.py) | 启动三语言 `examples/` 中的参考 HTTP 服务，对拍 17 组 HTTP/SSE 与进程恢复结果，覆盖同轮原位打断、手动压缩与控制互斥 | `PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py python typescript rust` |
+| [submitter-mcp-fixture.py](submitter-mcp-fixture.py) | 回归用 stdio MCP 端点。`register` 核验提交者断言并在 sqlite 事务中记录一条明细；`echo` 确认默认调用没有身份注入 | `python3 scripts/submitter-mcp-fixture.py <db-path>` |
 
-`check-http-contract.py` 是**参考契约夹具，不是 SDK 验收门**。
+### `submitter-mcp-fixture.py`
 
-- SDK 只交付原生函数 API。
-- `examples/` 里的服务是把原生 API 包成 HTTP/SSE 的参考实现。
-- 这个检查确认「照该参考实现的宿主在三语言上看到相同的可观察交付」。
+按行交换 JSON-RPC，stdin 关闭后进程退出。成功正文固定为 `{"status":"recorded","receiptId":"<callRef>"}`；无效、篡改或同一 `(session_id, call_ref)` 与已记录的 `request_id`、提交者或 arguments 不一致时返回固定 `isError`，且不写入。同一 session 的不同 `call_ref` 各记一行。两者都不回显提交者或令牌。
 
-运行需要 Node.js ≥ 24（TypeScript 侧依赖 `node:sqlite`，在 Node 22 下会以 `ERR_UNKNOWN_BUILTIN_MODULE` 直接退出，看起来像服务启动失败）：
+令牌格式是 `<base64url(JSON utf-8, 无填充)>.<hex HMAC-SHA256>`。密钥为 ASCII `solaris-submitter-fixture`，签名输入是前半段 Base64url 的 ASCII，不是原始 JSON。解析后要求 `audience=fixture:register`、`tool=register`、`exp` 为严格未来的整秒、`sessionId` / `requestId` / `callRef` 非空、`submitter.namespace=chat-test`，并且 `arguments` 与实收对象相等。相同 `(session_id, call_ref)` 且 `request_id`、提交者与 arguments 都相同的记录在同一事务里去重。
 
+```sh
+sqlite3 <db-path> 'SELECT session_id, call_ref, request_id, submitter_id, arguments_json FROM registrations;'
 ```
-cd typescript && npm run build
-cd rust && cargo build --example http_server
+
+### 运行 `check-http-contract.py` 的前置构建
+
+`check-http-contract.py` 检验的是「按 `examples/` 参考实现包装 HTTP/SSE 的宿主在三种语言下呈现相同的可观察行为」。运行前需先编译 TypeScript 与 Rust 示例（TypeScript 要求 Node.js >= 24）：
+
+```sh
+cd typescript && PATH=/opt/homebrew/bin:$PATH npm run build
+cd ../rust && cargo build --locked --example http_server
 cd .. && PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py python typescript rust
 ```
 
-最近一次在 `HEAD` 上跑通的结果：`3 implementations: 15 observable results match`。
+### 各语言源码外包消费检查
 
-## 发布前版本核对与包消费
+包边界与独立安装消费由各语言目录下的 `check-package` 脚本负责：
 
-[check-release.py](check-release.py) 核对根 README 的整体版本、三语言包版本、共同 schema 映射，npm/uv/cargo 锁里的包版本，以及根和三个包内的 LICENSE/发布元数据。不驱动会话夹具。可选 `--tag vX.Y.Z`，要求标签与整体版本一致；脚本不创建 tag，也不发布。
+| 语言 | 运行命令 | 验证内容 |
+|---|---|---|
+| TypeScript | `PATH=/opt/homebrew/bin:$PATH npm --prefix typescript run test:package` | `npm pack` 产物白名单、临时目录安装、ESM 运行时调用、`tsc --noEmit --strict` 类型声明解析 |
+| Python | `python/.venv/bin/python python/scripts/check-package.py [--mcp]` | wheel 构建与元数据校验、独立 venv 安装、默认无 `mcp` 依赖与 `--mcp` 扩展声明、冷开幂等重放 |
+| Rust | `python/.venv/bin/python rust/scripts/check-package.py` | `cargo package --locked` 白名单校验、解包 `.crate`、源码外独立 consumer crate 编译与运行 |
 
-包消费检查必须从实际分发产物在源码目录之外安装，再通过公开入口装配：
+## 已退役的历史契约脚本（重写前基线）
 
-| 语言 | 入口 | 覆盖 |
-| --- | --- | --- |
-| TypeScript | `npm --prefix typescript run test:package` | npm tarball、运行时树白名单、严格类型消费、generation 重开 |
-| Python | `python/.venv/bin/python python/scripts/check-package.py [--mcp]` | wheel、默认无 MCP、显式 `[mcp]`、generation 重开 |
-| Rust | `python/.venv/bin/python rust/scripts/check-package.py` | `.crate` 解包、path 依赖消费、generation 重开 |
+本目录其余 15 个 `check-*-contract.py` 脚本及配套 `*-fixture.md` / `*.json` 文件，在 2026-10 阶段用于驱动重写前的三语言测试夹具程序。2026-11-02 启动三语言原生重写后，旧夹具程序已随旧实现迁入 [`archive/`](../archive/)，这些脚本在当前工作树上不再直接运行：
 
-这些检查已接入 CI；受控协议和临时数据卷通过不代表真实 provider/MCP 或 registry 发布完成。
+| 历史脚本 | 原驱动的已归档夹具程序 |
+|---|---|
+| `check-timeline-contract.py` | `python/scripts/timeline-contract-server.py`、`typescript/dist/test/timeline-contract-server.js`、`rust/target/debug/examples/timeline_contract_server` |
+| `check-activity-contract.py`、`check-context-contract.py`、`check-conversation-wait-contract.py`、`check-journal-contract.py`、`check-large-response-contract.py`、`check-rebind-contract.py`、`check-session-management-contract.py`、`check-storage-ownership-contract.py`、`check-tool-arguments-contract.py` | 复用 `check-timeline-contract.py` 的同一批历史夹具程序 |
+| `check-configuration-contract.py`、`check-delegation-contract.py`、`check-model-usage-contract.py`、`check-workflow-contract.py`、`check-reasoning-contract.py` | 各语言重写前的 `*-runner` / `*_contract` 专用夹具程序 |
 
-## 已退役（重写前实现）
-
-其余 15 个检查驱动的是重写前各语言的夹具服务，那些程序已随 2026-11-10 重写归档到 [`archive/`](../archive/)，当前树里不存在：
-
-| 检查 | 引用的缺失程序 |
-| --- | --- |
-| `check-timeline-contract.py`（被下面 9 个作为基座） | `python/scripts/timeline-contract-server.py`、`typescript/dist/test/timeline-contract-server.js`、`rust/target/debug/examples/timeline_contract_server` |
-| `check-activity-contract.py`、`check-context-contract.py`、`check-conversation-wait-contract.py`、`check-journal-contract.py`、`check-large-response-contract.py`、`check-rebind-contract.py`、`check-session-management-contract.py`、`check-storage-ownership-contract.py`、`check-tool-arguments-contract.py` | 经上面的 `check-timeline-contract.py` 间接引用同一批缺失程序 |
-| `check-configuration-contract.py`、`check-delegation-contract.py`、`check-model-usage-contract.py`、`check-workflow-contract.py` | 各自的 `python/scripts/*-runner.py` 与 TS/Rust 对应二进制 |
-| `check-reasoning-contract.py` | 同族的夹具程序 |
-
-直接证据：`python3 scripts/check-timeline-contract.py python` 在启动阶段即以 `AssertionError: timeline fixture exited` 失败。
-
-**这些检查当时的结果是真实记录，但当前不可复现。** `docs/implementation-matrix.md` 里引用它们的历史条目只表示当时的运行证据，不能当作当前代码的验收。当前三语同形的证据是各语言原生全量套件、参考层检查与独立审查；不要用「重跑共同检查」来描述未运行的验证。
-
-移植某个检查到当前代码是独立工作：需要先有对应的夹具服务，再让检查驱动它。0.1.0 原型阶段未安排。
+这些脚本设计的测试场景与反例已全部迁移到三语言各自的原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）中。[跨语言实施与验收矩阵](../docs/implementation-matrix.md) 中早期条目引用的共同脚本通过计数是当时的历史验收记录，当前代码的三语言一致性以原生测试套件、源码外包消费与 `check-http-contract.py` 为准。

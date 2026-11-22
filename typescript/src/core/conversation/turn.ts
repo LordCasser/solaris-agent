@@ -26,6 +26,8 @@ export type TurnRecord = {
   startedAt: string;
   /** Effective deadline tightened by inputs claimed into this original turn. */
   deadlineAt?: string;
+  /** Last interrupt whose claim committed this turn's continuation, including an expired correction. */
+  resumeAfterInterrupt?: string;
   finishedAt?: string;
   output?: unknown;
   /** Actual adopted plain answer; its complete blocks stay on the assistant message. */
@@ -59,7 +61,8 @@ export function turnChange(turn: TurnRecord): Change {
     never inherits an earlier checkpoint's cause or diagnostic. */
 export function terminalTurn(turn: TurnRecord, outcome: TurnOutcome, finishedAt: string): TurnRecord {
   const base = { turnId: turn.turnId, requestId: turn.requestId, startedAt: turn.startedAt, finishedAt,
-    ...(turn.deadlineAt === undefined ? {} : { deadlineAt: turn.deadlineAt }) };
+    ...(turn.deadlineAt === undefined ? {} : { deadlineAt: turn.deadlineAt }),
+    ...(turn.resumeAfterInterrupt === undefined ? {} : { resumeAfterInterrupt: turn.resumeAfterInterrupt }) };
   if (outcome.status === 'completed') return { ...base, status: 'completed', output: outcome.output,
     ...(outcome.response === undefined ? {} : { responseRef: outcome.response.responseRef }) };
   if (outcome.status === 'cancelled') return { ...base, status: 'cancelled' };

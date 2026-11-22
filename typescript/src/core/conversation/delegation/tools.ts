@@ -12,7 +12,10 @@ import type { Caller, DelegationState } from './state.js';
 import { createChild } from './child.js';
 import { runObserve } from './observe.js';
 import { runCancel } from './cancel.js';
-import { isAskReceipt, runMessage } from './message.js';
+import type { CoordinationChain } from '../../tool/batch.js';
+import { requireSameTree } from './state.js';
+import type { SendPlan } from './message.js';
+import { isAskReceipt, prepareSend, qualifyDelivery, receivedArtifact, runMessage } from './message.js';
 import { notify } from './waitGraph.js';
 
 /** What one coordination handler hands back to the tool batch. */
@@ -27,7 +30,20 @@ export type CoordinationOutcome = {
 };
 
 /** Prepare and run one coordination system call inside its caller. */
-export async function runCoordination(state: DelegationState, caller: Caller, entry: ToolCallEntry): Promise<CoordinationOutcome> {
+export function coordinationChain(state: DelegationState, caller: Caller): CoordinationChain {
+  return {
+    run: (entry, plan) => runCoordination(state, caller, entry, plan),
+    prepareSend: (target, ref, preceding) => prepareSend(state, caller, target, ref, preceding),
+    handoffOwner: ref => receivedArtifact(state, caller, ref),
+    qualifySend: (targetId, turnId) => {
+      qualifyDelivery(state, caller);
+      const target = requireSameTree(state, caller, targetId, false);
+      if (target.status !== 'working' || target.turnId !== turnId) throw new ServiceError('target-finished');
+    },
+  };
+}
+
+export async function runCoordination(state: DelegationState, caller: Caller, entry: ToolCallEntry, plan?: SendPlan): Promise<CoordinationOutcome> {
   caller.qualify?.();
   const spec = COORDINATION_TOOLS.get(entry.name);
   if (spec === undefined) throw new ServiceError('internal-error', 500);
@@ -48,7 +64,7 @@ export async function runCoordination(state: DelegationState, caller: Caller, en
     }
     // A send stages its inbox fact: it commits with the accepted receipt.
     const staged: Change[] = [];
-    const value = await runMessage(state, caller, entry, prepared, staged);
+    const value = await runMessage(state, caller, entry, prepared, staged, plan);
     if (isAskReceipt(value)) return { value: value.value, prepared, staged, sources: value.sources };
     return { value, prepared, staged, ...(acceptedSend(entry, prepared) ? { start: () => notify(state) } : {}) };
   } finally {

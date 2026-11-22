@@ -19,7 +19,7 @@ from ..llm import ChatCompletions
 from ..records import binding as binding_records
 from ..records import loop as loop_records
 from ..session import Session, require_authority, watch
-from ..session.skills import remove_snapshot, scan_skills, write_snapshot
+from ..session.skills import capture_skills, remove_snapshot
 from ..session.branches import has_open_work, open_work
 from ..session.loop import record_holds_no_wait
 from ..session.session import _tool_limit_snapshot
@@ -53,6 +53,25 @@ def _conversation_face(declared, registry, ceiling):
         declared, registry, ceiling, reject_unknown=True)
 
 
+def _require_deferred(names, face, registry) -> None:
+    """Reject a deferred name that is repeated, reserved, unregistered, or
+    outside the position's static ordinary ceiling.
+
+    `face` is that ceiling after the channel cap: an inherited configuration
+    uses the registry, an explicit list uses that intersection, and an
+    interactive channel uses its declared `tools`.
+    """
+    if not names:
+        return
+    allowed = set(face)
+    seen = set()
+    for name in names:
+        if (name in seen or name in RESERVED_NAMES or name not in registry
+                or name not in allowed):
+            raise ServiceError("invalid-channel")
+        seen.add(name)
+
+
 def _workflow_configurations(catalog, registry, channel) -> dict:
     """Resolve one workflow channel's configurations to runnable bindings.
 
@@ -60,13 +79,16 @@ def _workflow_configurations(catalog, registry, channel) -> dict:
     Omitted `tools` inherits every registered user tool, because a workflow
     or loop channel has no channel-level ceiling. `[]` selects none. An
     explicit list intersects that face; an unregistered name rejects with
-    `invalid-channel`. Direct requests still sample without tools.
+    `invalid-channel`. `deferredTools` validates against that same face.
+    Direct requests still sample without tools.
     """
     configurations = {}
     for name, config in channel.execute["configurations"].items():
         provider, entry = _resolve_model(catalog, config.model)
-        configurations[name] = (config, entry, provider,
-                                _conversation_face(config.tools, registry, None))
+        face = _conversation_face(config.tools, registry, None)
+        _require_deferred(config.deferred_tools,
+                          [tool.name for tool in face], registry)
+        configurations[name] = (config, entry, provider, face)
     return configurations
 
 
@@ -76,13 +98,16 @@ def _delegation_binding(catalog, registry, declaration, ceiling) -> dict:
     `ceiling` is the interactive channel's resolved user tools, or None
     when the channel has no tool ceiling and the target inherits the
     registry. The target declaration uses the same three states as a
-    workflow configuration.
+    workflow configuration, and its `deferredTools` validates against its
+    own resolved face.
     """
     targets = {}
     for name, config in declaration.targets.items():
         provider, entry = _resolve_model(catalog, config.model)
-        targets[name] = (config, entry, provider,
-                         _conversation_face(config.tools, registry, ceiling))
+        face = _conversation_face(config.tools, registry, ceiling)
+        _require_deferred(config.deferred_tools,
+                          [tool.name for tool in face], registry)
+        targets[name] = (config, entry, provider, face)
     return {"targets": targets, "maxGeneration": declaration.max_generation,
             "maxChildren": declaration.max_children}
 
@@ -199,9 +224,11 @@ def _container_snapshot(container):
 def _adopt_configuration(config):
     """Copy one configuration and its nested JSON."""
     end = None if config.end is None else copy.deepcopy(config.end)
+    deferred = getattr(config, "deferred_tools", None)
     return WorkflowConfiguration(
         config.name, config.model, config.instructions,
-        copy.deepcopy(config.sampling), copy.deepcopy(config.tools), end)
+        copy.deepcopy(config.sampling), copy.deepcopy(config.tools), end,
+        None if deferred is None else copy.deepcopy(deferred))
 
 
 def _adopt_delegation(delegation):
@@ -232,6 +259,9 @@ def _adopt_channel(channel):
     tools = getattr(channel, "tools", None)
     if tools is not None:
         adopted.tools = copy.deepcopy(tools)
+    deferred = getattr(channel, "deferred_tools", None)
+    if deferred is not None:
+        adopted.deferred_tools = copy.deepcopy(deferred)
     execute = getattr(channel, "execute", None)
     configurations = None
     if isinstance(execute, dict):
@@ -252,6 +282,13 @@ def _adopt_channel(channel):
     identifiers = getattr(channel, "knowledge_ids", None)
     adopted.knowledge_directory = getattr(channel, "knowledge_directory", None)
     adopted.knowledge_ids = None if identifiers is None else list(identifiers)
+    entries = getattr(channel, "discoverable_entries", None)
+    adopted.discoverable_entries = (
+        None if entries is None else copy.deepcopy(entries))
+    adopted.discoverable_directory = getattr(
+        channel, "discoverable_directory", None)
+    adopted.catalog_budget_tokens = getattr(
+        channel, "catalog_budget_tokens", None)
     return adopted
 
 
@@ -360,6 +397,8 @@ def _channel_bindings(catalog, registry, channels) -> dict:
             provider = _provider
             tools = tool_registry.channel_tools(channel, registry)
             ceiling = tools
+            _require_deferred(getattr(channel, "deferred_tools", None),
+                              [tool.name for tool in tools], registry)
         elif channel.kind in ("workflow", "loop"):
             configurations = _workflow_configurations(catalog, registry, channel)
         else:
@@ -479,25 +518,9 @@ def _refreshed_binding(binding, registry) -> tuple:
 
 
 def _capture_skills(definition, record, journal) -> None:
-    """Scan the declared directory once and store bodies beside the journal.
-
-    The session record keeps ids only. Omitting ``ids`` opens every discovered
-    id; a declared list is not expanded. Failure happens before the init batch.
-    """
-    directory = getattr(definition, "knowledge_directory", None)
-    if not isinstance(directory, str) or not directory:
-        return
-    configuration = record.get("configuration")
-    if not isinstance(configuration, dict):
-        return
-    required = getattr(definition, "knowledge_ids", None)
-    catalog, bodies = scan_skills(directory, required)
-    if required is None:
-        options = configuration.get("options")
-        if not isinstance(options, dict):
-            raise ServiceError("invalid-configuration", 400)
-        options["knowledge"] = catalog
-    write_snapshot(journal.path, bodies)
+    """Scan the declared directories once and store the snapshot beside the
+    journal. See `session.skills.capture_skills` for the union scan rules."""
+    capture_skills(definition, record, journal.path)
 
 
 class AgentServer:

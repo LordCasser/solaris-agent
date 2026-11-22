@@ -165,6 +165,7 @@ fn channel(flow: bool) -> Channel {
     );
     if flow {
         define_workflow_channel(WorkflowChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,

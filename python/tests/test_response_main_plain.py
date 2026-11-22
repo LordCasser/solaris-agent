@@ -19,8 +19,8 @@ from solaris_agent.util import time as time_util
 from . import test_compaction_trigger as compact
 from . import test_delivery
 from .fakes import PRINCIPAL, PROVIDER
-from .test_delegation import (CHILD_MARKER, DELEGATION, PARENT_MARKER, Lane,
-                              RouterProtocol, create_call)
+from .test_delegation import (CHILD_MARKER, DELEGATION, END_SCHEMA,
+                              PARENT_MARKER, Lane, RouterProtocol, create_call)
 from .test_steer_admission import ReentrantClock
 from .test_tools import ScriptProtocol, tool_result
 
@@ -372,9 +372,15 @@ class MainPlainResponseTests(unittest.IsolatedAsyncioTestCase):
                     tool = define_tool(name="work", description="Work.",
                                        parameters={"type": "object"}, execute=lambda _: {})
                     tools = [tool]
-                    channel = define_interactive_channel(
-                        name="chat", version="1", model="prov/text", instructions=PARENT_MARKER,
-                        tools=[tool.name])
+
+                    async def advance(_state, ctx):
+                        ctx.finish(await ctx.investigate("scan", "probe", "go"))
+
+                    channel = define_workflow_channel(
+                        name="chat", version="1", initial=lambda _: {}, advance=advance,
+                        execute={"configurations": {"probe": {
+                            "model": "prov/text", "instructions": "Probe.",
+                            "tools": [tool.name], "end": END_SCHEMA}}})
                     event.update(stop="tools", toolCalls=tool_result(("end", text))["toolCalls"])
                     expected = {"answer": "same"}
                 elif kind == "generation":

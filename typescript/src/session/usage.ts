@@ -68,7 +68,7 @@ function checkPrincipal(session: Session, owner: unknown): void {
   }
 }
 
-function checkOwner(session: Session, records: ReadonlyMap<string, unknown>): void {
+export function checkOwner(session: Session, records: ReadonlyMap<string, unknown>): void {
   const record = records.get('session');
   if (!isJsonObject(record) || !isJsonObject(record.owner)
     || typeof record.owner.namespace !== 'string' || typeof record.owner.id !== 'string') throw new ServiceError('corrupt-session', 503);

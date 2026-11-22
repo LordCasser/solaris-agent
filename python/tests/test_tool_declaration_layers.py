@@ -245,7 +245,7 @@ class ToolDeclarationLayerTests(unittest.IsolatedAsyncioTestCase):
         empty_described = implementation_descriptor(
             disabled, None, None, [], {
                 "main": (disabled.execute["configurations"]["main"],
-                         None, None, [])}, None)
+                         PROVIDER["models"][0], PROVIDER, [])}, None)
         self.assertEqual(empty_described["configurations"]["main"]["tools"], [])
         self.assertNotEqual(implementation_hash(empty_described),
                             implementation_hash(described))

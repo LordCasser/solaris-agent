@@ -378,6 +378,7 @@ async fn open(
 ) -> Open {
     let directory = tempfile::tempdir().unwrap();
     let channel = define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration,

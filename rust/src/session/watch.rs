@@ -511,7 +511,7 @@ fn poll_input(this: &mut WatchStream, context: &mut Context<'_>) -> Poll<Option<
             // 重做准备并逐项授权,然后交付。
             InputWork::Delta(delta) => complete_delta(
                 &this.observer,
-                deliver_input_delta(&session, &this.observer, delta).map(Some),
+                deliver_input_delta(&session, &this.observer, delta),
             ),
         };
         delivering.settled = true;
@@ -668,10 +668,7 @@ fn select_messages(
         if message.get("index").and_then(Value::as_u64) != Some(index)
             || physical.get(key) != Some(message)
             || message["turnId"].as_str() != Some(turn)
-            || !matches!(
-                message["role"].as_str(),
-                Some("user" | "assistant" | "tool")
-            )
+            || !public_turn_message(message)
         {
             continue;
         }
@@ -773,13 +770,7 @@ fn deliver_input_event(
                 return Err(corrupt());
             }
             prefix = messages[..=end].to_vec();
-            let calls = reader.message_producers(&context.view, &prefix, &context.conversation)?;
-            let items: Vec<_> = calls
-                .iter()
-                .map(
-                    |call| json!({"callRef":call["callRef"],"conversationId":context.conversation}),
-                )
-                .collect();
+            let items = reader.message_producers(&context.view, &prefix, &context.conversation)?;
             let mut closures: Vec<_> = delivery
                 .prepared
                 .producers
@@ -1205,8 +1196,11 @@ pub(crate) fn notify_preview(state: &mut SessionState, reference: &str, number: 
                         "input:{}",
                         observer.request_id.as_deref().unwrap_or_default()
                     ))
-                    .and_then(|record| record["turnId"].as_str())
-                    == event.turn_id.as_deref()
+                    .is_some_and(|record| {
+                        included_delivery(record)
+                            && record["turnId"].as_str() == event.turn_id.as_deref()
+                            && !sample_invalidated(state.journal.records(), &event.delta)
+                    })
         } else {
             observer
                 .conversation
@@ -1278,6 +1272,9 @@ fn preview_owner<'a>(
             Some(Value::String(key)) if !key.is_empty() => Some(key.as_str()),
             _ => return None,
         };
+        if request["origin"] == "manual-compaction" {
+            return Some(PreviewOwner { turn, conversation });
+        }
         match request.get("summaryFor") {
             None | Some(Value::Null) => return Some(PreviewOwner { turn, conversation }),
             Some(Value::String(source)) => {
@@ -1484,7 +1481,7 @@ fn deliver_input_delta(
     session: &Arc<Session>,
     observer: &Observer,
     event: DeltaEvent,
-) -> Result<Value> {
+) -> Result<Option<Value>> {
     let request_id = observer
         .request_id
         .as_deref()
@@ -1524,6 +1521,9 @@ fn deliver_input_delta(
         .value
         .as_ref()
         .ok_or_else(|| Error::new("input-not-found", 404))?;
+    if view["delivery"] != "included" || sample_invalidated(&physical, &event.delta) {
+        return Ok(None);
+    }
     let material_bytes = super::inputs::qualify_delivery_metered(
         session,
         &owner,
@@ -1552,7 +1552,17 @@ fn deliver_input_delta(
     if draft.saturating_add(material.retained_bytes()) > MAX_BODY_BYTES {
         return Err(Error::new("slow-observer", 503));
     }
-    Ok(json!({"type": "delta", "input": view.clone(), "delta": event.delta}))
+    let invalidated = session
+        .lock()
+        .journal
+        .records()
+        .contains_key(&interrupt_key(&event.delta).unwrap_or_default());
+    if invalidated {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"type": "delta", "input": view.clone(), "delta": event.delta}),
+    ))
 }
 
 /// 本输入的 turn 当前仍持有的主回答草稿,逐项现读当前进程状态。
@@ -1562,6 +1572,9 @@ fn deliver_input_delta(
 /// 身份后按当前日志边界逐项授权——活草稿是进程状态,材料闭包读当前边界,
 /// 不取旧 head。
 fn turn_partial(session: &Arc<Session>, observer: &Observer, view: &Value) -> Result<Value> {
+    if view["delivery"] != "included" {
+        return Ok(Value::Null);
+    }
     let Some(turn) = view["turnId"].as_str() else {
         return Ok(Value::Null);
     };
@@ -1596,7 +1609,7 @@ fn turn_partial(session: &Arc<Session>, observer: &Observer, view: &Value) -> Re
         }
         found
     };
-    let Some(((reference, _), blocks)) = found else {
+    let Some(((reference, attempt), blocks)) = found else {
         return Ok(Value::Null);
     };
     let (owner, physical, order, seq) = {
@@ -1632,7 +1645,46 @@ fn turn_partial(session: &Arc<Session>, observer: &Observer, view: &Value) -> Re
     if draft.saturating_add(material.retained_bytes()) > MAX_BODY_BYTES {
         return Err(Error::new("slow-observer", 503));
     }
+    let key = format!("interrupt:{reference}:{attempt}");
+    if session.lock().journal.records().contains_key(&key) {
+        return Ok(Value::Null);
+    }
     Ok(json!(blocks))
+}
+
+/// 已纳入主轮的输入才接收原轮模型增量。`included` 是投递状态;
+/// 现行绑定输入在认领记录落地前仍以 `accepted` 加 turnId 表示同一投递。
+fn included_delivery(record: &Value) -> bool {
+    match record["status"].as_str() {
+        Some("included") => true,
+        Some("accepted") => record["turnId"]
+            .as_str()
+            .is_some_and(|turn_id| !turn_id.is_empty()),
+        _ => false,
+    }
+}
+
+fn sample_invalidated(records: &BTreeMap<String, Value>, delta: &Value) -> bool {
+    interrupt_key(delta).is_some_and(|key| records.contains_key(&key))
+}
+
+fn interrupt_key(delta: &Value) -> Option<String> {
+    let reference = delta["requestRef"]
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    let attempt = delta["attempt"].as_u64()?;
+    Some(format!("interrupt:{reference}:{attempt}"))
+}
+
+/// 主 turn 的公开消息。打断说明交给公开页校验固定形状;其它 system 仍不交付。
+fn public_turn_message(message: &Value) -> bool {
+    if message.get("kind").and_then(Value::as_str) == Some("interrupt") {
+        return true;
+    }
+    matches!(
+        message["role"].as_str(),
+        Some("user" | "assistant" | "tool")
+    )
 }
 
 /// 一项的当前授权：固定 owner、当前主体与生命周期在回调前后各核一次。

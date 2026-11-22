@@ -15,6 +15,7 @@
 
 use serde_json::Value;
 
+use super::channel::RecallDeclaration;
 use super::delegation::{Delegation, define_delegation};
 use super::generation_channel::valid_name;
 use super::provider::{SAFE_INTEGER, valid_max_concurrent_tools};
@@ -61,6 +62,8 @@ pub struct LoopChannel {
     pub configuration_declaration: super::configuration::ConfigurationDeclaration,
     /// 声明期捕获的 skills 目录与 `ids` 是否省略。公开快照与 Debug 都不含目录。
     pub knowledge: super::configuration::KnowledgeCapture,
+    /// 可选已压缩历史召回策略;缺省与 `{ synthesis: false }` 均冻结为仅原文证据。
+    pub recall: Option<RecallDeclaration>,
 }
 
 impl LoopChannel {
@@ -101,6 +104,7 @@ impl LoopChannel {
             configuration: self.configuration.clone(),
             configuration_declaration: self.configuration_declaration.clone(),
             knowledge: self.knowledge.clone(),
+            recall: self.recall,
             timeout_ms: None,
         }
     }
@@ -138,10 +142,10 @@ pub fn define_loop_channel(mut channel: LoopChannel) -> Result<LoopChannel> {
     // 委派声明先于命名配置冻结:与 workflow 取同一份固定次序(它只影响"同时
     // 有两处错误"时报出的 code)。规则复用 workflow/interactive 共用的那一份
     // `define_delegation`,不在此复制目标形状规则。
-    if let Some(declared) = channel.delegation.clone() {
-        define_delegation(declared)?;
+    if let Some(declared) = channel.delegation.take() {
+        channel.delegation = Some(define_delegation(declared)?);
     }
-    freeze_configurations(&channel.configurations)?;
+    freeze_configurations(&mut channel.configurations)?;
     if !valid_limit(channel.timeout_ms)
         || !valid_limit(channel.max_model_calls)
         || !valid_limit(channel.max_tool_calls)
@@ -194,6 +198,7 @@ mod tests {
 
     fn channel(configurations: Vec<WorkflowConfiguration>) -> LoopChannel {
         LoopChannel {
+            recall: None,
             configuration: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),

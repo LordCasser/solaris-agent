@@ -6,7 +6,14 @@
     client → handshake → paginated tools/list). Transport failures surface in
     the `invalid-channel` family and a failed attempt always closes what it
     opened. Tests replace `mcpRuntime.stdioTransport` with an in-process
-    transport; the production transport is always stdio. */
+    transport; the production transport is always stdio.
+
+    A protected tool's proof is not an argument. Only
+    `callToolWithSubmitterAttestation` writes
+    `params._meta["dev.solaris-agent/submitter-attestation"]`. The default
+    `callTool` stays the original wire. {@link recheckMcpDispatch} is the
+    private gate the adapter calls after signing and before that send; it is
+    not a package export, and a missing gate does not fall back to `callTool`. */
 import { createRequire } from 'node:module';
 import { ServiceError } from '../../errors/serviceError.js';
 import { isJsonObject } from '../../util/json.js';
@@ -42,11 +49,34 @@ export type McpDeclaredSource = {
     cannot place keeps the coarser earlier stage. */
 export type McpConnectFailure = 'connect-failed' | 'handshake-failed' | 'list-failed';
 
-/** The client operations conversion and refresh use. SDK types stay out of this signature. */
+/** `tools/call.params._meta` key that carries one host signature.
+
+    Only {@link McpClient.callToolWithSubmitterAttestation} writes it. Model
+    arguments and `tools/list` cannot supply this key. */
+const SUBMITTER_ATTESTATION_META = 'dev.solaris-agent/submitter-attestation';
+
+/** Private dispatch gate for a protected MCP call.
+
+    The adapter invokes this property, when the context has it, after `sign`
+    returns and before any `tools/call`. It is a module symbol so it is not an
+    enumerated field of the public tool context. Batch dispatch attaches it;
+    this module does not. Absent from the package entry. */
+export const recheckMcpDispatch = Symbol('recheckMcpDispatch');
+
+/** The client operations conversion and refresh use. SDK types stay out of this signature.
+
+    `callToolWithSubmitterAttestation` must place `attestation` on `_meta`.
+    It does not delegate to `callTool`: a client that cannot do that fails
+    the protected call instead of sending an unproved request. */
 export type McpClient = {
   close(): Promise<void>;
   listTools(params?: { cursor?: string }): Promise<unknown>;
   callTool(params: { name: string; arguments?: Record<string, unknown> }): Promise<unknown>;
+  callToolWithSubmitterAttestation(params: {
+    name: string;
+    arguments?: Record<string, unknown>;
+    attestation: string;
+  }): Promise<unknown>;
 };
 
 /** One live MCP client session and the tool list it answered with.
@@ -71,7 +101,8 @@ export class McpConnection {
     this.client = {
       close: () => client.close(),
       listTools: params => client.listTools(params),
-      callTool: params => this.trackCall(client, params),
+      callTool: params => this.trackCall(() => client.callTool(params)),
+      callToolWithSubmitterAttestation: params => this.trackCall(() => client.callToolWithSubmitterAttestation(params)),
     };
   }
 
@@ -102,11 +133,14 @@ export class McpConnection {
     }
   }
 
-  /** Count one `callTool` until it settles, then wake a `drain` that reached zero. */
-  private async trackCall(client: McpClient, params: { name: string; arguments?: Record<string, unknown> }): Promise<unknown> {
+  /** Count one outbound tool call until it settles, then wake a `drain` that reached zero.
+
+      Plain and attested calls share this counter. The attested path is still
+      one `tools/call`; it does not bypass drain or close. */
+  private async trackCall(run: () => Promise<unknown>): Promise<unknown> {
     this.inflight += 1;
     try {
-      return await client.callTool(params);
+      return await run();
     } finally {
       this.inflight -= 1;
       if (this.inflight === 0) {
@@ -179,12 +213,21 @@ async function listAllTools(client: McpClient): Promise<McpToolListing[]> {
 function adaptClient(client: {
   close(): Promise<void>;
   listTools(params?: { cursor?: string }): Promise<unknown>;
-  callTool(params: { name: string; arguments?: Record<string, unknown> }): Promise<unknown>;
+  callTool(params: {
+    name: string;
+    arguments?: Record<string, unknown>;
+    _meta?: Record<string, unknown>;
+  }): Promise<unknown>;
 }): McpClient {
   return {
     close: () => client.close(),
     listTools: params => client.listTools(params),
     callTool: params => client.callTool(params),
+    callToolWithSubmitterAttestation: params => client.callTool({
+      name: params.name,
+      ...(params.arguments === undefined ? {} : { arguments: params.arguments }),
+      _meta: { [SUBMITTER_ATTESTATION_META]: params.attestation },
+    }),
   };
 }
 

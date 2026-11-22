@@ -112,13 +112,18 @@ test('a workflow investigation completed by end keeps its candidate as evidence'
   assert.deepEqual(endRead.map(access => access.tool?.arguments), [{ answer: 'found' }, { answer: 'found' }]);
 });
 
-test('an interactive turn completed by end keeps its candidate as evidence', async t => {
-  const session = startInteractive(t, new ScriptedProtocol([{ toolCalls: [call('end', '{"answer":"found"}')] }]));
-  assert.deepEqual(await (await session.submit('r1', 'question')).wait(), { status: 'completed', output: { answer: 'found' } });
+test('an interactive turn does not adopt an uninvited end as evidence or output', async t => {
+  const session = startInteractive(t, new ScriptedProtocol([
+    { toolCalls: [call('end', '{"answer":"found"}')] },
+    { text: 'done' },
+  ]));
+  assert.deepEqual(await (await session.submit('r1', 'question')).wait(), { status: 'completed', output: 'done' });
   const receipt = session.messages().messages.find(message => message.role === 'tool' && message.name === 'end');
   assert.ok(receipt?.callRef !== undefined);
   const record = session.callRecord(receipt.callRef);
-  assert.deepEqual([record?.name, record?.status, record?.evidence], ['end', 'succeeded', { value: { answer: 'found' } }]);
+  assert.equal(record?.status, 'not-executed');
+  assert.equal(record?.error?.code, 'tool-not-allowed');
+  assert.equal(record?.evidence, undefined);
 });
 
 test('an oversized end candidate is stored as an artifact and reads back in pages', async t => {

@@ -6,8 +6,8 @@
 3. read_artifact 不可前进分片对齐字符边界;
 4. workflow save/finish 复查停止/期限/授权;
 5. request 崩溃窗口:attempt 与稳定 key 缓存同批,恢复不重采样;
-6. 内联证据经 to_model 放大 → 截断标记补 artifactRef 且可读回;
-7. end 终态补 evidence(结构化候选)、interactive end 参数经 read_output 校验;
+6. 内联证据经 to_model 放大 → 改存展示文本字节并携带 p1 续读标记;
+7. end 终态补 evidence(结构化候选);interactive 主轮拒绝自发 end;
 8. call error 补 message;
 9. workflow 预算:limits.maxModelCalls / maxToolCalls → 调查 failed/model-limit|tool-limit。
 """
@@ -24,7 +24,9 @@ from uuid import uuid4
 from solaris_agent import (ServiceError, create_agent_server,
                            define_interactive_channel, define_tool,
                            define_workflow_channel)
+from solaris_agent.core.tool.evidence import producer_ref
 
+from .test_artifact_continuation import assert_receipt
 from .fakes import PRINCIPAL, PROVIDER, make_interactive_server
 
 END_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}},
@@ -102,15 +104,13 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
         return define_tool(name="echo", description="Echo.", parameters=WORD_SCHEMA,
                            execute=execute, sources=sources, to_model=to_model)
 
-    async def _interactive(self, protocol, tools, authorize=None, read_output=None,
-                           limits=None):
+    async def _interactive(self, protocol, tools, authorize=None, limits=None):
         if self.server is not None:
             await self.server.close()
             self.server = None
         channel = define_interactive_channel(
             name="chat", version="1", model="prov/text", instructions="Chat.",
-            tools=[tool.name for tool in tools], read_output=read_output,
-            limits=limits)
+            tools=[tool.name for tool in tools], limits=limits)
         self.server = create_agent_server(
             data_dir=self.data_dir, channels=[channel], providers=[PROVIDER],
             authorize=authorize if authorize is not None else (lambda _a: True),
@@ -530,9 +530,9 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replay.calls, 0)
         self.assertEqual(samples, ["first-sample", "first-sample"])
 
-    # ---- 6: 内联证据放大补 artifactRef ---------------------------------------
+    # ---- 6: 内联证据放大改存展示文本并携带 p1 续读标记 ----------------------
 
-    async def test_expanding_projection_materializes_a_readable_artifact(self):
+    async def test_expanding_projection_stores_the_display_bytes_with_a_continuation_link(self):
         def to_model(_value):
             return "D" * 20000
 
@@ -543,20 +543,30 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await (await session.submit(request_id="r1", content="q"))
                          .wait(), {"status": "completed", "output": "done"})
         terminal = self._calls(session, "echo")[-1]
-        # 证据本身仍是内联小值
+        # 证据本身仍是内联小值,原值不再被物化成附件
         self.assertEqual(terminal["evidence"], {"value": {"k": "v"}})
         receipt = next(message for message in session.messages()["messages"]
                        if message["role"] == "tool")
-        self.assertIn("[truncated", receipt["content"])
-        self.assertIn("artifactRef=", receipt["content"])
-        reference = receipt["content"].rsplit("artifactRef=", 1)[1].rstrip("]")
-        artifact = (self.data_dir / "chat" / (session.session_id + ".artifacts")
-                    / (reference + ".json"))
-        # 标记里的引用真实可读,内容就是原值
-        self.assertEqual(json.loads(artifact.read_text(encoding="utf-8")),
-                         {"k": "v"})
+        # 另存的是展示文本自己的字节,回执携带指向它的 p1 标记
+        display = "D" * 20000
+        digest = hashlib.sha256(display.encode("utf-8")).hexdigest()
+        link = terminal["continuation"]
+        self.assertEqual(
+            link,
+            {"p1": producer_ref(session.session_id, terminal["callRef"],
+                                "projection"),
+             "kind": "projection", "bytes": len(display.encode("utf-8")),
+             "digest": digest})
+        artifacts = (self.data_dir / "chat" /
+                     (session.session_id + ".artifacts"))
+        self.assertEqual([path.name for path in artifacts.iterdir()],
+                         [digest + ".json"])
+        self.assertEqual((artifacts / (digest + ".json")).read_bytes(),
+                         display.encode("utf-8"))
+        assert_receipt(self, receipt["content"], display, "projection",
+                       link["p1"])
 
-    # ---- 7: end 补 evidence;interactive end 参数校验 -------------------------
+    # ---- 7: end 补 evidence;主轮不提供 end ------------------------------------
 
     async def test_end_call_saves_its_candidate_as_evidence(self):
         async def advance(_state, ctx):
@@ -572,35 +582,19 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(end_call["status"], "succeeded")
         self.assertEqual(end_call["evidence"], {"value": {"answer": "found"}})
 
-    async def test_interactive_end_arguments_pass_the_read_output_validator(self):
-        def read_output(output, _content):
-            if not isinstance(output.get("answer"), str):
-                raise ServiceError("invalid-output")
-            return {"checked": output["answer"]}
-
+    async def test_interactive_end_is_not_offered_and_does_not_finish(self):
         protocol = ScriptProtocol([tool_result(("end", '{"answer": 5}')),
-                                   tool_result(("end", '{"answer": "ok"}'))])
-        session = await self._interactive(protocol, [self._scripted_tool()],
-                                          read_output=read_output)
-        submission = await session.submit(request_id="r1", content="q")
-        self.assertEqual(await submission.wait(),
-                         {"status": "completed", "output": {"checked": "ok"}})
-        ends = self._calls(session, "end")
-        # 首次 end 参数未过校验:failed 不完成,模型按原额度纠正
-        self.assertEqual((ends[0]["status"], ends[0]["error"]["code"]),
-                         ("failed", "invalid-output"))
-        self.assertEqual(ends[-1]["status"], "succeeded")
-
-    async def test_interactive_end_requires_a_json_object_without_read_output(self):
-        protocol = ScriptProtocol([tool_result(("end", '["not", "an", "object"]')),
-                                   tool_result(("end", '{"answer": "ok"}'))])
+                                   tool_result(("end", '{"answer": "ok"}')),
+                                   text_result("done")])
         session = await self._interactive(protocol, [self._scripted_tool()])
         submission = await session.submit(request_id="r1", content="q")
         self.assertEqual(await submission.wait(),
-                         {"status": "completed", "output": {"answer": "ok"}})
+                         {"status": "completed", "output": "done"})
+        names = [spec["name"] for spec in protocol.requests[0]["payload"]["tools"]]
+        self.assertNotIn("end", names)
         ends = self._calls(session, "end")
-        self.assertEqual((ends[0]["status"], ends[0]["error"]["code"]),
-                         ("failed", "invalid-arguments"))
+        self.assertEqual([(call["status"], call["error"]["code"]) for call in ends],
+                         [("not-executed", "tool-not-allowed")] * 2)
 
     # ---- 8: call error 补 message --------------------------------------------
 

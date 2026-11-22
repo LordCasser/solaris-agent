@@ -6,18 +6,18 @@
 //! 输入本身只按它自己的终态收尾。
 
 use std::collections::BTreeMap;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
+use super::CancelScope;
 use super::handle::{Resume, Session};
 use super::state::{
-    change, deadline_of, input_id, settled_as, settled_record, stopped_terminal, turn_id,
-    InvestigationState, SessionState, CALL_PREFIX, CALL_STATUSES,
+    CALL_PREFIX, CALL_STATUSES, InvestigationState, SessionState, change, deadline_of, input_id,
+    settled_as, settled_record, stopped_terminal, turn_id,
 };
 use super::submission::Submission;
-use super::CancelScope;
 use crate::core::conversation::{append_messages, closed_turn, message_id, read_messages};
 use crate::core::surface::submission_view;
 use crate::core::tool::stage_open_closures;
@@ -366,6 +366,7 @@ fn adopt_lazy(session: &Session) -> Result<()> {
                 if record["callRef"].as_str() != Some(call_ref)
                     || !CALL_STATUSES.contains(&record["status"].as_str().unwrap_or_default())
                     || record["turnId"].as_str().is_none()
+                    || crate::core::tool::receipt::checked_continuation(&record).is_err()
                 {
                     return Err(corrupt());
                 }

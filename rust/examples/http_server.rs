@@ -23,6 +23,7 @@
 //! GET    /channels/:channel/sessions/:id/inputs/:requestId/events  SSE 观察
 //! GET    /channels/:channel/sessions/:id/usage[?requestId=]     用量统计
 //! POST   /channels/:channel/sessions/:id/cancellations          取消
+//! POST   /channels/:channel/sessions/:id/compactions            手动压缩(201/200),generation: 400
 //! GET    /channels/:channel/sessions/:id/safe-points            generation: 400
 //! POST   /channels/:channel/sessions/:id/rewinds                generation: 400
 //! ```
@@ -47,8 +48,9 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServer, CancelOptions, Decision, Error, GenerationChannel, ServerOptions, Session,
-    UsageQuery, WatchQuery, define_generation_channel,
+    AgentServer, CancelOptions, Decision, Error, GenerationChannel, InteractiveChannel,
+    ServerOptions, Session, SubmitMode, SubmitOptions, UsageQuery, WatchQuery,
+    define_generation_channel, define_interactive_channel,
 };
 use tokio::runtime::Handle;
 
@@ -165,7 +167,21 @@ fn assembly(config: &Config) -> Result<AgentServer, Error> {
     });
     AgentServer::create(ServerOptions {
         data_dir: config.data_dir.clone(),
-        channels: vec![channel.into()],
+        channels: vec![
+            if std::env::var("SOLARIS_INTERACTIVE").as_deref() == Ok("1") {
+                define_interactive_channel(InteractiveChannel {
+                    name: channel.name,
+                    version: channel.version,
+                    model: channel.model,
+                    instructions: channel.instructions,
+                    max_output_tokens: channel.max_output_tokens,
+                    ..Default::default()
+                })?
+                .into()
+            } else {
+                channel.into()
+            },
+        ],
         providers: vec![provider],
         authorize: Arc::new(|_access| Decision::Allow),
         resolve_credential: Arc::new(move |_principal, _reference| Ok(llm_key.clone())),
@@ -332,6 +348,13 @@ fn input_body(view: &Value) -> Value {
         "commitSeq": view["commitSeq"],
         "contentVersion": view["contentVersion"],
     });
+    if view.get("delivery").is_some() {
+        for field in ["delivery", "turnId", "branchId", "historyHead"] {
+            if let Some(value) = view.get(field) {
+                body[field] = value.clone();
+            }
+        }
+    }
     if let Some(output) = view.get("output") {
         body["output"] = output.clone();
     }
@@ -669,6 +692,10 @@ enum Route<'a> {
         channel: &'a str,
         session_id: &'a str,
     },
+    Compactions {
+        channel: &'a str,
+        session_id: &'a str,
+    },
 }
 
 impl Route<'_> {
@@ -676,7 +703,10 @@ impl Route<'_> {
         match self {
             Route::Sessions { .. } => &["GET"],
             Route::Session { .. } => &["GET", "PUT", "DELETE"],
-            Route::Inputs { .. } | Route::Cancellations { .. } | Route::Rewinds { .. } => &["POST"],
+            Route::Inputs { .. }
+            | Route::Cancellations { .. }
+            | Route::Rewinds { .. }
+            | Route::Compactions { .. } => &["POST"],
             Route::Input { .. }
             | Route::Events { .. }
             | Route::Usage { .. }
@@ -721,6 +751,10 @@ fn resolve_rest<'a>(channel: &'a str, session_id: &'a str, rest: &[&'a str]) -> 
             session_id,
         }),
         ["rewinds"] => Some(Route::Rewinds {
+            channel,
+            session_id,
+        }),
+        ["compactions"] => Some(Route::Compactions {
             channel,
             session_id,
         }),
@@ -785,6 +819,10 @@ fn dispatch(stream: &TcpStream, request: &Request, context: &Context) -> Result<
             channel,
             session_id,
         } => rewind(context, request, channel, session_id),
+        Route::Compactions {
+            channel,
+            session_id,
+        } => compact(context, request, channel, session_id),
     }
 }
 
@@ -874,36 +912,67 @@ fn submit_input(
 ) -> Result<Outcome, Error> {
     let session = context.open(channel, session_id)?;
     let body = read_json(request)?;
-    only_keys(&body, &["requestId", "content", "mode", "branchId"])?;
+    only_keys(
+        &body,
+        &["requestId", "content", "mode", "branchId", "turnId"],
+    )?;
     let request_id = body["requestId"].as_str().ok_or_else(invalid_input)?;
-    let content = body["content"].as_str().ok_or_else(invalid_input)?;
-    // `mode` 是 interactive turn 的投递位置;本参考实现只声明 generation,它没有
-    // 可表达的位置,所以按能力拒绝而不是静默忽略。
-    match body.get("mode") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(_)) if session.view()?["kind"] == "interactive" => {}
-        Some(Value::String(_)) => return Err(fail("unsupported-capability", 400)),
-        Some(_) => return Err(invalid_input()),
-    }
     if let Some(existing) = session.find_input(request_id)? {
         let cancelled = existing["cancelRequested"].as_bool().unwrap_or(false);
         return Ok(json_out(200, receipt_of(request_id, session_id, cancelled)));
     }
-    // `branchId` 是 interactive/workflow 的显式分支;generation 不接受 timeline
-    // 分支,所以带它的新输入由 SDK 按 kind 拒绝 `unsupported-capability`。
-    let branch = match body.get("branchId") {
+    let content = body["content"].as_str().ok_or_else(invalid_input)?;
+    let mode = match body.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(mode)) => match mode.as_str() {
+            "followUp" => {
+                if session.view()?["kind"] != "interactive" {
+                    return Err(fail("unsupported-capability", 400));
+                }
+                Some(SubmitMode::FollowUp)
+            }
+            "steer" => {
+                if session.view()?["kind"] != "interactive" {
+                    return Err(fail("unsupported-capability", 400));
+                }
+                Some(SubmitMode::Steer)
+            }
+            "interrupt" => Some(SubmitMode::Interrupt),
+            _ => return Err(invalid_input()),
+        },
+        Some(_) => return Err(invalid_input()),
+    };
+    if mode == Some(SubmitMode::Interrupt)
+        && body
+            .get("branchId")
+            .and_then(Value::as_str)
+            .filter(|branch| !branch.is_empty())
+            .is_none()
+    {
+        return Err(fail("invalid-branch-id", 400));
+    }
+    let turn_id = match body.as_object().and_then(|obj| obj.get("turnId")) {
+        None => None,
+        Some(Value::String(turn_id)) => Some(turn_id.as_str()),
+        Some(_) => return Err(invalid_input()),
+    };
+    let branch_id = match body.get("branchId") {
         None | Some(Value::Null) => None,
         Some(value) => Some(value.as_str().ok_or_else(invalid_input)?),
     };
     let handle = &context.handle;
-    match branch {
-        Some(branch) => {
-            handle.block_on(async { session.submit_on_branch(request_id, content, branch) })?;
-        }
-        None => {
-            handle.block_on(async { session.submit(request_id, content) })?;
-        }
-    }
+    handle.block_on(async {
+        session.submit_with_options(
+            request_id,
+            content,
+            SubmitOptions {
+                branch_id,
+                turn_id,
+                mode,
+                submitter: None,
+            },
+        )
+    })?;
     // 回执是接纳瞬间的快照,提交成功后不再读回输入状态:否则模型快时
     // `progress.phase` 已经推进到 `generating`,回执就不再是 `accepted`。
     Ok(json_out(202, receipt_of(request_id, session_id, false))
@@ -1034,6 +1103,47 @@ fn rewind(
     Ok(json_out(if created { 201 } else { 200 }, receipt))
 }
 
+/// `POST .../compactions` —— `Session::compact`。
+///
+/// `{operationId, expectedHead:{branchId, head}}`;首次 201、幂等 200,响应体剥离交付标志 `created`。
+/// 非 interactive 按 kind 拒绝 `unsupported-capability` 400。
+fn compact(
+    context: &Context,
+    request: &Request,
+    channel: &str,
+    session_id: &str,
+) -> Result<Outcome, Error> {
+    let session = context.open(channel, session_id)?;
+    let body = read_json_value(request)?;
+    let check_kind_first = |fallback: Error| -> Error {
+        match context.handle.block_on(session.compact("", &Value::Null)) {
+            Err(error) if error.code != "invalid-request-id" => error,
+            _ => fallback,
+        }
+    };
+    if let Err(error) = only_keys(&body, &["operationId", "expectedHead"]) {
+        return Err(check_kind_first(error));
+    }
+    let Some(object) = body.as_object() else {
+        return Err(check_kind_first(invalid_input()));
+    };
+    if !object.contains_key("operationId") || !object.contains_key("expectedHead") {
+        return Err(check_kind_first(invalid_input()));
+    }
+    let Some(operation_id) = object["operationId"].as_str() else {
+        return Err(check_kind_first(fail("invalid-request-id", 400)));
+    };
+    let mut receipt = context
+        .handle
+        .block_on(session.compact(operation_id, &object["expectedHead"]))?;
+    let created = receipt
+        .as_object_mut()
+        .and_then(|obj| obj.remove("created"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    Ok(json_out(if created { 201 } else { 200 }, receipt))
+}
+
 // ---------------------------------------------------------------------------
 // Handler:输入观察流(SSE)
 // ---------------------------------------------------------------------------
@@ -1151,12 +1261,15 @@ fn invalid_input() -> Error {
 }
 
 /// 读一个 JSON object 正文;空正文等于 `{}`。
-fn read_json(request: &Request) -> Result<Value, Error> {
+fn read_json_value(request: &Request) -> Result<Value, Error> {
     if request.body.is_empty() {
         return Ok(json!({}));
     }
-    let value: Value =
-        serde_json::from_slice(&request.body).map_err(|_| fail("invalid-json", 415))?;
+    serde_json::from_slice(&request.body).map_err(|_| fail("invalid-json", 415))
+}
+
+fn read_json(request: &Request) -> Result<Value, Error> {
+    let value = read_json_value(request)?;
     if !value.is_object() {
         return Err(fail("invalid-json", 415));
     }

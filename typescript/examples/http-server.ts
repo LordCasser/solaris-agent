@@ -23,6 +23,7 @@
  *   GET    /channels/:channel/sessions/:id/usage[?requestId=]   用量统计
  *   POST   /channels/:channel/sessions/:id/cancellations        取消
  *   GET    /channels/:channel/sessions/:id/safe-points          generation: 400
+ *   POST   /channels/:channel/sessions/:id/compactions          201/200, generation: 400
  *   POST   /channels/:channel/sessions/:id/rewinds              generation: 400
  *
  * 环境变量:`SOLARIS_API_TOKEN`、`SOLARIS_LLM_KEY`、`SOLARIS_ENDPOINT`、
@@ -39,7 +40,7 @@ import { readdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { join } from 'node:path';
-import { createAgentServer, defineGenerationChannel, ServiceError } from '../src/index.js';
+import { createAgentServer, defineGenerationChannel, defineInteractiveChannel, ServiceError } from '../src/index.js';
 import type { InputView, UsageQuery } from '../src/index.js';
 
 /** The assembled runtime; the type comes from the public entry, never a deep import. */
@@ -71,6 +72,7 @@ const HEARTBEAT_MS = 15_000;
 // ---------------------------------------------------------------------------
 
 type Configuration = {
+  interactive: boolean;
   apiToken: string;
   llmKey: string;
   endpoint: string;
@@ -100,6 +102,7 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
 /** Resolve the whole deployment configuration; missing values refuse startup. */
 function configuration(env: NodeJS.ProcessEnv = process.env): Configuration {
   return {
+    interactive: env.SOLARIS_INTERACTIVE === '1',
     apiToken: required(env, 'SOLARIS_API_TOKEN'),
     llmKey: required(env, 'SOLARIS_LLM_KEY'),
     endpoint: required(env, 'SOLARIS_ENDPOINT'),
@@ -121,16 +124,15 @@ function configuration(env: NodeJS.ProcessEnv = process.env): Configuration {
  * hands the provider secret over at dispatch time — this layer keeps both
  * trivial because its bearer token already gated the request at the HTTP edge. */
 function assembly(config: Configuration): Runtime {
-  const channel = defineGenerationChannel({
+  const declaration = {
     name: CHANNEL,
     version: '1',
     model: `${PROVIDER_ID}/${config.model}`,
     instructions: 'Answer the user message directly and concisely.',
     sampling: { maxOutputTokens: config.maxOutputTokens },
-    // The SDK's default generation output is the bare answer text; this layer
-    // publishes `{text}` so a delivery can add business fields next to it.
-    readOutput: text => ({ text }),
-  });
+  };
+  const channel = config.interactive ? defineInteractiveChannel(declaration)
+    : defineGenerationChannel({ ...declaration, readOutput: text => ({ text }) });
   return createAgentServer({
     dataDir: config.dataDir,
     channels: [channel],
@@ -253,8 +255,8 @@ function acceptanceReceipt(sessionId: string, requestId: string): InputReceipt {
  * input identity, the committed version (`commitSeq`, `contentVersion`), a
  * terminal `output` only when the SDK published a completed terminal, and a
  * `code`-only `error` only when the input failed. A failure's `message` repeats
- * that code and its `details` are transport-independent diagnostics, so neither
- * enters this body. */
+ * that code and its `details` are transport-independent diagnostics. Interactive
+ * inputs also expose their delivery and fixed branch, turn and history identities. */
 type InputBody = {
   requestId: string;
   sessionId: string;
@@ -263,6 +265,10 @@ type InputBody = {
   cancelRequested: boolean;
   commitSeq: number;
   contentVersion: string;
+  delivery?: InputView['delivery'];
+  turnId?: string;
+  branchId?: string;
+  historyHead?: string;
   output?: unknown;
   error?: { code: string };
 };
@@ -277,6 +283,12 @@ function inputBody(view: InputView): InputBody {
     commitSeq: view.commitSeq,
     contentVersion: view.contentVersion,
   };
+  if (view.delivery !== undefined) {
+    body.delivery = view.delivery;
+    body.turnId = view.turnId;
+    body.branchId = view.branchId;
+    body.historyHead = view.historyHead;
+  }
   if (view.output !== undefined) body.output = view.output;
   if (view.error !== undefined) body.error = { code: view.error.code };
   return body;
@@ -296,6 +308,7 @@ type Route =
   | { kind: 'usage'; channel: string; sessionId: string }
   | { kind: 'cancellations'; channel: string; sessionId: string }
   | { kind: 'safe-points'; channel: string; sessionId: string }
+  | { kind: 'compactions'; channel: string; sessionId: string }
   | { kind: 'rewinds'; channel: string; sessionId: string };
 
 type RouteKind = Route['kind'];
@@ -311,6 +324,7 @@ const ALLOWED: Readonly<Record<RouteKind, readonly string[]>> = {
   cancellations: ['POST'],
   'safe-points': ['GET'],
   rewinds: ['POST'],
+  compactions: ['POST'],
 };
 
 /** Decode one path into its segments; a bad percent escape is a 400, not a 404. */
@@ -341,6 +355,7 @@ function resolve(rawPath: string): Route | null {
   if (rest.length === 1 && rest[0] === 'usage') return { kind: 'usage', channel, sessionId };
   if (rest.length === 1 && rest[0] === 'cancellations') return { kind: 'cancellations', channel, sessionId };
   if (rest.length === 1 && rest[0] === 'safe-points') return { kind: 'safe-points', channel, sessionId };
+  if (rest.length === 1 && rest[0] === 'compactions') return { kind: 'compactions', channel, sessionId };
   if (rest.length === 1 && rest[0] === 'rewinds') return { kind: 'rewinds', channel, sessionId };
   const requestId = rest[1];
   if (rest[0] !== 'inputs' || requestId === undefined) return null;
@@ -398,8 +413,8 @@ function sendError(res: ServerResponse, error: unknown): void {
   send(res, 500, { error: { code: 'internal-error' } });
 }
 
-/** Read one JSON object body; an empty body is the empty object. */
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+/** Parse the bounded transport body. The SDK command owns its shape and capability order. */
+async function readJsonValue(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -410,12 +425,16 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   }
   const text = Buffer.concat(chunks).toString('utf8');
   if (text.trim() === '') return {};
-  let value: unknown;
   try {
-    value = JSON.parse(text);
+    return JSON.parse(text);
   } catch {
     throw new ServiceError('invalid-json');
   }
+}
+
+/** Reference routes that read object fields validate their container here. */
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const value = await readJsonValue(req);
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new ServiceError('invalid-json');
   return value as Record<string, unknown>;
 }
@@ -481,7 +500,7 @@ async function dispatch(context: Context, route: Route, rawPath: string, query: 
     case 'inputs': {
       const session = open(runtime, route.sessionId);
       const body = await readJson(req);
-      onlyKeys(body, ['requestId', 'content', 'mode', 'branchId']);
+      onlyKeys(body, ['requestId', 'content', 'mode', 'branchId', 'turnId']);
       const requestId = body.requestId;
       if (typeof requestId !== 'string') throw new ServiceError('invalid-input');
       // A replayed request id is the original input: the layer answers with the
@@ -495,12 +514,15 @@ async function dispatch(context: Context, route: Route, rawPath: string, query: 
       const content = body.content;
       if (typeof content !== 'string') throw new ServiceError('invalid-input');
       // `mode` is the interactive turn placement; a generation channel has none.
-      if (body.mode !== undefined && session.view().kind !== 'interactive') {
+      if (body.mode !== undefined && body.mode !== 'interrupt' && session.view().kind !== 'interactive') {
         throw new ServiceError('unsupported-capability');
       }
       if (body.mode !== undefined && typeof body.mode !== 'string') throw new ServiceError('invalid-input');
-      const options: { mode?: 'followUp' | 'steer'; branchId?: string } = {};
-      if (typeof body.mode === 'string') options.mode = body.mode as 'followUp' | 'steer';
+      if (body.mode === 'interrupt' && (typeof body.branchId !== 'string' || body.branchId === '')) throw new ServiceError('invalid-branch-id');
+      if ('turnId' in body && typeof body.turnId !== 'string') throw new ServiceError('invalid-input');
+      const options: { mode?: 'followUp' | 'steer' | 'interrupt'; branchId?: string; turnId?: string } = {};
+      if (typeof body.turnId === 'string') options.turnId = body.turnId;
+      if (typeof body.mode === 'string') options.mode = body.mode as 'followUp' | 'steer' | 'interrupt';
       if (typeof body.branchId === 'string') options.branchId = body.branchId;
       await session.submit(requestId, content, options);
       send(res, 202, acceptanceReceipt(session.sessionId, requestId), { location: `${rawPath}/${encodeURIComponent(requestId)}` });
@@ -546,14 +568,23 @@ async function dispatch(context: Context, route: Route, rawPath: string, query: 
       send(res, 200, receipt);
       return;
     }
+    case 'compactions': {
+      const session = open(runtime, route.sessionId);
+      const body = await readJsonValue(req);
+      const { created, ...receipt } = await session.compact(body as Parameters<LiveSession['compact']>[0]);
+      send(res, created ? 201 : 200, receipt);
+      return;
+    }
     case 'safe-points':
+      send(res, 200, open(runtime, route.sessionId).safePoints());
+      return;
     case 'rewinds': {
-      // `text` is a generation channel: it keeps no branch timeline, so both
-      // timeline entries refuse by capability before any authorization. A host
-      // that declares an interactive or workflow channel answers them with
-      // `session.safePoints()` and `session.rewind()` instead.
-      open(runtime, route.sessionId);
-      throw new ServiceError('unsupported-capability');
+      const session = open(runtime, route.sessionId);
+      const body = await readJson(req);
+      onlyKeys(body, ['operationId', 'pointId', 'expectedHead']);
+      const { created, ...receipt } = session.rewind(body as Parameters<LiveSession['rewind']>[0]);
+      send(res, created ? 201 : 200, receipt);
+      return;
     }
   }
 }

@@ -5,19 +5,36 @@ import { parseCall } from '../core/tool/records.js';
 import type { CallRecord, CallEvidence } from '../core/tool/records.js';
 import { parseMessage, checkPairing } from '../core/conversation/conversation.js';
 import type { ConversationMessage, ToolCallEntry } from '../core/conversation/conversation.js';
-import { ASK_INSTRUCTION } from '../core/conversation/delegation/message.js';
+import type { InboxRecord } from '../core/conversation/delegation/state.js';
+import { ASK_INSTRUCTION, consumedProducers, inboxProducers } from '../core/conversation/delegation/message.js';
+import { parseRecallLink } from '../core/model/request.js';
+import { recallCandidateMessages } from '../core/recall/recall.js';
+import { checkedSources } from '../core/model/selection.js';
 import { sourceMessages } from '../core/context/compaction.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { clone, isJsonObject } from '../util/json.js';
-import { loggedToolSources, observedMessages } from './history.js';
+import { committedPageProducer, frozenCallSources, loggedToolSources, observedMessages } from './history.js';
 import type { HistorySnapshot } from './history.js';
 import { authorityDecision } from './session.js';
 import type { Session } from './session.js';
 import { requireMetadataOpen } from './usage.js';
 
-export type FactProducer = { snapshot: HistorySnapshot; call: CallRecord; conversationId: string };
+export type FactProducer = { snapshot: HistorySnapshot; call: CallRecord; conversationId: string; sources?: readonly string[] };
 const corrupt = () => new ServiceError('corrupt-session', 503);
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+/** Append frozen disclosed `skill:` sources onto a call's logged declaration sources. */
+function mergeSkillSources(logged: readonly string[], frozen: readonly string[] | undefined): readonly string[] {
+  if (frozen === undefined || frozen.length === 0) return logged;
+  let merged: string[] | null = null;
+  for (const source of frozen) {
+    if (!source.startsWith('skill:')) continue;
+    if ((merged ?? logged).includes(source)) continue;
+    merged ??= [...logged];
+    merged.push(source);
+  }
+  return merged ?? logged;
+}
 
 /** Verified message lists kept per journal. Eviction only recomputes. */
 export const HISTORY_LOCATION_CAPACITY = 256;
@@ -33,6 +50,7 @@ type LocatedCall = {
 };
 type LocatedConversation = {
   messages: ConversationMessage[];
+  relays: ConversationMessage[];
   pairs: Map<string, LocatedCall>;
 };
 export type HistoryLocationWork = { entries: number; bytes: number; hits: number; misses: number };
@@ -265,7 +283,7 @@ function locateConversation(journal: SessionJournal, physical: ReadonlyMap<strin
   }
   selected.sort((left, right) => left.index - right.index);
   if (selected[0]?.index !== 0) throw corrupt();
-  const located = { messages: selected, pairs: pairIndex(selected) };
+  const located = { messages: selected, pairs: pairIndex(selected), relays: selected.filter(message => message.inboxId !== undefined || message.producers !== undefined || message.handoff !== undefined) };
   if (key !== undefined && lru !== undefined) lru.set(key, located);
   tally(journal).misses += 1;
   return located;
@@ -350,7 +368,9 @@ export class FactRead {
       if (opened) this.askHold = new Map();
       try {
         const done = new Set<string>();
-        for (const producer of producers) this.visit(producer, new Set(), done);
+        const pageOwners = new Set(producers.flatMap(({ call }) => call.producerCallRef === undefined ? [] : [call.producerCallRef]));
+        for (const producer of producers) if (!pageOwners.has(producer.call.callRef)) this.visit(producer, new Set(), done);
+        for (const producer of producers) if (pageOwners.has(producer.call.callRef)) this.visit(producer, new Set(), done);
       } finally {
         if (opened) this.askHold = null;
       }
@@ -372,14 +392,25 @@ export class FactRead {
     }
   }
 
-  private visit(producer: FactProducer, visiting: Set<string>, done: Set<string>): void {
+  private visit(producer: FactProducer, visiting: Set<string>, done: Set<string>, gateSources?: readonly string[]): void {
     const { snapshot, call } = producer;
     if (visiting.has(call.callRef)) throw corrupt();
     const identity = serialize([snapshot.branchId, snapshot.head, snapshot.untilCommit, call.callRef]);
     if (done.has(identity)) return;
-    this.checkPair(producer);
+    const located = this.checkPair(producer);
     if (call.prepared == null && call.evidence == null) { done.add(identity); return; }
-    const sources = loggedToolSources(snapshot.records, call.name);
+    // A page carries the sources its production froze. The session declaration
+    // of read_artifact, search_tools, search_skills and load_skill is an empty
+    // system grant, so a name lookup would skip the closure those calls froze.
+    // Every other call still uses the session log — keeping missing/corrupt/
+    // undeclared errors unchanged — plus any disclosed `skill:` sources frozen
+    // on that call. A producer reached from a page reuses that page's sources
+    // for the second gate.
+    const sources = gateSources ?? producer.sources ?? (
+      call.name === 'read_artifact' || call.name === 'search_tools' || call.name === 'search_skills' || call.name === 'load_skill'
+        ? frozenCallSources(snapshot.records, call)
+        : mergeSkillSources(loggedToolSources(snapshot.records, call.name), call.sources)
+    );
     if (call.prepared == null) throw corrupt();
     if (!this.prepared.has(identity)) {
       let value: unknown = call.prepared;
@@ -392,9 +423,22 @@ export class FactRead {
     }
     const prepared = this.prepared.get(identity);
     this.read(sources, { name: call.name, arguments: prepared });
-    if (!this.dependencies.has(identity)) this.dependencies.set(identity, this.materials(producer, prepared));
+    if (!this.dependencies.has(identity)) {
+      const dependencies = [...this.materials(producer, prepared)];
+      const declaration = located.pairs.get(call.callRef)?.declarations[0];
+      if (declaration) for (const message of located.relays) {
+        if (message.index >= declaration.message.index) break;
+        for (const { call: original, locator } of consumedProducers(snapshot.records, message, producer.conversationId)) {
+          dependencies.push({ snapshot, call: original, conversationId: locator.conversationId, sources: locator.sources });
+        }
+      }
+      this.dependencies.set(identity, dependencies);
+    }
     visiting.add(call.callRef);
-    for (const dependency of this.dependencies.get(identity)!) this.visit(dependency, visiting, done);
+    for (const dependency of this.dependencies.get(identity)!) {
+      const sameGate = call.name === 'read_artifact' && call.status === 'succeeded' && dependency.call.callRef === call.producerCallRef;
+      this.visit(dependency, visiting, done, sameGate ? sources : undefined);
+    }
     visiting.delete(call.callRef);
     done.add(identity);
   }
@@ -432,6 +476,9 @@ export class FactRead {
   historyProducers(snapshot: HistorySnapshot, conversationId: string, selected?: readonly ConversationMessage[]): FactProducer[] {
     const producers = new Map<string, FactProducer>();
     for (const message of selected ?? this.historyMessages(snapshot, conversationId)) {
+      for (const { call, locator } of consumedProducers(snapshot.records, message, conversationId)) {
+        producers.set(call.callRef, { snapshot, call, conversationId: locator.conversationId, sources: locator.sources });
+      }
       const refs = [...(message.toolCalls ?? []).map(entry => entry.callRef), ...(message.callRef === undefined ? [] : [message.callRef])];
       for (const ref of refs) {
         const saved = snapshot.records.get(`call:${ref}`);
@@ -518,8 +565,43 @@ export class FactRead {
         return this.receiptProducers(snapshot, messages, item.conversationId);
       });
     }
-    if (call.name === 'conversation_message' && isJsonObject(prepared) && prepared.mode === 'ask') return this.ask(producer, prepared);
+    if (call.name === 'conversation_message' && isJsonObject(prepared)) {
+      if (prepared.mode === 'ask') return this.ask(producer, prepared);
+      if (prepared.mode === 'send' && call.status === 'succeeded') {
+        const inbox = snapshot.records.get(`inbox:${call.callRef}`);
+        if (!isJsonObject(inbox)) throw corrupt();
+        return inboxProducers(snapshot.records, inbox as InboxRecord).map(({ call, locator }) => ({ snapshot, call, conversationId: locator.conversationId, sources: locator.sources }));
+      }
+    }
+    if (call.name === 'recall' && call.recallRequestRef !== undefined) return this.recall(producer, call.recallRequestRef);
     return [];
+  }
+
+  /** Synthesized recall material covers every candidate provided to the auxiliary model (including uncited items). */
+  private recall(producer: FactProducer, recallRef: string): FactProducer[] {
+    const { snapshot, call, conversationId } = producer;
+    const request = snapshot.records.get(`request:${recallRef}`);
+    if (!isJsonObject(request) || request.purpose !== 'recall') throw corrupt();
+    const link = parseRecallLink(request.recallFor);
+    if (link.callRef !== call.callRef) throw corrupt();
+    const source = request.historySource;
+    if (!isJsonObject(source) || !count(source.untilCommit) || source.untilCommit < 1 || source.untilCommit > snapshot.untilCommit) throw corrupt();
+    if (source.conversationId !== conversationId) throw corrupt();
+    const seqs = snapshot.seqs === null ? null : new Set([...snapshot.seqs].filter(seq => seq <= (source.untilCommit as number)));
+    const original: HistorySnapshot = { ...snapshot, untilCommit: source.untilCommit as number, seqs, records: this.targetHistory(seqs, source.untilCommit as number) };
+    const messages = this.historyMessages(original, conversationId);
+    const picked = recallCandidateMessages(snapshot.records, messages, call.callRef, recallRef);
+    for (const message of picked) {
+      if (message.role !== 'assistant' || message.responseRef === undefined) continue;
+      const producing = original.records.get(`request:${message.responseRef}`) ?? snapshot.records.get(`request:${message.responseRef}`);
+      if (!isJsonObject(producing)) throw corrupt();
+      const sources = checkedSources(producing.sources);
+      if (sources.length > 0) this.read(sources);
+    }
+    const maxIndex = picked.reduce((max, item) => Math.max(max, item.index), -1);
+    const consumed = messages.filter(message => message.index <= maxIndex);
+    const selected = picked.some(item => item.role === 'assistant') ? consumed : picked;
+    return this.historyProducers(original, conversationId, selected);
   }
 
   /** Original message keys, checked against the pre-callback physical capture.
@@ -542,21 +624,26 @@ export class FactRead {
       The declaration and receipt positions come from the cached location.
       This still compares them to the call in hand, and it does not walk the
       conversation again. */
-  private checkPair(producer: FactProducer): void {
+  private checkPair(producer: FactProducer): LocatedConversation {
     const { call } = producer;
-    const pair = this.locate(producer.snapshot, producer.conversationId).pairs.get(call.callRef);
+    const located = this.locate(producer.snapshot, producer.conversationId);
+    const pair = located.pairs.get(call.callRef);
     const declarations = pair?.declarations ?? [];
     const receipts = pair?.receipts ?? [];
     if (declarations.length > 1 || receipts.length > 1) throw corrupt();
     for (const { message, entry } of declarations) if (message.turnId !== call.turnId || entry.name !== call.name) throw corrupt();
     for (const message of receipts) if (message.turnId !== call.turnId || message.name !== call.name || typeof message.isError !== 'boolean') throw corrupt();
     if (declarations.length > 0 && receipts.length > 0 && declarations[0].message.index >= receipts[0].index) throw corrupt();
+    return located;
   }
 
   /** Observe/ask material is the actually consumed receipt prefix, not later calls. */
   private receiptProducers(snapshot: HistorySnapshot, messages: readonly ConversationMessage[], cid: string): FactProducer[] {
     const producers: FactProducer[] = [];
     for (const message of messages) {
+      for (const { call, locator } of consumedProducers(snapshot.records, message, cid)) {
+        producers.push({ snapshot, call, conversationId: locator.conversationId, sources: locator.sources });
+      }
       if (message.role !== 'tool' || message.callRef === undefined) continue;
       const call = parseCall(message.callRef, snapshot.records.get(`call:${message.callRef}`));
       if (call.turnId !== message.turnId || call.name !== message.name) throw corrupt();
@@ -565,10 +652,14 @@ export class FactRead {
     return producers;
   }
 
-  /** Earliest physical declaration/receipt owns the reference, before this call. */
+  /** Producer of one artifact page: the persisted call when the page names one, else the earliest owner before this call. */
   private artifactProducer(producer: FactProducer, prepared: unknown): FactProducer[] {
     const { snapshot, call, conversationId } = producer;
     if (!isJsonObject(prepared) || typeof prepared.artifactRef !== 'string') throw corrupt();
+    if (call.status === 'succeeded') {
+      const located = committedPageProducer(snapshot.records, this.historyMessages(snapshot, conversationId), call, prepared.artifactRef, conversationId);
+      if (located !== undefined) return [{ snapshot, ...located }];
+    }
     const seen = new Set<string>();
     for (const message of this.historyMessages(snapshot, conversationId)) {
       const refs = [...(message.toolCalls ?? []).map(entry => entry.callRef), ...(message.callRef === undefined ? [] : [message.callRef])];

@@ -40,7 +40,7 @@ pub(crate) async fn run_generation(
     // 本输入自己的选择:选中的模型、输出额度、`generate` 预设前缀与 `skill:` 来源。
     let base = channel_sampling(session)?;
     let selected = apply(session, record, Some("generate"), base, &messages)?;
-    let sampling = selected.sampling(base.provider);
+    let sampling = selected.sampling();
     let sources = selection::skill_sources(record)?.unwrap_or_default();
     // generation 输入没有 turn 也没有 conversation:归属只记业务输入。
     let attribution = attribution(
@@ -55,9 +55,11 @@ pub(crate) async fn run_generation(
         selected.messages(),
         None,
         &[],
+        &[],
         &sources,
         attribution,
         deadline.as_deref(),
+        None,
     )?
     else {
         return Ok(());
@@ -97,8 +99,15 @@ async fn resume_generation(
         .get(&format!("request:{reference}"))
         .cloned()
         .ok_or_else(|| Error::new("corrupt-session", 503))?;
-    let sampling = channel_sampling(session)?;
-    session.check("execute").map_err(bounded)?;
+    if expired(deadline) {
+        return Err(Error::deadline());
+    }
+    let frozen_model =
+        selection::resolve_frozen(session, &request, session.provider()).map_err(bounded)?;
+    let sampling = frozen_model.sampling();
+    session
+        .check_model_execute(sampling.model)
+        .map_err(bounded)?;
     let secret = session
         .resolve_secret_for(sampling.provider)
         .map_err(bounded)?;
@@ -136,7 +145,7 @@ async fn sample(
     let started = started_at(&pending);
     // 登记不是发送许可。发送前再查一次当前 execute 授权:拒绝不调用 provider,
     // 已登记的 attempt 按同一 id 收成 failed。写入被拒说明停止或关闭已经胜出。
-    if let Err(error) = session.check("execute") {
+    if let Err(error) = session.check_model_execute(sampling.model) {
         let error = bounded(error);
         if !session.record_attempt(
             &submission.request_id,

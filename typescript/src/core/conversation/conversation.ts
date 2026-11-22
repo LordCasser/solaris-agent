@@ -21,13 +21,20 @@ const ROLES: readonly string[] = ['system', 'user', 'assistant', 'tool'];
 /** One assistant-declared tool call; `id` is the provider's call identity. */
 export type ToolCallEntry = { callRef: string; id: string; name: string; arguments: string };
 
-/** One persisted conversation message; `index` is its stable physical identity.
+/** Identity of an original material-producing call on a selected branch. */
+export type MessageProducer = { callRef: string; conversationKey: string; conversationId: string; sources: readonly string[] };
+export type ArtifactHandoff = {
+  artifactRef: string; producerCallRef: string; conversationKey: string; conversationId: string;
+  kind: 'evidence' | 'projection'; bytes: number; digest: string;
+};
+export type MessageMaterial = { producers?: readonly MessageProducer[]; handoff?: ArtifactHandoff };
 
-    `turnId` is the turn whose processing produced the message, so a reader can
-    say which turn a public message belongs to. The private initialization
-    prefix is written before any turn exists and carries none; `requestId` is
-    the opening input of that turn and stays beside it. */
-export type ConversationMessage = {
+/** One persisted message with a stable physical index. Messages created during a turn
+    retain its turnId and opening requestId. The private prefix predates every turn. */
+export type ConversationMessage = MessageMaterial & {
+  /** Sending call identity of a consumed message with producer lineage. */
+  inboxId?: string;
+  kind?: 'interrupt';
   index: number;
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;

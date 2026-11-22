@@ -83,7 +83,7 @@
     `execute`, replaces it for that call alone. A crash before either point
     reads the call as not-executed, never as a declaration whose calls have
     no record at all. */
-import type { ToolAccess, ToolContext, ToolDefinition } from '../../definitions/tool.js';
+import type { Submitter, ToolAccess, ToolContext, ToolDefinition } from '../../definitions/tool.js';
 import { COORDINATION_TOOL_NAMES } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelToolCall } from '../../llm/types.js';
@@ -91,20 +91,48 @@ import { MAX_RECORD_BYTES, type Change } from '../../storage/journal.js';
 import { canPersist, clone, isJsonObject, persistableReplacer } from '../../util/json.js';
 import { callLater, expired, millisecondsUntil, now } from '../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
+import type { FrozenRequest } from '../model/request.js';
 import { CONVERSATION_KEY, messageChange } from '../conversation/conversation.js';
 import { PREVIEW_STAMP } from '../conversation/delegation/receipts.js';
-import { COORDINATION_TOOLS } from '../conversation/delegation/specs.js';
+import type { SendPlan } from '../conversation/delegation/message.js';
+import { COORDINATION_TOOLS, prepareArguments } from '../conversation/delegation/specs.js';
 import { terminalTurn, turnChange, type TurnOutcome, type TurnRecord } from '../conversation/turn.js';
 import { ARGUMENTS_INLINE_BYTES, ArgumentError, oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
-import { MAX_READ_BYTES, evidenceValue, jsonCopy, readArtifact, storeEvidence } from './evidence.js';
-import type { ArtifactPage } from './evidence.js';
+import { CONTINUATION_REF, evidenceValue, jsonCopy, readArtifactPage, storeEvidence } from './evidence.js';
+import type { EncodedArtifactPage } from './evidence.js';
 import { boundedText, errorContent, projectedContent } from './projection.js';
-import { assistantToolCallsMessage, callChange, callsAlreadyClosed, newCallRef, toolReceiptMessage } from './records.js';
-import type { CallEvidence, CallRecord, ToolBatchResponse } from './records.js';
+import { assistantToolCallsMessage, callChange, callsAlreadyClosed, newCallRef, parseContinuation, toolReceiptMessage } from './records.js';
+import type { CallContinuation, CallEvidence, CallRecord, ToolBatchResponse } from './records.js';
 import { BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, type PointKind } from '../../records/timeline.js';
 import { callSources, toolSources } from '../../records/readSources.js';
 import { MODEL_CODE, TOOL_CODE } from '../execution/treeQuota.js';
+import { declaresSystemRecall, recallSchema } from '../recall/recall.js';
+import { declaresSystemSearch, definitionFingerprint, directoryReceipt, directorySources, pinnedTool, rankDirectory, SEARCH_RECEIPT_BYTES, SEARCH_TOOL, searchDiscovery } from './discovery.js';
+import { LOAD_SKILL_TOOL, SEARCH_SKILLS_TOOL, declaresSkillLoad, declaresSkillSearch, skillLoad, skillSearch } from './skillTools.js';
+import { loadSnapshot } from '../../session/skills.js';
+import { dirname } from 'node:path';
+import type { DirectoryEntry } from './discovery.js';
+import { READ_ARTIFACT_TOOL, RECALL_TOOL } from './registry.js';
+import { recheckMcpDispatch } from './mcp.js';
 import type { TreeAdmission } from '../execution/treeQuota.js';
+
+/** Context passed to the session's system recall executor. */
+export type RecallExecution = {
+  readonly callRef: string;
+  readonly prepared: unknown;
+  readonly answerRef: string;
+  readonly answer: FrozenRequest;
+  readonly signal: AbortSignal;
+  readonly deadlineAt?: string;
+  readonly turnId: string;
+  readonly requestId: string;
+  readonly conversationId?: string;
+  readonly qualify?: () => void;
+  readonly dispatchOpen?: () => boolean;
+};
+
+/** One successful system recall result: the complete receipt JSON and optional synthesis request link. */
+export type RecallOutcome = string | { readonly content: string; readonly recallRequestRef?: string };
 
 /** Everything the batch runner needs from the owning turn and its session. */
 export type ToolChain = {
@@ -131,14 +159,18 @@ export type ToolChain = {
   coordination?: CoordinationChain;
   /** Gate one completion candidate; false keeps the loop running. */
   readyToFinish?: () => Promise<boolean>;
-  /** Validate one end candidate; absent keeps the tool's own object check. */
-  endValidate?(prepared: unknown): unknown;
   /** This conversation's physical committed history for append allocation. */
   messages(): readonly ConversationMessage[];
   /** The current path's committed history for artifact ownership only. */
   artifactMessages(): readonly ConversationMessage[];
+  /** System recall of one frozen answer. Absent means this chain has no adopted range. */
+  recall?(execution: RecallExecution): Promise<RecallOutcome> | RecallOutcome;
+  /** The answer this batch continues. Recall binds its range here, not to a later head. */
+  answer?: { readonly requestRef: string; readonly record: FrozenRequest };
   /** Decide one dispatch or evidence read on the facts it actually carries. */
   authorize(action: ToolAction): boolean | null;
+  /** Current read of one bare source set. Skill disclosure uses this, not a tool name. */
+  readSources?(sources: readonly string[]): boolean | null;
   commit(changes: readonly Change[]): void;
   /** Shared input-tree tool quota. Absent keeps the per-conversation ceiling only. */
   tree?: {
@@ -151,6 +183,8 @@ export type ToolChain = {
   completeEnd?(candidate: unknown, extra: readonly Change[]): Promise<boolean | void>;
   /** False defers a successful end at its owner's final synchronous boundary. */
   settle(outcome: TurnOutcome): boolean | void;
+  /** Set for one ordinary batch pinned from the frozen answer. Absent means no submitter. */
+  attribution?: ToolAttribution;
   /** Bytes of the journal line `recover()` would append after `pending` commits.
 
       The owner stages that line with the same closure constructors the
@@ -171,11 +205,24 @@ export type ToolAction = {
   action: 'execute' | 'read';
   tool: { name: string; arguments: unknown };
   sources: readonly string[];
+  /** Independent snapshot. Present only on an ordinary execute that has one trusted submitter. */
+  submitter?: Submitter;
+  /** Interactive session of that same execute. Omitted with `submitter`. */
+  sessionId?: string;
+};
+
+/** The submitter and session one frozen main answer may pass to ordinary tools. */
+export type ToolAttribution = {
+  readonly submitter: Submitter;
+  readonly sessionId: string;
 };
 
 /** One coordination system call, run inside its owning conversation. */
 export type CoordinationChain = {
-  run(entry: ToolCallEntry): Promise<CoordinationOutcome>;
+  run(entry: ToolCallEntry, plan?: SendPlan): Promise<CoordinationOutcome>;
+  prepareSend(target: string, reference: string | undefined, preceding: readonly Change[]): SendPlan;
+  qualifySend(target: string, turn: string): void;
+  handoffOwner(reference: string): CallRecord | undefined;
 };
 
 /** What one coordination handler hands back to the tool batch.
@@ -196,7 +243,7 @@ export type CoordinationOutcome = {
 export type BatchOutcome = { done: boolean; used: number };
 
 /** What one call of the batch decided for the rest of it. */
-type CallFlow = 'next' | 'blocked' | 'stopped';
+type CallFlow = 'next' | 'blocked' | 'stopped' | 'deadline';
 
 export type ToolCleanupOwner = {
   readonly conversationId: string;
@@ -214,7 +261,7 @@ export type ToolCleanup = {
 type Batch = { draft: Draft; entries: ToolCallEntry[]; cleanup: ToolCleanup };
 type Draft = { changes: Change[]; index: number; cleanup?: ToolCleanup };
 type ExecutionResult = { value: unknown } | { failure: unknown };
-type ExecutionOutcome = { stopped: true } | ExecutionResult;
+type ExecutionOutcome = { stopped: true } | { deadline: true } | ExecutionResult;
 
 /** The complete authorization action one dispatch presents to its owner. */
 type Scope = ToolAction;
@@ -271,16 +318,86 @@ const PASSTHROUGH: readonly string[] = [
     the chain's own map is used. Getters on the chain (the live deadline) stay
     in place: only `definitions` is overlaid, so the batch does not observe a
     registration replaced after the capture. */
-function chainWithFace(chain: ToolChain, face: ReadonlyMap<string, ToolDefinition> | undefined): ToolChain {
-  if (face === undefined) return chain;
-  const pinned: ToolChain = { ...chain, definitions: face };
+function chainWithFace(chain: ToolChain, face: ReadonlyMap<string, ToolDefinition> | undefined, attribution?: ToolAttribution, answer?: { requestRef: string; record: FrozenRequest }): ToolChain {
+  if (face === undefined && attribution === undefined && answer === undefined) return chain;
+  const pinned: ToolChain = { ...chain, ...(face === undefined ? {} : { definitions: face }), ...(answer === undefined ? {} : { answer }) };
+  if (attribution === undefined) delete pinned.attribution;
+  else pinned.attribution = attribution;
   const deadline = Object.getOwnPropertyDescriptor(chain, 'deadlineAt');
   if (deadline?.get !== undefined) Object.defineProperty(pinned, 'deadlineAt', deadline);
   return pinned;
 }
 
-export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number, response?: ToolBatchResponse, face?: ReadonlyMap<string, ToolDefinition>): Promise<BatchOutcome> {
-  const pinned = chainWithFace(chain, face);
+/** Add system recall to a face only when this frozen answer declares it.
+
+    A historical business tool of the same name keeps the captured definition. */
+export function recallFace(face: ReadonlyMap<string, ToolDefinition>, answer: { record: FrozenRequest }): ReadonlyMap<string, ToolDefinition> {
+  if (!declaresSystemRecall(answer.record.tools, recallSchema(RECALL_TOOL))) return face;
+  const next = new Map(face);
+  if (!next.has(RECALL_TOOL.name)) next.set(RECALL_TOOL.name, RECALL_TOOL);
+  if (answer.record.tools?.some(tool => tool.name === READ_ARTIFACT_TOOL.name) && !next.has(READ_ARTIFACT_TOOL.name)) next.set(READ_ARTIFACT_TOOL.name, READ_ARTIFACT_TOOL);
+  return next;
+}
+
+/** Add system search only when this frozen answer declares that schema.
+
+    A historical business tool of the same name keeps the captured definition.
+    The directory ceiling stays on the frozen answer, not on this face. */
+export function searchFace(face: ReadonlyMap<string, ToolDefinition>, answer: { record: FrozenRequest }): ReadonlyMap<string, ToolDefinition> {
+  if (!declaresSystemSearch(answer.record.tools)) return face;
+  if (face.get(SEARCH_TOOL.name)?.system === 'search') return face;
+  const next = new Map(face);
+  if (!next.has(SEARCH_TOOL.name)) next.set(SEARCH_TOOL.name, SEARCH_TOOL);
+  return next;
+}
+
+/** The tools one frozen answer may dispatch.
+
+    Direct and system tools stay on the face captured for the turn. A deferred
+    name is added only when this answer admitted it and the current registry
+    entry still has that fingerprint. A guessed name, a drifted definition, or
+    a historical business tool is not given the system directory identity. */
+export function deferredDispatchFace(
+  captured: ReadonlyMap<string, ToolDefinition> | undefined,
+  registry: ReadonlyMap<string, ToolDefinition> | undefined,
+  answer: { requestRef?: string; record: FrozenRequest },
+): ReadonlyMap<string, ToolDefinition> {
+  const hidden = new Set(answer.record.discoverableTools ?? []);
+  const admitted = new Map((answer.record.admittedTools ?? []).map(item => [item.name, item.fingerprint]));
+  const face = new Map<string, ToolDefinition>();
+  for (const spec of answer.record.tools ?? []) {
+    const fingerprint = admitted.get(spec.name);
+    if (fingerprint !== undefined) {
+      const current = pinnedTool(answer.requestRef, answer.record.replaces, spec.name, fingerprint) ?? registry?.get(spec.name);
+      if (current === undefined || current.system !== undefined || definitionFingerprint(current) !== fingerprint) continue;
+      face.set(spec.name, current);
+      continue;
+    }
+    if (hidden.has(spec.name)) continue;
+    const defined = captured?.get(spec.name);
+    if (defined !== undefined) face.set(spec.name, defined);
+  }
+  return skillFace(searchFace(recallFace(face, answer), answer), answer);
+}
+
+/** Add system skill tools only when this frozen answer declared them.
+
+    A historical business tool of the same name keeps the captured definition.
+    The loadable ids stay on the frozen answer. */
+function skillFace(face: ReadonlyMap<string, ToolDefinition>, answer: { record: FrozenRequest }): ReadonlyMap<string, ToolDefinition> {
+  const disclosure = answer.record.skillDisclosure;
+  if (disclosure === undefined) return face;
+  const next = new Map(face);
+  if (disclosure.mode === 'search' && declaresSkillSearch(answer.record.tools) && !next.has(SEARCH_SKILLS_TOOL.name)) {
+    next.set(SEARCH_SKILLS_TOOL.name, SEARCH_SKILLS_TOOL);
+  }
+  const wantsLoad = (disclosure.mode === 'list' || disclosure.loadable.length > 0) && declaresSkillLoad(answer.record.tools);
+  if (wantsLoad && !next.has(LOAD_SKILL_TOOL.name)) next.set(LOAD_SKILL_TOOL.name, LOAD_SKILL_TOOL);
+  return next;
+}
+
+export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number, response?: ToolBatchResponse, face?: ReadonlyMap<string, ToolDefinition>, attribution?: ToolAttribution, answer?: { requestRef: string; record: FrozenRequest }): Promise<BatchOutcome> {
+  const pinned = chainWithFace(chain, face, attribution, answer);
   const total = used + calls.length;
   pinned.qualify?.();
   const batch = begin(pinned, calls, response);
@@ -317,12 +434,12 @@ export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls:
 }
 
 async function driveBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], batch: Batch, total: number): Promise<BatchOutcome> {
-  if (calls.length > 1 && calls.some(call => call.name === 'end')) {
+  if (systemEnd(chain) && calls.length > 1 && calls.some(call => call.name === 'end')) {
     for (const entry of batch.entries) refuse(chain, batch.draft, entry, 'invalid-batch', 'end must be called alone');
     flush(chain, batch.draft);
     return { done: false, used: total };
   }
-  if (batch.entries.length === 1 && batch.entries[0].name === 'end') return await endBatch(chain, signal, batch, total);
+  if (systemEnd(chain) && batch.entries.length === 1 && batch.entries[0].name === 'end') return await endBatch(chain, signal, batch, total);
   if ((chain.maxConcurrentTools ?? 1) > 1) {
     try {
       return await runParallelBatch(chain, signal, batch, total);
@@ -347,6 +464,7 @@ async function driveBatch(chain: ToolChain, signal: AbortSignal, calls: readonly
   }
   for (const [at, entry] of batch.entries.entries()) {
     const flow = await runOne(chain, signal, batch.draft, entry, batch.entries);
+    if (flow === 'deadline') return closeParallel(chain, batch, at, 'deadline', total);
     if (flow !== 'next') return exitEarly(chain, batch, at, flow, total, true);
   }
   commitDraft(chain, batch.draft);
@@ -362,6 +480,22 @@ type PreparedCall = {
   argumentFailure?: unknown;
 };
 
+/** System recall is a serial barrier. A historical business tool of the same name is not. */
+function recallBarrier(chain: ToolChain, name: string): boolean {
+  return chain.definitions.get(name)?.system === 'recall';
+}
+
+/** System search is a serial barrier. A historical business tool of the same name is not. */
+function searchBarrier(chain: ToolChain, name: string): boolean {
+  return chain.definitions.get(name)?.system === 'search';
+}
+
+/** System skill search and load are serial barriers. A historical business tool is not. */
+function skillBarrier(chain: ToolChain, name: string): boolean {
+  const system = chain.definitions.get(name)?.system;
+  return system === 'skill-search' || system === 'skill-load';
+}
+
 /** Parallel batches own one physical receipt index; only external awaits overlap. */
 async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, used: number): Promise<BatchOutcome> {
   declareRunning(chain, batch);
@@ -372,20 +506,21 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
     const blocked = parallelStop(chain, signal);
     if (blocked !== null) return closeParallel(chain, batch, at, blocked, used);
     const entry = entries[at];
-    if (entry.name === 'read_artifact' || COORDINATION_TOOL_NAMES.includes(entry.name)) {
+    if (entry.name === 'read_artifact' || recallBarrier(chain, entry.name) || searchBarrier(chain, entry.name) || skillBarrier(chain, entry.name) || COORDINATION_TOOL_NAMES.includes(entry.name)) {
       const flow = await runOne(chain, signal, batch.draft, entry, entries, true);
       const stopped = parallelStop(chain, signal);
       if (stopped !== null) {
         batch.draft = { changes: [], index: chain.messages().length };
         return closeParallel(chain, batch, at, stopped, used);
       }
+      if (flow === 'deadline') return closeParallel(chain, batch, at, 'deadline', used);
       if (flow !== 'next') return exitEarly(chain, batch, at, flow, used);
       flush(chain, batch.draft);
       at += 1;
       continue;
     }
     let end = at;
-    while (end < entries.length && end - at < limit && entries[end].name !== 'read_artifact' && !COORDINATION_TOOL_NAMES.includes(entries[end].name)) end += 1;
+    while (end < entries.length && end - at < limit && entries[end].name !== 'read_artifact' && !recallBarrier(chain, entries[end].name) && !searchBarrier(chain, entries[end].name) && !skillBarrier(chain, entries[end].name) && !COORDINATION_TOOL_NAMES.includes(entries[end].name)) end += 1;
     const group = entries.slice(at, end);
     const prepared: PreparedCall[] = [];
     let undecided = false;
@@ -420,13 +555,13 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
     let runnable = dispatch;
     if (dispatch.length > 0) {
       const budget = runningBudget(chain, batch.draft, dispatch.map(item => ({
-        entry: item.entry, prepared: item.prepared, sources: item.definition?.sources, parallel: true,
+        entry: item.entry, prepared: item.prepared, sources: item.definition === undefined ? undefined : frozenCallMaterial(chain, item.definition), parallel: true,
       })));
       if (budget === 'refuse') {
         for (const item of dispatch) item.refusal = { code: 'record-too-large', message: UNPAIRABLE, prepared: item.prepared };
         runnable = [];
       } else {
-        chain.commit(dispatch.map(item => callChange({ ...callBase(chain, item.entry, item.prepared, item.definition?.sources), status: 'running', dispatchStarted: true } as CallRecord)));
+        chain.commit(dispatch.map(item => callChange({ ...callBase(chain, item.entry, item.prepared, item.definition === undefined ? undefined : frozenCallMaterial(chain, item.definition)), status: 'running', dispatchStarted: true } as CallRecord)));
       }
     }
     const results = new Map<string, Promise<ExecutionOutcome>>();
@@ -446,16 +581,18 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
       const finished = await Promise.all([...results].map(async ([ref, result]) => [ref, await result] as const));
       const outcomeByRef = new Map(finished);
       const stoppedAfter = parallelStop(chain, signal, controller.signal);
-      // `runnable` is the subset actually marked running. A group refused by
-      // the pairing budget has an empty runnable set and must close here as
-      // not-executed, not as a cancelled batch that never settles the turn.
-      if (stoppedAfter !== null || results.size !== runnable.length || [...outcomeByRef.values()].some(value => 'stopped' in value)) {
-        return closeParallel(chain, batch, at, stoppedAfter ?? 'cancelled', used);
+      const gateDeadline = [...outcomeByRef.values()].some(value => 'deadline' in value);
+      // Saved stop or the parallel deadline timer wins over a gate mark.
+      // A short group is not-executed, not a cancelled turn that never settles.
+      if (stoppedAfter !== null) return closeParallel(chain, batch, at, stoppedAfter, used);
+      if (gateDeadline) return closeParallel(chain, batch, at, 'deadline', used);
+      if (results.size !== runnable.length || [...outcomeByRef.values()].some(value => 'stopped' in value)) {
+        return closeParallel(chain, batch, at, 'cancelled', used);
       }
       for (const item of prepared) {
         if (item.argumentFailure !== undefined) failArguments(chain, batch.draft, item.entry, item.argumentFailure);
         else if (item.refusal !== undefined) refuse(chain, batch.draft, item.entry, item.refusal.code, item.refusal.message, item.refusal.prepared, item.refusal.details);
-        else complete(chain, batch.draft, item.entry, item.definition as ToolDefinition, item.prepared, outcomeByRef.get(item.entry.callRef) as ExecutionResult, item.definition?.sources);
+        else complete(chain, batch.draft, item.entry, item.definition as ToolDefinition, item.prepared, outcomeByRef.get(item.entry.callRef) as ExecutionResult, item.definition === undefined ? undefined : frozenCallMaterial(chain, item.definition));
         const stoppedBeforePairing = parallelStop(chain, signal, controller.signal);
         if (stoppedBeforePairing !== null) {
           batch.draft = { changes: [], index: chain.messages().length };
@@ -490,7 +627,7 @@ function prepareParallel(chain: ToolChain, entry: ToolCallEntry): PreparedCall {
   if (oversizedRaw(entry.arguments)) return { ...item, refusal: { code: 'tool-arguments-too-large', message: TOO_LARGE } };
   const definition = chain.definitions.get(entry.name);
   if (definition === undefined) {
-    return { ...item, refusal: { code: 'unknown-tool', message: 'not an enabled tool of this channel', details: conversationTools(chain, entry) } };
+    return { ...item, refusal: { code: 'tool-not-allowed', message: 'not an enabled tool of this channel', details: conversationTools(chain, entry) } };
   }
   item.definition = definition;
   try {
@@ -503,7 +640,7 @@ function prepareParallel(chain: ToolChain, entry: ToolCallEntry): PreparedCall {
     item.refusal = { code: 'tool-arguments-too-large', message: TOO_LARGE };
     return item;
   }
-  const decision = chain.authorize({ action: 'execute', tool: { name: entry.name, arguments: item.prepared }, sources: definition.sources });
+  const decision = chain.authorize(executeAuthorization(chain, entry.name, item.prepared, frozenCallMaterial(chain, definition), definition.system === undefined));
   if (decision !== true) item.refusal = {
     code: decision === false ? 'forbidden' : 'authorization-unavailable',
     message: decision === false ? 'execution denied' : 'execution undecided',
@@ -536,13 +673,18 @@ function closeParallel(chain: ToolChain, batch: Batch, at: number, code: 'cancel
   return { done: true, used };
 }
 
+/** Whether this face locked the system completion tool. A name that is absent is an ordinary unknown tool. */
+function systemEnd(chain: ToolChain): boolean {
+  return chain.definitions.get('end')?.system === 'end';
+}
+
 /** Whether this batch must reserve its call refs before the first wait.
 
     Parallel batches write the same undispatched marker themselves. A mixed
     `end` batch is rejected synchronously, so it never needs a placeholder. */
 function reservesSharedQuota(chain: ToolChain, calls: readonly { readonly name: string }[]): boolean {
   if (chain.tree?.ceiling() === undefined) return false;
-  const mixedEnd = calls.some(call => call.name === 'end');
+  const mixedEnd = systemEnd(chain) && calls.some(call => call.name === 'end');
   if (mixedEnd && calls.length > 1) return false;
   if ((chain.maxConcurrentTools ?? 1) > 1 && !mixedEnd) return false;
   return true;
@@ -1077,7 +1219,7 @@ async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry
     if (chain.coordination !== undefined && COORDINATION_TOOL_NAMES.includes(entry.name)) {
       return await coordination(chain, draft, entry, signal, parallel);
     }
-    refuse(chain, draft, entry, 'unknown-tool', 'not an enabled tool of this channel', null, conversationTools(chain, entry));
+    refuse(chain, draft, entry, 'tool-not-allowed', 'not an enabled tool of this channel', null, conversationTools(chain, entry));
     return 'next';
   }
   if (definition.system === 'conversation') {
@@ -1095,7 +1237,27 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
   const port = chain.coordination as CoordinationChain;
   const definition = COORDINATION_TOOLS.get(entry.name);
   if (definition === undefined) throw new ServiceError('internal-error', 500);
+  let plan: SendPlan | undefined;
+  if (entry.name === 'conversation_message') {
+    try {
+      const args = prepareArguments(definition, entry.arguments);
+      if (args.mode === 'send') plan = port.prepareSend(String(args.conversationId), args.artifactRef as string | undefined, draft.changes);
+    } catch (error) {
+      if (!(error instanceof ServiceError) || PASSTHROUGH.includes(error.code)) throw error;
+      failCall(chain, draft, entry, callBase(chain, entry, null), error.code, error);
+      commitCoordination(chain, draft);
+      return 'next';
+    }
+  }
   const decision = chain.authorize({ action: 'execute', tool: { name: entry.name, arguments: entry.arguments }, sources: definition.sources });
+  if (plan) {
+    const stop = parallelStop(chain, signal);
+    if (stop === 'deadline') return 'deadline';
+    if (stop === 'cancelled') {
+      refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran');
+      return 'stopped';
+    }
+  }
   if (decision === false) {
     refuse(chain, draft, entry, 'forbidden', 'execution denied');
     commitCoordination(chain, draft);
@@ -1129,7 +1291,11 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
   let outcome: CoordinationOutcome;
   try {
     draft.cleanup?.entered.set(entry.callRef, null);
-    outcome = await port.run(entry);
+    outcome = await port.run(entry, plan);
+    if (plan && isJsonObject(outcome.prepared)) {
+      port.qualifySend(String(outcome.prepared.conversationId), plan.targetTurn);
+      plan.recheck(draft.changes);
+    }
   } catch (error) {
     if (!(error instanceof ServiceError) || PASSTHROUGH.includes(error.code)) {
       // Commit what already happened; the failing turn closes its own calls.
@@ -1145,10 +1311,13 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
     closeStopped(chain, draft, entry, outcome.prepared);
     return 'stopped';
   }
-  draft.changes.push(...outcome.staged);
+  const insertAt = draft.changes.length;
   complete(chain, draft, entry, definition, outcome.prepared, { value: outcome.value }, outcome.sources);
+  const terminal = staged(chain, draft, entry.callRef);
+  const succeeded = isJsonObject(terminal) && terminal.status === 'succeeded';
+  if (succeeded) draft.changes.splice(insertAt, 0, ...outcome.staged);
   const committed = commitCoordination(chain, draft);
-  if (committed && outcome.start !== undefined) outcome.start();
+  if (succeeded && committed && outcome.start !== undefined) outcome.start();
   return 'next';
 }
 
@@ -1184,11 +1353,11 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
     refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
     return 'next';
   }
-  const producer = definition.system === 'read-artifact' ? ownedArtifacts(chain, draft).get(readReference(prepared)) : undefined;
+  const producer = definition.system === 'read-artifact' ? resolveArtifactOwner(chain, draft, readReference(prepared), entry.callRef) : undefined;
   // The material set this dispatch freezes on its record and authorizes with:
   // an artifact read carries its producer's original sources, an ordinary
   // call its own declaration. Nothing here reads a deployment's later face.
-  const sources = producer === undefined ? definition.sources : producerSources(chain, producer);
+  const sources = producer === undefined ? frozenCallMaterial(chain, definition) : producerSources(chain, producer);
   const scopes = scopeOf(chain, definition, prepared, producer, sources);
   if (scopes === null) {
     // An artifact no call of this conversation wrote is not addressable here:
@@ -1251,12 +1420,61 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
     declareUnrecorded(chain, draft, entries);
     commitDraft(chain, draft);
   }
-  const outcome = await executeCall(chain, signal, definition, entry, prepared, draft.cleanup);
+  const outcome = await executeCall(chain, signal, definition, entry, prepared, draft.cleanup, producer);
   if ('stopped' in outcome) {
     closeStopped(chain, draft, entry, prepared, sources);
     return 'stopped';
   }
-  complete(chain, draft, entry, definition, prepared, outcome, sources);
+  // The gate's own deadline signal — not a host ServiceError('deadline').
+  // closeParallel pairs this running call and every sibling not yet run.
+  if ('deadline' in outcome) return 'deadline';
+  if ('failure' in outcome && definition.system === 'recall') {
+    const failure = outcome.failure;
+    if (failure instanceof ServiceError && failure.code === 'authorization-unavailable') {
+      failCall(chain, draft, entry, callBase(chain, entry, prepared, sources), 'authorization-unavailable', failure);
+      return 'blocked';
+    }
+    if (failure instanceof ServiceError && (PASSTHROUGH.includes(failure.code) || failure.code === 'implementation-incompatible')) {
+      if (failure.code === 'cancelled') {
+        closeStopped(chain, draft, entry, prepared, sources);
+        return 'stopped';
+      }
+      if (failure.code === 'deadline') return 'deadline';
+      if (failure.code !== MODEL_CODE && chain.dispatchOpen?.() === false) {
+        closeStopped(chain, draft, entry, prepared, sources);
+        return 'stopped';
+      }
+      failCall(chain, draft, entry, callBase(chain, entry, prepared, sources), failure.code, failure);
+      const at = entries.indexOf(entry);
+      if (at >= 0) {
+        for (const sibling of entries.slice(at + 1)) refuse(chain, draft, sibling, failure.code, messageOf(failure));
+      }
+      commitDraft(chain, draft);
+      throw failure;
+    }
+  }
+  if (definition.system === 'search') {
+    if ('failure' in outcome) {
+      const failure = outcome.failure;
+      if (failure instanceof ServiceError && failure.code === 'authorization-unavailable') {
+        failCall(chain, draft, entry, callBase(chain, entry, prepared, sources), 'authorization-unavailable', failure);
+        return 'blocked';
+      }
+      if (failure instanceof ServiceError && failure.code === 'forbidden') {
+        failCall(chain, draft, entry, callBase(chain, entry, prepared, sources), 'forbidden', failure);
+        return 'next';
+      }
+    } else if ('value' in outcome) {
+      const receipt = searchReceipt(outcome.value);
+      if (receipt === undefined) throw new ServiceError('internal-error', 500);
+      completeSearch(chain, draft, entry, prepared, receipt);
+      return 'next';
+    }
+  }
+  if (definition.system === 'skill-search' || definition.system === 'skill-load') {
+    return finishSkill(chain, draft, entry, definition, prepared, outcome, sources);
+  }
+  complete(chain, draft, entry, definition, prepared, outcome, sources, producer);
   return 'next';
 }
 
@@ -1273,8 +1491,11 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
     reads nothing. null means the reference is not addressable here, so neither
     authorization nor evidence I/O can happen. */
 function scopeOf(chain: ToolChain, definition: ToolDefinition, prepared: unknown, producer: ArtifactOwner | undefined, sources: readonly string[]): readonly (() => Scope)[] | null {
+  if (definition.system === 'search' || definition.system === 'skill-search' || definition.system === 'skill-load') {
+    return [() => ({ action: 'read', tool: { name: definition.name, arguments: prepared }, sources: [] })];
+  }
   if (definition.system !== 'read-artifact') {
-    return [() => ({ action: 'execute', tool: { name: definition.name, arguments: prepared }, sources })];
+    return [() => executeAuthorization(chain, definition.name, prepared, sources, definition.system === undefined)];
   }
   if (producer === undefined) return null;
   return [
@@ -1305,20 +1526,69 @@ function readReference(prepared: unknown): string {
   return (prepared as { artifactRef: string }).artifactRef;
 }
 
-type ArtifactOwner = { name: string; record: unknown };
+type ArtifactOwner = {
+  callRef: string;
+  name: string;
+  record: unknown;
+  continuation?: CallContinuation;
+};
 
-/** This path's own artifact references, mapped to their producing call.
+/** Resolve one `read_artifact` reference against this path's own calls.
+
+    A `p1.` locator resolves strictly by `continuation.p1`, rejecting any
+    malformed, contradictory, or duplicate continuation link on the selected
+    path as `corrupt-session`. A bare 64-hex reference keeps the existing
+    earliest-owner resolution across arguments, prepared, and evidence. */
+function resolveArtifactOwner(chain: ToolChain, draft: Draft, reference: string, currentCallRef: string): ArtifactOwner | undefined {
+  if (reference.startsWith('p1.')) {
+    if (!CONTINUATION_REF.test(reference)) return undefined;
+    const local = continuationOwners(chain, draft, currentCallRef).get(reference);
+    const transferred = chain.coordination?.handoffOwner(reference);
+    if (!transferred) return local;
+    if (local && local.callRef !== transferred.callRef) throw new ServiceError('corrupt-session', 503);
+    return { callRef: transferred.callRef, name: transferred.name, record: transferred, continuation: transferred.continuation };
+  }
+  return ownedArtifacts(chain, draft, currentCallRef).get(reference);
+}
+
+/** Every `p1.` producer on the selected path, rejecting malformed or duplicate links. */
+function continuationOwners(chain: ToolChain, draft: Draft, currentCallRef: string): Map<string, ArtifactOwner> {
+  const owners = new Map<string, ArtifactOwner>();
+  const seen = new Set<string>();
+  for (const call of declaredCalls(chain, draft)) {
+    if (call.callRef === currentCallRef || seen.has(call.callRef)) continue;
+    seen.add(call.callRef);
+    const record = staged(chain, draft, call.callRef);
+    if (!isJsonObject(record) || record.continuation === undefined) continue;
+    if (record.callRef !== call.callRef || record.name !== call.name || record.status !== 'succeeded') {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    const continuation = parseContinuation(record.continuation);
+    if (continuation.kind === 'evidence') {
+      const evidence = record.evidence;
+      if (!isJsonObject(evidence) || evidence.artifactRef !== continuation.digest || evidence.bytes !== continuation.bytes) {
+        throw new ServiceError('corrupt-session', 503);
+      }
+    }
+    if (owners.has(continuation.p1)) throw new ServiceError('corrupt-session', 503);
+    owners.set(continuation.p1, { callRef: call.callRef, name: call.name, record, continuation });
+  }
+  return owners;
+}
+
+/** This path's own bare artifact references, mapped to their earliest producing call.
 
     The fixed-path committed declarations come from `artifactMessages`; this
     batch's draft is overlaid so a later call may read an earlier call's output
     before the atomic batch commits. Physical records remain the source of the
     selected call's latest value and of all persistence/race checks. */
-function ownedArtifacts(chain: ToolChain, draft: Draft): Map<string, ArtifactOwner> {
+function ownedArtifacts(chain: ToolChain, draft: Draft, currentCallRef: string): Map<string, ArtifactOwner> {
   const owned = new Map<string, ArtifactOwner>();
   for (const call of declaredCalls(chain, draft)) {
+    if (call.callRef === currentCallRef) continue;
     const record = staged(chain, draft, call.callRef);
     for (const ref of ownedRefs(record)) {
-      if (!owned.has(ref)) owned.set(ref, { name: call.name, record });
+      if (!ref.startsWith('p1.') && !owned.has(ref)) owned.set(ref, { callRef: call.callRef, name: call.name, record });
     }
   }
   return owned;
@@ -1361,7 +1631,11 @@ function staged(chain: ToolChain, draft: Draft, callRef: string): unknown {
 }
 
 /** Await one execution, bounded by the turn's cooperative stop signal. */
-async function executeCall(chain: ToolChain, signal: AbortSignal, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown, cleanup?: ToolCleanup): Promise<ExecutionOutcome> {
+/** Set only when this call's own gate observes the original deadline. */
+type DeadlineMark = { hit: boolean };
+
+async function executeCall(chain: ToolChain, signal: AbortSignal, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown, cleanup?: ToolCleanup, producer?: ArtifactOwner): Promise<ExecutionOutcome> {
+  const deadlineMark: DeadlineMark | undefined = chain.attribution === undefined ? undefined : { hit: false };
   try {
     if (signal.aborted || chain.dispatchOpen?.() === false) return { stopped: true };
     if (chain.cleanup !== undefined && cleanup !== undefined) {
@@ -1380,10 +1654,14 @@ async function executeCall(chain: ToolChain, signal: AbortSignal, definition: To
       if (signal.aborted || chain.dispatchOpen?.() === false) return { stopped: true };
       cleanup.entered.set(entry.callRef, metadata);
     }
-    const work = executionWork(chain, definition, entry, prepared);
+    const work = executionWork(chain, signal, deadlineMark, definition, entry, prepared, producer);
     const stopped = await Promise.race([settledExecution(work), stopSignal(signal)]);
-    return stopped === 'stopped' || signal.aborted || chain.dispatchOpen?.() === false ? { stopped: true } : stopped;
+    if (stopped === 'stopped' || signal.aborted || chain.dispatchOpen?.() === false) return { stopped: true };
+    if (deadlineMark?.hit === true) return { deadline: true };
+    return stopped;
   } catch (failure) {
+    if (signal.aborted || chain.dispatchOpen?.() === false) return { stopped: true };
+    if (deadlineMark?.hit === true) return { deadline: true };
     return { failure };
   }
 }
@@ -1412,13 +1690,17 @@ function owningConversation(chain: ToolChain): Record<string, unknown> | undefin
   return undefined;
 }
 
-/** One call's execution context. A root has generation 0 and no parent; a child uses its record. */
-function toolContext(chain: ToolChain, entry: ToolCallEntry): ExecutionContext {
+/** One call's execution context. A root has generation 0 and no parent; a child uses its record.
+
+    A frozen submitter also gets a non-enumerable dispatch recheck. It does
+    not authorize again: the same prepared value already passed, and the
+    callback only reports whether that dispatch is still open. */
+function toolContext(chain: ToolChain, signal: AbortSignal, deadlineMark: DeadlineMark | undefined, entry: ToolCallEntry): ExecutionContext {
   const conversation = owningConversation(chain);
   const parent = conversation !== undefined && isJsonObject(conversation.parent) ? conversation.parent : undefined;
   const named = conversation?.configuration;
   const configurationKey = typeof named === 'string' ? named : typeof conversation?.target === 'string' ? conversation.target : null;
-  return {
+  const context: ExecutionContext = {
     callRef: entry.callRef,
     name: entry.name,
     requestId: chain.requestId,
@@ -1427,15 +1709,73 @@ function toolContext(chain: ToolChain, entry: ToolCallEntry): ExecutionContext {
     generation: parent === undefined ? 0 : typeof conversation?.generation === 'number' ? conversation.generation : 0,
     parentConversationId: parent !== undefined && typeof parent.conversationId === 'string' ? parent.conversationId : null,
   };
+  const attribution = chain.attribution;
+  if (attribution === undefined) return context;
+  const bound: ExecutionContext = { ...context, submitter: clone(attribution.submitter), sessionId: attribution.sessionId };
+  Object.defineProperty(bound, recheckMcpDispatch, {
+    enumerable: false,
+    value: () => mcpDispatchStillOpen(chain, signal, deadlineMark),
+  });
+  return bound;
+}
+
+/** Whether the execute that just authorized this call may still leave the process.
+
+    The boolean is all the adapter sees. A saved stop or a closed dispatch
+    returns false and does not mark the deadline. Only this gate, after stop
+    loses, sets `deadlineMark` when the original deadline is past. `qualify`
+    can re-enter during that read; a later stop still wins because the caller
+    checks the turn signal before the mark. A qualification error stays a
+    closed boolean and does not set it. The mark exists only for an attributed
+    call; a missing mark cannot report a deadline. */
+function mcpDispatchStillOpen(chain: ToolChain, signal: AbortSignal, deadlineMark: DeadlineMark | undefined): boolean {
+  if (signal.aborted || chain.dispatchOpen?.() === false) return false;
+  if (markDeadline(chain, deadlineMark)) return false;
+  try {
+    chain.qualify?.();
+  } catch {
+    return false;
+  }
+  if (signal.aborted || chain.dispatchOpen?.() === false) return false;
+  if (markDeadline(chain, deadlineMark)) return false;
+  return true;
+}
+
+/** Record the original deadline on this call's mark. A host-thrown deadline is not this. */
+function markDeadline(chain: ToolChain, deadlineMark: DeadlineMark | undefined): boolean {
+  if (deadlineMark === undefined || !expired(chain.deadlineAt)) return false;
+  deadlineMark.hit = true;
+  return true;
+}
+
+/** One execute question. Ordinary host tools with a frozen submitter get their own clones.
+
+    Coordination, end, and evidence reads keep the original object. The clone is
+    what the authorization callback may change; the prepared value that runs
+    stays the caller's object. */
+function executeAuthorization(chain: ToolChain, name: string, prepared: unknown, sources: readonly string[], hostTool: boolean): ToolAction {
+  const attribution = hostTool ? chain.attribution : undefined;
+  if (attribution === undefined) return { action: 'execute', tool: { name, arguments: prepared }, sources };
+  return {
+    action: 'execute',
+    tool: { name, arguments: clone(prepared) },
+    sources,
+    submitter: clone(attribution.submitter),
+    sessionId: attribution.sessionId,
+  };
 }
 
 /** The pending work of one call: a system tool runs internally, others call the host. */
-function executionWork(chain: ToolChain, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown): Promise<unknown> {
-  const context = toolContext(chain, entry);
+function executionWork(chain: ToolChain, signal: AbortSignal, deadlineMark: DeadlineMark | undefined, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown, producer?: ArtifactOwner): Promise<unknown> {
+  const context = toolContext(chain, signal, deadlineMark, entry);
   const release = chain.trackTool(entry.callRef);
   try {
     let work: unknown;
-    if (definition.system === 'read-artifact') work = readArtifactCall(chain, prepared);
+    if (definition.system === 'read-artifact') work = readArtifactCall(chain, prepared, producer);
+    else if (definition.system === 'recall') work = recallCall(chain, signal, entry, prepared);
+    else if (definition.system === 'search') work = searchCall(chain, prepared);
+    else if (definition.system === 'skill-search') work = skillSearchCall(chain, prepared);
+    else if (definition.system === 'skill-load') work = skillLoadCall(chain, prepared);
     else {
       if (definition.system !== undefined) throw new ServiceError('internal-error', 500);
       work = definition.execute(prepared, context);
@@ -1470,22 +1810,209 @@ function stopSignal(signal: AbortSignal): Promise<'stopped'> {
 
     The batch already resolved the reference against the current path's own
     material and authorized both the read_artifact operation and the producing
-    call; what remains is the one bounded page of that resolved target. */
-function readArtifactCall(chain: ToolChain, prepared: unknown): ArtifactPage {
-  const read = prepared as { artifactRef: string; offset: number; limit: number };
-  if (!Number.isSafeInteger(read.offset) || read.offset < 0) throw new ServiceError('invalid-arguments');
-  if (!Number.isSafeInteger(read.limit) || read.limit < 1 || read.limit > MAX_READ_BYTES) {
-    throw new ServiceError('invalid-arguments');
+    call; what remains is the one complete, bounded JSON page of that target. */
+/** The internal body of one system recall call. Identity is the frozen declaration, not the name. */
+function recallCall(chain: ToolChain, signal: AbortSignal, entry: ToolCallEntry, prepared: unknown): Promise<RecallOutcome> | RecallOutcome {
+  const answer = chain.answer;
+  if (answer === undefined || chain.recall === undefined) throw new ServiceError('internal-error', 500);
+  return chain.recall({
+    callRef: entry.callRef,
+    prepared,
+    answerRef: answer.requestRef,
+    answer: answer.record,
+    signal,
+    deadlineAt: chain.deadlineAt,
+    turnId: chain.turnId,
+    requestId: chain.requestId,
+    conversationId: chain.conversationId,
+    qualify: chain.qualify,
+    dispatchOpen: chain.dispatchOpen,
+  });
+}
+
+/** The directory receipt `searchCall` returns. Anything else is an internal fault. */
+function searchReceipt(value: unknown): { content: string; sources: readonly string[] } | undefined {
+  if (!isJsonObject(value) || typeof value.content !== 'string' || !Array.isArray(value.sources)) return undefined;
+  const sources: string[] = [];
+  for (const source of value.sources) {
+    if (typeof source !== 'string') return undefined;
+    sources.push(source);
   }
-  return readArtifact(chain.artifactsDir, read.artifactRef, read.offset, read.limit);
+  return { content: value.content, sources };
+}
+
+/** One published snapshot of the frozen ceiling. Item denial drops that item; an unknown decision fails the whole search.
+
+    The operation `read` already passed before this runs. A denial or an
+    unknown answer while the receipt is being committed fails the whole
+    search; it does not drop that entry and save a smaller hit. */
+function searchCall(chain: ToolChain, prepared: unknown): { content: string; sources: readonly string[] } {
+  const answer = chain.answer;
+  if (answer === undefined || !declaresSystemSearch(answer.record.tools)) throw new ServiceError('internal-error', 500);
+  const ceiling = answer.record.discoverableTools ?? [];
+  const published = chain.registry;
+  const catalog: DirectoryEntry[] = [];
+  for (const name of ceiling) {
+    const tool = published.get(name);
+    if (tool === undefined || tool.system !== undefined) continue;
+    catalog.push({ name: tool.name, description: tool.description, sources: directorySources(tool) });
+  }
+  const readEntry = (entry: DirectoryEntry): boolean | null => chain.authorize({
+    action: 'read',
+    tool: { name: entry.name, arguments: { name: entry.name } },
+    sources: entry.sources,
+  });
+  const visible: DirectoryEntry[] = [];
+  for (const entry of catalog) {
+    const decision = readEntry(entry);
+    if (decision === null) throw new ServiceError('authorization-unavailable', 503);
+    if (decision === true) visible.push(entry);
+  }
+  const ranked = rankDirectory(queryOf(prepared), visible);
+  const receipt = directoryReceipt(ranked);
+  const operation = chain.authorize({ action: 'read', tool: { name: SEARCH_TOOL.name, arguments: prepared }, sources: [] });
+  if (operation !== true) throw new ServiceError(operation === false ? 'forbidden' : 'authorization-unavailable', operation === false ? 403 : 503);
+  const sources: string[] = [];
+  for (const entry of receipt.delivered) {
+    const decision = readEntry(entry);
+    if (decision !== true) throw new ServiceError(decision === false ? 'forbidden' : 'authorization-unavailable', decision === false ? 403 : 503);
+    for (const source of entry.sources) {
+      if (!sources.includes(source)) sources.push(source);
+    }
+  }
+  return { content: receipt.content, sources };
+}
+
+/** Declared sources plus the catalog this answer already disclosed.
+
+    Skill search and load record the ids they actually deliver, not the whole listing. */
+function frozenCallMaterial(chain: ToolChain, definition: ToolDefinition): readonly string[] {
+  if (definition.system === 'skill-search' || definition.system === 'skill-load') return definition.sources;
+  const merged = [...definition.sources];
+  for (const source of chain.answer?.record.catalogSkills ?? []) {
+    if (!merged.includes(source)) merged.push(source);
+  }
+  return merged;
+}
+
+/** Pair one system skill call. A known refusal fails that call; an unknown read blocks the turn. */
+function finishSkill(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, prepared: unknown, outcome: ExecutionResult, sources: readonly string[]): CallFlow {
+  if ('failure' in outcome) {
+    const failure = outcome.failure;
+    if (failure instanceof ServiceError && failure.code === 'authorization-unavailable') {
+      failCall(chain, draft, entry, callBase(chain, entry, prepared, sources), 'authorization-unavailable', failure);
+      return 'blocked';
+    }
+    if (failure instanceof ServiceError && (failure.code === 'forbidden' || failure.code === 'invalid-arguments' || failure.code === 'skill-catalog-budget' || failure.code === 'skill-too-large')) {
+      const delivered = failure.code === 'skill-too-large' && isJsonObject(prepared) && typeof prepared.id === 'string' ? [`skill:${prepared.id}`] : sources;
+      failCall(chain, draft, entry, callBase(chain, entry, prepared, delivered), failure.code, failure);
+      return 'next';
+    }
+  } else if ('value' in outcome) {
+    if (definition.system === 'skill-search') {
+      const receipt = skillSearchReceipt(outcome.value);
+      if (receipt === undefined) throw new ServiceError('internal-error', 500);
+      completeSkillSearch(chain, draft, entry, prepared, receipt);
+      return 'next';
+    }
+    const receipt = skillLoadReceipt(outcome.value);
+    if (receipt === undefined) throw new ServiceError('internal-error', 500);
+    completeSkillLoad(chain, draft, entry, prepared, receipt);
+    return 'next';
+  }
+  complete(chain, draft, entry, definition, prepared, outcome, sources);
+  return 'next';
+}
+
+function skillSearchReceipt(value: unknown): { content: string; sources: readonly string[]; hits: readonly { id: string; description: string; whenToUse: string }[] } | undefined {
+  if (!isJsonObject(value) || typeof value.content !== 'string' || !Array.isArray(value.sources) || !Array.isArray(value.hits)) return undefined;
+  const sources: string[] = [];
+  for (const source of value.sources) {
+    if (typeof source !== 'string') return undefined;
+    sources.push(source);
+  }
+  const hits: { id: string; description: string; whenToUse: string }[] = [];
+  for (const hit of value.hits) {
+    if (!isJsonObject(hit) || typeof hit.id !== 'string' || typeof hit.description !== 'string' || typeof hit.whenToUse !== 'string') return undefined;
+    hits.push({ id: hit.id, description: hit.description, whenToUse: hit.whenToUse });
+  }
+  return { content: value.content, sources, hits };
+}
+
+function skillLoadReceipt(value: unknown): { content: string; sources: readonly string[] } | undefined {
+  if (!isJsonObject(value) || typeof value.content !== 'string' || !Array.isArray(value.sources)) return undefined;
+  const sources: string[] = [];
+  for (const source of value.sources) {
+    if (typeof source !== 'string') return undefined;
+    sources.push(source);
+  }
+  return { content: value.content, sources };
+}
+
+function skillRead(chain: ToolChain, id: string): boolean | null {
+  const read = chain.readSources;
+  if (read === undefined) throw new ServiceError('internal-error', 500);
+  return read([`skill:${id}`]);
+}
+
+function skillSearchCall(chain: ToolChain, prepared: unknown): { content: string; sources: readonly string[]; hits: readonly { id: string; description: string; whenToUse: string }[] } {
+  const disclosure = chain.answer?.record.skillDisclosure;
+  if (disclosure === undefined || disclosure.mode !== 'search') throw new ServiceError('internal-error', 500);
+  return skillSearch(disclosure, prepared, id => skillRead(chain, id));
+}
+
+function skillLoadCall(chain: ToolChain, prepared: unknown): { content: string; sources: readonly string[] } {
+  const disclosure = chain.answer?.record.skillDisclosure;
+  if (disclosure === undefined) throw new ServiceError('internal-error', 500);
+  const journal = `${dirname(chain.artifactsDir)}.jsonl`;
+  return skillLoad(disclosure, prepared, id => loadSnapshot(journal).bodies[id], id => skillRead(chain, id));
+}
+
+function completeSkillSearch(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown, receipt: { content: string; sources: readonly string[]; hits: readonly { id: string; description: string; whenToUse: string }[] }): void {
+  if (Buffer.byteLength(receipt.content, 'utf8') > 8192) throw new ServiceError('internal-error', 500);
+  let value: unknown;
+  try { value = JSON.parse(receipt.content); } catch { throw new ServiceError('internal-error', 500); }
+  const base = callBase(chain, entry, prepared, receipt.sources);
+  chain.qualify?.();
+  if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared, receipt.sources); return; }
+  appendTerminal(chain, draft, entry, { ...base, status: 'succeeded', evidence: { value }, skillHits: receipt.hits.map(hit => ({ ...hit })) }, receipt.content, false);
+}
+
+function completeSkillLoad(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown, receipt: { content: string; sources: readonly string[] }): void {
+  if (Buffer.byteLength(receipt.content, 'utf8') > 8192) throw new ServiceError('internal-error', 500);
+  let value: unknown;
+  try { value = JSON.parse(receipt.content); } catch { throw new ServiceError('internal-error', 500); }
+  const base = callBase(chain, entry, prepared, receipt.sources);
+  chain.qualify?.();
+  if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared, receipt.sources); return; }
+  appendTerminal(chain, draft, entry, { ...base, status: 'succeeded', evidence: { value } }, receipt.content, false);
+}
+
+function queryOf(prepared: unknown): string {
+  if (!isJsonObject(prepared) || typeof prepared.query !== 'string') throw new ServiceError('internal-error', 500);
+  return prepared.query;
+}
+
+function readArtifactCall(chain: ToolChain, prepared: unknown, producer: ArtifactOwner | undefined): EncodedArtifactPage {
+  if (producer === undefined) throw new ServiceError('internal-error', 500);
+  const read = prepared as { artifactRef: string; offset: number; limit: number };
+  return readArtifactPage(chain.artifactsDir, read.artifactRef, read.offset, read.limit, producer.continuation);
 }
 
 /** Store one finished call: evidence first, then the bounded projection. */
-function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, prepared: unknown, outcome: ExecutionResult, sources?: readonly string[]): void {
+function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, prepared: unknown, outcome: ExecutionResult, sources?: readonly string[], producer?: ArtifactOwner): void {
   if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared, sources); return; }
   const base = callBase(chain, entry, prepared, sources);
   if ('failure' in outcome) {
     failCall(chain, draft, entry, base, 'tool-error', outcome.failure);
+    return;
+  }
+  if (definition.system === 'read-artifact') {
+    completeReadArtifact(chain, draft, entry, prepared, base, outcome.value as EncodedArtifactPage, sources, producer);
+    return;
+  }
+  if (definition.system === 'recall') {
+    completeRecall(chain, draft, entry, prepared, base, outcome.value as RecallOutcome, sources);
     return;
   }
   let evidence: CallEvidence;
@@ -1502,12 +2029,93 @@ function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definiti
     return;
   }
   try {
-    const content = projectedContent(definition, evidence, value, chain.artifactsDir, chain.qualify);
+    // One display string. A suffix publishes its producer link on the same
+    // record as the receipt; a text that fits adds nothing.
+    const projected = projectedContent(definition, evidence, value, chain.artifactsDir, chain.qualify, {
+      callRef: entry.callRef,
+      sessionId: () => committedSessionId(chain),
+    });
     if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared, sources); return; }
-    appendTerminal(chain, draft, entry, { ...base, status: 'succeeded', evidence }, content, false);
+    const record = {
+      ...base,
+      status: 'succeeded',
+      evidence,
+      ...(projected.continuation === undefined ? {} : { continuation: projected.continuation }),
+    };
+    appendTerminal(chain, draft, entry, record, projected.content, false);
   } catch (error) {
     failCall(chain, draft, entry, { ...base, evidence }, 'invalid-projection', error);
   }
+}
+
+/** Persist one successful read_artifact page directly, with inline evidence and producer link.
+
+    The encoded JSON is already complete and bounded to 8192 UTF-8 bytes, so it
+    bypasses generic projection, never truncates, never writes a page artifact,
+    and never publishes a continuation link. */
+function completeReadArtifact(
+  chain: ToolChain,
+  draft: Draft,
+  entry: ToolCallEntry,
+  prepared: unknown,
+  base: Record<string, unknown>,
+  encoded: EncodedArtifactPage,
+  sources: readonly string[] | undefined,
+  producer: ArtifactOwner | undefined,
+): void {
+  if (producer === undefined) throw new ServiceError('internal-error', 500);
+  chain.qualify?.();
+  if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared, sources); return; }
+  const record = {
+    ...base,
+    status: 'succeeded',
+    evidence: { value: encoded.page },
+    producerCallRef: producer.callRef,
+  };
+  appendTerminal(chain, draft, entry, record, encoded.content, false);
+}
+
+/** Persist one successful search receipt. Its JSON is already complete and at most 2048 bytes.
+
+    The call keeps the delivered entries' read sources. A later loss refuses the
+    whole delivery; this write does not shrink a closed hit into an empty search. */
+function completeSearch(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown, receipt: { content: string; sources: readonly string[] }): void {
+  if (Buffer.byteLength(receipt.content, 'utf8') > SEARCH_RECEIPT_BYTES) throw new ServiceError('internal-error', 500);
+  let value: unknown;
+  try { value = JSON.parse(receipt.content); } catch { throw new ServiceError('internal-error', 500); }
+  const base = callBase(chain, entry, prepared, receipt.sources);
+  chain.qualify?.();
+  if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared, receipt.sources); return; }
+  const requestRef = chain.answer?.requestRef;
+  if (requestRef === undefined) throw new ServiceError('internal-error', 500);
+  const discovery = searchDiscovery(requestRef, receipt.content, chain.registry);
+  appendTerminal(chain, draft, entry, { ...base, status: 'succeeded', evidence: { value }, discovery }, receipt.content, false);
+}
+
+/** Persist one successful recall receipt. Its JSON is already complete and at most 4096 bytes. */
+function completeRecall(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown, base: Record<string, unknown>, outcome: RecallOutcome, sources: readonly string[] | undefined): void {
+  const content = typeof outcome === 'string' ? outcome : outcome.content;
+  const recallRequestRef = typeof outcome === 'string' ? undefined : outcome.recallRequestRef;
+  if (Buffer.byteLength(content, 'utf8') > 4096) throw new ServiceError('context-budget');
+  let value: unknown;
+  try { value = JSON.parse(content); } catch { throw new ServiceError('internal-error', 500); }
+  chain.qualify?.();
+  if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared, sources); return; }
+  appendTerminal(chain, draft, entry, {
+    ...base,
+    status: 'succeeded',
+    evidence: { value },
+    ...(recallRequestRef === undefined ? {} : { recallRequestRef }),
+  }, content, false);
+}
+
+/** The session id baked into a continuation locator. A journal without one is damaged. */
+function committedSessionId(chain: ToolChain): string {
+  const saved = chain.records.get('session');
+  if (!isJsonObject(saved) || typeof saved.sessionId !== 'string' || saved.sessionId.length === 0) {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  return saved.sessionId;
 }
 
 /** An accepted call whose arguments could not be interpreted is a failure.
@@ -1561,8 +2169,6 @@ async function endBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, use
     failCall(chain, draft, entry, callBase(chain, entry, null), 'invalid-arguments', error);
     return closedEnd(chain, draft, used);
   }
-  const candidate = endCandidate(chain, draft, entry, prepared);
-  if (candidate === null) return closedEnd(chain, draft, used);
   if (oversizedPrepared(prepared)) {
     refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
     return closedEnd(chain, draft, used);
@@ -1583,25 +2189,9 @@ async function endBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, use
   }
   const release = chain.trackTool(entry.callRef);
   try {
-    return await completeEnd(chain, batch, prepared, candidate, used);
+    return await completeEnd(chain, batch, prepared, prepared, used);
   } finally {
     release();
-  }
-}
-
-/** Run the owner's declared end check; null already staged the failed receipt.
-
-    Without a declared check the locked schema already bounded the arguments,
-    so the prepared value itself is the completion candidate. */
-function endCandidate(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown): unknown | null {
-  const validate = chain.endValidate;
-  if (validate === undefined) return prepared;
-  try {
-    return validate(prepared);
-  } catch (error) {
-    const code = error instanceof ServiceError ? error.code : 'invalid-output';
-    failCall(chain, draft, entry, callBase(chain, entry, prepared), code, error);
-    return null;
   }
 }
 

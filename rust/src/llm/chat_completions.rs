@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use async_stream::try_stream;
+#[cfg(test)]
 use async_trait::async_trait;
 use reqwest::{
     Client, Url,
@@ -16,10 +17,12 @@ use reqwest::{
 use serde_json::{Map, Value, json};
 
 use super::transport_diagnostics::{TransportExtra, emit_transport_diagnostic};
+#[cfg(test)]
+use crate::llm::Protocol;
 use crate::{
     definitions::provider::safe_integer,
     errors::{Error, Result},
-    llm::{ModelStream, Protocol},
+    llm::ModelStream,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -32,6 +35,7 @@ const FRAME_LIMIT: u64 = MIB;
 /// 传输计量按至多 8 KiB 分片累加,使已收齐的帧(含 usage)先于后续超限被解析。
 const STREAM_CHUNK: usize = 8192;
 
+#[cfg(test)]
 #[derive(Default)]
 pub struct ChatCompletions;
 
@@ -64,24 +68,38 @@ fn declared_int(value: &Value) -> Option<u64> {
     safe_integer(value).filter(|number| *number >= 1)
 }
 
-/// 请求发出的 wire 名对应的模型条目。`wireModelId` 非空时用它,否则用 `id`。
-fn model_for<'a>(provider: &'a Value, payload: &'a Value) -> Option<&'a Value> {
-    let wire = payload.get("model")?;
-    provider.get("models")?.as_array()?.iter().find(|model| {
+/// 直调按 wire 名取目录项。`wireModelId` 非空时用它,否则用 `id`。
+/// 恰好一条才返回;多条是歧义,不取第一条。没有 models 或没有命中时为 `None`。
+#[cfg(test)]
+fn unique_wire_model<'a>(provider: &'a Value, payload: &'a Value) -> Result<Option<&'a Value>> {
+    let Some(wire) = payload.get("model").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(models) = provider.get("models").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for model in models {
         let name = model
             .get("wireModelId")
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
             .or_else(|| model.get("id").and_then(Value::as_str));
-        name == wire.as_str()
-    })
+        if name == Some(wire) {
+            if found.is_some() {
+                return Err(Error::new("invalid-model", 400));
+            }
+            found = Some(model);
+        }
+    }
+    Ok(found)
 }
 
 /// 语义上限与传输上限。语义是 `min(maxOutputTokens, contextTokens) × 4`,
 /// 夹在 1–8 MiB;传输是 `max(4 MiB, 语义 × 8)`,封顶 64 MiB。
-/// `streamByteLimit` 只替换传输上限。没有匹配条目时退到 payload 的输出上限,再退到地板。
-fn stream_limits(provider: &Value, payload: &Value) -> (u64, u64) {
-    let model = model_for(provider, payload).unwrap_or(&Value::Null);
+/// `streamByteLimit` 只替换传输上限。没有目录项时退到 payload 的输出上限,再退到地板。
+fn stream_limits(entry: Option<&Value>, payload: &Value) -> (u64, u64) {
+    let model = entry.unwrap_or(&Value::Null);
     let max_output = model
         .get("maxOutputTokens")
         .and_then(declared_int)
@@ -212,14 +230,35 @@ mod tests {
             if let Some(limit) = limit {
                 model["streamByteLimit"] = json!(limit);
             }
-            let provider = json!({"models":[model]});
             let payload = json!({"model":"text","maxOutputTokens":max_output});
             assert_eq!(
-                super::stream_limits(&provider, &payload),
+                super::stream_limits(Some(&model), &payload),
                 (semantic, transport),
                 "maxOutput {max_output} context {context}"
             );
         }
+    }
+
+    #[test]
+    fn direct_calls_keep_a_unique_wire_match_and_reject_ambiguity() {
+        let provider = json!({"models":[
+            {"id":"first","wireModelId":"left","maxOutputTokens":8192,"contextTokens":1000000,"streamByteLimit":2048},
+            {"id":"second","wireModelId":"right","maxOutputTokens":300000,"contextTokens":1000000,"streamByteLimit":4096}
+        ]});
+        let payload = json!({"model":"right","maxOutputTokens":8192});
+        let entry = super::unique_wire_model(&provider, &payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry["id"], "second");
+        assert_eq!(super::stream_limits(Some(entry), &payload).1, 4096);
+
+        let ambiguous = json!({"models":[
+            {"id":"a","wireModelId":"shared","maxOutputTokens":8192,"contextTokens":1000000,"streamByteLimit":1024},
+            {"id":"b","wireModelId":"shared","maxOutputTokens":8192,"contextTokens":1000000,"streamByteLimit":4096}
+        ]});
+        let error = super::unique_wire_model(&ambiguous, &json!({"model":"shared"})).unwrap_err();
+        assert_eq!(error.code, "invalid-model");
+        assert_eq!(error.status, 400);
     }
 }
 
@@ -375,7 +414,12 @@ fn error_object(status: u16, error: &Map<String, Value>, started: Instant, bytes
     {
         let failure = response_error(embedded, None);
         if failure.code == "transport" {
-            note_transport("non-sse-embedded-status", started, Some(bytes), Some(embedded));
+            note_transport(
+                "non-sse-embedded-status",
+                started,
+                Some(bytes),
+                Some(embedded),
+            );
         }
         return failure;
     }
@@ -1002,19 +1046,11 @@ fn parse_frame(frame: &[u8]) -> Result<Vec<String>> {
         .collect())
 }
 
-#[async_trait]
-impl Protocol for ChatCompletions {
-    async fn stream(&self, request: Value) -> Result<ModelStream> {
-        let provider = request
-            .get("provider")
-            .ok_or_else(|| Error::new("invalid-request", 400))?;
-        let payload = request
-            .get("payload")
-            .ok_or_else(|| Error::new("invalid-request", 400))?;
-        let secret = request
-            .get("secret")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::new("invalid-request", 400))?;
+fn request_url(provider: &Value) -> Result<Url> {
+    let endpoint = &provider["endpoint"];
+    let mut url = if let Some(exact) = endpoint.get("url").and_then(Value::as_str) {
+        Url::parse(exact)
+    } else {
         let base = provider
             .get("baseUrl")
             .and_then(Value::as_str)
@@ -1023,249 +1059,317 @@ impl Protocol for ChatCompletions {
         if !base.ends_with('/') {
             base.push('/');
         }
-        let url = Url::parse(&base)
-            .and_then(|u| u.join("chat/completions"))
-            .map_err(|_| model_error("invalid-request", false))?;
-        // 归因从这次发送起算。更早的声明错误不是 transport,不记。
-        let started = Instant::now();
-        let client = protocol_client().map_err(|error| {
-            note_transport("send-exception", started, None, None);
-            error
-        })?;
-        let mut body = Map::new();
-        body.insert(
-            "model".into(),
-            payload.get("model").cloned().unwrap_or(Value::Null),
+        Url::parse(&base).and_then(|url| url.join("chat/completions"))
+    }
+    .map_err(|_| model_error("invalid-request", false))?;
+    if let Some(query) = endpoint
+        .get("query")
+        .and_then(Value::as_object)
+        .filter(|query| !query.is_empty())
+    {
+        url.query_pairs_mut().extend_pairs(
+            query
+                .iter()
+                .filter_map(|(name, value)| value.as_str().map(|value| (name, value))),
         );
-        if let Value::Object(wire) = wire_input(payload) {
-            body.extend(wire);
+    }
+    Ok(url)
+}
+
+/// 内置 Chat 的发送入口。`entry` 是调用方已选定的目录项,上限只读这一项。
+/// wire 体的 `model` 仍是 `payload.model`,不改写。
+pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<ModelStream> {
+    open_stream(request, Some(entry)).await
+}
+
+async fn open_stream(request: Value, entry: Option<&Value>) -> Result<ModelStream> {
+    let provider = request
+        .get("provider")
+        .ok_or_else(|| Error::new("invalid-request", 400))?;
+    let payload = request
+        .get("payload")
+        .ok_or_else(|| Error::new("invalid-request", 400))?;
+    let secret = request
+        .get("secret")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new("invalid-request", 400))?;
+    let url = request_url(provider)?;
+    // 归因从这次发送起算。更早的声明错误不是 transport,不记。
+    let started = Instant::now();
+    let client = protocol_client().map_err(|error| {
+        note_transport("send-exception", started, None, None);
+        error
+    })?;
+    let mut body = Map::new();
+    body.insert(
+        "model".into(),
+        payload.get("model").cloned().unwrap_or(Value::Null),
+    );
+    if let Value::Object(wire) = wire_input(payload) {
+        body.extend(wire);
+    }
+    body.insert("stream".into(), json!(true));
+    body.insert("stream_options".into(), json!({"include_usage":true}));
+    let limit_field = provider
+        .get("outputLimitField")
+        .and_then(Value::as_str)
+        .unwrap_or("max_completion_tokens");
+    body.insert(
+        limit_field.into(),
+        payload
+            .get("maxOutputTokens")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    let mut builder = client
+        .post(url)
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "text/event-stream")
+        .json(&Value::Object(body));
+    // 静态 header 与协议、认证字段的冲突在 Provider 装配时校验。
+    if let Some(headers) = provider
+        .pointer("/endpoint/headers")
+        .and_then(Value::as_object)
+    {
+        for (name, value) in headers {
+            if let Some(value) = value.as_str() {
+                builder = builder.header(name.as_str(), value);
+            }
         }
-        body.insert("stream".into(), json!(true));
-        body.insert("stream_options".into(), json!({"include_usage":true}));
-        let limit_field = provider
-            .get("outputLimitField")
+    }
+    let auth = &provider["auth"];
+    let scheme = auth
+        .get("scheme")
+        .and_then(Value::as_str)
+        .unwrap_or("bearer");
+    builder = if scheme == "bearer" {
+        builder.bearer_auth(secret)
+    } else {
+        let name = auth
+            .get("header")
             .and_then(Value::as_str)
-            .unwrap_or("max_completion_tokens");
-        body.insert(
-            limit_field.into(),
-            payload
-                .get("maxOutputTokens")
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
-        let mut builder = client
-            .post(url)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "text/event-stream")
-            .json(&Value::Object(body));
-        let scheme = provider
-            .pointer("/auth/scheme")
-            .and_then(Value::as_str)
-            .unwrap_or("bearer");
-        builder = if scheme == "bearer" {
-            builder.bearer_auth(secret)
-        } else {
-            builder.header("x-api-key", secret)
-        };
-        let response = builder.send().await.map_err(|_| {
-            note_transport("send-exception", started, None, None);
-            model_error("transport", true)
-        })?;
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            let mut error_body = response.bytes_stream();
-            let code = futures_util::StreamExt::next(&mut error_body)
-                .await
-                .and_then(|chunk| chunk.ok())
-                .filter(|b| b.len() <= 8192)
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| {
-                    v.pointer("/error/code")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                });
-            let failure = response_error(status, code.as_deref());
-            // 只有真实 HTTP 5xx。被错误体先收成 context-overflow 的 5xx 不是 transport。
-            if failure.code == "transport" {
-                note_transport("http-response-5xx", started, None, Some(status));
-            }
-            return Err(failure);
+            .unwrap_or("x-api-key");
+        builder.header(name, secret)
+    };
+    let response = builder.send().await.map_err(|_| {
+        note_transport("send-exception", started, None, None);
+        model_error("transport", true)
+    })?;
+    let status = response.status().as_u16();
+    if !response.status().is_success() {
+        let mut error_body = response.bytes_stream();
+        let code = futures_util::StreamExt::next(&mut error_body)
+            .await
+            .and_then(|chunk| chunk.ok())
+            .filter(|b| b.len() <= 8192)
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| {
+                v.pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        let failure = response_error(status, code.as_deref());
+        // 只有真实 HTTP 5xx。被错误体先收成 context-overflow 的 5xx 不是 transport。
+        if failure.code == "transport" {
+            note_transport("http-response-5xx", started, None, Some(status));
         }
-        if !response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("text/event-stream"))
-        {
-            let mut body = response.bytes_stream();
-            let mut sample = Vec::with_capacity(NON_SSE_LIMIT + 1);
-            while sample.len() <= NON_SSE_LIMIT {
-                let Some(chunk) = futures_util::StreamExt::next(&mut body).await else {
-                    break;
-                };
-                // 读失败时按已读到的字节分类:这是诊断取样,不是数据通路。
-                let Ok(chunk) = chunk else { break };
-                let room = NON_SSE_LIMIT + 1 - sample.len();
-                sample.extend_from_slice(&chunk[..chunk.len().min(room)]);
-            }
-            let truncated = sample.len() > NON_SSE_LIMIT;
-            return Err(non_sse_error(
-                status,
-                &sample,
-                truncated,
-                started,
-                sample.len() as u64,
-            ));
+        return Err(failure);
+    }
+    if !response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"))
+    {
+        let mut body = response.bytes_stream();
+        let mut sample = Vec::with_capacity(NON_SSE_LIMIT + 1);
+        while sample.len() <= NON_SSE_LIMIT {
+            let Some(chunk) = futures_util::StreamExt::next(&mut body).await else {
+                break;
+            };
+            // 读失败时按已读到的字节分类:这是诊断取样,不是数据通路。
+            let Ok(chunk) = chunk else { break };
+            let room = NON_SSE_LIMIT + 1 - sample.len();
+            sample.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
-        let mut bytes = response.bytes_stream();
-        let (semantic_limit, stream_limit) = stream_limits(provider, payload);
-        let stream = try_stream! {
-            let mut buffer = Vec::<u8>::new();
-            let mut total = 0u64;
-            let mut semantic = 0u64;
-            let mut text = String::new();
-            let mut blocks = Vec::<Value>::new();
-            let mut finish: Option<&'static str> = None;
-            let mut done = false;
-            let mut saw_legacy = false;
-            let mut tools = BTreeMap::new();
-            let mut final_usage: Option<(Value, Value)> = None;
-            while let Some(chunk) = futures_util::StreamExt::next(&mut bytes).await {
-                let chunk = match chunk {
-                    Ok(chunk) => chunk,
-                    Err(_) => {
-                        note_transport("stream-read-exception", started, Some(total), None);
-                        Err(model_error("transport", true))?
-                    }
-                };
-                let mut offset = 0;
-                while offset < chunk.len() {
-                let end = (offset + STREAM_CHUNK).min(chunk.len());
-                total = total.saturating_add((end - offset) as u64);
-                if total > stream_limit { Err(model_error("model-stream-too-large", false))?; }
-                buffer.extend_from_slice(&chunk[offset..end]);
-                offset = end;
-                loop {
-                    let end = (0..buffer.len()).find_map(|i| {
-                        if buffer[i..].starts_with(b"\r\n\r\n") { Some((i, 4)) }
-                        else if buffer[i..].starts_with(b"\n\r\n") { Some((i, 3)) }
-                        else if buffer[i..].starts_with(b"\n\n") { Some((i, 2)) }
-                        else { None }
-                    });
-                    let Some((index, width)) = end else {
-                        if buffer.len() as u64 > FRAME_LIMIT {
-                            Err(model_error("model-stream-too-large", false))?;
-                        }
-                        break;
-                    };
-                    let frame = buffer.drain(..index).collect::<Vec<_>>();
-                    buffer.drain(..width);
-                    if frame.len() as u64 > FRAME_LIMIT {
-                        Err(model_error("model-stream-too-large", false))?;
-                    }
-                    let lines = match parse_frame(&frame) {
-                        Ok(lines) => lines,
-                        Err(error) => {
-                            if error.code == "transport" {
-                                note_transport("stream-read-exception", started, Some(total), None);
-                            }
-                            Err(error)?
-                        }
-                    };
-                    if lines.is_empty() { continue; }
-                    let encoded = lines.join("\n");
-                    if done { Err(model_error("invalid-stream", false))?; }
-                    if encoded == "[DONE]" { done = true; continue; }
-                    let raw: Value = serde_json::from_str(&encoded).map_err(|_| model_error("invalid-stream", false))?;
-                    if let Some(error) = raw.get("error").filter(|value| truthy(value)) {
-                        Err(stream_error(error, started, total))?;
-                    }
-                    let choices = raw.get("choices").and_then(Value::as_array).ok_or_else(|| model_error("invalid-stream", false))?;
-                    if let Some(usage) = raw.get("usage").filter(|v| !v.is_null()) {
-                        let usage = normalized(usage)?;
-                        let fields = if choices.is_empty() { json!(usage.as_object().unwrap().keys().collect::<Vec<_>>()) } else { json!([]) };
-                        yield json!({"type":"usage","usage":usage,"finalFields":fields});
-                        final_usage = Some((usage, fields));
-                    }
-                    for choice in choices {
-                        if choice.get("index") != Some(&json!(0)) || finish.is_some() { Err(model_error("invalid-stream", false))?; }
-                        let delta = choice.get("delta").unwrap_or(&Value::Null);
-                        // 缺省与 JSON null 是空增量。其余非对象与 Python
-                        // `delta is not None and not isinstance(delta, dict)` 相同,
-                        // 不能让 `Value::get` 的 None 把畸形帧当成没有增量。
-                        if !delta.is_null() && !delta.is_object() {
-                            Err(model_error("invalid-stream", false))?;
-                        }
-                        if let Some(calls) = delta.get("tool_calls") {
-                            for fragment in append_tool_deltas(calls, &mut tools)? {
-                                semantic = add_semantic(semantic, &fragment, semantic_limit)?;
-                            }
-                        }
-                        if let Some(legacy) = delta.get("function_call") {
-                            if !legacy.is_object() { Err(model_error("invalid-stream", false))?; }
-                            saw_legacy = true;
-                        }
-                        if let Some(content) = delta.get("content").filter(|v| !v.is_null()) {
-                            let part = content.as_str().ok_or_else(|| model_error("invalid-stream", false))?;
-                            semantic = add_semantic(semantic, part, semantic_limit)?;
-                            text.push_str(part);
-                            if !part.is_empty() {
-                                let block_index = append_block(&mut blocks, "text", part);
-                                yield json!({"type":"delta","kind":"text","blockIndex":block_index,"text":part});
-                            }
-                        }
-                        if let Some(reasoning) = delta.get("reasoning_content").filter(|v| !v.is_null()) {
-                            let part = reasoning.as_str().ok_or_else(|| model_error("invalid-stream", false))?;
-                            semantic = add_semantic(semantic, part, semantic_limit)?;
-                            if !part.is_empty() {
-                                let block_index = append_block(&mut blocks, "reasoning", part);
-                                yield json!({"type":"delta","kind":"reasoning","blockIndex":block_index,"text":part});
-                            }
-                        }
-                        if let Some(reason) = choice.get("finish_reason").filter(|v| !v.is_null()) {
-                            finish = Some(match reason.as_str() {
-                                Some("length") => "length", Some("stop") => "stop", Some("tool_calls" | "function_call") => "tools",
-                                _ => Err(model_error("unsupported-finish-reason", false))?,
-                            });
-                        }
-                    }
-                }
-                }
-            }
-            if buffer.len() as u64 > FRAME_LIMIT {
-                Err(model_error("model-stream-too-large", false))?;
-            }
-            let trailing = match std::str::from_utf8(&buffer) {
-                Ok(trailing) => trailing,
+        let truncated = sample.len() > NON_SSE_LIMIT;
+        return Err(non_sse_error(
+            status,
+            &sample,
+            truncated,
+            started,
+            sample.len() as u64,
+        ));
+    }
+    let mut bytes = response.bytes_stream();
+    let (semantic_limit, stream_limit) = stream_limits(entry, payload);
+    let stream = try_stream! {
+        let mut buffer = Vec::<u8>::new();
+        let mut total = 0u64;
+        let mut semantic = 0u64;
+        let mut text = String::new();
+        let mut blocks = Vec::<Value>::new();
+        let mut finish: Option<&'static str> = None;
+        let mut done = false;
+        let mut saw_legacy = false;
+        let mut tools = BTreeMap::new();
+        let mut final_usage: Option<(Value, Value)> = None;
+        while let Some(chunk) = futures_util::StreamExt::next(&mut bytes).await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
                 Err(_) => {
                     note_transport("stream-read-exception", started, Some(total), None);
                     Err(model_error("transport", true))?
                 }
             };
-            if !done || finish.is_none() || !trailing.trim().is_empty() { Err(model_error("incomplete-stream", true))?; }
-            if saw_legacy && finish != Some("length") { Err(model_error("invalid-stream", false))?; }
-            let mut complete_calls = Vec::new();
-            if finish != Some("length") {
-                let mut ids = std::collections::BTreeSet::new();
-                for (_, (id, name, arguments)) in tools {
-                    if id.is_empty() || name.is_empty() || !ids.insert(id.clone()) { Err(model_error("invalid-stream", false))?; }
-                    complete_calls.push(json!({"id":id,"name":name,"arguments":arguments}));
+            let mut offset = 0;
+            while offset < chunk.len() {
+            let end = (offset + STREAM_CHUNK).min(chunk.len());
+            total = total.saturating_add((end - offset) as u64);
+            if total > stream_limit { Err(model_error("model-stream-too-large", false))?; }
+            buffer.extend_from_slice(&chunk[offset..end]);
+            offset = end;
+            loop {
+                let end = (0..buffer.len()).find_map(|i| {
+                    if buffer[i..].starts_with(b"\r\n\r\n") { Some((i, 4)) }
+                    else if buffer[i..].starts_with(b"\n\r\n") { Some((i, 3)) }
+                    else if buffer[i..].starts_with(b"\n\n") { Some((i, 2)) }
+                    else { None }
+                });
+                let Some((index, width)) = end else {
+                    if buffer.len() as u64 > FRAME_LIMIT {
+                        Err(model_error("model-stream-too-large", false))?;
+                    }
+                    break;
+                };
+                let frame = buffer.drain(..index).collect::<Vec<_>>();
+                buffer.drain(..width);
+                if frame.len() as u64 > FRAME_LIMIT {
+                    Err(model_error("model-stream-too-large", false))?;
+                }
+                let lines = match parse_frame(&frame) {
+                    Ok(lines) => lines,
+                    Err(error) => {
+                        if error.code == "transport" {
+                            note_transport("stream-read-exception", started, Some(total), None);
+                        }
+                        Err(error)?
+                    }
+                };
+                if lines.is_empty() { continue; }
+                let encoded = lines.join("\n");
+                if done { Err(model_error("invalid-stream", false))?; }
+                if encoded == "[DONE]" { done = true; continue; }
+                let raw: Value = serde_json::from_str(&encoded).map_err(|_| model_error("invalid-stream", false))?;
+                if let Some(error) = raw.get("error").filter(|value| truthy(value)) {
+                    Err(stream_error(error, started, total))?;
+                }
+                let choices = raw.get("choices").and_then(Value::as_array).ok_or_else(|| model_error("invalid-stream", false))?;
+                if let Some(usage) = raw.get("usage").filter(|v| !v.is_null()) {
+                    let usage = normalized(usage)?;
+                    let fields = if choices.is_empty() { json!(usage.as_object().unwrap().keys().collect::<Vec<_>>()) } else { json!([]) };
+                    yield json!({"type":"usage","usage":usage,"finalFields":fields});
+                    final_usage = Some((usage, fields));
+                }
+                for choice in choices {
+                    if choice.get("index") != Some(&json!(0)) || finish.is_some() { Err(model_error("invalid-stream", false))?; }
+                    let delta = choice.get("delta").unwrap_or(&Value::Null);
+                    // 缺省与 JSON null 是空增量。其余非对象与 Python
+                    // `delta is not None and not isinstance(delta, dict)` 相同,
+                    // 不能让 `Value::get` 的 None 把畸形帧当成没有增量。
+                    if !delta.is_null() && !delta.is_object() {
+                        Err(model_error("invalid-stream", false))?;
+                    }
+                    if let Some(calls) = delta.get("tool_calls") {
+                        for fragment in append_tool_deltas(calls, &mut tools)? {
+                            semantic = add_semantic(semantic, &fragment, semantic_limit)?;
+                        }
+                    }
+                    if let Some(legacy) = delta.get("function_call") {
+                        if !legacy.is_object() { Err(model_error("invalid-stream", false))?; }
+                        saw_legacy = true;
+                    }
+                    if let Some(content) = delta.get("content").filter(|v| !v.is_null()) {
+                        let part = content.as_str().ok_or_else(|| model_error("invalid-stream", false))?;
+                        semantic = add_semantic(semantic, part, semantic_limit)?;
+                        text.push_str(part);
+                        if !part.is_empty() {
+                            let block_index = append_block(&mut blocks, "text", part);
+                            yield json!({"type":"delta","kind":"text","blockIndex":block_index,"text":part});
+                        }
+                    }
+                    if let Some(reasoning) = delta.get("reasoning_content").filter(|v| !v.is_null()) {
+                        let part = reasoning.as_str().ok_or_else(|| model_error("invalid-stream", false))?;
+                        semantic = add_semantic(semantic, part, semantic_limit)?;
+                        if !part.is_empty() {
+                            let block_index = append_block(&mut blocks, "reasoning", part);
+                            yield json!({"type":"delta","kind":"reasoning","blockIndex":block_index,"text":part});
+                        }
+                    }
+                    if let Some(reason) = choice.get("finish_reason").filter(|v| !v.is_null()) {
+                        finish = Some(match reason.as_str() {
+                            Some("length") => "length", Some("stop") => "stop", Some("tool_calls" | "function_call") => "tools",
+                            _ => Err(model_error("unsupported-finish-reason", false))?,
+                        });
+                    }
                 }
             }
-            // 兼容服务会用 stop 结束完整工具轮次;收成 tools 后与 tool_calls 同一路径。
-            if finish == Some("stop") && !complete_calls.is_empty() {
-                finish = Some("tools");
             }
-            let stop = finish.unwrap();
-            let mut result = json!({"type":"result","text":text,"stop":stop,"blocks":blocks});
-            if !complete_calls.is_empty() { result["toolCalls"] = json!(complete_calls); }
-            if let Some((usage, fields)) = final_usage {
-                result["finalFields"] = fields;
-                result["usage"] = usage;
+        }
+        if buffer.len() as u64 > FRAME_LIMIT {
+            Err(model_error("model-stream-too-large", false))?;
+        }
+        let trailing = match std::str::from_utf8(&buffer) {
+            Ok(trailing) => trailing,
+            Err(_) => {
+                note_transport("stream-read-exception", started, Some(total), None);
+                Err(model_error("transport", true))?
             }
-            yield result;
         };
-        Ok(Box::pin(stream))
+        if !done || finish.is_none() || !trailing.trim().is_empty() { Err(model_error("incomplete-stream", true))?; }
+        if saw_legacy && finish != Some("length") { Err(model_error("invalid-stream", false))?; }
+        let mut complete_calls = Vec::new();
+        if finish != Some("length") {
+            let mut ids = std::collections::BTreeSet::new();
+            for (_, (id, name, arguments)) in tools {
+                if id.is_empty() || name.is_empty() || !ids.insert(id.clone()) { Err(model_error("invalid-stream", false))?; }
+                complete_calls.push(json!({"id":id,"name":name,"arguments":arguments}));
+            }
+        }
+        // 兼容服务会用 stop 结束完整工具轮次;收成 tools 后与 tool_calls 同一路径。
+        if finish == Some("stop") && !complete_calls.is_empty() {
+            finish = Some("tools");
+        }
+        let stop = finish.unwrap();
+        let mut result = json!({"type":"result","text":text,"stop":stop,"blocks":blocks});
+        if !complete_calls.is_empty() { result["toolCalls"] = json!(complete_calls); }
+        if let Some((usage, fields)) = final_usage {
+            result["finalFields"] = fields;
+            result["usage"] = usage;
+        }
+        yield result;
+    };
+    Ok(Box::pin(stream))
+}
+
+#[cfg(test)]
+fn direct_entry(request: &Value) -> Result<Option<Value>> {
+    let provider = request
+        .get("provider")
+        .ok_or_else(|| Error::new("invalid-request", 400))?;
+    let payload = request
+        .get("payload")
+        .ok_or_else(|| Error::new("invalid-request", 400))?;
+    Ok(unique_wire_model(provider, payload)?.cloned())
+}
+
+#[cfg(test)]
+#[async_trait]
+impl Protocol for ChatCompletions {
+    async fn stream(&self, request: Value) -> Result<ModelStream> {
+        // 旧直调只接受唯一 wire 名。SDK 派发不走这里,也不按 wire 名取第一条。
+        let matched = direct_entry(&request)?;
+        open_stream(request, matched.as_ref()).await
     }
 }
 
@@ -1432,10 +1536,7 @@ mod protocol_limits {
     }
 
     fn choice_frame(choice: Value) -> String {
-        format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            json!({"choices": [choice]})
-        )
+        format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [choice]}))
     }
 
     async fn read_all(choice: Value) -> Vec<Result<Value, crate::errors::Error>> {
@@ -1477,14 +1578,16 @@ mod protocol_limits {
     #[tokio::test]
     async fn number_bool_and_array_deltas_are_invalid_stream() {
         for delta in [json!(42), json!(true), json!([])] {
-            let events = read_all(json!({"index": 0, "delta": delta, "finish_reason": "stop"})).await;
+            let events =
+                read_all(json!({"index": 0, "delta": delta, "finish_reason": "stop"})).await;
             assert_invalid_stream(&events);
         }
     }
 
     #[tokio::test]
     async fn null_and_missing_deltas_still_finish() {
-        let null_delta = read_all(json!({"index": 0, "delta": null, "finish_reason": "stop"})).await;
+        let null_delta =
+            read_all(json!({"index": 0, "delta": null, "finish_reason": "stop"})).await;
         let missing = read_all(json!({"index": 0, "finish_reason": "stop"})).await;
         let expected = json!({"type": "result", "text": "", "stop": "stop", "blocks": []});
         assert_eq!(null_delta.last().unwrap().as_ref().unwrap(), &expected);
@@ -1548,15 +1651,17 @@ mod protocol_limits {
         let id = uuid::Uuid::new_v4().to_string();
         let server = crate::AgentServer::create(crate::ServerOptions {
             data_dir: directory.path().into(),
-            channels: vec![crate::define_generation_channel(crate::GenerationChannel {
-                name: "gen".into(),
-                version: "1".into(),
-                model: "prov/text".into(),
-                instructions: "Answer".into(),
-                ..Default::default()
-            })
-            .unwrap()
-            .into()],
+            channels: vec![
+                crate::define_generation_channel(crate::GenerationChannel {
+                    name: "gen".into(),
+                    version: "1".into(),
+                    model: "prov/text".into(),
+                    instructions: "Answer".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .into(),
+            ],
             providers: vec![json!({
                 "id": "prov",
                 "type": "chat-completions",
@@ -1572,7 +1677,12 @@ mod protocol_limits {
         })
         .unwrap();
         let session = server
-            .create_session("gen", &id, json!({"namespace": "test", "id": "alice"}), None)
+            .create_session(
+                "gen",
+                &id,
+                json!({"namespace": "test", "id": "alice"}),
+                None,
+            )
             .await
             .unwrap();
         let outcome = tokio::time::timeout(

@@ -1,6 +1,6 @@
 # session-service Specification
 
-共同 Schema：`session-service@0.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+共同 Schema：`session-service@0.2.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
 
 ## Purpose
 为调用方提供具有稳定身份、可持久接纳和可重新查询的服务入口，使业务处理独立于原网络连接，并在取消、权限变化及进程重启时保持明确的结果和恢复边界。
@@ -24,6 +24,20 @@
 #### Scenario: 运行中确认撤权
 - **WHEN** 运行中的处理确认主体、channel 或必需材料的授权已撤销，且没有更早生效的停止决定或到期
 - **THEN** 服务保存授权失败并有限收尾；重新授权不能让该失败处理自动重做
+
+### Requirement: 输入接纳可绑定可信提交者
+
+宿主原生 SDK SHALL 允许在 interactive `followUp` 接纳时独立提供经认证的 `submitter`，形状为两个非空字符串 `{namespace,id}`。身份形状错误返回 `invalid-submitter`（400）。该边界只接受宿主提供的身份，公开 HTTP 请求正文、输入正文、模型与工具参数均不得注入该字段。会话 `principal`、归属与当前权限规则保持原义。提交者作为当前 submit 授权的附加事实和输入在同一批持久接纳时冻结，不进入公开视图或模型材料。
+
+原身份绑定 SHALL 随输入排队、纳入、同 ID 重读与显式恢复保留。携带提交者的重试经原 read 门后，若提交者与首次接纳的身份不同或原记录无身份，则返回 `submitter-conflict`（409），不更新或再执行原输入。未携带提交者时保持原重读语义。其他模式与 channel 的新输入请求携带提交者时返回 `unsupported-capability`。无该字段的既有记录继续可读和恢复。
+
+#### Scenario: 共享会话交替接纳
+- **WHEN** 宿主在同一 interactive session 依次接纳 A、B 的两项可信 followUp 输入
+- **THEN** 各自的提交者随各自输入持久化，B 的接纳不替换正在执行的 A 的归属
+
+#### Scenario: 不同提交者重试同 ID
+- **WHEN** B 经当前 read 有权重试已经绑定 A 的输入 ID，且本次声明 B
+- **THEN** 返回 `submitter-conflict`，原输入和执行保持原样
 
 ### Requirement: 持久接纳与原 ID 去重
 

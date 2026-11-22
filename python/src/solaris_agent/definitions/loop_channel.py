@@ -4,8 +4,10 @@ import copy
 
 from ..errors import ServiceError
 from .configuration import (capture_declaration, capture_instruction_presets,
-                            capture_knowledge, freeze_surface)
+                            capture_knowledge, freeze_surface,
+                            keep_discoverable)
 from .delegation import parse_delegation
+from .tool import read_recall
 from .generation_channel import _NAME, _positive
 from .workflow_channel import _execute
 
@@ -64,7 +66,8 @@ def _round_limits(limits) -> dict:
 
 def define_loop_channel(*, name, version, interval_ms, execute, initial, advance,
                         read_output=None, delegation=None, limits=None,
-                        progress=None, configuration=None) -> LoopChannel:
+                        progress=None, configuration=None,
+                        recall=None) -> LoopChannel:
     """Validate and freeze one fixed-interval loop channel declaration.
 
     `progress(checkpoint)` optionally declares a synchronous JSON business
@@ -82,12 +85,16 @@ def define_loop_channel(*, name, version, interval_ms, execute, initial, advance
     if progress is not None and not callable(progress):
         raise ServiceError("invalid-progress")
     frozen = None if delegation is None else parse_delegation(delegation)
+    frozen_recall = read_recall(recall)
     channel = LoopChannel(name, version, interval_ms, _execute(execute), initial,
                           advance, read_output, frozen, _round_limits(limits),
                           progress=progress)
+    if frozen_recall is not None:
+        channel.recall = frozen_recall
     channel.instruction_presets = capture_instruction_presets(configuration)
     channel.configuration_declaration = capture_declaration(configuration)
     channel.configuration = freeze_surface(channel, configuration)
     channel.knowledge_directory, channel.knowledge_ids = capture_knowledge(
         configuration)
+    keep_discoverable(channel, configuration)
     return channel

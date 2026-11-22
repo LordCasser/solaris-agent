@@ -15,6 +15,24 @@ _PASSTHROUGH = ("deadline", "authorization-unavailable", "corrupt-session",
 async def run_tool(carrier, record, call) -> None:
     """Authorize, validate, and execute one coordination system call."""
     spec = ALL[call["name"]]
+    session = carrier.session if hasattr(carrier, "session") else carrier
+    plan = None
+    if call["name"] == "conversation_message":
+        try:
+            prepared = arguments.prepare(call["arguments"], spec["parameters"])
+            if (set(prepared) - set(spec["parameters"]["properties"])
+                    or not 1 <= len(prepared["content"]) <= message._CONTENT_LIMIT
+                    or ("artifactRef" in prepared and (prepared["mode"] != "send"
+                        or not isinstance(prepared["artifactRef"], str)
+                        or not message._P1_REF.fullmatch(prepared["artifactRef"])))):
+                raise ServiceError("invalid-arguments")
+            if prepared["mode"] == "send":
+                plan = message.prepare_send(session, carrier, record, prepared)
+        except ServiceError as error:
+            if error.code in _PASSTHROUGH:
+                raise
+            receipts.fail(carrier, record, call, error)
+            return
     try:
         dispatch.authorize(carrier, "execute",
                            {"name": call["name"], "arguments": call["arguments"]},
@@ -24,10 +42,10 @@ async def run_tool(carrier, record, call) -> None:
             receipts.reject(carrier, record, call, "forbidden")
             return
         raise
-    session = carrier.session if hasattr(carrier, "session") else carrier
     staged = []
     try:
-        prepared = arguments.prepare(call["arguments"], spec["parameters"])
+        if call["name"] != "conversation_message":
+            prepared = arguments.prepare(call["arguments"], spec["parameters"])
         if set(prepared) - set(spec["parameters"].get("properties", {})):
             raise ServiceError("invalid-arguments")
         # Observe owns its wait admission: entering this generic route does
@@ -44,7 +62,7 @@ async def run_tool(carrier, record, call) -> None:
         if session._closing or session._input_settled(record["requestId"]):
             return
         with carrier._track_tool(call["callRef"]):
-            value = await _dispatch(session, carrier, record, call, prepared, staged)
+            value = await _dispatch(session, carrier, record, call, prepared, staged, plan)
     except ServiceError as error:
         if error.code in _PASSTHROUGH:
             raise
@@ -76,7 +94,7 @@ def _accepted_send(call, prepared) -> bool:
             and prepared.get("mode") == "send")
 
 
-async def _dispatch(session, carrier, record, call, prepared, staged):
+async def _dispatch(session, carrier, record, call, prepared, staged, plan):
     """Route one prepared coordination call to its handler."""
     name = call["name"]
     if name == "conversation_create":
@@ -85,4 +103,4 @@ async def _dispatch(session, carrier, record, call, prepared, staged):
         return await observe.run(session, carrier, record, call, prepared, staged)
     if name == "conversation_cancel":
         return await cancel_child.run(session, carrier, record, call, prepared)
-    return await message.run(session, carrier, record, call, prepared, staged)
+    return await message.run(session, carrier, record, call, prepared, staged, plan)

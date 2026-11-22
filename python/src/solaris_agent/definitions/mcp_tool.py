@@ -10,14 +10,25 @@ so the execution fact path (arguments, prepared authorization, evidence,
 pairing, recovery) is shared unchanged. The `mcp` package import lives in
 the runtime module; this module is importable without the optional
 dependency and works on the wire types by attribute only.
+
+Optional `submitter_attestations` freezes, by the remote MCP tool name, a
+host audience and two synchronous callbacks. `tools/list` cannot choose
+them. A protected execute signs before it returns the `tools/call`
+coroutine; the runtime attaches that token only as `_meta`. Unprotected
+tools keep the original wire and never call the signer.
 """
 
 import copy
+import inspect
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from ..core.tool import mcp as _mcp_runtime
 from ..errors import ServiceError
 from ..util.json_copy import clone
+
+_POLICY_FIELDS = ("audience", "sign", "project_result")
 
 #: 0.1.0 JSON schema subset accepted for a converted tool's `parameters`;
 #: any other keyword (e.g. `$schema`, `oneOf`, `additionalProperties`) at any
@@ -34,14 +45,18 @@ class McpToolSource:
     listed; refresh replaces that stored connection only after the new
     face validates. Assembly reads the stored connection and does not
     connect.
+
+    `submitter_attestations` is the frozen remote-name map, or None when
+    no tool on this source requires a submitter attestation.
     """
 
     command: list
     env: dict | None
     name_prefix: str
+    submitter_attestations: Mapping | None = None
 
     def __post_init__(self):
-        # 连接不是声明字段:冻结 dataclass 只保护 command/env/prefix。
+        # 连接不是声明字段:冻结 dataclass 保护 command/env/prefix/策略。
         object.__setattr__(self, "_connection", None)
 
     @property
@@ -86,7 +101,47 @@ class McpToolSource:
         object.__setattr__(self, "_connection", connection)
 
 
-def define_mcp_tools(*, command, env=None, name_prefix="mcp_") -> McpToolSource:
+def _sync_callback(value) -> bool:
+    """A host callback that runs to completion before returning."""
+    return callable(value) and not inspect.iscoroutinefunction(value)
+
+
+def _freeze_attestations(value):
+    """Freeze policies keyed by the remote MCP tool name.
+
+    None and an empty map protect nothing. Each policy keeps the host
+    callables and the audience string captured here; the map cannot be
+    updated from `tools/list` or by mutating the caller's dict afterwards.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ServiceError("invalid-tool")
+    frozen = {}
+    for name, policy in value.items():
+        if not isinstance(name, str) or name == "":
+            raise ServiceError("invalid-tool")
+        if not isinstance(policy, dict) or set(policy) != set(_POLICY_FIELDS):
+            raise ServiceError("invalid-tool")
+        audience = policy["audience"]
+        sign = policy["sign"]
+        project_result = policy["project_result"]
+        if not isinstance(audience, str) or audience == "":
+            raise ServiceError("invalid-tool")
+        if not _sync_callback(sign) or not _sync_callback(project_result):
+            raise ServiceError("invalid-tool")
+        frozen[name] = MappingProxyType({
+            "audience": audience,
+            "sign": sign,
+            "project_result": project_result,
+        })
+    if not frozen:
+        return None
+    return MappingProxyType(frozen)
+
+
+def define_mcp_tools(*, command, env=None, name_prefix="mcp_",
+                     submitter_attestations=None) -> McpToolSource:
     """Validate and freeze one MCP tool source declaration.
 
     The declaration is lazy: nothing starts or connects here. The optional
@@ -94,6 +149,10 @@ def define_mcp_tools(*, command, env=None, name_prefix="mcp_") -> McpToolSource:
     missing the extras group gets one explicit error instead of an
     assembly-time surprise. Declaration shape errors follow the local
     `define_tool` refusal (`invalid-tool`).
+
+    `submitter_attestations` maps a remote MCP tool name to
+    `{audience, sign, project_result}`. Both callbacks are synchronous.
+    The SDK does not choose a signature algorithm or hold a key.
     """
     _mcp_runtime.require_mcp()
     if (not isinstance(command, (list, tuple)) or not command
@@ -106,9 +165,11 @@ def define_mcp_tools(*, command, env=None, name_prefix="mcp_") -> McpToolSource:
         raise ServiceError("invalid-tool")
     if not isinstance(name_prefix, str):
         raise ServiceError("invalid-tool")
-    return McpToolSource(command=copy.deepcopy(list(command)),
-                         env=copy.deepcopy(dict(env)) if env else None,
-                         name_prefix=name_prefix)
+    return McpToolSource(
+        command=copy.deepcopy(list(command)),
+        env=copy.deepcopy(dict(env)) if env else None,
+        name_prefix=name_prefix,
+        submitter_attestations=_freeze_attestations(submitter_attestations))
 
 
 def _check_subset(schema, problems, path) -> None:
@@ -160,26 +221,156 @@ def _parameters(tool, name) -> dict:
     return clone(schema)
 
 
-def _execute(connection, mcp_name):
-    """The tool's execute callback: one `call_tool` on the source session.
+def _submitter_snapshot(value):
+    """The trusted `{namespace, id}` pair, or None when it is not one.
 
-    Text content items join as the returned value; an MCP-level error result
-    or any non-text content item fails the call through the existing tool
-    failure codes, never fabricating a success.
+    The same plain object dispatch copies onto the tool context: exactly
+    two non-empty strings. A subclass, an extra field, or a missing field
+    is not a trusted submitter, and the caller refuses before signing.
     """
+    if type(value) is not dict or set(value) != {"namespace", "id"}:
+        return None
+    namespace = value["namespace"]
+    identifier = value["id"]
+    if (type(namespace) is not str or type(identifier) is not str
+            or not namespace or not identifier):
+        return None
+    return {"namespace": namespace, "id": identifier}
+
+
+def _text_id(context, key):
+    """One non-empty claim string, or None."""
+    value = context.get(key)
+    if isinstance(value, str) and value != "":
+        return value
+    return None
+
+
+def _close_unused(value) -> None:
+    """Close a coroutine or generator that must not be awaited or resumed."""
+    close = getattr(value, "close", None)
+    if not callable(close):
+        return
+    try:
+        close()
+    except Exception:
+        return
+
+
+def _issued_token(sign, claims):
+    """Ask the host to sign an independent claims snapshot.
+
+    The object passed to `sign` is not the snapshot that will be sent.
+    A refusal, a raised exception, or a value that is not a non-empty
+    string becomes `submitter-attestation-failed` with no public details.
+    """
+    try:
+        offered = clone(claims)
+    except Exception:
+        raise ServiceError("submitter-attestation-failed") from None
+    try:
+        token = sign(offered)
+    except Exception:
+        raise ServiceError("submitter-attestation-failed") from None
+    if inspect.iscoroutine(token) or inspect.isgenerator(token):
+        _close_unused(token)
+        raise ServiceError("submitter-attestation-failed")
+    if not isinstance(token, str) or token == "":
+        raise ServiceError("submitter-attestation-failed")
+    return token
+
+
+def _success_text(result) -> str:
+    """Join text content, or refuse an MCP error or a non-text item."""
+    if getattr(result, "is_error", False):
+        raise ServiceError("tool-failed")
+    texts = []
+    for item in getattr(result, "content", ()) or ():
+        if getattr(item, "type", None) != "text" \
+                or not isinstance(getattr(item, "text", None), str):
+            raise ServiceError("invalid-tool-result")
+        texts.append(item.text)
+    return "\n".join(texts)
+
+
+def _project(project_result, text) -> str:
+    """Apply the host whitelist. Failure carries neither the text nor the cause."""
+    try:
+        projected = project_result(text)
+    except Exception:
+        raise ServiceError("invalid-tool-result") from None
+    if inspect.iscoroutine(projected) or inspect.isgenerator(projected):
+        _close_unused(projected)
+        raise ServiceError("invalid-tool-result")
+    if not isinstance(projected, str):
+        raise ServiceError("invalid-tool-result")
+    return projected
+
+
+def _plain_execute(connection, mcp_name):
+    """One unprotected `tools/call`: no signer and no attestation meta."""
+
     async def execute(context):
-        result = await connection.session.call_tool(mcp_name,
-                                                    context["arguments"])
-        if getattr(result, "is_error", False):
-            raise ServiceError("tool-failed")
-        texts = []
-        for item in getattr(result, "content", ()) or ():
-            if getattr(item, "type", None) != "text" \
-                    or not isinstance(getattr(item, "text", None), str):
-                raise ServiceError("invalid-tool-result")
-            texts.append(item.text)
-        return "\n".join(texts)
+        result = await connection.call_tool(mcp_name, context["arguments"])
+        return _success_text(result)
     return execute
+
+
+def _attested_execute(connection, mcp_name, policy):
+    """Sign, then return the coroutine that performs `tools/call`.
+
+    The synchronous signer runs before this function returns. The batch
+    sees `signs_before_send` and reads stop, close and deadline again
+    before it awaits the coroutine, so a decision that lands inside the
+    signer still sends nothing. The signer receives its own claims copy;
+    the arguments closed over for the wire are a separate copy.
+    """
+    audience = policy["audience"]
+    sign = policy["sign"]
+    project_result = policy["project_result"]
+
+    def execute(context):
+        if not isinstance(context, dict):
+            raise ServiceError("submitter-required")
+        submitter = _submitter_snapshot(context.get("submitter"))
+        if submitter is None:
+            raise ServiceError("submitter-required")
+        session_id = _text_id(context, "sessionId")
+        request_id = _text_id(context, "requestId")
+        call_ref = _text_id(context, "callRef")
+        if session_id is None or request_id is None or call_ref is None:
+            raise ServiceError("submitter-attestation-failed")
+        try:
+            arguments = clone(context["arguments"])
+        except Exception:
+            raise ServiceError("submitter-attestation-failed") from None
+        claims = {
+            "audience": audience,
+            "tool": mcp_name,
+            "sessionId": session_id,
+            "requestId": request_id,
+            "callRef": call_ref,
+            "submitter": submitter,
+            "arguments": arguments,
+        }
+        token = _issued_token(sign, claims)
+        sending = clone(arguments)
+
+        async def call():
+            result = await connection.call_tool(
+                mcp_name, sending, attestation=token)
+            return _project(project_result, _success_text(result))
+        return call()
+
+    execute.signs_before_send = True
+    return execute
+
+
+def _execute(connection, mcp_name, policy=None):
+    """The tool execute callback for one listed remote name."""
+    if policy is None:
+        return _plain_execute(connection, mcp_name)
+    return _attested_execute(connection, mcp_name, policy)
 
 
 def convert_face(connection, source) -> list:
@@ -191,7 +382,9 @@ def convert_face(connection, source) -> list:
     of the same declaration — and `replay` is `unsafe`: MCP tools run on an
     external server, so a repeat is never presumed safe. `parse` stays unset:
     the prepared snapshot is the validated JSON object itself. Every execute
-    callback rides the connection's live session.
+    callback rides the connection's live session. A submitter policy is
+    taken from the frozen remote-name map; a name with no entry stays on
+    the original wire.
     """
     from .tool import define_tool
     face = []
@@ -208,10 +401,12 @@ def convert_face(connection, source) -> list:
         if not isinstance(description, str) or not description:
             raise ServiceError("invalid-channel", details={
                 "tool": name, "reason": "mcp-tool-without-description"})
+        policies = source.submitter_attestations
+        policy = None if policies is None else policies.get(mcp_name)
         face.append(define_tool(
             name=name, description=description,
             parameters=_parameters(tool, name),
-            execute=_execute(connection, mcp_name),
+            execute=_execute(connection, mcp_name, policy),
             sources=[f"mcp:{connection.server_id}:{mcp_name}"],
             replay="unsafe"))
     return face

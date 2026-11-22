@@ -916,12 +916,15 @@ async fn end_mixed_batches_and_complete_batch_quota_reject_before_any_external_c
                 channel.max_tool_calls = Some(2);
             }
         }
-        let result = if quota {
-            echo_calls(3)
+        let steps = if quota {
+            vec![echo_calls(3)]
         } else {
-            tools(vec![("echo", json!({"n": 0})), ("end", json!({}))])
+            vec![
+                tools(vec![("echo", json!({"n": 0})), ("end", json!({}))]),
+                text("done"),
+            ]
         };
-        let protocol = Script::new(vec![result]);
+        let protocol = Script::new(steps);
         let server = server(
             directory.path(),
             channel,
@@ -931,8 +934,8 @@ async fn end_mixed_batches_and_complete_batch_quota_reject_before_any_external_c
         );
         let session = session(&server, &Uuid::new_v4().to_string()).await;
         let view = finished(&session.submit("r1", "question").unwrap()).await;
-        assert!(executed.lock().unwrap().is_empty());
         if quota {
+            assert!(executed.lock().unwrap().is_empty());
             assert_eq!(view["code"], "tool-limit");
             assert!(calls(directory.path(), &session).is_empty());
             assert!(
@@ -942,13 +945,20 @@ async fn end_mixed_batches_and_complete_batch_quota_reject_before_any_external_c
             );
             assert_eq!(protocol.main_calls(), 1);
         } else {
+            assert_eq!(executed.lock().unwrap().len(), 1);
             assert_eq!(view["status"], "completed");
+            assert_eq!(view["output"], "done");
+            let saved = calls(directory.path(), &session);
             assert!(
-                calls(directory.path(), &session)
+                saved
                     .iter()
-                    .all(|call| call["status"] == "not-executed"
-                        && call["error"]["code"] == "invalid-batch")
+                    .any(|call| call["name"] == "echo" && call["status"] == "succeeded")
             );
+            assert!(saved.iter().any(|call| {
+                call["name"] == "end"
+                    && call["status"] == "not-executed"
+                    && call["error"]["code"] == "tool-not-allowed"
+            }));
             assert_pairing(&session, 2);
         }
         server.close().await;
@@ -1501,7 +1511,9 @@ async fn the_original_deadline_blocks_preparation_launch_waiting_and_later_group
             starts,
             "{boundary}"
         );
-        assert!(current[2..].iter().all(|call| call["status"] == "not-executed" && call["error"]["code"] == "deadline"));
+        assert!(current[2..]
+            .iter()
+            .all(|call| call["status"] == "not-executed" && call["error"]["code"] == "deadline"));
         if boundary == "between" {
             assert!(
                 current[..2]
@@ -1548,6 +1560,7 @@ fn flow_channel(looped: bool) -> Channel {
     }];
     if looped {
         define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -1569,6 +1582,7 @@ fn flow_channel(looped: bool) -> Channel {
         .into()
     } else {
         define_workflow_channel(WorkflowChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,

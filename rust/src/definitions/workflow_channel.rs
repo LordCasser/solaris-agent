@@ -10,10 +10,12 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 
-use super::delegation::{define_delegation, Delegation};
+use super::channel::RecallDeclaration;
+use super::delegation::{Delegation, define_delegation};
 use super::generation_channel::valid_name;
 use super::interactive_channel::valid_tool_name;
-use super::provider::{split_model, valid_max_concurrent_tools, SAFE_INTEGER};
+use super::provider::{SAFE_INTEGER, split_model, valid_max_concurrent_tools};
+use super::tool::normalize_deferred_tools;
 use crate::core::execution::WorkflowContext;
 use crate::errors::{Error, Result};
 
@@ -51,6 +53,8 @@ pub struct WorkflowConfiguration {
     /// 显式空集合,没有用户工具;`Some(names)` 与可继承面求交。装配解析这份
     /// 声明;本对象只冻结声明本身。
     pub tools: Option<Vec<String>>,
+    /// 延迟展示的普通注册名;省略与 `[]` 均冻结为 `None`。
+    pub deferred_tools: Option<Vec<String>>,
     /// 调查结束候选的参数 schema;缺失的调查无法按合同完成。
     pub end: Option<Value>,
 }
@@ -100,6 +104,8 @@ pub struct WorkflowChannel {
     pub configuration_declaration: super::configuration::ConfigurationDeclaration,
     /// 声明期捕获的 skills 目录与 `ids` 是否省略。公开快照与 Debug 都不含目录。
     pub knowledge: super::configuration::KnowledgeCapture,
+    /// 可选已压缩历史召回策略;缺省与 `{ synthesis: false }` 均冻结为仅原文证据。
+    pub recall: Option<RecallDeclaration>,
 }
 
 impl WorkflowChannel {
@@ -155,10 +161,10 @@ pub fn define_workflow_channel(mut channel: WorkflowChannel) -> Result<WorkflowC
     // Python 先解析委派),这里取一份固定次序,只影响"同时有两处错误"时
     // 报出的 code。规则复用 interactive 用的那一份 `define_delegation`,
     // 不在此复制目标形状规则。
-    if let Some(declared) = channel.delegation.clone() {
-        define_delegation(declared)?;
+    if let Some(declared) = channel.delegation.take() {
+        channel.delegation = Some(define_delegation(declared)?);
     }
-    freeze_configurations(&channel.configurations)?;
+    freeze_configurations(&mut channel.configurations)?;
     let declaration = channel.configuration.take();
     super::configuration::adopt_knowledge(&mut channel.knowledge, declaration.as_ref());
     channel
@@ -176,13 +182,13 @@ pub fn define_workflow_channel(mut channel: WorkflowChannel) -> Result<WorkflowC
 ///
 /// loop channel 沿用同一批配置形状(见 [loop_channel](loop_channel.rs)),
 /// 因此这条规则只有这一处。
-pub(crate) fn freeze_configurations(configurations: &[WorkflowConfiguration]) -> Result<()> {
+pub(crate) fn freeze_configurations(configurations: &mut [WorkflowConfiguration]) -> Result<()> {
     if configurations.is_empty() {
         return Err(invalid());
     }
     let mut names = HashSet::new();
     for configuration in configurations {
-        if !valid_name(&configuration.name) || !names.insert(configuration.name.as_str()) {
+        if !valid_name(&configuration.name) || !names.insert(configuration.name.clone()) {
             return Err(invalid());
         }
         frozen(configuration)?;
@@ -200,7 +206,7 @@ pub(crate) fn valid_limit(limit: Option<u64>) -> bool {
 /// 委派目标配置(definitions/delegation.rs)复用同一套规则,因此对兄弟模块
 /// 可见。工具声明是三态:省略(`None`)与显式空集合(`Some([])`)都合法,
 /// 显式名单只校验形状,未注册名留给装配按注册面解析。
-pub(super) fn frozen(configuration: &WorkflowConfiguration) -> Result<()> {
+pub(super) fn frozen(configuration: &mut WorkflowConfiguration) -> Result<()> {
     split_model(&configuration.model)?;
     if configuration
         .max_output_tokens
@@ -214,6 +220,7 @@ pub(super) fn frozen(configuration: &WorkflowConfiguration) -> Result<()> {
             return Err(invalid());
         }
     }
+    configuration.deferred_tools = normalize_deferred_tools(configuration.deferred_tools.take())?;
     match &configuration.end {
         Some(end) if !end.is_object() || end["type"] != "object" => Err(invalid()),
         _ => Ok(()),
@@ -230,7 +237,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{define_workflow_channel, Initial, WorkflowChannel, WorkflowConfiguration};
+    use super::{Initial, WorkflowChannel, WorkflowConfiguration, define_workflow_channel};
 
     fn advance() -> super::Advance {
         Arc::new(|_state, _context| Box::pin(async { Ok(()) }))
@@ -251,6 +258,7 @@ mod tests {
 
     fn channel(configurations: Vec<WorkflowConfiguration>) -> WorkflowChannel {
         WorkflowChannel {
+            recall: None,
             configuration: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),

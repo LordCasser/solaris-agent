@@ -286,13 +286,13 @@ class ResponsePayloadSDKTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(body=text[:4]), mock.patch.dict(
                     tools.PROVIDER["models"][0], {"contextTokens": 2_000_000}):
                 event = tools.response(("work", '{"index":0}'), text=text)
-                finish = tools.response(("end", '{"answer":"small"}'), text="end")
+                finish = tools.text_result("done")
                 protocol = tools.ScriptProtocol([event, finish])
                 channel = self._channel("interactive", {"maxToolCalls": 2})
                 session = self.create(protocol, channel)
                 self.assertEqual(await (await session.submit(
                     request_id="r1", content="go")).wait(),
-                    {"status": "completed", "output": {"answer": "small"}})
+                    {"status": "completed", "output": "done"})
                 declaration, _ = self.assert_declaration(session, event)
                 self.assert_wire(protocol.requests[1]["payload"]["messages"], event)
                 self.assertEqual(protocol.calls, 2)

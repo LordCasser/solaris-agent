@@ -10,12 +10,19 @@ import type { Change } from '../../../storage/journal.js';
 import { compactBeforeDispatch, continuationState, followCompaction } from '../compaction.js';
 import type { ContextHistory, FrozenAnswer } from '../compaction.js';
 import { CONVERSATION_KEY } from '../../conversation/conversation.js';
-import { runToolBatch } from '../../tool/batch.js';
 import { countTurnCalls } from '../../tool/records.js';
-import type { BatchOutcome, ToolChain } from '../../tool/batch.js';
+import { adoptedAnswerTools, declaresSystemRecall, recallSchema } from '../../recall/recall.js';
+import { deferredDispatchFace, runToolBatch } from '../../tool/batch.js';
+import { applyDeferredAdmission, directorySources, pinAdmission, presentDeferred } from '../../tool/discovery.js';
+import { RECALL_TOOL } from '../../tool/registry.js';
+import type { BatchOutcome, ToolAttribution, ToolChain } from '../../tool/batch.js';
 import type { ToolDefinition } from '../../../definitions/tool.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
-import { applySelection, attachSources } from '../../model/selection.js';
+import { attachSubmitterInput, confirmedSubmitter } from './submitter.js';
+import { applySelection, attachSources, frozenBinding } from '../../model/selection.js';
+import { estimateProjectedTokens, requestInputAllowance, setOutboundTokenEstimate } from '../../model/skillText.js';
+import { discloseAnswerSkills } from '../../model/skillCatalog.js';
+import type { SkillCatalogView } from '../../model/skillCatalog.js';
 import type { SelectionSource } from '../../model/selection.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import { publicDiagnostics } from '../../model/attempt.js';
@@ -35,6 +42,10 @@ export type TurnContext = ObservationPort & {
   outbound?(request: FrozenRequest): FrozenRequest;
   /** Current read of every source one frozen request is about to send. */
   authorizeSources(request: FrozenRequest): void;
+  /** Current read of one bare source set. Skill disclosure uses this, not a tool name. */
+  readSources(sources: readonly string[]): boolean | null;
+  /** Discoverable catalog frozen with the session. Empty means this session has no discovery. */
+  readonly skillCatalog: SkillCatalogView;
   /** Capture and authorize original history and model projection once per round. */
   readContext(): ContextHistory;
   settled(): boolean;
@@ -42,6 +53,10 @@ export type TurnContext = ObservationPort & {
   recordSummaryAttempt(requestRef: string, attempt: AttemptRecord): boolean;
   readonly tools: readonly ModelTool[];
   readonly toolChain: ToolChain | null;
+  /** The published registry. A refresh replaces it; admission re-reads it. */
+  registry?(): ReadonlyMap<string, ToolDefinition>;
+  /** A face for a conversation this turn started without tools. Absent keeps the no-tool chain. */
+  toolChainFor?(definitions: ReadonlyMap<string, ToolDefinition>): ToolChain | null;
   /** The admitted input this turn drives; it owns every sampling of the turn. */
   readonly requestId: string;
   /** That same input's fixed selection and the host facts it resolves against. */
@@ -52,12 +67,20 @@ export type TurnContext = ObservationPort & {
   beforeRound?: () => void | Promise<void>;
   /** False defers one plain or end completion candidate to the original loop. */
   readyToFinish?: () => Promise<boolean>;
-  executeDecision(): boolean | null;
-  resolveSecret(): string;
+  executeDecision(model: string): boolean | null;
+  resolveSecret(provider: Provider): string;
   recordAttempt(requestRef: string, attempt: AttemptRecord): boolean;
+  restoreCandidates?(attempt: Record<string, unknown>): DispatchResult['toolCalls'];
+  qualifyContinuation?(request: FrozenRequest): void;
   stopUnknown(): void;
+  interrupted?(requestRef: string, number: number): boolean;
+  settleInterrupted?(requestRef: string): boolean | Promise<boolean>;
   /** False means the shared quota refused this logical request and the turn stopped. */
   persistRequest(ref: string, record: FrozenRequest): boolean | void;
+  /** Interactive session that owns this turn. Tool identity uses it only with a submitter. */
+  readonly sessionId?: string;
+  /** Re-read the history snapshot this request froze. Absent calls never carry a submitter. */
+  historyRecords?(source: NonNullable<FrozenRequest['historySource']>): ReadonlyMap<string, unknown>;
   /** False means the final synchronous commit claimed material and deferred success. */
   settle(outcome: TurnOutcome): boolean | void;
 };
@@ -107,32 +130,68 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
   // The turn copies its own input's selection: a later configure is the next
   // turn's, and this one keeps the model, budget, tools and prefix it fixed.
   const selected = applySelection(context.selection.host, {
-    record: context.selection.record, selector: 'main', source: context.channel, entry: context.model,
+    record: context.selection.record, selector: 'main', source: context.channel,
+    binding: { provider: context.provider, entry: context.model },
     messages: buildInteractiveMessages(
       history.messages,
       factTable(history.records, 'turn:', 'turnId'),
       factTable(history.records, 'call:', 'callRef'),
     ), prefix: guardPrefix,
-    specs: tools.length > 0 ? tools : undefined, ordinary: context.channel.tools,
+    specs: adoptedAnswerTools(tools.length > 0 ? tools : undefined, history.compaction !== null), ordinary: context.channel.tools,
   });
-  const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
+  const presented = presentDeferred(selected.specs, context.channel.deferredTools);
+  const frozen = buildRequest(selected.source, selected.binding, selected.messages, attribution, presented.specs);
+  if (presented.discoverable.length > 0) frozen.record.discoverableTools = presented.discoverable;
+  const baseMessages = frozen.record.messages.map(message => ({ ...message }));
+  const registry = context.registry?.() ?? context.toolChain?.registry ?? new Map();
+  applyDeferredAdmission(frozen.record, {
+    records: history.records, history: history.original, registry,
+    read: tool => {
+      const chain = context.toolChain;
+      if (chain === undefined || chain === null) return false;
+      return chain.authorize({ action: 'read', tool: { name: tool.name, arguments: { name: tool.name } }, sources: directorySources(tool) });
+    },
+    estimate: (tools, note) => estimateProjectedTokens({
+      ...frozen.record, tools, messages: note === undefined ? baseMessages : [...baseMessages, { role: 'system', content: note }],
+    }, candidate => context.outbound?.(candidate) ?? candidate),
+    budget: requestInputAllowance(frozen.record),
+  });
+  pinAdmission(frozen.ref, frozen.record.admittedTools, registry);
+  if (history.compaction !== null && context.channel.recall?.synthesis === true
+    && declaresSystemRecall(frozen.record.tools, recallSchema(RECALL_TOOL))) {
+    frozen.record.recallSynthesis = true;
+  }
   attachSources(frozen.record, context.selection.record, history.original);
+  discloseAnswerSkills(frozen.record, context.skillCatalog, {
+    selection: context.selection.record,
+    records: history.records,
+    messages: history.original,
+    turnId: context.turnId,
+    requestId: context.requestId,
+    read: id => context.readSources([`skill:${id}`]),
+    estimate: (messages, tools) => estimateProjectedTokens(
+      { ...frozen.record, messages: [...messages], tools: tools === undefined ? undefined : [...tools] },
+      candidate => context.outbound?.(candidate) ?? candidate,
+    ),
+    allowance: requestInputAllowance(frozen.record),
+  });
+  setOutboundTokenEstimate(frozen.record, estimateProjectedTokens(frozen.record, candidate => context.outbound?.(candidate) ?? candidate));
   frozen.record.historySource = structuredClone(history.historySource);
+  attachSubmitterInput(frozen.record, history.records, context.turnId, context.requestId);
   if (context.settled() || signal.aborted) return null;
   if (context.persistRequest(frozen.ref, frozen.record) === false) return null;
+  const { provider, entry } = frozenBinding(context.selection.host, frozen.record, context.provider);
   const port = {
-    model: selected.entry, provider: context.provider, protocol: context.protocol, signal, deadlineAt: context.deadlineAt,
+    model: entry, provider, protocol: context.protocol, signal, deadlineAt: context.deadlineAt,
     settled: () => context.settled(),
-    check: () => {
-      const decision = context.executeDecision();
-      if (decision !== true) throw new ServiceError(decision === false ? 'forbidden' : 'authorization-unavailable');
-    },
-    secret: () => context.resolveSecret(),
+    check: (model: string) => checkExecute(context, model),
+    secret: () => context.resolveSecret(provider),
     attemptObservation: (ref: string, number: number) => context.attemptObservation?.(ref, number),
     recordAttempt: (ref: string, attempt: AttemptRecord) => context.recordSummaryAttempt(ref, attempt),
     append: (changes: readonly Change[]) => context.appendContext(changes),
     ...(context.outbound === undefined ? {} : { outbound: (request: FrozenRequest) => context.outbound!(request) }),
     authorizeSources: (request: FrozenRequest) => context.authorizeSources(request),
+    ...(context.channel.recall?.synthesis === true ? { recallSynthesis: true } : {}),
   };
   const prepared = compactBeforeDispatch(port, history, { requestRef: frozen.ref, record: frozen.record });
   const round = (answer: FrozenAnswer | null): Round | null => {
@@ -163,7 +222,7 @@ function resumeRound(context: TurnContext, signal: AbortSignal, frozen: FrozenAn
   }
   const history = context.readContext();
   if (context.settled() || signal.aborted) return null;
-  const state = continuationState(history.records, frozen.requestRef);
+  const state = continuationState(history.records, frozen.requestRef, context.restoreCandidates);
   // The interrupted round had already judged this send: recovery keeps its
   // cause — and the diagnostic the attempt record kept — instead of calling
   // the model again.
@@ -199,6 +258,11 @@ async function accept(context: TurnContext, result: DispatchResult): Promise<boo
   }) !== false;
 }
 
+function checkExecute(context: TurnContext, model: string): void {
+  const decision = context.executeDecision(model);
+  if (decision !== true) throw new ServiceError(decision === false ? 'forbidden' : 'authorization-unavailable');
+}
+
 /** Send the frozen request once; null means the turn already settled.
 
     Each round authorizes its own `execute` before the call — the refusal is
@@ -207,20 +271,23 @@ async function accept(context: TurnContext, result: DispatchResult): Promise<boo
     frozen History's current read right after the last host callback, before
     the attempt exists (design-f12 D4). */
 async function send(context: TurnContext, signal: AbortSignal, round: Round): Promise<DispatchResult | null> {
+  const request = round.frozen.record;
+  const { provider, entry } = frozenBinding(context.selection.host, request, context.provider);
   return await dispatchAttempt({
     requestRef: round.frozen.requestRef,
+    interrupted: context.interrupted,
+    qualifyResult: context.qualifyContinuation,
     ...(round.attemptNumber === undefined ? {} : { attemptNumber: round.attemptNumber }),
     attemptObservation: (ref, number) => context.attemptObservation?.(ref, number),
-    request: round.frozen.record,
+    request,
     protocol: context.protocol,
-    provider: context.provider,
+    provider,
+    contextTokens: entry.contextTokens,
     deadlineAt: context.deadlineAt,
     signal,
-    check: () => {
-      const decision = context.executeDecision();
-      if (decision !== true) throw new ServiceError(decision === false ? 'forbidden' : 'authorization-unavailable');
-    },
-    secret: () => context.resolveSecret(),
+    check: () => checkExecute(context, request.model),
+    reauthorize: () => context.qualifyContinuation?.(round.frozen.record),
+    secret: () => context.resolveSecret(provider),
     recheck: round.recheck,
     authorizeSources: (request: FrozenRequest) => context.authorizeSources(request),
     recoverOverflow: () => round.recoverOverflow(),
@@ -236,6 +303,7 @@ async function send(context: TurnContext, signal: AbortSignal, round: Round): Pr
     // An error outside the error contract escapes to the session's drive shell.
     settlesUnknown: false,
     fail: (code, details) => {
+      if (context.interrupted?.(round.frozen.requestRef, round.attemptNumber ?? 1)) return;
       if (code === 'authorization-unavailable') context.settle({ status: 'blocked', code });
       else {
         // The turn terminal keeps only what the narrow gate allows, exactly
@@ -248,13 +316,30 @@ async function send(context: TurnContext, signal: AbortSignal, round: Round): Pr
   });
 }
 
+/** The submitter the frozen answer may still claim, read from its own history snapshot.
+
+    Absent history, session, or a request that is not this main answer skips
+    the snapshot. A later queued input is not in that snapshot, so it cannot
+    rebind the call. */
+function toolAttribution(context: TurnContext, request: FrozenRequest): ToolAttribution | undefined {
+  const inputId = request.submitterInputId;
+  const source = request.historySource;
+  if (inputId === undefined || source === undefined || context.historyRecords === undefined || context.sessionId === undefined) return undefined;
+  if (request.origin !== 'interactive-turn' || request.purpose !== 'answer' || request.owner.conversationKey !== CONVERSATION_KEY) return undefined;
+  if (request.owner.turnId !== context.turnId || request.owner.submissionId !== context.requestId) return undefined;
+  const submitter = confirmedSubmitter(context.historyRecords(source), context.turnId, context.requestId, inputId);
+  if (submitter === undefined) return undefined;
+  return { submitter, sessionId: context.sessionId };
+}
+
 /** Run one received tool-call batch through the tool chain.
 
     `face` is the registration map captured at the start of the turn. A
     refresh that replaces the session's definitions must not re-parameterize
-    a batch this turn already started. */
-async function runTools(context: TurnContext, signal: AbortSignal, result: DispatchResult, face: ReadonlyMap<string, ToolDefinition> | undefined): Promise<BatchOutcome | null> {
-  const chain = context.toolChain;
+    a batch this turn already started. The submitter, when the frozen answer
+    still has one, is bound from that answer rather than from the live journal. */
+async function runTools(context: TurnContext, signal: AbortSignal, result: DispatchResult, face: ReadonlyMap<string, ToolDefinition> | undefined, answer: FrozenAnswer): Promise<BatchOutcome | null> {
+  const chain = context.toolChain ?? (face === undefined ? null : context.toolChainFor?.(face) ?? null);
   const calls = result.toolCalls ?? [];
   if (chain === null) {
     // The send produced a protocol-valid result, so that attempt succeeded and
@@ -262,8 +347,10 @@ async function runTools(context: TurnContext, signal: AbortSignal, result: Dispa
     context.settle({ status: 'failed', code: 'unexpected-tool-call' });
     return null;
   }
-  return await runToolBatch(chain, signal, calls, countTurnCalls(chain.records, chain.turnId), result, face);
+  return await runToolBatch(chain, signal, calls, countTurnCalls(chain.records, chain.turnId), result, face, toolAttribution(context, answer.record), answer);
 }
+
+
 
 /** Drive one started turn of the main conversation to its persisted outcome.
 
@@ -272,34 +359,47 @@ async function runTools(context: TurnContext, signal: AbortSignal, result: Dispa
     record; there is no separate turn-level authorization ahead of the first
     round's History read (design-f12 D4 mirrors the shared round order).
 
-    Tool schemas and the dispatch face are captured once before the first
-    round. A later MCP refresh updates the session for the next turn and
-    cannot re-parameterize this turn.
+    Direct tool schemas stay on the face captured before the first round. Each
+    ordinary answer admits deferred schemas on its own frozen table. A later
+    refresh cannot retarget a call this answer already froze.
 
     `resume` is the replacement a compaction adopted before the interruption:
     it is this same turn's next round, so it is dispatched as frozen and only
     the rounds after its result build requests. The turn identity, its deadline
     and its bound input are unchanged — the terminal this drive publishes is the
     outcome `wait()` was waiting for. */
-export async function runTurn(context: TurnContext, signal: AbortSignal, resume?: FrozenAnswer): Promise<void> {
+export async function runTurn(context: TurnContext, signal: AbortSignal, resume?: FrozenAnswer, claimed = false): Promise<void> {
   const tools = context.tools;
   const face = context.toolChain?.definitions;
   let frozen = resume;
   while (true) {
-    const boundary = context.beforeRound?.();
-    if (boundary instanceof Promise) await boundary;
+    if (!claimed) {
+      const boundary = context.beforeRound?.();
+      if (boundary instanceof Promise) await boundary;
+    }
+    claimed = false;
     const position = frozen;
     frozen = undefined;
     const prepared = position === undefined ? freeze(context, signal, tools) : resumeRound(context, signal, position);
     const round = prepared instanceof Promise ? await prepared : prepared;
     if (round === null) return;
+    if (round.saved !== undefined) context.qualifyContinuation?.(round.frozen.record);
     const result = round.saved ?? await send(context, signal, round);
-    if (result === null) return;
+    if (result === null) {
+      if (await context.settleInterrupted?.(round.frozen.requestRef) && !signal.aborted && !context.settled()) continue;
+      return;
+    }
     if ((result.toolCalls?.length ?? 0) === 0) {
       if (await accept(context, result)) return;
       continue;
     }
-    const outcome = await runTools(context, signal, result, face);
+    // A missing captured face is the no-tool contract: an empty map would build
+    // a chain and turn a protocol-valid tool stop into a dispatched batch.
+    const registry = context.registry?.() ?? context.toolChain?.registry ?? new Map();
+    const dispatchFace = face === undefined
+      ? (round.frozen.record.skillDisclosure === undefined ? undefined : deferredDispatchFace(new Map(), registry, round.frozen))
+      : deferredDispatchFace(face, registry, round.frozen);
+    const outcome = await runTools(context, signal, result, dispatchFace, round.frozen);
     if (outcome === null || outcome.done) return;
   }
 }

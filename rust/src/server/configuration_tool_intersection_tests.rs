@@ -141,6 +141,7 @@ fn child(tools: Option<Vec<String>>) -> WorkflowConfiguration {
 fn flow(configuration: Option<Value>, tools: Option<Vec<String>>) -> WorkflowChannel {
     let initial: Initial = Arc::new(|content: &str| Ok(json!({"content": content})));
     WorkflowChannel {
+        recall: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![WorkflowConfiguration {

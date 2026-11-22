@@ -15,6 +15,21 @@ export type CallEvidence =
   | { value: unknown }
   | { artifactRef: string; bytes: number };
 
+/** Which bytes a truncated model receipt continues from. */
+export type ContinuationKind = 'evidence' | 'projection';
+
+/** The producer link of one truncated model receipt.
+
+    `p1` is the locator printed in the receipt. `digest` is the content
+    address of the bytes it reads, which may be the original evidence file.
+    Absent on every call that did not omit a suffix, including older logs. */
+export type CallContinuation = {
+  p1: string;
+  kind: ContinuationKind;
+  bytes: number;
+  digest: string;
+};
+
 /** One tool call's persisted dispatch facts and eventual terminal receipt.
 
     `running` represents an admitted coordination wait, a serial dispatch
@@ -38,9 +53,20 @@ export type CallRecord = {
   /** Private S6 declaration marker: false means this call was never dispatched. */
   dispatchStarted?: boolean;
   evidence?: CallEvidence;
+  /** Set only when the success receipt omitted a suffix of the model text, in the same commit. */
+  continuation?: CallContinuation;
+  /** Actual producer callRef for a succeeded `read_artifact` page; absent on older logs and non-page calls. */
+  producerCallRef?: string;
+  /** Frozen `purpose: 'recall'` request reference for synthesized recall calls. */
+  recallRequestRef?: string;
   error?: { code: string; message?: string; details?: Record<string, unknown> };
   /** Material sources in effect at dispatch; absent only on records older than this field. */
   sources?: readonly string[];
+  /** Candidate replacement committed with a successful system directory receipt.
+   * Absent on older calls, failures, and business tools of the same name. */
+  discovery?: { requestRef: string; candidates: readonly { name: string; fingerprint: string }[] };
+  /** Metadata a system skill search delivered. Absent on older calls and on a business tool of the same name. */
+  skillHits?: readonly { id: string; description: string; whenToUse: string }[];
   turnId: string;
   requestId: string;
 };
@@ -84,7 +110,61 @@ export function parseCall(callRef: string, value: unknown): CallRecord {
   // A record older than the field keeps its original meaning; a present one
   // must be the exact frozen set.
   callSources(value);
+  if (value.continuation !== undefined) parseContinuation(value.continuation);
+  if (value.producerCallRef !== undefined) parseProducerCallRef(value.producerCallRef, callRef, value.name, value.status);
+  if (value.recallRequestRef !== undefined) parseRecallRequestRef(value.recallRequestRef, value.name);
+  if (value.discovery !== undefined) parseDiscovery(value.discovery, value.name, value.status);
+  if (value.skillHits !== undefined) parseSkillHits(value.skillHits, value.name, value.status);
   return value as CallRecord;
+}
+
+const CONTINUATION_KEYS = ['p1', 'kind', 'bytes', 'digest'];
+
+/** A present producer link is exact. A missing one stays the old record. */
+export function parseContinuation(value: unknown): CallContinuation {
+  if (!isJsonObject(value) || Object.keys(value).length !== CONTINUATION_KEYS.length) throw corrupt();
+  if (CONTINUATION_KEYS.some(key => !Object.hasOwn(value, key))) throw corrupt();
+  if (typeof value.p1 !== 'string' || !/^p1\.[0-9a-f]{64}$/.test(value.p1)) throw corrupt();
+  if (value.kind !== 'evidence' && value.kind !== 'projection') throw corrupt();
+  if (typeof value.bytes !== 'number' || !Number.isSafeInteger(value.bytes) || value.bytes < 0) throw corrupt();
+  if (typeof value.digest !== 'string' || !/^[0-9a-f]{64}$/.test(value.digest)) throw corrupt();
+  return value as CallContinuation;
+}
+
+/** A present page producer locator must name another call on a succeeded read_artifact record. */
+function parseProducerCallRef(value: unknown, callRef: string, name: string, status: string): void {
+  if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) throw corrupt();
+  if (value === callRef) throw corrupt();
+  if (name !== 'read_artifact' || status !== 'succeeded') throw corrupt();
+}
+
+/** A present directory replacement belongs only to a succeeded system search. */
+function parseDiscovery(value: unknown, name: string, status: string): void {
+  if (name !== 'search_tools' || status !== 'succeeded' || !isJsonObject(value)) throw corrupt();
+  const keys = Object.keys(value);
+  if (keys.length !== 2 || !keys.includes('requestRef') || !keys.includes('candidates')) throw corrupt();
+  if (typeof value.requestRef !== 'string' || value.requestRef.length === 0 || /\s/.test(value.requestRef)) throw corrupt();
+  if (!Array.isArray(value.candidates)) throw corrupt();
+  for (const item of value.candidates) {
+    if (!isJsonObject(item) || Object.keys(item).length !== 2 || !Object.hasOwn(item, 'name') || !Object.hasOwn(item, 'fingerprint')) throw corrupt();
+    if (typeof item.name !== 'string' || item.name.length === 0 || /\s/.test(item.name)) throw corrupt();
+    if (typeof item.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(item.fingerprint)) throw corrupt();
+  }
+}
+
+/** A present skill-search hit list belongs only to a succeeded system search. */
+function parseSkillHits(value: unknown, name: string, status: string): void {
+  if (name !== 'search_skills' || status !== 'succeeded' || !Array.isArray(value)) throw corrupt();
+  for (const item of value) {
+    if (!isJsonObject(item) || Object.keys(item).length !== 3) throw corrupt();
+    if (typeof item.id !== 'string' || item.id === '' || typeof item.description !== 'string' || typeof item.whenToUse !== 'string') throw corrupt();
+  }
+}
+
+/** A present recall synthesis request locator must name a request on a recall call record. */
+function parseRecallRequestRef(value: unknown, name: string): void {
+  if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) throw corrupt();
+  if (name !== 'recall') throw corrupt();
 }
 
 /** Rebuild every call record from replayed records, validating each one. */

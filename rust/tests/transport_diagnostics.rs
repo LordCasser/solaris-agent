@@ -90,7 +90,10 @@ fn serve(reply: Reply) -> Endpoint {
         let _ = socket.write_all(head.as_bytes());
         let _ = socket.write_all(&reply.body);
     });
-    Endpoint { base, worker: Some(worker) }
+    Endpoint {
+        base,
+        worker: Some(worker),
+    }
 }
 
 struct StderrPipe {
@@ -106,14 +109,21 @@ impl StderrPipe {
         assert!(saved >= 0);
         assert_eq!(unsafe { dup2(fds[1], 2) }, 2);
         unsafe { close(fds[1]) };
-        Self { saved, read: fds[0] }
+        Self {
+            saved,
+            read: fds[0],
+        }
     }
 
     fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut buf = [0_u8; 4096];
         loop {
-            let mut pollfd = PollFd { fd: self.read, events: 1, revents: 0 };
+            let mut pollfd = PollFd {
+                fd: self.read,
+                events: 1,
+                revents: 0,
+            };
             let ready = unsafe { poll(&mut pollfd, 1, 0) };
             if ready <= 0 || pollfd.revents & 1 == 0 {
                 break;
@@ -173,14 +183,28 @@ fn assert_clean(line: &str, event: &Value) {
         ));
     }
     for item in [
-        LEAK, BODY, "authorization", "x-api-key", "127.0.0.1", "chat/completions", "http://",
-        "https://", "Bearer", "server_error", "overloaded_error", "reqwest", "hyper",
+        LEAK,
+        BODY,
+        "authorization",
+        "x-api-key",
+        "127.0.0.1",
+        "chat/completions",
+        "http://",
+        "https://",
+        "Bearer",
+        "server_error",
+        "overloaded_error",
+        "reqwest",
+        "hyper",
     ] {
         assert!(!line.contains(item), "{item} in {line}");
     }
 }
 
-async fn drive(reply: Option<Reply>, base_override: Option<String>) -> (Value, String, Vec<String>) {
+async fn drive(
+    reply: Option<Reply>,
+    base_override: Option<String>,
+) -> (Value, String, Vec<String>) {
     let _gate = STDERR_GATE.lock().await;
     let endpoint = reply.map(serve);
     let base = base_override.unwrap_or_else(|| endpoint.as_ref().unwrap().base.clone());
@@ -214,17 +238,26 @@ async fn drive(reply: Option<Reply>, base_override: Option<String>) -> (Value, S
     })
     .unwrap();
     let session = server
-        .create_session("gen", &id, json!({"namespace": "test", "id": "alice"}), None)
+        .create_session(
+            "gen",
+            &id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
         .await
         .unwrap();
     let pipe = StderrPipe::install();
-    let outcome = tokio::time::timeout(Duration::from_secs(10), session.submit("r1", "hello").unwrap().wait())
-        .await
-        .expect("submission settles");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.submit("r1", "hello").unwrap().wait(),
+    )
+    .await
+    .expect("submission settles");
     let lines = pipe.lines();
     drop(pipe);
     server.close().await;
-    let journal = std::fs::read_to_string(directory.path().join("gen").join(format!("{id}.jsonl"))).unwrap();
+    let journal =
+        std::fs::read_to_string(directory.path().join("gen").join(format!("{id}.jsonl"))).unwrap();
     (outcome, journal, lines)
 }
 
@@ -240,7 +273,9 @@ fn assert_transport_record(outcome: &Value, journal: &str) {
         outcome,
         &json!({"status": "failed", "code": "transport", "retryable": true})
     );
-    assert!(journal.contains("\"code\":\"transport\"") || journal.contains("\"code\": \"transport\""));
+    assert!(
+        journal.contains("\"code\":\"transport\"") || journal.contains("\"code\": \"transport\"")
+    );
     assert!(!journal.contains("send-exception"));
     assert!(!journal.contains("http-response-5xx"));
     assert!(!journal.contains("sse-error-token"));
@@ -248,7 +283,10 @@ fn assert_transport_record(outcome: &Value, journal: &str) {
     assert!(!journal.contains("non-sse-error-token"));
     assert!(!journal.contains("non-sse-embedded-status"));
     assert!(!journal.contains("stream-read-exception"));
-    assert!(!journal.contains(LEAK), "credential or body leaked into the journal");
+    assert!(
+        !journal.contains(LEAK),
+        "credential or body leaked into the journal"
+    );
     assert!(!journal.contains(BODY));
 }
 
@@ -271,7 +309,11 @@ async fn http_503_writes_the_real_status_and_ignores_the_body() {
         .to_string()
         .into_bytes();
     let (outcome, journal, lines) = drive(
-        Some(Reply { status: 503, content_type: "application/json", body }),
+        Some(Reply {
+            status: 503,
+            content_type: "application/json",
+            body,
+        }),
         None,
     )
     .await;
@@ -311,7 +353,11 @@ async fn a_short_read_is_one_stream_read_line() {
     frame.push(0xff);
     frame.extend_from_slice(b"\n\n");
     let (outcome, journal, lines) = drive(
-        Some(Reply { status: 200, content_type: "text/event-stream", body: frame }),
+        Some(Reply {
+            status: 200,
+            content_type: "text/event-stream",
+            body: frame,
+        }),
         None,
     )
     .await;
@@ -328,7 +374,11 @@ async fn a_non_sse_server_error_is_one_line() {
         .to_string()
         .into_bytes();
     let (outcome, journal, lines) = drive(
-        Some(Reply { status: 200, content_type: "application/json", body }),
+        Some(Reply {
+            status: 200,
+            content_type: "application/json",
+            body,
+        }),
         None,
     )
     .await;
@@ -363,7 +413,11 @@ async fn embedded_status_is_not_recorded_as_the_http_status() {
         .to_string()
         .into_bytes();
     let (outcome, journal, lines) = drive(
-        Some(Reply { status: 200, content_type: "application/json", body }),
+        Some(Reply {
+            status: 200,
+            content_type: "application/json",
+            body,
+        }),
         None,
     )
     .await;
@@ -376,10 +430,15 @@ async fn embedded_status_is_not_recorded_as_the_http_status() {
 #[tokio::test]
 async fn a_context_overflow_5xx_does_not_write_a_transport_line() {
     let _gate = STDERR_GATE.lock().await;
-    let body = json!({"error": {"code": "context_length_exceeded", "message": format!("{BODY} {LEAK}")}})
-        .to_string()
-        .into_bytes();
-    let endpoint = serve(Reply { status: 500, content_type: "application/json", body });
+    let body =
+        json!({"error": {"code": "context_length_exceeded", "message": format!("{BODY} {LEAK}")}})
+            .to_string()
+            .into_bytes();
+    let endpoint = serve(Reply {
+        status: 500,
+        content_type: "application/json",
+        body,
+    });
     let directory = tempfile::tempdir().unwrap();
     let id = uuid::Uuid::new_v4().to_string();
     let server = AgentServer::create(ServerOptions {
@@ -410,7 +469,12 @@ async fn a_context_overflow_5xx_does_not_write_a_transport_line() {
     })
     .unwrap();
     let session = server
-        .create_session("gen", &id, json!({"namespace": "test", "id": "alice"}), None)
+        .create_session(
+            "gen",
+            &id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
         .await
         .unwrap();
     let pipe = StderrPipe::install();

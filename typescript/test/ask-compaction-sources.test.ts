@@ -166,7 +166,8 @@ function adoptRange(session: Session, key: string, to: number, label: string) {
   const template = [...snapshot.records].findLast(([id, value]) => id.startsWith('request:') && isJsonObject(value) && value.purpose === 'answer' && isJsonObject(value.owner) && value.owner.conversationKey === key)?.[1] as FrozenRequest | undefined;
   assert.ok(template !== undefined);
   const freeze = (purpose: RequestPurpose, messages: ModelMessage[], tools?: FrozenRequest['tools']) => buildRequest(
-    { model: template.model, sampling: { maxOutputTokens: template.maxOutputTokens } }, PROVIDER.models[0], messages,
+    { model: template.model, sampling: { maxOutputTokens: template.maxOutputTokens } },
+    { provider: session.provider, entry: session.model }, messages,
     { origin: template.origin, purpose, owner: template.owner }, tools,
   );
   // The real writers clone the actual History preparation source before dispatch:

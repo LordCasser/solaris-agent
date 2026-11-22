@@ -24,6 +24,8 @@ mod util;
 // 字段的类型(不提供第二套读取入口)。
 // McpToolSource/define_mcp_tools 是可选 MCP 来源的同步声明;feature 关闭时
 // 声明返回 unsupported-capability,不编译客户端。
+// define_mcp_tools_with_submitter_attestations 与 McpSubmitterAttestation
+// 是按远端原名冻结的提交者断言策略,同样在 feature 关闭时直接拒绝。
 // Clock/use_clock 是持久时间戳、期限判断与 loop 唤醒共用的时间来源注入点:
 // 宿主可换上自己的时钟,测试据此确定地验证固定节拍,而不必等真实时间流过。
 // MCP 的进程级测试替身(依赖钩子、stdio 传输槽与 `RunningService` 适配)不在
@@ -32,18 +34,18 @@ mod util;
 pub use core::execution::WorkflowContext;
 pub use definitions::{
     Advance, Channel, ConfigurationDeclaration, Delegation, Execute, GenerationChannel, Initial,
-    InstructionPresets, InteractiveChannel, LoopChannel, McpToolSource, Parse, Progress,
-    ReadOutput, Replay, ToModel, ToolDefinition, ValidateOutput, WorkflowChannel,
-    WorkflowConfiguration, define_delegation, define_generation_channel,
-    define_interactive_channel, define_loop_channel, define_mcp_tools, define_tool,
-    define_workflow_channel,
+    InstructionPresets, InteractiveChannel, LoopChannel, McpSubmitterAttestation, McpToolSource,
+    Parse, Progress, ReadOutput, RecallDeclaration, Replay, ToModel, ToolDefinition,
+    ValidateOutput, WorkflowChannel, WorkflowConfiguration, define_delegation,
+    define_generation_channel, define_interactive_channel, define_loop_channel, define_mcp_tools,
+    define_mcp_tools_with_submitter_attestations, define_tool, define_workflow_channel,
 };
 pub use errors::Error;
 pub use llm::{ModelStream, Protocol};
 pub use server::{AgentServer, ServerOptions};
 pub use session::{
     ActivityQuery, Authorize, CancelOptions, CancelScope, Decision, InputQuery, MessageQuery,
-    QueueChoice, ResolveCredential, Session, Submission, ToolFactsQuery, ToolValueQuery,
-    UsageQuery, WatchQuery, WatchStream,
+    QueueChoice, ResolveCredential, Session, Submission, SubmitMode, SubmitOptions, Submitter,
+    ToolFactsQuery, ToolValueQuery, UsageQuery, WatchQuery, WatchStream,
 };
 pub use util::time::{Clock, use_clock};

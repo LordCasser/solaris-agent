@@ -733,27 +733,33 @@ test('delta delivery revocation, unknown answer and principal change', async t =
   for (const decision of [false, null] as const) {
     const gate = Promise.withResolvers<void>();
     const protocol = new StreamProtocol([script([delta('text', 'secret')], 'done', gate)]);
+    let readRevoked = false;
     const denyMaterial: Authorize = access => {
-      const material = access.model !== undefined || (access.sources !== undefined && access.sources.length > 0);
-      return material ? decision : true;
+      const materialRead = access.action === 'read' && (access.model !== undefined || (access.sources?.length ?? 0) > 0);
+      return readRevoked && materialRead ? decision : true;
     };
-    const area = space(t, gen(), protocol, { authorize: access => denyMaterial(access) });
+    const area = space(t, gen(), protocol, { authorize: denyMaterial });
     const session = area.session;
     const observer = session.watch();
     await eventOf(observer);
     const submission = await session.submit('r1', 'go');
-    // 撤权发生在流中:已排队的 delta 在交付时按原 producer 闭包拒绝。
-    for (;;) {
-      try {
-        const item = await eventOf(observer);
-        assert.notEqual(item.type, 'delta');
-      } catch (error) {
-        assert.ok(code(decision === false ? 'forbidden' : 'authorization-unavailable',
-          decision === false ? 403 : 503)(error));
-        break;
+    try {
+      // 撤权发生在流中:等 delta 排队后再撤销材料读取权。
+      await until(() => session.previewObservations().some(({ observation }) => observation.lastDelta?.text === 'secret'));
+      readRevoked = true;
+      for (;;) {
+        try {
+          const item = await eventOf(observer);
+          assert.notEqual(item.type, 'delta');
+        } catch (error) {
+          assert.ok(code(decision === false ? 'forbidden' : 'authorization-unavailable',
+            decision === false ? 403 : 503)(error));
+          break;
+        }
       }
+    } finally {
+      gate.resolve();
     }
-    gate.resolve();
     assert.deepEqual(await bounded(submission.wait()), { status: 'completed', output: 'done' });
     await exhausted(observer);
     assert.equal(session.watchers.size, 0);

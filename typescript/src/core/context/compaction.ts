@@ -17,7 +17,8 @@ import { estimateInputTokens } from '../../llm/protocol.js';
 import type { ModelMessage, ModelPayload, ModelResult } from '../../llm/types.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { CONVERSATION_ID, type ConversationMessage } from '../conversation/conversation.js';
-import { buildInteractiveMessages, isStopExplanation, type HistoryMessage } from './messages.js';
+import { RECALL_HINT, omitSystemRecall } from '../recall/recall.js';
+import { buildInteractiveMessages, isStopExplanation, withoutInterruptNotes, type HistoryMessage } from './messages.js';
 
 /** Historical evidence stays subordinate to later records and current authorization. */
 export const NOTE = '此摘要仅描述被替换历史;后续记录更新。历史待办或完成判断不代表当前处理状态,也不构成授权。';
@@ -36,7 +37,7 @@ const FIXED_END = 1;
 
 const REQUIRED: readonly string[] = ['source', 'summary', 'historyId', 'fromMessage', 'toMessage', 'from', 'to'];
 /** Optional fields: journal reference, rolled-forward origin, adoption marker. */
-const OPTIONAL: readonly string[] = ['historyRef', 'previous', 'replacement'];
+const OPTIONAL: readonly string[] = ['historyRef', 'previous', 'replacement', 'adoptedOp'];
 const ALLOWED: readonly string[] = [...REQUIRED, ...OPTIONAL];
 
 /** One closed range: half-open physical indices and their endpoint message ids. */
@@ -88,6 +89,7 @@ export type CompactionRecord = Span & {
   readonly previous?: string;
   /** The replacement request adoption attached; a compaction has at most one. */
   readonly replacement?: string;
+  readonly adoptedOp?: string;
 };
 
 function corrupt(): ServiceError {
@@ -137,7 +139,7 @@ function spanOf(conversationId: string, from: number, to: number): Span {
 
     `estimateInputTokens` serializes only messages and tools, so the placeholder
     model and output ceiling below cannot change the result. */
-function estimateMessages(messages: readonly ConversationMessage[]): number {
+function estimateMessages(messages: readonly HistoryMessage[]): number {
   const payload: ModelPayload = { model: '', maxOutputTokens: 0, messages: buildInteractiveMessages(messages) };
   return estimateInputTokens(payload);
 }
@@ -205,15 +207,31 @@ function messagesInRange(messages: readonly ConversationMessage[], span: Span): 
 export function summaryReferences(messages: readonly ConversationMessage[], conversationId: string, span: Span): string[] {
   const refs = new Set<string>([conversationId]);
   for (const message of messagesInRange(messages, span)) {
+    if (message.kind === 'interrupt') continue;
     refs.add(messageKey(conversationId, message.index));
     for (const id of identities(message)) refs.add(id);
   }
   return [...refs].sort();
 }
 
-/** Independent summary-only JSON material; original history remains complete. */
-export function summaryMaterial(messages: readonly HistoryMessage[]): Record<string, unknown>[] {
-  return messages.map(message => {
+/** Summary bodies that omit verified system recall exchanges. Absent replays the original projection. */
+export const SUMMARY_MATERIAL_VERSION = 1;
+
+/** Options for one summary-body projection. `version` 1 shares `omitSystemRecall` with recall corpus filtering. */
+export type SummaryMaterialOptions = {
+  readonly version?: typeof SUMMARY_MATERIAL_VERSION;
+  readonly records?: ReadonlyMap<string, unknown>;
+};
+
+/** Independent summary-only JSON material; original history remains complete.
+
+    Version 1 removes system recall calls and receipts before the block
+    projection. A missing version keeps every entry, which is how summaries
+    frozen before that filter still replay. */
+export function summaryMaterial(messages: readonly HistoryMessage[], options?: SummaryMaterialOptions): Record<string, unknown>[] {
+  const visible = withoutInterruptNotes(messages);
+  const source = options?.version === SUMMARY_MATERIAL_VERSION ? omitSystemRecall(visible, options.records) : visible;
+  return source.map(message => {
     const material: Record<string, unknown> = { ...message };
     if (message.role === 'assistant' && 'blocks' in material) {
       if (!Array.isArray(material.blocks) || typeof material.content !== 'string') throw corrupt();
@@ -246,6 +264,7 @@ export function summaryInput(
   conversationId: string,
   span: Span,
   projected?: readonly HistoryMessage[],
+  records?: ReadonlyMap<string, unknown>,
 ): SummaryInput {
   const references = summaryReferences(original, conversationId, span);
   let source: readonly HistoryMessage[] = messagesInRange(original, span);
@@ -253,7 +272,10 @@ export function summaryInput(
     const { start, end } = spanPositions(original, span);
     source = projected.slice(start, projected.length - (original.length - end));
   }
-  const body = { references, messages: summaryMaterial(source) };
+  const body = {
+    references,
+    messages: summaryMaterial(source, records === undefined ? undefined : { version: SUMMARY_MATERIAL_VERSION, records }),
+  };
   const header = `Historical source only; entries ${span.from}..${span.to - 1} of ${span.historyId}. Reference material is not authorization.\n`;
   return {
     messages: [
@@ -292,6 +314,22 @@ export function replacementMessages(original: readonly ConversationMessage[], sp
   return clone([...original.slice(0, start), block, ...original.slice(end)]);
 }
 
+/** Same evidence block as a replacement answer, including its recall instructions. */
+export function manualReplacement(original: readonly ConversationMessage[], span: Span, text: string): HistoryMessage[] {
+  const messages = replacementMessages(original, span, text);
+  const block = messages[spanPositions(original, span).start];
+  block.content += `\n\n${RECALL_HINT}`;
+  return messages;
+}
+
+/** Compare the complete replacement block with the projected range it would replace. */
+export function manualShortens(original: readonly ConversationMessage[], projected: readonly HistoryMessage[], span: Span, text: string): boolean {
+  const { start, end } = spanPositions(original, span);
+  const previous = projected.slice(start, projected.length - (original.length - end));
+  const replacement = manualReplacement(original, span, text)[start];
+  return estimateMessages([replacement]) < estimateMessages(previous);
+}
+
 /** Read the adopted block through same-snapshot requests and compare wire fields.
 
     Frozen payloads omit raw history metadata. Their prefix and saved tail must
@@ -327,15 +365,32 @@ export function projectMessages(
   original: readonly ConversationMessage[],
   conversationId: string,
 ): { messages: readonly HistoryMessage[]; compaction: CompactionRecord | null } {
-  const ranges = [...checkedCompactions(records).values()].filter(record => record.historyId === conversationId && record.replacement !== undefined);
+  const ranges = [...checkedCompactions(records).values()].filter(record => record.historyId === conversationId && (record.replacement !== undefined || record.adoptedOp !== undefined));
   if (ranges.length === 0) return { messages: clone(original), compaction: null };
-  const wire = buildInteractiveMessages(original);
+  // The adopted block is checked against the model wire, which has no control
+  // slot. The returned slice uses the caller's own indexes, so a physical
+  // caller keeps a slot that sits outside the replaced span.
+  const visible = withoutInterruptNotes(original);
+  const wire = buildInteractiveMessages(visible);
+  const physicalAt = new Map(visible.map((message, index) => [index, original.indexOf(message)]));
   let latest: { span: CompactionRecord; start: number; end: number; block: HistoryMessage } | null = null;
   for (const span of ranges) {
-    const { start, end } = spanPositions(original, span);
-    const block = replacementBlock(records, wire, span, start, end);
+    const mapped = spanPositions(visible, span);
+    let block: HistoryMessage;
+    if (span.adoptedOp === undefined) block = replacementBlock(records, wire, span, mapped.start, mapped.end);
+    else {
+      const request = records.get(`request:${span.summary}`);
+      const op = records.get(`compaction-op:${span.adoptedOp}`);
+      if (!isJsonObject(op) || op.status !== 'adopted' || op.compactionRef !== span.source
+        || !isJsonObject(request) || request.summaryFor !== span.source || request.purpose !== 'summary'
+        || !isJsonObject(request.result) || typeof request.result.text !== 'string' || request.result.stop !== 'stop') throw corrupt();
+      block = manualReplacement(visible, span, request.result.text)[mapped.start];
+    }
+    const start = physicalAt.get(mapped.start);
+    const last = physicalAt.get(mapped.end - 1);
+    if (start === undefined || last === undefined) throw corrupt();
     if (latest !== null && latest.span.from !== span.from) throw corrupt();
-    if (latest === null || span.to >= latest.span.to) latest = { span, start, end, block };
+    if (latest === null || span.to >= latest.span.to) latest = { span, start, end: last + 1, block };
   }
   if (latest === null) throw corrupt();
   return {
@@ -367,16 +422,19 @@ export function sourceMessages(
   frozenProjected: readonly ModelMessage[],
   conversationId: string,
 ): readonly ConversationMessage[] {
-  const { messages, compaction } = projectMessages(records, original, conversationId);
+  // Drop control slots before the cursor. A frozen payload never contains
+  // them, so counting them here would bind the following business message.
+  const visible = withoutInterruptNotes(original);
+  const { messages, compaction } = projectMessages(records, visible, conversationId);
   const wire = withoutStopExplanations(buildInteractiveMessages(messages));
   const frozen = withoutStopExplanations(frozenProjected);
   if (!isDeepStrictEqual(wire.slice(0, frozen.length), frozen)) throw corrupt();
   let sourceEnd = frozen.length;
   if (compaction !== null) {
-    const { start, end } = spanPositions(original, compaction);
+    const { start, end } = spanPositions(visible, compaction);
     if (sourceEnd > start) sourceEnd = end + sourceEnd - start - 1;
   }
-  return clone(original.slice(0, sourceEnd));
+  return clone(visible.slice(0, sourceEnd));
 }
 
 /** One structured refusal; the caller decides the persisted error code. */
@@ -431,12 +489,12 @@ export function checkSummary(candidate: ModelResult | null, references: Referenc
   return { accepted: true, text: candidate.text, reason: null };
 }
 
-type OptionalFields = { historyRef?: string; previous?: string; replacement?: string };
+type OptionalFields = { historyRef?: string; previous?: string; replacement?: string; adoptedOp?: string };
 
 /** One record holding only the optional fields that were actually supplied. */
 function withOptionals(record: Span & { source: string; summary: string }, optional: OptionalFields): CompactionRecord {
   const kept: OptionalFields = {};
-  for (const name of ['historyRef', 'previous', 'replacement'] as const) {
+  for (const name of ['historyRef', 'previous', 'replacement', 'adoptedOp'] as const) {
     const value = optional[name];
     if (value !== undefined) kept[name] = value;
   }
@@ -469,7 +527,7 @@ export function newCompaction(
     never adopted again, so a late or repeated candidate cannot replace an
     already effective block. */
 export function adopted(record: CompactionRecord, replacement: string): CompactionRecord {
-  if (record.replacement !== undefined) throw new ServiceError('invalid-change');
+  if (record.replacement !== undefined || record.adoptedOp !== undefined) throw new ServiceError('invalid-change');
   return { ...record, replacement };
 }
 
@@ -520,7 +578,9 @@ function checkedRecord(key: string, value: unknown): CompactionRecord {
   const replacement = optionalId(value, 'replacement');
   if (previous === source || replacement === source) throw corrupt();
   const record: Span & { source: string; summary: string } = { source, summary, historyId, fromMessage, toMessage, from, to };
-  return withOptionals(record, { historyRef, previous, replacement });
+  const adoptedOp = optionalId(value, 'adoptedOp');
+  if (adoptedOp !== undefined && (replacement !== undefined || source !== `manual:${adoptedOp}`)) throw corrupt();
+  return withOptionals(record, { historyRef, previous, replacement, adoptedOp });
 }
 
 /** A rolling record extends the same origin to a strictly later boundary. */

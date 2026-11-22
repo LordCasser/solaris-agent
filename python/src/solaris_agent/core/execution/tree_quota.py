@@ -46,6 +46,27 @@ def logical_model_calls(records, submission_id) -> int:
     return count
 
 
+def remaining_shared_model_calls(records, record, submission_id):
+    """Slots left under the input's shared quota, or None when unbounded."""
+    selection = record.get("selection") if isinstance(record, dict) else None
+    ceiling = stored_limit(selection, "maxModelCalls")
+    if ceiling is None:
+        return None
+    return ceiling - logical_model_calls(records, submission_id)
+
+
+def remaining_conversation_model_calls(carrier, record):
+    """Slots left under this conversation's ceiling, or None when unbounded.
+
+    The interactive main turn does not declare this ceiling. An investigation
+    or delegated child counts the same attempts ``take_model_call`` charges.
+    """
+    ceiling = carrier.channel.limits.get("maxModelCalls")
+    if ceiling is None:
+        return None
+    return ceiling - _conversation_attempts(carrier, record)
+
+
 def logical_tool_calls(records, submission_id) -> int:
     """Distinct ToolCalls admitted for one external submission.
 
@@ -102,6 +123,12 @@ def take_model_call(carrier, record) -> None:
     ceiling = carrier.channel.limits.get("maxModelCalls")
     if ceiling is None:
         return
+    if _conversation_attempts(carrier, record) >= ceiling:
+        raise ServiceError("model-limit")
+
+
+def _conversation_attempts(carrier, record) -> int:
+    """Attempts this conversation has already spent on its own rounds."""
     records = carrier._journal.records
     conversation_key = carrier.conversation["key"]
     turn_id = getattr(carrier, "turn_id", None)
@@ -112,16 +139,15 @@ def take_model_call(carrier, record) -> None:
     for ref, request in snapshot.requests(records).items():
         owner = request.get("owner", {})
         if (_own_round(request)
-                and request.get("purpose") in ("answer", "summary", "ask")
+                and request.get("purpose") in (
+                    "answer", "summary", "ask", "recall")
                 and owner.get("submissionId") == record["requestId"]
                 and owner.get("conversationKey") == conversation_key
                 and owner.get("turnId") in turns):
             owned.add(ref)
-    used = sum(len(attempts)
+    return sum(len(attempts)
                for ref, attempts in snapshot.attempts(records).items()
                if ref in owned)
-    if used >= ceiling:
-        raise ServiceError("model-limit")
 
 
 def _own_round(request) -> bool:

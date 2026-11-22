@@ -18,8 +18,9 @@ from solaris_agent.storage.journal import MAX_RECORD_BYTES
 from .fakes import FakeProtocol, PRINCIPAL, PROVIDER
 
 BUILTINS = {name: [] for name in (
-    "end", "read_artifact", "conversation_create", "conversation_observe",
-    "conversation_cancel", "conversation_message")}
+    "end", "read_artifact", "recall", "search_tools", "conversation_create",
+    "conversation_observe", "conversation_cancel", "conversation_message",
+    "search_skills", "load_skill")}
 END = {"type": "object"}
 
 

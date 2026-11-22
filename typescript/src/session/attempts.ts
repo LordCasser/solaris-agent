@@ -127,13 +127,24 @@ export class AttemptObservations {
       already sees the settled draft state. */
   settle(batch: readonly Change[], records: ReadonlyMap<string, unknown>): void {
     for (const change of batch) {
+      if (change.id.startsWith('interrupt:') && isJsonObject(change.value)) {
+        const { requestRef, attempt } = change.value;
+        if (typeof requestRef === 'string' && typeof attempt === 'number') {
+          const observation = this.find(requestRef, attempt);
+          observation?.invalidate();
+        }
+      }
       const identity = parseAttemptKey(change.id);
       if (identity !== null) {
-        if (!isJsonObject(change.value)) continue;
+        if (!isJsonObject(change.value) || change.value.status === 'pending') continue;
         const attempt = change.value;
         const number = identity.number ?? (typeof attempt.number === 'number' ? attempt.number : undefined);
         if (number === undefined || number < 1) continue;
         const observation = this.observations.get(attemptKey(identity.requestRef, number));
+        if (observation?.discarded) {
+          observation.seal();
+          this.observations.delete(attemptKey(identity.requestRef, number));
+        }
         if (observation === undefined || observation.retained || observation.discarded) continue;
         if (attempt.status === 'succeeded') {
           const request = records.get(`request:${identity.requestRef}`);

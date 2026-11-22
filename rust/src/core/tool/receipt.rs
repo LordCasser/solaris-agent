@@ -33,6 +33,201 @@ pub(crate) fn call_id(call: &Value) -> String {
     format!("call:{}", call["callRef"].as_str().unwrap_or_default())
 }
 
+const CONTINUATION_KEYS: [&str; 4] = ["p1", "kind", "bytes", "digest"];
+
+/// 解析一条 call 记录上的 `continuation` 关联对象。
+///
+/// 出现时必须正好是 `p1`、`kind`、`bytes`、`digest`:
+/// `p1.` 加 64 位小写十六进制,种类只取 `evidence` 或 `projection`,字节数是
+/// 非负安全整数,摘要是 64 位小写十六进制。任何其他形状都是损坏的会话。
+pub(crate) fn parse_continuation(
+    continuation: &Value,
+) -> crate::errors::Result<super::evidence::Continuation> {
+    let invalid = || crate::errors::Error::new("corrupt-session", 503);
+    let Some(fields) = continuation.as_object() else {
+        return Err(invalid());
+    };
+    if fields.len() != CONTINUATION_KEYS.len()
+        || CONTINUATION_KEYS
+            .iter()
+            .any(|key| !fields.contains_key(*key))
+    {
+        return Err(invalid());
+    }
+    let locator = fields["p1"].as_str().unwrap_or_default();
+    let digest = fields["digest"].as_str().unwrap_or_default();
+    if !super::evidence::is_continuation_ref(locator) || !super::evidence::is_artifact_ref(digest) {
+        return Err(invalid());
+    }
+    let kind = match fields["kind"].as_str() {
+        Some("evidence") => super::evidence::ContinuationKind::Evidence,
+        Some("projection") => super::evidence::ContinuationKind::Projection,
+        _ => return Err(invalid()),
+    };
+    let Some(bytes) = safe_integer(&fields["bytes"]) else {
+        return Err(invalid());
+    };
+    Ok(super::evidence::Continuation {
+        p1: locator.to_owned(),
+        kind,
+        bytes,
+        digest: digest.to_owned(),
+    })
+}
+
+/// 读取或重放一条 call 记录上的成功页生产者定位。
+///
+/// 字段缺省保持旧语义。出现时必须是非空、不含空白的字符串,不得自指,
+/// 且只能出现在 `read_artifact` 的 `succeeded` 记录上。
+pub(crate) fn checked_producer_call_ref(record: &Value) -> crate::errors::Result<()> {
+    let Some(producer) = record.get("producerCallRef") else {
+        return Ok(());
+    };
+    let invalid = || crate::errors::Error::new("corrupt-session", 503);
+    let Some(producer) = producer.as_str() else {
+        return Err(invalid());
+    };
+    if producer.is_empty() || producer.chars().any(char::is_whitespace) {
+        return Err(invalid());
+    }
+    let call_ref = record["callRef"].as_str().unwrap_or_default();
+    if producer == call_ref {
+        return Err(invalid());
+    }
+    if record["name"].as_str() != Some("read_artifact")
+        || record["status"].as_str() != Some("succeeded")
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// 读取或重放一条 call 记录上的召回辅助请求引用(`recallRequestRef`)。
+///
+/// 字段缺省保持旧语义。出现时必须是非空、不含空白的字符串,且只能出现在
+/// `recall` 的 `succeeded` 记录上。
+pub(crate) fn checked_recall_request_ref(record: &Value) -> crate::errors::Result<()> {
+    let Some(recall_ref) = record.get("recallRequestRef") else {
+        return Ok(());
+    };
+    let invalid = || crate::errors::Error::new("corrupt-session", 503);
+    let Some(recall_ref) = recall_ref.as_str() else {
+        return Err(invalid());
+    };
+    if recall_ref.is_empty() || recall_ref.chars().any(char::is_whitespace) {
+        return Err(invalid());
+    }
+    if record["name"].as_str() != Some("recall") || record["status"].as_str() != Some("succeeded") {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// 读取或重放一条 call 记录上的延迟目录候选替换(`discovery`)。
+///
+/// 字段缺省保持旧语义。出现时只能出现在 `search_tools` 的 `succeeded` 记录上,
+/// 形状必须是 `{requestRef, candidates}`,每条候选为 `{name, fingerprint}`。
+pub(crate) fn checked_discovery(record: &Value) -> crate::errors::Result<()> {
+    let Some(discovery) = record.get("discovery") else {
+        return Ok(());
+    };
+    let invalid = || crate::errors::Error::new("corrupt-session", 503);
+    if record["name"].as_str() != Some(super::discovery::SEARCH_TOOL_NAME)
+        || record["status"].as_str() != Some("succeeded")
+    {
+        return Err(invalid());
+    }
+    let Some(fields) = discovery.as_object() else {
+        return Err(invalid());
+    };
+    if fields.len() != 2 || !fields.contains_key("requestRef") || !fields.contains_key("candidates")
+    {
+        return Err(invalid());
+    }
+    let Some(request_ref) = fields["requestRef"].as_str() else {
+        return Err(invalid());
+    };
+    if request_ref.is_empty() || request_ref.chars().any(char::is_whitespace) {
+        return Err(invalid());
+    }
+    let Some(candidates) = fields["candidates"].as_array() else {
+        return Err(invalid());
+    };
+    for item in candidates {
+        let Some(object) = item.as_object() else {
+            return Err(invalid());
+        };
+        if object.len() != 2 || !object.contains_key("name") || !object.contains_key("fingerprint")
+        {
+            return Err(invalid());
+        }
+        let Some(name) = object["name"].as_str() else {
+            return Err(invalid());
+        };
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(invalid());
+        }
+        let Some(fingerprint) = object["fingerprint"].as_str() else {
+            return Err(invalid());
+        };
+        if !super::discovery::is_sha256_hex(fingerprint) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// 读取或重放一条 call 记录上的系统技能搜索命中(`skillHits`)。
+///
+/// 字段缺省保持旧语义。出现时只能出现在 `search_skills` 的 `succeeded` 记录上,
+/// 形状必须是 `{id, description, whenToUse}` 对象数组。
+pub(crate) fn checked_skill_hits(record: &Value) -> crate::errors::Result<()> {
+    let Some(hits) = record.get("skillHits") else {
+        return Ok(());
+    };
+    let invalid = || crate::errors::Error::new("corrupt-session", 503);
+    if record["name"].as_str() != Some(super::skill_tools::SEARCH_SKILLS_NAME)
+        || record["status"].as_str() != Some("succeeded")
+    {
+        return Err(invalid());
+    }
+    let Some(items) = hits.as_array() else {
+        return Err(invalid());
+    };
+    for item in items {
+        super::skill_tools::SkillMeta::from_value(item)?;
+    }
+    Ok(())
+}
+
+/// 读取或重放一条 call 记录上的续读/召回/发现相关可选字段(`continuation`、`producerCallRef`、`recallRequestRef`、`discovery` 与 `skillHits`)。
+///
+/// 各字段缺省均保持旧语义;任一出现且形状或约束不合法均按 `corrupt-session` 拒绝。
+pub(crate) fn checked_continuation(record: &Value) -> crate::errors::Result<()> {
+    if let Some(continuation) = record.get("continuation") {
+        parse_continuation(continuation)?;
+    }
+    checked_producer_call_ref(record)?;
+    checked_recall_request_ref(record)?;
+    checked_discovery(record)?;
+    checked_skill_hits(record)?;
+    Ok(())
+}
+
+/// JSON 数字里的非负安全整数。`1.0` 算整数;超过 `2^53 - 1` 的整数不算。
+pub(crate) fn safe_integer(value: &Value) -> Option<u64> {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    if let Some(bytes) = value.as_u64() {
+        return (bytes <= MAX_SAFE_INTEGER).then_some(bytes);
+    }
+    let float = value.as_f64()?;
+    if !float.is_finite() || float < 0.0 || float.fract() != 0.0 {
+        return None;
+    }
+    let bytes = float as u64;
+    (bytes as f64 == float && bytes <= MAX_SAFE_INTEGER).then_some(bytes)
+}
+
 /// 落在 call 记录上的稳定短句。details 不写进这句。
 pub(crate) fn error_message(code: &str) -> String {
     format!("Tool error: {code}.")
@@ -631,8 +826,36 @@ fn stage_closure(
     }
     let value = match state.calls.get(reference) {
         Some(existing) if existing["status"] == "running" => {
+            let never_dispatched = existing["dispatchStarted"].as_bool() == Some(false);
+            let saved_turn = existing["turnId"].as_str().unwrap_or_default();
+            let saved_request = existing["requestId"].as_str().unwrap_or_default();
+            if code == "result-unknown" && !never_dispatched {
+                let directory = super::discovery::turn_declares_system_search(
+                    state.journal.records(),
+                    saved_turn,
+                    saved_request,
+                )
+                .then(|| super::discovery::saved_directory_receipt(existing))
+                .flatten();
+                let restored = directory.or_else(|| {
+                    super::skill_tools::turn_declares_system_skill(
+                        state.journal.records(),
+                        saved_turn,
+                        saved_request,
+                        existing["name"].as_str().unwrap_or_default(),
+                    )
+                    .then(|| super::skill_tools::saved_skill_receipt(existing))
+                    .flatten()
+                });
+                if let Some((closed, content)) = restored {
+                    changes.push(change(format!("call:{reference}"), closed));
+                    let receipt_message = tool_value(call, &content, false);
+                    messages.push(change_turn(receipt_message, turn_id));
+                    return;
+                }
+            }
             let mut closed = existing.clone();
-            closed["status"] = json!(if existing["dispatchStarted"].as_bool() == Some(false) {
+            closed["status"] = json!(if never_dispatched {
                 "not-executed"
             } else {
                 "failed"
@@ -710,6 +933,228 @@ impl Session {
             _ => {
                 guard.remove(session_id);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::checked_continuation;
+    use serde_json::{Value, json};
+
+    fn link() -> Value {
+        json!({
+            "p1": format!("p1.{}", "ab".repeat(32)),
+            "kind": "evidence",
+            "bytes": 12,
+            "digest": "cd".repeat(32),
+        })
+    }
+
+    fn record(continuation: Option<Value>) -> Value {
+        let mut value = json!({"callRef": "c", "status": "succeeded"});
+        if let Some(continuation) = continuation {
+            value["continuation"] = continuation;
+        }
+        value
+    }
+
+    #[test]
+    fn absent_continuation_keeps_the_old_record_and_garbage_is_corrupt() {
+        assert!(checked_continuation(&record(None)).is_ok());
+        let mut valid = link();
+        valid["bytes"] = Value::Number(serde_json::Number::from_f64(1.0).unwrap());
+        assert!(checked_continuation(&record(Some(valid))).is_ok());
+        let cases = [
+            json!({"p1": "p1.ab"}),
+            json!({
+                "p1": format!("p1.{}", "ab".repeat(32)),
+                "kind": "evidence",
+                "bytes": 1,
+                "digest": "cd".repeat(32),
+                "extra": true,
+            }),
+            {
+                let mut broken = link();
+                broken["p1"] = json!(format!("p1.{}", "AB".repeat(32)));
+                broken
+            },
+            {
+                let mut broken = link();
+                broken["kind"] = json!("display");
+                broken
+            },
+            {
+                let mut broken = link();
+                broken["bytes"] = json!(-1);
+                broken
+            },
+            {
+                let mut broken = link();
+                broken["bytes"] = Value::Number(serde_json::Number::from_f64(1.5).unwrap());
+                broken
+            },
+            {
+                let mut broken = link();
+                broken["bytes"] = json!((1_u64 << 53));
+                broken
+            },
+            {
+                let mut broken = link();
+                broken["digest"] = json!("cd".repeat(31));
+                broken
+            },
+            {
+                let mut broken = link();
+                broken["digest"] = json!("CD".repeat(32));
+                broken
+            },
+            json!("p1"),
+            Value::Null,
+        ];
+        for continuation in cases {
+            let error = checked_continuation(&record(Some(continuation))).unwrap_err();
+            assert_eq!(error.code, "corrupt-session");
+            assert_eq!(error.status, 503);
+        }
+    }
+
+    #[test]
+    fn producer_call_ref_is_optional_and_strictly_validated_on_replay() {
+        let base = |name: &str, status: &str, producer: Option<Value>| {
+            let mut value = json!({
+                "callRef": "read-call",
+                "name": name,
+                "status": status,
+            });
+            if let Some(producer) = producer {
+                value["producerCallRef"] = producer;
+            }
+            value
+        };
+        assert!(checked_continuation(&base("read_artifact", "succeeded", None)).is_ok());
+        assert!(checked_continuation(&base("echo", "succeeded", None)).is_ok());
+        assert!(
+            checked_continuation(&base("read_artifact", "succeeded", Some(json!("prod-1"))))
+                .is_ok()
+        );
+        let invalid_cases = [
+            base("read_artifact", "succeeded", Some(json!(""))),
+            base("read_artifact", "succeeded", Some(json!(" "))),
+            base("read_artifact", "succeeded", Some(json!("prod 1"))),
+            base("read_artifact", "succeeded", Some(json!("prod\n1"))),
+            base("read_artifact", "succeeded", Some(json!("read-call"))),
+            base("read_artifact", "succeeded", Some(Value::Null)),
+            base("read_artifact", "succeeded", Some(json!(123))),
+            base("read_artifact", "succeeded", Some(json!(true))),
+            base("read_artifact", "failed", Some(json!("prod-1"))),
+            base("read_artifact", "running", Some(json!("prod-1"))),
+            base("read_artifact", "not-executed", Some(json!("prod-1"))),
+            base("echo", "succeeded", Some(json!("prod-1"))),
+        ];
+        for invalid in invalid_cases {
+            let error = checked_continuation(&invalid).unwrap_err();
+            assert_eq!(error.code, "corrupt-session");
+            assert_eq!(error.status, 503);
+        }
+    }
+
+    #[test]
+    fn recall_request_ref_is_optional_and_strictly_validated_on_replay() {
+        let base = |name: &str, status: &str, recall_ref: Option<Value>| {
+            let mut value = json!({
+                "callRef": "recall-call",
+                "name": name,
+                "status": status,
+            });
+            if let Some(recall_ref) = recall_ref {
+                value["recallRequestRef"] = recall_ref;
+            }
+            value
+        };
+        assert!(checked_continuation(&base("recall", "succeeded", None)).is_ok());
+        assert!(checked_continuation(&base("recall", "succeeded", Some(json!("req-1")))).is_ok());
+        for invalid in [
+            base("recall", "succeeded", Some(json!(""))),
+            base("recall", "succeeded", Some(json!("req 1"))),
+            base("recall", "succeeded", Some(Value::Null)),
+            base("recall", "failed", Some(json!("req-1"))),
+            base("recall", "running", Some(json!("req-1"))),
+            base("echo", "succeeded", Some(json!("req-1"))),
+        ] {
+            let error = checked_continuation(&invalid).unwrap_err();
+            assert_eq!(error.code, "corrupt-session");
+            assert_eq!(error.status, 503);
+        }
+    }
+
+    #[test]
+    fn discovery_commit_is_optional_and_strictly_validated_on_replay() {
+        let fp = "a".repeat(64);
+        let valid = json!({
+            "requestRef": "req-1",
+            "candidates": [{"name": "alpha", "fingerprint": fp}],
+        });
+        let base = |name: &str, status: &str, discovery: Option<Value>| {
+            let mut value = json!({
+                "callRef": "search-call",
+                "name": name,
+                "status": status,
+            });
+            if let Some(discovery) = discovery {
+                value["discovery"] = discovery;
+            }
+            value
+        };
+        assert!(checked_continuation(&base("search_tools", "succeeded", None)).is_ok());
+        assert!(
+            checked_continuation(&base("search_tools", "succeeded", Some(valid.clone()))).is_ok()
+        );
+        assert!(
+            checked_continuation(&base(
+                "search_tools",
+                "succeeded",
+                Some(json!({"requestRef": "req-1", "candidates": []})),
+            ))
+            .is_ok()
+        );
+        for invalid in [
+            base("search_tools", "failed", Some(valid.clone())),
+            base("search_tools", "running", Some(valid.clone())),
+            base("echo", "succeeded", Some(valid)),
+            base(
+                "search_tools",
+                "succeeded",
+                Some(json!({"requestRef": "", "candidates": []})),
+            ),
+            base(
+                "search_tools",
+                "succeeded",
+                Some(json!({"requestRef": "req 1", "candidates": []})),
+            ),
+            base(
+                "search_tools",
+                "succeeded",
+                Some(json!({"requestRef": "req-1", "candidates": [], "extra": 1})),
+            ),
+            base(
+                "search_tools",
+                "succeeded",
+                Some(
+                    json!({"requestRef": "req-1", "candidates": [{"name": "alpha", "fingerprint": "bad"}]}),
+                ),
+            ),
+            base(
+                "search_tools",
+                "succeeded",
+                Some(
+                    json!({"requestRef": "req-1", "candidates": [{"name": "alpha beta", "fingerprint": "a".repeat(64)}]}),
+                ),
+            ),
+        ] {
+            let error = checked_continuation(&invalid).unwrap_err();
+            assert_eq!(error.code, "corrupt-session");
+            assert_eq!(error.status, 503);
         }
     }
 }

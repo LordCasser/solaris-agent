@@ -391,7 +391,6 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch("solaris_agent.llm.estimate_input_tokens", side_effect=AssertionError), \
                 mock.patch("solaris_agent.core.model.request.estimate_input_tokens", side_effect=AssertionError), \
                 mock.patch.object(time_util.clock(), "now", side_effect=AssertionError), \
-                mock.patch.object(cold.channel, "read_output", side_effect=AssertionError), \
                 mock.patch.object(cold._journal, "append", side_effect=AssertionError):
             legacy_view = cold.context(refs[0])
             self.assertEqual(legacy_view["reservedOutputTokens"], old["maxOutputTokens"])

@@ -280,7 +280,7 @@ class Workspace {
   }
 
   /** Open one interactive session over the delegating channel. */
-  chat(protocol: ProviderProtocol, authority: Authorize, executed: { count: number }, limits?: { timeoutMs?: number }): Session {
+  chat(protocol: ProviderProtocol, authority: Authorize, executed: { count: number }, limits?: { timeoutMs?: number; maxModelCalls?: number }): Session {
     const channel = defineInteractiveChannel({
       name: CHAT,
       version: '1',
@@ -290,6 +290,7 @@ class Workspace {
       tools: ['write', 'query'],
       delegation: DELEGATION,
       ...(limits === undefined ? {} : { limits }),
+      ...(limits?.maxModelCalls === undefined ? {} : { configuration: { limits: { maxModelCalls: { min: 1, max: limits.maxModelCalls } } } }),
     });
     return this.session(protocol, authority, [channel], [writeTool(executed), queryTool()]);
   }
@@ -447,6 +448,48 @@ async function bounded<T>(promise: Promise<T>, timeoutMs = 5000): Promise<T> {
 function assertContiguous(history: readonly CommittedMessage[]): void {
   assert.deepEqual(history.map(message => message.index), history.map((_message, at) => at));
 }
+
+test('a child and a claimed parent continuation spend the same final logical model slot', async t => {
+  const childRelease = Promise.withResolvers<void>();
+  const parentRelease = Promise.withResolvers<void>();
+  t.after(() => { childRelease.resolve(); parentRelease.resolve(); });
+  const parent = new Lane([createCall('probe'), { gate: parentRelease.promise, result: textResult('stale') }, textResult('wait for child')]);
+  const child = new Lane([{ gate: childRelease.promise, result: queryCall() }]);
+  const protocol = new Routed(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const space = new Workspace(t);
+  const session = space.chat(protocol, () => true, { count: 0 }, { maxModelCalls: 4 });
+  const original = await session.submit('root', 'investigate');
+  await until(() => parent.streams === 2 && child.streams === 1);
+  const fix = await session.submit('fix', 'correct', { mode: 'interrupt', turnId: session.findInput('root')!.turnId });
+  await until(() => parent.streams === 3);
+  assert.equal(session.findInput('fix')!.delivery, 'included');
+  assert.equal(childRecord(session.journal.records, 'probe').status, 'working');
+  childRelease.resolve();
+  const outcome = await bounded(original.wait());
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.code, 'model-call-limit');
+  assert.deepEqual(await fix.wait(), outcome);
+  assert.equal(child.streams, 1);
+  assert.equal(space.records(session, 'request:').size, 4);
+  assert.equal(session.findInput('fix')!.delivery, 'included');
+});
+
+test('a tighter root selection exhausts the shared quota before interrupt claim', async t => {
+  const release = Promise.withResolvers<void>();
+  t.after(() => release.resolve());
+  const parent = new Lane([{ gate: release.promise, result: textResult('stale') }]);
+  const space = new Workspace(t);
+  const session = space.chat(new Routed(new Map([[PARENT_MARKER, parent]])), () => true, { count: 0 }, { maxModelCalls: 2 });
+  session.configure({ limits: { maxModelCalls: 1 } }, { branchId: session.safePoints().branch!.branchId });
+  const original = await session.submit('root', 'question');
+  await until(() => parent.streams === 1);
+  const fix = await session.submit('fix', 'correct', { mode: 'interrupt', turnId: session.findInput('root')!.turnId });
+  assert.deepEqual(await bounded(fix.wait()), { status: 'discarded', code: 'model-call-limit' });
+  assert.equal((await original.wait()).status, 'failed');
+  const terminal = space.journal(session).find(row => row.changes.some(c => c.id === 'input:fix' && c.value.status === 'discarded'))!;
+  assert.ok(terminal.changes.some(c => c.id.startsWith('turn:') && c.value.code === 'model-call-limit'));
+  assert.equal(space.records(session, 'request:').size, 1);
+});
 
 // ---------------------------------------------------------------------------
 // A locally cancelled child and the round it had already sampled
@@ -657,14 +700,14 @@ test('a deferred investigation end keeps the message it claimed', async t => {
 // The completion gate's source callback and the facts saved inside it
 // ---------------------------------------------------------------------------
 
-/** The main turn's end arrives while its child still holds the inbox message. */
+/** The main turn's plain reply arrives while its child still holds the inbox message. */
 async function mainGateWithMessage(space: Workspace, authority: Authority, limits?: { timeoutMs?: number }): Promise<{
   session: Session;
   submission: Awaited<ReturnType<Session['submit']>>;
   gate: Gate;
 }> {
   const gate = Promise.withResolvers<void>();
-  const parent = new Lane([createCall('a'), { gate: gate.promise, result: endResult('ok') }, endResult('spare')]);
+  const parent = new Lane([createCall('a'), { gate: gate.promise, result: textResult('ok') }, textResult('spare')]);
   const child = new Lane([queryCall(), sendToParent('relay me'), endResult()]);
   const protocol = new Routed(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
   const session = space.chat(protocol, authority.call, { count: 0 }, limits);

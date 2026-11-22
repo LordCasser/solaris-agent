@@ -147,6 +147,7 @@ fn channel(kind: &str) -> Channel {
             instructions: "Child lane".into(),
             max_output_tokens: Some(150),
             tools: Some(vec!["fetch".into()]),
+            deferred_tools: None,
             end: Some(json!({"type":"object"})),
         }],
     });
@@ -171,6 +172,7 @@ fn channel(kind: &str) -> Channel {
             })
         });
         WorkflowChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,

@@ -15,11 +15,15 @@ import { ServiceError } from '../errors/serviceError.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import { stoppedUnknownAttempt, publicDiagnostics } from '../core/model/attempt.js';
 import type { AttemptRecord, PublicDiagnostics } from '../core/model/attempt.js';
-import { skillSources } from '../core/model/selection.js';
-import type { SelectionHost, SelectionSource } from '../core/model/selection.js';
+import { frozenBinding, skillSources } from '../core/model/selection.js';
+import type { FrozenRequest } from '../core/model/request.js';
+import type { ModelBinding, SelectionHost, SelectionSource } from '../core/model/selection.js';
 import { authorizeRequestRead, authorizeSourceRead, skillOutbound } from '../core/model/skillText.js';
+import { runRecall } from './recall.js';
+import { interruptedRecall, resumeInterruptedRecall } from './recallResume.js';
+import type { InterruptedRecall } from './recallResume.js';
 import { conversationInit, CONVERSATION_KEY } from '../core/conversation/conversation.js';
-import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
+import { attemptKey, parseAttemptKey, requestAttempts, uniqueAttemptForms } from '../records/attempt.js';
 import { BINDING_KEY, bindingRecord, checkedBinding } from '../records/binding.js';
 import { LOOP_KEY } from '../records/loop.js';
 import { WORKFLOW_KEY } from '../records/checkpoint.js';
@@ -37,17 +41,18 @@ import { deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js'
 import { resolveSecret } from './credential.js';
 import { frozenAnswerRef, runGeneration } from './generation.js';
 import { awaitingContinuation, interruptedSummary, resumeInterruptedSummary } from './summaryResume.js';
+import { admitManual, cancelManual, getManual, openManual, resumeManual, type CompactRequest, type CompactReceipt, type ManualOperation } from './summaryResume.js';
 import type { SummarySubject } from './summaryResume.js';
-import { adoptedContinuations } from '../core/execution/compaction.js';
+import { adoptedContinuations, continuationState, unfinishedCompactions, willResendSummary } from '../core/execution/compaction.js';
 import type { CompactionContinuation, SummaryResume } from '../core/execution/compaction.js';
 import { admitToolBatch, commitModelRequest, failTree, toolCeiling } from '../core/execution/treeQuota.js';
 import type { TreeAdmission, TreeLedger } from '../core/execution/treeQuota.js';
 import { runWorkflow } from '../core/execution/workflow/run.js';
 import { runLoop } from '../core/execution/loop/run.js';
 import { continueWorkflow } from './continuation.js';
-import { validateInput } from './input.js';
-import type { SubmitOptions } from './input.js';
-import { assertAdmissionBranch, branchForSubmit } from './branchAdmission.js';
+import { carriedSubmitter, validateInput } from './input.js';
+import type { SubmitOptions, Submitter } from './input.js';
+import { assertAdmissionBranch, branchForSubmit, currentBranch } from './branchAdmission.js';
 import { captureControlBranch, requireCurrentBranch } from './branchControl.js';
 import { InteractiveSession } from './interactive.js';
 import { whenIdle } from './idle.js';
@@ -104,9 +109,16 @@ export type Access = {
   sessionId: string | null;
   principal: unknown;
   tool?: ToolAccess;
-  /** Original complete model key, only on response-body read qualification. */
+  /** Complete model key on model selection, model dispatch, and response-body reads. */
   model?: string;
   sources?: readonly string[];
+  /** Trusted submitter snapshot. It never replaces `principal`.
+
+      `submit` carries the identity this new admission is binding, and only
+      when that attempt supplied one. `execute` carries the identity already
+      frozen on the input that owns the call, attached by the tool path.
+      The two are separate copies. Every other action omits the field. */
+  submitter?: Submitter;
 };
 
 export type Authorize = (access: Access) => boolean | null | undefined;
@@ -136,7 +148,7 @@ export function stopWaitMs(deadlineAt: string | undefined): number {
     the inputs still waiting when the decision was saved: only `preserve` is
     written, so every record without the field — including every one written
     before the parameter existed — already reads as the default `discard`. */
-export type StopRecord = { status: 'cancelled'; requestId?: string; requestedAt: string; queue?: 'preserve' };
+export type StopRecord = { status: 'cancelled'; requestId?: string; operationId?: string; requestedAt: string; queue?: 'preserve' };
 
 /** Scope and queue choice, with an optional target for branching kinds. */
 export type CancelScope = 'current-turn' | 'session';
@@ -299,6 +311,9 @@ function adoptedStop(value: unknown): StopRecord | null {
   if (value === undefined) return null;
   if (!isJsonObject(value) || typeof value.status !== 'string') throw new ServiceError('corrupt-session', 503);
   if (value.requestId !== undefined && typeof value.requestId !== 'string') throw new ServiceError('corrupt-session', 503);
+  if (value.operationId !== undefined && (typeof value.operationId !== 'string' || value.operationId === '' || value.requestId !== undefined)) {
+    throw new ServiceError('corrupt-session', 503);
+  }
   return value as StopRecord;
 }
 
@@ -362,23 +377,46 @@ function pathWorkflow(channel: Channel): boolean {
   return channel.kind === 'workflow' || channel.kind === 'loop';
 }
 
-/** Restore the tool-batch limit captured when this session was created.
+/** Restore the recall synthesis choice captured when this session was created.
+
+    Older records have no snapshot field and default to false, rather than
+    adopting a later deployment's declaration. */
+function restoredRecallSynthesis(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (!isJsonObject(value)) throw new ServiceError('corrupt-session', 503);
+  const keys = Reflect.ownKeys(value);
+  if (keys.length !== 1 || keys[0] !== 'synthesis' || typeof value.synthesis !== 'boolean') {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  return value.synthesis;
+}
+
+/** Restore the tool-batch limit and recall choice captured when this session was created.
 
     Older records have no snapshot field and therefore retain the consumer
-    default of one, rather than adopting a later deployment's declaration. */
-function restoredToolConcurrency(channel: Channel, value: unknown): Channel {
+    defaults (concurrency 1, synthesis false), rather than adopting a later
+    deployment's declaration. */
+function restoredToolConcurrency(channel: Channel, value: unknown, recallValue?: unknown): Channel {
   if (channel.kind === 'generation') return channel;
   const maxConcurrentTools = value === undefined ? 1 : value;
   if (typeof maxConcurrentTools !== 'number' || !Number.isSafeInteger(maxConcurrentTools) || maxConcurrentTools < 1) {
     throw new ServiceError('corrupt-session', 503);
   }
-  return { ...channel, limits: { ...channel.limits, maxConcurrentTools } };
+  return {
+    ...channel,
+    limits: { ...channel.limits, maxConcurrentTools },
+    recall: { synthesis: restoredRecallSynthesis(recallValue) },
+  };
 }
 
-/** Give a new session its own copy of the declared channel limits. */
+/** Give a new session its own copy of the declared channel limits and recall choice. */
 function captureSessionChannel(channel: Channel): Channel {
   if (channel.kind === 'generation') return channel;
-  return { ...channel, limits: { ...channel.limits } };
+  return {
+    ...channel,
+    limits: { ...channel.limits },
+    ...(channel.recall === undefined ? {} : { recall: { synthesis: channel.recall.synthesis } }),
+  };
 }
 
 /** Copy only the sources of the resolved, dispatchable user-tool surfaces. */
@@ -435,6 +473,8 @@ export class Session implements SessionHandle {
   boundHash: string | null;
   /** Skill text captured beside the journal. Open, recover and rebind only read this. */
   readonly skillSnapshot: Readonly<Record<string, string>>;
+  /** Discoverable metadata frozen with that snapshot. Empty means this session has no discovery. */
+  readonly skillCatalog: { readonly entries: readonly { readonly id: string; readonly description: string; readonly whenToUse: string }[]; readonly catalogBudgetTokens: number };
   readonly submissions = new Map<string, Submission>();
   /** The interactive state; null for every other channel kind. */
   readonly interactive: InteractiveSession | null;
@@ -453,6 +493,7 @@ export class Session implements SessionHandle {
   private recovering: Submission | null = null;
   /** The submission a recovery-owned summary resume still drives. */
   private summaryResume: Submission | null = null;
+  manualDriver: Submission | null = null;
 
   private readonly attemptObservations = new AttemptObservations();
 
@@ -474,6 +515,17 @@ export class Session implements SessionHandle {
     // 唤醒属于同一观察所有者的本地事件,不是第二条总线;句柄不回调用户。
     observation.bindPreview(requestRef, number, () => notifyPreview(this, requestRef, number));
     return observation;
+  }
+
+  /** Propagate an earlier included deadline to streams and waiters already on this tree. */
+  tightenTreeDeadline(requestId: string, deadlineAt: string): void {
+    for (const entry of this.previewObservations()) {
+      const request = this.journal.records.get(`request:${entry.requestRef}`);
+      if (isJsonObject(request) && isJsonObject(request.owner) && request.owner.submissionId === requestId) {
+        entry.observation.tightenDeadline(deadlineAt);
+      }
+    }
+    if (this.delegation !== null) notify(this.delegation);
   }
 
   /** @internal One existing attempt observation, without registering a new one. */
@@ -506,7 +558,9 @@ export class Session implements SessionHandle {
     this.createdAt = options.createdAt;
     this.availableHash = options.availableHash;
     this.boundHash = options.availableHash;
-    this.skillSnapshot = loadSnapshot(options.journal.path);
+    const loadedSkills = loadSnapshot(options.journal.path);
+    this.skillSnapshot = loadedSkills.bodies;
+    this.skillCatalog = { entries: loadedSkills.entries, catalogBudgetTokens: loadedSkills.catalogBudgetTokens };
     const channel = options.channel;
     this.delegation = this.buildDelegation(channel, options.delegation);
     this.interactive = channel.kind === 'interactive' ? new InteractiveSession(this, channel) : null;
@@ -548,10 +602,11 @@ export class Session implements SessionHandle {
       historyConversations: entries => historyConversations(session, entries),
       readHistory: key => readHistory(session, captureHistory(session), key),
       readContext: (key, throughIndex) => readContext(session, captureHistory(session), key, throughIndex),
-      check: action => this.check(action),
+      check: (action, model) => this.check(action, model),
       toolDecision: (action, tool, sources) => this.toolDecision(action, tool, sources),
       sourceDecision: sources => this.sourceDecision(sources),
-      readRecords: untilCommit => this.readRecords(untilCommit),
+      readRecords: (untilCommit, branchId, head) => captureHistory(session, { untilCommit, branchId, head }).records,
+      pathRecords: () => captureHistory(session).records,
       secretFor: provider => this.secretFor(provider),
       signalFor: requestId => this.submissions.get(requestId)?.signal ?? new AbortController().signal,
       deadlineFor: requestId => this.deadlineOf(requestId),
@@ -571,7 +626,9 @@ export class Session implements SessionHandle {
       blockOwner: requestId => this.blockOwnedInput(requestId),
       outbound: request => skillOutbound(this, request),
       authorizeSources: request => authorizeRequestRead(this, request),
+      recall: execution => runRecall(this, execution),
       recoveryBytes: pending => this.previewRecoveryBytes(pending),
+      skillCatalog: () => this.skillCatalog,
     };
   }
 
@@ -588,7 +645,10 @@ export class Session implements SessionHandle {
       createdAt,
       toolSources: captureToolSources(options),
     };
-    if (channel.kind !== 'generation') sessionRecord.maxConcurrentTools = channel.limits.maxConcurrentTools ?? 1;
+    if (channel.kind !== 'generation') {
+      sessionRecord.maxConcurrentTools = channel.limits.maxConcurrentTools ?? 1;
+      if (channel.recall !== undefined) sessionRecord.recall = { synthesis: channel.recall.synthesis };
+    }
     // The optional create metadata is part of the same atomic batch: session
     // identity, owner and metadata are one committed fact. An omitted or null
     // metadata keeps the record without the key.
@@ -616,7 +676,7 @@ export class Session implements SessionHandle {
     if (!isJsonObject(created) || typeof created.createdAt !== 'string') {
       throw new ServiceError('corrupt-session', 503);
     }
-    const channel = restoredToolConcurrency(options.channel, created.maxConcurrentTools);
+    const channel = restoredToolConcurrency(options.channel, created.maxConcurrentTools, created.recall);
     const session = new Session({ ...options, channel, createdAt: created.createdAt });
     const binding = options.journal.records.get(BINDING_KEY);
     // A journal written before bindings existed carries none: it keeps its
@@ -678,22 +738,56 @@ export class Session implements SessionHandle {
   }
 
   /** Check one action against the host authorization callback. */
-  check(action: Action): void {
+  check(action: Action, model?: string): void {
     requireAuthority(this.authorize, {
       action,
       channel: this.channel.name,
       sessionId: this.sessionId,
       principal: this.principal,
+      ...(model === undefined ? {} : { model }),
     });
   }
 
+  /** Authorize one new input. A carried submitter is an independent snapshot. */
+  private authorizeSubmit(submitter?: Submitter): void {
+    requireAuthority(this.authorize, {
+      action: 'submit',
+      channel: this.channel.name,
+      sessionId: this.sessionId,
+      principal: this.principal,
+      ...(submitter === undefined ? {} : { submitter: { namespace: submitter.namespace, id: submitter.id } }),
+    });
+  }
+
+  /** Replay one admitted id after the current read.
+
+      The identity is copied before the read callback, so that callback cannot
+      change the comparison. A missing or different binding conflicts and
+      writes nothing. Omitting it keeps the original read-only replay. */
+  replaySubmit(requestId: string, submitter?: Submitter): Submission | undefined {
+    const existing = this.submissions.get(requestId);
+    if (existing === undefined) return undefined;
+    const claimed = submitter === undefined ? undefined : { namespace: submitter.namespace, id: submitter.id };
+    this.check('read');
+    if (claimed !== undefined) this.conflictUnlessBound(requestId, claimed);
+    return existing;
+  }
+
+  /** The first admission's submitter, or a conflict when this attempt differs. */
+  private conflictUnlessBound(requestId: string, submitter: Submitter): void {
+    const bound = this.interactive?.inputs.get(requestId)?.submitter;
+    if (bound !== undefined && bound.namespace === submitter.namespace && bound.id === submitter.id) return;
+    throw new ServiceError('submitter-conflict', 409);
+  }
+
   /** Check the execute action without deciding it: false denies, null is unknown. */
-  executeDecision(): boolean | null {
+  executeDecision(model?: string): boolean | null {
     return authorityDecision(this.authorize, {
       action: 'execute',
       channel: this.channel.name,
       sessionId: this.sessionId,
       principal: this.principal,
+      ...(model === undefined ? {} : { model }),
     });
   }
 
@@ -703,14 +797,15 @@ export class Session implements SessionHandle {
       snapshot, an evidence read's own prepared arguments — and `sources` is
       the declared material scope behind it, so the host decides per resource
       rather than per action name. */
-  toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null {
+  toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[], submitter?: Submitter): boolean | null {
     return authorityDecision(this.authorize, {
       action,
       channel: this.channel.name,
       sessionId: this.sessionId,
       principal: this.principal,
-      tool,
+      tool: submitter === undefined ? tool : { name: tool.name, arguments: clone(tool.arguments) },
       sources,
+      ...(submitter === undefined ? {} : { submitter: clone(submitter) }),
     });
   }
 
@@ -719,7 +814,7 @@ export class Session implements SessionHandle {
       Delivery and consumption authorize the sources a message froze, not the
       tool that produced them, so the access names no tool: a receiver need
       not be able to execute the original producer. */
-  private sourceDecision(sources: readonly string[]): boolean | null {
+  sourceDecision(sources: readonly string[]): boolean | null {
     return authorityDecision(this.authorize, {
       action: 'read',
       channel: this.channel.name,
@@ -727,14 +822,6 @@ export class Session implements SessionHandle {
       principal: this.principal,
       sources: [...sources],
     });
-  }
-
-  /** The physical records as of one committed seq, for a fixed material closure. */
-  private readRecords(untilCommit: number): ReadonlyMap<string, unknown> {
-    if (!Number.isSafeInteger(untilCommit) || untilCommit < 1 || untilCommit > this.journal.seq) {
-      throw new ServiceError('corrupt-session', 503);
-    }
-    return this.journal.snapshot({ untilSeq: untilCommit });
   }
 
   /** Require an allowing decision for one tool action; denial and unknown differ.
@@ -798,31 +885,67 @@ export class Session implements SessionHandle {
   async submit(requestId: string, content: string, options: SubmitOptions = {}): Promise<Submission> {
     const existing = this.submissions.get(requestId);
     if (existing !== undefined) {
+      // Copy the carried identity, or stage its shape error, before read can
+      // mutate the caller's options. A refused read still wins; the staged
+      // shape error is reported only after read allows.
+      let submitter: Submitter | undefined;
+      let invalid: ServiceError | undefined;
+      try {
+        submitter = carriedSubmitter(options);
+      } catch (error) {
+        if (!(error instanceof ServiceError)) throw error;
+        invalid = error;
+      }
       this.check('read');
+      if (invalid !== undefined) throw invalid;
+      if (submitter !== undefined) this.conflictUnlessBound(requestId, submitter);
       return existing;
     }
     if (!isJsonObject(options)) throw new ServiceError('invalid-input');
     const mode = options.mode;
-    if (mode !== undefined && mode !== 'followUp' && mode !== 'steer') throw new ServiceError('invalid-input');
+    if (mode !== undefined && mode !== 'followUp' && mode !== 'steer' && mode !== 'interrupt') throw new ServiceError('invalid-input');
+    const turnId = options.turnId;
+    if (mode === 'interrupt') {
+      if (typeof turnId !== 'string' || turnId === '' || 'queue' in options || 'scope' in options) throw new ServiceError('invalid-input');
+      if (options.branchId !== undefined && (typeof options.branchId !== 'string' || options.branchId === '')) throw new ServiceError('invalid-branch-id');
+      validateInput(requestId, content);
+      const submitter = carriedSubmitter(options);
+      const interactive = this.interactive;
+      if (interactive === null || submitter !== undefined) throw new ServiceError('unsupported-capability');
+      const entryBranch = currentBranch(this.journal.records);
+      const branchId = options.branchId ?? entryBranch;
+      const candidate = interactive.interruptCandidate(turnId);
+      return interactive.submitInterrupt(requestId, content, branchId, turnId, entryBranch, candidate, () => this.authorizeSubmit());
+    }
+    if ('turnId' in options) throw new ServiceError('invalid-input');
     const interactive = this.interactive;
     if (mode === 'steer' && interactive === null) throw new ServiceError('unsupported-capability');
     validateInput(requestId, content);
+    const submitter = carriedSubmitter(options);
+    // Only a new interactive followUp can freeze a submitter. Steer and every
+    // other channel keep their original admission when the field is absent.
+    if (submitter !== undefined && (mode === 'steer' || interactive === null)) throw new ServiceError('unsupported-capability');
     // New-ID submit authorization sits after the idempotency lookup and
     // input-shape validation but before every host staging callback and
     // business check: a deny or unknown decision must cost zero appends and
     // zero callbacks (design-f12 D1); the replay path above stays `read`.
-    this.check('submit');
+    this.authorizeSubmit(submitter);
+    // That callback can admit this id before the branch is resolved. Compare a
+    // carried identity under the current read first, so a bad or stale branch
+    // cannot precede it. An attempt without one keeps the original order.
+    if (submitter !== undefined) {
+      const claimed = this.replaySubmit(requestId, submitter);
+      if (claimed !== undefined) return claimed;
+    }
+    if (interactive !== null && !this.submissions.has(requestId)) this.requireNoManual();
     const branchId = branchForSubmit(this.channel.kind, this.journal.records, options);
-    if (interactive !== null) return interactive.submit(requestId, content, branchId, mode);
+    if (interactive !== null) return interactive.submit(requestId, content, branchId, mode, submitter);
     if (this.submissions.size > 0) throw new ServiceError('input-limit', 409);
     const loop = this.loop;
     if (loop !== null) return loop.submit(requestId, content);
     const { changes, record } = this.stageAdmission(requestId, content);
-    const reentrant = this.submissions.get(requestId);
-    if (reentrant !== undefined) {
-      this.check('read');
-      return reentrant;
-    }
+    const reentrant = this.replaySubmit(requestId, submitter);
+    if (reentrant !== undefined) return reentrant;
     if (branchId !== undefined) record.branchId = branchId;
     assertAdmissionBranch(this.channel.kind, this.journal.records, branchId);
     // initial/progress callbacks may configure: fix the layer they left behind.
@@ -939,7 +1062,8 @@ export class Session implements SessionHandle {
       `listSessions` reuses this projection after its own per-item
       authorization so a listed session costs exactly one callback. */
   viewProjection(): SessionView {
-    const kind = this.channel.kind;
+    const initial = this.journal.records.get('session');
+    const kind = isJsonObject(initial) && typeof initial.kind === 'string' ? initial.kind : this.channel.kind;
     if (kind === 'interactive' || kind === 'workflow') {
       const timeline = checkedTimeline(this.journal.records);
       const current = timeline.current;
@@ -1048,6 +1172,35 @@ export class Session implements SessionHandle {
     return safePointPage(this, options);
   }
 
+  compact(request: CompactRequest): Promise<CompactReceipt> { return admitManual(this, request); }
+
+  requireNoManual(): void {
+    if (openManual(this) !== undefined) throw new ServiceError('compaction-busy', 409);
+  }
+
+  /** A correction contributes its selected deadline; it never selects a new model or skills. */
+  selectedInputTimeout(): number | undefined {
+    return projectValues(this.configurationSurface().values, this.explicitLayer()).limits?.timeoutMs;
+  }
+
+  manualSelection(): ConfigurationValues {
+    return projectValues(this.configurationSurface().values, this.explicitLayer());
+  }
+
+  driveManual(op: ManualOperation): Promise<void> {
+    const driver = new Submission(op.operationId);
+    this.manualDriver = driver;
+    const task = Promise.resolve().then(() => resumeManual(this, op, driver.signal)).finally(() => {
+      if (this.manualDriver === driver) this.manualDriver = null;
+    });
+    driver.attach(task);
+    return task;
+  }
+
+  appendManual(changes: readonly Change[]): void {
+    this.attemptObservations.append(changes, batch => this.commitChanges(batch));
+  }
+
   /** Fork a new branch at one safe point and select it, in one commit.
 
       The command compares the caller's `{branchId, head}` snapshot with the
@@ -1071,7 +1224,7 @@ export class Session implements SessionHandle {
       recover. */
   configuration(): ConfigurationView {
     this.check('read');
-    return this.configurationView();
+    return this.filterDiscoverable(this.configurationView());
   }
 
   /** What one dispatch copies from: the admitted input's recorded selection and its host facts.
@@ -1085,9 +1238,9 @@ export class Session implements SessionHandle {
   }
 
   /** Host facts one stored selection resolves against. */
-  private selectionHost(): SelectionHost {
+  selectionHost(): SelectionHost {
     return {
-      modelFor: model => this.configureModels().get(model),
+      bindingFor: model => this.configureBindings().get(model),
       presetFor: (selector, presetId) => this.channel.instructionPresets?.[selector]?.[presetId],
     };
   }
@@ -1105,16 +1258,63 @@ export class Session implements SessionHandle {
   configure(values: unknown, options: ConfigureOptions = {}): ConfigurationView {
     const { branchId } = options;
     const declared = this.configurationSurface();
-    const explicit = acceptExplicit(declared.options, declared.values, values, this.configureModels());
+    const models = new Map([...this.configureBindings()].map(([key, { entry }]) => [key, entry]));
+    const explicit = acceptExplicit(declared.options, declared.values, values, models);
     this.check('configure');
     const captured = this.configureBranch(branchId);
+    this.authorizeDiscoverableChoice(explicit, declared.options);
     this.configureMaterial(explicit);
     this.recheckConfigurationHead(captured);
-    if (sameJson(explicit, this.explicitLayer())) return this.configurationView();
+    if (sameJson(explicit, this.explicitLayer())) return this.filterDiscoverable(this.configurationView());
+    // The receipt is filtered by the same reads. An unconfirmable disclosure
+    // fails before the append, so a view that cannot be returned is not stored.
+    this.filterDiscoverable(this.configurationView());
     const changes: Change[] = [{ id: EXPLICIT_KEY, value: explicit }];
     if (captured !== null) changes.push({ id: branchExplicitId(captured.branchId), value: explicit });
     this.appendBusiness(changes);
-    return this.configurationView();
+    return this.filterDiscoverable(this.configurationView());
+  }
+
+  /** Read each explicit discoverable id before saying whether it is selectable.
+
+      A denial and an unknown decision look the same for a hidden id and for
+      an id that was never declared, because membership is reported only after
+      the read is allowed. */
+  private authorizeDiscoverableChoice(explicit: Record<string, unknown>, options: ConfigurationOptions): void {
+    const listed = explicit.discoverableSkills;
+    if (listed === undefined) return;
+    if (!Array.isArray(listed)) throw new ServiceError('invalid-configuration');
+    for (const id of listed) {
+      if (typeof id !== 'string') throw new ServiceError('invalid-configuration');
+      const decision = this.sourceDecision([`skill:${id}`]);
+      if (decision !== true) throw new ServiceError(decision === false ? 'forbidden' : 'authorization-unavailable', decision === false ? 403 : 503);
+    }
+    const allowed = new Set(options.discoverableSkills ?? []);
+    for (const id of listed) {
+      if (!allowed.has(id as string)) throw new ServiceError('invalid-configuration');
+    }
+  }
+
+  /** Drop discoverable ids the caller cannot read. An unknown read returns no partial view. */
+  private filterDiscoverable(view: ConfigurationView): ConfigurationView {
+    const optionIds = view.options.discoverableSkills;
+    const valueIds = view.values.discoverableSkills;
+    if (optionIds === undefined && valueIds === undefined) return view;
+    const seen: string[] = [];
+    for (const id of [...(optionIds ?? []), ...(valueIds ?? [])]) {
+      if (!seen.includes(id)) seen.push(id);
+    }
+    const readable = new Set<string>();
+    for (const id of seen) {
+      const decision = this.sourceDecision([`skill:${id}`]);
+      if (decision === null) throw new ServiceError('authorization-unavailable', 503);
+      if (decision === true) readable.add(id);
+    }
+    const options = { ...view.options };
+    const values = { ...view.values };
+    if (optionIds !== undefined) options.discoverableSkills = optionIds.filter(id => readable.has(id));
+    if (valueIds !== undefined) values.discoverableSkills = valueIds.filter(id => readable.has(id));
+    return { ...view, options, values };
   }
 
   /** The creation snapshot, or two empty objects when no surface was stored. */
@@ -1142,11 +1342,11 @@ export class Session implements SessionHandle {
     };
   }
 
-  /** Catalog entries by `provider/model` for this session's bound positions. */
-  private configureModels(): ReadonlyMap<string, ProviderModel> {
-    const models = new Map<string, ProviderModel>();
+  /** Catalog bindings by `provider/model` for this session's bound positions. */
+  private configureBindings(): ReadonlyMap<string, ModelBinding> {
+    const models = new Map<string, ModelBinding>();
     const absorb = (provider: Provider): void => {
-      for (const entry of provider.models) models.set(`${provider.id}/${entry.id}`, entry);
+      for (const entry of provider.models) models.set(`${provider.id}/${entry.id}`, { provider, entry });
     };
     absorb(this.provider);
     for (const binding of this.configurations.values()) absorb(binding.provider);
@@ -1350,7 +1550,8 @@ export class Session implements SessionHandle {
 
       Request ownership belongs here, after the caller's invocation/turn guard;
       generic business batches never infer adoption from an arbitrary success. */
-  commitAttempt(requestId: string, requestRef: string, attempt: AttemptRecord, extraChanges: readonly Change[], append: (changes: readonly Change[]) => void): boolean {
+  commitAttempt(requestId: string | { operationId: string }, requestRef: string, attempt: AttemptRecord, extraChanges: readonly Change[], append: (changes: readonly Change[]) => void): boolean {
+    if (this.journal.records.has(`interrupt:${requestRef}:${attempt.number}`)) return false;
     const id = attemptKey(requestRef, attempt.number);
     const forms = [id, `attempt:${requestRef}`].flatMap(key => {
       const value = this.journal.records.get(key);
@@ -1368,7 +1569,8 @@ export class Session implements SessionHandle {
     if (previous !== undefined && previous.status !== 'pending') return false;
     const request = this.journal.records.get(`request:${requestRef}`);
     if (!isJsonObject(request) || (request.requestRef !== undefined && request.requestRef !== requestRef)
-      || !isJsonObject(request.owner) || request.owner.submissionId !== requestId) {
+      || !isJsonObject(request.owner) || (typeof requestId === 'string' ? request.owner.submissionId !== requestId
+        : request.origin !== 'manual-compaction' || request.owner.operationId !== requestId.operationId)) {
       throw new ServiceError('corrupt-session', 503);
     }
     const result = { text: attempt.text, blocks: attempt.blocks.map(block => ({ ...block })), stop: attempt.stop };
@@ -1422,7 +1624,9 @@ export class Session implements SessionHandle {
 
     const changes: Change[] = [];
     for (const form of uniqueAttemptForms(forms)) {
-      if (form.value.status === 'pending') changes.push({ id: form.id, value: stoppedUnknownAttempt(form.value) });
+      if (form.value.status === 'pending' && !this.journal.records.has(`interrupt:${form.requestRef}:${form.number}`)) {
+        changes.push({ id: form.id, value: stoppedUnknownAttempt(form.value) });
+      }
     }
     if (changes.length > 0) this.appendBusiness(changes);
   }
@@ -1448,7 +1652,7 @@ export class Session implements SessionHandle {
       and reads as `discard`. */
   stopPreservesQueue(requestId: string, source: FinalizeSource): boolean {
     const stop = this.stop;
-    if (stop === null || stop.queue !== 'preserve') return false;
+    if (stop === null || stop.operationId !== undefined || stop.queue !== 'preserve') return false;
     return source === 'interrupted' || this.stopAddresses(requestId);
   }
 
@@ -1462,7 +1666,7 @@ export class Session implements SessionHandle {
   /** Report whether the saved stop decision addresses one input. */
   stopAddresses(requestId: string): boolean {
     const stop = this.stop;
-    return stop !== null && (stop.requestId === undefined || stop.requestId === requestId);
+    return stop !== null && stop.operationId === undefined && (stop.requestId === undefined || stop.requestId === requestId);
   }
 
   /** The saved stop decision as one input's terminal, when it addresses it.
@@ -1519,7 +1723,11 @@ export class Session implements SessionHandle {
     const { scope, queue } = cancelChoices(this.channel.kind, options);
     const branchId = captureControlBranch(this.channel.kind, this.journal.records, options);
     const interactive = this.interactive;
-    if (interactive !== null) return interactive.cancel(turnId, queue, branchId);
+    if (interactive !== null) {
+      const op = turnId === undefined && interactive.active === null ? openManual(this) : undefined;
+      if (op !== undefined) return cancelManual(this, op, branchId);
+      return interactive.cancel(turnId, queue, branchId);
+    }
     if (turnId === undefined) return this.cancelSingle(scope, branchId);
     this.check('cancel');
     throw new ServiceError('nothing-to-cancel', 409);
@@ -1547,7 +1755,10 @@ export class Session implements SessionHandle {
     // before the interrupt it carries, so a refusal costs no admission and no
     // stop; the cancel/read checks below keep their original order and meaning
     // once it allows. An id whose replay this call returns never passes it.
-    if (!this.submissions.has(requestId)) this.check('submit');
+    if (!this.submissions.has(requestId)) {
+      this.requireNoManual();
+      this.check('submit');
+    }
     const branchId = this.submissions.has(requestId) ? undefined : captureControlBranch(this.channel.kind, this.journal.records, options);
     this.check('cancel');
     const existing = this.submissions.get(requestId);
@@ -1555,6 +1766,7 @@ export class Session implements SessionHandle {
       this.check('read');
       return existing;
     }
+    this.requireNoManual();
     validateInput(requestId, content);
     const { queue } = cancelChoices(this.channel.kind, options);
     requireCurrentBranch(this.journal.records, branchId);
@@ -1674,12 +1886,24 @@ export class Session implements SessionHandle {
       therefore published by a task this call starts, which carries the
       submission, so `close` cancels it and `wait` resolves on that terminal. */
   recover(): boolean {
+    const op = openManual(this);
+    if (op !== undefined) {
+      if (this.manualDriver !== null || this.closing) return false;
+      const stop = this.journal.records.get('stop');
+      if (!(isJsonObject(stop) && stop.operationId === op.operationId) && !expired(op.deadlineAt)
+        && (this.implementationDrifted() || this.boundHash !== op.boundHash)) throw new ServiceError('implementation-incompatible', 409);
+      // The installed clock can synchronously close, cancel or start recovery.
+      if (this.closing || this.manualDriver !== null || openManual(this)?.operationId !== op.operationId) return false;
+      void this.driveManual(op);
+      return true;
+    }
     // Settlement first (priority 1-3 closures): these extend decisions
     // already saved, not new execution, so the gate below rules only the
     // resume (design-f12 D3).
     const pending = this.awaitingSummary();
+    const pendingRecall = pending === null ? this.awaitingRecall() : null;
     let resume: (() => boolean) | null = null;
-    if (pending === null) resume = this.settleRecovery();
+    if (pending === null && pendingRecall === null) resume = this.settleRecovery();
     // The routed input keeps its own settlement for the resume above, but the
     // expired heads' pure disposal still commits here under every decision.
     else this.interactive?.discardExpiredHeads();
@@ -1692,12 +1916,122 @@ export class Session implements SessionHandle {
     // under the original binding never resumes under a different one —
     // rebind, not recover, is what accepts a changed deployment.
     if (this.implementationDrifted()) throw new ServiceError('implementation-incompatible', 409);
+    this.checkRecoveryBindings(pending?.subject, pendingRecall);
     this.check('execute');
     if (pending !== null) {
       this.resumeSummary(pending);
       return true;
     }
+    if (pendingRecall !== null) {
+      this.resumeRecall(pendingRecall);
+      return true;
+    }
     return this.continueRecovery(resume);
+  }
+
+  /** Check the frozen positions the selected recovery branch can send. */
+  private checkRecoveryBindings(
+    summary: SummarySubject | undefined,
+    recall: { readonly subject: SummarySubject; readonly positions: readonly InterruptedRecall[] } | null = null,
+  ): void {
+    if (this.closing) return;
+    const records = this.journal.records;
+    const turn = this.interactive?.currentTurn();
+    if (recall !== null) {
+      if (expired(turn?.deadlineAt ?? recall.subject.deadlineAt)) return;
+      for (const position of recall.positions) {
+        if (position.stage !== 'frozen') continue;
+        const provider = this.recallRecoveryProvider(position.conversationKey, recall.subject.requestId);
+        if (provider !== undefined) this.checkRecoveryBinding(recall.subject.requestId, position.recallRequest, provider);
+      }
+      return;
+    }
+    if (summary !== undefined) {
+      if (expired(turn?.deadlineAt ?? summary.deadlineAt)) return;
+      const requestId = summary.requestId;
+      for (const position of unfinishedCompactions(records, requestId)) {
+        const provider = this.compactionRecoveryProvider(position.sourceRequest.owner.conversationKey, requestId);
+        if (provider !== undefined && willResendSummary(records, position.summary)) {
+          this.checkRecoveryBinding(requestId, position.summaryRequest, provider);
+        }
+      }
+      for (const position of adoptedContinuations(records, requestId)) {
+        const provider = this.compactionRecoveryProvider(position.conversationKey, requestId);
+        if (provider === undefined) continue;
+        const { saved, cause } = continuationState(records, position.replacement);
+        if (saved === null && cause === null) this.checkRecoveryBinding(requestId, position.replacementRequest, provider);
+      }
+      return;
+    }
+
+    const input = this.inputRecord;
+    if (this.channel.kind === 'generation' && input?.status === 'blocked') {
+      const ref = frozenAnswerRef(this, input.requestId);
+      if (ref !== null) this.checkRecoveryBinding(input.requestId, records.get(`request:${ref}`), this.provider);
+    }
+    const continuation = this.interactive?.recoveryAnswer();
+    if (continuation !== undefined && turn?.status === 'running') {
+      this.checkRecoveryBinding(turn.requestId, continuation.record, this.provider);
+      return;
+    }
+    if (turn?.status !== 'blocked') return;
+    const submission = this.submissions.get(turn.requestId);
+    if (submission === undefined || (submission.settling() && !submission.blocked())) return;
+    if (submission.running() && this.delegation !== null && hasParkedChild(this.delegation, turn.requestId)) return;
+
+    // A blocked main turn rebuilds its latest answer. A cold ordinary child
+    // round either closes or resumes its admitted wait before any new freeze.
+    let answer: { ref: string; request: Record<string, unknown> } | undefined;
+    for (const key of records.keys()) {
+      if (!key.startsWith('request:')) continue;
+      const request = records.get(key);
+      if (!isJsonObject(request) || !isJsonObject(request.owner)) continue;
+      if (request.purpose !== undefined && request.purpose !== 'answer') continue;
+      const { owner } = request;
+      if (owner.submissionId === turn.requestId && owner.turnId === turn.turnId && owner.conversationKey === CONVERSATION_KEY) {
+        answer = { ref: key.slice('request:'.length), request };
+      }
+    }
+    if (answer === undefined) return;
+    const attempt = requestAttempts(records, answer.ref).at(-1)?.value;
+    const failure = attempt?.error;
+    if (attempt === undefined || (isJsonObject(failure) && failure.code === 'authorization-unavailable')) {
+      this.checkRecoveryBinding(turn.requestId, answer.request, this.provider);
+    }
+  }
+
+  private recallRecoveryProvider(key: string, requestId: string): Provider | undefined {
+    if (key === CONVERSATION_KEY) {
+      const turn = this.interactive?.currentTurn();
+      return (turn?.status === 'running' || turn?.status === 'blocked') && turn.requestId === requestId ? this.provider : undefined;
+    }
+    const child = this.delegation?.children.get(key);
+    if (child !== undefined) {
+      return child.record.requestId === requestId && child.record.status === 'working' && !child.isDriving
+        ? child.binding.provider : undefined;
+    }
+    return this.workflow?.investigationByHistory(key)?.binding.provider;
+  }
+
+  private compactionRecoveryProvider(key: string | undefined, requestId: string): Provider | undefined {
+    if (key === undefined) return undefined;
+    if (key === CONVERSATION_KEY) {
+      const turn = this.interactive?.currentTurn();
+      return turn?.status === 'running' && turn.requestId === requestId ? this.provider : undefined;
+    }
+    const child = this.delegation?.children.get(key);
+    if (child !== undefined) {
+      return child.record.requestId === requestId && child.record.status === 'working' && !child.isDriving
+        ? child.binding.provider : undefined;
+    }
+    return this.workflow?.investigationByHistory(key)?.binding.provider;
+  }
+
+  private checkRecoveryBinding(requestId: string, request: unknown, carrier: Provider): void {
+    if (!isJsonObject(request) || typeof request.model !== 'string' || typeof request.wireModel !== 'string') {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    frozenBinding(this.selectionFor(requestId).host, request as FrozenRequest, carrier);
   }
 
   /** Settlement of the input awaiting recovery, returning the gated resume. */
@@ -1732,6 +2066,143 @@ export class Session implements SessionHandle {
     const record = this.inputs.get(submission.requestId);
     if (record === undefined) return null;
     return { requestId: record.requestId, ...(record.deadlineAt === undefined ? {} : { deadlineAt: record.deadlineAt }) };
+  }
+
+  /** The recall synthesis position (Row 2 or Row 4) this recover() call may resume. */
+  private awaitingRecall(): { submission: Submission; subject: SummarySubject; positions: readonly InterruptedRecall[]; fromBlocked: boolean } | null {
+    if (this.summaryResume !== null) return null;
+    const recovery = this.awaitingRecovery();
+    const found = interruptedRecall(this, recovery);
+    if (found !== null) {
+      const submission = this.submissions.get(found.subject.requestId);
+      if (submission !== undefined) return { submission, subject: found.subject, positions: found.positions, fromBlocked: false };
+    }
+    const blocked: SummarySubject[] = this.interactive !== null
+      ? this.interactive.blockedSubjects()
+      : [...this.inputs.values()]
+        .filter(record => this.isBlockedCheckpoint(record) && (this.channel.kind !== 'loop' || this.loop?.view()?.active === record.requestId))
+        .map(record => ({ requestId: record.requestId, ...(record.deadlineAt === undefined ? {} : { deadlineAt: record.deadlineAt }) }));
+    for (const candidate of blocked) {
+      const matched = interruptedRecall(this, candidate);
+      if (matched === null) continue;
+      const submission = this.submissions.get(candidate.requestId);
+      if (submission === undefined || (submission.settling() && !submission.blocked())) continue;
+      return { submission, subject: matched.subject, positions: matched.positions, fromBlocked: true };
+    }
+    return null;
+  }
+
+  /** Start the explicit recall recovery task after gates have passed. */
+  private resumeRecall(pending: { submission: Submission; subject: SummarySubject; positions: readonly InterruptedRecall[]; fromBlocked: boolean }): void {
+    const requestId = pending.subject.requestId;
+    if (pending.fromBlocked) {
+      if (this.interactive !== null) {
+        this.interactive.reopenBlockedTurn(requestId);
+      } else {
+        const record = this.inputs.get(requestId);
+        if (record !== undefined && this.isBlockedCheckpoint(record)) this.reopenBlockedInput(pending.submission, record);
+      }
+    }
+    this.recovering = null;
+    this.summaryResume = pending.submission;
+    pending.submission.attach(this.finishRecall(pending));
+  }
+
+  /** Complete Row 2 dispatch or Row 4 pairing, then continue the owning conversation. */
+  private async finishRecall(pending: { submission: Submission; subject: SummarySubject; positions: readonly InterruptedRecall[] }): Promise<void> {
+    const requestId = pending.subject.requestId;
+    try {
+      const outcome = await resumeInterruptedRecall(this, pending.submission, pending);
+      if (this.closing) return;
+      if (outcome === 'stopped') return;
+      if (outcome === 'blocked') {
+        if (this.interactive !== null) this.interactive.blockTurn(requestId, 'authorization-unavailable');
+        else {
+          this.blockOwnedInput(requestId);
+          this.recovering = pending.submission;
+        }
+        return;
+      }
+      if (typeof outcome === 'object') {
+        this.failTreeInput(requestId, outcome.failed);
+        return;
+      }
+      await this.continueAfterRecall(pending.submission, requestId, pending.positions);
+      const continued = this.inputs.get(requestId);
+      if (continued !== undefined && this.isBlockedCheckpoint(continued)) {
+        this.recovering = pending.submission;
+        return;
+      }
+      if (this.closing || this.carrierSettled(requestId)) return;
+      if (this.summaryResume === pending.submission) this.summaryResume = null;
+      this.recovering = pending.submission;
+      const resume = this.settleRecovery();
+      this.check('execute');
+      this.continueRecovery(resume);
+    } catch (error) {
+      if (error instanceof ServiceError) return;
+      throw error;
+    } finally {
+      if (this.summaryResume === pending.submission) this.summaryResume = null;
+    }
+  }
+
+  /** Continue the conversations whose recall calls were just paired. */
+  private async continueAfterRecall(submission: Submission, requestId: string, positions: readonly InterruptedRecall[]): Promise<void> {
+    const keys = [...new Set(positions.map(position => position.conversationKey))];
+    const delegation = this.delegation;
+    if (delegation !== null) {
+      for (const key of keys) {
+        if (this.closing || this.carrierSettled(requestId)) return;
+        const child = delegation.children.get(key);
+        if (child !== undefined && child.record.requestId === requestId && child.record.status === 'working') {
+          await continueChild(delegation, key);
+        }
+      }
+    }
+    for (const key of keys) {
+      if (this.closing || this.carrierSettled(requestId)) return;
+      const current = this.inputs.get(requestId);
+      if (current !== undefined && this.isBlockedCheckpoint(current)) return;
+      if (this.interactive !== null && key === CONVERSATION_KEY) {
+        await this.interactive.continueTurn(submission, requestId);
+        continue;
+      }
+      if (this.workflow?.investigationByHistory(key) !== undefined) {
+        const record = this.inputs.get(requestId);
+        if (record === undefined) throw new ServiceError('corrupt-session', 503);
+        this.workflow.bind(submission, record, this.journal.records.get(WORKFLOW_KEY));
+        await this.workflow.continueInvestigation({ conversationKey: key });
+      }
+    }
+  }
+
+  /** @internal Read one input record for shared-quota inspection. */
+  inputRecordOf(requestId: string): unknown {
+    return this.inputs.get(requestId) ?? this.journal.records.get(`input:${requestId}`);
+  }
+
+  /** @internal Read one input's effective absolute deadline. */
+  deadlineFor(requestId: string): string | undefined {
+    return this.deadlineOf(requestId);
+  }
+
+  /** @internal Commit a recovered recall pairing batch on the owning conversation carrier. */
+  appendRecallPairing(conversationKey: string, requestId: string, changes: readonly Change[]): void {
+    if (conversationKey === CONVERSATION_KEY) {
+      this.interactiveState().commitRecallPairing(requestId, changes);
+      return;
+    }
+    if (this.workflow?.investigationByHistory(conversationKey) !== undefined) {
+      this.workflow.commitRecallPairing(changes);
+      return;
+    }
+    if (this.delegation?.children.has(conversationKey)) {
+      if (this.closing || this.delegation.closing) throw new ServiceError('cancelled');
+      this.delegation.commit(changes);
+      return;
+    }
+    throw new ServiceError('corrupt-session', 503);
   }
 
   /** The compaction position this call may start, if it is still open. */
@@ -2020,7 +2491,7 @@ export class Session implements SessionHandle {
 
       A session without a binding record keeps its original behaviour: the
       journal proves no drift, so no gate may invent one. */
-  private implementationDrifted(): boolean {
+  implementationDrifted(): boolean {
     return this.boundHash !== null && this.boundHash !== this.availableHash;
   }
 
@@ -2173,7 +2644,7 @@ export class Session implements SessionHandle {
   /** Return the deadline one admitted input persisted at submit, if any. */
   private deadlineOf(requestId: string): string | undefined {
     const input = this.interactive?.inputs.get(requestId);
-    if (input !== undefined) return input.deadlineAt;
+    if (input !== undefined) return (input.turnId === undefined ? undefined : this.interactive?.turns.get(input.turnId)?.deadlineAt) ?? input.deadlineAt;
     return this.inputs.get(requestId)?.deadlineAt;
   }
 
@@ -2200,6 +2671,11 @@ export class Session implements SessionHandle {
       // the recoverable checkpoints stay exactly as committed.
       this.loop?.cancelTimer();
       this.delegation?.beginClose();
+      if (this.manualDriver !== null) {
+        const driver = this.manualDriver;
+        driver.abort();
+        await driver.join(stopWaitMs(getManual(this, driver.requestId)?.deadlineAt));
+      }
       for (const submission of this.submissions.values()) submission.abort();
       for (const [requestId, submission] of this.submissions) {
         await submission.join(stopWaitMs(this.deadlineOf(requestId)));

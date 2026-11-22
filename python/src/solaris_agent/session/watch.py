@@ -128,6 +128,28 @@ class _Watch:
         if self._accepts_delta(event):
             self._publish_delta(event)
 
+    def _delta_invalidated(self, event) -> bool:
+        """Whether this chunk's attempt already has an interrupt decision."""
+        delta = event.delta
+        key = "interrupt:%s:%s" % (delta.get("requestRef"), delta.get("attempt"))
+        return self._session._journal.records.get(key) is not None
+
+    def _next_live_delta(self, deliver):
+        """Deliver the next chunk, dropping one invalidated before or during it.
+
+        A host read inside delivery can commit the interrupt record. The
+        chunk is then discarded and the caller tries the following item.
+        """
+        while self._queue and isinstance(self._queue[0], _Delta):
+            event = self._next_delta()
+            if self._delta_invalidated(event):
+                continue
+            delivered = deliver(event)
+            if self._delta_invalidated(event):
+                continue
+            return delivered
+        return None
+
     def _accepts_delta(self, event) -> bool:
         return False
 
@@ -264,15 +286,19 @@ class _ActivityWatch(_Watch):
                     return result
                 if self._queue and isinstance(self._queue[0], _Delta):
                     # delta 通知是本地事件,排在原通知组之后按同一队列推进。
-                    event = self._next_delta()
-                    return self._deliver_delta(event)
+                    delivered = self._next_live_delta(self._deliver_delta)
+                    if delivered is not None:
+                        return delivered
+                    continue
                 while not self._queue:
                     self._ready.clear()
                     await self._ready.wait()
                     self._guard()
                 if isinstance(self._queue[0], _Delta):
-                    event = self._next_delta()
-                    return self._deliver_delta(event)
+                    delivered = self._next_live_delta(self._deliver_delta)
+                    if delivered is not None:
+                        return delivered
+                    continue
                 notice = self._queue.popleft()
                 # Restore the complete physical owner before the selected path.
                 # No full records are kept in pending notifications.
@@ -293,7 +319,9 @@ class _ActivityWatch(_Watch):
                 self._qualify(owner)
                 # 预览接通后显式携 partials:空数组清除旧值,真实草稿逐项授权。
                 result["partials"] = result.get("partials", [])
+                self._hide_invalidated_partials(result)
                 self._authorize_partials(result, notice.seq, physical, owner)
+                self._hide_invalidated_partials(result)
                 result["type"] = "snapshot" if self._initial else "activity"
                 self._initial = False
                 self._tools = tools
@@ -313,6 +341,16 @@ class _ActivityWatch(_Watch):
             self._fail_delivery(error)
         finally:
             self._advancing = False
+
+    def _hide_invalidated_partials(self, result) -> None:
+        """Drop drafts whose attempt was interrupted in this same turn."""
+        kept = []
+        for preview in result.get("partials", ()):
+            key = "interrupt:%s:%s" % (
+                preview.get("requestRef"), preview.get("attempt"))
+            if self._session._journal.records.get(key) is None:
+                kept.append(preview)
+        result["partials"] = kept
 
     def _authorize_partials(self, result, notice_seq, physical, owner) -> None:
         """Per-item authorization of the drafts this activity item delivers."""
@@ -470,11 +508,14 @@ class _InputWatch(_Watch):
                                    inputs.driving_runtime(self._session)))
 
     def _accepts_delta(self, event) -> bool:
-        """Only interactive inputs actually included in that main turn."""
+        """Only an included main-turn input whose attempt is still valid."""
         record = self._session._journal.records.get("input:" + self._request_id)
-        return (self._interactive and event.main_answer
+        if not (self._interactive and event.main_answer
                 and isinstance(record, dict)
-                and record.get("turnId") == event.turn_id)
+                and _input_included(record)
+                and record.get("turnId") == event.turn_id):
+            return False
+        return not self._delta_invalidated(event)
 
     async def __anext__(self) -> dict:
         if self._advancing:
@@ -494,8 +535,10 @@ class _InputWatch(_Watch):
                     await self._ready.wait()
                     self._guard()
                 if isinstance(self._queue[0], _Delta):
-                    event = self._next_delta()
-                    return self._deliver_input_delta(event)
+                    delivered = self._next_live_delta(self._deliver_input_delta)
+                    if delivered is not None:
+                        return delivered
+                    continue
                 self._prepare(self._queue.popleft())
         except StopAsyncIteration:
             raise
@@ -596,12 +639,15 @@ class _InputWatch(_Watch):
                 continue
             position = int(suffix)
             message = captured.view.records.get(key)
+            interrupt = message.get("kind") == "interrupt"
             if (position < 1 or position in index
                     or not isinstance(message, dict)
                     or message.get("index") != position
                     or physical.get(key) != message
                     or message.get("turnId") != view["turnId"]
-                    or message.get("role") not in ("user", "assistant", "tool")):
+                    or (interrupt and message.get("role") != "system")
+                    or (not interrupt and message.get("role")
+                        not in ("user", "assistant", "tool"))):
                 continue
             index.append(position)
         return tuple(sorted(index))
@@ -648,11 +694,16 @@ class _InputWatch(_Watch):
 
     def _turn_partial(self):
         """The live main-answer draft of this input's turn, re-read per item."""
+        if self._view.get("delivery") != "included":
+            return None
         found = _turn_preview(self._session, self._view.get("turnId"))
         if found is None:
             return None
         reference, number, blocks = found
         session = self._session
+        if session._journal.records.get(
+                "interrupt:%s:%s" % (reference, number)) is not None:
+            return None
         physical = session._journal.snapshot()
         owner = _metadata_owner(physical)
         material = _InputMaterial(session, owner, physical, self)
@@ -661,6 +712,9 @@ class _InputWatch(_Watch):
                                   for block in blocks))
         _authorize_preview(session, reference, session._journal.seq,
                            physical, owner, material)
+        if session._journal.records.get(
+                "interrupt:%s:%s" % (reference, number)) is not None:
+            return None
         return clone(blocks)
 
     def _deliver_input_delta(self, event) -> dict:
@@ -714,6 +768,21 @@ class _InputWatch(_Watch):
         self._events = ()
         self._ends = False
         self._material_bytes = 0
+
+
+def _input_included(record) -> bool:
+    """Whether this input has joined the turn, rather than waiting to claim.
+
+    The contract status is ``included``. A claimed row that still says
+    ``accepted`` and already carries ``turnId`` is that same fact until the
+    journal writes ``included``. ``pending`` never qualifies.
+    """
+    status = record.get("status")
+    if status == "included":
+        return True
+    return (status == "accepted"
+            and isinstance(record.get("turnId"), str)
+            and record["turnId"] != "")
 
 
 def _turn_preview(session, turn_id):

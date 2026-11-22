@@ -47,7 +47,9 @@ export async function whenIdle(session: Session, bound: (requestId: string) => n
   while (true) {
     if (!hasOpenWork(openWork(session))) return;
     const pending = settling(session);
-    if (pending.length === 0) return;
-    await Promise.all(pending.map(submission => submission.join(bound(submission.requestId))));
+    const joins = pending.map(submission => submission.join(bound(submission.requestId)));
+    if (session.manualDriver?.settling()) joins.push(session.manualDriver.join());
+    if (joins.length === 0) return;
+    await Promise.all(joins);
   }
 }

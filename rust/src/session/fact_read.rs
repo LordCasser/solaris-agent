@@ -8,7 +8,7 @@ use super::history::{self, HistorySnapshot};
 use super::{Decision, Session};
 use crate::core::context::{project_history, source_messages};
 use crate::core::conversation::read_messages;
-use crate::core::tool::evidence;
+use crate::core::tool::{evidence, receipt};
 use crate::errors::{Error, Result};
 use crate::records::{read_sources, timeline};
 
@@ -96,6 +96,26 @@ impl<'a> MaterialRead<'a> {
 
     pub(super) fn authorize(&mut self, view: &HistorySnapshot, items: &[Value]) -> Result<()> {
         let mut done = BTreeSet::new();
+        let mut deferred = BTreeSet::new();
+        for item in items {
+            let reference = text(item, "callRef")?;
+            let Some(call) = view.records.get(&format!("call:{reference}")) else {
+                continue;
+            };
+            if call["name"].as_str() == Some("read_artifact")
+                && call["status"].as_str() == Some("succeeded")
+            {
+                if let Some(producer) = call
+                    .get("producerCallRef")
+                    .and_then(Value::as_str)
+                    .filter(|producer| !producer.is_empty() && *producer != reference)
+                {
+                    let cid = text(item, "conversationId")?;
+                    deferred.insert((cid.to_owned(), producer.to_owned()));
+                }
+            }
+        }
+        let mut skipped = Vec::new();
         for item in items {
             let reference = text(item, "callRef")?;
             let Some(call) = view.records.get(&format!("call:{reference}")) else {
@@ -105,13 +125,67 @@ impl<'a> MaterialRead<'a> {
                 undeclared_metadata(view, item)?;
                 continue;
             };
-            self.visit(
-                view,
-                call,
-                text(item, "conversationId")?,
-                &mut BTreeSet::new(),
-                &mut done,
-            )?;
+            let cid = text(item, "conversationId")?;
+            if deferred.contains(&(cid.to_owned(), reference.to_owned())) {
+                skipped.push((call, cid, reference));
+                continue;
+            }
+            self.visit(view, call, cid, &mut BTreeSet::new(), &mut done)?;
+        }
+        for (call, cid, reference) in skipped {
+            let identity = (view.head.clone(), view.until_commit, reference.to_owned());
+            if !done.contains(&identity) {
+                self.visit(view, call, cid, &mut BTreeSet::new(), &mut done)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_calls(
+        &mut self,
+        view: &HistorySnapshot,
+        calls: &[Value],
+        visiting: &mut BTreeSet<String>,
+        done: &mut BTreeSet<Identity>,
+    ) -> Result<()> {
+        let mut deferred = BTreeSet::new();
+        for item in calls {
+            let call = view
+                .records
+                .get(&format!("call:{}", text(item, "callRef")?))
+                .ok_or_else(corrupt)?;
+            let reference = text(call, "callRef")?;
+            if call["name"].as_str() == Some("read_artifact")
+                && call["status"].as_str() == Some("succeeded")
+            {
+                if let Some(producer) = call
+                    .get("producerCallRef")
+                    .and_then(Value::as_str)
+                    .filter(|producer| !producer.is_empty() && *producer != reference)
+                {
+                    deferred.insert(producer.to_owned());
+                }
+            }
+        }
+        let mut skipped = Vec::new();
+        for item in calls {
+            let reference = text(item, "callRef")?;
+            let call = view
+                .records
+                .get(&format!("call:{reference}"))
+                .ok_or_else(corrupt)?;
+            let cid = text(item, "conversationId")?;
+            if deferred.contains(reference) {
+                skipped.push((call, reference, cid));
+                continue;
+            }
+            self.visit(view, call, cid, visiting, done)?;
+        }
+        for (call, reference, cid) in skipped {
+            let identity = (view.head.clone(), view.until_commit, reference.to_owned());
+            if !done.contains(&identity) {
+                self.visit(view, call, cid, visiting, done)?;
+            }
         }
         Ok(())
     }
@@ -132,14 +206,35 @@ impl<'a> MaterialRead<'a> {
         if done.contains(&identity) {
             return Ok(());
         }
+        receipt::checked_continuation(call)?;
+        let is_succeeded_read =
+            call["name"].as_str() == Some("read_artifact") && call["status"] == "succeeded";
         if absent(call, "prepared") && absent(call, "evidence") {
+            if is_succeeded_read {
+                return Err(corrupt());
+            }
             // Unknown or parse-rejected declarations expose metadata only.
             done.insert(identity);
             return Ok(());
         }
         let name = text(call, "name")?;
-        let sources = read_sources::tool_sources(&view.records, name)?
-            .ok_or_else(|| Error::new("authorization-unavailable", 503))?;
+        let sources = if matches!(
+            name,
+            "read_artifact" | "search_tools" | "search_skills" | "load_skill"
+        ) {
+            read_sources::frozen_sources(&view.records, call)?
+        } else {
+            let mut logged = read_sources::tool_sources(&view.records, name)?
+                .ok_or_else(|| Error::new("authorization-unavailable", 503))?;
+            if let Some(frozen) = read_sources::call_sources(call)? {
+                for source in frozen {
+                    if source.starts_with("skill:") && !logged.contains(&source) {
+                        logged.push(source);
+                    }
+                }
+            }
+            logged
+        };
         if absent(call, "prepared") {
             return Err(corrupt());
         }
@@ -160,26 +255,32 @@ impl<'a> MaterialRead<'a> {
         match name {
             "read_artifact" => {
                 let artifact = text(&prepared, "artifactRef")?;
-                let mut producer = None;
-                'messages: for message in self.messages(view, cid)? {
-                    let candidates = self.message_producers(view, &[message], cid)?;
-                    for candidate in candidates {
-                        if candidate["callRef"] == reference {
-                            break 'messages;
-                        }
-                        if evidence::owned_refs(&candidate)
-                            .iter()
-                            .any(|owned| owned == artifact)
-                        {
-                            producer = Some(candidate);
-                            break 'messages;
-                        }
-                    }
-                }
-                if let Some(producer) = producer {
-                    self.visit(view, &producer, cid, visiting, done)?;
-                } else if !absent(call, "evidence") {
+                let has_evidence = !absent(call, "evidence");
+                if is_succeeded_read != has_evidence {
                     return Err(corrupt());
+                }
+                let full = self.messages(view, cid)?;
+                let producer = if is_succeeded_read {
+                    Some(history::resolve_succeeded_page_producer(
+                        &view.records,
+                        &full,
+                        call,
+                        artifact,
+                    )?)
+                } else {
+                    history::resolve_unsettled_page_producer(&view.records, &full, call, artifact)?
+                };
+                if let Some(producer) = producer {
+                    let origin = if is_succeeded_read && artifact.starts_with("p1.") {
+                        history::page_handoff(&view.records, &full, call, artifact)?
+                            .and_then(|loc| loc["conversationId"].as_str())
+                            .unwrap_or(cid)
+                    } else {
+                        cid
+                    };
+                    let original = self.messages(view, origin)?;
+                    self.verify_call_in_conversation(view, &original, &producer)?;
+                    self.visit(view, &producer, origin, visiting, done)?;
                 }
             }
             "conversation_observe" if !absent(call, "evidence") => {
@@ -190,9 +291,8 @@ impl<'a> MaterialRead<'a> {
                     let target = text(item, "conversationId")?;
                     let messages = self.messages(view, target)?;
                     let receipts = history::observed_receipts(&messages, item)?;
-                    for producer in self.message_producers(view, &receipts, target)? {
-                        self.visit(view, &producer, target, visiting, done)?;
-                    }
+                    let producers = self.message_producers(view, &receipts, target)?;
+                    self.visit_calls(view, &producers, visiting, done)?;
                 }
             }
             "conversation_message" if prepared["mode"] == "ask" && !absent(call, "evidence") => {
@@ -217,15 +317,130 @@ impl<'a> MaterialRead<'a> {
                     &frozen[..frozen.len() - 2],
                     target,
                 )?;
-                for producer in self.message_producers(&original_view, &sources, target)? {
-                    self.visit(&original_view, &producer, target, visiting, done)?;
+                let producers = self.message_producers(&original_view, &sources, target)?;
+                self.visit_calls(&original_view, &producers, visiting, done)?;
+            }
+            "recall" if call.get("recallRequestRef").is_some() => {
+                let recall_ref = text(call, "recallRequestRef")?;
+                let request = view
+                    .records
+                    .get(&format!("request:{recall_ref}"))
+                    .filter(|value| value.is_object())
+                    .ok_or_else(corrupt)?;
+                if request["purpose"] != "recall" {
+                    return Err(corrupt());
                 }
+                let link = crate::core::model::parse_recall_link(
+                    request.get("recallFor").ok_or_else(corrupt)?,
+                )?;
+                if link.call_ref != reference {
+                    return Err(corrupt());
+                }
+                let source = request
+                    .get("historySource")
+                    .and_then(Value::as_object)
+                    .ok_or_else(corrupt)?;
+                let upper = source
+                    .get("untilCommit")
+                    .and_then(Value::as_u64)
+                    .filter(|upper| (1..=view.until_commit).contains(upper))
+                    .ok_or_else(corrupt)?;
+                if source.get("conversationId").and_then(Value::as_str) != Some(cid) {
+                    return Err(corrupt());
+                }
+                let original_view = self.snapshot_at(view, upper)?;
+                let messages = self.messages(&original_view, cid)?;
+                let picked = crate::core::recall::recall_candidate_messages(
+                    &view.records,
+                    &messages,
+                    reference,
+                    recall_ref,
+                )?;
+                let mut max_index = 0usize;
+                let mut has_assistant = false;
+                for message in &picked {
+                    if let Some(index) = message.get("index").and_then(Value::as_u64) {
+                        max_index = max_index.max(index as usize);
+                    }
+                    if message["role"] == "assistant" {
+                        has_assistant = true;
+                        if let Some(resp_ref) = message.get("responseRef").and_then(Value::as_str) {
+                            let prod_req = original_view
+                                .records
+                                .get(&format!("request:{resp_ref}"))
+                                .or_else(|| view.records.get(&format!("request:{resp_ref}")))
+                                .filter(|value| value.is_object())
+                                .ok_or_else(corrupt)?;
+                            let sources = read_sources::call_sources(prod_req)?.unwrap_or_default();
+                            if !sources.is_empty() {
+                                self.read(&sources, None)?;
+                            }
+                        }
+                    }
+                }
+                let selected = if has_assistant {
+                    messages
+                        .into_iter()
+                        .filter(|m| {
+                            m["index"]
+                                .as_u64()
+                                .is_some_and(|i| (i as usize) <= max_index)
+                        })
+                        .collect()
+                } else {
+                    picked
+                };
+                let producers = self.message_producers(&original_view, &selected, cid)?;
+                self.visit_calls(&original_view, &producers, visiting, done)?;
             }
             _ => {}
+        }
+        let history = self.messages(view, cid)?;
+        for message in history.iter().take_while(|m| {
+            !m["toolCalls"]
+                .as_array()
+                .is_some_and(|ds| ds.iter().any(|d| d["callRef"] == reference))
+        }) {
+            for loc in crate::core::conversation::delegation::handoff::consumed(
+                &view.records,
+                message,
+                cid,
+            )? {
+                self.visit_locator(view, loc, visiting, done)?;
+            }
+        }
+        if name == "conversation_message"
+            && prepared["mode"] == "send"
+            && call["status"] == "succeeded"
+        {
+            let inbox = view
+                .records
+                .get(&format!("inbox:{reference}"))
+                .ok_or_else(corrupt)?;
+            for loc in crate::core::conversation::delegation::handoff::inbox_producers(
+                &view.records,
+                inbox,
+            )? {
+                self.visit_locator(view, loc, visiting, done)?;
+            }
         }
         visiting.remove(reference);
         done.insert(identity);
         Ok(())
+    }
+
+    fn visit_locator(
+        &mut self,
+        view: &HistorySnapshot,
+        loc: &Value,
+        visiting: &mut BTreeSet<String>,
+        done: &mut BTreeSet<Identity>,
+    ) -> Result<()> {
+        let original = view
+            .records
+            .get(&format!("call:{}", text(loc, "callRef")?))
+            .ok_or_else(corrupt)?;
+        self.visit(view, original, text(loc, "conversationId")?, visiting, done)
     }
 
     pub(super) fn authorize_model(&self, model: &str) -> Result<()> {
@@ -320,6 +535,66 @@ impl<'a> MaterialRead<'a> {
         project_history(&view.records, &conversation)
     }
 
+    fn verify_call_in_conversation(
+        &self,
+        view: &HistorySnapshot,
+        original: &[Value],
+        call: &Value,
+    ) -> Result<()> {
+        let reference = text(call, "callRef")?;
+        let turn = view
+            .records
+            .get(&format!("turn:{}", text(call, "turnId")?))
+            .ok_or_else(corrupt)?;
+        if turn["requestId"] != call["requestId"] {
+            return Err(corrupt());
+        }
+        // Require the call's declaration/receipt to stay in this exact
+        // original conversation; no cross-conversation callRef relay.
+        let mut declaration = None;
+        let mut receipt = None;
+        for entry in original {
+            if let Some(calls) = entry.get("toolCalls") {
+                for declared in calls.as_array().ok_or_else(corrupt)? {
+                    if declared["callRef"] == reference {
+                        if declared["name"] != call["name"]
+                            || entry["turnId"] != call["turnId"]
+                            || declaration
+                                .replace((
+                                    text(declared, "id")?,
+                                    entry["index"].as_u64().ok_or_else(corrupt)?,
+                                ))
+                                .is_some()
+                        {
+                            return Err(corrupt());
+                        }
+                    }
+                }
+            }
+            if entry["role"] == "tool" && entry["callRef"] == reference {
+                if entry["name"] != call["name"]
+                    || entry["turnId"] != call["turnId"]
+                    || entry["isError"].as_bool().is_none()
+                    || receipt
+                        .replace((
+                            text(entry, "callId")?,
+                            entry["index"].as_u64().ok_or_else(corrupt)?,
+                        ))
+                        .is_some()
+                {
+                    return Err(corrupt());
+                }
+            }
+        }
+        if let Some((receipt_id, receipt_index)) = receipt {
+            let (declared_id, declaration_index) = declaration.ok_or_else(corrupt)?;
+            if receipt_id != declared_id || receipt_index <= declaration_index {
+                return Err(corrupt());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn message_producers(
         &self,
         view: &HistorySnapshot,
@@ -328,7 +603,17 @@ impl<'a> MaterialRead<'a> {
     ) -> Result<Vec<Value>> {
         let mut producers = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut original: Option<Vec<Value>> = None;
         for message in messages {
+            for loc in crate::core::conversation::delegation::handoff::consumed(
+                &view.records,
+                message,
+                cid,
+            )? {
+                if seen.insert(text(loc, "callRef")?.to_owned()) {
+                    producers.push(loc.clone());
+                }
+            }
             let mut refs = Vec::new();
             if let Some(calls) = message.get("toolCalls") {
                 for call in calls.as_array().ok_or_else(corrupt)? {
@@ -348,59 +633,13 @@ impl<'a> MaterialRead<'a> {
                 if call["callRef"] != reference || call["turnId"] != message["turnId"] {
                     return Err(corrupt());
                 }
-                let turn = view
-                    .records
-                    .get(&format!("turn:{}", text(call, "turnId")?))
-                    .ok_or_else(corrupt)?;
-                if turn["requestId"] != call["requestId"] {
-                    return Err(corrupt());
-                }
-                // Require the call's declaration/receipt to stay in this exact
-                // original conversation; no cross-conversation callRef relay.
-                let original = self.messages(view, cid)?;
-                let mut declaration = None;
-                let mut receipt = None;
-                for entry in &original {
-                    if let Some(calls) = entry.get("toolCalls") {
-                        for declared in calls.as_array().ok_or_else(corrupt)? {
-                            if declared["callRef"] == reference {
-                                if declared["name"] != call["name"]
-                                    || entry["turnId"] != call["turnId"]
-                                    || declaration
-                                        .replace((
-                                            text(declared, "id")?,
-                                            entry["index"].as_u64().ok_or_else(corrupt)?,
-                                        ))
-                                        .is_some()
-                                {
-                                    return Err(corrupt());
-                                }
-                            }
-                        }
-                    }
-                    if entry["role"] == "tool" && entry["callRef"] == reference {
-                        if entry["name"] != call["name"]
-                            || entry["turnId"] != call["turnId"]
-                            || entry["isError"].as_bool().is_none()
-                            || receipt
-                                .replace((
-                                    text(entry, "callId")?,
-                                    entry["index"].as_u64().ok_or_else(corrupt)?,
-                                ))
-                                .is_some()
-                        {
-                            return Err(corrupt());
-                        }
-                    }
-                }
-                if let Some((receipt_id, receipt_index)) = receipt {
-                    let (declared_id, declaration_index) = declaration.ok_or_else(corrupt)?;
-                    if receipt_id != declared_id || receipt_index <= declaration_index {
-                        return Err(corrupt());
-                    }
-                }
-                if seen.insert(reference) {
-                    producers.push(call.clone());
+                let full = match &original {
+                    Some(full) => full,
+                    None => original.insert(self.messages(view, cid)?),
+                };
+                self.verify_call_in_conversation(view, full, call)?;
+                if seen.insert(reference.to_owned()) {
+                    producers.push(json!({"callRef":reference,"conversationId":cid}));
                 }
             }
         }
@@ -412,6 +651,10 @@ impl<'a> MaterialRead<'a> {
             .as_u64()
             .filter(|upper| (1..=view.until_commit).contains(upper))
             .ok_or_else(corrupt)?;
+        self.snapshot_at(view, upper)
+    }
+
+    fn snapshot_at(&self, view: &HistorySnapshot, upper: u64) -> Result<HistorySnapshot> {
         let mut seqs = None;
         for (key, value) in &view.records {
             if key.starts_with(timeline::NODE_PREFIX) {
@@ -422,6 +665,15 @@ impl<'a> MaterialRead<'a> {
             }
         }
         let state = self.session.lock();
+        if let Some(selected) = seqs.as_mut() {
+            for key in view.records.keys() {
+                if key.starts_with(super::state::COMPACTION_OP_PREFIX) {
+                    for (seq, _) in state.journal.versions(key, Some(upper)) {
+                        selected.insert(seq);
+                    }
+                }
+            }
+        }
         let records = state.journal.snapshot(seqs.as_ref(), Some(upper));
         let order = state
             .journal

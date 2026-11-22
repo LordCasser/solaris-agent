@@ -99,6 +99,29 @@ impl Session {
         if self.channel().is_loop() {
             return self.cancel_loop(scope, queue).await;
         }
+        if self.channel().is_interactive() {
+            let manual = {
+                let state = self.lock();
+                let open_turn = state.active.is_some()
+                    || state.order.iter().any(|id| {
+                        state
+                            .input(id)
+                            .and_then(|record| record["turnId"].as_str())
+                            .and_then(|turn| state.turns.get(turn))
+                            .is_some_and(|turn| {
+                                OPEN_TURNS.contains(&turn["status"].as_str().unwrap_or_default())
+                            })
+                    });
+                if open_turn {
+                    None
+                } else {
+                    super::summary_resume::open_manual(&state)?
+                }
+            };
+            if let Some(op) = manual {
+                return super::summary_resume::cancel_manual(self, &op, branch.as_deref()).await;
+            }
+        }
         let record = {
             let state = self.lock();
             require_cancel_branch(&state, branch.as_deref())?;
@@ -319,7 +342,10 @@ impl Session {
         turn: Option<&str>,
     ) -> Result<Arc<Submission>> {
         // 旧 ID 不重做本次参数的分支/kind 校验;新 ID 才在 cancel 授权前捕获目标。
-        let existing = { self.lock().submissions.contains_key(request_id) };
+        let existing = {
+            let state = self.lock();
+            state.submissions.contains_key(request_id)
+        };
         if !existing {
             // design-f12 D1:本入口接纳的新输入先过共享 submit 门,拒绝时零
             // 接纳、零停止(不触发它携带的打断);非法 ID 也先过门再依次经
@@ -343,6 +369,7 @@ impl Session {
                 self.check("read")?;
                 return Ok(existing);
             }
+            super::summary_resume::require_no_manual(&state)?;
             validate_input(request_id, content)?;
             require_cancel_branch(&state, branch.as_deref())?;
             // 目标解析、退化判定、组批与落盘都在同一把锁内、中间没有 await。
@@ -402,6 +429,7 @@ impl Session {
                     self.check("read")?;
                     return Ok(existing);
                 }
+                super::summary_resume::require_no_manual(&state)?;
                 super::selection::skill_read_current(self, &state, seq)?;
             }
             let stopped_submission = apply_stop(&mut state, &changes, &discarded)?;
@@ -592,12 +620,16 @@ impl Session {
     /// 个句柄),所以"有句柄"不等于"有任务在跑",判据必须是驱动状态本身。
     fn driving_submissions(&self) -> Vec<Arc<Submission>> {
         let state = self.lock();
-        state
+        let mut driving: Vec<Arc<Submission>> = state
             .submissions
             .values()
             .filter(|submission| submission.is_driving())
             .cloned()
-            .collect()
+            .collect();
+        if let Some(manual) = state.manual_driver.as_ref().filter(|d| d.is_driving()) {
+            driving.push(Arc::clone(manual));
+        }
+        driving
     }
 
     /// 关闭这一个 session：取消在途执行并等待结算，再关闭 Journal。
@@ -630,7 +662,11 @@ impl Session {
             // 关闭从开始就使已有观察失效:不先泄露排队的终态,也不等业务 join。
             state.end_observers();
             state.cancel_timer();
-            state.submissions.values().cloned().collect()
+            let mut all: Vec<Arc<Submission>> = state.submissions.values().cloned().collect();
+            if let Some(manual) = state.manual_driver.clone() {
+                all.push(manual);
+            }
+            all
         };
         // 收尾期间结算的轮次可能又装上唤醒,因此关日志前再撤一次。
         crate::core::conversation::delegation::cancel_tasks(self, None);
@@ -658,7 +694,7 @@ fn cancel_branch(state: &SessionState) -> Result<&str> {
         .ok_or_else(|| Error::new("corrupt-session", 503))
 }
 
-fn require_cancel_branch(state: &SessionState, expected: Option<&str>) -> Result<()> {
+pub(super) fn require_cancel_branch(state: &SessionState, expected: Option<&str>) -> Result<()> {
     if let Some(expected) = expected {
         if cancel_branch(state)? != expected {
             return Err(Error::new("stale-branch", 409));
@@ -683,7 +719,9 @@ fn branch_cancel_target(state: &SessionState, branch: &str) -> Option<Value> {
         .filter_map(|request_id| state.input(request_id))
         .filter(|record| record["branchId"] == branch);
     if state.interactive() {
-        inputs
+        let included = inputs
+            .filter(|record| matches!(record["status"].as_str(), Some("accepted" | "included")));
+        included
             .clone()
             .find(|record| {
                 record["turnId"]
@@ -693,7 +731,7 @@ fn branch_cancel_target(state: &SessionState, branch: &str) -> Option<Value> {
                         OPEN_TURNS.contains(&turn["status"].as_str().unwrap_or_default())
                     })
             })
-            .or_else(|| inputs.rev().find(|record| record["turnId"].is_string()))
+            .or_else(|| included.rev().find(|record| record["turnId"].is_string()))
             .cloned()
     } else {
         inputs.last().cloned()
@@ -788,6 +826,12 @@ fn stop_unknown_changes(journal: &Journal, request_id: Option<&str>) -> Result<V
     select_attempts(records, journal.order())?
         .into_iter()
         .filter(|attempt| attempt.value["status"] == "pending")
+        .filter(|attempt| {
+            !records.contains_key(&format!(
+                "interrupt:{}:{}",
+                attempt.request_reference, attempt.number
+            ))
+        })
         .filter(|attempt| {
             let request = records.get(&format!("request:{}", attempt.request_reference));
             let owner = request.and_then(|record| record["owner"]["submissionId"].as_str());

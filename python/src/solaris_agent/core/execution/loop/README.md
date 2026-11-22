@@ -1,28 +1,18 @@
-# loop:loop channel 的单轮执行
+# `core/execution/loop/` — 固定间隔周期执行策略
 
-## 用途:
+`loop/` 实现 `loop` 通道的单轮执行入口：将定时调度器在每个触发时间点生成的轮次输入委托给 [workflow/](../workflow/README.md) 引擎驱动至持久终态。
 
-F8 loop 执行策略——一轮 loop 的工作就是一次普通 workflow 输入:自己的 submission、自己的检查点、自己的对话树。
+## 架构位置与职责边界
 
-## 架构位置与职责边界:
+`loop` 通道通过三层模块协同完成固定节拍周期执行：
 
-- 本包是 [core/execution](../README.md) 的第四种策略,被 session 的驱动任务按 `kind == "loop"` 调用。
-  - 轮次执行本身不区分 channel:阶段推进、隔离调查、end 候选、工具配对全部由 [workflow](../workflow/README.md) 承担。
-  - 调度(锚点、固定时间点、下一轮接纳、停止、恢复重算)不在本包,归 [session/loop](../../../session/README.md) 与 [records/loop](../../../records/README.md);本包不拥有定时器、输入幂等或停止决定。
+1. **节拍算术与记录结构（[records/loop.py](../../../records/loop.py)）**：定义 `loop` 调度记录结构与基于首次接纳锚点（`anchorAt + k × intervalMs`）的时间点计算纯函数。
+2. **定时器生命周期与轮次接纳（[session/loop.py](../../../session/loop.py)）**：管理首次外部输入接纳、事件循环定时器挂载、到点轮次生成（跳过已错过的历史点，绝不重叠或补跑）、双粒度取消（`scope="session"` 永久停止整个调度 vs `scope="current-turn"` 仅取消当前轮）以及进程重启后的显式 `recover` 重算。
+3. **单轮工作流驱动（本目录 [run.py](run.py)）**：每一轮均作为一条拥有独立 `requestId`（`loop-<scheduledAtMs>`）、独立截止时间与独立检查点命名空间（`conversation:investigation:r<round>:<key>`）的 `workflow` 输入运行，完整复用 `run_workflow` 的阶段推进、直接请求、隔离调查、工具批次与受监督委派能力。
 
-## 当前功能(F8):
+## 文件说明
 
-- `run.run_loop(session, submission, record)`:把一轮 loop 委托给 `run_workflow` 驱动到持久终态。
-  - 轮次的调度推进与其终态在**同一批次**提交(见 `session/loop.py` 的 `terminal_changes`),所以执行侧不记任何定时器状态:成功、失败、blocked 或取消的轮次都已带上它留给调度的下一步。
-  - 单轮失败不就地重试——下一轮就是下一个固定时间点。
-
-## 文件
-
-- `__init__.py`:包入口,再导出 `run_loop`。
-- `run.py`:单轮驱动入口(委托 `run_workflow`,写明轮次与调度的提交边界)。
-
-## 共同合同:
-
-- [根 openspec](../../../../../../openspec/) ·
-  - [loop-channel](../../../../../../openspec/specs/loop-channel/spec.md) ·
-  - [workflow-channel](../../../../../../openspec/specs/workflow-channel/spec.md)
+| 文件 | 功能说明 |
+|---|---|
+| [`__init__.py`](__init__.py) | 子包入口，重导出 `run_loop` |
+| [run.py](run.py) | 实现 `run_loop(session, submission, record)`：将当前激活的 `loop` 轮次交由 `run_workflow` 执行，轮次终态与调度推进由会话层在同一批次原子提交 |

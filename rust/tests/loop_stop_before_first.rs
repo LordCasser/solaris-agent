@@ -175,6 +175,7 @@ fn finish() -> Advance {
 fn channel(initial_calls: &Arc<AtomicUsize>, initial: Option<Initial>) -> Channel {
     let calls = Arc::clone(initial_calls);
     define_loop_channel(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,

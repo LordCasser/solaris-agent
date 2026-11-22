@@ -235,7 +235,7 @@ async fn drive(body: String, models: Value, channel_model: &str, measure: bool) 
         .await
         .unwrap();
     let outcome = session.submit("r1", "hello").unwrap().wait().await;
-    let attempt = terminal_attempt(directory.path(), &id);
+    let attempt = terminal_attempt(directory.path(), "gen", &id);
     let response = attempt["responseRef"].as_str().map(|reference| {
         session
             .response(reference)
@@ -249,8 +249,8 @@ async fn drive(body: String, models: Value, channel_model: &str, measure: bool) 
     }
 }
 
-fn terminal_attempt(dir: &Path, session_id: &str) -> Value {
-    let path = dir.join("gen").join(format!("{session_id}.jsonl"));
+fn terminal_attempt(dir: &Path, channel: &str, session_id: &str) -> Value {
+    let path = dir.join(channel).join(format!("{session_id}.jsonl"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
     let mut found = None;
     for line in text.lines() {
@@ -645,4 +645,186 @@ async fn stream_byte_limit_declaration_is_a_positive_integer_up_to_64_mib() {
             }
         }
     }
+}
+
+/// 两个目录别名共用 wire 名、流上限不同。顺序对调后各自仍用自己的上限，
+/// 发出的 wire `model` 仍是共享名。
+#[tokio::test]
+async fn shared_wire_aliases_keep_their_own_stream_limits_in_either_order() {
+    let tight = json!({
+        "id": "tight",
+        "wireModelId": "shared",
+        "contextTokens": 1_000_000,
+        "maxOutputTokens": 8192,
+        "streamByteLimit": 1024
+    });
+    let wide = json!({
+        "id": "wide",
+        "wireModelId": "shared",
+        "contextTokens": 2_000_000,
+        "maxOutputTokens": 300_000,
+        "streamByteLimit": 1_048_576
+    });
+    let body = format!(
+        "{}{}{}{}",
+        usage_frame(),
+        padding(2048),
+        content("ok", Some("stop")),
+        done()
+    );
+    for models in [json!([tight.clone(), wide.clone()]), json!([wide, tight])] {
+        let endpoint = serve_recording(body.clone(), 2);
+        let directory = tempfile::tempdir().unwrap();
+        let server = AgentServer::create(ServerOptions {
+            data_dir: directory.path().into(),
+            channels: vec![
+                define_generation_channel(GenerationChannel {
+                    name: "tight".into(),
+                    version: "1".into(),
+                    model: "prov/tight".into(),
+                    instructions: "Answer".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .into(),
+                define_generation_channel(GenerationChannel {
+                    name: "wide".into(),
+                    version: "1".into(),
+                    model: "prov/wide".into(),
+                    instructions: "Answer".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .into(),
+            ],
+            providers: vec![provider(&endpoint.base, models)],
+            authorize: Arc::new(|_| Decision::Allow),
+            resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+            protocol: None,
+            registered_tools: vec![],
+            mcp_sources: vec![],
+        })
+        .unwrap();
+        let principal = json!({"namespace": "test", "id": "alice"});
+        let tight_id = uuid::Uuid::new_v4().to_string();
+        let wide_id = uuid::Uuid::new_v4().to_string();
+        let tight_session = server
+            .create_session("tight", &tight_id, principal.clone(), None)
+            .await
+            .unwrap();
+        let tight_outcome = tight_session.submit("r1", "hello").unwrap().wait().await;
+        let wide_session = server
+            .create_session("wide", &wide_id, principal, None)
+            .await
+            .unwrap();
+        let wide_outcome = wide_session.submit("r1", "hello").unwrap().wait().await;
+        server.close().await;
+        assert_eq!(
+            tight_outcome,
+            json!({"status":"failed","code":"model-stream-too-large","retryable":false})
+        );
+        assert_eq!(wide_outcome["status"], "completed");
+        assert_eq!(wide_outcome["output"], "ok");
+        assert_eq!(
+            endpoint.finish(),
+            ["shared".to_owned(), "shared".to_owned()]
+        );
+    }
+}
+
+struct Recording {
+    base: String,
+    models_slot: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Recording {
+    fn finish(mut self) -> Vec<String> {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.models_slot.lock().unwrap().clone().unwrap_or_default()
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn serve_recording(body: String, slots: usize) -> Recording {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let models_slot = Arc::new(std::sync::Mutex::new(None));
+    let slot = Arc::clone(&models_slot);
+    let worker = thread::spawn(move || {
+        let mut models = Vec::new();
+        let started = Instant::now();
+        while models.len() < slots && started.elapsed() < Duration::from_secs(60) {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    let _ = socket.set_nonblocking(false);
+                    let _ = socket.set_read_timeout(Some(Duration::from_secs(30)));
+                    let _ = socket.set_write_timeout(Some(Duration::from_secs(30)));
+                    models.push(request_model(&mut socket));
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes());
+                    let _ = socket.write_all(body.as_bytes());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        *slot.lock().unwrap() = Some(models);
+    });
+    Recording {
+        base,
+        models_slot,
+        worker: Some(worker),
+    }
+}
+
+fn request_model(socket: &mut std::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    let (header_end, length) = loop {
+        let mut buffer = [0u8; 8192];
+        let count = match socket.read(&mut buffer) {
+            Ok(0) | Err(_) => return String::new(),
+            Ok(count) => count,
+        };
+        bytes.extend_from_slice(&buffer[..count]);
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            let headers = std::str::from_utf8(&bytes[..end]).unwrap_or("");
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            break (end + 4, length);
+        }
+    };
+    while bytes.len() < header_end + length {
+        let mut buffer = [0u8; 8192];
+        let count = match socket.read(&mut buffer) {
+            Ok(0) | Err(_) => return String::new(),
+            Ok(count) => count,
+        };
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    serde_json::from_slice::<Value>(&bytes[header_end..header_end + length])
+        .ok()
+        .and_then(|value| value["model"].as_str().map(str::to_owned))
+        .unwrap_or_default()
 }

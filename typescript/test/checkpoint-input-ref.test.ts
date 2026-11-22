@@ -57,6 +57,7 @@ function fork(session: Session, pointId: string) {
 }
 function workspace(t: TestContext, advance: WorkflowChannelInput['advance'], options: {
   kind?: 'loop'; progress?: WorkflowChannelInput['progress']; initial?: WorkflowChannelInput['initial']; protocol?: ProviderProtocol; authorize?: Authorize;
+  contextTokens?: number;
 } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-checkpoint-owner-'));
   const declaration: WorkflowChannelInput = { name: 'flow', version: '1', initial: options.initial ?? (content => ({ content })), advance,
@@ -64,10 +65,12 @@ function workspace(t: TestContext, advance: WorkflowChannelInput['advance'], opt
     execute: { configurations: { ask: { model: 'prov/text', instructions: 'Answer.' } } } };
   const channel = options.kind === 'loop' ? defineLoopChannel({ ...declaration, intervalMs: 1000 }) : defineWorkflowChannel(declaration);
   const protocol = options.protocol ?? new ScriptedProtocol([{ text: 'first' }, { text: 'later' }, { text: 'branch' }]);
+  const contextTokens = options.contextTokens;
+  const provider = contextTokens === undefined ? PROVIDER : { ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens }] };
   const servers: ReturnType<typeof createAgentServer>[] = [];
   const sessionId = randomUUID();
   const open = () => {
-    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret' }) as AgentServer;
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], protocol, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret' }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }) };
   };
@@ -82,7 +85,7 @@ function workspace(t: TestContext, advance: WorkflowChannelInput['advance'], opt
     }
     const path = join(dataDir, 'flow', `${sessionId}.jsonl`);
     beforeOpen?.(readFileSync(path));
-    const server = createAgentServer({ dataDir, channels: [channel], providers: [PROVIDER], protocol, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret' }) as AgentServer;
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], protocol, authorize: options.authorize ?? (() => true), resolveCredential: () => 'secret' }) as AgentServer;
     servers.push(server);
     try {
       return { server, session: server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }) };
@@ -313,7 +316,7 @@ test('continuation refusal, reentry and real Journal rejection never publish a g
   });
   await t.test('oversized non-body direct success batch', async t => {
     const h = workspace(t, async (_p, ctx) => { await ctx.request('q', 'ask', 'm'.repeat(500_000)); ctx.finish('unreachable'); },
-      { initial: () => 's'.repeat(600_000), protocol: new ScriptedProtocol([{ text: 'x'.repeat(600_000) }]) });
+      { initial: () => 's'.repeat(600_000), protocol: new ScriptedProtocol([{ text: 'x'.repeat(600_000) }]), contextTokens: 200_000 });
     const result = await (await h.session.submit('A', 'body')).wait();
     assert.deepEqual(result, { status: 'failed', code: 'record-too-large' });
     assert.equal(Object.hasOwn(checkpoint(h.session), 'inputRef'), false);

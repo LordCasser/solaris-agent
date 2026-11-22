@@ -7,6 +7,8 @@ import type { TurnOutcome, TurnRecord } from '../core/conversation/turn.js';
 import { turnView } from '../core/surface/views.js';
 import type { SubmissionResult } from '../core/surface/views.js';
 import { artifactsDirOf } from '../core/tool/evidence.js';
+import { originalArguments, referenceArguments } from '../core/tool/arguments.js';
+import { runRecall } from './recall.js';
 import { runTurn } from '../core/execution/interactive/turn.js';
 import type { TurnContext } from '../core/execution/interactive/turn.js';
 import type { FrozenAnswer } from '../core/execution/compaction.js';
@@ -16,24 +18,26 @@ import { loadCalls } from '../core/tool/records.js';
 import type { ToolChain } from '../core/tool/batch.js';
 import type { ToolDefinition } from '../definitions/tool.js';
 import type { ModelTool } from '../llm/types.js';
-import type { EndReadOutput, InteractiveChannel } from '../definitions/interactiveChannel.js';
+import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
 import type { ConfigurationValues } from '../definitions/configuration.js';
 import { selectedTools, skillSources } from '../core/model/selection.js';
 import { authorizeRequestRead, authorizeSourceRead, skillOutbound } from '../core/model/skillText.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { attemptKey } from '../records/attempt.js';
+import { nextAttemptNumber } from './attempts.js';
+import { remainingSharedModelCalls } from '../core/execution/treeQuota.js';
 import type { Change } from '../storage/journal.js';
 import type { PointKind } from '../records/timeline.js';
 import { newRef } from '../util/ids.js';
 import { isJsonObject } from '../util/json.js';
 import { deadlineAfter, epochMs, expired, now } from '../util/time.js';
-import { resolveSecret } from './credential.js';
-import { validateInput } from './input.js';
-import type { SubmitMode } from './input.js';
+import { validSubmitter, validateInput } from './input.js';
+import type { SubmitMode, Submitter } from './input.js';
 import { assertAdmissionBranch, currentBranch } from './branchAdmission.js';
 import { requireCurrentBranch } from './branchControl.js';
 import type { Caller, DelegationState } from '../core/conversation/delegation/state.js';
+import { resumableHandoff } from '../core/conversation/delegation/message.js';
 import { suspendedCall } from '../core/conversation/delegation/state.js';
 import { overlayMessages, PREVIEW_STAMP, stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
 import type { ClosureView } from '../core/conversation/delegation/receipts.js';
@@ -41,12 +45,12 @@ import { resumeAfterRestart, hasParkedChild, resumeParked, stageTurnClosures } f
 import { beforeRound as delegationBeforeRound } from '../core/conversation/delegation/observe.js';
 import { discardClosedTurn, completionError, completionGate, unjudgedPending } from '../core/conversation/delegation/message.js';
 import { readyToFinish as delegationReadyToFinish, notify } from '../core/conversation/delegation/waitGraph.js';
-import { runCoordination } from '../core/conversation/delegation/tools.js';
+import { coordinationChain } from '../core/conversation/delegation/tools.js';
 import { offer } from '../core/conversation/delegation/specs.js';
 import type { QueueChoice, Session, StopRecord } from './session.js';
 import { stopWaitMs } from './session.js';
 import { Submission } from './submission.js';
-import { captureHistory, checkedMessages, messages, readContext } from './history.js';
+import { captureHistory, checkedMessages, messages, readContext, readHistory } from './history.js';
 import type { MessagePage, MessageQuery } from './history.js';
 
 /** Delivery state of one accepted input; the turn record owns what happened to it.
@@ -59,7 +63,9 @@ export type InteractiveInput = {
   content: string;
   /** Fixed at acceptance, including while queued and after promotion. */
   branchId: string;
-  status: 'queued' | 'included' | 'discarded';
+  status: 'queued' | 'pending' | 'included' | 'discarded';
+  /** The exact sample this input invalidated, retained through disposition. */
+  interrupt?: { requestRef: string; attempt: number };
   /** Unbound steer waits for a main step; absence retains ordinary next-turn delivery. */
   delivery?: 'next-step' | 'claimed' | 'next-turn';
   acceptedAt: string;
@@ -70,6 +76,8 @@ export type InteractiveInput = {
   includedAt?: string;
   discardedAt?: string;
   reason?: string;
+  /** Copied at acceptance. Later queue and inclusion revisions keep this object. */
+  submitter?: Submitter;
 };
 
 /** One batch under construction: its changes and the next free physical message index. */
@@ -85,7 +93,9 @@ function parseInput(requestId: string, value: unknown): InteractiveInput {
   if (typeof value.content !== 'string' || typeof value.acceptedAt !== 'string') throw corrupt();
   if (value.branchId !== undefined && (typeof value.branchId !== 'string' || value.branchId === '')) throw corrupt();
   const status = value.status;
-  if (status !== 'queued' && status !== 'included' && status !== 'discarded') throw corrupt();
+  if (status !== 'queued' && status !== 'pending' && status !== 'included' && status !== 'discarded') throw corrupt();
+  if (status === 'pending' && !isJsonObject(value.interrupt)) throw corrupt();
+  if (value.submitter !== undefined && !validSubmitter(value.submitter)) throw corrupt();
   return value as InteractiveInput;
 }
 
@@ -137,6 +147,8 @@ function startNext(state: InteractiveSession, draft: Draft): boolean {
     ordinary followUp keeps the original discard/preserve choice. Same-batch
     admissions are not in state.queue yet, so they cannot be discarded here. */
 function settleQueued(state: InteractiveSession, changes: Change[], branchId: string, code: string, at: string, discard: boolean): void {
+  const pending = state.pendingInterrupt;
+  if (pending?.branchId === branchId) changes.push(inputChange({ ...pending, status: 'discarded', discardedAt: at, reason: code }));
   for (const requestId of state.queue) {
     const input = state.inputs.get(requestId);
     if (input?.status !== 'queued') continue;
@@ -145,16 +157,6 @@ function settleQueued(state: InteractiveSession, changes: Change[], branchId: st
     } else if (discard) {
       changes.push(inputChange({ ...input, status: 'discarded', discardedAt: at, reason: code }));
     }
-  }
-}
-
-/** Run the channel's declared end check; a host error is a stable invalid-output. */
-function validateEnd(readOutput: EndReadOutput, prepared: unknown, content: string): unknown {
-  try {
-    return readOutput(prepared, content);
-  } catch (error) {
-    if (error instanceof ServiceError) throw error;
-    throw new ServiceError('invalid-output');
   }
 }
 
@@ -170,6 +172,8 @@ export class InteractiveSession {
   /** Every turn record, keyed by its own turn id. */
   readonly turns = new Map<string, TurnRecord>();
   readonly queue: string[] = [];
+  /** The sole interrupt accepted for the open turn and still awaiting its boundary. */
+  pendingInterrupt: InteractiveInput | undefined;
   /** The input whose turn holds the conversation's single open turn slot. */
   active: string | null = null;
   /** A restored running turn, by turn id; only an explicit recover() finalizes it. */
@@ -216,10 +220,56 @@ export class InteractiveSession {
     for (const [key, value] of this.session.journal.records) {
       if (key.startsWith('input:')) this.adoptInput(parseInput(key.slice('input:'.length), value));
     }
+    this.validateInterrupts();
     const openTurn = this.active === null ? undefined : this.turnOf(this.active);
     if (openTurn !== undefined && openTurn.status === 'running') this.unfinished = openTurn.turnId;
     for (const requestId of this.inputs.keys()) this.session.submissions.set(requestId, new Submission(requestId));
     this.publish();
+  }
+
+  /** Latest correction of this turn, including a correction discarded at claim. */
+  private lastInterrupt(turnId: string): InteractiveInput | undefined {
+    return [...this.inputs.values()].findLast(input => input.turnId === turnId && input.interrupt !== undefined);
+  }
+
+  /** Recheck the binding before recovery consumes this turn's continuation. */
+  recoveryAnswer(): FrozenAnswer | undefined {
+    const turn = this.unfinished === null ? undefined : this.turns.get(this.unfinished);
+    if (turn?.status !== 'running' || this.lastInterrupt(turn.turnId) === undefined) return undefined;
+    return this.latestAnswer(turn.turnId);
+  }
+
+  /** Cross-check each control slot against its admission batch and stopped sample. */
+  private validateInterrupts(): void {
+    const journal = this.session.journal;
+    const slots = new Set<number>();
+    const inputs = new Set<string>();
+    for (const [id, decision] of journal.records) {
+      if (!id.startsWith('interrupt:')) continue;
+      if (!isJsonObject(decision) || typeof decision.requestRef !== 'string' || typeof decision.requestId !== 'string'
+        || typeof decision.attempt !== 'number' || !Number.isSafeInteger(decision.attempt) || decision.attempt < 1
+        || typeof decision.index !== 'number' || id !== `interrupt:${decision.requestRef}:${decision.attempt}`) throw corrupt();
+      const input = this.inputs.get(decision.requestId);
+      const slot = this.history[decision.index];
+      const request = journal.records.get(`request:${decision.requestRef}`);
+      const attempt = journal.records.get(attemptKey(decision.requestRef, decision.attempt));
+      const seq = journal.versions(id)[0]?.commitSeq;
+      const birth = journal.versions(`input:${decision.requestId}`)[0];
+      if (!isJsonObject(birth?.value) || birth.value.status !== 'pending' || birth.commitSeq !== seq) throw corrupt();
+      if (input?.interrupt?.requestRef !== decision.requestRef || input.interrupt.attempt !== decision.attempt
+        || input.turnId !== decision.turnId || input.branchId !== decision.branchId || typeof input.turnId !== 'string'
+        || !isJsonObject(request) || request.result !== undefined || request.origin !== 'interactive-turn' || request.purpose !== 'answer'
+        || !isJsonObject(request.owner) || request.owner.turnId !== input.turnId || request.owner.conversationKey !== CONVERSATION_KEY
+        || request.owner.submissionId !== this.turns.get(input.turnId)?.requestId
+        || !isJsonObject(attempt) || attempt.number !== decision.attempt || !['cancelled', 'pending'].includes(String(attempt.status))
+        || slot?.role !== 'system' || slot.kind !== 'interrupt' || slot.turnId !== input.turnId || slot.requestId !== input.requestId
+        || slot.content !== '本轮回答采样已被打断。' || slots.has(slot.index) || inputs.has(input.requestId)
+        || journal.versions(`message:${slot.index}`)[0]?.commitSeq !== seq) throw corrupt();
+      slots.add(slot.index);
+      inputs.add(input.requestId);
+    }
+    if (this.history.some(message => message.kind === 'interrupt' && !slots.has(message.index))
+      || [...this.inputs.values()].some(input => (input.status === 'pending' || input.interrupt !== undefined) && !inputs.has(input.requestId))) throw corrupt();
   }
 
   /** Adopt one batch that was appended for this session. */
@@ -232,14 +282,11 @@ export class InteractiveSession {
       The admission batch commits before the Submission is registered, so a
       rejected write leaves no dead handle behind and a retry re-runs
       admission instead of returning an answer that can never arrive. */
-  async submit(requestId: string, content: string, branchId?: string, mode: SubmitMode = 'followUp'): Promise<Submission> {
-    const existing = this.session.submissions.get(requestId);
-    if (existing !== undefined) {
-      this.session.check('read');
-      return existing;
-    }
+  async submit(requestId: string, content: string, branchId?: string, mode: SubmitMode = 'followUp', submitter?: Submitter): Promise<Submission> {
+    const existing = this.session.replaySubmit(requestId, submitter);
+    if (existing !== undefined) return existing;
     validateInput(requestId, content);
-    const input = this.accepted(requestId, content, branchId);
+    const input = this.accepted(requestId, content, branchId, submitter);
     // Admission timestamps may reenter: choose the target from the resulting open slot.
     const target = mode === 'steer' && this.openTurnOrNull() !== null ? 'next-step' : 'next-turn';
     if (target === 'next-step') input.delivery = target;
@@ -255,22 +302,97 @@ export class InteractiveSession {
       } else startTurn(draft, accepted);
       return { changes: draft.changes, record: accepted };
     });
-    const reentrant = this.session.submissions.get(requestId);
-    if (reentrant !== undefined) {
-      this.session.check('read');
-      return reentrant;
-    }
+    const reentrant = this.session.replaySubmit(requestId, submitter);
+    if (reentrant !== undefined) return reentrant;
     assertAdmissionBranch('interactive', this.session.journal.records, delivery.record.branchId);
     this.assertQueueCapacity(delivery.changes);
     // Staging callbacks may configure: the layer this input fixes is the one
     // visible in this same synchronous segment, immediately before the append.
     this.session.stampSelection(delivery.record, delivery.changes);
+    const admitted = this.session.replaySubmit(requestId, submitter);
+    if (admitted !== undefined) return admitted;
+    this.session.requireNoManual();
+    assertAdmissionBranch('interactive', this.session.journal.records, delivery.record.branchId);
     this.commit(delivery.changes);
     const submission = new Submission(requestId);
     this.session.submissions.set(requestId, submission);
     this.publish();
     if (delivery.wakeup) this.launch();
     else if (this.session.delegation !== null) notify(this.session.delegation);
+    return submission;
+  }
+
+  /** Find the newest frozen main answer in physical registration order. */
+  private latestAnswer(turnId: string): FrozenAnswer | undefined {
+    let latest: FrozenAnswer | undefined;
+    for (const [id, record] of this.session.journal.records) {
+      if (id.startsWith('request:') && isJsonObject(record) && record.origin === 'interactive-turn'
+        && record.purpose === 'answer' && isJsonObject(record.owner) && record.owner.turnId === turnId
+        && record.owner.conversationKey === CONVERSATION_KEY) {
+        latest = { requestRef: id.slice(8), record: record as FrozenRequest };
+      }
+    }
+    return latest;
+  }
+
+  interruptCandidate(turnId: string): InteractiveInput['interrupt'] {
+    const answer = this.latestAnswer(turnId);
+    if (answer === undefined || 'result' in answer.record) return undefined;
+    const { requestRef } = answer;
+    const records = this.session.journal.records;
+    const attempt = nextAttemptNumber(records, requestRef) - 1;
+    if (attempt < 1 || records.has(`interrupt:${requestRef}:${attempt}`)) return undefined;
+    const pending = records.get(attemptKey(requestRef, attempt));
+    return isJsonObject(pending) && pending.status === 'pending' && this.session.findAttemptObservation(requestRef, attempt)?.started
+      ? { requestRef, attempt } : undefined;
+  }
+
+  submitInterrupt(requestId: string, content: string, branchId: string, turnId: string,
+    entryBranch: string, captured: InteractiveInput['interrupt'], authorize: () => void): Submission {
+    authorize();
+    const replay = this.session.replaySubmit(requestId);
+    if (replay !== undefined) return replay;
+    this.session.requireNoManual();
+    const input = this.accepted(requestId, content, branchId);
+    const timeout = this.session.selectedInputTimeout();
+    if (timeout !== undefined) input.deadlineAt = deadlineAfter(timeout);
+    authorize();
+    const at = now();
+    const existing = this.session.replaySubmit(requestId);
+    if (existing !== undefined) return existing;
+    this.session.requireNoManual();
+    assertAdmissionBranch('interactive', this.session.journal.records, entryBranch);
+    assertAdmissionBranch('interactive', this.session.journal.records, branchId);
+    const turn = this.turns.get(turnId);
+    if (turn === undefined) throw new ServiceError('turn-not-found', 404);
+    if (this.inputs.get(turn.requestId)?.branchId !== branchId || (this.active !== null && this.active !== turn.requestId)) {
+      throw new ServiceError('turn-mismatch', 409);
+    }
+    const deadline = this.effectiveDeadline(turn.requestId);
+    if (!open(turn) || this.session.stopAddresses(turn.requestId) || (deadline !== undefined && epochMs(at) >= epochMs(deadline))) {
+      throw new ServiceError('turn-finished', 409);
+    }
+    const current = this.interruptCandidate(turnId);
+    if (this.session.closing || turn.status !== 'running' || captured === undefined || current?.requestRef !== captured.requestRef
+      || current.attempt !== captured.attempt) throw new ServiceError('no-interruptible-answer', 409);
+    const { requestRef, attempt } = current;
+    const observation = this.session.findAttemptObservation(requestRef, attempt)!;
+    const metrics = observation.snapshot();
+    const index = this.history.length;
+    const pendingKey = attemptKey(requestRef, attempt);
+    const pending = this.session.journal.records.get(pendingKey) as AttemptRecord;
+    this.commit([
+      inputChange({ ...input, status: 'pending', turnId, interrupt: current }),
+      { id: `interrupt:${requestRef}:${attempt}`, value: { requestId, turnId, branchId, ...current, index } },
+      { id: `message:${index}`, value: { index, role: 'system', kind: 'interrupt', content: '本轮回答采样已被打断。', requestId, turnId, createdAt: at } },
+      { id: pendingKey, value: { ...pending,
+        ...(Object.keys(metrics.usage).length > 0 ? { usage: metrics.usage } : {}),
+        ...(metrics.finalFields.size > 0 ? { finalFields: [...metrics.finalFields] } : {}),
+      } },
+    ]);
+    const submission = new Submission(requestId);
+    this.session.submissions.set(requestId, submission);
+    observation.interrupt();
     return submission;
   }
 
@@ -383,6 +505,9 @@ export class InteractiveSession {
     const batch = [inputChange(admitted), ...changes];
     // Same rule as plain admission: after every staging callback, before append.
     this.session.stampSelection(admitted, batch);
+    const replay = this.session.replaySubmit(requestId);
+    if (replay !== undefined) return replay;
+    this.session.requireNoManual();
     if (!this.commitStop(batch, stop, branchId)) return this.submit(requestId, content, branchId);
     const submission = new Submission(requestId);
     this.session.submissions.set(requestId, submission);
@@ -522,11 +647,37 @@ export class InteractiveSession {
       return () => false;
     }
     const delegation = this.session.delegation;
+    const interrupt = this.lastInterrupt(turnId);
+    if (interrupt?.interrupt !== undefined && failure === undefined && this.session.stopInstant(turn.requestId) === null
+      && !expired(this.effectiveDeadline(turn.requestId))) {
+      const oldRef = interrupt.interrupt.requestRef;
+      const latest = this.latestAnswer(turnId);
+      if (latest === undefined) throw corrupt();
+      return () => {
+        if (this.unfinished !== turnId || this.session.closing || this.turns.get(turnId)?.status !== 'running') return false;
+        if (expired(this.effectiveDeadline(turn.requestId))) return this.settleRecovery('deadline')?.() ?? false;
+        if (this.unfinished !== turnId || this.session.closing || this.turns.get(turnId)?.status !== 'running') return false;
+        if (latest.requestRef !== oldRef) {
+          const count = nextAttemptNumber(this.session.journal.records, latest.requestRef) - 1;
+          const declared = this.history.some(message => message.responseRef === latest.requestRef);
+          if (count > 0 && (!('result' in latest.record) || declared)) return this.settleRecovery('result-unknown')?.() ?? false;
+        }
+        const submission = this.session.submissions.get(turn.requestId);
+        if (submission === undefined) throw corrupt();
+        this.unfinished = null;
+        this.settleInterrupted(oldRef);
+        if (delegation !== null) resumeAfterRestart(delegation, turnId);
+        submission.attach(this.drive(submission, turn.requestId, latest.requestRef === oldRef ? undefined : latest,
+          turn.resumeAfterInterrupt === interrupt.requestId));
+        return true;
+      };
+    }
     // A pending observe(wait) revives only while its original deadline is
     // still live — the same criterion `deadlineOf` bounds the wait by. An
     // expired one falls through to the settlement below, which closes it as
     // the `deadline` failure it had already reached.
-    if (delegation !== null && !expired(this.inputs.get(turn.requestId)?.deadlineAt) && suspendedCall(delegation, this.mainCaller(turn)) !== undefined) {
+    if (failure === undefined && delegation !== null && this.session.stopInstant(turn.requestId) === null && !expired(this.effectiveDeadline(turn.requestId))
+      && (suspendedCall(delegation, this.mainCaller(turn)) !== undefined || resumableHandoff(delegation, this.mainCaller(turn)))) {
       return () => {
         if (this.unfinished === null) return false;
         resumeAfterRestart(delegation, turn.turnId);
@@ -540,6 +691,7 @@ export class InteractiveSession {
     // interrupted turn otherwise lands the deadline it reached or result-unknown.
     const code = failure ?? (expired(this.effectiveDeadline(turn.requestId)) ? 'deadline' : 'result-unknown');
     const staged = this.stageRecovery(turn, code);
+    if (interrupt?.interrupt !== undefined) this.settleInterrupted(interrupt.interrupt.requestRef);
     if (this.session.closing || (delegation?.closing ?? false) || this.turns.get(turnId)?.status !== 'running') return () => false;
     const branchId = this.inputs.get(turn.requestId)!.branchId;
     requireCurrentBranch(this.session.journal.records, branchId);
@@ -621,6 +773,7 @@ export class InteractiveSession {
         status: 'running',
         startedAt: turn.startedAt,
         ...(turn.deadlineAt === undefined ? {} : { deadlineAt: turn.deadlineAt }),
+        ...(turn.resumeAfterInterrupt === undefined ? {} : { resumeAfterInterrupt: turn.resumeAfterInterrupt }),
       };
       this.commit([turnChange(opened)]);
       submission.reopen();
@@ -630,7 +783,15 @@ export class InteractiveSession {
       // driver beside the waiting one would judge the same turn twice.
       const parked = delegation !== null && hasParkedChild(delegation, input.requestId);
       if (delegation !== null && parked) resumeParked(delegation, input.requestId);
-      if (!parked || !submission.running()) submission.attach(this.drive(submission, input.requestId));
+      if (!parked || !submission.running()) {
+        const interrupt = this.lastInterrupt(turn.turnId)?.interrupt;
+        const latest = interrupt === undefined ? undefined : this.latestAnswer(turn.turnId);
+        const frozen = latest?.requestRef === interrupt?.requestRef ? undefined : latest;
+        if (frozen !== undefined && nextAttemptNumber(this.session.journal.records, frozen.requestRef) > 1
+          && (!('result' in frozen.record) || this.history.some(message => message.responseRef === frozen.requestRef))) {
+          this.settle(input.requestId, { status: 'failed', code: 'result-unknown' });
+        } else submission.attach(this.drive(submission, input.requestId, frozen));
+      }
       resumed = true;
     }
     return resumed;
@@ -701,8 +862,14 @@ export class InteractiveSession {
   }
 
   /** Build the admission record; a declared timeout starts its deadline here. */
-  private accepted(requestId: string, content: string, branchId = currentBranch(this.session.journal.records)): InteractiveInput {
-    const record: InteractiveInput = { requestId, content, branchId, status: 'queued', acceptedAt: now() };
+  private accepted(requestId: string, content: string, branchId = currentBranch(this.session.journal.records), submitter?: Submitter): InteractiveInput {
+    // Copy before the acceptance clock: that callback can reenter and can still
+    // see the caller's object, but neither can alias this record's identity.
+    const frozen = submitter === undefined ? undefined : { namespace: submitter.namespace, id: submitter.id };
+    const record: InteractiveInput = {
+      requestId, content, branchId, status: 'queued', acceptedAt: now(),
+      ...(frozen === undefined ? {} : { submitter: frozen }),
+    };
     const timeout = this.channel.limits.timeoutMs;
     if (timeout !== undefined) record.deadlineAt = deadlineAfter(timeout);
     return record;
@@ -731,6 +898,10 @@ export class InteractiveSession {
 
   private adoptInput(input: InteractiveInput): void {
     this.inputs.set(input.requestId, input);
+    if (input.status === 'pending') {
+      if (this.pendingInterrupt !== undefined && this.pendingInterrupt.requestId !== input.requestId) throw corrupt();
+      this.pendingInterrupt = input;
+    } else if (this.pendingInterrupt?.requestId === input.requestId) this.pendingInterrupt = undefined;
     if (input.status === 'queued') {
       if (!this.queue.includes(input.requestId)) this.queue.push(input.requestId);
     } else this.dequeue(input.requestId);
@@ -784,10 +955,12 @@ export class InteractiveSession {
 
   /** Project one input's settled result; null while it is still queued or running. */
   private result(requestId: string): SubmissionResult | null {
-    const turn = this.turnOf(requestId);
-    if (turn !== undefined) return turnView(turn);
     const input = this.inputs.get(requestId);
-    if (input === undefined || input.status !== 'discarded') return null;
+    if (input?.status === 'included') {
+      const turn = this.turnOf(requestId);
+      return turn === undefined ? null : turnView(turn);
+    }
+    if (input?.status !== 'discarded') return null;
     return { status: 'discarded', code: input.reason ?? 'discarded' };
   }
 
@@ -829,20 +1002,72 @@ export class InteractiveSession {
       The caller has already opened the position behind the `execute` gate and
       re-armed the submission; every round still rechecks that grant and the
       original deadline before its own send. */
-  async continueTurn(submission: Submission, requestId: string, position: { readonly replacement: string; readonly replacementRequest: FrozenRequest }): Promise<void> {
+  async continueTurn(submission: Submission, requestId: string, position?: { readonly replacement: string; readonly replacementRequest: FrozenRequest }): Promise<void> {
     const turn = this.turnOf(requestId);
     if (turn === undefined) throw corrupt();
     if (turn.status !== 'running' || this.session.inputSettled(requestId)) return;
+    if (this.unfinished === turn.turnId) this.unfinished = null;
     const delegation = this.session.delegation;
     if (delegation !== null) resumeAfterRestart(delegation, turn.turnId);
-    await this.drive(submission, requestId, { requestRef: position.replacement, record: position.replacementRequest });
+    await this.drive(submission, requestId, position === undefined ? undefined : { requestRef: position.replacement, record: position.replacementRequest });
+  }
+
+  /** Reopen one blocked main turn so an explicit recall recovery can finish pairing it. */
+  reopenBlockedTurn(requestId: string): boolean {
+    const turn = this.turnOf(requestId);
+    if (turn?.status !== 'blocked') return false;
+    const submission = this.session.submissions.get(requestId);
+    if (submission === undefined || (submission.settling() && !submission.blocked())) return false;
+    const opened: TurnRecord = {
+      turnId: turn.turnId,
+      requestId: turn.requestId,
+      status: 'running',
+      startedAt: turn.startedAt,
+      ...(turn.deadlineAt === undefined ? {} : { deadlineAt: turn.deadlineAt }),
+      ...(turn.resumeAfterInterrupt === undefined ? {} : { resumeAfterInterrupt: turn.resumeAfterInterrupt }),
+    };
+    this.commit([turnChange(opened)]);
+    submission.reopen();
+    return true;
+  }
+
+  /** Blocked main turns that may still hold an unpaired resumable recall call. */
+  blockedSubjects(): { readonly requestId: string; readonly deadlineAt?: string }[] {
+    const subjects: { readonly requestId: string; readonly deadlineAt?: string }[] = [];
+    for (const input of this.inputs.values()) {
+      const turn = this.turnOf(input.requestId);
+      if (turn?.status !== 'blocked') continue;
+      const deadlineAt = this.effectiveDeadline(input.requestId);
+      subjects.push({ requestId: input.requestId, ...(deadlineAt === undefined ? {} : { deadlineAt }) });
+    }
+    return subjects;
+  }
+
+  /** @internal Freeze a `purpose: 'recall'` request on the open main turn under shared quota. */
+  commitRecallRequest(requestId: string, changes: readonly Change[]): boolean {
+    return this.appendContext(requestId, changes);
+  }
+
+  /** @internal Record an attempt of a `purpose: 'recall'` request (including stop-unknown settlement). */
+  recordRecallAttempt(requestId: string, ref: string, attempt: AttemptRecord): boolean {
+    return this.recordSummaryAttempt(requestId, ref, attempt);
+  }
+
+  /** @internal Commit a recovered recall pairing batch on the open main turn. */
+  commitRecallPairing(requestId: string, changes: readonly Change[]): void {
+    const turn = this.turnOf(requestId);
+    if (this.session.closing || (this.session.delegation?.closing ?? false) || turn?.status !== 'running') {
+      throw new ServiceError('cancelled');
+    }
+    requireCurrentBranch(this.session.journal.records, this.inputs.get(requestId)?.branchId);
+    this.commit(changes);
   }
 
   /** Drive one started turn to its persisted outcome.
       `resume` continues an adopted replacement as this turn's next round. */
-  private async drive(submission: Submission, requestId: string, resume?: FrozenAnswer): Promise<void> {
+  private async drive(submission: Submission, requestId: string, resume?: FrozenAnswer, claimed = false): Promise<void> {
     try {
-      await runTurn(this.context(requestId), submission.signal, resume);
+      await runTurn(this.context(requestId), submission.signal, resume, claimed);
     } catch (error) {
       const code = error instanceof ServiceError ? error.code : 'internal-error';
       try {
@@ -895,9 +1120,16 @@ export class InteractiveSession {
     const branchId = this.inputs.get(requestId)?.branchId;
     const marks: Change[] = [];
     const draft: Draft = { changes: [], nextIndex: this.history.length };
-    for (const id of this.queue) {
-      const input = this.inputs.get(id);
-      if (input?.status !== 'queued' || input.delivery !== 'next-step' || input.branchId !== branchId) continue;
+    const pending = this.pendingInterrupt;
+    if (pending === undefined && this.queue.length === 0) return false;
+    if (pending !== undefined && pending.turnId !== turn.turnId) throw corrupt();
+    if (pending !== undefined && (remainingSharedModelCalls(this.session.journal.records, this.inputs.get(requestId), requestId) ?? Infinity) <= 0) {
+      throw new ServiceError('model-call-limit');
+    }
+    // Map insertion order is the input's physical birth order, even after revisions.
+    for (const input of this.inputs.values()) {
+      if (input !== pending && (input.status !== 'queued' || input.delivery !== 'next-step')) continue;
+      if (input.branchId !== branchId) continue;
       if (input.deadlineAt !== undefined && epochMs(input.deadlineAt) <= at) {
         marks.push(inputChange({ ...input, status: 'discarded', discardedAt: includedAt, reason: 'deadline' }));
         continue;
@@ -908,13 +1140,18 @@ export class InteractiveSession {
     }
     if (marks.length === 0) return false;
     const changes = claim(marks, draft.changes);
-    if (deadlineAt !== undefined && deadlineAt !== turn.deadlineAt && draft.changes.length > 0) {
-      changes.push(turnChange({ ...turn, deadlineAt }));
+    const tightened = deadlineAt !== undefined && deadlineAt !== turn.deadlineAt && draft.changes.length > 0;
+    if (tightened || pending !== undefined) {
+      changes.push(turnChange({ ...turn, ...(tightened ? { deadlineAt } : {}),
+        ...(pending === undefined ? {} : { resumeAfterInterrupt: pending.requestId }) }));
     }
     // Selection, physical allocation, append and adoption contain no host callback or await.
     this.commit(changes);
+    if (tightened && deadlineAt !== undefined) {
+      this.session.tightenTreeDeadline(requestId, deadlineAt);
+    }
     this.publish();
-    return draft.changes.length > 0;
+    return draft.changes.length > 0 || pending !== undefined;
   }
 
   /** Main completion gate; child/workflow gates never see external input state. */
@@ -929,13 +1166,27 @@ export class InteractiveSession {
     return ready;
   }
 
-  /** Bind one turn to the commit boundary the driver needs. */
+  /** Close only the attempt named by this durable invalidation. */
+  private settleInterrupted(requestRef: string): boolean {
+    const records = this.session.journal.records;
+    const number = nextAttemptNumber(records, requestRef) - 1;
+    if (!records.has(`interrupt:${requestRef}:${number}`)) return false;
+    if (this.session.closing) return true;
+    const id = attemptKey(requestRef, number);
+    const finishedAt = now();
+    const attempt = records.get(id);
+    if (!this.session.closing && isJsonObject(attempt) && attempt.status === 'pending') {
+      this.commit([{ id, value: { ...attempt, status: 'cancelled', finishedAt } }]);
+    }
+    return true;
+  }
+
   /** The tool face this input fixed: a selection narrows declared ordinary tools only.
 
       The frozen request schemas and the dispatch face come from this one set,
       so a call for a tool the input never offered cannot execute; system tools
-      (`end`, `read_artifact`, coordination) are not part of a selector's list
-      and therefore stay. */
+      on this face (`read_artifact`, coordination) are not part of a selector's
+      list and therefore stay. The main face has no `end`. */
   private selectedFace(requestId: string): { tools: readonly ModelTool[]; definitions: ReadonlyMap<string, ToolDefinition> | null } {
     const names = selectedTools(this.inputs.get(requestId), 'main');
     const definitions = this.definitions;
@@ -962,25 +1213,66 @@ export class InteractiveSession {
       protocol: session.protocol,
       outbound: request => skillOutbound(session, request),
       authorizeSources: request => authorizeRequestRead(session, request),
+      readSources: sources => session.sourceDecision(sources),
+      skillCatalog: session.skillCatalog,
       readContext: () => readContext(session, captureHistory(session), CONVERSATION_KEY),
       settled: () => session.closing || this.turnOf(requestId)?.status !== 'running',
       appendContext: changes => this.appendContext(requestId, changes),
       recordSummaryAttempt: (ref, attempt) => this.recordSummaryAttempt(requestId, ref, attempt),
       tools: face.tools,
       toolChain: this.toolChain(requestId, turn, face.definitions),
+      registry: () => session.tools,
+      toolChainFor: definitions => this.toolChain(requestId, turn, definitions),
       requestId,
       selection: session.selectionFor(requestId),
       turnId: turn?.turnId ?? '',
       get deadlineAt() { return state.effectiveDeadline(requestId); },
-      executeDecision: () => session.executeDecision(),
-      resolveSecret: () => resolveSecret(session),
+      executeDecision: model => session.executeDecision(model),
+      resolveSecret: provider => session.secretFor(provider),
       attemptObservation: (ref, number) => session.attemptObservation(ref, number),
       recordAttempt: (requestRef, attempt) => this.recordAttempt(requestId, requestRef, attempt),
+      restoreCandidates: attempt => {
+        if (attempt.candidates === undefined) return undefined;
+        if (!Array.isArray(attempt.candidates)) throw corrupt();
+        return attempt.candidates.map(call => {
+          if (!isJsonObject(call) || typeof call.id !== 'string' || typeof call.name !== 'string') throw corrupt();
+          const args = typeof call.argumentsMarker === 'string'
+            ? originalArguments(call.argumentsMarker, artifactsDirOf(session.journal.path)) : call.arguments;
+          if (typeof args !== 'string') throw corrupt();
+          return { id: call.id, name: call.name, arguments: args };
+        });
+      },
+      interrupted: (ref, number) => session.journal.records.has(`interrupt:${ref}:${number}`),
+      settleInterrupted: async ref => {
+        const number = nextAttemptNumber(session.journal.records, ref) - 1;
+        if (!session.journal.records.has(`interrupt:${ref}:${number}`)) return false;
+        const signal = session.submissions.get(requestId)!.signal;
+        await session.findAttemptObservation(ref, number)?.drain(signal, stopWaitMs(this.effectiveDeadline(requestId)));
+        return this.settleInterrupted(ref);
+      },
       stopUnknown: () => session.recordStopUnknown(requestId),
       persistRequest: (ref, record) => {
         if (session.closing || session.submissions.get(requestId)?.signal.aborted || this.turnOf(requestId)?.status !== 'running') return false;
         return session.commitOwnedModel(requestId, [{ id: `request:${ref}`, value: record }], changes => this.commit(changes));
       },
+      sessionId: session.sessionId,
+      qualifyContinuation: request => {
+        if (turn === undefined || this.turns.get(turn.turnId)?.resumeAfterInterrupt === undefined) return;
+        const source = request.historySource;
+        if (source === undefined) throw corrupt();
+        readHistory(session, captureHistory(session, {
+          ...(source.branchId === null ? {} : { branchId: source.branchId }),
+          ...(source.head === null ? {} : { head: source.head }), untilCommit: source.untilCommit,
+        }), source.conversationKey);
+        authorizeRequestRead(session, request);
+        session.check('execute', request.model);
+        if (expired(this.effectiveDeadline(requestId))) throw new ServiceError('deadline');
+      },
+      historyRecords: source => captureHistory(session, {
+        ...(source.branchId === null ? {} : { branchId: source.branchId }),
+        ...(source.head === null ? {} : { head: source.head }),
+        untilCommit: source.untilCommit,
+      }).records,
       settle: outcome => this.settle(requestId, outcome),
     };
     context.beforeRound = () => {
@@ -1018,8 +1310,9 @@ export class InteractiveSession {
       requestId,
       messages: () => this.history,
       artifactMessages: () => checkedMessages(session, captureHistory(session), CONVERSATION_KEY),
-      endValidate: this.endValidate(requestId),
-      authorize: action => session.toolDecision(action.action, action.tool, action.sources),
+      authorize: action => session.toolDecision(action.action, action.tool, action.sources, action.submitter),
+      readSources: sources => session.sourceDecision(sources),
+      recall: execution => runRecall(session, execution),
       tree: {
         admit: calls => session.admitOwnedTools(requestId, calls),
         ceiling: () => session.ownedToolCeiling(requestId),
@@ -1032,22 +1325,9 @@ export class InteractiveSession {
     };
     if (delegation !== null && turn !== undefined) {
       const caller = () => this.mainCaller(turn);
-      chain.coordination = { run: entry => runCoordination(delegation, caller(), entry) };
+      chain.coordination = coordinationChain(delegation, caller());
     }
     return chain;
-  }
-
-  /** The channel's declared end check, bound to the input it validates.
-
-      An interactive conversation has no separate final-output contract, so its
-      declared `readOutput` is also what checks an `end` candidate, and it
-      receives the admitted content exactly as a plain completion does. Without
-      one the locked object schema is the whole check. */
-  private endValidate(requestId: string): ((prepared: unknown) => unknown) | undefined {
-    const readOutput = this.channel.readOutput;
-    if (readOutput === undefined) return undefined;
-    const content = this.inputs.get(requestId)?.content ?? '';
-    return prepared => validateEnd(readOutput, prepared, content);
   }
 
   /** The coordination caller view of the main conversation inside one turn. */
@@ -1111,6 +1391,18 @@ export class InteractiveSession {
     if (this.session.delegation?.closing ?? false) return false;
     const turn = this.turnOf(requestId);
     if (turn === undefined || turn.status !== 'running') return false;
+    const records = this.session.journal.records;
+    if (records.has(`interrupt:${requestRef}:${attempt.number}`)) return false;
+    if (attempt.status === 'succeeded' && attempt.toolCalls !== undefined) {
+      const { toolCalls, ...body } = attempt;
+      const dir = artifactsDirOf(this.session.journal.path);
+      const candidates = toolCalls.map(({ id, name, arguments: args }) => {
+        const stored = referenceArguments(args, dir);
+        return { id, name, ...(stored === args ? { arguments: args } : { argumentsMarker: stored }) };
+      });
+      const saved = { ...body, candidates };
+      return this.session.commitAttempt(turn.requestId, requestRef, saved, [], changes => this.commit(changes));
+    }
     return this.session.commitAttempt(turn.requestId, requestRef, attempt, [], changes => this.commit(changes));
   }
 

@@ -218,7 +218,7 @@ test('interactive preparations authorize the same prepared objects and sources w
   assert.strictEqual(executed[1], authorized[1]);
   assert.deepEqual(calls(session).map(record => [record.status, record.error?.code]), [
     ['succeeded', undefined], ['failed', 'tool-error'], ['not-executed', 'forbidden'],
-    ['failed', 'invalid-arguments'], ['not-executed', 'unknown-tool'],
+    ['failed', 'invalid-arguments'], ['not-executed', 'tool-not-allowed'],
   ]);
   assert.deepEqual(calls(session).map(record => record.prepared), [{ n: 10 }, { n: 11 }, { n: 12 }, null, null]);
   assertPairs(session, ['work', 'work', 'work', 'work', 'missing']);
@@ -565,7 +565,7 @@ test('every reserved conversation name stays a separate barrier even without del
   })]));
   assert.equal((await bounded((await session.submit('r1', 'question')).wait())).status, 'completed');
   assert.deepEqual(stages, [0, 2, 4, 6, 8]);
-  assert.deepEqual(calls(session).filter(record => record.name !== 'work').map(record => record.error?.code), Array(4).fill('unknown-tool'));
+  assert.deepEqual(calls(session).filter(record => record.name !== 'work').map(record => record.error?.code), Array(4).fill('tool-not-allowed'));
   assertPairs(session, batch.map(entry => entry.name));
 });
 
@@ -814,14 +814,17 @@ test('full batch quota and end mixed rejection both precede all parallel dispatc
     ]);
     const { session } = new Workspace(t).open(protocol, chat(2, kind === 'quota' ? { maxToolCalls: 2 } : {}), [work(args => { started.push(args.n); return args; })]);
     const result = await bounded((await session.submit('r1', 'question')).wait());
-    assert.deepEqual(started, []);
     if (kind === 'quota') {
+      assert.deepEqual(started, []);
       assert.deepEqual(result, { status: 'failed', code: 'tool-limit' });
       assert.equal(calls(session).length, 0);
     } else {
-      assert.equal(result.status, 'completed');
-      assert.deepEqual(calls(session).map(record => record.error?.code), ['invalid-batch', 'invalid-batch']);
-      assertPairs(session, ['work', 'end']);
+      assert.deepEqual(started, [0]);
+      assert.deepEqual(result, { status: 'completed', output: 'done' });
+      assert.deepEqual(calls(session).map(record => [record.name, record.status, record.error?.code]), [
+        ['work', 'succeeded', undefined],
+        ['end', 'not-executed', 'tool-not-allowed'],
+      ]);
     }
   }
 });

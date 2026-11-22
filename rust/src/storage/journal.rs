@@ -275,9 +275,7 @@ impl Journal {
     ///
     /// interactive/workflow 不装快速路径,恒为 false,恢复继续克隆整份投影。
     pub(crate) fn prefix_lazy(&self) -> bool {
-        self.fast
-            .as_ref()
-            .is_some_and(|fast| !fast.logical.get())
+        self.fast.as_ref().is_some_and(|fast| !fast.logical.get())
     }
 
     /// 当前内存里的值,不解码。物理前缀记录仍是日志原文。
@@ -295,7 +293,9 @@ impl Journal {
     /// hydrate 前缀只解码这一条及其同行引用闭包,其余已发布值保持物理惰性。
     /// 值摘要不符则整份回退 dense,与 [`ensure_logical`] 相同。
     pub(crate) fn materialize(&mut self, id: &str) -> Result<Option<Value>> {
-        if self.prefix_lazy() && !self.logical_ids.contains(id) && self.records_raw().contains_key(id)
+        if self.prefix_lazy()
+            && !self.logical_ids.contains(id)
+            && self.records_raw().contains_key(id)
         {
             if let Err(error) = self.logicalize(id, &mut Vec::new()) {
                 if error.code == "digest-drift" {
@@ -857,7 +857,8 @@ impl Journal {
             if line.last() != Some(&b'\n') || journal_index::sha256_hex(line) != row.digest {
                 return Err(corrupt_session());
             }
-            let text = std::str::from_utf8(&line[..line.len() - 1]).map_err(|_| corrupt_session())?;
+            let text =
+                std::str::from_utf8(&line[..line.len() - 1]).map_err(|_| corrupt_session())?;
             let parsed = decode(text, row.seq)?;
             let batch = physical_batch(&parsed)?;
             self.publish(batch);
@@ -941,13 +942,19 @@ impl Journal {
     }
 
     fn logicalize(&mut self, id: &str, stack: &mut Vec<String>) -> Result<()> {
-        if self.fast.as_ref().is_some_and(|fast| fast.logical.get()) || self.logical_ids.contains(id) {
+        if self.fast.as_ref().is_some_and(|fast| fast.logical.get())
+            || self.logical_ids.contains(id)
+        {
             return Ok(());
         }
         if stack.iter().any(|seen| seen == id) {
             return Ok(());
         }
-        let frontier = self.fast.as_ref().map(|fast| fast.frontier_seq).unwrap_or(0);
+        let frontier = self
+            .fast
+            .as_ref()
+            .map(|fast| fast.frontier_seq)
+            .unwrap_or(0);
         let Some(seq) = self.latest_prefix_seq(id, frontier) else {
             return Ok(());
         };
@@ -960,7 +967,10 @@ impl Journal {
             .cloned()
             .collect();
         let (refs, timeline) = collect_codec_refs(&subset);
-        let cross: Vec<String> = refs.into_iter().filter(|ref_id| !closure.contains(ref_id)).collect();
+        let cross: Vec<String> = refs
+            .into_iter()
+            .filter(|ref_id| !closure.contains(ref_id))
+            .collect();
         for ref_id in cross {
             self.logicalize(&ref_id, stack)?;
         }
@@ -999,7 +1009,8 @@ impl Journal {
         if read != buffer.len() || journal_index::sha256_hex(&buffer) != row.digest {
             return Err(corrupt_session());
         }
-        let text = std::str::from_utf8(&buffer[..buffer.len() - 1]).map_err(|_| corrupt_session())?;
+        let text =
+            std::str::from_utf8(&buffer[..buffer.len() - 1]).map_err(|_| corrupt_session())?;
         let parsed = decode(text, seq)?;
         let changes = parsed["changes"].as_array().ok_or_else(corrupt_session)?;
         Ok(changes.clone())
@@ -1106,7 +1117,12 @@ impl Journal {
                 scratch.insert(id, value);
             }
         }
-        let tail: Vec<Vec<(String, Value)>> = self.batches().iter().skip(frontier as usize).cloned().collect();
+        let tail: Vec<Vec<(String, Value)>> = self
+            .batches()
+            .iter()
+            .skip(frontier as usize)
+            .cloned()
+            .collect();
         let records = unsafe { &mut *self.records.get() };
         records.clear();
         records.extend(scratch);
@@ -1169,7 +1185,8 @@ impl Journal {
         journal_index::write_generation_file(&index_dir, &manifest.index.generation, &bytes)
             .map_err(|_| storage_failed())?;
         self.seam("generation-written");
-        journal_index::publish_manifest_file(&index_dir, &manifest).map_err(|_| storage_failed())?;
+        journal_index::publish_manifest_file(&index_dir, &manifest)
+            .map_err(|_| storage_failed())?;
         self.seam("manifest-renamed");
         journal_index::cleanup_generations(&index_dir, &manifest.index.generation);
         self.derived.published = true;
@@ -1219,9 +1236,7 @@ impl Journal {
                 start_offset = accepted.frontier_offset;
             }
         }
-        if start_seq == 0
-            && self.fast.as_ref().is_some_and(|fast| !fast.logical.get())
-        {
+        if start_seq == 0 && self.fast.as_ref().is_some_and(|fast| !fast.logical.get()) {
             self.ensure_logical()?;
         }
         let mut rows = prefix;
@@ -1250,13 +1265,17 @@ impl Journal {
         let mut rows = Vec::new();
         let mut line_start = 0usize;
         while line_start < region.len() {
-            let Some(relative_end) = region[line_start..].iter().position(|byte| *byte == b'\n') else {
+            let Some(relative_end) = region[line_start..].iter().position(|byte| *byte == b'\n')
+            else {
                 break;
             };
             let line_end = line_start + relative_end + 1;
             let line = &region[line_start..line_end];
             let seq = start_seq + rows.len() as u64 + 1;
-            let batch = self.batches().get(seq as usize - 1).ok_or_else(storage_failed)?;
+            let batch = self
+                .batches()
+                .get(seq as usize - 1)
+                .ok_or_else(storage_failed)?;
             let mut ids = BTreeMap::new();
             for (id, value) in batch {
                 ids.insert(id.clone(), journal_index::value_digest(value)?);
@@ -1303,7 +1322,10 @@ fn fast_eligible(data: &[u8]) -> bool {
     row["changes"].as_array().is_some_and(|changes| {
         changes.iter().any(|change| {
             change["id"] == "session"
-                && matches!(change["value"]["kind"].as_str(), Some("loop" | "generation"))
+                && matches!(
+                    change["value"]["kind"].as_str(),
+                    Some("loop" | "generation")
+                )
         })
     })
 }
@@ -1333,7 +1355,9 @@ fn closure_ids(changes: &[Value], id: &str) -> HashSet<String> {
             }
             let (refs, _) = collect_codec_refs(std::slice::from_ref(change));
             for ref_id in refs {
-                if changes.iter().any(|candidate| candidate["id"] == ref_id) && closure.insert(ref_id) {
+                if changes.iter().any(|candidate| candidate["id"] == ref_id)
+                    && closure.insert(ref_id)
+                {
                     grew = true;
                 }
             }
@@ -1356,11 +1380,16 @@ fn collect_codec_refs(changes: &[Value]) -> (HashSet<String>, bool) {
             let Some(messages) = value.get("messages").and_then(Value::as_array) else {
                 continue;
             };
-            let source = value.get("historySource").filter(|source| source.is_object());
+            let source = value
+                .get("historySource")
+                .filter(|source| source.is_object());
             let source_key = source.and_then(|source| nonempty(source.get("conversationKey")));
             let source_cid = source.and_then(|source| nonempty(source.get("conversationId")));
             for message in messages {
-                let Some(reference) = message.as_object().and_then(|message| nonempty(message.get("responseRef"))) else {
+                let Some(reference) = message
+                    .as_object()
+                    .and_then(|message| nonempty(message.get("responseRef")))
+                else {
                     continue;
                 };
                 if let (Some(key), Some(cid), Some(index)) = (
@@ -1405,7 +1434,9 @@ fn collect_codec_refs(changes: &[Value]) -> (HashSet<String>, bool) {
 }
 
 fn nonempty(value: Option<&Value>) -> Option<&str> {
-    value.and_then(Value::as_str).filter(|text| !text.is_empty())
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
 }
 
 fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -2616,7 +2647,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, mut journal) = loop_journal(dir.path());
         journal.append(&[session_change("loop")]).unwrap();
-        journal.append(&[json!({"id":"input:r","value":{"status":"completed","n":1}})]).unwrap();
+        journal
+            .append(&[json!({"id":"input:r","value":{"status":"completed","n":1}})])
+            .unwrap();
         journal
             .append(&[json!({"id":"note","value":{"ok":true,"n":2}})])
             .unwrap();
@@ -2836,9 +2869,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, mut journal) = loop_journal(dir.path());
         journal.append(&[session_change("loop")]).unwrap();
-        journal.append(&[json!({"id":"note","value":{"n":1}})]).unwrap();
+        journal
+            .append(&[json!({"id":"note","value":{"n":1}})])
+            .unwrap();
         journal.close();
-        let manifest = super::super::journal_index::index_directory_for(&path).join("manifest.json");
+        let manifest =
+            super::super::journal_index::index_directory_for(&path).join("manifest.json");
         std::fs::write(&manifest, b"{not json").unwrap();
         let hydrated = Journal::open(&path).unwrap();
         assert!(!hydrated.fast_installed());

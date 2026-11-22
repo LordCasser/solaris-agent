@@ -5,8 +5,10 @@ import copy
 from ..errors import ServiceError
 from .generation_channel import _NAME, _sampling
 from .provider import split_model
+from .tool import read_deferred_names
 
-CONFIGURATION_FIELDS = {"model", "instructions", "sampling", "tools", "end"}
+CONFIGURATION_FIELDS = {"model", "instructions", "sampling", "tools",
+                        "deferredTools", "end"}
 
 
 class WorkflowConfiguration:
@@ -21,15 +23,21 @@ class WorkflowConfiguration:
     conversation inherits its ceiling. `[]` is an explicit empty selection
     and disables user tools. A non-empty list is an explicit selection.
     Assembly resolves those states; this object only freezes the declaration.
+    `deferred_tools` names ordinary tools whose schemas stay hidden behind
+    the directory search; omission and an empty list show the effective
+    tools. It is a host declaration: it never enters the public configuration
+    surface.
     """
 
-    def __init__(self, name, model, instructions, sampling, tools, end):
+    def __init__(self, name, model, instructions, sampling, tools, end,
+                 deferred_tools=None):
         self.name = name
         self.model = model
         self.instructions = instructions
         self.sampling = sampling
         self.tools = tools
         self.end = end
+        self.deferred_tools = deferred_tools
 
 
 def _tool_declaration(value):
@@ -51,6 +59,18 @@ def _tool_declaration(value):
     return items
 
 
+def _deferred_declaration(value):
+    """Freeze conversation ``deferredTools``: None and [] show everything.
+
+    The shared `read_deferred_names` decides the shape, uniqueness and
+    reserved names; registration and the position ceiling stay assembly
+    checks.
+    """
+    if "deferredTools" not in value or value["deferredTools"] is None:
+        return None
+    return read_deferred_names(value["deferredTools"])
+
+
 def freeze_configuration(name, value) -> WorkflowConfiguration:
     """Validate and freeze one named configuration declaration."""
     if not isinstance(value, dict) or set(value) - CONFIGURATION_FIELDS:
@@ -62,13 +82,15 @@ def freeze_configuration(name, value) -> WorkflowConfiguration:
     if end is not None and (not isinstance(end, dict) or end.get("type") != "object"):
         raise ServiceError("invalid-channel")
     items = _tool_declaration(value)
+    deferred = _deferred_declaration(value)
     sampling = _sampling(value.get("sampling"))
     frozen_end = None if end is None else copy.deepcopy(end)
     return WorkflowConfiguration(name, value["model"], value["instructions"],
-                                 sampling, items, frozen_end)
+                                 sampling, items, frozen_end, deferred)
 
 
-_SURFACE_FIELDS = {"conversations", "limits", "delegation", "knowledge"}
+_SURFACE_FIELDS = {"conversations", "limits", "delegation", "knowledge",
+                    "discoverableSkills"}
 _CONVERSATION_FIELDS = {"instructions", "model", "maxOutputTokens", "tools"}
 _DELEGATION_FIELDS = {"maxGeneration", "maxChildren", "targets"}
 _LIMIT_FIELDS = {
@@ -337,6 +359,82 @@ def capture_knowledge(declaration):
     return directory, list(identifiers)
 
 
+#: Default catalog budget when a discoverable declaration omits its own.
+DEFAULT_CATALOG_BUDGET = 512
+
+_DISCOVERABLE_KEYS = {"directory", "entries", "catalogBudgetTokens"}
+_ENTRY_KEYS = {"id", "description", "whenToUse"}
+
+
+def _required_text(value) -> str:
+    """A non-empty string. Whitespace alone is blank metadata."""
+    if not isinstance(value, str) or not value.strip():
+        raise _invalid()
+    return value
+
+
+def capture_discoverable(declaration):
+    """Freeze one discoverable declaration. ``None`` means discovery stays off.
+
+    The directory is not read here. A second directory beside `knowledge`, a
+    blank entry, a duplicate id, or a budget that is not a positive safe
+    integer is `invalid-configuration`. Metadata is copied as the host wrote
+    it. Returns ``(entries, directory, catalogBudgetTokens)``.
+    """
+    if not isinstance(declaration, dict) or "discoverableSkills" not in declaration:
+        return None
+    declared = declaration["discoverableSkills"]
+    if (not isinstance(declared, dict)
+            or set(declared) - _DISCOVERABLE_KEYS
+            or "entries" not in declared):
+        raise _invalid()
+    has_knowledge = "knowledge" in declaration
+    directory = None
+    if has_knowledge:
+        if "directory" in declared:
+            raise _invalid()
+    else:
+        declared_directory = declared.get("directory")
+        if not isinstance(declared_directory, str) or not declared_directory:
+            raise _invalid()
+        directory = declared_directory
+    items = declared["entries"]
+    if not isinstance(items, list):
+        raise _invalid()
+    entries = []
+    seen = set()
+    for item in items:
+        if (not isinstance(item, dict) or set(item) != _ENTRY_KEYS):
+            raise _invalid()
+        entry = {"id": _required_text(item["id"]),
+                 "description": _required_text(item["description"]),
+                 "whenToUse": _required_text(item["whenToUse"])}
+        if entry["id"] in seen:
+            raise _invalid()
+        seen.add(entry["id"])
+        entries.append(entry)
+    budget = DEFAULT_CATALOG_BUDGET
+    if "catalogBudgetTokens" in declared:
+        tokens = declared["catalogBudgetTokens"]
+        if (isinstance(tokens, bool) or not isinstance(tokens, int)
+                or tokens < 1 or tokens > _SAFE_INT):
+            raise _invalid()
+        budget = tokens
+    return {"entries": entries, "directory": directory,
+            "catalogBudgetTokens": budget}
+
+
+def keep_discoverable(channel, declaration) -> None:
+    """Store a captured discoverable declaration on a channel. No scan."""
+    captured = capture_discoverable(declaration)
+    if captured is None:
+        return
+    channel.discoverable_entries = captured["entries"]
+    channel.catalog_budget_tokens = captured["catalogBudgetTokens"]
+    if captured["directory"] is not None:
+        channel.discoverable_directory = captured["directory"]
+
+
 def _knowledge(declared) -> tuple:
     """Project knowledge to its id list. The directory is host-private.
 
@@ -414,6 +512,13 @@ def freeze_surface(channel, declaration, effective=None):
     if "knowledge" in declaration:
         options["knowledge"], values["knowledge"] = _knowledge(
             declaration["knowledge"])
+    if "discoverableSkills" in declaration:
+        captured = capture_discoverable(declaration)
+        if captured is None:
+            raise _invalid()
+        identifiers = [entry["id"] for entry in captured["entries"]]
+        options["discoverableSkills"] = identifiers
+        values["discoverableSkills"] = list(identifiers)
     return {"options": options, "values": values}
 
 
@@ -542,7 +647,21 @@ def accept_explicit(options, defaults, values, *, models, hosts, output_caps):
     if "knowledge" in values:
         explicit["knowledge"] = _unique_strings(
             values["knowledge"], options["knowledge"])
+    # Membership is reported only after the caller can read the id. Shape is
+    # decided here; the session compares the list with the options afterward.
+    if "discoverableSkills" in values:
+        explicit["discoverableSkills"] = _exact_strings(
+            values["discoverableSkills"])
     return explicit
+
+
+def _exact_strings(value) -> list:
+    """A list of unique non-empty strings, with no membership check."""
+    if (not isinstance(value, list)
+            or any(not isinstance(item, str) or not item for item in value)
+            or len(set(value)) != len(value)):
+        raise _invalid()
+    return list(value)
 
 
 def _no_null(value) -> None:

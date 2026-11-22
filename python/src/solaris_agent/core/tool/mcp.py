@@ -8,11 +8,20 @@ carrying only the declared `name_prefix` and one fixed stage token, and the
 connection task tears its transport down. Tests substitute
 `_stdio_transport` with an in-process memory transport; the production
 transport is always stdio.
+
+An optional submitter attestation is not a credential this module can
+mint. `McpConnection.call_tool` keeps the historical `call_tool()` wire
+unless the caller already holds a non-empty token; that token is placed
+only in `params._meta["dev.solaris-agent/submitter-attestation"]`.
 """
 
 import asyncio
 
 from ...errors import ServiceError
+
+#: `tools/call.params._meta` key for a host-issued submitter attestation.
+#: Model arguments and tools/list cannot synthesize it.
+SUBMITTER_ATTESTATION_META = "dev.solaris-agent/submitter-attestation"
 
 _INSTALL = 'pip install "solaris-agent[mcp]"'
 
@@ -147,6 +156,26 @@ class McpConnection:
                     self._idle.set()
 
         session.call_tool = call_tool
+
+    async def call_tool(self, name, arguments, *, attestation=None):
+        """Send one `tools/call` on this connection's live session.
+
+        `attestation=None` is the historical wire: the client call omits
+        `meta`, so this SDK does not add a submitter key. A non-empty
+        string is the only accepted token and is sent as the single
+        extension entry of a `RequestParamsMeta` value. Any other token
+        fails before the client call, with no fallback to the plain wire.
+        """
+        session = self.session
+        if session is None:
+            raise ServiceError("tool-failed")
+        if attestation is None:
+            return await session.call_tool(name, arguments)
+        if not isinstance(attestation, str) or attestation == "":
+            raise ServiceError("submitter-attestation-failed")
+        from mcp.types import RequestParamsMeta
+        meta = RequestParamsMeta(**{SUBMITTER_ATTESTATION_META: attestation})
+        return await session.call_tool(name, arguments, meta=meta)
 
     async def drain(self) -> None:
         """Wait until every in-flight `call_tool` on this connection has left.

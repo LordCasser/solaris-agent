@@ -101,7 +101,10 @@ solaris-agent = {{ path = "{crate}" }}
 
 [dev-dependencies]
 async-trait = "0.1"
+async-stream = "0.3"
 futures-util = "0.3"
+sha2 = "0.10"
+tempfile = "3"
 serde_json = "1"
 tokio = {{ version = "1", features = ["macros", "rt"] }}
 uuid = {{ version = "1", features = ["v4"] }}
@@ -121,14 +124,16 @@ CONSUMER_TEST = '''\
 //! 不访问网络。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use solaris_agent::{
-    define_generation_channel, AgentServer, Decision, Error, GenerationChannel, ModelStream,
-    Protocol, ReadOutput, ServerOptions,
+    define_generation_channel, define_interactive_channel, define_tool, ActivityQuery, AgentServer,
+    Decision, Error, GenerationChannel, InteractiveChannel, MessageQuery, ModelStream, Protocol,
+    ReadOutput, RecallDeclaration, Replay, ServerOptions, ToolDefinition, ToolFactsQuery,
+    ToolValueQuery, UsageQuery,
 };
 use uuid::Uuid;
 
@@ -259,6 +264,981 @@ async fn packaged_crate_completes_generation_and_replays_the_committed_result() 
     second.close().await;
 
     println!("CONSUMER_MODEL_CALLS={}", protocol.calls.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn packaged_crate_interactive_artifact_paging_and_revocation() {
+    let data_dir = TempDir::new();
+    let escape_unit = "A\\"\\\\中\\n😀";
+    let full_report = format!("\\u{feff}{}SUFFIX_TAIL", escape_unit.repeat(2000));
+    let executions = Arc::new(AtomicUsize::new(0));
+    let formats = Arc::new(AtomicUsize::new(0));
+    let exec_c = Arc::clone(&executions);
+    let fmt_c = Arc::clone(&formats);
+    let report_c = full_report.clone();
+
+    let report_tool = define_tool(ToolDefinition {
+        name: "report".into(),
+        description: "Expand inline value into a long escape-dense report.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        }),
+        sources: vec!["vault".into()],
+        replay: Replay::Unsafe,
+        parse: None,
+        execute: Arc::new(move |_| {
+            exec_c.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({"id": "rep-1"})) })
+        }),
+        to_model: Some(Arc::new(move |_| {
+            fmt_c.fetch_add(1, Ordering::SeqCst);
+            Ok(report_c.clone())
+        })),
+    })
+    .unwrap();
+
+    let interactive = define_interactive_channel(InteractiveChannel {
+        name: "chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Answer with tools.".into(),
+        tools: Some(vec!["report".into()]),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let roomy = json!({
+        "id": "prov",
+        "type": "chat-completions",
+        "baseUrl": "https://example.invalid/v1",
+        "auth": {"scheme": "bearer", "credentialRef": "key"},
+        "models": [{"id": "text", "contextTokens": 65536, "maxOutputTokens": 512}],
+    });
+
+    #[derive(Default)]
+    struct PagingState {
+        p1: String,
+        prefix: String,
+        collected: String,
+        pages: usize,
+        revoked: bool,
+        revoked_calls: usize,
+    }
+    struct PagingProtocol(Arc<Mutex<PagingState>>);
+
+    #[async_trait]
+    impl Protocol for PagingProtocol {
+        async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+            let outcome = {
+                let mut st = self.0.lock().unwrap();
+                if st.revoked {
+                    st.revoked_calls += 1;
+                    json!({"type": "result", "text": "must-not-send", "stop": "stop"})
+                } else {
+                    let last = request["payload"]["messages"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap();
+                    if last["role"] == "user" {
+                        json!({
+                            "type": "result", "text": "", "stop": "tools",
+                            "toolCalls": [{"id": "t1", "name": "report", "arguments": r#"{"id":"rep-1"}"#}],
+                        })
+                    } else if st.p1.is_empty() {
+                        let content = last["content"].as_str().unwrap();
+                        let marker = "\\n[truncated model text; source=projection]\\n";
+                        let cut = content.find(marker).expect("two-line projection marker");
+                        st.prefix = content[..cut].to_owned();
+                        let call_str = &content[cut + marker.len()..];
+                        let args: Value = serde_json::from_str(
+                            call_str
+                                .strip_prefix("read_artifact(")
+                                .unwrap()
+                                .strip_suffix(')')
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        let p1 = args["artifactRef"].as_str().unwrap().to_owned();
+                        assert!(p1.starts_with("p1.") && p1.len() == 67);
+                        let offset = args["offset"].as_u64().unwrap();
+                        st.p1 = p1.clone();
+                        json!({
+                            "type": "result", "text": "", "stop": "tools",
+                            "toolCalls": [{
+                                "id": "p0",
+                                "name": "read_artifact",
+                                "arguments": json!({"artifactRef": p1, "offset": offset, "limit": 8192}).to_string(),
+                            }],
+                        })
+                    } else {
+                        let raw = last["content"].as_str().unwrap();
+                        assert!(raw.len() <= 8192, "full page JSON must stay <= 8192 UTF-8 bytes");
+                        let page: Value = serde_json::from_str(raw).unwrap();
+                        assert_eq!(page["artifactRef"], st.p1);
+                        st.pages += 1;
+                        let text = page["text"].as_str().unwrap();
+                        st.collected.push_str(text);
+                        if page["done"] == false {
+                            assert!(!text.is_empty(), "non-terminal page must advance");
+                            let next = page["nextOffset"].as_u64().unwrap();
+                            json!({
+                                "type": "result", "text": "", "stop": "tools",
+                                "toolCalls": [{
+                                    "id": format!("p{}", st.pages),
+                                    "name": "read_artifact",
+                                    "arguments": json!({"artifactRef": st.p1, "offset": next, "limit": 8192}).to_string(),
+                                }],
+                            })
+                        } else {
+                            json!({"type": "result", "text": "all-read", "stop": "stop"})
+                        }
+                    }
+                }
+            };
+            Ok(Box::pin(futures_util::stream::once(async move { Ok(outcome) })))
+        }
+    }
+
+    let state = Arc::new(Mutex::new(PagingState::default()));
+    let deny = Arc::new(AtomicBool::new(false));
+    let deny_c = Arc::clone(&deny);
+    let server = AgentServer::create(ServerOptions {
+        data_dir: data_dir.path().to_path_buf(),
+        channels: vec![interactive.into()],
+        providers: vec![roomy],
+        authorize: Arc::new(move |access: &Value| {
+            if deny_c.load(Ordering::SeqCst)
+                && access["action"] == "read"
+                && access["tool"]["name"] == "report"
+                && access["tool"]["arguments"]["id"] == "rep-1"
+            {
+                return Decision::Deny;
+            }
+            Decision::Allow
+        }),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Arc::new(PagingProtocol(Arc::clone(&state)))),
+        mcp_sources: Vec::new(),
+        registered_tools: vec![report_tool],
+    })
+    .unwrap();
+
+    let session = server
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
+        .await
+        .unwrap();
+    let outcome = session.submit("i1", "read report").unwrap().wait().await;
+    assert_eq!(outcome, json!({"status": "completed", "output": "all-read"}));
+    {
+        let st = state.lock().unwrap();
+        assert!(st.pages >= 2, "escape-dense report must span multiple full pages");
+        assert_eq!(format!("{}{}", st.prefix, st.collected), full_report);
+    }
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(formats.load(Ordering::SeqCst), 1);
+
+    state.lock().unwrap().revoked = true;
+    deny.store(true, Ordering::SeqCst);
+    assert_eq!(
+        session.messages(MessageQuery::default()).unwrap_err().code,
+        "forbidden"
+    );
+    let denied = session.submit("i2", "after revoke").unwrap().wait().await;
+    assert_eq!(denied["status"], "failed");
+    assert_eq!(denied["code"], "forbidden");
+    assert_eq!(state.lock().unwrap().revoked_calls, 0);
+    println!("CONSUMER_ARTIFACT_PAGES={}", state.lock().unwrap().pages);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn packaged_crate_recall_compacted_history_main_chain() {
+    check_recall_package(false).await;
+}
+
+#[tokio::test]
+async fn packaged_crate_manual_compaction_main_chain() {
+    check_recall_package(true).await;
+}
+
+async fn check_recall_package(manual: bool) {
+    let data_dir = TempDir::new();
+    let escape_unit = "A\\"\\\\中\\n😀";
+    let full_report = format!("初测耗时17秒：{}RECALL_CRATE_TAIL", escape_unit.repeat(1800));
+    let correction_body = "更正耗时5秒，替代初测17秒";
+    let short_summary = [
+        "任务与约束",
+        "事实与证据",
+        "已完成动作",
+        "未决问题",
+        "当时的工作位置",
+    ]
+    .map(|h| format!("{h}\\n无记录"))
+    .join("\\n");
+
+    let report_exec = Arc::new(AtomicUsize::new(0));
+    let amend_exec = Arc::new(AtomicUsize::new(0));
+    let rep_e = Arc::clone(&report_exec);
+    let rep_body = full_report.clone();
+    let fetch_report = define_tool(ToolDefinition {
+        name: "fetch_report".into(),
+        description: "Fetch long report for recall.".into(),
+        parameters: json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
+        sources: vec!["reports".into()],
+        replay: Replay::Unsafe,
+        parse: None,
+        execute: Arc::new(move |_| {
+            rep_e.fetch_add(1, Ordering::SeqCst);
+            let body = rep_body.clone();
+            Box::pin(async move { Ok(json!(body)) })
+        }),
+        to_model: Some(Arc::new(|v| Ok(v.as_str().unwrap_or_default().to_owned()))),
+    })
+    .unwrap();
+    let amd_e = Arc::clone(&amend_exec);
+    let amend_note = define_tool(ToolDefinition {
+        name: "amend_note".into(),
+        description: "Fetch correction for recall.".into(),
+        parameters: json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
+        sources: vec!["corrections".into()],
+        replay: Replay::Unsafe,
+        parse: None,
+        execute: Arc::new(move |_| {
+            amd_e.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(json!(correction_body)) })
+        }),
+        to_model: Some(Arc::new(|v| Ok(v.as_str().unwrap_or_default().to_owned()))),
+    })
+    .unwrap();
+
+    let channel = define_interactive_channel(InteractiveChannel {
+        name: "recall-chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Recall crate consumer.".into(),
+        tools: Some(vec!["fetch_report".into(), "amend_note".into()]),
+        recall: Some(RecallDeclaration { synthesis: true }),
+        ..Default::default()
+    })
+    .unwrap();
+    let recall_provider = json!({
+        "id": "prov",
+        "type": "chat-completions",
+        "baseUrl": "https://example.invalid/v1",
+        "auth": {"scheme": "bearer", "credentialRef": "key"},
+        "models": [{"id": "text", "contextTokens": if manual { 128000 } else { 30000 }, "maxOutputTokens": 200}],
+    });
+
+    #[derive(Default)]
+    struct RcState {
+        overflow_sent: bool,
+        checking_old_ref: bool,
+        summaries: usize,
+        stage: usize,
+        synth: usize,
+        initial_ref: String,
+        precise_offset: usize,
+        precise_pages: usize,
+        reassembled: String,
+        p1: String,
+        prefix: String,
+        collected: String,
+        art_pages: usize,
+        revoked: bool,
+        revoked_calls: usize,
+    }
+    struct RecallProtocol {
+        manual: bool,
+        state: Arc<Mutex<RcState>>,
+        short_summary: String,
+    }
+
+    #[async_trait]
+    impl Protocol for RecallProtocol {
+        async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+            let outcome = {
+                let mut st = self.state.lock().unwrap();
+                if st.revoked {
+                    st.revoked_calls += 1;
+                    json!({"type": "result", "text": "must-not-send", "stop": "stop"})
+                } else if request["payload"].get("tools").is_none() {
+                    let user_text = request["payload"]["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|m| m["role"] == "user")
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or_default();
+                    if user_text.starts_with("Historical source only") {
+                        st.summaries += 1;
+                        let summary = if st.overflow_sent {
+                            assert!(user_text.contains("FIRST_SUMMARY"), "W-05 omitted the previous manual summary");
+                            format!("{} ROLLED_SUMMARY", self.short_summary)
+                        } else { format!("{} FIRST_SUMMARY", self.short_summary) };
+                        json!({"type": "result", "text": summary, "stop": "stop"})
+                    } else {
+                        st.synth += 1;
+                        let (_, body) = user_text.split_once('\\n').unwrap();
+                        let parsed: Value = serde_json::from_str(body).unwrap();
+                        let cands = parsed["candidates"].as_array().unwrap();
+                        assert_eq!(cands.len(), 2);
+                        let ref0 = cands[0]["ref"].as_str().unwrap();
+                        json!({
+                            "type": "result",
+                            "text": json!({"status": "answered", "answer": "初测17秒", "citations": [ref0]}).to_string(),
+                            "stop": "stop",
+                            "usage": {"input": 50, "output": 12},
+                            "finalFields": ["input", "output"],
+                        })
+                    }
+                } else {
+                    let has_recall = request["payload"]["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t["name"] == "recall");
+                    let last = request["payload"]["messages"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap();
+                    let messages = request["payload"]["messages"].as_array().unwrap();
+                    let contains = |marker: &str| messages.iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains(marker)));
+                    if last["role"] == "user" && last["content"].as_str().is_some_and(|s| s.starts_with("roll ")) {
+                        if !st.overflow_sent {
+                            st.overflow_sent = true;
+                            return Err(Error::model("context-overflow", false));
+                        }
+                        assert!(contains("ROLLED_SUMMARY"));
+                        st.checking_old_ref = true;
+                        json!({"type": "result", "text": "", "stop": "tools", "toolCalls": [{"id": "stale", "name": "recall", "arguments": json!({"ref": st.initial_ref}).to_string()}]})
+                    } else if st.checking_old_ref {
+                        assert_eq!(last["role"], "tool");
+                        assert!(last["content"].as_str().unwrap().contains("recall-not-found"));
+                        st.checking_old_ref = false;
+                        json!({"type": "result", "text": "stale confirmed", "stop": "stop"})
+                    } else if last["role"] == "user" && matches!(last["content"].as_str(), Some("before adoption" | "after adoption")) {
+                        let inherited = last["content"] == "after adoption";
+                        assert_eq!((has_recall, contains("FIRST_SUMMARY")), (inherited, inherited));
+                        json!({"type": "result", "text": "branch confirmed", "stop": "stop"})
+                    } else if has_recall {
+                        if last["role"] == "user" { assert!(contains("FIRST_SUMMARY")); }
+                        if st.initial_ref.is_empty() {
+                            if last["role"] == "user" {
+                                json!({
+                                    "type": "result", "text": "", "stop": "tools",
+                                    "toolCalls": [{"id": "rq1", "name": "recall", "arguments": r#"{"query":"耗时"}"#}],
+                                })
+                            } else {
+                                let found: Value =
+                                    serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                                assert_eq!(found["status"], "matches");
+                                assert_eq!(found["synthesis"], "answered");
+                                let ev = found["evidence"].as_array().unwrap();
+                                assert_eq!(ev.len(), 2);
+                                st.initial_ref = ev[0]["ref"].as_str().unwrap().to_owned();
+                                json!({
+                                    "type": "result", "text": "", "stop": "tools",
+                                    "toolCalls": [{"id": "rp0", "name": "recall",
+                                        "arguments": json!({"ref": st.initial_ref, "offset": 0, "limit": 1500}).to_string()}],
+                                })
+                            }
+                        } else if st.p1.is_empty() {
+                            let raw = last["content"].as_str().unwrap();
+                            assert!(raw.len() <= 4096);
+                            let page: Value = serde_json::from_str(raw).unwrap();
+                            st.reassembled.push_str(page["text"].as_str().unwrap());
+                            st.precise_offset = page["nextOffset"].as_u64().unwrap() as usize;
+                            st.precise_pages += 1;
+                            if !page["done"].as_bool().unwrap() {
+                                json!({
+                                    "type": "result", "text": "", "stop": "tools",
+                                    "toolCalls": [{"id": format!("rp{}", st.precise_pages), "name": "recall",
+                                        "arguments": json!({"ref": st.initial_ref, "offset": st.precise_offset, "limit": 1500}).to_string()}],
+                                })
+                            } else {
+                                let marker_ev = "\\n[truncated model text; source=evidence]\\n";
+                                let marker_pr = "\\n[truncated model text; source=projection]\\n";
+                                let (cut, mlen) = if let Some(at) = st.reassembled.find(marker_ev) {
+                                    (at, marker_ev.len())
+                                } else {
+                                    let at = st.reassembled.find(marker_pr).expect("p1 marker");
+                                    (at, marker_pr.len())
+                                };
+                                st.prefix = st.reassembled[..cut].to_owned();
+                                let call_str = &st.reassembled[cut + mlen..];
+                                let args: Value = serde_json::from_str(
+                                    call_str
+                                        .strip_prefix("read_artifact(")
+                                        .unwrap()
+                                        .strip_suffix(')')
+                                        .unwrap(),
+                                )
+                                .unwrap();
+                                st.p1 = args["artifactRef"].as_str().unwrap().to_owned();
+                                let next_off = args["offset"].as_u64().unwrap();
+                                json!({
+                                    "type": "result", "text": "", "stop": "tools",
+                                    "toolCalls": [{"id": "ra0", "name": "read_artifact",
+                                        "arguments": json!({"artifactRef": st.p1, "offset": next_off, "limit": 8192}).to_string()}],
+                                })
+                            }
+                        } else {
+                            let raw = last["content"].as_str().unwrap();
+                            assert!(raw.len() <= 8192);
+                            let art: Value = serde_json::from_str(raw).unwrap();
+                            st.art_pages += 1;
+                            st.collected.push_str(art["text"].as_str().unwrap());
+                            if !art["done"].as_bool().unwrap() {
+                                json!({
+                                    "type": "result", "text": "", "stop": "tools",
+                                    "toolCalls": [{"id": format!("ra{}", st.art_pages), "name": "read_artifact",
+                                        "arguments": json!({"artifactRef": st.p1, "offset": art["nextOffset"], "limit": 8192}).to_string()}],
+                                })
+                            } else {
+                                json!({"type": "result", "text": "recall-chain-done", "stop": "stop"})
+                            }
+                        }
+                    } else {
+                        st.stage += 1;
+                        match st.stage {
+                            1 => json!({
+                                "type": "result", "text": "", "stop": "tools",
+                                "toolCalls": [{"id": "rb1", "name": "fetch_report", "arguments": r#"{"id":"r1"}"#}],
+                            }),
+                            2 => json!({
+                                "type": "result", "text": "", "stop": "tools",
+                                "toolCalls": [{"id": "rb2", "name": "amend_note", "arguments": r#"{"id":"a1"}"#}],
+                            }),
+                            _ => json!({"type": "result", "text": "a".repeat(if self.manual { 105000 } else { 66000 }), "stop": "stop"}),
+                        }
+                    }
+                }
+            };
+            Ok(Box::pin(futures_util::stream::iter([Ok(outcome)])))
+        }
+    }
+
+    let state = Arc::new(Mutex::new(RcState::default()));
+    let revoke = Arc::new(AtomicBool::new(false));
+    let open_server = || {
+        let revoke_c = Arc::clone(&revoke);
+        AgentServer::create(ServerOptions {
+        data_dir: data_dir.path().to_path_buf(),
+        channels: vec![channel.clone().into()],
+        providers: vec![recall_provider.clone()],
+        authorize: Arc::new(move |access: &Value| {
+            if revoke_c.load(Ordering::SeqCst)
+                && access["action"] == "read"
+                && (access["tool"]["name"] == "amend_note"
+                    || access["sources"]
+                        .as_array()
+                        .is_some_and(|s| s.iter().any(|v| v == "corrections")))
+            {
+                return Decision::Deny;
+            }
+            Decision::Allow
+        }),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Arc::new(RecallProtocol {
+            manual,
+            state: Arc::clone(&state),
+            short_summary: short_summary.clone(),
+        })),
+        mcp_sources: Vec::new(),
+        registered_tools: vec![fetch_report.clone(), amend_note.clone()],
+    }).unwrap()
+    };
+    let mut server = open_server();
+    let id = Uuid::new_v4().to_string();
+    let mut session = server
+        .create_session("recall-chat", &id, principal(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.submit("rc1", "seed").unwrap().wait().await["status"],
+        "completed"
+    );
+    session.when_idle().await.unwrap();
+    let points = session.safe_points(None, None, None).unwrap();
+    let before_point = points["items"].as_array().unwrap().last().unwrap()["pointId"].as_str().unwrap();
+    if manual {
+        let head = &points["branch"];
+        let input_usage = || UsageQuery { request_id: Some("rc1"), investigation_ref: None };
+        let before = session.usage(input_usage()).unwrap()["totals"].clone();
+        let mut receipt = session.compact("rc1", head).await.unwrap();
+        assert_eq!(receipt["status"], "adopted", "{receipt}");
+        assert_eq!(receipt["created"], true);
+        let after = session.safe_points(None, None, None).unwrap();
+        assert_eq!((&after["items"], &after["branch"]), (&points["items"], head));
+        server.close().await;
+        server = open_server();
+        session = server.open_session("recall-chat", &id, principal()).await.unwrap();
+        receipt["created"] = json!(false);
+        assert_eq!(session.compact("rc1", head).await.unwrap(), receipt);
+        let conflict = json!({"branchId": head["branchId"], "head": "other"});
+        let err = session.compact("rc1", &conflict).await.unwrap_err();
+        assert_eq!((err.code.as_str(), err.status), ("compaction-id-conflict", 409));
+        assert_eq!(session.usage(input_usage()).unwrap()["totals"], before);
+        let usage = session.usage(UsageQuery::default()).unwrap();
+        let manual_row = usage["byOrigin"].as_array().unwrap().iter().find(|g| g["origin"] == "manual-compaction").unwrap();
+        assert_eq!(manual_row["usage"]["attempts"], 1);
+    }
+    let question = if manual { "find report".to_owned() } else { "u".repeat(27000) };
+    assert_eq!(
+        session
+            .submit("rc2", &question)
+            .unwrap()
+            .wait()
+            .await,
+        json!({"status": "completed", "output": "recall-chain-done"})
+    );
+    assert_eq!(report_exec.load(Ordering::SeqCst), 1);
+    assert_eq!(amend_exec.load(Ordering::SeqCst), 1);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.synth, 1);
+        assert!(st.art_pages >= 2);
+        assert_eq!(format!("{}{}", st.prefix, st.collected), full_report);
+    }
+    let usage = session
+        .usage(UsageQuery {
+            request_id: Some("rc2"),
+            investigation_ref: None,
+        })
+        .unwrap();
+    let recall_group = usage["byPurpose"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["purpose"] == "recall")
+        .unwrap();
+    assert_eq!(recall_group["usage"]["attempts"], 1);
+
+    session.when_idle().await.unwrap();
+    let after_points = session.safe_points(None, None, None).unwrap();
+    if manual {
+        let again = session.compact("again", &after_points["branch"]).await.unwrap();
+        assert_eq!(again["status"], "noop", "{again}");
+        assert_eq!(state.lock().unwrap().summaries, 1);
+    }
+    let after_point = after_points["items"].as_array().unwrap().last().unwrap()["pointId"].as_str().unwrap();
+    state.lock().unwrap().revoked = true;
+    revoke.store(true, Ordering::SeqCst);
+    assert_eq!(
+        session.messages(MessageQuery::default()).unwrap_err().code,
+        "forbidden"
+    );
+    let denied = session
+        .submit("rc3", "after-revoke")
+        .unwrap()
+        .wait()
+        .await;
+    assert_eq!(denied["status"], "failed");
+    assert_eq!(denied["code"], "forbidden");
+    assert_eq!(state.lock().unwrap().revoked_calls, 0);
+    if manual {
+        state.lock().unwrap().revoked = false;
+        revoke.store(false, Ordering::SeqCst);
+        session.when_idle().await.unwrap();
+        let result = session.submit("roll", &format!("roll {}", "x".repeat(105000))).unwrap().wait().await;
+        assert_eq!(result, json!({"status": "completed", "output": "stale confirmed"}));
+        assert_eq!(state.lock().unwrap().summaries, 2);
+        for (op, point, text) in [("inherited", after_point, "after adoption"), ("earlier", before_point, "before adoption")] {
+            session.when_idle().await.unwrap();
+            let head = session.safe_points(None, None, None).unwrap()["branch"].clone();
+            session.rewind(op, point, head["branchId"].as_str().unwrap(), head["head"].as_str().unwrap()).unwrap();
+            let result = session.submit(op, text).unwrap().wait().await;
+            assert_eq!(result, json!({"status": "completed", "output": "branch confirmed"}));
+        }
+        assert_eq!(report_exec.load(Ordering::SeqCst), 1);
+    }
+    println!("CONSUMER_RECALL_ATTEMPTS={}", state.lock().unwrap().synth);
+    println!("CONSUMER_RECALL_PAGES={}", state.lock().unwrap().art_pages);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn packaged_crate_discover_deferred_tools_main_chain() {
+    let data_dir = TempDir::new();
+    let order_schema = json!({
+        "type": "object",
+        "properties": {"id": {"type": "string"}},
+        "required": ["id"],
+    });
+    let execs = Arc::new(AtomicUsize::new(0));
+    let exec_c = Arc::clone(&execs);
+    let clock = define_tool(ToolDefinition {
+        name: "clock".into(),
+        description: "Read the clock.".into(),
+        parameters: json!({"type": "object", "properties": {}}),
+        sources: Vec::new(),
+        replay: Replay::Safe,
+        parse: None,
+        execute: Arc::new(|_| Box::pin(async { Ok(json!("12:00")) })),
+        to_model: None,
+    })
+    .unwrap();
+    let orders = define_tool(ToolDefinition {
+        name: "orders_lookup".into(),
+        description: "Look up order status by id.".into(),
+        parameters: order_schema.clone(),
+        sources: vec!["orders-catalog".into()],
+        replay: Replay::Unsafe,
+        parse: None,
+        execute: Arc::new(move |_| {
+            exec_c.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({"status": "shipped"})) })
+        }),
+        to_model: None,
+    })
+    .unwrap();
+    let channel = define_interactive_channel(InteractiveChannel {
+        name: "deferred-chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Deferred crate consumer.".into(),
+        tools: Some(vec!["clock".into(), "orders_lookup".into()]),
+        deferred_tools: Some(vec!["orders_lookup".into()]),
+        ..Default::default()
+    })
+    .unwrap();
+
+    struct DeferredProtocol {
+        stage: AtomicUsize,
+        schema: Value,
+    }
+    #[async_trait]
+    impl Protocol for DeferredProtocol {
+        async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+            let n = self.stage.fetch_add(1, Ordering::SeqCst) + 1;
+            let tools = request["payload"]["tools"].as_array().cloned().unwrap_or_default();
+            let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+            let event = match n {
+                1 => {
+                    assert!(names.contains(&"clock"));
+                    assert!(names.contains(&"search_tools"));
+                    assert!(!names.contains(&"orders_lookup"));
+                    json!({
+                        "type": "result", "text": "", "stop": "tools",
+                        "toolCalls": [
+                            {"id": "ds1", "name": "search_tools", "arguments": r#"{"query":"orders"}"#},
+                            {"id": "dg1", "name": "orders_lookup", "arguments": r#"{"id":"guess"}"#},
+                        ],
+                    })
+                }
+                2 => {
+                    let spec = tools
+                        .iter()
+                        .find(|t| t["name"] == "orders_lookup")
+                        .expect("admitted real schema");
+                    assert_eq!(spec["parameters"], self.schema);
+                    json!({
+                        "type": "result", "text": "", "stop": "tools",
+                        "toolCalls": [{"id": "du1", "name": "orders_lookup", "arguments": r#"{"id":"ord-1"}"#}],
+                    })
+                }
+                _ => json!({"type": "result", "text": "deferred-crate-done", "stop": "stop"}),
+            };
+            Ok(Box::pin(futures_util::stream::once(async move { Ok(event) })))
+        }
+    }
+
+    let session_id = Uuid::new_v4().to_string();
+    let server = AgentServer::create(ServerOptions {
+        data_dir: data_dir.path().to_path_buf(),
+        channels: vec![channel.clone().into()],
+        providers: vec![provider()],
+        authorize: Arc::new(|_| Decision::Allow),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Arc::new(DeferredProtocol {
+            stage: AtomicUsize::new(0),
+            schema: order_schema,
+        })),
+        mcp_sources: Vec::new(),
+        registered_tools: vec![clock.clone(), orders.clone()],
+    })
+    .unwrap();
+    let session = server
+        .create_session("deferred-chat", &session_id, principal(), None)
+        .await
+        .unwrap();
+    let done = session.submit("d1", "find order").unwrap().wait().await;
+    assert_eq!(done, json!({"status": "completed", "output": "deferred-crate-done"}));
+    assert_eq!(execs.load(Ordering::SeqCst), 1);
+    let main_cid = session.activity(ActivityQuery::default()).unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["parentConversationId"].is_null())
+        .unwrap()["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let facts = session
+        .tool_facts(ToolFactsQuery {
+            request_id: "d1",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap();
+    let guess = facts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "orders_lookup" && i["status"] == "not-executed")
+        .expect("refused guess");
+    assert_eq!(guess["code"], "tool-not-allowed");
+    session.close().await;
+    server.close().await;
+
+    let replay_protocol = Arc::new(FakeProtocol { calls: AtomicUsize::new(0) });
+    let replay_server = AgentServer::create(ServerOptions {
+        data_dir: data_dir.path().to_path_buf(),
+        channels: vec![channel.into()],
+        providers: vec![provider()],
+        authorize: Arc::new(|_| Decision::Allow),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Arc::clone(&replay_protocol) as Arc<dyn Protocol>),
+        mcp_sources: Vec::new(),
+        registered_tools: vec![clock, orders],
+    })
+    .unwrap();
+    let cold = replay_server
+        .open_session("deferred-chat", &session_id, principal())
+        .await
+        .unwrap();
+    let replayed = cold.submit("d1", "find order").unwrap().wait().await;
+    assert_eq!(replayed, json!({"status": "completed", "output": "deferred-crate-done"}));
+    assert_eq!(replay_protocol.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(execs.load(Ordering::SeqCst), 1);
+    println!("CONSUMER_DEFERRED_EXECS={}", execs.load(Ordering::SeqCst));
+    println!("CONSUMER_DEFERRED_REPLAY_CALLS={}", replay_protocol.calls.load(Ordering::SeqCst));
+    replay_server.close().await;
+}
+
+#[tokio::test]
+async fn packaged_crate_discover_load_skills_main_chain() {
+    let data_dir = TempDir::new();
+    let skill_dir = TempDir::new();
+    let plain_body = "PKG_PLAIN_NO_FRONTMATTER_9e1a\\nNo YAML header.";
+    let write_skill = |rel: &str, body: &str| {
+        let dir = rel.split('/').fold(skill_dir.path().to_path_buf(), |a, p| a.join(p));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), body).unwrap();
+    };
+    write_skill("plain/guide", plain_body);
+    for i in 1..=5 {
+        write_skill(&format!("s{i}"), &format!("BODY_s{i}"));
+    }
+    let mut entries = vec![json!({
+        "id": "plain/guide",
+        "description": "宿主写的说明",
+        "whenToUse": "宿主写的时机",
+    })];
+    for i in 1..=5 {
+        entries.push(json!({
+            "id": format!("s{i}"),
+            "description": "宿主写的说明",
+            "whenToUse": "宿主写的时机",
+        }));
+    }
+    let channel = define_interactive_channel(InteractiveChannel {
+        name: "skill-chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Skill crate consumer.".into(),
+        max_output_tokens: Some(32),
+        configuration: Some(json!({
+            "discoverableSkills": {
+                "directory": skill_dir.path().to_str().unwrap(),
+                "entries": entries,
+                "catalogBudgetTokens": 250,
+            }
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+
+    struct SkillProtocol {
+        stage: AtomicUsize,
+        revoked: Arc<AtomicBool>,
+        revoked_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl Protocol for SkillProtocol {
+        async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+            if self.revoked.load(Ordering::SeqCst) {
+                self.revoked_calls.fetch_add(1, Ordering::SeqCst);
+                let ev = json!({"type": "result", "text": "must-not-dispatch", "stop": "stop"});
+                return Ok(Box::pin(futures_util::stream::once(async move { Ok(ev) })));
+            }
+            let n = self.stage.fetch_add(1, Ordering::SeqCst) + 1;
+            let tools = request["payload"]["tools"].as_array().cloned().unwrap_or_default();
+            let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+            let body_text = serde_json::to_string(&request["payload"]["messages"]).unwrap();
+            let event = match n {
+                1 => {
+                    assert!(names.contains(&"search_skills"));
+                    assert!(!names.contains(&"load_skill"));
+                    assert!(!body_text.contains("PKG_PLAIN_NO_FRONTMATTER_9e1a"));
+                    json!({
+                        "type": "result", "text": "", "stop": "tools",
+                        "toolCalls": [
+                            {"id": "sks1", "name": "search_skills", "arguments": r#"{"query":"plain"}"#},
+                            {"id": "skg1", "name": "load_skill", "arguments": r#"{"id":"plain/guide"}"#},
+                        ],
+                    })
+                }
+                2 => {
+                    assert!(names.contains(&"search_skills") && names.contains(&"load_skill"));
+                    json!({
+                        "type": "result", "text": "", "stop": "tools",
+                        "toolCalls": [{"id": "skl1", "name": "load_skill", "arguments": r#"{"id":"plain/guide"}"#}],
+                    })
+                }
+                _ => {
+                    assert_eq!(body_text.matches("PKG_PLAIN_NO_FRONTMATTER_9e1a").count(), 1);
+                    json!({"type": "result", "text": "skill-crate-done", "stop": "stop"})
+                }
+            };
+            Ok(Box::pin(futures_util::stream::once(async move { Ok(event) })))
+        }
+    }
+
+    let revoked = Arc::new(AtomicBool::new(false));
+    let revoked_c = Arc::clone(&revoked);
+    let revoked_calls = Arc::new(AtomicUsize::new(0));
+    let session_id = Uuid::new_v4().to_string();
+    let server = AgentServer::create(ServerOptions {
+        data_dir: data_dir.path().to_path_buf(),
+        channels: vec![channel.clone().into()],
+        providers: vec![provider()],
+        authorize: Arc::new(move |access: &Value| {
+            if revoked_c.load(Ordering::SeqCst)
+                && access["action"] == "read"
+                && access["sources"]
+                    .as_array()
+                    .is_some_and(|s| s.iter().any(|v| v == "skill:plain/guide"))
+            {
+                return Decision::Deny;
+            }
+            Decision::Allow
+        }),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Arc::new(SkillProtocol {
+            stage: AtomicUsize::new(0),
+            revoked: Arc::clone(&revoked),
+            revoked_calls: Arc::clone(&revoked_calls),
+        })),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
+    })
+    .unwrap();
+    let session = server
+        .create_session("skill-chat", &session_id, principal(), None)
+        .await
+        .unwrap();
+    let done = session.submit("sk1", "find plain guide").unwrap().wait().await;
+    assert_eq!(done, json!({"status": "completed", "output": "skill-crate-done"}));
+    let main_cid = session.activity(ActivityQuery::default()).unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["parentConversationId"].is_null())
+        .unwrap()["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let facts = session
+        .tool_facts(ToolFactsQuery {
+            request_id: "sk1",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap();
+    let items = facts["items"].as_array().unwrap();
+    let guess = items
+        .iter()
+        .find(|i| i["name"] == "load_skill" && i["status"] == "not-executed")
+        .expect("refused skill guess");
+    assert_eq!(guess["code"], "tool-not-allowed");
+    let loaded = items
+        .iter()
+        .find(|i| i["name"] == "load_skill" && i["status"] == "completed")
+        .expect("completed load_skill");
+    let load_ref = loaded["callRef"].as_str().unwrap();
+    let loaded_val = session
+        .read_tool_value(ToolValueQuery {
+            request_id: "sk1",
+            call_ref: load_ref,
+            field: "evidence",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(loaded_val["text"].as_str().unwrap()).unwrap(),
+        json!({"id": "plain/guide", "body": plain_body})
+    );
+    revoked.store(true, Ordering::SeqCst);
+    assert_eq!(session.messages(MessageQuery::default()).unwrap_err().code, "forbidden");
+    assert_eq!(
+        session
+            .tool_facts(ToolFactsQuery {
+                request_id: "sk1",
+                conversation_id: Some(&main_cid),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    assert_eq!(
+        session
+            .read_tool_value(ToolValueQuery {
+                request_id: "sk1",
+                call_ref: load_ref,
+                field: "evidence",
+                conversation_id: Some(&main_cid),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    let denied = session.submit("sk2", "after-revoke").unwrap().wait().await;
+    assert_eq!(denied["status"], "failed");
+    assert_eq!(revoked_calls.load(Ordering::SeqCst), 0);
+    session.close().await;
+    server.close().await;
+
+    drop(skill_dir);
+    let replay_protocol = Arc::new(FakeProtocol { calls: AtomicUsize::new(0) });
+    let replay_server = AgentServer::create(ServerOptions {
+        data_dir: data_dir.path().to_path_buf(),
+        channels: vec![channel.into()],
+        providers: vec![provider()],
+        authorize: Arc::new(|_| Decision::Allow),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Arc::clone(&replay_protocol) as Arc<dyn Protocol>),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
+    })
+    .unwrap();
+    let cold = replay_server
+        .open_session("skill-chat", &session_id, principal())
+        .await
+        .unwrap();
+    let replayed = cold.submit("sk1", "find plain guide").unwrap().wait().await;
+    assert_eq!(replayed, json!({"status": "completed", "output": "skill-crate-done"}));
+    assert_eq!(replay_protocol.calls.load(Ordering::SeqCst), 0);
+    println!("CONSUMER_SKILL_REVOKED_CALLS={}", revoked_calls.load(Ordering::SeqCst));
+    println!("CONSUMER_SKILL_REPLAY_CALLS={}", replay_protocol.calls.load(Ordering::SeqCst));
+    replay_server.close().await;
 }
 '''
 
@@ -447,13 +1427,78 @@ def check_consumer(workdir: Path, crate_dir: Path, name: str, version: str) -> i
         % (result.returncode, result.stdout.strip(), result.stderr.strip()),
     )
     require(
-        "1 passed" in result.stdout,
-        "consumer 测试没有真正运行:\n%s" % result.stdout.strip(),
+        "6 passed" in result.stdout and "packaged_crate_manual_compaction_main_chain ... ok" in result.stdout,
+        "consumer 测试没有全部运行:\n%s" % result.stdout.strip(),
     )
+    announce("crate manual compaction passed: cold replay, recall/p1, noop, rolling W-05 and rewinds")
     reported = re.search(r"^CONSUMER_MODEL_CALLS=(\d+)$", result.stdout, re.MULTILINE)
     require(reported is not None, "consumer 测试没有报告模型调用次数")
     calls = int(reported.group(1))
     require(calls == 1, "模型应只被调用 1 次(一次完成 + 一次重放),实际 %d 次" % calls)
+    pages_match = re.search(r"^CONSUMER_ARTIFACT_PAGES=(\d+)$", result.stdout, re.MULTILINE)
+    require(pages_match is not None, "consumer 测试没有报告附件续读页数")
+    pages = int(pages_match.group(1))
+    require(pages >= 2, "附件续读应至少跨越 2 页,实际 %d 页" % pages)
+    recall_attempts_match = re.search(
+        r"^CONSUMER_RECALL_ATTEMPTS=(\d+)$", result.stdout, re.MULTILINE
+    )
+    require(recall_attempts_match is not None, "consumer 测试没有报告 recall 合成次数")
+    recall_attempts = int(recall_attempts_match.group(1))
+    require(recall_attempts == 1, "recall 合成应为 1 次,实际 %d 次" % recall_attempts)
+    recall_pages_match = re.search(
+        r"^CONSUMER_RECALL_PAGES=(\d+)$", result.stdout, re.MULTILINE
+    )
+    require(recall_pages_match is not None, "consumer 测试没有报告 recall->p1 续读页数")
+    recall_pages = int(recall_pages_match.group(1))
+    require(recall_pages >= 2, "recall->p1 续读应至少跨越 2 页,实际 %d 页" % recall_pages)
+    deferred_execs_match = re.search(
+        r"^CONSUMER_DEFERRED_EXECS=(\d+)$", result.stdout, re.MULTILINE
+    )
+    require(deferred_execs_match is not None, "consumer 测试没有报告 deferred 执行次数")
+    deferred_execs = int(deferred_execs_match.group(1))
+    require(deferred_execs == 1, "deferred 目标应执行 1 次,实际 %d 次" % deferred_execs)
+    deferred_replays_match = re.search(
+        r"^CONSUMER_DEFERRED_REPLAY_CALLS=(\d+)$", result.stdout, re.MULTILINE
+    )
+    require(deferred_replays_match is not None, "consumer 测试没有报告 deferred 冷开重放次数")
+    deferred_replays = int(deferred_replays_match.group(1))
+    require(deferred_replays == 0, "deferred 冷开重放模型次数应为 0,实际 %d 次" % deferred_replays)
+    skill_revoked_match = re.search(
+        r"^CONSUMER_SKILL_REVOKED_CALLS=(\d+)$", result.stdout, re.MULTILINE
+    )
+    require(skill_revoked_match is not None, "consumer 测试没有报告 skill 撤权后模型次数")
+    skill_revoked = int(skill_revoked_match.group(1))
+    require(skill_revoked == 0, "skill 撤权后模型次数应为 0,实际 %d 次" % skill_revoked)
+    skill_replays_match = re.search(
+        r"^CONSUMER_SKILL_REPLAY_CALLS=(\d+)$", result.stdout, re.MULTILINE
+    )
+    require(skill_replays_match is not None, "consumer 测试没有报告 skill 冷开重放次数")
+    skill_replays = int(skill_replays_match.group(1))
+    require(skill_replays == 0, "skill 冷开重放模型次数应为 0,实际 %d 次" % skill_replays)
+
+    # 独立 consumer 复用公开 SDK 驱动的两跳用例，用刚解包的 crate 重新编译。
+    (consumer / "tests" / "hand_off_artifacts.rs").write_bytes(
+        (CRATE_ROOT / "tests" / "hand_off_artifacts.rs").read_bytes()
+    )
+    for scenario in ("child_handoff", "cold_recovery_resumes_from_the_first_committed_page", "two_hop_handoff"):
+        handoff = run(
+            ["cargo", "test", "--test", "hand_off_artifacts", scenario, "--", "--exact"],
+            consumer, env, CONSUMER_TIMEOUT_SECONDS,
+        )
+        require(handoff.returncode == 0 and "1 passed" in handoff.stdout,
+                "%s failed:\n%s\n%s" % (scenario, handoff.stdout, handoff.stderr))
+        announce("crate handoff passed: %s" % scenario)
+
+    (consumer / "tests" / "interrupt_in_turn.rs").write_bytes(
+        (CRATE_ROOT / "tests" / "interrupt_in_turn.rs").read_bytes()
+    )
+    for scenario in ("group_cd_live_child_kept_alive_delivers_send_before_fix_and_completes",
+                     "group_e_real_subprocess_hard_exit_recovery"):
+        result = run(["cargo", "test", "--test", "interrupt_in_turn", scenario, "--", "--exact"],
+                     consumer, env, CONSUMER_TIMEOUT_SECONDS)
+        require(result.returncode == 0 and "1 passed" in result.stdout,
+                "%s failed:\n%s\n%s" % (scenario, result.stdout, result.stderr))
+        announce("crate interrupt passed: %s" % scenario)
 
     # 锁文件必须把 crate 身份绑到解包目录,而不是 registry 或仓库路径。
     locked = None

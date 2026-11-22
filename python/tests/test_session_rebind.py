@@ -628,7 +628,7 @@ class DeclaredNameDescriptorTests(unittest.TestCase):
         resolved = [_Resolved("resolved-only")]
         interactive = InteractiveChannel(
             "chat", "1", "prov/text", "Chat.", {"maxOutputTokens": 8},
-            {"maxToolCalls": 2}, ["beta", "alpha", "beta"], None, None)
+            {"maxToolCalls": 2}, ["beta", "alpha", "beta"], None)
         described = implementation_descriptor(
             interactive, provider, entry, resolved, {}, None)
         self.assertEqual(described["tools"], ["alpha", "beta"])
@@ -640,7 +640,7 @@ class DeclaredNameDescriptorTests(unittest.TestCase):
         self.assertIsNone(described["delegation"])
         same_order = InteractiveChannel(
             "chat", "1", "prov/text", "Chat.", {"maxOutputTokens": 8},
-            {"maxToolCalls": 2}, ["alpha", "beta"], None, None)
+            {"maxToolCalls": 2}, ["alpha", "beta"], None)
         self.assertEqual(
             implementation_hash(described),
             implementation_hash(implementation_descriptor(

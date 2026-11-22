@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::handle::{start, validate_input, Session};
+use super::handle::{Session, start, validate_input};
 use super::history::{HistorySnapshot, MessageQuery};
-use super::state::{change, input_id, SessionState, INPUT_PREFIX};
+use super::state::{INPUT_PREFIX, SessionState, change, input_id};
 use super::{SessionKind, Submission, Target};
 use crate::core::conversation::inbox::{self, TargetKind};
 use crate::errors::{Error, Result};

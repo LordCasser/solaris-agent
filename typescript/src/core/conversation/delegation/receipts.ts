@@ -13,10 +13,21 @@ import type { ConversationMessage, ToolCallEntry } from '../conversation.js';
 import { messageChange } from '../conversation.js';
 import { artifactsDirOf, storeEvidence } from '../../tool/evidence.js';
 import type { CallEvidence } from '../../tool/records.js';
+import { savedDirectoryReceipt, turnDeclaresSystemSearch } from '../../tool/discovery.js';
+import { savedSkillReceipt, turnDeclaresSystemSkill } from '../../tool/skillTools.js';
 import { toolReceiptMessage } from '../../tool/records.js';
 import { errorContent, projectedContent } from '../../tool/projection.js';
 import { COORDINATION_TOOLS } from './specs.js';
 import type { Caller, DelegationState } from './state.js';
+
+/** The session id baked into a continuation locator. A journal without one is damaged. */
+function committedSessionId(records: ReadonlyMap<string, unknown>): string {
+  const saved = records.get('session');
+  if (!isJsonObject(saved) || typeof saved.sessionId !== 'string' || saved.sessionId.length === 0) {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  return saved.sessionId;
+}
 
 /** The identity fields of one coordination call record. */
 function base(caller: Caller, entry: ToolCallEntry, prepared: unknown, status: string): Record<string, unknown> {
@@ -64,10 +75,21 @@ export function completeCall(state: DelegationState, caller: Caller, entry: Tool
   const evidence: CallEvidence = storeEvidence(value, artifactsDir);
   const spec = COORDINATION_TOOLS.get(entry.name);
   if (spec === undefined) throw new ServiceError('internal-error', 500);
-  const content = projectedContent(spec, evidence, value, artifactsDir, caller.qualify);
-  const receipt = toolReceiptMessage(caller.history().length, entry.callRef, entry.name, content, false, now(), caller.requestId, caller.turnId);
+  const projected = projectedContent(spec, evidence, value, artifactsDir, caller.qualify, {
+    callRef: entry.callRef,
+    sessionId: () => committedSessionId(state.port.records),
+  });
+  const receipt = toolReceiptMessage(caller.history().length, entry.callRef, entry.name, projected.content, false, now(), caller.requestId, caller.turnId);
   const changes: Change[] = [
-    { id: `call:${entry.callRef}`, value: { ...base(caller, entry, prepared, 'running'), status: 'succeeded', evidence } },
+    {
+      id: `call:${entry.callRef}`,
+      value: {
+        ...base(caller, entry, prepared, 'running'),
+        status: 'succeeded',
+        evidence,
+        ...(projected.continuation === undefined ? {} : { continuation: projected.continuation }),
+      },
+    },
     messageChange(receipt, caller.scope),
   ];
   // S6 tails were declared but never dispatched. Their receipts follow the
@@ -184,10 +206,28 @@ function closeUnreceipted(batch: Change[], records: ReadonlyMap<string, unknown>
       if (receipts.has(call.callRef) || kept.has(call.callRef)) continue;
       const open = openBase(records, call, caller);
       const neverDispatched = open.dispatchStarted === false;
-      batch.push(
-        { id: `call:${call.callRef}`, value: { ...open, status: neverDispatched ? 'not-executed' : 'failed', error: { code } } },
-        messageChange(toolReceiptMessage(index, call.callRef, call.name, errorContent(code, reason), true, at ?? now(), caller.requestId, caller.turnId), caller.scope),
-      );
+      const saved = records.get(`call:${call.callRef}`);
+      // Only a lost result may reuse evidence that already committed. A saved
+      // stop or an expired deadline keeps that code and does not adopt a body.
+      const recoverable = code === 'result-unknown' && !neverDispatched && isJsonObject(saved) ? saved : undefined;
+      const directory = recoverable !== undefined && turnDeclaresSystemSearch(records, recoverable.turnId, recoverable.requestId)
+        ? savedDirectoryReceipt(recoverable)
+        : undefined;
+      const skill = directory === undefined && recoverable !== undefined && turnDeclaresSystemSkill(records, recoverable.turnId, recoverable.requestId, recoverable.name)
+        ? savedSkillReceipt(recoverable)
+        : undefined;
+      const restored = directory ?? skill;
+      if (restored !== undefined) {
+        batch.push(
+          { id: `call:${call.callRef}`, value: restored.record },
+          messageChange(toolReceiptMessage(index, call.callRef, call.name, restored.content, false, at ?? now(), caller.requestId, caller.turnId), caller.scope),
+        );
+      } else {
+        batch.push(
+          { id: `call:${call.callRef}`, value: { ...open, status: neverDispatched ? 'not-executed' : 'failed', error: { code } } },
+          messageChange(toolReceiptMessage(index, call.callRef, call.name, errorContent(code, reason), true, at ?? now(), caller.requestId, caller.turnId), caller.scope),
+        );
+      }
       index += 1;
     }
   }

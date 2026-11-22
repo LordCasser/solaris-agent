@@ -20,6 +20,7 @@ pub(crate) use context::context_budget_view;
 pub(crate) use fact_scope::FactScope;
 pub(crate) use facts::{FactsRuntime, tool_facts};
 pub(crate) use inputs::{InputRuntime, input_view};
+pub(crate) use request::manual_owner;
 pub(crate) use response::response_view;
 pub(crate) use tool_events::ToolEventCursor;
 

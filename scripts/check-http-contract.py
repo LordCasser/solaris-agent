@@ -16,6 +16,7 @@ verifies process crashes, not host power-loss durability.
 """
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +56,8 @@ class Provider(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.gates = {name: threading.Event() for name in ("held", "cancel", "recover")}
         self.responded = {name: threading.Event() for name in self.gates}
+        self.summary_started = threading.Event()
+        self.summary_result = "invalid candidate"
 
     def requests(self, content):
         with self.lock:
@@ -80,12 +83,18 @@ class ProviderHandler(BaseHTTPRequestHandler):
         content = request["messages"][-1]["content"]
         with self.server.lock:
             self.server.calls.append(request)
-        gate = self.server.gates.get(content)
+        summary = content.startswith("Historical source only;")
+        if summary:
+            self.server.summary_started.set()
+        gate = self.server.gates.get("summary" if summary else content)
         if gate is not None and not gate.wait(WAIT_SECONDS):
             return
         reason = "length" if content == "truncated" else "stop"
+        answer = self.server.summary_result if summary else "contract answer"
+        if content.startswith("manual seed "):
+            answer = "history " * 1200
         frames = [
-            {"choices": [{"index": 0, "delta": {"content": "contract answer"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"content": answer}, "finish_reason": None}]},
             {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]},
             {"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22}},
         ]
@@ -126,7 +135,7 @@ def expect(port, method, path, status, body=None, token=API_TOKEN):
 
 
 class Service:
-    def __init__(self, language, data_dir, provider, log):
+    def __init__(self, language, data_dir, provider, log, interactive):
         commands = {
             "typescript": ["node", str(ROOT / "typescript/dist/examples/http-server.js")],
             "python": [str(ROOT / "python/.venv/bin/python"), str(ROOT / "python/examples/http_server.py")],
@@ -138,6 +147,7 @@ class Service:
             self.port = listener.getsockname()[1]
         self.env = {
             **os.environ,
+            "SOLARIS_INTERACTIVE": "1" if interactive else "0",
             "SOLARIS_API_TOKEN": API_TOKEN, "SOLARIS_LLM_KEY": MODEL_KEY,
             "SOLARIS_ENDPOINT": f"http://127.0.0.1:{provider.server_port}/v1",
             "SOLARIS_MODEL": "contract-model", "SOLARIS_CONTEXT_TOKENS": "8192",
@@ -176,12 +186,12 @@ class Service:
 
 
 @contextmanager
-def fixture(language):
+def fixture(language, *, interactive=False):
     with tempfile.TemporaryDirectory(prefix=f"solaris-contract-{language}-") as folder:
         with open(Path(folder) / "stderr.log", "w+") as log, Provider() as provider:
             thread = threading.Thread(target=provider.serve_forever, daemon=True)
             thread.start()
-            service = Service(language, Path(folder) / "data", provider, log)
+            service = Service(language, Path(folder) / "data", provider, log, interactive)
             try:
                 service.start()
                 yield service, provider
@@ -229,7 +239,13 @@ def check(language, session_ids):
 
         path = create()
         expect(port, "PUT", path, 200, {})
-        for method, suffix, body in (("GET", "/safe-points", None),
+        assert transcript["session-shape"][1]["manualCompact"] is False
+        headers, _ = expect(port, "GET", path + "/compactions", 405)
+        assert next(v for k, v in headers.items() if k.lower() == "allow") == "POST"
+        for method, suffix, body in (("POST", "/compactions", []),
+                                     ("POST", "/compactions", {"operationId": "", "extra": True}),
+                                     ("POST", "/compactions", {"operationId": "f", "expectedHead": {"branchId": "b", "head": "h"}}),
+                                     ("GET", "/safe-points", None),
                                      ("POST", "/rewinds", {"operationId": "unsupported", "pointId": "point", "expectedHead": {"branchId": "branch", "head": "head"}})):
             _, unsupported = expect(port, method, path + suffix, 400, body)
             assert unsupported["error"]["code"] == "unsupported-capability", unsupported
@@ -238,6 +254,10 @@ def check(language, session_ids):
         transcript["method"] = method
         _, invalid = expect(port, "POST", path + "/inputs", 400, {"requestId": "q", "content": "held", "mode": "followUp"})
         transcript["generation-mode"] = invalid
+        assert transcript["session-shape"][1]["interruptInTurn"] is False
+        _, unsupported = expect(port, "POST", path + "/inputs", 400, {
+            "requestId": "fix", "content": "fix", "mode": "interrupt", "branchId": "branch", "turnId": "turn"})
+        assert unsupported["error"]["code"] == "unsupported-capability"
         submit(path, "held")
         eventually(lambda: len(provider.requests("held")), lambda count: count == 1, "model started")
         _, duplicate = expect(port, "POST", path + "/inputs", 200, {"requestId": "q", "content": "must not replace original"})
@@ -318,6 +338,150 @@ def check(language, session_ids):
         return transcript
 
 
+def check_interrupt(language, session_id):
+    with fixture(language, interactive=True) as (service, provider):
+        path = f"/channels/text/sessions/{session_id}"
+        inputs = path + "/inputs"
+        port = service.port
+        view = expect(port, "PUT", path, 201, {})[1]
+        assert view["capabilities"]["interruptInTurn"] is True
+        branch = view["branch"]["branchId"]
+        correction = {"requestId": "fix", "content": "corrected", "mode": "interrupt", "branchId": branch}
+
+        def read_input(request_id):
+            return expect(port, "GET", inputs + "/" + request_id, 200)[1]
+
+        def rejected(body, status, code):
+            error = expect(port, "POST", inputs, status, body)[1]
+            assert error["error"]["code"] == code, error
+
+        expect(port, "POST", inputs, 202, {"requestId": "prior", "content": "prior"})
+        prior = eventually(lambda: read_input("prior"), lambda row: row["status"] == "completed", "prior turn")
+        rejected({**correction, "turnId": prior["turnId"]}, 409, "turn-finished")
+        expect(port, "POST", inputs, 202, {"requestId": "owner", "content": "held"})
+        eventually(lambda: provider.requests("held"), bool, "slow answer dispatched")
+        turn = read_input("owner")["turnId"]
+        rejected(correction, 400, "invalid-input")
+        rejected({**correction, "branchId": "", "turnId": turn}, 400, "invalid-branch-id")
+        rejected({**correction, "branchId": "other", "turnId": "missing"}, 409, "stale-branch")
+        rejected({**correction, "turnId": "missing"}, 404, "turn-not-found")
+        rejected({**correction, "turnId": prior["turnId"]}, 409, "turn-mismatch")
+        rejected({**correction, "turnId": turn, "submitter": {}}, 400, "invalid-input")
+        expect(port, "POST", inputs, 202, {**correction, "turnId": turn})
+        expect(port, "POST", inputs, 200, {"requestId": "fix", "turnId": 7})
+        provider.gates["held"].set()
+        done = eventually(lambda: read_input("fix"), lambda row: row["status"] == "completed", "continued answer")
+        assert done["delivery"] == "included" and done["turnId"] == turn
+        assert done["output"] == read_input("owner")["output"]
+        assert len(provider.requests("held")) == len(provider.requests("corrected")) == 1
+        usage = expect(port, "GET", path + "/usage?requestId=fix", 200)[1]
+        assert usage["totals"]["attempts"] == 2
+        dispatches = len(provider.calls)
+        service.stop()
+        service.start()
+        expect(port, "POST", inputs, 200, {"requestId": "fix", "turnId": "different"})
+        assert read_input("fix") == done
+        assert expect(port, "GET", path + "/usage?requestId=fix", 200)[1]["totals"] == usage["totals"]
+        assert len(provider.calls) == dispatches
+        return (done["delivery"], done["output"], usage["totals"]["attempts"])
+
+
+def check_compaction(language, session_id):
+    with fixture(language, interactive=True) as (service, provider):
+        port = service.port
+        path = f"/channels/text/sessions/{session_id}"
+        route = path + "/compactions"
+        _, view = expect(port, "PUT", path, 201, {})
+        assert view["kind"] == "interactive" and view["capabilities"]["manualCompact"] is True
+        head = view["branch"]
+        request_body = {"operationId": "f" * 128, "expectedHead": head}
+        _, idle_cancel = expect(port, "POST", path + "/cancellations", 409, {})
+        assert idle_cancel["error"]["code"] == "nothing-to-cancel"
+        errors = [idle_cancel["error"]["code"]]
+        for body, code in (([], "invalid-input"), ({}, "invalid-input"),
+                           ({**request_body, "extra": True}, "invalid-input"),
+                           ({**request_body, "operationId": "f" * 129}, "invalid-request-id"),
+                           ({**request_body, "operationId": "", "expectedHead": {}}, "invalid-request-id"),
+                           ({**request_body, "operationId": "/"}, "invalid-request-id"),
+                           ({**request_body, "expectedHead": {**head, "extra": 1}}, "invalid-input"),
+                           ({**request_body, "expectedHead": {"branchId": "", "head": ""}}, "invalid-branch-id"),
+                           ({**request_body, "expectedHead": {**head, "head": ""}}, "invalid-head")):
+            _, error = expect(port, "POST", route, 400, body)
+            assert error["error"]["code"] == code, error
+            errors.append(code)
+        _, receipt = expect(port, "POST", route, 201, request_body)
+        assert set(receipt) == {"operationId", "branch", "status", "commitSeq", "reason"}, receipt
+        assert receipt["operationId"] == request_body["operationId"] and receipt["branch"] == head
+        assert (receipt["status"], receipt["reason"]) == ("noop", "nothing-to-compact")
+        assert expect(port, "POST", route, 200, request_body)[1] == receipt
+        stale = {**head, "head": "stale"}
+        for op, code in ((request_body["operationId"], "compaction-id-conflict"), ("new", "stale-branch")):
+            _, error = expect(port, "POST", route, 409, {"operationId": op, "expectedHead": stale})
+            assert error["error"]["code"] == code, error
+            errors.append(code)
+        assert not provider.calls
+
+        def complete(request_id, content):
+            expect(port, "POST", path + "/inputs", 202, {"requestId": request_id, "content": content})
+            result = eventually(lambda: expect(port, "GET", path + "/inputs/" + request_id, 200)[1],
+                                lambda row: row["status"] in {"completed", "failed", "cancelled"}, request_id)
+            assert result["status"] == "completed", result
+
+        complete("adopt", "manual seed one")
+        complete("recent", "manual seed two")
+        points = expect(port, "GET", path + "/safe-points", 200)[1]
+        head = points["branch"]
+        before = expect(port, "GET", path + "/usage?requestId=adopt", 200)[1]["totals"]
+        op = {"operationId": "invalid-summary", "expectedHead": head}
+        _, failed = expect(port, "POST", route, 201, op)
+        assert (failed["status"], failed["reason"]) == ("failed", "compaction-rejected"), failed
+        assert set(failed) == set(receipt) and expect(port, "POST", route, 200, op)[1] == failed
+        provider.summary_result = "\n".join(f"{heading}\n简" for heading in
+                                            ("任务与约束", "事实与证据", "已完成动作", "未决问题", "当时的工作位置"))
+        held = {"operationId": "held", "expectedHead": head}
+        provider.summary_started.clear()
+        provider.gates["summary"] = threading.Event()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(expect, port, "POST", route, 201, held)
+            try:
+                assert provider.summary_started.wait(WAIT_SECONDS)
+                _, pending = expect(port, "POST", route, 200, held)
+                assert pending["status"] == "pending" and set(pending) == set(receipt) - {"reason"}
+                new = {"operationId": "new-while-busy", "expectedHead": head}
+                assert expect(port, "POST", route, 409, new)[1]["error"]["code"] == "compaction-busy"
+                for mode in ("followUp", "steer"):
+                    body = {"requestId": "while-busy", "content": "later", "mode": mode}
+                    assert expect(port, "POST", path + "/inputs", 409, body)[1]["error"]["code"] == "compaction-busy"
+                interrupt = {"requestId": "while-busy", "content": "fix", "mode": "interrupt",
+                             "branchId": "stale", "turnId": "missing"}
+                assert expect(port, "POST", path + "/inputs", 409, interrupt)[1]["error"]["code"] == "compaction-busy"
+                rewind = {"operationId": "fork", "pointId": points["items"][-1]["pointId"], "expectedHead": head}
+                assert expect(port, "POST", path + "/rewinds", 409, rewind)[1]["error"]["code"] == "rewind-busy"
+                scoped = expect(port, "POST", path + "/cancellations", 409, {"turnId": "missing"})[1]
+                assert scoped["error"]["code"] == "nothing-to-cancel"
+                cancel = workers.submit(expect, port, "POST", path + "/cancellations", 200, {})
+                stopped = eventually(lambda: expect(port, "POST", route, 200, held)[1],
+                                     lambda row: row["status"] == "cancelled", "cancel before late candidate")
+                assert stopped["reason"] == "cancelled" and set(stopped) == set(receipt)
+            finally:
+                provider.gates["summary"].set()
+            assert first.result()[1] == stopped and cancel.result()[1]["cancelRequested"]
+        complete("after-stop", "after cancellation")
+        head = expect(port, "GET", path, 200)[1]["branch"]
+        op = {"operationId": "adopt", "expectedHead": head}
+        _, adopted = expect(port, "POST", route, 201, op)
+        assert adopted["status"] == "adopted" and adopted["branch"] == head, adopted
+        assert set(adopted) == (set(receipt) - {"reason"}) | {"compactionRef", "coveredRange"}
+        assert adopted["coveredRange"]["from"] < adopted["coveredRange"]["to"]
+        assert expect(port, "POST", route, 200, op)[1] == adopted
+        assert expect(port, "GET", path, 200)[1]["branch"] == head
+        usage = expect(port, "GET", path + "/usage", 200)[1]
+        for axis, field, value in (("byOrigin", "origin", "manual-compaction"), ("byPurpose", "purpose", "summary")):
+            assert next(row for row in usage[axis] if row[field] == value)["usage"]["attempts"] == 3
+        assert expect(port, "GET", path + "/usage?requestId=adopt", 200)[1]["totals"] == before
+        return (sorted(adopted), sorted(receipt), errors, [r["status"] for r in (receipt, failed, pending, stopped, adopted)])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("languages", nargs="*", choices=["typescript", "rust", "python"])
@@ -327,7 +491,9 @@ def main():
     session_ids = [str(uuid.uuid4()) for _ in range(4)]
     for language in languages:
         results[language] = check(language, session_ids)
-        print(f"{language}: HTTP, SSE, cancellation and SIGKILL recovery passed", flush=True)
+        results[language]["interrupt-in-turn"] = check_interrupt(language, session_ids[0])
+        results[language]["manual-compaction"] = check_compaction(language, session_ids[0])
+        print(f"{language}: HTTP, in-turn interrupt, manual compaction, SSE, cancellation and SIGKILL recovery passed", flush=True)
     reference = results[languages[0]]
     assert all(result == reference for result in results.values()), results
     print(f"{len(languages)} implementations: {len(reference)} observable results match", flush=True)

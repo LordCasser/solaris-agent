@@ -30,18 +30,32 @@ pub(crate) fn succeed(
     let evidence_record = qualification::qualified(session, qualification, |_| {
         evidence::shape(value, &directory)
     })?;
-    let content = projection::project(&evidence_record, None, &directory)?;
-    let mut terminal = match session.call(call["callRef"].as_str().unwrap_or_default()) {
+    let call_ref = call["callRef"].as_str().unwrap_or_default();
+    let projected = projection::project_qualified(
+        session,
+        qualification,
+        &evidence_record,
+        None,
+        &directory,
+        projection::ContinuationProducer {
+            call_ref,
+            session_id: &|| projection::committed_session_id(session),
+        },
+    )?;
+    let mut terminal = match session.call(call_ref) {
         Some(existing) => existing,
         None => receipt::new_call(call, record, turn, &directory)?,
     };
     terminal["status"] = json!("succeeded");
     terminal["prepared"] = prepared.clone();
     terminal["evidence"] = evidence_record;
+    if let Some(continuation) = projected.continuation {
+        terminal["continuation"] = continuation.record();
+    }
     if let Some(sources) = sources {
         terminal["sources"] = json!(sources);
     }
-    let message = receipt::tool_value(call, &content, false);
+    let message = receipt::tool_value(call, &projected.content, false);
     commit(
         session,
         target,
@@ -151,6 +165,21 @@ fn commit(
         }
         let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
         let mut batch = staged.to_vec();
+        for change in &mut batch {
+            if change["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("inbox:"))
+            {
+                super::message::check_send_commit(
+                    session,
+                    state,
+                    target,
+                    &terminal,
+                    &change["value"],
+                )?;
+                change["value"]["admittedSeq"] = json!(state.journal.seq() + 1);
+            }
+        }
         batch.push(change(format!("call:{call_ref}"), terminal));
         append_messages(
             &mut batch,

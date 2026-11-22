@@ -198,8 +198,9 @@ test('a new input dispatches its own selection', async t => {
   const names = toolNames(request);
   assert.ok(names.includes('read'));
   assert.ok(!names.includes('search'));
-  // 系统工具不属于选择器开放的普通工具,不被收窄掉。
-  assert.ok(names.includes('end'));
+  // 选择器只收窄声明的普通工具。主轮没有 end；read_artifact 仍在。
+  assert.ok(!names.includes('end'));
+  assert.ok(names.includes('read_artifact'));
   assert.ok(prefix(request).includes('PRIVATE_REVIEW'));
   assert.ok(!prefix(request).includes('Chat briefly.'));
 
@@ -453,7 +454,7 @@ test('an unselected ordinary tool cannot execute even if the model calls it', as
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.name, 'search');
   assert.equal(calls[0]!.status, 'not-executed');
-  assert.equal(calls[0]!.error?.code, 'unknown-tool');
+  assert.equal(calls[0]!.error?.code, 'tool-not-allowed');
 });
 
 /** The reference of the last committed answer request of this session. */

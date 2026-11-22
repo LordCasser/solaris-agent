@@ -197,6 +197,59 @@ test('a channel that declared nothing serves empty options and values', t => {
   assert.equal(branchedView.branchId, (branched.journal.records.get('current') as { branchId: string }).branchId);
 });
 
+test('non-interactive channels reject compaction before body, authority and journal append', async t => {
+  const state = makeState();
+  const config = { execute: { configurations: { step: { model: 'prov/text', instructions: 'step' } } }, initial: () => ({}), advance: () => {} };
+  const channels = [defineGenerationChannel({ name: 'gen', version: '1', model: 'prov/text', instructions: '' }),
+    defineWorkflowChannel({ ...config, name: 'flow', version: '1' }), defineLoopChannel({ ...config, name: 'loop', version: '1', intervalMs: 1000 })];
+  const server = makeServer(tempDir(t), new FakeProtocol(), state, channels);
+  t.after(async () => server.close());
+  for (const channel of channels) {
+    const session = create(server, channel.name);
+    assert.equal(session.view().capabilities.manualCompact, false);
+    const before = session.journal.seq; state.actions.length = 0;
+    await assert.rejects(session.compact({} as never), { status: 400, code: 'unsupported-capability' });
+    assert.equal(session.journal.seq, before); assert.deepEqual(state.actions, []);
+  }
+});
+
+test('idle compaction freezes the main model, output, timeout, sources and binding from the current branch', async t => {
+  const dir = tempDir(t);
+  const state = makeState();
+  const channel = chatChannel({ configuration: declaredConfiguration() });
+  const server = makeServer(dir, new FakeProtocol(), state, [channel], [RICH]);
+  t.after(async () => server.close());
+  const session = create(server);
+  session.configure(selection(), { branchId: session.safePoints().branch!.branchId });
+  const values = session.configuration().values;
+  const expectedHead = session.safePoints().branch!;
+  state.actions.length = 0;
+  const receipt = await session.compact({ operationId: 'selected', expectedHead });
+  assert.equal(receipt.status, 'noop');
+  assert.deepEqual(state.actions.map(({ action, model }) => [action, model]), [['configure', undefined], ['execute', 'prov/other']]);
+  const frozen = session.journal.records.get('compaction-op:selected') as Record<string, unknown>;
+  assert.equal(frozen.model, 'prov/other'); assert.equal(frozen.maxOutputTokens, 32); assert.equal(frozen.timeoutMs, 2000);
+  assert.equal(frozen.boundHash, session.boundHash); assert.deepEqual(frozen.sources, ['skill:software-engineer/archtecture']);
+  assert.deepEqual(session.configuration().values, values);
+  state.actions.length = 0;
+  state.hook = access => {
+    if (access.action === 'execute' && access.model === 'prov/other') {
+      state.hook = undefined;
+      session.rebind({ expectedHead, implementationHash: session.availableHash });
+    }
+  };
+  assert.equal((await session.compact({ operationId: 'rebound', expectedHead })).status, 'noop');
+  assert.deepEqual(state.actions.filter(access => access.action === 'execute').map(access => access.model), ['prov/other', 'prov/text']);
+  assert.equal((session.journal.records.get('compaction-op:rebound') as { model: string }).model, 'prov/text');
+  await server.close();
+  const cold = makeServer(dir, new FakeProtocol(), state, [channel], [RICH]);
+  t.after(async () => cold.close());
+  const reopened = cold.openSession({ channel: 'chat', sessionId: session.sessionId, principal: PRINCIPAL });
+  assert.equal(reopened.view().capabilities.manualCompact, true);
+  const init = reopened.journal.records.get('session') as Record<string, unknown>;
+  assert.equal('manualCompact' in init, false); assert.equal('capabilities' in init, false);
+});
+
 test('the declared projection hides private instruction text and the knowledge directory', async t => {
   const dataDir = tempDir(t);
   const state = makeState();

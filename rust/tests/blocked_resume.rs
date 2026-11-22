@@ -541,6 +541,7 @@ async fn workflow_blocked_resumes_the_original_checkpoint() {
     };
     let initial: Initial = Arc::new(|_content: &str| Ok(json!({"n": 1})));
     let channel = define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -717,6 +718,7 @@ fn record_ids(changes: &[Value], prefix: &str) -> Vec<String> {
 
 fn loop_channel(advance: Advance, initial: Initial) -> Channel {
     define_loop_channel(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,

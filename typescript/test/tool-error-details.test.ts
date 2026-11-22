@@ -299,7 +299,7 @@ test('an unknown tool uses conversation-tools without the arguments', async t =>
   await (await session.submit('r1', 'q')).wait();
   const call = calls(session).find(item => item.name === 'nope');
   assert.ok(call !== undefined);
-  assert.equal(errorOf(call).code, 'unknown-tool');
+  assert.equal(errorOf(call).code, 'tool-not-allowed');
   assert.deepEqual(errorOf(call).details, {
     constraint: 'conversation-tools', tool: 'nope', callRef: call.callRef, conversationId: 'main',
   });

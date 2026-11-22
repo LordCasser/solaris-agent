@@ -307,3 +307,244 @@ async fn second_server_on_same_volume_is_rejected() {
     let third = server(data_dir.path(), Arc::new(FakeProtocol::new()));
     third.close().await;
 }
+
+#[tokio::test]
+async fn legacy_bare_64hex_read_artifact_without_continuation_or_producer_call_ref_reopens_and_reauthorizes()
+ {
+    use sha2::{Digest, Sha256};
+    use solaris_agent::{
+        Authorize, InteractiveChannel, MessageQuery, Replay, ToolDefinition, ToolFactsQuery,
+        ToolValueQuery, define_interactive_channel, define_tool,
+    };
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let session_id = Uuid::new_v4().to_string();
+    let payload = json!({"blob": "legacy-".repeat(1600)});
+    let bare_digest = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).unwrap())
+    );
+
+    struct StepProto {
+        steps: Mutex<std::collections::VecDeque<Value>>,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl Protocol for StepProto {
+        async fn stream(&self, _request: Value) -> Result<ModelStream, Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let next =
+                self.steps.lock().unwrap().pop_front().unwrap_or_else(
+                    || json!({"type": "result", "text": "legacy-ok", "stop": "stop"}),
+                );
+            Ok(Box::pin(futures_util::stream::once(
+                async move { Ok(next) },
+            )))
+        }
+    }
+
+    let make_fetch = |payload: Value| {
+        define_tool(ToolDefinition {
+            name: "fetch".into(),
+            description: "Legacy producer.".into(),
+            parameters: json!({"type": "object"}),
+            parse: None,
+            execute: Arc::new(move |_| {
+                let value = payload.clone();
+                Box::pin(async move { Ok(value) })
+            }),
+            to_model: None,
+            sources: vec!["legacy-docs".into()],
+            replay: Replay::Safe,
+        })
+        .unwrap()
+    };
+    let make_channel = || {
+        define_interactive_channel(InteractiveChannel {
+            name: "chat".into(),
+            version: "1".into(),
+            model: "prov/text".into(),
+            instructions: "Legacy chat.".into(),
+            tools: Some(vec!["fetch".into()]),
+            ..Default::default()
+        })
+        .unwrap()
+        .into()
+    };
+
+    let proto1 = Arc::new(StepProto {
+        steps: Mutex::new(
+            vec![
+                json!({
+                    "type": "result", "text": "", "stop": "tools",
+                    "toolCalls": [{"id": "c0", "name": "fetch", "arguments": r#"{"resource":"legacy-doc"}"#}],
+                }),
+                json!({
+                    "type": "result", "text": "", "stop": "tools",
+                    "toolCalls": [{"id": "c1", "name": "read_artifact", "arguments": json!({"artifactRef": bare_digest, "offset": 0, "limit": 32}).to_string()}],
+                }),
+                json!({"type": "result", "text": "done", "stop": "stop"}),
+            ]
+            .into(),
+        ),
+        calls: AtomicUsize::new(0),
+    });
+    let server1 = AgentServer::create(ServerOptions {
+        data_dir: data_dir.path().to_path_buf(),
+        channels: vec![make_channel()],
+        providers: vec![provider()],
+        authorize: Arc::new(|_| Decision::Allow),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(proto1),
+        mcp_sources: Vec::new(),
+        registered_tools: vec![make_fetch(payload.clone())],
+    })
+    .unwrap();
+    let s1 = server1
+        .create_session("chat", &session_id, principal(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        s1.submit("r1", "hi").unwrap().wait().await["status"],
+        "completed"
+    );
+    server1.close().await;
+
+    // 剥离 continuation、producerCallRef 与 read_artifact 的 sources，构造真实旧格式裸 64-hex 日志。
+    let jpath = data_dir
+        .path()
+        .join("chat")
+        .join(format!("{session_id}.jsonl"));
+    let mut read_call_ref = String::new();
+    let mut main_cid = String::new();
+    let rewritten: Vec<String> = std::fs::read_to_string(&jpath)
+        .unwrap()
+        .lines()
+        .map(|raw| {
+            let mut row: Value = serde_json::from_str(raw).unwrap();
+            for change in row["changes"].as_array_mut().unwrap() {
+                if change["id"] == "conversation:main" {
+                    main_cid = change["value"]["conversationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                }
+                if change["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("call:")
+                {
+                    let obj = change["value"].as_object_mut().unwrap();
+                    if obj.get("name").and_then(Value::as_str) == Some("fetch") {
+                        obj.remove("continuation");
+                    } else if obj.get("name").and_then(Value::as_str) == Some("read_artifact") {
+                        obj.remove("producerCallRef");
+                        obj.remove("sources");
+                        if obj.get("status").and_then(Value::as_str) == Some("succeeded") {
+                            read_call_ref = obj["callRef"].as_str().unwrap().to_owned();
+                        }
+                    }
+                }
+            }
+            serde_json::to_string(&row).unwrap()
+        })
+        .collect();
+    std::fs::write(&jpath, rewritten.join("\n") + "\n").unwrap();
+    assert!(!read_call_ref.is_empty());
+
+    let deny_legacy = Arc::new(AtomicBool::new(false));
+    let deny_auth = Arc::clone(&deny_legacy);
+    let authorize: Authorize = Arc::new(move |access: &Value| {
+        if access["action"] == "read"
+            && deny_auth.load(Ordering::SeqCst)
+            && access["tool"]["name"] == "fetch"
+            && access["tool"]["arguments"]["resource"] == "legacy-doc"
+        {
+            return Decision::Deny;
+        }
+        Decision::Allow
+    });
+    let proto2 = Arc::new(StepProto {
+        steps: Mutex::new(
+            vec![json!({"type": "result", "text": "legacy-next-ok", "stop": "stop"})].into(),
+        ),
+        calls: AtomicUsize::new(0),
+    });
+    let server2 = AgentServer::create(ServerOptions {
+        data_dir: data_dir.path().to_path_buf(),
+        channels: vec![make_channel()],
+        providers: vec![provider()],
+        authorize,
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(proto2.clone()),
+        mcp_sources: Vec::new(),
+        registered_tools: vec![make_fetch(payload)],
+    })
+    .unwrap();
+    let cold = server2
+        .open_session("chat", &session_id, principal())
+        .await
+        .unwrap();
+
+    // 允许时：旧裸 64-hex 日志的历史、事实读取、大值读取与新轮次全通。
+    assert!(cold.messages(MessageQuery::default()).is_ok());
+    assert!(
+        cold.tool_facts(ToolFactsQuery {
+            request_id: "r1",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .is_ok()
+    );
+    assert!(
+        cold.read_tool_value(ToolValueQuery {
+            request_id: "r1",
+            call_ref: &read_call_ref,
+            field: "evidence",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .is_ok()
+    );
+    assert_eq!(
+        cold.submit("r2", "follow up").unwrap().wait().await,
+        json!({"status": "completed", "output": "legacy-next-ok"})
+    );
+    assert_eq!(proto2.calls.load(Ordering::SeqCst), 1);
+
+    // 撤原生产者资源后：沿 owned_refs 递归同样拒绝全部入口且零 provider 发送。
+    deny_legacy.store(true, Ordering::SeqCst);
+    assert_eq!(
+        cold.messages(MessageQuery::default()).unwrap_err().code,
+        "forbidden"
+    );
+    assert_eq!(
+        cold.tool_facts(ToolFactsQuery {
+            request_id: "r1",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .code,
+        "forbidden"
+    );
+    assert_eq!(
+        cold.read_tool_value(ToolValueQuery {
+            request_id: "r1",
+            call_ref: &read_call_ref,
+            field: "evidence",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .code,
+        "forbidden"
+    );
+    let blocked = cold.submit("r3", "denied").unwrap().wait().await;
+    assert_eq!(blocked["status"], "failed");
+    assert_eq!(blocked["code"], "forbidden");
+    assert_eq!(proto2.calls.load(Ordering::SeqCst), 1);
+    server2.close().await;
+}

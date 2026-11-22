@@ -236,8 +236,7 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
         cold = self.create(channel, protocol, data_dir=directory, session_id=session.session_id)
         before = self.unchanged(cold)
         with mock.patch.object(cold, "recover", side_effect=AssertionError), \
-                mock.patch.object(cold, "resolve_credential", side_effect=AssertionError), \
-                mock.patch.object(channel, "read_output", side_effect=AssertionError):
+                mock.patch.object(cold, "resolve_credential", side_effect=AssertionError):
             view = cold.find_input("owner")
             queued = cold.find_input("queued")
         self.assertEqual((view["status"], view["progress"]), ("blocked", {"phase": "blocked"}))

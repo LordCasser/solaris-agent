@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::channel::RecallDeclaration;
 use super::configuration::InstructionPresets;
 use super::provider::{SAFE_INTEGER, split_model};
 use crate::errors::{Error, Result};
@@ -40,6 +41,8 @@ pub struct GenerationChannel {
     pub instruction_presets: InstructionPresets,
     /// 声明期捕获的 skills 目录与 `ids` 是否省略。公开快照与 Debug 都不含目录。
     pub knowledge: super::configuration::KnowledgeCapture,
+    /// generation 不接受召回声明;显式提供时装配以 `invalid-channel` 拒绝。
+    pub recall: Option<RecallDeclaration>,
 }
 
 impl GenerationChannel {
@@ -68,6 +71,9 @@ pub fn define_generation_channel(mut channel: GenerationChannel) -> Result<Gener
         return Err(Error::new("invalid-channel-id", 400));
     }
     if channel.version.is_empty() {
+        return Err(Error::new("invalid-channel", 400));
+    }
+    if channel.recall.is_some() {
         return Err(Error::new("invalid-channel", 400));
     }
     split_model(&channel.model)?;

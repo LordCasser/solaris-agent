@@ -42,7 +42,7 @@ function pointReady(kind: Channel['kind'], records: ReadonlyMap<string, unknown>
     if (!isJsonObject(value)) continue;
     const status = value.status;
     if (id.startsWith('input:')) {
-      if (status === 'queued') return false;
+      if (status === 'queued' || status === 'pending') return false;
       if (value.turnId === undefined && (typeof status !== 'string' || !FINISHED.includes(status))) {
         if (kind !== 'workflow' || status !== 'accepted') return false;
       }

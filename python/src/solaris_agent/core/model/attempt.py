@@ -3,8 +3,9 @@
 import asyncio
 import re
 
-from ...errors import ModelError
-from ...util.time import now, seconds_until
+from ...errors import ModelError, ServiceError
+from ...llm.chat_completions import ChatCompletions, _catalog_entry
+from ...util.time import now, parse, seconds_until
 from ..tool.receipt import arguments_marker
 
 _STOP_VALUES = ("stop", "tools", "length")
@@ -92,6 +93,45 @@ class AttemptObservation:
         self.retained = False
         self.discarded = False
 
+        self.transport = None
+        self.interrupted = False
+        self.local_stop = None
+        self.drain_timeout = None
+        self.deadline_timer = None
+        self.deadline_at = None
+        self.deadline_reached = False
+
+    @property
+    def started(self):
+        return self._started
+
+    def interrupt(self):
+        self.interrupted = True
+        self.discard()
+        self._stop_transport()
+
+    def _stop_transport(self):
+        if self.local_stop is not None and self.local_stop.done():
+            return
+        if self.local_stop is not None:
+            self.local_stop.set_result(None)
+        if self.transport is not None and not self.transport.done():
+            self.transport.cancel()
+
+    def tighten_deadline(self, deadline):
+        if self.deadline_at is not None and parse(self.deadline_at) <= parse(deadline):
+            return
+        self.deadline_at = deadline
+        if self.deadline_timer is not None:
+            self.deadline_timer.cancel()
+        if self.transport is not None and not self.transport.done():
+            self.deadline_timer = asyncio.get_running_loop().call_later(
+                max(0, seconds_until(deadline)), self._expire)
+
+    def _expire(self):
+        self.deadline_reached = True
+        self._stop_transport()
+
     def bind_preview(self, reference, number, notify) -> None:
         """Attach the Session identity and its local wakeup to this handle."""
         self._reference = reference
@@ -158,9 +198,9 @@ class AttemptObservation:
     def freeze(self, attempt) -> dict:
         """Copy observed fields into a candidate, without consuming them."""
         changed = {**attempt}
-        if self.snapshot["usage"]:
-            changed["usage"] = {**attempt.get("usage", {}),
-                                **self.snapshot["usage"]}
+        usage = {**attempt.get("usage", {}), **self.snapshot["usage"]}
+        if usage:
+            changed["usage"] = usage
         fields = dict.fromkeys(attempt.get("finalFields", ()))
         fields.update(self.snapshot["finalFields"])
         if fields:
@@ -173,7 +213,24 @@ class AttemptObservation:
         self.active = False
 
 
-async def _consume(protocol, provider, payload, secret, observation, qualify):
+def _protocol_events(protocol, provider, payload, secret, model_key):
+    """Open one protocol stream without widening the host request.
+
+    The built-in decoder is given the catalog entry the full model key
+    names. Any other protocol still receives only provider, payload and
+    secret, and ``payload['model']`` stays the wire name.
+    """
+    request = {"provider": provider, "payload": payload, "secret": secret}
+    if isinstance(protocol, ChatCompletions) and isinstance(model_key, str):
+        entry = _catalog_entry(provider, model_key)
+        if entry is None:
+            raise ServiceError("invalid-model")
+        return protocol._stream(request, entry)
+    return protocol.stream(request)
+
+
+async def _consume(protocol, provider, payload, secret, observation, qualify,
+                   model_key):
     """Iterate the protocol stream and fold its usage into the result event.
 
     The accumulated usage is attached to a copy of the result event, so a
@@ -184,10 +241,12 @@ async def _consume(protocol, provider, payload, secret, observation, qualify):
     result = None
     if qualify is not None:
         qualify()
+    if observation.local_stop is not None:
+        observation.transport = asyncio.current_task()
     observation.start()
     try:
-        async for event in protocol.stream({"provider": provider, "payload": payload,
-                                            "secret": secret}):
+        async for event in _protocol_events(protocol, provider, payload, secret,
+                                            model_key):
             if not isinstance(event, dict):
                 continue
             if event.get("type") == "usage":
@@ -232,6 +291,39 @@ def _response_blocks(result: dict) -> list:
             for block in blocks]
 
 
+async def _controlled_consume(pending, observation, deadline_at):
+    """A local invalidation bounds only this transport's drain."""
+    loop = asyncio.get_running_loop()
+    signal = loop.create_future()
+    observation.local_stop = signal
+    # Preserve synchronous streams' ordering with child creation and inbox delivery.
+    task = asyncio.Task(pending, loop=loop, eager_start=True)
+    observation.transport = task
+    if deadline_at is not None:
+        observation.tighten_deadline(deadline_at)
+    try:
+        try:
+            if not task.done() and not signal.done():
+                await asyncio.wait((task, signal), return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # Whole-turn cancellation retains its own bounded join and late-result policy.
+            task.cancel()
+            return await task
+        if observation.interrupted:
+            if not task.done():
+                await asyncio.wait((task,), timeout=observation.drain_timeout())
+            raise ModelError("cancelled")
+        if observation.deadline_reached:
+            raise TimeoutError
+        return await task
+    finally:
+        if observation.deadline_timer is not None:
+            observation.deadline_timer.cancel()
+        signal.cancel()
+        observation.transport = None
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+
+
 async def run_attempt(protocol, provider, request, secret, deadline_at=None,
                       *, qualify=None, observation=None) -> dict:
     """Send the frozen request exactly once and return the result event.
@@ -256,9 +348,12 @@ async def run_attempt(protocol, provider, request, secret, deadline_at=None,
         payload["tools"] = request["tools"]
     observation = observation if observation is not None else AttemptObservation()
     snapshot = observation.snapshot
-    pending = _consume(protocol, provider, payload, secret, observation, qualify)
+    pending = _consume(protocol, provider, payload, secret, observation, qualify,
+                       request.get("model"))
     try:
-        if deadline_at is None:
+        if observation.drain_timeout is not None:
+            result = await _controlled_consume(pending, observation, deadline_at)
+        elif deadline_at is None:
             result = await pending
         else:
             result = await asyncio.wait_for(pending, seconds_until(deadline_at))

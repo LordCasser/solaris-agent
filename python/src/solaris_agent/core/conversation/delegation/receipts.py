@@ -23,10 +23,13 @@ def succeed(carrier, record, call, prepared, value, staged=(), *, adopt=None,
     dispatch.check_execution(carrier)
     directory = evidence.artifacts_dir(carrier)
     evidence_record = evidence.shape(value, directory)
-    content = model_projection.project(evidence_record, None, directory)
+    content, continuation = _project_receipt(
+        carrier, call, evidence_record, directory)
     base = carrier._calls.get(call["callRef"]) or receipt.new_call(call, record)
     terminal = {**base, "status": "succeeded", "prepared": prepared,
                 "evidence": evidence_record}
+    if continuation is not None:
+        terminal["continuation"] = continuation
     if sources is not None:
         terminal["sources"] = list(sources)
     batch = [*staged, {"id": "call:" + call["callRef"], "value": terminal}]
@@ -55,6 +58,24 @@ def reject(carrier, record, call, code) -> None:
     receipt.commit(carrier, receipt.rejected(call, record, code),
                    receipt.tool_value(record["turnId"], call,
                                       receipt.error_text(code), True))
+
+
+def _project_receipt(carrier, call, evidence_record, directory):
+    """The model text, plus a producer link when this call can publish one.
+
+    Coordination success and wait resume both pass their own call ref and
+    the session that owns the journal. A truncated display then uses the
+    same `p1.` receipt as an ordinary tool. A call with no identity cannot
+    name a producer and keeps the original artifact marker.
+    """
+    call_ref = call.get("callRef") if isinstance(call, dict) else None
+    if not isinstance(call_ref, str) or not call_ref:
+        return model_projection.project(evidence_record, None, directory), None
+    from ...tool.batch import _committed_session_id
+    return model_projection.receipt_projection(
+        evidence_record, None, directory,
+        producer=model_projection.Producer(
+            call_ref, lambda: _committed_session_id(carrier)))
 
 
 def _pair(batch, carrier, record, call, content, is_error) -> None:

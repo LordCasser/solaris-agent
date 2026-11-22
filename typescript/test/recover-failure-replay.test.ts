@@ -31,6 +31,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createAgentServer, defineInteractiveChannel, defineLoopChannel, defineWorkflowChannel, ModelError } from '../src/index.js';
 import type { WorkflowContext } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
+import type { FrozenRequest } from '../src/core/model/request.js';
 import type { LoopChannel } from '../src/definitions/loopChannel.js';
 import type { InteractiveChannel } from '../src/definitions/interactiveChannel.js';
 import type { WorkflowChannel, WorkflowProgress } from '../src/definitions/workflowChannel.js';
@@ -243,7 +244,7 @@ function assertReplayedTerminal(session: Session, cold: { calls: number }): void
 
 // ---- ① workflow direct request ------------------------------------------
 
-test('a workflow direct request replays the failure its attempt judged', async t => {
+test('a workflow direct request replays the judged failure despite its legacy estimate and route metadata', async t => {
   const space = volume(t);
   const died = Promise.withResolvers<void>();
   const channel = directChannel('workflow', dyingPhase(died));
@@ -253,6 +254,10 @@ test('a workflow direct request replays the failure its attempt judged', async t
   await session.submit('r1', '{"q":"x"}');
   await died.promise;
   assertDirectCrashPosition(session, hot);
+  const [id] = keys(session, 'request:');
+  const { modelBindingHash: _route, contextBudget, ...request } = session.journal.records.get(id) as FrozenRequest;
+  assert.ok(contextBudget && contextBudget.estimatedInputTokens > 1);
+  session.commitChanges([{ id, value: { ...request, contextBudget: { ...contextBudget, estimatedInputTokens: 1 } } }]);
   await die(space);
 
   const cold = new Resend();

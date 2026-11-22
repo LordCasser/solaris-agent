@@ -1,13 +1,11 @@
-//! A8-Rust: 声明的 baseUrl 恰好覆盖根合同写下的取值集合。
+//! 通过 `AgentServer::create` 验证 Provider 地址和 Chat 网关配置的声明期校验。
 //!
-//! `openspec/specs/model-catalog/spec.md` 的「baseUrl 的可观察取值集合」为三种
-//! 语言定下同一个接受面。集合外的地址必须在声明期以 `invalid-provider-url` 拒绝,
-//! 于是协议层组合地址时永远看不到它;集合内的地址按声明原样用于组合。
+//! 根 model-catalog 合同要求以 `invalid-provider-url` 拒绝非法地址，Rust 的
+//! 字符级规则针对原始串。校验通过的声明原样交给协议层。
 //!
-//! 判定落在**原始串**上是这份合同的要旨:解析器会修复一部分形态——
-//! `https://h/v1?` 到 host `h`、path `/`(丢掉声明的路径),`http://@h/` 的
-//! `username`/`password` 都是空串(把缺陷读成不存在),`http:/example` 把第一
-//! 段路径提升成 host,`\` 被读成分隔符,DEL、C1、NBSP 被百分号编码,host 位置的
+//! URL 解析器会修复一部分形态。`http://@h/` 的空用户信息在解析后不可见，
+//! `http:/example` 把第一段路径提升成 host，`\` 被读成分隔符，DEL、C1、NBSP
+//! 被百分号编码，host 位置的
 //! U+200B–U+200E 与 U+FEFF 被直接丢弃(`https://h\u{200b}x/v1` 到 host `hx`)。
 //! 经其中任何一种修复进来的地址,发到线上的都不是部署写的那个,修复后的结果也
 //! 不再显示原因,所以它们按原始串拒绝。
@@ -69,19 +67,23 @@ impl Drop for TempDir {
 
 /// 装配一份声明:用真实入口,因此也断言拒绝发生在建目录之前。
 fn assemble(data_dir: &Path, base_url: Value) -> Result<AgentServer, Error> {
-    assemble_with(data_dir, base_url, Arc::new(Recording::default()))
+    assemble_with(
+        data_dir,
+        declaration(base_url),
+        Arc::new(Recording::default()),
+    )
 }
 
-/// 装配并交回注入的协议替身,供线上阶段读回它收到的请求。
+/// 装配并注入协议替身，供测试读取它收到的请求。
 fn assemble_with(
     data_dir: &Path,
-    base_url: Value,
+    provider: Value,
     protocol: Arc<Recording>,
 ) -> Result<AgentServer, Error> {
     AgentServer::create(ServerOptions {
         data_dir: data_dir.to_path_buf(),
         channels: vec![define_generation_channel(channel()).unwrap().into()],
-        providers: vec![declaration(base_url)],
+        providers: vec![provider],
         authorize: Arc::new(|_access: &Value| Decision::Allow),
         resolve_credential: Arc::new(|_principal: &Value, _reference: &str| Ok("secret".into())),
         protocol: Some(protocol),
@@ -90,25 +92,26 @@ fn assemble_with(
     })
 }
 
-/// 拒绝一份声明:断言结构化错误码与 status 都是合同写下的那个,且没有创建
-/// 数据目录(拒绝在装配的任何 I/O 之前)。
 #[track_caller]
 fn refused(base_url: Value) {
+    refused_provider(declaration(base_url), "invalid-provider-url");
+}
+
+/// 声明被拒时返回指定结构化错误，且尚未创建数据目录或派发请求。
+#[track_caller]
+fn refused_provider(provider: Value, code: &str) {
     let data_dir = TempDir::new();
-    match assemble(data_dir.path(), base_url.clone()) {
-        Ok(_) => panic!("the declaration must be refused for {base_url}"),
-        Err(error) => {
-            assert_eq!(
-                (error.code.as_str(), error.status),
-                ("invalid-provider-url", 400),
-                "{base_url}"
-            );
-        }
+    let protocol = Arc::new(Recording::default());
+    match assemble_with(data_dir.path(), provider.clone(), Arc::clone(&protocol)) {
+        Ok(_) => panic!("the declaration must be refused for {provider}"),
+        Err(error) => assert_eq!(
+            (error.code.as_str(), error.status),
+            (code, 400),
+            "{provider}"
+        ),
     }
-    assert!(
-        !data_dir.path().exists(),
-        "a refused {base_url} must not create the data directory"
-    );
+    assert!(!data_dir.path().exists(), "{provider}");
+    assert!(protocol.requests.lock().unwrap().is_empty(), "{provider}");
 }
 
 /// 接受一份声明,返回装配出的服务(调用方负责 `close`)。
@@ -165,6 +168,175 @@ fn compose(base_url: &str) -> Result<url::Url, url::ParseError> {
         base.push('/');
     }
     url::Url::parse(&base)?.join("chat/completions")
+}
+
+#[tokio::test]
+async fn gateway_declarations_reach_the_protocol_verbatim() {
+    let mut exact = declaration(Value::Null);
+    exact.as_object_mut().unwrap().remove("baseUrl");
+    exact["endpoint"] = json!({
+        "url": "https://gateway.example.test/custom/chat%2Fsend",
+        "query": {"api-version": "2026-11-19", "空 白": "&=é", "empty": ""},
+        "headers": {"X_Tenant!": "North America", "X-Deployment": "~stable"},
+    });
+    exact["auth"] = json!({"scheme": "x-api-key", "credentialRef": "key", "header": "Api-Key"});
+
+    let mut base = declaration(json!("https://gateway.example.test/v1"));
+    base["endpoint"] = json!({"query": {}, "headers": {"X-Tenant": "a"}});
+    base["auth"] = json!({"scheme": "x-api-key", "credentialRef": "key", "header": "X-API-Key"});
+    let mut default_key = base.clone();
+    default_key["auth"] = json!({"scheme": "x-api-key", "credentialRef": "key"});
+
+    for provider in [exact, base, default_key] {
+        let data_dir = TempDir::new();
+        let protocol = Arc::new(Recording::default());
+        let server = assemble_with(data_dir.path(), provider.clone(), Arc::clone(&protocol))
+            .expect("gateway declaration should assemble");
+        let session = server
+            .create_session(
+                "gen",
+                &Uuid::new_v4().to_string(),
+                json!({"namespace": "t", "id": "a"}),
+                None,
+            )
+            .await
+            .unwrap();
+        session.submit("r1", "hello").unwrap().wait().await;
+        server.close().await;
+        let requests = protocol.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["provider"], provider);
+    }
+}
+
+#[test]
+fn gateway_requires_exactly_one_valid_address() {
+    let mut both = declaration(json!("https://gateway.example.test/v1"));
+    both["endpoint"] = json!({"url": "https://gateway.example.test/chat"});
+    refused_provider(both.clone(), "invalid-provider-url");
+    both["baseUrl"] = Value::Null;
+    refused_provider(both, "invalid-provider-url");
+
+    let mut missing = declaration(Value::Null);
+    missing.as_object_mut().unwrap().remove("baseUrl");
+    refused_provider(missing.clone(), "invalid-provider-url");
+    missing["endpoint"] = json!({"query": {"api-version": "latest"}});
+    refused_provider(missing.clone(), "invalid-provider-url");
+    for url in [
+        Value::Null,
+        json!(42),
+        json!("ftp://gateway.example.test/chat"),
+        json!("https://@gateway.example.test/chat"),
+        json!("https://gateway.example.test/chat?"),
+        json!("https://gateway.example.test/chat#"),
+        json!("https://gateway.example.test/chat "),
+    ] {
+        let mut provider = missing.clone();
+        provider["endpoint"]["url"] = url;
+        refused_provider(provider, "invalid-provider-url");
+    }
+}
+
+#[test]
+fn gateway_rejects_invalid_endpoint_shapes() {
+    for endpoint in [
+        Value::Null,
+        json!([]),
+        json!({"URL": "https://gateway.example.test/chat"}),
+        json!({"query": null}),
+        json!({"query": []}),
+        json!({"query": {"": "value"}}),
+        json!({"query": {"api-version": 1}}),
+        json!({"headers": null}),
+        json!({"headers": [["X-Tenant", "a"]]}),
+        json!({"headers": {"X-Tenant": true}}),
+    ] {
+        let mut provider = declaration(json!("https://gateway.example.test/v1"));
+        provider["endpoint"] = endpoint;
+        refused_provider(provider, "invalid-endpoint");
+    }
+}
+
+#[test]
+fn gateway_rejects_invalid_and_conflicting_static_headers() {
+    for headers in [
+        json!({"X-Tenant": "a", "x-tenant": "b"}),
+        json!({"aPI-kEy": "key-value"}),
+        json!({"X-API-Key": "key-value"}),
+        json!({"Bad:Name": "value"}),
+        json!({"": "value"}),
+        json!({"X-Tenant": ""}),
+        json!({"X-Tenant": " leading"}),
+        json!({"X-Tenant": "trailing "}),
+        json!({"X-Tenant": "line\r\nbreak"}),
+        json!({"X-Tenant": "with\ttab"}),
+        json!({"X-Tenant": "non-ASCII é"}),
+        json!({"X-Tenant": "DEL\u{7f}"}),
+    ] {
+        let mut provider = declaration(json!("https://gateway.example.test/v1"));
+        provider["auth"] =
+            json!({"scheme": "x-api-key", "credentialRef": "key", "header": "Api-Key"});
+        provider["endpoint"] = json!({"headers": headers});
+        refused_provider(provider, "invalid-endpoint");
+    }
+}
+
+#[test]
+fn gateway_reserves_protocol_and_authorization_headers() {
+    for name in [
+        "Authorization",
+        "Content-Type",
+        "Accept",
+        "Host",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "Proxy-Connection",
+        "Proxy-Authorization",
+        "Keep-Alive",
+        "TE",
+        "Trailer",
+        "Upgrade",
+        "Expect",
+    ] {
+        let mut provider = declaration(json!("https://gateway.example.test/v1"));
+        provider["endpoint"] = json!({"headers": {(name): "value"}});
+        refused_provider(provider, "invalid-endpoint");
+
+        let mut provider = declaration(json!("https://gateway.example.test/v1"));
+        provider["auth"] = json!({"scheme": "x-api-key", "credentialRef": "key", "header": name});
+        refused_provider(provider, "invalid-auth");
+    }
+}
+
+#[test]
+fn gateway_rejects_invalid_auth_headers_and_preserves_required_fields() {
+    for header in [
+        Value::Null,
+        json!(42),
+        json!(""),
+        json!("Api Key"),
+        json!("Api:Key"),
+        json!("clé"),
+        json!("Cookie"),
+        json!("Set-Cookie"),
+    ] {
+        let mut provider = declaration(json!("https://gateway.example.test/v1"));
+        provider["auth"] = json!({"scheme": "x-api-key", "credentialRef": "key", "header": header});
+        refused_provider(provider, "invalid-auth");
+    }
+    for auth in [
+        json!({"scheme": "bearer", "credentialRef": "key", "header": "Api-Key"}),
+        json!({"scheme": "x-api-key", "header": "Api-Key"}),
+        json!({"scheme": "x-api-key", "credentialRef": "", "header": "Api-Key"}),
+        json!({"credentialRef": "key", "header": "Api-Key"}),
+        json!({"scheme": "basic", "credentialRef": "key"}),
+        json!({"scheme": "x-api-key", "credentialRef": "key", "Header": "Api-Key"}),
+    ] {
+        let mut provider = declaration(json!("https://gateway.example.test/v1"));
+        provider["auth"] = auth;
+        refused_provider(provider, "invalid-auth");
+    }
 }
 
 #[test]
@@ -303,8 +475,7 @@ fn an_illegal_percent_escape_is_refused_instead_of_reaching_the_server_as_text()
 
 #[test]
 fn userinfo_query_and_fragment_are_refused_including_the_empty_ones() {
-    // 空的 userinfo、空的 query 与空的 fragment 在解析结果里都不存在,所以一个
-    // 读解析结果的检查会把缺陷读成不存在。
+    // 空用户信息在解析后不可见。纯分隔符引入的空 query 与 fragment 也不允许。
     for base_url in [
         "http://@h/",
         "http://@h/v1",
@@ -519,7 +690,8 @@ async fn an_admitted_address_reaches_the_protocol_verbatim() {
     ] {
         let data_dir = TempDir::new();
         let protocol = Arc::new(Recording::default());
-        let server = match assemble_with(data_dir.path(), json!(base_url), Arc::clone(&protocol)) {
+        let provider = declaration(json!(base_url));
+        let server = match assemble_with(data_dir.path(), provider, Arc::clone(&protocol)) {
             Ok(server) => server,
             Err(error) => panic!("{base_url} must assemble, got {error:?}"),
         };

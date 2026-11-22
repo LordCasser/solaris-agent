@@ -43,7 +43,9 @@ def input_view(records, commit_seq, *, request_id, content_version,
 
     source = turn if turn is not None else item
     state = source.get("status")
-    if state not in (*_TERMINAL, "accepted", "queued", "running", "blocked"):
+    if (item.get("status") != "pending"
+            and state not in (*_TERMINAL, "accepted", "queued", "running",
+                              "blocked")):
         raise snapshot.corrupt()
     view = {"sessionId": identity["sessionId"], "requestId": request_id,
             "commitSeq": commit_seq, "contentVersion": content_version}
@@ -52,10 +54,19 @@ def input_view(records, commit_seq, *, request_id, content_version,
             view[field] = _copy(item[field])
     if kind == "interactive":
         view["historyHead"] = history_head
-        if turn is not None:
+        raw = item.get("status")
+        if raw == "pending":
+            view["delivery"] = "pending"
+        elif turn is not None:
             view["delivery"] = "included"
-        elif item.get("status") in ("queued", "discarded"):
-            view["delivery"] = item["status"]
+        elif raw in ("queued", "discarded"):
+            view["delivery"] = raw
+
+    if item.get("status") == "pending":
+        # Bound to the target turn, but not yet a user message or a sample.
+        view.update(status="accepted", cancelRequested=False,
+                    progress={"phase": "pending"})
+        return view
 
     if state in _TERMINAL:
         status = phase = state
@@ -112,7 +123,18 @@ def _input(records, request_id) -> dict | None:
 
 def _binding(records, item) -> tuple[dict | None, str]:
     rid = item["requestId"]
+    status = item.get("status")
     tid = item.get("turnId")
+    if status == "pending":
+        if not isinstance(tid, str) or not tid:
+            raise snapshot.corrupt()
+        return None, rid
+    if status == "discarded":
+        if (tid is not None or item.get("interrupt") is not None) and (not isinstance(tid, str) or not tid):
+            raise snapshot.corrupt()
+        return None, rid
+    if status == "queued" and tid is not None:
+        raise snapshot.corrupt()
     if tid is None:
         return None, rid
     if not isinstance(tid, str) or not tid:

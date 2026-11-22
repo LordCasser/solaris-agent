@@ -87,7 +87,10 @@ class _Scope:
         self.conversations = snapshot.conversations(records)
         self.owners = {}
         requests = snapshot.requests(records)
-        for request in requests.values():
+        for ref, request in requests.items():
+            if request.get("origin") == "manual-compaction":
+                snapshot.manual_owner(records, ref, request)
+                continue
             owner = snapshot.owner(requests, request)
             tid, key = owner["turnId"], owner["conversationKey"]
             if (tid is None) != (key is None):
@@ -107,7 +110,19 @@ class _Scope:
             raise _forbidden()
         if self.records.get(snapshot.INPUT_PREFIX + request_id) is not item:
             raise snapshot.corrupt()
+        status = item.get("status")
         tid = item.get("turnId")
+        if status in ("queued", "pending", "discarded"):
+            # Pending names a target turn but has not joined it. A discard
+            # before claim may keep that turn id and still has no main range.
+            if status == "queued" and tid is not None:
+                raise snapshot.corrupt()
+            if status == "pending" and (not isinstance(tid, str) or not tid):
+                raise snapshot.corrupt()
+            if (status == "discarded" and (tid is not None or item.get("interrupt") is not None)
+                    and (not isinstance(tid, str) or not tid)):
+                raise snapshot.corrupt()
+            return request_id, None
         if tid is None:
             # Queued/discarded inputs never acquire a main conversation merely
             # because the fixed path contains another input's main carrier.

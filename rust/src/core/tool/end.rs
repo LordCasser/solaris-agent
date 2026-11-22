@@ -1,8 +1,8 @@
-//! 系统 end 工具:工具循环的显式完成信号。
+//! 系统 end 工具:调查与带 schema 的委派子对话的显式完成信号。
 //!
 //! 完成只能经 `end` 达成:调查的 system 前缀自动声明这条义务,实际工具定义
-//! 提供同一份候选 schema(调查用其声明 schema,interactive turn 用系统默认)。
-//! 遗漏 end 的普通文本不算完成,由调查循环回注运行时反馈继续原调查。
+//! 提供同一份候选 schema。interactive 主轮不启用 `end`。遗漏 end 的普通文本
+//! 不算调查完成,由调查循环回注运行时反馈继续原调查。
 
 use serde_json::{Value, json};
 
@@ -20,14 +20,8 @@ pub(crate) const OBLIGATION: &str = "You must call end to complete this investig
 /// 遗漏 end 的运行时完成协议反馈:不是新的用户输入,不构成回执。
 pub(crate) const FEEDBACK: &str = "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish.";
 
-/// 系统 end 的参数 schema:接受任意对象。
-pub(crate) fn default_parameters() -> Value {
-    json!({"type": "object"})
-}
-
-/// 在给定候选 schema 上构造 end 工具 schema;缺省用系统默认 schema。
-pub(crate) fn spec_for(parameters: Option<&Value>) -> Value {
-    let parameters = parameters.cloned().unwrap_or_else(default_parameters);
+/// 在给定候选 schema 上构造 end 工具 schema。
+pub(crate) fn spec_for(parameters: &Value) -> Value {
     json!({"name": "end", "description": DESCRIPTION, "parameters": parameters})
 }
 

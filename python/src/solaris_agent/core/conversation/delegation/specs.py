@@ -48,7 +48,9 @@ MESSAGE_SPEC = {
                    "properties": {"mode": {"type": "string",
                                            "enum": ["ask", "send"]},
                                   "conversationId": {"type": "string"},
-                                  "content": {"type": "string"}},
+                                  "content": {"type": "string"},
+                                  "artifactRef": {"type": "string", "description":
+                                                "Optional in send mode. One reachable p1. continuation."}},
                    "required": ["mode", "conversationId", "content"]},
 }
 

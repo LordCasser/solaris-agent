@@ -179,9 +179,14 @@ async def cancel(session, turn_id=None, *, scope=None, queue=None,
     second stop path: the decision keeps naming the input it stopped, and
     the queue choice is written into it so recovery reads the same intent.
     """
+    from . import manual
     target_branch = branch_control.capture_cancel_branch(session, branch_id)
     session._check("cancel")
     scope, queue = cancel_choices(session.kind, scope, queue)
+    if turn_id is None and not _main_turn_open(session):
+        operation = manual.open_manual(session)
+        if operation is not None:
+            return await manual.cancel_manual(session, operation, target_branch)
     if turn_id is None:
         branch_control.require_current_branch(session, target_branch)
         record = _cancel_target(session, target_branch)
@@ -239,8 +244,10 @@ async def interrupt_and_send(session, *, request_id, content, turn_id=None,
     """
     # Capture only new requests: an old id takes precedence over invalid
     # new parameters, while cancel authorization still runs on every call.
+    from . import manual
     existing = _lookup_submission(session, request_id)
     if existing is None:
+        manual.require_idle(session)
         # design-f12 D1: the input this entry admits passes the shared
         # submit gate before the interrupt it carries, so a refusal costs
         # no admission and no stop; the cancel/read checks below keep
@@ -287,6 +294,7 @@ async def interrupt_and_send(session, *, request_id, content, turn_id=None,
     interactive.require_queue_capacity(session,
                                        discard_followups=queue == "discard")
     stamp(session, admitted)
+    manual.require_idle(session)
     session._append(batch, point_kind="interactive-turn")
     # 句柄登记必须夹在"落盘"与"镜像"之间:晚于 append 才保住 `Session.submit` 的
     # "被拒写的批次不登记死句柄",早于 `_mirror_stop` 才让"批已落盘、镜像
@@ -299,6 +307,17 @@ async def interrupt_and_send(session, *, request_id, content, turn_id=None,
     _mirror_stop(session, batch, staged)
     await session._settle_stop(record, stopped)
     return submission
+
+
+def _main_turn_open(session) -> bool:
+    """Whether the main conversation still has a turn cancel must address."""
+    if not session.interactive:
+        return session._active is not None
+    for record in session._inputs.values():
+        turn = session._turns.get(record.get("turnId"))
+        if turn is not None and turn["status"] in OPEN_TURNS:
+            return True
+    return False
 
 
 def _has_open_turn(session, record) -> bool:

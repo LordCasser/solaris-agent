@@ -2,14 +2,13 @@
 import type { Provider, ProviderModel } from '../../definitions/provider.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
-import { estimateInputTokens } from '../../llm/protocol.js';
 import type { ModelResult, ProviderProtocol } from '../../llm/types.js';
 import { closedStepEnds } from '../../records/closure.js';
 import { parseAttemptKey, uniqueAttemptForms } from '../../records/attempt.js';
 import type { Change } from '../../storage/journal.js';
 import { isJsonObject } from '../../util/json.js';
 import { expired } from '../../util/time.js';
-import { adopted, checkSummary, checkedCompactions, closedRange, compactionKey, fits, inputBudget, newCompaction, replacementMessages, summaryInput, summaryReferences } from '../context/compaction.js';
+import { NOTE, adopted, checkSummary, checkedCompactions, closedRange, compactionKey, fits, newCompaction, replacementMessages, summaryInput, summaryReferences } from '../context/compaction.js';
 import type { CompactionRecord, Span } from '../context/compaction.js';
 import { buildInteractiveMessages } from '../context/messages.js';
 import type { HistoryMessage } from '../context/messages.js';
@@ -19,6 +18,11 @@ import type { AttemptRecord, PublicDiagnostics } from '../model/attempt.js';
 import { buildRequest } from '../model/request.js';
 import type { ObservationPort } from '../model/observation.js';
 import type { FrozenRequest } from '../model/request.js';
+import { estimateProjectedTokens, requestInputAllowance, setOutboundTokenEstimate } from '../model/skillText.js';
+import { disclosurePrompt } from '../model/skillCatalog.js';
+import { discoveryStatusText } from '../tool/discovery.js';
+import { RECALL_HINT, declaresSystemRecall, recallSchema, withRecallTools } from '../recall/recall.js';
+import { READ_ARTIFACT_TOOL, RECALL_TOOL } from '../tool/registry.js';
 import { cancelledAttempt } from './dispatch.js';
 import type { DispatchResult } from './dispatch.js';
 
@@ -44,7 +48,7 @@ export type CompactionPort = ObservationPort & {
   readonly signal: AbortSignal;
   readonly deadlineAt: string | undefined;
   settled(): boolean;
-  check(): void;
+  check(model: string): void;
   secret(): string;
   recordAttempt(ref: string, attempt: AttemptRecord): boolean;
   /** Copy one summary request for the provider. The frozen record stays unchanged. */
@@ -62,21 +66,37 @@ export type CompactionPort = ObservationPort & {
       module and the owning carrier settles it; only conversations whose own
       rounds spend a channel ceiling pass this. */
   charge?(): void;
+  /** Frozen channel synthesis policy copied onto newly adopted replacement answers. */
+  readonly recallSynthesis?: boolean;
 };
 
-/** Refuse a dispatch that cannot retain the model's reserved output. */
-function budgetFor(model: ProviderModel, request: FrozenRequest): number {
-  if (model.contextTokens <= request.maxOutputTokens) throw new ServiceError('context-budget');
-  return inputBudget(model.contextTokens, request.maxOutputTokens, 0);
-}
-
 /** Preserve stop priority before either authorization or any new commit. */
-function stopped(port: CompactionPort): boolean {
+function stopped(port: Pick<CompactionPort, 'settled' | 'signal'>): boolean {
   return port.settled() || port.signal.aborted;
 }
 
-function checkDeadline(port: CompactionPort): void {
+function checkDeadline(port: Pick<CompactionPort, 'deadlineAt'>): void {
   if (expired(port.deadlineAt)) throw new ServiceError('deadline');
+}
+
+/** Authorize the input only when its budget would change what the caller observes. */
+function authorizeBudgetAction(port: CompactionPort, history: ContextHistory, request: FrozenRequest): boolean {
+  try {
+    port.check(request.model);
+    if (stopped(port)) return false;
+    checkDeadline(port);
+    history.recheck();
+    if (stopped(port)) return false;
+    checkDeadline(port);
+    port.authorizeSources(request);
+  } catch (error) {
+    if (stopped(port)) return false;
+    checkDeadline(port);
+    throw error;
+  }
+  if (stopped(port)) return false;
+  checkDeadline(port);
+  return true;
 }
 
 /** Conversation answers that may spend the one compaction chance, including delegated children. */
@@ -85,7 +105,7 @@ const COMPACT_ORIGINS: ReadonlySet<string> = new Set([
 ]);
 
 /** The two dispatches one summary request may spend, shared by both directions. */
-const SUMMARY_ATTEMPTS = 2;
+export const SUMMARY_ATTEMPTS = 2;
 
 /** The verdicts a resumed opportunity reports to recovery: its block was
     adopted, or it ended without one — a refused candidate, both attempts
@@ -123,10 +143,14 @@ function alreadyOpen(records: ReadonlyMap<string, unknown>, request: FrozenReque
 export function compactBeforeDispatch(port: CompactionPort, history: ContextHistory, frozen: FrozenAnswer, overflow = false): FrozenAnswer | null | Promise<FrozenAnswer | null> {
   if (stopped(port)) return null;
   checkDeadline(port);
-  const budget = budgetFor(port.model, frozen.record);
-  const over = !fits(estimateInputTokens(frozen.record), budget);
-  if (!over && !overflow) return frozen;
   const request = frozen.record;
+  const budget = requestInputAllowance(request, port.model.contextTokens);
+  const over = !fits(estimateProjectedTokens(request, candidate => port.outbound?.(candidate) ?? candidate), budget);
+  if (!over && !overflow) return frozen;
+  // Only a decision changed by the skill projection needs an extra early read.
+  const skillTriggered = over && fits(estimateProjectedTokens(request), budget);
+  if (skillTriggered && !authorizeBudgetAction(port, history, request)) return null;
+  if (budget <= 0) throw new ServiceError('context-budget');
   if (!compressible(request)) {
     if (overflow) return frozen;
     throw new ServiceError('context-budget');
@@ -148,11 +172,13 @@ export function compactBeforeDispatch(port: CompactionPort, history: ContextHist
     ...(previous === null ? {} : { previous }),
   });
   if (span === null) throw new ServiceError('context-budget');
-  const input = summaryInput(history.original, span.historyId, span, previous === null ? undefined : history.messages);
-  const summary = buildRequest({ model: request.model, sampling: { maxOutputTokens: request.maxOutputTokens } }, port.model, input.messages, {
+  const input = summaryInput(history.original, span.historyId, span, previous === null ? undefined : history.messages, history.records);
+  const summary = buildRequest({ model: request.model, sampling: { maxOutputTokens: request.maxOutputTokens } },
+    { provider: port.provider, entry: port.model }, input.messages, {
     origin: request.origin, purpose: 'summary', owner: request.owner,
   });
   summary.record.summaryFor = frozen.requestRef;
+  summary.record.summaryMaterialVersion = 1;
   // The summary serves the same input, so it keeps that input's selected
   // sources; a replacement inherits them from the record it replaces.
   if (request.sources !== undefined && request.sources.length > 0) summary.record.sources = [...request.sources];
@@ -161,7 +187,17 @@ export function compactBeforeDispatch(port: CompactionPort, history: ContextHist
   };
   // All source attributes, including the wire identity and output ceiling, stay frozen.
   summary.record.wireModel = request.wireModel;
-  if (!fits(estimateInputTokens(summary.record), budget)) throw new ServiceError('context-budget');
+  summary.record.maxOutputTokens = request.maxOutputTokens;
+  if (request.modelBindingHash === undefined) delete summary.record.modelBindingHash;
+  else summary.record.modelBindingHash = request.modelBindingHash;
+  summary.record.contextBudget = request.contextBudget === undefined ? undefined : { ...request.contextBudget };
+  const summaryEstimate = estimateProjectedTokens(summary.record, candidate => port.outbound?.(candidate) ?? candidate);
+  setOutboundTokenEstimate(summary.record, summaryEstimate, port.model.contextTokens);
+  const summaryBudget = requestInputAllowance(summary.record, port.model.contextTokens);
+  if (!fits(summaryEstimate, summaryBudget)) {
+    if (!skillTriggered && fits(estimateProjectedTokens(summary.record), summaryBudget) && !authorizeBudgetAction(port, history, summary.record)) return null;
+    throw new ServiceError('context-budget');
+  }
   const fact = newCompaction(frozen.requestRef, summary.ref, span, previous === null ? {} : { previous: previous.source });
   // The summary attempt is this conversation's own model call, so the
   // remaining channel ceiling is checked before the request and its marker are
@@ -172,17 +208,17 @@ export function compactBeforeDispatch(port: CompactionPort, history: ContextHist
     { id: compactionKey(frozen.requestRef), value: fact },
     { id: `request:${summary.ref}`, value: summary.record },
   ])) return null;
-  return summarizeAndAdopt(port, history, frozen, fact, span, summary.ref, summary.record, input.references, budget);
+  return summarizeAndAdopt(port, history, frozen, fact, span, summary.ref, summary.record, input.references);
 }
 
 /** Only the summary path yields; an input that fits keeps the old dispatch timing. */
-async function summarizeAndAdopt(port: CompactionPort, history: ContextHistory, frozen: FrozenAnswer, fact: CompactionRecord, span: Span, ref: string, request: FrozenRequest, references: readonly string[], budget: number): Promise<FrozenAnswer | null> {
+async function summarizeAndAdopt(port: CompactionPort, history: ContextHistory, frozen: FrozenAnswer, fact: CompactionRecord, span: Span, ref: string, request: FrozenRequest, references: readonly string[]): Promise<FrozenAnswer | null> {
   const candidate = await sampleSummary(port, history, ref, request);
   if (stopped(port)) return null;
   checkDeadline(port);
   const verdict = checkSummary(candidate, references);
   if (!verdict.accepted) throw new ServiceError('context-budget');
-  return adoptSummary(port, history, frozen, fact, span, verdict.text, budget);
+  return adoptSummary(port, history, frozen, fact, span, verdict.text);
 }
 
 /** Retry only a failed model dispatch, under the same request and original bounds.
@@ -193,11 +229,11 @@ async function summarizeAndAdopt(port: CompactionPort, history: ContextHistory, 
     send is charged against the conversation's own channel ceiling first, so a
     retry is one more call and never a second charge for the attempts already
     recorded behind it. */
-async function sampleSummary(port: CompactionPort, history: ContextHistory, ref: string, request: FrozenRequest, first = 1): Promise<ModelResult | null> {
+export async function sampleSummary(port: Omit<CompactionPort, 'append'>, history: Pick<ContextHistory, 'recheck'>, ref: string, request: FrozenRequest, first = 1): Promise<ModelResult | null> {
   for (let number = first; number <= SUMMARY_ATTEMPTS; number += 1) {
     if (stopped(port)) return null;
     checkDeadline(port);
-    port.check();
+    port.check(request.model);
     const secret = port.secret();
     if (stopped(port)) return null;
     checkDeadline(port);
@@ -216,6 +252,8 @@ async function sampleSummary(port: CompactionPort, history: ContextHistory, ref:
     port.authorizeSources(request);
     if (stopped(port)) return null;
     checkDeadline(port);
+    const estimate = estimateProjectedTokens(request, candidate => port.outbound?.(candidate) ?? candidate);
+    if (!fits(estimate, requestInputAllowance(request, port.model.contextTokens))) return null;
     const pending = { ...pendingAttempt(), number };
     if (!port.recordAttempt(ref, pending)) return null;
     let result: ModelResult;
@@ -237,28 +275,50 @@ async function sampleSummary(port: CompactionPort, history: ContextHistory, ref:
       if (error instanceof AttemptAborted) throw new ServiceError(error.reason);
       throw error;
     }
-    if (!port.recordAttempt(ref, { ...succeededAttempt(result, pending.startedAt), number })) return null;
+    const attempt = { ...succeededAttempt(result, pending.startedAt), number,
+      ...(request.origin === 'manual-compaction' && result.toolCalls?.length ? { summaryHadToolCalls: true } : {}) };
+    if (!port.recordAttempt(ref, attempt)) return null;
     return result;
   }
   return null;
 }
 
 /** Re-authorize the captured original sources and atomically publish the replacement. */
-function adoptSummary(port: CompactionPort, history: ContextHistory, frozen: FrozenAnswer, fact: CompactionRecord, span: Span, text: string, budget: number): FrozenAnswer | null {
+function adoptSummary(port: CompactionPort, history: ContextHistory, frozen: FrozenAnswer, fact: CompactionRecord, span: Span, text: string): FrozenAnswer | null {
   if (stopped(port)) return null;
   checkDeadline(port);
   const source = frozen.record;
-  const replacement = buildRequest({ model: source.model, sampling: { maxOutputTokens: source.maxOutputTokens } }, port.model,
-    buildInteractiveMessages(replacementMessages(history.original, span, text)),
-    { origin: source.origin, purpose: source.purpose, owner: source.owner }, source.tools);
-  const record: FrozenRequest = { ...source, messages: replacement.record.messages, frozenAt: replacement.record.frozenAt, replaces: frozen.requestRef, compactionAttempted: true };
+  const messages = replacementMessages(history.original, span, text);
+  const block = messages.find(message => message.content.startsWith(NOTE));
+  if (block === undefined) throw new ServiceError('corrupt-session', 503);
+  block.content = `${block.content}\n\n${RECALL_HINT}`;
+  const tools = withRecallTools(source.tools, recallSchema(RECALL_TOOL), recallSchema(READ_ARTIFACT_TOOL));
+  const projected = buildInteractiveMessages(messages);
+  const status = discoveryStatusText(source.messages);
+  const replacement = buildRequest({ model: source.model, sampling: { maxOutputTokens: source.maxOutputTokens } },
+    { provider: port.provider, entry: port.model }, status === undefined ? projected : [...projected, { role: 'system', content: status }],
+    { origin: source.origin, purpose: source.purpose, owner: source.owner }, tools);
+  const record: FrozenRequest = {
+    ...source, messages: replacement.record.messages, tools: replacement.record.tools, frozenAt: replacement.record.frozenAt,
+    replaces: frozen.requestRef, compactionAttempted: true,
+    ...(port.recallSynthesis === true && declaresSystemRecall(replacement.record.tools, recallSchema(RECALL_TOOL)) ? { recallSynthesis: true } : {}),
+  };
+  // The freed window does not reopen a large catalog as a full listing.
+  // The replacement keeps the source answer's mode, metadata and loadable ids.
+  if (source.skillDisclosure !== undefined) {
+    record.messages = [...record.messages, { role: 'system', content: disclosurePrompt(source.skillDisclosure) }];
+    record.skillDisclosure = source.skillDisclosure;
+  }
   if (source.historySource !== undefined) record.historySource = structuredClone(source.historySource);
   // The replacement changes input only: retain the source's original W/O/H,
   // while estimating its actual new messages and original frozen tool schemas.
-  if (source.contextBudget !== undefined) record.contextBudget = {
-    ...source.contextBudget, estimatedInputTokens: estimateInputTokens(record),
-  };
-  if (!fits(estimateInputTokens(record), budget)) throw new ServiceError('context-budget');
+  const estimate = estimateProjectedTokens(record, candidate => port.outbound?.(candidate) ?? candidate);
+  setOutboundTokenEstimate(record, estimate, port.model.contextTokens);
+  const budget = requestInputAllowance(record, port.model.contextTokens);
+  if (!fits(estimate, budget)) {
+    if (fits(estimateProjectedTokens(record), budget) && !authorizeBudgetAction(port, history, record)) return null;
+    throw new ServiceError('context-budget');
+  }
   if (stopped(port)) return null;
   checkDeadline(port);
   // Freeze and measure before the final read/execute callbacks. Both callbacks
@@ -267,7 +327,7 @@ function adoptSummary(port: CompactionPort, history: ContextHistory, frozen: Fro
   if (stopped(port)) return null;
   checkDeadline(port);
   try {
-    port.check();
+    port.check(source.model);
   } catch (error) {
     if (stopped(port)) return null;
     checkDeadline(port);
@@ -368,15 +428,19 @@ export function adoptedContinuations(records: ReadonlyMap<string, unknown>, requ
   return found;
 }
 
-/** Whether a later answer request for the same input replaced the source.
+/** Whether a later answer, committed assistant message, or recall request already consumed `source`.
 
-    Journal records keep first-insertion order, which is commit order, so the
-    source is current exactly while no answer request of that input follows it. */
+    Journal records keep first-insertion order, which is commit order, so an
+    adopted replacement stays open only until its response commits a message,
+    starts a recall synthesis, or is followed by another answer of that input. */
 function superseded(records: ReadonlyMap<string, unknown>, source: string, requestId: string): boolean {
   let seen = false;
   for (const [key, value] of records) {
     if (key === `request:${source}`) seen = true;
+    else if (seen && key.startsWith('interrupt:') && isJsonObject(value) && value.requestRef === source) return true;
     else if (seen && key.startsWith('request:') && ownedAnswer(value, requestId)) return true;
+    else if (seen && key.startsWith('message:') && isJsonObject(value) && value.role === 'assistant' && value.responseRef === source) return true;
+    else if (seen && key.startsWith('request:') && isJsonObject(value) && value.purpose === 'recall' && isJsonObject(value.recallFor) && value.recallFor.answerRef === source) return true;
   }
   return false;
 }
@@ -408,13 +472,22 @@ function attemptForms(records: ReadonlyMap<string, unknown>, requestRef: string)
 export function savedCandidate(records: ReadonlyMap<string, unknown>, summaryRef: string): ModelResult | null {
   const succeeded = attemptForms(records, summaryRef).filter(form => form.value.status === 'succeeded').at(-1);
   if (succeeded !== undefined) {
-    const candidate = candidateOf(succeeded.value.text, succeeded.value.stop);
+    // A custom protocol can report tool calls even on a plain stop. Recovery
+    // must reject that saved summary exactly as the live validator would.
+    const candidate = candidateOf(succeeded.value.text, succeeded.value.summaryHadToolCalls === true ? 'tools' : succeeded.value.stop);
     if (candidate === null) throw new ServiceError('corrupt-session', 503);
     return candidate;
   }
   const stored: unknown = records.get(`request:${summaryRef}`);
   const result = isJsonObject(stored) ? stored.result : undefined;
   return isJsonObject(result) ? candidateOf(result.text, result.stop) : null;
+}
+
+/** Whether recovery has to sample this summary before it can judge a candidate. */
+export function willResendSummary(records: ReadonlyMap<string, unknown>, summaryRef: string): boolean {
+  if (savedCandidate(records, summaryRef) !== null) return false;
+  const latest = attemptForms(records, summaryRef).at(-1);
+  return (latest?.number ?? 0) < SUMMARY_ATTEMPTS;
 }
 
 /** One replayed candidate body as a result the check can judge. */
@@ -446,10 +519,10 @@ export type ContinuationState = {
 
 /** Read what one frozen replacement's committed attempts already fixed.
 
-    A result that declared tool calls is not reconstructed here: its arguments
-    may exist only in the process that was lost, so that send is repeated at the
-    next ordinal. */
-export function continuationState(records: ReadonlyMap<string, unknown>, requestRef: string): ContinuationState {
+    Interactive callers can restore the ordered candidates saved with a result.
+    Older results and other carriers retain their existing continuation rules. */
+export function continuationState(records: ReadonlyMap<string, unknown>, requestRef: string,
+  restoreCandidates?: (attempt: Record<string, unknown>) => DispatchResult['toolCalls']): ContinuationState {
   const latest = attemptForms(records, requestRef).at(-1);
   const number = (latest?.number ?? 0) + 1;
   if (latest === undefined) return { saved: null, abandoned: null, cause: null, number };
@@ -469,44 +542,25 @@ export function continuationState(records: ReadonlyMap<string, unknown>, request
     return { saved: null, abandoned: null, cause, number };
   }
   if (status === 'succeeded') {
-    return { saved: plainAnswer(latest.value, requestRef), abandoned: null, cause: null, number };
+    return { saved: savedAnswer(latest.value, requestRef, restoreCandidates), abandoned: null, cause: null, number };
   }
   return { saved: null, abandoned: null, cause: null, number };
 }
 
-/** One succeeded attempt as the plain answer it committed, or null.
-
-    Only a complete plain stop is an answer the conversation can take again: a
-    result with tool calls, a truncated body or no copied blocks is resent. */
-function plainAnswer(attempt: Record<string, unknown>, requestRef: string): DispatchResult | null {
+/** Replay the saved result through its original decision path; older carriers restore plain stops. */
+function savedAnswer(attempt: Record<string, unknown>, requestRef: string,
+  restoreCandidates?: (attempt: Record<string, unknown>) => DispatchResult['toolCalls']): DispatchResult | null {
   const blocks = attempt.blocks;
-  if (attempt.stop !== 'stop' || typeof attempt.text !== 'string' || !Array.isArray(blocks)) return null;
+  if (typeof attempt.text !== 'string' || !Array.isArray(blocks)) return null;
+  const candidates = restoreCandidates?.(attempt);
+  const stop = attempt.stop;
+  if (stop !== 'stop' && !(restoreCandidates !== undefined && stop === 'length') && !(stop === 'tools' && candidates !== undefined)) return null;
   return {
-    text: attempt.text, stop: 'stop',
+    text: attempt.text, stop,
+    ...(candidates === undefined ? {} : { toolCalls: candidates }),
     blocks: structuredClone(blocks as NonNullable<DispatchResult['blocks']>),
     responseRef: requestRef,
   };
-}
-
-/** The model one frozen request was sampled with, as its own record carries it.
-
-    Recovery adopts under the binding that produced the request: its window and
-    output reservation are the request's own frozen facts, not whatever the
-    reopened deployment now declares. */
-export function frozenModel(source: FrozenRequest): ProviderModel {
-  const limits = frozenLimits(source);
-  return {
-    id: source.model,
-    ...(typeof source.wireModel === 'string' ? { wireModelId: source.wireModel } : {}),
-    contextTokens: limits.contextTokens, maxOutputTokens: limits.reservedOutputTokens,
-  };
-}
-
-/** The source request's own input budget, frozen with that request. */
-function frozenBudget(source: FrozenRequest): number {
-  const window = frozenLimits(source).contextTokens;
-  if (window <= source.maxOutputTokens) throw new ServiceError('corrupt-session', 503);
-  return inputBudget(window, source.maxOutputTokens, 0);
 }
 
 /** The private window and output reservation one frozen request carries. */
@@ -544,7 +598,7 @@ export async function resumeCompaction(port: CompactionPort, history: ContextHis
   let candidate = options.saved;
   if (candidate === null) {
     if (options.number > SUMMARY_ATTEMPTS) return SUMMARY_BUDGET;
-    port.check();
+    port.check(position.summaryRequest.model);
     candidate = await sampleSummary(port, history, position.summary, position.summaryRequest, options.number);
     // A stop, close or abort ends the resume without a verdict: the caller's
     // own settlement keeps the facts already committed.
@@ -552,13 +606,13 @@ export async function resumeCompaction(port: CompactionPort, history: ContextHis
   }
   const verdict = checkSummary(candidate, references);
   if (!verdict.accepted) return SUMMARY_BUDGET;
-  port.check();
+  port.check(position.sourceRequest.model);
   if (stopped(port)) return null;
   checkDeadline(port);
   history.recheck();
   try {
     const replacement = adoptSummary(port, history, { requestRef: position.source, record: position.sourceRequest },
-      position.span, position.span, verdict.text, frozenBudget(position.sourceRequest));
+      position.span, position.span, verdict.text);
     return replacement === null || replacement.requestRef === position.source ? SUMMARY_BUDGET : SUMMARY_ADOPTED;
   } catch (error) {
     // A replacement that still does not fit is this opportunity's own budget

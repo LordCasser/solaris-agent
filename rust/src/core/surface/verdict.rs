@@ -100,11 +100,14 @@ fn own_answer(
     if frozen["purpose"]
         .as_str()
         .is_some_and(|purpose| purpose != "answer")
+        || frozen["origin"] == "manual-compaction"
     {
         return Ok(false);
     }
     let owner = request::resolved(records, frozen)?;
-    Ok(owner.submission == request_id && owner.turn == turn && owner.conversation == conversation)
+    Ok(owner.submission == Some(request_id)
+        && owner.turn == turn
+        && owner.conversation == conversation)
 }
 
 #[cfg(test)]
@@ -250,7 +253,7 @@ mod tests {
     #[test]
     fn another_owners_round_never_answers_for_this_input() {
         let mut roles = Vec::new();
-        for (purpose, expected) in [("summary", None), ("ask", None)] {
+        for (purpose, expected) in [("summary", None), ("ask", None), ("recall", None)] {
             let mut frozen = answer().1;
             frozen["purpose"] = json!(purpose);
             roles.push((purpose, frozen, expected));

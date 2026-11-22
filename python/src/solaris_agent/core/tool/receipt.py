@@ -14,7 +14,7 @@ from ...errors import ServiceError
 from ...records import checkpoint
 from ...util.json_copy import clone
 from ..conversation import append_messages, closed_turn
-from . import evidence
+from . import discovery, evidence, skill_tools
 
 # 序列化后不超过 64KB 的参数原样入记录;超过则引用化,超大批次前拒绝派发。
 ARGUMENTS_INLINE_LIMIT = 64 * 1024
@@ -394,6 +394,73 @@ def _closure_batch(carrier, turn_id, request_id, code, updates) -> list:
     return batch
 
 
+def _directory_close(carrier, existing, code):
+    """A saved directory receipt completed by crash recovery, or None.
+
+    Only an already dispatched system search, closed because the process
+    died, uses the evidence it had already written. Stop, cancellation and
+    the input's own deadline keep their original close and do not promote
+    that evidence into a successful search. The pairing does not search
+    again and does not invent a candidate commit.
+    """
+    if code != "result-unknown" or not isinstance(existing, dict):
+        return None
+    if existing.get("dispatchStarted") is False:
+        return None
+    records = getattr(getattr(carrier, "_journal", None), "records", None)
+    if not isinstance(records, dict):
+        return None
+    if not discovery.turn_declares_system_search(
+            records, existing.get("turnId"), existing.get("requestId")):
+        return None
+    return discovery.saved_directory_receipt(existing)
+
+
+def _skill_close(carrier, existing, code):
+    """A saved skill receipt completed by crash recovery, or None.
+
+    Only an already dispatched system search or load, closed because the
+    process died, pairs the receipt evidence it had already committed:
+    search writes back its delivered hits, load only ``{id, body}``. Stop,
+    cancellation and the input's own deadline keep their original close and
+    do not promote that evidence into a success. The pairing does not search
+    or load again, does not read the snapshot or the deployment directory,
+    and never borrows another call's hit. The identity is the frozen
+    ``skillDisclosure`` plus the exact schema, so a historical business tool
+    of the same name stays ordinary.
+    """
+    if code != "result-unknown" or not isinstance(existing, dict):
+        return None
+    if existing.get("dispatchStarted") is False:
+        return None
+    records = getattr(getattr(carrier, "_journal", None), "records", None)
+    if not isinstance(records, dict):
+        return None
+    if not skill_tools.turn_declares_system_skill(
+            records, existing.get("turnId"), existing.get("requestId"),
+            existing.get("name")):
+        return None
+    return skill_tools.saved_skill_receipt(existing)
+
+
+def _closed_call(carrier, call, existing, turn_id, request_id, code):
+    """The terminal record and receipt for one still-open call."""
+    if existing is None:
+        value = rejected(call, {"turnId": turn_id, "requestId": request_id},
+                         code, evidence.artifacts_dir(carrier))
+        return value, error_text(code), True
+    if existing.get("status") != "running":
+        return None
+    saved = _directory_close(carrier, existing, code)
+    if saved is None:
+        saved = _skill_close(carrier, existing, code)
+    if saved is not None:
+        return saved["record"], saved["content"], False
+    status = ("not-executed" if existing.get("dispatchStarted") is False
+              else "failed")
+    return {**existing, "status": status, "error": failure(code)}, error_text(code), True
+
+
 def _pending_closure(carrier, call, turn_id, request_id, code, updates):
     """One closure shaped as `stage_open_closures` would see it after the write."""
     ref = call["callRef"]
@@ -402,17 +469,12 @@ def _pending_closure(carrier, call, turn_id, request_id, code, updates):
     existing = updates.get(ref)
     if existing is None:
         existing = carrier._calls.get(ref)
-    if existing is None:
-        value = rejected(call, {"turnId": turn_id, "requestId": request_id},
-                         code, evidence.artifacts_dir(carrier))
-    elif existing.get("status") == "running":
-        status = ("not-executed" if existing.get("dispatchStarted") is False
-                  else "failed")
-        value = {**existing, "status": status, "error": failure(code)}
-    else:
+    closed = _closed_call(carrier, call, existing, turn_id, request_id, code)
+    if closed is None:
         return None
+    value, content, is_error = closed
     return ({"id": "call:" + ref, "value": value},
-            tool_value(turn_id, call, error_text(code), True))
+            tool_value(turn_id, call, content, is_error))
 
 
 def open_running(carrier, call, record, prepared=None, *, sources=None) -> None:
@@ -513,13 +575,18 @@ def commit_dispatch_group(carrier, record, ready) -> bool:
     """
     directory = evidence.artifacts_dir(carrier)
     batch = []
-    for call, _definition, prepared in ready:
+    for item in ready:
+        if len(item) == 4:
+            call, _definition, prepared, sources = item
+        else:
+            call, _definition, prepared = item
+            sources = _definition.sources
         existing = carrier._calls[call["callRef"]]
         if existing["status"] != "running":
             return False
         value = {**existing,
                  "prepared": reference_prepared(prepared, directory),
-                 "sources": list(_definition.sources),
+                 "sources": list(sources),
                  "dispatchStarted": True}
         batch.append({"id": "call:" + call["callRef"], "value": value})
     if batch:
@@ -589,17 +656,12 @@ def _closure_change(carrier, call, turn_id, request_id, code):
     if _receipted(carrier, ref):
         return None
     existing = carrier._calls.get(ref)
-    if existing is None:
-        value = rejected(call, {"turnId": turn_id, "requestId": request_id},
-                         code, evidence.artifacts_dir(carrier))
-    elif existing.get("status") == "running":
-        status = ("not-executed" if existing.get("dispatchStarted") is False
-                  else "failed")
-        value = {**existing, "status": status, "error": failure(code)}
-    else:
+    closed = _closed_call(carrier, call, existing, turn_id, request_id, code)
+    if closed is None:
         return None
+    value, content, is_error = closed
     return ({"id": "call:" + ref, "value": value},
-            tool_value(turn_id, call, error_text(code), True))
+            tool_value(turn_id, call, content, is_error))
 
 
 def close_recovered_tail(carrier, turn_id, request_id, after_ref) -> None:

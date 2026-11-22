@@ -45,7 +45,6 @@ class Investigation:
         self.conversation = conversation
         self._messages = messages
         self.end_parameters = configuration.end or tool_end.SPEC["parameters"]
-        self._end_validate = None
         self._journal = session._journal
         self.protocol = session.protocol
         self.channel = session.channel
@@ -298,7 +297,7 @@ async def drive(session, submission, record, carrier, revoke, *,
         outcome["candidate"] = output
         return False
 
-    async def handle(result):
+    async def handle(result, *, request=None):
         if session._input_settled(record["requestId"]) \
                 or _own_close_code(session, carrier) is not None:
             return discard_late()
@@ -307,7 +306,7 @@ async def drive(session, submission, record, carrier, revoke, *,
             return True
         return await tool_batch.run_batch(carrier, owner,
                                           tool_batch.adopted_calls(result), complete,
-                                          response=result)
+                                          response=result, answer=request)
 
     def fail(code, details=None):
         revoke()
@@ -316,8 +315,11 @@ async def drive(session, submission, record, carrier, revoke, *,
     frozen = resume
     while not session._input_settled(record["requestId"]):
         carrier.qualify()
-        await delegation.observe.before_round(session, carrier, carrier.turn_id,
-                                              record)
+        try:
+            await delegation.observe.before_round(session, carrier, carrier.turn_id, record)
+        except ServiceError as error:
+            fail(error.code, error.details)
+            break
         take_model_call(carrier, record)
         if frozen is not None:
             request_ref, request = frozen

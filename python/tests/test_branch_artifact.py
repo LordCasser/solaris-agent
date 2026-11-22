@@ -8,8 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from solaris_agent import (create_agent_server, define_interactive_channel,
-                           define_tool, define_workflow_channel)
+from solaris_agent import (ServiceError, create_agent_server,
+                           define_interactive_channel, define_tool,
+                           define_workflow_channel)
 from solaris_agent.core.tool import evidence
 
 from .fakes import PRINCIPAL, PROVIDER
@@ -400,3 +401,231 @@ class BranchArtifactTests(unittest.IsolatedAsyncioTestCase):
                           for access in child_reads if access["action"] == "read"
                           and access.get("tool", {}).get("name") == "read_artifact"],
                          [("read_artifact", ["child-source"])])
+
+    async def test_same_bytes_on_sibling_branches_keep_distinct_readable_locators(self):
+        shared = "SHARED_" + "z" * 9000
+        protocol = _QueuedProtocol()
+        accesses = []
+        file_reads = []
+        holder = []
+
+        def authorize(access):
+            session = holder[0] if holder else None
+            running = session is not None and any(
+                call["name"] == "read_artifact" and call["status"] == "running"
+                for call in session._calls.values())
+            if running and access["action"] == "read" and "tool" in access:
+                accesses.append(access)
+            return True
+
+        real_read = evidence.read
+
+        def watch_read(directory, artifact_ref):
+            session = holder[0]
+            if any(call["name"] == "read_artifact" and call["status"] == "running"
+                   for call in session._calls.values()):
+                file_reads.append(artifact_ref)
+            return real_read(directory, artifact_ref)
+
+        def produce(_context):
+            return {"n": 1}
+
+        tool = define_tool(
+            name="produce", description="Report.",
+            parameters={"type": "object",
+                        "properties": {"tag": {"type": "string"}},
+                        "required": ["tag"]},
+            sources=["vault"], execute=produce, to_model=lambda _copy: shared)
+        for name, output in (("A1", "a1"), ("A2", "a2"), ("A3", "a3")):
+            protocol.queues[name] = [text_result(output)]
+        protocol.queues["A4"] = [
+            tool_result(("produce", '{"tag":"A4"}')), text_result("a4")]
+        session = self.create(protocol, self.channel(("produce",)), [tool],
+                              authorize)
+        holder.append(session)
+        for name in ("A1", "A2", "A3"):
+            self.assertEqual((await self.submit(session, name))["status"],
+                             "completed")
+            point = session.safe_points()["items"][-1]
+        self.assertEqual(await self.submit(session, "A4"),
+                         {"status": "completed", "output": "a4"})
+        branch_a = session.messages()["branchId"]
+        a4 = next(call for call in session._calls.values()
+                  if call["name"] == "produce" and call["requestId"] == "A4")
+        a_p1 = a4["continuation"]["p1"]
+        digest = a4["continuation"]["digest"]
+        frozen = session.messages()
+        session.rewind(operation_id="fork-b", point_id=point["pointId"],
+                       expected_head={"branchId": frozen["branchId"],
+                                      "head": frozen["head"]})
+        protocol.queues["B4"] = [
+            tool_result(("produce", '{"tag":"B4"}')), text_result("b4")]
+        self.assertEqual(await self.submit(session, "B4"),
+                         {"status": "completed", "output": "b4"})
+        b4 = next(call for call in session._calls.values()
+                  if call["name"] == "produce" and call["requestId"] == "B4")
+        b_p1 = b4["continuation"]["p1"]
+        self.assertNotEqual(a4["callRef"], b4["callRef"])
+        self.assertNotEqual(a_p1, b_p1)
+        self.assertEqual(digest, b4["continuation"]["digest"])
+
+        def read_own(reference):
+            return [tool_result(("read_artifact", json.dumps(
+                {"artifactRef": reference, "offset": 0, "limit": 64}))),
+                    text_result("own")]
+
+        protocol.queues["B-own"] = read_own(b_p1)
+        accesses.clear()
+        file_reads.clear()
+        with patch.object(evidence, "read", watch_read):
+            self.assertEqual(await self.submit(session, "B-own"),
+                             {"status": "completed", "output": "own"})
+        own = self.read_record(session)
+        self.assertEqual(own["status"], "succeeded")
+        self.assertEqual(own["producerCallRef"], b4["callRef"])
+        self.assertEqual(own["evidence"]["value"]["artifactRef"], b_p1)
+        self.assertIn("SHARED_", own["evidence"]["value"]["text"])
+        self.assertEqual([access["tool"]["name"] for access in accesses],
+                         ["read_artifact", "produce"])
+        self.assertEqual(accesses[1]["tool"]["arguments"], {"tag": "B4"})
+        self.assertEqual(accesses[0]["sources"], ["vault"])
+        self.assertEqual(file_reads, [digest])
+
+        protocol.queues["B-other"] = read_own(a_p1)
+        accesses.clear()
+        file_reads.clear()
+        with patch.object(evidence, "read", watch_read):
+            self.assertEqual(await self.submit(session, "B-other"),
+                             {"status": "completed", "output": "own"})
+        other = self.read_record(session)
+        self.assertEqual((other["status"], other["error"]["code"]),
+                         ("failed", "artifact-not-found"))
+        self.assertNotIn("producerCallRef", other)
+        self.assertEqual(accesses, [])
+        self.assertEqual(file_reads, [])
+        self.assertEqual(self.receipt(session, other)["content"],
+                         "Tool error: artifact-not-found.")
+
+        current = session.messages()
+        back = session.safe_points(branch=branch_a)["items"][-1]
+        session.rewind(operation_id="fork-a", point_id=back["pointId"],
+                       expected_head={"branchId": current["branchId"],
+                                      "head": current["head"]})
+        protocol.queues["A-own"] = read_own(a_p1)
+        self.assertEqual(await self.submit(session, "A-own"),
+                         {"status": "completed", "output": "own"})
+        again = self.read_record(session)
+        self.assertEqual(again["status"], "succeeded")
+        self.assertEqual(again["producerCallRef"], a4["callRef"])
+        protocol.queues["A-other"] = read_own(b_p1)
+        accesses.clear()
+        file_reads.clear()
+        with patch.object(evidence, "read", watch_read):
+            self.assertEqual(await self.submit(session, "A-other"),
+                             {"status": "completed", "output": "own"})
+        foreign = self.read_record(session)
+        self.assertEqual((foreign["status"], foreign["error"]["code"]),
+                         ("failed", "artifact-not-found"))
+        self.assertEqual(accesses, [])
+        self.assertEqual(file_reads, [])
+
+    async def test_history_rejects_a_page_whose_producer_exists_only_on_the_sibling(self):
+        report = "S" * 12_000
+        protocol = _QueuedProtocol()
+
+        def produce(_context):
+            return report
+
+        tool = define_tool(
+            name="produce", description="Report.", parameters={"type": "object"},
+            sources=["vault"], execute=produce, to_model=lambda _copy: report)
+        for name, output in (("A1", "a1"), ("A2", "a2"), ("A3", "a3")):
+            protocol.queues[name] = [text_result(output)]
+        protocol.queues["A4"] = [
+            tool_result(("produce", "{}")),
+            None,
+            text_result("a4")]
+        session = self.create(protocol, self.channel(("produce",)), [tool],
+                              lambda _access: True)
+        for name in ("A1", "A2", "A3"):
+            self.assertEqual((await self.submit(session, name))["status"],
+                             "completed")
+            point = session.safe_points()["items"][-1]
+
+        def page_a():
+            receipt = next(message["content"] for message in reversed(
+                protocol.requests[-1]["payload"]["messages"])
+                if message["role"] == "tool")
+            reference = receipt.split('"artifactRef":"', 1)[1].split('"', 1)[0]
+            return tool_result(read_call(reference, offset=0, limit=32))
+
+        protocol.queues["A4"][1] = page_a
+        self.assertEqual(await self.submit(session, "A4"),
+                         {"status": "completed", "output": "a4"})
+        a_producer = next(call for call in session._calls.values()
+                          if call["name"] == "produce" and call["requestId"] == "A4")
+        a_page = next(call for call in session._calls.values()
+                      if call["name"] == "read_artifact" and call["requestId"] == "A4")
+        self.assertEqual(a_page["producerCallRef"], a_producer["callRef"])
+        branch_a = session.messages()
+        session.rewind(operation_id="fork-b", point_id=point["pointId"],
+                       expected_head={"branchId": branch_a["branchId"],
+                                      "head": branch_a["head"]})
+        protocol.queues["B4"] = [
+            tool_result(("produce", "{}")),
+            None,
+            text_result("b4")]
+
+        def page_b():
+            receipt = next(message["content"] for message in reversed(
+                protocol.requests[-1]["payload"]["messages"])
+                if message["role"] == "tool")
+            reference = receipt.split('"artifactRef":"', 1)[1].split('"', 1)[0]
+            return tool_result(read_call(reference, offset=0, limit=32))
+
+        protocol.queues["B4"][1] = page_b
+        self.assertEqual(await self.submit(session, "B4"),
+                         {"status": "completed", "output": "b4"})
+        b_producer = next(call for call in session._calls.values()
+                          if call["name"] == "produce" and call["requestId"] == "B4")
+        b_page = next(call for call in session._calls.values()
+                      if call["name"] == "read_artifact" and call["requestId"] == "B4")
+        self.assertEqual(b_page["producerCallRef"], b_producer["callRef"])
+        self.assertNotEqual(b_producer["callRef"], a_producer["callRef"])
+        session._append([{
+            "id": "call:" + b_page["callRef"],
+            "value": {**b_page, "producerCallRef": a_producer["callRef"]}}])
+        conversation_id = session.conversation["conversationId"]
+        for read in (
+                lambda: session.messages(limit=200),
+                lambda: session.tool_facts(request_id="B4",
+                                           conversation_id=conversation_id)):
+            with self.assertRaises(ServiceError) as raised:
+                read()
+            self.assertEqual((raised.exception.code, raised.exception.status),
+                             ("corrupt-session", 503))
+        self.assertEqual(session.messages(branch_id=branch_a["branchId"],
+                                          limit=200)["messages"],
+                         branch_a["messages"])
+
+
+class _QueuedProtocol:
+    """Scripted results keyed by the latest user message, one queue each."""
+
+    def __init__(self):
+        self.calls = 0
+        self.requests = []
+        self.queues = {}
+
+    def stream(self, request):
+        self.calls += 1
+        self.requests.append(request)
+        users = [message["content"] for message in request["payload"]["messages"]
+                 if message.get("role") == "user"]
+        queued = self.queues[users[-1]].pop(0)
+        if callable(queued):
+            queued = queued()
+        return self._one(queued)
+
+    async def _one(self, result):
+        yield result

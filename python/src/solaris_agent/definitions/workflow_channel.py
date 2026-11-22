@@ -5,8 +5,10 @@ import copy
 from ..errors import ServiceError
 from .configuration import (WorkflowConfiguration, capture_declaration,
                             capture_instruction_presets, capture_knowledge,
-                            freeze_configuration, freeze_surface)
+                            freeze_configuration, freeze_surface,
+                            keep_discoverable)
 from .delegation import parse_delegation
+from .tool import read_recall
 from .generation_channel import _NAME, _positive
 
 __all__ = ["WorkflowChannel", "WorkflowConfiguration", "define_workflow_channel"]
@@ -81,7 +83,8 @@ def _execute(execute) -> dict:
 def define_workflow_channel(*, name, version, execute, initial, advance,
                             read_output=None, delegation=None,
                             limits=None, progress=None,
-                            configuration=None) -> WorkflowChannel:
+                            configuration=None,
+                            recall=None) -> WorkflowChannel:
     """Validate and freeze one workflow channel declaration.
 
     `initial` parses the admitted input into the workflow state, `advance`
@@ -109,12 +112,16 @@ def define_workflow_channel(*, name, version, execute, initial, advance,
     if progress is not None and not callable(progress):
         raise ServiceError("invalid-progress")
     frozen = None if delegation is None else parse_delegation(delegation)
+    frozen_recall = read_recall(recall)
     channel = WorkflowChannel(name, version, _execute(execute), initial, advance,
                               read_output, frozen, _limits(limits),
                               progress=progress)
+    if frozen_recall is not None:
+        channel.recall = frozen_recall
     channel.instruction_presets = capture_instruction_presets(configuration)
     channel.configuration_declaration = capture_declaration(configuration)
     channel.configuration = freeze_surface(channel, configuration)
     channel.knowledge_directory, channel.knowledge_ids = capture_knowledge(
         configuration)
+    keep_discoverable(channel, configuration)
     return channel

@@ -108,32 +108,28 @@ test('held plain candidate claims steer into the original turn and both handles 
   assert.equal(claim.changes.some(change => change.id.startsWith('message:') && change.value.requestId === 'steer' && change.value.turnId === included.turnId), true);
 });
 
-test('standalone end pairs its original assistant and receipt before claiming steer and completing on the next end', async t => {
+test('a parked plain reply claims steer before completing on the next reply', async t => {
   const gate = Promise.withResolvers<void>();
   const started = Promise.withResolvers<void>();
   t.after(() => gate.resolve());
-  const script = new ScriptedProtocol([
-    { toolCalls: [call('end', 0, { answer: 'old' })] },
-    { toolCalls: [call('end', 1, { answer: 'new' })] },
-  ]);
+  const script = new ScriptedProtocol([{ text: 'old' }, { text: 'new' }]);
   const protocol: ProviderProtocol = {
     async *stream(request) {
       if (script.calls === 0) { started.resolve(); await gate.promise; }
       yield* script.stream(request);
     },
   };
-  const echo = defineTool({ name: 'work', description: 'Work.', parameters, execute: value => value });
-  const { session } = workspace(t, protocol, defineInteractiveChannel({ ...declaration, tools: ['work'] }), [echo]);
+  const { session } = workspace(t, protocol, defineInteractiveChannel(declaration), []);
   const original = await session.submit('original', 'question');
   await bounded(started.promise);
   const steer = await session.submit('steer', 'direction', { mode: 'steer' });
   gate.resolve();
-  for (const submission of [original, steer]) assert.deepEqual(await bounded(submission.wait()), { status: 'completed', output: { answer: 'new' } });
+  for (const submission of [original, steer]) assert.deepEqual(await bounded(submission.wait()), { status: 'completed', output: 'new' });
   await bounded(session.whenIdle());
   const messages = session.messages().messages;
-  assert.deepEqual(messages.map(message => message.role), ['user', 'assistant', 'tool', 'user', 'assistant', 'tool']);
-  assert.deepEqual(messages.map(message => message.index), [1, 2, 3, 4, 5, 6]);
-  assert.deepEqual(script.requests[1].payload.messages.map(message => message.role).slice(1), ['user', 'assistant', 'tool', 'user']);
+  assert.deepEqual(messages.map(message => message.role), ['user', 'user', 'assistant']);
+  assert.deepEqual(messages.map(message => message.content), ['question', 'direction', 'new']);
+  assert.equal(script.requests[1].payload.messages.map(message => message.content).includes('old'), false);
   assert.equal(input(session, 'steer').turnId, input(session, 'original').turnId);
   assert.equal([...session.journal.records.keys()].filter(id => id.startsWith('turn:')).length, 1);
 });
@@ -190,19 +186,16 @@ test('held S6 batch pairs every receipt before two FIFO steers join the original
 });
 
 test('completion catches steer admitted after its async gate and by the final timestamp callback', async t => {
-  for (const entry of ['plain', 'end'] as const) for (const timing of ['after-gate', 'final-clock', 'final-recheck'] as const) {
-    const work = defineTool({ name: 'work', description: 'Work.', parameters, execute: value => value });
-    const script = new ScriptedProtocol(entry === 'plain' ? [{ text: 'old' }, { text: 'new' }] : [
-      { toolCalls: [call('end', 0, { answer: 'old' })] }, { toolCalls: [call('end', 1, { answer: 'new' })] },
-    ]);
-    const { session } = workspace(t, script, defineInteractiveChannel({ ...declaration, ...(entry === 'end' ? { tools: ['work'] } : {}) }), entry === 'end' ? [work] : []);
+  for (const timing of ['after-gate', 'final-clock', 'final-recheck'] as const) {
+    const script = new ScriptedProtocol([{ text: 'old' }, { text: 'new' }]);
+    const { session } = workspace(t, script, defineInteractiveChannel(declaration), []);
     const previous = clock();
     let boundaryClocks = 0;
     let nested: ReturnType<Session['submit']> | undefined;
     let armed = true;
     useClock({
       now: () => {
-        const succeeded = [...session.journal.records].some(([id, value]) => id.startsWith(entry === 'end' ? 'call:' : 'attempt:') && (value as { status?: string }).status === 'succeeded');
+        const succeeded = [...session.journal.records].some(([id, value]) => id.startsWith('attempt:') && (value as { status?: string }).status === 'succeeded');
         const trigger = timing === 'after-gate' ? 1 : timing === 'final-clock' ? 2 : 3;
         if (armed && succeeded && ++boundaryClocks === trigger) {
           armed = false;
@@ -216,7 +209,7 @@ test('completion catches steer admitted after its async gate and by the final ti
     });
     try {
       const original = await session.submit('original', 'question');
-      const expected = { status: 'completed', output: entry === 'plain' ? 'new' : { answer: 'new' } };
+      const expected = { status: 'completed', output: 'new' };
       assert.deepEqual(await bounded(original.wait()), expected);
       assert.ok(nested !== undefined);
       assert.deepEqual(await bounded((await nested).wait()), expected);
@@ -229,19 +222,18 @@ test('completion catches steer admitted after its async gate and by the final ti
 });
 
 test('final synchronous completion rechecks cancellation, close and the original deadline after clock reentry', async t => {
-  for (const entry of ['plain', 'end'] as const) for (const action of ['cancel', 'close', 'deadline'] as const) {
+  for (const action of ['cancel', 'close', 'deadline'] as const) {
     const previous = clock();
     const base = Date.parse('2026-11-05T12:00:00Z');
     let instant = base;
-    const work = defineTool({ name: 'work', description: 'Work.', parameters, execute: value => value });
-    const script = new ScriptedProtocol(entry === 'plain' ? [{ text: 'old' }] : [{ toolCalls: [call('end', 0, { answer: 'old' })] }]);
-    const { session } = workspace(t, script, defineInteractiveChannel({ ...declaration, limits: { timeoutMs: 60_000 }, ...(entry === 'end' ? { tools: ['work'] } : {}) }), entry === 'end' ? [work] : []);
+    const script = new ScriptedProtocol([{ text: 'old' }]);
+    const { session } = workspace(t, script, defineInteractiveChannel({ ...declaration, limits: { timeoutMs: 60_000 } }), []);
     let boundaryClocks = 0;
     let armed = true;
     let control: Promise<unknown> | undefined;
     useClock({
       now: () => {
-        const succeeded = [...session.journal.records].some(([id, value]) => id.startsWith(entry === 'end' ? 'call:' : 'attempt:') && (value as { status?: string }).status === 'succeeded');
+        const succeeded = [...session.journal.records].some(([id, value]) => id.startsWith('attempt:') && (value as { status?: string }).status === 'succeeded');
         if (armed && succeeded && ++boundaryClocks === 3) {
           armed = false;
           if (action === 'cancel') control = session.cancel();

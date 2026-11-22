@@ -17,7 +17,7 @@ import { Journal } from '../src/storage/journal.js';
 import { FakeProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 
-const RESERVED = ['end', 'read_artifact', 'conversation_create', 'conversation_observe', 'conversation_cancel', 'conversation_message'];
+const RESERVED = ['end', 'read_artifact', 'recall', 'search_tools', 'conversation_create', 'conversation_observe', 'conversation_cancel', 'conversation_message', 'search_skills', 'load_skill'];
 const END = { type: 'object' };
 const configuration = (tools: readonly string[]) => ({ model: 'prov/text', instructions: 'Probe.', tools, end: END });
 const delegation = { maxGeneration: 2, maxChildren: 2, targets: { child: configuration(['childTool']) } };

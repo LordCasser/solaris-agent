@@ -6,9 +6,51 @@ from ..errors import ServiceError
 from ..util.json_copy import clone
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-RESERVED_NAMES = ("end", "read_artifact", "conversation_create",
-                  "conversation_observe", "conversation_cancel",
-                  "conversation_message")
+RESERVED_NAMES = ("end", "read_artifact", "recall", "search_tools",
+                  "conversation_create", "conversation_observe",
+                  "conversation_cancel", "conversation_message",
+                  "search_skills", "load_skill")
+
+
+def read_deferred_names(value):
+    """Freeze one ``deferredTools`` list; omission and ``[]`` both show all.
+
+    The list names ordinary tools whose schemas stay hidden until a directory
+    search. Duplicates, malformed names and system reserved names are
+    `invalid-channel` here. Whether each name is registered and inside the
+    position's static ceiling is an assembly check: this reader does not see
+    the registry.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or any(
+            not isinstance(item, str) or _NAME.fullmatch(item) is None
+            for item in value):
+        raise ServiceError("invalid-channel")
+    if not value:
+        return None
+    if len(set(value)) != len(value):
+        raise ServiceError("invalid-channel")
+    for name in value:
+        if name in RESERVED_NAMES:
+            raise ServiceError("invalid-channel")
+    return list(value)
+
+
+def read_recall(value):
+    """Freeze an optional compacted-history recall declaration.
+
+    ``None`` keeps evidence-only recall. Generation refuses the key itself;
+    the other channels store ``{"synthesis": bool}`` and do not sample it
+    in this segment.
+    """
+    if value is None:
+        return None
+    synthesis = value.get("synthesis") if isinstance(value, dict) else None
+    if (not isinstance(value, dict) or set(value) != {"synthesis"}
+            or type(synthesis) is not bool):
+        raise ServiceError("invalid-channel")
+    return {"synthesis": synthesis}
 
 
 class ToolDefinition:

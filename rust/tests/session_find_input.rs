@@ -173,6 +173,7 @@ fn chat(executable: bool) -> Channel {
 }
 fn flow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -715,6 +716,7 @@ async fn loop_old_round_uses_last_original_checkpoint_and_excludes_next_round_ma
     });
     let channel = || {
         define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,

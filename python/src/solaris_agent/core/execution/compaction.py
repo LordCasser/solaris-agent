@@ -28,6 +28,9 @@ refuses to spend a position whose one attempt is still open.
 
 import asyncio
 
+from ..recall.recall import (declares_system_recall, hint_replacement,
+                             with_recall_tools)
+from ..tool.discovery import discovery_status_text
 from ..context.compaction import (NOTE, adopted, check_summary,
                                   checked_compactions, closed_range,
                                   compaction_key, fits, input_budget,
@@ -36,10 +39,11 @@ from ..context.compaction import (NOTE, adopted, check_summary,
 from ..conversation import RECORD_KEY
 from ..model import (build_request, failed_attempt, pending_attempt, run_attempt,
                      stopped_unknown_attempt, succeeded_attempt)
-from ..model.request import reestimate_budget
+from ..model.request import input_estimate, reestimate_budget
+from ..model.route import route_persisted
+from ..model.skill_catalog import disclosure_prompt
 from ..surface import snapshot
 from ...errors import ModelError, ServiceError
-from ...llm import estimate_input_tokens
 from ...records.checkpoint import investigation_turns
 from ...records.closure import closed_step_ends
 from ...util.ids import new_ref
@@ -65,7 +69,7 @@ BUDGET = "context-budget"
 
 
 async def compact_before_dispatch(carrier, source, entry, record, frozen,
-                                  secret, history, *, overflow=False):
+                                  secret, history, *, provider, overflow=False):
     """Spend this frozen request's one compaction before it is dispatched.
 
     Returns the pair to dispatch: the frozen one unchanged when the input
@@ -81,9 +85,10 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
     """
     request_ref, request = frozen
     check_execution(carrier)
+    session = _session(carrier)
     budget = _budget(entry, request)
     locally_over = (budget is not None
-                    and not fits(estimate_input_tokens(request), budget))
+                    and not fits(input_estimate(request, session), budget))
     if not locally_over and not overflow:
         return frozen
     if budget is None or not _compressible(request):
@@ -105,7 +110,8 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
         return frozen
     summary_ref, summary, references = _summary_request(
         source, entry, request_ref, messages, span, request, history)
-    if not fits(estimate_input_tokens(summary), budget):
+    summary["contextBudget"] = reestimate_budget(summary, session)
+    if not fits(summary["contextBudget"]["estimatedInputTokens"], budget):
         return frozen
     previous_ref = previous["source"] if previous is not None else None
     # The attempt is this conversation's own model call, so the remaining
@@ -116,7 +122,7 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
                   summary, previous_ref):
         return frozen
     candidate = await _sample(carrier, record, summary_ref, summary, secret,
-                              history.recheck)
+                              history.recheck, provider=provider)
     if not _can_continue(carrier, record):
         return frozen
     if candidate is None:
@@ -191,12 +197,16 @@ def _summary_request(source, entry, request_ref, messages, span, request, histor
     execution of its own.
     """
     projected = history.messages if history.compaction is not None else None
-    payload = summary_input(messages, span["historyId"], span, projected=projected)
-    summary_ref, summary = build_request(source, entry, payload["messages"],
-                                         origin=request["origin"],
-                                         purpose="summary",
-                                         owner=request["owner"])
+    payload = summary_input(messages, span["historyId"], span,
+                            projected=projected,
+                            records=history.snapshot.records)
+    summary_ref, summary = build_request(
+        source, entry, payload["messages"], origin=request["origin"],
+        purpose="summary", owner=request["owner"],
+        binding_hash=request.get("modelBindingHash"))
     summary["summaryFor"] = request_ref
+    # Same filter requestMaterial replays. Absence keeps an older unfiltered body.
+    summary["summaryMaterialVersion"] = 1
     if request.get("sources"):
         summary["sources"] = list(request["sources"])
     summary["historySource"] = {
@@ -229,7 +239,7 @@ def _start(carrier, record, request_ref, request, span, summary_ref, summary,
 
 
 async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
-                  first=1):
+                  provider, first=1):
     """Sample one summary request within its two attempts; None when it fails.
 
     The summary keeps the original deadline and never resets the main
@@ -250,11 +260,13 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
     mapping (deny → failed, unknown → blocked) with zero provider calls and
     no attempt record.
     """
+    session = _session(carrier)
+    provider, _entry = route_persisted(session, request, provider)
     for number in range(first, SUMMARY_ATTEMPTS + 1):
         if not _can_continue(carrier, record):
             return None
         if number > 1:
-            carrier._check("execute")
+            carrier._check("execute", model=request["model"])
             if not _can_continue(carrier, record):
                 return None
         # Every send is its own attempt of this conversation's spend, whether
@@ -275,7 +287,7 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
             return None
         try:
             result = await run_attempt(
-                carrier.protocol, carrier.provider,
+                carrier.protocol, provider,
                 outbound(_session(carrier), request),
                 secret,
                 record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
@@ -309,12 +321,35 @@ def _adopt(carrier, record, budget, frozen, span, messages, summary_ref, text,
     """
     request_ref, request = frozen
     replacement_ref = new_ref()
+    # The hint and the system schemas are part of the measured replacement.
+    # A budget that no longer fits drops the candidate; nothing is committed.
+    hinted = hint_replacement(replacement_messages(messages, span, text), NOTE)
+    # The replacement inherits the source answer's admission sentence. It
+    # does not search again, and freed space does not enlarge the tool table.
+    status = discovery_status_text(request.get("messages"))
+    if status is not None:
+        hinted = [*hinted, {"role": "system", "content": status}]
+    # The freed window does not reopen a large catalog as a full listing:
+    # the replacement keeps the source answer's frozen disclosure — its
+    # mode, metadata, loadable ids and schemas — and re-projects the same
+    # prompt from that copy.
+    disclosure = request.get("skillDisclosure")
+    if disclosure is not None:
+        hinted = [*hinted, {"role": "system",
+                            "content": disclosure_prompt(disclosure)}]
     replacement = {**request,
                    "historySource": clone(request["historySource"]),
-                   "messages": replacement_messages(messages, span, text),
+                   "messages": hinted,
+                   "tools": with_recall_tools(request.get("tools")),
                    "replaces": request_ref, "compactionAttempted": True,
                    "frozenAt": now()}
-    replacement["contextBudget"] = reestimate_budget(replacement)
+    if (_recall_synthesis(carrier)
+            and declares_system_recall(replacement.get("tools"))):
+        replacement["recallSynthesis"] = True
+    if "modelBindingHash" in request:
+        replacement["modelBindingHash"] = request["modelBindingHash"]
+    replacement["contextBudget"] = reestimate_budget(
+        replacement, _session(carrier))
     replacement_tokens = replacement["contextBudget"]["estimatedInputTokens"]
     if not _can_continue(carrier, record):
         return frozen
@@ -473,6 +508,22 @@ def unfinished(carrier, record, conversation_key=None) -> list:
     return found
 
 
+def summary_requests_to_retry(carrier, record):
+    """Read which unfinished summaries can send another attempt on recovery."""
+    session = _session(carrier)
+    records = session._journal.records
+    for found in unfinished(carrier, record):
+        source = found["sourceRequest"]
+        if not _continuable(session, source) or not _position_open(session, source):
+            continue
+        reference, summary = found["summary"], found["summaryRequest"]
+        # Settling a pending attempt preserves its ordinal, so selection can
+        # check the retry limit without first changing the journal.
+        if (next_attempt_number(session, reference) <= SUMMARY_ATTEMPTS
+                and _saved_candidate(records, reference, summary) is None):
+            yield summary
+
+
 async def resume_interrupted(carrier, record):
     """Finish the compaction an interrupted input left in flight.
 
@@ -525,11 +576,14 @@ async def _finish(session, record, found):
         number = next_attempt_number(session, summary_ref)
         if number > SUMMARY_ATTEMPTS:
             return BUDGET
-        carrier._check("execute")
+        provider, _entry = route_persisted(
+            session, found["summaryRequest"], carrier.provider)
+        carrier._check("execute", model=found["summaryRequest"]["model"])
         candidate = await _sample(carrier, record, summary_ref,
                                   found["summaryRequest"],
-                                  resolve_secret(carrier.provider, carrier),
-                                  prepared.recheck, first=number)
+                                  resolve_secret(provider, carrier),
+                                  prepared.recheck, provider=provider,
+                                  first=number)
         if candidate is None:
             return BUDGET
     verdict = check_summary(candidate, references)
@@ -585,13 +639,38 @@ def _superseded(records, source, request, request_id) -> bool:
     for key, value in records.items():
         if key == "request:" + source:
             seen = True
-        elif (seen and key.startswith("request:")
-                and _owned_answer(value, request_id)):
-            later = value["owner"]
+            continue
+        if not seen or not isinstance(value, dict):
+            continue
+        if key.startswith("interrupt:") and value.get("requestRef") == source:
+            return True
+        if key.startswith("message:"):
+            if (value.get("role") == "assistant"
+                    and value.get("responseRef") == source
+                    and (turns is None or value.get("turnId") in turns)):
+                return True
+            continue
+        if not key.startswith("request:"):
+            continue
+        link = value.get("recallFor")
+        later = value.get("owner") if isinstance(value.get("owner"), dict) else {}
+        if (value.get("purpose") == "recall" and isinstance(link, dict)
+                and link.get("answerRef") == source
+                and later.get("submissionId") == request_id
+                and later.get("conversationKey") == conversation_key
+                and (turns is None or later.get("turnId") in turns)):
+            return True
+        if _owned_answer(value, request_id):
             if (later.get("conversationKey") == conversation_key
                     and (turns is None or later.get("turnId") in turns)):
                 return True
     return False
+
+
+def _recall_synthesis(carrier) -> bool:
+    """Whether the carrier channel froze auxiliary recall synthesis on."""
+    recall = getattr(getattr(carrier, "channel", None), "recall", None)
+    return isinstance(recall, dict) and recall.get("synthesis") is True
 
 
 def _conversation_key(source) -> str:

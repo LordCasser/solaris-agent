@@ -244,8 +244,46 @@ def _owner(request) -> dict:
             "conversationKey": conversation}
 
 
+def manual_owner(records, ref, request) -> dict:
+    """The operation that owns one manual summary. No business input.
+
+    The owner is exactly ``operationId`` plus ``conversationKey``
+    ``conversation``. An empty owner, a borrowed ``interactive-turn``, or a
+    summary that does not name this operation is a damaged record.
+    """
+    owner_value = request.get("owner") if isinstance(request, dict) else None
+    operation_id = owner_value.get("operationId") if isinstance(owner_value, dict) else None
+    if (not isinstance(request, dict)
+            or request.get("origin") != "manual-compaction"
+            or request.get("purpose") != "summary"
+            or not isinstance(owner_value, dict)
+            or set(owner_value) != {"operationId", "conversationKey"}
+            or not isinstance(operation_id, str) or not operation_id
+            or owner_value.get("conversationKey") != "conversation"
+            or request.get("summaryFor") != "manual:" + operation_id):
+        raise corrupt()
+    operation = records.get("compaction-op:" + operation_id)
+    span = records.get("compaction:" + request["summaryFor"])
+    conversation = records.get(RECORD_KEY)
+    history_id = conversation.get("conversationId") if isinstance(conversation, dict) else None
+    if (not isinstance(operation, dict)
+            or operation.get("operationId") != operation_id
+            or operation.get("model") != request.get("model")
+            or not isinstance(span, dict)
+            or span.get("source") != request["summaryFor"]
+            or span.get("summary") != ref
+            or not isinstance(history_id, str) or not history_id
+            or span.get("historyId") != history_id):
+        raise corrupt()
+    return {"operationId": operation_id, "conversationKey": "conversation",
+            "turnId": None}
+
+
 def owner(requests_index, request) -> dict:
     """The owner of one frozen request, following its summary chain.
+
+    A manual compaction summary is owned by its operation. It is not a link
+    to a business request, so the summary chain is not walked for it.
 
     A request's `owner` names the business input, turn and conversation it
     belongs to. A summary request belongs to the same origin as the request it
@@ -255,6 +293,8 @@ def owner(requests_index, request) -> dict:
     and is not resolved here: ownership follows the summary link, the
     execution class never does.
     """
+    if isinstance(request, dict) and request.get("origin") == "manual-compaction":
+        return _manual_shape(request)
     seen = set()
     current = request
     while True:
@@ -274,9 +314,30 @@ def owner(requests_index, request) -> dict:
         current = source
 
 
+def _manual_shape(request) -> dict:
+    """Shape-only manual owner. The record closure is ``manual_owner``."""
+    owner_value = request.get("owner") if isinstance(request, dict) else None
+    operation_id = owner_value.get("operationId") if isinstance(owner_value, dict) else None
+    if (request.get("purpose") != "summary"
+            or not isinstance(owner_value, dict)
+            or set(owner_value) != {"operationId", "conversationKey"}
+            or not isinstance(operation_id, str) or not operation_id
+            or owner_value.get("conversationKey") != "conversation"
+            or request.get("summaryFor") != "manual:" + operation_id):
+        raise corrupt()
+    return {"operationId": operation_id, "conversationKey": "conversation",
+            "turnId": None}
+
+
 def checked_owner(records, requests, request) -> dict:
     """Validate only the frozen ownership closure of a selected request."""
+    if isinstance(request, dict) and request.get("origin") == "manual-compaction":
+        ref = next((key for key, value in requests.items() if value is request), None)
+        if ref is None:
+            raise corrupt()
+        return manual_owner(records, ref, request)
     resolved = owner(requests, request)
+    check_recall_owner(records, requests, request, resolved)
     submission = resolved["submissionId"]
     item = records.get(INPUT_PREFIX + submission)
     if not isinstance(item, dict) or item.get("requestId") != submission:
@@ -294,6 +355,28 @@ def checked_owner(records, requests, request) -> dict:
         raise corrupt()
     checked_conversation(records, key, submission)
     return resolved
+
+
+def check_recall_owner(records, requests, request, resolved) -> None:
+    """A recall request must name the answer and call it actually serves."""
+    linked = "recallFor" in request
+    if request.get("purpose") != "recall" and not linked:
+        return
+    if request.get("purpose") != "recall" or not linked:
+        raise corrupt()
+    from ..model.request import parse_recall_link
+
+    link = parse_recall_link(request.get("recallFor"))
+    source = requests.get(link["answerRef"])
+    if not isinstance(source, dict) or source.get("purpose") != "answer":
+        raise corrupt()
+    if owner(requests, source) != resolved:
+        raise corrupt()
+    call = records.get("call:" + link["callRef"])
+    if (not isinstance(call, dict) or call.get("callRef") != link["callRef"]
+            or call.get("turnId") != resolved["turnId"]
+            or call.get("requestId") != resolved["submissionId"]):
+        raise corrupt()
 
 
 def checked_conversation(records, key, submission) -> None:

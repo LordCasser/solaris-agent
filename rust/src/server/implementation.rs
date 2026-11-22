@@ -10,9 +10,10 @@
 //! 继承面)、显式空集合(`[]`,没有用户工具)与排序去重的名单。省略与显式空是
 //! 两种部署声明,哈希必须分开;interactive 的省略仍由 channel 自身归一为"没有
 //! 用户工具",不进入这三态。两种入口都不取解析后的可调用面,
-//! 因此 MCP 刷新不能移动该标识。generation 与 loop 没有 channel 级用户工具。其余一切不入
-//! 哈希:provider 的传输声明(baseUrl/auth)、凭证、回调、其他 channel 的声明
-//! 面,以及公开配置面 `configuration`——后者是创建时冻结给调用方做选择的公开
+//! 因此 MCP 刷新不能移动该标识。generation 与 loop 没有 channel 级用户工具。
+//! 主模型、命名配置和委派目标使用自定义网关时带上有效接入声明。传统 Provider
+//! 保留原描述符。密钥值、回调、其他 channel 的声明面和公开配置面 `configuration`
+//! 均不入哈希。公开配置面是创建时冻结给调用方做选择的公开
 //! 快照(D1),不改变执行或恢复语义,rebind 重置的也只是显式层而不是它。无关
 //! channel 或无关装配变化因此永远不可能把一个 session 判成不兼容
 //! (根合同「Session 实现依赖和显式重绑定」)。
@@ -23,11 +24,11 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{json, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::agent_server::Binding;
-use crate::definitions::WorkflowConfiguration;
+use crate::session::ResolvedConfiguration;
 
 /// 一个 channel 的声明执行面,按 canonical JSON 可序列化的数据。
 pub(crate) fn descriptor(binding: &Binding) -> Value {
@@ -45,11 +46,14 @@ pub(crate) fn descriptor(binding: &Binding) -> Value {
                 "instructions": channel.instructions,
                 "model": model_identity(&binding.provider, &binding.model_entry),
                 "sampling": sampling(channel.max_output_tokens),
-                "limits": recovery_limits(None, channel.max_tool_calls),
+                "limits": recovery_limits(channel.max_model_calls, channel.max_tool_calls),
                 // interactive 的省略由 channel 自身归一为"没有用户工具",
                 // 不进入 conversation 的声明三态。
                 "tools": declared_tools(Some(channel.tools.as_deref().unwrap_or(&[]))),
             });
+            if let Some(deferred) = declared_deferred(channel.deferred_tools.as_deref()) {
+                descriptor["deferredTools"] = deferred;
+            }
             if let Some(delegation) = &binding.delegation {
                 descriptor["delegation"] = delegation_descriptor(delegation);
             }
@@ -92,9 +96,56 @@ pub(crate) fn hash(binding: &Binding) -> String {
     hex
 }
 
-/// 解析后的目录身份:请求冻结的 provider id 与目录条目。
+/// 解析后的目录身份和适用的网关接入声明。
 fn model_identity(provider: &Value, entry: &Value) -> Value {
-    json!({"provider": provider["id"], "entry": entry})
+    let mut identity = json!({"provider": provider["id"], "entry": entry});
+    if let Some(gateway) = gateway_descriptor(provider) {
+        identity["gateway"] = gateway;
+    }
+    identity
+}
+
+/// 只给自定义网关增加绑定字段，以保留传统 Provider 的原有指纹。
+fn gateway_descriptor(provider: &Value) -> Option<Value> {
+    let endpoint = &provider["endpoint"];
+    let url = endpoint["url"].as_str();
+    let query = endpoint["query"].as_object();
+    let headers = endpoint["headers"].as_object();
+    let auth = &provider["auth"];
+    let scheme = &auth["scheme"];
+    let default_header = if scheme == "x-api-key" {
+        "x-api-key"
+    } else {
+        "authorization"
+    };
+    let header = auth["header"].as_str().map(str::to_ascii_lowercase);
+    let header = header.as_deref().unwrap_or(default_header);
+    if url.is_none()
+        && query.is_none_or(Map::is_empty)
+        && headers.is_none_or(Map::is_empty)
+        && header == default_header
+    {
+        return None;
+    }
+
+    let address = match url {
+        Some(url) => json!({"url": url}),
+        None => json!({"baseUrl": provider["baseUrl"]}),
+    };
+    let query: BTreeMap<_, _> = query.into_iter().flatten().collect();
+    let headers: BTreeMap<_, _> = headers
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect();
+    Some(json!({
+        "address": address,
+        "query": query,
+        "headers": headers,
+        "type": provider["type"].as_str().unwrap_or("chat-completions"),
+        "outputLimitField": provider["outputLimitField"].as_str().unwrap_or("max_completion_tokens"),
+        "auth": {"scheme": scheme, "header": header, "credentialRef": auth["credentialRef"]},
+    }))
 }
 
 /// 一个采样声明:本语言的执行采样只有输出 token 上限,缺省不携带。
@@ -128,15 +179,22 @@ fn recovery_limits(max_model_calls: Option<u64>, max_tool_calls: Option<u64>) ->
 ///
 /// 省略表示继承可继承面,与显式空集合("没有用户工具")是两种部署声明,因此
 /// `null` 与 `[]` 不共享哈希;注册面刷新只换解析面,三种声明都不移动部署标识。
-fn configuration(configuration: &WorkflowConfiguration) -> Value {
+fn configuration(resolved: &ResolvedConfiguration) -> Value {
+    let configuration = &resolved.configuration;
     let mut descriptor = json!({
         "instructions": configuration.instructions,
         "model": configuration.model,
         "sampling": sampling(configuration.max_output_tokens),
         "tools": declared_tools(configuration.tools.as_deref()),
     });
+    if let Some(deferred) = declared_deferred(configuration.deferred_tools.as_deref()) {
+        descriptor["deferredTools"] = deferred;
+    }
     if let Some(end) = &configuration.end {
         descriptor["end"] = end.clone();
+    }
+    if let Some(gateway) = gateway_descriptor(&resolved.provider) {
+        descriptor["gateway"] = gateway;
     }
     descriptor
 }
@@ -155,6 +213,15 @@ fn declared_tools(tools: Option<&[String]>) -> Value {
     json!(names)
 }
 
+/// 非空延迟名单的规范排序集合;省略与 `[]` 均不入哈希。
+fn declared_deferred(deferred: Option<&[String]>) -> Option<Value> {
+    let names = deferred.filter(|names| !names.is_empty())?;
+    let mut unique: Vec<&str> = names.iter().map(String::as_str).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    Some(json!(unique))
+}
+
 /// 命名配置绑定:键是配置名(装配已保证唯一),字典序输出。
 fn configurations(resolved: &[crate::session::ResolvedConfiguration]) -> Value {
     let configurations: BTreeMap<&str, Value> = resolved
@@ -162,7 +229,7 @@ fn configurations(resolved: &[crate::session::ResolvedConfiguration]) -> Value {
         .map(|resolved| {
             (
                 resolved.configuration.name.as_str(),
-                configuration(&resolved.configuration),
+                configuration(resolved),
             )
         })
         .collect();
@@ -175,12 +242,7 @@ fn delegation_descriptor(delegation: &crate::session::DelegationBinding) -> Valu
     let targets: BTreeMap<&str, Value> = delegation
         .targets
         .iter()
-        .map(|target| {
-            (
-                target.configuration.name.as_str(),
-                configuration(&target.configuration),
-            )
-        })
+        .map(|target| (target.configuration.name.as_str(), configuration(target)))
         .collect();
     json!({
         "targets": targets,
@@ -194,13 +256,13 @@ mod tests {
     use std::sync::Arc;
 
     use futures_util::future::BoxFuture;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::{descriptor, hash};
     use crate::definitions::{
-        define_generation_channel, define_loop_channel, define_workflow_channel, Channel,
-        GenerationChannel, InteractiveChannel, LoopChannel, Replay, ToolDefinition,
-        WorkflowChannel, WorkflowConfiguration,
+        Channel, GenerationChannel, InteractiveChannel, LoopChannel, Replay, ToolDefinition,
+        WorkflowChannel, WorkflowConfiguration, define_generation_channel, define_loop_channel,
+        define_workflow_channel,
     };
     use crate::server::agent_server::Binding;
 
@@ -219,6 +281,7 @@ mod tests {
             available_hash: String::new(),
             provider: provider(),
             model_entry: provider()["models"][0].clone(),
+            registry: Arc::new(crate::core::tool::Registry::new()),
             tools: Vec::new(),
             configurations: Vec::new(),
             delegation: None,
@@ -262,6 +325,7 @@ mod tests {
     fn workflow_channel(name: &str) -> Channel {
         let (initial, advance) = callbacks();
         Channel::Workflow(WorkflowChannel {
+            recall: None,
             configuration: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
@@ -283,6 +347,7 @@ mod tests {
     fn loop_channel() -> Channel {
         let (initial, advance) = callbacks();
         Channel::Loop(LoopChannel {
+            recall: None,
             configuration: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
@@ -357,7 +422,7 @@ mod tests {
         );
         // generation 没有可声明的恢复上限,limits 段整体缺席。
         assert!(descriptor.get("limits").is_none());
-        // provider 的传输声明不入哈希输入:descriptor 只携带目录身份。
+        // 传统 provider 的 model descriptor 只携带目录身份。
         assert!(descriptor["model"]["entry"].get("contextTokens").is_some());
     }
 

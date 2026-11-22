@@ -12,5 +12,5 @@ pub(crate) use compaction::replacement_messages;
 pub(crate) use compaction::{project_messages, source_messages};
 pub(crate) use messages::{
     answer_source_prefix, build_generation_messages, build_interactive_messages, init_message,
-    project_history, project_interactive_messages,
+    is_interrupt_note, project_history, project_interactive_messages,
 };

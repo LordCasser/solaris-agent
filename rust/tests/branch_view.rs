@@ -128,6 +128,7 @@ fn idle_advance() -> Advance {
 
 fn loop_channel() -> Channel {
     define_loop_channel(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -160,6 +161,7 @@ fn workflow_channel(initial_calls: Arc<AtomicUsize>, advance: Advance) -> Channe
         Ok(json!({"body": content}))
     });
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -456,10 +458,20 @@ async fn view_declares_rewind_by_kind_before_any_branch_exists() {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["rewind"],
+            ["interruptInTurn", "manualCompact", "rewind"],
             "{name}: capabilities keys"
         );
         assert_eq!(capabilities["rewind"].as_bool(), Some(rewind), "{name}");
+        assert_eq!(
+            capabilities["manualCompact"].as_bool(),
+            Some(kind == "interactive"),
+            "{name}"
+        );
+        assert_eq!(
+            capabilities["interruptInTurn"].as_bool(),
+            Some(kind == "interactive"),
+            "{name}"
+        );
     }
     owner.close().await;
 }

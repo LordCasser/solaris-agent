@@ -321,13 +321,14 @@ class ToolActivityLivenessTests(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         original = read_artifact.run
 
-        async def read(carrier, prepared, owned):
+        async def read(carrier, prepared, owned, *, continuation=None):
             self.assertEqual(len(carrier._active_tool_calls), 1)
             ref = next(iter(carrier._active_tool_calls))
             self.assertEqual(carrier._calls[ref]["name"], "read_artifact")
             entered.set()
             await release.wait()
-            return await original(carrier, prepared, owned)
+            return await original(carrier, prepared, owned,
+                                  continuation=continuation)
 
         session = self._create(ScriptProtocol([
             tool_result(("work", '{"index":0}')),
@@ -348,11 +349,11 @@ class ToolActivityLivenessTests(unittest.IsolatedAsyncioTestCase):
         release.clear()
         child_gate = asyncio.Event()
 
-        async def send(owner, carrier, record, call, prepared, staged):
+        async def send(owner, carrier, record, call, prepared, staged, plan=None):
             self.assertEqual(owner._active_tool_calls, {call["callRef"]})
             entered.set()
             await release.wait()
-            return await original_send(owner, carrier, record, call, prepared, staged)
+            return await original_send(owner, carrier, record, call, prepared, staged, plan)
 
         protocol = RouterProtocol({
             PARENT_MARKER: Lane([create_call("child"), message_call("send", "hello"),

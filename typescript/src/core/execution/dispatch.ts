@@ -22,6 +22,7 @@ import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, stoppedUnkno
 import type { AttemptRecord } from '../model/attempt.js';
 import type { ObservationPort } from '../model/observation.js';
 import type { FrozenRequest } from '../model/request.js';
+import { estimateProjectedTokens, requestInputAllowance } from '../model/skillText.js';
 
 /** Internal handoff of a received result; only its adopted attempt owns a response reference. */
 export type DispatchResult = ModelResult & { responseRef?: string };
@@ -34,6 +35,8 @@ export type AttemptDispatch = ObservationPort & {
   /** The protocol and provider this request goes over. */
   readonly protocol: ProviderProtocol;
   readonly provider: Provider;
+  /** The bound model's window, used when a legacy request lacks a frozen budget. */
+  readonly contextTokens?: number;
   /** The absolute deadline of the owning input; `undefined` when its policy sets none. */
   readonly deadlineAt: string | undefined;
   /** Cooperative cancellation of the owning input. */
@@ -49,6 +52,9 @@ export type AttemptDispatch = ObservationPort & {
       A generation resume passes the next ordinal. The pending, failed and
       succeeded records of this dispatch all keep it; the frozen request does not. */
   readonly attemptNumber?: number;
+  /** A local interrupt supersedes every outcome of this exact dispatch. */
+  readonly interrupted?: (requestRef: string, number: number) => boolean;
+  readonly qualifyResult?: (request: FrozenRequest) => void;
   /** Recheck the current execute grant after the pending attempt is durable, before send.
 
       Registration is not send permission. A generation input passes this so a
@@ -217,6 +223,13 @@ export async function dispatchAttempt(source: AttemptDispatch, policy: FailurePo
       // recheck covers the basis, not the skills and relayed material on it.
       dispatch.recheck?.();
       dispatch.authorizeSources(dispatch.request);
+      // Re-estimate even on resume, where the historical estimate may omit skills.
+      // This gate also covers adopted replacements and direct generation sends.
+      if (estimateProjectedTokens(dispatch.request, dispatch.outbound) >= requestInputAllowance(dispatch.request, dispatch.contextTokens)) {
+        if (dispatch.signal.aborted) return null;
+        policy.fail(expired(dispatch.deadlineAt) ? 'deadline' : 'context-budget');
+        return null;
+      }
       // The pending record persists before dispatch, so a crash during the call
       // leaves a real fact instead of an invisible invocation.
       const pending = number === 1 ? pendingAttempt() : { ...pendingAttempt(), number };
@@ -242,12 +255,19 @@ export async function dispatchAttempt(source: AttemptDispatch, policy: FailurePo
         deadlineAt: dispatch.deadlineAt,
         ...(dispatch.outbound === undefined ? {} : { outbound: request => dispatch.outbound!(request) }),
       }, dispatch.attemptObservation?.(dispatch.requestRef, pending.number));
-      const adopted = dispatch.record(succeededAttempt(result, startedAt));
+      if (dispatch.interrupted?.(dispatch.requestRef, number)) return null;
+      dispatch.qualifyResult?.(dispatch.request);
+      const success = succeededAttempt(result, startedAt);
+      if (success.status === 'succeeded' && dispatch.request.origin === 'interactive-turn'
+        && dispatch.request.purpose === 'answer' && result.toolCalls !== undefined) success.toolCalls = structuredClone(result.toolCalls);
+      const adopted = dispatch.record(success);
       // runAttempt owns the validated body, but protocol extras cannot claim an
       // internal reference. Return a separate object without rewriting its result.
+      if (!adopted && dispatch.interrupted?.(dispatch.requestRef, number)) return null;
       const { responseRef: _untrustedRef, ...response } = result as DispatchResult;
       return adopted ? { ...response, responseRef: dispatch.requestRef } : response;
     } catch (error) {
+      if (dispatch.interrupted?.(dispatch.requestRef, number)) return null;
       // An expired deadline still outranks the provider code, including overflow.
       if (policy.deadlineFirst && expired(dispatch.deadlineAt)) {
         failed(dispatch, policy, error, startedAt);

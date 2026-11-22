@@ -110,14 +110,15 @@ def declaration(**model):
     return declared
 
 
-async def serve(body: bytes):
+async def serve(body: bytes, seen=None):
     async def handler(reader, writer):
         try:
             headers = await reader.readuntil(b"\r\n\r\n")
             length = next((int(line.split(b":", 1)[1]) for line in headers.split(b"\r\n")
                            if line.lower().startswith(b"content-length:")), 0)
-            if length:
-                await reader.readexactly(length)
+            raw = await reader.readexactly(length) if length else b""
+            if seen is not None:
+                seen.append(raw)
             head = (
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                 f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
@@ -330,6 +331,79 @@ class StreamLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["text"], "ok")
         error, _record = await self._failure(body, models=models, wire="other")
         self.assertEqual(error.code, "model-stream-too-large")
+
+    async def _selected(self, body: str, models, model_id, *, wire="same",
+                        max_output=8192):
+        """One public attempt for a full catalog key, with the posted wire name."""
+        seen = []
+        server, url = await serve(body.encode("utf-8"), seen)
+        declared = provider(url, models=models)
+        protocol = ChatCompletions()
+        request = {
+            "model": f"{declared['id']}/{model_id}",
+            "wireModel": wire,
+            "messages": [{"role": "user", "content": "hello"}],
+            "maxOutputTokens": max_output,
+        }
+        try:
+            try:
+                result = await run_attempt(protocol, declared, request, "secret")
+            except ModelError as error:
+                result = error
+            posted = json.loads(seen[0].decode("utf-8"))
+            self.assertEqual(posted["model"], wire)
+            self.assertNotEqual(posted["model"], model_id)
+            return result
+        finally:
+            await protocol.close()
+            server.close()
+            await server.wait_closed()
+
+    async def test_shared_wire_follows_the_selected_entry_not_array_order(self):
+        # Same SSE, two ids, one wire name. Each id keeps its own ceiling
+        # after the catalog array is reversed.
+        tight = {"id": "tight", "wireModelId": "same", "contextTokens": 1_000_000,
+                 "maxOutputTokens": 8192, "streamByteLimit": 1024}
+        wide = {"id": "wide", "wireModelId": "same", "contextTokens": 1_000_000,
+                "maxOutputTokens": 8192}
+        transport = padding(2048) + content("ok", "stop") + done()
+        self.assertGreater(len(transport.encode("utf-8")), 1024)
+        self.assertLess(len(transport.encode("utf-8")), TRANSPORT_FLOOR)
+        for models in ([tight, wide], [wide, tight]):
+            failed = await self._selected(transport, models, "tight")
+            self.assertIsInstance(failed, ModelError)
+            self.assertEqual(failed.code, "model-stream-too-large")
+            succeeded = await self._selected(transport, models, "wide")
+            self.assertEqual(succeeded["text"], "ok")
+            self.assertEqual(succeeded["stop"], "stop")
+
+        # The sampling cap on the payload is the same. The semantic window
+        # still comes from the selected entry.
+        small = {"id": "small", "wireModelId": "same", "contextTokens": 1_000_000,
+                 "maxOutputTokens": 8192}
+        large = {"id": "large", "wireModelId": "same", "contextTokens": 1_000_000,
+                 "maxOutputTokens": 300_000}
+        text = "a" * 1_100_000
+        semantic = contents(text, finish_last=True) + done()
+        self.assertGreater(len(text.encode("utf-8")), SEMANTIC_FLOOR)
+        self.assertLess(len(text.encode("utf-8")), 300_000 * 4)
+        for models in ([small, large], [large, small]):
+            failed = await self._selected(semantic, models, "small")
+            self.assertIsInstance(failed, ModelError)
+            self.assertEqual(failed.code, "model-output-too-large")
+            succeeded = await self._selected(semantic, models, "large")
+            self.assertEqual(succeeded["text"], text)
+
+    async def test_direct_stream_does_not_guess_a_shared_wire_name(self):
+        tight = {"id": "tight", "wireModelId": "same", "contextTokens": 1_000_000,
+                 "maxOutputTokens": 8192, "streamByteLimit": 1024}
+        wide = {"id": "wide", "wireModelId": "same", "contextTokens": 1_000_000,
+                "maxOutputTokens": 8192}
+        for models in ([tight, wide], [wide, tight]):
+            with self.assertRaises(ServiceError) as raised:
+                await self._events("ok", models=models, wire="same")
+            self.assertEqual(raised.exception.code, "invalid-model")
+            self.assertEqual(raised.exception.status, 400)
 
 
 class StreamByteLimitDeclarationTests(unittest.TestCase):

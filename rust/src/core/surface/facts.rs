@@ -605,6 +605,7 @@ mod tests {
             snapshot.error("r2", Some("child-id"), None).0,
             "investigation-forbidden"
         );
+        // 夹具把缺省 turn 写成 null。这是 G 波之前的合法 queued/discarded，不进入事实。
         for status in ["queued", "discarded"] {
             snapshot.input(status, None);
             snapshot

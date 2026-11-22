@@ -16,15 +16,19 @@ use std::task::{Context, Poll, Wake, Waker};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::SessionKind;
-use super::driver::drive;
+use super::driver::{drive, drive_with_turn};
 use super::r#loop as loop_session;
+use super::recall_resume::{
+    InterruptedRecallStage, PendingRecall, RecallResumeOutcome, interrupted_recall,
+    resume_interrupted_recall,
+};
 use super::state::{
     Finalize, INBOX_PREFIX, INPUT_PREFIX, SessionState, Target, change, deadline_of, input_id,
     settled_record, stopped_terminal, stopped_turn, turn_id,
 };
 use super::submission::Submission;
 use super::workflow;
+use super::{SessionKind, Submitter};
 use crate::core::artifacts_dir;
 use crate::core::execution::{Resumed, continuations, resume_interrupted, unfinished};
 use crate::core::model::Sampling;
@@ -97,6 +101,7 @@ impl DelegationBinding {
 /// `pub(crate)` 只让同 crate 的配置视图按同一份绑定读模型目录,不是公开面。
 #[derive(Clone)]
 pub(crate) struct Registration {
+    pub(crate) registry: Arc<crate::core::tool::Registry>,
     pub(crate) tools: Vec<Arc<ToolDefinition>>,
     pub(crate) configurations: Vec<ResolvedConfiguration>,
     pub(crate) delegation: Option<DelegationBinding>,
@@ -113,10 +118,13 @@ pub(crate) struct SessionParts {
     /// restore 换成持久 `binding` 记录的绑定哈希(无记录的旧日志不虚构)。
     pub available_hash: String,
     pub journal: Journal,
-    pub protocol: Arc<dyn Protocol>,
+    /// 注入协议。`None` 表示这次会话使用内置 Chat。
+    pub protocol: Option<Arc<dyn Protocol>>,
     pub authorize: Authorize,
     pub resolve_credential: ResolveCredential,
     pub principal: Value,
+    /// server 级已发布工具注册表快照(供延迟目录搜索按冻结上限单快照读取)。
+    pub registry: Arc<crate::core::tool::Registry>,
     /// 本 channel 的有效用户工具(装配时与 server 注册求交后的上限)。
     pub tools: Vec<Arc<ToolDefinition>>,
     /// workflow channel 的命名配置绑定;其他 kind 为空。
@@ -135,7 +143,7 @@ pub struct Session {
     channel: Channel,
     provider: Value,
     model_entry: Value,
-    protocol: Arc<dyn Protocol>,
+    protocol: Option<Arc<dyn Protocol>>,
     authorize: Authorize,
     resolve_credential: ResolveCredential,
     principal: Value,
@@ -166,6 +174,8 @@ pub struct Session {
     state: Mutex<SessionState>,
     /// 初始化时写下的 skill 正文。之后只读这份快照,不再看目录。
     skill_snapshot: std::collections::BTreeMap<String, String>,
+    /// 初始化时写下的私有可发现技能目录。空表表示关闭发现。
+    skill_catalog: super::skills::SkillCatalog,
 }
 
 /// Local lifetime of one actual tool dispatch. Drop must occur outside the state lock.
@@ -195,7 +205,7 @@ impl Session {
         let kind = SessionKind::of(&parts.channel);
         // 流程 kind 的执行声明在建立时定形一次:loop 的投影因此不再每轮重做。
         let flow = parts.channel.flow();
-        let skill_snapshot = super::skills::load_snapshot(parts.journal.path())?;
+        let loaded_skills = super::skills::load_snapshot(parts.journal.path())?;
         let session = Self {
             session_id: parts.session_id,
             channel: parts.channel,
@@ -208,6 +218,7 @@ impl Session {
             created_at,
             registration: std::sync::RwLock::new(Registration {
                 available_hash: parts.available_hash,
+                registry: parts.registry,
                 tools: parts.tools,
                 configurations: parts.configurations,
                 delegation: parts.delegation,
@@ -217,7 +228,8 @@ impl Session {
             child_cleanup: Arc::new(ChildCleanup::new()),
             wake: watch::Sender::new(0),
             state: Mutex::new(SessionState::new(parts.journal, kind)),
-            skill_snapshot,
+            skill_snapshot: loaded_skills.bodies,
+            skill_catalog: loaded_skills.catalog,
         };
         // 创建即绑定:初始批持久首存快照,活投影镜像同一绑定哈希(restore
         // 随后按持久记录覆盖)。
@@ -270,6 +282,9 @@ impl Session {
         session.lock().bound_hash = bound_hash;
         session.adopt_stop()?;
         session.adopt_inputs()?;
+        if kind == SessionKind::Interactive {
+            session.validate_interrupts()?;
+        }
         session.adopt_inbox()?;
         if session.channel.is_flow() {
             workflow::adopt(&session)?;
@@ -315,7 +330,12 @@ impl Session {
         };
         let stop = match stop {
             Some(stop) if !stop.is_object() => return Err(Error::new("corrupt-session", 503)),
-            Some(stop) if stop["requestId"].is_string() || stop["requestId"].is_null() => stop,
+            Some(stop)
+                if (stop["requestId"].is_string() || stop["requestId"].is_null())
+                    && (stop["operationId"].is_string() || stop["operationId"].is_null()) =>
+            {
+                stop
+            }
             Some(_) => return Err(Error::new("corrupt-session", 503)),
             None => return Ok(()),
         };
@@ -405,6 +425,7 @@ impl Session {
                 || !super::state::CALL_STATUSES
                     .contains(&record["status"].as_str().unwrap_or_default())
                 || record["turnId"].as_str().is_none()
+                || crate::core::tool::receipt::checked_continuation(&record).is_err()
             {
                 return Err(Error::new("corrupt-session", 503));
             }
@@ -424,11 +445,14 @@ impl Session {
             if !valid_record(&record, &request_id) {
                 return Err(Error::new("corrupt-session", 503));
             }
-            // 已纳入的输入必须绑定已存在的 turn;排队投递没有 turn。
+            // 已纳入或 pending 的输入必须绑定已存在的 turn;排队投递没有 turn。
             if state.interactive() {
                 match record["turnId"].as_str() {
                     None => {
-                        if record["status"] == "accepted" {
+                        if matches!(
+                            record["status"].as_str(),
+                            Some("accepted" | "pending" | "included")
+                        ) {
                             return Err(Error::new("corrupt-session", 503));
                         }
                     }
@@ -437,6 +461,11 @@ impl Session {
                     }
                     _ => {}
                 }
+                if record["status"] == "pending" && !record["interrupt"].is_object() {
+                    return Err(Error::new("corrupt-session", 503));
+                }
+            } else if record["status"] == "pending" {
+                return Err(Error::new("corrupt-session", 503));
             }
             let submission = Arc::new(Submission::new(request_id.clone()));
             if let Some(view) = state.settled_view(&record) {
@@ -525,7 +554,7 @@ impl Session {
     /// initial/progress 在锁外处理独立 staging 值;最终复查、持久化与登记
     /// 在同一次接纳锁内完成,宿主回调可同步重入 session。
     pub fn submit(self: &Arc<Self>, request_id: &str, content: &str) -> Result<Arc<Submission>> {
-        super::admission::submit(self, request_id, content, None, false)
+        super::admission::submit(self, request_id, content, None, false, None)
     }
 
     /// 将普通输入接纳到调用方显式指定的当前分支。
@@ -538,7 +567,28 @@ impl Session {
         content: &str,
         branch_id: &str,
     ) -> Result<Arc<Submission>> {
-        super::admission::submit(self, request_id, content, Some(branch_id), false)
+        super::admission::submit(self, request_id, content, Some(branch_id), false, None)
+    }
+
+    /// 接纳一条带可信提交者的 interactive followUp。
+    ///
+    /// `submitter` 只由宿主传入。新输入先校验 requestId 与正文，再要求
+    /// namespace 与 id 皆非空，否则 `invalid-submitter`；其他 channel 返回
+    /// `unsupported-capability`。通过后的 `submit` 授权描述在原字段上附加
+    /// `submitter`，会话 principal 不变。身份与输入同一批写入记录，不进入
+    /// 公开投影。
+    ///
+    /// 同 requestId 仍先过当前 `read`。本次带了提交者时，原记录缺身份或与
+    /// 本次不等返回 `submitter-conflict`，不更新、不重跑。未带提交者的旧
+    /// 入口保持原重读。分支、容量与停止规则与 [`Self::submit`] 相同。
+    pub fn submit_with_submitter(
+        self: &Arc<Self>,
+        request_id: &str,
+        content: &str,
+        branch_id: Option<&str>,
+        submitter: Submitter,
+    ) -> Result<Arc<Submission>> {
+        super::admission::submit(self, request_id, content, branch_id, false, Some(submitter))
     }
 
     /// 接纳一条 interactive steer 输入；同 requestId 经当前 read 权返回原句柄。
@@ -549,7 +599,7 @@ impl Session {
     /// replay 路径保持 read。
     /// 新 ID 的其他 channel kind 返回 `unsupported-capability`。
     pub fn steer(self: &Arc<Self>, request_id: &str, content: &str) -> Result<Arc<Submission>> {
-        super::admission::submit(self, request_id, content, None, true)
+        super::admission::submit(self, request_id, content, None, true, None)
     }
 
     /// 将 steer 接纳到显式指定的当前分支；旧 ID 优先于本次分支与正文校验。
@@ -562,7 +612,250 @@ impl Session {
         content: &str,
         branch_id: &str,
     ) -> Result<Arc<Submission>> {
-        super::admission::submit(self, request_id, content, Some(branch_id), true)
+        super::admission::submit(self, request_id, content, Some(branch_id), true, None)
+    }
+
+    /// 统一选项接纳业务输入:按 `options.mode` 分派 followUp、steer 或同轮原位打断。
+    pub fn submit_with_options(
+        self: &Arc<Self>,
+        request_id: &str,
+        content: &str,
+        options: super::SubmitOptions<'_>,
+    ) -> Result<Arc<Submission>> {
+        super::admission::submit_with_options(self, request_id, content, options)
+    }
+
+    /// 对当前分支上正在采样回答的精确主轮发起同轮原位打断;同 `request_id` 经当前 `read` 幂等重读。
+    pub fn interrupt_turn(
+        self: &Arc<Self>,
+        request_id: &str,
+        content: &str,
+        turn_id: &str,
+    ) -> Result<Arc<Submission>> {
+        super::admission::submit_with_options(
+            self,
+            request_id,
+            content,
+            super::SubmitOptions {
+                branch_id: None,
+                turn_id: Some(turn_id),
+                mode: Some(super::SubmitMode::Interrupt),
+                submitter: None,
+            },
+        )
+    }
+
+    /// 对显式指定的当前分支上的精确主轮发起同轮原位打断。
+    pub fn interrupt_turn_on_branch(
+        self: &Arc<Self>,
+        request_id: &str,
+        content: &str,
+        turn_id: &str,
+        branch_id: &str,
+    ) -> Result<Arc<Submission>> {
+        super::admission::submit_with_options(
+            self,
+            request_id,
+            content,
+            super::SubmitOptions {
+                branch_id: Some(branch_id),
+                turn_id: Some(turn_id),
+                mode: Some(super::SubmitMode::Interrupt),
+                submitter: None,
+            },
+        )
+    }
+
+    /// 冷开双向核对打断决定、pending 输入、被失效采样与连续物理控制消息槽。
+    fn validate_interrupts(&self) -> Result<()> {
+        let corrupt = || Error::new("corrupt-session", 503);
+        let state = self.lock();
+        let records = state.journal.records();
+        let attempts = select_attempts(records, state.journal.order())?;
+        let main_cid = state
+            .conversation
+            .as_ref()
+            .and_then(|conv| conv["conversationId"].as_str())
+            .filter(|cid| !cid.is_empty())
+            .ok_or_else(corrupt)?;
+        let mut slots = std::collections::BTreeSet::new();
+        let mut interrupt_inputs = std::collections::BTreeSet::new();
+        for (id, decision) in records {
+            if !id.starts_with("interrupt:") {
+                continue;
+            }
+            if !decision.is_object() {
+                return Err(corrupt());
+            }
+            let (
+                Some(req_ref),
+                Some(req_id),
+                Some(turn_id),
+                Some(branch_id),
+                Some(attempt_num),
+                Some(idx_u64),
+            ) = (
+                decision["requestRef"].as_str().filter(|s| !s.is_empty()),
+                decision["requestId"].as_str().filter(|s| !s.is_empty()),
+                decision["turnId"].as_str().filter(|s| !s.is_empty()),
+                decision["branchId"].as_str().filter(|s| !s.is_empty()),
+                decision["attempt"].as_u64().filter(|n| *n >= 1),
+                decision["index"].as_u64(),
+            )
+            else {
+                return Err(corrupt());
+            };
+            if id != &format!("interrupt:{req_ref}:{attempt_num}") {
+                return Err(corrupt());
+            }
+            let index = usize::try_from(idx_u64).map_err(|_| corrupt())?;
+            let input = state.inputs.get(req_id).ok_or_else(corrupt)?;
+            let seq = state
+                .journal
+                .versions(id, None)
+                .first()
+                .map(|(seq, _)| *seq)
+                .ok_or_else(corrupt)?;
+            let (birth_seq, birth_val) = state
+                .journal
+                .versions(&format!("input:{req_id}"), None)
+                .into_iter()
+                .next()
+                .ok_or_else(corrupt)?;
+            if birth_seq != seq || birth_val["status"] != "pending" {
+                return Err(corrupt());
+            }
+            let request = records
+                .get(&format!("request:{req_ref}"))
+                .ok_or_else(corrupt)?;
+            let turn_owner = state
+                .turns
+                .get(turn_id)
+                .and_then(|t| t["requestId"].as_str());
+            let selected_attempt = attempts
+                .iter()
+                .find(|a| a.request_reference == req_ref && a.number == attempt_num)
+                .ok_or_else(corrupt)?;
+            let slot = state.messages.get(index).ok_or_else(corrupt)?;
+            let msg_key = crate::core::conversation::message_id(main_cid, index);
+            let msg_seq = state
+                .journal
+                .versions(&msg_key, None)
+                .first()
+                .map(|(s, _)| *s);
+            if input["interrupt"]["requestRef"].as_str() != Some(req_ref)
+                || input["interrupt"]["attempt"].as_u64() != Some(attempt_num)
+                || input["turnId"].as_str() != Some(turn_id)
+                || input["branchId"].as_str() != Some(branch_id)
+                || !request.is_object()
+                || request.get("result").is_some()
+                || request["origin"] != "interactive-turn"
+                || request["purpose"] != "answer"
+                || request["owner"]["turnId"].as_str() != Some(turn_id)
+                || request["owner"]["conversationKey"].as_str()
+                    != Some(crate::core::conversation::RECORD_KEY)
+                || request["owner"]["submissionId"].as_str() != turn_owner
+                || !matches!(
+                    selected_attempt.value["status"].as_str(),
+                    Some("cancelled" | "pending")
+                )
+                || slot["index"].as_u64() != Some(idx_u64)
+                || slot["role"] != "system"
+                || slot["kind"] != "interrupt"
+                || slot["turnId"].as_str() != Some(turn_id)
+                || slot["requestId"].as_str() != Some(req_id)
+                || slot["content"].as_str() != Some(crate::core::conversation::INTERRUPT_NOTE)
+                || !slots.insert(index)
+                || !interrupt_inputs.insert(req_id.to_owned())
+                || msg_seq != Some(seq)
+            {
+                return Err(corrupt());
+            }
+        }
+        if state.messages.iter().enumerate().any(|(idx, msg)| {
+            msg.get("kind").and_then(Value::as_str) == Some("interrupt") && !slots.contains(&idx)
+        }) {
+            return Err(corrupt());
+        }
+        let mut pending_count = 0usize;
+        for (req_id, inp) in &state.inputs {
+            if inp["status"] == "pending" {
+                pending_count += 1;
+            }
+            if (inp["status"] == "pending" || inp.get("interrupt").is_some())
+                && !interrupt_inputs.contains(req_id)
+            {
+                return Err(corrupt());
+            }
+        }
+        if pending_count > 1 {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn attempt_interrupted(&self, reference: &str, number: u64) -> bool {
+        self.lock()
+            .journal
+            .records()
+            .contains_key(&format!("interrupt:{reference}:{number}"))
+    }
+
+    /// 仅将持久失效决定点名的那一次 attempt 结算为 `cancelled`,保留已观测计量。
+    pub(crate) fn settle_interrupted_attempt(&self, reference: &str) -> Result<bool> {
+        let has_interrupt = {
+            let state = self.lock();
+            let records = state.journal.records();
+            let number = crate::core::execution::next_attempt_number_in(records, reference) - 1;
+            number >= 1 && records.contains_key(&format!("interrupt:{reference}:{number}"))
+        };
+        if !has_interrupt {
+            return Ok(false);
+        }
+        if self.closing() {
+            return Ok(true);
+        }
+        let finished_at = now();
+        let mut state = self.lock();
+        if self.closing() {
+            return Ok(true);
+        }
+        let number =
+            crate::core::execution::next_attempt_number_in(state.journal.records(), reference) - 1;
+        if number < 1
+            || !state
+                .journal
+                .records()
+                .contains_key(&format!("interrupt:{reference}:{number}"))
+        {
+            return Ok(false);
+        }
+        let existing = select_attempts(state.journal.records(), state.journal.order())?
+            .into_iter()
+            .find(|item| item.request_reference == reference && item.number == number);
+        if let Some(selected) = existing
+            && selected.value["status"] == "pending"
+        {
+            let cancelled = crate::core::model::cancelled_attempt_at(selected.value, &finished_at);
+            let changes = [change(selected.id.to_owned(), cancelled)];
+            state.append_observed_attempts(&changes)?;
+            state.apply(&changes);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn authorize_history_source(
+        &self,
+        query: &super::MessageQuery,
+        target: Target<'_>,
+    ) -> Result<()> {
+        let (snapshot, messages) = {
+            let state = self.lock();
+            let snapshot = super::history::HistorySnapshot::capture(&state, query)?;
+            let messages = snapshot.messages(target)?;
+            (snapshot, messages)
+        };
+        snapshot.authorize(self, target, &messages)
     }
 
     /// 从已选中的 rewind 分支原检查点显式续行，不重新解析原正文。
@@ -577,6 +870,18 @@ impl Session {
         branch_id: &str,
     ) -> Result<Arc<Submission>> {
         super::continuation::continue_workflow(self, request_id, branch_id)
+    }
+
+    /// 对空闲的 interactive 当前分支执行一次显式历史前缀手动压缩。
+    ///
+    /// 返回含 `created` 交付标志的回执(`adopted`/`noop`/`failed`/`cancelled`/`blocked`);
+    /// 同 `operation_id` 同 `expected_head` 经当前 `read` 幂等返回原回执(`created=false`)。
+    pub async fn compact(
+        self: &Arc<Self>,
+        operation_id: &str,
+        expected_head: &Value,
+    ) -> Result<Value> {
+        super::summary_resume::admit_manual(self, operation_id, expected_head).await
     }
 
     pub fn session_id(&self) -> &str {
@@ -676,9 +981,17 @@ impl Session {
     /// 从不续做摘要。任务携带该 Submission,`close` 取消它,`wait()` 等到它
     /// 发布的终态。
     pub fn recover(self: &Arc<Self>) -> Result<bool> {
+        if let Some(resumed) = super::summary_resume::recover_manual(self)? {
+            return Ok(resumed);
+        }
         let summary = self.interrupted_summary()?;
-        let resume = if summary.is_some() {
-            // 这次输入的压缩机会已经提交且仍开放:它的收尾属于那次续做,
+        let recall = if summary.is_none() {
+            self.interrupted_recall()?
+        } else {
+            None
+        };
+        let resume = if summary.is_some() || recall.is_some() {
+            // 这次输入的压缩或召回合成位置已经提交且仍开放:它的收尾属于那次续做,
             // 不在门前落终态。过期队首的纯丢弃仍是本段的事实处置。
             self.discard_expired_heads()?;
             None
@@ -691,12 +1004,22 @@ impl Session {
         // 实现门先于 execute 门:按原绑定记录的工作不得在漂移后的部署下续行
         // ——接受已变化部署的是 rebind,不是 recover。收尾段(上方)已按共享
         // 停止顺序完成,session 保持可查询与既有通用取消。
-        if self.implementation_drifted() {
+        if self.implementation_drifted()
+            || self.recovery_model_binding_drifted(
+                summary.as_ref().map(|(submission, _)| submission.as_ref()),
+                recall.as_ref(),
+                resume.as_ref(),
+            )?
+        {
             return Err(Error::new("implementation-incompatible", 409));
         }
         self.check("execute")?;
         if let Some((submission, record)) = summary {
             self.resume_summary(submission, record);
+            return Ok(true);
+        }
+        if let Some(pending_recall) = recall {
+            self.resume_recall(pending_recall)?;
             return Ok(true);
         }
         let resumed = match resume {
@@ -711,6 +1034,257 @@ impl Session {
             return self.pump();
         }
         Ok(resumed)
+    }
+
+    /// 收尾后只核对本次续行仍可使用的冻结请求。目录解析会读 registration，
+    /// 因此状态锁内只收集绑定字段，释放后再比对。
+    fn recovery_model_binding_drifted(
+        &self,
+        summary: Option<&Submission>,
+        recall: Option<&PendingRecall>,
+        resume: Option<&Resume>,
+    ) -> Result<bool> {
+        if let Some(pending) = recall {
+            let deadline = deadline_of(&self.main_turn_record(&pending.record))
+                .or_else(|| deadline_of(&pending.record));
+            if expired(deadline.as_deref()) {
+                return Ok(false);
+            }
+            for position in &pending.positions {
+                if position.stage != InterruptedRecallStage::Frozen {
+                    continue;
+                }
+                let target = super::recall::target_for_key(&position.conversation_key);
+                if let Ok(provider) = super::recall::carrier_provider_for(self, target)
+                    && crate::core::model::selection::resolve_frozen(
+                        self,
+                        &position.recall_request,
+                        &provider,
+                    )
+                    .is_err()
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let continuation_route = match resume {
+            Some(Resume::InterruptContinuation { latest, .. }) => Some(latest.1.clone()),
+            _ => None,
+        };
+        let wait_input = match resume {
+            Some(Resume::ResumeWait(submission)) => Some(submission.request_id.as_str()),
+            _ => None,
+        };
+        let interrupted = summary.or(match resume {
+            Some(
+                Resume::ResumeWait(submission)
+                | Resume::Drive(submission)
+                | Resume::InterruptContinuation { submission, .. },
+            ) => Some(submission.as_ref()),
+            _ => None,
+        });
+        let mut inputs = std::collections::HashSet::new();
+        let mut blocked_restarts = std::collections::HashSet::new();
+        if let Some(submission) = interrupted {
+            inputs.insert(submission.request_id.clone());
+        }
+        if summary.is_none() {
+            for (request_id, submission) in self.blocked_inputs() {
+                if self.channel.is_loop() && !self.active_round(&request_id) {
+                    continue;
+                }
+                if submission.is_driving() {
+                    if !crate::core::conversation::delegation::has_parked_child(self, &request_id) {
+                        continue;
+                    }
+                } else if self.channel.is_interactive() || self.channel.kind() == "generation" {
+                    blocked_restarts.insert(request_id.clone());
+                }
+                inputs.insert(request_id);
+            }
+        }
+        if inputs.is_empty() {
+            return Ok(false);
+        }
+        let summaries = match summary {
+            Some(submission) => {
+                crate::core::execution::pending_summary_references(self, &submission.request_id)?
+            }
+            None => Vec::new(),
+        };
+
+        let routes = {
+            let state = self.lock();
+            let records = state.journal.records();
+            let current = records.get("current");
+            inputs.retain(|id| {
+                let Some(input) = state.input(id) else {
+                    return false;
+                };
+                let awaiting = state.awaits_recovery(input)
+                    && state
+                        .recovering
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == *id);
+                if !(awaiting || self.blocked_checkpoint(&state, input, current))
+                    || expired(input["deadlineAt"].as_str())
+                {
+                    return false;
+                }
+                match input["turnId"].as_str().and_then(|id| state.turns.get(id)) {
+                    Some(turn) => {
+                        stopped_turn(state.stop.as_ref(), turn).is_none()
+                            && !expired(turn["deadlineAt"].as_str())
+                    }
+                    None => stopped_terminal(state.stop.as_ref(), input).is_none(),
+                }
+            });
+            let mut latest_answers = std::collections::HashSet::new();
+            let requests: Vec<_> = state
+                .journal
+                .order()
+                .iter()
+                .rev()
+                .filter_map(|record_id| {
+                    let reference = record_id.strip_prefix("request:")?;
+                    let request = records.get(record_id)?;
+                    let owner = &request["owner"];
+                    let id = owner["submissionId"].as_str()?;
+                    if !inputs.contains(id) {
+                        return None;
+                    }
+                    let latest_answer = blocked_restarts.contains(id)
+                        && self.recovery_carrier_answer(&state, id, request)
+                        && latest_answers.insert(id);
+                    if request["result"].is_object()
+                        || (request.get("modelBindingHash").is_none()
+                            && !(latest_answer && Self::known_legacy_route(request)))
+                    {
+                        return None;
+                    }
+                    let turn_open = owner["turnId"].as_str().is_none_or(|id| {
+                        state.turns.get(id).is_some_and(|turn| {
+                            matches!(turn["status"].as_str(), Some("running" | "blocked"))
+                                && !expired(turn["deadlineAt"].as_str())
+                        })
+                    });
+                    let summary_can_resume = request["purpose"] != "summary"
+                        || summaries.iter().any(|summary| summary == reference);
+                    // ResumeWait 重建 child 的挂起等待或收尾；它从不续发 child 的旧请求。
+                    let interrupted_child = wait_input == Some(id)
+                        && owner["conversationKey"]
+                            .as_str()
+                            .is_some_and(|key| key.starts_with(super::state::CHILD_PREFIX));
+                    (turn_open
+                        && summary_can_resume
+                        && !interrupted_child
+                        && !(request["compactionAttempted"] == true
+                            && records.contains_key(&format!("compaction:{reference}"))))
+                    .then_some((reference, request))
+                })
+                .collect();
+            if requests.is_empty() && continuation_route.is_none() {
+                return Ok(false);
+            }
+            let attempts = select_attempts(records, state.journal.order())?;
+            let mut routes = requests
+                .into_iter()
+                .filter(|(reference, request)| {
+                    // 摘要的候选采用和剩余重试资格已经由 compaction 判定。
+                    if request["purpose"] == "summary" {
+                        return true;
+                    }
+                    attempts
+                        .iter()
+                        .filter(|attempt| attempt.request_reference == *reference)
+                        .max_by_key(|attempt| attempt.number)
+                        .is_none_or(|attempt| {
+                            if records
+                                .contains_key(&format!("interrupt:{reference}:{}", attempt.number))
+                            {
+                                return false;
+                            }
+                            match attempt.value["status"].as_str() {
+                                Some("pending") => true,
+                                Some("failed") => matches!(
+                                    attempt.value["error"]["code"].as_str(),
+                                    Some("authorization-unavailable" | "stop-unknown")
+                                ),
+                                _ => false,
+                            }
+                        })
+                })
+                .map(|(_, request)| {
+                    let mut route =
+                        json!({"model": request["model"], "wireModel": request["wireModel"]});
+                    if let Some(hash) = request.get("modelBindingHash") {
+                        route["modelBindingHash"] = hash.clone();
+                    }
+                    route
+                })
+                .collect::<Vec<_>>();
+            if let Some(ref request) = continuation_route {
+                let mut route =
+                    json!({"model": request["model"], "wireModel": request["wireModel"]});
+                if let Some(hash) = request.get("modelBindingHash") {
+                    route["modelBindingHash"] = hash.clone();
+                }
+                routes.push(route);
+            }
+            routes
+        };
+        Ok(routes.iter().any(|route| {
+            let Some(frozen) = route.get("modelBindingHash") else {
+                // 旧主轮会重建请求，先用原执行位置的 Provider 核对冻结 key 和 wire。
+                return crate::core::model::selection::resolve_frozen(self, route, self.provider())
+                    .is_err();
+            };
+            let model = route["model"].as_str().unwrap_or_default();
+            let Ok(bound) = self.resolve_bound_model(model) else {
+                return true;
+            };
+            let current = crate::definitions::provider::model_binding_hash(
+                model,
+                &bound.provider,
+                &bound.entry,
+            );
+            frozen.as_str() != Some(current.as_str())
+        }))
+    }
+
+    /// 旧记录只认即将从 blocked 重驱的普通主轮或单次生成。
+    fn recovery_carrier_answer(&self, state: &SessionState, id: &str, request: &Value) -> bool {
+        if request["origin"] != state.kind.origin()
+            || request
+                .get("purpose")
+                .is_some_and(|purpose| purpose != "answer")
+        {
+            return false;
+        }
+        let owner = &request["owner"];
+        if self.channel.is_interactive() {
+            owner["conversationKey"] == crate::core::conversation::RECORD_KEY
+                && owner["turnId"].as_str().is_some_and(|turn_id| {
+                    state
+                        .input(id)
+                        .is_some_and(|input| input["turnId"] == turn_id)
+                        && state.turns.get(turn_id).is_some_and(|turn| {
+                            turn["requestId"] == id && turn["status"] == "blocked"
+                        })
+                })
+        } else {
+            owner.get("turnId").is_none() && owner.get("conversationKey").is_none()
+        }
+    }
+
+    fn known_legacy_route(request: &Value) -> bool {
+        request["model"]
+            .as_str()
+            .is_some_and(|model| crate::definitions::split_model(model).is_ok())
+            && request["wireModel"]
+                .as_str()
+                .is_some_and(|wire| !wire.is_empty())
     }
 
     /// 按 channel kind 选择恢复的收尾段。
@@ -745,6 +1319,136 @@ impl Session {
             return Ok(None);
         }
         Ok(Some((submission, record)))
+    }
+
+    /// 等待恢复或 blocked 的输入是否留下可续做的召回辅助合成位置(第 2 / 第 4 行)。
+    fn interrupted_recall(&self) -> Result<Option<PendingRecall>> {
+        let blocked = self.blocked_inputs();
+        interrupted_recall(self, &blocked)
+    }
+
+    /// 把中断或 blocked 的召回合成位置交给异步恢复任务。
+    fn resume_recall(self: &Arc<Self>, pending: PendingRecall) -> Result<()> {
+        let request_id = pending.submission.request_id.clone();
+        if pending.from_blocked {
+            super::selection::authorize_selected(self, &pending.record)?;
+            if self.channel.is_interactive() {
+                let turn = pending.record["turnId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                super::interactive::reopen_turn(self, &turn)?;
+            } else {
+                self.reopen_input(&request_id)?;
+            }
+            pending.submission.reopen();
+        }
+        {
+            let mut state = self.lock();
+            if state
+                .recovering
+                .as_ref()
+                .is_some_and(|rec| rec.request_id == request_id)
+            {
+                state.recovering.take();
+            }
+        }
+        pending.submission.attach();
+        let session = Arc::clone(self);
+        tokio::spawn(async move { session.recover_recall(pending).await });
+        Ok(())
+    }
+
+    /// 完成第 2 行首次派发或第 4 行单次配对,随后继续所属 conversation。
+    async fn recover_recall(self: &Arc<Self>, pending: PendingRecall) {
+        let request_id = pending.submission.request_id.clone();
+        let submission = Arc::clone(&pending.submission);
+        match resume_interrupted_recall(self, &pending).await {
+            Ok(RecallResumeOutcome::Stopped) => {
+                submission.settle();
+            }
+            Ok(RecallResumeOutcome::Blocked) => {
+                let _ = self.block_input(&submission, &request_id, "authorization-unavailable");
+                submission.settle();
+            }
+            Ok(RecallResumeOutcome::Failed(code)) => {
+                let _ = self.fail_input(&submission, &request_id, &code, Finalize::Judged, None);
+                submission.settle();
+            }
+            Err(error) => {
+                let _ = self.fail_input(
+                    &submission,
+                    &request_id,
+                    &error.code,
+                    Finalize::Judged,
+                    error.details.as_ref(),
+                );
+                submission.settle();
+            }
+            Ok(RecallResumeOutcome::Paired) => {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut child_keys = Vec::new();
+                let mut has_root_carrier = false;
+                for pos in &pending.positions {
+                    if !seen.insert(pos.conversation_key.clone()) {
+                        continue;
+                    }
+                    if pos.conversation_key.starts_with(super::state::CHILD_PREFIX) {
+                        child_keys.push(pos.conversation_key.clone());
+                    } else {
+                        has_root_carrier = true;
+                    }
+                }
+                for key in child_keys {
+                    if self.closing() || self.input_settled(&request_id) {
+                        submission.settle();
+                        return;
+                    }
+                    crate::core::conversation::delegation::continue_child_plain(
+                        self,
+                        &pending.record,
+                        &key,
+                    )
+                    .await;
+                }
+                if self.closing() || self.input_settled(&request_id) {
+                    submission.settle();
+                    return;
+                }
+                if has_root_carrier {
+                    drive(self, &submission, &request_id, None).await;
+                    return;
+                }
+                if self
+                    .blocked_inputs()
+                    .iter()
+                    .any(|(blocked, _)| blocked == &request_id)
+                {
+                    self.lock().recovering = Some(submission);
+                    return;
+                }
+                self.lock().recovering = Some(Arc::clone(&submission));
+                let outcome = self.settle_recovering().and_then(|resume| {
+                    self.check("execute")?;
+                    match resume {
+                        Some(resume) => resume.run(self),
+                        None => Ok(false),
+                    }
+                });
+                let Ok(resumed) = outcome else {
+                    submission.settle();
+                    return;
+                };
+                if matches!(self.resume_blocked(), Ok(true) | Err(_)) {
+                    submission.settle();
+                    return;
+                }
+                if !resumed && self.channel.is_interactive() {
+                    let _ = self.pump();
+                }
+                submission.settle();
+            }
+        }
     }
 
     /// 把中断输入交给摘要续做任务。
@@ -869,9 +1573,56 @@ impl Session {
         let record = self
             .record(&request_id)
             .ok_or_else(|| Error::new("corrupt-session", 503))?;
-        // 期限先于等待复活判定:过期的挂起等待不可复活。
+        let (stopped, turn_id_opt, last_intr_ref) = {
+            let state = self.lock();
+            let turn_id_opt = record["turnId"].as_str().map(str::to_owned);
+            let stopped = match turn_id_opt.as_deref().and_then(|tid| state.turns.get(tid)) {
+                Some(turn) => stopped_turn(state.stop.as_ref(), turn).is_some(),
+                None => stopped_terminal(state.stop.as_ref(), &record).is_some(),
+            };
+            let last_intr_ref = turn_id_opt
+                .as_deref()
+                .and_then(|tid| last_interrupt_of_turn(&state, tid))
+                .and_then(|inp| inp["interrupt"]["requestRef"].as_str())
+                .map(str::to_owned);
+            (stopped, turn_id_opt, last_intr_ref)
+        };
+        // 期限先于打断续采与等待复活判定:过期的输入不可复活。
         let expired = expired(deadline_of(&self.main_turn_record(&record)).as_deref());
-        if !expired && self.resumable(&record) {
+        if !stopped
+            && !expired
+            && self.channel.is_interactive()
+            && let Some(ref turn_id) = turn_id_opt
+        {
+            let intr_state = {
+                let state = self.lock();
+                if let Some(intr) = last_interrupt_of_turn(&state, turn_id) {
+                    let old_ref = intr["interrupt"]["requestRef"]
+                        .as_str()
+                        .ok_or_else(|| Error::new("corrupt-session", 503))?
+                        .to_owned();
+                    let intr_id = intr["requestId"]
+                        .as_str()
+                        .ok_or_else(|| Error::new("corrupt-session", 503))?
+                        .to_owned();
+                    let latest = super::admission::latest_main_answer(&state, turn_id)
+                        .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                    Some((intr_id, old_ref, latest))
+                } else {
+                    None
+                }
+            };
+            if let Some((interrupt_request_id, old_ref, latest)) = intr_state {
+                return Ok(Some(Resume::InterruptContinuation {
+                    submission,
+                    turn_id: turn_id.clone(),
+                    interrupt_request_id,
+                    old_ref,
+                    latest,
+                }));
+            }
+        }
+        if !stopped && !expired && self.resumable(&record)? {
             return Ok(Some(Resume::ResumeWait(submission)));
         }
         // 未到期的中断先读这一轮自己已经判定的失败:失败 attempt 已落盘而终态
@@ -892,6 +1643,9 @@ impl Session {
             )?
         };
         self.lock().recovering.take();
+        if let Some(ref old_ref) = last_intr_ref {
+            self.settle_interrupted_attempt(old_ref)?;
+        }
         let (code, details) = match judged {
             Some(verdict) => (verdict.code, verdict.details),
             // 已过原期限按既有期限路径收尾:期限是比本轮判定更早成立的决定。
@@ -1039,10 +1793,13 @@ impl Session {
             }
         }
         if self.channel.is_interactive() {
-            return record["turnId"]
-                .as_str()
-                .and_then(|turn| state.turns.get(turn))
-                .is_some_and(|turn| turn["status"] == "blocked");
+            return matches!(record["status"].as_str(), Some("accepted" | "included"))
+                && record["turnId"]
+                    .as_str()
+                    .and_then(|turn| state.turns.get(turn))
+                    .is_some_and(|turn| {
+                        turn["status"] == "blocked" && turn["requestId"] == record["requestId"]
+                    });
         }
         record["status"] == "blocked"
     }
@@ -1083,10 +1840,64 @@ impl Session {
             super::selection::authorize_selected(self, &record)?;
             if self.channel.is_interactive() {
                 let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
+                let (turn_resume, claimed, unknown_after_send) = {
+                    let state = self.lock();
+                    if let Some(intr) = last_interrupt_of_turn(&state, &turn) {
+                        let old_ref = intr["interrupt"]["requestRef"].as_str().unwrap_or_default();
+                        let intr_id = intr["requestId"].as_str().unwrap_or_default();
+                        let latest = super::admission::latest_main_answer(&state, &turn);
+                        let claimed = state
+                            .turns
+                            .get(&turn)
+                            .is_some_and(|t| t["resumeAfterInterrupt"].as_str() == Some(intr_id));
+                        let frozen = latest.filter(|(r, _)| r != old_ref);
+                        let mut unknown = false;
+                        if let Some((ref f_ref, ref f_rec)) = frozen {
+                            let records = state.journal.records();
+                            let count =
+                                crate::core::execution::next_attempt_number_in(records, f_ref) - 1;
+                            let declared = state
+                                .messages
+                                .iter()
+                                .any(|m| m["responseRef"].as_str() == Some(f_ref.as_str()));
+                            let auth_unknown = select_attempts(records, state.journal.order())?
+                                .into_iter()
+                                .filter(|a| a.request_reference == f_ref)
+                                .max_by_key(|a| a.number)
+                                .is_some_and(|a| {
+                                    a.value["status"] == "failed"
+                                        && a.value["error"]["code"] == "authorization-unavailable"
+                                });
+                            if count > 0
+                                && !auth_unknown
+                                && (!f_rec["result"].is_object() || declared)
+                            {
+                                unknown = true;
+                            }
+                        }
+                        (frozen, claimed && !unknown, unknown)
+                    } else {
+                        (None, false, false)
+                    }
+                };
                 super::interactive::reopen_turn(self, &turn)?;
-            } else {
-                self.reopen_input(&request_id)?;
+                if unknown_after_send && !self.resumable(&record)? {
+                    self.fail_turn(
+                        &submission,
+                        &request_id,
+                        "result-unknown",
+                        Finalize::Judged,
+                        None,
+                    )?;
+                    resumed = true;
+                    continue;
+                }
+                submission.reopen();
+                start_turn(self, &submission, &request_id, turn_resume, claimed);
+                resumed = true;
+                continue;
             }
+            self.reopen_input(&request_id)?;
             submission.reopen();
             start_ref(self, &submission, &request_id, resume_ref.as_deref());
             resumed = true;
@@ -1178,14 +1989,18 @@ impl Session {
     /// 已闭合(工具批存在),等待从原 ToolCall 重建;其余中断点一律
     /// `result-unknown` 收尾。调用方先判原期限:已到期的等待不进本判定,
     /// 沿 deadline 路径收尾。
-    fn resumable(&self, record: &Value) -> bool {
+    fn resumable(&self, record: &Value) -> Result<bool> {
         if !self.channel.is_interactive() {
-            return false;
+            return Ok(false);
         }
         let Some(turn) = record["turnId"].as_str() else {
-            return false;
+            return Ok(false);
         };
-        crate::core::conversation::delegation::suspended_wait(self, Target::Main, turn).is_some()
+        if crate::core::conversation::delegation::suspended_wait(self, Target::Main, turn).is_some()
+        {
+            return Ok(true);
+        }
+        crate::core::conversation::delegation::resumable_handoff(self, Target::Main, turn)
     }
 
     /// 以成功收尾一条 generation 输入。
@@ -1320,6 +2135,23 @@ impl Session {
         )
     }
 
+    /// 新的可信 followUp 的 `submit` 门：原描述上只附加这次的提交者。
+    ///
+    /// 会话 principal 保持原值。重试的 `read` 与不带提交者的接纳仍走 [`Self::check`]。
+    pub(crate) fn check_submit(&self, submitter: &Submitter) -> Result<()> {
+        let access = json!({
+            "action": "submit",
+            "channel": self.channel.name(),
+            "sessionId": &self.session_id,
+            "principal": &self.principal,
+            "submitter": {
+                "namespace": &submitter.namespace,
+                "id": &submitter.id,
+            },
+        });
+        super::decide(&self.authorize, &access)
+    }
+
     pub(crate) fn channel(&self) -> &Channel {
         &self.channel
     }
@@ -1327,6 +2159,26 @@ impl Session {
     /// 本 session 的 skill 正文。缺失的 id 由发送方当成损坏,不回目录补读。
     pub(crate) fn skill_snapshot(&self) -> &std::collections::BTreeMap<String, String> {
         &self.skill_snapshot
+    }
+
+    /// 本 session 的可发现技能目录。空表表示关闭发现。
+    pub(crate) fn skill_catalog(&self) -> &super::skills::SkillCatalog {
+        &self.skill_catalog
+    }
+
+    /// 对给定材料来源做一次三态当前 `read` 裁决(锁外调用)。
+    pub(crate) fn source_decision(&self, sources: &[String]) -> Decision {
+        if sources.is_empty() {
+            return Decision::Allow;
+        }
+        let access = json!({
+            "action": "read",
+            "channel": self.channel.name(),
+            "sessionId": self.session_id,
+            "principal": self.principal,
+            "sources": sources,
+        });
+        (self.authorize)(&access)
     }
 
     /// 本 session 的 channel kind:执行类取值由它映射(见 `SessionKind::origin`)。
@@ -1342,8 +2194,8 @@ impl Session {
         &self.model_entry
     }
 
-    pub(crate) fn protocol(&self) -> &Arc<dyn Protocol> {
-        &self.protocol
+    pub(crate) fn protocol(&self) -> Option<&Arc<dyn Protocol>> {
+        self.protocol.as_ref()
     }
 
     /// interactive 主 conversation 与流程 kind 每轮调查共用的委派绑定;
@@ -1739,6 +2591,7 @@ impl Session {
     /// MCP 刷新整体替换注册面。进行中的轮次已持有自己的副本。
     pub(crate) fn adopt_registration(
         &self,
+        registry: Arc<crate::core::tool::Registry>,
         tools: Vec<Arc<ToolDefinition>>,
         configurations: Vec<ResolvedConfiguration>,
         delegation: Option<DelegationBinding>,
@@ -1748,6 +2601,7 @@ impl Session {
             .registration
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Registration {
+            registry,
             tools,
             configurations,
             delegation,
@@ -1760,6 +2614,21 @@ impl Session {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// 测试替换已发布注册表中的一条工具定义(模拟 MCP 刷新对注册面的原子替换)。
+    ///
+    /// 不进入宿主公开契约,不改写已冻结请求或进行中轮次的捕获面。
+    #[doc(hidden)]
+    pub fn replace_registered_tool(&self, tool: ToolDefinition) {
+        let mut registration = self.registration();
+        let mut registry = (*registration.registry).clone();
+        registry.insert(tool.name.clone(), Arc::new(tool));
+        registration.registry = Arc::new(registry);
+        *self
+            .registration
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = registration;
     }
 
     pub(crate) fn authorize(&self) -> &Authorize {
@@ -1935,6 +2804,40 @@ pub(crate) fn start_ref(
     );
 }
 
+/// 启动 interactive 同轮续采或恢复的驱动任务。
+pub(crate) fn start_turn(
+    session: &Arc<Session>,
+    submission: &Arc<Submission>,
+    request_id: &str,
+    turn_resume: Option<(String, Value)>,
+    claimed: bool,
+) {
+    submission.attach();
+    let session = Arc::clone(session);
+    let submission = Arc::clone(submission);
+    let request_id = request_id.to_owned();
+    tokio::spawn(async move {
+        drive_with_turn(
+            &session,
+            &submission,
+            &request_id,
+            None,
+            turn_resume,
+            claimed,
+        )
+        .await
+    });
+}
+
+fn last_interrupt_of_turn<'a>(state: &'a SessionState, turn_id: &str) -> Option<&'a Value> {
+    state
+        .order
+        .iter()
+        .rev()
+        .filter_map(|id| state.input(id))
+        .find(|inp| inp["turnId"].as_str() == Some(turn_id) && inp["interrupt"].is_object())
+}
+
 /// 恢复收尾之后、等 `execute` 门裁决的续行动作(design-f12 D3)。
 ///
 /// 收尾段在任何裁决下执行,只有这些动作被门拒绝:重驱动、挂起等待的复活、
@@ -1942,6 +2845,14 @@ pub(crate) fn start_ref(
 pub(crate) enum Resume {
     /// interactive 挂起在 observe(wait) 的 turn:重建等待并重驱动原输入。
     ResumeWait(Arc<Submission>),
+    /// interactive 同轮打断后的四断点续行(在 `execute` 门后裁决续冻、首发或未知结果)。
+    InterruptContinuation {
+        submission: Arc<Submission>,
+        turn_id: String,
+        interrupt_request_id: String,
+        old_ref: String,
+        latest: (String, Value),
+    },
     /// workflow/loop 输入从最后检查点重驱动。
     Drive(Arc<Submission>),
     /// 收尾已按已处理返回:非 loop 输入,或 loop 调度已停止/受阻——没有
@@ -1974,6 +2885,130 @@ impl Resume {
                 start(session, &submission, &submission.request_id);
                 Ok(true)
             }
+            Resume::InterruptContinuation {
+                submission,
+                turn_id,
+                interrupt_request_id,
+                old_ref,
+                latest,
+            } => {
+                if session.closing() {
+                    return Ok(false);
+                }
+                let record = session
+                    .record(&submission.request_id)
+                    .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                {
+                    let state = session.lock();
+                    let matches_slot = state
+                        .recovering
+                        .as_ref()
+                        .is_some_and(|r| r.request_id == submission.request_id);
+                    let running = state
+                        .turns
+                        .get(&turn_id)
+                        .is_some_and(|t| t["status"] == "running");
+                    if !matches_slot || !running {
+                        return Ok(false);
+                    }
+                }
+                if expired(deadline_of(&session.main_turn_record(&record)).as_deref()) {
+                    if session.lock().recovering.take().is_none() {
+                        return Ok(false);
+                    }
+                    session.settle_interrupted_attempt(&old_ref)?;
+                    session.settle_interrupted_turn(
+                        &submission,
+                        &submission.request_id,
+                        "deadline",
+                        None,
+                    )?;
+                    session.pump()?;
+                    return Ok(true);
+                }
+                if latest.0 != old_ref {
+                    let (count, declared, has_result, judged) = {
+                        let state = session.lock();
+                        let records = state.journal.records();
+                        let count =
+                            crate::core::execution::next_attempt_number_in(records, &latest.0) - 1;
+                        let declared = state
+                            .messages
+                            .iter()
+                            .any(|m| m["responseRef"].as_str() == Some(latest.0.as_str()));
+                        let attempt_succeeded = select_attempts(records, state.journal.order())?
+                            .into_iter()
+                            .filter(|item| item.request_reference == latest.0)
+                            .max_by_key(|item| item.number)
+                            .is_some_and(|item| item.value["status"] == "succeeded");
+                        let has_result = latest.1.get("result").is_some_and(Value::is_object)
+                            || attempt_succeeded;
+                        let judged = judged_failure(
+                            records,
+                            state.journal.order(),
+                            &submission.request_id,
+                            Some(turn_id.as_str()),
+                            Some(crate::core::conversation::RECORD_KEY),
+                        )?;
+                        (count, declared, has_result, judged)
+                    };
+                    if count > 0 && (!has_result || declared) {
+                        if declared && session.resumable(&record)? {
+                            session.settle_interrupted_attempt(&old_ref)?;
+                            return Resume::ResumeWait(submission).run(session);
+                        }
+                        if session.lock().recovering.take().is_none() {
+                            return Ok(false);
+                        }
+                        session.settle_interrupted_attempt(&old_ref)?;
+                        let (code, details) = match judged {
+                            Some(verdict) => (verdict.code, verdict.details),
+                            None => ("result-unknown".to_owned(), None),
+                        };
+                        session.settle_interrupted_turn(
+                            &submission,
+                            &submission.request_id,
+                            &code,
+                            details.as_ref(),
+                        )?;
+                        session.pump()?;
+                        return Ok(true);
+                    }
+                }
+                let claimed = {
+                    let mut state = session.lock();
+                    if state
+                        .recovering
+                        .as_ref()
+                        .is_none_or(|r| r.request_id != submission.request_id)
+                        || state
+                            .turns
+                            .get(&turn_id)
+                            .is_none_or(|t| t["status"] != "running")
+                    {
+                        return Ok(false);
+                    }
+                    state.recovering.take();
+                    state.active = Some(submission.request_id.clone());
+                    state.turns.get(&turn_id).is_some_and(|t| {
+                        t["resumeAfterInterrupt"].as_str() == Some(interrupt_request_id.as_str())
+                    })
+                };
+                session.settle_interrupted_attempt(&old_ref)?;
+                crate::core::conversation::delegation::resume_after_restart(
+                    session, &record, &turn_id,
+                )?;
+                session.notify_waiters();
+                let turn_resume = (latest.0 != old_ref).then_some(latest);
+                start_turn(
+                    session,
+                    &submission,
+                    &submission.request_id,
+                    turn_resume,
+                    claimed,
+                );
+                Ok(true)
+            }
             Resume::Drive(submission) => {
                 if session.lock().recovering.take().is_none() {
                     return Ok(false);
@@ -1993,8 +3028,10 @@ impl Resume {
 
 /// 重放出的 input 记录形状:身份、状态词汇与可复用的正文。
 fn valid_record(record: &Value, request_id: &str) -> bool {
-    const STATUSES: [&str; 7] = [
+    const STATUSES: [&str; 9] = [
         "accepted",
+        "pending",
+        "included",
         "queued",
         "blocked",
         "completed",
@@ -2042,6 +3079,7 @@ mod checkpoint_progress_tests {
             data_dir: directory.path().into(),
             channels: vec![
                 WorkflowChannel {
+                    recall: None,
                     configuration: None,
                     configuration_declaration: Default::default(),
                     knowledge: Default::default(),
@@ -2176,6 +3214,7 @@ mod response_adoption_fault_tests {
         });
         let channel: Channel = if direct {
             WorkflowChannel {
+                recall: None,
                 configuration: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
@@ -2649,6 +3688,7 @@ mod tool_activity_liveness_tests {
             })
         };
         let channel = define_workflow_channel(WorkflowChannel {
+            recall: None,
             configuration: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
@@ -2996,6 +4036,7 @@ mod investigation_budget_tests {
         journal.close();
         let journal = Journal::open(path).unwrap();
         let channel = define_loop_channel(LoopChannel {
+            recall: None,
             configuration: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
@@ -3028,10 +4069,11 @@ mod investigation_budget_tests {
                 available_hash: "h".into(),
                 provider: Value::Null,
                 model_entry: Value::Null,
-                protocol: Arc::new(UnusedProtocol),
+                protocol: Some(Arc::new(UnusedProtocol)),
                 authorize: Arc::new(|_| Decision::Allow),
                 resolve_credential: Arc::new(|_, _| Ok("secret".into())),
                 principal: json!({}),
+                registry: Arc::new(crate::core::tool::Registry::new()),
                 tools: vec![],
                 configurations: vec![],
                 delegation: None,

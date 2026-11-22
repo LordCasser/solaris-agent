@@ -14,11 +14,10 @@
     share a hash. The interactive channel's own `tools` stays normalised by
     the channel declaration (omission becomes `[]`), so it never carries the
     inherited state. An MCP tool-list refresh replaces the resolved face and
-    must not move this hash. Everything else (serve-side transport
-    declarations of providers, other channels' surfaces, credential values,
-    callbacks, and the MCP list a refresh replaces) stays out, so an
-    unrelated channel, assembly change, or tool-list refresh can never make a
-    session incompatible.
+    must not move this hash. A binding to a custom Chat gateway also keeps
+    the provider's effective access configuration for recovery. The gateway
+    descriptor carries the credential reference and uses only validated
+    static declarations, so rotating the resolved secret keeps the hash.
 
     The descriptor is plain JSON and hashes through canonical serialization
     (sorted keys, no whitespace), so the same declarations produce the same
@@ -40,9 +39,31 @@ import { canonicalJson } from '../util/json.js';
     make that session incompatible. */
 const RECOVERY_LIMITS: readonly string[] = ['maxModelCalls', 'maxToolCalls'];
 
+/** Include access configuration only for bindings that use a gateway extension. */
+function gatewayDescriptor(provider: Provider): Record<string, unknown> | undefined {
+  const { auth, endpoint, baseUrl } = provider;
+  const query = endpoint?.query ?? {};
+  const staticHeaders = Object.entries(endpoint?.headers ?? {});
+  const defaultAuthHeader = auth.scheme === 'bearer' ? 'authorization' : 'x-api-key';
+  // Provider validation restricts both classes of header names to ASCII.
+  const authHeader = auth.header?.toLowerCase() ?? defaultAuthHeader;
+  if (baseUrl !== undefined && Object.keys(query).length === 0 && staticHeaders.length === 0 && authHeader === defaultAuthHeader) {
+    return undefined;
+  }
+  return {
+    address: baseUrl === undefined ? { url: provider.endpoint.url } : { baseUrl },
+    query,
+    headers: Object.fromEntries(staticHeaders.map(([name, value]) => [name.toLowerCase(), value])),
+    type: provider.type ?? 'chat-completions',
+    outputLimitField: provider.outputLimitField ?? 'max_completion_tokens',
+    auth: { scheme: auth.scheme, header: authHeader, credentialRef: auth.credentialRef },
+  };
+}
+
 /** The resolved catalog identity a channel's requests freeze against. */
 function modelIdentity(provider: Provider, model: ProviderModel): Record<string, unknown> {
-  return { provider: provider.id, entry: model };
+  const gateway = gatewayDescriptor(provider);
+  return { provider: provider.id, entry: model, ...(gateway === undefined ? {} : { gateway }) };
 }
 
 /** The recovery-relevant declared limits, in the fixed field order. */
@@ -68,6 +89,12 @@ function declaredToolNames(names: readonly string[] | undefined): string[] | nul
   return names === undefined ? null : [...new Set(names)].sort();
 }
 
+/** Non-empty deferred names in canonical order. Omission and `[]` stay out of the hash. */
+function declaredDeferred(names: readonly string[] | undefined): string[] | undefined {
+  if (names === undefined || names.length === 0) return undefined;
+  return [...new Set(names)].sort();
+}
+
 /** One workflow/loop configuration's execution-relevant declaration.
 
     Tool names are `configuration.tools`, read through the same helper as
@@ -76,12 +103,16 @@ function declaredToolNames(names: readonly string[] | undefined): string[] | nul
     resolved `binding.tools` face stays out: an MCP refresh may drop or add
     names there without moving the hash. */
 function configurationDescriptor(binding: WorkflowBinding): Record<string, unknown> {
-  const { configuration } = binding;
+  const { configuration, provider } = binding;
+  const gateway = gatewayDescriptor(provider);
+  const deferredTools = declaredDeferred(configuration.deferredTools);
   return {
     instructions: configuration.instructions,
     model: configuration.model,
+    ...(gateway === undefined ? {} : { gateway }),
     sampling: { ...configuration.sampling },
     tools: declaredToolNames(configuration.tools),
+    ...(deferredTools === undefined ? {} : { deferredTools }),
     end: configuration.end ?? null,
   };
 }
@@ -128,6 +159,8 @@ export function implementationDescriptor(
     };
     if (channel.kind === 'interactive') {
       descriptor.tools = declaredToolNames(channel.tools);
+      const deferredTools = declaredDeferred(channel.deferredTools);
+      if (deferredTools !== undefined) descriptor.deferredTools = deferredTools;
       descriptor.delegation = delegationDescriptor(delegation);
     }
     return descriptor;

@@ -1,15 +1,18 @@
 /** Fixed timeline history: version selection, message cursors and material reads. */
+import { creatorsOn } from './timeline.js';
 import { projectMessages, sourceMessages } from '../core/context/compaction.js';
+import { authorizeRequestRead, authorizeSourceRead, skillSourceNames } from '../core/model/skillText.js';
+import { recallCandidateMessages } from '../core/recall/recall.js';
 import type { CompactionRecord } from '../core/context/compaction.js';
-import type { HistoryMessage } from '../core/context/messages.js';
+import { isInterruptNote, withoutInterruptNotes, type HistoryMessage } from '../core/context/messages.js';
 import { CONVERSATION_ID, CONVERSATION_KEY, checkPairing, loadMessages, parseMessage } from '../core/conversation/conversation.js';
 import type { ConversationMessage } from '../core/conversation/conversation.js';
 import type { ConversationEntry } from '../core/conversation/delegation/state.js';
-import { ASK_INSTRUCTION } from '../core/conversation/delegation/message.js';
+import { ASK_INSTRUCTION, consumedProducers, pageHandoff } from '../core/conversation/delegation/message.js';
 import { messageViews } from '../core/surface/views.js';
 import type { MessageView } from '../core/surface/views.js';
 import { ownedRefs } from '../core/tool/arguments.js';
-import { artifactsDirOf, evidenceValue } from '../core/tool/evidence.js';
+import { CONTINUATION_REF, artifactsDirOf, evidenceValue } from '../core/tool/evidence.js';
 import { parseCall } from '../core/tool/records.js';
 import type { CallRecord } from '../core/tool/records.js';
 import { ServiceError } from '../errors/serviceError.js';
@@ -63,8 +66,8 @@ function corrupt(): ServiceError {
 
 /** Sources the session log froze for one tool name.
 
-    Fact reads and history delivery share this lookup. An undeclared name is
-    not an empty grant: the host must not be asked as if the call touched no
+    A call written before `sources` existed falls back here. An undeclared name
+    is not an empty grant: the host must not be asked as if the call touched no
     material. A missing or corrupt snapshot keeps the errors `toolSources`
     already raises. */
 export function loggedToolSources(records: ReadonlyMap<string, unknown>, name: string): readonly string[] {
@@ -82,6 +85,46 @@ export function frozenCallSources(records: ReadonlyMap<string, unknown>, call: C
   const frozen = callSources(call);
   if (frozen !== undefined) return frozen;
   return loggedToolSources(records, call.name);
+}
+
+/** Whether this conversation committed `call` on the selected path. */
+function sameConversationCall(messages: readonly ConversationMessage[], call: CallRecord): boolean {
+  for (const message of messages) {
+    if (message.turnId !== call.turnId) continue;
+    if (message.role === 'tool' && message.callRef === call.callRef && message.name === call.name) return true;
+    if (message.toolCalls?.some(entry => entry.callRef === call.callRef && entry.name === call.name)) return true;
+  }
+  return false;
+}
+
+/** The persisted producer of one succeeded page, or undefined for a legacy bare digest.
+
+    `producerCallRef` is resolved in the selected path's records and must be a
+    succeeded call this conversation committed or received through a consumed
+    handoff before the page declaration. A `p1.` page with no locator, or a locator whose
+    continuation is not that `p1`, is corrupt and is not reread as the earliest
+    `ownedRefs` owner. A bare digest written before the field returns undefined
+    so the caller keeps that walk. */
+export function committedPageProducer(
+  records: ReadonlyMap<string, unknown>,
+  messages: readonly ConversationMessage[],
+  page: CallRecord,
+  artifactRef: string,
+  conversationId: string,
+): { call: CallRecord; conversationId: string } | undefined {
+  const locator = page.producerCallRef;
+  if (locator === undefined) {
+    if (CONTINUATION_REF.test(artifactRef)) throw corrupt();
+    return undefined;
+  }
+  const saved = records.get(`call:${locator}`);
+  if (saved === undefined) throw corrupt();
+  const producer = parseCall(locator, saved);
+  if (producer.status !== 'succeeded') throw corrupt();
+  if (CONTINUATION_REF.test(artifactRef) && producer.continuation?.p1 !== artifactRef) throw corrupt();
+  if (sameConversationCall(messages, producer)) return { call: producer, conversationId };
+  const owner = pageHandoff(records, messages, page, artifactRef, conversationId);
+  return { call: owner.call, conversationId: owner.locator.conversationId };
 }
 
 function invalidCursor(): ServiceError {
@@ -122,8 +165,34 @@ export function captureHistory(session: Session, options: HistoryOptions = {}): 
   const range = visible(index, branchId, head);
   if (range === null) throw new ServiceError('invalid-head');
   if (range.untilSeq !== null && range.untilSeq > untilCommit) throw new ServiceError('invalid-input');
-  const records = session.journal.snapshot({ ...(range.seqs === null ? {} : { seqs: range.seqs }), untilSeq: untilCommit });
-  return { branchId: range.branchId, head: range.head, untilCommit, seqs: range.seqs, records };
+  const seqs = range.seqs === null ? null : historySeqs(session, index, range.nodes, range.branchId!, untilCommit);
+  const records = session.journal.snapshot({ ...(seqs === null ? {} : { seqs }), untilSeq: untilCommit });
+  return { branchId: range.branchId, head: range.head, untilCommit, seqs, records };
+}
+
+/** A non-node operation at a fork point follows only the branch that performed it. */
+export function historySeqs(session: Session, index: ReturnType<typeof checkedTimeline>, nodes: readonly string[], branchId: string, untilCommit: number): Set<number> {
+  const seqs = new Set(nodes.map(id => index.nodes.get(id)!.seq));
+  let creators: ReturnType<typeof creatorsOn> | undefined;
+  for (const key of session.journal.records.keys()) {
+    if (!key.startsWith('compaction-op:')) continue;
+    const op = session.journal.records.get(key);
+    if (!isJsonObject(op) || !isJsonObject(op.branch) || typeof op.branch.head !== 'string') throw corrupt();
+    const at = nodes.indexOf(op.branch.head);
+    if (at < 0) continue;
+    const next = nodes[at + 1];
+    let owner = branchId;
+    if (next !== undefined) {
+      creators ??= creatorsOn(index, nodes.at(-1)!);
+      const creator = creators.get(next);
+      if (creator === undefined) throw corrupt();
+      owner = creator.branchId;
+    }
+    if (owner === op.branch.branchId) {
+      for (const version of session.journal.versions(key, { untilSeq: untilCommit })) seqs.add(version.commitSeq);
+    }
+  }
+  return seqs;
 }
 
 export function encodeHistoryCursor(cursor: HistoryCursor): string {
@@ -182,6 +251,9 @@ export function messages(session: Session, options: MessageQuery = {}): MessageP
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new ServiceError('invalid-input');
   const { snapshot, nextPosition } = messageSnapshot(session, options);
   const history = readHistory(session, snapshot);
+  for (const message of history) {
+    if (message.role === 'user' && message.sources?.length) authorizeSourceRead(session, message.sources);
+  }
   const views = messageViews(history).filter((view): view is MessageView => view !== null && view.index >= nextPosition);
   const page = views.slice(0, limit);
   const nextCursor = views.length <= limit ? null : encodeHistoryCursor({
@@ -326,28 +398,74 @@ function askMessages(session: Session, snapshot: HistorySnapshot, key: string, h
 export function readHistory(session: Session, snapshot: HistorySnapshot, key = CONVERSATION_KEY, throughIndex?: number): ConversationMessage[] {
   session.check('read');
   const seenCalls = new Set<string>();
-  const read = (snapshot: HistorySnapshot, conversation: string, history: readonly ConversationMessage[], receiptsOnly: boolean): void => {
-    const receipted = new Set(history.filter(message => message.role === 'tool').map(message => message.callRef));
+  const read = (snapshot: HistorySnapshot, conversation: string, history: readonly ConversationMessage[], receiptsOnly: boolean, originalSources?: readonly string[]): void => {
+    const receipted = new Set(history.filter(message => message.role === 'tool' && !isInterruptNote(message)).map(message => message.callRef));
     const calls = new Map<string, CallRecord>();
     for (const message of history) {
+      // Control slots stay in the returned physical history. They are not
+      // material: authorizing them would treat a sampling note as a source.
+      if (isInterruptNote(message)) continue;
       const refs = [...(message.toolCalls ?? []).map(call => call.callRef), ...(message.callRef === undefined ? [] : [message.callRef])];
       for (const ref of refs) {
         if ((!receiptsOnly || receipted.has(ref)) && !calls.has(ref)) calls.set(ref, parseCall(ref, snapshot.records.get(`call:${ref}`)));
       }
     }
-    const authorize = (call: CallRecord): void => {
+    // A page's producer is not an independent material source. Hold its own
+    // check until the page's operation gate passes, so a refused read_artifact
+    // never restores that prepared snapshot. Calls without producerCallRef stay
+    // on the previous walk.
+    const deferred = new Set<string>();
+    for (const call of calls.values()) {
+      if (call.name === 'read_artifact' && call.status === 'succeeded' && call.producerCallRef !== undefined) deferred.add(call.producerCallRef);
+    }
+    const full = checkedMessages(session, snapshot, conversation);
+    const owner = snapshot.records.get(conversation);
+    if (!isJsonObject(owner) || typeof owner.conversationId !== 'string') throw corrupt();
+    const cid = owner.conversationId;
+    const readOriginal = (call: CallRecord, origin: string, sources?: readonly string[]): void => {
       if (seenCalls.has(call.callRef)) return;
+      if (origin === cid) { authorize(call, true, sources); return; }
+      const key = conversationKey(snapshot, origin);
+      const receipts = checkedMessages(session, snapshot, key).filter(message => message.role === 'tool' && message.callRef === call.callRef);
+      if (receipts.length !== 1) throw corrupt();
+      read(snapshot, key, receipts, true, sources);
+    };
+    const authorize = (call: CallRecord, fromPage = false, gateSources?: readonly string[]): void => {
+      if (seenCalls.has(call.callRef)) return;
+      if (!fromPage && deferred.has(call.callRef)) return;
       seenCalls.add(call.callRef);
       const prepared = preparedValue(session, call);
+      // Resolve sources only when this call has a prepared value to check.
+      // An uninterpreted call has none, and looking its name up would turn
+      // "not a declared tool" into authorization-unavailable.
+      let sources = gateSources;
       if (prepared !== undefined && prepared !== null) {
-        session.checkTool('read', { name: call.name, arguments: prepared }, frozenCallSources(snapshot.records, call));
+        sources ??= frozenCallSources(snapshot.records, call);
+        // A page's producer is checked with the sources that page froze.
+        session.checkTool('read', { name: call.name, arguments: prepared }, sources);
       }
       if (call.name === 'read_artifact' && call.status === 'succeeded') {
         if (!isJsonObject(prepared) || typeof prepared.artifactRef !== 'string') throw corrupt();
         const artifactRef = prepared.artifactRef;
-        const source = [...calls.values()].find(candidate => candidate.callRef !== call.callRef && ownedRefs(candidate).includes(artifactRef));
+        const located = call.producerCallRef !== undefined || CONTINUATION_REF.test(artifactRef)
+          ? committedPageProducer(snapshot.records, full, call, artifactRef, cid)
+          : undefined;
+        const source = located?.call ?? [...calls.values()].find(candidate => candidate.callRef !== call.callRef && ownedRefs(candidate).includes(artifactRef));
         if (source === undefined) throw new ServiceError('artifact-not-found', 503);
-        authorize(source);
+        const relay = call.producerCallRef === source.callRef ? (sources ?? frozenCallSources(snapshot.records, call)) : undefined;
+        readOriginal(source, located?.conversationId ?? cid, relay);
+      }
+      if (call.name === 'recall' && call.recallRequestRef !== undefined) {
+        const candidates = recallCandidateMessages(snapshot.records, full, call.callRef, call.recallRequestRef);
+        for (const candidate of candidates) {
+          if (candidate.role === 'tool' && candidate.callRef !== undefined && candidate.callRef !== call.callRef) {
+            authorize(parseCall(candidate.callRef, snapshot.records.get(`call:${candidate.callRef}`)));
+          } else if (candidate.role === 'assistant' && candidate.responseRef !== undefined) {
+            const producing = snapshot.records.get(`request:${candidate.responseRef}`);
+            if (!isJsonObject(producing)) throw corrupt();
+            authorizeRequestRead(session, producing);
+          }
+        }
       }
       if (call.evidence === undefined) return;
       if (call.name === 'conversation_observe') {
@@ -360,11 +478,23 @@ export function readHistory(session: Session, snapshot: HistorySnapshot, key = C
           read(snapshot, targetKey, prefix, true);
         }
       } else if (call.name === 'conversation_message' && isJsonObject(prepared) && prepared.mode === 'ask') {
-        const target = askMessages(session, snapshot, conversation, history, call, prepared);
+        const target = askMessages(session, snapshot, conversation, full, call, prepared);
         read(target.snapshot, target.key, target.history, true);
       }
     };
-    for (const call of calls.values()) authorize(call);
+    for (const call of calls.values()) authorize(call, false, originalSources);
+    const catalogSources: string[] = [];
+    for (const message of history) {
+      if (isInterruptNote(message)) continue;
+      for (const original of consumedProducers(snapshot.records, message, cid)) readOriginal(original.call, original.locator.conversationId, original.locator.sources);
+      if (message.role !== 'assistant' || message.responseRef === undefined) continue;
+      const request = snapshot.records.get(`request:${message.responseRef}`);
+      if (!isJsonObject(request)) continue;
+      for (const source of skillSourceNames(request.catalogSkills)) {
+        if (!catalogSources.includes(source)) catalogSources.push(source);
+      }
+    }
+    if (catalogSources.length > 0) authorizeSourceRead(session, catalogSources);
   };
   const checked = checkedMessages(session, snapshot, key);
   const history = throughIndex === undefined ? checked : checked.filter(message => message.index <= throughIndex);
@@ -381,7 +511,7 @@ export function readContext(session: Session, snapshot: HistorySnapshot, key = C
     branchId: snapshot.branchId, head: snapshot.head, untilCommit: snapshot.untilCommit,
     conversationKey: key, conversationId: conversation.conversationId,
   };
-  const original = readHistory(session, snapshot, key, throughIndex);
+  const original = withoutInterruptNotes(readHistory(session, snapshot, key, throughIndex));
   const { messages, compaction } = projectMessages(snapshot.records, original, historySource.conversationId);
   return {
     historySource,
@@ -400,7 +530,7 @@ export function historyConversations(session: Session, entries: ReadonlyMap<stri
     visible.set(key, {
       ...entry,
       ...(['working', 'completed', 'failed', 'cancelled'].includes(String(record.status)) ? { status: record.status as ConversationEntry['status'] } : {}),
-      history: () => readHistory(session, snapshot, key),
+      history: () => withoutInterruptNotes(readHistory(session, snapshot, key)),
     });
   }
   return visible;

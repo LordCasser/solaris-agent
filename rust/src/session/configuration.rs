@@ -16,13 +16,16 @@
 //! 提交锁、镜像与通知边界在 [state](state.rs),rebind 的清空在同一批里由
 //! [rebind](rebind.rs) 组装。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
+use super::Decision;
 use super::Session;
 use super::SessionKind;
+use super::handle::Registration;
 use super::state::SessionState;
+use crate::definitions::provider::split_model;
 use crate::definitions::{
     EXPLICIT_KEY, SNAPSHOT_FIELD, accept_explicit, branch_explicit_id, project_values,
 };
@@ -30,6 +33,11 @@ use crate::errors::{Error, Result};
 use crate::records::timeline;
 use crate::session::state::change;
 use crate::util::clone;
+
+pub(crate) struct BoundModel {
+    pub(crate) provider: Value,
+    pub(crate) entry: Value,
+}
 
 impl Session {
     /// 公开配置视图 `{sessionId, commitSeq, branchId?, options, values}`。
@@ -40,16 +48,20 @@ impl Session {
     /// 读取只做一次 session 元数据 `read` 三态检查:不追加、不派发、不恢复。
     pub fn configuration(&self) -> Result<Value> {
         self.check("read")?;
-        let state = self.lock();
-        configuration_view(&state, self.session_id())
+        let view = {
+            let state = self.lock();
+            configuration_view(&state, self.session_id())?
+        };
+        self.filter_discoverable(view)
     }
 
     /// 完整替换显式层并返回同一形状的公开视图。
     ///
     /// 次序固定:形状(未知字段、`null`、重复项、类型、范围、未声明选择器、
-    /// 模型-输出组合),然后 `configure` 三态,然后分支,再是所选模型与材料的
-    /// 当前授权,最后在同一次提交锁内复查 head 并追加。`values` 为 `{}` 清空
-    /// 显式层,回到创建快照的宿主默认。同值零追加;本路径不碰输入、队列、
+    /// 模型-输出组合),然后 `configure` 三态,然后分支,再是对显式 `discoverableSkills`
+    /// 逐项核对当前 `read` 并验证成员资格、以及所选模型与 `knowledge` 的当前授权,
+    /// 提交前准备已授权回执并在同一次提交锁内复查关闭与 head 后追加。`values` 为 `{}`
+    /// 清空显式层,回到创建快照的宿主默认。同值零追加;本路径不碰输入、队列、
     /// 执行或 binding 记录,也不要求 session 空闲。
     pub fn configure(&self, values: &Value, expected_branch: Option<&str>) -> Result<Value> {
         let (options, defaults) = {
@@ -59,37 +71,183 @@ impl Session {
         let explicit = accept_explicit(&options, &defaults, values, &self.configuration_models())?;
         self.check("configure")?;
         let captured = self.configuration_branch(expected_branch)?;
+        self.authorize_discoverable_choice(&explicit, &options)?;
         self.authorize_explicit(&explicit)?;
-        let mut state = self.lock();
-        recheck_head(&state, captured.as_ref())?;
-        if state.explicit_layer()? != explicit {
-            let mut changes = vec![change(EXPLICIT_KEY.to_owned(), explicit.clone())];
-            if let Some((branch_id, _)) = &captured {
-                changes.push(change(branch_explicit_id(branch_id), explicit.clone()));
-            }
-            state.append(&changes)?;
+        let (changed, candidate) = {
+            let state = self.lock();
+            recheck_head(&state, captured.as_ref())?;
+            let current = state.explicit_layer()?;
+            let view = configuration_view(&state, self.session_id())?;
+            (current != explicit, view)
+        };
+        if !changed {
+            return self.filter_discoverable(candidate);
         }
-        configuration_view(&state, self.session_id())
+        // 提交前验证回执可交付,避免写出已知无法返回回执的配置更新。
+        let mut preview = candidate;
+        preview["values"] = project_values(&defaults, &explicit)?;
+        self.filter_discoverable(preview)?;
+        let committed = {
+            let mut state = self.lock();
+            if self.closing() {
+                return Err(Error::new("session-closed", 503));
+            }
+            recheck_head(&state, captured.as_ref())?;
+            if state.explicit_layer()? != explicit {
+                let mut changes = vec![change(EXPLICIT_KEY.to_owned(), explicit.clone())];
+                if let Some((branch_id, _)) = &captured {
+                    changes.push(change(branch_explicit_id(branch_id), explicit.clone()));
+                }
+                state.append(&changes)?;
+            }
+            configuration_view(&state, self.session_id())?
+        };
+        self.filter_discoverable(committed)
+    }
+
+    /// 显式 `discoverableSkills` 先逐项问当前 `read(skill:<id>)`,再检查允许集成员资格。
+    ///
+    /// 失权与不可确认对隐藏 ID 和未声明 ID 给出同一授权结果,失败零写入。
+    fn authorize_discoverable_choice(&self, explicit: &Value, options: &Value) -> Result<()> {
+        let Some(listed) = explicit.get("discoverableSkills") else {
+            return Ok(());
+        };
+        let Some(listed) = listed.as_array() else {
+            return Err(Error::new("invalid-configuration", 400));
+        };
+        let mut ids = Vec::with_capacity(listed.len());
+        for item in listed {
+            let Some(id) = item.as_str() else {
+                return Err(Error::new("invalid-configuration", 400));
+            };
+            match self.source_decision(&[format!("skill:{id}")]) {
+                Decision::Allow => ids.push(id),
+                Decision::Deny => return Err(Error::new("forbidden", 403)),
+                Decision::Unknown => return Err(Error::new("authorization-unavailable", 503)),
+            }
+        }
+        let allowed: HashSet<&str> = options
+            .get("discoverableSkills")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        for id in ids {
+            if !allowed.contains(id) {
+                return Err(Error::new("invalid-configuration", 400));
+            }
+        }
+        Ok(())
+    }
+
+    /// 仅投影当前 `read` 明确放行的 `discoverableSkills` ID;任一不可确认返回 503、零部分视图。
+    fn filter_discoverable(&self, mut view: Value) -> Result<Value> {
+        let option_ids: Option<Vec<String>> = view
+            .get("options")
+            .and_then(|o| o.get("discoverableSkills"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        let value_ids: Option<Vec<String>> = view
+            .get("values")
+            .and_then(|v| v.get("discoverableSkills"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        if option_ids.is_none() && value_ids.is_none() {
+            return Ok(view);
+        }
+        let mut seen = Vec::new();
+        for id in option_ids
+            .iter()
+            .flatten()
+            .chain(value_ids.iter().flatten())
+        {
+            if !seen.contains(id) {
+                seen.push(id.clone());
+            }
+        }
+        let mut readable = HashSet::new();
+        for id in &seen {
+            match self.source_decision(&[format!("skill:{id}")]) {
+                Decision::Allow => {
+                    readable.insert(id.as_str());
+                }
+                Decision::Deny => {}
+                Decision::Unknown => return Err(Error::new("authorization-unavailable", 503)),
+            }
+        }
+        if let Some(ids) = option_ids {
+            let filtered: Vec<String> = ids
+                .into_iter()
+                .filter(|id| readable.contains(id.as_str()))
+                .collect();
+            view["options"]["discoverableSkills"] = json!(filtered);
+        }
+        if let Some(ids) = value_ids {
+            let filtered: Vec<String> = ids
+                .into_iter()
+                .filter(|id| readable.contains(id.as_str()))
+                .collect();
+            view["values"]["discoverableSkills"] = json!(filtered);
+        }
+        Ok(view)
     }
 
     /// 会话绑定位置上的模型目录条目,键为 `provider/model`。
-    ///
-    /// 输出上限与上下文窗口检查只看本次会话实际绑定的 provider:channel 级
-    /// provider、每个命名配置与每个委派目标。派发端按输入已固定的选择取条目
-    /// (见 [core/model/selection](../core/model/selection.rs)),不重新授权。
     pub(crate) fn configuration_models(&self) -> BTreeMap<String, Value> {
-        let mut models = BTreeMap::new();
-        absorb(&mut models, self.provider());
         let registration = self.registration();
-        for resolved in &registration.configurations {
-            absorb(&mut models, &resolved.provider);
-        }
-        if let Some(binding) = &registration.delegation {
-            for target in &binding.targets {
-                absorb(&mut models, &target.provider);
-            }
+        let mut models = BTreeMap::new();
+        for provider in bound_providers(self.provider(), &registration) {
+            absorb(&mut models, provider);
         }
         models
+    }
+
+    /// 在 channel、命名配置与委派目标的同一个目录范围内解析完整模型 key。
+    pub(crate) fn resolve_bound_model(&self, key: &str) -> Result<BoundModel> {
+        let (provider_id, model_id) = split_model(key).map_err(|_| corrupt())?;
+        let registration = self.registration();
+        bound_providers(self.provider(), &registration)
+            .filter(|provider| provider["id"].as_str() == Some(provider_id))
+            .filter_map(|provider| {
+                let entry = provider["models"]
+                    .as_array()?
+                    .iter()
+                    .find(|entry| entry["id"].as_str() == Some(model_id))?;
+                Some((provider, entry))
+            })
+            .last()
+            .map(|(provider, entry)| BoundModel {
+                provider: provider.clone(),
+                entry: entry.clone(),
+            })
+            .ok_or_else(corrupt)
+    }
+
+    /// 模型执行门沿用会话描述，并附上这次实际执行的完整目录 key。
+    pub(crate) fn check_model_execute(&self, model: &str) -> Result<()> {
+        super::decide(
+            self.authorize(),
+            &json!({
+                "action": "execute",
+                "channel": self.channel().name(),
+                "sessionId": self.session_id(),
+                "principal": self.principal(),
+                "model": model,
+            }),
+        )
     }
 
     /// 校验提交的分支确认,返回提交锁内要复查的 `(branchId, head)` 整对。
@@ -360,6 +518,25 @@ fn current_field<'a>(current: &'a Map<String, Value>, field: &str) -> Result<&'a
 
 fn corrupt() -> Error {
     Error::new("corrupt-session", 503)
+}
+
+fn bound_providers<'a>(
+    channel_provider: &'a Value,
+    registration: &'a Registration,
+) -> impl Iterator<Item = &'a Value> {
+    std::iter::once(channel_provider)
+        .chain(
+            registration
+                .configurations
+                .iter()
+                .map(|resolved| &resolved.provider),
+        )
+        .chain(
+            registration
+                .delegation
+                .iter()
+                .flat_map(|binding| binding.targets.iter().map(|target| &target.provider)),
+        )
 }
 
 /// 收一份 provider 声明的全部模型条目。

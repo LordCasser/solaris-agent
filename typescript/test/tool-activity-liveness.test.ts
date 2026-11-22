@@ -174,7 +174,7 @@ test('read_artifact and end register only their actual operations after current 
       assert.ok(evidence !== undefined && 'artifactRef' in evidence);
       return yieldEvent(event(call('read_artifact', JSON.stringify({ artifactRef: evidence.artifactRef, offset: 0, limit: 32 }))));
     }
-    return yieldEvent(end());
+    return yieldEvent({ type: 'result', text: 'done', stop: 'stop' });
   } };
   ({ session } = new Workspace(t).open(protocol, chat(), [tool], access => {
     if (access.tool !== undefined) assert.equal(session.activeToolCalls.size, 0, 'authorization never observes a not-yet-entered call');
@@ -188,28 +188,38 @@ test('read_artifact and end register only their actual operations after current 
   };
   assert.equal((await (await session.submit('r1', 'go')).wait()).status, 'completed');
   const actual = calls(session);
-  assert.deepEqual(actual.map(record => record.name), ['work', 'read_artifact', 'end']);
+  assert.deepEqual(actual.map(record => record.name), ['work', 'read_artifact']);
   assert.deepEqual(entries, actual.map(record => record.callRef));
   assert.deepEqual(released, entries);
   assert.equal(session.activeToolCalls.size, 0);
 });
 
-test('a stop reentered from allowing authorization never registers ordinary or end work', { timeout: 5000 }, async t => {
-  for (const name of ['work', 'end']) {
-    let session: Session;
-    const entered: string[] = [];
-    const tool = defineTool({ name: 'work', description: 'Must not run.', parameters: PARAMETERS, execute: () => assert.fail('stopped work dispatched') });
-    const protocol = new ScriptedProtocol([{ toolCalls: [call(name, name === 'end' ? '{"answer":"done"}' : '{"n":0}')] }]);
-    ({ session } = new Workspace(t).open(protocol, chat(), [tool], access => {
-      if (access.action === 'execute' && access.tool?.name === name) void session.cancel();
-      return true;
-    }));
-    const track = session.trackTool.bind(session);
-    session.trackTool = ref => { entered.push(ref); return track(ref); };
-    assert.equal((await (await session.submit('r1', 'go')).wait()).status, 'cancelled');
-    assert.deepEqual(entered, []);
-    assert.equal(session.activeToolCalls.size, 0);
-  }
+test('a stop reentered from allowing authorization never registers ordinary work', { timeout: 5000 }, async t => {
+  let session: Session;
+  const entered: string[] = [];
+  const tool = defineTool({ name: 'work', description: 'Must not run.', parameters: PARAMETERS, execute: () => assert.fail('stopped work dispatched') });
+  const protocol = new ScriptedProtocol([{ toolCalls: [call('work', '{"n":0}')] }]);
+  ({ session } = new Workspace(t).open(protocol, chat(), [tool], access => {
+    if (access.action === 'execute' && access.tool?.name === 'work') void session.cancel();
+    return true;
+  }));
+  const track = session.trackTool.bind(session);
+  session.trackTool = ref => { entered.push(ref); return track(ref); };
+  assert.equal((await (await session.submit('r1', 'go')).wait()).status, 'cancelled');
+  assert.deepEqual(entered, []);
+  assert.equal(session.activeToolCalls.size, 0);
+});
+
+test('an uninvited end is not registered work', { timeout: 5000 }, async t => {
+  const entered: string[] = [];
+  const tool = defineTool({ name: 'work', description: 'Must not run.', parameters: PARAMETERS, execute: () => assert.fail('end dispatched work') });
+  const protocol = new ScriptedProtocol([{ toolCalls: [call('end', '{"answer":"done"}')] }, { text: 'done' }]);
+  const { session } = new Workspace(t).open(protocol, chat(), [tool]);
+  const track = session.trackTool.bind(session);
+  session.trackTool = ref => { entered.push(ref); return track(ref); };
+  assert.equal((await (await session.submit('r1', 'go')).wait()).status, 'completed');
+  assert.deepEqual(entered, []);
+  assert.equal(calls(session).find(record => record.name === 'end')?.status, 'not-executed');
 });
 
 function delegationChat() {

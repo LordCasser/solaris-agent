@@ -10,8 +10,11 @@ import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits } from './configOptions.js';
 import type { Limits } from './configOptions.js';
-import { captureDeclaration, captureInstructionPresets, freezeSurface, keepKnowledge } from './configuration.js';
+import { captureDeclaration, captureInstructionPresets, freezeSurface, keepDiscoverable, keepKnowledge } from './configuration.js';
+import type { DiscoverableSkillEntry } from './configuration.js';
 import type { ConfigurationDeclaration, ConfigurationSurface, InstructionPresetTable } from './configuration.js';
+import { readRecall } from './channel.js';
+import type { RecallDeclaration } from './channel.js';
 import { parseDelegation } from './delegation.js';
 import type { Delegation, DelegationInput } from './delegation.js';
 import { readExecute } from './workflowChannel.js';
@@ -24,7 +27,7 @@ import type {
   WorkflowReadOutput,
 } from './workflowChannel.js';
 
-const INPUT_KEYS = ['name', 'version', 'intervalMs', 'execute', 'initial', 'advance', 'progress', 'readOutput', 'delegation', 'limits', 'configuration'];
+const INPUT_KEYS = ['name', 'version', 'intervalMs', 'execute', 'initial', 'advance', 'progress', 'readOutput', 'delegation', 'limits', 'configuration', 'recall'];
 
 /** The declared limits of one round: its deadline and its investigation budgets.
 
@@ -57,6 +60,14 @@ export type LoopChannel = {
   knowledgeDirectory?: string;
   /** Declared ids, or null when `ids` was omitted and init discovers them. */
   knowledgeIds?: readonly string[] | null;
+  /** Host-authored discoverable entries. Absent means discovery is off. */
+  discoverableEntries?: readonly DiscoverableSkillEntry[];
+  /** The directory used when knowledge did not supply one. */
+  discoverableDirectory?: string;
+  /** Token budget for one catalog disclosure. Absent until discovery is declared. */
+  catalogBudgetTokens?: number;
+  /** Host synthesis choice. Absent and `{synthesis:false}` both freeze evidence-only recall. */
+  recall?: RecallDeclaration;
 };
 
 export type LoopChannelInput = {
@@ -72,6 +83,8 @@ export type LoopChannelInput = {
   limits?: Limits;
   /** The public configuration surface this channel opens to callers. */
   configuration?: ConfigurationDeclaration;
+  /** Optional compacted-history recall. Omission keeps lexical evidence only. */
+  recall?: RecallDeclaration;
 };
 
 /** Require one declared interval: a positive safe integer, or invalid-channel. */
@@ -117,5 +130,8 @@ export function defineLoopChannel(input: LoopChannelInput): LoopChannel {
   const presets = captureInstructionPresets(raw.configuration);
   if (Object.keys(presets).length > 0) channel.instructionPresets = presets;
   keepKnowledge(channel, raw.configuration);
+  keepDiscoverable(channel, raw.configuration);
+  const recall = readRecall(raw.recall);
+  if (recall !== undefined) channel.recall = recall;
   return channel;
 }

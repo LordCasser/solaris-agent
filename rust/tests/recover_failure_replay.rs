@@ -288,6 +288,7 @@ fn direct_advance() -> Advance {
 
 fn flow() -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![configuration("ask", "Ask once.")],
@@ -310,6 +311,7 @@ fn flow() -> Channel {
 
 fn tick() -> Channel {
     define_loop_channel(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,

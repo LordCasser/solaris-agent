@@ -15,12 +15,15 @@ const DELTA_KINDS: [&str; 2] = ["text", "reasoning"];
 /// 调用:observation 锁不得反向取得 state 锁,唤醒内部只作非阻塞通知。
 pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
 
-#[derive(Default)]
 pub(crate) struct Observation {
     usage: Map<String, Value>,
     final_fields: BTreeSet<String>,
+    pub(crate) started: bool,
+    pub(crate) draining: bool,
     pub(crate) active: bool,
     pub(crate) frozen: bool,
+    interrupted_tx: tokio::sync::watch::Sender<bool>,
+    deadline_tx: tokio::sync::watch::Sender<Option<String>>,
     /// 预览归属的 `(requestRef, attempt)`;`bind_preview` 之前为空。
     identity: Option<(String, u64)>,
     /// 折叠出的真实草稿块;首个 delta 之前为空。
@@ -37,6 +40,28 @@ pub(crate) struct Observation {
     notify: Option<Notify>,
 }
 
+impl Default for Observation {
+    fn default() -> Self {
+        Self {
+            usage: Map::new(),
+            final_fields: BTreeSet::new(),
+            started: false,
+            draining: false,
+            active: false,
+            frozen: false,
+            interrupted_tx: tokio::sync::watch::channel(false).0,
+            deadline_tx: tokio::sync::watch::channel(None).0,
+            identity: None,
+            blocks: None,
+            sequence: 0,
+            last: None,
+            retained: false,
+            discarded: false,
+            notify: None,
+        }
+    }
+}
+
 pub(crate) type Observations = Arc<Mutex<Observation>>;
 
 pub(crate) fn lock(observations: &Observations) -> MutexGuard<'_, Observation> {
@@ -48,7 +73,7 @@ pub(crate) fn lock(observations: &Observations) -> MutexGuard<'_, Observation> {
 impl Observation {
     /// Validate a whole protocol observation before adopting any part of it.
     pub(crate) fn observe(&mut self, event: &Value) -> Result<()> {
-        if self.frozen {
+        if self.frozen || (self.started && !self.active && !self.draining) {
             return Ok(());
         }
         let invalid = || Error::model("invalid-stream", false);
@@ -133,6 +158,61 @@ impl Observation {
         self.retained = false;
         self.blocks = None;
         self.last = None;
+    }
+
+    /// 标记本次采样已在本进程实际启动;同一句柄只允许启动一次。
+    pub(crate) fn start(&mut self, deadline: Option<&str>) -> bool {
+        if self.started || self.frozen {
+            return false;
+        }
+        self.started = true;
+        self.active = true;
+        if let Some(deadline) = deadline {
+            self.set_earlier_deadline(deadline);
+        }
+        true
+    }
+
+    /// 在生效批落盘时撤下业务输出与预览;排空阶段独立 usage 事件仍可记账。
+    pub(crate) fn invalidate(&mut self) {
+        self.draining = true;
+        self.active = false;
+        self.discard();
+    }
+
+    /// 落盘成功后通知该单次采样取消,不影响整轮或子对话的共享取消信号。
+    pub(crate) fn interrupt(&self) {
+        let _ = self.interrupted_tx.send(true);
+    }
+
+    pub(crate) fn subscribe_interrupt(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.interrupted_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_deadline(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.deadline_tx.subscribe()
+    }
+
+    /// 将已纳入输入收紧的绝对期限传播给仍在运行的采样。
+    pub(crate) fn tighten_deadline(&self, deadline_at: &str) {
+        if !self.active || self.frozen {
+            return;
+        }
+        self.set_earlier_deadline(deadline_at);
+    }
+
+    fn set_earlier_deadline(&self, deadline_at: &str) {
+        self.deadline_tx.send_modify(|current| {
+            let replace = match current.as_deref() {
+                None => true,
+                Some(existing) => {
+                    crate::util::epoch_ms(deadline_at) < crate::util::epoch_ms(existing)
+                }
+            };
+            if replace {
+                *current = Some(deadline_at.to_owned());
+            }
+        });
     }
 
     /// Fold one protocol chunk into the preview; invalid fields fail the stream.
@@ -444,7 +524,7 @@ mod tests {
         let protocol = Park(Arc::new(tokio::sync::Semaphore::new(0)));
         let request = json!({"wireModel":"model","messages":[],"maxOutputTokens":10});
         let mut attempt = Box::pin(crate::core::model::run_attempt(
-            &protocol,
+            Some(&protocol),
             &Value::Null,
             &request,
             "",

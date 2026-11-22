@@ -2,10 +2,12 @@
 
 use serde_json::Value;
 
+use super::channel::RecallDeclaration;
 use super::configuration::{ConfigurationDeclaration, InstructionPresets};
 use super::delegation::{Delegation, define_delegation};
 use super::generation_channel::valid_name;
 use super::provider::{SAFE_INTEGER, split_model, valid_max_concurrent_tools};
+use super::tool::normalize_deferred_tools;
 use crate::errors::{Error, Result};
 
 /// 一个主 conversation 的部署声明。
@@ -29,12 +31,16 @@ pub struct InteractiveChannel {
     pub timeout_ms: Option<u64>,
     /// 同时排队的 followUp 上限;缺省不限。
     pub max_queued_inputs: Option<u64>,
+    /// 模型调用宿主上限(供 `configuration.limits.maxModelCalls` 与受监督子对话使用);缺省不限。
+    pub max_model_calls: Option<u64>,
     /// 一个 turn 内的工具调用上限;缺省不限。
     pub max_tool_calls: Option<u64>,
     /// 一个普通工具批的并发上限;缺省时有效值为 1。
     pub max_concurrent_tools: Option<u64>,
     /// 本 channel 的用户工具名上限;`None` 表示不启用任何用户工具。
     pub tools: Option<Vec<String>>,
+    /// 本 channel 主 conversation 延迟展示的普通注册名;省略与 `[]` 均冻结为 `None`。
+    pub deferred_tools: Option<Vec<String>>,
     /// 委派声明;`None` 表示本 channel 不暴露 conversation_* 系统工具。
     pub delegation: Option<Delegation>,
     /// 公开配置面声明;`None` 表示本 channel 不开放配置。
@@ -55,6 +61,8 @@ pub struct InteractiveChannel {
     pub instruction_presets: InstructionPresets,
     /// 声明期捕获的 skills 目录与 `ids` 是否省略。公开快照与 Debug 都不含目录。
     pub knowledge: super::configuration::KnowledgeCapture,
+    /// 可选已压缩历史召回策略;缺省与 `{ synthesis: false }` 均冻结为仅原文证据。
+    pub recall: Option<RecallDeclaration>,
 }
 
 impl InteractiveChannel {
@@ -77,14 +85,16 @@ pub fn define_interactive_channel(mut channel: InteractiveChannel) -> Result<Int
     }
     if !valid_limit(channel.timeout_ms)
         || !valid_limit(channel.max_queued_inputs)
+        || !valid_limit(channel.max_model_calls)
         || !valid_limit(channel.max_tool_calls)
         || !valid_max_concurrent_tools(channel.max_concurrent_tools)
     {
         return Err(Error::new("invalid-limits", 400));
     }
     valid_tools(&channel.tools)?;
-    if let Some(delegation) = channel.delegation.clone() {
-        define_delegation(delegation)?;
+    channel.deferred_tools = normalize_deferred_tools(channel.deferred_tools)?;
+    if let Some(delegation) = channel.delegation.take() {
+        channel.delegation = Some(define_delegation(delegation)?);
     }
     let declaration = channel.configuration.take();
     let presets = super::configuration::capture_instruction_presets(declaration.as_ref());
@@ -165,6 +175,9 @@ mod tests {
         let mut zero_timeout = channel();
         zero_timeout.timeout_ms = Some(0);
         assert_eq!(error(zero_timeout), "invalid-limits");
+        let mut zero_models = channel();
+        zero_models.max_model_calls = Some(0);
+        assert_eq!(error(zero_models), "invalid-limits");
     }
 
     #[test]
@@ -172,12 +185,14 @@ mod tests {
         let mut declared = channel();
         declared.timeout_ms = Some(5);
         declared.max_queued_inputs = Some(2);
+        declared.max_model_calls = Some(3);
         declared.max_tool_calls = Some(4);
         declared.tools = Some(vec!["echo".into()]);
         let defined = define_interactive_channel(declared).unwrap();
         assert_eq!(defined.kind(), "interactive");
         assert_eq!(defined.timeout_ms, Some(5));
         assert_eq!(defined.max_queued_inputs, Some(2));
+        assert_eq!(defined.max_model_calls, Some(3));
         assert_eq!(defined.max_tool_calls, Some(4));
         assert_eq!(defined.tools.as_deref(), Some(&["echo".to_owned()][..]));
     }

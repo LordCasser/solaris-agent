@@ -1,4 +1,5 @@
 /** Process-local observation of one exact registered model attempt. */
+import { millisecondsUntil } from '../../util/time.js';
 import { ModelError } from '../../errors/modelError.js';
 import type { ContentBlock, ModelEvent, Usage, UsageField } from '../../llm/types.js';
 
@@ -35,7 +36,36 @@ export class AttemptObservation {
   private readonly observed: Observation = { usage: {}, finalFields: new Set() };
   private frozen: Observation | undefined;
   private active = false;
-  private started = false;
+  private controller?: AbortController;
+  private stream?: Promise<unknown>;
+
+  trackStream(stream: Promise<unknown>): void {
+    this.stream = stream;
+    void stream.then(() => { this.stream = undefined; }, () => { this.stream = undefined; });
+  }
+
+  /** A stopped turn can end this wait immediately; the sealed stream cannot publish. */
+  async drain(signal: AbortSignal, timeoutMs: number): Promise<void> {
+    if (this.stream === undefined || signal.aborted) return;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const wake = (): void => resolve();
+    const timer = setTimeout(wake, timeoutMs);
+    signal.addEventListener('abort', wake, { once: true });
+    try { await Promise.race([this.stream.catch(() => undefined), promise]); }
+    finally { clearTimeout(timer); signal.removeEventListener('abort', wake); this.stream = undefined; }
+  }
+  private didStart = false;
+  get started(): boolean { return this.didStart; }
+
+  private draining = false;
+  /** Revoke business output at commit; independent usage reports can still arrive during drain. */
+  invalidate(): void {
+    this.draining = true;
+    this.active = false;
+    this.discard();
+  }
+
+  interrupt(): void { this.controller?.abort(); }
   /** The Session identity this handle reports; absent until it is bound. */
   private reference: string | null = null;
   private attempt: number | null = null;
@@ -53,16 +83,28 @@ export class AttemptObservation {
   get isActive(): boolean { return this.active; }
 
   /** An exact registered attempt permits one send, including overlapping waits. */
-  start(): boolean {
-    if (this.started || this.frozen !== undefined) return false;
-    this.started = true;
+  start(controller?: AbortController): boolean {
+    if (this.didStart || this.frozen !== undefined) return false;
+    this.controller = controller;
+    this.didStart = true;
     this.active = true;
     return true;
   }
-  finish(): void { this.active = false; }
+  private deadlineTimer?: NodeJS.Timeout;
+  tightenDeadline(deadlineAt: string): void {
+    if (!this.active || this.controller === undefined) return;
+    clearTimeout(this.deadlineTimer);
+    this.deadlineTimer = setTimeout(() => this.controller?.abort('deadline'), Math.max(0, millisecondsUntil(deadlineAt)));
+  }
+
+  finish(): void {
+    this.active = false;
+    this.controller = undefined;
+    clearTimeout(this.deadlineTimer);
+  }
 
   observe(report: ObservationReport): void {
-    if (!this.active || this.frozen !== undefined) return;
+    if ((!this.active && !this.draining) || this.frozen !== undefined) return;
     if (report.usage !== undefined) Object.assign(this.observed.usage, report.usage);
     for (const field of report.finalFields ?? []) this.observed.finalFields.add(field);
   }
@@ -74,6 +116,7 @@ export class AttemptObservation {
 
   /** Only a successful terminal append seals this process-local observation. */
   seal(): void {
+    this.draining = false;
     this.frozen ??= this.snapshot();
     this.active = false;
   }

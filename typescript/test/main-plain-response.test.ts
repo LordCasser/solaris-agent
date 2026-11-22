@@ -264,21 +264,26 @@ test('original Journal non-body limit refuses the final batch without a ghost as
   const cold = h.open({ async *stream() { throw new Error('cold sample'); } }); assert.deepEqual(cold.session.journal.snapshot(), snapshot);
 });
 
-test('end business text, generation readOutput and host finish never acquire a plain terminal reference', async t => {
+test('investigation end, generation readOutput and host finish never acquire a plain terminal reference', async t => {
   const work = defineTool({ name: 'work', description: 'Work.', parameters: { type: 'object' }, execute: () => null });
+  const endSchema = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
   for (const kind of ['end', 'generation', 'finish'] as const) await t.test(kind, async child => {
     const result: ModelResult = { text: 'same', stop: kind === 'end' ? 'tools' : 'stop', ...(kind === 'end' ? { toolCalls: [{ id: 'end', name: 'end', arguments: '{"answer":"same"}' }] } : {}) };
     let calls = 0;
-    const channel = kind === 'end' ? defineInteractiveChannel({ ...declaration, tools: ['work'], readOutput: () => 'same' })
+    const channel = kind === 'end' ? defineWorkflowChannel({
+      name: 'chat', version: '1', initial: content => content,
+      execute: { configurations: { probe: { model: 'prov/text', instructions: 'Answer.', tools: ['work'], end: endSchema } } },
+      advance: async (_progress, ctx) => { ctx.finish(await ctx.investigate('k', 'probe', 'go')); },
+    })
       : kind === 'generation' ? defineGenerationChannel({ ...declaration, readOutput: text => text })
       : defineWorkflowChannel({ name: 'chat', version: '1', initial: content => content,
         execute: { configurations: { probe: { model: 'prov/text', instructions: 'Answer.' } } },
         advance: async (_progress, ctx) => { const text = await ctx.request('k', 'probe'); ctx.finish(text); } });
     const h = space(child, { async *stream() { calls++; yield { type: 'result', ...result }; } }, channel, largeProvider, kind === 'end' ? [work] : []);
-    assert.deepEqual(await (await h.session.submit('r1', 'go')).wait(), { status: 'completed', output: 'same' });
-    const terminal = kind === 'end' ? turn(h.session) : input(h.session);
-    assert.equal(Object.hasOwn(terminal, 'responseRef'), false); assert.equal(terminal.output, 'same'); assert.equal(calls, 1);
-    if (kind === 'end') assert.equal(assistants(h.session).length, 1, 'only the original end declaration is an assistant');
+    const expected = kind === 'end' ? { answer: 'same' } : 'same';
+    assert.deepEqual(await (await h.session.submit('r1', 'go')).wait(), { status: 'completed', output: expected });
+    const terminal = input(h.session);
+    assert.equal(Object.hasOwn(terminal, 'responseRef'), false); assert.deepEqual(terminal.output, expected); assert.equal(calls, 1);
   });
 });
 
@@ -289,11 +294,16 @@ test('controlled TurnContext without adoption keeps the original outcome shape; 
       channel: chat(), model: largeProvider.models[0], provider: largeProvider,
       protocol: { async *stream() { yield { type: 'result', ...source, responseRef: 'forged' } as ModelEvent; } },
       requestId: 'r1', turnId: 'turn', deadlineAt: undefined, tools: [], toolChain: null,
-      selection: { record: {}, host: { modelFor: () => undefined, presetFor: () => undefined } },
+      selection: { record: {}, host: {
+        bindingFor: key => key === 'prov/text' ? { provider: largeProvider, entry: largeProvider.models[0] } : undefined,
+        presetFor: () => undefined,
+      } },
       readContext: () => ({ historySource: { branchId: null, head: null, untilCommit: 0, conversationKey: 'conversation', conversationId: 'main' },
         messages: [{ index: 0, role: 'user', content: 'go', createdAt: 'time' }], original: [], records: new Map(), compaction: null, untilCommit: 0, recheck() {} }),
       settled: () => false, appendContext: () => true, recordSummaryAttempt: () => true,
       authorizeSources: () => {},
+      readSources: () => true,
+      skillCatalog: { entries: [], catalogBudgetTokens: 0 },
       executeDecision: () => true, resolveSecret: () => 'secret', stopUnknown: () => assert.fail('stop'), persistRequest() {},
       recordAttempt: (_ref, attempt) => { if (attempt.status === 'succeeded') canonical = structuredClone(attempt); return attempt.status === 'pending' || adopted; },
       settle: result => { outcome = result; },

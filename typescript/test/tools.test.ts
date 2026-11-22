@@ -104,7 +104,7 @@ function call(toolCall: { id: string; name: string; arguments: string }): { id: 
 }
 
 test('declarations reject reserved names, duplicates and unknown channel tools', () => {
-  for (const name of ['end', 'read_artifact']) {
+  for (const name of ['end', 'read_artifact', 'search_tools', 'search_skills', 'load_skill']) {
     assert.throws(() => defineTool({ name, description: 'x', parameters: { type: 'object' }, execute: () => 1 }), (error: unknown) => {
       assert.ok(error instanceof ServiceError);
       assert.equal(error.code, 'reserved-tool-name');
@@ -170,12 +170,12 @@ test('a tool-enabled channel freezes the tool schema into every model request', 
   const { dataDir, session } = start(t, protocol, { tools: [echoTool()] });
   assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'final' });
   const tools = protocol.requests[0].payload.tools;
-  assert.deepEqual(tools?.map(tool => tool.name), ['echo', 'end', 'read_artifact']);
+  assert.deepEqual(tools?.map(tool => tool.name), ['echo', 'read_artifact']);
   assert.deepEqual(tools?.[0].parameters, ECHO_SCHEMA);
-  assert.deepEqual(protocol.requests[1].payload.tools?.map(tool => tool.name), ['echo', 'end', 'read_artifact']);
+  assert.deepEqual(protocol.requests[1].payload.tools?.map(tool => tool.name), ['echo', 'read_artifact']);
   const lines = journalLines(dataDir, session);
   const requests = entries(lines, 'request:').map(change => change.value);
-  assert.deepEqual((requests[0].tools as { name: string }[]).map(tool => tool.name), ['echo', 'end', 'read_artifact']);
+  assert.deepEqual((requests[0].tools as { name: string }[]).map(tool => tool.name), ['echo', 'read_artifact']);
 });
 
 test('a successful call pairs its receipt and the next request carries it', async t => {
@@ -374,33 +374,34 @@ test('P0-1/M3: a stop during a tool execution closes the call and never delivers
   assert.deepEqual(session.messages().messages.map(item => item.role), ['user', 'assistant', 'tool']);
 });
 
-test('end is exclusive: a mixed batch is refused, a lone end completes the turn', async t => {
+test('an uninvited end is unknown and does not block a legal call or the plain reply', async t => {
   const protocol = new ScriptedProtocol([
     { toolCalls: [
       call({ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' }),
       call({ id: 'c2', name: 'end', arguments: '{"summary":"done"}' }),
     ] },
-    { toolCalls: [call({ id: 'c3', name: 'end', arguments: '{"summary":"done"}' })] },
+    { text: 'done' },
   ]);
   const dispatches: unknown[][] = [];
   const { dataDir, session } = start(t, protocol, { tools: [echoTool(dispatches)] });
-  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: { summary: 'done' } });
-  assert.deepEqual(dispatches, []);
-  const calls = entries(journalLines(dataDir, session), 'call:').map(change => change.value);
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'done' });
+  assert.deepEqual(dispatches, [[{ query: 'hi' }]]);
+  const calls = [...latest(journalLines(dataDir, session), 'call:').values()];
   assert.deepEqual(calls.map(record => [record.name, record.status, (record.error as { code?: string } | undefined)?.code]), [
-    ['echo', 'not-executed', 'invalid-batch'],
-    ['end', 'not-executed', 'invalid-batch'],
-    ['end', 'succeeded', undefined],
+    ['echo', 'succeeded', undefined],
+    ['end', 'not-executed', 'tool-not-allowed'],
   ]);
-  const turn = turnOf(journalLines(dataDir, session), 'r1');
-  assert.deepEqual(turn.output, { summary: 'done' });
-  const surface = session.messages().messages;
-  assert.deepEqual(surface.map(item => item.role), ['user', 'assistant', 'tool', 'tool', 'assistant', 'tool']);
-  // Every public message names the turn whose processing produced it, so the
-  // page answers "which turn does this belong to" without a second lookup.
-  const endCall = surface.at(-2)?.toolCalls?.find(entry => entry.callRef === calls[2].callRef);
-  assert.equal(endCall?.id, 'c3');
-  assert.deepEqual(surface.at(-1), { index: 6, role: 'tool', content: '{"summary":"done"}', turnId: turn.turnId, callRef: calls[2].callRef, callId: endCall?.id, name: 'end', isError: false });
+  const lines = journalLines(dataDir, session);
+  const stored = turnOf(lines, 'r1');
+  assert.equal(stored.status, 'completed');
+  assert.equal(typeof stored.responseRef, 'string');
+  assert.equal(Object.hasOwn(stored, 'output'), false);
+  const hydrated = session.journal.records.get(`turn:${stored.turnId as string}`) as { output?: unknown; responseRef?: string };
+  assert.equal(hydrated.output, 'done');
+  assert.equal(hydrated.responseRef, stored.responseRef);
+  const plain = session.messages().messages.find(item => item.role === 'assistant' && item.toolCalls === undefined);
+  assert.equal(plain?.content, 'done');
+  assert.equal(plain?.responseRef, stored.responseRef);
 });
 
 test('oversize evidence becomes an artifact the model pages with read_artifact', async t => {
@@ -436,14 +437,33 @@ test('oversize evidence becomes an artifact the model pages with read_artifact',
   assert.equal(calls[0].status, 'succeeded');
   const firstReceipt = session.messages().messages.find(item => item.role === 'tool' && item.name === 'big');
   assert.ok(firstReceipt !== undefined);
-  assert.ok(firstReceipt.content.includes(`[artifact:${artifactRef}]`));
-  assert.ok(firstReceipt.content.includes('[truncated]'));
-  assert.ok(firstReceipt.content.length < 8192 + 64);
+  const saved = calls[0].continuation as { p1: string; kind: string; bytes: number; digest: string };
+  assert.equal(saved.kind, 'evidence');
+  assert.equal(saved.digest, artifactRef);
+  assert.equal(saved.bytes, Buffer.byteLength(JSON.stringify(bigValue), 'utf8'));
+  const callRef = calls[0].callRef;
+  assert.equal(typeof callRef, 'string');
+  assert.equal(saved.p1, `p1.${createHash('sha256').update(`p1\0${session.sessionId}\0${callRef}\0evidence`, 'utf8').digest('hex')}`);
+  const matched = /^(?<prefix>[\s\S]*)\n\[truncated model text; source=evidence]\nread_artifact\(\{"artifactRef":"(?<ref>p1\.[0-9a-f]{64})","offset":(?<offset>\d+),"limit":8192\}\)$/.exec(firstReceipt.content);
+  assert.ok(matched?.groups);
+  assert.equal(matched.groups.ref, saved.p1);
+  assert.equal(Number(matched.groups.offset), Buffer.byteLength(matched.groups.prefix, 'utf8'));
+  assert.ok(Buffer.byteLength(firstReceipt.content, 'utf8') <= 8192);
+  const terminal = journalLines(dataDir, session).find(line => line.changes.some(change => change.id === `call:${callRef}` && change.value.status === 'succeeded'));
+  assert.equal(terminal?.changes.some(change => change.value.role === 'tool' && change.value.content === firstReceipt.content), true);
   const readReceipt = session.messages().messages.find(item => item.name === 'read_artifact');
   assert.ok(readReceipt !== undefined);
-  assert.ok(readReceipt.content.includes('xxxx'));
-  assert.ok(readReceipt.content.includes('"nextOffset":32'));
-  assert.ok(readReceipt.content.includes('"done":false'));
+  assert.ok(Buffer.byteLength(readReceipt.content, 'utf8') <= 8192);
+  const page = JSON.parse(readReceipt.content) as { artifactRef: string; text: string; nextOffset: number; done: boolean };
+  assert.equal(page.artifactRef, artifactRef);
+  assert.ok(page.text.includes('xxxx'));
+  assert.equal(page.nextOffset, 32);
+  assert.equal(page.done, false);
+  const readCall = calls.find(record => record.name === 'read_artifact');
+  assert.ok(readCall !== undefined);
+  assert.equal(readCall.producerCallRef, callRef);
+  assert.deepEqual(readCall.evidence, { value: page });
+  assert.equal(Object.hasOwn(readCall, 'continuation'), false);
   const read = accesses.find(access => access.action === 'read' && access.tool?.name === 'read_artifact');
   assert.deepEqual(read?.tool?.name, 'read_artifact');
   // sources 是 access 的兄弟字段:证据读取带产出工具声明的来源(big 未声明 → [])

@@ -119,7 +119,9 @@ def _path(session, index, branch_id, upper, *, head=None,
     path = tuple(node for node in path if index["nodes"][node]["seq"] <= upper)
     if not path or head is not None and path[-1] != head:
         raise ServiceError("invalid-commit", 400)
-    seqs = frozenset(index["nodes"][node]["seq"] for node in path)
+    seqs = history.operation_seqs(
+        session, index, path, branch_id, upper,
+        {index["nodes"][node]["seq"] for node in path})
     return history.Snapshot(
         session._journal.snapshot(seqs=seqs, until_seq=upper),
         branch_id, path[-1], upper, seqs)

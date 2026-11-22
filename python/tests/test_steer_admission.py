@@ -188,9 +188,15 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
         time_util.use_clock(clock)
         closed = []
 
+        sampled = []
+
         def finish_owner():
+            before = timestamps.call_count
             session._complete_turn(original, owner_record, "committed answer",
                                   assistant_text="committed answer")
+            # The owner's completion reads the clock for its own terminal.
+            # Those samples are not this steer's admission.
+            sampled.append(timestamps.call_count - before)
             closed.append(session._journal.seq)
 
         clock.callback = finish_owner
@@ -198,7 +204,7 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
             steer = await session.submit(request_id="steer", content="focus",
                                          mode="steer", branch_id=branch_id)
         self.assertEqual(len(closed), 1)
-        self.assertEqual(timestamps.call_count, 3,
+        self.assertEqual(timestamps.call_count - sampled[0], 2,
                          "relocation must reuse the staged input timestamps")
         record = session._journal.records["input:steer"]
         self.assertEqual(record["status"], "accepted")

@@ -1,151 +1,97 @@
 # 7. 模型接入
 
-[provider/model 身份](../../../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md)已在三语言实现。模型选择统一使用完整 providerId/modelId，wire 名独立配置；下文 endpoint 表示接入地址或协议边界。协议等其余目标仍按明确交付范围判断，当前内置 Chat Completions。身份与计量决策见[第 17 章](17-model-identity-and-usage.md)。
+本章定义模型服务商（Provider）目录装配、模型唯一身份（`providerId/modelId`）、协议适配边界、BYOK 凭证解析、流式响应与推理块（`reasoning`）处理，以及请求重试与超时控制。关于五项 Token 计数与缓存覆盖率的详细规则见 [第 17 章](17-model-identity-and-usage.md)。
 
 ## 7.1 接入入口
 
-模型调用来自 generation、workflow 的直接请求、interactive turn、workflow ask 或上下文压缩；channel 通过完整 provider/model key 选择已注册配置。权限分类模型调用不属于当前交付。
+运行时中的所有模型调用——包括 `generation` 单次生成、`workflow` 直接请求、对话主轮回答（`answer`）、跨对话快照问答（`ask`）以及阻塞上下文压缩（`summary`）——均通过统一的采样边界（Sampler）发起，遵循相同的三步执行链：
 
-一次调用分三步：
-
-1. 调用方准备模型引用、上下文和采样设置，完成第 8 章的输入预算检查，保存请求检查点后才发起调用。
-2. sampler 检查当前授权、申请全局许可，按 provider 的显式协议类型选择协议并解析当前 BYOK，执行一次请求。
-3. 调用方在 sampler 验证流完整结束后保存结果或有限重试；业务生成决定回答或创建工具，摘要和 ask 按各自合同处理。
-
-以下说明协议边界；实际语言类型见各 SDK，尚未实现的推理及额外协议字段仍是目标设计，不透传供应商原始事件：
-
-当前三语言的内置协议均为 Chat Completions。TypeScript `ModelEvent` 只有 `delta`、`usage`、`result` 三种；错误通过抛出的 `ModelError` 等异常返回，不是事件分支。请求只调用一次协议发送，core 按已保存 attempt 处理有限重试。`reasoning_content` 已作为 `reasoning` block 接入，公开 block 仅有 `{type, text}`，没有 signature 或 opaque metadata 字段。其他协议、事件字段和消息元数据属于未来扩展。
-
-`ModelRequest` 包含 provider、wire payload 和本次解析的认证数据，仅存在于请求内存中。每次调用经一个完整 `result` 或抛出异常结束；无终态断流也按失败处理。协议本身不提交业务结果，由原 turn 或单次处理路径校验保存。
-
-TypeScript 当前事件形状如下：
-
-| 事件 | 语义 |
-|---|---|
-| `delta` | 一个文本或 reasoning 内容片段，不代表可提交结果 |
-| `usage` | 同一 attempt 的累计用量快照及可选 `finalFields` |
-| `result` | 完整文本、内容 blocks、结束原因、工具调用和可选用量 |
-
-认证、上下文溢出、限流、传输、参数和取消等错误由协议抛异常，core 按错误码及原用途处理。对外 SSE 的事件合同见根规格，不等同于供应商原始 SSE。
-
-TypeScript `ModelMessage` 保存 role、content、工具调用配对和有序 `text`/`reasoning` blocks；block 只有 `type` 与 `text`。当前实现不暴露 reasoning signature、消息 metadata 或任意供应商原始事件，也不把它们作为跨请求恢复字段。
-
-冻结请求保存模型 key、wire payload、工具定义和输出上限；凭证只在发送前解析到内存请求。当前协议没有 cache-control/cache-key 配置。协议保持消息、内容块、历史和工具定义的稳定转换；delta 不表示工具参数合法，result 才包含完整工具调用。Usage 口径见[第 8.3 节](08-context-budget.md#83-usage-口径)，逐字段确认使用第 17 章的 `finalFields`。
-
-这种职责划分参考 Pi 的模型调用链；endpoint 的协议与认证分离参考 Grow，来源见附录。
+1. **上下文组装与请求冻结**：调用方根据会话锁定的配置选定完整 `providerId/modelId`，组装分层指令、有效历史与工具定义，完成 [第 8 章](08-context-budget.md) 的完整输入窗口预算校验，并在 JSONL 日志中持久化冻结请求记录（`requestRef`）。
+2. **权限核验、凭证解析与单次发送**：Sampler 登记新的 `attempt`，调用宿主 `authorize` 核对当前主体对该 `model` 及请求汇总 `sources` 的 `execute` 权限，申请模型并发信号量，并通过宿主 `resolveCredential(credentialRef)` 动态解析当前 BYOK 密钥（密钥仅驻留于本次请求内存中，严禁写入日志或快照），随后调用底层协议流接口发送请求。
+3. **流完整性校验与结果落盘**：协议流按序产出内容增量（`delta`）、累计用量（`usage`）与最终完整结果（`result`）。只有当流正常产出 `result` 且底层迭代器无异常结束时，调用方才持久化响应块（`blocks`）、工具调用与最终用量；若中途断流、超时或抛出协议错误，则按失败或有限重试规则收尾。
 
 ## 7.2 Provider、协议和模型
 
-配置使用 provider 承接接入职责：指定服务地址、协议类型、BYOK 凭证引用及模型目录。provider ID 由部署命名，不使用厂商品牌作为协议分类。模型通过精确 `providerId/modelId` 选择；wireModelId 可单独配置，缺省为目录 modelId。不同时保留 endpoint/provider 两份注册表或选择入口。下文 endpoint 表示实际接入地址及协议边界，不是另一个配置身份。
+服务启动时在 `server.providers` 中注册模型接入配置。每个 Provider 代表一组明确的服务地址、协议类型、凭证引用与模型目录，运行时不根据服务商名称或域名猜测协议：
 
-目标设计按以下三种 wire 协议区分；当前三语言内置实现为 chat-completions，另外两种尚未交付：
+| 协议标识 | 相对路径 | 当前实现状态 |
+|---|---|---|
+| `chat-completions` | `chat/completions` | **已交付**：三语言内置支持 OpenAI 兼容 Chat Completions 流式协议 |
+| `responses` | `responses` | 后续阶段目标设计（尚未内置） |
+| `messages` | `messages` | 后续阶段目标设计（尚未内置） |
 
-| 协议类型 | 请求路径（相对 API 根地址） |
+Provider 与模型目录的关键配置约束如下：
+
+- **精确 `providerId/modelId` 身份**：所有配置与授权入口统一使用 `<providerId>/<modelId>` 选择模型（`providerId` 不含 `/`，第一个 `/` 之后为完整 `modelId`）。目录条目可单独指定发送给远端网关的 `wireModelId`（省略时默认等于 `modelId`），从而支持多个不同网关或不同配额策略的目录项映射到同一个远端模型名而保持各自独立的权限与统计账目。
+- **Chat 网关地址与参数**。`baseUrl` 是 API 根路径，SDK 附加 `chat/completions`。网关使用自有路径时，宿主声明 `endpoint.url` 作为完整 POST 地址。`endpoint.query` 和 `endpoint.headers` 可提供 API 版本及非秘密网关参数。 [网关配置合同](../../../openspec/specs/model-catalog/spec.md)
+- **凭证引用**。Provider 保存 `credentialRef`，宿主在每次发送前按需解析凭证。若网关通过 `api-key` 等自定义头认证，用 `auth.scheme: "x-api-key"` 和 `auth.header` 指定头名。明文密钥只用于本次请求。
+
+宿主可将以下对象放入 `providers`，再把通道或命名配置的模型设为 `gateway/analysis`。示例使用一个独立凭证引用，由宿主解析器按当前主体返回值。
+
+```json
+{
+  "id": "gateway",
+  "endpoint": {
+    "url": "https://gateway.example/internal/generate",
+    "query": { "api-version": "v2" },
+    "headers": { "X-Project": "research" }
+  },
+  "auth": { "scheme": "x-api-key", "credentialRef": "gateway-key", "header": "api-key" },
+  "models": [{ "id": "analysis", "wireModelId": "vendor/model", "contextTokens": 65536, "maxOutputTokens": 8192 }]
+}
+```
+
+会话从宿主装配的可选范围中按完整 key 解析目录绑定。选中另一个已绑定的 Provider 时，模型授权、凭证引用和 HTTP 派发跟随该选择。多个目录项可使用同一个 wire 名，流语义上限及 `streamByteLimit` 由选中条目决定。 [目录绑定与流限额](../../../openspec/changes/bind-model-execution/design.md)
+
+## 7.3 请求转换和模型能力
+
+每个模型目录项声明其窗口上限与支持的能力边界：
+
+- **窗口与输出限额**：包含 `contextTokens`（模型总上下文窗口）与 `maxOutputTokens`（单次输出 Token 上限），同时支持配置流式传输字节上限 `streamByteLimit`（缺省为 `max(4 MiB, 语义上限 1 MiB × 8)`，防止 SSE 帧包装开销提前触发传输熔断）。
+- **工具与推理能力**：目录项声明模型是否支持工具调用（`tools`）及推理内容输出。对于无工具的 `generation`、`workflow` 直接请求、`ask` 与阻塞压缩摘要，冻结请求不携带 `tools` 字段。
+- **历史块与推理回传**：已提交的模型响应保存有序的内容块（`blocks`），每个块为 `{type: "text", text}` 或 `{type: "reasoning", text}`。在 Chat Completions 多轮续接时，协议层将历史助手消息中的 `reasoning` 块还原为 `reasoning_content` 字段，确保需要连续推理上下文的模型保持多步工具调用一致性；对外公开的普通答案文本（`output` / `text`）则只拼接 `text` 块，不混入推理过程。
+
+## 7.4 认证和 session 恢复
+
+自定义网关配置进入 channel 实现绑定。每条新请求另保存实际目录项和接入配置的私有指纹。恢复先处理已保存的停止和期限决定，再核对待续发请求的指纹。地址、目录条目或凭证引用漂移时返回 `implementation-incompatible`。相同引用可以在新 attempt 解析出轮换后的值。历史读取与通用取消沿现有授权检查处理。 [网关绑定合同](../../../openspec/specs/model-catalog/spec.md)
+
+## 7.5 流事件、工具调用和截断
+
+协议适配层将底层 SSE 流解析为三类内部事件：
+
+| 内部事件 | 语义与处理边界 |
 |---|---|
-| `responses` | `responses` |
-| `chat-completions` | `chat/completions` |
-| `messages` | `messages` |
+| `delta` | 单个 `text` 或 `reasoning` 增量片段；仅用于更新内存流式预览并向 `watch` 观察流转发，不写入恢复日志 |
+| `usage` | 当前 `attempt` 的累计 Token 用量快照及已确认字段集合 `finalFields` |
+| `result` | 流正常结束时的完整合并文本、有序 `blocks`、停止原因（`stop`）、解析前的原始 `toolCalls` 及最终 `usage` |
 
-`baseUrl` 为该服务的 API 根地址，是否包含 `/v1` 由服务实际路径决定；不能统一硬编码拼接 `/v1`。类型决定请求和流协议，不能从域名猜测。模型的 wire ID 按服务实际要求填写，不按品牌枚举。
+流式处理严格执行两项安全护栏：
 
-以下是共同配置职责，具体字段及支持能力以各语言公开 API 为准。`credentialRef` 指向受服务管理的 BYOK secret，不是 key 本身。
-
-| 配置内容 | 作用 |
-|---|---|
-| provider 标识、协议类型、API 根地址 | 固定请求发往哪个服务及如何编码 |
-| 认证方式、凭证引用 | 调用时解析 BYOK；快照只保存非敏感引用 |
-| 模型目录、上下文与输出上限、工具能力 | 发送前确定能力与预算 |
-| 模型引用 | 以完整 key 选择该 provider 中一个已登记模型，不复制凭证 |
-
-具体装配代码与已支持协议见各语言文档。
-
-模型能力数字仅为示例，部署必须按实际服务填写；不支持的推理选项在装配时拒绝。provider 内容标识覆盖 type、baseUrl、非敏感认证方式与 credentialRef、模型能力、兼容选项及协议实现版本，不覆盖 key 本身。
-
-认证与协议分开：内置接入支持 API key 的 Bearer 或 XApiKey 发送方式，配置值分别为 `bearer` 和 `x-api-key`，构造 `Authorization: Bearer <key>` 或 `x-api-key: <key>`。凭证解析函数按 `(principal, credentialRef)` 返回本次 key 或明确错误；不得从请求正文取任意 secret 引用。自定义签名使用自定义类型的配置和同一凭证解析入口，签名字段由该模块校验。协议所需的其他非敏感头属于该实现，例如版本头。Solaris 全部使用 BYOK，不注册 OAuth endpoint、不提供订阅登录，也不自动切换到环境中的其他认证方式。缺少配置的 key 就报告凭证不可用。
-
-启动时校验 provider 配置，从类型映射表取得协议实现，并登记模型目录和凭证解析函数。请求时按完整 provider/model key 精确查找配置，验证访问范围后调用 stream。品牌名称不参与协议选择，也不隐式添加默认地址或认证回退。具体 HTTP 与流处理可以使用适合该协议的官方 SDK，不要求自行重写网络栈。
-
-### 自定义协议的目标边界
-
-协议类型不是不可扩展的枚举上限。当前可注入协议处理器；未来增加新 wire 类型时，由可信部署代码在同一装配位置提供协议实现及明确类型。类型名必须唯一，未知类型在启动时拒绝；不根据未知类型降级到某个内置协议。无需修改 channel、session 或 对话与任务调度。
-
-只换地址、模型目录或 Bearer/XApiKey 配置仍使用已有类型。只有 wire 请求、流解析或认证签名方式不能由已有实现表达时才新增类型。自定义实现使用相同的上下文、事件和最终结果类型，支持取消与有界请求，保持既有错误及工具调用语义；需要特殊签名时由同一接入模块解析 BYOK secret，不在 session 内保存签名材料。它不引入 OAuth 登录路径。
-
-启动代码用一个普通的类型名到实现的映射完成选择；不增加基类、自动发现、动态安装或独立扩展注册服务。自定义类型随部署产物固定，遵守相同的认证隔离、恢复检查和第 7.7 节验收。注册位置是扩展点，不是允许运行时上传任意代码的业务 API。
-
-兼容性最容易在工具 schema、推理字段、system/developer 消息、usage 和流结束标记上出现差异。协议兼容选项随 endpoint 配置保存；自定义地址使用明确配置并验证，不另做能力探测平台。额外采样参数只由明确支持它们的协议实现处理，不是跨协议通用扩展。lazy 加载减少启动代码载入，不代表删掉安装的 SDK 依赖，依赖取舍沿用第 6.5 节。
-
-## 7.3 部署配置与 Channel 拼装
-
-provider 配置和 BYOK 凭证由服务管理，使用前按调用者身份授权。channel 的 `ConversationConfig` 选择已注册的完整 `providerId/modelId`、推理设置和工具；子对话可以选择另一已批准模型，但不能由模型输出任意 base URL、API key 或 endpoint 配置。
-
-创建 session 前检查生成及所有已选 conversation 配置的模型引用；workflow 的直接请求同样校验实际 configuration。引用必须存在，所用输入模态和输出预算必须满足业务需求；需要工具的 channel 必须对该 endpoint 完成工具调用验收。模型目录不是实际服务能力的证明。部署可以只配置当前启用 channel 所需模型，不要求三个示例共用一个模型。
-
-- 告警研判：workflow 的规划与报告角色无工具；阶段调查角色使用支持工具调用的模型，在授权范围内取证及委派。各角色模型与协议引用在初始化时固定。
-- NL2SQL：选择文本模型，设置有限输出预算和适合该模型的低推理配置，保留业务格式校验。不支持的推理值不强行透传。
-- 威胁狩猎：主模型和专用子模型分别配置。各自的模型请求申请并发额度；父级等待 child 时不占模型调用额度。
-
-endpoint 原生结构化输出列为待定，首版不提供配置或统一业务 JSON Schema 输出合同；工具参数的 strict schema 也不能等同于最终回答的 schema。首版仍由 channel 的 `readOutput` 校验报告或 SQL，截断、缺字段及不符合约束的输出不得返回业务成功。不为格式修正增加默认的多轮自检流程。
-
-## 7.4 认证和 Session 恢复
-
-认证在每次请求时解析。Solaris 只接入明确配置的 BYOK secret，由部署环境或受控凭证存储提供；session 保存 endpoint、凭证引用及其归属，不保存 secret。BYOK 可以由部署方或使用方提供，不要求每次业务请求携带明文 key，也不因此增加密钥管理产品。不得把 API key、Authorization header 或已解析的 secret 放进任何对话或 sideband 的采样选项、请求快照或 JSONL。
-
-凭证轮换不要求重写历史。新的请求使用当前有效凭证，但该凭证必须仍属于原服务账户与授权范围；换成另一账户不能伪装成单纯换 key。不同凭证归属使用各自的模型配置视图与认证解析上下文，不通过共享可变配置临时替换 key。相同授权范围内可以复用；子对话只能使用所属 session 已授权的 endpoint 和凭证范围。恢复时若凭证引用失效或归属权限被撤销，保持 blocked，不回退到服务默认 key。
-
-**模型引用不能代替配置版本。** 请求恢复会按完整 key 定位 provider 配置；同名配置若改了地址、协议或模型，可能把原上下文发往另一服务。session 因而保存非敏感 provider/model 配置的内容标识，恢复前必须比较。启动完成后在用目录保持不可变，不提供运行中修改注册项或自动刷新模型目录的接口。变更通过排空活动工作后重新部署完成，不自动跨 endpoint 故障转移。凭证轮换按前述规则独立处理。
-
-第 9 章的内容发布只涉及允许修改的提示词与经验，不修改本节的 provider/model 注册项。内部反馈分析 channel 选择独立授权的 BYOK 模型配置，其用量归属分析 session，不并入被评价的业务输入。
-
-这只能固定本地配置。供应商若让同一模型别名指向新版本，本地无法恢复旧服务行为；业务需要时选择服务提供的版本化模型标识，并保留实际响应中的模型信息。恢复后再次发送模型请求可能产生第二次生成和费用，远端会话 ID、缓存键及 Solaris requestId 都不是远端恰好一次执行的保证。
-
-## 7.5 流式结果和工具调用
-
-当前内部消息保留文本、reasoning blocks、工具调用、用量和结束原因。Chat Completions 的 `reasoning_content` 被读取为 `reasoning` block，并在后续请求中以 `reasoning_content` 发回；没有额外 signature 或协议 metadata 的公开字段。SSE 面向调用方暴露 SDK 定义的 delta/activity，不直接转发供应商原始事件。
-
-流消费按 delta 顺序更新内存预览。core 收到 `result` 后仍等待迭代器正常结束才保存完整结果；迭代异常按失败收尾，不会把异常伪装成 `ModelEvent`。持久 attempt 及业务结果由 core 管理，协议不提交业务状态。
-
-部分文本和工具参数 delta 只能表示进度。工具执行必须等待完整的模型结果完整提交并建立工具调用记录；业务成功还须等待结果持久化和 channel 输出校验。stop 为 length 时即使文本可以解析也判为截断失败，不执行其中的工具调用。因此“模型已回答”不足以证明 SQL 或报告完整。流中断留下的 partial 不能拼到下一次尝试后当作一个完整回答。
+1. **工具调用延后至完整结果派发**：流式传输过程中的分片工具参数可能不完整，甚至可能在同一流末尾被网关报错中止。运行时绝不在收到 `delta` 期间提前触发外部工具，必须等待 `result` 事件到达、底层流正常关闭且完整模型响应落盘后，才进入工具解析与执行门。
+2. **`length` 截断零容忍**：当模型返回 `finish_reason: "length"`（输出达到 Token 上限被截断）时，即使已输出的半截 JSON 碰巧能被解析，运行时也一律将其判定为截断失败（`model-output-truncated`），不执行其中的任何工具调用，也不将其交付给业务 `readOutput`。
 
 ## 7.6 模型请求重试、超时和并发
 
-本节关于 retryable、指数退避、retryAfterMs 和权限分类重试是目标设计，不是已交付的统一 API。当前类型提供有限 `maxAttempts`，协议每个 attempt 只发送一次；没有权限分类请求，也没有 retryAfter 字段或 HTTP 层重试。
+每个冻结的模型请求（`requestRef`）在配置的 `maxAttempts` 上限内由 `Core` 统一控制重试，底层 HTTP/协议客户端禁止在单次 `attempt` 内部自行发起隐式重试（避免多层重试次数相乘）：
 
-目标设计保留 requestRef、attempt、有限次数、原期限和压缩替代请求的额度关系，避免重新进入处理函数时重置预算。更细的网络错误重试分类及退避策略仍须由公开类型和三语言实现明确后才可视为交付。
-
-当前恢复沿原请求检查点、已保存终态、次数和期限继续；已保存的完整结果不会重新请求。错误重试细分类与各用途恢复矩阵仍属待实现设计，不能用于推断当前有 permission-purpose 调用。
-
-| 情况 | 处理 |
+| 错误或中断情形 | 运行时处理策略 |
 |---|---|
-| 短暂网络或服务错误 | 是否重试按当前 core 实际错误映射及有限 attempt 规则处理 |
-| 认证错误、模型不存在、协议参数不被接受 | 报告接入错误，不通过反复生成修复 |
-| 上下文溢出 | 采用已有压缩路径；压缩无法解决则失败 |
-| 用户取消 | 按原用途收尾，不作为网络错误重试 |
+| 瞬态网络故障、连接重置或远端 `429`/`5xx` | 若当前 `attempt` 数未达 `maxAttempts` 且剩余截止时间充足，登记新 `attempt` 重发同一冻结请求 |
+| 认证失败（`401`/`403`）、模型不存在或协议参数错误 | 属于确定性配置/凭证错误，立即终止当前请求并返回对应错误码，不重复重试 |
+| 远端报告上下文长度超限（Context Overflow） | 若当前请求准备位置尚未执行过压缩且存在合法的已闭合历史前缀，触发一次阻塞上下文压缩并生成替换请求；否则直接以 `context-budget` 失败 |
+| 用户取消或截止时间到期 | 立即中止底层流并按停止优先级收尾，严禁转入网络重试 |
+| 进程崩溃后显式 `recover` | `generation` 与 `interactive` 主轮的未决请求在恢复第一阶段收敛为 `result-unknown`；`workflow` 直接请求与子调查在期限与权限有效时按原 `requestRef` 登记新 `attempt` 恢复 |
 
-interrupt 后将新输入并入原 turn 是目标设计；当前 SDK 未提供该模式。
-| 进程中断 | 业务、压缩及 ask 按检查点恢复。恢复后再次发送模型请求可能重复计费 |
-
-`timeoutMs` 是支持它的 SDK/协议请求选项，不等于整个输入或 workflow 的期限。接入必须有有限请求超时，并按第 6.4.5 节传递取消和限制本地收尾；不能通过每次重试重置计时，把业务明确设置的总期限变成无限等待。submission 保存输入期限；对话调用服从 turn 纳入输入后收紧的期限，单次生成和 workflow 服从原处理期限，child 与辅助调用只能进一步收紧。恢复使用原期限的剩余时间，不为所有 session 增加长期计时服务。
-
-模型并发额度包围一次 endpoint 流调用及其本地收尾，不覆盖请求的退避、工具执行和等待子对话。它不是 HTTP attempt 计数器；不能关闭内部重试的实现不满足首版接口合同，不按单次请求接入。远端在断连后是否继续计算无法由本地额度控制。
+单次请求的超时由调用方剩余截止时间（`deadlineAt`）与请求级 `timeoutMs` 共同收紧；重试不会重置输入或 `Turn` 的总截止时间。模型并发许可仅包围单次流式网络调用及其本地流收尾，在等待工具执行或等待子对话期间立即释放。
 
 ## 7.7 验收边界
 
-以上是 Solaris 的设计要求，没有执行供应商请求。首次启用某个 endpoint 时，验证它实际使用的能力即可，不要求实现全供应商测试矩阵：
+接入任一模型服务端点时，通过以下标准验证协议与运行时闭环：
 
-| 验证 | 判断依据 |
+| 验证维度 | 验收判据 |
 |---|---|
-| 文本与流结束 | 最终回答、结束原因和 usage 正确；缺失 usage 不伪造为已知零成本 |
-| 工具调用（需要时） | 分片参数和多工具关联正确；完整结果之前不执行 |
-| 认证及兼容参数 | 错误可识别，secret 不落盘；不支持字段不会悄悄改变业务要求 |
-| 取消、超时及 429/5xx | 请求次数有界，无 SDK/协议/宿主三层重试相乘；取消不会进入重试 |
-| 流中断与重启 | partial 不成为结果；重发沿用受检查的模型配置 |
-| BYOK 隔离 | 同名 endpoint 在不同凭证范围内不串用 key；撤销后恢复被阻止，无 OAuth 或默认 key 回退 |
-| 自定义第四种类型 | 无需修改业务与调度代码；未知类型启动失败，事件、工具及取消语义通过同一验收 |
-| 配置变化 | 相同 ModelRef 改 endpoint 或协议后阻止恢复；合规凭证轮换可继续 |
-| 缓存配置与稳定转换 | 只发送已确认支持的字段；同一冻结请求重试转换一致，缓存不可用不改变内容或授权 |
-| 截断输出 | 生成结束后，业务校验仍能拒绝不完整结果 |
-
-源码、原始调用链和证据范围见[附录 A.6](../references/appendix-references.md#a6-llm-provider-接入证据)。
-
-当前主回答、摘要和 ask 共用同一协议边界；重试由 core 控制，协议单个 attempt 不隐式重发。通用 sampler/EndpointProtocol 扩展模型仍是设计描述，详见[第 11.2 节](11-execution-boundaries.md#112-sampler)。
+| 流式输出与推理块 | `text` 与 `reasoning` 块按序还原；公开答案不含 `reasoning`，多轮续接正确回传 `reasoning_content` |
+| 用量采集与未知字段 | 正确映射五项 Token 计数与 `finalFields`；供应商未报告的字段保持未知（`null`），不伪造为零 |
+| 工具调用与截断拦截 | 多工具调用按 `callRef` 准确配对；`stop = length` 或流异常中断时不派发任何工具，也不将 `partial` 当作最终回答 |
+| BYOK 凭证隔离与轮换 | 日志、快照与错误详情零密钥残留；不同 Provider 凭证互不串用，合规轮换密钥不影响会话恢复 |
+| 取消、超时与有界重试 | 取消信号立即中断在途流且不触发重试；瞬态错误重试次数严格受 `maxAttempts` 与总 `deadlineAt` 约束 |

@@ -44,6 +44,25 @@ def build_generation_messages(instructions: str, content: str) -> list[dict]:
     ]
 
 
+def is_interrupt_note(message) -> bool:
+    """A persisted in-turn interrupt note.
+
+    It occupies a dense physical slot and is not model input. Recognition is
+    the ``kind`` only: the public page checks the fixed sentence, and dropping
+    the slot here must not renumber the survivors.
+    """
+    return isinstance(message, dict) and message.get("kind") == "interrupt"
+
+
+def without_interrupt_notes(messages):
+    """Drop interrupt notes without renumbering survivors.
+
+    Callers that pair by array index must use this same list. The physical
+    ``index`` on each survivor stays the journal slot.
+    """
+    return [message for message in messages if not is_interrupt_note(message)]
+
+
 def build_interactive_messages(history: list[dict],
                                turns: dict | None = None,
                                calls: dict | None = None) -> list[dict]:
@@ -52,15 +71,17 @@ def build_interactive_messages(history: list[dict],
     `history` physically starts with the prefix system message; the payload
     keeps that prefix exactly once and appends the committed turn messages in
     order, so no caller re-prepends the prefix. Committed bodies are never
-    rewritten. When `turns` says the turn immediately before the latest one
-    is cancelled and its tool calls are already paired, one system note is
-    inserted in that gap. The note is not stored and is not an assistant
-    answer: its text is only that turn id, the stop code, and how many paired
-    calls carry that code on their committed error with an isError receipt.
-    The receipt body is not read, so a JSON details receipt counts the same
-    as the plain sentence.
+    rewritten. Interrupt notes are stored slots, removed before provider
+    pairing and before the stop-note splice, so a later one-to-one cursor
+    that also drops them stays aligned. When `turns` says the turn immediately
+    before the latest one is cancelled and its tool calls are already paired,
+    one system note is inserted in that gap. The note is not stored and is
+    not an assistant answer: its text is only that turn id, the stop code,
+    and how many paired calls carry that code on their committed error with
+    an isError receipt. The receipt body is not read, so a JSON details
+    receipt counts the same as the plain sentence.
     """
-    messages = clone(history)
+    messages = clone(without_interrupt_notes(history))
     note = _adjacent_stop_note(messages, turns, calls)
     if note is None:
         return messages

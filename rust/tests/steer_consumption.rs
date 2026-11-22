@@ -389,12 +389,28 @@ async fn a_pending_standalone_end_is_paired_before_ordered_steer_and_does_not_re
             .iter()
             .any(|c| c["id"] == "input:a-second" && c["value"]["delivery"] == "claimed")
     );
+    let tool_seq = committed_rows
+        .iter()
+        .find(|row| {
+            row["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["value"]["role"] == "tool" && c["value"]["callId"] == "end-1")
+        })
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        tool_seq < claim["seq"].as_u64().unwrap(),
+        "rejected end is paired before the ordered steer claim"
+    );
     assert!(
         claim["changes"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["value"]["role"] == "tool" && c["value"]["callId"] == "end-1")
+            .all(|c| { !(c["value"]["role"] == "tool" && c["value"]["callId"] == "end-1") })
     );
     let requests = script.requests.lock().unwrap();
     let next = requests[1]["payload"]["messages"].as_array().unwrap();
@@ -980,9 +996,9 @@ async fn a_stop_before_claim_never_binds_pending_to_the_cancelled_turn() {
     let old_turn = &committed["input:owner"]["turnId"];
     assert_ne!(committed["input:pending"]["turnId"], *old_turn);
     assert_ne!(committed["input:pending"]["delivery"], "claimed");
-    assert!(!page(&session).iter().any(|message|
-        message["content"] == "next turn only" && message["turnId"] == *old_turn
-    ));
+    assert!(!page(&session)
+        .iter()
+        .any(|message| message["content"] == "next turn only" && message["turnId"] == *old_turn));
     let stop = batches
         .iter()
         .find(|row| {

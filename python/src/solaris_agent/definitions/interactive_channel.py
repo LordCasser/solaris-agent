@@ -4,10 +4,12 @@ import copy
 
 from ..errors import ServiceError
 from .configuration import (capture_declaration, capture_instruction_presets,
-                            capture_knowledge, freeze_surface)
+                            capture_knowledge, freeze_surface,
+                            keep_discoverable)
 from .delegation import parse_delegation
 from .generation_channel import _NAME, _sampling
 from .provider import split_model
+from .tool import read_deferred_names, read_recall
 
 
 class InteractiveChannel:
@@ -15,18 +17,23 @@ class InteractiveChannel:
 
     `instructions` is frozen into the conversation's persistent prefix message;
     `tools` names the channel's user-tool upper bound (resolved against the
-    server registration at assembly); `limits.timeoutMs` bounds each admitted
-    input from its own admission, `limits.maxQueuedInputs` bounds the FIFO
-    followUp queue, `limits.maxToolCalls` bounds one turn's tool calls, and
+    server registration at assembly); `deferred_tools` names registered
+    ordinary tools whose schemas stay hidden behind the directory search
+    (omission and an empty list show every selected tool); `limits.timeoutMs`
+    bounds each admitted input from its own admission, `limits.maxQueuedInputs`
+    bounds the FIFO followUp queue, `limits.maxModelCalls` supplies the host
+    ceiling for a configurable shared tree quota, `limits.maxToolCalls`
+    bounds one turn's tool calls, and
     `limits.maxConcurrentTools` declares the per-conversation tool-batch
     ceiling (default 1).
-    `read_output` validates an `end` candidate before it becomes the turn's
-    output. `delegation` declares the supervised child targets the main
+    `delegation` declares the supervised child targets the main
     conversation may create through the conversation_create system tool.
+    The turn completes on a normal assistant reply; this channel has no
+    `read_output` hook.
     """
 
     def __init__(self, name, version, model, instructions, sampling, limits, tools,
-                 delegation, read_output, *, configuration=None):
+                 delegation, *, deferred_tools=None, configuration=None):
         self.kind = "interactive"
         self.name = name
         self.version = version
@@ -35,15 +42,15 @@ class InteractiveChannel:
         self.sampling = sampling
         self.limits = limits
         self.tools = tools
+        self.deferred_tools = deferred_tools
         self.delegation = delegation
-        self.read_output = read_output
         self.configuration = configuration
 
 
 def _limits(limits) -> dict:
     """Freeze the declared execution limits: deadline, queue and tool budgets."""
     allowed = {"timeoutMs", "maxQueuedInputs", "maxToolCalls",
-               "maxConcurrentTools"}
+               "maxConcurrentTools", "maxModelCalls"}
     if limits is None:
         return {}
     if not isinstance(limits, dict) or set(limits) - allowed:
@@ -70,8 +77,9 @@ def _tools(names) -> list:
 
 def define_interactive_channel(*, name, version, model, instructions,
                                sampling=None, limits=None, tools=None,
-                               delegation=None, read_output=None,
-                               configuration=None) -> InteractiveChannel:
+                               deferred_tools=None, delegation=None,
+                               configuration=None,
+                               recall=None) -> InteractiveChannel:
     """Validate and freeze one interactive channel declaration."""
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ServiceError("invalid-channel-id")
@@ -80,15 +88,19 @@ def define_interactive_channel(*, name, version, model, instructions,
     split_model(model)
     if not isinstance(instructions, str):
         raise ServiceError("invalid-instructions")
-    if read_output is not None and not callable(read_output):
-        raise ServiceError("invalid-read-output")
     frozen = None if delegation is None else parse_delegation(delegation)
+    frozen_recall = read_recall(recall)
+    frozen_deferred = read_deferred_names(deferred_tools)
     channel = InteractiveChannel(name, version, model, instructions,
                                  _sampling(sampling), _limits(limits),
-                                 _tools(tools), frozen, read_output)
+                                 _tools(tools), frozen,
+                                 deferred_tools=frozen_deferred)
+    if frozen_recall is not None:
+        channel.recall = frozen_recall
     channel.instruction_presets = capture_instruction_presets(configuration)
     channel.configuration_declaration = capture_declaration(configuration)
     channel.configuration = freeze_surface(channel, configuration)
     channel.knowledge_directory, channel.knowledge_ids = capture_knowledge(
         configuration)
+    keep_discoverable(channel, configuration)
     return channel

@@ -13,7 +13,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..core.context.compaction import project_messages, source_messages
+from ..core.context.messages import is_interrupt_note, without_interrupt_notes
 from ..core.conversation import RECORD_KEY, message_key, read_messages
+from ..core.conversation.delegation import lineage
+from ..core.model.skill_text import authorize_skill_read, skill_source_names
 from ..core.surface.views import bounds, message_page
 from ..core.tool import evidence, model_projection
 from ..errors import ServiceError
@@ -23,6 +26,7 @@ from ..util.json_copy import clone
 _CURSOR_FIELDS = {"sessionId", "channel", "branchId", "head", "untilCommit",
                   "nextPhysicalIndex", "conversationId", "kind"}
 _CURSOR_TEXT = re.compile(r"^[A-Za-z0-9_-]+$")
+_P1_REF = re.compile(r"^p1\.[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -83,9 +87,71 @@ def snapshot(session, branch_id=None, head=None, until_commit=None) -> Snapshot:
         if index["nodes"][head]["seq"] > upper:
             raise ServiceError("invalid-input")
         path = path[:path.index(head) + 1]
-    seqs = frozenset(index["nodes"][node]["seq"] for node in path)
+    seqs = operation_seqs(session, index, path, branch_id, upper,
+                          {index["nodes"][node]["seq"] for node in path})
     records = session._journal.snapshot(seqs=seqs, until_seq=upper)
     return Snapshot(records, branch_id, head, upper, seqs)
+
+
+def operation_seqs(session, index, path, branch_id, until_commit, seqs) -> frozenset:
+    """Node seqs plus manual-compaction batches owned by this path.
+
+    A non-node batch sits on the node chain. It belongs to the path when the
+    last node's branch is the operation's branch, or when the successor node
+    was created by that branch. The node's own creating branch is not the
+    owner: a rewind from the pre-compaction point must not inherit it.
+    """
+    found = set(seqs)
+    nodes = list(path)
+    if not nodes:
+        return frozenset(found)
+    captured = nodes[-1]
+    for key, operation in session._journal.records.items():
+        if not isinstance(key, str) or not key.startswith("compaction-op:"):
+            continue
+        branch = operation.get("branch") if isinstance(operation, dict) else None
+        head = branch.get("head") if isinstance(branch, dict) else None
+        if (not isinstance(operation, dict) or not isinstance(branch, dict)
+                or not isinstance(head, str)):
+            raise ServiceError("corrupt-session", 503)
+        if head not in nodes:
+            continue
+        at = nodes.index(head)
+        owner = branch_id
+        if at + 1 < len(nodes):
+            owner = _creator(index, nodes[at + 1], captured)
+            if owner is None:
+                raise ServiceError("corrupt-session", 503)
+        if owner != branch.get("branchId"):
+            continue
+        for seq, _value in session._journal.versions(key, until_seq=until_commit):
+            found.add(seq)
+    return frozenset(found)
+
+
+def _creator(index, node_id, captured_head):
+    """Creating branch of one node on the chain truncated at ``captured_head``."""
+    shared = timeline.chain(index, captured_head)
+    shared_at = {node: position for position, node in enumerate(shared)}
+    winner = None
+    created = None
+    for branch in index["branches"].values():
+        end = shared_at.get(branch["head"])
+        if end is None:
+            covered = timeline.chain(index, branch["head"])
+            if node_id not in covered:
+                continue
+        else:
+            covered = shared[:end + 1]
+            if node_id not in covered:
+                continue
+        node = index["nodes"].get(node_id)
+        if node is None or branch["createdSeq"] > node["seq"]:
+            continue
+        if created is None or branch["createdSeq"] > created:
+            winner = branch["branchId"]
+            created = branch["createdSeq"]
+    return winner
 
 
 def conversation_messages(session, view, conversation_key=RECORD_KEY) -> list[dict]:
@@ -133,9 +199,76 @@ def context(session, conversation_key=RECORD_KEY, *, view=None,
                     if message["index"] <= through_index]
     authorize(session, view, conversation_key, original)
     conversation_id = view.records[conversation_key]["conversationId"]
-    messages, compaction = project_messages(view.records, original, conversation_id)
-    return Context(view, original, messages, compaction,
+    # Model history drops the control slot before original↔wire pairing.
+    # The public page still reads the physical list, including the note.
+    visible = without_interrupt_notes(original)
+    messages, compaction = project_messages(
+        view.records, visible, conversation_id)
+    return Context(view, visible, messages, compaction,
                    lambda: authorize(session, view, conversation_key, original))
+
+
+def committed_page_producer(records, messages, page, artifact_ref, conversation_id):
+    """The persisted producer of one succeeded page, or None for a legacy digest.
+
+    Return the original call and its conversation id. A cross-conversation
+    producer requires a matching handoff consumed before the page declaration.
+    A `p1.` page with no locator, or a locator whose
+    continuation is not that `p1`, is corrupt and is not reread as the earliest
+    `owned_refs` owner. A bare digest written before the field returns None so
+    the caller keeps that walk.
+    """
+    if "producerCallRef" not in page:
+        if isinstance(artifact_ref, str) and _P1_REF.fullmatch(artifact_ref):
+            raise ServiceError("corrupt-session", 503)
+        return None
+    model_projection.parse_producer_call_ref(
+        page.get("producerCallRef"), page.get("callRef"), page.get("name"),
+        page.get("status"))
+    locator = page["producerCallRef"]
+    saved = records.get("call:" + locator)
+    if not isinstance(saved, dict) or saved.get("callRef") != locator:
+        raise ServiceError("corrupt-session", 503)
+    if saved.get("status") != "succeeded":
+        raise ServiceError("corrupt-session", 503)
+    if not _same_conversation_call(messages, saved):
+        loc, call = lineage.page_origin(records, messages, page, artifact_ref, conversation_id)
+        return call, loc["conversationId"]
+    if isinstance(artifact_ref, str) and _P1_REF.fullmatch(artifact_ref):
+        continuation = saved.get("continuation")
+        if (not isinstance(continuation, dict)
+                or continuation.get("p1") != artifact_ref):
+            raise ServiceError("corrupt-session", 503)
+        model_projection.parse_continuation(continuation)
+    return saved, conversation_id
+
+
+def _same_conversation_call(messages, call) -> bool:
+    """Whether this conversation committed `call` on the selected path."""
+    ref = call.get("callRef")
+    turn = call.get("turnId")
+    name = call.get("name")
+    for message in messages:
+        if message.get("turnId") != turn:
+            continue
+        if (message.get("role") == "tool" and message.get("callRef") == ref
+                and message.get("name") == name):
+            return True
+        for entry in message.get("toolCalls") or ():
+            if (isinstance(entry, dict) and entry.get("callRef") == ref
+                    and entry.get("name") == name):
+                return True
+    return False
+
+
+def _earliest_owner(calls, page, artifact_ref):
+    """The first earlier call in this walk that exposes one bare digest."""
+    for candidate in calls:
+        if candidate.get("callRef") == page.get("callRef"):
+            return None
+        if artifact_ref in evidence.owned_refs(candidate):
+            return candidate
+    return None
 
 
 def authorize(session, view, conversation_key, messages) -> None:
@@ -147,40 +280,168 @@ def authorize(session, view, conversation_key, messages) -> None:
     on that call, otherwise the snapshot's `toolSources`. A name missing from
     the live registry is not an empty grant. Raw covered messages remain the
     source basis after compaction.
+
+    A succeeded `read_artifact` page is not an independent material source.
+    Its operation is checked with the sources frozen on that page — dispatch
+    saved the producer's set there — and only then is the producer located
+    and checked. A refused page never restores the producer snapshot. The
+    locator is resolved against every committed call of this conversation on
+    the selected path, not the model window. A `p1.` page whose locator is
+    missing or is not that producer is `corrupt-session`; a bare digest
+    without the field keeps the earliest `owned_refs` owner.
     """
     session._check("read")
-    conversations = {value["conversationId"]: key
-                     for key, value in view.records.items()
-                     if key.startswith("conversation:") and isinstance(value, dict)
-                     and isinstance(value.get("conversationId"), str)}
-    pending = [messages]
-    calls = set()
-    while pending:
-        original = pending.pop()
+    seen = set()
+
+    def walk(current, key, original, original_sources=None) -> None:
+        cid = current.records[key]["conversationId"]
+        conversations = {
+            value["conversationId"]: record_key
+            for record_key, value in current.records.items()
+            if record_key.startswith("conversation:")
+            and isinstance(value, dict)
+            and isinstance(value.get("conversationId"), str)}
+        ordered = []
+        known = set()
         for message in original:
+            # The note stays in the physical history. It is not a source.
+            if is_interrupt_note(message):
+                continue
             refs = [call["callRef"] for call in message.get("toolCalls", ())]
             if message.get("role") == "tool":
                 refs.append(message["callRef"])
             for ref in refs:
-                if ref in calls:
+                if ref in known:
                     continue
-                call = view.records.get("call:" + ref)
+                call = current.records.get("call:" + ref)
                 if call is None and message.get("role") == "assistant":
                     # Assistant calls commit before interpretation starts.
                     continue
                 if (not isinstance(call, dict) or call.get("callRef") != ref
                         or call.get("turnId") != message.get("turnId")):
                     raise ServiceError("corrupt-session", 503)
-                calls.add(ref)
-                if call.get("prepared") is None and "evidence" not in call:
-                    # A parse rejection carries no prepared resource or result.
-                    continue
-                prepared = _prepared(session, call)
-                session._check_tool(
-                    "read", {"name": call["name"], "arguments": clone(prepared)},
-                    sources=_frozen_sources(view.records, call))
-                pending.extend(_target_messages(
-                    session, view, call, prepared, conversations))
+                known.add(ref)
+                ordered.append(call)
+        # Hold a page's producer until the page's operation gate passes.
+        # Calls without producerCallRef stay on the previous walk.
+        deferred = {
+            call["producerCallRef"] for call in ordered
+            if call.get("name") == "read_artifact"
+            and call.get("status") == "succeeded"
+            and isinstance(call.get("producerCallRef"), str)
+            and call["producerCallRef"]}
+        full = None
+
+        def conversation_full():
+            nonlocal full
+            if full is None:
+                full = conversation_messages(session, current, key)
+            return full
+
+        def read_original(call, origin, sources):
+            if call["callRef"] in seen:
+                return
+            if origin == cid:
+                authorize_call(call, True, sources)
+                return
+            origin_key = lineage.conversation_key(current.records, origin)
+            receipts = [msg for msg in conversation_messages(session, current, origin_key)
+                        if msg.get("role") == "tool" and msg.get("callRef") == call["callRef"]]
+            if len(receipts) != 1:
+                raise lineage.corrupt()
+            walk(current, origin_key, receipts, sources)
+
+        def authorize_call(call, from_page=False, gate_sources=None) -> None:
+            ref = call.get("callRef")
+            if not isinstance(ref, str) or not ref:
+                raise ServiceError("corrupt-session", 503)
+            if ref in seen:
+                return
+            if not from_page and ref in deferred:
+                return
+            seen.add(ref)
+            if call.get("prepared") is None and "evidence" not in call:
+                # A parse rejection carries no prepared resource or result.
+                return
+            if from_page:
+                # The page gate's callback may have closed or replaced this
+                # call. Re-read the captured id before opening its snapshot.
+                call = current.records.get("call:" + ref)
+                if (not isinstance(call, dict) or call.get("callRef") != ref):
+                    raise ServiceError("corrupt-session", 503)
+            prepared = _prepared(session, call)
+            sources = (list(gate_sources) if gate_sources is not None
+                       else _frozen_sources(current.records, call))
+            session._check_tool(
+                "read", {"name": call["name"], "arguments": clone(prepared)},
+                sources=sources)
+            if (call.get("name") == "read_artifact"
+                    and call.get("status") == "succeeded"):
+                if (not isinstance(prepared, dict)
+                        or not isinstance(prepared.get("artifactRef"), str)):
+                    raise ServiceError("corrupt-session", 503)
+                artifact_ref = prepared["artifactRef"]
+                located = committed_page_producer(
+                    current.records, conversation_full(), call, artifact_ref,
+                    cid)
+                source, origin = (located if located is not None else
+                                  (_earliest_owner(ordered, call, artifact_ref), cid))
+                if source is None:
+                    raise ServiceError("artifact-not-found", 503)
+                relay = (sources if call.get("producerCallRef")
+                         == source.get("callRef") else None)
+                read_original(source, origin, relay)
+            if (call.get("name") == "recall"
+                    and isinstance(call.get("recallRequestRef"), str)):
+                # The receipt's own sources are not the closure. Every
+                # candidate the auxiliary request saw, cited or not, is read
+                # again from the same commit.
+                from ..core.model.skill_text import authorize_request_read
+                from ..core.recall.recall import recall_candidate_messages
+                candidates = recall_candidate_messages(
+                    current.records, conversation_full(), ref,
+                    call["recallRequestRef"])
+                for candidate in candidates:
+                    nested_ref = candidate.get("callRef")
+                    if (candidate.get("role") == "tool"
+                            and isinstance(nested_ref, str)
+                            and nested_ref != ref):
+                        nested = current.records.get("call:" + nested_ref)
+                        if (not isinstance(nested, dict)
+                                or nested.get("callRef") != nested_ref):
+                            raise ServiceError("corrupt-session", 503)
+                        authorize_call(nested)
+                    elif (candidate.get("role") == "assistant"
+                          and isinstance(candidate.get("responseRef"), str)):
+                        producing = current.records.get(
+                            "request:" + candidate["responseRef"])
+                        if not isinstance(producing, dict):
+                            raise ServiceError("corrupt-session", 503)
+                        authorize_request_read(session, producing)
+            for child_view, child_key, child_messages in _target_messages(
+                    session, current, call, prepared, conversations):
+                walk(child_view, child_key, child_messages)
+
+        for call in ordered:
+            authorize_call(call, gate_sources=original_sources)
+
+        catalog_sources = []
+        for message in original:
+            if is_interrupt_note(message):
+                continue
+            for loc, producer in lineage.consumed(current.records, message, cid):
+                read_original(producer, loc["conversationId"], loc["sources"])
+            if (message.get("role") == "assistant"
+                    and isinstance(message.get("responseRef"), str)):
+                request = current.records.get("request:" + message["responseRef"])
+                if isinstance(request, dict):
+                    for source in skill_source_names(request.get("catalogSkills")):
+                        if source not in catalog_sources:
+                            catalog_sources.append(source)
+        if catalog_sources:
+            authorize_skill_read(session, catalog_sources)
+
+    walk(view, conversation_key, messages)
 
 
 def _frozen_sources(records, call) -> list:
@@ -210,38 +471,45 @@ def _prepared(session, call):
     return value
 
 
-def _target_messages(session, view, call, prepared, conversations) -> list[list]:
-    """Expand only material the original coordination result actually used."""
+def _target_messages(session, view, call, prepared, conversations) -> list:
+    """Expand only material the original coordination result actually used.
+
+    Each item is the snapshot, conversation key and message list the nested
+    walk authorizes. An ask uses the snapshot frozen on its request; observe
+    stays on the caller's selected path.
+    """
     if "evidence" not in call:
         return []
     name = call["name"]
     if name == "conversation_observe":
-        value = model_projection.value(call["evidence"], evidence.artifacts_dir(session))
-        return [_observed_receipts(_target_history(
-            session, view, conversations, item["conversationId"]), item)
-            for item in value["items"]]
+        value = model_projection.value(
+            call["evidence"], evidence.artifacts_dir(session))
+        found = []
+        for item in value["items"]:
+            key = conversations.get(item["conversationId"])
+            if key is None:
+                raise ServiceError("corrupt-session", 503)
+            history = conversation_messages(session, view, key)
+            found.append((view, key, _observed_receipts(history, item)))
+        return found
     if (name == "conversation_message" and isinstance(prepared, dict)
             and prepared.get("mode") == "ask"):
+        key = conversations.get(prepared["conversationId"])
+        if key is None:
+            raise ServiceError("corrupt-session", 503)
         _, request = _ask_request(view.records, call)
         prepared_view = _ask_snapshot(session, view, request)
-        original = _target_history(session, prepared_view, conversations,
-                                   prepared["conversationId"])
+        original = conversation_messages(session, prepared_view, key)
         frozen = request.get("messages")
         if (not isinstance(frozen, list) or len(frozen) < 3
                 or frozen[-1] != {"role": "user", "content": prepared["content"]}
                 or frozen[-2].get("role") != "system"):
             raise ServiceError("corrupt-session", 503)
-        return [source_messages(prepared_view.records, original, frozen[:-2],
-                                prepared["conversationId"])]
+        return [(prepared_view, key, source_messages(
+            prepared_view.records, original, frozen[:-2],
+            prepared["conversationId"]))]
     # create returns identity and supervision bounds, not future child text.
     return []
-
-
-def _target_history(session, view, conversations, conversation_id) -> list:
-    key = conversations.get(conversation_id)
-    if key is None:
-        raise ServiceError("corrupt-session", 503)
-    return conversation_messages(session, view, key)
 
 
 def _observed_receipts(messages, item) -> list:
@@ -272,31 +540,10 @@ def _observed_receipts(messages, item) -> list:
 
 
 def _ask_request(records, call) -> tuple[str, dict]:
-    """Find one serial ask's original request using committed first-insert order.
-
-    Journal snapshots preserve physical key insertion order. Coordination
-    calls run in a serial for/await loop; ask has no running record, so its
-    call key first appears after its own frozen request. The previous call's
-    first insertion or this batch's assistant declaration starts the window.
-    Later same-turn asks occur after this call key and cannot enter it.
-    """
-    candidates = []
-    for key, value in records.items():
-        if key == "call:" + call["callRef"]:
-            if len(candidates) != 1:
-                break
-            request_key = candidates[0]
-            return request_key, records[request_key]
-        if isinstance(value, dict):
-            if (key.startswith("call:") and value.get("turnId") == call["turnId"]
-                    or key.startswith("message:")
-                    and value.get("turnId") == call["turnId"]
-                    and value.get("role") == "assistant"):
-                candidates.clear()
-            if (key.startswith("request:") and value.get("purpose") == "ask"
-                    and value.get("owner", {}).get("turnId") == call["turnId"]):
-                candidates.append(key)
-    raise ServiceError("corrupt-session", 503)
+    found = lineage.ask_request(records, call)
+    if found is None:
+        raise ServiceError("corrupt-session", 503)
+    return found
 
 
 def _ask_snapshot(session, view, request) -> Snapshot:

@@ -368,6 +368,7 @@ async fn late_success_after_cancel_does_not_rewrite_the_generation_input() {
 
 fn workflow_channel(advance: Advance) -> WorkflowChannel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -723,6 +724,7 @@ async fn late_candidate_after_stale_recover_does_not_rewrite_the_investigation()
     });
     let flow = workflow_channel(advance);
     let channel = define_loop_channel(LoopChannel {
+        recall: None,
         name: "tick".into(),
         version: "1".into(),
         interval_ms: 3_600_000,

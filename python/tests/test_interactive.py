@@ -34,6 +34,45 @@ class GatedProtocol:
         yield {"type": "result", "text": self._texts.pop(0), "stop": "stop"}
 
 
+async def _crash_during_interrupt(directory, session_id, cut):
+    """Child-process writer; exit without running any Session cleanup."""
+    import os
+    from solaris_agent import define_tool
+    from .test_interrupt_in_turn import HeldAnswer
+    calls = [{"id": ident, "name": "echo", "arguments": "{}"} for ident in ("a", "b")]
+    protocol = HeldAnswer([{"type": "result", "text": "", "stop": "tools", "toolCalls": calls}])
+    tool = define_tool(name="echo", description="Echo.", parameters={"type": "object"}, execute=lambda _: "ok")
+    session = make_interactive_server(Path(directory), protocol, tools=["echo"], registered=[tool]).create_session(
+        channel="chat", session_id=session_id, principal=PRINCIPAL)
+    await session.submit(request_id="root", content="question")
+    await protocol.started.wait()
+    journal = session._journal
+    append = journal.append
+    def boundary(batch):
+        point = None
+        for change in batch:
+            key, value = change["id"], change["value"]
+            if key == "input:fix":
+                point = "effect" if value["status"] == "pending" else "claimed"
+            elif key.startswith("request:"):
+                point = "candidates" if "result" in value else "frozen"
+            elif key.startswith("attempt:") and value["status"] == "pending" and point is None:
+                point = "registered"
+        if point and cut == "half-" + point:
+            with journal.path.open("ab", buffering=0) as writer:
+                writer.write(b'{"version":1,"seq":')
+                os.fsync(writer.fileno())
+            os._exit(71)
+        seq = append(batch)
+        if point == cut:
+            os._exit(71)
+        return seq
+    journal.append = boundary
+    await session.submit(request_id="fix", content="correct", mode="interrupt", turn_id=session._inputs["root"]["turnId"])
+    protocol.release.set()
+    await session.when_idle()
+
+
 class InteractiveTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self._temp = tempfile.TemporaryDirectory(prefix="solaris-interactive-")
@@ -75,6 +114,45 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         return [change["value"] for change in changes
                 if change["id"].startswith("turn:")
                 and change["value"]["requestId"] == request_id]
+
+    async def test_hard_process_exit_at_each_interrupt_commit(self):
+        import sys
+        from solaris_agent import define_tool
+        writer = ("import asyncio, sys; from tests.test_interactive import _crash_during_interrupt; "
+                  "asyncio.run(_crash_during_interrupt(*sys.argv[1:]))")
+        for cut in ("half-effect", "effect", "half-claimed", "claimed", "frozen", "registered", "candidates"):
+            with self.subTest(cut=cut):
+                session_id = str(uuid4())
+                child = await asyncio.create_subprocess_exec(sys.executable, "-c", writer,
+                    str(self.data_dir), session_id, cut, cwd=Path(__file__).resolve().parents[1],
+                    stderr=asyncio.subprocess.PIPE)
+                _, stderr = await asyncio.wait_for(child.communicate(), 10)
+                self.assertEqual(child.returncode, 71, stderr.decode())
+                calls = []
+                tool = define_tool(name="echo", description="Echo.", parameters={"type": "object"},
+                                   execute=lambda ctx: calls.append(ctx) or "ok")
+                protocol = FakeProtocol()
+                server = self._server(protocol, tools=["echo"], registered=[tool])
+                session = server.open_session(channel="chat", session_id=session_id, principal=PRINCIPAL)
+                seq = session._journal.seq
+                if cut == "half-effect":
+                    self.assertIsNone(session.find_input("fix"))
+                    handle = await session.submit(request_id="root", content="retry")
+                else:
+                    handle = await session.submit(request_id="fix", content="retry")
+                self.assertEqual((session._journal.seq, protocol.calls), (seq, 0))
+                session.recover()
+                session.recover()
+                result = await asyncio.wait_for(handle.wait(), 2)
+                if cut in ("registered", "half-effect"):
+                    self.assertEqual(result["code"], "result-unknown")
+                    self.assertEqual(protocol.calls, 0)
+                else:
+                    self.assertEqual(result, {"status": "completed", "output": "answer"})
+                    self.assertEqual(protocol.calls, 1)
+                self.assertEqual(len(calls), 2 if cut == "candidates" else 0)
+                await server.close()
+                self.server = None
 
     async def test_two_rounds_keep_history_in_the_request_payload(self):
         protocol = FakeProtocol(texts=["reply-1", "reply-2"])

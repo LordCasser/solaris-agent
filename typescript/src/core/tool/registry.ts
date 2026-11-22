@@ -21,10 +21,35 @@ export function lockedEndTool(parameters: Record<string, unknown>): ToolDefiniti
   return { ...END_TOOL, parameters };
 }
 
+/** The system recall tool: lexical evidence from one adopted compaction range.
+
+    Execution is the tool batch, not `execute`. The schema is the frozen
+    identity: a historical business tool with the same name does not match it. */
+export const RECALL_TOOL: ToolDefinition = {
+  name: 'recall',
+  description: '查询已压缩掉的事实，按返回坐标读原文，附件走 read_artifact。参数只接受 {query,cursor?} 或 {ref,offset?,limit?}。查询返回证据坐标；精读返回该坐标的一页原文。',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: { type: 'string' },
+      cursor: { type: 'string' },
+      ref: { type: 'string' },
+      offset: { type: 'integer' },
+      limit: { type: 'integer' },
+    },
+  },
+  system: 'recall',
+  execute: (): unknown => {
+    throw new ServiceError('internal-error', 500);
+  },
+  sources: [],
+  replay: 'unsafe',
+};
+
 /** The system read_artifact tool: one bounded read of a stored evidence artifact. */
 export const READ_ARTIFACT_TOOL: ToolDefinition = {
   name: 'read_artifact',
-  description: 'Read one bounded UTF-8 byte slice of a saved tool evidence artifact by its artifactRef. Parameters: {artifactRef, offset, limit} (byte offsets, limit 1..8192); returns the slice, nextOffset and done.',
+  description: 'Read one bounded UTF-8 byte slice of a saved tool result by artifactRef. When a tool receipt shows the two lines "[truncated model text; source=...]" and "read_artifact({...})", call this tool with exactly those arguments. Always continue with the returned nextOffset until done is true. Do not call the original tool again to recover omitted bytes. offset is a byte offset into the saved text; JSON string escaping does not change that offset. Parameters: {artifactRef, offset, limit} (limit 1..8192). Returns text, nextOffset and done.',
   parameters: {
     type: 'object',
     properties: {
@@ -97,15 +122,16 @@ export function resolveConversationTools(
 
 /** Resolve the effective tools of one tool-enabled conversation: its declared user tools plus the system tools.
 
-    `end` keeps the given scenario schema when one is locked (a workflow
-    investigation declares its own completion contract). */
+    `end` is added only when the caller passes a locked completion tool
+    (a workflow investigation or a delegation child). An interactive main
+    face omits it. `read_artifact` stays on every tool-enabled face. */
 export function effectiveTools(names: readonly string[], registry: ReadonlyMap<string, ToolDefinition>, end?: ToolDefinition): Map<string, ToolDefinition> {
   const effective = new Map<string, ToolDefinition>();
   for (const name of names) {
     const tool = registry.get(name);
     if (tool !== undefined) effective.set(name, tool);
   }
-  effective.set(END_TOOL.name, end ?? END_TOOL);
+  if (end !== undefined) effective.set(end.name, end);
   effective.set(READ_ARTIFACT_TOOL.name, READ_ARTIFACT_TOOL);
   return effective;
 }

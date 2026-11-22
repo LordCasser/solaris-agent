@@ -188,6 +188,7 @@ mod tests {
             }
             .into(),
             WorkflowChannel {
+                recall: None,
                 configuration: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
@@ -209,6 +210,7 @@ mod tests {
             }
             .into(),
             LoopChannel {
+                recall: None,
                 configuration: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
@@ -326,17 +328,10 @@ mod tests {
             }
             assert_eq!(
                 records["session"]["toolSources"].as_object().unwrap().len(),
-                6 + expected.len()
+                crate::definitions::RESERVED_TOOL_NAMES.len() + expected.len()
             );
             assert_eq!(tool_sources(&records, "unused").unwrap(), None);
-            for name in [
-                "end",
-                "read_artifact",
-                "conversation_create",
-                "conversation_observe",
-                "conversation_cancel",
-                "conversation_message",
-            ] {
+            for name in crate::definitions::RESERVED_TOOL_NAMES {
                 assert_eq!(tool_sources(&records, name).unwrap(), Some(vec![]));
             }
             before.push((kind, path.clone(), std::fs::read(&path).unwrap()));

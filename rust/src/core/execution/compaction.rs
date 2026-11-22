@@ -20,15 +20,18 @@ use super::tree_quota::{self, ModelFreeze};
 use super::{Dispatch, dispatch_qualified as dispatch, expiry_first};
 use crate::core::context::build_interactive_messages;
 use crate::core::context::compaction::{
-    COMPACTION_PREFIX, FIXED_END, RangeInput, Verdict, adopted, check_summary, checked_compactions,
-    closed_range, compaction_key, fits, new_compaction, replacement_messages,
-    summary_input_for_range, summary_references,
+    COMPACTION_PREFIX, FIXED_END, NOTE, RangeInput, SUMMARY_MATERIAL_VERSION, Verdict, adopted,
+    check_summary, checked_compactions, closed_range, compaction_key, fits, new_compaction,
+    replacement_messages, summary_input_for_range, summary_references,
 };
 use crate::core::conversation::RECORD_KEY;
+use crate::core::model::selection;
 use crate::core::model::{
     Attribution, Purpose, Sampling, build_request, failed_attempt, pending_attempt,
-    reestimate_budget, started_at, stopped_unknown_attempt, succeeded_attempt,
+    reestimate_budget, save_estimated_input, started_at, stopped_unknown_attempt,
+    succeeded_attempt,
 };
+use crate::core::recall::{RECALL_HINT, with_recall_tools};
 use crate::errors::{Error, Result};
 use crate::llm::chat_completions::estimate_input_tokens;
 use crate::records::attempt::select_attempts;
@@ -37,7 +40,7 @@ use crate::session::{ContextHistory, Session, Submission, Target, change};
 use crate::util::{expired, new_ref, now};
 
 /// 一个准备位置的摘要机会:两次 attempt,轮内与恢复共用同一上限。
-const SUMMARY_ATTEMPTS: u64 = 2;
+pub(crate) const SUMMARY_ATTEMPTS: u64 = 2;
 
 /// 每个准备位置最多摘要一次;停止时返回 None,其它放弃路径保留原冻结请求。
 ///
@@ -60,22 +63,24 @@ pub(crate) async fn compact_before_dispatch(
 ) -> Result<Option<(String, Value, String)>> {
     qualification::check(session, qualification)?;
     let (reference, request, secret) = &frozen;
-    if stopped(session, owner_request_id(request, submission)) {
+    let input_id = owner_request_id(request, submission);
+    if stopped(session, input_id) {
         return Ok(None);
     }
-    let budget = sampling.entry["contextTokens"].as_u64().and_then(|window| {
-        window
-            .checked_sub(request["maxOutputTokens"].as_u64()?)
-            .filter(|budget| *budget > 0)
-    });
-    let locally_over =
-        budget.is_some_and(|budget| !fits(estimate_input_tokens(request) as u64, budget));
+    let projected = crate::core::model::skill_text::estimate_outbound(session, request)?;
+    let Some(budget) = frozen_input_budget(request, sampling.entry) else {
+        return Ok(Some(frozen));
+    };
+    let locally_over = !fits(projected, budget);
     if !locally_over && !overflow {
         return Ok(Some(frozen));
     }
-    let Some(budget) = budget else {
-        return Ok(Some(frozen));
-    };
+    // 只有技能正文改变本地压缩判定时，才提前复核冻结来源。
+    let skill_triggered =
+        !overflow && locally_over && fits(estimate_input_tokens(request) as u64, budget);
+    if skill_triggered && !authorize_budget_sources(session, input_id, request, deadline)? {
+        return Ok(None);
+    }
     if !compressible(request) {
         return Ok(Some(frozen));
     }
@@ -121,6 +126,7 @@ pub(crate) async fn compact_before_dispatch(
             .compaction
             .as_ref()
             .map(|_| history.messages.as_slice()),
+        Some(&history.records),
     )?;
     let references = summary_references(&history.original, conversation_id, &span)?;
     let summary_messages = payload["messages"]
@@ -141,6 +147,14 @@ pub(crate) async fn compact_before_dispatch(
         },
     );
     summary["summaryFor"] = json!(reference);
+    summary["summaryMaterialVersion"] = json!(SUMMARY_MATERIAL_VERSION);
+    summary["model"] = request["model"].clone();
+    summary["wireModel"] = request["wireModel"].clone();
+    if let Some(hash) = request.get("modelBindingHash") {
+        summary["modelBindingHash"] = hash.clone();
+    } else if let Some(fields) = summary.as_object_mut() {
+        fields.remove("modelBindingHash");
+    }
     // 摘要沿用原请求已固定的技能来源,不按当前层重取。
     if let Some(sources) = request.get("sources") {
         summary["sources"] = sources.clone();
@@ -150,7 +164,14 @@ pub(crate) async fn compact_before_dispatch(
         source["range"] = json!({"from": span["from"], "to": span["to"]});
         summary["historySource"] = source;
     }
-    if !fits(estimate_input_tokens(&summary) as u64, budget) {
+    let summary_estimate = save_projected_estimate(session, &mut summary)?;
+    if !fits(summary_estimate, budget) {
+        if !skill_triggered
+            && fits(estimate_input_tokens(&summary) as u64, budget)
+            && !authorize_budget_sources(session, input_id, &summary, deadline)?
+        {
+            return Ok(None);
+        }
         return Ok(Some(frozen));
     }
     // 摘要 attempt 也是这条 conversation 自己的模型调用:在冻结标记、压缩记录
@@ -170,13 +191,12 @@ pub(crate) async fn compact_before_dispatch(
     let fact = new_compaction(reference, &summary_ref, &span, previous, None);
     let mut marker = request.clone();
     marker["compactionAttempted"] = json!(true);
-    let input_id = owner_request_id(request, submission).to_owned();
     let changes = [
         change(format!("request:{reference}"), marker),
         change(compaction_key(reference), fact.clone()),
         change(format!("request:{summary_ref}"), summary.clone()),
     ];
-    if tree_quota::commit_model_changes(session, &input_id, &changes, qualification)?
+    if tree_quota::commit_model_changes(session, input_id, &changes, qualification)?
         != ModelFreeze::Committed
     {
         return Ok(None);
@@ -196,7 +216,7 @@ pub(crate) async fn compact_before_dispatch(
     )
     .await?;
     qualification::check(session, qualification)?;
-    if stopped(session, &input_id) {
+    if stopped(session, input_id) {
         return Ok(None);
     }
     if expired(deadline) {
@@ -208,24 +228,29 @@ pub(crate) async fn compact_before_dispatch(
     let Verdict::Accepted(text) = check_summary(Some(&candidate), &references) else {
         return Ok(Some(frozen));
     };
-    let mut replacement = request.clone();
-    replacement["messages"] = json!(build_interactive_messages(&replacement_messages(
+    let mut replacement = build_replacement(
+        request,
+        reference,
         &history.original,
         &span,
-        &text
-    )?));
-    replacement["replaces"] = json!(reference);
-    replacement["compactionAttempted"] = json!(true);
-    replacement["frozenAt"] = json!(now());
-    reestimate_budget(&mut replacement);
-    if !fits(estimate_input_tokens(&replacement) as u64, budget) {
+        &text,
+        session.channel().recall().synthesis,
+    )?;
+    let replacement_estimate = save_projected_estimate(session, &mut replacement)?;
+    if !fits(replacement_estimate, budget) {
+        if !skill_triggered
+            && fits(estimate_input_tokens(&replacement) as u64, budget)
+            && !authorize_budget_sources(session, input_id, &replacement, deadline)?
+        {
+            return Ok(None);
+        }
         return Ok(Some(frozen));
     }
     // 授权仍针对原固定 snapshot,不在摘要等待后重抓 latest 或授权合成块。
     history
         .authorize(session, target)
         .map_err(|error| expiry_first(deadline, error))?;
-    if !can_execute(session, &input_id, deadline, qualification)? {
+    if !can_execute(session, input_id, sampling.model, deadline, qualification)? {
         return Ok(None);
     }
     let replacement_ref = new_ref();
@@ -236,7 +261,7 @@ pub(crate) async fn compact_before_dispatch(
         change(compaction_key(reference), adopted(&fact, &replacement_ref)?),
         change(format!("request:{replacement_ref}"), replacement.clone()),
     ];
-    if tree_quota::commit_model_changes(session, &input_id, &changes, qualification)?
+    if tree_quota::commit_model_changes(session, input_id, &changes, qualification)?
         != ModelFreeze::Committed
     {
         return Ok(None);
@@ -333,10 +358,35 @@ fn stopped(session: &Session, request_id: &str) -> bool {
     session.closing() || state.settled_for(request_id)
 }
 
+/// 技能正文改变预算判定时复核请求的整份来源，停止和原期限优先于回调结果。
+fn authorize_budget_sources(
+    session: &Session,
+    input_id: &str,
+    request: &Value,
+    deadline: Option<&str>,
+) -> Result<bool> {
+    if stopped(session, input_id) {
+        return Ok(false);
+    }
+    if expired(deadline) {
+        return Err(Error::deadline());
+    }
+    let authorized = crate::core::model::skill_text::authorize_request_read(session, request);
+    if stopped(session, input_id) {
+        return Ok(false);
+    }
+    if expired(deadline) {
+        return Err(Error::deadline());
+    }
+    authorized?;
+    Ok(true)
+}
+
 /// 宿主回调在锁外,先复核已保存停止,期限优先于当前执行授权失败。
 fn can_execute(
     session: &Session,
     request_id: &str,
+    model: &str,
     deadline: Option<&str>,
     qualification: Option<&dyn Qualification>,
 ) -> Result<bool> {
@@ -348,7 +398,7 @@ fn can_execute(
         return Err(Error::deadline());
     }
     session
-        .check("execute")
+        .check_model_execute(model)
         .map_err(|error| expiry_first(deadline, error))?;
     qualification::check(session, qualification)?;
     if stopped(session, request_id) {
@@ -375,7 +425,7 @@ async fn sample_summary(
 ) -> Result<Option<Value>> {
     let input_id = owner_request_id(request, submission);
     for number in first..=SUMMARY_ATTEMPTS {
-        if !can_execute(session, input_id, deadline, qualification)? {
+        if !can_execute(session, input_id, sampling.model, deadline, qualification)? {
             return Ok(None);
         }
         // 每次发送都是这条 conversation 自己的又一次 attempt,无论是触发方开的
@@ -533,27 +583,47 @@ pub(crate) fn continuations(session: &Session, request_id: &str) -> Result<Vec<C
     Ok(found)
 }
 
-/// 一条请求之后是否还有同一 conversation 的 answer 请求。
+/// 一条请求之后是否还有同一 conversation 的 answer 请求，或该请求已产出的助手消息 / 召回合成请求。
 fn answered_later(
     records: &BTreeMap<String, Value>,
     order: &[String],
     target: &str,
     conversation: &str,
 ) -> bool {
+    let source_ref = target.strip_prefix("request:");
     let mut seen = false;
     for id in order {
         if id == target {
             seen = true;
             continue;
         }
-        if !seen || !id.starts_with("request:") {
+        if !seen {
             continue;
         }
         let Some(value) = records.get(id) else {
             continue;
         };
-        if value["purpose"] == "answer"
-            && value["owner"]["conversationKey"].as_str() == Some(conversation)
+        if id.starts_with("request:") {
+            if value["purpose"] == "answer"
+                && value["owner"]["conversationKey"].as_str() == Some(conversation)
+            {
+                return true;
+            }
+            if source_ref.is_some()
+                && value["purpose"] == "recall"
+                && value["recallFor"]["answerRef"].as_str() == source_ref
+            {
+                return true;
+            }
+        } else if source_ref.is_some()
+            && id.starts_with("interrupt:")
+            && value["requestRef"].as_str() == source_ref
+        {
+            return true;
+        } else if source_ref.is_some()
+            && id.starts_with("message:")
+            && value["role"] == "assistant"
+            && value["responseRef"].as_str() == source_ref
         {
             return true;
         }
@@ -585,7 +655,7 @@ pub(crate) fn unfinished(
         let Some(span) = compactions.get(source) else {
             continue;
         };
-        if span.get("replacement").is_some() {
+        if span.get("replacement").is_some() || span.get("adoptedOp").is_some() {
             continue;
         }
         let Some(request) = records.get(&format!("request:{source}")) else {
@@ -619,6 +689,22 @@ pub(crate) fn unfinished(
         });
     }
     Ok(found)
+}
+
+/// 恢复前找出仍可能派发的摘要。已有候选和耗尽次数的摘要只需本地收尾。
+pub(crate) fn pending_summary_references(
+    session: &Session,
+    request_id: &str,
+) -> Result<Vec<String>> {
+    let mut references = Vec::new();
+    for found in unfinished(session, request_id, None)? {
+        if saved_candidate(session, &found.summary, &found.summary_request)?.is_none()
+            && next_summary_attempt(session, &found.summary).is_some()
+        {
+            references.push(found.summary);
+        }
+    }
+    Ok(references)
 }
 
 /// 续做一次被打断的压缩,再交回调用方的收尾。
@@ -675,23 +761,21 @@ async fn finish(
         Some(candidate) => candidate,
         None => {
             settle_abandoned(session, request_id, &summary)?;
-            let number = next_attempt_number(session, &summary);
-            if number > SUMMARY_ATTEMPTS {
+            let Some(number) = next_summary_attempt(session, &summary) else {
                 return Ok(Some(Resumed::Budget));
-            }
-            session.check("execute")?;
-            let secret = session.resolve_secret_for(&carrier.provider)?;
-            // 续发沿用摘要请求自己冻结的窗口:恢复时的部署可能已换目录,重取
-            // 的窗口会改变这次发送的严格预算门。
-            let entry = json!({
-                "contextTokens": summary_request["contextBudget"]["contextTokens"].clone(),
-            });
-            let sampling = Sampling {
-                model: summary_request["model"].as_str().unwrap_or_default(),
-                max_output_tokens: summary_request["maxOutputTokens"].as_u64(),
-                entry: &entry,
-                provider: &carrier.provider,
             };
+            if stopped(session, request_id) {
+                return Ok(None);
+            }
+            if expired(deadline) {
+                return Err(Error::deadline());
+            }
+            let route = selection::resolve_frozen(session, &summary_request, &carrier.provider)?;
+            let sampling = route.sampling();
+            if !can_execute(session, request_id, sampling.model, deadline, None)? {
+                return Ok(None);
+            }
+            let secret = session.resolve_secret_for(sampling.provider)?;
             let sampled = sample_summary(
                 session,
                 submission,
@@ -715,13 +799,14 @@ async fn finish(
     let Verdict::Accepted(text) = check_summary(Some(&candidate), &references) else {
         return Ok(Some(Resumed::Budget));
     };
-    session.check("execute")?;
-    if !can_execute(session, request_id, deadline, None)? {
+    let model = source_request["model"].as_str().ok_or_else(corrupt)?;
+    session.check_model_execute(model)?;
+    if !can_execute(session, request_id, model, deadline, None)? {
         return Ok(None);
     }
     prepared.authorize(session, target)?;
     let budget = frozen_budget(&source_request)?;
-    let replacement = adopt(
+    adopt(
         session,
         request_id,
         &source,
@@ -730,11 +815,8 @@ async fn finish(
         &prepared.original,
         &text,
         budget,
-    )?;
-    Ok(Some(match replacement {
-        Some(replacement) if replacement != source => Resumed::Adopted,
-        _ => Resumed::Budget,
-    }))
+        deadline,
+    )
 }
 
 /// 续做所在的 conversation:它自己的采样绑定与固定历史目标。
@@ -812,19 +894,42 @@ fn carrier(session: &Session, source: &Value) -> Result<Carrier> {
 /// 成功的 attempt 保留完整答案,包括候选校验必须看到的工具调用;写在它旁边
 /// 的请求 `result` 只缺这一项,所以在没有 attempt 记录存活时由它顶替。
 fn saved_candidate(session: &Session, summary: &str, request: &Value) -> Result<Option<Value>> {
-    let mut attempts = {
-        let state = session.lock();
-        select_attempts(state.journal.records(), state.journal.order())?
-            .into_iter()
-            .filter(|attempt| attempt.request_reference == summary)
-            .map(|attempt| (attempt.number, attempt.value.clone()))
-            .collect::<Vec<_>>()
-    };
+    let state = session.lock();
+    saved_candidate_in(
+        state.journal.records(),
+        state.journal.order(),
+        summary,
+        request,
+    )
+}
+
+pub(crate) fn saved_candidate_in(
+    records: &BTreeMap<String, Value>,
+    order: &[String],
+    summary: &str,
+    request: &Value,
+) -> Result<Option<Value>> {
+    let mut attempts = select_attempts(records, order)?
+        .into_iter()
+        .filter(|attempt| attempt.request_reference == summary)
+        .map(|attempt| (attempt.number, attempt.value.clone()))
+        .collect::<Vec<_>>();
     attempts.sort_by(|left, right| right.0.cmp(&left.0));
-    if let Some((_, candidate)) = attempts
+    if let Some((_, mut candidate)) = attempts
         .into_iter()
         .find(|(_, candidate)| candidate["status"] == "succeeded")
     {
+        if candidate["summaryHadToolCalls"] == true {
+            candidate["stop"] = json!("tools");
+        }
+        if !candidate["text"].is_string()
+            || !matches!(
+                candidate["stop"].as_str(),
+                Some("stop" | "tools" | "length")
+            )
+        {
+            return Err(corrupt());
+        }
         return Ok(Some(candidate));
     }
     Ok(request
@@ -855,10 +960,18 @@ fn settle_abandoned(session: &Session, request_id: &str, summary: &str) -> Resul
     Ok(())
 }
 
+fn next_summary_attempt(session: &Session, reference: &str) -> Option<u64> {
+    let number = next_attempt_number(session, reference);
+    (number <= SUMMARY_ATTEMPTS).then_some(number)
+}
+
 /// 一个冻结请求的下一个 attempt 序号;已有 attempt 原位保留。
 fn next_attempt_number(session: &Session, reference: &str) -> u64 {
     let state = session.lock();
-    let records = state.journal.records();
+    next_attempt_number_in(state.journal.records(), reference)
+}
+
+pub(crate) fn next_attempt_number_in(records: &BTreeMap<String, Value>, reference: &str) -> u64 {
     let mut highest = records
         .get(&format!("attempt:{reference}"))
         .and_then(|attempt| attempt["number"].as_u64())
@@ -877,14 +990,103 @@ fn next_attempt_number(session: &Session, reference: &str) -> u64 {
 /// 崩溃会跨过它运行时的绑定,所以替换按源请求自己携带的窗口与输出预留度量,
 /// 而不是重开后的部署现在声明什么。
 fn frozen_budget(source: &Value) -> Result<u64> {
-    let window = source["contextBudget"]["contextTokens"]
-        .as_u64()
-        .ok_or_else(corrupt)?;
-    let output = source["maxOutputTokens"].as_u64().unwrap_or_default();
+    frozen_input_budget(source, &Value::Null).ok_or_else(corrupt)
+}
+
+/// 优先冻结 `contextBudget` 的窗口、输出预留和 headroom。没有快照时才用目录项。
+///
+/// headroom 缺省为 0。已写入的余量只缩小可用输入，不在投影时另给额度。
+pub(crate) fn frozen_input_budget(request: &Value, entry: &Value) -> Option<u64> {
+    let (window, output, headroom) = if let Some(budget) = request.get("contextBudget") {
+        (
+            budget.get("contextTokens").and_then(Value::as_u64)?,
+            budget
+                .get("reservedOutputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| request["maxOutputTokens"].as_u64().unwrap_or_default()),
+            budget
+                .get("headroomTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        )
+    } else {
+        (
+            entry.get("contextTokens").and_then(Value::as_u64)?,
+            request["maxOutputTokens"].as_u64().unwrap_or_default(),
+            0,
+        )
+    };
     window
-        .checked_sub(output)
+        .checked_sub(output)?
+        .checked_sub(headroom)
         .filter(|budget| *budget > 0)
-        .ok_or_else(corrupt)
+}
+
+/// 把实际发送投影的估值写入请求，并返回这个数。不改绑定哈希和窗口基准。
+///
+/// 没有技能来源时，消息和工具已经在请求上，沿用 [`reestimate_budget`]。
+/// 有来源时按快照正文投影，不把未附正文的估值留下。
+pub(crate) fn save_projected_estimate(session: &Session, request: &mut Value) -> Result<u64> {
+    if crate::core::model::skill_text::skill_source_names(request.get("sources")).is_empty() {
+        reestimate_budget(request);
+        return Ok(request["contextBudget"]["estimatedInputTokens"]
+            .as_u64()
+            .unwrap_or(0));
+    }
+    let estimate = crate::core::model::skill_text::estimate_outbound(session, request)?;
+    save_estimated_input(request, estimate);
+    Ok(estimate)
+}
+
+fn build_replacement(
+    source_request: &Value,
+    source_ref: &str,
+    original: &[Value],
+    span: &Value,
+    text: &str,
+    recall_synthesis: bool,
+) -> Result<Value> {
+    let mut messages = replacement_messages(original, span, text)?;
+    let block = messages
+        .iter_mut()
+        .find(|message| {
+            message
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|content| content.starts_with(NOTE))
+        })
+        .ok_or_else(corrupt)?;
+    let current = block["content"].as_str().ok_or_else(corrupt)?;
+    block["content"] = json!(format!("{current}\n\n{RECALL_HINT}"));
+    let mut replacement = source_request.clone();
+    let mut projected = build_interactive_messages(&messages);
+    if let Some(status) = source_request
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|messages| crate::core::tool::discovery::discovery_status_text(messages))
+    {
+        projected.push(json!({"role": "system", "content": status}));
+    }
+    // 压缩腾出的窗口不重新展开大目录:替换请求沿用源 answer 冻结的技能目录模式、元数据与可加载 ID。
+    if let Some(disclosure) = source_request.get("skillDisclosure") {
+        let prompt = crate::core::model::skill_catalog::disclosure_prompt(disclosure)?;
+        projected.push(json!({"role": "system", "content": prompt}));
+    }
+    replacement["messages"] = json!(projected);
+    let existing = source_request
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
+    replacement["tools"] = Value::Array(with_recall_tools(existing));
+    if recall_synthesis && crate::core::recall::declares_system_recall(&replacement) {
+        replacement["recallSynthesis"] = json!(true);
+    } else if let Some(object) = replacement.as_object_mut() {
+        object.remove("recallSynthesis");
+    }
+    replacement["replaces"] = json!(source_ref);
+    replacement["compactionAttempted"] = json!(true);
+    replacement["frozenAt"] = json!(now());
+    Ok(replacement)
 }
 
 /// 提交采用的区间与派发其投影的替换请求。
@@ -901,17 +1103,24 @@ fn adopt(
     messages: &[Value],
     text: &str,
     budget: u64,
-) -> Result<Option<String>> {
-    let mut replacement = source_request.clone();
-    replacement["messages"] = json!(build_interactive_messages(&replacement_messages(
-        messages, span, text
-    )?));
-    replacement["replaces"] = json!(source);
-    replacement["compactionAttempted"] = json!(true);
-    replacement["frozenAt"] = json!(now());
-    reestimate_budget(&mut replacement);
-    if !fits(estimate_input_tokens(&replacement) as u64, budget) {
-        return Ok(None);
+    deadline: Option<&str>,
+) -> Result<Option<Resumed>> {
+    let mut replacement = build_replacement(
+        source_request,
+        source,
+        messages,
+        span,
+        text,
+        session.channel().recall().synthesis,
+    )?;
+    let replacement_estimate = save_projected_estimate(session, &mut replacement)?;
+    if !fits(replacement_estimate, budget) {
+        if fits(estimate_input_tokens(&replacement) as u64, budget)
+            && !authorize_budget_sources(session, request_id, &replacement, deadline)?
+        {
+            return Ok(None);
+        }
+        return Ok(Some(Resumed::Budget));
     }
     let reference = new_ref();
     // 采用的仍是原来那条压缩事实:只挂上替换引用,不改区间、摘要与滚动起点。
@@ -919,12 +1128,14 @@ fn adopt(
         change(compaction_key(source), adopted(span, &reference)?),
         change(format!("request:{reference}"), replacement),
     ];
-    if tree_quota::commit_model_changes(session, request_id, &changes, None)?
-        != ModelFreeze::Committed
+    let verdict = if tree_quota::commit_model_changes(session, request_id, &changes, None)?
+        == ModelFreeze::Committed
     {
-        return Ok(None);
-    }
-    Ok(Some(reference))
+        Resumed::Adopted
+    } else {
+        Resumed::Budget
+    };
+    Ok(Some(verdict))
 }
 
 /// 一条已提交请求是不是本输入的 conversation answer。
@@ -953,4 +1164,52 @@ fn superseded(
 
 fn corrupt() -> Error {
     Error::new("corrupt-session", 503)
+}
+
+#[cfg(test)]
+mod answered_later_tests {
+    use super::answered_later;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn committed_assistant_message_or_recall_request_supersedes_source_answer() {
+        let conv = "conversation:main";
+        let base_records = || {
+            BTreeMap::from([(
+                "request:rep-1".to_owned(),
+                json!({"purpose": "answer", "owner": {"submissionId": "r1", "conversationKey": conv}}),
+            )])
+        };
+        assert!(!answered_later(
+            &base_records(),
+            &["request:rep-1".to_owned()],
+            "request:rep-1",
+            conv,
+        ));
+
+        let mut with_assistant = base_records();
+        with_assistant.insert(
+            "message:cid:5".to_owned(),
+            json!({"role": "assistant", "responseRef": "rep-1", "content": "hi"}),
+        );
+        assert!(answered_later(
+            &with_assistant,
+            &["request:rep-1".to_owned(), "message:cid:5".to_owned()],
+            "request:rep-1",
+            conv,
+        ));
+
+        let mut with_recall = base_records();
+        with_recall.insert(
+            "request:rc-1".to_owned(),
+            json!({"purpose": "recall", "recallFor": {"answerRef": "rep-1"}}),
+        );
+        assert!(answered_later(
+            &with_recall,
+            &["request:rep-1".to_owned(), "request:rc-1".to_owned()],
+            "request:rep-1",
+            conv,
+        ));
+    }
 }

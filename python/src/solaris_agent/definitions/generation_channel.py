@@ -55,8 +55,11 @@ def _limits(limits) -> dict:
 
 def define_generation_channel(*, name, version, model, instructions,
                               sampling=None, limits=None, read_output=None,
-                              configuration=None) -> GenerationChannel:
+                              configuration=None,
+                              recall=None) -> GenerationChannel:
     """Validate and freeze one generation channel declaration."""
+    if recall is not None:
+        raise ServiceError("invalid-channel")
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ServiceError("invalid-channel-id")
     if not isinstance(version, str) or not version:
@@ -72,10 +75,12 @@ def define_generation_channel(*, name, version, model, instructions,
                                 frozen_sampling, frozen_limits, read_output)
     # Local import: configuration already imports this module's validators.
     from .configuration import (capture_declaration, capture_instruction_presets,
-                                capture_knowledge, freeze_surface)
+                                capture_knowledge, freeze_surface,
+                                keep_discoverable)
     channel.instruction_presets = capture_instruction_presets(configuration)
     channel.configuration_declaration = capture_declaration(configuration)
     channel.configuration = freeze_surface(channel, configuration)
     channel.knowledge_directory, channel.knowledge_ids = capture_knowledge(
         configuration)
+    keep_discoverable(channel, configuration)
     return channel

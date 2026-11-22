@@ -2,8 +2,8 @@
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { canPersist, clone } from '../../util/json.js';
-import { materialize, nonFiniteNumber } from './evidence.js';
-import type { CallEvidence } from './records.js';
+import { addressDisplay, materialize, nonFiniteNumber, producerRef } from './evidence.js';
+import type { CallContinuation, CallEvidence } from './records.js';
 
 /** The UTF-8 byte bound of every model-visible tool text. */
 export const MODEL_OUTPUT_BYTES = 8192;
@@ -54,6 +54,18 @@ function artifactLine(evidence: CallEvidence): string {
   return 'artifactRef' in evidence ? `\n[artifact:${evidence.artifactRef}]` : '';
 }
 
+/** The producer a truncated receipt is published for. Session id is read only then. */
+export type ContinuationProducer = {
+  callRef: string;
+  sessionId(): string;
+};
+
+/** Model text plus the producer link, when a suffix was omitted. */
+export type ProjectedReceipt = {
+  content: string;
+  continuation?: CallContinuation;
+};
+
 /** Cut one buffer at a character boundary, never below zero. */
 function cutBoundary(bytes: Buffer, limit: number): number {
   let end = Math.max(0, limit);
@@ -71,21 +83,68 @@ export function boundedText(text: string): string {
 
 /** Project one stored evidence into the receipt text the model sees.
 
-    `toModel` runs on an independent copy of the value; the artifact
-    reference line and the truncation marker always stay visible inside the
-    byte bound. The projection never changes the stored evidence.
+    `toModel` runs on an independent copy of the value, once. Display text
+    that fits keeps the existing receipt, including an `[artifact:...]` line
+    when the evidence is already a file. Text past the bound, when a producer
+    is supplied, keeps a code-point prefix and the two continuation lines.
+    The stored evidence is not rewritten.
 
-    Inline evidence whose projection outgrew the bound materializes that same
-    value as an artifact first, so the truncation marker carries a reference
-    the model can actually read back instead of a dead marker. */
-export function projectedContent(tool: ToolDefinition, evidence: CallEvidence, value: unknown, artifactsDir: string, qualify?: () => void): string {
+    Without a producer the previous marker remains. That caller cannot record
+    a `p1.` link, so it must not publish one. */
+export function projectedContent(tool: ToolDefinition, evidence: CallEvidence, value: unknown, artifactsDir: string, qualify?: () => void): string;
+export function projectedContent(tool: ToolDefinition, evidence: CallEvidence, value: unknown, artifactsDir: string, qualify: (() => void) | undefined, producer: ContinuationProducer): ProjectedReceipt;
+export function projectedContent(tool: ToolDefinition, evidence: CallEvidence, value: unknown, artifactsDir: string, qualify?: () => void, producer?: ContinuationProducer): string | ProjectedReceipt {
   const base = baseText(tool, value);
   qualify?.();
+  if (producer === undefined || Buffer.byteLength(base, 'utf8') <= MODEL_OUTPUT_BYTES) {
+    const content = legacyReceipt(evidence, value, base, artifactsDir);
+    return producer === undefined ? content : { content };
+  }
+  return continuedReceipt(evidence, base, artifactsDir, producer);
+}
+
+/** The receipt used before continuation links: an artifact line, then the old truncation mark. */
+function legacyReceipt(evidence: CallEvidence, value: unknown, base: string, artifactsDir: string): string {
   const line = 'artifactRef' in evidence ? artifactLine(evidence) : inlineLine(value, base, artifactsDir);
   const bytes = Buffer.from(base, 'utf8');
   if (bytes.length + Buffer.byteLength(line, 'utf8') <= MODEL_OUTPUT_BYTES) return `${base}${line}`;
   const end = cutBoundary(bytes, MODEL_OUTPUT_BYTES - Buffer.byteLength(line, 'utf8') - TRUNCATED.length);
   return `${bytes.subarray(0, end).toString('utf8')}${TRUNCATED}${line}`;
+}
+
+/** Prefix plus the two continuation lines, and the link that names their bytes.
+
+    The session id is resolved before any new file, so a missing session writes
+    nothing. The marker's decimal offset is the prefix actually kept, and the
+    cut moves until the prefix and that exact marker fit the byte bound. */
+function continuedReceipt(evidence: CallEvidence, base: string, artifactsDir: string, producer: ContinuationProducer): ProjectedReceipt {
+  const sessionId = producer.sessionId();
+  const addressed = addressDisplay(artifactsDir, evidence, base);
+  const continuation: CallContinuation = {
+    p1: producerRef(sessionId, producer.callRef, addressed.kind),
+    kind: addressed.kind,
+    bytes: Buffer.byteLength(base, 'utf8'),
+    digest: addressed.digest,
+  };
+  return { content: continuedText(Buffer.from(base, 'utf8'), continuation), continuation };
+}
+
+/** One LF, the source line, and the `read_artifact` call. No trailing newline. */
+function continuationMarker(continuation: CallContinuation, offset: number): string {
+  return `\n[truncated model text; source=${continuation.kind}]\nread_artifact({"artifactRef":"${continuation.p1}","offset":${String(offset)},"limit":8192})`;
+}
+
+/** The bounded receipt. Digit width of `offset` is part of the marker, so the cut repeats until it fits. */
+function continuedText(bytes: Buffer, continuation: CallContinuation): string {
+  let offset = cutBoundary(bytes, MODEL_OUTPUT_BYTES);
+  for (let pass = 0; pass < 8; pass += 1) {
+    const marker = continuationMarker(continuation, offset);
+    if (offset < bytes.length && offset + Buffer.byteLength(marker, 'utf8') <= MODEL_OUTPUT_BYTES) {
+      return `${bytes.subarray(0, offset).toString('utf8')}${marker}`;
+    }
+    offset = cutBoundary(bytes, MODEL_OUTPUT_BYTES - Buffer.byteLength(marker, 'utf8'));
+  }
+  throw new ServiceError('invalid-tool-projection');
 }
 
 /** The reference line of one amplified inline projection; empty when it fits. */

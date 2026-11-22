@@ -15,9 +15,9 @@ import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urlencode, urljoin, urlsplit
 
-from ..errors import ModelError
+from ..errors import ModelError, ServiceError
 from .transport_diagnostics import emit_transport_diagnostic
 
 # Persisted as-is by ``public_diagnostics``. The wording is fixed so a
@@ -351,34 +351,89 @@ def _declared_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
-def _model_for(provider: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
-    """The model entry whose wire name is the one this request sends."""
-    wire = payload.get("model")
-    models = provider.get("models")
-    if not isinstance(models, list):
-        return None
-    for model in models:
-        if not isinstance(model, dict):
-            continue
-        name = model.get("wireModelId")
-        if not isinstance(name, str) or not name:
-            name = model.get("id")
-        if name == wire:
-            return model
+# Direct ``stream`` has no catalog identity. ``_UNBOUND`` asks for the
+# unique wire entry; an explicit entry, including None, is never replaced
+# by a wire search.
+_UNBOUND = object()
+
+
+def _wire_name(model: dict[str, Any]) -> str | None:
+    """The name this entry sends, or its id when no wire name is declared."""
+    name = model.get("wireModelId")
+    if isinstance(name, str) and name:
+        return name
+    name = model.get("id")
+    if isinstance(name, str) and name:
+        return name
     return None
 
 
-def _stream_limits(provider: dict[str, Any], payload: dict[str, Any]) -> tuple[int, int]:
+def _catalog_entry(provider: dict[str, Any], model_key: str) -> dict[str, Any] | None:
+    """The one catalog entry named by a full ``providerId/modelId`` key.
+
+    Identity is the entry id under that provider id. A wire name is not an
+    identity, and a second entry with the same id is not a match to guess.
+    """
+    if not isinstance(provider, dict) or not isinstance(model_key, str):
+        return None
+    slash = model_key.find("/")
+    if slash <= 0 or slash == len(model_key) - 1:
+        return None
+    if provider.get("id") != model_key[:slash]:
+        return None
+    model_id = model_key[slash + 1:]
+    models = provider.get("models")
+    if not isinstance(models, list):
+        return None
+    found = None
+    for model in models:
+        if not isinstance(model, dict) or model.get("id") != model_id:
+            continue
+        if found is not None:
+            return None
+        found = model
+    return found
+
+
+def _unique_wire_entry(provider: dict[str, Any], wire: Any) -> dict[str, Any] | None:
+    """The only entry that sends ``wire``.
+
+    No match is the output-cap fallback. A second match is ``invalid-model``
+    and is not ordered into the first item.
+    """
+    if not isinstance(provider, dict) or not isinstance(wire, str):
+        return None
+    models = provider.get("models")
+    if not isinstance(models, list):
+        return None
+    found = None
+    for model in models:
+        if not isinstance(model, dict) or _wire_name(model) != wire:
+            continue
+        if found is not None:
+            raise ServiceError("invalid-model")
+        found = model
+    return found
+
+
+def _stream_limits(provider: dict[str, Any], payload: dict[str, Any],
+                   entry: Any = _UNBOUND) -> tuple[int, int]:
     """Semantic ceiling and transport ceiling for one request.
 
     Semantic bytes are ``min(maxOutputTokens, contextTokens) * 4``, clamped
-    to 1–8 MiB, from the model entry the wire name selects. Transport bytes
-    are ``max(4 MiB, semantic * 8)``, clamped to 64 MiB, unless that entry
-    declares ``streamByteLimit`` — which replaces only the transport ceiling.
-    A request with no matching entry falls back to the payload output cap,
-    then to the floors, so a direct call still has both bounds.
+    to 1–8 MiB. Transport bytes are ``max(4 MiB, semantic * 8)``, clamped
+    to 64 MiB, unless the selected entry declares ``streamByteLimit`` —
+    which replaces only the transport ceiling. The SDK passes that entry.
+    A direct call with no catalog identity uses a wire name only when
+    exactly one entry sends it. No match falls back to the payload output
+    cap, then to the floors. More than one match is ``invalid-model``.
     """
-    model = _model_for(provider, payload) or {}
+    if entry is _UNBOUND:
+        model = _unique_wire_entry(provider, payload.get("model")) or {}
+    elif isinstance(entry, dict):
+        model = entry
+    else:
+        model = {}
     max_output = model.get("maxOutputTokens")
     if not _declared_int(max_output):
         max_output = payload.get("maxOutputTokens")
@@ -466,7 +521,16 @@ class ChatCompletions:
         if self._session is not None:
             await self._session.close()
 
-    async def stream(self, request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+    def stream(self, request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        """Host protocol. The request is only provider, payload and secret.
+
+        A direct call carries no catalog identity, so limits follow a wire
+        name only when one entry sends it.
+        """
+        return self._stream(request, _UNBOUND)
+
+    async def _stream(self, request: dict[str, Any],
+                      entry: Any = _UNBOUND) -> AsyncIterator[dict[str, Any]]:
         try:
             import aiohttp
         except ImportError:
@@ -477,12 +541,25 @@ class ChatCompletions:
         if self._closing is not None:
             raise ModelError("protocol-closed")
         provider, payload, secret = request["provider"], request["payload"], request["secret"]
-        url = urljoin(provider["baseUrl"].rstrip("/") + "/", "chat/completions")
-        headers = {"content-type": "application/json", "accept": "text/event-stream"}
-        if provider["auth"]["scheme"] == "bearer":
+        # A shared wire name fails before the body is sent. An explicit entry,
+        # including None, is the SDK's choice and is not replaced by a wire search.
+        if entry is _UNBOUND:
+            entry = _unique_wire_entry(provider, payload.get("model"))
+        endpoint = provider.get("endpoint", {})
+        if "url" in endpoint:
+            url = endpoint["url"]
+        else:
+            url = urljoin(provider["baseUrl"].rstrip("/") + "/", "chat/completions")
+        if query := endpoint.get("query"):
+            url = urlsplit(url)._replace(query=urlencode(query)).geturl()
+
+        headers = dict(endpoint.get("headers", {}))
+        headers.update({"content-type": "application/json", "accept": "text/event-stream"})
+        auth = provider["auth"]
+        if auth["scheme"] == "bearer":
             headers["authorization"] = f"Bearer {secret}"
         else:
-            headers["x-api-key"] = secret
+            headers[auth.get("header", "x-api-key")] = secret
         body = {"model": payload["model"], **_wire_input(payload), "stream": True,
                 "stream_options": {"include_usage": True},
                 (provider.get("outputLimitField") or "max_completion_tokens"): payload["maxOutputTokens"]}
@@ -528,7 +605,8 @@ class ChatCompletions:
                 total = 0
                 stream_bytes = 0
                 semantic = 0
-                semantic_limit, stream_limit = _stream_limits(provider, payload)
+                semantic_limit, stream_limit = _stream_limits(
+                    provider, payload, entry)
                 text = ""
                 blocks = []
                 finish = None

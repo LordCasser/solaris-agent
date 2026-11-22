@@ -20,7 +20,7 @@ import type { Sampling } from './configOptions.js';
 import { splitModel } from './provider.js';
 import type { ProviderModel } from './provider.js';
 
-const SURFACE_FIELDS: readonly string[] = ['conversations', 'limits', 'delegation', 'knowledge'];
+const SURFACE_FIELDS: readonly string[] = ['conversations', 'limits', 'delegation', 'knowledge', 'discoverableSkills'];
 const CONVERSATION_FIELDS: readonly string[] = ['instructions', 'model', 'maxOutputTokens', 'tools'];
 const DELEGATION_FIELDS: readonly string[] = ['maxGeneration', 'maxChildren', 'targets'];
 
@@ -84,6 +84,8 @@ export type ConfigurationOptions = {
   delegation?: DelegationOption;
   /** The selectable skill ids; the host directory never appears here. */
   knowledge?: readonly string[];
+  /** Discoverable skill ids, in host order. Metadata and the directory stay off this view. */
+  discoverableSkills?: readonly string[];
 };
 
 /** One conversation selector's current selection, filled over its defaults. */
@@ -106,6 +108,8 @@ export type ConfigurationValues = {
   limits?: Readonly<Record<string, number>>;
   delegation?: DelegationValue;
   knowledge?: readonly string[];
+  /** The input's discoverable ceiling. `[]` turns discovery off; omission means the channel did not declare it. */
+  discoverableSkills?: readonly string[];
 };
 
 /** What the creation batch freezes: the visible projection and its defaults. */
@@ -149,6 +153,30 @@ export type ConfigurationDeclaration = {
   limits?: Record<string, Bounds>;
   delegation?: { maxGeneration?: Bounds; maxChildren?: Bounds; targets?: readonly string[] };
   knowledge?: { directory: string; ids?: readonly string[] };
+  /** Host-authored discoverable skills. Descriptions are not read from the files. */
+  discoverableSkills?: DiscoverableSkillsDeclaration;
+};
+
+/** One host-authored directory entry. The text is explicit; nothing is inferred from the file. */
+export type DiscoverableSkillEntry = { id: string; description: string; whenToUse: string };
+
+/** The host declaration of one discoverable catalog.
+
+    `directory` is required only when `knowledge` is absent. When both are set,
+    the knowledge directory is the only root and this field must be omitted.
+    `catalogBudgetTokens` is private to the session snapshot; the public
+    surface keeps ids only. */
+export type DiscoverableSkillsDeclaration = {
+  directory?: string;
+  entries: DiscoverableSkillEntry[];
+  catalogBudgetTokens?: number;
+};
+
+/** What session init freezes beside the journal for one discoverable declaration. */
+export type CapturedDiscoverableSkills = {
+  entries: readonly DiscoverableSkillEntry[];
+  directory?: string;
+  catalogBudgetTokens: number;
 };
 
 /** One named position a selector may address, with its host facts. */
@@ -417,6 +445,64 @@ export function keepKnowledge(channel: { knowledgeDirectory?: string; knowledgeI
   channel.knowledgeIds = captured.ids;
 }
 
+const DISCOVERABLE_KEYS = ['directory', 'entries', 'catalogBudgetTokens'];
+const ENTRY_KEYS = ['id', 'description', 'whenToUse'];
+const DEFAULT_CATALOG_BUDGET = 512;
+
+/** Freeze one discoverable declaration. Absent means discovery stays off.
+
+    The directory is not read here. A second directory beside `knowledge`, a
+    blank entry, a duplicate id, or a budget that is not a positive safe
+    integer is `invalid-configuration`. Metadata is copied as the host wrote
+    it. */
+export function captureDiscoverable(declaration: unknown): CapturedDiscoverableSkills | undefined {
+  if (!isJsonObject(declaration) || !('discoverableSkills' in declaration)) return undefined;
+  const declared = declaration.discoverableSkills;
+  if (!isJsonObject(declared) || Object.keys(declared).some(key => !DISCOVERABLE_KEYS.includes(key)) || !('entries' in declared)) throw invalid();
+  const knowledge = 'knowledge' in declaration;
+  let directory: string | undefined;
+  if (knowledge) {
+    if ('directory' in declared) throw invalid();
+  } else {
+    if (typeof declared.directory !== 'string' || declared.directory === '') throw invalid();
+    directory = declared.directory;
+  }
+  if (!Array.isArray(declared.entries)) throw invalid();
+  const entries: DiscoverableSkillEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of declared.entries) {
+    if (!isJsonObject(item) || Object.keys(item).length !== ENTRY_KEYS.length || ENTRY_KEYS.some(key => !Object.hasOwn(item, key))) throw invalid();
+    const id = requiredText(item.id);
+    const description = requiredText(item.description);
+    const whenToUse = requiredText(item.whenToUse);
+    if (seen.has(id)) throw invalid();
+    seen.add(id);
+    entries.push({ id, description, whenToUse });
+  }
+  let catalogBudgetTokens = DEFAULT_CATALOG_BUDGET;
+  if ('catalogBudgetTokens' in declared) {
+    const budget = declared.catalogBudgetTokens;
+    if (typeof budget !== 'number' || !Number.isSafeInteger(budget) || budget < 1) throw invalid();
+    catalogBudgetTokens = budget;
+  }
+  return { entries, catalogBudgetTokens, ...(directory === undefined ? {} : { directory }) };
+}
+
+/** Store a captured discoverable declaration on a channel. This does not scan. */
+export function keepDiscoverable(channel: { discoverableEntries?: readonly DiscoverableSkillEntry[]; discoverableDirectory?: string; catalogBudgetTokens?: number }, declaration: unknown): void {
+  const captured = captureDiscoverable(declaration);
+  if (captured === undefined) return;
+  channel.discoverableEntries = captured.entries;
+  channel.catalogBudgetTokens = captured.catalogBudgetTokens;
+  if (captured.directory !== undefined) channel.discoverableDirectory = captured.directory;
+}
+
+/** A non-empty string. Whitespace alone is blank metadata, not a description. */
+function requiredText(value: unknown): string {
+  if (typeof value !== 'string' || value.trim() === '') throw invalid();
+  return value;
+}
+
 /** Capture the private preset text one declaration keeps off its public snapshot.
 
     Keyed by selector and preset id. The frozen surface keeps only the display
@@ -497,6 +583,13 @@ export function freezeSurface(channel: Channel, declaration: unknown, effective?
     const section = knowledgeSurface(declaration.knowledge);
     options.knowledge = section.options;
     values.knowledge = section.values;
+  }
+  if ('discoverableSkills' in declaration) {
+    const captured = captureDiscoverable(declaration);
+    if (captured === undefined) throw invalid();
+    const ids = captured.entries.map(entry => entry.id);
+    options.discoverableSkills = ids;
+    values.discoverableSkills = [...ids];
   }
   return { options, values };
 }
@@ -637,7 +730,19 @@ export function acceptExplicit(options: ConfigurationOptions, defaults: Configur
   if ('limits' in values) explicit.limits = explicitLimits(values.limits, options.limits);
   if ('delegation' in values) explicit.delegation = explicitDelegation(values.delegation, options.delegation);
   if ('knowledge' in values) explicit.knowledge = uniqueStrings(values.knowledge, options.knowledge);
+  // Membership is reported only after the caller can read the id. Shape is
+  // decided here; the session compares the list with the options afterward.
+  if ('discoverableSkills' in values) explicit.discoverableSkills = exactStrings(values.discoverableSkills);
   return explicit;
+}
+
+/** A list of unique non-empty strings, with no membership check. */
+function exactStrings(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || new Set(value).size !== value.length) throw invalid();
+  for (const item of value) {
+    if (typeof item !== 'string' || item === '') throw invalid();
+  }
+  return [...value];
 }
 
 /** Fill one explicit layer over the host defaults.

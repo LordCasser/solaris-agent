@@ -9,6 +9,7 @@ import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
 import type { LoopChannel } from '../definitions/loopChannel.js';
 import type { Delegation, DelegationBinding } from '../definitions/delegation.js';
 import { splitModel, validateProvider } from '../definitions/provider.js';
+import { RESERVED_TOOL_NAMES } from '../definitions/tool.js';
 import type { ToolDefinition } from '../definitions/tool.js';
 import { convertFace, McpToolSource } from '../definitions/mcpTool.js';
 import { freezeSurface } from '../definitions/configuration.js';
@@ -120,6 +121,7 @@ function binding(catalog: Map<string, Provider>, registry: ReadonlyMap<string, T
     };
   }
   const resolved = resolveModel(catalog, channel.model);
+  if (channel.kind === 'interactive') requireDeferred(channel.deferredTools, channel.tools, registry);
   const delegation = channel.kind === 'interactive' ? delegationBinding(catalog, registry, channel, channel.tools) : undefined;
   return {
     channel, provider: resolved.provider, model: resolved.model, configurations: new Map(), delegation,
@@ -252,8 +254,26 @@ function mcpRegistration(sources: readonly McpToolSource[]): Map<McpToolSource, 
     refuses assembly with `invalid-channel`. */
 function conversationBinding(catalog: Map<string, Provider>, registry: ReadonlyMap<string, ToolDefinition>, configuration: WorkflowConfiguration, ceiling?: readonly string[]): WorkflowBinding {
   const tools = resolveConversationTools(configuration.tools, registry, ceiling);
+  requireDeferred(configuration.deferredTools, tools.map(tool => tool.name), registry);
   const resolved = resolveModel(catalog, configuration.model);
   return { configuration, provider: resolved.provider, model: resolved.model, tools };
+}
+
+/** Reject a deferred name that is repeated, reserved, unregistered, or outside the static face.
+
+    The face is the position's ordinary ceiling after the channel cap: an
+    inherited configuration uses the registry, an explicit list uses that
+    intersection, and an interactive channel uses its declared `tools`. */
+function requireDeferred(names: readonly string[] | undefined, face: readonly string[], registry: ReadonlyMap<string, ToolDefinition>): void {
+  if (names === undefined) return;
+  const allowed = new Set(face);
+  const seen = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name) || RESERVED_TOOL_NAMES.includes(name) || !registry.has(name) || !allowed.has(name)) {
+      throw new ServiceError('invalid-channel');
+    }
+    seen.add(name);
+  }
 }
 
 /** Resolve every named configuration of one configured channel, per declared key.
@@ -893,6 +913,7 @@ function adoptConfiguration(configuration: WorkflowConfiguration): WorkflowConfi
     sampling: clone(configuration.sampling),
   };
   if (configuration.tools !== undefined) adopted.tools = clone(configuration.tools);
+  if (configuration.deferredTools !== undefined) adopted.deferredTools = clone(configuration.deferredTools);
   if (configuration.end !== undefined) adopted.end = clone(configuration.end);
   return adopted;
 }
@@ -930,6 +951,11 @@ function adoptChannel(channel: Channel): Channel {
     adopted.knowledgeDirectory = channel.knowledgeDirectory;
     adopted.knowledgeIds = channel.knowledgeIds === null || channel.knowledgeIds === undefined ? channel.knowledgeIds : [...channel.knowledgeIds];
   }
+  if (channel.discoverableEntries !== undefined) {
+    adopted.discoverableEntries = channel.discoverableEntries.map(entry => ({ ...entry }));
+    adopted.catalogBudgetTokens = channel.catalogBudgetTokens;
+  }
+  if (channel.discoverableDirectory !== undefined) adopted.discoverableDirectory = channel.discoverableDirectory;
   return adopted;
 }
 
@@ -969,8 +995,9 @@ function adoptInteractive(channel: InteractiveChannel): InteractiveChannel {
     limits: clone(channel.limits),
     tools: clone(channel.tools),
   };
+  if (channel.deferredTools !== undefined) adopted.deferredTools = clone(channel.deferredTools);
   if (channel.delegation !== undefined) adopted.delegation = adoptDelegation(channel.delegation);
-  if (channel.readOutput !== undefined) adopted.readOutput = channel.readOutput;
+  if (channel.recall !== undefined) adopted.recall = { synthesis: channel.recall.synthesis };
   return adopted;
 }
 
@@ -988,6 +1015,7 @@ function adoptWorkflow(channel: WorkflowChannel): WorkflowChannel {
   if (channel.progress !== undefined) adopted.progress = channel.progress;
   if (channel.readOutput !== undefined) adopted.readOutput = channel.readOutput;
   if (channel.delegation !== undefined) adopted.delegation = adoptDelegation(channel.delegation);
+  if (channel.recall !== undefined) adopted.recall = { synthesis: channel.recall.synthesis };
   return adopted;
 }
 
@@ -1006,6 +1034,7 @@ function adoptLoop(channel: LoopChannel): LoopChannel {
   if (channel.progress !== undefined) adopted.progress = channel.progress;
   if (channel.readOutput !== undefined) adopted.readOutput = channel.readOutput;
   if (channel.delegation !== undefined) adopted.delegation = adoptDelegation(channel.delegation);
+  if (channel.recall !== undefined) adopted.recall = { synthesis: channel.recall.synthesis };
   return adopted;
 }
 

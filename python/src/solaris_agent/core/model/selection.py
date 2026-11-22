@@ -10,6 +10,7 @@ so the frozen request carries both sets.
 from ...errors import ServiceError
 from ..context import init_message
 from ..conversation.main import RECORD_KEY
+from .route import route_selected
 
 
 class _Source:
@@ -113,19 +114,21 @@ def attach_sources(request, record, messages=()) -> None:
 
 
 def apply_selection(session, record, selector, source, entry, messages,
-                    specs=None, tools=()):
+                    specs=None, tools=(), *, provider):
     """Return the binding, messages and specs this input already selected.
 
-    A record written before selections existed keeps the caller's binding.
-    Instruction text is resolved from the deployment preset table; only the
-    preset id is stored on the input. ``main`` and ``generate`` replace the
-    request's system prefix. Other conversations keep the prefix written
-    when they were created, because that text also carries their completion
-    contract.
+    A record written before selections existed keeps the caller's provider
+    and entry. An explicit model is the complete key: the returned provider
+    and entry are the one pair that key names in the session's current bound
+    range, not the caller's provider with another provider's entry. Instruction
+    text is resolved from the deployment preset table; only the preset id is
+    stored on the input. ``main`` and ``generate`` replace the request's
+    system prefix. Other conversations keep the prefix written when they were
+    created, because that text also carries their completion contract.
     """
     choice = _choice(record, selector)
     if choice is None:
-        return source, entry, messages, specs
+        return source, entry, provider, messages, specs
     model = choice.get("model", source.model)
     if not isinstance(model, str) or not model:
         raise ServiceError("corrupt-session", 503)
@@ -135,15 +138,12 @@ def apply_selection(session, record, selector, source, entry, messages,
         if type(output) is not int:
             raise ServiceError("corrupt-session", 503)
         sampling["maxOutputTokens"] = output
-    if model != source.model:
-        found = session._configuration_models().get(model)
-        if not isinstance(found, dict) or "maxOutputTokens" not in found:
-            raise ServiceError("corrupt-session", 503)
-        entry = found
+    if "model" in choice:
+        provider, entry = route_selected(session, model)
     messages = _prefix(session, selector, choice, messages)
     if specs is not None and "tools" in choice:
         specs = _narrow(specs, tools, choice["tools"])
-    return _Source(model, sampling), entry, messages, specs
+    return _Source(model, sampling), entry, provider, messages, specs
 
 
 def _selection(record):

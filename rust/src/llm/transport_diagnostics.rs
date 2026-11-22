@@ -91,7 +91,11 @@ fn capped_elapsed(delta_ms: u128) -> u64 {
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
-    capped_elapsed(Instant::now().saturating_duration_since(started).as_millis())
+    capped_elapsed(
+        Instant::now()
+            .saturating_duration_since(started)
+            .as_millis(),
+    )
 }
 
 fn counted_bytes(value: Option<i64>) -> Option<u64> {
@@ -99,7 +103,11 @@ fn counted_bytes(value: Option<i64>) -> Option<u64> {
     if value < 0 {
         return None;
     }
-    Some(u64::try_from(value).unwrap_or(u64::MAX).min(MAX_COUNTED_BYTES))
+    Some(
+        u64::try_from(value)
+            .unwrap_or(u64::MAX)
+            .min(MAX_COUNTED_BYTES),
+    )
 }
 
 fn counted_status(source: &str, value: Option<i64>) -> Option<u16> {
@@ -107,7 +115,9 @@ fn counted_status(source: &str, value: Option<i64>) -> Option<u16> {
         return None;
     }
     let value = value?;
-    u16::try_from(value).ok().filter(|status| (500..=599).contains(status))
+    u16::try_from(value)
+        .ok()
+        .filter(|status| (500..=599).contains(status))
 }
 
 /// 一条事件只有封闭来源和数字。`extra` 里的其它内容没有入口。
@@ -262,17 +272,26 @@ mod tests {
         emit_transport_diagnostic(
             &format!("read-exception:{LEAK}"),
             Instant::now(),
-            TransportExtra { bytes: Some(3), status: Some(503) },
+            TransportExtra {
+                bytes: Some(3),
+                status: Some(503),
+            },
         );
         emit_transport_diagnostic(
             "not-a-source",
             Instant::now(),
-            TransportExtra { bytes: Some(3), status: Some(503) },
+            TransportExtra {
+                bytes: Some(3),
+                status: Some(503),
+            },
         );
         emit_transport_diagnostic(
             "send-exception",
             Instant::now(),
-            TransportExtra { bytes: Some(-4), status: Some(503) },
+            TransportExtra {
+                bytes: Some(-4),
+                status: Some(503),
+            },
         );
         emit_transport_diagnostic(
             "non-sse-embedded-status",
@@ -285,12 +304,18 @@ mod tests {
         emit_transport_diagnostic(
             "http-response-5xx",
             Instant::now(),
-            TransportExtra { bytes: Some(8), status: Some(499) },
+            TransportExtra {
+                bytes: Some(8),
+                status: Some(499),
+            },
         );
         emit_transport_diagnostic(
             "http-response-5xx",
             Instant::now(),
-            TransportExtra { bytes: Some(8), status: Some(600) },
+            TransportExtra {
+                bytes: Some(8),
+                status: Some(600),
+            },
         );
         let events = capture.events();
         assert!(transport_diagnostics_built() >= before + 4);
@@ -347,7 +372,10 @@ mod tests {
         emit_transport_diagnostic(
             "send-exception",
             Instant::now(),
-            TransportExtra { bytes: Some(nonce_quiet), status: None },
+            TransportExtra {
+                bytes: Some(nonce_quiet),
+                status: None,
+            },
         );
         install_transport_diagnostics(None);
         let quiet = capture.drain();
@@ -357,9 +385,11 @@ mod tests {
         );
         let recorded = seen.lock().unwrap_or_else(|poison| poison.into_inner());
         assert!(
-            recorded.iter().any(|event| event.bytes == Some(nonce_quiet as u64)
-                && event.source == "send-exception"
-                && event.status.is_none()),
+            recorded
+                .iter()
+                .any(|event| event.bytes == Some(nonce_quiet as u64)
+                    && event.source == "send-exception"
+                    && event.status.is_none()),
             "{recorded:?}"
         );
         drop(recorded);
@@ -367,7 +397,10 @@ mod tests {
         emit_transport_diagnostic(
             "http-response-5xx",
             Instant::now(),
-            TransportExtra { bytes: Some(nonce_loud), status: Some(503) },
+            TransportExtra {
+                bytes: Some(nonce_loud),
+                status: Some(503),
+            },
         );
         let loud = capture.drain();
         assert!(loud.contains(&nonce_loud.to_string()), "{loud}");
@@ -390,14 +423,21 @@ mod tests {
             assert!(saved >= 0);
             assert_eq!(unsafe { dup2(fds[1], 2) }, 2);
             unsafe { close(fds[1]) };
-            Self { saved, read: fds[0] }
+            Self {
+                saved,
+                read: fds[0],
+            }
         }
 
         fn drain(&self) -> String {
             let mut out = Vec::new();
             let mut buf = [0_u8; 1024];
             loop {
-                let mut pollfd = PollFd { fd: self.read, events: 1, revents: 0 };
+                let mut pollfd = PollFd {
+                    fd: self.read,
+                    events: 1,
+                    revents: 0,
+                };
                 let ready = unsafe { poll(&mut pollfd, 1, 0) };
                 if ready <= 0 || pollfd.revents & 1 == 0 {
                     break;
@@ -452,8 +492,19 @@ mod tests {
         assert!(!line.contains('\n') && !line.contains('\r'));
         assert!(event.elapsed_ms < 60_000, "{line}");
         let forbidden = [
-            LEAK, BODY, "authorization", "x-api-key", "127.0.0.1", "chat/completions", "http://",
-            "https://", "Bearer", "server_error", "overloaded_error", "reqwest", "hyper",
+            LEAK,
+            BODY,
+            "authorization",
+            "x-api-key",
+            "127.0.0.1",
+            "chat/completions",
+            "http://",
+            "https://",
+            "Bearer",
+            "server_error",
+            "overloaded_error",
+            "reqwest",
+            "hyper",
         ];
         for item in forbidden.iter().copied().chain(extra.iter().copied()) {
             assert!(!line.contains(item), "{item} in {line}");
@@ -499,13 +550,19 @@ mod tests {
                     break;
                 }
             }
-            let length = if reply.reset_after { reply.body.len() + 64_000 } else { reply.body.len() };
+            let length = if reply.reset_after {
+                reply.body.len() + 64_000
+            } else {
+                reply.body.len()
+            };
             let header = format!(
                 "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
                 status = reply.status,
                 content_type = reply.content_type,
             );
-            if socket.write_all(header.as_bytes()).is_err() || socket.write_all(&reply.body).is_err() {
+            if socket.write_all(header.as_bytes()).is_err()
+                || socket.write_all(&reply.body).is_err()
+            {
                 return;
             }
             let _ = socket.flush();
@@ -593,7 +650,11 @@ mod tests {
         assert!(!format!("{error:?}").contains(LEAK));
         let events = capture.events();
         assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0].source, "send-exception", "status={:?}", events[0].status);
+        assert_eq!(
+            events[0].source, "send-exception",
+            "status={:?}",
+            events[0].status
+        );
         assert_eq!(events[0].bytes, None);
         assert_eq!(events[0].status, None);
         assert_clean(&events[0], &[]);
@@ -611,7 +672,14 @@ mod tests {
             reset_after: false,
         })
         .await;
-        assert_eq!((error.code.as_str(), error.retryable, error.details.is_none()), ("transport", true, true));
+        assert_eq!(
+            (
+                error.code.as_str(),
+                error.retryable,
+                error.details.is_none()
+            ),
+            ("transport", true, true)
+        );
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "http-response-5xx");
         assert_eq!(events[0].status, Some(503));
@@ -810,7 +878,10 @@ mod tests {
         .await;
         assert_eq!(error.code, "model-error");
         assert!(!error.retryable);
-        assert_eq!(error.details, Some(json!({"upstream": {"type": "weird_error"}})));
+        assert_eq!(
+            error.details,
+            Some(json!({"upstream": {"type": "weird_error"}}))
+        );
         assert!(events.is_empty(), "{events:?}");
 
         let api = json!({"error": {"type": "api_error", "message": format!("{BODY} {LEAK}")}})

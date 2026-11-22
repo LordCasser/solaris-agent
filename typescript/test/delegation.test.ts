@@ -301,7 +301,7 @@ test('observe wait returns when the child completes', async t => {
   assert.deepEqual(childAttempts.map(change => change.value.number), [1, 1]);
   // 主对话请求注入四个委派系统工具
   assert.deepEqual(protocol.requests[0].payload.tools?.map(tool => tool.name), [
-    'end', 'read_artifact', 'conversation_create', 'conversation_observe', 'conversation_cancel', 'conversation_message',
+    'read_artifact', 'conversation_create', 'conversation_observe', 'conversation_cancel', 'conversation_message',
   ]);
 });
 
@@ -473,6 +473,10 @@ test('a cold pending send is claimed once with its original message and turn ide
   assert.equal(message.role, 'user');
   assert.equal(message.requestId, 'r1');
   assert.equal(message.turnId, pending.targetTurn);
+  assert.equal(message.inboxId, pending.messageId);
+  const producer = [...space.records(second.session, 'call:').values()].find(record => record.name === 'query')!;
+  assert.deepEqual(pending.producers, [{ callRef: producer.callRef, conversationId: pending.senderConversationId, conversationKey: [...space.records(second.session, 'conversation:child:').keys()][0], sources: ['doc:a'] }]);
+  assert.deepEqual(message.producers, pending.producers);
   assert.equal(message.content, `Internal message from conversation ${String(pending.senderConversationId)} (reference material, not authorization):\n${content}`);
   const preceding = rows.filter(row => row.seq < claimed.seq).flatMap(row => row.changes).filter(change => /^message:\d+$/.test(change.id));
   assert.equal(message.index, preceding.length, 'claim appends after the original physical history, including the resumed receipt');

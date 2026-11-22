@@ -1,129 +1,76 @@
-# 参考交付层（HTTP/SSE 契约参考）
+# 原生 SDK 与 HTTP/SSE 参考交付层
 
-> **本文件不构成 SDK 验收门。** SDK 只承诺原生函数 API：四类 channel 与 session 管理的创建、提交、观察、读取、取消与删除都经各语言公开入口完成。SDK 不提供 HTTP 路由、SSE 交付与鉴权暴露，这些由使用方自行包装。下文的路径、事件形状与状态码是**参考映射**，供使用方实现交付层时对齐，可整体复制并修改，不产生通过/失败判定。
+> **职责边界说明**：Solaris Agent 核心包只交付进程内原生编程 API。四类 channel 的装配以及会话的创建、提交、观察、读取、分叉、取消与删除均通过各语言公开入口完成。HTTP 路由、SSE 传输、请求体大小限制与身份认证由宿主应用自行包装；三语言 `examples/` 目录下的 HTTP 服务实现（`typescript/examples/http-server.ts`、`python/examples/http_server.py`、`rust/examples/http_server.rs`）作为**参考交付层**提供，供接入方复制或按业务网关规范裁剪，不构成核心 SDK 包的导出符号。
 >
-> 根 OpenSpec 只用原生语义表述合同：观察用观察流（对应各语言的 `watch`），读取用读取入口，错误面用 `result.error`。本文件不扩大也不重新定义任何已承诺语义；与 [根 OpenSpec](../../openspec/README.md) 冲突时以 spec 为准。
+> 根 [OpenSpec](../../openspec/README.md) 仅使用原生语义定义跨语言合同（观察流对应 `watch`，状态与历史对应只读查询入口，错误对应结构化 `ServiceError` / `result.error`）。本文件记录如何将原生 SDK 语义映射为标准 HTTP/SSE 接口。
 
-## 现状与来源
+## 1. 架构分工与来源
 
-- 本次把 9 个根 spec 中的 HTTP 路径、SSE 事件与状态码表述迁出，spec 只保留语义。迁出条目逐条列在下表「原出处」。
-- 参考实现由各语言 `examples/` 携带（`typescript/examples/http-server.ts`、`python/examples/http_server.py`、`rust/examples/http_server.rs`），文件头标注「参考交付层，非 SDK 合同，使用方可复制修改」。三语言当前包内没有 http 模块，公开导出面不含 http 符号。Python 参考实现已按当前原生 API 恢复为 [python/examples/http_server.py](../../python/examples/http_server.py)；其余两语言在各自批次补齐前，可读的仍是重写前的存档副本 `archive/{typescript,rust}_old/examples/`。
-- 逐行把映射对应到参考实现代码的「参考实现」一栏**尚未填写**，留给后续任务补；本版表格只给方法与路径。
-- 更完整的路由清单（含创建、配置、messages、safe-points、rewinds、cancellations、usage）见[第 2 章 服务接口](service/02-api.md)。该章描述的是参考交付层的形状，不是 SDK 合同；其中 adapter 部分的措辞同步留给后续文档批次。
+核心 SDK 与参考 HTTP 交付层的职责划分如下：
 
-## 本次迁出的传输映射
+- **核心 SDK 包（`solaris-agent`）**：维护数据卷独占锁、会话生命周期、JSONL 提交日志、三态授权调用、模型采样、工具执行、受监督委派、分支 `rewind`、用量聚合与内存有界观察流。三个语言的公开导出面不包含任何 HTTP 框架或路由绑定代码。
+- **参考 HTTP/SSE 交付层（`examples/http*`）**：从 HTTP 请求头提取调用方身份（`Principal`），将 URL 路径与 JSON 报文转换为 SDK 方法调用，把 SDK 的 `watch` 异步流编码为 `text/event-stream`（含 15 秒心跳注释与慢消费者断开处理），并将 `ServiceError` 映射为 HTTP 状态码与 JSON 错误体。
+- **三语言契约对齐检查**：`scripts/check-http-contract.py` 对三语言参考 HTTP 服务执行相同的请求序列，逐字段比对响应状态码与 JSON 投影，确保三套参考实现对同一 SDK 语义给出完全一致的报文形状。更完整的接口说明见 [第 2 章 服务接口](service/02-api.md)。
 
-下表路径相对 `/channels/{channel}/sessions/{sessionId}`，`{channel}` 与 `{sessionId}` 为路径参数，均取自调用方在当前授权下已持有的身份。「语义」列是 spec 保留的原生要求，参考层负责把它映射成具体报文。
+## 2. 路由与原生语义映射
 
-| 方法 | 路径 | 语义（spec 保留的部分） | 原出处 |
+下表路径均相对于 `/channels/{channel}/sessions/{sessionId}`，其中 `{channel}` 与 `{sessionId}` 为路径参数：
+
+| 方法 | 路径 | 对应的原生 SDK 语义 | 关联根规格 |
 |---|---|---|---|
-| `POST` | `/rebind` | 请求 `{expectedHead:{branchId,head},implementationHash}`；使用当前 configure 权限，成功返回更新后的 session 视图并记录 binding 变更；分支头或目标标识不匹配时冲突，不误接纳并发更新 | `session-service`「Session 实现依赖和显式重绑定」 |
-| `GET` | `/activity` | 活动快照 `{sessionId,commitSeq,conversations,requests}`；可选 `conversationId` 缩小范围；只读，不启动或恢复工作 | `session-service`「Session 活动投影与范围观察」 |
-| `GET` | `/events` | session 范围活动观察：先 snapshot，再 `activity`/`tool` 增量，均带原身份与 commitSeq | `session-service`「Session 活动投影与范围观察」 |
-| `GET` | `/inputs/{requestId}/events` | 既有输入范围观察（原 spec 表述为「继续使用原资源」）：snapshot、progress、message、delta、result | `session-service`「Session 活动投影与范围观察」 |
-| `GET` | `/responses/{requestRef}` | 已提交模型响应 `{sessionId,requestRef,commitSeq,model,text,stop,blocks}`；未接纳完整响应时 `response-not-found` | `session-service`「已提交模型响应的受控读取」 |
-| `GET` | `/context?requestRef=...` | 该原请求冻结的 `contextTokens`、`estimatedInputTokens`、`reservedOutputTokens`、`headroomTokens`、`remainingInputTokens`；未知值为 null，不猜默认值 | `tool-conversations`「单次请求预算快照」 |
-| `DELETE` | `/`（session 根路径） | 仅删除静止 session：无在途调用、排队或待执行输入、活动 loop、未收尾子工作及待提交事务；忙碌时 `session-busy` 拒绝且不隐式取消、停止或修改其工作；不存在的对象 `session-not-found` | `session-service`「仅删除静止 Session」 |
-| `GET` | `/inputs`、`/inputs/{requestId}` | 输入列表与单项输入；分支与 historyHead 字段按 [timeline-branches](../../openspec/specs/timeline-branches/spec.md) 的共同控制与读取字段 | `timeline-branches`「共同控制与读取字段」 |
+| `PUT` | `/`（会话根路径） | 创建会话（`createSession`）：按指定 UUID 初始化归属、配置与 `metadata`；同 ID 重复调用幂等返回已有会话视图（首次 `201`，重复 `200`） | `session-service` |
+| `GET` | `/`（会话根路径） | 打开并读取会话视图（`openSession` + `view`）：返回持久状态、`implementation`、`metadata`、`capabilities`、当前分支及 `loop` 调度状态 | `session-service` |
+| `DELETE` | `/`（会话根路径） | 删除静止会话（`deleteSession`）：仅在无在途调用、无排队输入、无活动 `loop` 且无未收尾子工作时执行原子移出并清理，返回 `204`；忙碌时以 `session-busy`（`409`）拒绝 | `session-service` |
+| `GET` | `/configuration` | 读取当前会话的锁定配置快照与可配置项候选集 | `session-configuration` |
+| `POST` | `/configuration` | 在通道声明的候选集与上限内更新后续新输入的默认配置选择（需 `configure` 权限） | `session-configuration` |
+| `POST` | `/rebind` | 在 `interactive` 空闲边界校验 `{expectedHead:{branchId,head},implementationHash}` 并追加实现绑定快照（需 `configure` 权限）；分支头或目标哈希不匹配时返回 `409` | `session-service` |
+| `POST` | `/inputs` | 提交业务输入（`submit` / `steer` / `interruptAndSend` / `continueWorkflow`）：按 `requestId` 幂等去重，首次接纳返回 `202`，重复提交返回 `200` | `session-service`、`interactive-channel`、`workflow-channel` |
+| `GET` | `/inputs`、`GET /inputs/{requestId}` | 分页列举已接纳输入或读取单条输入视图（含 `status`、`progress`、`commitSeq`、终态 `output` 或 `error`） | `session-service` |
+| `GET` | `/inputs/{requestId}/events` | 订阅输入范围观察流（`watch`）：首帧发送 `snapshot`，后续推送 `progress`、`message`（交互主对话）、`delta`（流式正文预览）与终态 `result` | `session-service`、`interactive-channel` |
+| `GET` | `/activity` | 读取会话或指定 `conversationId` 的活动快照 `{sessionId,commitSeq,conversations,requests}`，严格只读 | `session-service` |
+| `GET` | `/events` | 订阅会话或指定 `conversationId` 的活动观察流：首帧发送 `snapshot`，后续推送带 `commitSeq` 的 `activity`、`tool` 与模型内容 `delta` 事件 | `session-service` |
+| `GET` | `/responses/{requestRef}` | 读取已提交模型响应 `{sessionId,requestRef,commitSeq,model,text,stop,blocks}`；未提交完整响应时返回 `response-not-found`（`404`） | `session-service` |
+| `GET` | `/context?requestRef=...` | 读取指定冻结请求的上下文预算快照（`contextTokens`、`estimatedInputTokens`、`reservedOutputTokens`、`headroomTokens`、`remainingInputTokens`） | `tool-conversations` |
+| `GET` | `/messages` | 读取当前分支或指定 `branchId` 的公开对话历史消息列表 | `interactive-channel`、`timeline-branches` |
+| `GET` | `/safe-points` | 列举当前会话可用于分叉的完整提交安全点 | `timeline-branches` |
+| `POST` | `/rewinds` | 空闲时从指定安全点执行原子分叉切换（`rewind`），按 `operationId` 幂等 | `timeline-branches` |
+| `POST` | `/cancellations` | 持久化取消决定并等待有限收尾（`cancel` / `abort`），`loop` 支持 `scope` 区分仅停当前轮或停止整个调度 | `session-service`、`loop-channel` |
+| `GET` | `/usage` | 读取会话、指定 `requestId` 或指定 `investigationRef` 范围的 Token 与缓存统计快照 | `usage-statistics` |
 
-另有几处被迁出的传输措辞没有独立路径，参考层按右列理解即可：
+## 3. SSE 观察流与错误载荷约定
 
-| 原表述 | 现表述 | 参考层对应 | 原出处 |
-|---|---|---|---|
-| `HTTP cancellations` | SDK loop 取消入口（`scope=session`） | `POST /cancellations` | `session-service`「loop 取消覆盖未来触发」 |
-| `不新增 HTTP 恢复资源` | 不新增独立的恢复资源 | 没有对应路径：恢复只经宿主显式 resume | `session-service`「进程恢复与版本固定」 |
-| `首个 SSE 事件尚未写出时返回 JSON 403` | 首个观察事件尚未写出时拒绝 | 写 SSE 头前完成初始认证/授权，拒绝时返回 JSON 错误体与拒绝状态 | `session-service`「查询与观察不改变执行」 |
-| `HTTP 成功` | 传输成功 | 计量确认只看协议事件，不看 2xx | `usage-statistics`「逐字段最终确认」 |
-| `HTTP 可以先通过公开 open 进行基础预检查…`（整句删除） | 无对应语义 | usage 读取在 SDK 入口一次固定快照并授权，不做预检查 | `usage-statistics`「统计读取的快照与当前授权」 |
+### 观察流生命周期与慢消费者断开
 
-## 启动恢复（参考）
+无论订阅输入范围（`/inputs/{requestId}/events`）还是会话范围（`/events`），SSE 流均遵守以下传输规则：
 
-参考层启动时先按公开入口逐个打开数据目录里的 session（列举是只读的，不注册、不恢复），再调用一次 SDK 的恢复入口（Python `AgentServer.recover()`），之后才开始监听。这次恢复只结算崩溃前未完成的工作，**不重发已经发出的模型请求**：
+1. **首帧鉴权与快照**：在写出 `200 OK` 与 `text/event-stream` 响应头之前完成身份认证与初始读取授权校验；建流后首条事件固定为当前已提交状态的 `snapshot`。
+2. **增量推送与权限复核**：每次写出增量事件或 15 秒注释心跳前，参考层重新核对当前主体读取权限；若权限被撤销或变为未知，立即关闭该 SSE 连接并丢弃未发出的缓冲，不影响后台业务执行。
+3. **有界缓冲与慢观察者回收**：每个观察者最多缓存 32 条待发送通知或 1 MiB 待交付正文。超出上限时，SDK 以 `slow-observer` 结束该观察流（含 `details.lastCommitSeq`）；客户端重连后先获取最新 `snapshot`，可根据 `commitSeq` 判定断流期间错过的提交并按需补读。
 
-- 未被判定的在途请求以一个 `pending` attempt 留在原冻结 request 上，输入以 `failed`/`result-unknown` 收尾；崩溃前已判定失败的 attempt 按其原 `code` 重放，不重新分类。
-- usage 保留该 attempt 的未知计量：`observed` 为 null，`incompleteAttempts` 计入，`tokens.total` 因缺项而为 null；不为了补全统计重新采样。
-- 已提交的终态与 usage 在重启后原样可读，不重跑、不重写。
+### 错误结构与 HTTP 状态码映射
 
-宿主需要重试时以新的 `requestId` 提交新输入，由宿主自己承担重复计费与重复外部动作的判断；参考层不提供「重试原输入」的入口，也不把恢复结果写成新的业务输入。恢复入口只在宿主显式调用时运行：读取、重新登录与重复提交都不触发恢复。
+SDK 抛出的结构化错误包含稳定错误码 `code`、与传输无关的状态提示值以及可选的受限诊断字典 `details`（仅含 `constraint`、`lastCommitSeq`、`limit`、`actual` 等脱敏定位信息，严禁包含工具参数、证据正文、密钥或私有路径）。参考交付层将错误码映射为以下 HTTP 状态码：
 
-## SSE 事件形状（参考）
-
-参考层用标准 `event:`/`data:` 帧承载观察事件：`event: <type>` 接 `data: <单行 JSON>`，空行结束。JSON 与 SDK 交付的观察项同源，传输层不新增只存在于这一层的事件类型。SSE 响应头另带 `Cache-Control: no-store` 与关闭代理缓冲的 `X-Accel-Buffering: no`，并按固定间隔写心跳。
-
-两类观察 scope 的事件形状不同，不能混作一个固定视图：
-
-| scope | 入口 | 事件 |
+| HTTP 状态码 | 适用情形 | 代表性错误码（`code`） |
 |---|---|---|
-| 输入 | `/inputs/{requestId}/events` | `snapshot`、`progress`、`message`、`delta`、`result` |
-| session / conversation | `/events`、`/activity` | `snapshot`、`activity`、`tool`、`delta` |
+| `400 Bad Request` | 请求报文结构非法、参数越界或当前通道不支持该能力 | `invalid-*`、`invalid-metadata`、`unsupported-capability` |
+| `401 Unauthorized` | 缺少认证凭据或身份无效 | 参考层自设 `unauthenticated`（宿主模型凭证回调失败属于 `503 invalid-credential`） |
+| `403 Forbidden` | 当前主体授权明确拒绝 | `forbidden`、`conversation-forbidden` |
+| `404 Not Found` | 目标通道、会话、响应、安全点不存在或对调用方不可见 | `unknown-channel`、`session-not-found`、`response-not-found`、`rewind-point-not-found` |
+| `405 Method Not Allowed` | 请求方法不支持（附 `Allow` 响应头） | 参考层自设 `method-not-allowed` |
+| `409 Conflict` | 会话忙碌、分支过期、重复 ID 冲突或无可取消目标 | `session-busy`、`stale-branch`、`rewind-busy`、`rewind-id-conflict`、`nothing-to-cancel`、`input-limit`、`volume-already-open` |
+| `413 Payload Too Large` | 单批日志记录或附件超出配置上限 | `record-too-large` |
+| `415 Unsupported Media Type` | 请求体非合法 JSON | 参考层自设或 `invalid-json` |
+| `500 Internal Server Error` | 未分类内部错误 | `internal-error` |
+| `503 Service Unavailable` | 授权暂不可确认、存储或日志损坏、会话/服务关闭中、模型凭证不可解析或观察缓冲溢出 | `authorization-unavailable`、`storage-failed`、`corrupt-session`、`session-closed`、`server-closed`、`invalid-credential`、`artifact-not-found`、`slow-observer` |
 
-- 输入事件带 `type` 与原 `input`（InputView），承载原输入状态、interactive 主对话消息和内容预览。
-- session 事件带 sessionId、commitSeq 及原 conversation/request 身份；`activity` 与 `tool` 携带原身份和 commitSeq，同一 session 的活动观察可缩小到一个 conversation，无 conversation 的请求以 null 表示，不合成占位会话。
-- `delta` 带 requestRef、attempt、kind、blockIndex、sequence 与 conversationId/turnId；reasoning 与 text 按实际顺序分块，不伪造思维链。
-- 预览（partial/delta）只反映当前进程实际持有的临时内容，retry、失败、取消与 close 后移除；它不构成已接纳业务结果。
-- 观察流不重放历史：断连或 `slow-observer` 结束后按同一 scope 续订，先交付当前 snapshot 再交付后续增量。缺口用结束错误的 `details.lastCommitSeq` 与 snapshot 的 `commitSeq` 判定，再用有界读取补齐。
+已接纳业务输入在执行过程中发生失败（如输出校验未通过、工具报错、超出上下文预算或到期），其输入查询接口（`GET /inputs/{requestId}`）仍返回 `200 OK`，业务失败原因通过输入视图中的 `status: "failed"` 与 `error` 字段表达。
 
-`result.error` 的字段（参考）：
+## 4. 三语言参考实现的一致性规范
 
-| 字段 | 说明 |
-|---|---|
-| `code` | 稳定错误码，与 SDK `result.error.code` 同一取值，不因传输改变 |
-| `message` | 参考层写 `code` 的文本形式，不把 details 折叠进来 |
-| `details?` | 可选 JSON object，只含调用方有权获知的有限定位事实，如 `constraint`、`lastCommitSeq`、`limit`、`actual` |
+为保证 `scripts/check-http-contract.py` 在 TypeScript、Python、Rust 三个参考服务之间可执行逐字段等价校验，三份参考实现统一遵守以下报文裁剪规则：
 
-同一失败经 SDK 读取、观察流 `result.error` 与历史查询呈现时，字段语义相同；`details` 不内嵌工具参数、结果正文、凭证或私有路径。
-
-## 状态码映射建议（参考）
-
-SDK 的错误面是 `code` 加一个与传输无关的状态提示值；把这些提示值落成 HTTP 状态是参考层的职责，参考实现直接采用错误自带的状态提示。下表是建议取值。
-
-| 状态码 | 适用 | 代表 code |
-|---|---|---|
-| 400 | 报文形状、参数或能力不适用 | `invalid-*`、`invalid-metadata`、`unsupported-capability` |
-| 401 | 未认证 | 参考层自设，如 `unauthenticated`（SDK 不产出该 code；宿主凭证回调失败是 `invalid-credential`，见 503） |
-| 403 | 当前授权拒绝 | `forbidden`、`conversation-forbidden` |
-| 404 | 目标不存在或对调用方不可见 | `session-not-found`、`response-not-found`、`rewind-point-not-found`、`unknown-channel` |
-| 405 | 方法不允许，附 `Allow` | — |
-| 409 | 状态、分支或忙碌冲突 | `session-busy`、`stale-branch`、`rewind-busy`、`rewind-id-conflict`、`nothing-to-cancel`、`input-limit`、`volume-already-open` |
-| 413 | 单批或记录过大 | `record-too-large` |
-| 415 | 报文不是 JSON | — |
-| 500 | 未分类内部失败 | `internal-error` |
-| 503 | 实现/授权不可用、关闭中、凭证不可解析或观察缓冲耗尽 | `authorization-unavailable`、`storage-failed`、`corrupt-session`、`session-closed`、`server-closed`、`invalid-credential`、`artifact-not-found`、`slow-observer` |
-
-业务失败不是传输失败：已接纳请求的失败仍以成功状态返回其快照，由 `status` 与 `error` 表达。`401`、`405`、`415` 与连接层行为属于参考层自行补充的约定，SDK 不为此产出 code。
-
-若这些映射将来要成为合同，须作为共同接口变更另行定义与验收。
-
-## 三语参考实现必须逐字一致的投影形状
-
-三份参考实现是**同一个交付契约的三种写法**，不是三个各自演化的示例。以下字段由 `scripts/check-http-contract.py` 逐字段比较，任一处不同即失败。
-
-### 错误体
-
-```json
-{"error": {"code": "<稳定码>"}}
-```
-
-只含 `code`。**不写 `message`**：SDK 的 `message` 在 Python 是空的、在 TS/Rust 等于 code，把它带进响应会让三语必然不同，且宿主真正需要的是可判别的 code。参考层自设的码只有两个：`unauthenticated`（401）与 `method-not-allowed`（405）；其余一律用 SDK 的 code。
-
-### 提交回执（`POST .../inputs` 的 202/200 响应）
-
-```json
-{"requestId": "...", "sessionId": "...", "status": "accepted",
- "progress": {"phase": "accepted"}, "cancelRequested": false}
-```
-
-- 这是**接纳瞬间**的快照。不要在返回前重新读取输入状态——否则模型快时 `phase` 已经变成 `generating`，三语会因调度快慢而不同。
-- `commitSeq` / `contentVersion` 属于输入视图（`GET .../inputs/:id`），**不进**接纳回执。
-
-### 输入视图（`GET .../inputs/:id`）
-
-`{requestId, sessionId, status, progress, cancelRequested, commitSeq, contentVersion, output?}`。`output` 只在终态出现；`error` 只在失败出现且同样只含 `code`。
-
-### 使用统计（`GET .../usage`）
-
-原样投影 SDK 的 usage 视图。整数与浮点不要混用：`inputCoverage`/`attemptCoverage` 用 `0.0` 形式或同为 `0`，但三语必须相同。
-
-### 规则
-
-新增字段时，先改本节再改三个实现；否则下一次比较仍会因实现各自取舍而失败。
+1. **错误响应体**：统一序列化为 `{"error": {"code": "<稳定错误码>"}}`。参考层只输出 `code`（以及必要的结构化 `details`），不输出自由文本 `message`，避免各语言默认异常文案差异造成跨语言比对失配。参考层仅自设 `unauthenticated`（401）与 `method-not-allowed`（405）两个传输层错误码，其余错误原样透传 SDK 的 `code`。
+2. **输入接纳回执（`POST .../inputs`）**：固定返回接纳瞬间的快照 `{"requestId": "...", "sessionId": "...", "status": "accepted", "progress": {"phase": "accepted"}, "cancelRequested": false}`。不在返回前二次查询最新内存状态，防止因模型响应极快导致某一种语言返回 `generating` 而产生竞态差异；`commitSeq` 与 `contentVersion` 仅在输入视图查询中返回。
+3. **输入视图（`GET .../inputs/{requestId}`）**：固定包含 `{requestId, sessionId, status, progress, cancelRequested, commitSeq, contentVersion}`；`output` 仅在 `completed` 终态出现，`error` 仅在失败终态出现且只含 `code`。
+4. **用量统计视图（`GET .../usage`）**：原样投影 SDK 的统计结构，比率字段（`inputCoverage`、`attemptCoverage`、`hitRate`）在三语言中保持相同的数值类型。

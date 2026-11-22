@@ -19,7 +19,12 @@ function cleanup(t: TestContext, dataDir: string): void {
 }
 
 /** One workflow input. `material` is typed `string`; the cast is the host probe. */
-async function run(t: TestContext, advance: (ctx: WorkflowContext) => Promise<void> | void, authorize: Authorize = () => true): Promise<{ outcome: { status: string; code?: string; output?: unknown }; journal: string; calls: number }> {
+async function run(
+  t: TestContext,
+  advance: (ctx: WorkflowContext) => Promise<void> | void,
+  authorize: Authorize = () => true,
+  provider = PROVIDER,
+): Promise<{ outcome: { status: string; code?: string; output?: unknown }; journal: string; calls: number }> {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-request-material-'));
   cleanup(t, dataDir);
   const protocol = new ScriptedProtocol([{ text: 'direct' }]);
@@ -35,7 +40,7 @@ async function run(t: TestContext, advance: (ctx: WorkflowContext) => Promise<vo
       initial: () => ({}),
       advance: (_progress, ctx) => advance(ctx),
     })],
-    providers: [PROVIDER],
+    providers: [provider],
     authorize,
     resolveCredential: () => 'secret',
     protocol,
@@ -130,6 +135,8 @@ test('key, configuration, execute, and cache checks still precede material', asy
 });
 
 test('string material keeps the previous user content bytes', async t => {
+  // Allow the 100,000-byte sample and the reserved model output to fit.
+  const provider = { ...PROVIDER, models: PROVIDER.models.map(model => ({ ...model, contextTokens: 40_000 })) };
   const samples: [string, string | undefined, string][] = [
     ['omitted', undefined, ''],
     ['empty', '', ''],
@@ -140,7 +147,7 @@ test('string material keeps the previous user content bytes', async t => {
     ['large', 'x'.repeat(100_000), 'x'.repeat(100_000)],
   ];
   for (const [name, material, expected] of samples) {
-    const result = await run(t, async ctx => { ctx.finish(await ask(ctx, name, material)); });
+    const result = await run(t, async ctx => { ctx.finish(await ask(ctx, name, material)); }, undefined, provider);
     assert.deepEqual(result.outcome, { status: 'completed', output: 'direct' }, name);
     assert.equal(result.calls, 1, name);
     assert.equal(requestUser(result.journal), expected, name);

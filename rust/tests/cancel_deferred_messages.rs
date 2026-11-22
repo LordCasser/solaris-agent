@@ -351,6 +351,7 @@ fn scout_advance() -> Advance {
 
 fn scout_channel() -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![WorkflowConfiguration {
@@ -1104,8 +1105,7 @@ async fn a_deadline_reached_in_the_completion_gate_wins() {
     );
     let parent = Lane::new(vec![
         plain(create_pair()),
-        gated(Arc::clone(&complete_gate), end_call("done")),
-        plain(text_result("unused")),
+        gated(Arc::clone(&complete_gate), text_result("unused")),
     ]);
     let probe = Lane::new(vec![
         plain(tool_result(&[("query", "{}")])),
@@ -1158,15 +1158,7 @@ async fn a_deadline_reached_in_the_completion_gate_wins() {
     assert_eq!(turn["status"], "failed");
     assert_eq!(turn["code"], "deadline");
     assert!(turn.get("output").is_none(), "到期的候选不成为 turn 结果");
-    // end 调用与回执仍配对(失败批闭合,恰一条),且没有成为成功终态。
-    let ends = log.calls_named(&turn_id, "end");
-    assert_eq!(ends.len(), 1);
-    assert_ne!(
-        ends[0]["status"], "succeeded",
-        "到期的候选不执行完成动作,推迟批也不提交它的回执"
-    );
-    assert_eq!(ends[0]["error"]["code"], "deadline");
-    assert_eq!(log.receipts(ends[0]["callRef"].as_str().unwrap()).len(), 1);
+    assert!(input.get("output").is_none(), "到期的正文不成为公开输出");
     // 主历史里没有内部消息:期限先于那次推迟,旧候选没有越过它。
     let main_id = log
         .latest("conversation:main")
@@ -1197,21 +1189,17 @@ async fn an_expired_turn_never_completes() {
     let directory = TempDir::new();
     let session_id = Uuid::new_v4().to_string();
     let log = Log::new(directory.path(), "chat", &session_id);
-    let window = AuthorizeWindow::new();
     let advancing = Arc::clone(&clock);
-    let authorize = end_window(
-        "done",
-        Arc::clone(&window),
-        move || advancing.advance(2_000),
-        || {},
-    );
-    let parent = Lane::new(vec![plain(end_call("done"))]);
+    let parent = Lane::new(vec![dynamic(move |_| {
+        advancing.advance(2_000);
+        text_result("done")
+    })]);
     let router = Router::new(vec![(PARENT_MARKER, parent)]);
     let server = open(
         directory.path(),
         interactive_channel(Some(1_000)),
         router,
-        authorize,
+        allow_all(),
         default_tools(),
     );
     let session = server
@@ -1250,21 +1238,20 @@ async fn a_stop_saved_in_the_completion_gate_wins() {
     let session_id = Uuid::new_v4().to_string();
     let log = Log::new(directory.path(), "chat", &session_id);
     let complete_gate = Arc::new(Latch::default());
-    let window = AuthorizeWindow::new();
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_for_hook = Arc::clone(&armed);
     let handle = tokio::runtime::Handle::current();
     let session_slot: Arc<Mutex<Option<Arc<Session>>>> = Arc::new(Mutex::new(None));
     let current = Arc::clone(&session_slot);
     let watched = log.clone();
-    let authorize = end_window(
-        "done",
-        Arc::clone(&window),
+    let authorize = gate_read_hook(
+        move || armed_for_hook.load(Ordering::SeqCst),
         move || {
             let session = current
                 .lock()
                 .unwrap()
                 .clone()
                 .expect("the session is open");
-            // 停止必须真的提交:回调阻塞到停止决定落盘为止。
             let handle = handle.clone();
             std::thread::spawn(move || {
                 let _ =
@@ -1272,14 +1259,16 @@ async fn a_stop_saved_in_the_completion_gate_wins() {
             });
             wait_for("the stop decision", || watched.stop_committed());
         },
-        || {},
     );
     let parent = Lane::new(vec![
         plain(create_pair()),
-        gated(Arc::clone(&complete_gate), end_call("done")),
-        plain(text_result("unused")),
+        gated(Arc::clone(&complete_gate), text_result("unused")),
     ]);
-    let probe = Lane::new(vec![plain(end_call("a"))]);
+    let probe = Lane::new(vec![
+        plain(tool_result(&[("query", "{}")])),
+        dynamic(send_to_parent("relay me")),
+        plain(end_call("a")),
+    ]);
     let audit = Lane::new(vec![plain(end_call("b"))]);
     let router = Router::new(vec![
         (PARENT_MARKER, parent),
@@ -1299,7 +1288,12 @@ async fn a_stop_saved_in_the_completion_gate_wins() {
         .unwrap();
     *session_slot.lock().unwrap() = Some(Arc::clone(&session));
     let submission = session.submit("r1", "go").unwrap();
-
+    wait_for("the pending send", || log.inbox_committed());
+    wait_for("the children", || {
+        log.child_status("a").as_deref() == Some("completed")
+            && log.child_status("b").as_deref() == Some("completed")
+    });
+    armed.store(true, Ordering::SeqCst);
     complete_gate.open();
     assert_eq!(submission.wait().await, json!({"status": "cancelled"}));
     let input = log
@@ -1314,5 +1308,144 @@ async fn a_stop_saved_in_the_completion_gate_wins() {
         .unwrap();
     assert_eq!(turn["status"], "cancelled", "停止先于这次成功候选");
     assert!(turn.get("output").is_none());
+    server.close().await;
+}
+
+// ---- ⑦ 同轮打断续采与子调查共享同一棵输入树模型调用额度 ---------------------
+
+fn quota_channel(max_model_calls: u64) -> Channel {
+    define_interactive_channel(InteractiveChannel {
+        name: "chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: PARENT_MARKER.into(),
+        max_model_calls: Some(max_model_calls),
+        tools: Some(vec!["write".into(), "query".into()]),
+        delegation: delegation(),
+        configuration: Some(json!({
+            "limits": {"maxModelCalls": {"min": 1, "max": max_model_calls}}
+        })),
+        ..Default::default()
+    })
+    .unwrap()
+    .into()
+}
+
+/// 存活 child 与已认领的父轮续采争用同一棵输入树最后一个逻辑模型名额:至多冻结一个,已认领输入共享限额终态。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_and_a_claimed_parent_continuation_spend_the_same_final_logical_model_slot() {
+    let directory = TempDir::new();
+    let session_id = Uuid::new_v4().to_string();
+    let log = Log::new(directory.path(), "chat", &session_id);
+    let parent_gate = Arc::new(Latch::default());
+    let child_gate = Arc::new(Latch::default());
+    let parent = Lane::new(vec![
+        plain(tool_result(&[(
+            "conversation_create",
+            r#"{"key":"probe","target":"probe","material":"investigate"}"#,
+        )])),
+        gated(Arc::clone(&parent_gate), text_result("stale")),
+        plain(text_result("wait for child")),
+    ]);
+    let probe = Lane::new(vec![gated(
+        Arc::clone(&child_gate),
+        tool_result(&[("query", "{}")]),
+    )]);
+    let router = Router::new(vec![
+        (PARENT_MARKER, Arc::clone(&parent)),
+        (PROBE_MARKER, Arc::clone(&probe)),
+    ]);
+    let server = open(
+        directory.path(),
+        quota_channel(4),
+        router,
+        allow_all(),
+        default_tools(),
+    );
+    let session = server
+        .create_session("chat", &session_id, principal(), None)
+        .await
+        .unwrap();
+    let original = session.submit("root", "investigate").unwrap();
+    // 等待父轮第 2 次采样与 child 第 1 次采样均已启动(共冻结 3 个请求:父 r1、child r1、父 r2)。
+    wait_for("parent stream 2 and child stream 1", || {
+        parent.items.lock().unwrap().len() == 1 && probe.items.lock().unwrap().is_empty()
+    });
+    let turn_id = session.find_input("root").unwrap().unwrap()["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fix = session.interrupt_turn("fix", "correct", &turn_id).unwrap();
+    // 等待父轮续采消耗第 4 个(最后一个)逻辑模型名额。
+    wait_for("parent continuation stream 3", || {
+        parent.items.lock().unwrap().is_empty()
+    });
+    assert_eq!(
+        session.find_input("fix").unwrap().unwrap()["delivery"],
+        "included"
+    );
+    assert_eq!(log.child_status("probe").as_deref(), Some("working"));
+
+    // 放行 child 完成工具调用并尝试第 2 轮冻结:此时共享树额度 4 已满,触发 model-call-limit!
+    child_gate.open();
+    let outcome = original.wait().await;
+    assert_eq!(
+        outcome,
+        json!({"status": "failed", "code": "model-call-limit"})
+    );
+    assert_eq!(fix.wait().await, outcome);
+    assert_eq!(log.latest("request:").len(), 4);
+    assert_eq!(
+        session.find_input("fix").unwrap().unwrap()["delivery"],
+        "included"
+    );
+    server.close().await;
+}
+
+/// 根输入收紧 selection 耗尽共享树额度时,认领前同批关闭原轮并将 pending 记为 discarded/model-call-limit。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tighter_root_selection_exhausts_the_shared_quota_before_interrupt_claim() {
+    let directory = TempDir::new();
+    let session_id = Uuid::new_v4().to_string();
+    let log = Log::new(directory.path(), "chat", &session_id);
+    let gate = Arc::new(Latch::default());
+    let parent = Lane::new(vec![gated(Arc::clone(&gate), text_result("stale"))]);
+    let router = Router::new(vec![(PARENT_MARKER, Arc::clone(&parent))]);
+    let server = open(
+        directory.path(),
+        quota_channel(2),
+        router,
+        allow_all(),
+        default_tools(),
+    );
+    let session = server
+        .create_session("chat", &session_id, principal(), None)
+        .await
+        .unwrap();
+    let branch_id = session.configuration().unwrap()["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session
+        .configure(&json!({"limits": {"maxModelCalls": 1}}), Some(&branch_id))
+        .unwrap();
+    let original = session.submit("root", "question").unwrap();
+    wait_for("first stream started", || {
+        parent.items.lock().unwrap().is_empty()
+    });
+    let turn_id = session.find_input("root").unwrap().unwrap()["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fix = session.interrupt_turn("fix", "correct", &turn_id).unwrap();
+    assert_eq!(
+        fix.wait().await,
+        json!({"status": "discarded", "code": "model-call-limit"})
+    );
+    assert_eq!(
+        original.wait().await,
+        json!({"status": "failed", "code": "model-call-limit"})
+    );
+    assert_eq!(log.latest("request:").len(), 1);
     server.close().await;
 }

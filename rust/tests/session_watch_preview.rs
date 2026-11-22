@@ -232,7 +232,9 @@ impl Policy {
             if *policy.deny_end.lock().unwrap() && access["tool"]["name"].as_str() == Some("end") {
                 return Decision::Deny;
             }
-            if let Some(decision) = *policy.model_sources.lock().unwrap() {
+            if access["action"] == "read"
+                && let Some(decision) = *policy.model_sources.lock().unwrap()
+            {
                 let targeted = access.get("model").is_some()
                     || access["sources"]
                         .as_array()
@@ -324,6 +326,7 @@ fn delegation_targets() -> Option<Delegation> {
 
 fn flow_channel(advance: Advance) -> Channel {
     define_loop_channel(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,

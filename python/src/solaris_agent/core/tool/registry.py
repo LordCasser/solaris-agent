@@ -3,7 +3,7 @@
 from ...definitions.tool import ToolDefinition
 from ...errors import ServiceError
 from ...util.json_copy import clone
-from . import end, read_artifact
+from . import read_artifact
 
 
 def build_registry(registered_tools) -> dict:
@@ -73,12 +73,12 @@ def resolve_conversation_tools(declared, registry, ceiling=None, *,
 def request_specs(tools, end_spec=None, system=None) -> list:
     """Project the effective user tools plus the injected system tools.
 
-    `end_spec` replaces the default end schema when a scenario locks its own
-    completion contract (a workflow investigation's declared end schema); a
-    scenario with an end contract gets the system tools even without user
-    tools, because its completion is only reachable through `end`. `system`
-    carries additional injected system tool specs (the delegation
-    coordination tools of a channel that declared delegation targets).
+    `end_spec is None` omits `end`. Only a caller that passes its completion
+    schema lists that tool (a workflow investigation or a delegated child).
+    A face with user tools, injected system tools, or an end contract also
+    gets `read_artifact`. An empty face with no end contract stays empty.
+    `system` carries additional injected specs, such as the delegation
+    coordination tools of a channel that declared delegation targets.
     """
     specs = [{"name": tool.name, "description": tool.description,
               "parameters": clone(tool.parameters)} for tool in tools]
@@ -86,5 +86,6 @@ def request_specs(tools, end_spec=None, system=None) -> list:
         specs.extend(system)
     if specs or end_spec is not None:
         specs.append(read_artifact.SPEC)
-        specs.append(end_spec if end_spec is not None else end.SPEC)
+        if end_spec is not None:
+            specs.append(end_spec)
     return specs

@@ -16,6 +16,7 @@ import type { ProviderProtocol } from '../../../llm/types.js';
 import type { ProviderModel } from '../../../definitions/provider.js';
 import type { Sampling } from '../../../definitions/configOptions.js';
 import type { ContextHistory } from '../../execution/compaction.js';
+import type { RecallExecution, RecallOutcome } from '../../tool/batch.js';
 import type { ObservationPort } from '../../model/observation.js';
 import type { SelectionSource } from '../../model/selection.js';
 import type { AttemptRecord } from '../../model/attempt.js';
@@ -23,7 +24,7 @@ import type { FrozenRequest } from '../../model/request.js';
 import type { CallRecord } from '../../tool/records.js';
 import type { TreeAdmission } from '../../execution/treeQuota.js';
 import type { Change } from '../../../storage/journal.js';
-import type { ConversationMessage } from '../conversation.js';
+import type { ConversationMessage, MessageMaterial } from '../conversation.js';
 import { parseMessage } from '../conversation.js';
 import { isJsonObject } from '../../../util/json.js';
 import type { ToolCleanup, ToolCleanupOwner } from '../../tool/batch.js';
@@ -106,12 +107,18 @@ export type DelegationPort = ObservationPort & {
       Child answer rounds compact through the same projection the main turn uses.
       Ask still passes the closed physical index and reads only the prefix it needs. */
   readContext(conversationKey: string, throughIndex?: number): ContextHistory;
-  check(action: 'read' | 'execute'): void;
+  /** System recall against one frozen child answer. */
+  recall(execution: RecallExecution): Promise<RecallOutcome>;
+  check(action: 'read' | 'execute', model?: string): void;
   toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;
   /** The host's current read decision for one bare material source set. */
   sourceDecision(sources: readonly string[]): boolean | null;
-  /** The physical records as of one committed seq; out of range is damage. */
-  readRecords(untilCommit: number): ReadonlyMap<string, unknown>;
+  /** Discoverable catalog frozen with the session. */
+  skillCatalog(): import('../../model/skillCatalog.js').SkillCatalogView;
+  /** The selected ancestor path of a frozen ask. */
+  readRecords(untilCommit: number, branchId?: string, head?: string): ReadonlyMap<string, unknown>;
+  /** Current branch ancestry, captured without a host callback. */
+  pathRecords(): ReadonlyMap<string, unknown>;
   secretFor(provider: Provider): string;
   signalFor(requestId: string): AbortSignal;
   deadlineFor(requestId: string): string | undefined;
@@ -148,7 +155,7 @@ export type DelegationPort = ObservationPort & {
     and the `skill:` sources its input selected. A receiver without current
     read of that set may not consume it, and every later ask/send keeps
     passing the same set instead of washing it. */
-export type InboxRecord = {
+export type InboxRecord = MessageMaterial & {
   messageId: string;
   senderConversationId: string;
   targetKey: string;

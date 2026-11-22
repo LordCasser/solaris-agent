@@ -243,9 +243,27 @@ def _frontier_line_digest(window: bytes, window_start: int, frontier_offset: int
     return _sha256(window[start:end])
 
 
+def _binary_flag(flags: int) -> int:
+    """Windows ``os.open`` is text unless ``O_BINARY`` is set."""
+    return flags | getattr(os, "O_BINARY", 0)
+
+
+def _positioned_read(fd: int, length: int, offset: int) -> bytes:
+    """One window owns this fd, so seek/read matches ``pread`` here.
+
+    POSIX keeps ``pread``. Windows has no ``pread``; the fallback must not
+    share the descriptor with another reader.
+    """
+    pread = getattr(os, "pread", None)
+    if pread is not None:
+        return pread(fd, length, offset)
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, length)
+
+
 def _read_window(journal_path, start: int, length: int) -> bytes | None:
     try:
-        fd = os.open(journal_path, os.O_RDONLY)
+        fd = os.open(journal_path, _binary_flag(os.O_RDONLY))
     except OSError:
         return None
     try:
@@ -253,7 +271,7 @@ def _read_window(journal_path, start: int, length: int) -> bytes | None:
         remaining = length
         while remaining:
             try:
-                block = os.pread(fd, remaining, start + (length - remaining))
+                block = _positioned_read(fd, remaining, start + (length - remaining))
             except OSError:
                 return None
             if not block:
@@ -435,6 +453,14 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _fsync_directory(path: str) -> None:
+    """POSIX directory entry durability. Windows has no equivalent fsync.
+
+    The sidecar is disposable. A crash may drop the directory entry; readers
+    then rebuild from the journal. POSIX still syncs the directory. The
+    authoritative journal fsync is unchanged.
+    """
+    if os.name == "nt":
+        return
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -448,7 +474,7 @@ def write_generation_file(index_dir: str, generation: str, data: bytes) -> None:
     os.makedirs(directory, exist_ok=True)
     target = os.path.join(directory, generation + ".idx")
     try:
-        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd = os.open(target, _binary_flag(os.O_CREAT | os.O_EXCL | os.O_WRONLY))
     except FileExistsError:
         return
     try:
@@ -460,11 +486,16 @@ def write_generation_file(index_dir: str, generation: str, data: bytes) -> None:
 
 
 def publish_manifest_file(index_dir: str, manifest: dict) -> None:
-    """``manifest.json.tmp``, fsync, same-directory rename, fsync the directory."""
+    """``manifest.json.tmp``, fsync, same-directory rename, fsync the directory.
+
+    Directory fsync is omitted on Windows. A failed replace leaves the previous
+    ``manifest.json``. Callers still accept the sidecar only after hash and
+    manifest checks; a missing or damaged index falls back to the journal.
+    """
     os.makedirs(index_dir, exist_ok=True)
     temporary = os.path.join(index_dir, "manifest.json.tmp")
     payload = canonical_json(manifest).encode("utf-8")
-    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY)
+    fd = os.open(temporary, _binary_flag(os.O_CREAT | os.O_TRUNC | os.O_WRONLY))
     try:
         _write_all(fd, payload)
         os.fsync(fd)

@@ -8,11 +8,11 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use solaris_agent::{
-    define_workflow_channel, use_clock, Advance, AgentServer, Authorize, CancelOptions, Channel,
-    Clock, Decision, Error, Initial, ModelStream, Protocol, ServerOptions, Session,
-    WorkflowChannel, WorkflowConfiguration,
+    Advance, AgentServer, Authorize, CancelOptions, Channel, Clock, Decision, Error, Initial,
+    ModelStream, Protocol, ServerOptions, Session, WorkflowChannel, WorkflowConfiguration,
+    define_workflow_channel, use_clock,
 };
 use tokio::sync::Notify;
 
@@ -109,6 +109,7 @@ fn flow(
     advance: Advance,
 ) -> WorkflowChannel {
     WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration,

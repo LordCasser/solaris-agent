@@ -10,7 +10,8 @@ use super::fact_read::MaterialRead;
 use super::facts::{corrupt, text};
 use super::history::HistorySnapshot;
 use crate::core::context::compaction::{
-    checked_compactions, replacement_block, summary_material, summary_references,
+    SUMMARY_MATERIAL_VERSION, SummaryMaterialOptions, checked_compactions, replacement_block,
+    summary_material_with_options, summary_references,
 };
 use crate::core::context::{answer_source_prefix, project_messages, source_messages};
 use crate::core::conversation::delegation::ASK_INSTRUCTION;
@@ -82,7 +83,7 @@ pub(super) fn request_material(
         .ok_or_else(corrupt)?;
     let owner = &request["owner"];
     let purpose = text(request, "purpose")?;
-    if !matches!(purpose, "answer" | "summary" | "ask") {
+    if !matches!(purpose, "answer" | "summary" | "ask" | "recall") {
         return Err(corrupt());
     }
     if owner.get("conversationKey").is_none_or(Value::is_null) {
@@ -154,29 +155,51 @@ pub(super) fn request_material(
         "summary" => {
             let source_ref = text(request, "summaryFor")?;
             let span = span(physical, source_ref)?;
-            let basis = physical
-                .get(&format!("request:{source_ref}"))
-                .ok_or_else(corrupt)?;
-            if span["summary"] != reference
-                || basis["purpose"] != "answer"
-                || basis.get("replaces").is_some()
-                || basis["model"] != request["model"]
-                || source["conversationKey"] != owner["conversationKey"]
-                || basis["owner"] != *owner
-            {
-                return Err(corrupt());
+            if request["origin"] == "manual-compaction" {
+                let op_id = crate::core::surface::manual_owner(physical, reference, request)?;
+                let op = physical
+                    .get(&format!("compaction-op:{op_id}"))
+                    .filter(|value| value.is_object())
+                    .ok_or_else(corrupt)?;
+                let branch = op
+                    .get("branch")
+                    .filter(|value| value.is_object())
+                    .ok_or_else(corrupt)?;
+                if span["summary"] != reference
+                    || source["branchId"] != branch["branchId"]
+                    || source["head"] != branch["head"]
+                    || source["untilCommit"] != op["untilCommit"]
+                    || cid != text(&span, "historyId")?
+                    || source["conversationKey"] != owner["conversationKey"]
+                    || source["range"] != json!({"from": span["from"], "to": span["to"]})
+                {
+                    return Err(corrupt());
+                }
+            } else {
+                let basis = physical
+                    .get(&format!("request:{source_ref}"))
+                    .ok_or_else(corrupt)?;
+                if span["summary"] != reference
+                    || basis["purpose"] != "answer"
+                    || basis.get("replaces").is_some()
+                    || basis["model"] != request["model"]
+                    || source["conversationKey"] != owner["conversationKey"]
+                    || basis["owner"] != *owner
+                {
+                    return Err(corrupt());
+                }
+                summary_binding(basis, request, &span)?;
+                restore(session, physical, order, captured, source_ref, basis, index)?;
+                let basis_messages = strip_answer_trailing_notes(basis, messages(basis)?)?;
+                let basis_prefix = main_answer_prefix(
+                    &view.records,
+                    &original,
+                    basis_messages,
+                    cid,
+                    &basis["historySource"]["conversationKey"],
+                )?;
+                source_messages(&view.records, &original, basis_prefix.as_ref(), cid)?;
             }
-            summary_binding(basis, request, &span)?;
-            restore(session, physical, order, captured, source_ref, basis, index)?;
-            let basis_messages = messages(basis)?;
-            let basis_prefix = main_answer_prefix(
-                &view.records,
-                &original,
-                basis_messages,
-                cid,
-                &basis["historySource"]["conversationKey"],
-            )?;
-            source_messages(&view.records, &original, basis_prefix.as_ref(), cid)?;
             let from = count(&span, "from")?;
             let to = count(&span, "to")?;
             let selected: Vec<Value> = original
@@ -217,9 +240,18 @@ pub(super) fn request_material(
             } else {
                 selected.clone()
             };
-            if body
-                != json!({"references":references,"messages":summary_material(&summary_messages)?})
-            {
+            let options = match request.get("summaryMaterialVersion") {
+                None => SummaryMaterialOptions::default(),
+                Some(version) if version.as_u64() == Some(SUMMARY_MATERIAL_VERSION) => {
+                    SummaryMaterialOptions {
+                        version: Some(SUMMARY_MATERIAL_VERSION),
+                        records: Some(&view.records),
+                    }
+                }
+                Some(_) => return Err(corrupt()),
+            };
+            let materialized = summary_material_with_options(&summary_messages, options)?;
+            if body != json!({"references": references, "messages": materialized}) {
                 return Err(corrupt());
             }
             selected
@@ -276,11 +308,50 @@ pub(super) fn request_material(
             closed_pairing(&selected)?;
             selected
         }
+        "recall" => {
+            let link = crate::core::model::parse_recall_link(
+                request.get("recallFor").ok_or_else(corrupt)?,
+            )?;
+            let basis = physical
+                .get(&format!("request:{}", link.answer_ref))
+                .ok_or_else(corrupt)?;
+            if basis["purpose"] != "answer"
+                || basis["model"] != request["model"]
+                || source["conversationKey"] != owner["conversationKey"]
+                || basis["owner"] != *owner
+                || basis.get("historySource") != request.get("historySource")
+            {
+                return Err(corrupt());
+            }
+            let by_index: BTreeMap<usize, &Value> = original
+                .iter()
+                .filter_map(|m| m["index"].as_u64().map(|i| (i as usize, m)))
+                .collect();
+            let mut picked = Vec::with_capacity(link.candidates.len());
+            for candidate in &link.candidates {
+                let message = by_index.get(&candidate.index).ok_or_else(corrupt)?;
+                if message["role"].as_str() != Some(candidate.role.as_str()) {
+                    return Err(corrupt());
+                }
+                if let Some(call_ref) = candidate.call_ref.as_deref()
+                    && message["callRef"].as_str() != Some(call_ref)
+                {
+                    return Err(corrupt());
+                }
+                if let Some(response_ref) = candidate.response_ref.as_deref()
+                    && message["responseRef"].as_str() != Some(response_ref)
+                {
+                    return Err(corrupt());
+                }
+                picked.push((*message).clone());
+            }
+            picked
+        }
         _ => {
             if source["conversationKey"] != owner["conversationKey"] {
                 return Err(corrupt());
             }
-            let frozen = messages(request)?;
+            let frozen = strip_answer_trailing_notes(request, messages(request)?)?;
             let prefix = main_answer_prefix(
                 &view.records,
                 &original,
@@ -291,11 +362,7 @@ pub(super) fn request_material(
             source_messages(&view.records, &original, prefix.as_ref(), cid)?
         }
     };
-    let items = material
-        .message_producers(&view, &selected, cid)?
-        .into_iter()
-        .map(|call| json!({"callRef":call["callRef"],"conversationId":cid}))
-        .collect();
+    let items = material.message_producers(&view, &selected, cid)?;
     Ok(Some((view, items)))
 }
 
@@ -354,7 +421,8 @@ fn restore(
         if upper > birth {
             return Err(corrupt());
         }
-        state.journal.snapshot(range.seqs.as_ref(), Some(upper))
+        let seqs = super::history::history_seqs(&state.journal, index, &range, upper)?;
+        state.journal.snapshot(seqs.as_ref(), Some(upper))
     };
     let conversation = records
         .get(key)
@@ -415,6 +483,38 @@ fn main_answer_prefix<'a>(
     Ok(Cow::Owned(answer_source_prefix(
         records, &prepared, frozen,
     )?))
+}
+
+fn strip_answer_trailing_notes<'a>(
+    request: &Value,
+    mut frozen: &'a [Value],
+) -> Result<&'a [Value]> {
+    if let Some(disclosure) = request.get("skillDisclosure") {
+        let expected = crate::core::model::skill_catalog::disclosure_prompt(disclosure)?;
+        let Some(last) = frozen.last() else {
+            return Err(corrupt());
+        };
+        if last != &json!({"role": "system", "content": expected}) {
+            return Err(corrupt());
+        }
+        frozen = &frozen[..frozen.len() - 1];
+    }
+    if (request.get("discoverableTools").is_some() || request.get("admittedTools").is_some())
+        && let Some(last) = frozen.last()
+        && last.as_object().is_some_and(|fields| {
+            fields.len() == 2
+                && fields.get("role").and_then(Value::as_str) == Some("system")
+                && fields
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|content| {
+                        content.starts_with(crate::core::tool::discovery::DISCOVERY_NOTE_PREFIX)
+                    })
+        })
+    {
+        frozen = &frozen[..frozen.len() - 1];
+    }
+    Ok(frozen)
 }
 
 fn messages(request: &Value) -> Result<&[Value]> {

@@ -349,7 +349,7 @@ mod tests {
     fn summary_ask_and_other_owners_do_not_replace_the_latest_answer() {
         let mut snapshot = Snapshot::new();
         snapshot.request("answer", "t1", "answer");
-        for purpose in ["summary", "ask"] {
+        for purpose in ["summary", "ask", "recall"] {
             snapshot.request(purpose, "t1", purpose);
             snapshot.attempt(purpose, 1, "pending");
         }

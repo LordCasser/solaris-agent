@@ -29,24 +29,16 @@ def spec_for(parameters) -> dict:
             "parameters": parameters}
 
 
-def output(provided, validate=None):
+def output(provided):
     """The validated end arguments become the completion candidate.
 
-    `end` is the explicit completion signal, so its arguments must at least be
-    a JSON object; `validate` is the carrier's final-output check (the same
-    one a plain completion goes through, bound to its input), applied here so
-    an `end` candidate cannot skip it.
+    `end` is the explicit completion signal of an investigation or child,
+    so its arguments must be a JSON object. The main interactive turn does
+    not complete through this tool.
     """
     if not isinstance(provided, dict):
         raise ServiceError("invalid-arguments")
-    if validate is None:
-        return provided
-    try:
-        return validate(provided)
-    except ServiceError:
-        raise
-    except Exception:
-        raise ServiceError("invalid-output") from None
+    return provided
 
 
 def extra_changes(carrier, record, call, provided, evidence_record) -> list:

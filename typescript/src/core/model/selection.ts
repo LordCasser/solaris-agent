@@ -7,7 +7,8 @@
     selections existed keeps the caller's binding.
  */
 import { ServiceError } from '../../errors/serviceError.js';
-import type { ProviderModel } from '../../definitions/provider.js';
+import { modelBindingHash } from '../../definitions/provider.js';
+import type { Provider, ProviderModel } from '../../definitions/provider.js';
 import type { ModelMessage, ModelTool } from '../../llm/types.js';
 import { isJsonObject } from '../../util/json.js';
 import { CONVERSATION_KEY } from '../conversation/conversation.js';
@@ -16,10 +17,13 @@ import type { FrozenRequest, RequestSource } from './request.js';
 /** One admitted input record, as far as its stored selection is concerned. */
 export type SelectionRecord = { readonly selection?: unknown };
 
+/** A catalog entry together with the provider that owns its route. */
+export type ModelBinding = { provider: Provider; entry: ProviderModel };
+
 /** The host facts one stored selection resolves against. */
 export type SelectionHost = {
-  /** The catalog entry of one `provider/model` key of the session's bound positions. */
-  modelFor(model: string): ProviderModel | undefined;
+  /** The binding for one `provider/model` key in the session's configured scope. */
+  bindingFor(model: string): ModelBinding | undefined;
   /** The deployment's private instruction text of one selector's preset id. */
   presetFor(selector: string, presetId: string): string | undefined;
 };
@@ -38,7 +42,7 @@ export type SelectionInput = {
   record: unknown;
   selector: string | null;
   source: RequestSource;
-  entry: ProviderModel;
+  binding: ModelBinding;
   messages: ModelMessage[];
   prefix?: (instructions: string) => string;
   specs?: readonly ModelTool[];
@@ -48,7 +52,7 @@ export type SelectionInput = {
 /** One request's fields after its input's selection was copied over them. */
 export type SelectedRequest = {
   source: RequestSource;
-  entry: ProviderModel;
+  binding: ModelBinding;
   messages: ModelMessage[];
   specs: readonly ModelTool[] | undefined;
 };
@@ -162,7 +166,7 @@ export function relayedSources(messages: readonly SourceMessage[] | undefined): 
 export function applySelection(host: SelectionHost, input: SelectionInput): SelectedRequest {
   const choice = selectedChoice(input.record, input.selector);
   if (choice === undefined) {
-    return { source: input.source, entry: input.entry, messages: input.messages, specs: specsOf(input.specs) };
+    return { source: input.source, binding: input.binding, messages: input.messages, specs: specsOf(input.specs) };
   }
   const model = 'model' in choice ? choice.model : input.source.model;
   if (typeof model !== 'string' || model === '') throw corrupt();
@@ -172,17 +176,26 @@ export function applySelection(host: SelectionHost, input: SelectionInput): Sele
     if (typeof output !== 'number' || !Number.isSafeInteger(output)) throw corrupt();
     sampling.maxOutputTokens = output;
   }
-  let entry = input.entry;
-  if (model !== input.source.model) {
-    const found = host.modelFor(model);
-    if (found === undefined) throw corrupt();
-    entry = found;
-  }
+  const binding = model === input.source.model ? input.binding : host.bindingFor(model);
+  if (binding === undefined) throw corrupt();
   const messages = withPreset(host, input, choice);
   const specs = 'tools' in choice
     ? narrow(input.specs, input.ordinary ?? [], choice.tools)
     : input.specs;
-  return { source: { model, sampling }, entry, messages, specs: specsOf(specs) };
+  return { source: { model, sampling }, binding, messages, specs: specsOf(specs) };
+}
+
+/** Resolve the exact frozen route before authorizing or resolving its credential.
+ * An unfingerprinted request can only use its original execution position's provider. */
+export function frozenBinding(host: SelectionHost, request: FrozenRequest, carrier: Provider): ModelBinding {
+  const binding = host.bindingFor(request.model);
+  if (binding === undefined || (binding.entry.wireModelId ?? binding.entry.id) !== request.wireModel
+    || (request.modelBindingHash === undefined
+      ? binding.provider.id !== carrier.id
+      : modelBindingHash(request.model, binding.provider, binding.entry) !== request.modelBindingHash)) {
+    throw new ServiceError('implementation-incompatible', 409);
+  }
+  return binding;
 }
 
 /** The stored selection of one input, or undefined when it has none. */

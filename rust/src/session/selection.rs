@@ -44,6 +44,17 @@ pub(crate) fn stamp(state: &SessionState, record: &mut Value) -> Result<()> {
     Ok(())
 }
 
+/// 同轮打断输入只读取当前选中的 `limits.timeoutMs`,不建立独立模型/技能 selection。
+pub(crate) fn selected_timeout(state: &SessionState) -> Result<Option<u64>> {
+    let (_, defaults) = super::configuration::surface(state)?;
+    let selection = project_values(&defaults, &state.explicit_layer()?)?;
+    Ok(selection
+        .get("limits")
+        .and_then(Value::as_object)
+        .and_then(|limits| limits.get("timeoutMs"))
+        .and_then(Value::as_u64))
+}
+
 /// 这份输入有没有选中 skill。没有就不问宿主。
 pub(crate) fn skill_read_needed(record: &Value) -> Result<bool> {
     Ok(crate::core::model::selection::skill_sources(record)?.is_some())

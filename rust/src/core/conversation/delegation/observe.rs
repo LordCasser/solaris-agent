@@ -90,6 +90,7 @@ pub(crate) async fn run(
     // 结算、构图、判环与 running 提交在同一把接纳锁里完成,中间不 await。
     // 会话状态锁不是可重入的,结算和 open_running 都会再取它;这把锁把整段
     // 窗口串起来,另一路阻塞接纳要等这次提交或拒绝之后才能读图。
+    let request_id = record["requestId"].as_str().unwrap_or_default();
     let deadline = record["deadlineAt"].as_str();
     match admit_blocking(
         session,
@@ -105,7 +106,11 @@ pub(crate) async fn run(
         Admitted::Stopped => return Ok(None),
         Admitted::Suspended => {}
     }
-    let reason = match await_targets(session, submission, target, turn, &entries, deadline).await? {
+    let reason = match await_targets(
+        session, submission, target, turn, &entries, request_id, deadline,
+    )
+    .await?
+    {
         Outcome::Message => "message",
         Outcome::Completed => "completed",
         Outcome::Stopped => return Ok(None),
@@ -162,10 +167,15 @@ async fn resume(
     };
     let caller = caller_entry(session, target)?;
     let entries = resolve_targets(session, &caller, turn, &prepared)?;
+    let request_id = record["requestId"].as_str().unwrap_or_default();
     let deadline = record["deadlineAt"].as_str();
     let reason = {
         let _activity = session.track_tool(call_record["callRef"].as_str().unwrap_or_default());
-        match await_targets(session, submission, target, turn, &entries, deadline).await? {
+        match await_targets(
+            session, submission, target, turn, &entries, request_id, deadline,
+        )
+        .await?
+        {
             Outcome::Message => "message",
             Outcome::Completed => "completed",
             Outcome::Stopped => return Ok(()),
@@ -206,6 +216,7 @@ async fn await_targets(
     target: Target<'_>,
     turn_id: &str,
     entries: &[Entry],
+    request_id: &str,
     deadline: Option<&str>,
 ) -> Result<Outcome> {
     let ids: Vec<String> = entries
@@ -220,7 +231,9 @@ async fn await_targets(
         if ids.iter().any(|identity| settled(session, identity)) {
             return Ok(Outcome::Completed);
         }
-        match wait_graph::wait(&mut wake, submission, deadline).await? {
+        let current_deadline = session.effective_tree_deadline(request_id);
+        let active_deadline = current_deadline.as_deref().or(deadline);
+        match wait_graph::wait(&mut wake, submission, active_deadline).await? {
             wait_graph::Wake::Notified => continue,
             wait_graph::Wake::Stopped => return Ok(Outcome::Stopped),
         }

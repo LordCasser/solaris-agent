@@ -15,8 +15,9 @@ from ..core.execution.qualification import consume_task
 from ..core.model import AttemptObservation, public_diagnostics, stopped_unknown_attempt
 from ..core.model.selection import skill_sources
 from ..core.surface import session_view, snapshot, submission_view
-from ..core.tool import end as system_end
+from ..core.tool import model_projection
 from ..core.tool import receipt as tool_receipt
+from ..core.tool.discovery import parse_discovery
 from ..definitions.configuration import (EXPLICIT_KEY, accept_explicit,
                                          branch_explicit_id, project_values)
 from ..errors import ServiceError
@@ -29,18 +30,19 @@ from ..records import timeline
 from ..util.json_copy import clone
 from ..util.time import expired, now, seconds_until
 from . import (activity, admission, branch_view, branches, context, continuation, facts,
-               history, idle, input_list, inputs, interactive,
+               history, idle, input_list, inputs, interactive, interrupt,
                loop as loop_session, progress, response, steer, stop, tool_value, usage,
                workflow, watch)
 from .commit import decorate_timeline
-from ..core.model.skill_text import authorize_skill_read
+from ..core.model.skill_text import authorize_skill_read, source_decision
+from ..core.tool.skill_tools import parse_skill_hits
 from .skills import load_snapshot
 from .status import FINISHED, SETTLED
 from .submission import Submission
 
 ATTEMPT_PREFIX = "attempt:"
 _CONFIGURATION_ARGUMENT = object()
-_INPUT_STATUSES = ("accepted", "queued", "blocked", "completed", "failed",
+_INPUT_STATUSES = ("accepted", "queued", "pending", "blocked", "completed", "failed",
                    "cancelled", "discarded")
 _CALL_STATUSES = ("running", "succeeded", "failed", "not-executed")
 
@@ -112,7 +114,10 @@ def _adopted_stop(record) -> dict | None:
     if not isinstance(record, dict) or not isinstance(record.get("status"), str):
         raise ServiceError("corrupt-session")
     target = record.get("requestId")
+    operation = record.get("operationId")
     if target is not None and not isinstance(target, str):
+        raise ServiceError("corrupt-session")
+    if operation is not None and not isinstance(operation, str):
         raise ServiceError("corrupt-session")
     return record
 
@@ -148,38 +153,30 @@ def attempt_key(reference, attempt) -> str:
     return ATTEMPT_PREFIX + reference + ":" + str(attempt["number"])
 
 
-def require_authority(authorize, action, *, channel, session_id, principal) -> None:
+def require_authority(authorize, action, *, channel, session_id, principal,
+                      submitter=None, model=None) -> None:
     """Pass one action decision (create/submit/read/execute/cancel/rewind/
     delete) to the host callback.
 
     `True` allows the action, `False` denies it (forbidden), and any other
     value means the current decision is unavailable: the caller blocks instead
-    of failing.
+    of failing. A new submit that carries a trusted submitter attaches an
+    independent copy of that identity; `principal` stays the session owner.
+    Callers that omit it keep the original access shape.
     """
-    allowed = authorize({"action": action, "channel": channel,
-                         "sessionId": session_id, "principal": principal})
+    access = {"action": action, "channel": channel,
+              "sessionId": session_id, "principal": principal}
+    if submitter is not None:
+        access["submitter"] = {"namespace": submitter["namespace"],
+                               "id": submitter["id"]}
+    if isinstance(model, str) and model:
+        access["model"] = model
+    allowed = authorize(access)
     if allowed is True:
         return
     if allowed is False:
         raise ServiceError("forbidden")
     raise ServiceError("authorization-unavailable")
-
-
-def end_validator(channel, content):
-    """Bind one channel's final-output check to the input it validates.
-
-    An interactive conversation has no separate final-output contract, so its
-    declared `read_output` is also what checks an `end` candidate, and it
-    receives the admitted content exactly as a plain completion does. Without
-    one, `end` still requires a JSON object — the tool's own check.
-    """
-    check = getattr(channel, "read_output", None)
-    if check is None:
-        return None
-
-    def validate(output):
-        return check(output, clone(content))
-    return validate
 
 
 class Session:
@@ -202,7 +199,13 @@ class Session:
         self.provider = provider
         self.model_entry = model_entry
         self._journal = journal
-        self.skill_snapshot = load_snapshot(journal.path)
+        loaded = load_snapshot(journal.path)
+        self.skill_snapshot = loaded["bodies"]
+        # The frozen catalog beside the snapshot: entries plus the catalog
+        # budget the host declared. Empty entries mean discovery stays off.
+        self.skill_catalog = {"entries": loaded["entries"],
+                              "catalogBudgetTokens":
+                                  loaded["catalogBudgetTokens"]}
         self.protocol = protocol
         self.principal = principal
         self.authorize = authorize
@@ -217,8 +220,6 @@ class Session:
         self.kind = channel.kind
         self.interactive = channel.kind == "interactive"
         self.tools = list(tools)
-        self.end_parameters = system_end.SPEC["parameters"]
-        self._end_check = getattr(channel, "read_output", None)
         self.configurations = dict(configurations)
         self.delegation = delegation
         self.generation = 0
@@ -245,6 +246,7 @@ class Session:
         self._attempt_observations = {}
         self._active_tool_calls = set()
         self._watchers = set()
+        self._manual_driver = None
         if self.interactive:
             self._adopt_conversation()
 
@@ -285,6 +287,7 @@ class Session:
             elif key.startswith("inbox:"):
                 session._inbox[key[len("inbox:"):]] = record
         if session.interactive:
+            interrupt.validate(session)
             for record in session._inputs.values():
                 turn_id = record.get("turnId")
                 if turn_id is None:
@@ -363,6 +366,26 @@ class Session:
                 or record.get("status") not in _CALL_STATUSES
                 or not isinstance(record.get("turnId"), str)):
             raise ServiceError("corrupt-session")
+        # A record older than either field keeps its original meaning. A
+        # present producer link, and a present page-producer locator, must
+        # each be the exact persisted shape.
+        continuation = record.get("continuation")
+        if continuation is not None:
+            model_projection.parse_continuation(continuation)
+        if "producerCallRef" in record:
+            model_projection.parse_producer_call_ref(
+                record.get("producerCallRef"), ref, record.get("name"),
+                record.get("status"))
+        # A record older than directory replacement keeps its original
+        # meaning. A present field must be the exact persisted shape.
+        if "discovery" in record:
+            parse_discovery(record.get("discovery"), record.get("name"),
+                            record.get("status"))
+        # A record older than skill discovery keeps its original meaning. A
+        # present hit list belongs only to a succeeded system search.
+        if "skillHits" in record:
+            parse_skill_hits(record.get("skillHits"), record.get("name"),
+                             record.get("status"))
         self._calls[ref] = record
 
     def _append(self, changes, *, point_kind=None) -> int:
@@ -380,6 +403,17 @@ class Session:
         seq = self._journal.append(batch)
         self._settle_previews(batch)
         self._notify_watchers(seq, batch)
+        return seq
+
+    def _append_manual(self, changes) -> int:
+        """Append one manual-compaction batch without a timeline node.
+
+        Adoption must not move ``branch.head`` or invent a safe point. The
+        batch still publishes, so a watch sees the committed revision.
+        """
+        seq = self._journal.append(changes)
+        self._settle_previews(changes)
+        self._notify_watchers(seq, changes)
         return seq
 
     def _followup_exceeds(self, predecessor, followups, *,
@@ -581,15 +615,16 @@ class Session:
                 raise ServiceError("invalid-workflow-call")
             return binding
         self._check("read")
-        return self._configuration_view()
+        return self._filter_discoverable(self._configuration_view())
 
     def configure(self, values, branch_id=None) -> dict:
         """Replace the sparse explicit layer and return the public view.
 
         The order is fixed: shape (unknown fields, null, duplicate items,
         types, ranges, undeclared selectors, model/output fit), then the
-        `configure` decision, then the branch, then the current permission
-        of each selected model and skill, then a head recheck in the same
+        `configure` decision, then the branch, then the current read of each
+        explicitly listed discoverable id, then the current permission of
+        each selected model and skill, then a head recheck in the same
         synchronous segment as the append. `values` of `{}` clears the
         layer back to the creation snapshot's host defaults. An identical
         layer does not append. The session may be busy: this path does not
@@ -601,16 +636,70 @@ class Session:
             hosts={}, output_caps={})
         self._check("configure")
         captured = self._configuration_branch(branch_id)
+        self._authorize_discoverable_choice(explicit, options)
         self._authorize_explicit(explicit)
         self._recheck_configuration_head(captured)
         if explicit == self._explicit_layer():
-            return self._configuration_view()
+            return self._filter_discoverable(self._configuration_view())
+        # The receipt is filtered by the same reads. An unconfirmable
+        # disclosure fails before the append, so a view that cannot be
+        # returned is not stored.
+        self._filter_discoverable(self._configuration_view())
         changes = [{"id": EXPLICIT_KEY, "value": explicit}]
         if captured is not None:
             changes.append({"id": branch_explicit_id(captured[0]),
                             "value": explicit})
         self._append(changes)
-        return self._configuration_view()
+        return self._filter_discoverable(self._configuration_view())
+
+    def _authorize_discoverable_choice(self, explicit, options) -> None:
+        """Read each explicit discoverable id before saying whether it is
+        selectable.
+
+        A denial and an unknown decision look the same for a hidden id and
+        for an id that was never declared, because membership is reported
+        only after the read is allowed.
+        """
+        listed = explicit.get("discoverableSkills")
+        if listed is None:
+            return
+        for item in listed:
+            decision = source_decision(self, ["skill:" + item])
+            if decision is not True:
+                if decision is False:
+                    raise ServiceError("forbidden", 403)
+                raise ServiceError("authorization-unavailable", 503)
+        allowed = set(options.get("discoverableSkills") or [])
+        if any(item not in allowed for item in listed):
+            raise ServiceError("invalid-configuration")
+
+    def _filter_discoverable(self, view) -> dict:
+        """Drop discoverable ids the caller cannot read. An unknown read
+        returns no partial view."""
+        option_ids = view["options"].get("discoverableSkills")
+        value_ids = view["values"].get("discoverableSkills")
+        if option_ids is None and value_ids is None:
+            return view
+        seen = []
+        for identifier in [*(option_ids or []), *(value_ids or [])]:
+            if identifier not in seen:
+                seen.append(identifier)
+        readable = set()
+        for identifier in seen:
+            decision = source_decision(self, ["skill:" + identifier])
+            if decision is None:
+                raise ServiceError("authorization-unavailable", 503)
+            if decision is True:
+                readable.add(identifier)
+        options = dict(view["options"])
+        values = dict(view["values"])
+        if option_ids is not None:
+            options["discoverableSkills"] = [
+                item for item in option_ids if item in readable]
+        if value_ids is not None:
+            values["discoverableSkills"] = [
+                item for item in value_ids if item in readable]
+        return {**view, "options": options, "values": values}
 
     def _configuration_surface(self) -> tuple:
         """The creation snapshot, or two empty objects when none was stored."""
@@ -635,9 +724,14 @@ class Session:
         view["values"] = project_values(defaults, self._explicit_layer())
         return view
 
-    def _configuration_models(self) -> dict:
-        """Catalog entries keyed by `provider/model` for the bound positions."""
-        models = {}
+    def _bound_routes(self) -> dict:
+        """``provider/model`` to the one ``(provider, entry)`` pair in range.
+
+        The positions are the session provider, each configuration binding
+        and each delegation target. A repeated key keeps the later binding,
+        which is the same collision rule the configuration fit check uses.
+        """
+        routes = {}
 
         def absorb(provider) -> None:
             if not isinstance(provider, dict):
@@ -648,7 +742,7 @@ class Session:
                 return
             for entry in entries:
                 if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-                    models[provider_id + "/" + entry["id"]] = entry
+                    routes[provider_id + "/" + entry["id"]] = (provider, entry)
 
         absorb(self.provider)
         for binding in self.configurations.values():
@@ -658,7 +752,12 @@ class Session:
             for binding in self.delegation.get("targets", {}).values():
                 if isinstance(binding, tuple) and len(binding) >= 3:
                     absorb(binding[2])
-        return models
+        return routes
+
+    def _configuration_models(self) -> dict:
+        """Catalog entries keyed by `provider/model` for the bound positions."""
+        return {key: entry for key, (_provider, entry)
+                in self._bound_routes().items()}
 
     def _configuration_branch(self, branch_id):
         """Require the current branch id when this session has one.
@@ -815,6 +914,10 @@ class Session:
 
     def _settled_view(self, record) -> dict | None:
         """One input's settled result, or None while its work is still open."""
+        if record["status"] == "discarded":
+            return submission_view(record)
+        if record["status"] == "pending":
+            return None
         turn = self._turns.get(record.get("turnId"))
         if turn is not None:
             if turn["status"] == "running":
@@ -844,13 +947,18 @@ class Session:
                 return False
         turn = self._turns.get(record.get("turnId"))
         if turn is not None:
-            return turn["status"] == "running"
+            return turn["status"] == "running" and turn["requestId"] == record["requestId"]
         return not self.interactive and record["status"] == "accepted"
 
-    def _check(self, action) -> None:
-        """Check one action against the host authorization callback."""
+    def _check(self, action, *, submitter=None, model=None) -> None:
+        """Check one action against the host authorization callback.
+
+        ``model`` is the complete catalog key of a model attempt. Session
+        resume, tool dispatch and phase commits omit it.
+        """
         require_authority(self.authorize, action, channel=self.channel.name,
-                          session_id=self.session_id, principal=self.principal)
+                          session_id=self.session_id, principal=self.principal,
+                          submitter=submitter, model=model)
 
     def _check_tool(self, action, tool, *, sources=None) -> None:
         """Check one action that reads a specific tool's committed material.
@@ -900,15 +1008,21 @@ class Session:
                 found.extend(tools)
         return found
 
-    def _end_validate(self, record):
-        """The end-argument check bound to one input's admitted content."""
-        return end_validator(self.channel, record["content"])
-
     @property
     def _input_record(self) -> dict | None:
         """The latest input record; a generation session keeps exactly one."""
         records = list(self._inputs.values())
         return records[-1] if records else None
+
+    def _input_record_of(self, request_id):
+        """One admitted input, from memory or the journal. Missing stays None."""
+        if not isinstance(request_id, str) or not request_id:
+            return None
+        found = self._inputs.get(request_id)
+        if isinstance(found, dict):
+            return found
+        saved = self._journal.records.get("input:" + request_id)
+        return saved if isinstance(saved, dict) else None
 
     def _history_snapshot(self, *, branch_id=None, head=None):
         """The fixed path used by internal conversation and fact readers."""
@@ -924,19 +1038,30 @@ class Session:
         return history.context(self, conversation_key, view=view,
                                through_index=through_index)
 
+    def _frozen_history(self, request):
+        source = request.get("historySource")
+        if not isinstance(source, dict) or source.get("conversationKey") != RECORD_KEY:
+            raise ServiceError("corrupt-session", 503)
+        view = history.snapshot(self, source["branchId"], source["head"], source["untilCommit"])
+        return self._history_context(view=view)
+
     def _history(self) -> list[dict]:
         """The current branch's actual model messages, including adopted summary."""
         return self._history_context().messages
 
     async def submit(self, *, request_id, content, branch_id=None,
-                     mode="followUp") -> Submission:
-        """Admit followUp or steer on current; old ids read the original.
+                     mode="followUp", submitter=None, turn_id=admission._NO_TURN,
+                     **extra_options) -> Submission:
+        """Admit followUp, steer, or an interrupt targeting an exact main turn.
 
         Branch validation and persistence share the synchronous commit segment
-        in `admission.submit`, including queued input registration.
+        in `admission.submit`, including queued input registration. `submitter`
+        is only a host-authenticated native identity for a new interactive
+        followUp; it is not read from request content.
         """
         return admission.submit(self, request_id=request_id, content=content,
-                                branch_id=branch_id, mode=mode)
+                                branch_id=branch_id, mode=mode,
+                                submitter=submitter, turn_id=turn_id, extra_options=extra_options)
 
     async def continue_workflow(self, *, request_id, branch_id) -> Submission:
         """Continue a selected rewind branch from its inherited checkpoint."""
@@ -946,8 +1071,9 @@ class Session:
     def _drive(self, submission, record, *, resume_ref=None) -> None:
         """Start the driving task for one immediately running input.
 
-        `resume_ref` is only the generation resend: the same frozen request,
-        not a new one. Other kinds keep building their next step themselves.
+        Generation recovery supplies the original request reference. Interactive
+        recovery supplies its frozen answer (if any) and whether the previous
+        main step has already claimed external inputs.
         """
         self._active = record["requestId"]
         task = asyncio.create_task(
@@ -966,7 +1092,11 @@ class Session:
         """
         try:
             if self.interactive:
-                await run_turn(self, submission, record)
+                if resume_ref is None:
+                    await run_turn(self, submission, record)
+                else:
+                    frozen, claimed = resume_ref
+                    await run_turn(self, submission, record, resume=frozen, claimed=claimed)
             elif self.kind == "workflow":
                 await run_workflow(self, submission, record)
             elif self.kind == "loop":
@@ -1120,6 +1250,9 @@ class Session:
         identity = (reference, number)
         if identity not in self._attempt_observations:
             observed = AttemptObservation()
+            if self.interactive:
+                observed.drain_timeout = lambda: stop_wait(
+                    self._effective_record(self._inputs[request_id]))
             # 唤醒属于同一观察所有者的本地事件,不是第二条总线;句柄不回调用户。
             observed.bind_preview(reference, number,
                                   lambda: watch.notify_preview(self, reference,
@@ -1187,6 +1320,9 @@ class Session:
         self._seal_attempt(reference, adopted)
         return batch
 
+    def _settle_invalidated(self, reference, number):
+        return interrupt.settle(self, reference, number)
+
     def _record_attempt(self, request_id, reference, attempt) -> bool:
         """Persist one attempt record unless its input already settled.
 
@@ -1202,9 +1338,12 @@ class Session:
         current = self._attempt_record(reference, attempt["number"])
         if current is not None and current.get("status") != "pending":
             return False
+        if f"interrupt:{reference}:{attempt['number']}" in self._journal.records:
+            return False
         terminal = attempt["status"] != "pending"
-        if terminal:
+        if terminal and "_observed" not in attempt:
             attempt = self._freeze_attempt(reference, attempt)
+        attempt.pop("_observed", None)
         if attempt["status"] == "succeeded":
             self._commit_response(request_id, reference, attempt)
             return True
@@ -1223,6 +1362,8 @@ class Session:
         """
         stop = self._stop
         if stop is None or record["status"] == "cancelled":
+            return None
+        if stop.get("operationId") is not None:
             return None
         target = stop.get("requestId")
         if target is not None and target != record["requestId"]:
@@ -1243,6 +1384,8 @@ class Session:
         stop = self._stop
         if stop is None or turn["status"] not in ("running", "blocked"):
             return None
+        if stop.get("operationId") is not None:
+            return None
         target = stop.get("requestId")
         if target is not None and target != turn["requestId"]:
             return None
@@ -1261,6 +1404,8 @@ class Session:
             if request is None:
                 raise snapshot.corrupt()
             owner = snapshot.owner(requests, request)
+            if "submissionId" not in owner:
+                continue
             if request_id is not None and owner["submissionId"] != request_id:
                 continue
             for attempt in attempts:
@@ -1287,6 +1432,10 @@ class Session:
                    for key, reference, attempt in pending
                    if (self._attempt_record(reference, attempt["number"]) or {})
                    .get("status") == "pending"]
+        for _, reference, attempt in pending:
+            if f"interrupt:{reference}:{attempt['number']}" in self._journal.records:
+                attempt["status"] = "cancelled"
+                attempt.pop("error", None)
         changes = [{"id": key, "value": self._freeze_attempt(reference, attempt)}
                    for key, reference, attempt in pending]
         if changes:
@@ -1421,13 +1570,21 @@ class Session:
         carries the submission, so `close` cancels it and `wait` resolves on
         that terminal or the blocked checkpoint.
         """
+        # An open manual compaction is resumed before ordinary settlement.
+        # Stop and an expired deadline are settled by that same driver; a
+        # drifted binding refuses before it reads a credential.
+        from . import manual
+        if manual.open_manual(self) is not None:
+            return manual.recover(self)
         # Settlement first (priority 1-3 closures): pure fact disposal under
         # every decision (design-f12 D3 + B3+③) — no promotion, no driving,
         # no wait revival; the gates below rule only the resume.
         interrupted_summary = self._interrupted_summary()
-        if interrupted_summary is not None:
-            # This input's own position is the interrupted summary, not a lost
-            # answer: settlement belongs to that resume, which runs below.
+        interrupted_recall = (None if interrupted_summary is not None
+                              else self._interrupted_recall())
+        if interrupted_summary is not None or interrupted_recall is not None:
+            # This input's own position is the interrupted summary or recall,
+            # not a lost answer: settlement belongs to that resume.
             resume = None
         else:
             resume = self._settle_recovering()
@@ -1437,14 +1594,18 @@ class Session:
         # already reached deadline close them before either gate; a live
         # block is not result-unknown and is not rewritten here.
         self._settle_blocked()
-        # The implementation gate rules before the execute gate: work recorded
-        # under the original binding never resumes under a different one —
-        # rebind, not recover, is what accepts a changed deployment.
-        if self._implementation_drifted():
+        # Check the channel and unfinished request bindings before granting
+        # execution or starting any driver that could resolve credentials.
+        if (self._implementation_drifted()
+                or self._recovery_model_binding_drifted(
+                    interrupted_summary, interrupted_recall)):
             raise ServiceError("implementation-incompatible", 409)
         self._check("execute")
         if interrupted_summary is not None:
             self._resume_summary(interrupted_summary)
+            return True
+        if interrupted_recall is not None:
+            self._resume_recall(interrupted_recall)
             return True
         resumed = resume() if resume is not None else False
         if self._resume_blocked():
@@ -1453,6 +1614,118 @@ class Session:
             return interactive.resume_queue(self)
         return resumed
 
+    def _recovery_model_binding_drifted(self, interrupted_summary,
+                                        interrupted_recall=None) -> bool:
+        """Compare known bindings only for frozen requests recovery may send."""
+        from ..core.model.route import FINGERPRINT_FIELD, bound_pair, route_persisted
+        from ..definitions.provider import model_binding_hash
+
+        for request, original_provider in self._recovery_model_requests(
+                interrupted_summary, interrupted_recall):
+            model = request.get("model")
+            if FINGERPRINT_FIELD in request:
+                pair = bound_pair(self, model)
+                if pair is None or request[FINGERPRINT_FIELD] != model_binding_hash(
+                    model, *pair,
+                ):
+                    return True
+            elif original_provider is not None and isinstance(model, str):
+                provider_id, separator, model_id = model.partition("/")
+                if not (provider_id and separator and model_id and request.get("wireModel")):
+                    continue
+                try:
+                    route_persisted(self, request, original_provider)
+                except ServiceError as error:
+                    if error.code != "implementation-incompatible":
+                        raise
+                    return True
+        return False
+
+    def _recovery_model_requests(self, interrupted_summary,
+                                 interrupted_recall=None):
+        """Select the frozen sends reached by the explicit recovery paths."""
+        if interrupted_recall is not None:
+            _submission, _record, positions = interrupted_recall
+            for position in positions:
+                # Row 4 reparses a saved attempt and does not send.
+                if position["stage"] != "frozen":
+                    continue
+                carrier = compaction._conversation_carrier(
+                    self, position["answer"])
+                yield position["request"], getattr(carrier, "provider",
+                                                    self.provider)
+            return
+        if interrupted_summary is not None:
+            from ..core.execution import round as model_round
+
+            _, record = interrupted_summary
+            for request in compaction.summary_requests_to_retry(self, record):
+                yield request, None
+            for position in compaction.continuations(self, record):
+                ref = position["replacement"]
+                carrier = compaction._conversation_carrier(
+                    self, position["sourceRequest"],
+                )
+                if model_round._result_committed(carrier, ref):
+                    continue
+                attempt = model_round._latest_attempt(self, ref)
+                if (attempt is not None and attempt["status"] == "failed"
+                        and (attempt.get("error") or {}).get("code") != "stop-unknown"):
+                    continue
+                if model_round._saved_answer(self, ref) is None:
+                    yield position["replacementRequest"], None
+            return
+
+        if self.kind not in ("generation", "interactive"):
+            return
+        if self.interactive and self._recovering is not None:
+            _, original = self._recovering
+            if interrupt.last_input(self, original["turnId"]) is not None:
+                answer = interrupt.latest_answer(self, original["turnId"])
+                if answer is not None:
+                    yield answer[1], self.provider
+        for request_id, record in self._inputs.items():
+            submission = self._submissions.get(request_id)
+            if submission is None or not self._is_blocked_checkpoint(record):
+                continue
+            task = submission._task
+            if task is not None and not task.done():
+                continue
+            if self.kind == "generation":
+                ref = frozen_answer_ref(self, request_id)
+                if ref is not None:
+                    yield self._journal.records["request:" + ref], self.provider
+            else:
+                request = self._blocked_main_answer(record)
+                if request is not None:
+                    yield request, self.provider
+
+    def _blocked_main_answer(self, record) -> dict | None:
+        """Find the parked main answer that will be prepared again on resume."""
+        if interrupt.last_input(self, record["turnId"]) is not None:
+            latest = interrupt.latest_answer(self, record["turnId"])
+            if latest is not None:
+                return latest[1]
+        records = self._journal.records
+        for ref, request in reversed(snapshot.requests(records).items()):
+            owner = request.get("owner") or {}
+            if (request.get("purpose") != "answer"
+                    or owner.get("submissionId") != record["requestId"]
+                    or owner.get("turnId") != record["turnId"]
+                    or owner.get("conversationKey") != RECORD_KEY):
+                continue
+            attempts = snapshot.attempts(records).get(ref)
+            if not attempts:
+                return request
+            last = attempts[-1]
+            if (last["status"] == "failed"
+                    and (last.get("error") or {}).get("code") == "authorization-unavailable"):
+                return request
+            # Earlier answers are history. An interrupted ordinary child is
+            # handled by the child recovery path, outside this selection.
+            return None
+        return None
+
     def _settle_recovering(self):
         """Settle the input awaiting recovery and return its gated resume."""
         if self.kind == "loop":
@@ -1460,6 +1733,73 @@ class Session:
         if self.kind == "workflow":
             return workflow.settle(self)
         return self._settle_interrupted()
+
+    def _interrupted_recall(self):
+        """Row 2 or row 4 recall synthesis this recover may finish once."""
+        from .recall_resume import interrupted_recall
+
+        return interrupted_recall(self)
+
+    def _resume_recall(self, pending) -> None:
+        """Finish one interrupted recall, then continue its conversation."""
+        submission, _record, _positions = pending
+        self._recovering = None
+        submission._reopen()
+        task = asyncio.create_task(self._recover_recall(pending))
+        submission._attach(task)
+        task.add_done_callback(
+            lambda done: self._resume_finished(
+                (submission, pending[1]), done))
+        task.add_done_callback(consume_task)
+
+    async def _recover_recall(self, pending) -> None:
+        """Pair the saved recall once, then drive the owning conversation."""
+        from .recall_resume import (continue_after_recall,
+                                    resume_interrupted_recall)
+
+        submission, record, positions = pending
+        try:
+            current = self._inputs.get(record["requestId"], record)
+            if self._is_blocked_checkpoint(current):
+                current = self._reopen_recovery(submission, current)
+                record = current
+            outcome = await resume_interrupted_recall(self, record, positions)
+        except asyncio.CancelledError:
+            if not self._input_settled(record["requestId"]):
+                self._recovering = (submission, record)
+            raise
+        except BaseException as error:
+            self._recovery_settled((submission, record), error)
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
+            return
+        if outcome == "stopped":
+            return
+        if outcome == "blocked":
+            self._recovery_settled((submission, record),
+                                   ServiceError("authorization-unavailable"))
+            return
+        current = self._inputs.get(record["requestId"], record)
+        try:
+            await continue_after_recall(self, submission, current, positions)
+        except asyncio.CancelledError:
+            if not self._input_settled(record["requestId"]):
+                self._recovering = (submission, current)
+            raise
+        except BaseException as error:
+            self._recovery_settled((submission, current), error)
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
+            return
+        current = self._inputs.get(record["requestId"], current)
+        if self._is_blocked_checkpoint(current):
+            self._recovering = (submission, current)
+            return
+        if self._input_settled(record["requestId"]):
+            if self.interactive:
+                interactive.pump(self)
+            return
+        self._recovery_resume((submission, current))
 
     def _interrupted_summary(self):
         """The awaiting input whose crash left a compaction position open.
@@ -1716,6 +2056,15 @@ class Session:
         submission, record = self._recovering
         # 期限判定先于复活资格(B3):已到期的挂起等待不再是可复活位置,
         # 与其他中断一样按 deadline 终态收尾,等待随 turn 既有中断语义闭合。
+        if self.interactive:
+            record = self._effective_record(record)
+            correction = interrupt.last_input(self, record["turnId"])
+            if correction is not None:
+                if (not expired(record.get("deadlineAt"))
+                        and self._stopped_turn(self._turns[record["turnId"]]) is None):
+                    return lambda: interrupt.resume_position(self, submission, record, correction)
+                old = correction["interrupt"]
+                interrupt.settle(self, old["requestRef"], old["attempt"])
         if not expired(record.get("deadlineAt")) and self._resumable(record):
 
             def resume():
@@ -1764,7 +2113,10 @@ class Session:
         turn = self._turns.get(record["turnId"])
         if turn is None or turn["status"] != "running":
             return False
-        return delegation_state.suspended_wait(self, self, record["turnId"]) is not None
+        if delegation_state.suspended_wait(self, self, record["turnId"]) is not None:
+            return True
+        from ..core.conversation.delegation import message
+        return message.resumable_handoff(self, self, record["turnId"])
 
     def _is_blocked_checkpoint(self, record) -> bool:
         """Whether this input is a blocked checkpoint, not a finished result."""
@@ -1775,7 +2127,8 @@ class Session:
                 return False
         if self.interactive:
             turn = self._turns.get(record.get("turnId"))
-            return turn is not None and turn.get("status") == "blocked"
+            return (turn is not None and turn.get("status") == "blocked"
+                    and turn.get("requestId") == record["requestId"])
         return record.get("status") == "blocked"
 
     def _settle_blocked(self) -> None:
@@ -1878,9 +2231,24 @@ class Session:
                     continue
             self._authorize_blocked_sources(record)
             if self.interactive:
+                turn = self._turns[record["turnId"]]
+                correction = interrupt.last_input(self, turn["turnId"])
+                frozen = None
+                if turn.get("resumeAfterInterrupt") and correction is not None:
+                    latest = interrupt.latest_answer(self, turn["turnId"])
+                    if latest and latest[0] != correction["interrupt"]["requestRef"]:
+                        attempts = snapshot.attempts(self._journal.records).get(latest[0], ())
+                        if attempts and attempts[-1]["status"] == "pending":
+                            self._fail_input(submission, record, "result-unknown", interrupted=True)
+                            resumed = True
+                            continue
+                        frozen = latest
                 interactive.reopen_turn(self, record)
                 submission._reopen()
-                self._drive(submission, self._inputs[record["requestId"]])
+                if frozen is None:
+                    self._drive(submission, self._inputs[record["requestId"]])
+                else:
+                    self._drive(submission, record, resume_ref=(frozen, True))
             else:
                 opened = self._reopen_input(submission, record)
                 self._drive(submission, opened, resume_ref=resume_ref)
@@ -2027,6 +2395,12 @@ class Session:
             self._closing = True
             watch.close(self)
             self._drop_previews()
+            driver = self._manual_driver
+            if driver is not None:
+                from . import manual
+                operation = manual.get_manual(self, driver.request_id) or {}
+                driver._cancel()
+                await driver._join(stop_wait(operation))
             loop_session.cancel_timer(self)
             delegation_child.cancel_tasks(self)
             for submission in self._submissions.values():
@@ -2108,6 +2482,17 @@ class Session:
         kind before anything is read (design-f9 §六).
         """
         return branches.safe_points(self, branch=branch, cursor=cursor, limit=limit)
+
+    async def compact(self, request) -> dict:
+        """Admit one idle manual compaction, or replay its receipt.
+
+        The synchronous admission segment checks authority, head and open
+        work again after every host callback, then appends without moving
+        the branch head. A new pending operation is driven to its terminal
+        before this call returns.
+        """
+        from . import manual
+        return await manual.compact(self, request)
 
     def rewind(self, *, operation_id, point_id, expected_head) -> dict:
         """Fork a new branch at one safe point and select it, in one commit.

@@ -6,8 +6,10 @@
 
 use serde_json::{Value, json};
 
-use super::super::state::{PRESERVE, SessionState, change, input_id, settled_as, turn_id};
-use crate::core::conversation::{closed_turn, message_change, new_turn};
+use super::super::state::{
+    PRESERVE, SessionState, change, input_id, settled_as, settled_as_at, turn_id,
+};
+use crate::core::conversation::{closed_turn_at, message_change, new_turn};
 use crate::core::surface::submission_view;
 use crate::definitions::Channel;
 use crate::errors::{Error, Result};
@@ -183,6 +185,29 @@ pub(crate) fn stage_message(
 /// 输入加 `pending`——同一批才接纳为排队、投影里还没有的那些记录。`keep` 点名
 /// 本批不得丢弃的 id(一个批次里同一个变更 id 只能出现一次),所以 `keep` 是
 /// "这次不得丢弃谁"的唯一契约,而不是依赖迭代来源里恰好没有它。
+/// 原轮在认领前终结时,同批把绑定该 turn 的未认领 pending 打断输入置为 discarded,保留原 turnId。
+pub(crate) fn stage_pending_discard(
+    state: &SessionState,
+    changes: &mut Vec<Value>,
+    turn: &str,
+    code: &str,
+    at: &str,
+) -> Vec<Discarded> {
+    let mut staged = Vec::new();
+    for request_id in &state.order {
+        let Some(record) = state.input(request_id) else {
+            continue;
+        };
+        if record["status"] != "pending" || record["turnId"].as_str() != Some(turn) {
+            continue;
+        }
+        let discarded = settled_as_at(record, "discarded", Some(code), at);
+        changes.push(change(input_id(request_id), discarded.clone()));
+        staged.push((request_id.clone(), discarded));
+    }
+    staged
+}
+
 pub(crate) fn stage_discards(
     state: &SessionState,
     changes: &mut Vec<Value>,
@@ -259,14 +284,19 @@ pub(crate) fn stage_cancel(
     else {
         return Err(Error::new("nothing-to-cancel", 409));
     };
-    let stopped = closed_turn(current, "cancelled", None, None);
+    let stopped = closed_turn_at(current, "cancelled", None, None, &stopped_at);
     changes.push(change(turn_id(turn), stopped.clone()));
-    // 保留时跳过整个丢弃级联;丢弃时 `keep` 仍是"同一批已单独写入的输入不与
-    // 本批重复"的排除位,与保留无关。
-    let staged = match queue {
-        QueueChoice::Preserve => Vec::new(),
-        QueueChoice::Discard => stage_discards(state, &mut changes, "cancelled", keep, pending),
-    };
+    // 未认领 pending 打断输入不属于 queued,在 preserve 下也同批丢弃且不晋升。
+    let mut staged = stage_pending_discard(state, &mut changes, turn, "cancelled", &stopped_at);
+    if queue == QueueChoice::Discard {
+        staged.extend(stage_discards(
+            state,
+            &mut changes,
+            "cancelled",
+            keep,
+            pending,
+        ));
+    }
     let mut closure_messages = Vec::new();
     crate::core::tool::stage_open_closures(
         state,

@@ -37,7 +37,7 @@ function event() {
     usage: { input: 7, output: 2 }, finalFields: ['input', 'output'], responseRef: 'provider-forgery' } satisfies ModelEvent & { responseRef: string };
 }
 function frozen(): FrozenAnswer {
-  const request = buildRequest({ model: 'prov/text', sampling: {} }, model, [{ role: 'user', content: 'hello' }], {
+  const request = buildRequest({ model: 'prov/text', sampling: {} }, { provider, entry: model }, [{ role: 'user', content: 'hello' }], {
     origin: 'investigation', purpose: 'answer', owner: { submissionId: 'r1' },
   });
   return { requestRef: request.ref, record: request.record };
@@ -195,7 +195,7 @@ test('actual compaction returns a final FrozenAnswer whose replacement reference
     { index: 2, role: 'assistant', content: 'a'.repeat(12000), createdAt, requestId: 'r1', turnId: 'previous' },
     { index: 3, role: 'user', content: 'u'.repeat(6000), createdAt, requestId: 'r1', turnId: 'current' },
   ];
-  const previous = buildRequest({ model: 'prov/text', sampling: {} }, model, [{ role: 'user', content: 'q1' }], {
+  const previous = buildRequest({ model: 'prov/text', sampling: {} }, { provider, entry: model }, [{ role: 'user', content: 'q1' }], {
     origin: 'interactive-turn', purpose: 'answer', owner: { submissionId: 'r1', conversationKey: 'conversation', turnId: 'previous' },
   });
   session.appendBusiness([
@@ -206,7 +206,7 @@ test('actual compaction returns a final FrozenAnswer whose replacement reference
   assert.equal(session.recordAttempt(previous.ref, succeededAttempt({ text: original[2].content, stop: 'stop' })), true);
   session.appendBusiness([{ id: 'message:2', value: original[2] }, { id: 'message:3', value: original[3] }]);
   const history = session.workflow!.readContext('conversation');
-  const source = buildRequest({ model: 'prov/text', sampling: {} }, model, buildInteractiveMessages(history.messages), {
+  const source = buildRequest({ model: 'prov/text', sampling: {} }, { provider, entry: model }, buildInteractiveMessages(history.messages), {
     origin: 'interactive-turn', purpose: 'answer', owner: { submissionId: 'r1', conversationKey: 'conversation', turnId: 'current' },
   });
   source.record.historySource = structuredClone(history.historySource);

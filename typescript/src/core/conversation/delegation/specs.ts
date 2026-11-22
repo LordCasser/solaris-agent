@@ -61,7 +61,7 @@ const MESSAGE: ToolDefinition = {
   description: 'ask makes one independent, tool-free inquiry against the target closed context; send durably supplies information for the target next safe model boundary. Neither grants permissions.',
   parameters: {
     type: 'object',
-    properties: { mode: { type: 'string', enum: ['ask', 'send'] }, conversationId: { type: 'string' }, content: { type: 'string' } },
+    properties: { mode: { type: 'string', enum: ['ask', 'send'] }, conversationId: { type: 'string' }, content: { type: 'string' }, artifactRef: { type: 'string', description: 'Optional in send mode only. One reachable p1. continuation to hand off.' } },
     required: ['mode', 'conversationId', 'content'],
   },
   system: 'conversation',
@@ -101,7 +101,17 @@ export function prepareArguments(spec: ToolDefinition, rawArguments: string): Re
   for (const key of Object.keys(value as Record<string, unknown>)) {
     if (!(key in properties)) throw argumentFailure(jsonPointer('$', key), 'schema');
   }
-  return value as Record<string, unknown>;
+  const args = value as Record<string, unknown>;
+  if (spec === MESSAGE) {
+    if (typeof args.content !== 'string' || args.content.length < 1 || args.content.length > 16384) throw argumentFailure('$/content', 'schema');
+    if ('artifactRef' in args && (args.mode !== 'send' || typeof args.artifactRef !== 'string' || !/^p1\.[0-9a-f]{64}$/.test(args.artifactRef))) {
+      throw argumentFailure('$/artifactRef', 'schema');
+    }
+    // A referenced prepared send can be verified from its inbox without reading its argument file.
+    if (args.mode === 'send') return { mode: 'send', conversationId: args.conversationId, content: args.content,
+      ...(args.artifactRef === undefined ? {} : { artifactRef: args.artifactRef }) };
+  }
+  return args;
 }
 
 /** The first argument constraint, without the submitted value. */

@@ -324,6 +324,7 @@ fn configurations() -> Vec<WorkflowConfiguration> {
 /// 一个 loop channel:间隔一小时,`initial` 把正文包成状态。
 fn loop_channel(advance: Advance, initial: Option<Initial>, timeout_ms: Option<u64>) -> Channel {
     define_loop_channel(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -1467,6 +1468,7 @@ async fn loop_channel_declaration_validation() {
                    configurations: Vec<WorkflowConfiguration>,
                    timeout_ms: Option<u64>| {
         define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -1563,6 +1565,7 @@ async fn loop_channel_declaration_validation() {
     // loop 与 workflow 共用同一套命名配置声明。
     assert!(
         define_workflow_channel(WorkflowChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -1727,6 +1730,7 @@ async fn until(check: impl Fn() -> bool) {
 /// 一个声明了委派能力的 loop channel:`probe` 配置跑轮调查,`scout` 是 child 目标。
 fn loop_round_channel(delegation: Option<Delegation>, advance: Advance) -> Channel {
     define_loop_channel(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,

@@ -132,6 +132,7 @@ test('every admitted base URL composes to the request URL without throwing', () 
   ];
   for (const baseUrl of admitted) {
     const provider = validateProvider(declaration(baseUrl)) as Provider;
+    assert.ok(provider.baseUrl);
     const declared = new URL(provider.baseUrl);
     let requestUrl: URL;
     try {
@@ -234,4 +235,106 @@ test('a valid provider still assembles and completes a generation input', async 
   const submission = await session.submit('r1', 'hello');
   assert.deepEqual(await submission.wait(), { status: 'completed', output: 'answer' });
   assert.equal(protocol.calls, 1);
+});
+
+const GATEWAY_URL = 'https://gateway.example.test/deployments/text%2Fpreview';
+
+function assembleProvider(dataDir: string, provider: Provider, resolveCredential: () => string) {
+  return createAgentServer({
+    dataDir,
+    channels: [defineGenerationChannel({ name: 'gen', version: '1', model: 'prov/text', instructions: 'Answer briefly.' })],
+    providers: [provider],
+    authorize: () => true,
+    resolveCredential,
+  });
+}
+
+test('assembly accepts a precise gateway URL and preserves the validated declaration', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-gateway-ok-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const query = { 'api-version': 'v1&preview=1', '地区': '北方😃', empty: '', ['__proto__']: 'literal' };
+  const headers = { 'X-Tenant': 'Tenant 01' };
+  const auth = { scheme: 'x-api-key', credentialRef: 'key', header: 'Api-Key' } as const;
+  const models = [{ id: 'text', contextTokens: 8192, maxOutputTokens: 512 }];
+  const candidate = { id: 'prov', endpoint: { url: GATEWAY_URL, query, headers }, auth, models } satisfies Provider;
+  const server = assembleProvider(dataDir, candidate, () => assert.fail('assembly must not resolve a credential'));
+  await server.close();
+
+  const checked = validateProvider(candidate);
+  assert.deepEqual(checked, candidate);
+  query.empty = 'changed';
+  headers['X-Tenant'] = 'changed';
+  assert.equal(checked.endpoint?.query?.empty, '');
+  assert.equal(checked.endpoint?.headers?.['X-Tenant'], 'Tenant 01');
+});
+
+test('base URL declarations accept optional gateway maps and retain authentication defaults', () => {
+  const legacy = declaration(VALID_BASE_URLS[0]);
+  assert.deepEqual(validateProvider(legacy), legacy);
+  const xApiKey = { scheme: 'x-api-key', credentialRef: 'key' };
+  assert.deepEqual(validateProvider({ ...legacy, auth: xApiKey }).auth, xApiKey);
+  const explicit = {
+    ...legacy,
+    auth: { ...xApiKey, header: 'X-API-Key' },
+    endpoint: { query: Object.assign(Object.create(null), { empty: '' }), headers: {} },
+  };
+  const checked = validateProvider(explicit);
+  assert.equal(checked.baseUrl, legacy.baseUrl);
+  assert.deepEqual(checked.endpoint, { query: { empty: '' }, headers: {} });
+  assert.equal(checked.auth.header, 'X-API-Key');
+});
+
+test('assembly rejects invalid gateway declarations before I/O', t => {
+  const dataDir = join(mkdtempSync(join(tmpdir(), 'solaris-gateway-invalid-')), 'data');
+  t.after(() => rmSync(join(dataDir, '..'), { recursive: true, force: true }));
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('assembly must not send a request'));
+  const base = declaration(VALID_BASE_URLS[0]);
+  const xApiKey = { scheme: 'x-api-key', credentialRef: 'key' };
+  function reject(fields: Record<string, unknown>, code: string): void {
+    assert.throws(
+      () => assembleProvider(dataDir, { ...base, ...fields } as unknown as Provider, () => assert.fail('assembly must not resolve a credential')),
+      { name: 'ServiceError', code, status: 400 },
+    );
+  }
+
+  reject({ endpoint: { url: GATEWAY_URL } }, 'invalid-provider-url');
+  reject({ baseUrl: undefined, endpoint: { query: {} } }, 'invalid-provider-url');
+  for (const url of [null, 5, '', 'ftp://gateway.test/path', 'http:/gateway.test/path', 'https://@gateway.test/', `${GATEWAY_URL}?`, `${GATEWAY_URL}#`, `${GATEWAY_URL}%`]) {
+    reject({ baseUrl: undefined, endpoint: { url } }, 'invalid-provider-url');
+  }
+
+  for (const endpoint of [null, [], new Map(), { path: '/chat' }, { [Symbol('extra')]: 1 }]) {
+    reject({ endpoint }, 'invalid-endpoint');
+  }
+  for (const query of [null, ['value'], new Map(), { '': 'value' }, { key: undefined }, { key: 1 }, { '\uD800': 'key' }, { key: '\uDC00' }]) {
+    reject({ endpoint: { query } }, 'invalid-endpoint');
+  }
+  const accessor = { get key() { return 'value'; } };
+  reject({ endpoint: { query: accessor } }, 'invalid-endpoint');
+  for (const headers of [null, [], new Date(), { 'X-Tenant': 'a', 'x-tenant': 'b' }, { 'Bad Name': 'value' }, { 'Bad\n': 'value' }]) {
+    reject({ endpoint: { headers } }, 'invalid-endpoint');
+  }
+  for (const value of [false, '', ' a', 'a ', 'a\r\nb', 'a\tb', 'é', '\u007f']) {
+    reject({ endpoint: { headers: { 'X-Tenant': value } } }, 'invalid-endpoint');
+  }
+  const reserved = [
+    'authorization', 'x-api-key', 'content-type', 'accept', 'host', 'content-length', 'transfer-encoding',
+    'connection', 'proxy-connection', 'proxy-authorization', 'keep-alive', 'te', 'trailer', 'upgrade', 'expect',
+  ];
+  for (const name of reserved) {
+    reject({ endpoint: { headers: { [name.toUpperCase()]: 'value' } } }, 'invalid-endpoint');
+    if (name !== 'x-api-key') reject({ auth: { ...xApiKey, header: name.toUpperCase() } }, 'invalid-auth');
+  }
+  reject({ auth: { ...xApiKey, header: 'Api-Key' }, endpoint: { headers: { 'API-KEY': 'value' } } }, 'invalid-endpoint');
+
+  for (const header of [null, 1, '', 'api key', 'api:key', 'api-key\n', 'café', 'Cookie', 'set-cookie']) {
+    reject({ auth: { ...xApiKey, header } }, 'invalid-auth');
+  }
+  reject({ auth: { scheme: 'bearer', credentialRef: 'key', header: 'Api-Key' } }, 'invalid-auth');
+  for (const auth of [null, { ...xApiKey, scheme: 'unknown' }, { ...xApiKey, credentialRef: '' }, { ...xApiKey, extra: true }]) {
+    reject({ auth }, 'invalid-auth');
+  }
+
+  assert.equal(existsSync(dataDir), false);
+  assert.equal(fetch.mock.callCount(), 0);
 });

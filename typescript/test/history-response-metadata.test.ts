@@ -34,7 +34,7 @@ function assistant() {
 }
 const model = { id: 'text', contextTokens: 10000, maxOutputTokens: 200 };
 function freeze(messages: ModelPayload['messages']) {
-  return buildRequest({ model: 'prov/text', sampling: {} }, model, messages,
+  return buildRequest({ model: 'prov/text', sampling: {} }, { provider: PROVIDER, entry: model }, messages,
     { origin: 'interactive-turn', purpose: 'answer', owner: { submissionId: 'new-input', turnId: 'new-turn', conversationKey: 'conversation' } }).record;
 }
 function sse(text = 'next answer'): Response {

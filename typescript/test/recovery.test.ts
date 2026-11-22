@@ -7,8 +7,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 
-import { ServiceError } from '../src/index.js';
-import { FakeProtocol, makeServer, PRINCIPAL } from './fakes.js';
+import { ServiceError, defineTool } from '../src/index.js';
+import type { ModelRequest, ProviderProtocol } from '../src/llm/types.js';
+import { FakeProtocol, makeServer, makeToolsServer, PRINCIPAL } from './fakes.js';
 
 type JournalLine = { version: number; seq: number; changes: { id: string; value: Record<string, unknown> }[] };
 
@@ -134,6 +135,68 @@ test('mid-file corruption is rejected without repair', async t => {
   });
   assert.equal(readFileSync(journalPath(dataDir, sessionId), 'utf8'), complete);
   await server.close();
+});
+
+test('cold reopen reauthorizes a committed p1 page without rerunning its producer', async t => {
+  const dataDir = tempDir(t);
+  const sessionId = randomUUID();
+  const text = 'R'.repeat(20_000);
+  let executions = 0;
+  let formats = 0;
+  let allow = true;
+  const work = defineTool({
+    name: 'work', description: 'Work.', parameters: { type: 'object' }, sources: ['vault'],
+    execute: () => { executions += 1; return text; },
+    toModel: () => { formats += 1; return text; },
+  });
+  let stage = 0;
+  const protocol: ProviderProtocol = { async *stream(request: ModelRequest) {
+    const receipt = [...request.payload.messages].reverse().find(message => message.role === 'tool' && message.content.includes('[truncated model text'));
+    if (stage === 0) {
+      stage = 1;
+      yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'w', name: 'work', arguments: '{}' }] };
+      return;
+    }
+    if (stage === 1) {
+      const marker = /read_artifact\((\{.*\})\)$/.exec(receipt?.content ?? '');
+      assert.ok(marker);
+      stage = 2;
+      const args = JSON.parse(marker[1]) as { artifactRef: string };
+      yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'p', name: 'read_artifact', arguments: JSON.stringify({ artifactRef: args.artifactRef, offset: 0, limit: 64 }) }] };
+      return;
+    }
+    yield { type: 'result', text: 'done', stop: 'stop' };
+  } };
+  const authorize = (access: { action: string; sources?: readonly string[] }): boolean => {
+    if (!allow && access.action === 'read' && access.sources?.includes('vault')) return false;
+    return true;
+  };
+  const first = makeToolsServer(dataDir, protocol, { tools: [work], channelTools: ['work'], authorize });
+  const session = first.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+  assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'completed', output: 'done' });
+  assert.equal(executions, 1);
+  assert.equal(formats, 1);
+  await first.close();
+  let coldCalls = 0;
+  const coldProtocol: ProviderProtocol = { async *stream() { coldCalls += 1; yield { type: 'result', text: 'nope', stop: 'stop' }; } };
+  const second = makeToolsServer(dataDir, coldProtocol, { tools: [work], channelTools: ['work'], authorize });
+  const restored = second.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+  const page = restored.messages().messages.find(message => message.name === 'read_artifact' && message.isError !== true);
+  assert.ok(page);
+  const body = JSON.parse(page.content) as { artifactRef: string; text: string };
+  assert.equal(body.artifactRef.startsWith('p1.'), true);
+  assert.ok(body.text.includes('R'));
+  assert.equal(executions, 1);
+  assert.equal(formats, 1);
+  assert.equal(coldCalls, 0);
+  allow = false;
+  assert.throws(() => restored.messages(), (error: unknown) => error instanceof ServiceError && error.code === 'forbidden');
+  assert.throws(() => restored.toolFacts({ requestId: 'r1', conversationId: 'main' }), (error: unknown) => error instanceof ServiceError && error.code === 'forbidden');
+  assert.deepEqual(await (await restored.submit('r2', 'again')).wait(), { status: 'failed', code: 'forbidden' });
+  assert.equal(coldCalls, 0);
+  assert.equal(executions, 1);
+  assert.equal(formats, 1);
+  await second.close();
 });
 
 test('second server on same volume is rejected', async t => {

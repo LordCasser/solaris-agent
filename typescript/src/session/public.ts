@@ -15,6 +15,7 @@ import type { ResponseView } from '../core/surface/response.js';
 import type { UsageQuery, UsageView } from '../core/surface/usage.js';
 import type { SessionView, SubmissionResult } from '../core/surface/views.js';
 import type { ConfigurationView } from '../definitions/configuration.js';
+import type { CompactRequest, CompactReceipt } from './summaryResume.js';
 import type { ActivityQuery } from './activity.js';
 import type { ToolFactPage, ToolFactsQuery } from './facts.js';
 import type { MessagePage, MessageQuery } from './history.js';
@@ -88,6 +89,8 @@ export interface SessionHandle {
   safePoints(options?: SafePointQuery): SafePointPage;
   /** Fork a new branch at one safe point and select it, in one commit. */
   rewind(request: RewindRequest): RewindReceipt;
+  /** Summarize a closed prefix of the current idle interactive branch. */
+  compact(request: CompactRequest): Promise<CompactReceipt>;
   /** Project the saved configuration surface over the current explicit layer. */
   configuration(): ConfigurationView;
   /** Replace the sparse explicit configuration layer. */

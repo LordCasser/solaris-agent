@@ -16,20 +16,24 @@ pub(crate) mod provider;
 mod tool;
 mod workflow_channel;
 
-pub use channel::Channel;
 pub(crate) use channel::define_channel;
-pub use configuration::{ConfigurationDeclaration, InstructionPresets};
+pub use channel::{Channel, RecallDeclaration};
+pub use configuration::{ConfigurationDeclaration, DiscoverableSkillEntry, InstructionPresets};
 pub(crate) use configuration::{
-    EXPLICIT_KEY, SNAPSHOT_FIELD, ToolFaces, accept_explicit, branch_explicit_id, freeze_surface,
-    project_values,
+    DEFAULT_CATALOG_BUDGET, EXPLICIT_KEY, SNAPSHOT_FIELD, ToolFaces, accept_explicit,
+    branch_explicit_id, freeze_surface, project_values,
 };
 pub use delegation::{Delegation, define_delegation};
 pub use generation_channel::{GenerationChannel, ReadOutput, define_generation_channel};
 pub use interactive_channel::{InteractiveChannel, define_interactive_channel};
 pub use loop_channel::{LoopChannel, define_loop_channel};
 pub(crate) use mcp_tool::convert_face;
-pub use mcp_tool::{McpToolSource, define_mcp_tools};
+pub use mcp_tool::{
+    McpSubmitterAttestation, McpToolSource, define_mcp_tools,
+    define_mcp_tools_with_submitter_attestations,
+};
 pub(crate) use provider::{split_model, validate_provider};
+pub(crate) use tool::RESERVED_TOOL_NAMES;
 pub use tool::{Execute, Parse, Replay, ToModel, ToolDefinition, define_tool};
 pub use workflow_channel::{
     Advance, Initial, Progress, ValidateOutput, WorkflowChannel, WorkflowConfiguration,

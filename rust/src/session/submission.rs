@@ -73,6 +73,11 @@ impl Submission {
         self.cancel.send_replace(true);
     }
 
+    /// 此刻是否已收到协作取消信号。
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
     /// 等待取消信号;已取消时立即返回。
     pub(crate) async fn cancelled(&self) {
         let mut cancel = self.cancel.subscribe();

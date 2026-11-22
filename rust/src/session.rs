@@ -9,6 +9,34 @@
 
 use crate::definitions::Channel;
 
+/// 宿主在 interactive followUp 接纳时提供的已认证提交者。
+///
+/// 两个字段都是公开字符串。空字符串由接纳入口拒绝（`invalid-submitter`），
+/// 不在构造时裁剪或设防。它不是会话 principal，也不进入公开投影。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Submitter {
+    pub namespace: String,
+    pub id: String,
+}
+
+/// interactive 主对话的输入投递模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubmitMode {
+    #[default]
+    FollowUp,
+    Steer,
+    Interrupt,
+}
+
+/// 业务输入接纳选项;已接纳的 `request_id` 按全 session 幂等返回原句柄。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubmitOptions<'a> {
+    pub branch_id: Option<&'a str>,
+    pub turn_id: Option<&'a str>,
+    pub mode: Option<SubmitMode>,
+    pub submitter: Option<Submitter>,
+}
+
 mod activity;
 mod admission;
 mod branch;
@@ -27,6 +55,8 @@ mod interactive;
 mod r#loop;
 mod read;
 mod rebind;
+pub(crate) mod recall;
+mod recall_resume;
 mod request_material;
 mod response;
 mod selection;
@@ -35,6 +65,7 @@ mod state;
 mod steer;
 mod stop;
 mod submission;
+pub(crate) mod summary_resume;
 pub(crate) mod timeline_commit;
 mod tool_value;
 mod usage;
@@ -42,6 +73,7 @@ mod watch;
 mod workflow;
 
 pub use activity::ActivityQuery;
+pub(crate) use configuration::BoundModel;
 pub use facts::ToolFactsQuery;
 pub use handle::{Authorize, Decision, ResolveCredential, Session};
 pub(crate) use handle::{
@@ -190,6 +222,7 @@ mod tests {
             ..Default::default()
         });
         let workflow = Channel::Workflow(WorkflowChannel {
+            recall: None,
             configuration: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
@@ -207,6 +240,7 @@ mod tests {
             timeout_ms: None,
         });
         let looped = Channel::Loop(LoopChannel {
+            recall: None,
             configuration: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),

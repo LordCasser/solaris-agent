@@ -257,7 +257,7 @@ test('same exact handle cannot dispatch twice and a rejected second wait does no
     } finally { done.resolve(); }
   } };
   t.after(() => release.resolve());
-  const frozen = buildRequest({ model: 'prov/text', sampling: {} }, PROVIDER.models[0], [{ role: 'user', content: 'question' }], { origin: 'generation', purpose: 'answer', owner: { submissionId: 'owner' } });
+  const frozen = buildRequest({ model: 'prov/text', sampling: {} }, { provider: PROVIDER, entry: PROVIDER.models[0] }, [{ role: 'user', content: 'question' }], { origin: 'generation', purpose: 'answer', owner: { submissionId: 'owner' } });
   const first = runAttempt(protocol, PROVIDER, frozen.record, 'secret', { signal: abort.signal }, handle);
   await bounded(parked.promise);
   await assert.rejects(runAttempt(protocol, PROVIDER, frozen.record, 'secret', { signal: abort.signal }, handle), (error: unknown) => error instanceof ModelError && error.code === 'invalid-stream');

@@ -302,6 +302,7 @@ fn channels_declaring(tools: &[&str]) -> Vec<solaris_agent::Channel> {
         .unwrap()
         .into(),
         define_workflow_channel(WorkflowChannel {
+            recall: None,
             knowledge: Default::default(),
             configuration: None,
             configuration_declaration: Default::default(),
@@ -321,6 +322,7 @@ fn channels_declaring(tools: &[&str]) -> Vec<solaris_agent::Channel> {
         .unwrap()
         .into(),
         define_loop_channel(LoopChannel {
+            recall: None,
             knowledge: Default::default(),
             configuration: None,
             configuration_declaration: Default::default(),
@@ -910,6 +912,7 @@ async fn rebind_only_interactive_other_kinds_unsupported() {
             .unwrap()
             .into(),
         define_workflow_channel(WorkflowChannel {
+            recall: None,
             knowledge: Default::default(),
             configuration: None,
             configuration_declaration: Default::default(),
@@ -929,6 +932,7 @@ async fn rebind_only_interactive_other_kinds_unsupported() {
         .unwrap()
         .into(),
         define_loop_channel(LoopChannel {
+            recall: None,
             knowledge: Default::default(),
             configuration: None,
             configuration_declaration: Default::default(),

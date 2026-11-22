@@ -193,7 +193,11 @@ class ToolFailureReceiptTests(unittest.IsolatedAsyncioTestCase):
         return _line_statuses(lines)
 
     async def test_huge_sources_are_refused_before_an_unpairable_running_call(self):
-        sources = ["s" * 1_046_700]
+        # Every reserved name — including `search_skills` and `load_skill` —
+        # is part of the birth toolSources object. The source string stays
+        # large enough to refuse the call record, and short enough that the
+        # session line itself still fits.
+        sources = ["s" * 1_046_600]
         view, lines, calls, messages = await self._run(
             _raising(ServiceError("tool-failed")), sources=sources,
             raw=_raw_arguments(350))

@@ -11,7 +11,7 @@
     a model without a declared window refuses nothing. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -197,8 +197,13 @@ type Run = {
     under `small`, whose window this test varies. The ask is judged against the
     target's window, so the question — which only the ask carries — decides
     whether the ask itself fits. */
-async function askRun(contextTokens: number, question: string): Promise<Run> {
+async function askRun(contextTokens: number, question: string, skill?: string): Promise<Run> {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-ask-budget-'));
+  const skills = join(dataDir, 'skills');
+  if (skill !== undefined) {
+    mkdirSync(join(skills, 'doc'), { recursive: true });
+    writeFileSync(join(skills, 'doc', 'SKILL.md'), skill, 'utf8');
+  }
   const parent = new Lane([
     toolResult(['conversation_create', JSON.stringify({ key: 'a', target: 'probe', material: 'source material' })]),
     toolResult(['conversation_observe', '{"wait": true}']),
@@ -212,6 +217,7 @@ async function askRun(contextTokens: number, question: string): Promise<Run> {
     dataDir,
     channels: [defineInteractiveChannel({
       name: CHANNEL, version: '1', model: 'prov/text', instructions: PARENT_MARKER, sampling: { maxOutputTokens: RESERVED }, delegation: DELEGATION,
+      ...(skill === undefined ? {} : { configuration: { knowledge: { directory: skills, ids: ['doc'] } } }),
     })],
     providers: [{
       id: 'prov', type: 'chat-completions', baseUrl: 'https://example.invalid/v1',
@@ -224,6 +230,7 @@ async function askRun(contextTokens: number, question: string): Promise<Run> {
   });
   try {
     const session = server.createSession({ channel: CHANNEL, sessionId, principal: PRINCIPAL });
+    if (skill !== undefined) session.configure({ knowledge: ['doc'] }, { branchId: session.configuration().branchId! });
     assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'completed', output: 'done' });
     const receipt = session.messages({ limit: 200 }).messages
       .find(message => message.role === 'tool' && message.name === 'conversation_message');
@@ -264,6 +271,21 @@ test('an ask over the declared window still ends as context-budget', { timeout: 
   // smaller, so the window refuses this ask and nothing else in the run.
   const refused = await askRun(estimate - 1, QUESTION);
   assert.equal(refused.sent, undefined, 'a refused ask must not reach the provider');
+  assert.equal((refused.frozen.contextBudget as Recorded).estimatedInputTokens, estimate);
+  assert.match(refused.receipt, /^context-budget/);
+});
+
+test('a selected skill can make only the ask exceed the target window', { timeout: 10000 }, async () => {
+  const baseline = await askRun(WIDE, QUESTION);
+  assert.ok(baseline.sent);
+  const window = estimateInputTokens(baseline.sent.payload) + (baseline.frozen.maxOutputTokens as number) + 1;
+  const skill = 'selected-skill-text';
+  const fitted = await askRun(WIDE, QUESTION, skill);
+  assert.ok(fitted.sent);
+  assert.ok(fitted.sent.payload.messages.some(message => message.content === `skill:doc\n${skill}`));
+  const estimate = estimateInputTokens(fitted.sent.payload);
+  const refused = await askRun(window, QUESTION, skill);
+  assert.equal(refused.sent, undefined);
   assert.equal((refused.frozen.contextBudget as Recorded).estimatedInputTokens, estimate);
   assert.match(refused.receipt, /^context-budget/);
 });

@@ -7,10 +7,12 @@ import { requestAttempts } from '../../../records/attempt.js';
 import { buildGenerationMessages, fencePrefix } from '../../context/messages.js';
 import { AttemptAborted, failedAttempt, judgedFailure, pendingAttempt, publicDiagnostics, runAttempt, succeededAttempt } from '../../model/attempt.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
-import { applySelection, attachSources } from '../../model/selection.js';
+import { applySelection, attachSources, frozenBinding } from '../../model/selection.js';
+import type { ModelBinding } from '../../model/selection.js';
 import type { FrozenRequest, RequestSource } from '../../model/request.js';
-import type { ProviderModel } from '../../../definitions/provider.js';
+import { estimateProjectedTokens, requestInputAllowance, setOutboundTokenEstimate } from '../../model/skillText.js';
 import { canPersist, isJsonObject, sameJson } from '../../../util/json.js';
+import { expired } from '../../../util/time.js';
 import { MODEL_CODE } from '../treeQuota.js';
 import { cancelledAttempt } from '../dispatch.js';
 import type { WorkflowPort } from './port.js';
@@ -42,9 +44,9 @@ function registerAttempt(port: WorkflowPort, requestRef: string): string | null 
     is the admitted input alone. The freeze stays unregistered until the replay
     below had its say: a judged failure of the same request may not cost a
     request record, a model call or an attempt. */
-function freeze(port: WorkflowPort, source: RequestSource, entry: ProviderModel, messages: ModelMessage[]): { requestRef: string; record: FrozenRequest } {
+function freeze(port: WorkflowPort, source: RequestSource, binding: ModelBinding, messages: ModelMessage[]): { requestRef: string; record: FrozenRequest } {
   const attribution = requestAttribution(port.channel.kind, 'answer', port.requestId);
-  const frozen = buildRequest(source, entry, messages, attribution);
+  const frozen = buildRequest(source, binding, messages, attribution);
   return { requestRef: frozen.ref, record: frozen.record };
 }
 
@@ -65,14 +67,21 @@ function persist(port: WorkflowPort, frozen: { requestRef: string; record: Froze
 export async function dispatch(port: WorkflowPort, binding: ReturnType<WorkflowPort['binding']>, frozen: { requestRef: string; record: FrozenRequest }): Promise<{ result: ModelResult; startedAt: string }> {
   let startedAt: string | null = null;
   try {
-    port.check('execute');
-    const secret = port.secretFor(binding);
+    const { provider, entry } = frozenBinding(port.selection().host, frozen.record, binding.provider);
+    port.check('execute', frozen.record.model);
+    const secret = port.secretFor(provider);
     // The direct request's own sources are checked after the last host callback
     // and before the attempt exists: a refused sample registers no spend.
     port.authorizeSources(frozen.record);
+    const estimate = estimateProjectedTokens(frozen.record, candidate => port.outbound(candidate));
+    if (estimate >= requestInputAllowance(frozen.record, entry.contextTokens)) {
+      if (port.signal.aborted || port.settled()) throw new ServiceError('cancelled');
+      if (expired(port.deadline())) throw new ServiceError('deadline');
+      throw new ServiceError('context-budget');
+    }
     startedAt = registerAttempt(port, frozen.requestRef);
     if (startedAt === null) throw new ServiceError('invalid-workflow-call');
-    const result = await runAttempt(port.protocol, binding.provider, frozen.record, secret, {
+    const result = await runAttempt(port.protocol, provider, frozen.record, secret, {
       signal: port.signal,
       ...(port.deadline() === undefined ? {} : { deadlineAt: port.deadline() }),
       outbound: request => port.outbound(request),
@@ -98,17 +107,16 @@ export async function dispatch(port: WorkflowPort, binding: ReturnType<WorkflowP
 
 /** The part of one frozen request that identifies it across a re-drive.
 
-    `frozenAt` is the one field a later process cannot reproduce: it is the
-    earlier process's clock reading, not a property of what was asked. Every
-    other field — model, wire identity, payload, attribution, sources and
-    budget — is frozen from the admitted input and its configuration, so the
-    same stable key rebuilds the same value. */
+    The logical input includes the model key, wire name, payload, attribution,
+    sources and reserved budget. Freeze time, route fingerprint and the derived
+    input estimate are excluded so older records still carry their verdicts. */
 function identity(request: Record<string, unknown>): Record<string, unknown> {
-  const kept: Record<string, unknown> = {};
-  for (const [field, value] of Object.entries(request)) {
-    if (field !== 'frozenAt') kept[field] = value;
+  const { frozenAt: _time, modelBindingHash: _route, contextBudget, ...kept } = request;
+  if (isJsonObject(contextBudget)) {
+    const { estimatedInputTokens: _estimate, ...limits } = contextBudget;
+    return { ...kept, contextBudget: limits };
   }
-  return kept;
+  return contextBudget === undefined ? kept : { ...kept, contextBudget };
 }
 
 /** Whether one recorded request may be the same logical sample, cheaply first.
@@ -194,12 +202,14 @@ export async function sampleDirect(port: WorkflowPort, key: string, configuratio
   const selection = port.selection();
   const selected = applySelection(selection.host, {
     record: selection.record, selector: configuration, source: binding.configuration,
-    entry: binding.model, messages: buildGenerationMessages(binding.configuration.instructions, content),
+    binding: { provider: binding.provider, entry: binding.model },
+    messages: buildGenerationMessages(binding.configuration.instructions, content),
   });
-  const frozen = freeze(port, selected.source, selected.entry, selected.messages);
+  const frozen = freeze(port, selected.source, selected.binding, selected.messages);
   attachSources(frozen.record, selection.record);
   const judged = replayedFailure(port.records, frozen.record);
   if (judged !== null) throw judged;
+  setOutboundTokenEstimate(frozen.record, estimateProjectedTokens(frozen.record, candidate => port.outbound(candidate)));
   persist(port, frozen);
   const { result, startedAt } = await dispatch(port, binding, frozen);
   let text: string;

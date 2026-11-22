@@ -53,17 +53,19 @@ class RoundResponseHandoffTests(unittest.IsolatedAsyncioTestCase):
             return result
 
         async def run(carrier, source, entry, record, specs, handle, fail):
-            async def receive(result):
+            async def receive(result, *, request=None):
                 session = getattr(carrier, "session", carrier)
                 reference = result.get("responseRef")
                 if reference is not None:
-                    request = session._journal.records["request:" + reference]
-                    self.assertEqual(request["purpose"], "answer")
-                    self.assertEqual(request["result"], {
+                    stored = session._journal.records["request:" + reference]
+                    self.assertEqual(stored["purpose"], "answer")
+                    self.assertEqual(stored["result"], {
                         field: result[field]
                         for field in ("text", "blocks", "stop")})
                 handed.append(result)
-                return await handle(result)
+                if request is None:
+                    return await handle(result)
+                return await handle(result, request=request)
 
             return await model_round.run_round(
                 carrier, source, entry, record, specs, receive, fail)

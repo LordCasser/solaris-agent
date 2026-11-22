@@ -443,7 +443,7 @@ async fn a_new_input_dispatches_its_selection() {
     let names = tool_names(&payload);
     assert!(names.contains(&"read".to_owned()));
     assert!(!names.contains(&"search".to_owned()));
-    assert!(names.contains(&"end".to_owned()));
+    assert!(!names.contains(&"end".to_owned()));
     let system = payload["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("PRIVATE_REVIEW"));
     assert!(!system.contains("Chat briefly."));
@@ -907,6 +907,7 @@ fn probe_configuration() -> WorkflowConfiguration {
         instructions: "Probe.".into(),
         max_output_tokens: Some(128),
         tools: Some(Vec::new()),
+        deferred_tools: None,
         end: Some(json!({"type": "object"})),
     }
 }
@@ -914,6 +915,7 @@ fn probe_configuration() -> WorkflowConfiguration {
 fn workflow_channel() -> WorkflowChannel {
     let initial: Initial = Arc::new(|content: &str| Ok(json!({"content": content})));
     WorkflowChannel {
+        recall: None,
         knowledge: Default::default(),
         name: "flow".into(),
         version: "1".into(),
@@ -935,6 +937,7 @@ fn workflow_channel() -> WorkflowChannel {
 fn loop_channel() -> LoopChannel {
     let initial: Initial = Arc::new(|_| Ok(json!({})));
     LoopChannel {
+        recall: None,
         knowledge: Default::default(),
         name: "tick".into(),
         version: "1".into(),

@@ -10,7 +10,7 @@ import { chain, checkedTimeline } from '../records/timeline.js';
 import type { TimelineIndex } from '../records/timeline.js';
 import { isJsonObject } from '../util/json.js';
 import { FactRead } from './factRead.js';
-import type { HistorySnapshot } from './history.js';
+import { historySeqs, type HistorySnapshot } from './history.js';
 import type { Session } from './session.js';
 import { checkMetadataRead, requireMetadataOpen } from './usage.js';
 
@@ -174,7 +174,7 @@ export function path(session: Session, index: TimelineIndex, branchId: string | 
   }
   nodes = nodes.filter(id => index.nodes.get(id)!.seq <= upper);
   if (nodes.length === 0 || (head !== undefined && nodes.at(-1) !== head)) throw new ServiceError('invalid-commit', 400);
-  const seqs = new Set(nodes.map(id => index.nodes.get(id)!.seq));
+  const seqs = historySeqs(session, index, nodes, branchId, upper);
   return { branchId, head: nodes.at(-1)!, untilCommit: upper, seqs, records: session.journal.snapshot({ seqs, untilSeq: upper }) };
 }
 

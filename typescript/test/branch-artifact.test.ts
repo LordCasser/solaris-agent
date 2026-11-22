@@ -9,8 +9,9 @@
     prefix reference reads back; a same-batch producer is addressable from the
     draft before the atomic commit. */
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import crypto, { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -327,4 +328,256 @@ test('a same-batch producer is addressable from the draft, keeps physical indice
   assert.equal(deniedReceipt?.isError, true);
   assert.ok(deniedReceipt?.content.includes('forbidden'));
   assert.deepEqual(session.messages({ branchId: a.branchId ?? '' }).messages, a.messages, 'the frozen A page is unchanged');
+});
+
+test('A4 and B4 with identical bytes get distinct p1 locators: each reads its own, sibling p1 is not-found with zero auth', async t => {
+  const shared = { body: `SHARED_${'z'.repeat(9000)}` };
+  const produce = defineTool({
+    name: 'produce',
+    description: 'Produce identical bytes with distinct branch args.',
+    sources: ['vault'],
+    parameters: { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'] },
+    execute: () => shared,
+  });
+  let a4P1 = '';
+  let b4P1 = '';
+  const rounds = new Map<string, number>();
+  let activeSiblingRead: string | null = null;
+  const siblingDispatchAuth: Access[] = [];
+  const protocol: ProviderProtocol = { async *stream(request: ModelRequest) {
+    const input = request.payload.messages.filter(m => m.role === 'user').at(-1)?.content ?? '';
+    const round = rounds.get(input) ?? 0;
+    rounds.set(input, round + 1);
+    if ((input === 'A4' || input === 'B4') && round === 0) {
+      yield tools('produce', { tag: input });
+      return;
+    }
+    if (input === 'B-read-own' && round === 0) {
+      yield tools('read_artifact', { artifactRef: b4P1, offset: 0, limit: 64 });
+      return;
+    }
+    if (input === 'B-read-sibling' && round === 0) {
+      activeSiblingRead = 'B-read-sibling';
+      yield tools('read_artifact', { artifactRef: a4P1, offset: 0, limit: 64 });
+      return;
+    }
+    if (input === 'A-read-own' && round === 0) {
+      yield tools('read_artifact', { artifactRef: a4P1, offset: 0, limit: 64 });
+      return;
+    }
+    if (input === 'A-read-sibling' && round === 0) {
+      activeSiblingRead = 'A-read-sibling';
+      yield tools('read_artifact', { artifactRef: b4P1, offset: 0, limit: 64 });
+      return;
+    }
+    activeSiblingRead = null;
+    yield { type: 'result', text: `${input} done`, stop: 'stop' };
+  } };
+  const accesses: Access[] = [];
+  const space = new Workspace(t);
+  let session!: Session;
+  session = space.open(protocol, { tools: [produce], authorize: access => {
+    accesses.push(access);
+    if (activeSiblingRead !== null && access.action === 'read' && access.tool?.name === 'read_artifact') {
+      const committed = [...session.journal.records.values()].some(value =>
+        value !== null && typeof value === 'object' && 'requestId' in value && 'name' in value && 'status' in value
+        && (value as { requestId?: unknown }).requestId === activeSiblingRead
+        && (value as { name?: unknown }).name === 'read_artifact'
+        && (value as { status?: unknown }).status !== 'running',
+      );
+      if (!committed) siblingDispatchAuth.push(access);
+    }
+    return true;
+  } });
+  for (const content of ['A1', 'A2', 'A3', 'A4']) await completed(session, content);
+  const a4Call = callRecord(session, 'A4', 'produce');
+  a4P1 = (a4Call.continuation as { p1: string }).p1;
+  assert.match(a4P1, /^p1\.[0-9a-f]{64}$/);
+  const branchA = session.messages().branchId!;
+
+  // Fork from A3 onto B, and produce identical bytes in B4.
+  fork(session, 3);
+  await completed(session, 'B4');
+  const b4Call = callRecord(session, 'B4', 'produce');
+  b4P1 = (b4Call.continuation as { p1: string }).p1;
+  assert.match(b4P1, /^p1\.[0-9a-f]{64}$/);
+  assert.notEqual(a4Call.callRef, b4Call.callRef);
+  assert.notEqual(a4P1, b4P1, 'identical bytes across A4 and B4 must get distinct p1 locators');
+  assert.equal((a4Call.continuation as { digest: string }).digest, (b4Call.continuation as { digest: string }).digest);
+
+  // On B: B4's own p1 reads back with B4's producer args and records B4's producerCallRef.
+  accesses.length = 0;
+  await completed(session, 'B-read-own');
+  const bReadCall = callRecord(session, 'B-read-own', 'read_artifact');
+  assert.equal(bReadCall.status, 'succeeded');
+  assert.equal(bReadCall.producerCallRef, b4Call.callRef);
+  const bPage = JSON.parse(session.messages().messages.find(m => m.callRef === bReadCall.callRef)!.content) as { artifactRef: string; text: string; nextOffset: number; done: boolean };
+  assert.equal(bPage.artifactRef, b4P1);
+  assert.ok(bPage.text.includes('SHARED_'));
+  const bReadIdx = accesses.findIndex(a => a.action === 'read' && a.tool?.name === 'read_artifact'
+    && (a.tool.arguments as { artifactRef?: string }).artifactRef === b4P1);
+  assert.ok(bReadIdx >= 0);
+  assert.equal(accesses[bReadIdx + 1]?.tool?.name, 'produce');
+  assert.deepEqual(accesses[bReadIdx + 1]?.tool?.arguments, { tag: 'B4' });
+
+  // On B: A4's p1 is not addressable -> artifact-not-found with ZERO host auth for it.
+  siblingDispatchAuth.length = 0;
+  await completed(session, 'B-read-sibling');
+  const bSiblingCall = callRecord(session, 'B-read-sibling', 'read_artifact');
+  assert.equal(bSiblingCall.status, 'failed');
+  assert.equal((bSiblingCall.error as { code?: string }).code, 'artifact-not-found');
+  assert.equal(Object.hasOwn(bSiblingCall, 'producerCallRef'), false);
+  assert.deepEqual(siblingDispatchAuth, [], 'unaddressable sibling p1 must trigger zero dispatch-time host auth');
+
+  // Switch back to branch A: A4's own p1 succeeds, B4's p1 is not-found with zero auth.
+  const branchAPoints = session.safePoints({ branch: branchA });
+  const currentHead = session.safePoints().branch!;
+  session.rewind({ operationId: 'back-to-a', pointId: branchAPoints.items.at(-1)!.pointId, expectedHead: currentHead });
+  await completed(session, 'A-read-own');
+  const aReadCall = callRecord(session, 'A-read-own', 'read_artifact');
+  assert.equal(aReadCall.status, 'succeeded');
+  assert.equal(aReadCall.producerCallRef, a4Call.callRef);
+
+  siblingDispatchAuth.length = 0;
+  await completed(session, 'A-read-sibling');
+  const aSiblingCall = callRecord(session, 'A-read-sibling', 'read_artifact');
+  assert.equal(aSiblingCall.status, 'failed');
+  assert.equal((aSiblingCall.error as { code?: string }).code, 'artifact-not-found');
+  assert.deepEqual(siblingDispatchAuth, [], 'unaddressable B4 p1 on A must trigger zero dispatch-time host auth');
+});
+
+test('a same-batch earlier draft p1 is readable before commit, and duplicate p1 on the same path is corrupt-session', async t => {
+  const { producerRef } = await import('../src/core/tool/evidence.js');
+  const report = `DRAFT_P1_${'q'.repeat(9000)}`;
+  const produce = defineTool({
+    name: 'produce',
+    description: 'Return an amplified report.',
+    sources: ['vault'],
+    parameters: { type: 'object', properties: { tag: { type: 'string' } } },
+    execute: () => ({ n: 1 }),
+    toModel: () => report,
+  });
+  let session!: Session;
+  const knownCallRef = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  let expectedDraftP1 = '';
+  let sawUncommittedDraft = false;
+  const rounds = new Map<string, number>();
+  let dupTargetP1 = '';
+  const originalUuid = crypto.randomUUID.bind(crypto);
+  let armDraftUuid = false;
+  t.mock.method(crypto, 'randomUUID', () => {
+    if (armDraftUuid && new Error().stack?.includes('newCallRef')) {
+      armDraftUuid = false;
+      return knownCallRef;
+    }
+    return originalUuid();
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const protocol: ProviderProtocol = { async *stream(request: ModelRequest) {
+    const input = request.payload.messages.filter(m => m.role === 'user').at(-1)?.content ?? '';
+    const round = rounds.get(input) ?? 0;
+    rounds.set(input, round + 1);
+    if (input === 'same-batch' && round === 0) {
+      expectedDraftP1 = producerRef(session.sessionId, knownCallRef, 'projection');
+      armDraftUuid = true;
+      yield {
+        type: 'result', text: '', stop: 'tools', toolCalls: [
+          { id: 'c-prod', name: 'produce', arguments: '{"tag":"draft"}' },
+          { id: 'c-read', name: 'read_artifact', arguments: JSON.stringify({ artifactRef: expectedDraftP1, offset: 0, limit: 64 }) },
+        ],
+      };
+      return;
+    }
+    if (input === 'second-produce' && round === 0) {
+      yield tools('produce', { tag: 'second' });
+      return;
+    }
+    if (input === 'read-dup' && round === 0) {
+      yield tools('read_artifact', { artifactRef: dupTargetP1, offset: 0, limit: 32 });
+      return;
+    }
+    yield { type: 'result', text: `${input} done`, stop: 'stop' };
+  } };
+  const space = new Workspace(t);
+  session = space.open(protocol, {
+    tools: [produce],
+    authorize: access => {
+      if (access.action === 'read' && access.tool?.name === 'read_artifact'
+        && (access.tool.arguments as { artifactRef?: string }).artifactRef === expectedDraftP1) {
+        const committed = session.journal.records.get(`call:${knownCallRef}`) as Record<string, unknown> | undefined;
+        if (committed !== undefined && committed.status === 'running' && committed.continuation === undefined) {
+          sawUncommittedDraft = true;
+        }
+      }
+      return true;
+    },
+  });
+  await completed(session, 'same-batch');
+  assert.equal(sawUncommittedDraft, true, 'read_artifact resolved continuation.p1 from the uncommitted same-batch draft');
+  const firstProducer = callRecord(session, 'same-batch', 'produce');
+  assert.equal(firstProducer.callRef, knownCallRef);
+  const sameBatchRead = callRecord(session, 'same-batch', 'read_artifact');
+  assert.equal(sameBatchRead.status, 'succeeded');
+  assert.equal(sameBatchRead.producerCallRef, firstProducer.callRef);
+  const firstP1 = (firstProducer.continuation as { p1: string }).p1;
+  assert.equal(firstP1, expectedDraftP1);
+  const page = JSON.parse(session.messages().messages.find(m => m.callRef === sameBatchRead.callRef)!.content) as { artifactRef: string; text: string; nextOffset: number; done: boolean };
+  assert.equal(page.artifactRef, firstP1);
+  assert.equal(page.text, report.slice(0, 64));
+
+  // Produce a second call on the same path, then tamper its continuation to duplicate the first p1 -> corrupt-session.
+  await completed(session, 'second-produce');
+  const secondProducer = callRecord(session, 'second-produce', 'produce');
+  dupTargetP1 = firstP1;
+  session.appendBusiness([{
+    id: `call:${secondProducer.callRef as string}`,
+    value: { ...secondProducer, continuation: firstProducer.continuation },
+  }]);
+  const outcome = await bounded((await session.submit('read-dup', 'read-dup')).wait());
+  assert.deepEqual(outcome, { status: 'failed', code: 'corrupt-session' });
+});
+
+test('history and facts reject a page whose producerCallRef exists only on the sibling path', async t => {
+  const report = 'S'.repeat(12_000);
+  const rounds = new Map<string, number>();
+  const produce = defineTool({
+    name: 'produce', description: 'Make text.', sources: ['vault'], parameters: { type: 'object' },
+    execute: () => report, toModel: () => report,
+  });
+  const protocol: ProviderProtocol = { async *stream(request: ModelRequest) {
+    const input = request.payload.messages.findLast(message => message.role === 'user')?.content ?? '';
+    const round = rounds.get(input) ?? 0;
+    rounds.set(input, round + 1);
+    if ((input === 'A4' || input === 'B4') && round === 0) { yield tools('produce', {}); return; }
+    if ((input === 'A4' || input === 'B4') && round === 1) {
+      const receipt = [...request.payload.messages].reverse().find(message => message.role === 'tool' && message.content.includes('[truncated model text'));
+      const marker = /read_artifact\((\{.*\})\)$/.exec(receipt?.content ?? '');
+      assert.ok(marker);
+      const args = JSON.parse(marker[1]) as { artifactRef: string };
+      yield tools('read_artifact', { artifactRef: args.artifactRef, offset: 0, limit: 32 });
+      return;
+    }
+    yield { type: 'result', text: `${input} done`, stop: 'stop' };
+  } };
+  const space = new Workspace(t);
+  const session = space.open(protocol, { tools: [produce] });
+  for (const content of ['A1', 'A2', 'A3', 'A4']) await completed(session, content);
+  const aProducer = callRecord(session, 'A4', 'produce');
+  const aPage = callRecord(session, 'A4', 'read_artifact');
+  assert.equal(aPage.producerCallRef, aProducer.callRef);
+  const a = session.messages();
+  fork(session, 3);
+  await completed(session, 'B4');
+  const bPage = callRecord(session, 'B4', 'read_artifact');
+  const bProducer = callRecord(session, 'B4', 'produce');
+  assert.equal(bPage.producerCallRef, bProducer.callRef);
+  assert.notEqual(bProducer.callRef, aProducer.callRef);
+  session.appendBusiness([{ id: `call:${bPage.callRef as string}`, value: { ...bPage, producerCallRef: aProducer.callRef } }]);
+  assert.throws(() => session.messages(), code('corrupt-session'));
+  assert.throws(() => session.toolFacts({ requestId: 'B4', conversationId: 'main' }), code('corrupt-session'));
+  assert.deepEqual(session.messages({ branchId: a.branchId ?? '' }).messages, a.messages);
 });

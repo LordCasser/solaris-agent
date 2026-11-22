@@ -19,8 +19,12 @@ def _settling(session) -> list:
     already wrote its terminal: neither is in-flight work, so neither is
     something this entry could wait for.
     """
-    return [submission for submission in session._submissions.values()
-            if submission._task is not None and not submission._task.done()]
+    found = [submission for submission in session._submissions.values()
+             if submission._task is not None and not submission._task.done()]
+    driver = session._manual_driver
+    if driver is not None and driver._task is not None and not driver._task.done():
+        found.append(driver)
+    return found
 
 
 async def when_idle(session, bound) -> None:

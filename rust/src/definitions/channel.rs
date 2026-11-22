@@ -2,11 +2,17 @@
 
 use serde_json::Value;
 
-use super::generation_channel::{define_generation_channel, GenerationChannel, ReadOutput};
-use super::interactive_channel::{define_interactive_channel, InteractiveChannel};
+use super::generation_channel::{GenerationChannel, ReadOutput, define_generation_channel};
+use super::interactive_channel::{InteractiveChannel, define_interactive_channel};
 use super::loop_channel::LoopChannel;
-use super::workflow_channel::{define_workflow_channel, WorkflowChannel};
+use super::workflow_channel::{WorkflowChannel, define_workflow_channel};
 use crate::errors::Result;
+
+/// 宿主对已压缩历史召回的合成策略声明。缺省或 `{ synthesis: false }` 均冻结为仅原文证据。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecallDeclaration {
+    pub synthesis: bool,
+}
 
 /// 一份已冻结的 channel 声明。
 ///
@@ -242,10 +248,31 @@ impl Channel {
         }
     }
 
-    /// 一条调查的模型轮次上限;流程 kind 可声明。
+    /// 本 channel 冻结的已压缩历史召回策略;缺省或 generation 恒为 `{ synthesis: false }`。
+    pub fn recall(&self) -> RecallDeclaration {
+        match self {
+            Self::Generation(_) => RecallDeclaration { synthesis: false },
+            Self::Interactive(channel) => channel.recall.unwrap_or_default(),
+            Self::Workflow(channel) => channel.recall.unwrap_or_default(),
+            Self::Loop(channel) => channel.recall.unwrap_or_default(),
+        }
+    }
+
+    /// 用 session 原快照恢复召回策略。
+    pub(crate) fn set_recall(&mut self, value: RecallDeclaration) {
+        match self {
+            Self::Generation(_) => {}
+            Self::Interactive(channel) => channel.recall = Some(value),
+            Self::Workflow(channel) => channel.recall = Some(value),
+            Self::Loop(channel) => channel.recall = Some(value),
+        }
+    }
+
+    /// 一条对话的模型轮次宿主上限;非 generation kind 可声明。
     pub fn max_model_calls(&self) -> Option<u64> {
         match self {
-            Self::Generation(_) | Self::Interactive(_) => None,
+            Self::Generation(_) => None,
+            Self::Interactive(channel) => channel.max_model_calls,
             Self::Workflow(channel) => channel.max_model_calls,
             Self::Loop(channel) => channel.max_model_calls,
         }
@@ -258,6 +285,14 @@ impl Channel {
         match self {
             Self::Generation(_) | Self::Workflow(_) | Self::Loop(_) => &[],
             Self::Interactive(channel) => channel.tools.as_deref().unwrap_or(&[]),
+        }
+    }
+
+    /// 本 channel 声明的 channel 级延迟展示名单;省略、空名单或非 interactive 为 `None`。
+    pub fn deferred_tools(&self) -> Option<&[String]> {
+        match self {
+            Self::Generation(_) | Self::Workflow(_) | Self::Loop(_) => None,
+            Self::Interactive(channel) => channel.deferred_tools.as_deref(),
         }
     }
 
@@ -316,7 +351,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{define_channel, Channel};
+    use super::{Channel, define_channel};
     use crate::definitions::generation_channel::GenerationChannel;
     use crate::definitions::interactive_channel::InteractiveChannel;
     use crate::definitions::loop_channel::LoopChannel;
@@ -355,6 +390,7 @@ mod tests {
 
     fn workflow() -> Channel {
         Channel::Workflow(WorkflowChannel {
+            recall: None,
             configuration: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
@@ -375,6 +411,7 @@ mod tests {
 
     fn looped() -> Channel {
         Channel::Loop(LoopChannel {
+            recall: None,
             configuration: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
@@ -466,6 +503,7 @@ mod tests {
                 targets: Vec::new(),
             }),
             ..LoopChannel {
+                recall: None,
                 configuration: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),

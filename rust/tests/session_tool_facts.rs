@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use solaris_agent::{
     ActivityQuery, Advance, AgentServer, Authorize, Channel, Clock, Decision, Delegation, Error,
     GenerationChannel, InteractiveChannel, LoopChannel, ModelStream, Protocol, Replay,
@@ -196,6 +197,7 @@ fn chat(delegation: bool, executable: bool) -> Channel {
 }
 fn flow(advance: Advance, child: bool) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -1150,6 +1152,7 @@ async fn loop_rounds_are_independent_and_cold_reads_do_not_resume_scheduler() {
     });
     let channel = || {
         define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -1603,15 +1606,12 @@ fn read_last_artifact(request: &Value) -> Value {
         .rev()
         .find(|message| message["role"] == "tool" && message["name"] == "fetch")
         .unwrap();
-    let reference = message["content"]
-        .as_str()
-        .unwrap()
-        .split_once("artifactRef=")
-        .unwrap()
-        .1
-        .split_once(']')
-        .unwrap()
-        .0;
+    // 回执公布的是 p1. 定位符。读取仍用证据文件自己的内容摘要。
+    let _ = message;
+    let reference = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&json!({"blob": "证据".repeat(4000)})).unwrap())
+    );
     tool(
         "read_artifact",
         json!({"artifactRef":reference,"offset":0,"limit":32}),
@@ -1645,6 +1645,29 @@ async fn artifact_reader_authorizes_earliest_original_producer_and_failed_lookup
     *policy.denied_resource.lock().unwrap() = Some("later".into());
     let page = session.tool_facts(selected).unwrap();
     assert_eq!(page["items"][0]["status"], "completed");
+    let read_call_ref = page["items"][0]["callRef"].as_str().unwrap();
+    let journal =
+        std::fs::read_to_string(directory.path().join("chat").join(format!("{id}.jsonl"))).unwrap();
+    let mut call_map = std::collections::BTreeMap::new();
+    for line in journal.lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        for change in row["changes"].as_array().unwrap() {
+            if let Some(call_ref) = change["id"]
+                .as_str()
+                .and_then(|key| key.strip_prefix("call:"))
+            {
+                call_map.insert(call_ref.to_owned(), change["value"].clone());
+            }
+        }
+    }
+    let earliest_fetch = call_map
+        .values()
+        .find(|call| call["name"] == "fetch" && call["prepared"]["resource"] == "earliest")
+        .unwrap();
+    let read_record = call_map.get(read_call_ref).unwrap();
+    assert_eq!(read_record["producerCallRef"], earliest_fetch["callRef"]);
+    assert!(read_record["evidence"]["value"].is_object());
+    assert!(read_record.get("continuation").is_none());
     let accesses = policy.reads.lock().unwrap().clone();
     assert_eq!(accesses[1]["tool"]["name"], "read_artifact");
     assert!(
@@ -1902,4 +1925,343 @@ async fn serial_asks_follow_their_own_frozen_windows_and_recursive_artifact_sour
         );
     }
     owner.close().await;
+}
+
+#[tokio::test]
+async fn p1_fact_read_fixes_gate1_sources_enforces_dual_gate_order_and_zero_prepared_io_on_op_denial()
+ {
+    let _serial = SERIAL.lock().await;
+    let directory = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let script = Arc::new(Script::default());
+
+    #[derive(Default)]
+    struct GatePolicy {
+        reads: Mutex<Vec<Value>>,
+        deny_read_artifact_op: std::sync::atomic::AtomicBool,
+        denied_resource: Mutex<Option<String>>,
+    }
+    let gate_policy = Arc::new(GatePolicy::default());
+    let auth_policy = Arc::clone(&gate_policy);
+    let authorize: Authorize = Arc::new(move |access: &Value| {
+        if access["action"] != "read" {
+            return Decision::Allow;
+        }
+        auth_policy.reads.lock().unwrap().push(access.clone());
+        let name = access["tool"]["name"].as_str().unwrap_or_default();
+        if name == "read_artifact" && auth_policy.deny_read_artifact_op.load(Ordering::SeqCst) {
+            return Decision::Deny;
+        }
+        if name == "fetch"
+            && auth_policy.denied_resource.lock().unwrap().as_deref()
+                == access["tool"]["arguments"]["resource"].as_str()
+        {
+            return Decision::Deny;
+        }
+        Decision::Allow
+    });
+
+    let owner = AgentServer::create(ServerOptions {
+        data_dir: directory.path().into(),
+        channels: vec![chat(false, true)],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![fetch()],
+        providers: vec![json!({
+            "id": "prov",
+            "type": "chat-completions",
+            "baseUrl": "https://example.invalid/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "key"},
+            "models": [{"id": "text", "contextTokens": 1000000, "maxOutputTokens": 512}],
+        })],
+        authorize,
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(script.clone()),
+    })
+    .unwrap();
+    let session = open(&owner, "chat", &id).await;
+
+    // 生产者的 prepared 超过 64 KiB，落盘为 preparedRef 附件。
+    let original_args = json!({"resource": "secret-p1", "pad": "p".repeat(70_000)});
+    script.push("Main lane", tool("fetch", original_args.clone()));
+    script.dynamic(
+        "Main lane",
+        Box::new(|request| {
+            let content = request["payload"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool" && m["name"] == "fetch")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap();
+            let call_line = content.lines().last().unwrap();
+            let args: Value = serde_json::from_str(
+                call_line
+                    .strip_prefix("read_artifact(")
+                    .unwrap()
+                    .strip_suffix(')')
+                    .unwrap(),
+            )
+            .unwrap();
+            tool(
+                "read_artifact",
+                json!({"artifactRef": args["artifactRef"], "offset": args["offset"], "limit": 64}),
+            )
+        }),
+    );
+    script.push("Main lane", text());
+    completed(&session, "r1").await;
+
+    let main = cid(&session);
+    let all = records(directory.path(), "chat", &id);
+    let fetch_call = all
+        .values()
+        .find(|v| v["name"] == "fetch" && v["status"] == "succeeded")
+        .unwrap()
+        .clone();
+    let read_call = all
+        .values()
+        .find(|v| v["name"] == "read_artifact" && v["status"] == "succeeded")
+        .unwrap()
+        .clone();
+    assert_eq!(read_call["producerCallRef"], fetch_call["callRef"]);
+    assert_eq!(read_call["sources"], json!(["original-documents"]));
+    let prep_ref = fetch_call["prepared"]["preparedRef"]
+        .as_str()
+        .expect("large prepared must be stored as preparedRef")
+        .to_owned();
+    let prep_path = directory
+        .path()
+        .join("chat")
+        .join(format!("{id}.artifacts"))
+        .join(format!("{prep_ref}.json"));
+    let saved_prep = std::fs::read(&prep_path).unwrap();
+
+    let single_cursor = one_item_cursor(&session, query("r1", &main), "read_artifact");
+    let single_query = ToolFactsQuery {
+        limit: Some(1),
+        cursor: single_cursor.as_deref(),
+        ..query("r1", &main)
+    };
+    let read_call_ref = read_call["callRef"].as_str().unwrap().to_owned();
+    let val_query = solaris_agent::ToolValueQuery {
+        request_id: "r1",
+        call_ref: &read_call_ref,
+        field: "evidence",
+        conversation_id: Some(&main),
+        ..Default::default()
+    };
+
+    // 1) 允许路径：两道门顺序必须是 Gate 1 (read_artifact + 原产出冻结 sources) -> Gate 2 (fetch + 原 prepared + 同 sources)。
+    gate_policy.reads.lock().unwrap().clear();
+    let page = session.tool_facts(single_query).unwrap();
+    assert_eq!(page["items"][0]["name"], "read_artifact");
+    let reads = gate_policy.reads.lock().unwrap().clone();
+    let g1_pos = reads
+        .iter()
+        .position(|a| a["tool"]["name"] == "read_artifact")
+        .expect("Gate 1 read_artifact");
+    let g2_pos = reads
+        .iter()
+        .position(|a| a["tool"]["name"] == "fetch")
+        .expect("Gate 2 fetch");
+    assert!(g1_pos < g2_pos, "Gate 1 must precede Gate 2: {reads:?}");
+    assert_eq!(reads[g1_pos]["sources"], json!(["original-documents"]));
+    assert_eq!(reads[g1_pos]["tool"]["arguments"], read_call["prepared"]);
+    assert_eq!(reads[g2_pos]["sources"], json!(["original-documents"]));
+    assert_eq!(reads[g2_pos]["tool"]["arguments"]["resource"], "secret-p1");
+    assert_eq!(reads[g2_pos]["tool"]["arguments"]["normalized"], true);
+
+    // 2) 仅撤原生产者特定 prepared 资源而来源级与 read_artifact 操作仍允许 -> 第二道门拒绝，零交付。
+    *gate_policy.denied_resource.lock().unwrap() = Some("secret-p1".into());
+    gate_policy.reads.lock().unwrap().clear();
+    error(&session, single_query, "forbidden", 403);
+    let reads = gate_policy.reads.lock().unwrap().clone();
+    let g1_pos = reads
+        .iter()
+        .position(|a| a["tool"]["name"] == "read_artifact")
+        .expect("Gate 1 checked before Gate 2");
+    let g2_pos = reads
+        .iter()
+        .position(|a| a["tool"]["name"] == "fetch")
+        .expect("Gate 2 denied resource");
+    assert!(g1_pos < g2_pos);
+    assert_eq!(reads[g1_pos]["sources"], json!(["original-documents"]));
+    assert_eq!(
+        session.read_tool_value(val_query).unwrap_err().code,
+        "forbidden"
+    );
+    *gate_policy.denied_resource.lock().unwrap() = None;
+
+    // 3) 仅拒 read_artifact 操作 -> 第一道门拒绝且原 preparedRef 附件 I/O 为零（删掉 preparedRef 文件仍返回 403 而非 corrupt-session）。
+    std::fs::remove_file(&prep_path).unwrap();
+    gate_policy
+        .deny_read_artifact_op
+        .store(true, Ordering::SeqCst);
+    for q in [single_query, query("r1", &main)] {
+        gate_policy.reads.lock().unwrap().clear();
+        error(&session, q, "forbidden", 403);
+        let reads = gate_policy.reads.lock().unwrap().clone();
+        assert!(
+            reads.iter().any(|a| a["tool"]["name"] == "read_artifact"
+                && a["sources"] == json!(["original-documents"])),
+            "Gate 1 must carry frozen producer sources: {reads:?}"
+        );
+        assert!(
+            !reads.iter().any(|a| a["tool"]["name"] == "fetch"),
+            "Gate 2 must not run when Gate 1 denies: {reads:?}"
+        );
+    }
+    assert_eq!(
+        session.read_tool_value(val_query).unwrap_err().code,
+        "forbidden"
+    );
+    gate_policy
+        .deny_read_artifact_op
+        .store(false, Ordering::SeqCst);
+    std::fs::write(&prep_path, &saved_prep).unwrap();
+    assert!(session.tool_facts(single_query).is_ok());
+    assert!(session.read_tool_value(val_query).is_ok());
+    owner.close().await;
+}
+
+#[tokio::test]
+async fn p1_fact_read_rejects_missing_or_mismatched_producer_call_ref_without_fallback() {
+    let _serial = SERIAL.lock().await;
+    for case in [
+        "missing_locator",
+        "wrong_same_conv_producer",
+        "non_succeeded_producer",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let script = Arc::new(Script::default());
+        let policy = Arc::new(Policy::default());
+        let owner = server(directory.path(), chat(false, true), &script, &policy, true);
+        let session = open(&owner, "chat", &id).await;
+        script.push("Main lane", tool("fetch", json!({"resource": "first"})));
+        script.push("Main lane", tool("fetch", json!({"resource": "second"})));
+        script.dynamic(
+            "Main lane",
+            Box::new(|request| {
+                let content = request["payload"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "tool" && m["name"] == "fetch")
+                    .unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                let call_line = content.lines().last().unwrap();
+                let args: Value = serde_json::from_str(
+                    call_line
+                        .strip_prefix("read_artifact(")
+                        .unwrap()
+                        .strip_suffix(')')
+                        .unwrap(),
+                )
+                .unwrap();
+                tool(
+                    "read_artifact",
+                    json!({"artifactRef": args["artifactRef"], "offset": args["offset"], "limit": 32}),
+                )
+            }),
+        );
+        script.push("Main lane", text());
+        completed(&session, "r1").await;
+        let main = cid(&session);
+        let read_cursor = one_item_cursor(&session, query("r1", &main), "read_artifact");
+        let all = records(directory.path(), "chat", &id);
+        let first_fetch = all
+            .values()
+            .find(|v| v["name"] == "fetch" && v["prepared"]["resource"] == "first")
+            .unwrap()["callRef"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let second_fetch = all
+            .values()
+            .find(|v| v["name"] == "fetch" && v["prepared"]["resource"] == "second")
+            .unwrap()["callRef"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let read_ref = all
+            .values()
+            .find(|v| v["name"] == "read_artifact" && v["status"] == "succeeded")
+            .unwrap()["callRef"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        owner.close().await;
+
+        let journal_path = directory.path().join("chat").join(format!("{id}.jsonl"));
+        let rewritten: Vec<String> = std::fs::read_to_string(&journal_path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                for change in row["changes"].as_array_mut().unwrap() {
+                    if case == "missing_locator"
+                        && change["id"] == format!("call:{read_ref}")
+                        && change["value"]["status"] == "succeeded"
+                    {
+                        change["value"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("producerCallRef");
+                    } else if case == "wrong_same_conv_producer"
+                        && change["id"] == format!("call:{read_ref}")
+                        && change["value"]["status"] == "succeeded"
+                    {
+                        // 指向同对话另一条相同输出字节但非该 p1 的 fetch 调用，不得回退到 owned_refs。
+                        change["value"]["producerCallRef"] = json!(first_fetch);
+                    } else if case == "non_succeeded_producer"
+                        && change["id"] == format!("call:{second_fetch}")
+                        && change["value"]["status"] == "succeeded"
+                    {
+                        change["value"]["status"] = json!("failed");
+                    }
+                }
+                serde_json::to_string(&row).unwrap()
+            })
+            .collect();
+        std::fs::write(&journal_path, rewritten.join("\n") + "\n").unwrap();
+
+        let owner2 = server(directory.path(), chat(false, true), &script, &policy, true);
+        let cold = open(&owner2, "chat", &id).await;
+        error(
+            &cold,
+            ToolFactsQuery {
+                limit: Some(1),
+                cursor: read_cursor.as_deref(),
+                ..query("r1", &main)
+            },
+            "corrupt-session",
+            503,
+        );
+        let val_err = cold
+            .read_tool_value(solaris_agent::ToolValueQuery {
+                request_id: "r1",
+                call_ref: &read_ref,
+                field: "evidence",
+                conversation_id: Some(&main),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(
+            (val_err.code.as_str(), val_err.status),
+            ("corrupt-session", 503),
+            "{case}"
+        );
+        let msg_err = cold.messages(Default::default()).unwrap_err();
+        assert_eq!(
+            (msg_err.code.as_str(), msg_err.status),
+            ("corrupt-session", 503),
+            "{case}"
+        );
+        owner2.close().await;
+    }
 }

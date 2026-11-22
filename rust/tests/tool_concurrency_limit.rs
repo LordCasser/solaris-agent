@@ -41,6 +41,7 @@ fn interactive(limit: Option<u64>) -> Channel {
 
 fn workflow(limit: Option<u64>) -> Channel {
     Channel::Workflow(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -61,6 +62,7 @@ fn workflow(limit: Option<u64>) -> Channel {
 
 fn loop_channel(limit: Option<u64>) -> Channel {
     Channel::Loop(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,

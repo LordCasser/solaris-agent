@@ -8,6 +8,8 @@ use crate::util::{new_ref, now};
 
 /// 主 conversation 记录在日志里的变更 id:一个 session 只有一条。
 pub(crate) const RECORD_KEY: &str = "conversation:main";
+/// 同轮原位打断生效时写入物理消息槽的固定说明正文。
+pub(crate) const INTERRUPT_NOTE: &str = "本轮回答采样已被打断。";
 /// 前缀消息恒为物理 0 号条目,由首建批次写入且不参与公开分页。
 const PREFIX_INDEX: usize = 0;
 
@@ -74,6 +76,12 @@ pub(crate) fn closed_turn_at(
         "startedAt": turn["startedAt"].clone(),
         "endedAt": at,
     });
+    if let Some(deadline) = turn.get("deadlineAt") {
+        closed["deadlineAt"] = deadline.clone();
+    }
+    if let Some(resume) = turn.get("resumeAfterInterrupt") {
+        closed["resumeAfterInterrupt"] = resume.clone();
+    }
     if let Some(output) = output {
         closed["output"] = output.clone();
     }

@@ -1,11 +1,13 @@
 /** Frozen logical model request for one accepted input. */
 import type { Channel } from '../../definitions/channel.js';
 import type { Sampling } from '../../definitions/configOptions.js';
-import type { ProviderModel } from '../../definitions/provider.js';
+import { modelBindingHash } from '../../definitions/provider.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import type { ModelBinding } from './selection.js';
 import type { ModelMessage, ModelTool } from '../../llm/types.js';
 import { estimateInputTokens } from '../../llm/protocol.js';
 import { newRef } from '../../util/ids.js';
-import { clone } from '../../util/json.js';
+import { clone, isJsonObject } from '../../util/json.js';
 import { now } from '../../util/time.js';
 
 /** What a request freeze reads off its channel or named configuration. */
@@ -15,13 +17,36 @@ export type RequestSource = { model: string; sampling: Sampling };
 export type ChannelKind = Channel['kind'];
 
 /** The execution class that initiated one sampling. */
-export type RequestOrigin = 'interactive-turn' | 'investigation' | 'generation' | 'loop-round' | `child-${ChannelKind}`;
+export type RequestOrigin = 'manual-compaction' | 'interactive-turn' | 'investigation' | 'generation' | 'loop-round' | `child-${ChannelKind}`;
 
-/** The sampling role of one request: a main answer, a summary, or an internal ask. */
-export type RequestPurpose = 'answer' | 'summary' | 'ask';
+/** The sampling role of one request: a main answer, a summary, an internal ask, or recall synthesis. */
+export type RequestPurpose = 'answer' | 'summary' | 'ask' | 'recall';
 
-/** The business input one sampling belongs to, with the turn and conversation it ran in. */
-export type RequestOwner = { submissionId: string; turnId?: string; conversationKey?: string };
+/** One candidate message locator persisted with a `purpose: 'recall'` request (including uncited items). */
+export type RecallCandidateLocator = {
+  readonly ref: string;
+  readonly messageId: string;
+  readonly role: 'assistant' | 'tool';
+  readonly index: number;
+  readonly callRef?: string;
+  readonly responseRef?: string;
+};
+
+/** Internal link from a `purpose: 'recall'` request to its tool call, answer, budget, and provided candidates. */
+export type RecallRequestLink = {
+  readonly callRef: string;
+  readonly answerRef: string;
+  readonly query: string;
+  readonly cursor?: string;
+  readonly status: 'matches' | 'partial';
+  readonly next: { readonly query: string; readonly cursor: string } | null;
+  readonly cap: number;
+  readonly candidates: readonly RecallCandidateLocator[];
+};
+
+/** A sampling belongs either to an admitted input or to an idle maintenance operation. */
+export type RequestOwner = { submissionId: string; turnId?: string; conversationKey?: string; operationId?: never }
+  | { operationId: string; conversationKey: 'conversation'; submissionId?: never; turnId?: never };
 
 /** Why and for whom one request was sampled; frozen with it. */
 export type RequestAttribution = { origin: RequestOrigin; purpose: RequestPurpose; owner: RequestOwner };
@@ -40,6 +65,8 @@ export type RequestContextBudget = {
 export type FrozenRequest = {
   model: string;
   wireModel: string;
+  /** Private route fingerprint. Absent on records frozen before route binding. */
+  modelBindingHash?: string;
   maxOutputTokens: number;
   origin: RequestOrigin;
   purpose: RequestPurpose;
@@ -67,6 +94,26 @@ export type FrozenRequest = {
   };
   /** Internal ask preparation bound; source reads keep this physical snapshot. */
   historyUntilCommit?: number;
+  /** Internal id of the one included external input whose submitter this answer may use.
+   * Absent unless that input was unique at freeze. Not a provider or public field. */
+  submitterInputId?: string;
+  /** Internal summary-body filter. Absent replays the original unfiltered projection. */
+  summaryMaterialVersion?: 1;
+  /** Internal frozen synthesis flag copied from the channel onto an adopted answer. */
+  recallSynthesis?: boolean;
+  /** Internal recall synthesis binding: callRef, answerRef, original query/cap, and all provided candidates. */
+  recallFor?: RecallRequestLink;
+  /** Internal ordinary names this answer may discover. Absent when every ordinary tool is shown.
+   * Not a provider or public field, and not a tool schema. */
+  discoverableTools?: readonly string[];
+  /** Internal deferred tools this answer actually admitted, with the definition fingerprint frozen at admission.
+   * Not a provider or public field. Dispatch uses it to refuse a same-name tool whose definition moved. */
+  admittedTools?: readonly { name: string; fingerprint: string }[];
+  /** Internal skill catalog this answer froze. Absent means this request has no skill discovery.
+   * Not a provider field. A replacement copies it instead of measuring the freed window. */
+  skillDisclosure?: { mode: 'list' | 'search'; entries: readonly { id: string; description: string; whenToUse: string }[]; loadable: readonly string[]; catalogBudgetTokens: number };
+  /** Internal `skill:` sources disclosed as metadata or receipts. They authorize a read and never expand a body. */
+  catalogSkills?: readonly string[];
 };
 
 /** The origin of a sampling that ran in a root conversation of each channel kind. */
@@ -107,12 +154,14 @@ export function requestAttribution(kind: ChannelKind, purpose: RequestPurpose, s
  * request takes the smaller of the two. The execution attribution freezes with
  * it, and tool schemas, when a conversation carries tools, freeze here too.
  */
-export function buildRequest(source: RequestSource, model: ProviderModel, messages: ModelMessage[], attribution: RequestAttribution, tools?: readonly ModelTool[]): { ref: string; record: FrozenRequest } {
+export function buildRequest(source: RequestSource, binding: ModelBinding, messages: ModelMessage[], attribution: RequestAttribution, tools?: readonly ModelTool[]): { ref: string; record: FrozenRequest } {
+  const { provider, entry: model } = binding;
   const declared = source.sampling.maxOutputTokens;
   const contextTokens = model.contextTokens;
   const record: FrozenRequest = {
     model: source.model,
     wireModel: model.wireModelId ?? model.id,
+    modelBindingHash: modelBindingHash(source.model, provider, model),
     maxOutputTokens: declared === undefined ? model.maxOutputTokens : Math.min(declared, model.maxOutputTokens),
     origin: attribution.origin,
     purpose: attribution.purpose,
@@ -128,4 +177,80 @@ export function buildRequest(source: RequestSource, model: ProviderModel, messag
     headroomTokens: 0,
   };
   return { ref: newRef(), record };
+}
+
+/** The request a provider or custom outbound may see.
+
+    The journal keeps route, submitter, recall, and discoverable-name metadata
+    for compaction, attribution, and recovery. The send copy omits those
+    private fields without changing the frozen record. */
+export function providerRequest(request: FrozenRequest): FrozenRequest {
+  if (request.submitterInputId === undefined && request.modelBindingHash === undefined
+    && request.recallSynthesis === undefined && request.recallFor === undefined
+    && request.summaryMaterialVersion === undefined && request.discoverableTools === undefined
+    && request.admittedTools === undefined && request.skillDisclosure === undefined
+    && request.catalogSkills === undefined) {
+    return request;
+  }
+  const {
+    submitterInputId: _submitterInputId,
+    modelBindingHash: _modelBindingHash,
+    recallSynthesis: _recallSynthesis,
+    recallFor: _recallFor,
+    summaryMaterialVersion: _summaryMaterialVersion,
+    discoverableTools: _discoverableTools,
+    admittedTools: _admittedTools,
+    skillDisclosure: _skillDisclosure,
+    catalogSkills: _catalogSkills,
+    ...visible
+  } = request;
+  return visible;
+}
+
+const RECALL_LINK_KEYS = ['callRef', 'answerRef', 'query', 'cursor', 'status', 'next', 'cap', 'candidates'];
+const RECALL_CANDIDATE_KEYS = ['ref', 'messageId', 'role', 'index', 'callRef', 'responseRef'];
+
+function corruptRecallLink(): ServiceError {
+  return new ServiceError('corrupt-session', 503);
+}
+
+function nonemptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/** Strictly validate a persisted `recallFor` link on a `purpose: 'recall'` request. */
+export function parseRecallLink(value: unknown): RecallRequestLink {
+  if (!isJsonObject(value)) throw corruptRecallLink();
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== 'string' || !RECALL_LINK_KEYS.includes(key)) throw corruptRecallLink();
+  }
+  const { callRef, answerRef, query, cursor, status, next, cap, candidates } = value;
+  if (!nonemptyString(callRef) || !nonemptyString(answerRef) || !nonemptyString(query)) throw corruptRecallLink();
+  if (cursor !== undefined && !nonemptyString(cursor)) throw corruptRecallLink();
+  if (status !== 'matches' && status !== 'partial') throw corruptRecallLink();
+  if (status === 'partial') {
+    if (!isJsonObject(next)) throw corruptRecallLink();
+    const nextKeys = Reflect.ownKeys(next);
+    if (nextKeys.length !== 2 || !nextKeys.includes('query') || !nextKeys.includes('cursor')) throw corruptRecallLink();
+    if (!nonemptyString(next.query) || !nonemptyString(next.cursor)) throw corruptRecallLink();
+  } else if (next !== null) {
+    throw corruptRecallLink();
+  }
+  if (typeof cap !== 'number' || !Number.isSafeInteger(cap) || cap < 1) throw corruptRecallLink();
+  if (!Array.isArray(candidates) || candidates.length === 0) throw corruptRecallLink();
+  const seenRefs = new Set<string>();
+  for (const item of candidates) {
+    if (!isJsonObject(item)) throw corruptRecallLink();
+    for (const key of Reflect.ownKeys(item)) {
+      if (typeof key !== 'string' || !RECALL_CANDIDATE_KEYS.includes(key)) throw corruptRecallLink();
+    }
+    if (!nonemptyString(item.ref) || !nonemptyString(item.messageId)) throw corruptRecallLink();
+    if (item.role !== 'assistant' && item.role !== 'tool') throw corruptRecallLink();
+    if (typeof item.index !== 'number' || !Number.isSafeInteger(item.index) || item.index < 0) throw corruptRecallLink();
+    if (item.callRef !== undefined && !nonemptyString(item.callRef)) throw corruptRecallLink();
+    if (item.responseRef !== undefined && !nonemptyString(item.responseRef)) throw corruptRecallLink();
+    if (seenRefs.has(item.ref)) throw corruptRecallLink();
+    seenRefs.add(item.ref);
+  }
+  return value as unknown as RecallRequestLink;
 }

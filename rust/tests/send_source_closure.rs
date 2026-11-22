@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use solaris_agent::{
     AgentServer, Authorize, Decision, Delegation, Error, InteractiveChannel, ModelStream, Protocol,
     Replay, ServerOptions, Session, ToolDefinition, WorkflowConfiguration, define_delegation,
@@ -629,22 +630,13 @@ fn ask_newest(content: &'static str) -> impl Fn(&Value) -> Value + Send + Sync +
     }
 }
 
-/// 用上一轮 query 回执投影里的 artifactRef 读回同一份材料。
+/// 读回 query 证据文件。回执里的引用已是 p1. 定位符，这里按内容摘要寻址。
 fn read_produced_artifact(request: &Value) -> Value {
-    let marker = "artifactRef=";
-    let content = request["payload"]["messages"]
-        .as_array()
-        .expect("payload messages")
-        .iter()
-        .rev()
-        .find(|message| message["role"] == "tool" && message["name"] == "query")
-        .and_then(|message| message["content"].as_str())
-        .expect("query receipt");
-    let at = content.find(marker).expect("artifact reference") + marker.len();
-    let reference: String = content[at..]
-        .chars()
-        .take_while(|character| character.is_ascii_hexdigit())
-        .collect();
+    let _ = request;
+    let reference = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&json!({"found": "x".repeat(9000)})).unwrap())
+    );
     let arguments = json!({"artifactRef": reference, "offset": 0, "limit": 32}).to_string();
     tool_result(&[("read_artifact", &arguments)])
 }
@@ -1143,8 +1135,8 @@ async fn a_readable_message_still_defers_the_receiving_turn() {
             PARENT_MARKER,
             Lane::new(vec![
                 plain(create_call("material", "probe")),
-                gated(Arc::clone(&release), None, end_call()),
-                plain(end_call()),
+                gated(Arc::clone(&release), None, text_result("ok")),
+                plain(text_result("ok")),
             ]),
         ),
         (
@@ -1166,7 +1158,7 @@ async fn a_readable_message_still_defers_the_receiving_turn() {
     release.open();
     let outcome = finished(submission).await;
     assert_eq!(outcome["status"], "completed", "{outcome}");
-    assert_eq!(outcome["output"], json!({"answer": "ok"}));
+    assert_eq!(outcome["output"], "ok");
 
     // 可消费的消息仍推迟完成:它进入接收方历史后才收尾。
     let consumed = fixture.inbox().remove(0);
@@ -1260,8 +1252,8 @@ async fn an_unavailable_read_blocks_the_receiving_turn() {
             PARENT_MARKER,
             Lane::new(vec![
                 plain(create_call("material", "probe")),
-                gated(Arc::clone(&release), None, end_call()),
-                plain(end_call()),
+                gated(Arc::clone(&release), None, text_result("ok")),
+                plain(text_result("ok")),
             ]),
         ),
         (

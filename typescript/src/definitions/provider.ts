@@ -1,6 +1,7 @@
 /** Provider declaration validation and "provider/model" catalog identity. */
+import { createHash } from 'node:crypto';
 import { ServiceError } from '../errors/serviceError.js';
-import { clone, isJsonObject, onlyKeys } from '../util/json.js';
+import { canonicalJson, clone, isJsonObject, onlyKeys } from '../util/json.js';
 
 export type AuthScheme = 'bearer' | 'x-api-key';
 
@@ -15,20 +16,31 @@ export type ProviderModel = {
   streamByteLimit?: number;
 };
 
+type EndpointOptions = {
+  query?: Record<string, string>;
+  headers?: Record<string, string>;
+};
+
 export type Provider = {
   id: string;
   type?: 'chat-completions';
-  baseUrl: string;
-  auth: { scheme: AuthScheme; credentialRef: string };
+  auth: { scheme: AuthScheme; credentialRef: string; header?: string };
   models: ProviderModel[];
   outputLimitField?: OutputLimitField;
-};
+} & (
+  | { baseUrl: string; endpoint?: EndpointOptions & { url?: never } }
+  | { baseUrl?: never; endpoint: EndpointOptions & { url: string } }
+);
 
-const PROVIDER_KEYS = ['id', 'type', 'baseUrl', 'auth', 'models', 'outputLimitField'];
-const AUTH_KEYS = ['scheme', 'credentialRef'];
+const PROVIDER_KEYS = ['id', 'type', 'baseUrl', 'endpoint', 'auth', 'models', 'outputLimitField'];
+const AUTH_KEYS = ['scheme', 'credentialRef', 'header'];
+const ENDPOINT_KEYS = ['url', 'query', 'headers'];
 const MODEL_KEYS = ['id', 'wireModelId', 'contextTokens', 'maxOutputTokens', 'streamByteLimit'];
-const SCHEMES: readonly string[] = ['bearer', 'x-api-key'];
-const LIMIT_FIELDS: readonly string[] = ['max_tokens', 'max_completion_tokens'];
+
+const RESERVED_HEADERS = new Set([
+  'authorization', 'content-type', 'accept', 'host', 'content-length', 'transfer-encoding',
+  'connection', 'proxy-connection', 'proxy-authorization', 'keep-alive', 'te', 'trailer', 'upgrade', 'expect',
+]);
 
 /** Split a "provider/model" key into its two non-empty parts. */
 export function splitModel(model: unknown): [string, string] {
@@ -39,6 +51,33 @@ export function splitModel(model: unknown): [string, string] {
   const modelId = model.slice(slash + 1);
   if (!providerId || !modelId) throw new ServiceError('invalid-model');
   return [providerId, modelId];
+}
+
+/** Fingerprint a selected, validated catalog binding for a frozen request. */
+export function modelBindingHash(model: string, provider: Provider, entry: ProviderModel): string {
+  const { auth, baseUrl, endpoint } = provider;
+  const { id, wireModelId, contextTokens, maxOutputTokens, streamByteLimit } = entry;
+  const authHeader = auth.scheme === 'bearer' ? 'authorization' : (auth.header ?? 'x-api-key').toLowerCase();
+  const headers = Object.fromEntries(
+    Object.entries(endpoint?.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]),
+  );
+  const descriptor = {
+    model,
+    entry: {
+      id,
+      wireModelId: wireModelId ?? id,
+      contextTokens,
+      maxOutputTokens,
+      ...(streamByteLimit === undefined ? {} : { streamByteLimit }),
+    },
+    address: baseUrl === undefined ? { url: provider.endpoint.url } : { baseUrl },
+    query: endpoint?.query ?? {},
+    headers,
+    type: provider.type ?? 'chat-completions',
+    outputLimitField: provider.outputLimitField ?? 'max_completion_tokens',
+    auth: { scheme: auth.scheme, header: authHeader, credentialRef: auth.credentialRef },
+  };
+  return createHash('sha256').update(canonicalJson(descriptor), 'utf8').digest('hex');
 }
 
 function positive(value: unknown, code: string): void {
@@ -70,7 +109,7 @@ const BAD_PERCENT_ESCAPE = /%(?![0-9a-fA-F]{2})/;
 /** A scheme and an explicit `//authority`, captured up to the path. */
 const RAW_AUTHORITY = /^[A-Za-z][A-Za-z0-9+.\-]*:\/\/([^/?#]*)/;
 
-function httpUrl(value: unknown): void {
+function httpUrl(value: unknown): string {
   if (typeof value !== 'string') throw new ServiceError('invalid-provider-url');
   // The protocol resolves `chat/completions` against this raw string, not against the
   // parsed URL, so a C0 control or space that WHATWG parsing keeps (`http://h\u001f`,
@@ -102,13 +141,68 @@ function httpUrl(value: unknown): void {
     throw new ServiceError('invalid-provider-url');
   }
   if (protocol !== 'http:' && protocol !== 'https:') throw new ServiceError('invalid-provider-url');
+  return value;
 }
 
-function validateAuth(auth: unknown): void {
+function isHeaderName(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && !/[^!#$%&'*+\-.^_`|~0-9A-Za-z]/.test(value);
+}
+
+function validateAuth(auth: unknown): Provider['auth'] {
   if (!isJsonObject(auth)) throw new ServiceError('invalid-auth');
   onlyKeys(auth, AUTH_KEYS, 'invalid-auth');
-  if (typeof auth.scheme !== 'string' || !SCHEMES.includes(auth.scheme)) throw new ServiceError('invalid-auth');
-  if (typeof auth.credentialRef !== 'string' || !auth.credentialRef) throw new ServiceError('invalid-auth');
+  const { scheme, credentialRef, header } = auth;
+  if (scheme !== 'bearer' && scheme !== 'x-api-key') throw new ServiceError('invalid-auth');
+  if (typeof credentialRef !== 'string' || !credentialRef) throw new ServiceError('invalid-auth');
+  if (header === undefined) return { scheme, credentialRef };
+  if (scheme !== 'x-api-key' || !isHeaderName(header)) throw new ServiceError('invalid-auth');
+  const name = header.toLowerCase();
+  if (RESERVED_HEADERS.has(name) || name === 'cookie' || name === 'set-cookie') throw new ServiceError('invalid-auth');
+  return { scheme, credentialRef, header };
+}
+
+/** Read an endpoint object once so the data validated here is the data we copy. */
+function readEndpointObject(value: unknown): Record<string, unknown> {
+  if (!isJsonObject(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
+    throw new ServiceError('invalid-endpoint');
+  }
+  const entries: [string, unknown][] = [];
+  for (const key of Reflect.ownKeys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (typeof key !== 'string' || !field?.enumerable || !('value' in field)) {
+      throw new ServiceError('invalid-endpoint');
+    }
+    entries.push([key, field.value]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function validateQuery(value: unknown): EndpointOptions['query'] {
+  if (value === undefined) return undefined;
+  const query = readEndpointObject(value);
+  for (const [key, field] of Object.entries(query)) {
+    if (!key || !key.isWellFormed() || typeof field !== 'string' || !field.isWellFormed()) {
+      throw new ServiceError('invalid-endpoint');
+    }
+  }
+  return query as Record<string, string>;
+}
+
+function validateHeaders(value: unknown, authHeader: string | undefined): EndpointOptions['headers'] {
+  if (value === undefined) return undefined;
+  const headers = readEndpointObject(value);
+  const seen = new Set([...RESERVED_HEADERS, 'x-api-key']);
+  if (authHeader !== undefined) seen.add(authHeader.toLowerCase());
+  for (const [key, field] of Object.entries(headers)) {
+    if (!isHeaderName(key)) throw new ServiceError('invalid-endpoint');
+    const name = key.toLowerCase();
+    if (seen.has(name)) throw new ServiceError('invalid-endpoint');
+    if (typeof field !== 'string' || !field || /[^ -~]/.test(field) || field.startsWith(' ') || field.endsWith(' ')) {
+      throw new ServiceError('invalid-endpoint');
+    }
+    seen.add(name);
+  }
+  return headers as Record<string, string>;
 }
 
 function validateModel(model: unknown): void {
@@ -120,7 +214,7 @@ function validateModel(model: unknown): void {
   streamLimit(model.streamByteLimit);
 }
 
-function validateModels(models: unknown): void {
+function validateModels(models: unknown): asserts models is ProviderModel[] {
   if (!Array.isArray(models) || models.length === 0) throw new ServiceError('invalid-models');
   const ids: string[] = [];
   for (const model of models) {
@@ -136,13 +230,28 @@ function validateModels(models: unknown): void {
 export function validateProvider(provider: unknown): Provider {
   if (!isJsonObject(provider)) throw new ServiceError('invalid-provider');
   onlyKeys(provider, PROVIDER_KEYS, 'invalid-provider');
-  if (typeof provider.id !== 'string' || !provider.id || provider.id.includes('/')) throw new ServiceError('invalid-provider-id');
-  const type = provider.type === undefined ? 'chat-completions' : provider.type;
-  if (type !== 'chat-completions') throw new ServiceError('unsupported-provider');
-  httpUrl(provider.baseUrl);
-  validateAuth(provider.auth);
-  const limitField = provider.outputLimitField === undefined ? 'max_completion_tokens' : provider.outputLimitField;
-  if (typeof limitField !== 'string' || !LIMIT_FIELDS.includes(limitField)) throw new ServiceError('invalid-output-limit-field');
-  validateModels(provider.models);
-  return clone(provider) as Provider;
+  const { id, type, baseUrl, endpoint: endpointDeclaration, models, outputLimitField } = provider;
+  if (typeof id !== 'string' || !id || id.includes('/')) throw new ServiceError('invalid-provider-id');
+  if (type !== undefined && type !== 'chat-completions') throw new ServiceError('unsupported-provider');
+
+  const endpoint = endpointDeclaration === undefined ? undefined : readEndpointObject(endpointDeclaration);
+  if (endpoint !== undefined) onlyKeys(endpoint, ENDPOINT_KEYS, 'invalid-endpoint');
+  const exactUrl = endpoint?.url;
+  if ((baseUrl === undefined) === (exactUrl === undefined)) throw new ServiceError('invalid-provider-url');
+  const url = httpUrl(baseUrl === undefined ? exactUrl : baseUrl);
+
+  const auth = validateAuth(provider.auth);
+  const options = endpoint && {
+    query: validateQuery(endpoint.query),
+    headers: validateHeaders(endpoint.headers, auth.header),
+  };
+  if (outputLimitField !== undefined && outputLimitField !== 'max_tokens' && outputLimitField !== 'max_completion_tokens') {
+    throw new ServiceError('invalid-output-limit-field');
+  }
+  validateModels(models);
+
+  const common = { id, type, auth, models, outputLimitField } as const;
+  return exactUrl === undefined
+    ? clone({ ...common, baseUrl: url, endpoint: options })
+    : clone({ ...common, endpoint: { url, ...options } });
 }

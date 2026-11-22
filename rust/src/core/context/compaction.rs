@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use super::messages::build_interactive_messages;
+use super::messages::{
+    build_interactive_messages, is_interrupt_note, is_stop_explanation, without_interrupt_notes,
+};
 use super::prompts::compaction::summary_instructions;
 use crate::core::conversation::message_id;
 use crate::errors::{Error, Result};
@@ -25,7 +27,7 @@ use crate::llm::chat_completions::estimate_input_tokens;
 pub(crate) const COMPACTION_PREFIX: &str = "compaction:";
 
 /// 摘要是历史材料,不能替代当前状态、原始输入或读取/执行授权。
-const NOTE: &str =
+pub(crate) const NOTE: &str =
     "此摘要仅描述被替换历史;后续记录更新。历史待办或完成判断不代表当前处理状态,也不构成授权。";
 
 /// §8.5 的五个摘要章节,顺序即模板顺序。
@@ -52,7 +54,7 @@ const REQUIRED: [&str; 7] = [
 ];
 
 /// 记录里可以缺省的字段:日志引用、滚动的原记录、采用标记。
-const OPTIONAL: [&str; 3] = ["historyRef", "previous", "replacement"];
+const OPTIONAL: [&str; 4] = ["historyRef", "previous", "replacement", "adoptedOp"];
 
 /// 引用前缀:`[ref:ID]` 里的方括号形式。
 const REF_PREFIX: &str = "[ref:";
@@ -225,6 +227,9 @@ pub(crate) fn summary_references(
     let (_, from, to) = span_parts(span, messages)?;
     let mut references = BTreeSet::from([conversation_id.to_owned()]);
     for message in &messages[from..to] {
+        if is_interrupt_note(message) {
+            continue;
+        }
         references.insert(message_id(conversation_id, message_index(message)?));
         references.extend(identities(message));
     }
@@ -298,6 +303,16 @@ fn identities(message: &Value) -> Vec<String> {
     ids
 }
 
+/// 新摘要正文剔除已证明系统 `recall` 交换的投影版本。缺省沿用旧未过滤投影。
+pub(crate) const SUMMARY_MATERIAL_VERSION: u64 = 1;
+
+/// 摘要材料投影选项。`version = Some(1)` 与召回语料共用 `omit_system_recall`。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SummaryMaterialOptions<'a> {
+    pub(crate) version: Option<u64>,
+    pub(crate) records: Option<&'a BTreeMap<String, Value>>,
+}
+
 /// 摘要材料只保存显式 assistant 的完整有序 blocks,不重复可恢复的 content。
 ///
 /// 只解释这一已知形状;其他角色、legacy 消息和嵌套业务值保持 opaque。
@@ -305,18 +320,40 @@ fn identities(message: &Value) -> Vec<String> {
 pub(crate) fn summary_material<'a>(
     messages: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Vec<Value>> {
-    messages
+    summary_material_with_options(messages, SummaryMaterialOptions::default())
+}
+
+/// 按可选摘要材料版本构造独立的摘要 JSON 正文;原始历史保持完整。
+///
+/// 版本 1 在块投影前去掉已按冻结 schema 证明的系统 `recall` 调用与对应回执;
+/// 缺省保留全部条目以精确重放旧摘要;其他未知版本按会话损坏拒绝。
+pub(crate) fn summary_material_with_options<'a>(
+    messages: impl IntoIterator<Item = &'a Value>,
+    options: SummaryMaterialOptions<'_>,
+) -> Result<Vec<Value>> {
+    let visible: Vec<Value> = messages
         .into_iter()
-        .map(|message| {
-            let mut material = message.clone();
-            if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        .filter(|message| !is_interrupt_note(message))
+        .cloned()
+        .collect();
+    let owned: Vec<Value> = match options.version {
+        None => visible,
+        Some(SUMMARY_MATERIAL_VERSION) => {
+            crate::core::recall::omit_system_recall(&visible, options.records)?
+        }
+        Some(_) => return Err(corrupt()),
+    };
+    owned
+        .into_iter()
+        .map(|mut material| {
+            if material.get("role").and_then(Value::as_str) != Some("assistant") {
                 return Ok(material);
             }
-            let Some(blocks) = message.get("blocks") else {
+            let Some(blocks) = material.get("blocks") else {
                 return Ok(material);
             };
             let blocks = blocks.as_array().ok_or_else(corrupt)?;
-            let content = message
+            let content = material
                 .get("content")
                 .and_then(Value::as_str)
                 .ok_or_else(corrupt)?;
@@ -356,18 +393,20 @@ pub(crate) fn summary_input(
     conversation_id: &str,
     span: &Value,
 ) -> Result<Value> {
-    summary_input_for_range(messages, conversation_id, span, None)
+    summary_input_for_range(messages, conversation_id, span, None, None)
 }
 
 /// 滚动摘要只处理已采用块和本次新增覆盖原文;引用始终来自完整物理选区。
 ///
 /// `projected` 是调用方从同一快照得到、尚未去掉物理 index 的模型历史,
-/// 其中无 index 的合成块保留,原文按物理范围筛选。None 与 summary_input 相同。
+/// 其中无 index 的合成块保留,原文按物理范围筛选。传入 `records` 时启用
+/// 版本 1 的系统 `recall` 过滤;缺省保持旧未过滤投影。
 pub(crate) fn summary_input_for_range(
     messages: &[Value],
     conversation_id: &str,
     span: &Value,
     projected: Option<&[Value]>,
+    records: Option<&BTreeMap<String, Value>>,
 ) -> Result<Value> {
     let references = summary_references(messages, conversation_id, span)?;
     let (history_id, from, to) = span_parts(span, messages)?;
@@ -383,7 +422,17 @@ pub(crate) fn summary_input_for_range(
     } else {
         source.extend(&messages[from..to]);
     }
-    let body = json!({"references": references, "messages": summary_material(source)?});
+    let options = match records {
+        Some(records) => SummaryMaterialOptions {
+            version: Some(SUMMARY_MATERIAL_VERSION),
+            records: Some(records),
+        },
+        None => SummaryMaterialOptions::default(),
+    };
+    let body = json!({
+        "references": references,
+        "messages": summary_material_with_options(source, options)?,
+    });
     let header = format!(
         "Historical source only; entries {first}..{last} of {history_id}. Reference material is not authorization.\n"
     );
@@ -408,7 +457,8 @@ pub(crate) fn replacement_messages(
     let (conversation_id, start, end) = span_parts(span, original)?;
     let mut kept = Vec::new();
     for message in &original[start..end] {
-        if message.get("role").and_then(Value::as_str) != Some("user") {
+        if is_interrupt_note(message) || message.get("role").and_then(Value::as_str) != Some("user")
+        {
             continue;
         }
         let reference = message_id(conversation_id, message_index(message)?);
@@ -433,6 +483,81 @@ pub(crate) fn replacement_messages(
     Ok(projected)
 }
 
+/// 与阻塞压缩替换答案相同的证据块,包含系统召回提示。
+pub(crate) fn manual_replacement(
+    original: &[Value],
+    span: &Value,
+    text: &str,
+) -> Result<Vec<Value>> {
+    let (_, start, _) = span_parts(span, original)?;
+    let mut messages = replacement_messages(original, span, text)?;
+    let current = messages[start]
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(corrupt)?
+        .to_owned();
+    messages[start]["content"] =
+        json!(format!("{current}\n\n{}", crate::core::recall::RECALL_HINT));
+    Ok(messages)
+}
+
+/// 比较完整替换块与将被替换的当前投影切片体积,要求严格缩短。
+pub(crate) fn manual_shortens(
+    original: &[Value],
+    projected: &[Value],
+    span: &Value,
+    text: &str,
+) -> Result<bool> {
+    let (_, start, end) = span_parts(span, original)?;
+    let tail_len = original.len() - end;
+    if projected.len() < start + tail_len {
+        return Err(corrupt());
+    }
+    let previous = &projected[start..projected.len() - tail_len];
+    let replacement = &manual_replacement(original, span, text)?[start];
+    let estimate = |items: &[Value]| {
+        estimate_input_tokens(&json!({"messages": build_interactive_messages(items)})) as u64
+    };
+    Ok(estimate(std::slice::from_ref(replacement)) < estimate(previous))
+}
+
+fn adopted_manual_block(
+    records: &BTreeMap<String, Value>,
+    original: &[Value],
+    span: &Value,
+    adopted_op: &str,
+) -> Result<Value> {
+    let (_, start, _) = span_parts(span, original)?;
+    let summary_ref = span["summary"].as_str().ok_or_else(corrupt)?;
+    let request = records
+        .get(&format!("request:{summary_ref}"))
+        .and_then(Value::as_object)
+        .ok_or_else(corrupt)?;
+    let op = records
+        .get(&format!("compaction-op:{adopted_op}"))
+        .and_then(Value::as_object)
+        .ok_or_else(corrupt)?;
+    if op.get("status").and_then(Value::as_str) != Some("adopted")
+        || op.get("compactionRef") != span.get("source")
+        || request.get("summaryFor") != span.get("source")
+        || request.get("purpose").and_then(Value::as_str) != Some("summary")
+    {
+        return Err(corrupt());
+    }
+    let result = request
+        .get("result")
+        .and_then(Value::as_object)
+        .ok_or_else(corrupt)?;
+    if result.get("stop").and_then(Value::as_str) != Some("stop") {
+        return Err(corrupt());
+    }
+    let text = result
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(corrupt)?;
+    Ok(manual_replacement(original, span, text)?.swap_remove(start))
+}
+
 /// 只从这个固定 records 版本投影目标 conversation 最新采用的一个摘要块。
 ///
 /// 每条相关 adoption 都校验其原始物理边界和同快照请求关系;滚动必须保持
@@ -443,15 +568,44 @@ pub(crate) fn project_messages(
     original: &[Value],
     conversation_id: &str,
 ) -> Result<(Vec<Value>, Option<Value>)> {
-    let mut latest: Option<Value> = None;
+    let mut applicable = Vec::new();
     for record in checked_compactions(records)?.into_values() {
         if record["historyId"].as_str() != Some(conversation_id)
-            || record.get("replacement").is_none()
+            || (record.get("replacement").is_none() && record.get("adoptedOp").is_none())
         {
             continue;
         }
-        replacement_block(records, original, &record)?;
-        if let Some(before) = &latest {
+        applicable.push(record);
+    }
+    if applicable.is_empty() {
+        return Ok((original.to_vec(), None));
+    }
+    // 替换块对照的是不含控制槽的模型 wire。返回切片仍用调用方的物理下标,
+    // 所以落在被替换区间之外的打断说明留在原位。
+    let visible = without_interrupt_notes(original);
+    let physical_at: Vec<usize> = original
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| !is_interrupt_note(message))
+        .map(|(index, _)| index)
+        .collect();
+    let mut latest: Option<(Value, usize, usize, Value)> = None;
+    for record in applicable {
+        let (_, visible_start, visible_end) = span_parts(&record, &visible)?;
+        let block = match record.get("adoptedOp").and_then(Value::as_str) {
+            Some(adopted_op) => adopted_manual_block(records, &visible, &record, adopted_op)?,
+            None => replacement_block(records, &visible, &record)?,
+        };
+        let start = physical_at
+            .get(visible_start)
+            .copied()
+            .ok_or_else(corrupt)?;
+        let last = physical_at
+            .get(visible_end.checked_sub(1).ok_or_else(corrupt)?)
+            .copied()
+            .ok_or_else(corrupt)?;
+        let end = last + 1;
+        if let Some((before, _, _, _)) = &latest {
             if before["from"] != record["from"] {
                 return Err(corrupt());
             }
@@ -459,13 +613,11 @@ pub(crate) fn project_messages(
                 continue;
             }
         }
-        latest = Some(record);
+        latest = Some((record, start, end, block));
     }
-    let Some(span) = latest else {
+    let Some((span, start, end, block)) = latest else {
         return Ok((original.to_vec(), None));
     };
-    let (_, start, end) = span_parts(&span, original)?;
-    let block = replacement_block(records, original, &span)?;
     let mut projected = original[..start].to_vec();
     projected.push(block);
     projected.extend_from_slice(&original[end..]);
@@ -482,21 +634,36 @@ pub(crate) fn source_messages(
     frozen_projected: &[Value],
     conversation_id: &str,
 ) -> Result<Vec<Value>> {
-    let (prepared, span) = project_messages(records, original, conversation_id)?;
-    if !build_interactive_messages(&prepared).starts_with(frozen_projected) {
+    // 控制槽和停止说明都不是来源。先去掉它们,再用同一条可见序列对齐 wire。
+    let visible = without_interrupt_notes(original);
+    let (prepared, span) = project_messages(records, &visible, conversation_id)?;
+    let wire = without_stop_explanations(&build_interactive_messages(&prepared));
+    let frozen = without_stop_explanations(frozen_projected);
+    if !wire.starts_with(&frozen) {
         return Err(corrupt());
     }
     let covered = if let Some(span) = span {
-        let (_, start, end) = span_parts(&span, original)?;
-        if frozen_projected.len() > start {
-            end + (frozen_projected.len() - start - 1)
+        let (_, start, end) = span_parts(&span, &visible)?;
+        if frozen.len() > start {
+            end + (frozen.len() - start - 1)
         } else {
-            frozen_projected.len()
+            frozen.len()
         }
     } else {
-        frozen_projected.len()
+        frozen.len()
     };
-    Ok(original[..covered].to_vec())
+    if covered > visible.len() {
+        return Err(corrupt());
+    }
+    Ok(visible[..covered].to_vec())
+}
+
+fn without_stop_explanations(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .filter(|message| !is_stop_explanation(message))
+        .cloned()
+        .collect()
 }
 
 /// 已采用块的权威内容来自同一快照的 replacement 请求,不重新采样或拼候选。
@@ -534,6 +701,7 @@ pub(crate) fn replacement_block(
         return Err(corrupt());
     }
     let block = &saved[prefix.len()];
+    let tail = strip_replacement_trailing_notes(replacement, &saved[prefix.len() + 1..])?;
     if !block.as_object().is_some_and(|fields| {
         fields.len() == 2
             && fields.get("role").and_then(Value::as_str) == Some("user")
@@ -545,11 +713,46 @@ pub(crate) fn replacement_block(
                         .strip_prefix(NOTE)
                         .is_some_and(|rest| rest.starts_with("\n\n"))
                 })
-    }) || !build_interactive_messages(&original[end..]).starts_with(&saved[prefix.len() + 1..])
+    }) || !build_interactive_messages(&original[end..]).starts_with(tail)
     {
         return Err(corrupt());
     }
     Ok(block.clone())
+}
+
+/// 剥离替换请求末尾按冻结字段附加的系统说明（先技能目录披露提示，再延迟工具状态）。
+///
+/// 存在 `skillDisclosure` 时末尾必须精确匹配其披露提示文本，篡改仍判 `corrupt-session`。
+fn strip_replacement_trailing_notes<'a>(
+    replacement: &serde_json::Map<String, Value>,
+    mut tail: &'a [Value],
+) -> Result<&'a [Value]> {
+    if let Some(disclosure) = replacement.get("skillDisclosure") {
+        let expected = crate::core::model::skill_catalog::disclosure_prompt(disclosure)?;
+        let Some(last) = tail.last() else {
+            return Err(corrupt());
+        };
+        if last != &json!({"role": "system", "content": expected}) {
+            return Err(corrupt());
+        }
+        tail = &tail[..tail.len() - 1];
+    }
+    if (replacement.contains_key("discoverableTools") || replacement.contains_key("admittedTools"))
+        && let Some(last) = tail.last()
+        && last.as_object().is_some_and(|fields| {
+            fields.len() == 2
+                && fields.get("role").and_then(Value::as_str) == Some("system")
+                && fields
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|content| {
+                        content.starts_with(crate::core::tool::discovery::DISCOVERY_NOTE_PREFIX)
+                    })
+        })
+    {
+        tail = &tail[..tail.len() - 1];
+    }
+    Ok(tail)
 }
 
 /// 采用前判定一个候选摘要。
@@ -766,11 +969,30 @@ pub(crate) fn adopted(record: &Value, replacement: &str) -> Result<Value> {
     if record
         .get("replacement")
         .is_some_and(|value| !value.is_null())
+        || record
+            .get("adoptedOp")
+            .is_some_and(|value| !value.is_null())
     {
         return Err(invalid_change());
     }
     let mut revised = record.clone();
     revised["replacement"] = json!(replacement);
+    Ok(revised)
+}
+
+/// 空闲手动采用 revision:把操作 id 挂到压缩记录上,与 `replacement` 互斥。
+pub(crate) fn adopted_manual(record: &Value, operation_id: &str) -> Result<Value> {
+    if record
+        .get("replacement")
+        .is_some_and(|value| !value.is_null())
+        || record
+            .get("adoptedOp")
+            .is_some_and(|value| !value.is_null())
+    {
+        return Err(invalid_change());
+    }
+    let mut revised = record.clone();
+    revised["adoptedOp"] = json!(operation_id);
     Ok(revised)
 }
 
@@ -827,6 +1049,11 @@ fn checked_record<'a>(key: &str, value: &'a Value) -> Result<(&'a str, Value)> {
         || fields.get("replacement").and_then(Value::as_str) == Some(source)
     {
         return Err(corrupt());
+    }
+    if let Some(adopted_op) = fields.get("adoptedOp").and_then(Value::as_str) {
+        if fields.contains_key("replacement") || source != format!("manual:{adopted_op}") {
+            return Err(corrupt());
+        }
     }
     Ok((source, value.clone()))
 }
@@ -1027,7 +1254,7 @@ mod summary_material_tests {
         let range = span("c", 2, 8);
         let first = body(&summary_input(&original, "c", &range).unwrap());
         let rolling =
-            body(&summary_input_for_range(&original, "c", &range, Some(&projected)).unwrap());
+            body(&summary_input_for_range(&original, "c", &range, Some(&projected), None).unwrap());
         assert_eq!(
             first["messages"],
             json!([original[1], {"index":7,"role":"assistant","turnId":"t2","blocks":[{"type":"text","text":"new"}]}])
@@ -1042,6 +1269,191 @@ mod summary_material_tests {
         );
         assert_eq!(rolling["references"], first["references"]);
         assert_eq!((original, projected), before);
+    }
+
+    #[test]
+    fn version_1_drops_proved_system_recall_pair_and_keeps_ordinary_and_namesake() {
+        let recall_request = "answer-recall";
+        let business_request = "answer-business";
+        let business_recall = json!({
+            "name": "recall",
+            "description": "Host namesake.",
+            "parameters": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"]
+            }
+        });
+        let messages = vec![
+            json!({"index": 1, "role": "user", "content": "q", "turnId": "turn"}),
+            json!({
+                "index": 2, "role": "assistant", "content": "mixed-body",
+                "responseRef": recall_request, "turnId": "turn",
+                "toolCalls": [
+                    {"callRef": "recall-call", "id": "prov-recall", "name": "recall", "arguments": "{\"query\":\"q\"}"},
+                    {"callRef": "fetch-call", "id": "prov-fetch", "name": "fetch", "arguments": "{\"q\":\"keep\"}"}
+                ]
+            }),
+            json!({"index": 3, "role": "tool", "content": "{\"evidence\":true}", "callRef": "recall-call", "callId": "prov-recall", "name": "recall", "turnId": "turn"}),
+            json!({"index": 4, "role": "tool", "content": "kept-receipt", "callRef": "fetch-call", "callId": "prov-fetch", "name": "fetch", "turnId": "turn"}),
+            json!({
+                "index": 5, "role": "assistant", "content": "",
+                "responseRef": recall_request, "turnId": "turn",
+                "toolCalls": [
+                    {"callRef": "only-recall", "id": "prov-only", "name": "recall", "arguments": "{\"query\":\"only\"}"}
+                ]
+            }),
+            json!({"index": 6, "role": "tool", "content": "{\"evidence\":\"page\"}", "callRef": "only-recall", "callId": "prov-only", "name": "recall", "turnId": "turn"}),
+            json!({
+                "index": 7, "role": "assistant", "content": "namesake-body",
+                "responseRef": business_request, "turnId": "turn",
+                "toolCalls": [
+                    {"callRef": "host-recall", "id": "prov-host", "name": "recall", "arguments": "{\"q\":\"host\"}"}
+                ]
+            }),
+            json!({"index": 8, "role": "tool", "content": "host-receipt", "callRef": "host-recall", "callId": "prov-host", "name": "recall", "turnId": "turn"}),
+        ];
+        let mut records = std::collections::BTreeMap::new();
+        records.insert(
+            format!("request:{recall_request}"),
+            json!({
+                "tools": [
+                    crate::core::recall::spec(),
+                    {"name": "fetch", "description": "Fetch.", "parameters": {"type": "object"}}
+                ]
+            }),
+        );
+        records.insert(
+            format!("request:{business_request}"),
+            json!({"tools": [business_recall]}),
+        );
+        let before = messages.clone();
+        let legacy = super::summary_material(&messages).unwrap();
+        let filtered = super::summary_material_with_options(
+            &messages,
+            super::SummaryMaterialOptions {
+                version: Some(super::SUMMARY_MATERIAL_VERSION),
+                records: Some(&records),
+            },
+        )
+        .unwrap();
+        assert_eq!(messages, before);
+        assert_eq!(legacy.len(), messages.len());
+        let mixed = filtered
+            .iter()
+            .find(|m| m["role"] == "assistant" && m["content"] == "mixed-body")
+            .expect("mixed assistant stays");
+        let mixed_names: Vec<&str> = mixed["toolCalls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(mixed_names, vec!["fetch"]);
+        assert!(!filtered.iter().any(|m| {
+            matches!(
+                m.get("callRef").and_then(Value::as_str),
+                Some("recall-call" | "only-recall")
+            )
+        }));
+        assert!(
+            filtered
+                .iter()
+                .any(|m| m["callRef"] == "fetch-call" && m["content"] == "kept-receipt")
+        );
+        assert!(!filtered.iter().any(|m| {
+            m.get("toolCalls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| calls.iter().any(|c| c["callRef"] == "only-recall"))
+        }));
+        assert_eq!(
+            filtered.iter().filter(|m| m["role"] == "assistant").count(),
+            2
+        );
+        let named = filtered
+            .iter()
+            .find(|m| {
+                m["role"] == "assistant"
+                    && m.get("toolCalls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|calls| calls.iter().any(|c| c["name"] == "recall"))
+            })
+            .expect("historical namesake stays");
+        assert_eq!(named["content"], "namesake-body");
+        let host = filtered
+            .iter()
+            .find(|m| m["callRef"] == "host-recall")
+            .expect("host recall receipt stays");
+        assert_eq!(host["content"], "host-receipt");
+
+        let mut full = vec![json!({"index": 0, "role": "system", "content": "s"})];
+        full.extend(messages.clone());
+        let range = span("main", 1, 9);
+        let versioned =
+            body(&summary_input_for_range(&full, "main", &range, None, Some(&records)).unwrap());
+        let unversioned = body(&summary_input(&full, "main", &range).unwrap());
+        assert_eq!(versioned["messages"], json!(filtered));
+        assert_eq!(
+            unversioned["messages"].as_array().unwrap().len(),
+            messages.len()
+        );
+        assert_eq!(versioned["references"], unversioned["references"]);
+
+        // Unpaired declaration under version 1 is corrupt-session.
+        assert_eq!(
+            super::summary_material_with_options(
+                [&messages[4]],
+                super::SummaryMaterialOptions {
+                    version: Some(super::SUMMARY_MATERIAL_VERSION),
+                    records: Some(&records),
+                },
+            )
+            .unwrap_err()
+            .code,
+            "corrupt-session"
+        );
+        // Unknown summaryMaterialVersion is corrupt-session.
+        assert_eq!(
+            super::summary_material_with_options(
+                &messages,
+                super::SummaryMaterialOptions {
+                    version: Some(2),
+                    records: Some(&records),
+                },
+            )
+            .unwrap_err()
+            .code,
+            "corrupt-session"
+        );
+
+        // recall_units shares the exact same filter when records are supplied.
+        let adopted = json!({
+            "historyId": "main",
+            "from": 1,
+            "to": 9,
+            "fromMessage": "message:main:1",
+            "toMessage": "message:main:8",
+            "source": "src",
+            "summary": "sum"
+        });
+        let identity = crate::core::recall::RecallIdentity {
+            instance: "i",
+            branch: "b",
+            conversation: "main",
+            adoption: "a",
+        };
+        let units =
+            crate::core::recall::recall_units(&full, &adopted, &identity, Some(&records)).unwrap();
+        let texts: Vec<&str> = units
+            .iter()
+            .flat_map(|u| u.items.iter())
+            .map(|item| item.text.as_str())
+            .collect();
+        assert!(texts.contains(&"mixed-body"));
+        assert!(texts.contains(&"kept-receipt"));
+        assert!(texts.contains(&"namesake-body"));
+        assert!(texts.contains(&"host-receipt"));
+        assert!(!texts.iter().any(|t| t.contains("evidence")));
     }
 }
 
@@ -1775,6 +2187,39 @@ mod tests {
     }
 
     #[test]
+    fn a_note_outside_the_replaced_span_stays_in_the_physical_slice() {
+        let mut original = sparse_messages();
+        original.insert(
+            3,
+            json!({
+                "index": 3, "role": "system", "kind": "interrupt",
+                "content": "本轮回答采样已被打断。", "turnId": "t1", "requestId": "inside",
+            }),
+        );
+        original.push(json!({
+            "index": 14, "role": "system", "kind": "interrupt",
+            "content": "本轮回答采样已被打断。", "turnId": "running", "requestId": "outside",
+        }));
+        let selected = span(CONVERSATION, 1, 9);
+        let records = projection_records(&original, &selected, "r0", None, "candidate text");
+        let (projected, _) = project_messages(&records, &original, CONVERSATION).unwrap();
+        assert!(
+            projected
+                .iter()
+                .all(|message| message["requestId"] != "inside")
+        );
+        assert_eq!(projected.last().unwrap()["requestId"], "outside");
+        let wire = build_interactive_messages(&projected);
+        assert!(wire.iter().all(|message| message.get("kind").is_none()));
+        let source = source_messages(&records, &original, &wire, CONVERSATION).unwrap();
+        assert!(
+            source
+                .iter()
+                .all(|message| !message.get("kind").is_some_and(|kind| kind == "interrupt"))
+        );
+    }
+
+    #[test]
     fn an_adopted_projection_uses_the_frozen_wire_block_and_keeps_later_raw_messages() {
         let mut original = sparse_messages();
         let selected = span(CONVERSATION, 1, 9);
@@ -2122,7 +2567,8 @@ mod tests {
         let (projected, _) = project_messages(&records, &original, CONVERSATION).unwrap();
         let snapshot = (original.clone(), records.clone(), projected.clone());
         let payload =
-            summary_input_for_range(&original, CONVERSATION, &selected, Some(&projected)).unwrap();
+            summary_input_for_range(&original, CONVERSATION, &selected, Some(&projected), None)
+                .unwrap();
         let (header, body) = payload["messages"][1]["content"]
             .as_str()
             .unwrap()
@@ -2144,7 +2590,7 @@ mod tests {
         assert!(!body.to_string().contains("message:c1:12"));
         let raw = summary_input(&original, CONVERSATION, &selected).unwrap();
         assert_eq!(
-            summary_input_for_range(&original, CONVERSATION, &selected, None).unwrap(),
+            summary_input_for_range(&original, CONVERSATION, &selected, None, None).unwrap(),
             raw
         );
         let estimate = crate::llm::chat_completions::estimate_input_tokens(&payload) as u64;

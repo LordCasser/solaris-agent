@@ -14,7 +14,7 @@ pub(crate) fn response_view(
         return Err(Error::new("response-not-found", 404));
     }
     let saved = request(records, reference)?;
-    owner(records, saved)?;
+    owner(records, reference, saved)?;
     let model = text(saved, "model")?;
     if model.is_empty() {
         return Err(corrupt());

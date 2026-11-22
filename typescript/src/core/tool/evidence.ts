@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ServiceError } from '../../errors/serviceError.js';
 import { clone, persistableReplacer } from '../../util/json.js';
-import type { CallEvidence } from './records.js';
+import type { CallContinuation, CallEvidence, ContinuationKind } from './records.js';
 
 /** Evidence at or below this serialized size stays inline in the call record. */
 export const INLINE_EVIDENCE_BYTES = 8192;
@@ -12,14 +12,27 @@ export const INLINE_EVIDENCE_BYTES = 8192;
 /** The artifact file name shape: its own content digest. */
 export const ARTIFACT_REF = /^[0-9a-f]{64}$/;
 
+/** The producer-scoped continuation locator shape: `p1.` plus 64 lowercase hex digits. */
+export const CONTINUATION_REF = /^p1\.[0-9a-f]{64}$/;
+
 /** One bounded read never returns more than this many bytes. */
 export const MAX_READ_BYTES = 8192;
 
 /** One bounded artifact page handed back to the model. */
 export type ArtifactPage = { artifactRef: string; text: string; nextOffset: number; done: boolean };
 
+/** One complete, bounded JSON page and its exact final receipt encoding. */
+export type EncodedArtifactPage = { page: ArtifactPage; content: string };
+
+/** Strict UTF-8 decoder that preserves U+FEFF (BOM) even at the start of a slice. */
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 function notFound(): ServiceError {
   return new ServiceError('artifact-not-found', 503);
+}
+
+function unavailable(): ServiceError {
+  return new ServiceError('artifact-unavailable', 503);
 }
 
 function invalidArguments(): ServiceError {
@@ -111,6 +124,37 @@ export function digestOf(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
+/** The producer locator of one truncated display.
+
+    `p1.` plus SHA-256 of `p1`, the session id, the call ref and the kind,
+    each separated by a NUL. The same inputs always hash the same; a different
+    call does not share a locator. This is not a file name — the bytes stay
+    under their content digest, and a locator is claimed only from a committed
+    call record. */
+export function producerRef(sessionId: string, callRef: string, kind: ContinuationKind): string {
+  const hash = createHash('sha256');
+  hash.update('p1\0', 'utf8');
+  hash.update(sessionId, 'utf8');
+  hash.update('\0', 'utf8');
+  hash.update(callRef, 'utf8');
+  hash.update('\0', 'utf8');
+  hash.update(kind, 'utf8');
+  return `p1.${hash.digest('hex')}`;
+}
+
+/** Where one truncated display's bytes live.
+
+    The evidence artifact is reused when its content digest is the display
+    text. Otherwise the display's own UTF-8 is stored under that digest.
+    The string is not JSON-encoded again: a second spelling would change
+    quotes and newlines. Inline evidence is left inline. */
+export function addressDisplay(artifactsDir: string, evidence: CallEvidence, display: string): { kind: ContinuationKind; digest: string } {
+  const digest = digestOf(display);
+  if ('artifactRef' in evidence && evidence.artifactRef === digest) return { kind: 'evidence', digest };
+  writeArtifact(artifactsDir, digest, display);
+  return { kind: 'projection', digest };
+}
+
 /** The content address one value has as an artifact. */
 export function refFor(value: unknown): string {
   return digestOf(serialize(value));
@@ -143,7 +187,10 @@ export function storeEvidence(value: unknown, artifactsDir: string): CallEvidenc
   return { artifactRef, bytes };
 }
 
-/** Persist one inline value as an artifact so a truncation marker can name it. */
+/** Persist one inline value as an artifact so a truncation marker can name it.
+
+    Live tool and coordination receipts publish `p1.` links instead; this stays
+    only for direct callers of `projectedContent` without a producer locator. */
 export function materialize(value: unknown, artifactsDir: string): string {
   const text = serialize(value);
   const artifactRef = digestOf(text);
@@ -164,12 +211,81 @@ export function artifactBytes(artifactsDir: string, artifactRef: string): Buffer
   return data;
 }
 
+/** Read one continuation target's bytes back, verifying both digest and declared length.
+
+    Only called after `p1.` ownership resolved and both read gates passed. A
+    missing file, digest mismatch, or length mismatch is `artifact-unavailable`
+    (503), never conflated with an unaddressable reference (`artifact-not-found`). */
+export function continuationBytes(artifactsDir: string, continuation: CallContinuation): Buffer {
+  let data: Buffer;
+  try {
+    data = artifactBytes(artifactsDir, continuation.digest);
+  } catch {
+    throw unavailable();
+  }
+  if (data.byteLength !== continuation.bytes) throw unavailable();
+  return data;
+}
+
 /** One bounded artifact read, always aligned to whole UTF-8 characters. */
 export function readArtifact(artifactsDir: string, artifactRef: string, offset: number, limit: number): ArtifactPage {
-  const data = artifactBytes(artifactsDir, artifactRef);
+  return encodeArtifactPage(artifactBytes(artifactsDir, artifactRef), artifactRef, offset, limit).page;
+}
+
+/** Read and encode one final bounded `read_artifact` page for either bare or `p1.` references. */
+export function readArtifactPage(artifactsDir: string, artifactRef: string, offset: number, limit: number, continuation?: CallContinuation): EncodedArtifactPage {
+  if (!Number.isSafeInteger(offset) || offset < 0) throw invalidArguments();
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_READ_BYTES) throw invalidArguments();
+  const data = continuation === undefined ? artifactBytes(artifactsDir, artifactRef) : continuationBytes(artifactsDir, continuation);
+  return encodeArtifactPage(data, artifactRef, offset, limit);
+}
+
+/** Build one complete, bounded JSON page from raw UTF-8 bytes.
+
+    The slice satisfies both `limit` (raw UTF-8 byte ceiling, 1..8192) and
+    `maxJsonBytes` (final JSON tool-receipt UTF-8 byte ceiling, 8192). Starts
+    align forward to a complete code point; ends align backward to a complete
+    code point. Starting at EOF returns an empty final page; any non-EOF page
+    must advance by at least one complete code point or fail `invalid-arguments`. */
+export function encodeArtifactPage(data: Buffer, artifactRef: string, offset: number, limit: number, maxJsonBytes = MAX_READ_BYTES): EncodedArtifactPage {
+  if (!Number.isSafeInteger(offset) || offset < 0) throw invalidArguments();
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_READ_BYTES) throw invalidArguments();
   const start = alignStart(data, offset);
-  const end = alignEnd(data, start, limit);
-  return { artifactRef, text: sliceText(data, start, end), nextOffset: end, done: end >= data.length };
+  if (start === data.length) {
+    const empty = buildPage(data, artifactRef, start, start);
+    if (empty.bytes > maxJsonBytes) throw invalidArguments();
+    return { page: empty.page, content: empty.content };
+  }
+  const maxEnd = alignEnd(data, start, limit);
+  if (maxEnd === start) throw invalidArguments();
+  const full = buildPage(data, artifactRef, start, maxEnd);
+  if (full.bytes <= maxJsonBytes) return { page: full.page, content: full.content };
+  const boundaries: number[] = [];
+  for (let pos = start + 1; pos < maxEnd; pos += 1) {
+    if ((data[pos] & 0xc0) !== 0x80) boundaries.push(pos);
+  }
+  let lo = 0;
+  let hi = boundaries.length - 1;
+  let best: { page: ArtifactPage; content: string; bytes: number } | null = null;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = buildPage(data, artifactRef, start, boundaries[mid]);
+    if (candidate.bytes <= maxJsonBytes) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (best === null) throw invalidArguments();
+  return { page: best.page, content: best.content };
+}
+
+function buildPage(data: Buffer, artifactRef: string, start: number, end: number): { page: ArtifactPage; content: string; bytes: number } {
+  const text = UTF8_DECODER.decode(data.subarray(start, end));
+  const page: ArtifactPage = { artifactRef, text, nextOffset: end, done: end >= data.length };
+  const content = JSON.stringify(page);
+  return { page, content, bytes: Buffer.byteLength(content, 'utf8') };
 }
 
 /** Align a requested offset forward to the next whole character.
@@ -190,16 +306,6 @@ function alignEnd(data: Buffer, start: number, limit: number): number {
   let end = Math.min(data.length, start + limit);
   while (end > start && end < data.length && (data[end] & 0xc0) === 0x80) end -= 1;
   return end;
-}
-
-/** Decode one slice; a slice that cannot hold a whole character is an error.
-
-    A successful page that cannot advance is forbidden: when the remaining
-    budget does not fit one complete character the read fails instead of
-    returning empty text at the same offset. */
-function sliceText(data: Buffer, start: number, end: number): string {
-  if (end === start && start < data.length) throw invalidArguments();
-  return new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(start, end));
 }
 
 /** Read one committed call's full evidence value back, inline or from its artifact. */

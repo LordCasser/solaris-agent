@@ -474,6 +474,7 @@ async fn workflow_cancellation_uses_own_inputs_and_nonbranch_kinds_keep_default_
         ..Default::default()
     };
     let flow = define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -500,6 +501,7 @@ async fn workflow_cancellation_uses_own_inputs_and_nonbranch_kinds_keep_default_
     })
     .unwrap();
     let loop_channel = define_loop_channel(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,

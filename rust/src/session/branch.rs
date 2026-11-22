@@ -80,6 +80,21 @@ impl Session {
                 .points
                 .get(point_id)
                 .ok_or_else(|| Error::new("rewind-point-not-found", 404))?;
+            if state
+                .journal
+                .records()
+                .get(&format!("{REWIND_PREFIX}{operation_id}"))
+                .is_none()
+            {
+                // 授权回调可能已经重入并推进同一分支。新操作在读目标之前就拒绝忙态。
+                refuse_same_branch_or_busy(
+                    &state,
+                    &index,
+                    expected_branch,
+                    expected_head,
+                    self.closing(),
+                )?;
+            }
             capture_target(&state, &index, point)?
         };
         if matches!(kind, SessionKind::Interactive) {
@@ -145,7 +160,7 @@ impl Session {
 }
 
 /// 公开操作身份由 rewind 命令校验,日志键前缀不占用其 128 字符范围。
-fn validate_operation_id(operation_id: &str) -> Result<()> {
+pub(super) fn validate_operation_id(operation_id: &str) -> Result<()> {
     let valid = (1..=128).contains(&operation_id.len())
         && operation_id
             .as_bytes()
@@ -186,7 +201,33 @@ fn capture_target(
     Err(Error::new("corrupt-session", 503))
 }
 
-/// 切换前的资格复核:目标点存在、`expectedHead` 与已提交 current 整体相等、当前无未闭合工作。
+/// 同分支且仍有未结工作时先报 `rewind-busy`,即使回调把 head 推进了。
+///
+/// 幂等回执不走这里。换了分支,或同分支没有未结工作但 head 已不是调用方
+/// 确认的那个,才是 `stale-branch`。
+fn refuse_same_branch_or_busy(
+    state: &super::state::SessionState,
+    index: &timeline::TimelineIndex,
+    expected_branch: &str,
+    expected_head: &str,
+    closing: bool,
+) -> Result<()> {
+    let Some(current) = index.current.as_ref() else {
+        return Err(Error::new("stale-branch", 409));
+    };
+    if current.branch_id != expected_branch {
+        return Err(Error::new("stale-branch", 409));
+    }
+    if open_work_of(state, closing).has_open_work() {
+        return Err(Error::new("rewind-busy", 409));
+    }
+    if current.head != expected_head {
+        return Err(Error::new("stale-branch", 409));
+    }
+    Ok(())
+}
+
+/// 切换前的资格复核:目标点存在、当前分支仍是调用方确认的那条、当前无未闭合工作。
 ///
 /// 一次锁内的同一份快照,所以分支解析、收尾判定与将要写下的 `current` 说的是同一
 /// 时刻的同一份事实。忙时拒绝而不隐式取消或等待——调用方先走原取消与查询入口收尾。
@@ -201,16 +242,13 @@ fn qualify<'a>(
     let Some(point) = index.points.get(point_id) else {
         return Err(Error::new("rewind-point-not-found", 404));
     };
-    // 整个 `{branchId, head}` 一起比:空分支与祖先同 head 时只看 head 会漏检。
-    let Some(current) = index.current.as_ref() else {
-        return Err(Error::new("stale-branch", 409));
-    };
-    if current.branch_id != expected_branch || current.head != expected_head {
-        return Err(Error::new("stale-branch", 409));
-    }
-    if open_work_of(state, closing).has_open_work() {
-        return Err(Error::new("rewind-busy", 409));
-    }
+    // 回调返回后的新操作:同分支上的未结工作(含 pending 打断推进 head)先于
+    // head 漂移。真正换了分支才是 stale-branch;没有未结工作时 head 不符仍是它。
+    refuse_same_branch_or_busy(state, index, expected_branch, expected_head, closing)?;
+    let current = index
+        .current
+        .as_ref()
+        .ok_or_else(|| Error::new("stale-branch", 409))?;
     let Some(frozen) = index.branches.get(&current.branch_id) else {
         return Err(Error::new("corrupt-session", 503));
     };

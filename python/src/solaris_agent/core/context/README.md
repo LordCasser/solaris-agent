@@ -1,63 +1,28 @@
-# context:按冻结历史准备模型输入
+# `core/context/` — 模型上下文组装与阻塞压缩规则
 
-## 用途:
+`core/context/` 负责将确定的分支历史、固定系统围栏与已采用摘要投影为模型请求所需的逻辑消息序列，并提供阻塞上下文压缩的纯函数规则层（闭合区间选择、摘要提示词组装、五节结构校验与原始消息来源还原）。
 
-把确定的分支 head、已接纳输入、已提交消息和参考材料投影为模型可用的 canonical history,并在发送前计算预算、固定 payload。
+## 架构位置与职责边界
 
-## 架构位置与职责边界:
+本模块只执行纯函数转换与校验，不直接读写磁盘日志或发起网络请求：
 
-- 不拥有会话事实——事实来自 records/timeline,写入和采用归 session;模型返回后由 conversation/tool 形成新事实。
-  - 冻结请求可复查,重试复用同一 payload。
-  - 职责详情见 [arch_example/core/context](../../../../../arch_example/core/context/README.md)(文本资产 prompts/ 在 arch_example 中位于本目录下,本包平铺于 core/)。
-  - 上下文组装在本目录 [messages.py](messages.py);arch_example 的 `assembly` L0→L3 分层经评审判定不立项。
+- 上层 [core/execution/](../execution/README.md) 调用本模块组装模型消息、判断输入预算是否超限，并在触发阻塞压缩时使用本模块生成摘要请求与替换后的上下文。
+- [session/](../../session/README.md) 在派发前和读取响应前调用本模块的 `source_messages`，从冻结请求载荷反向还原其涵盖的全部原始对话消息（含被摘要替换的区间），以执行完整的材料来源（`sources`）权限复核。
 
-## 当前功能(F1-F4、F10-1):
+## 核心能力
 
-- generation:`build_generation_messages(instructions, content)` 产出 `[system, user]`,system 为 L0 围栏资产拼接声明指令;
-  - `load_fence()` 读取无工具围栏;
-  - `init_message(instructions)` 返回前缀文本(围栏+指令),供 conversation 前缀消息持久化使用。
-- interactive:`build_interactive_messages(history, turns=None, calls=None)` 克隆由 session History 准备的目标 conversation 模型投影;前缀恰好一次,物理消息 index 可稀疏且不重编号,已提交消息的顺序与身份(reasoning/blocks/引用)不改。
-  - `turns` 给出持久 turn 记录时,仅当**紧邻当前 turn 的上一个 turn** 状态为 `cancelled` 且其工具调用均已有回执,才在两段消息的间隙插入一条 system 停止说明。
-  - 正文只有该 turnId、停止 code(记录无 code 时用 status),以及 `calls`(按 callRef)里 `error.code` 等于该停止码且对应工具消息 `isError` 为真的调用数;不读回执正文,带 details 的 JSON 与纯文本同一计数。
-  - 不写 discarded 输入、候选回答或未完成目标,也不把说明落成对话消息。
-  - `stop_note(turn_id,code,count)` 与 `is_stop_explanation(message)` 用同一 `STOP_NOTE` 模板和同一 role 生成并识别这条注入:识别会按捕获字段重新渲染并比较全文,只认本投影会生成的那条 system 说明,用户真实输入即使正文恰好相同也仍是原文。
-  - 没有这种已收尾取消时,投影与原来的克隆相同。
-  - 分支解析、当前授权与全物理完整性检查归 [session/history](../../session/history.py),公开页保留原文并跳过 0 号。
-- compaction(纯规则层,F10-1):不触发、不采样、不提交,只提供可单测、可重放的判定。
-  - `input_budget`/`fits` 做 §8.5 预算算术(W-O-H,等号不可派发);
-  - `closed_range` 接收记录层提供的 `closed_ends` 物理排他结束下标,在给定 head 快照与 `keepRecentTokens` 下选出**最长合法闭合区间**(按物理 index 保留历史身份,滚动压缩保持同一起点只延后终点,无合法切点返回 None);
-  - turn 状态与工具调用/回执配对由提供切点的记录层负责。
-  - `summary_references`/`summary_input` 构造摘要请求(指令资产+选区内可引用对象清单,沿用 `[ref:ID]` 形态);
-  - 选区后由纯 `summary_material` 独立克隆每条材料,仅对显式带合法完整 blocks 的 assistant 核对 text blocks 顺序拼接等于原 content 后省略 content,保留全部 blocks、身份和其他 metadata；
-  - 未带 blocks 的旧 assistant 与其他角色保持原表示。
-  - 首轮、滚动摘要和 Session reader 的冻结 body 核对使用同一投影,reader 不调用摘要组装或读取指令资产；
-  - 已知 blocks 形状或正文矛盾报 `corrupt-session`/503,原消息、来源范围和引用不变,估值仍取实际 payload;
-  - `check_summary` 采用前校验(正常结束、无工具调用、五 headings 有序齐全、正文非空、引用不越出选区),不合格返回结构化拒绝而不是抛业务异常,按 §8.5 不进入模型修复循环;
-  - `new_compaction`/`adopted`/`checked_compactions` 定义 compaction 记录形状(`{source,summary,historyId,historyRef?,fromMessage,toMessage,from,to,previous?,replacement?}`)、
-  - 一次性采用与重放校验(滚动记录须同起点且终点严格更晚)。
-- 未实现:预算校正（headroom 固定 0，无 usage 校正）。
-  - `assembly` 分层经评审判定不立项，上下文组装即在 [messages.py](messages.py)。
-  - 摘要可引用对象已由 `summary_references`（[compaction.py](compaction.py)）落地；请求级触发、采样与采用已由 [core/execution/compaction.py](../execution/compaction.py) 接线。
+1. **固定围栏与对话消息组装（`messages.py`）**：
+   - `load_fence()` 与 `init_message(instructions)` 从 [prompts/](../prompts/README.md) 读取无工具基础围栏（`baseline.md`）并拼接通道指令，生成对话初始化 `0` 号系统前缀或 `generation` 的 `[system, user]` 消息对。
+   - `build_interactive_messages(history, turns=None, calls=None)` 将目标对话的历史消息投影为模型逻辑消息：先丢掉 `kind=interrupt` 的同轮打断说明且不重排幸存者的物理 index，再保留带 `responseRef` 助手消息的完整有序 `blocks`（供协议层回传 `reasoning_content`）与工具配对关系；当紧邻当前轮的上一轮为已配齐回执的 `cancelled` 轮次时，自动在两轮消息间隙插入一条不落盘的 `system` 停止说明（`stop_note`，标明旧轮 `turnId`、停止码与停止回执数）。
+2. **阻塞上下文压缩纯规则层（`compaction.py`）**：
+   - **预算与闭合步选区（`input_budget` / `fits` / `closed_range`）**：结合 [records/closure.py](../../records/closure.py) 识别的已闭合逻辑步边界与 `keepRecentTokens` 尾部保留预算，计算可安全替换为摘要的半开物理消息区间 `[from, to)`，确保绝不拆散未闭合的工具调用配对。
+   - **摘要输入与五节结构校验（`summary_input` / `check_summary`）**：组装包含被替换历史与允许引用 ID 清单的摘要请求。`summary_material` 对带完整 `blocks` 的助手消息消除重复正文。新摘要传入记录时使用 `SUMMARY_MATERIAL_VERSION`（1）：先按产生该调用的冻结工具表去掉已证实的系统 `recall` 声明和回执，再做正文投影；普通调用、回执和独立助手正文保留，物理区间不移动。缺版本的旧摘要仍按未过滤投影精确重放。收到模型候选后，严格校验其为普通文本停止、不含工具调用、按序包含完整五节标题且未伪造选区外的 `[ref:ID]` 引用。
+   - **历史替换与来源还原（`project_messages` / `source_messages`）**：将已采用的 `compaction:<source>` 记录投影为以 `NOTE` 开头的单一摘要替换块加保留的外部输入原文与尾部消息。带 `replacement` 的记录仍从替换请求取块；带 `adoptedOp` 的手动记录从摘要结果直接组块并附上 recall 提示，二者互斥。`source_messages` 则在权限复核时剔除停止说明注入并将被摘要覆盖的原始消息完整展开还原。
 
-## 与 F10-2 的分工:
+## 文件说明
 
-- 本目录从调用方提供的闭合边界中选择预算允许的区间、构造摘要请求并执行采用前校验。
-  - 触发时机(派发前预算检查→调用选区)、摘要模型调用与 attempt、采用提交(一次提交内写 compaction 记录)以及恢复续做归 F10-2(execution 层);其中触发与采用提交已由 `core/execution/compaction.py` 落地(F10-2a),恢复续做仍缺(F10-2b)。
-  - 按 compaction 覆盖范围生成替换块的纯投影已由 `project_messages` 落地:只采用传入快照内带 replacement 的记录,核对源/摘要/replacement 请求和真实原消息边界,滚动覆盖只输出最新一块。
-  - `closed_range` 在可见列表找位置后转换为物理半开 index,`range_messages`、摘要 refs、保留输入与替换都按 `message.index` 筛选;滚动摘要输入可复用已采用投影加新增原文,原输入引用仍从原文重建。
-  - 分支与来源授权由 session History 调用方固定,本模块不读取 Journal。
-  - 压缩**不改前驱、不删原消息**:选区函数只返回描述性 span 与现有消息身份,不产生任何写记录(见 [`../../../../tests/test_compaction_rules.py`](../../../../tests/test_compaction_rules.py) 的 `test_selection_writes_nothing`)。
-
-## 文件
-
-- `__init__.py`:包入口,再导出组装函数。
-- `messages.py`:generation/interactive 消息组装、前缀文本、围栏资产读取,以及紧邻已取消 turn 的停止说明投影;`stop_note`/`is_stop_explanation` 是这条投影的唯一生成与识别入口,供来源还原忽略注入。
-- `compaction.py`:压缩纯规则与同快照模型投影——预算、稀疏物理闭合选区、摘要输入/引用/保留输入、采用校验、compaction 记录重放、`replacement_messages` 与 `project_messages` 的单块替换。
-  - `source_messages` 接收冻结请求当时的 records,按该位置确定的采用状态还原已使用投影的原始来源前缀,不按摘要文字相等推断身份;冻结 payload 里的停止说明是投影注入而不是原文,核对前两侧都去掉它,前缀游标、`indexes` 收集与压缩块覆盖范围按原逻辑不变。
-
-## 共同合同:
-
-- [根 openspec](../../../../../openspec/) ·
-  - [generation-channel](../../../../../openspec/specs/generation-channel/spec.md) ·
-  - [interactive-channel](../../../../../openspec/specs/interactive-channel/spec.md) ·
-  - [timeline-branches](../../../../../openspec/specs/timeline-branches/spec.md)
+| 文件 | 功能说明 |
+|---|---|
+| [`__init__.py`](__init__.py) | 子包入口，重导出消息组装函数 |
+| [messages.py](messages.py) | 实现 `load_fence`、`init_message`、`build_generation_messages`、`build_interactive_messages`、`stop_note`、`is_stop_explanation`，以及同轮打断说明的 `is_interrupt_note` / `without_interrupt_notes` |
+| [compaction.py](compaction.py) | 实现预算计算（`input_budget`/`fits`）、闭合步选区（`closed_range`）、摘要请求构造（`summary_references`/`summary_material`/`summary_input`）、候选校验（`check_summary`）、替换投影（`replacement_messages`/`project_messages`）、原始消息还原（`source_messages`）及 `checked_compactions` 重放校验 |

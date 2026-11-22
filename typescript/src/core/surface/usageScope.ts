@@ -1,11 +1,26 @@
 /** Usage scope over one physical snapshot; identity metadata only, never message content. */
 import { ServiceError } from '../../errors/serviceError.js';
+import { parseRecallLink } from '../model/request.js';
 import { INVESTIGATION_PREFIX } from '../../records/checkpoint.js';
 import { isJsonObject } from '../../util/json.js';
 
 export type UsageQuery = { requestId?: string; investigationRef?: string };
 export type UsageScope = { channel: string; sessionId: string } & UsageQuery;
-type Owner = { submissionId: string; turnId?: string; conversationKey?: string };
+type Owner = { submissionId: string; turnId?: string; conversationKey?: string; operationId?: never };
+type ManualOwner = { operationId: string; submissionId?: never; turnId?: never; conversationKey: 'conversation' };
+
+/** A maintenance sample is owned by its operation and its one registered summary. */
+export function manualOwner(records: ReadonlyMap<string, unknown>, ref: string, request: Record<string, unknown>): ManualOwner {
+  const owner = request.owner;
+  if (request.origin !== 'manual-compaction' || request.purpose !== 'summary' || !isJsonObject(owner)
+    || Object.keys(owner).length !== 2 || typeof owner.operationId !== 'string' || owner.conversationKey !== 'conversation'
+    || request.summaryFor !== `manual:${owner.operationId}`) throw corrupt();
+  const op = records.get(`compaction-op:${owner.operationId}`);
+  const span = records.get(`compaction:${request.summaryFor}`);
+  if (!isJsonObject(op) || op.operationId !== owner.operationId || op.model !== request.model || !isJsonObject(span)
+    || span.source !== request.summaryFor || span.summary !== ref || span.historyId !== 'main') throw corrupt();
+  return { operationId: owner.operationId, conversationKey: 'conversation' };
+}
 type Root = { key: string; conversationId: string; turnId: string; requestId: string };
 
 function corrupt(): ServiceError {
@@ -35,11 +50,12 @@ export function usageQuery(value: unknown): UsageQuery {
 }
 
 /** Validate only references a measured request actually carries. */
-export function usageOwner(records: ReadonlyMap<string, unknown>, requestRef: string, request: Record<string, unknown>, seen = new Set<string>()): Owner {
+export function usageOwner(records: ReadonlyMap<string, unknown>, requestRef: string, request: Record<string, unknown>, seen = new Set<string>()): Owner | ManualOwner {
+  if (request.origin === 'manual-compaction') return manualOwner(records, requestRef, request);
   if (seen.has(requestRef)) throw corrupt();
   seen.add(requestRef);
   const value = request.owner;
-  if (!isJsonObject(value) || typeof value.submissionId !== 'string' || value.submissionId === '') throw corrupt();
+  if (!isJsonObject(value) || value.operationId !== undefined || typeof value.submissionId !== 'string' || value.submissionId === '') throw corrupt();
   for (const key of ['turnId', 'conversationKey'] as const) {
     if (value[key] !== undefined && (typeof value[key] !== 'string' || value[key] === '')) throw corrupt();
   }
@@ -61,6 +77,16 @@ export function usageOwner(records: ReadonlyMap<string, unknown>, requestRef: st
     if (!isJsonObject(source)) throw corrupt();
     const original = usageOwner(records, request.summaryFor, source, seen);
     if (original.submissionId !== owner.submissionId || original.turnId !== owner.turnId || original.conversationKey !== owner.conversationKey) throw corrupt();
+  }
+  if (request.purpose === 'recall' || request.recallFor !== undefined) {
+    if (request.purpose !== 'recall') throw corrupt();
+    const link = parseRecallLink(request.recallFor);
+    const source = records.get(`request:${link.answerRef}`);
+    if (!isJsonObject(source) || source.purpose !== 'answer') throw corrupt();
+    const original = usageOwner(records, link.answerRef, source, seen);
+    if (original.submissionId !== owner.submissionId || original.turnId !== owner.turnId || original.conversationKey !== owner.conversationKey) throw corrupt();
+    const call = records.get(`call:${link.callRef}`);
+    if (!isJsonObject(call) || call.callRef !== link.callRef || call.turnId !== owner.turnId || call.requestId !== owner.submissionId) throw corrupt();
   }
   return owner;
 }
@@ -135,7 +161,7 @@ function openingInput(records: ReadonlyMap<string, unknown>, conversationId: str
 }
 
 /** Resolve the requested execution once, before selecting any attempt. */
-export function usageScope(records: ReadonlyMap<string, unknown>, query: UsageQuery): { scope: UsageScope; includes: (owner: Owner) => boolean } {
+export function usageScope(records: ReadonlyMap<string, unknown>, query: UsageQuery): { scope: UsageScope; includes: (owner: Owner | ManualOwner) => boolean } {
   const session = records.get('session');
   if (!isJsonObject(session) || typeof session.channel !== 'string' || typeof session.sessionId !== 'string') throw corrupt();
   const scope: UsageScope = { channel: session.channel, sessionId: session.sessionId, ...query };
@@ -145,13 +171,19 @@ export function usageScope(records: ReadonlyMap<string, unknown>, query: UsageQu
     if (session.kind !== 'workflow' && session.kind !== 'loop') throw notFound();
     const root = rootOf(records, query.investigationRef);
     if (root === null || root.requestId !== query.requestId) throw notFound();
-    return { scope, includes: owner => owner.submissionId === query.requestId && owner.conversationKey !== undefined && ownerRoot(records, owner)?.key === root.key };
+    return { scope, includes: owner => owner.submissionId !== undefined && owner.submissionId === query.requestId && owner.conversationKey !== undefined && ownerRoot(records, owner)?.key === root.key };
   }
   if (session.kind !== 'interactive') return { scope, includes: owner => owner.submissionId === query.requestId };
-  // Queued/discarded members have never joined an execution, even if another
-  // input or a later turn has already consumed tokens in this session.
+  // Pending has a target turn but has not joined its execution. Discarded
+  // before claim keeps that turnId and still has an empty range. Queued
+  // inputs are not bound to a turn.
+  if (input.status === 'pending') {
+    if (typeof input.turnId !== 'string' || input.turnId === '') throw corrupt();
+    return { scope, includes: () => false };
+  }
   if (input.status === 'queued' || input.status === 'discarded') {
-    if (input.turnId !== undefined) throw corrupt();
+    if (input.status === 'queued' && input.turnId !== undefined) throw corrupt();
+    if (input.status === 'discarded' && input.turnId !== undefined && (typeof input.turnId !== 'string' || input.turnId === '')) throw corrupt();
     return { scope, includes: () => false };
   }
   if (input.status !== 'included' || typeof input.turnId !== 'string' || input.turnId === '') throw corrupt();
@@ -172,7 +204,7 @@ function inputOf(records: ReadonlyMap<string, unknown>, requestId: string): Reco
   const value = records.get(`input:${requestId}`);
   if (value === undefined) throw notFound();
   if (!isJsonObject(value) || value.requestId !== requestId || typeof value.status !== 'string') throw corrupt();
-  if (!['accepted', 'completed', 'failed', 'cancelled', 'blocked', 'included', 'queued', 'discarded'].includes(value.status)) throw corrupt();
+  if (!['accepted', 'completed', 'failed', 'cancelled', 'blocked', 'included', 'queued', 'pending', 'discarded'].includes(value.status)) throw corrupt();
   return value;
 }
 

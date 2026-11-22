@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::{Session, SessionState, Target};
 use crate::core::context::{project_history, project_messages, source_messages};
 use crate::core::conversation::RECORD_KEY;
-use crate::core::tool::{dispatch, evidence};
+use crate::core::tool::{continuation_owners, dispatch, evidence, receipt, resolve_artifact_owner};
 use crate::errors::{Error, Result};
 use crate::records::timeline;
 
@@ -52,12 +52,12 @@ impl ContextHistory {
 }
 
 /// 每个 id 都是所选路径中的固定版本。order 仍是 journal 的物理首插序。
-pub(super) struct HistorySnapshot {
+pub(crate) struct HistorySnapshot {
     pub records: BTreeMap<String, Value>,
     pub branch_id: Option<String>,
     pub head: Option<String>,
     pub until_commit: u64,
-    pub(super) order: Vec<String>,
+    pub(crate) order: Vec<String>,
 }
 
 struct Cursor {
@@ -70,7 +70,7 @@ struct Cursor {
 
 impl HistorySnapshot {
     /// 调用方持有 session 锁;全卷 timeline 只解析关系,数据取祖先 seq 集合的版本。
-    pub(super) fn capture(state: &SessionState, query: &MessageQuery) -> Result<Self> {
+    pub(crate) fn capture(state: &SessionState, query: &MessageQuery) -> Result<Self> {
         let index = timeline::checked_timeline(state.journal.records())?;
         let until = query.until_commit.unwrap_or(state.journal.seq());
         if until > state.journal.seq() || until == 0 {
@@ -102,7 +102,8 @@ impl HistorySnapshot {
         if range.until_seq.is_some_and(|seq| seq > until) {
             return Err(invalid_input());
         }
-        let records = state.journal.snapshot(range.seqs.as_ref(), Some(until));
+        let seqs = history_seqs(&state.journal, &index, &range, until)?;
+        let records = state.journal.snapshot(seqs.as_ref(), Some(until));
         let order = state
             .journal
             .order()
@@ -119,7 +120,7 @@ impl HistorySnapshot {
         })
     }
 
-    pub(super) fn messages(&self, target: Target<'_>) -> Result<Vec<Value>> {
+    pub(crate) fn messages(&self, target: Target<'_>) -> Result<Vec<Value>> {
         snapshot_messages(&self.records, target)
     }
 
@@ -139,6 +140,57 @@ impl HistorySnapshot {
             messages,
         )
     }
+}
+
+/// 分叉点上的非节点手动压缩批次只跟随执行它的那条分支继承。
+pub(crate) fn history_seqs(
+    journal: &crate::storage::Journal,
+    index: &timeline::TimelineIndex,
+    range: &timeline::VisibleRange,
+    until_commit: u64,
+) -> Result<Option<BTreeSet<u64>>> {
+    let Some(mut seqs) = range.seqs.clone() else {
+        return Ok(None);
+    };
+    let Some(branch_id) = range.branch_id.as_deref() else {
+        return Ok(Some(seqs));
+    };
+    for (key, op) in journal.records() {
+        if !key.starts_with(super::state::COMPACTION_OP_PREFIX) {
+            continue;
+        }
+        let branch = op
+            .as_object()
+            .and_then(|obj| obj.get("branch"))
+            .and_then(Value::as_object)
+            .ok_or_else(corrupt)?;
+        let op_branch = branch
+            .get("branchId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(corrupt)?;
+        let op_head = branch
+            .get("head")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(corrupt)?;
+        let Some(at) = range.nodes.iter().position(|id| id == op_head) else {
+            continue;
+        };
+        let owner = match range.nodes.get(at + 1) {
+            None => branch_id.to_owned(),
+            Some(next) => {
+                let node = index.nodes.get(next).ok_or_else(corrupt)?;
+                super::read::creating_branch(index, node, None)?.ok_or_else(corrupt)?
+            }
+        };
+        if owner == op_branch {
+            for (seq, _) in journal.versions(key, Some(until_commit)) {
+                seqs.insert(seq);
+            }
+        }
+    }
+    Ok(Some(seqs))
 }
 
 fn snapshot_messages(records: &BTreeMap<String, Value>, target: Target<'_>) -> Result<Vec<Value>> {
@@ -161,14 +213,42 @@ fn authorize_messages(
     messages: &[Value],
 ) -> Result<()> {
     session.check("read")?;
-    authorize_calls(
+    let full = if records.contains_key(&target.record_id()) {
+        snapshot_messages(records, target)?
+    } else {
+        messages.to_vec()
+    };
+    authorize_conversation_calls(
         session,
         records,
         order,
         until_commit,
+        &full,
         messages,
         &mut BTreeSet::new(),
     )?;
+    // 已披露技能目录生成的助手回复也依赖该次请求冻结的 `catalogSkills` 来源。
+    let mut catalog_sources = Vec::new();
+    for message in messages {
+        if crate::core::context::is_interrupt_note(message) {
+            continue;
+        }
+        if message["role"] == "assistant"
+            && let Some(resp_ref) = message.get("responseRef").and_then(Value::as_str)
+            && let Some(request) = records.get(&format!("request:{resp_ref}"))
+        {
+            for source in
+                crate::core::model::skill_text::skill_source_names(request.get("catalogSkills"))
+            {
+                if !catalog_sources.contains(&source) {
+                    catalog_sources.push(source);
+                }
+            }
+        }
+    }
+    if !catalog_sources.is_empty() {
+        crate::core::model::skill_text::authorize_skill_read(session, &catalog_sources)?;
+    }
     // A child 的定位表可以包含兄弟路径,身份必须在所选版本中仍可达。
     if !matches!(target, Target::Main) && !records.contains_key(&target.record_id()) {
         return Err(conversation_forbidden());
@@ -176,106 +256,517 @@ fn authorize_messages(
     Ok(())
 }
 
-fn authorize_calls(
+/// 从所选路径目标对话的完整原始消息中收集 `current_call_ref` 之前的已提交调用
+/// （含同批前项）以及该对话全部已提交调用（用于 `p1.` 唯一性与完整性校验）。
+fn conversation_calls_around(
+    records: &BTreeMap<String, Value>,
+    full_messages: &[Value],
+    current_call_ref: &str,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let mut seen = BTreeSet::new();
+    let mut preceding = Vec::new();
+    let mut all = Vec::new();
+    let mut found_self = false;
+    for message in full_messages {
+        if crate::core::context::is_interrupt_note(message) {
+            continue;
+        }
+        let mut items: Vec<(&str, &Value)> = Vec::new();
+        if let Some(calls) = message.get("toolCalls").filter(|value| !value.is_null()) {
+            for declared in calls.as_array().ok_or_else(corrupt)? {
+                let reference = declared["callRef"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(corrupt)?;
+                items.push((reference, &declared["name"]));
+            }
+        }
+        if message["role"] == "tool" {
+            let reference = message["callRef"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(corrupt)?;
+            items.push((reference, &message["name"]));
+        }
+        for (reference, expected_name) in items {
+            if reference == current_call_ref {
+                found_self = true;
+                continue;
+            }
+            if !seen.insert(reference.to_owned()) {
+                continue;
+            }
+            let Some(candidate) = records.get(&format!("call:{reference}")) else {
+                if message["role"] == "tool" {
+                    return Err(corrupt());
+                }
+                continue;
+            };
+            if candidate["callRef"].as_str() != Some(reference)
+                || candidate["turnId"] != message["turnId"]
+                || &candidate["name"] != expected_name
+            {
+                return Err(corrupt());
+            }
+            if !found_self {
+                preceding.push(candidate.clone());
+            }
+            all.push(candidate.clone());
+        }
+    }
+    if !found_self {
+        return Err(corrupt());
+    }
+    Ok((preceding, all))
+}
+
+/// 定位一条已提交成功 `read_artifact` 页的原生产者。
+///
+/// - `p1.` 引用必须带 `producerCallRef`，且该定位必须指向所选路径、目标对话中
+///   位于当前页之前的真实 `succeeded` 生产者（`continuation.p1 == artifact_ref`，
+///   无矛盾或重复 `p1`）；任何缺失、不一致、跨分支、跨对话或非 `succeeded` 均
+///   返回 `corrupt-session`，绝不回退 `owned_refs` 首个匹配。
+/// - 裸 64-hex 引用带 `producerCallRef` 时同样按该定位核验原生产者确实拥有该裸
+///   引用；缺 `producerCallRef`（旧日志）沿所选路径目标对话当前页之前的既有
+///   `owned_refs` 顺序取最早拥有者，找不到返回 `corrupt-session`。
+pub(crate) fn resolve_succeeded_page_producer(
+    records: &BTreeMap<String, Value>,
+    full_messages: &[Value],
+    page: &Value,
+    artifact_ref: &str,
+) -> Result<Value> {
+    receipt::checked_continuation(page)?;
+    if page["name"].as_str() != Some("read_artifact")
+        || page["status"].as_str() != Some("succeeded")
+    {
+        return Err(corrupt());
+    }
+    let current_call_ref = page["callRef"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(corrupt)?;
+    let (preceding, all) = conversation_calls_around(records, full_messages, current_call_ref)?;
+    let locator = page.get("producerCallRef").and_then(Value::as_str);
+
+    if artifact_ref.starts_with("p1.") {
+        let Some(producer_ref) = locator else {
+            return Err(corrupt());
+        };
+        if !evidence::is_continuation_ref(artifact_ref) {
+            return Err(corrupt());
+        }
+        let owners = continuation_owners(&all, current_call_ref)?;
+        let relayed = page_handoff(records, full_messages, page, artifact_ref)?;
+        let Some(owner) = owners.get(artifact_ref) else {
+            let loc = relayed.ok_or_else(corrupt)?;
+            return records
+                .get(&format!(
+                    "call:{}",
+                    loc["callRef"].as_str().ok_or_else(corrupt)?
+                ))
+                .cloned()
+                .ok_or_else(corrupt);
+        };
+        if owner.call_ref != producer_ref {
+            return Err(corrupt());
+        }
+        if !preceding
+            .iter()
+            .any(|call| call["callRef"].as_str() == Some(producer_ref))
+        {
+            return Err(corrupt());
+        }
+        return Ok(owner.record.clone());
+    }
+
+    if let Some(producer_ref) = locator {
+        let Some(producer) = preceding
+            .iter()
+            .find(|call| call["callRef"].as_str() == Some(producer_ref))
+        else {
+            return Err(corrupt());
+        };
+        if !producer["prepared"].is_object() {
+            return Err(corrupt());
+        }
+        let owns = evidence::owned_refs(producer)
+            .iter()
+            .any(|owned| !owned.starts_with("p1.") && owned == artifact_ref);
+        if !owns {
+            return Err(corrupt());
+        }
+        return Ok(producer.clone());
+    }
+
+    // 旧日志兼容：裸 64-hex 页无 producerCallRef 时沿既有 owned_refs 首个匹配。
+    let Some(owner) = resolve_artifact_owner(&preceding, artifact_ref, current_call_ref)? else {
+        return Err(corrupt());
+    };
+    Ok(owner.record)
+}
+
+/// Return the original conversation for recursive material reads.
+pub(crate) fn located_page<'a>(
+    r: &'a BTreeMap<String, Value>,
+    full: &[Value],
+    page: &Value,
+    reference: &str,
+    key: &'a str,
+) -> Result<(Value, &'a str)> {
+    let call = resolve_succeeded_page_producer(r, full, page, reference)?;
+    if reference.starts_with("p1.")
+        && let Some(loc) = page_handoff(r, full, page, reference)?
+    {
+        return Ok((call, loc["conversationKey"].as_str().ok_or_else(corrupt)?));
+    }
+    Ok((call, key))
+}
+pub(crate) fn page_handoff<'a>(
+    r: &'a BTreeMap<String, Value>,
+    full: &[Value],
+    page: &Value,
+    reference: &str,
+) -> Result<Option<&'a Value>> {
+    let at = full
+        .iter()
+        .position(|m| {
+            m["toolCalls"]
+                .as_array()
+                .is_some_and(|ds| ds.iter().any(|d| d["callRef"] == page["callRef"]))
+        })
+        .ok_or_else(corrupt)?;
+    let before = &full[..at];
+    let Some(m) = before
+        .iter()
+        .find(|m| m["handoff"]["artifactRef"] == reference)
+    else {
+        return Ok(None);
+    };
+    let inbox = r
+        .get(&format!(
+            "inbox:{}",
+            m["inboxId"].as_str().ok_or_else(corrupt)?
+        ))
+        .ok_or_else(corrupt)?;
+    let cid = r
+        .get(inbox["targetKey"].as_str().ok_or_else(corrupt)?)
+        .and_then(|v| v["conversationId"].as_str())
+        .ok_or_else(corrupt)?;
+    let loc = crate::core::conversation::delegation::handoff::received(
+        r,
+        before,
+        cid,
+        page["requestId"].as_str().ok_or_else(corrupt)?,
+        reference,
+    )?;
+    if let Some(loc) = loc
+        && (loc["callRef"] != page["producerCallRef"] || loc["sources"] != page["sources"])
+    {
+        return Err(corrupt());
+    }
+    Ok(loc)
+}
+
+/// 未成功 `read_artifact` 调用的可选生产者定位（供事实读取闭包复核）。
+///
+/// 不可寻址引用（例如兄弟分支、未知 `p1.` 或非法形状 `p1.bad`）返回 `Ok(None)`，
+/// 不误判为 `corrupt-session`。
+pub(super) fn resolve_unsettled_page_producer(
+    records: &BTreeMap<String, Value>,
+    full_messages: &[Value],
+    page: &Value,
+    artifact_ref: &str,
+) -> Result<Option<Value>> {
+    receipt::checked_continuation(page)?;
+    let current_call_ref = page["callRef"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(corrupt)?;
+    let (preceding, _all) = conversation_calls_around(records, full_messages, current_call_ref)?;
+    Ok(
+        resolve_artifact_owner(&preceding, artifact_ref, current_call_ref)?
+            .map(|owner| owner.record),
+    )
+}
+
+fn authorize_conversation_calls(
     session: &Session,
     records: &BTreeMap<String, Value>,
     order: &[String],
     until_commit: u64,
-    messages: &[Value],
+    full_messages: &[Value],
+    selected_messages: &[Value],
     checked: &mut BTreeSet<(u64, String)>,
 ) -> Result<()> {
-    let mut pending = referenced_calls(messages);
-    while let Some((reference, required)) = pending.pop() {
-        if !checked.insert((until_commit, reference.clone())) {
-            continue;
-        }
-        let Some(call) = records.get(&format!("call:{reference}")) else {
-            // 已保存 assistant 批中的调用可能尚未开始,故还没有 call 记录。
-            if required {
-                return Err(corrupt());
-            }
-            continue;
-        };
-        let Some(prepared) = call.get("prepared").filter(|value| !value.is_null()) else {
-            continue;
-        };
-        let prepared = if prepared.as_object().is_some_and(|fields| {
-            fields.len() == 2 && fields.contains_key("preparedRef") && fields.contains_key("bytes")
-        }) {
-            let reference = prepared["preparedRef"].as_str().ok_or_else(corrupt)?;
-            serde_json::from_slice(&evidence::read(&session.artifacts_dir(), reference)?)
-                .map_err(|_| corrupt())?
-        } else {
-            prepared.clone()
-        };
-        let name = call["name"].as_str().ok_or_else(corrupt)?;
-        let sources = crate::records::read_sources::frozen_sources(records, call)?;
-        dispatch::authorize(
-            session,
-            "read",
-            json!({"name": name, "arguments": prepared}),
-            &sources,
-        )?;
-        if name == "conversation_message" && prepared["mode"] != "send" {
-            // ask 的来源是当时实际冻结的目标闭合历史,不是 child 的最新历史。
-            let identity = prepared["conversationId"].as_str().ok_or_else(corrupt)?;
-            require_conversation(records, order, identity)?;
-            if call.get("evidence").is_some() {
-                let (request_key, request) = ask_request(records, order, call)?;
-                let prepared_snapshot = ask_snapshot(session, records, until_commit, request)?;
-                if prepared_snapshot.records.contains_key(request_key) {
-                    return Err(corrupt());
-                }
-                let key = require_conversation(
-                    &prepared_snapshot.records,
-                    &prepared_snapshot.order,
-                    identity,
-                )?;
-                let target = target_for_key(key);
-                let original = prepared_snapshot.messages(target)?;
-                let frozen = request["messages"].as_array().ok_or_else(corrupt)?;
-                if frozen.len() < 3
-                    || frozen[frozen.len() - 2]["role"] != "system"
-                    || frozen.last()
-                        != Some(&json!({"role": "user", "content": prepared["content"]}))
-                {
-                    return Err(corrupt());
-                }
-                let sources = source_messages(
-                    &prepared_snapshot.records,
-                    &original,
-                    &frozen[..frozen.len() - 2],
-                    identity,
-                )?;
-                authorize_calls(
-                    session,
-                    &prepared_snapshot.records,
-                    &prepared_snapshot.order,
-                    prepared_snapshot.until_commit,
-                    &sources,
-                    checked,
-                )?;
-            }
-        } else if name == "conversation_observe" {
-            // 回执只引用这些目标当时已计入的消息,后续 child 消息不能扩大来源。
-            if let Some(evidence) = call.get("evidence") {
-                let value = crate::core::tool::evidence_value(evidence, &session.artifacts_dir())?;
-                for item in value["items"].as_array().into_iter().flatten() {
-                    let identity = item["conversationId"].as_str().ok_or_else(corrupt)?;
-                    let key = require_conversation(records, order, identity)?;
-                    let target = if key == RECORD_KEY {
-                        Target::Main
-                    } else if key.starts_with(super::CHILD_PREFIX) {
-                        Target::Child(key)
-                    } else {
-                        Target::Investigation(key)
-                    };
-                    let history = snapshot_messages(records, target)?;
-                    pending.extend(referenced_calls(&observed_receipts(&history, item)?));
-                }
+    let mut refs_order = Vec::new();
+    let mut required_map = BTreeMap::new();
+    for (reference, required) in referenced_calls(selected_messages) {
+        match required_map.get_mut(&reference) {
+            Some(flag) => *flag |= required,
+            None => {
+                required_map.insert(reference.clone(), required);
+                refs_order.push(reference);
             }
         }
     }
+    // 挂起被成功 read_artifact 页指向的 producerCallRef，直到该页的第一道门通过后再递归，
+    // 防止第一道门拒绝时提前解开原生产者的 preparedRef 附件。
+    let mut deferred = BTreeSet::new();
+    for reference in &refs_order {
+        let Some(call) = records.get(&format!("call:{reference}")) else {
+            continue;
+        };
+        if call["name"].as_str() == Some("read_artifact")
+            && call["status"].as_str() == Some("succeeded")
+        {
+            if let Some(producer) = call
+                .get("producerCallRef")
+                .and_then(Value::as_str)
+                .filter(|producer| !producer.is_empty() && *producer != reference.as_str())
+            {
+                deferred.insert(producer.to_owned());
+            }
+        }
+    }
+    let mut visiting = BTreeSet::new();
+    for reference in &refs_order {
+        if deferred.contains(reference) {
+            continue;
+        }
+        authorize_call(
+            session,
+            records,
+            order,
+            until_commit,
+            full_messages,
+            reference,
+            required_map[reference],
+            &mut visiting,
+            checked,
+        )?;
+    }
+    // 兜底：若存在环状或异常 deferred 项未被任何成功页访问，仍须补查。
+    for reference in &refs_order {
+        if !deferred.contains(reference) || checked.contains(&(until_commit, reference.clone())) {
+            continue;
+        }
+        authorize_call(
+            session,
+            records,
+            order,
+            until_commit,
+            full_messages,
+            reference,
+            required_map[reference],
+            &mut visiting,
+            checked,
+        )?;
+    }
+    for m in selected_messages {
+        if let Some(id) = m.get("inboxId").and_then(Value::as_str) {
+            let inbox = records.get(&format!("inbox:{id}")).ok_or_else(corrupt)?;
+            let key = inbox["targetKey"].as_str().ok_or_else(corrupt)?;
+            let cid = records
+                .get(key)
+                .and_then(|c| c["conversationId"].as_str())
+                .ok_or_else(corrupt)?;
+            for loc in crate::core::conversation::delegation::handoff::consumed(records, m, cid)? {
+                let origin = records
+                    .get(loc["conversationKey"].as_str().ok_or_else(corrupt)?)
+                    .ok_or_else(corrupt)?;
+                let history = project_history(records, origin)?;
+                authorize_call(
+                    session,
+                    records,
+                    order,
+                    until_commit,
+                    &history,
+                    loc["callRef"].as_str().ok_or_else(corrupt)?,
+                    true,
+                    &mut visiting,
+                    checked,
+                )?;
+            }
+        } else if m.get("handoff").is_some() || m.get("producers").is_some() {
+            return Err(corrupt());
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorize_call(
+    session: &Session,
+    records: &BTreeMap<String, Value>,
+    order: &[String],
+    until_commit: u64,
+    full_messages: &[Value],
+    reference: &str,
+    required: bool,
+    visiting: &mut BTreeSet<String>,
+    checked: &mut BTreeSet<(u64, String)>,
+) -> Result<()> {
+    if visiting.contains(reference) {
+        return Err(corrupt());
+    }
+    let key = (until_commit, reference.to_owned());
+    if checked.contains(&key) {
+        return Ok(());
+    }
+    let Some(call) = records.get(&format!("call:{reference}")) else {
+        // 已保存 assistant 批中的调用可能尚未开始,故还没有 call 记录。
+        if required {
+            return Err(corrupt());
+        }
+        checked.insert(key);
+        return Ok(());
+    };
+    receipt::checked_continuation(call)?;
+    let name = call["name"].as_str().ok_or_else(corrupt)?;
+    let is_succeeded_read = name == "read_artifact" && call["status"].as_str() == Some("succeeded");
+    let has_evidence = call.get("evidence").is_some_and(|value| !value.is_null());
+    if name == "read_artifact" && is_succeeded_read != has_evidence {
+        return Err(corrupt());
+    }
+    let Some(prepared) = call.get("prepared").filter(|value| !value.is_null()) else {
+        if is_succeeded_read {
+            return Err(corrupt());
+        }
+        checked.insert(key);
+        return Ok(());
+    };
+    let sources = crate::records::read_sources::frozen_sources(records, call)?;
+    let prepared = if prepared.as_object().is_some_and(|fields| {
+        fields.len() == 2 && fields.contains_key("preparedRef") && fields.contains_key("bytes")
+    }) {
+        let prepared_ref = prepared["preparedRef"].as_str().ok_or_else(corrupt)?;
+        serde_json::from_slice(&evidence::read(&session.artifacts_dir(), prepared_ref)?)
+            .map_err(|_| corrupt())?
+    } else {
+        prepared.clone()
+    };
+    dispatch::authorize(
+        session,
+        "read",
+        json!({"name": name, "arguments": prepared}),
+        &sources,
+    )?;
+    visiting.insert(reference.to_owned());
+    if is_succeeded_read {
+        let artifact_ref = prepared["artifactRef"].as_str().ok_or_else(corrupt)?;
+        let producer = resolve_succeeded_page_producer(records, full_messages, call, artifact_ref)?;
+        let producer_ref = producer["callRef"].as_str().ok_or_else(corrupt)?;
+        authorize_call(
+            session,
+            records,
+            order,
+            until_commit,
+            full_messages,
+            producer_ref,
+            true,
+            visiting,
+            checked,
+        )?;
+    } else if name == "conversation_message" && prepared["mode"] != "send" {
+        // ask 的来源是当时实际冻结的目标闭合历史,不是 child 的最新历史。
+        let identity = prepared["conversationId"].as_str().ok_or_else(corrupt)?;
+        require_conversation(records, order, identity)?;
+        if call.get("evidence").is_some() {
+            let (request_key, request) = ask_request(records, order, call)?;
+            let prepared_snapshot = ask_snapshot(session, records, until_commit, request)?;
+            if prepared_snapshot.records.contains_key(request_key) {
+                return Err(corrupt());
+            }
+            let conv_key = require_conversation(
+                &prepared_snapshot.records,
+                &prepared_snapshot.order,
+                identity,
+            )?;
+            let target = target_for_key(conv_key);
+            let original = prepared_snapshot.messages(target)?;
+            let frozen = request["messages"].as_array().ok_or_else(corrupt)?;
+            if frozen.len() < 3
+                || frozen[frozen.len() - 2]["role"] != "system"
+                || frozen.last() != Some(&json!({"role": "user", "content": prepared["content"]}))
+            {
+                return Err(corrupt());
+            }
+            let sources = source_messages(
+                &prepared_snapshot.records,
+                &original,
+                &frozen[..frozen.len() - 2],
+                identity,
+            )?;
+            authorize_conversation_calls(
+                session,
+                &prepared_snapshot.records,
+                &prepared_snapshot.order,
+                prepared_snapshot.until_commit,
+                &original,
+                &sources,
+                checked,
+            )?;
+        }
+    } else if name == "conversation_observe" {
+        // 回执只引用这些目标当时已计入的消息,后续 child 消息不能扩大来源。
+        if let Some(evidence) = call.get("evidence") {
+            let value = crate::core::tool::evidence_value(evidence, &session.artifacts_dir())?;
+            for item in value["items"].as_array().into_iter().flatten() {
+                let identity = item["conversationId"].as_str().ok_or_else(corrupt)?;
+                let conv_key = require_conversation(records, order, identity)?;
+                let target = target_for_key(conv_key);
+                let history = snapshot_messages(records, target)?;
+                let receipts = observed_receipts(&history, item)?;
+                authorize_conversation_calls(
+                    session,
+                    records,
+                    order,
+                    until_commit,
+                    &history,
+                    &receipts,
+                    checked,
+                )?;
+            }
+        }
+    } else if name == "recall"
+        && let Some(recall_ref) = call.get("recallRequestRef").and_then(Value::as_str)
+    {
+        // 成功合成的 recall 回执须按 recallRequestRef 复核送入辅助模型的全部候选(含未引用项)。
+        let candidates = crate::core::recall::recall_candidate_messages(
+            records,
+            full_messages,
+            reference,
+            recall_ref,
+        )?;
+        for candidate in &candidates {
+            if candidate["role"] == "tool"
+                && let Some(candidate_ref) = candidate.get("callRef").and_then(Value::as_str)
+                && candidate_ref != reference
+            {
+                authorize_call(
+                    session,
+                    records,
+                    order,
+                    until_commit,
+                    full_messages,
+                    candidate_ref,
+                    true,
+                    visiting,
+                    checked,
+                )?;
+            } else if candidate["role"] == "assistant"
+                && let Some(resp_ref) = candidate.get("responseRef").and_then(Value::as_str)
+            {
+                let producing = records
+                    .get(&format!("request:{resp_ref}"))
+                    .filter(|value| value.is_object())
+                    .ok_or_else(corrupt)?;
+                crate::core::model::skill_text::authorize_request_read(session, producing)?;
+            }
+        }
+    }
+    visiting.remove(reference);
+    checked.insert(key);
     Ok(())
 }
 
@@ -291,7 +782,7 @@ fn target_for_key(key: &str) -> Target<'_> {
 
 /// 协调 ask 串行执行,request 先于自身 call 首插;前一 call 或本批 assistant
 /// 声明开始本次窗口。同 turn 的后续 ask 在本 call 之后,不能顶替旧请求。
-pub(super) fn ask_request<'a>(
+pub(crate) fn ask_request<'a>(
     records: &'a BTreeMap<String, Value>,
     order: &'a [String],
     call: &Value,
@@ -347,7 +838,7 @@ pub(super) fn ask_request<'a>(
 
 /// 只从读取方已选路径的 node seq 会员集合重建旧准备版本;loop 没有 node,
 /// 直接用物理上界。取值不重新解析 current,也不从摘要正文猜采用版本。
-fn ask_snapshot(
+pub(crate) fn ask_snapshot(
     session: &Session,
     records: &BTreeMap<String, Value>,
     view_upper: u64,
@@ -368,6 +859,15 @@ fn ask_snapshot(
         }
     }
     let state = session.lock();
+    if let Some(selected) = seqs.as_mut() {
+        for key in records.keys() {
+            if key.starts_with(super::state::COMPACTION_OP_PREFIX) {
+                for (seq, _) in state.journal.versions(key, Some(until_commit)) {
+                    selected.insert(seq);
+                }
+            }
+        }
+    }
     let records = state.journal.snapshot(seqs.as_ref(), Some(until_commit));
     let order = state
         .journal
@@ -595,6 +1095,9 @@ pub(crate) fn require_target(session: &Session, key: &str) -> Result<()> {
 fn referenced_calls(messages: &[Value]) -> Vec<(String, bool)> {
     let mut calls = Vec::new();
     for message in messages {
+        if crate::core::context::is_interrupt_note(message) {
+            continue;
+        }
         for call in message["toolCalls"].as_array().into_iter().flatten() {
             if let Some(reference) = call["callRef"].as_str() {
                 calls.push((reference.to_owned(), false));
@@ -619,6 +1122,9 @@ pub(super) fn observed_receipts(history: &[Value], item: &Value) -> Result<Vec<V
     let mut tool_left = item["toolCalls"].as_u64().ok_or_else(corrupt)?;
     let mut receipts = Vec::new();
     for message in history {
+        if crate::core::context::is_interrupt_note(message) {
+            continue;
+        }
         if model_left == 0 && tool_left == 0 {
             break;
         }
@@ -1577,6 +2083,7 @@ mod ask_compaction_sources {
         let configurations = vec![configuration("probe", PARENT)];
         if looped {
             define_loop_channel(LoopChannel {
+                recall: None,
                 configuration: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
@@ -1598,6 +2105,7 @@ mod ask_compaction_sources {
             .into()
         } else {
             define_workflow_channel(WorkflowChannel {
+                recall: None,
                 configuration: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
@@ -1659,14 +2167,7 @@ mod ask_compaction_sources {
         {
             sources.insert(tool.name.clone(), json!(tool.sources.clone()));
         }
-        for name in [
-            "end",
-            "read_artifact",
-            "conversation_create",
-            "conversation_observe",
-            "conversation_cancel",
-            "conversation_message",
-        ] {
+        for name in crate::definitions::RESERVED_TOOL_NAMES {
             sources.insert(name.to_owned(), json!([]));
         }
         Value::Object(sources)
@@ -1708,10 +2209,11 @@ mod ask_compaction_sources {
             model_entry: Value::Null,
             available_hash: "h".into(),
             journal,
-            protocol: script,
+            protocol: Some(script as Arc<dyn Protocol>),
             authorize: policy.authorize(),
             resolve_credential: Arc::new(|_, _| Ok("secret".into())),
             principal: json!({"namespace": "test", "id": "alice"}),
+            registry: Arc::new(crate::core::tool::Registry::new()),
             tools: Vec::new(),
             configurations,
             delegation: Some(DelegationBinding {

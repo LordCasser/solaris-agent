@@ -6,7 +6,7 @@
     summary request and the attempt whose outcome never arrived. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -29,6 +29,7 @@ const PROVIDER: Provider = {
   id: 'prov', type: 'chat-completions', baseUrl: 'https://example.invalid/v1', auth: { scheme: 'bearer', credentialRef: 'key' },
   models: [{ id: 'text', contextTokens: 6000, maxOutputTokens: 200 }],
 };
+const MOVED_PROVIDER: Provider = { ...PROVIDER, baseUrl: 'https://moved.invalid/v1' };
 const REPLY = 'a'.repeat(12000);
 const QUESTION = 'u'.repeat(6000);
 const SHORT_SUMMARY = HEADINGS.map(heading => `${heading}\n无记录`).join('\n');
@@ -117,13 +118,14 @@ function frozenVolume(source: Session): string {
 }
 
 type Cold = { server: AgentServer; session: Session; protocol: ProviderProtocol };
+type ColdOptions = { authorize?: Authorize; provider?: Provider; resolveCredential?: () => string; throughSeq?: number };
 type Harness = {
   readonly server: AgentServer;
   readonly session: Session;
   readonly protocol: Script;
   setAuthorize(next: Authorize): void;
   /** Freeze the committed journal into a volume of its own, as a killed process would. */
-  cold(protocol: ProviderProtocol, authorize?: Authorize): Cold;
+  cold(protocol: ProviderProtocol, options?: ColdOptions): Cold;
 };
 
 function harness(t: TestContext, protocol: Script, limits?: { timeoutMs?: number }): Harness {
@@ -133,10 +135,11 @@ function harness(t: TestContext, protocol: Script, limits?: { timeoutMs?: number
   const sessionId = randomUUID();
   let authorize: Authorize = () => true;
   const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Chat briefly.', ...(limits === undefined ? {} : { limits }) });
-  const open = (dir: string, next: ProviderProtocol, decision: Authorize): Cold => {
+  const open = (dir: string, next: ProviderProtocol, options?: ColdOptions): Cold => {
     const server = createAgentServer({
-      dataDir: dir, channels: [channel], providers: [PROVIDER],
-      authorize: access => decision(access), resolveCredential: () => 'secret', protocol: next,
+      dataDir: dir, channels: [channel], providers: [options?.provider ?? PROVIDER],
+      authorize: options?.authorize ?? (access => authorize(access)),
+      resolveCredential: options?.resolveCredential ?? (() => 'secret'), protocol: next,
     }) as AgentServer;
     servers.push(server);
     return { server, session: server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }), protocol: next };
@@ -146,14 +149,21 @@ function harness(t: TestContext, protocol: Script, limits?: { timeoutMs?: number
     rmSync(dataDir, { recursive: true, force: true });
     for (const dir of volumes) rmSync(dir, { recursive: true, force: true });
   });
-  const opened = open(dataDir, protocol, access => authorize(access));
+  const opened = open(dataDir, protocol);
   return {
     ...opened, protocol,
     setAuthorize: next => { authorize = next; },
-    cold: (next, decision) => {
+    cold: (next, options) => {
       const dir = frozenVolume(opened.session);
       volumes.push(dir);
-      return open(dir, next, decision ?? (access => authorize(access)));
+      if (options?.throughSeq !== undefined) {
+        const path = join(dir, basename(dirname(opened.session.journal.path)), basename(opened.session.journal.path));
+        const lines = readFileSync(path, 'utf8').trimEnd().split('\n');
+        const cut = options.throughSeq;
+        const partial = lines[cut]?.slice(0, 17) ?? '{"version":1';
+        writeFileSync(path, lines.slice(0, cut).join('\n') + '\n' + partial);
+      }
+      return open(dir, next, options);
     },
   };
 }
@@ -216,6 +226,109 @@ async function heldSummary(h: Harness): Promise<{ span: CompactionRecord; submis
   return { span: spanOf(h.session.journal.records), submission };
 }
 
+test('manual recovery at each journal boundary repairs a partial line and preserves one attempt family', async t => {
+  const protocol = new Script([text('a'.repeat(6200)), text('b'.repeat(6200)), text(SHORT_SUMMARY)]);
+  const h = harness(t, protocol);
+  for (const id of ['old', 'recent']) {
+    assert.equal((await (await h.session.submit(id, id)).wait()).status, 'completed');
+    await h.session.whenIdle();
+  }
+  const op = { operationId: 'maintenance', expectedHead: h.session.safePoints().branch! };
+  const admission = h.session.journal.seq + 1;
+  const adopted = await h.session.compact(op);
+  assert.equal(adopted.status, 'adopted');
+  const summaryRef = spanOf(h.session.journal.records).summary;
+  const [frozen, saved] = h.session.journal.versions(`request:${summaryRef}`);
+  const [pending] = h.session.journal.versions(`attempt:${summaryRef}:1`);
+  for (const [name, cut, sends, expectedAttempts] of [
+    ['op', admission, 1, 1], ['frozen', frozen.commitSeq, 1, 1], ['attempt', pending.commitSeq, 1, 2],
+    ['candidate', saved.commitSeq, 0, 1], ['receipt', adopted.commitSeq, 0, 1],
+  ] as const) {
+    const next = new Script(sends === 0 ? [] : [text(SHORT_SUMMARY)]);
+    const cold = h.cold(next, { throughSeq: cut });
+    assert.equal(cold.session.journal.seq, cut, name);
+    cold.session.messages(); cold.session.view(); cold.session.usage(); cold.session.activity();
+    const replay = await cold.session.compact(op);
+    assert.equal(replay.created, false); assert.equal(replay.status, name === 'receipt' ? 'adopted' : 'pending');
+    await assert.rejects(cold.session.compact({ ...op, expectedHead: { ...op.expectedHead, head: 'other' } }), { code: 'compaction-id-conflict', status: 409 });
+    assert.equal(next.requests.length, 0); assert.equal(cold.session.journal.seq, cut);
+    if (name !== 'receipt') {
+      assert.equal(cold.session.recover(), true); assert.equal(cold.session.recover(), false);
+      await bounded(cold.session.whenIdle());
+    }
+    assert.equal((await cold.session.compact(op)).status, 'adopted', name);
+    assert.equal(next.requests.length, sends, name);
+    assert.equal(summaries(cold.session.journal.records).length, 1);
+    const actual = spanOf(cold.session.journal.records).summary;
+    if (name !== 'op') assert.equal(actual, summaryRef);
+    const [one, two, three] = attempts(cold.session.journal.records, actual);
+    assert.equal(one!.status, name === 'attempt' ? 'failed' : 'succeeded');
+    if (name === 'attempt') assert.deepEqual(one!.error, { code: 'stop-unknown' });
+    assert.equal(two?.status, expectedAttempts === 2 ? 'succeeded' : undefined); assert.equal(three, undefined);
+  }
+  for (const [stage, throughSeq] of [['frozen', frozen.commitSeq], ['candidate', saved.commitSeq]] as const) {
+    let decision: boolean | null = null;
+    const next = new Script(stage === 'candidate' ? [] : [text(SHORT_SUMMARY)]);
+    const cold = h.cold(next, { throughSeq, authorize: access => access.action === 'execute' ? decision : true });
+    for (let retry = 0; retry < 2; retry++) {
+      assert.equal(cold.session.recover(), true); await cold.session.whenIdle();
+      const seq = cold.session.journal.seq;
+      assert.equal((await cold.session.compact(op)).status, 'blocked');
+      await assert.rejects(cold.session.compact({ ...op, expectedHead: { ...op.expectedHead, head: 'other' } }), { code: 'compaction-id-conflict' });
+      assert.equal(next.requests.length, 0); assert.equal(cold.session.journal.seq, seq);
+    }
+    decision = true; assert.equal(cold.session.recover(), true); await cold.session.whenIdle();
+    assert.equal((await cold.session.compact(op)).status, 'adopted');
+    assert.equal(next.requests.length, stage === 'candidate' ? 0 : 1);
+    assert.equal(attempts(cold.session.journal.records, summaryRef).filter(Boolean).length, 1);
+  }
+  const denied = h.cold(new Script([]), { throughSeq: frozen.commitSeq, authorize: access => access.action !== 'execute' });
+  denied.session.recover(); await denied.session.whenIdle();
+  assert.deepEqual((await denied.session.compact(op)).reason, 'forbidden');
+  assert.ok(attempts(denied.session.journal.records, summaryRef).every(value => value === undefined));
+});
+
+test('a saved manual candidate with a tool call stays rejected across a crash', async t => {
+  const bad: ModelResult = { text: SHORT_SUMMARY, stop: 'stop', toolCalls: [{ id: 'bad', name: 'lookup', arguments: '{}' }] };
+  const h = harness(t, new Script([text('a'.repeat(6200)), text('b'.repeat(6200)), bad]));
+  for (const id of ['old', 'recent']) {
+    assert.equal((await (await h.session.submit(id, id)).wait()).status, 'completed'); await h.session.whenIdle();
+  }
+  const op = { operationId: 'invalid-candidate', expectedHead: h.session.safePoints().branch! };
+  const live = await h.session.compact(op);
+  assert.equal(live.reason, 'compaction-rejected');
+  const summary = spanOf(h.session.journal.records).summary;
+  const throughSeq = h.session.journal.versions(`request:${summary}`).at(-1)!.commitSeq;
+  const next = new Script([]); const cold = h.cold(next, { throughSeq });
+  cold.session.recover(); await cold.session.whenIdle();
+  const replay = await cold.session.compact(op);
+  assert.equal(replay.status, 'failed'); assert.equal(replay.reason, live.reason);
+  assert.equal(next.requests.length, 0); assert.equal(attempts(cold.session.journal.records, summary)[1], undefined);
+});
+
+test('a manual crash before admission or in the second attempt never creates an extra send', async t => {
+  const h = harness(t, new Script([text('a'.repeat(6200)), text('b'.repeat(6200)), new ModelError('transport', true), text(SHORT_SUMMARY)]));
+  for (const id of ['old', 'recent']) {
+    assert.equal((await (await h.session.submit(id, id)).wait()).status, 'completed');
+    await h.session.whenIdle();
+  }
+  const op = { operationId: 'retry', expectedHead: h.session.safePoints().branch! };
+  const idleSeq = h.session.journal.seq;
+  assert.equal((await h.session.compact(op)).status, 'adopted');
+  const ref = spanOf(h.session.journal.records).summary;
+  const pending = h.session.journal.versions(`attempt:${ref}:2`)[0].commitSeq;
+  const next = new Script([]);
+  const idle = h.cold(next, { throughSeq: idleSeq });
+  assert.equal(idle.session.journal.seq, idleSeq); assert.equal(idle.session.journal.records.has('compaction-op:retry'), false);
+  await idle.session.whenIdle(); assert.equal(next.requests.length, 0);
+  const spent = h.cold(next, { throughSeq: pending });
+  assert.equal(spent.session.recover(), true); await spent.session.whenIdle();
+  const failed = await spent.session.compact(op);
+  assert.equal(failed.status, 'failed'); assert.equal(failed.reason, 'compaction-rejected');
+  const [, second, third] = attempts(spent.session.journal.records, ref);
+  assert.deepEqual(second!.error, { code: 'stop-unknown' }); assert.equal(third, undefined); assert.equal(next.requests.length, 0);
+});
+
 test('an in-flight summary resumes its own request and adopts its second attempt', async t => {
   const protocol = new Script([text(REPLY), text(SHORT_SUMMARY), text('done')]);
   protocol.hold = 1;
@@ -256,39 +369,69 @@ test('an in-flight summary resumes its own request and adopts its second attempt
   assert.ok(replacement.messages.some(message => message.content.startsWith(NOTE)), 'the adopted block carries its source note');
 });
 
-test('a saved candidate is adopted without sampling it again', async t => {
+/** Freeze a crash image after the candidate was saved and before adoption. */
+async function savedSummary(t: TestContext, coldProtocol: Script, options?: ColdOptions): Promise<Cold> {
   const protocol = new Script([text(REPLY), text(SHORT_SUMMARY), text('done')]);
   const h = harness(t, protocol);
   let summaryReturned = false;
   protocol.onResult = result => { if (result.text === SHORT_SUMMARY) summaryReturned = true; };
-  // The first host callback after the candidate is saved is the adoption
-  // recheck: that is the crash window this case freezes.
+  // The adoption recheck is the first host callback after the save.
   let cold: Cold | undefined;
-  const coldProtocol = new Script([text('done')]);
   h.setAuthorize(() => {
-    if (summaryReturned && cold === undefined) cold = h.cold(coldProtocol, () => true);
+    if (summaryReturned && cold === undefined) cold = h.cold(coldProtocol, { authorize: () => true, ...options });
     return true;
   });
   assert.deepEqual(await bounded((await h.session.submit('r1', 'q1')).wait()), { status: 'completed', output: REPLY });
   await bounded((await h.session.submit('r2', QUESTION)).wait());
-  const summary = spanOf(h.session.journal.records).summary;
   assert.ok(cold !== undefined, 'the crash window was captured');
-  const image = cold!.session.journal.records;
-  assert.equal((image.get(`attempt:${summary}:1`) as Fact).status, 'succeeded');
-  assert.equal(compactions(image)[0]!.replacement, undefined);
+  const image = cold.session.journal.records;
+  const span = spanOf(image);
+  assert.equal((image.get(`attempt:${span.summary}:1`) as Fact).status, 'succeeded');
+  assert.equal(span.replacement, undefined);
+  return cold;
+}
 
-  const submission = await cold!.session.submit('r2', 'ignored on replay');
-  assert.equal(cold!.session.recover(), true);
+test('a saved candidate is adopted without sampling it again', async t => {
+  const coldProtocol = new Script([text('done')]);
+  const cold = await savedSummary(t, coldProtocol);
+  const { summary } = spanOf(cold.session.journal.records);
+  const submission = await cold.session.submit('r2', 'ignored on replay');
+  assert.equal(cold.session.recover(), true);
   assert.deepEqual(await bounded(submission.wait()), { status: 'completed', output: 'done' });
 
   // 已保存正文:校验后直接采用,零重采样、零新 attempt;只有替代被派发一次。
   assert.equal(coldProtocol.requests.length, 1);
-  const records = cold!.session.journal.records;
+  const records = cold.session.journal.records;
   const [first, second] = attempts(records, summary);
   assert.equal(first!.text, SHORT_SUMMARY);
   assert.equal(second, undefined);
   assert.ok(compactions(records)[0]!.replacement !== undefined);
   assert.deepEqual(summaries(records), [`request:${summary}`]);
+});
+
+test('a saved candidate is adopted under its frozen budget even when the route drifted', async t => {
+  const coldProtocol = new Script([]);
+  const credentials = t.mock.fn(() => 'secret');
+  const cold = await savedSummary(t, coldProtocol, { provider: MOVED_PROVIDER, resolveCredential: credentials });
+  const records = cold.session.journal.records;
+  const { source, summary } = spanOf(records);
+  const original = records.get(`request:${source}`) as FrozenRequest;
+
+  const submission = await cold.session.submit('r2', 'ignored on replay');
+  assert.equal(cold.session.recover(), true);
+  const outcome = await bounded(submission.wait());
+
+  const { replacement: ref } = spanOf(records);
+  assert.ok(ref, 'the saved candidate was adopted before checking the replacement route');
+  const replacement = records.get(`request:${ref}`) as FrozenRequest;
+  assert.equal(replacement.modelBindingHash, original.modelBindingHash);
+  assert.equal(replacement.contextBudget?.contextTokens, original.contextBudget?.contextTokens);
+  assert.equal(replacement.contextBudget?.reservedOutputTokens, original.contextBudget?.reservedOutputTokens);
+  assert.ok(replacement.messages.some(message => message.content.startsWith(NOTE)));
+  assert.equal(attempts(records, summary)[1], undefined);
+  assert.deepEqual(outcome, { status: 'failed', code: 'implementation-incompatible' });
+  assert.equal(credentials.mock.callCount(), 0);
+  assert.equal(coldProtocol.requests.length, 0);
 });
 
 test('an already adopted position is not compacted again', async t => {
@@ -342,7 +485,32 @@ test('a spent second attempt settles the input as context-budget', async t => {
   assert.deepEqual(summaries(records), [`request:${span.summary}`]);
 });
 
-test('a reached deadline keeps its settlement without sampling', async t => {
+test('an exhausted summary keeps its budget failure when the route drifted', async t => {
+  const protocol = new Script([text(REPLY), new ModelError('transport', true), text(SHORT_SUMMARY), text('done')]);
+  protocol.hold = 2;
+  const h = harness(t, protocol);
+  const { span } = await heldSummary(h);
+  const coldProtocol = new Script([]);
+  const credentials = t.mock.fn(() => 'secret');
+  const cold = h.cold(coldProtocol, { provider: MOVED_PROVIDER, resolveCredential: credentials });
+  const records = cold.session.journal.records;
+  assert.equal(attempts(records, span.summary)[1]!.status, 'pending');
+
+  const submission = await cold.session.submit('r2', 'ignored on replay');
+  assert.equal(cold.session.recover(), true);
+  protocol.released.resolve();
+  assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'context-budget', retryable: false });
+
+  const [, second, third] = attempts(records, span.summary);
+  assert.equal(second!.status, 'failed');
+  assert.equal((second!.error as Fact).code, 'stop-unknown');
+  assert.equal(third, undefined);
+  assert.equal(spanOf(records).replacement, undefined);
+  assert.equal(credentials.mock.callCount(), 0);
+  assert.equal(coldProtocol.requests.length, 0);
+});
+
+test('a reached deadline keeps its settlement without sampling even when the route drifted', async t => {
   const previous = clock();
   let at = '2026-01-01T00:00:00.000Z';
   useClock({ now: () => at, callLater: (milliseconds, callback) => { const handle = setTimeout(callback, Math.max(0, milliseconds)); return { cancel: () => clearTimeout(handle) }; } });
@@ -353,7 +521,8 @@ test('a reached deadline keeps its settlement without sampling', async t => {
     const { span } = await heldSummary(h);
     const record = h.session.journal.records.get('input:r2') as { turnId: string; deadlineAt: string };
     const coldProtocol = new Script([]);
-    const cold = h.cold(coldProtocol);
+    const credentials = t.mock.fn(() => 'secret');
+    const cold = h.cold(coldProtocol, { provider: MOVED_PROVIDER, resolveCredential: credentials });
     at = record.deadlineAt;
 
     const submission = await cold.session.submit('r2', 'ignored on replay');
@@ -364,6 +533,7 @@ test('a reached deadline keeps its settlement without sampling', async t => {
     const records = cold.session.journal.records;
     const turn = records.get(`turn:${record.turnId}`) as Fact;
     assert.deepEqual([turn.status, turn.code], ['failed', 'deadline']);
+    assert.equal(credentials.mock.callCount(), 0);
     assert.equal(coldProtocol.requests.length, 0);
     // 已提交事实不被改写:第 1 次 attempt 保持 pending,没有第 2 次。
     const [first, second] = attempts(records, span.summary);
@@ -383,7 +553,7 @@ test('a refused resume writes nothing and keeps the interruption for a later cal
 
   let allowed = false;
   const coldProtocol = new Script([text(SHORT_SUMMARY), text('done')]);
-  const cold = h.cold(coldProtocol, access => (access.action === 'execute' ? allowed : true));
+  const cold = h.cold(coldProtocol, { authorize: access => (access.action === 'execute' ? allowed : true) });
   const submission = await cold.session.submit('r2', 'ignored on replay');
   const before = cold.session.journal.seq;
   assert.throws(() => cold.session.recover(), (error: unknown) => (error as { code?: string }).code === 'forbidden');

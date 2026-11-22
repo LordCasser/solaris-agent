@@ -5,17 +5,25 @@ import asyncio
 from ..context import build_interactive_messages
 from ..model import (build_request, exceeds_context, failed_attempt, run_attempt,
                      succeeded_attempt)
+from ..model.request import input_estimate, reestimate_budget
+from ..model.route import route_persisted
 from ..model.selection import apply_selection, attach_sources, selector_of
+from ..model.skill_catalog import disclose_answer_skills
+from ..model.skill_text import authorize_request_read, outbound, source_read
 from ..surface import snapshot
 from ...errors import ModelError, ServiceError
 from ...util.json_copy import clone
 from ...util.time import expired
-from ..tool.dispatch import check_execution
+from ..tool import evidence, receipt
+from ..tool.dispatch import authorize, check_execution, copy_submitter
+from ..tool.discovery import (apply_deferred_admission, declares_system_search,
+                              directory_sources, pin_admission, present_deferred)
 from .compaction import compact_before_dispatch, settle_abandoned
 from .generation import (next_attempt_number, register_attempt,
                          request_attribution, resolve_secret, started_at)
 from .tree_quota import commit_model_request, take_model_call
 from ..model.skill_text import authorize_request_read, outbound
+from ..recall.recall import adopted_answer_tools, declares_system_recall
 
 
 async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool:
@@ -37,15 +45,43 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         messages = build_interactive_messages(
             history.messages, getattr(session, "_turns", None),
             getattr(session, "_calls", None))
-        source, entry, messages, specs = apply_selection(
+        # The position's deferred declaration decides which ordinary schemas
+        # this answer shows. Read it from the declared source before the
+        # input's selection replaces it; the selection already narrowed the
+        # specs, so only the intersection can be hidden, and an empty one
+        # leaves the original specs and adds no directory tool.
+        deferred = getattr(source, "deferred_tools", None)
+        source, entry, provider, messages, specs = apply_selection(
             session, record, selector_of(carrier.conversation), source, entry,
-            messages, specs, getattr(carrier, "tools", ()))
+            messages, specs, getattr(carrier, "tools", ()),
+            provider=carrier.provider)
+        # A later answer of an already adopted conversation freezes recall.
+        # Generation, summary and ask never reach this answer path.
+        if history.compaction is not None:
+            specs = adopted_answer_tools(specs, True)
+        specs, discoverable = present_deferred(specs, deferred)
         origin, owner = request_attribution(carrier.channel.kind, record,
                                             carrier.conversation)
         request_ref, request = build_request(source, entry, messages, specs,
                                              origin=origin, purpose="answer",
-                                             owner=owner)
+                                             owner=owner, provider=provider)
+        if discoverable:
+            # 私有名单:只定位本轮隐藏的普通注册名,不进入出向协议副本。
+            request["discoverableTools"] = discoverable
+        # The next ordinary answer replaces candidates from the latest paired
+        # search of this same turn, then trial-fits whole schemas. A schema
+        # that does not fit is skipped. The pin keeps the definition this
+        # freeze admitted, so a later refresh cannot retarget the send.
+        _admit_deferred(carrier, session, request_ref, request, history)
+        if (history.compaction is not None and _synthesis_enabled(carrier)
+                and declares_system_recall(request.get("tools"))):
+            request["recallSynthesis"] = True
         attach_sources(request, record, history.original)
+        # The catalog one answer discloses rides the same not-yet-persisted
+        # request: eligible entries, one mode, and the loadable ids this
+        # turn may still load. The estimate below is the provider projection
+        # of the trial; the persisted budget is reestimated once it lands.
+        _disclose_skills(session, request, record, history)
         # History captured this basis before its read authorization callbacks.
         # Neither request birth nor the carrier's latest mirror is that bound.
         request["historySource"] = {
@@ -56,19 +92,30 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
             "conversationId": history.snapshot.records[conversation_key][
                 "conversationId"],
         }
+        bound = _submitter_input_id(history.snapshot.records, record, request)
+        if bound is not None:
+            # The id only. The identity stays on the input record.
+            request["submitterInputId"] = bound
+        request["contextBudget"] = reestimate_budget(request, session)
         if not commit_model_request(
                 carrier, record,
                 [{"id": "request:" + request_ref, "value": request}]):
             return False
-        carrier._check("execute")
-        secret = resolve_secret(carrier.provider, carrier)
+        provider, entry = route_persisted(session, request, provider)
+        carrier._check("execute", model=request["model"])
+        secret = resolve_secret(provider, carrier)
         check_execution(carrier)
         if expired(record.get("deadlineAt")):
             fail("deadline")
             return False
+        # Read early only when projecting skill bodies changes the budget
+        # decision. Stop and the deadline above still win.
+        if (not exceeds_context(request, entry)
+                and exceeds_context(request, entry, session)):
+            authorize_request_read(session, request)
         request_ref, request = await compact_before_dispatch(
             carrier, source, entry, record, (request_ref, request), secret,
-            history)
+            history, provider=provider)
         if session._input_settled(record["requestId"]):
             return False
     except TimeoutError as error:
@@ -92,7 +139,7 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         return False
     return await _dispatch(carrier, record, request_ref, request, secret, entry,
                            handle, fail, recheck=history.recheck, source=source,
-                           history=history)
+                           history=history, provider=provider)
 
 
 async def run_frozen_round(carrier, record, request_ref, request, handle,
@@ -109,25 +156,30 @@ async def run_frozen_round(carrier, record, request_ref, request, handle,
     A pending attempt the crash left behind is settled as `stop-unknown` before
     the resend. An attempt the round already judged as failed is not sent
     again: its cause and the diagnostic it kept are read back from the record.
-    A successful plain answer already on record is handed to `handle` without
-    a second send; a result whose batch already reached the conversation is
-    not dispatched again. A result with tool calls is resent, because its
-    oversized arguments may exist only in the lost attempt.
+    A saved plain answer or a continuation's saved ordered tool candidates
+    go directly to `handle`. Interactive interrupt recovery only dispatches
+    when its original frozen request has zero attempts. Legacy compaction
+    recovery retains its original retry policy for results without candidates.
     """
     session = getattr(carrier, "session", carrier)
+    continuation = (request.get("origin") == "interactive-turn"
+                    and session._turns.get(record.get("turnId"), {}).get("resumeAfterInterrupt"))
+    source = None
+
+    def can_continue() -> bool:
+        deadline_expired = expired(record.get("deadlineAt"))
+        if session._closing:
+            raise asyncio.CancelledError
+        if (session._input_settled(record["requestId"])
+                or session._stopped_terminal(record) is not None):
+            return False
+        check_execution(carrier)
+        if deadline_expired:
+            raise TimeoutError
+        return True
+
     try:
-        if session._input_settled(record["requestId"]):
-            return False
-        check_execution(carrier)
-        secret = resolve_secret(carrier.provider, carrier)
-        carrier._check("execute")
-        check_execution(carrier)
-        if expired(record.get("deadlineAt")):
-            fail("deadline")
-            return False
-        entry = _frozen_entry(request)
-        if exceeds_context(request, entry):
-            fail("context-budget")
+        if not can_continue():
             return False
         if _result_committed(carrier, request_ref):
             return True
@@ -144,10 +196,41 @@ async def run_frozen_round(carrier, record, request_ref, request, handle,
             return False
         saved = _saved_answer(session, request_ref)
         if saved is not None:
-            return await handle(saved)
+            if continuation:
+                carrier._check("execute", model=request["model"])
+            else:
+                carrier._check("execute")
+            if not can_continue():
+                return False
+            if continuation:
+                carrier._frozen_history(request)
+            else:
+                carrier._history_context()
+            authorize_request_read(session, request)
+            if not can_continue():
+                return False
+            return await _deliver(handle, saved, request)
+
+        provider, _catalog = route_persisted(session, request, carrier.provider)
+        carrier._check("execute", model=request["model"])
+        secret = resolve_secret(provider, carrier)
+        if not can_continue():
+            return False
+        entry = _frozen_entry(request)
         settle_abandoned(session, record, request_ref)
         number = next_attempt_number(session, request_ref)
-        prepared = carrier._history_context()
+        if continuation:
+            prepared = carrier._frozen_history(request)
+            if not request.get("compactionAttempted") and previous is None:
+                from types import SimpleNamespace
+                source = SimpleNamespace(model=request["model"],
+                    sampling={"maxOutputTokens": request["maxOutputTokens"]})
+                entry = _catalog
+                request_ref, request = await compact_before_dispatch(
+                    carrier, source, entry, record, (request_ref, request), secret,
+                    prepared, provider=provider)
+        else:
+            prepared = carrier._history_context()
     except TimeoutError:
         # No attempt was registered: a pre-send failure never rewrites an
         # earlier attempt of this frozen request.
@@ -161,11 +244,13 @@ async def run_frozen_round(carrier, record, request_ref, request, handle,
         fail(code)
         return False
     return await _dispatch(carrier, record, request_ref, request, secret, entry,
-                           handle, fail, recheck=prepared.recheck, number=number)
+                           handle, fail, recheck=prepared.recheck, number=number,
+                           source=source, history=prepared, provider=provider)
 
 
 async def _dispatch(carrier, record, request_ref, request, secret, entry, handle,
-                    fail, *, recheck, number=1, source=None, history=None) -> bool:
+                    fail, *, recheck, number=1, source=None, history=None,
+                    provider) -> bool:
     """Send one frozen request and hand its result to the carrier's loop.
 
     The caller owns how the request came to exist: a fresh round, a compaction
@@ -176,6 +261,15 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
     """
     session = getattr(carrier, "session", carrier)
     attempt = None
+
+    def interrupted():
+        return (attempt is not None and request.get("origin") == "interactive-turn"
+                and session._settle_invalidated(request_ref, attempt["number"]))
+
+    def continuation():
+        return (request.get("origin") == "interactive-turn"
+                and session._turns.get(record.get("turnId"), {}).get("resumeAfterInterrupt"))
+
     try:
         while True:
             if session._input_settled(record["requestId"]):
@@ -185,9 +279,6 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
             # re-read at the dispatch it precedes, so no path spends past the
             # channel ceiling by way of compaction or recovery.
             take_model_call(carrier, record)
-            if exceeds_context(request, entry):
-                fail("context-budget")
-                return False
             check_execution(carrier)
             # Dispatch-window recheck: every host callback after the frozen
             # History's round-start authorization (execute checks, credential
@@ -199,28 +290,40 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
             # order ahead of this check. The post-overflow replacement send
             # repeats this window; it is a new dispatch, not a second refusal
             # of the same callback.
+            if continuation():
+                carrier._check("execute", model=request["model"])
             recheck()
             # The history basis is not the whole request: selected skills and
             # the material a consumed internal message relayed are on the
             # frozen request itself. Checking them in the same window means a
             # refused send registers no attempt that would count as spend.
+            # Permission is decided before the budget branch, so a revoked
+            # skill is not reported as a context failure.
             authorize_request_read(session, request)
+            if continuation() and expired(record.get("deadlineAt")):
+                fail("deadline")
+                return False
+            if exceeds_context(request, entry, session):
+                fail("context-budget")
+                return False
             attempt = register_attempt(carrier, record, request_ref, number)
             if attempt is None:
                 return False
             try:
                 result = await run_attempt(
-                    carrier.protocol, carrier.provider, outbound(session, request),
+                    carrier.protocol, provider, outbound(session, request),
                     secret,
                     record.get("deadlineAt"),
                     qualify=getattr(carrier, "qualify", None),
                     observation=carrier._observe_attempt(
                         record["requestId"], request_ref, attempt["number"]))
             except ModelError as error:
+                if interrupted():
+                    return True
                 if not carrier._record_attempt(
                         record["requestId"], request_ref,
                         _failed_terminal(error.code, attempt, error)):
-                    return False
+                    return interrupted()
                 # Local budget and this overflow share the one opportunity.
                 # The failed attempt keeps the provider code; the input ends
                 # as context-budget when that opportunity is already spent or
@@ -238,7 +341,7 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
                     return False
                 recovered_ref, recovered = await compact_before_dispatch(
                     carrier, source, entry, record, (request_ref, request),
-                    secret, history, overflow=True)
+                    secret, history, provider=provider, overflow=True)
                 if (recovered_ref == request_ref
                         or not recovered.get("compactionAttempted")):
                     if session._input_settled(record["requestId"]):
@@ -250,10 +353,22 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
                 number = 1
                 continue
             break
-        adopted = carrier._record_attempt(
-            record["requestId"], request_ref,
-            _numbered(succeeded_attempt(result, started_at(attempt)), attempt))
+        terminal = _numbered(succeeded_attempt(result, started_at(attempt)), attempt)
+        if continuation():
+            carrier._check("execute", model=request["model"])
+            recheck()
+            authorize_request_read(session, request)
+            if expired(record.get("deadlineAt")):
+                raise TimeoutError
+            if interrupted():
+                return True
+            if result.get("toolCalls"):
+                terminal["candidates"] = _save_candidates(session, result["toolCalls"])
+                del terminal["toolCalls"]
+        adopted = carrier._record_attempt(record["requestId"], request_ref, terminal)
         if not adopted:
+            if interrupted():
+                return True
             if session._closing:
                 raise asyncio.CancelledError
             # `record_attempt` refuses a result for two different reasons. A
@@ -276,13 +391,13 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
         if adopted:
             # Only an adopted round has a reference to hand over.
             handed_result["responseRef"] = request_ref
-        return await handle(handed_result)
+        return await _deliver(handle, handed_result, request)
     except TimeoutError as error:
         if request_ref is not None and (attempt is not None or number == 1):
             if not carrier._record_attempt(
                     record["requestId"], request_ref,
                     _failed_terminal("deadline", attempt, error)):
-                return False
+                return interrupted()
         fail("deadline")
         return False
     except ModelError as error:
@@ -290,13 +405,189 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
             if not carrier._record_attempt(
                     record["requestId"], request_ref,
                     _failed_terminal(error.code, attempt, error)):
-                return False
+                return interrupted()
         fail(error.code, getattr(error, "details", None))
         return False
     except ServiceError as error:
         code = "deadline" if expired(record.get("deadlineAt")) else error.code
+        if interrupted():
+            return True
         fail(code)
         return False
+
+
+def _disclose_skills(session, request, record, history) -> None:
+    """Freeze one answer's skill catalog disclosure beside its sources.
+
+    The session catalog is the frozen host declaration; an empty entry list
+    or a session without discovery leaves the request unchanged. The
+    estimate is the provider projection of the fixed request plus the trial
+    schemas and the note, and the allowance is the frozen input window — the
+    same double constraint the send uses.
+    """
+    catalog = getattr(session, "skill_catalog", None)
+    if not isinstance(catalog, dict) or not catalog.get("entries"):
+        return
+
+    def estimate(messages, tools):
+        trial = {**request, "messages": list(messages),
+                 "tools": list(tools) if tools is not None else None}
+        # Same projection the send measures, not the private frozen record.
+        return input_estimate(trial, session)
+
+    owner = request.get("owner") if isinstance(request, dict) else None
+    turn_id = (owner.get("turnId") if isinstance(owner, dict) else None) or record.get("turnId")
+    allowance = _input_allowance(request)
+    disclose_answer_skills(
+        request, catalog,
+        selection=record,
+        records=history.snapshot.records,
+        messages=history.original,
+        turn_id=turn_id,
+        request_id=record.get("requestId"),
+        read=lambda skill_id: source_read(session, ["skill:" + skill_id]),
+        estimate=estimate,
+        allowance=allowance if allowance is not None else 2**63)
+
+
+def _published_tools(carrier) -> dict:
+    """The carrier's current registry, keyed by registered name."""
+    tools = getattr(carrier, "tools", None)
+    if not tools:
+        session = getattr(carrier, "session", None)
+        tools = getattr(session, "tools", ()) if session is not None else ()
+    return {tool.name: tool for tool in tools}
+
+
+def _input_allowance(request):
+    """`B = W - O - H` frozen on the request, or None when no window is declared.
+
+    A null window stays unchecked, matching `exceeds_context`: admission then
+    keeps every eligible schema instead of inventing a budget.
+    """
+    budget = request.get("contextBudget")
+    if not isinstance(budget, dict):
+        return None
+    window = budget.get("contextTokens")
+    reserved = budget.get("reservedOutputTokens")
+    headroom = budget.get("headroomTokens", 0)
+    if (type(window) is not int or type(reserved) is not int
+            or type(headroom) is not int):
+        return None
+    return window - reserved - headroom
+
+
+def _directory_read(carrier, tool):
+    """Current `read` of one directory entry: True, False, or None.
+
+    None is an unavailable decision. Admission fails the freeze with
+    `authorization-unavailable` instead of admitting or skipping the entry.
+    """
+    try:
+        authorize(
+            carrier, "read",
+            {"name": tool.name, "arguments": {"name": tool.name}},
+            directory_sources(tool))
+    except ServiceError as error:
+        if error.code == "forbidden":
+            return False
+        if error.code == "authorization-unavailable":
+            return None
+        raise
+    return True
+
+
+def _admit_deferred(carrier, session, request_ref, request, history) -> None:
+    """Admit deferred schemas onto one not-yet-persisted answer and pin them.
+
+    The estimate is the provider projection of the fixed request plus the
+    trial schemas and the status sentence. Sources are attached after this
+    returns, so the trial matches the pre-source measurement; the persisted
+    budget is reestimated once sources are on the record.
+    """
+    registry = _published_tools(carrier)
+    base_messages = list(request.get("messages") or [])
+    allowance = _input_allowance(request)
+
+    def estimate(tools, note):
+        trial = {**request, "tools": tools, "messages": base_messages}
+        if note is not None:
+            trial["messages"] = [*base_messages,
+                                 {"role": "system", "content": note}]
+        # Same projection the send measures, not the private frozen record.
+        return input_estimate(trial, session)
+
+    apply_deferred_admission(
+        request, history.snapshot.records, history.original, registry,
+        lambda tool: _directory_read(carrier, tool), estimate,
+        allowance if allowance is not None else 2**63)
+    pin_admission(request_ref, request.get("admittedTools"), registry)
+
+
+def _synthesis_enabled(carrier) -> bool:
+    """Whether this carrier's channel froze auxiliary recall synthesis on."""
+    recall = getattr(getattr(carrier, "channel", None), "recall", None)
+    return isinstance(recall, dict) and recall.get("synthesis") is True
+
+
+def _submitter_input_id(records, record, request):
+    """The main input id when this frozen answer has exactly one submitter.
+
+    Only an interactive main answer is considered. The main input is read
+    first: without a trusted submitter the other inputs of the turn are not
+    scanned. A second included external input of that turn — a claimed
+    steer — drops the reference. The identity itself is not copied.
+    """
+    if (request.get("origin") != "interactive-turn"
+            or request.get("purpose") != "answer"):
+        return None
+    owner = request.get("owner")
+    turn_id = record.get("turnId")
+    original = record.get("requestId")
+    if (not isinstance(owner, dict) or not isinstance(turn_id, str)
+            or not isinstance(original, str) or not turn_id or not original
+            or owner.get("conversationKey") != "conversation:main"
+            or owner.get("turnId") != turn_id
+            or owner.get("submissionId") != original):
+        return None
+    item = records.get("input:" + original)
+    if (not isinstance(item, dict) or item.get("requestId") != original
+            or item.get("status") != "accepted" or item.get("turnId") != turn_id
+            or copy_submitter(item.get("submitter")) is None):
+        return None
+    prefix = "input:"
+    for key, value in records.items():
+        if key == prefix + original or not isinstance(key, str):
+            continue
+        if not key.startswith(prefix) or not isinstance(value, dict):
+            continue
+        request_id = value.get("requestId")
+        if (isinstance(request_id, str) and key == prefix + request_id
+                and value.get("turnId") == turn_id
+                and value.get("status") == "accepted"):
+            return None
+    return original
+
+
+async def _deliver(handle, result, request):
+    """Hand the model result over with the request this send actually used.
+
+    A request that froze `submitterInputId`, that declares system recall,
+    system search, or a skill catalog disclosure, is passed as the keyword.
+    The handler is the main, child or investigation closure, each declared as
+    `handle(result, *, request=None)`. Callers that have none of those, and
+    the tests that stand in for them, stay `handle(result)`. The same rule
+    covers a fresh send, a compaction replacement and a saved frozen answer.
+    Nothing is stored on the carrier.
+    """
+    visible = (isinstance(request, dict) and (
+        isinstance(request.get("submitterInputId"), str)
+        or declares_system_recall(request.get("tools"))
+        or declares_system_search(request.get("tools"))
+        or isinstance(request.get("skillDisclosure"), dict)))
+    if visible:
+        return await handle(result, request=request)
+    return await handle(result)
 
 
 def _numbered(terminal, attempt) -> dict:
@@ -324,18 +615,45 @@ def _latest_attempt(session, reference):
     return attempts[-1] if attempts else None
 
 
-def _saved_answer(session, reference):
-    """A successful plain answer already saved for one frozen request.
+def _save_candidates(session, calls):
+    candidates = []
+    for call in calls:
+        if not isinstance(call, dict) or any(not isinstance(call.get(field), str)
+                for field in ("id", "name", "arguments")):
+            raise ServiceError("invalid-stream")
+        raw = call["arguments"]
+        saved = receipt.reference_arguments(raw, evidence.artifacts_dir(session))
+        field = "arguments" if raw == saved else "argumentsMarker"
+        candidates.append({"id": call["id"], "name": call["name"], field: saved})
+    return candidates
 
-    A crash between the attempt's terminal and the carrier's own commit keeps
-    the whole answer, so recovery hands it over instead of sampling again. A
-    result with tool calls is not reconstructed here: its oversized arguments
-    may exist only in the process that was lost.
-    """
+
+def _restore_candidates(session, candidates):
+    calls = []
+    if not isinstance(candidates, list) or not candidates:
+        raise ServiceError("corrupt-session", 503)
+    for item in candidates:
+        if not isinstance(item, dict):
+            raise ServiceError("corrupt-session", 503)
+        args = item.get("arguments")
+        if "argumentsMarker" in item:
+            args = evidence.original_arguments(evidence.artifacts_dir(session), item["argumentsMarker"])
+        if not all(isinstance(value, str) for value in (args, item.get("id"), item.get("name"))):
+            raise ServiceError("corrupt-session", 503)
+        calls.append({"id": item["id"], "name": item["name"], "arguments": args})
+    return calls
+
+
+def _saved_answer(session, reference):
+    """Restore a saved plain answer or the ordered candidates of a continuation."""
     for attempt in reversed(snapshot.attempts(session._journal.records).get(
             reference, ())):
         if attempt.get("status") != "succeeded":
             continue
+        if "candidates" in attempt:
+            return {"text": attempt["text"], "blocks": clone(attempt["blocks"]),
+                    "stop": attempt["stop"], "responseRef": reference,
+                    "toolCalls": _restore_candidates(session, attempt["candidates"])}
         if (attempt.get("toolCalls") or attempt.get("stop") != "stop"
                 or not isinstance(attempt.get("text"), str)):
             return None

@@ -147,7 +147,8 @@ export function openWork(session: Session): OpenWork {
 
 /** Count one committed record against the source it belongs to. */
 function counted(work: OpenWork, id: string, value: Record<string, unknown>, turns: ReadonlyMap<string, string>): void {
-  if (id.startsWith(INPUT_PREFIX)) countInput(work, value, turns);
+  if (id.startsWith('compaction-op:') && (value.status === 'pending' || value.status === 'blocked')) work.pendingAuxiliary += 1;
+  else if (id.startsWith(INPUT_PREFIX)) countInput(work, value, turns);
   else if (id.startsWith(CALL_PREFIX)) {
     if (value.status === 'running') work.unpairedCalls += 1;
   } else if (id.startsWith(CHILD_PREFIX)) {
@@ -168,6 +169,7 @@ function counted(work: OpenWork, id: string, value: Record<string, unknown>, tur
 function countInput(work: OpenWork, value: Record<string, unknown>, turns: ReadonlyMap<string, string>): void {
   const status = value.status;
   if (status === 'queued') work.queuedInputs += 1;
+  else if (status === 'pending') work.unsettledInputs += 1;
   else if (status === 'included') {
     const turnId = value.turnId;
     if (typeof turnId !== 'string' || !closedTurn(turns.get(turnId))) work.unsettledInputs += 1;
@@ -332,7 +334,7 @@ type BranchChoice = { branchId: string; createdSeq: number };
     covers every branch head the snapshot still holds. A head that is not on
     it — not a captured ancestor — keeps its own walk, so the answer stays
     the one the per-point scan used to compute. */
-function creatorsOn(index: TimelineIndex, head: string | null): ReadonlyMap<string, BranchChoice> {
+export function creatorsOn(index: TimelineIndex, head: string | null): ReadonlyMap<string, BranchChoice> {
   const winners = new Map<string, BranchChoice>();
   const shared = head !== null && index.nodes.has(head) ? chain(index, head) : null;
   const sharedAt = shared === null ? null : new Map(shared.map((nodeId, position) => [nodeId, position]));
@@ -384,11 +386,19 @@ export function rewind(session: Session, request: RewindRequest): RewindReceipt 
   requireOperation(operationId);
   const expected = expectedHead(request.expectedHead);
   const command: RewindRequest = { operationId, pointId: request.pointId, expectedHead: expected };
+  const entry = session.journal.records.get('current');
+  const matchedAtEntry = isJsonObject(entry) && entry.head === expected.head && entry.branchId === expected.branchId;
+  const currentForRewind = (index: TimelineIndex): CurrentMarker => {
+    // A newly admitted interrupt moved this same head during a host callback.
+    if (matchedAtEntry && index.current?.branchId === expected.branchId && index.current.head !== expected.head
+      && session.interactive?.pendingInterrupt?.branchId === expected.branchId) throw new ServiceError('rewind-busy', 409);
+    return requireCurrent(index, expected);
+  };
   session.check('rewind');
   const index = checkedTimeline(session.journal.records);
   const stored = session.journal.records.get(RECEIPT_PREFIX + command.operationId);
   if (stored !== undefined) replay(stored, command, expected);
-  else requireCurrent(index, expected);
+  else currentForRewind(index);
   const point = requirePoint(index, command.pointId);
   if (stored === undefined && hasOpenWork(openWork(session))) throw new ServiceError('rewind-busy', 409);
   readRewindTarget(session, index, point);
@@ -398,7 +408,7 @@ export function rewind(session: Session, request: RewindRequest): RewindReceipt 
   const latest = checkedTimeline(session.journal.records);
   const committed = session.journal.records.get(RECEIPT_PREFIX + command.operationId);
   if (committed !== undefined) return replay(committed, command, expected);
-  const current = requireCurrent(latest, expected);
+  const current = currentForRewind(latest);
   if (hasOpenWork(openWork(session))) throw new ServiceError('rewind-busy', 409);
   return fork(session, latest, current, requirePoint(latest, command.pointId), command, expected);
 }
@@ -422,7 +432,7 @@ function readRewindTarget(session: Session, index: TimelineIndex, point: Timelin
 }
 
 /** Check one operation id: it names a durable receipt, like a request id. */
-function requireOperation(operationId: unknown): void {
+export function requireOperation(operationId: unknown): asserts operationId is string {
   if (typeof operationId !== 'string' || !OPERATION_ID.test(operationId)) throw new ServiceError('invalid-request-id');
 }
 

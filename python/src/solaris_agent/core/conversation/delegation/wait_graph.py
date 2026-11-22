@@ -4,7 +4,7 @@ import asyncio
 import json
 
 from ....errors import ServiceError
-from ....util.time import seconds_until
+from ....util.time import parse, seconds_until
 from ...tool import evidence
 from . import message, state
 
@@ -13,6 +13,16 @@ def notify(session) -> None:
     """Wake every registered waiter; each removes itself and re-checks facts."""
     for event in list(session._waiters):
         event.set()
+
+
+def tree_deadline(session, record):
+    deadline = record.get("deadlineAt")
+    if getattr(session, "interactive", False):
+        root = session._inputs.get(record.get("requestId"), {})
+        parent = session._effective_record(root).get("deadlineAt")
+        if parent is not None and (deadline is None or parse(parent) < parse(deadline)):
+            return parent
+    return deadline
 
 
 async def bounded(awaitable, deadline_at) -> None:
@@ -43,7 +53,7 @@ async def join_children(session, turn_id, record, *, interrupted=None) -> bool:
         if not working:
             return True
         try:
-            await watch(session, record.get("deadlineAt"))
+            await watch(session, tree_deadline(session, record))
         except TimeoutError:
             raise ServiceError("deadline") from None
 

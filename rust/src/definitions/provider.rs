@@ -1,21 +1,42 @@
 //! provider 声明校验与 `provider/model` 目录身份。
 //!
-//! provider 是宿主提供的 JSON 声明:这里只校验形状与取值并返回独立副本,
-//! 不解析凭证、不缓存连接。
+//! 本模块校验宿主 JSON 声明并返回独立副本，也从已选目录项和有效接入配置计算绑定指纹。
 
-use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashSet};
+
+use reqwest::header::HeaderName;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::errors::{Error, Result};
 
-const PROVIDER_KEYS: [&str; 6] = [
+const PROVIDER_KEYS: [&str; 7] = [
     "id",
     "type",
     "baseUrl",
+    "endpoint",
     "auth",
     "models",
     "outputLimitField",
 ];
-const AUTH_KEYS: [&str; 2] = ["scheme", "credentialRef"];
+const ENDPOINT_KEYS: [&str; 3] = ["url", "query", "headers"];
+const AUTH_KEYS: [&str; 3] = ["scheme", "credentialRef", "header"];
+const RESERVED_HEADERS: &[&str] = &[
+    "authorization",
+    "content-type",
+    "accept",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "proxy-connection",
+    "proxy-authorization",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+    "expect",
+];
 const MODEL_KEYS: [&str; 5] = [
     "id",
     "wireModelId",
@@ -43,6 +64,52 @@ pub(crate) fn split_model(model: &str) -> Result<(&str, &str)> {
     }
 }
 
+/// 从已解析的完整 key、目录项和接入配置计算冻结请求的绑定指纹。
+pub(crate) fn model_binding_hash(model: &str, provider: &Value, entry: &Value) -> String {
+    let mut selected_entry = entry.clone();
+    if let (Some(fields), Some(id)) = (selected_entry.as_object_mut(), entry["id"].as_str()) {
+        fields.entry("wireModelId").or_insert_with(|| json!(id));
+    }
+
+    let endpoint = &provider["endpoint"];
+    let address = match endpoint["url"].as_str() {
+        Some(url) => json!({"url": url}),
+        None => json!({"baseUrl": provider["baseUrl"].as_str()}),
+    };
+    let empty_query = Map::new();
+    let query = endpoint["query"].as_object().unwrap_or(&empty_query);
+    let headers: BTreeMap<_, _> = endpoint["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect();
+    let auth = &provider["auth"];
+    let scheme = auth["scheme"].as_str().unwrap_or("bearer");
+    let header = if scheme == "bearer" {
+        "authorization".to_owned()
+    } else {
+        auth["header"]
+            .as_str()
+            .unwrap_or("x-api-key")
+            .to_ascii_lowercase()
+    };
+
+    let mut descriptor = json!({
+        "model": model,
+        "entry": selected_entry,
+        "address": address,
+        "query": query,
+        "headers": headers,
+        "type": provider["type"].as_str().unwrap_or("chat-completions"),
+        "outputLimitField": provider["outputLimitField"].as_str().unwrap_or("max_completion_tokens"),
+        "auth": {"scheme": scheme, "header": header, "credentialRef": auth["credentialRef"].as_str()},
+    });
+    // 下游 crate 可以统一启用 serde_json 的 preserve_order 特性。
+    descriptor.sort_all_objects();
+    format!("{:x}", Sha256::digest(descriptor.to_string().as_bytes()))
+}
+
 /// 校验一份 provider 声明并返回独立副本。
 pub(crate) fn validate_provider(provider: &Value) -> Result<Value> {
     only_keys(provider, &PROVIDER_KEYS, "invalid-provider")?;
@@ -57,8 +124,19 @@ pub(crate) fn validate_provider(provider: &Value) -> Result<Value> {
     if kind != "chat-completions" {
         return Err(Error::new("unsupported-provider", 400));
     }
-    http_url(&provider["baseUrl"])?;
-    validate_auth(&provider["auth"])?;
+    let endpoint = provider.get("endpoint");
+    if let Some(endpoint) = endpoint {
+        only_keys(endpoint, &ENDPOINT_KEYS, "invalid-endpoint")?;
+    }
+    let endpoint_url = endpoint.and_then(|endpoint| endpoint.get("url"));
+    match (provider.get("baseUrl"), endpoint_url) {
+        (Some(url), None) | (None, Some(url)) => http_url(url)?,
+        _ => return Err(invalid_url()),
+    }
+    let auth_header = validate_auth(&provider["auth"])?;
+    if let Some(endpoint) = endpoint {
+        validate_endpoint_options(endpoint, auth_header.as_ref())?;
+    }
     let limit_field = provider
         .get("outputLimitField")
         .and_then(Value::as_str)
@@ -70,17 +148,64 @@ pub(crate) fn validate_provider(provider: &Value) -> Result<Value> {
     Ok(provider.clone())
 }
 
-fn validate_auth(auth: &Value) -> Result<()> {
-    if !AUTH_KEYS.iter().all(|key| auth.get(key).is_some()) || !has_only(auth, &AUTH_KEYS) {
-        return Err(Error::new("invalid-auth", 400));
+fn validate_auth(auth: &Value) -> Result<Option<HeaderName>> {
+    let invalid_auth = || Error::new("invalid-auth", 400);
+    only_keys(auth, &AUTH_KEYS, "invalid-auth")?;
+    let scheme = auth["scheme"].as_str().unwrap_or_default();
+    if !SCHEMES.contains(&scheme) || auth["credentialRef"].as_str().is_none_or(str::is_empty) {
+        return Err(invalid_auth());
     }
-    if !SCHEMES.contains(&auth["scheme"].as_str().unwrap_or_default()) {
-        return Err(Error::new("invalid-auth", 400));
+    let Some(header) = auth.get("header") else {
+        return Ok(None);
+    };
+    let name: HeaderName = header
+        .as_str()
+        .and_then(|name| name.parse().ok())
+        .ok_or_else(invalid_auth)?;
+    if scheme != "x-api-key"
+        || RESERVED_HEADERS.contains(&name.as_str())
+        || matches!(name.as_str(), "cookie" | "set-cookie")
+    {
+        return Err(invalid_auth());
     }
-    if auth["credentialRef"].as_str().is_none_or(str::is_empty) {
-        return Err(Error::new("invalid-auth", 400));
+    Ok(Some(name))
+}
+
+fn validate_endpoint_options(endpoint: &Value, auth_header: Option<&HeaderName>) -> Result<()> {
+    let invalid_endpoint = || Error::new("invalid-endpoint", 400);
+    if let Some(query) = endpoint.get("query") {
+        let query = query.as_object().ok_or_else(invalid_endpoint)?;
+        if query
+            .iter()
+            .any(|(key, value)| key.is_empty() || !value.is_string())
+        {
+            return Err(invalid_endpoint());
+        }
+    }
+    if let Some(headers) = endpoint.get("headers") {
+        let headers = headers.as_object().ok_or_else(invalid_endpoint)?;
+        let mut seen = HashSet::new();
+        for (name, value) in headers {
+            // HeaderName validates the field name and compares its ASCII lowercase form.
+            let name: HeaderName = name.parse().map_err(|_| invalid_endpoint())?;
+            if RESERVED_HEADERS.contains(&name.as_str())
+                || name.as_str() == "x-api-key"
+                || auth_header == Some(&name)
+                || !seen.insert(name)
+                || !value.as_str().is_some_and(valid_header_value)
+            {
+                return Err(invalid_endpoint());
+            }
+        }
     }
     Ok(())
+}
+
+fn valid_header_value(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(' ')
+        && !value.ends_with(' ')
+        && value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
 }
 
 fn validate_models(models: &Value) -> Result<()> {
@@ -114,17 +239,15 @@ fn validate_models(models: &Value) -> Result<()> {
 
 /// 只接受形如 `http(s)://host[:port]/path` 的地址:无用户信息、查询与片段。
 ///
-/// 协议层把 `chat/completions` 解析到**原始串**(补 `/` 后再解析,见
-/// [llm/chat_completions.rs](../llm/chat_completions.rs)),而解析器会修复或吞掉
-/// 其中一部分形态,因此判定落在原始串上;解析只判定原始串看不出的部分。
+/// 两种地址都先检查原始串，以拒绝可能被解析器修复或吞掉的形态。
+/// `baseUrl` 后续会补 `/` 并拼接 `chat/completions`，`endpoint.url` 则直接用作目标。
 fn http_url(value: &Value) -> Result<()> {
     let raw = value.as_str().ok_or_else(invalid_url)?;
     // 首尾 C0 与空格被裁掉、路径内空白被百分号编码,而原始串组合时保留它们。
     if raw.chars().any(|character| character <= '\u{20}') {
         return Err(invalid_url());
     }
-    // `https://h/v1?` 解析后丢掉声明的路径;任何 `?`/`#` 都开一个 query 或
-    // fragment,空的也不例外,所以解析结果里没有留得下的 query 可供判定。
+    // `?` 和 `#` 即使后面没有内容，也会引入 query 或 fragment。
     if raw.contains(['?', '#']) || illegal_character(raw) || illegal_percent_escape(raw) {
         return Err(invalid_url());
     }
@@ -252,7 +375,157 @@ fn has_only(value: &Value, allowed: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SAFE_INTEGER, config_integer, safe_integer, validate_provider};
+    use serde_json::{Value, json};
+
+    use super::{
+        SAFE_INTEGER, config_integer, model_binding_hash, safe_integer, validate_provider,
+    };
+
+    #[test]
+    fn model_binding_hash_normalizes_equivalent_settings() {
+        let entry = json!({"id": "org/Text", "contextTokens": 8192, "maxOutputTokens": 512});
+        let explicit_entry = json!({
+            "maxOutputTokens": 512, "id": "org/Text", "wireModelId": "org/Text", "contextTokens": 8192,
+        });
+        let mut implicit = json!({
+            "id": "prov", "baseUrl": "https://example.test/v1",
+            "auth": {"scheme": "x-api-key", "credentialRef": "key"}, "models": [entry],
+        });
+        let mut explicit = json!({
+            "id": "prov", "baseUrl": "https://example.test/v1",
+            "type": "chat-completions", "outputLimitField": "max_completion_tokens",
+            "endpoint": {"query": {}, "headers": {}},
+            "auth": {"scheme": "x-api-key", "header": "X-Api-Key", "credentialRef": "key"},
+            "models": [explicit_entry],
+        });
+        let model = "prov/org/Text";
+        assert_eq!(
+            model_binding_hash(model, &implicit, &entry),
+            model_binding_hash(model, &explicit, &explicit_entry)
+        );
+
+        implicit["endpoint"] = json!({
+            "query": {"region": "", "locale": "汉字"},
+            "headers": {"X-Tenant": "A", "X-Region": "West"},
+        });
+        explicit["endpoint"] = json!({
+            "headers": {"x-region": "West", "x-tenant": "A"},
+            "query": {"locale": "汉字", "region": ""},
+        });
+        let hash = model_binding_hash(model, &implicit, &entry);
+        assert_eq!(hash, model_binding_hash(model, &explicit, &explicit_entry));
+        assert_eq!(
+            hash,
+            "558807ab4c0d095d02c1964a9de651fd519ba78791a4d21f1e27f3446772e275"
+        );
+
+        implicit["auth"]["header"] = json!("Api-Key");
+        explicit["auth"]["header"] = json!("api-key");
+        assert_eq!(
+            model_binding_hash(model, &implicit, &entry),
+            model_binding_hash(model, &explicit, &explicit_entry)
+        );
+    }
+
+    #[test]
+    fn model_binding_hash_changes_with_identity_and_effective_settings() {
+        let entry = json!({
+            "id": "org/Text", "wireModelId": "wire", "contextTokens": 8192,
+            "maxOutputTokens": 512, "streamByteLimit": 1024,
+        });
+        let provider = json!({
+            "id": "prov", "type": "chat-completions", "outputLimitField": "max_completion_tokens",
+            "endpoint": {
+                "url": "https://example.test/v1/chat/completions",
+                "query": {"api-version": "1"}, "headers": {"X-Region": "West"},
+            },
+            "auth": {"scheme": "x-api-key", "header": "api-key", "credentialRef": "key"},
+            "models": [entry],
+        });
+        let model = "prov/org/Text";
+        let hash = model_binding_hash(model, &provider, &entry);
+        for other_model in ["other/org/Text", "prov/org/text"] {
+            assert_ne!(hash, model_binding_hash(other_model, &provider, &entry));
+        }
+        for (field, value) in [
+            ("id", json!("org/Other")),
+            ("wireModelId", json!("different-wire")),
+            ("contextTokens", json!(16384)),
+            ("maxOutputTokens", json!(1024)),
+            ("streamByteLimit", json!(2048)),
+        ] {
+            let mut changed = entry.clone();
+            changed[field] = value;
+            assert_ne!(
+                hash,
+                model_binding_hash(model, &provider, &changed),
+                "{field}"
+            );
+        }
+        for (pointer, value) in [
+            (
+                "/endpoint/url",
+                json!("https://example.test:443/v1/chat/completions"),
+            ),
+            ("/endpoint/query/api-version", json!("2")),
+            ("/endpoint/headers/X-Region", json!("west")),
+            ("/type", json!("other-protocol")),
+            ("/outputLimitField", json!("max_tokens")),
+            ("/auth/scheme", json!("other-scheme")),
+            ("/auth/header", json!("different-api-key")),
+            ("/auth/credentialRef", json!("different-key")),
+        ] {
+            let mut changed = provider.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert_ne!(
+                hash,
+                model_binding_hash(model, &changed, &entry),
+                "{pointer}"
+            );
+        }
+
+        let mut base = provider.clone();
+        let url = base["endpoint"]
+            .as_object_mut()
+            .unwrap()
+            .remove("url")
+            .unwrap();
+        base["baseUrl"] = url;
+        assert_ne!(hash, model_binding_hash(model, &base, &entry));
+    }
+
+    #[test]
+    fn model_binding_hash_ignores_other_entries_and_credential_values() {
+        let entry = json!({
+            "id": "text", "wireModelId": "shared-wire", "contextTokens": 8192, "maxOutputTokens": 512,
+        });
+        let provider = json!({
+            "id": "prov", "baseUrl": "https://example.test/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "key"},
+            "models": [entry, {
+                "id": "other", "wireModelId": "shared-wire", "contextTokens": 4096, "maxOutputTokens": 512,
+            }],
+        });
+        let mut changed = provider.clone();
+        changed["models"] = json!([{
+            "id": "other", "wireModelId": "shared-wire", "contextTokens": 2048, "maxOutputTokens": 1024,
+        }, entry]);
+        changed["secret"] = json!("synthetic secret");
+        changed["auth"]["secret"] = json!("synthetic auth secret");
+        assert_eq!(
+            model_binding_hash("prov/text", &provider, &entry),
+            model_binding_hash("prov/text", &changed, &entry)
+        );
+    }
+
+    #[test]
+    fn model_binding_hash_handles_synthetic_values() {
+        let provider = json!({"endpoint": true, "auth": {"scheme": "bearer", "header": "ignored"}});
+        assert_eq!(
+            model_binding_hash("prov/text", &provider, &Value::Null),
+            model_binding_hash("prov/text", &Value::Null, &Value::Null)
+        );
+    }
 
     fn provider(field: &str, value: serde_json::Value) -> serde_json::Value {
         let mut model = serde_json::json!({

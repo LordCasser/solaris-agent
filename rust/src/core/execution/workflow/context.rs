@@ -301,12 +301,22 @@ impl WorkflowContext {
             clone(prepared)
         };
         let tool = serde_json::json!({"name": call["name"], "arguments": prepared});
-        crate::core::tool::dispatch::authorize(
-            &self.session,
-            "read",
-            tool,
-            &self.session.declared_sources(name),
-        )
+        let sources = if matches!(name, "search_tools" | "search_skills" | "load_skill")
+            && call.get("sources").is_some()
+        {
+            crate::records::read_sources::call_sources(call)?.unwrap_or_default()
+        } else {
+            let mut declared = self.session.declared_sources(name);
+            if let Some(frozen) = crate::records::read_sources::call_sources(call)? {
+                for source in frozen {
+                    if source.starts_with("skill:") && !declared.contains(&source) {
+                        declared.push(source);
+                    }
+                }
+            }
+            declared
+        };
+        crate::core::tool::dispatch::authorize(&self.session, "read", tool, &sources)
     }
 
     /// 拒绝句柄关闭后或输入已收尾后的使用。
@@ -362,7 +372,7 @@ impl WorkflowContext {
             base,
             &messages,
         )?;
-        let sampling = selected.sampling(base.provider);
+        let sampling = selected.sampling();
         let sources = selection::skill_sources(&self.record)?.unwrap_or_default();
         let deadline = deadline_of(&self.record);
         // 直接请求不属于任何 conversation:归属只记业务输入。
@@ -391,10 +401,12 @@ impl WorkflowContext {
             selected.messages(),
             None,
             &[],
+            &[],
             &sources,
             attribution,
             deadline.as_deref(),
             Some(self.invocation.as_ref()),
+            None,
         )?
         else {
             self.stopped.store(
@@ -502,10 +514,10 @@ impl WorkflowContext {
 
 /// 已提交日志里同一份直接请求已经判定的失败。
 ///
-/// 身份是请求自身除 `frozenAt` 外的全部字段（见 [`semantics`]）：模型、payload、
-/// 归属与预算都冻结自已接纳的输入与它的命名配置，同一稳定 key 的重驱因此重建出
-/// 同一份值，不掺上一进程的时钟读数，也不需要新读一次时钟。命中即按记录里的
-/// `code` 与它允许保留的诊断失败——重发是宿主的新输入，不是这次重驱。
+/// 身份是请求自身除 `frozenAt`、`modelBindingHash` 与
+/// `contextBudget.estimatedInputTokens` 外的全部字段（见 [`semantics`]）。
+/// 后两者会随投影估值或当前目录绑定变化，不把一次已判定失败变成新请求。
+/// 命中即按记录里的 `code` 与它允许保留的诊断失败——重发是宿主的新输入，不是这次重驱。
 fn judged_sample(
     session: &Session,
     request: &Value,
@@ -540,12 +552,20 @@ fn judged_sample(
 
 /// 一次重驱能重建的请求身份。
 ///
-/// `frozenAt` 是上一进程的时钟读数，不是被问的东西；其余每个字段都冻结自已接纳
-/// 的输入与它的配置，同一次重驱因此得到同一份值。
+/// `frozenAt` 是上一进程的时钟读数。`modelBindingHash` 随目录绑定重算，
+/// `estimatedInputTokens` 在技能正文投影之后才写入；二者都不参与匹配。
+/// 其余字段仍冻结自已接纳的输入与它的配置。
 fn semantics(request: &Value) -> Value {
     let mut value = request.clone();
     if let Some(object) = value.as_object_mut() {
         object.remove("frozenAt");
+        object.remove("modelBindingHash");
+        if let Some(budget) = object
+            .get_mut("contextBudget")
+            .and_then(Value::as_object_mut)
+        {
+            budget.remove("estimatedInputTokens");
+        }
     }
     value
 }

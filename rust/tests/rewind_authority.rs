@@ -396,6 +396,7 @@ fn workflow(initial_calls: Arc<AtomicUsize>) -> Channel {
         })
     });
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -687,7 +688,11 @@ async fn read_callbacks_are_unlocked_and_final_commit_rechecks_current_work_and_
                 assert_ne!(replay["branch"]["head"], current["current"]["head"]);
             }
             "conflicting-operation" => assert_eq!(result.unwrap_err().code, "rewind-id-conflict"),
-            _ => assert_eq!(result.unwrap_err().code, "stale-branch"),
+            // 同分支 head 被在途接纳推进，且存在未结工作：先于 head 漂移报 rewind-busy。
+            "admit" => assert_eq!(result.unwrap_err().code, "rewind-busy"),
+            // 内层 rewind 已经换到另一条分支，未结工作不把 stale-branch 改写成 rewind-busy。
+            "switch" => assert_eq!(result.unwrap_err().code, "stale-branch"),
+            _ => unreachable!("{mode}"),
         }
         assert_eq!(
             journal(directory.path(), "chat", &session),

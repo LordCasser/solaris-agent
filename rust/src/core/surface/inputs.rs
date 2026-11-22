@@ -40,12 +40,40 @@ pub(crate) fn input_view(
     let Some(item) = input(records, request_id)? else {
         return Ok(None);
     };
-    let (turn, canonical) = binding(records, item)?;
+    let raw_status = text(item, "status")?;
     if kind == "interactive" && history_head.is_none_or(str::is_empty)
         || workflow.is_some_and(|value| !value.is_object())
     {
         return Err(corrupt());
     }
+    // pending 钉住目标 turn,但还不是用户消息,也不是本地采样。
+    if kind == "interactive" && raw_status == "pending" {
+        return Ok(Some(pending_view(
+            item,
+            session_id,
+            request_id,
+            commit_seq,
+            content_version,
+            history_head,
+        )?));
+    }
+    if kind == "interactive" && raw_status == "queued" && item.get("turnId").is_some() {
+        return Err(corrupt());
+    }
+    let (turn, canonical) = if kind == "interactive" && raw_status == "discarded" {
+        // 认领前丢弃可以留下目标 turnId,但不解析成执行范围。
+        if let Some(value) = item.get("turnId")
+            && value
+                .as_str()
+                .filter(|turn_id| !turn_id.is_empty())
+                .is_none()
+        {
+            return Err(corrupt());
+        }
+        (None, text(item, "requestId")?)
+    } else {
+        binding(records, item)?
+    };
     let source = turn.unwrap_or(item);
     let state = text(source, "status")?;
     if !matches!(
@@ -75,15 +103,24 @@ pub(crate) fn input_view(
         if turn.is_some() {
             view["turnId"] = item["turnId"].clone();
             view["delivery"] = json!("included");
-        } else if matches!(item["status"].as_str(), Some("queued" | "discarded")) {
-            view["delivery"] = item["status"].clone();
+        } else if matches!(raw_status, "queued" | "discarded") {
+            view["delivery"] = json!(raw_status);
+            if raw_status == "discarded"
+                && let Some(turn_id) = item.get("turnId").and_then(Value::as_str)
+            {
+                view["turnId"] = json!(turn_id);
+            }
         }
     }
     let (status, phase) = if terminal(state) {
         if state == "completed" {
             view["output"] = source.get("output").ok_or_else(corrupt)?.clone();
         } else if matches!(state, "failed" | "discarded") {
-            view["error"] = error(source)?;
+            view["error"] = if state == "discarded" {
+                discard_error(source)?
+            } else {
+                error(source)?
+            };
         }
         (state, state)
     } else if state == "blocked" || item["status"] == "blocked" {
@@ -115,7 +152,8 @@ pub(crate) fn input_view(
         )
     };
     let cancelled = records.get("stop").is_some_and(|stop| {
-        stop["status"] == "cancelled"
+        stop.get("operationId").is_none_or(Value::is_null)
+            && stop["status"] == "cancelled"
             && stop["requestId"]
                 .as_str()
                 .is_some_and(|id| id == request_id || id == canonical)
@@ -144,6 +182,36 @@ fn input<'a>(records: &'a Records, request_id: &str) -> Result<Option<&'a Value>
         return Err(corrupt());
     }
     Ok(Some(value))
+}
+
+/// pending 公开目标 turn、accepted 与 phase=pending,不带输出,也不因停止记录变成已请求取消。
+fn pending_view(
+    item: &Value,
+    session_id: &str,
+    request_id: &str,
+    commit_seq: u64,
+    content_version: &str,
+    history_head: Option<&str>,
+) -> Result<Value> {
+    let turn_id = text(item, "turnId")?;
+    let mut view = json!({
+        "sessionId": session_id,
+        "requestId": request_id,
+        "commitSeq": commit_seq,
+        "contentVersion": content_version,
+        "historyHead": history_head,
+        "turnId": turn_id,
+        "delivery": "pending",
+        "status": "accepted",
+        "cancelRequested": false,
+        "progress": {"phase": "pending"},
+    });
+    for field in ["branchId", "source", "scheduledAt", "deadlineAt"] {
+        if let Some(value) = item.get(field) {
+            view[field] = value.clone();
+        }
+    }
+    Ok(view)
 }
 
 fn binding<'a>(records: &'a Records, item: &'a Value) -> Result<(Option<&'a Value>, &'a str)> {
@@ -234,6 +302,26 @@ fn generation_phase(records: &Records, order: &[String], request_id: &str) -> Re
 
 fn response(value: &Value) -> bool {
     value["text"].is_string() && matches!(value["stop"].as_str(), Some("stop" | "tools" | "length"))
+}
+
+/// 丢弃原因优先读 `reason`(认领前打断丢弃);既有结算仍把原因写在 `code`。
+fn discard_error(source: &Value) -> Result<Value> {
+    let Some(reason) = source
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
+    else {
+        return error(source);
+    };
+    let message = source
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or(reason);
+    let mut value = json!({"code": reason, "message": message});
+    if let Some(details) = source.get("details") {
+        value["details"] = details.clone();
+    }
+    Ok(value)
 }
 
 fn error(source: &Value) -> Result<Value> {
@@ -421,6 +509,43 @@ mod tests {
         let result = view(&data, "r", false);
         assert_eq!(result["historyHead"], "node-original");
         assert_eq!(result["contentVersion"], "original");
+    }
+
+    #[test]
+    fn pending_exposes_the_target_turn_without_output_or_cancel() {
+        let mut data = interactive();
+        data.insert(
+            "stop".into(),
+            json!({"requestId": "intr", "status": "cancelled"}),
+        );
+        data.insert(
+            "input:intr".into(),
+            json!({
+                "requestId": "intr", "status": "pending", "turnId": "main",
+                "branchId": "b1", "content": "SECRET",
+            }),
+        );
+        let pending = view(&data, "intr", true);
+        assert_eq!(pending["status"], "accepted");
+        assert_eq!(pending["delivery"], "pending");
+        assert_eq!(pending["turnId"], "main");
+        assert_eq!(pending["progress"], json!({"phase": "pending"}));
+        assert_eq!(pending["cancelRequested"], false);
+        assert!(pending.get("output").is_none());
+        assert!(!pending.to_string().contains("SECRET"));
+        data.get_mut("input:intr").unwrap()["status"] = json!("discarded");
+        data.get_mut("input:intr").unwrap()["reason"] = json!("superseded");
+        let discarded = view(&data, "intr", true);
+        assert_eq!(discarded["status"], "discarded");
+        assert_eq!(discarded["delivery"], "discarded");
+        assert_eq!(discarded["turnId"], "main");
+        assert_eq!(discarded["error"]["code"], "superseded");
+        assert!(discarded.get("output").is_none());
+        data.get_mut("input:intr").unwrap()["turnId"] = json!("");
+        assert_eq!(
+            project(&data, "intr", false, None).unwrap_err().code,
+            "corrupt-session"
+        );
     }
 
     #[test]

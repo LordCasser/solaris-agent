@@ -374,11 +374,132 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
             reads.append(copy.deepcopy(access))
             return access.get("sources") != ["original-source"]
         session.authorize = authorize
+        # 新页把生产者 sources 冻在自己的调用上，撤掉该来源停在第一道门，
+        # 不会再去授权后面那个碰巧写出相同字节的 other。
         self.assert_error("forbidden", 403,
                           lambda: self.query(session, cursor=cursor, limit=1))
+        tool_reads = [access for access in reads if "tool" in access]
+        self.assertEqual([access["tool"]["name"] for access in tool_reads],
+                         ["read_artifact"])
+        self.assertEqual(tool_reads[0]["sources"], ["original-source"])
+        self.assertEqual(tool_reads[0]["tool"]["arguments"]["artifactRef"], reference)
+        self.assertFalse(any(access.get("sources") == ["unrelated-source"] for access in reads))
+        page = session._calls[relay["callRef"]]
+        legacy = {key: value for key, value in page.items()
+                  if key not in ("producerCallRef", "sources")}
+        session._append([{"id": "call:" + page["callRef"], "value": legacy}])
+        # 游标把 untilCommit 冻在改写之前，旧页记录里仍有 producerCallRef。
+        session.authorize = lambda _access: True
+        rewritten = self.query(session)["items"]
+        legacy_relay = next(item for item in rewritten if item["name"] == "read_artifact")
+        legacy_at = rewritten.index(legacy_relay)
+        legacy_cursor = (None if legacy_at == 0
+                         else self.query(session, limit=legacy_at)["nextCursor"])
+        session.authorize = authorize
+        reads.clear()
+        # 无 producerCallRef、无冻结 sources 的裸摘要仍从最早拥有者递归到 fetch。
+        self.assert_error("forbidden", 403,
+                          lambda: self.query(session, cursor=legacy_cursor, limit=1))
         self.assertEqual([access["tool"]["name"] for access in reads if "tool" in access],
                          ["read_artifact", "fetch"])
         self.assertFalse(any(access.get("sources") == ["unrelated-source"] for access in reads))
+
+    async def test_page_gates_precede_the_producer_snapshot(self):
+        blob = "A" * 70_000
+        value = "S" * 18_000
+        artifact = evidence.ref_for(value)
+        page_args = {"artifactRef": artifact, "offset": 0, "limit": 32}
+        mode = "off"
+        artifact_reads = {"n": 0}
+        reads = []
+        tool = define_tool(
+            name="work", description="Source.",
+            parameters={"type": "object",
+                        "properties": {"blob": {"type": "string"}},
+                        "required": ["blob"]},
+            sources=["vault"], execute=lambda _context: value)
+        session = self.create(self.interactive(tools=["work"]), ScriptProtocol([
+            tool_result(("work", json.dumps({"blob": blob}))),
+            tool_result(("read_artifact", json.dumps(page_args))),
+            text_result("done")]), tools=[tool])
+        await self.submit(session)
+        page_call = next(call for call in session._calls.values()
+                         if call["name"] == "read_artifact")
+        producer = next(call for call in session._calls.values()
+                        if call["name"] == "work")
+        self.assertEqual(page_call["producerCallRef"], producer["callRef"])
+        self.assertEqual(page_call["sources"], ["vault"])
+        query_items = self.query(session)["items"]
+        position = next(index for index, item in enumerate(query_items)
+                        if item["name"] == "read_artifact")
+        cursor = None if position == 0 else self.query(session, limit=position)["nextCursor"]
+
+        def authorize(access):
+            if mode == "off" or access.get("action") != "read":
+                return True
+            name = access.get("tool", {}).get("name") if "tool" in access else None
+            source_only = ("tool" not in access
+                           and access.get("sources") == ["vault"])
+            if name in ("read_artifact", "work") or source_only:
+                reads.append({"name": name or "(sources)",
+                              "sources": list(access.get("sources") or []),
+                              "arguments": copy.deepcopy(
+                                  access.get("tool", {}).get("arguments")),
+                              "artifactReads": artifact_reads["n"]})
+            if mode == "operation" and name == "read_artifact":
+                return False
+            if mode == "resource" and name == "work":
+                return False
+            if mode == "both" and name in ("read_artifact", "work"):
+                return False
+            if (mode == "sources" and access.get("sources") == ["vault"]
+                    and (name in ("read_artifact", "work") or source_only)):
+                return False
+            return True
+
+        session.authorize = authorize
+        original_read = evidence.read
+
+        def read(directory, ref):
+            artifact_reads["n"] += 1
+            return original_read(directory, ref)
+
+        def refuse(read_call, names, opened):
+            reads.clear()
+            artifact_reads["n"] = 0
+            self.assert_error("forbidden", 403, read_call)
+            self.assertEqual([item["name"] for item in reads], names)
+            self.assertEqual(artifact_reads["n"], opened)
+
+        with mock.patch.object(evidence, "read", side_effect=read):
+            mode = "operation"
+            refuse(lambda: self.query(session, cursor=cursor, limit=1),
+                   ["read_artifact"], 0)
+            self.assertEqual(reads[0]["arguments"], page_args)
+            self.assertEqual(reads[0]["sources"], ["vault"])
+            self.assertEqual(reads[0]["artifactReads"], 0)
+            refuse(lambda: session.messages(limit=200), ["read_artifact"], 0)
+            mode = "both"
+            refuse(lambda: self.query(session, cursor=cursor, limit=1),
+                   ["read_artifact"], 0)
+            refuse(lambda: session.messages(limit=200), ["read_artifact"], 0)
+            mode = "sources"
+            refuse(lambda: self.query(session, cursor=cursor, limit=1),
+                   ["read_artifact"], 0)
+            refuse(lambda: session.messages(limit=200), ["read_artifact"], 0)
+            mode = "resource"
+            refuse(lambda: self.query(session, cursor=cursor, limit=1),
+                   ["read_artifact", "(sources)", "work"], 1)
+            self.assertEqual(reads[0]["artifactReads"], 0)
+            self.assertEqual(reads[1]["artifactReads"], 0)
+            self.assertEqual(reads[2]["arguments"], {"blob": blob})
+            self.assertEqual(reads[2]["sources"], ["vault"])
+            self.assertEqual(reads[2]["artifactReads"], 1)
+            refuse(lambda: session.messages(limit=200),
+                   ["read_artifact", "work"], 1)
+            self.assertEqual(reads[0]["artifactReads"], 0)
+            self.assertEqual(reads[1]["arguments"], {"blob": blob})
+            self.assertEqual(reads[1]["artifactReads"], 1)
 
     async def test_observe_and_ask_relay_do_not_bypass_child_source_revocation(self):
         declaration = copy.deepcopy(DELEGATION)

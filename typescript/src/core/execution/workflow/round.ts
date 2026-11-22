@@ -13,11 +13,16 @@ import { isJsonObject } from '../../../util/json.js';
 import { buildInteractiveMessages } from '../../context/messages.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
-import { applySelection, attachSources, selectorOf } from '../../model/selection.js';
+import { applySelection, attachSources, frozenBinding, selectorOf } from '../../model/selection.js';
 import type { FrozenRequest } from '../../model/request.js';
-import { runToolBatch } from '../../tool/batch.js';
+import { estimateProjectedTokens, requestInputAllowance, setOutboundTokenEstimate } from '../../model/skillText.js';
+import { discloseAnswerSkills } from '../../model/skillCatalog.js';
+import { adoptedAnswerTools, declaresSystemRecall, recallSchema } from '../../recall/recall.js';
+import { deferredDispatchFace, runToolBatch } from '../../tool/batch.js';
+import { applyDeferredAdmission, directorySources, pinAdmission, presentDeferred } from '../../tool/discovery.js';
 import type { ToolChain } from '../../tool/batch.js';
 import { END_FEEDBACK } from '../../tool/end.js';
+import { RECALL_TOOL } from '../../tool/registry.js';
 import { cancelledAttempt, dispatchAttempt } from '../dispatch.js';
 import type { Investigation } from './investigation.js';
 import { appendChange } from './investigation.js';
@@ -51,25 +56,58 @@ function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Prom
   const selection = port.selection();
   const selected = applySelection(selection.host, {
     record: selection.record, selector: selectorOf(carrier.conversation.key, carrier.conversation),
-    source: config, entry: carrier.binding.model, messages: buildInteractiveMessages(history.messages),
-    specs: carrier.modelTools, ordinary: carrier.binding.tools.map(definition => definition.name),
+    source: config, binding: { provider: carrier.binding.provider, entry: carrier.binding.model },
+    messages: buildInteractiveMessages(history.messages),
+    specs: adoptedAnswerTools(carrier.modelTools, history.compaction !== null), ordinary: carrier.binding.tools.map(definition => definition.name),
   });
-  const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
+  const presented = presentDeferred(selected.specs, config.deferredTools);
+  const frozen = buildRequest(selected.source, selected.binding, selected.messages, attribution, presented.specs);
+  if (presented.discoverable.length > 0) frozen.record.discoverableTools = presented.discoverable;
+  const baseMessages = frozen.record.messages.map(message => ({ ...message }));
+  applyDeferredAdmission(frozen.record, {
+    records: history.records, history: history.original, registry: port.tools,
+    read: tool => port.toolDecision('read', { name: tool.name, arguments: { name: tool.name } }, directorySources(tool)),
+    estimate: (tools, note) => estimateProjectedTokens({
+      ...frozen.record, tools, messages: note === undefined ? baseMessages : [...baseMessages, { role: 'system', content: note }],
+    }, candidate => port.outbound(candidate)),
+    budget: requestInputAllowance(frozen.record),
+  });
+  pinAdmission(frozen.ref, frozen.record.admittedTools, port.tools);
+  if (history.compaction !== null && port.channel.recall?.synthesis === true
+    && declaresSystemRecall(frozen.record.tools, recallSchema(RECALL_TOOL))) {
+    frozen.record.recallSynthesis = true;
+  }
   attachSources(frozen.record, selection.record, history.original);
+  discloseAnswerSkills(frozen.record, port.skillCatalog(), {
+    selection: selection.record,
+    records: history.records,
+    messages: history.original,
+    turnId: carrier.conversation.turnId,
+    requestId: port.requestId,
+    read: id => port.sourceDecision([`skill:${id}`]),
+    estimate: (messages, tools) => estimateProjectedTokens(
+      { ...frozen.record, messages: [...messages], tools: tools === undefined ? undefined : [...tools] },
+      candidate => port.outbound(candidate),
+    ),
+    allowance: requestInputAllowance(frozen.record),
+  });
+  setOutboundTokenEstimate(frozen.record, estimateProjectedTokens(frozen.record, candidate => port.outbound(candidate)));
   frozen.record.historySource = structuredClone(history.historySource);
   if (port.settled() || port.signal.aborted) return null;
   // The shared tree quota and this freeze are one synchronous commit. A
   // summary that cannot fit fails later, inside the compaction append.
   if (port.persistRequest(frozen.ref, frozen.record) === false) return null;
+  const { provider, entry } = frozenBinding(selection.host, frozen.record, carrier.binding.provider);
   const compaction = {
-    model: selected.entry, provider: carrier.binding.provider, protocol: port.protocol, signal: port.signal, deadlineAt: port.deadline(),
-    settled: () => port.settled(), check: () => port.check('execute'), secret: () => port.secretFor(carrier.binding),
+    model: entry, provider, protocol: port.protocol, signal: port.signal, deadlineAt: port.deadline(),
+    settled: () => port.settled(), check: (model: string) => port.check('execute', model), secret: () => port.secretFor(provider),
     attemptObservation: (ref: string, number: number) => port.attemptObservation?.(ref, number),
     recordAttempt: (ref: string, attempt: AttemptRecord) => port.recordSummaryAttempt(ref, attempt),
     append: (changes: readonly Change[]) => port.appendContext(changes),
     outbound: (request: FrozenRequest) => port.outbound(request),
     authorizeSources: (request: FrozenRequest) => port.authorizeSources(request),
     charge: () => takeModelCall(spend(port, carrier)),
+    ...(port.channel.recall?.synthesis === true ? { recallSynthesis: true } : {}),
   };
   const prepared = compactBeforeDispatch(compaction, history, { requestRef: frozen.ref, record: frozen.record });
   const round = (answer: FrozenAnswer | null): Round | null => {
@@ -88,22 +126,25 @@ function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Prom
     the last host callback, before the attempt exists (design-f12 D4). A cancelled
     attempt closes as stop-unknown. */
 async function send(port: WorkflowPort, carrier: Investigation, round: Round): Promise<DispatchResult | null> {
+  const request = round.frozen.record;
+  const { provider, entry } = frozenBinding(port.selection().host, request, carrier.binding.provider);
   return await dispatchAttempt({
     requestRef: round.frozen.requestRef,
     ...(round.attemptNumber === undefined ? {} : { attemptNumber: round.attemptNumber }),
     attemptObservation: (ref: string, number: number) => port.attemptObservation?.(ref, number),
-    request: round.frozen.record,
+    request,
     protocol: port.protocol,
-    provider: carrier.binding.provider,
+    provider,
+    contextTokens: entry.contextTokens,
     deadlineAt: port.deadline(),
     signal: port.signal,
-    secret: () => port.secretFor(carrier.binding),
+    secret: () => port.secretFor(provider),
     recheck: round.recheck,
     authorizeSources: (request: FrozenRequest) => port.authorizeSources(request),
     recoverOverflow: () => round.recoverOverflow(),
     outbound: request => port.outbound(request),
     record: attempt => port.recordAttempt(round.frozen.requestRef, attempt),
-    check: () => port.check('execute'),
+    check: () => port.check('execute', request.model),
     charge: () => takeModelCall(spend(port, carrier)),
   }, {
     recordsUnsent: true,
@@ -188,7 +229,7 @@ export async function runRound(port: WorkflowPort, carrier: Investigation, chain
   if (round === null) return false;
   const result = await send(port, carrier, round);
   if (result === null) return false;
-  return await keep(port, carrier, chain, result);
+  return await keep(port, carrier, chain, result, round.frozen);
 }
 
 /** Dispatch a replacement a compaction adopted before the interruption.
@@ -219,20 +260,20 @@ export async function runFrozenRound(port: WorkflowPort, carrier: Investigation,
     return false;
   }
   if (state.abandoned !== null && !port.recordAttempt(position.requestRef, state.abandoned)) return false;
-  if (state.saved !== null) return await keep(port, carrier, chain, state.saved);
+  if (state.saved !== null) return await keep(port, carrier, chain, state.saved, position);
   const result = await send(port, carrier, {
     frozen: position, recheck: history.recheck, recoverOverflow: () => null, attemptNumber: state.number,
   });
   if (result === null) return false;
-  return await keep(port, carrier, chain, result);
+  return await keep(port, carrier, chain, result, position);
 }
 
 /** Keep one received result: a plain stop with its feedback, or its tool batch. */
-async function keep(port: WorkflowPort, carrier: Investigation, chain: ToolChain, result: DispatchResult): Promise<boolean> {
+async function keep(port: WorkflowPort, carrier: Investigation, chain: ToolChain, result: DispatchResult, answer: FrozenAnswer): Promise<boolean> {
   if ((result.toolCalls?.length ?? 0) === 0) {
     rememberPlainText(port, carrier, result);
     return true;
   }
-  const outcome = await runToolBatch(chain, port.signal, result.toolCalls ?? [], committedCalls(port, carrier), result);
+  const outcome = await runToolBatch(chain, port.signal, result.toolCalls ?? [], committedCalls(port, carrier), result, deferredDispatchFace(chain.definitions, port.tools, answer), undefined, answer);
   return !outcome.done;
 }

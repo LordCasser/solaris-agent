@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use super::Session;
 use super::history::{HistorySnapshot, MessageQuery, decode_cursor_value, encode_cursor_value};
 use super::state::{
-    CALL_PREFIX, CHILD_PREFIX, FINISHED, INBOX_PREFIX, INPUT_PREFIX, OPEN_TURNS, SessionState,
-    TURN_PREFIX,
+    CALL_PREFIX, CHILD_PREFIX, COMPACTION_OP_PREFIX, FINISHED, INBOX_PREFIX, INPUT_PREFIX,
+    OPEN_TURNS, SessionState, TURN_PREFIX,
 };
 use crate::core::surface::DEFAULT_LIMIT;
 use crate::definitions::Channel;
@@ -180,7 +180,7 @@ fn point_item(
 /// `createdSeq` 最大者。更晚的分叉共享祖先,但 node 写下时它还不存在。
 /// 创建提交互不重复,所以 `createdSeq` 不会并列。已提交的点总有创建分支;
 /// 没有候选时才回退查询分支,那是正常路径走不到的退路。
-fn creating_branch(
+pub(crate) fn creating_branch(
     index: &timeline::TimelineIndex,
     node: &timeline::Node,
     query_branch: Option<&str>,
@@ -306,6 +306,9 @@ pub(crate) fn open_work_of(state: &SessionState, closing: bool) -> timeline::Ope
         } else if id.starts_with(INPUT_PREFIX) {
             if status == "queued" {
                 open.queued_inputs += 1;
+            } else if status == "pending" {
+                // 同轮打断已钉住目标 turn,但仍是未结输入,不计入排队容量。
+                open.unsettled_inputs += 1;
             } else if !FINISHED.contains(&status) && record["turnId"].is_null() {
                 open.unsettled_inputs += 1;
             }
@@ -315,11 +318,21 @@ pub(crate) fn open_work_of(state: &SessionState, closing: bool) -> timeline::Ope
             open.unpaired_calls += 1;
         } else if id.starts_with(CHILD_PREFIX) && status == "working" {
             open.open_children += 1;
+        } else if id.starts_with(COMPACTION_OP_PREFIX) && matches!(status, "pending" | "blocked") {
+            open.pending_auxiliary += 1;
         } else if id.starts_with(INBOX_PREFIX) && record["delivery"] == "pending" {
             open.pending_auxiliary += 1;
         } else if id == schedule::LOOP_KEY && record["active"].is_string() {
             open.scheduled_rounds += 1;
         }
+    }
+    if state
+        .manual_driver
+        .as_ref()
+        .is_some_and(|driver| driver.is_driving())
+        && open.pending_auxiliary == 0
+    {
+        open.pending_auxiliary += 1;
     }
     open
 }
@@ -526,6 +539,23 @@ mod tests {
                 vec![input("r1", "completed")],
                 OpenWork {
                     closing: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "pending interrupt bound to a finished turn",
+                vec![
+                    change(
+                        "input:r2",
+                        json!({"requestId": "r2", "status": "pending", "content": "hi", "turnId": "t1"}),
+                    ),
+                    change(
+                        "turn:t1",
+                        json!({"turnId": "t1", "requestId": "r1", "status": "completed"}),
+                    ),
+                ],
+                OpenWork {
+                    unsettled_inputs: 1,
                     ..Default::default()
                 },
             ),

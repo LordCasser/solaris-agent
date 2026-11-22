@@ -3,6 +3,8 @@
 from ..context import build_generation_messages
 from ..model import (build_request, exceeds_context, failed_attempt, pending_attempt,
                      public_diagnostics, run_attempt, succeeded_attempt)
+from ..model.request import reestimate_budget
+from ..model.route import route_persisted
 from ..model.selection import apply_selection, attach_sources
 from ..model.skill_text import authorize_request_read, outbound
 from ..surface import snapshot
@@ -201,16 +203,6 @@ def _same_number(terminal, attempt):
     return {**terminal, "number": number}
 
 
-def _entry_for(session, request) -> dict:
-    """The catalog entry of a frozen request, else the session's own model."""
-    model = request.get("model")
-    if isinstance(model, str):
-        found = session._configuration_models().get(model)
-        if isinstance(found, dict) and "maxOutputTokens" in found:
-            return found
-    return session.model_entry
-
-
 def started_at(attempt) -> str | None:
     """The start stamp of a registered attempt, if dispatch was reached."""
     return attempt["startedAt"] if attempt is not None else None
@@ -242,14 +234,15 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
         if resume_ref is None:
             messages = build_generation_messages(session.channel.instructions,
                                                  record["content"])
-            source, entry, messages, _specs = apply_selection(
+            source, entry, provider, messages, _specs = apply_selection(
                 session, record, "generate", session.channel,
-                session.model_entry, messages)
+                session.model_entry, messages, provider=session.provider)
             origin, owner = request_attribution(session.kind, record)
             request_ref, request = build_request(source, entry, messages,
                                                  origin=origin, purpose="answer",
-                                                 owner=owner)
+                                                 owner=owner, provider=provider)
             attach_sources(request, record)
+            request["contextBudget"] = reestimate_budget(request, session)
             if not commit_model_request(
                     session, record,
                     [{"id": "request:" + request_ref, "value": request}]):
@@ -259,35 +252,38 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
             request = session._journal.records.get("request:" + request_ref)
             if not isinstance(request, dict):
                 raise ServiceError("corrupt-session", 503)
-            entry = _entry_for(session, request)
-        session._check("execute")
-        secret = resolve_secret(session.provider, session)
+            provider = session.provider
+        provider, entry = route_persisted(session, request, provider)
+        session._check("execute", model=request["model"])
+        secret = resolve_secret(provider, session)
         if expired(record.get("deadlineAt")):
             session._fail_input(submission, record, "deadline")
             return
-        if exceeds_context(request, entry):
+        # A refused or unconfirmed source set registers no attempt. The
+        # check comes after the credential and deadline callbacks and
+        # before the budget branch, so a revoked skill is not reported as
+        # a context failure and spend only starts with a dispatch that
+        # may send.
+        authorize_request_read(session, request)
+        if exceeds_context(request, entry, session):
             session._fail_input(submission, record, "context-budget")
             return
         number = (1 if resume_ref is None
                   else next_attempt_number(session, request_ref))
-        # A refused or unconfirmed source set registers no attempt: the check
-        # comes after the credential and deadline callbacks and before the
-        # pending record, so spend only starts with a dispatch that may send.
-        authorize_request_read(session, request)
         attempt = register_attempt(session, record, request_ref, number)
         if attempt is None:
             return
         # Registration is not send permission. Credential and deadline
         # callbacks already ran; a stop or close already returned above.
         # Recheck the current execute grant before the provider is called.
-        session._check("execute")
+        session._check("execute", model=request["model"])
         # The execute callback is the last host callback before dispatch and
         # may have revoked a source right while still allowing execution, so
         # the whole frozen set is checked again under the registered attempt.
         # A refusal settles that attempt as failed instead of leaving it
         # pending, and the provider is never called.
         authorize_request_read(session, request)
-        result = await run_attempt(session.protocol, session.provider,
+        result = await run_attempt(session.protocol, provider,
                                    outbound(session, request), secret,
                                    record.get("deadlineAt"),
                                    observation=session._observe_attempt(

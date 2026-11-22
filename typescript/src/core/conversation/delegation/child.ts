@@ -22,9 +22,14 @@ import { buildInteractiveMessages } from '../../context/messages.js';
 import type { TurnOutcome } from '../turn.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import type { FrozenRequest } from '../../model/request.js';
-import { applySelection, attachSources, selectedTools, selectorOf } from '../../model/selection.js';
+import { applySelection, attachSources, frozenBinding, selectedTools, selectorOf } from '../../model/selection.js';
+import { estimateProjectedTokens, requestInputAllowance, setOutboundTokenEstimate } from '../../model/skillText.js';
+import { discloseAnswerSkills } from '../../model/skillCatalog.js';
 import { ModelError } from '../../../errors/modelError.js';
-import { runToolBatch } from '../../tool/batch.js';
+import { adoptedAnswerTools, declaresSystemRecall, recallSchema } from '../../recall/recall.js';
+import { deferredDispatchFace, runToolBatch } from '../../tool/batch.js';
+import { applyDeferredAdmission, directorySources, pinAdmission, presentDeferred } from '../../tool/discovery.js';
+import { RECALL_TOOL } from '../../tool/registry.js';
 import { countTurnCalls } from '../../tool/records.js';
 import type { ToolChain } from '../../tool/batch.js';
 import { compactBeforeDispatch, followCompaction } from '../../execution/compaction.js';
@@ -53,7 +58,7 @@ import { beforeRound } from './observe.js';
 import { readyToFinish, notify } from './waitGraph.js';
 import { stageOpenClosures } from './receipts.js';
 import type { ClosureView } from './receipts.js';
-import { runCoordination } from './tools.js';
+import { coordinationChain } from './tools.js';
 
 const KEY_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const MATERIAL_LIMIT = 16384;
@@ -139,13 +144,14 @@ export class Child {
 
   /** The coordination caller view of this child. */
   caller(): Caller {
+    const child = this;
     return {
       conversationId: this.record.conversationId,
       journalKey: this.record.key,
       generation: this.record.generation,
       turnId: this.record.turnId,
       requestId: this.record.requestId,
-      deadlineAt: this.state.port.deadlineFor(this.record.requestId),
+      get deadlineAt() { return child.state.port.deadlineFor(child.record.requestId); },
       scope: this.record.conversationId,
       history: () => this.messages,
       live: () => this.record.status === 'working' && !this.state.closing && !this.signal.aborted,
@@ -411,21 +417,58 @@ async function runRound(state: DelegationState, child: Child, escalate: () => vo
   const selection = state.port.selectionFor(child.record.requestId);
   const selected = applySelection(selection.host, {
     record: selection.record, selector: selectorOf(child.record.key, child.record),
-    source: child.binding.configuration, entry: child.binding.model,
-    messages: buildInteractiveMessages(history.messages), specs: child.modelTools,
+    source: child.binding.configuration,
+    binding: { provider: child.binding.provider, entry: child.binding.model },
+    messages: buildInteractiveMessages(history.messages), specs: adoptedAnswerTools(child.modelTools, history.compaction !== null),
     ordinary: child.userTools,
   });
-  const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
+  const presented = presentDeferred(selected.specs, child.binding.configuration.deferredTools);
+  const frozen = buildRequest(selected.source, selected.binding, selected.messages, attribution, presented.specs);
+  if (presented.discoverable.length > 0) frozen.record.discoverableTools = presented.discoverable;
+  const baseMessages = frozen.record.messages.map(message => ({ ...message }));
+  applyDeferredAdmission(frozen.record, {
+    records: history.records, history: history.original, registry: state.port.registry,
+    read: tool => state.port.toolDecision('read', { name: tool.name, arguments: { name: tool.name } }, directorySources(tool)),
+    estimate: (tools, note) => estimateProjectedTokens({
+      ...frozen.record, tools, messages: note === undefined ? baseMessages : [...baseMessages, { role: 'system', content: note }],
+    }, candidate => state.port.outbound(candidate)),
+    budget: requestInputAllowance(frozen.record),
+  });
+  pinAdmission(frozen.ref, frozen.record.admittedTools, state.port.registry);
+  if (history.compaction !== null && state.port.channel.recall?.synthesis === true
+    && declaresSystemRecall(frozen.record.tools, recallSchema(RECALL_TOOL))) {
+    frozen.record.recallSynthesis = true;
+  }
   attachSources(frozen.record, selection.record, history.original);
+  try {
+    discloseAnswerSkills(frozen.record, state.port.skillCatalog(), {
+      selection: selection.record,
+      records: history.records,
+      messages: history.original,
+      turnId: child.record.turnId,
+      requestId: child.record.requestId,
+      read: id => state.port.sourceDecision([`skill:${id}`]),
+      estimate: (messages, tools) => estimateProjectedTokens(
+        { ...frozen.record, messages: [...messages], tools: tools === undefined ? undefined : [...tools] },
+        candidate => state.port.outbound(candidate),
+      ),
+      allowance: requestInputAllowance(frozen.record),
+    });
+  } catch (error) {
+    if (error instanceof ServiceError && error.code === 'authorization-unavailable') escalate();
+    throw error;
+  }
+  setOutboundTokenEstimate(frozen.record, estimateProjectedTokens(frozen.record, candidate => state.port.outbound(candidate)));
   child.qualify();
   frozen.record.historySource = structuredClone(history.historySource);
   if (!state.port.commitModel(child.record.requestId, [{ id: `request:${frozen.ref}`, value: frozen.record }])) return false;
+  const { provider, entry } = frozenBinding(selection.host, frozen.record, child.binding.provider);
   const port = {
-    model: selected.entry, provider: child.binding.provider, protocol: state.port.protocol, signal: child.signal,
+    model: entry, provider, protocol: state.port.protocol, signal: child.signal,
     deadlineAt: state.port.deadlineFor(child.record.requestId),
     settled: () => child.record.status !== 'working' || state.closing || state.port.inputSettled(child.record.requestId),
-    check: () => { state.port.check('execute'); child.qualify(); },
-    secret: () => { const secret = state.port.secretFor(child.binding.provider); child.qualify(); return secret; },
+    check: (model: string) => { state.port.check('execute', model); child.qualify(); },
+    secret: () => { const secret = state.port.secretFor(provider); child.qualify(); return secret; },
     attemptObservation: (ref: string, number: number) => child.attemptObservation(ref, number),
     recordAttempt: (ref: string, attempt: AttemptRecord) => child.recordAttempt(ref, attempt),
     outbound: (request: FrozenRequest) => state.port.outbound(request),
@@ -436,6 +479,7 @@ async function runRound(state: DelegationState, child: Child, escalate: () => vo
       return state.port.commitModel(child.record.requestId, changes);
     },
     charge: () => takeModelCall(spend(state, child)),
+    ...(state.port.channel.recall?.synthesis === true ? { recallSynthesis: true } : {}),
   };
   const prepared = compactBeforeDispatch(port, history, { requestRef: frozen.ref, record: frozen.record });
   const adopted = prepared instanceof Promise ? await prepared : prepared;
@@ -448,7 +492,7 @@ async function runRound(state: DelegationState, child: Child, escalate: () => vo
   });
   if (result === null) return false;
   child.qualify();
-  return await handleResult(state, child, result, escalate);
+  return await handleResult(state, child, result, escalate, followed.current());
 }
 
 /** Dispatch a replacement a compaction adopted before the interruption.
@@ -465,7 +509,7 @@ async function runRound(state: DelegationState, child: Child, escalate: () => vo
 async function runFrozenRound(state: DelegationState, child: Child, frozen: FrozenAnswer, escalate: () => void): Promise<boolean> {
   const history = state.port.readContext(child.record.key);
   const saved = savedPlainAnswer(state.port.records, frozen.requestRef);
-  if (saved !== null) return await handleResult(state, child, saved, escalate);
+  if (saved !== null) return await handleResult(state, child, saved, escalate, frozen);
   const interrupted = interruptedAttempt(state.port.records, frozen.requestRef);
   if (interrupted.changes.length > 0) state.commit(interrupted.changes);
   child.qualify();
@@ -477,11 +521,11 @@ async function runFrozenRound(state: DelegationState, child: Child, frozen: Froz
   });
   if (result === null) return false;
   child.qualify();
-  return await handleResult(state, child, result, escalate);
+  return await handleResult(state, child, result, escalate, frozen);
 }
 
 /** Keep one plain stop, or run its tool batch through the child's own chain. */
-async function handleResult(state: DelegationState, child: Child, result: DispatchResult, escalate: () => void): Promise<boolean> {
+async function handleResult(state: DelegationState, child: Child, result: DispatchResult, escalate: () => void, answer: FrozenAnswer): Promise<boolean> {
   // The child's own terminal is the gate, not the input that admitted it: a
   // local cancel closes this conversation while that input keeps running, so
   // the input's settled state cannot see it.
@@ -493,7 +537,8 @@ async function handleResult(state: DelegationState, child: Child, result: Dispat
     rememberPlainText(state, child, result);
     return true;
   }
-  const outcome = await runToolBatch(childChain(state, child, escalate), child.signal, result.toolCalls ?? [], countTurnCalls(state.port.records, child.record.turnId), result);
+  const chain = childChain(state, child, escalate);
+  const outcome = await runToolBatch(chain, child.signal, result.toolCalls ?? [], countTurnCalls(state.port.records, child.record.turnId), result, deferredDispatchFace(chain.definitions, state.port.registry, answer), undefined, answer);
   return !outcome.done;
 }
 
@@ -581,22 +626,25 @@ async function send(state: DelegationState, child: Child, round: {
   recoverOverflow(): FrozenAnswer | null | Promise<FrozenAnswer | null>;
   readonly attemptNumber?: number;
 }): Promise<DispatchResult | null> {
+  const request = round.frozen.record;
+  const { provider, entry } = frozenBinding(state.port.selectionFor(child.record.requestId).host, request, child.binding.provider);
   return await dispatchAttempt({
     requestRef: round.frozen.requestRef,
     ...(round.attemptNumber === undefined ? {} : { attemptNumber: round.attemptNumber }),
     attemptObservation: (ref, number) => child.attemptObservation(ref, number),
-    request: round.frozen.record,
+    request,
     protocol: state.port.protocol,
-    provider: child.binding.provider,
+    provider,
+    contextTokens: entry.contextTokens,
     deadlineAt: state.port.deadlineFor(child.record.requestId),
     signal: child.signal,
-    secret: () => { const secret = state.port.secretFor(child.binding.provider); child.qualify(); return secret; },
+    secret: () => { const secret = state.port.secretFor(provider); child.qualify(); return secret; },
     outbound: request => state.port.outbound(request),
     recheck: round.recheck,
     authorizeSources: request => state.port.authorizeSources(request),
     recoverOverflow: () => round.recoverOverflow(),
     record: attempt => child.recordAttempt(round.frozen.requestRef, attempt),
-    check: () => { state.port.check('execute'); child.qualify(); },
+    check: () => { state.port.check('execute', request.model); child.qualify(); },
     charge: () => takeModelCall(spend(state, child)),
   }, {
     recordsUnsent: true,
@@ -637,7 +685,7 @@ function rememberPlainText(state: DelegationState, child: Child, result: Dispatc
     escapes: that cause hands the checkpoint to the admitting input instead of
     closing this child. */
 function childChain(state: DelegationState, child: Child, escalate: () => void): ToolChain {
-  return {
+  const chain: ToolChain = {
     definitions: child.definitions,
     trackTool: ref => state.port.trackTool(ref),
     registry: state.port.registry,
@@ -656,6 +704,8 @@ function childChain(state: DelegationState, child: Child, escalate: () => void):
     // so its artifact ownership path is that same committed history.
     artifactMessages: () => child.messages,
     authorize: action => { const decision = state.port.toolDecision(action.action, action.tool, action.sources); child.qualify(); return decision; },
+    readSources: sources => state.port.sourceDecision(sources),
+    recall: execution => state.port.recall(execution),
     tree: {
       admit: calls => state.port.admitTools(child.record.requestId, calls),
       ceiling: () => state.port.toolCeiling(child.record.requestId),
@@ -680,7 +730,7 @@ function childChain(state: DelegationState, child: Child, escalate: () => void):
         throw error;
       }
     },
-    coordination: { run: entry => runCoordination(state, child.caller(), entry) },
+    coordination: coordinationChain(state, child.caller()),
     readyToFinish: async () => {
       try {
         return await readyToFinish(state, child.caller());
@@ -693,6 +743,7 @@ function childChain(state: DelegationState, child: Child, escalate: () => void):
       }
     },
   };
+  return chain;
 }
 
 /** Map one batch outcome onto the child's own terminal.
@@ -962,14 +1013,14 @@ export function hasParkedChild(state: DelegationState, requestId: string): boole
     positions of the same restart, so the subtree is rebuilt or closed through
     the same rule before this drive starts; no working descendant is left for a
     join that nothing would ever wake. */
-export async function continueChild(state: DelegationState, key: string, position: { readonly replacement: string; readonly replacementRequest: FrozenRequest }): Promise<void> {
+export async function continueChild(state: DelegationState, key: string, position?: { readonly replacement: string; readonly replacementRequest: FrozenRequest }): Promise<void> {
   const child = state.children.get(key);
   if (child === undefined) throw new ServiceError('corrupt-session', 503);
   if (child.record.status !== 'working' || child.isDriving) return;
   resumeAfterRestart(state, child.record.turnId);
   child.driverActive = true;
   try {
-    await driveChild(state, child, { requestRef: position.replacement, record: position.replacementRequest });
+    await driveChild(state, child, position === undefined ? undefined : { requestRef: position.replacement, record: position.replacementRequest });
   } finally {
     child.driverActive = false;
   }

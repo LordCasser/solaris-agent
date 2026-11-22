@@ -1,6 +1,8 @@
 """Claim external next-step inputs into their owning main turn."""
 
 from ..core.conversation import inbox
+from ..core.conversation.delegation import wait_graph
+from ..core.execution.tree_quota import remaining_shared_model_calls
 from ..core.surface import submission_view
 from ..errors import ServiceError
 from ..util.time import now, parse
@@ -30,9 +32,9 @@ def interrupted(session, record) -> bool:
 def pending(session, record) -> list[dict]:
     """Read the unbound set in the original inputs' admission order."""
     return [item for item in session._inputs.values()
-            if item["status"] == "queued"
-            and item.get("delivery") == inbox.NEXT_STEP
-            and item.get("branchId") == record.get("branchId")]
+            if item.get("branchId") == record.get("branchId")
+            and ((item["status"] == "queued" and item.get("delivery") == inbox.NEXT_STEP)
+                 or (item["status"] == "pending" and item.get("turnId") == record.get("turnId")))]
 
 
 def stage_fallback(session, batch, record) -> None:
@@ -41,9 +43,15 @@ def stage_fallback(session, batch, record) -> None:
     Only revise the delivery target: no clock, message, turn or queue position
     is created. Callers exclude next-step from ordinary discard staging.
     """
+    terminal = next(change["value"] for change in batch
+                    if change["id"] == "turn:" + record["turnId"])
     for item in pending(session, record):
-        batch.append({"id": "input:" + item["requestId"],
-                      "value": {**item, "delivery": inbox.NEXT_TURN}})
+        if item["status"] == "pending":
+            revision = {**item, "status": "discarded", "discardedAt": terminal["endedAt"],
+                        "code": terminal.get("code", terminal["status"])}
+        else:
+            revision = {**item, "delivery": inbox.NEXT_TURN}
+        batch.append({"id": "input:" + item["requestId"], "value": revision})
 
 
 def effective_record(session, record) -> dict:
@@ -76,7 +84,13 @@ def claim(session, record, *, extra=None) -> bool:
         raise ServiceError("deadline")
     marks, entries, discarded = [], [], []
     deadlines = [deadline] if deadline is not None else []
-    for item in pending(session, record):
+    candidates = pending(session, record)
+    correction = next((item for item in candidates if item["status"] == "pending"), None)
+    if correction is not None:
+        remaining = remaining_shared_model_calls(session._journal.records, record, record["requestId"])
+        if remaining is not None and remaining <= 0:
+            raise ServiceError("model-call-limit")
+    for item in candidates:
         item_deadline = item.get("deadlineAt")
         if item_deadline is not None and parse(item_deadline) <= parse(at):
             changed = {**item, "status": "discarded", "code": "deadline",
@@ -86,14 +100,18 @@ def claim(session, record, *, extra=None) -> bool:
             changed = {**item, "status": "accepted", "delivery": "claimed",
                        "turnId": turn["turnId"]}
             entries.append({"role": "user", "content": item["content"],
-                            "turnId": turn["turnId"]})
+                            "requestId": item["requestId"], "turnId": turn["turnId"]})
             if item_deadline is not None:
                 deadlines.append(item_deadline)
         marks.append({"id": "input:" + item["requestId"], "value": changed})
     if not marks:
         return False
+    changed_turn = dict(turn)
     if entries and deadlines:
-        changed_turn = {**turn, "deadlineAt": min(deadlines, key=parse)}
+        changed_turn["deadlineAt"] = min(deadlines, key=parse)
+    if correction is not None:
+        changed_turn["resumeAfterInterrupt"] = correction["requestId"]
+    if changed_turn != turn:
         marks.append({"id": "turn:" + turn["turnId"], "value": changed_turn})
     batch = []
     conversation = session.conversation
@@ -106,17 +124,23 @@ def claim(session, record, *, extra=None) -> bool:
     inbox.claim(batch, conversation, marks, entries)
     session._append(batch)
     session._apply_batch(batch)
+    if changed_turn.get("deadlineAt") != turn.get("deadlineAt"):
+        for (ref, _), observed in tuple(session._attempt_observations.items()):
+            request = session._journal.records.get("request:" + ref, {})
+            if request.get("owner", {}).get("submissionId") == record["requestId"]:
+                observed.tighten_deadline(changed_turn["deadlineAt"])
+        wait_graph.notify(session)
     for item in discarded:
         session._submissions[item["requestId"]]._finish(submission_view(item))
-    return bool(entries)
+    return bool(entries) or correction is not None
 
 
 def publish(session, turn) -> None:
     """Settle every already-bound input from the same committed turn."""
     for record in session._inputs.values():
-        if record.get("turnId") == turn["turnId"]:
+        if record.get("turnId") == turn["turnId"] and record["status"] != "pending":
             session._submissions[record["requestId"]]._finish(
-                submission_view(record, turn))
+                submission_view(record, None if record["status"] == "discarded" else turn))
 
 
 def canonical_record(session, record) -> dict:

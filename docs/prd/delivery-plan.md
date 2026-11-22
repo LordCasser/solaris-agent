@@ -1,78 +1,63 @@
-# 交付记录与未交付项
+# 交付记录与未交付规划
 
-三个 MVP 是当时的实施顺序，不是现在的产品边界。MVP-0、MVP-1、MVP-2 以及后来单独立项的 loop、阻塞压缩、委派、rewind、用量、steer、有界工具并行和同阶段多 key 调查，都已经有三种语言的验收记录。当前行为以 [PRD 入口](README.md) 和 [实施矩阵](../implementation-matrix.md) 为准。
+本文档记录 Solaris Agent 从早期分阶段原型（MVP-0 至 MVP-2）到三语言原生 SDK 正式发布（`0.1.0` 与 `0.2.0`）的交付轨迹，并列出尚未纳入核心包的候选能力。各特性的详细测试计数与跨语言验证证据见 [跨语言实施与验收矩阵](../implementation-matrix.md)。
 
-下面的优先级只说明当初为什么按这个顺序做，以及还没做的东西有没有依赖。它不是日历。
+## 优先级阶段总览
 
-| 优先级 | 当时的范围 | 状态 |
+| 优先级 | 能力范围 | 当前状态 |
 |---|---|---|
-| P0 | 可持久执行的单次生成 | 已验收并归档 |
-| P1 | 工具调查与固定程序 workflow | 已验收并归档。后来补了工具事实、必备 `end`、漏 `end` 的有限纠正 |
-| P2 | 交互、loop、阻塞压缩、受监督委派 | 已交付。动态计划组合仍未做 |
-| P3 | 效率和非默认的交互增强 | 其中 steer、事务化打断、有界工具并行已经提前做成当前行为。其余仍未做 |
-| P4 | 未确认的业务合同、feedback | 仍暂缓。骨架完成不会自动开工 |
+| P0 | 持久接纳、幂等重试、三态授权、停止优先、显式恢复与单次 `generation` | 三语言已交付并归档 |
+| P1 | 工具调用、不可变附件、固定程序 `workflow`、必备 `end` 工具与漏调纠正、已提交工具事实读取 | 三语言已交付并归档；`0.2.0` 新增直接请求同 key 在途唯一与 workflow 通道级期限声明 |
+| P2 | `interactive` 多轮对话、固定间隔 `loop`、已闭合范围阻塞压缩、受监督父子对话委派、同文件 `timeline` 分支与 `rewind`、模型目录身份与用量统计、有限配置与共享预算、会话元数据/删除与 `rebind` | 除 W-06（动态调查计划）、C-09（额外协议）、C-10（跨会话报表）、C-11（按需 `load_skill`）外，其余全部在三语言交付并归档 |
+| P3 | 交互增强与执行效率扩展 | `steer` 同轮补充、`interruptAndSend` 原子打断、普通工具批次有界并发（`maxConcurrentTools`）、同阶段多 key 并行调查已提前交付；手动/提前后台压缩、权限模型自动分类与缓存估算校正待排期 |
+| P4 | 待业务侧确认的领域规则与 Feedback 改进闭环 | 暂缓，详见 [待确认事项](deferred-decisions.md) |
 
-## 三个 MVP 当时各自证明什么
+## 早期三个 MVP 的验证目标与演进说明
 
-| 交付 | 当时要证明的结果 | 需求 | 不要把它读成现在的上限 |
+项目启动初期曾通过三个递进式 MVP 建立核心执行边界，后续特性均在此基础上扩展：
+
+| 早期阶段 | 最初验证的核心命题 | 关联需求 | 当前实现演进说明 |
 |---|---|---|---|
-| MVP-0 | 一次无工具生成，断连可查，重启后可恢复或明确结束 | C-01 至 C-08、G-01 至 G-03 | 现在的恢复入口是 `recover`。generation 崩溃后记 `result-unknown`，不重发未保存请求 |
-| MVP-1 | 无人中途输入的固定调查，用获准工具取证，逐阶段留下结论 | W-01 至 W-04 | 工具批不再只能串行。委派和 `end` 是后来补上的，不改写这次验收当时没包含它们 |
-| MVP-2 | 同一 session 连续对话，忙时排队，刷新后能补上已提交历史 | I-01、I-02 | 当时不含 steer 和打断。这两项后来已经交付，见 [交互](interactive.md) |
+| MVP-0 | 单次无工具生成在连接断开后可查，进程重启后有确定性的恢复或收尾语义 | C-01 至 C-08、G-01 至 G-03 | 恢复入口统一命名为 `recover`；崩溃时尚未保存结果的 generation 收尾为 `result-unknown`，仅在因授权未知处于 `blocked` 且未到期时恢复原冻结请求 |
+| MVP-1 | 无需人工中途介入的多阶段取证工作流，持久化工具原始证据并由程序控制阶段流转 | W-01 至 W-04 | 后续补齐了必备本机 `end` 工具、漏调 `end` 原预算内纠正、工具批次有界并发、同阶段多 key 并行调查、直接请求同 key 在途唯一及通道级期限声明 |
+| MVP-2 | 同一会话内连续多轮追问，忙时排队，页面刷新重连后准确补齐已提交历史 | I-01、I-02 | 后续补齐了 `steer` 安全边界同轮补充、`interruptAndSend` 原子打断、`rewind` 分支重选以及空闲显式 `rebind` |
 
-## 已归档的 change
+## OpenSpec 拆分
 
-| Change | 内容 |
+以下为已验收并归档的核心 OpenSpec 变更提案（完整列表见 `openspec/changes/archive/`）：
+
+| 变更提案（Change） | 交付内容摘要 |
 |---|---|
-| [build-durable-generation](../../openspec/changes/archive/2026-10-23-build-durable-generation/proposal.md) | 基础服务与一条生成路径 |
-| [add-tool-workflows](../../openspec/changes/archive/2026-10-23-add-tool-workflows/proposal.md) | 工具、单 turn 调查和固定流程 |
-| [add-interactive-channel](../../openspec/changes/archive/2026-10-23-add-interactive-channel/proposal.md) | 多 turn、followUp、正文与历史 |
-| [add-loop-channel](../../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) | L-01 至 L-05。不依赖 interactive，也不构成第四个 MVP |
-| [add-blocking-compaction](../../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) | W-05。不含手动或提前压缩 |
-| [add-committed-tool-facts](../../openspec/changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) | 已提交的工具事实和有界只读 |
-| [add-workflow-end-tool](../../openspec/changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) | 必备本机 `end` |
-| [correct-missing-workflow-end](../../openspec/changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) | 漏 `end` 时沿原预算纠正 |
-| [add-supervised-delegation](../../openspec/changes/archive/2026-10-27-add-supervised-delegation/proposal.md) | 有界委派、observe、ask/send |
-| [use-provider-model-identity](../../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md) | M-01 至 M-03 |
-| [add-token-cache-statistics](../../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md) | U-01 至 U-05。不含 C-10 |
-| [add-timeline-branch-rewind](../../openspec/changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md) | R-01 至 R-06。不含 loop |
-| [rewrite-native-sdks](../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/proposal.md) | 三语言重写。S5 steer、S6 工具并行、S7 同阶段多 key 调查、F12 授权面都在这里验收 |
+| [build-durable-generation](../../openspec/changes/archive/2026-10-23-build-durable-generation/proposal.md) | 基础会话服务、持久接纳与 `generation` 通道 |
+| [add-tool-workflows](../../openspec/changes/archive/2026-10-23-add-tool-workflows/proposal.md) | 工具注册、有界模型投影与 `workflow` 检查点推进 |
+| [add-interactive-channel](../../openspec/changes/archive/2026-10-23-add-interactive-channel/proposal.md) | `interactive` 主对话、`followUp` 队列与流式观察 |
+| [add-loop-channel](../../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) | L-01 至 L-05：固定间隔调度与轮次独立上下文 |
+| [add-blocking-compaction](../../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) | W-05：模型窗口预算与已闭合历史范围的阻塞摘要压缩 |
+| [add-committed-tool-facts](../../openspec/changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) | 已提交工具事实分页与原始结果只读查询 |
+| [add-workflow-end-tool](../../openspec/changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) / [correct-missing-workflow-end](../../openspec/changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) | workflow 必备本机 `end` 工具与漏调 `end` 的原预算内纠正 |
+| [add-supervised-delegation](../../openspec/changes/archive/2026-10-27-add-supervised-delegation/proposal.md) / [extend-conversation-wait](../../openspec/changes/archive/2026-10-29-extend-conversation-wait/proposal.md) | W-07：受监督父子对话、`observe(wait=true)` 同树等待与环检测、`ask`/`send` |
+| [use-provider-model-identity](../../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md) / [add-token-cache-statistics](../../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md) | M-01 至 M-03、U-01 至 U-05：`providerId/modelId` 身份与逐字段确认的 token/缓存统计 |
+| [add-timeline-branch-rewind](../../openspec/changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md) | R-01 至 R-06：同文件分支、安全点、`rewind` 与 workflow 显式续行 |
+| [add-session-configuration](../../openspec/changes/archive/2026-10-27-add-session-configuration/proposal.md) | 会话有限配置选项、`skills` 目录选择与输入树共享执行预算 |
+| [rewrite-native-sdks](../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/proposal.md) | 三语言从头原生重写；交付 `steer`、工具批次有界并发、同阶段多 key 并行调查、全动作面授权与只读表面 |
+| [close-contract-gaps](../../openspec/changes/archive/2026-11-11-close-contract-gaps/proposal.md) | 补齐会话管理（open/metadata/list/delete）、实现指纹与 `rebind`、MCP 动态工具源、中断摘要恢复续做等 17 族合同细节 |
+| [unique-direct-request-key](../../openspec/changes/archive/2026-11-18-unique-direct-request-key/proposal.md) | `0.2.0`：workflow 同一次 `advance` 内直接请求同 key 在途唯一 |
+| [workflow-deadline-declaration](../../openspec/changes/archive/2026-11-19-workflow-deadline-declaration/proposal.md) | `0.2.0`：workflow 通道级 `timeoutMs` 期限声明与配置面上限接入 |
 
-原生重写之后的会话观察、进度、上下文预算、响应读取、元数据、删除和 interactive rebind，证据在实施矩阵，不另开一套 MVP。
+## 待排期候选能力（尚未交付）
 
-`reduce-duplicate-persistence-history` 已实现：消息按序保存，冻结请求引用原历史前缀。它不改变单批上限，也不等于 W-05。
+以下能力按实际业务需求独立排期，未立项前不在核心包中预留空壳接口。2026-11-19 双模型架构裁定（gemini-4-neon 与 gpt-6.2-sol 独立判定）已给出纳入顺序与延后触发条件，详见各行备注；已裁定纳入的三项在对应根 change 立项后开工。
 
-## 还没做的
-
-这些条目不再和第三个 MVP 绑在一起。没有依赖的，不必按表的顺序做。候选 change 名只用于排期，还没有空的规格目录。
-
-| 需求 | 优先级 | 候选 change | 最小范围 |
+| 需求编号 | 优先级 | 候选方向 | 最小闭环范围说明 |
 |---|---|---|---|
-| W-06 动态调查计划 | P2 | add-dynamic-investigation-plans | 用 fixture 验证规划、稳定阶段 ID、有限修订、进度和恢复。不依赖委派、压缩或 interactive。告警规则仍待 D-02 |
-| C-09 其他 endpoint 协议 | P2 | extend-byok-protocols | 在 Chat Completions 之外补协议验收。不加 OAuth |
-| C-10 跨 session report | P2 | add-usage-reports | 用已保存的 usage 和时间做 token 总量、按 channel 的平均耗时。查询重新鉴权。不新做计量账本 |
-| C-11 skill 装载 | P2 | add-explicit-skills | 固定快照、preloadSkills 和 `load_skill`、来源检查。不执行脚本 |
-| I-04 手动压缩 | P3 | add-manual-compaction | 依赖 W-05。与新输入互斥，同 ID 可查询 |
-| I-04 提前压缩 | P3 | add-background-compaction | 依赖 W-05。候选、等待者变化、原子采用、child 清理 |
-| 权限自动分类 | P3 | add-permission-classification | 只在已有上限内辅助判断，不建授权系统 |
-| C-12 缓存与估算校正 | P3 | tune-context-cache | 先测收益。缓存不影响权限和恢复 |
-| D-01 feedback | P4 | 确认后再命名 | 先定上报对象、数据和 API。现在不建接口 |
-| D-02 至 D-07 | P4 | 确认后再命名 | 只做已经确认的业务项。测试 schema 不是真实需求 |
-
-原先表里的“I-03 插入与打断”和“W-08 工具批次并行”已经交付，不能再当成待办。I-04 和权限分类仍是独立项，做完一项只关掉那一项。
-
-[close-contract-gaps](../../openspec/changes/close-contract-gaps/proposal.md) 还没归档。当前工作区里已经有会话 metadata、open、list、delete 和 interactive rebind 的源码，验收记录仍以实施矩阵为准，不要提前写成三种语言已验收。同一份矩阵还记着这些没做的合同缺口：MCP 服务器装配、blocked 检查点在授权恢复后继续原请求、session 视图上 steer 等 capability 声明位。根 spec 里 MCP 和 blocked 续行的句子，在这个 change 收口前不能当成现在的 SDK 行为。
-
-旁路问答、回顾、自动标题、原生结构化输出、工具发现、命令转后台和费用对账继续待排期，见 [deferred-features](../design/validation/deferred-features.md)。插件化明确不做。
-
-规格和代码还有两处恢复语义没对齐：授权恢复后继续 blocked 请求，以及 generation 重启后重发未保存请求。当前 SDK 都不这样做。见 [基础服务](core-service.md)。在规格改写或实现补齐之前，不要按规格那两句排实现。
-
-## 实施纪律
-
-一次只选一个有依赖、有退出条件的 change。用标准库、现有 runtime 和官方 SDK。不为后面的阶段预建空模块、HTTP 路由或万能配置。新的持久记录要有读取和恢复用途，不能再引入通用 task/step。
-
-需求写清楚了，仍可能没有实现证据。技术验证随对应能力做完。业务细节等用户确认后再做，记在 [待确认清单](deferred-decisions.md)。
-
-验收要覆盖这次改到的旧路径。例如给 interactive 加能力，不能让 generation 开始接受工具或排队输入。
-
-OpenSpec 用官方 `spec-driven` 制品。项目里用 PRD 划定范围。格式依据是 [官方入门](https://github.com/Fission-AI/OpenSpec/blob/main/docs/getting-started.md) 和 [官方 schema](https://github.com/Fission-AI/OpenSpec/blob/main/schemas/spec-driven/schema.yaml)。文档格式通过，不代表运行实现通过。
+| 跨对话附件引用交付 | 已裁定纳入（E 波） | 同一输入归属树内显式交接 | 先补 `send`/收件记录的原生产者谱系持久化（现仅存 sources），再以显式交接字段把已闭合调用的 `p1.` 交给父/同树对话续读；两道读门、撤权零交付、原工具恰执行一次。两模型一致裁定核心 |
+| I-04a 手动触发压缩 | 已裁定纳入（F 波） | 空闲 `interactive` 显式 `compact` 入口 | 复用 W-05 闭合选区/原文保留/摘要采用；与新输入、`rewind`、`rebind` 互斥；`capabilities.manualCompact` 能力位；排序在历史召回（B 波）之后，使手动压缩范围可被 recall。两模型一致裁定核心 |
+| 同轮原位打断 | 已裁定纳入（G 波，排最后） | `pending` 投递态 + 精确 `turnId` 的 `interrupt` 模式 | 停止当前采样但保留原 `Turn`；设计已预留 pending 状态。双模型分歧项（Sol 即做 / Neon 延后至慢模型+存活子调查实测痛点），架构裁定纳入但排 E/F 之后 |
+| W-06 动态调查计划 | P2 | `add-dynamic-investigation-plans` | 延后。触发：≥2 个真实工作流在 `advance` 上重复编写“规划→阶段 ID→限次修订→检查点恢复”样板并收敛出稳定 schema。两模型一致 |
+| C-09 额外模型协议 | P2 | `extend-byok-protocols` | 延后。触发：生产目标必须直连原生 Anthropic Messages / OpenAI Responses 且兼容网关不可用（两模型共同给出的排序反例：该条件成立时 C-09+缓存控制跃升最优先） |
+| I-04b 提前后台压缩 | P3 | `add-background-compaction` | 延后（Neon 主张纳入、Sol 主张延后，裁定取保守侧）。触发：手动压缩落地后，W-05 阻塞等待实测使首 token P95 超标且软硬阈值间有可利用时间窗 |
+| C-10 跨会话统计报表 | P2 | `add-usage-reports` | 不属 SDK 核心：归宿主观测/BI 聚合层，SDK 提供单会话权威计量。两模型一致 |
+| W-08c 权限自动分类 | P3 | `add-permission-classification` | 不属 SDK 核心：宿主安全策略负责分类与人工确认，SDK 维持三态授权执行门。两模型一致 |
+| C-12 缓存与估算校正 | P3 | `tune-context-cache` | 延后。触发：B/C/D 冻结最终请求前缀后，实测 `hitRate`/`inputCoverage` 不达标或估算误判超阈 |
+| D-01 至 D-07 | P4 | 待业务侧确认后立项 | 用户反馈闭环及垂直业务场景归业务应用。两模型一致 |
+| 跨会话通信 / 独立后台任务 / 多节点租约 / 热备 / 检查点自动迁移 / 完整诊断导出 | — | 归宿主编排、部署与运维层 | 不属 SDK 核心，破坏单会话取消域与共享预算守恒。两模型一致 |

@@ -257,15 +257,33 @@ test('workflow scope selects direct requests and exact program roots, including 
   assert.ok(originalEntry !== undefined);
   const [originalKey, originalValue] = originalEntry;
   const original = originalValue as Record<string, unknown>;
+  const rootCall = [...session.journal.records].find(([id, value]) => id.startsWith('call:') && (value as { turnId?: string; requestId?: string }).turnId === root.turnId && (value as { requestId?: string }).requestId === 'r1');
+  assert.ok(rootCall !== undefined);
+  const rootCallRef = rootCall[0].slice('call:'.length);
+  const recallFor = {
+    callRef: rootCallRef,
+    answerRef: originalKey.slice('request:'.length),
+    query: 'test query',
+    status: 'matches',
+    next: null,
+    cap: 4096,
+    candidates: [{ ref: 'cand-1', messageId: `message:${root.conversationId}:1`, role: 'tool', index: 1, callRef: rootCallRef }],
+  };
   session.journal.append([
     { id: 'request:summary-fixture', value: { ...original, purpose: 'summary', summaryFor: originalKey.slice('request:'.length), messages: { missingBodyArtifact: true } } },
     { id: 'attempt:summary-fixture:1', value: { number: 1, status: 'succeeded', usage: { input: 3, output: 0 }, finalFields: ['input', 'output'] } },
+    { id: 'request:recall-fixture', value: { ...original, purpose: 'recall', recallFor, messages: [] } },
+    { id: 'attempt:recall-fixture:1', value: { number: 1, status: 'succeeded', usage: { input: 7, output: 2 }, finalFields: ['input', 'output'] } },
+    // A frozen recall request without any attempt must not add an attempt to byPurpose.recall.
+    { id: 'request:recall-unattempted', value: { ...original, purpose: 'recall', recallFor, messages: [] } },
   ]);
   const input = session.usage({ requestId: 'r1' });
   const investigation = session.usage({ requestId: 'r1', investigationRef: rootRef });
   assert.equal(input.totals.attempts - investigation.totals.attempts, 1, 'only direct request is outside the tree');
   assert.equal(investigation.byPurpose.find(group => group.purpose === 'summary')?.usage.attempts, 1);
   assert.equal(investigation.byPurpose.find(group => group.purpose === 'ask')?.usage.attempts, 1);
+  assert.equal(investigation.byPurpose.find(group => group.purpose === 'recall')?.usage.attempts, 1);
+  assert.equal(investigation.byPurpose.find(group => group.purpose === 'recall')?.usage.tokens.input.observed, 7);
   assert.equal(investigation.byModel.find(group => group.model === 'prov/worker')?.usage.attempts, 2, 'child answer plus sender ask at target model');
   assert.ok(investigation.byOrigin.some(group => group.origin === 'child-workflow'));
   assert.deepEqual(investigation.scope, { channel: 'flow', sessionId: session.sessionId, requestId: 'r1', investigationRef: rootRef });
@@ -292,6 +310,12 @@ test('workflow scope selects direct requests and exact program roots, including 
   rejectReference('request:summary-fixture', { ...summaryRecord, owner: { submissionId: 'r1' } });
   rejectReference('request:summary-fixture', { ...summaryRecord, summaryFor: 'missing-source' });
   rejectReference('request:summary-fixture', { ...summaryRecord, summaryFor: 'summary-fixture' });
+  const recallRecord = measured.get('request:recall-fixture') as Record<string, unknown>;
+  rejectReference('request:recall-fixture', { ...recallRecord, owner: { submissionId: 'r1' } });
+  rejectReference('request:recall-fixture', { ...recallRecord, recallFor: { ...recallFor, answerRef: 'missing-answer' } });
+  rejectReference('request:recall-fixture', { ...recallRecord, recallFor: { ...recallFor, callRef: 'missing-call' } });
+  rejectReference('request:recall-fixture', { ...recallRecord, recallFor: { ...recallFor, candidates: [] } });
+  rejectReference('request:recall-fixture', { ...recallRecord, purpose: 'answer' });
   const unrelated = structuredClone(measured);
   unrelated.set('request:unused', { owner: { submissionId: 'missing' } });
   assert.deepEqual(usageView(unrelated, session.journal.seq), session.usage(), 'no-attempt unrelated records are outside the metering read');

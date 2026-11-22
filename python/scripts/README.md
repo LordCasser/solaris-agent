@@ -1,31 +1,31 @@
-# scripts/:发布前包检查
+# `scripts/` — Python Wheel 打包产物与独立消费检查
 
-## 用途:
+本目录存放发布前的分发产物自检脚本，用于在**脱离仓库源码树的独立临时目录与全新虚拟环境（venv）**中构建、安装并消费实际 `.whl` 归档，验证 `solaris-agent` Python 包的文件白名单、`METADATA` 完整性与运行时闭环。本目录脚本不随 wheel 分发。
 
-存放不进入 wheel、也不属于 SDK 运行时或公共 API 的发布前本地检查脚本。
+## 验证链路
 
-## 架构位置与职责边界:
+```text
+python/src/solaris_agent/            仓库包源码与内置提示词资产
+  ↓ 复制到临时目录构建 wheel（不污染仓库 build/ 或 src/）
+solaris_agent-<version>-py3-*.whl    实际 Python 分发产物
+  ↓ 校验归档条目白名单、LICENSE 与 METADATA
+全新临时虚拟环境（venv）pip install
+  ↓ 运行独立 consumer 脚本
+验证公开导出面、可选依赖隔离、生成闭环与冷重开幂等
+```
 
-- 位于 Python 分包的发布链路末端:`pyproject.toml` 声明元数据 → 构建 wheel → 在源码目录之外安装并消费实际产物。
-- 只验证本语言包自身的分发面;共同行为与跨语言验收仍以根 [openspec](../../openspec/) 合同为准。
-- 不发布 registry、不创建 tag、不更新 `uv.lock`;本地打包与消费通过不构成正式发布。
+## 运行方式
 
-## 当前功能:
-
-- `check-package.py` 从临时副本构建 wheel(不污染 `src/`、`build/` 或仓库目录),检查 wheel 条目与 `METADATA`,再装入全新 venv,用只依赖公开入口的 consumer 验证 generation 完成与同 `requestId` 冷开重放:
-  - 默认模式断言未安装 `mcp`,并确认 consumer 导入的 `solaris_agent.__file__` 位于该 venv 的 `site-packages`;
-  - `--mcp` 模式安装 `wheel[mcp]`,确认 `mcp` 可导入且 `define_mcp_tools` 可从公开入口声明工具源(不启动连接);
-  - wheel 检查覆盖版本、README 长描述、许可证文件与 `METADATA` 许可信息、Repository URL、classifier、可选依赖名称与版本,以及不得进入分发的 `tests/`、`examples/`、`__pycache__`、`.env`;
-  - 失败以非零退出并指出具体断言;成功只打印一行 wheel 名称、版本和 consumer 模型调用计数。
-  - `build` 是开发工具,不是运行时依赖;`--mcp` 安装在本机 pip 无缓存时需要网络。
-- 当前 setuptools 对 `project.license` 表、`tool.setuptools.license-files` 和许可证 classifier 给出弃用警告。0.1.0 按已确认的发布决定保留这些形式,检查以实际 setuptools 输出为准。
-
-```bash
+```sh
 cd python
 .venv/bin/python scripts/check-package.py
 .venv/bin/python scripts/check-package.py --mcp
 ```
 
-## 文件:
+## 文件说明
 
-- `check-package.py`:上述 wheel 构建、元数据/条目检查、临时 venv 安装与源码外 consumer 验证的唯一实现。
+- [check-package.py](check-package.py)：执行以下四阶段验证（任一断言失败均以非零退出码终止并打印具体原因）：
+  1. **干净副本构建**：在临时目录构建 wheel，确保仓库目录不残留 `build/` 或额外临时产物。
+  2. **归档条目与元数据核验**：检查 `.whl` 内部条目，确认包含 `solaris_agent/**` 及三份 `.md` 提示词资产、随包 `LICENSE` 与仓库根 `LICENSE` 逐字节一致、`METADATA` 中的版本、仓库 URL、许可证说明及 `optional-dependencies`（`aiohttp`、`mcp`、`dev`）准确无误，且严禁混入 `tests/`、`examples/`、`scripts/` 或 `__pycache__`。
+  3. **默认零依赖独立消费验证**：在全新临时 venv 中安装 wheel（不装 `mcp`），确认 `solaris_agent.__file__` 解析自该 venv 的 `site-packages`，注入可控协议覆盖 generation 冷重开幂等、交互式 `read_artifact` 续读与撤权、压缩召回（`recall`）主链、延迟工具发现（`search_tools`）主链及按需技能发现（`discoverableSkills`、`search_skills`/`load_skill`、撤权零泄露与删盘冷重开幂等）主链。该 venv 另以 `-I` 运行同轮打断的存活子调查与未认领冷恢复用例。
+  4. **可选 `--mcp` 扩展验证**：安装 `wheel[mcp]`，确认 `mcp` 依赖可正常导入且公开入口 `define_mcp_tools` 可正常声明 MCP 工具源。

@@ -203,6 +203,7 @@ fn channel(kind: &str, tools: bool) -> Channel {
         .into(),
         "flow" => workflow(investigation_advance()),
         "loop" => define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -228,6 +229,7 @@ fn channel(kind: &str, tools: bool) -> Channel {
 
 fn workflow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -1275,4 +1277,416 @@ async fn estimate_equal_to_budget_and_a_window_without_input_room_are_rejected()
         assert!(protocol.requests().is_empty());
         owner.close().await;
     }
+}
+
+#[tokio::test]
+async fn compacted_p1_page_and_mixed_batch_reauthorize_and_continue_after_cold_reopen() {
+    use std::sync::atomic::AtomicUsize;
+
+    let _clock = CLOCK_USE.read().await;
+    let directory = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+
+    let full_report = format!("REPORT_HEAD_{}_REPORT_TAIL", "R".repeat(9200));
+    let report_for_model = full_report.clone();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let format_calls = Arc::new(AtomicUsize::new(0));
+    let other_calls = Arc::new(AtomicUsize::new(0));
+
+    let make_tools =
+        |exec_c: Arc<AtomicUsize>, fmt_c: Arc<AtomicUsize>, other_c: Arc<AtomicUsize>| {
+            let rep = report_for_model.clone();
+            let fetch = define_tool(ToolDefinition {
+                name: "fetch".into(),
+                description: "Produce a long formatted report.".into(),
+                parameters: json!({"type": "object"}),
+                parse: Some(Arc::new(|args| {
+                    let mut prepared = args.clone();
+                    prepared["normalized"] = json!(true);
+                    Ok(prepared)
+                })),
+                execute: Arc::new(move |_| {
+                    let c = Arc::clone(&exec_c);
+                    Box::pin(async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"code": 42}))
+                    })
+                }),
+                to_model: Some(Arc::new(move |_| {
+                    fmt_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(rep.clone())
+                })),
+                sources: vec!["documents".into()],
+                replay: Replay::Safe,
+            })
+            .unwrap();
+            let other = define_tool(ToolDefinition {
+                name: "other".into(),
+                description: "Ordinary tool mixed with read_artifact.".into(),
+                parameters: json!({"type": "object"}),
+                parse: None,
+                execute: Arc::new(move |_| {
+                    let c = Arc::clone(&other_c);
+                    Box::pin(async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"ok": true}))
+                    })
+                }),
+                to_model: None,
+                sources: vec!["aux".into()],
+                replay: Replay::Safe,
+            })
+            .unwrap();
+            vec![fetch, other]
+        };
+
+    #[derive(Default)]
+    struct AuthState {
+        deny_read_op: AtomicBool,
+        deny_resource: AtomicBool,
+        unknown_resource: AtomicBool,
+    }
+    let auth_state = Arc::new(AuthState::default());
+    let make_authorize = |st: Arc<AuthState>| -> Authorize {
+        Arc::new(move |access: &Value| {
+            if access["action"] != "read" {
+                return Decision::Allow;
+            }
+            let name = access["tool"]["name"].as_str().unwrap_or_default();
+            if name == "read_artifact"
+                && st.deny_read_op.load(Ordering::SeqCst)
+                && access["sources"] == json!(["documents"])
+            {
+                return Decision::Deny;
+            }
+            if name == "fetch" && access["tool"]["arguments"]["resource"] == "compacted-secret" {
+                if st.unknown_resource.load(Ordering::SeqCst) {
+                    return Decision::Unknown;
+                }
+                if st.deny_resource.load(Ordering::SeqCst) {
+                    return Decision::Deny;
+                }
+            }
+            Decision::Allow
+        })
+    };
+
+    let make_channel = || {
+        define_interactive_channel(InteractiveChannel {
+            name: "chat".into(),
+            version: "1".into(),
+            model: "prov/text".into(),
+            instructions: "Compact p1 test.".into(),
+            tools: Some(vec!["fetch".into(), "other".into()]),
+            ..Default::default()
+        })
+        .unwrap()
+        .into()
+    };
+
+    // 阶段 1：首轮调用 fetch 产 p1，第二轮用混合批 [other, read_artifact(首成功页)]，
+    // 第三轮用大用户消息触发真实 W-05 压缩并采用替换请求。
+    #[derive(Default)]
+    struct DynState {
+        step: usize,
+        p1: String,
+        prefix: String,
+        collected: String,
+        next_offset: usize,
+        requests: Vec<Value>,
+    }
+    let dyn_state = Arc::new(Mutex::new(DynState::default()));
+
+    struct DynProtocol(Arc<Mutex<DynState>>, String);
+    #[async_trait]
+    impl Protocol for DynProtocol {
+        async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+            let mut st = self.0.lock().unwrap();
+            st.requests.push(request.clone());
+            let msgs = request["payload"]["messages"].as_array().unwrap();
+            let is_summary = msgs
+                .get(1)
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|s| s.starts_with("Historical source only;"));
+            let outcome = if is_summary {
+                text(&summary())
+            } else if self.1 == "phase1" {
+                st.step += 1;
+                match st.step {
+                    1 => call("fetch", r#"{"resource":"compacted-secret"}"#),
+                    2 => {
+                        let receipt = msgs
+                            .iter()
+                            .rev()
+                            .find(|m| m["role"] == "tool" && m["name"] == "fetch")
+                            .unwrap()["content"]
+                            .as_str()
+                            .unwrap();
+                        let marker = "\n[truncated model text; source=projection]\n";
+                        let cut = receipt.find(marker).unwrap();
+                        st.prefix = receipt[..cut].to_owned();
+                        let tail = &receipt[cut + marker.len()..];
+                        let args: Value = serde_json::from_str(
+                            tail.strip_prefix("read_artifact(")
+                                .unwrap()
+                                .strip_suffix(')')
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        st.p1 = args["artifactRef"].as_str().unwrap().to_owned();
+                        st.next_offset = args["offset"].as_u64().unwrap() as usize;
+                        // 混合批：普通工具 + read_artifact 首成功页。
+                        json!({
+                            "type": "result",
+                            "text": "",
+                            "stop": "tools",
+                            "toolCalls": [
+                                {"id": "mix_0", "name": "other", "arguments": r#"{"k":1}"#},
+                                {"id": "mix_1", "name": "read_artifact", "arguments": json!({"artifactRef": st.p1, "offset": st.next_offset, "limit": 256}).to_string()},
+                            ],
+                        })
+                    }
+                    3 => {
+                        let page_msg = msgs
+                            .iter()
+                            .rev()
+                            .find(|m| m["role"] == "tool" && m["name"] == "read_artifact")
+                            .unwrap();
+                        let page: Value =
+                            serde_json::from_str(page_msg["content"].as_str().unwrap()).unwrap();
+                        assert_eq!(page["artifactRef"], st.p1);
+                        assert_eq!(page["done"], false);
+                        st.collected.push_str(page["text"].as_str().unwrap());
+                        st.next_offset = page["nextOffset"].as_u64().unwrap() as usize;
+                        text("turn1-complete")
+                    }
+                    _ => text("turn2-after-compaction"),
+                }
+            } else {
+                // phase2：冷开重开后，沿原 p1 从 next_offset 续读到 done=true。
+                let last = msgs.last().unwrap();
+                if last["role"] == "tool" && last["name"] == "read_artifact" {
+                    let page: Value =
+                        serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(page["artifactRef"], st.p1);
+                    st.collected.push_str(page["text"].as_str().unwrap());
+                    st.next_offset = page["nextOffset"].as_u64().unwrap() as usize;
+                    if page["done"] == true {
+                        text("cold-continued-done")
+                    } else {
+                        call(
+                            "read_artifact",
+                            &json!({"artifactRef": st.p1, "offset": st.next_offset, "limit": 8192})
+                                .to_string(),
+                        )
+                    }
+                } else {
+                    call(
+                        "read_artifact",
+                        &json!({"artifactRef": st.p1, "offset": st.next_offset, "limit": 8192})
+                            .to_string(),
+                    )
+                }
+            };
+            Ok(Box::pin(futures_util::stream::once(
+                async move { Ok(outcome) },
+            )))
+        }
+    }
+
+    // 窗口 4200 (input budget 4000)：turn1 已含 ~8KB fetch 回执 + 混合批回执，turn2 触发真实 W-05 压缩。
+    let owner1 = AgentServer::create(ServerOptions {
+        data_dir: directory.path().into(),
+        channels: vec![make_channel()],
+        providers: vec![provider(4200)],
+        authorize: make_authorize(Arc::clone(&auth_state)),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Arc::new(DynProtocol(
+            Arc::clone(&dyn_state),
+            "phase1".into(),
+        ))),
+        mcp_sources: Vec::new(),
+        registered_tools: make_tools(
+            Arc::clone(&executions),
+            Arc::clone(&format_calls),
+            Arc::clone(&other_calls),
+        ),
+    })
+    .unwrap();
+    let session1 = open(&owner1, "chat", &id).await;
+    assert_eq!(
+        wait(&session1.submit("r1", "start").unwrap()).await["status"],
+        "completed"
+    );
+    let pad_input = format!("trigger compaction {}", "w".repeat(4500));
+    assert_eq!(
+        wait(&session1.submit("r2", &pad_input).unwrap()).await["status"],
+        "completed"
+    );
+
+    let file = path(directory.path(), "chat", &id);
+    let saved = records(&file);
+    let adopted_spans = spans(&saved);
+    assert!(
+        !adopted_spans.is_empty(),
+        "real W-05 compaction span must be adopted"
+    );
+    assert!(
+        adopted_spans
+            .iter()
+            .any(|span| span["replacement"].is_string()),
+        "compaction must adopt replacement request: {adopted_spans:?}"
+    );
+    // 验证公开历史中混合批配对完整保留（assistant toolCalls 与 tool 回执逐一配对）。
+    let pub_msgs = session1
+        .messages(MessageQuery {
+            limit: Some(200),
+            ..Default::default()
+        })
+        .unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let mut open_calls: BTreeMap<String, String> = BTreeMap::new();
+    for msg in &pub_msgs {
+        if msg["role"] == "assistant" {
+            assert!(open_calls.is_empty(), "pairing broken before assistant");
+            for tc in msg["toolCalls"].as_array().into_iter().flatten() {
+                open_calls.insert(
+                    tc["callRef"].as_str().unwrap().to_owned(),
+                    tc["name"].as_str().unwrap().to_owned(),
+                );
+            }
+        } else if msg["role"] == "tool" {
+            let removed = open_calls
+                .remove(msg["callRef"].as_str().unwrap())
+                .expect("tool receipt must pair with prior assistant call");
+            assert_eq!(removed, msg["name"].as_str().unwrap());
+        }
+    }
+    assert!(
+        open_calls.is_empty(),
+        "all mixed batch calls must be paired"
+    );
+    let main_cid = saved["conversation:main"]["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    owner1.close().await;
+
+    // 丢弃可能存在的派生索引目录并冷开重开（phase2）。
+    let index_dir = directory.path().join("chat").join(format!("{id}.index"));
+    if index_dir.exists() {
+        let _ = std::fs::remove_dir_all(&index_dir);
+    }
+    let owner2 = AgentServer::create(ServerOptions {
+        data_dir: directory.path().into(),
+        channels: vec![make_channel()],
+        providers: vec![provider(12_000)],
+        authorize: make_authorize(Arc::clone(&auth_state)),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Arc::new(DynProtocol(
+            Arc::clone(&dyn_state),
+            "phase2".into(),
+        ))),
+        mcp_sources: Vec::new(),
+        registered_tools: make_tools(
+            Arc::clone(&executions),
+            Arc::clone(&format_calls),
+            Arc::clone(&other_calls),
+        ),
+    })
+    .unwrap();
+    let cold = owner2
+        .open_session("chat", &id, json!({"namespace": "test", "id": "alice"}))
+        .await
+        .unwrap();
+
+    // 冷开重开后沿原 p1 续读到末尾，原业务工具与 formatter 零重跑！
+    assert_eq!(
+        wait(&cold.submit("r3", "continue reading").unwrap()).await,
+        json!({"status": "completed", "output": "cold-continued-done"})
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 1, "业务工具零重跑");
+    assert_eq!(format_calls.load(Ordering::SeqCst), 1, "formatter 零重跑");
+    assert_eq!(
+        other_calls.load(Ordering::SeqCst),
+        1,
+        "混合批普通工具零重跑"
+    );
+    {
+        let st = dyn_state.lock().unwrap();
+        assert_eq!(
+            format!("{}{}", st.prefix, st.collected),
+            full_report,
+            "压缩并冷开续读后完整展示正文必须逐字节还原"
+        );
+    }
+
+    // 压缩 + 冷开后：仅撤 read_artifact 操作权 -> 历史、事实读取与新提交均 403，零 provider 发送。
+    let reqs_before = dyn_state.lock().unwrap().requests.len();
+    auth_state.deny_read_op.store(true, Ordering::SeqCst);
+    assert_eq!(
+        cold.messages(MessageQuery::default()).unwrap_err().code,
+        "forbidden"
+    );
+    assert_eq!(
+        cold.tool_facts(solaris_agent::ToolFactsQuery {
+            request_id: "r1",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .code,
+        "forbidden"
+    );
+    let op_denied = wait(&cold.submit("r4-op", "after op deny").unwrap()).await;
+    assert_eq!(op_denied["status"], "failed");
+    assert_eq!(op_denied["code"], "forbidden");
+    assert_eq!(
+        dyn_state.lock().unwrap().requests.len(),
+        reqs_before,
+        "失权零 provider 发送"
+    );
+    auth_state.deny_read_op.store(false, Ordering::SeqCst);
+
+    // 仅撤原生产者特定资源 -> 历史、事实读取与新提交均 403，零 provider 发送。
+    auth_state.deny_resource.store(true, Ordering::SeqCst);
+    assert_eq!(
+        cold.messages(MessageQuery::default()).unwrap_err().code,
+        "forbidden"
+    );
+    assert_eq!(
+        cold.tool_facts(solaris_agent::ToolFactsQuery {
+            request_id: "r1",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .code,
+        "forbidden"
+    );
+    let res_denied = wait(&cold.submit("r4-res", "after res deny").unwrap()).await;
+    assert_eq!(res_denied["status"], "failed");
+    assert_eq!(res_denied["code"], "forbidden");
+    assert_eq!(
+        dyn_state.lock().unwrap().requests.len(),
+        reqs_before,
+        "失权零 provider 发送"
+    );
+
+    // 原资源授权不明 -> 503 / blocked，零 provider 发送。
+    auth_state.unknown_resource.store(true, Ordering::SeqCst);
+    assert_eq!(
+        cold.messages(MessageQuery::default()).unwrap_err().code,
+        "authorization-unavailable"
+    );
+    let res_unknown = wait(&cold.submit("r4-unk", "after unknown").unwrap()).await;
+    assert_eq!(res_unknown["status"], "blocked");
+    assert_eq!(
+        dyn_state.lock().unwrap().requests.len(),
+        reqs_before,
+        "授权不明零 provider 发送"
+    );
+    owner2.close().await;
 }

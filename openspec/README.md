@@ -1,150 +1,72 @@
-# OpenSpec：共同合同与原生实现
+# OpenSpec：跨语言共同规格与原生实现约束
 
-OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、公开 HTTP 资源与字段、可观察执行语义；语言目录下的 `openspec/` 规定怎样在本语言实现这些合同。语言层通过链接引用根规格，不复制整套场景，也不能削弱共同约束。
+OpenSpec 分为两层：根目录 `openspec/specs/` 定义 TypeScript、Rust、Python 三套 SDK 共同遵守的功能合同、数据结构与可观察执行语义；各语言目录下的 `openspec/specs/native-runtime/spec.md` 定义该语言的公开 API 形态、并发与资源管理约束。语言层通过链接引用根规格，不复制共同场景，也不得削弱根规格的约束。
 
-| 层次 | 保存什么 | 不在此层决定什么 |
+| 层级 | 定义内容 | 不在此层决定的内容 |
 |---|---|---|
-| 根 `openspec/` | 接纳、幂等、授权、停止、恢复、channel 行为及 HTTP/SSE 合同 | SDK 方法拼写、类/trait、异步原语、源码目录、依赖和内部日志编码 |
-| [TypeScript](../typescript/openspec/README.md) | TypeScript/Node 的实现约束 | 另定义一套公开行为 |
-| [Rust](../rust/openspec/README.md) | Rust 的所有权、并发、资源与 crate 边界 | 照译 TypeScript 模块或 Promise |
-| [Python](../python/openspec/README.md) | Python 的配置、协程、生命周期与 package 边界 | 照译其他语言的类型和模块树 |
+| 根 `openspec/` | 会话生命周期、幂等接纳、三态授权、停止与恢复、四类 channel 语义、工具与委派、分支与压缩、模型目录与用量统计 | 各语言函数命名风格、类或 trait 结构、异步原语、源码目录组织、内部 JSONL 物理编码 |
+| [typescript/openspec/](../typescript/openspec/README.md) | TypeScript / Node.js (>= 24) 的导出边界、Promise 与 AbortSignal 生命周期、SQLite 卷锁与缓冲约束 | 独立于根合同的公开业务语义 |
+| [rust/openspec/](../rust/openspec/README.md) | Rust 的所有权、Tokio 任务生命周期、同步提交守卫与 crate 导出边界 | 照搬其他语言的类层次或回调包装 |
+| [python/openspec/](../python/openspec/README.md) | Python 的 `asyncio` 生命周期、线程卸载存储、上下文管理器与包导出边界 | 照搬其他语言的类型或内部模块树 |
 
-- 产品范围与优先级见 [PRD](../docs/prd/README.md)，共同架构理由见 [docs/design](../docs/design/README.md)，具体 API、目录和开发流程见各语言 docs。
-- `SHALL`/`MUST` 约束各自层次；语言实现与根合同冲突时，以根行为为准并修正语言层，不能借本地规格改变外部语义。
+## 当前共同规格与 Schema 版本（v0.2.1）
 
-整体版本与各共同 schema 的对应关系见[根 README](../README.md#版本与兼容性)。
+除治理规格 `multilanguage-sdk` 外，其余 11 份根规格各自声明独立的共同 Schema 标识与版本，并由 [scripts/check-release.py](../scripts/check-release.py) 与 [根 README](../README.md#版本与兼容性) 自动核对一致性：
 
-- `0.x.x` 可明确声明破坏性更新，不要求后向兼容。
-- 从 `1.0.0` 起必须考虑兼容性，同一大版本内默认兼容，常规破坏性更新延期到下一大版本边界。
-- 共同 schema 在根 spec 标注独立版本，当前首次登记的基线如下。
-- 版本号不代表新增 HTTP 字段、独立 JSON Schema 文件或跨语言数据卷格式。
-
-## 规格入口
-
-| 共同能力 / Schema 标识 | Schema 版本 | 合同 |
+| 共同规格 / Schema 标识 | 当前 Schema 版本 | 核心约束范围 |
 |---|---|---|
-| [session-service](specs/session-service/spec.md) | `0.1.0` | 身份、接纳、查询、停止、持久恢复与用量 |
-| [session-configuration](specs/session-configuration/spec.md) | `0.1.0` | 显式配置选项、skills 目录、输入冻结和输入树共享预算 |
-| [generation-channel](specs/generation-channel/spec.md) | `0.1.0` | 单次无工具生成和完整输出 |
-| [workflow-channel](specs/workflow-channel/spec.md) | `0.1.0` | 程序检查点、稳定调用、工具事实读取、end 候选与阶段采用 |
-| [interactive-channel](specs/interactive-channel/spec.md) | `0.1.0` | 队列、turn、历史和正文事件 |
-| [loop-channel](specs/loop-channel/spec.md) | `0.1.0` | 固定节拍、轮次隔离和整体停止 |
-| [tool-conversations](specs/tool-conversations/spec.md) | `0.1.0` | 本机/MCP 工具、结构化事实、证据、冻结上下文和阻塞压缩 |
-| [timeline-branches](specs/timeline-branches/spec.md) | `0.1.0` | 同文件分支、安全点、rewind、固定历史、授权与显式续行 |
-| [model-catalog](specs/model-catalog/spec.md) | `0.1.0` | 精确 provider/model 身份、唯一 provider 目录、wire 映射与请求冻结 |
-| [usage-statistics](specs/usage-statistics/spec.md) | `0.1.0` | 逐字段确认、token/cache 统计、覆盖率与只读 scope |
-| [conversation-delegation](specs/conversation-delegation/spec.md) | `0.1.0` | 受监督父子并行、无采样等待、ask/send、局部取消及权限/代数边界 |
-| [multilanguage-sdk](specs/multilanguage-sdk/spec.md) | — | 原生 SDK、接口一致性、版本治理与共同验收；不另定义数据 schema |
+| [session-service](specs/session-service/spec.md) | `0.2.0` | 会话创建与打开、可信提交者、按 `requestId` 持久幂等接纳、三态授权、停止优先、显式 `recover`、元数据与静止删除、只读 `watch` 观察流 |
+| [session-configuration](specs/session-configuration/spec.md) | `0.2.0` | 有限配置选项暴露与更新、`skills` 目录扫描与冻结、输入树共享执行预算；`0.2.0` 起包含声明期限的 workflow `limits.timeoutMs` |
+| [generation-channel](specs/generation-channel/spec.md) | `0.1.0` | 单会话单输入、无工具单次生成、输出结构校验与结果交付 |
+| [workflow-channel](specs/workflow-channel/spec.md) | `0.2.0` | `initial`/`advance` 阶段检查点、稳定调用 key、必备 `end` 工具与漏调纠正、已提交工具事实读取；`0.2.0` 起包含直接请求同 key 在途唯一与通道级 `timeoutMs` |
+| [interactive-channel](specs/interactive-channel/spec.md) | `0.2.0` | 多轮主对话、忙碌时排队、同轮补充、打断发送、最终助手回复与正文观察 |
+| [loop-channel](specs/loop-channel/spec.md) | `0.1.0` | 首次输入触发长期固定间隔调度、轮次不重叠、错过时间点不补跑、各轮独立上下文、停止单轮或停止整个调度 |
+| [tool-conversations](specs/tool-conversations/spec.md) | `0.2.0` | 本机与 MCP 工具定义、提交者断言、附件持久化、有界模型投影、回执配对、并发与压缩 |
+| [timeline-branches](specs/timeline-branches/spec.md) | `0.1.0` | 同文件多分支时间线、安全截点（safe points）、空闲 `rewind`、固定分支历史与游标分页、workflow 显式续行与分支级控制 |
+| [model-catalog](specs/model-catalog/spec.md) | `0.2.0` | `providerId/modelId` 精确身份、wire 模型名映射、请求冻结、Chat 网关声明与恢复绑定。网关增量待下一版本发包 |
+| [usage-statistics](specs/usage-statistics/spec.md) | `0.1.0` | 逐字段确认的 token 与缓存用量、累计覆盖更新、未知值不补零、按会话/输入/对话/轮次的多范围只读聚合 |
+| [conversation-delegation](specs/conversation-delegation/spec.md) | `0.1.0` | 受监督的父子对话创建、`observe(wait=true)` 无采样依赖等待与死锁检测、`ask` 闭合快照问答、`send` 线索投递、局部取消与代数/并发上限 |
+| [multilanguage-sdk](specs/multilanguage-sdk/spec.md) | 治理合同 | 三语言原生实现边界、公开包消费要求、SemVer 与共同 Schema 升版规则、跨语言验收门禁 |
 
-## Change 放在哪一层
+## 变更管理（Changes）与分层规则
 
-共同功能或公开语义变化在根创建 change。
+1. **共同变更在根目录立项**：凡涉及公开 API 语义、共同数据结构、错误码、持久恢复或跨语言可观察行为的变化，均在 `openspec/changes/` 下创建变更提案（包含 `proposal.md`、`design.md`、`specs/` delta 与 `tasks.md`）。必须在 TypeScript、Rust、Python 三套实现全部落地并通过对抗性测试与包消费验证后，才可归档并合入 `openspec/specs/`。
+2. **语言内部变更在对应语言目录立项**：仅改变单一语言的内部模块拆分、并发锁粒度或 I/O 调度且不改变共同可观察行为时，在对应语言的 `openspec/changes/` 下维护。
+3. **版本与 Schema 联动**：自 `0.1.0` 正式基线起，若根 change 改变了共同数据结构或公开可观察语义，需同步评估并递增受影响的共同 Schema 版本。
 
-- proposal 写明需求及范围，specs 写可观察行为与失败场景，design 解释共同决策并链接各语言实现设计，tasks 逐语言列出实现和失败/恢复验证。
-- 三种语言全部完成后才可归档，进展汇总到[实现矩阵](../docs/implementation-matrix.md)。
+## 按需工具、技能与历史召回提案
 
-版本归入规则：
+以下六项未归档共同 change 覆盖按需工具、技能、历史召回以及双模型裁定的 E/F 波能力。每项的 `design.md` 定义所有者、请求与持久化边界，`tasks.md` 列出三语言实现及恢复验收。当前版本表仅统计已交付的合同。[机制对照与选择依据](../docs/comparisons/on-demand-tools-skills-and-recall.md) · [交付规划](../docs/prd/delivery-plan.md)
 
-- 首次正式打包发布前的修改均归入 `0.1.0` 初始版本，不递增整体、包或 schema 版本，本地打包验证不是正式发布。
-- 正式发布后，共同结构或语义变化同时评估 schema 升版及发布映射；仅内部实现修复且合同不变时，schema 保持原版本。
-- 从整体 `1.0.0` 起，兼容性评估还须覆盖已有公开 API、数据读写及恢复路径，不得通过仅改变 schema 编号绕过整体版本承诺。具体规则以 [multilanguage-sdk](specs/multilanguage-sdk/spec.md) 为准。
-
-语言层 change：
-
-- 只改变一种语言的内部结构、类型或依赖，而不改变共同合同的 change，放该语言的 `openspec/changes/`。
-- 只需验证该实现仍满足根合同；不要求其他语言复制同一重构。
-- 如果涉及公开字段、恢复或停止语义，先提升为根 change。
-- 多语言 change 使用同一 change 标识关联语言设计，不建立另一套行为规格或重复验收账本。
-
-- 文档整理不代表实现或验收完成。
-- `tasks.md` 不能因 artifact 齐备或格式通过而勾选；CLI 的 artifact complete 不检查业务或跨 change 依赖。
-- 尚未进入交付范围的目标架构只保留在 docs，不先发布成当前 spec。
-
-- 已完成 [add-supervised-delegation](changes/archive/2026-10-27-add-supervised-delegation/proposal.md)：三语言共享父子执行、create/observe/cancel、ask/send、权限与代数边界、显式恢复及实际包消费已验收归档；等待阶段不新增模型采样。
-- 已完成 [integrate-delegation-usage](changes/archive/2026-10-27-integrate-delegation-usage/proposal.md)：main 合并双方已交付能力，统一 ask、输入与根调查监督树统计，三语言 67 项共同对照及实际包消费通过。
-- 已完成 [harden-conversation-delegation](changes/archive/2026-10-27-harden-conversation-delegation/proposal.md)：三语言统一来源授权、冻结 ask、IDLE 收尾与取消恢复，69 组共同对照和实际包消费通过。
-
-## SDK 更新实施顺序（2026-10-29）
-
-以下为已明确的 SDK_REQUIREMENTS 及本轮设计更新。
-
-- 公共变化均在根维护；先完成一项的三语言实现、对抗验收和实际分发消费，再推进下一项。
-- 文档完成不代表实现完成，未交付能力不登记到上面的 schema 映射。
-
-| 顺序 | Change | 当前状态 |
+| 用户路径 | 提案与详细方案 | 验收入口 |
 |---|---|---|
-| 1 | [simplify-conversation-tool-authority](changes/archive/2026-10-29-simplify-conversation-tool-authority/proposal.md) | 已验收归档：72 组共同对照及三语言分发消费 |
-| 2 | [add-structured-service-errors](changes/archive/2026-10-29-add-structured-service-errors/proposal.md) | 已验收归档：结构化详情、72 组共同对照及分发消费 |
-| 3 | [enforce-storage-ownership](changes/archive/2026-10-29-enforce-storage-ownership/proposal.md) | 已验收归档：跨进程独占、7 项共同进程验收及分发消费 |
-| 4 | [add-session-rebind](changes/archive/2026-10-29-add-session-rebind/proposal.md) | 已验收归档：按 channel 绑定、显式 rebind、89 组共同对照及分发消费 |
-| 5 | [expose-session-activity](changes/archive/2026-10-29-expose-session-activity/proposal.md) | 已验收归档：活动/工具 SSE、97 组共同对照及分发消费 |
-| 6 | [stream-reasoning-content](changes/archive/2026-10-29-stream-reasoning-content/proposal.md) | 已验收归档：typed reasoning/响应持久化、107 组共同对照及分发消费 |
-| 7 | [expose-context-budget](changes/archive/2026-10-29-expose-context-budget/proposal.md) | 已验收归档：冻结请求预算、累计 116 组共同对照及分发消费 |
-| 8 | [manage-session-metadata-and-deletion](changes/archive/2026-10-29-manage-session-metadata-and-deletion/proposal.md) | 已验收归档：元数据、静止删除、127 组共同对照及分发消费 |
+| 大结果沿同一引用续读，直到完整还原模型展示文本 | [附件分页提案](changes/make-artifact-references-readable/proposal.md) · [设计](changes/make-artifact-references-readable/design.md) | [三语言任务](changes/make-artifact-references-readable/tasks.md) |
+| 摘要遗漏原回执时按问题查找、按引用精读，宿主可开启带来源的合成 | [历史召回提案](changes/recall-compacted-history/proposal.md) · [设计](changes/recall-compacted-history/design.md) | [三语言任务](changes/recall-compacted-history/tasks.md) |
+| 搜索宿主开放的长尾工具，下一轮按真实 schema 调用 | [工具发现提案](changes/discover-deferred-tools/proposal.md) · [设计](changes/discover-deferred-tools/design.md) | [三语言任务](changes/discover-deferred-tools/tasks.md) |
+| 短目录按 ID 加载，长目录先检索，技能正文来自同一会话快照 | [技能发现提案](changes/discover-and-load-skills/proposal.md) · [设计](changes/discover-and-load-skills/design.md) | [三语言任务](changes/discover-and-load-skills/tasks.md) |
+| 同树子对话把大结果交给父轮续读 | [附件交接提案](changes/hand-off-artifacts-within-tree/proposal.md) · [设计](changes/hand-off-artifacts-within-tree/design.md) | [三语言任务](changes/hand-off-artifacts-within-tree/tasks.md) |
+| 空闲时主动整理上下文 | [空闲手动压缩提案](changes/manual-idle-compaction/proposal.md) · [设计](changes/manual-idle-compaction/design.md) | [三语言任务](changes/manual-idle-compaction/tasks.md) |
+| 在同一主轮纠正正在采样的回答，保留取证与子调查（G 波，待实施） | [同轮原位打断提案](changes/interrupt-in-turn/proposal.md) · [设计](changes/interrupt-in-turn/design.md) | [三语言任务](changes/interrupt-in-turn/tasks.md) |
 
-- 首项包含已确认的权限/交互模型；其余 change 的实际依赖和退出条件在各 proposal/tasks 中记录。
-- 会话打开和进度等既有能力先明确合同与接入，不以新入口重复保存状态。
+附件分页可先独立交付。历史精读与问题检索共用同一条分支来源链，辅助合成在它们之后接入模型计量。工具和技能发现均可独立实施。四项共享一次冻结时，先装入必需内容和适用的系统声明、再对可选普通工具逐项试放；若基线过大，按一次 W-05 及严格预算准入处理。W-05 的 replacement 继承源请求的普通工具与技能披露模式，只因首次生效的召回范围增加必要读工具和说明，按最终实际 payload 验算。联合验收以一个真实 conversation 为入口：先按需发现并调用业务工具，压缩采用后找回该调用的回执，再按原引用读完长结果。整个过程中真实业务调用仅发生一次，已冻结的请求按各自版本还原；撤销任一必需原资源的读取权后，既有回执及它的衍生回答都不能成为继续交付该材料的旁路。在此基础上，同树附件交接（E 波）依赖附件分页并先补齐 `send` 的原生产者谱系，空闲手动压缩（F 波）排在历史召回（B 波）之后，使手动采用范围可被后续主轮 `recall` 检索与精读。
 
-本轮新增 [extend-conversation-wait](changes/archive/2026-10-29-extend-conversation-wait/proposal.md)：扩展同树 conversation 互等，串行检查显式等待与隐式父子收尾环；三语言已验收归档，新增 9 情景及 30 项相关共同回归、实际分发消费通过。
+## 历史演进与归档记录
 
-## 补充审查修复（2026-10-30）
+`openspec/changes/archive/` 按时间顺序保存了从初始原型到三语言原生重写的完整设计提案与验收记录，主要分为四个阶段：
 
-- 当前已确认8项缺陷的逐项闭环、正常反例断言和本轮文档复核范围见[矩阵顶部](../docs/implementation-matrix.md)。
-- 归档tasks记录当时验收；后续发现的专项断言缺口以补充测试及当前状态更正，不重写当时结果。
+1. **核心能力建立（2026-10-23 至 2026-10-27）**：完成持久 `generation`、工具 `workflow`、`interactive` 对话、固定间隔 `loop`、阻塞压缩、必备 `end` 工具与漏调纠正、已提交工具事实、同文件 `timeline` 分支与 `rewind`、`providerId/modelId` 身份、token/缓存用量统计、受监督父子对话委派，以及首次多语言 SDK 扩展与候选校验优化。
+2. **SDK 完备化与边界加固（2026-10-29 至 2026-10-30）**：完成会话配置与共享预算、结构化错误、数据卷进程独占锁、显式 `rebind`、活动与工具事件观察、`reasoning` 内容通道、冻结请求上下文预算、会话元数据与静止删除、同树对话依赖等待，以及读取生命周期、模型响应存储消重、恢复快照身份与工具大参数单次持久化修复。
+3. **三语言原生 SDK 从头重写与契约闭环（2026-11-02 至 2026-11-16）**：通过 [rewrite-native-sdks](changes/archive/2026-11-10-rewrite-native-sdks/proposal.md)（F1–F12 及 S0–S7 阶段）与 [close-contract-gaps](changes/archive/2026-11-11-close-contract-gaps/proposal.md)，在三种语言按各自原生架构完整实现全部共同规格，补齐 `steer`、普通工具批次并发、同阶段并行调查、全动作面三态授权及冷开按需物化（hydrate）优化，冻结发布 `0.1.0`。
+4. **0.2.0 增量演进（2026-11-18 至 2026-11-19）**：完成 [unique-direct-request-key](changes/archive/2026-11-18-unique-direct-request-key/proposal.md)（workflow 同一次 `advance` 内直接请求同 key 在途唯一）与 [workflow-deadline-declaration](changes/archive/2026-11-19-workflow-deadline-declaration/proposal.md)（workflow 通道期限声明与配置面上限接入），发布 `0.2.0`。
 
-- [repair-sdk-read-lifecycle](changes/archive/2026-10-30-repair-sdk-read-lifecycle/proposal.md) 已修复 R01/R03/R04/R05/R06，三语言原生、分发消费和62项相关共同对照通过。
-- R02 的 [deduplicate-model-response-storage](changes/archive/2026-10-30-deduplicate-model-response-storage/proposal.md) 已完成响应存储消重、三语言原生及实际包消费，最终143项共同对照通过；审查反例与当前闭环状态见[补充审查记录](../docs/reviews/sdk-updates/README.md)。
+详细的逐阶段测试计数、独立审查结论与验证范围见 [跨语言实施与验收矩阵](../docs/implementation-matrix.md)。
 
-修复后[第二轮追审](../docs/reviews/sdk-repair-followup/README.md)确认的2项P1也已独立验收归档：
+## 规格校验命令
 
-- [bind-recovery-snapshot-identity](changes/archive/2026-10-30-bind-recovery-snapshot-identity/proposal.md)固定恢复扫描原对象身份。
-- [persist-tool-arguments-once](changes/archive/2026-10-30-persist-tool-arguments-once/proposal.md)消去工具参数重复持久化并固定parsed快照。
-- 三语言原生、实际分发消费和最终152项共同对照通过；旧归档和审查保留当时证据，不把新反例追认为此前已经覆盖。
-
-## 历史基线
-
-- 已完成：[use-provider-model-identity](changes/archive/2026-10-27-use-provider-model-identity/proposal.md) 与 [add-token-cache-statistics](changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。后者依赖前者；三语言按身份→统计顺序实现，通过原生回归、65 项共同对照、对抗审查与实际包消费后归档。
-- 两项根能力及三语言各两项原生 change 均已合入当前规格，当时登记九项共同 schema；与 delegation 合并后，当前表合计十项。
-
-已完成 [add-timeline-branch-rewind](changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md)：三语言实现、交叉审查、共同 HTTP/SSE、恢复及实际包消费通过后归档；根合同与三个原生实现规格均已合并。
-
-- 独立架构债务 [D-J01：optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) 已完成三语言测量、必要优化、对抗审查和共同验收后归档。候选、热校验与冷重建的成本分别记录，不把局部消息索引等同于整个提交。
-- [D-J02](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 已修复 Python 旧节点版本重绑和 Rust 同类资源重采样。
-- [D-J03](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 与 [D-J04](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 随后分别修复摘要采用和来源身份：两语言各有原生 change，TypeScript 已有约束经独立核对通过，四份 change 均已验收归档。
-- 当前 SDK 更新的活动 change 见下表；模型身份与用量统计的交付证据见实现矩阵。
-
-| 顺序 | Change | 状态 |
-|---|---|---|
-| P0 / MVP-0 | [build-durable-generation](changes/archive/2026-10-23-build-durable-generation/proposal.md) | 已验收并归档，规格已合并 |
-| P1 / MVP-1 | [add-tool-workflows](changes/archive/2026-10-23-add-tool-workflows/proposal.md) | 已验收并归档，规格已合并 |
-| P2 / MVP-2 | [add-interactive-channel](changes/archive/2026-10-23-add-interactive-channel/proposal.md) | 已验收并归档，规格已合并 |
-| P2 / 独立特性 | [add-loop-channel](changes/archive/2026-10-24-add-loop-channel/proposal.md) | 已验收并归档，规格已合并 |
-| P2 / 核心机制 | [add-blocking-compaction](changes/archive/2026-10-26-add-blocking-compaction/proposal.md) | 已验收并归档，规格已合并；不含手动和提前压缩 |
-| SDK / 多语言 | [add-multilanguage-sdks](changes/archive/2026-10-26-add-multilanguage-sdks/proposal.md) | 三种语言已实现并回归；共享规格与验收规则已合并 |
-| P1 / 应用接入 | [add-committed-tool-facts](changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) | 三语言工具事实与有界只读已验收归档，规格已合并 |
-| P1 / 应用接入 | [add-workflow-end-tool](changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) | 三语言必备 end、提示、候选与恢复已验收归档，规格已合并 |
-| P1 / 完成协议 | [correct-missing-workflow-end](changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) | 三语言在原预算内纠正遗漏 end，恢复与停止对抗验证通过，已归档合并 |
-| P2 / 历史分支 | [add-timeline-branch-rewind](changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md) | 三语言分支、rewind、显式续行和上下文索引已验收归档；D-J01 单独保留 |
-| SDK / 独立债务 | [optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) | 三语言候选与校验优化、完整 oracle、共同恢复和实际包消费已验收归档 |
-| SDK / 模型身份 | [use-provider-model-identity](changes/archive/2026-10-27-use-provider-model-identity/proposal.md) | 三语言唯一 provider/model、wire 映射和冻结身份已验收归档 |
-| SDK / 用量统计 | [add-token-cache-statistics](changes/archive/2026-10-27-add-token-cache-statistics/proposal.md) | 三语言 token/cache、覆盖率、session usage 与故障边界已验收归档 |
-| SDK / 独立债务 | [preserve-frozen-node-versions](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) | Python/Rust 旧节点冻结身份已修复，三语言核对及对抗验证通过，两个原生 change 已归档 |
-| SDK / 独立债务 | [freeze-adopted-compaction-records](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) | Python/Rust 两阶段采用与摘要身份冻结已实现，三语言验证通过，两个原生 change 已归档 |
-| SDK / 独立债务 | [freeze-head-local-source-lookups](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) | Python/Rust 来源身份与版本内查找已实现，三语言验证通过，两个原生 change 已归档 |
-
-- `changes/archive/` 保留当时的提案、实现设计和验收证据，其中早期内容使用 TypeScript API。它们是历史记录，不是现在的语言实现模板；本次不改写验收结论。
-- 当前规范以 `specs/` 和各语言 `openspec/specs/` 为准。
-- 跨语言补齐和后续修复见实现矩阵，不能把早期 TypeScript 勾选外推到其他语言。
-- [可独立消费的核心 SDK](changes/archive/2026-10-26-prepare-consumable-core-sdk/proposal.md) 已完成三语言验收并归档，公共包边界已合入当前规格。
-- 语言层五项独立架构债务已完成评估、必要实现及验收后归档，范围与限制见[实现矩阵](../docs/implementation-matrix.md#五项架构债务处理2026-10-26)及各语言 OpenSpec 入口。
-
-## 校验
-
-根目录和三个语言目录分别运行：
+在仓库根目录及三个语言目录下分别运行 OpenSpec 严格校验：
 
 ```sh
-openspec list --specs
-openspec validate --all --strict --no-interactive
+for directory in . typescript python rust; do
+  (cd "$directory" && openspec validate --all --strict --no-interactive)
+done
 ```
-
-每层独立使用 `spec-driven` schema；语言层不导入一份复制的根规格。校验只检查文档结构，运行时验证仍由各语言开发指南规定。

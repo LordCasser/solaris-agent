@@ -233,6 +233,7 @@ fn finish_investigation() -> Advance {
 fn workflow(configuration: WorkflowConfiguration, delegation: Option<Delegation>) -> Channel {
     let (initial, advance) = investigate(finish_investigation());
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         knowledge: Default::default(),
         configuration: None,
         configuration_declaration: Default::default(),
@@ -256,6 +257,7 @@ fn workflow(configuration: WorkflowConfiguration, delegation: Option<Delegation>
 fn looping(configuration: WorkflowConfiguration) -> Channel {
     let (initial, advance) = investigate(finish_investigation());
     define_loop_channel(LoopChannel {
+        recall: None,
         knowledge: Default::default(),
         configuration: None,
         configuration_declaration: Default::default(),
@@ -723,6 +725,7 @@ fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
     // 省略 `tools` 的位置继承面要等装配:声明期不投影该选项,也不拒绝声明,
     // 由 create_agent_server 按有效面重建(见 server::configuration_tool_intersection_tests)。
     let deferred = define_workflow_channel(WorkflowChannel {
+        recall: None,
         knowledge: Default::default(),
         configuration: Some(surface.clone()),
         configuration_declaration: Default::default(),
@@ -747,6 +750,7 @@ fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
     );
 
     let defined = define_workflow_channel(WorkflowChannel {
+        recall: None,
         knowledge: Default::default(),
         configuration: Some(surface),
         configuration_declaration: Default::default(),
@@ -771,6 +775,7 @@ fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
 
     // 委派目标的省略同样留到装配;显式空集合在声明期就能打开并收紧。
     let delegating = |target_tools| WorkflowChannel {
+        recall: None,
         knowledge: Default::default(),
         configuration: Some(json!({
             "conversations": {"delegate:helper": {"tools": []}},

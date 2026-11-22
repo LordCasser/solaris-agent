@@ -24,7 +24,7 @@ import type { Caller, DelegationState } from '../../conversation/delegation/stat
 import { beforeRound as resumeDelegation } from '../../conversation/delegation/observe.js';
 import { readyToFinish } from '../../conversation/delegation/waitGraph.js';
 import { discardPending } from '../../conversation/delegation/message.js';
-import { runCoordination } from '../../conversation/delegation/tools.js';
+import { coordinationChain } from '../../conversation/delegation/tools.js';
 import { offer } from '../../conversation/delegation/specs.js';
 import type { ToolChain } from '../../tool/batch.js';
 import { END_OBLIGATION } from '../../tool/end.js';
@@ -192,6 +192,8 @@ export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (out
     // artifact ownership resolves against that same committed history.
     artifactMessages: () => carrier.messages,
     authorize: action => port.toolDecision(action.action, action.tool, action.sources),
+    readSources: sources => port.sourceDecision(sources),
+    recall: execution => port.recall(execution),
     // Business facts require the original invocation. A rejected/closed batch
     // must not report success to coordination and start an uncommitted child;
     // its dedicated cleanup sink pairs already-admitted external facts instead.
@@ -232,7 +234,7 @@ export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (out
   const state = port.delegation;
   if (state !== null) {
     const caller = coordinationCaller(state, port, carrier);
-    chain.coordination = { run: entry => runCoordination(state, caller, entry) };
+    chain.coordination = coordinationChain(state, caller);
   }
   return chain;
 }

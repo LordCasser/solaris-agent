@@ -69,7 +69,7 @@ export function modelRetryable(code: string): boolean | undefined {
     Only the on/off facts that follow from the kind appear here, never from
     current state: a session that never forked still declares `rewind` (design-f9
     §六), and `loop` stays off because a round is scheduled rather than chosen. */
-export type SessionCapabilities = { rewind: boolean };
+export type SessionCapabilities = { rewind: boolean; manualCompact: boolean; interruptInTurn: boolean };
 
 /** The channel kinds that can fork at all: only these declare the four point kinds. */
 export const REWIND_KINDS: readonly string[] = ['interactive', 'workflow'];
@@ -134,9 +134,14 @@ export type LoopSection = {
     publishes the same public fields (session-service §messages). Each is
     copied, and each stays absent when the stored message has none. Private
     fields stay private. */
+/** Fixed public text of one in-turn interrupt note. The journal stores the same sentence. */
+export const INTERRUPT_NOTE = '本轮回答采样已被打断。';
+
 export type MessageView = {
   index: number;
-  role: 'user' | 'assistant' | 'tool';
+  role: 'user' | 'assistant' | 'tool' | 'system';
+  /** Present only for the one physical interrupt slot. */
+  kind?: 'interrupt';
   content: string;
   blocks?: ContentBlock[];
   responseRef?: string;
@@ -210,7 +215,11 @@ export function sessionView(sessionId: string, channel: string, kind: string, st
     kind,
     status,
     createdAt,
-    capabilities: { rewind: REWIND_KINDS.includes(kind) },
+    capabilities: {
+      rewind: REWIND_KINDS.includes(kind),
+      manualCompact: kind === 'interactive',
+      interruptInTurn: kind === 'interactive',
+    },
   };
   if (loop !== undefined && loop !== null) view.loop = loop;
   if (implementation !== undefined && implementation !== null) view.implementation = implementation;
@@ -252,6 +261,7 @@ const NO_PROVIDER_IDS: ReadonlyMap<string, string> = new Map();
     reason to publish `callRef` or any other stand-in. User and assistant
     messages ignore the map. */
 export function messageView(message: ConversationMessage, providerIds: ReadonlyMap<string, string> = NO_PROVIDER_IDS): MessageView | null {
+  if (message.kind === 'interrupt') return interruptView(message);
   if (isPrefix(message) || message.role === 'system') return null;
   if (message.role === 'tool') return toolReceiptView(message, providerIds);
   const view: MessageView = {
@@ -268,6 +278,21 @@ export function messageView(message: ConversationMessage, providerIds: ReadonlyM
   if (message.role === 'assistant' && message.responseRef !== undefined) view.responseRef = message.responseRef;
   if (message.role === 'assistant' && message.toolCalls !== undefined) view.toolCalls = message.toolCalls.map(call => ({ ...call }));
   return view;
+}
+
+/** One interrupt slot, projected once from its physical index. The body is the fixed sentence, not a model instruction. */
+function interruptView(message: ConversationMessage): MessageView {
+  if (message.role !== 'system' || message.content !== INTERRUPT_NOTE || message.requestId === undefined || message.turnId === undefined) {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  return {
+    index: message.index,
+    role: 'system',
+    kind: 'interrupt',
+    content: INTERRUPT_NOTE,
+    requestId: message.requestId,
+    turnId: message.turnId,
+  };
 }
 
 /** One tool receipt: the eight public fields, with callId taken from the snapshot map. */

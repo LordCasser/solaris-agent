@@ -551,8 +551,8 @@ test('the completion gate defers, fails or blocks by the receiver current read',
     t.after(() => gate.resolve());
     const parent = new Lane([
       createCall('a'),
-      { gate: gate.promise, result: toolResult(['end', '{"answer": "ok"}']) },
-      toolResult(['end', '{"answer": "ok"}']),
+      { gate: gate.promise, result: textResult('ok') },
+      textResult('ok'),
     ]);
     const child = new Lane([queryCall(), sendToParent('relay me'), toolResult(['end', '{"answer": "ok"}'])]);
     const authority = new Authority();
@@ -570,7 +570,7 @@ test('the completion gate defers, fails or blocks by the receiver current read',
     const internal = mainMessages(session.journal.records).filter(message => message.content.includes('Internal message from conversation'));
     if (outcome === 'allowed') {
       // 可消费消息仍推迟完成:它进入历史后候选才收尾
-      assert.deepEqual(result, { status: 'completed', output: { answer: 'ok' } });
+      assert.deepEqual(result, { status: 'completed', output: 'ok' });
       assert.equal(entry.delivery, 'consumed');
       assert.equal(internal.length, 1);
       assert.deepEqual(internal[0]?.sources, ['doc:private']);

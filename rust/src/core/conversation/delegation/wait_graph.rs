@@ -64,9 +64,7 @@ pub(crate) async fn wait(
 /// 期限计时;没有期限时永不到期。
 async fn expire(deadline: Option<&str>) {
     match deadline {
-        Some(deadline) => {
-            let _ = tokio::time::sleep(crate::util::remaining(deadline)).await;
-        }
+        Some(deadline) => tokio::time::sleep(crate::util::remaining(deadline)).await,
         None => std::future::pending::<()>().await,
     }
 }
@@ -76,6 +74,7 @@ pub(crate) async fn join_children(
     session: &Session,
     submission: &Submission,
     turn_id: &str,
+    request_id: &str,
     deadline: Option<&str>,
 ) -> Result<()> {
     let mut wake = subscribe(session);
@@ -86,7 +85,9 @@ pub(crate) async fn join_children(
         {
             return Ok(());
         }
-        match wait(&mut wake, submission, deadline).await? {
+        let current_deadline = session.effective_tree_deadline(request_id);
+        let active_deadline = current_deadline.as_deref().or(deadline);
+        match wait(&mut wake, submission, active_deadline).await? {
             Wake::Notified => continue,
             // 停止批已按取消闭合 child;完成路径交给已收尾守卫空转。
             Wake::Stopped => return Ok(()),
@@ -116,7 +117,13 @@ pub(crate) async fn ready_to_finish(
     // 每条待投递消息按它在接纳时冻结的来源检查接收方当前 read;空来源不问宿主。
     let gate = message::completion_pending(session, target, turn_id)?;
     // 来源检查重入宿主:回调期间到期时,期限先于这次成功候选(与停止决定同序)。
-    if crate::util::expired(record["deadlineAt"].as_str()) {
+    let request_id = record["requestId"].as_str().unwrap_or_default();
+    let current_deadline = session.effective_tree_deadline(request_id);
+    if crate::util::expired(
+        current_deadline
+            .as_deref()
+            .or_else(|| record["deadlineAt"].as_str()),
+    ) {
         return Err(Error::deadline());
     }
     if message::consume_qualified(session, target, turn_id, qualification)? {
@@ -130,7 +137,7 @@ pub(crate) async fn ready_to_finish(
         return Err(error);
     }
     let deadline = record["deadlineAt"].as_str();
-    join_children(session, submission, turn_id, deadline).await?;
+    join_children(session, submission, turn_id, request_id, deadline).await?;
     if message::consume_qualified(session, target, turn_id, qualification)? {
         return Ok(false);
     }
@@ -145,7 +152,12 @@ pub(crate) async fn ready_to_finish(
     match gate_error(session, target, &gate) {
         None => {
             // join 与最后一次来源检查都重入过宿主:到期同样先于这次成功候选。
-            if crate::util::expired(record["deadlineAt"].as_str()) {
+            let final_deadline = session.effective_tree_deadline(request_id);
+            if crate::util::expired(
+                final_deadline
+                    .as_deref()
+                    .or_else(|| record["deadlineAt"].as_str()),
+            ) {
                 return Err(Error::deadline());
             }
             Ok(true)
@@ -160,9 +172,6 @@ fn gate_error(
     target: Target<'_>,
     gate: &message::CompletionGate,
 ) -> Option<Error> {
-    if gate.refused.is_empty() && gate.unconfirmed.is_empty() {
-        return None;
-    }
     message::completion_error(gate, &conversation_id_of(session, target))
 }
 
@@ -348,10 +357,11 @@ mod tests {
                 available_hash: "h".into(),
                 provider: Value::Null,
                 model_entry: Value::Null,
-                protocol: Arc::new(Unused),
+                protocol: Some(Arc::new(Unused)),
                 authorize: Arc::new(|_| Decision::Allow),
                 resolve_credential: Arc::new(|_, _| Ok("secret".into())),
                 principal: json!({}),
+                registry: Arc::new(crate::core::tool::Registry::new()),
                 tools: vec![],
                 configurations: vec![],
                 delegation: None,

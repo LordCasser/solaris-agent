@@ -134,6 +134,9 @@ def _source(key, record, live):
     if key.startswith(INPUT_PREFIX):
         if status == "queued":
             return "queued_inputs"
+        # A pending interrupt is bound to a turn and still unsettled.
+        if status == "pending":
+            return "unsettled_inputs"
         if status in FINISHED:
             return None
         return None if record.get("turnId") is not None else "unsettled_inputs"
@@ -145,6 +148,14 @@ def _source(key, record, live):
         return "open_children"
     if key.startswith(INBOX_PREFIX) and record.get("delivery") == "pending":
         return "pending_auxiliary"
+    if key.startswith("compaction-op:"):
+        status = record.get("status")
+        if status not in ("pending", "blocked", "noop", "adopted",
+                          "failed", "cancelled"):
+            raise ServiceError("corrupt-session", 503)
+        if not isinstance(record.get("operationId"), str):
+            raise ServiceError("corrupt-session", 503)
+        return "pending_auxiliary" if status in ("pending", "blocked") else None
     if key == loop_records.LOOP_KEY and isinstance(record.get("active"), str):
         return "scheduled_rounds"
     return None
@@ -355,13 +366,18 @@ def rewind(session, *, operation_id, point_id, expected_head) -> dict:
         raise ServiceError("unsupported-capability")
     _operation(operation_id)
     branch_id, head = _expected(expected_head)
+    # Captured before either host callback. A later same-branch head move is
+    # this call's reentry, not a head the caller already missed.
+    entry = session._journal.records.get("current")
+    matched = (isinstance(entry, dict) and entry.get("branchId") == branch_id
+               and entry.get("head") == head)
     session._check("rewind")
     index = timeline.checked_timeline(session._journal.records)
     stored = session._journal.records.get(RECEIPT_PREFIX + operation_id)
     if stored is not None:
         _replayed(stored, operation_id, point_id, branch_id, head)
     else:
-        _current(index, branch_id, head)
+        _current_after_callback(session, index, branch_id, head, matched)
     point = _point(index, point_id)
     if stored is None and has_open_work(open_work(session)):
         raise ServiceError("rewind-busy")
@@ -374,7 +390,8 @@ def rewind(session, *, operation_id, point_id, expected_head) -> dict:
     stored = session._journal.records.get(RECEIPT_PREFIX + operation_id)
     if stored is not None:
         return _replayed(stored, operation_id, point_id, branch_id, head)
-    current = _current(index, branch_id, head)
+    current = _current_after_callback(
+        session, index, branch_id, head, matched)
     point = _point(index, point_id)
     if has_open_work(open_work(session)):
         raise ServiceError("rewind-busy")
@@ -425,6 +442,23 @@ def _expected(expected_head) -> tuple:
     if not isinstance(head, str) or not head:
         raise ServiceError("invalid-head")
     return branch_id, head
+
+
+def _current_after_callback(session, index, branch_id, head, matched) -> dict:
+    """Busy wins when a callback left same-branch work, even if the head moved.
+
+    Both rewind authorization boundaries use this. A new operation whose
+    branch is still the caller's, and which still has unsettled work — a
+    pending interrupt input included — is ``rewind-busy``. ``stale-branch``
+    stays for a real branch change or a head that drifted with nothing open.
+    Replay of a stored receipt never reaches here.
+    """
+    current = index.get("current")
+    same_branch = (isinstance(current, dict)
+                   and current.get("branchId") == branch_id)
+    if matched and same_branch and has_open_work(open_work(session)):
+        raise ServiceError("rewind-busy")
+    return _current(index, branch_id, head)
 
 
 def _current(index, branch_id, head) -> dict:

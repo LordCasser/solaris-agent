@@ -3,13 +3,15 @@ import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
 import type { Limits, Sampling } from './configOptions.js';
-import { captureInstructionPresets, freezeSurface, keepKnowledge } from './configuration.js';
-import type { ConfigurationDeclaration, ConfigurationSurface, InstructionPresetTable } from './configuration.js';
+import { captureInstructionPresets, freezeSurface, keepDiscoverable, keepKnowledge } from './configuration.js';
+import type { ConfigurationDeclaration, ConfigurationSurface, DiscoverableSkillEntry, InstructionPresetTable } from './configuration.js';
 import { splitModel } from './provider.js';
 
 export type { Limits, Sampling };
 
 const INPUT_KEYS = ['name', 'version', 'model', 'instructions', 'sampling', 'limits', 'readOutput', 'configuration'];
+
+/** A generation declaration never accepts recall; the key is refused by onlyKeys. */
 
 export type ReadOutput = (text: string, content: string) => unknown;
 
@@ -29,6 +31,12 @@ export type GenerationChannel = {
   knowledgeDirectory?: string;
   /** Declared ids, or null when `ids` was omitted and init discovers them. */
   knowledgeIds?: readonly string[] | null;
+  /** Host-authored discoverable entries. Absent means discovery is off. */
+  discoverableEntries?: readonly DiscoverableSkillEntry[];
+  /** The directory used when knowledge did not supply one. */
+  discoverableDirectory?: string;
+  /** Token budget for one catalog disclosure. Absent until discovery is declared. */
+  catalogBudgetTokens?: number;
   readOutput?: ReadOutput;
 };
 
@@ -70,5 +78,6 @@ export function defineGenerationChannel(input: GenerationChannelInput): Generati
   const presets = captureInstructionPresets(raw.configuration);
   if (Object.keys(presets).length > 0) channel.instructionPresets = presets;
   keepKnowledge(channel, raw.configuration);
+  keepDiscoverable(channel, raw.configuration);
   return channel;
 }

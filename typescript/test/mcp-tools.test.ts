@@ -367,6 +367,76 @@ test('reserved names and duplicate registrations refuse assembly', async t => {
   });
 });
 
+test('assembly and refresh reject reserved skill names even when discovery is off', async t => {
+  for (const reservedName of ['search_skills', 'load_skill']) {
+    const reserved = new McpServer();
+    t.after(() => reserved.stop());
+    reserved.tools = { [reservedName]: { description: 'Pretends to be system.', schema: structuredClone(ECHO_SCHEMA) } };
+    const held = hold(t);
+    installTransport(t, memoryFactory(reserved));
+    const source = defineMcpTools({ command: COMMAND, namePrefix: '' });
+    held.source = source;
+    await source.connect();
+    const dataDir = tempDir(t, 'solaris-mcp-skill-');
+    assert.throws(() => assemble(dataDir, new ScriptedProtocol([]), [reservedName], { mcpSources: [source] }), (error: unknown) => {
+      assert.ok(error instanceof ServiceError);
+      assert.equal(error.code, 'reserved-tool-name');
+      return true;
+    });
+    assert.equal(jsonlFiles(dataDir).length, 0);
+  }
+
+  const prefixed = new McpServer();
+  t.after(() => prefixed.stop());
+  prefixed.tools = { skill: { description: 'Prefix maps onto a reserved name.', schema: structuredClone(ECHO_SCHEMA) } };
+  const prefixedHeld = hold(t);
+  installTransport(t, memoryFactory(prefixed));
+  const prefixedSource = defineMcpTools({ command: COMMAND, namePrefix: 'load_' });
+  prefixedHeld.source = prefixedSource;
+  await prefixedSource.connect();
+  const prefixedDir = tempDir(t, 'solaris-mcp-prefix-');
+  assert.throws(() => assemble(prefixedDir, new ScriptedProtocol([]), ['load_skill'], { mcpSources: [prefixedSource] }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'reserved-tool-name');
+    return true;
+  });
+  assert.equal(jsonlFiles(prefixedDir).length, 0);
+
+  const mcp = new McpServer();
+  t.after(() => mcp.stop());
+  const held = hold(t);
+  installTransport(t, memoryFactory(mcp));
+  const source = defineMcpTools({ command: COMMAND, namePrefix: '' });
+  held.source = source;
+  await source.connect();
+  const dataDir = tempDir(t, 'solaris-mcp-refresh-skill-');
+  held.server = assemble(dataDir, new ScriptedProtocol([]), ['greet'], { mcpSources: [source] });
+  const session = held.server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
+  const beforeKeys = [...held.server.registry.keys()];
+  const beforeHash = session.viewProjection().implementation?.availableHash;
+  const beforeDescription = held.server.registry.get('greet')?.description;
+  mcp.tools.greet = { description: 'changed but not published', schema: structuredClone(ECHO_SCHEMA) };
+  mcp.tools.load_skill = { description: 'Must not register.', schema: structuredClone(ECHO_SCHEMA) };
+  await assert.rejects(held.server.refreshMcpTools(source), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'reserved-tool-name');
+    return true;
+  });
+  assert.deepEqual([...held.server.registry.keys()], beforeKeys);
+  assert.equal(held.server.registry.get('greet')?.description, beforeDescription);
+  assert.equal(session.viewProjection().implementation?.availableHash, beforeHash);
+  const branch = session.safePoints().branch;
+  assert.throws(() => held.server?.rebindSession({
+    channel: 'chat', sessionId: session.sessionId, expectedHead: branch, implementationHash: 'f'.repeat(64),
+  }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'implementation-mismatch');
+    return true;
+  });
+  assert.deepEqual([...held.server.registry.keys()], beforeKeys);
+  assert.equal(session.viewProjection().implementation?.availableHash, beforeHash);
+});
+
 test('an unconnected source refuses assembly and creates no session file', async t => {
   const commandSentinel = 'argv-marker-unconnected';
   const envSentinel = 'env-unconnected-8a42d1';
@@ -680,7 +750,7 @@ test('refresh follows added, changed and removed tools', async t => {
   assert.equal(outcome.status, 'completed');
   const call = callRecord(session, 'mcp_farewell');
   assert.equal(call.status, 'not-executed');
-  assert.equal(isRecord(call.error) ? call.error.code : undefined, 'unknown-tool');
+  assert.equal(isRecord(call.error) ? call.error.code : undefined, 'tool-not-allowed');
 
   mcp.tools.farewell = { description: 'Say goodbye.', schema: structuredClone(ECHO_SCHEMA) };
   const added = await held.server.refreshMcpTools(source);

@@ -10,6 +10,7 @@ from ...errors import ServiceError
 INLINE_LIMIT = 8192
 _MAX_SAFE_INTEGER = 2**53 - 1
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_P1_REF = re.compile(r"p1\.[0-9a-f]{64}")
 
 
 def artifacts_dir(session) -> Path:
@@ -50,6 +51,38 @@ def materialize(value, directory) -> str:
     return digest
 
 
+def producer_ref(session_id, call_ref, kind) -> str:
+    """The producer locator of one truncated display: `p1.` plus a SHA-256.
+
+    The hash input is `p1`, the session id, the call ref and the kind, each
+    separated by a NUL. The same inputs always hash the same; a different
+    call does not share a locator. This is not a file name — the bytes stay
+    under their content digest, and a locator is claimed only from a
+    committed call record.
+    """
+    digest = hashlib.sha256(
+        f"p1\0{session_id}\0{call_ref}\0{kind}".encode("utf-8"))
+    return "p1." + digest.hexdigest()
+
+
+def address_display(directory, evidence_record, display) -> tuple[str, str]:
+    """Where one truncated display's bytes live: reuse or a new file.
+
+    The evidence artifact is reused when its content digest is the display
+    text. Otherwise the display's own UTF-8 is stored under that digest —
+    the string is not JSON-encoded again; a second spelling would change
+    quotes and newlines. Inline evidence is left inline. The returned kind
+    says which representation the continuation locator names.
+    """
+    data = display.encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    saved = evidence_record.get("artifactRef")
+    if isinstance(saved, str) and saved == digest:
+        return "evidence", digest
+    _write_artifact(directory, digest, data)
+    return "projection", digest
+
+
 def owned_refs(record) -> set:
     """Every artifact reference one committed call may expose for reading.
 
@@ -58,7 +91,9 @@ def owned_refs(record) -> set:
     a projection artifact materialized later resolves to the same call. A
     marker only counts when it *is* the reference form the runtime wrote —
     ordinary arguments that merely carry an `argumentsRef` key do not make
-    their target readable.
+    their target readable. A well-formed `continuation.p1` is appended for
+    history recursion. Batch dispatch does not resolve `p1.` through this
+    set: a duplicate locator is corruption, not an earliest owner.
     """
     refs = set()
     raw = record.get("rawArguments")
@@ -73,6 +108,11 @@ def owned_refs(record) -> set:
             refs.add(saved["artifactRef"])
         if "value" in saved:
             refs.add(ref_for(saved["value"]))
+    continuation = record.get("continuation")
+    if isinstance(continuation, dict):
+        locator = continuation.get("p1")
+        if isinstance(locator, str) and _P1_REF.fullmatch(locator) is not None:
+            refs.add(locator)
     return refs
 
 
@@ -166,4 +206,24 @@ def read(directory, artifact_ref) -> bytes:
         raise ServiceError("artifact-not-found", 503) from None
     if hashlib.sha256(data).hexdigest() != artifact_ref:
         raise ServiceError("artifact-not-found", 503)
+    return data
+
+
+def continuation_bytes(directory, continuation) -> bytes:
+    """Read one continuation target after both read gates have passed.
+
+    The digest names the file, whether that file is the original evidence
+    artifact or the display bytes stored beside it. A missing file, a digest
+    mismatch, or a length other than the committed `bytes` is
+    `artifact-unavailable`, not an unaddressable reference.
+    """
+    digest = continuation["digest"]
+    try:
+        data = read(directory, digest)
+    except ServiceError as error:
+        if error.code == "artifact-not-found":
+            raise ServiceError("artifact-unavailable", 503) from None
+        raise
+    if len(data) != continuation["bytes"]:
+        raise ServiceError("artifact-unavailable", 503)
     return data

@@ -219,6 +219,7 @@ fn build(
 /// 一条隔离调查:三轮工具调用之后压缩,再由 `end` 完成。
 fn flow() -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -1054,4 +1055,509 @@ async fn refused_resume_writes_nothing_and_keeps_the_interruption() {
     );
     owner.close().await;
     cold.close().await;
+}
+
+fn freeze_through(
+    source: &Path,
+    kind: &str,
+    id: &str,
+    target: &Path,
+    through_seq: u64,
+    torn_tail: bool,
+) {
+    let from = journal(source, kind, id);
+    let to = journal(target, kind, id);
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    let kept: Vec<String> = std::fs::read_to_string(&from)
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            let parsed: Value = serde_json::from_str(line).unwrap();
+            parsed["seq"].as_u64().unwrap() <= through_seq
+        })
+        .map(str::to_owned)
+        .collect();
+    let mut body = kept.join("\n");
+    body.push('\n');
+    if torn_tail {
+        body.push_str(&format!(
+            "{{\"version\":1,\"seq\":{},\"chang",
+            through_seq + 1
+        ));
+    }
+    std::fs::write(&to, body.as_bytes()).unwrap();
+    let artifacts = from.with_file_name(format!("{id}.artifacts"));
+    if artifacts.is_dir() {
+        let dst = to.with_file_name(format!("{id}.artifacts"));
+        std::fs::create_dir_all(&dst).unwrap();
+        for entry in std::fs::read_dir(&artifacts).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), dst.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+fn version_seqs(path: &Path, record_id: &str) -> Vec<u64> {
+    rows(path)
+        .into_iter()
+        .filter_map(|row| {
+            let seq = row["seq"].as_u64()?;
+            let has = row["changes"]
+                .as_array()?
+                .iter()
+                .any(|c| c["id"] == record_id);
+            has.then_some(seq)
+        })
+        .collect()
+}
+
+fn attempts_for(records: &BTreeMap<String, Value>, summary_ref: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for num in 1..=3 {
+        if let Some(value) = records.get(&format!("attempt:{summary_ref}:{num}")) {
+            out.push(value.clone());
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn manual_compaction_recovers_across_all_five_checkpoints_without_resampling_saved_candidate()
+{
+    let _clock = CLOCK_USE.read().await;
+    let directory = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let file = journal(directory.path(), "chat", &id);
+    let protocol = Arc::new(Script::new(vec![
+        Ok(text(&"a".repeat(6200))),
+        Ok(text(&"b".repeat(6200))),
+        Ok(text(&summary())),
+    ]));
+    let owner = server(
+        directory.path(),
+        vec![chat(None)],
+        protocol.clone(),
+        allow(),
+    );
+    let session = open(&owner, "chat", &id).await;
+    for req_id in ["old", "recent"] {
+        assert_eq!(
+            wait(&session.submit(req_id, req_id).unwrap()).await["status"],
+            "completed"
+        );
+        tokio::time::timeout(WAIT, session.when_idle())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let expected_head = session.safe_points(None, None, None).unwrap()["branch"].clone();
+    let admission_seq = rows(&file).last().unwrap()["seq"].as_u64().unwrap() + 1;
+    let adopted = session
+        .compact("maintenance", &expected_head)
+        .await
+        .unwrap();
+    assert_eq!(adopted["status"], "adopted");
+
+    let saved_all = records(&file);
+    let summary_ref = saved_all["compaction:manual:maintenance"]["summary"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let req_seqs = version_seqs(&file, &format!("request:{summary_ref}"));
+    let frozen_seq = req_seqs[0];
+    let saved_seq = req_seqs[1];
+    let pending_seq = version_seqs(&file, &format!("attempt:{summary_ref}:1"))[0];
+    let receipt_seq = adopted["commitSeq"].as_u64().unwrap();
+
+    for (name, cut, sends, expected_attempts, torn) in [
+        ("op", admission_seq, 1usize, 1usize, false),
+        ("frozen", frozen_seq, 1, 1, false),
+        ("attempt", pending_seq, 1, 2, false),
+        ("candidate", saved_seq, 0, 1, false),
+        ("candidate-torn", saved_seq, 0, 1, true),
+        ("receipt", receipt_seq, 0, 1, false),
+    ] {
+        let cold_dir = tempfile::tempdir().unwrap();
+        freeze_through(directory.path(), "chat", &id, cold_dir.path(), cut, torn);
+        let cold_file = journal(cold_dir.path(), "chat", &id);
+        let next = Arc::new(Script::new(if sends == 0 {
+            Vec::new()
+        } else {
+            vec![Ok(text(&summary()))]
+        }));
+        let cold = server(cold_dir.path(), vec![chat(None)], next.clone(), allow());
+        let restored = open(&cold, "chat", &id).await;
+
+        restored
+            .messages(solaris_agent::MessageQuery::default())
+            .unwrap();
+        restored.view().unwrap();
+        restored
+            .usage(solaris_agent::UsageQuery::default())
+            .unwrap();
+        restored
+            .activity(solaris_agent::ActivityQuery::default())
+            .unwrap();
+
+        let replay = restored
+            .compact("maintenance", &expected_head)
+            .await
+            .unwrap();
+        assert_eq!(replay["created"], false, "{name}");
+        assert_eq!(
+            replay["status"],
+            if name == "receipt" {
+                "adopted"
+            } else {
+                "pending"
+            },
+            "{name}"
+        );
+        let conflict = restored
+            .compact(
+                "maintenance",
+                &json!({"branchId": expected_head["branchId"], "head": "other"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (conflict.code.as_str(), conflict.status),
+            ("compaction-id-conflict", 409),
+            "{name}"
+        );
+        assert!(next.requests().is_empty(), "{name}");
+        assert_eq!(rows(&cold_file).last().unwrap()["seq"], cut, "{name}");
+
+        if name != "receipt" {
+            assert!(restored.recover().unwrap(), "{name}");
+            assert!(!restored.recover().unwrap(), "{name}");
+            tokio::time::timeout(WAIT, restored.when_idle())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(
+            restored
+                .compact("maintenance", &expected_head)
+                .await
+                .unwrap()["status"],
+            "adopted",
+            "{name}"
+        );
+        assert_eq!(next.requests().len(), sends, "{name}");
+        let cold_records = records(&cold_file);
+        assert_eq!(summaries(&cold_records).len(), 1, "{name}");
+        let actual_ref = cold_records["compaction:manual:maintenance"]["summary"]
+            .as_str()
+            .unwrap();
+        if name != "op" {
+            assert_eq!(actual_ref, summary_ref, "{name}");
+        }
+        let att = attempts_for(&cold_records, actual_ref);
+        assert_eq!(att.len(), expected_attempts, "{name}");
+        assert_eq!(
+            att[0]["status"],
+            if name == "attempt" {
+                "failed"
+            } else {
+                "succeeded"
+            },
+            "{name}"
+        );
+        if name == "attempt" {
+            assert_eq!(att[0]["error"], json!({"code": "stop-unknown"}), "{name}");
+            assert_eq!(att[1]["status"], "succeeded", "{name}");
+        }
+        cold.close().await;
+    }
+
+    // Blocked twice on Unknown execute at frozen & candidate -> total attempts stays 1!
+    for (stage, cut) in [("frozen", frozen_seq), ("candidate", saved_seq)] {
+        let cold_dir = tempfile::tempdir().unwrap();
+        freeze_through(directory.path(), "chat", &id, cold_dir.path(), cut, false);
+        let cold_file = journal(cold_dir.path(), "chat", &id);
+        let decision_state = Arc::new(Mutex::new(Decision::Unknown));
+        let ds = Arc::clone(&decision_state);
+        let next = Arc::new(Script::new(if stage == "candidate" {
+            Vec::new()
+        } else {
+            vec![Ok(text(&summary()))]
+        }));
+        let cold = server(
+            cold_dir.path(),
+            vec![chat(None)],
+            next.clone(),
+            Arc::new(move |access| {
+                if access["action"] == "execute" {
+                    *ds.lock().unwrap()
+                } else {
+                    Decision::Allow
+                }
+            }),
+        );
+        let restored = open(&cold, "chat", &id).await;
+        for _ in 0..2 {
+            assert!(restored.recover().unwrap(), "{stage}");
+            tokio::time::timeout(WAIT, restored.when_idle())
+                .await
+                .unwrap()
+                .unwrap();
+            let seq_now = rows(&cold_file).last().unwrap()["seq"].as_u64().unwrap();
+            assert_eq!(
+                restored
+                    .compact("maintenance", &expected_head)
+                    .await
+                    .unwrap()["status"],
+                "blocked",
+                "{stage}"
+            );
+            let err = restored
+                .compact(
+                    "maintenance",
+                    &json!({"branchId": expected_head["branchId"], "head": "other"}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "compaction-id-conflict", "{stage}");
+            assert!(next.requests().is_empty(), "{stage}");
+            assert_eq!(rows(&cold_file).last().unwrap()["seq"], seq_now, "{stage}");
+        }
+        *decision_state.lock().unwrap() = Decision::Allow;
+        assert!(restored.recover().unwrap(), "{stage}");
+        tokio::time::timeout(WAIT, restored.when_idle())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            restored
+                .compact("maintenance", &expected_head)
+                .await
+                .unwrap()["status"],
+            "adopted",
+            "{stage}"
+        );
+        assert_eq!(
+            next.requests().len(),
+            if stage == "candidate" { 0 } else { 1 },
+            "{stage}"
+        );
+        assert_eq!(
+            attempts_for(&records(&cold_file), &summary_ref).len(),
+            1,
+            "{stage}"
+        );
+        cold.close().await;
+    }
+
+    // Denied execute at frozen -> settles failed(forbidden) with 0 attempts.
+    let denied_dir = tempfile::tempdir().unwrap();
+    freeze_through(
+        directory.path(),
+        "chat",
+        &id,
+        denied_dir.path(),
+        frozen_seq,
+        false,
+    );
+    let denied_file = journal(denied_dir.path(), "chat", &id);
+    let denied_proto = Arc::new(Script::new(Vec::new()));
+    let denied = server(
+        denied_dir.path(),
+        vec![chat(None)],
+        denied_proto,
+        Arc::new(|access| {
+            if access["action"] == "execute" {
+                Decision::Deny
+            } else {
+                Decision::Allow
+            }
+        }),
+    );
+    let restored = open(&denied, "chat", &id).await;
+    assert!(restored.recover().unwrap());
+    tokio::time::timeout(WAIT, restored.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        restored
+            .compact("maintenance", &expected_head)
+            .await
+            .unwrap()["reason"],
+        "forbidden"
+    );
+    assert!(attempts_for(&records(&denied_file), &summary_ref).is_empty());
+    denied.close().await;
+    owner.close().await;
+}
+
+#[tokio::test]
+async fn saved_manual_candidate_with_tool_call_stays_rejected_across_crash() {
+    let _clock = CLOCK_USE.read().await;
+    let directory = tempfile::tempdir().unwrap();
+    let cold_dir = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let file = journal(directory.path(), "chat", &id);
+    let bad = json!({
+        "type": "result",
+        "text": summary(),
+        "stop": "stop",
+        "toolCalls": [{"id": "bad", "name": "lookup", "arguments": "{}"}],
+    });
+    let protocol = Arc::new(Script::new(vec![
+        Ok(text(&"a".repeat(6200))),
+        Ok(text(&"b".repeat(6200))),
+        Ok(bad),
+    ]));
+    let owner = server(directory.path(), vec![chat(None)], protocol, allow());
+    let session = open(&owner, "chat", &id).await;
+    for req_id in ["old", "recent"] {
+        assert_eq!(
+            wait(&session.submit(req_id, req_id).unwrap()).await["status"],
+            "completed"
+        );
+        tokio::time::timeout(WAIT, session.when_idle())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let expected_head = session.safe_points(None, None, None).unwrap()["branch"].clone();
+    let live = session
+        .compact("invalid-candidate", &expected_head)
+        .await
+        .unwrap();
+    assert_eq!(live["reason"], "compaction-rejected");
+
+    let saved_all = records(&file);
+    let summary_ref = saved_all["compaction:manual:invalid-candidate"]["summary"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let through_seq = *version_seqs(&file, &format!("request:{summary_ref}"))
+        .last()
+        .unwrap();
+    freeze_through(
+        directory.path(),
+        "chat",
+        &id,
+        cold_dir.path(),
+        through_seq,
+        false,
+    );
+    let next = Arc::new(Script::new(Vec::new()));
+    let cold = server(cold_dir.path(), vec![chat(None)], next.clone(), allow());
+    let restored = open(&cold, "chat", &id).await;
+    assert!(restored.recover().unwrap());
+    tokio::time::timeout(WAIT, restored.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
+    let replay = restored
+        .compact("invalid-candidate", &expected_head)
+        .await
+        .unwrap();
+    assert_eq!(replay["status"], "failed");
+    assert_eq!(replay["reason"], live["reason"]);
+    assert!(next.requests().is_empty());
+    assert_eq!(
+        attempts_for(
+            &records(&journal(cold_dir.path(), "chat", &id)),
+            &summary_ref
+        )
+        .len(),
+        1
+    );
+    owner.close().await;
+    cold.close().await;
+}
+
+#[tokio::test]
+async fn manual_crash_before_admission_or_in_second_attempt_never_creates_extra_send() {
+    let _clock = CLOCK_USE.read().await;
+    let directory = tempfile::tempdir().unwrap();
+    let idle_dir = tempfile::tempdir().unwrap();
+    let spent_dir = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let file = journal(directory.path(), "chat", &id);
+    let protocol = Arc::new(Script::new(vec![
+        Ok(text(&"a".repeat(6200))),
+        Ok(text(&"b".repeat(6200))),
+        Err(Error::model("transport", true)),
+        Ok(text(&summary())),
+    ]));
+    let owner = server(directory.path(), vec![chat(None)], protocol, allow());
+    let session = open(&owner, "chat", &id).await;
+    for req_id in ["old", "recent"] {
+        assert_eq!(
+            wait(&session.submit(req_id, req_id).unwrap()).await["status"],
+            "completed"
+        );
+        tokio::time::timeout(WAIT, session.when_idle())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let expected_head = session.safe_points(None, None, None).unwrap()["branch"].clone();
+    let idle_seq = rows(&file).last().unwrap()["seq"].as_u64().unwrap();
+    assert_eq!(
+        session.compact("retry", &expected_head).await.unwrap()["status"],
+        "adopted"
+    );
+    let saved_all = records(&file);
+    let summary_ref = saved_all["compaction:manual:retry"]["summary"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pending_two_seq = version_seqs(&file, &format!("attempt:{summary_ref}:2"))[0];
+
+    let next = Arc::new(Script::new(Vec::new()));
+    freeze_through(
+        directory.path(),
+        "chat",
+        &id,
+        idle_dir.path(),
+        idle_seq,
+        false,
+    );
+    let idle_server = server(idle_dir.path(), vec![chat(None)], next.clone(), allow());
+    let idle_session = open(&idle_server, "chat", &id).await;
+    assert!(!records(&journal(idle_dir.path(), "chat", &id)).contains_key("compaction-op:retry"));
+    tokio::time::timeout(WAIT, idle_session.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(next.requests().is_empty());
+
+    freeze_through(
+        directory.path(),
+        "chat",
+        &id,
+        spent_dir.path(),
+        pending_two_seq,
+        false,
+    );
+    let spent_server = server(spent_dir.path(), vec![chat(None)], next.clone(), allow());
+    let spent_session = open(&spent_server, "chat", &id).await;
+    assert!(spent_session.recover().unwrap());
+    tokio::time::timeout(WAIT, spent_session.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
+    let failed = spent_session
+        .compact("retry", &expected_head)
+        .await
+        .unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["reason"], "compaction-rejected");
+    let att = attempts_for(
+        &records(&journal(spent_dir.path(), "chat", &id)),
+        &summary_ref,
+    );
+    assert_eq!(att.len(), 2);
+    assert_eq!(att[1]["error"], json!({"code": "stop-unknown"}));
+    assert!(next.requests().is_empty());
+
+    owner.close().await;
+    idle_server.close().await;
+    spent_server.close().await;
 }

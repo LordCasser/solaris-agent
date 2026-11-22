@@ -6,9 +6,14 @@
     the model declares `streamByteLimit`. These tests drive the real Chat
     Completions parser over a real HTTP response: a frame-heavy stream under
     both ceilings must finish, and each ceiling reports its own code while the
-    failed attempt keeps the usage it already observed. */
+    failed attempt keeps the usage it already observed. A shared wire name
+    follows the selected catalog id through public generation, not array order. */
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 
@@ -19,8 +24,10 @@ import type { Provider } from '../src/definitions/provider.js';
 import { validateProvider } from '../src/definitions/provider.js';
 import { ModelError } from '../src/errors/modelError.js';
 import { ServiceError } from '../src/errors/serviceError.js';
+import { createAgentServer, defineGenerationChannel } from '../src/index.js';
 import { chatCompletions, streamLimits } from '../src/llm/protocol.js';
 import type { ModelEvent, ModelRequest, Usage } from '../src/llm/types.js';
+import type { AgentServer } from '../src/server/agentServer.js';
 
 const MIB = 1024 * 1024;
 const SEMANTIC_FLOOR = MIB;
@@ -101,15 +108,25 @@ function provider(baseUrl: string, models: readonly DeclaredModel[] = [{ id: 'te
   return validateProvider(declaration(baseUrl, models));
 }
 
-/** Serve one fixed SSE body on an ephemeral port and return the base URL. */
-async function serve(t: TestContext, body: string): Promise<string> {
+/** Serve one fixed SSE body on an ephemeral port and return the base URL.
+
+    `wires` records each request body's `model`, which is the wire name. */
+async function serve(t: TestContext, body: string, wires?: string[]): Promise<string> {
   const bytes = Buffer.from(body, 'utf8');
   const server = http.createServer((incoming, response) => {
-    incoming.resume();
-    response.writeHead(200, { 'content-type': 'text/event-stream', 'content-length': bytes.byteLength, connection: 'close' });
-    // A stream cut at a ceiling leaves the server writing to a closed socket.
-    response.on('error', () => undefined);
-    response.end(bytes);
+    const chunks: Buffer[] = [];
+    incoming.on('data', chunk => chunks.push(chunk));
+    incoming.on('end', () => {
+      if (wires !== undefined) {
+        const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        assert.ok(parsed !== null && typeof parsed === 'object' && 'model' in parsed && typeof parsed.model === 'string');
+        wires.push(parsed.model);
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'content-length': bytes.byteLength, connection: 'close' });
+      // A stream cut at a ceiling leaves the server writing to a closed socket.
+      response.on('error', () => undefined);
+      response.end(bytes);
+    });
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => {
@@ -302,7 +319,9 @@ test('reasoning and tool arguments share the semantic budget', async t => {
   assert.equal(overCalls.error.code, 'model-output-too-large');
 });
 
-test('the ceilings follow the model whose wire name the request sends', async t => {
+test('the ceilings follow the one model whose wire name the request sends', async t => {
+  // Each wire names one entry. A direct call may use that unique match.
+  // Two entries sharing one wire are not selected by that name; see below.
   const models: DeclaredModel[] = [
     { id: 'text', wireModelId: 'other', contextTokens: 1_000_000, maxOutputTokens: 8192, streamByteLimit: 1024 },
     { id: 'wire-a', contextTokens: 1_000_000, maxOutputTokens: 8192 },
@@ -331,5 +350,166 @@ test('a declared streamByteLimit is a positive integer no larger than 64 MiB', (
       continue;
     }
     assert.fail(`the declaration must be refused for ${String(value)}`);
+  }
+});
+
+test('a shared wire without a catalog entry is invalid-model before any request', async t => {
+  const low: DeclaredModel = { id: 'low', wireModelId: 'shared', streamByteLimit: 1024 };
+  const mid: DeclaredModel = { id: 'mid', wireModelId: 'shared', streamByteLimit: 2048 };
+  const wires: string[] = [];
+  const baseUrl = await serve(t, usageFrame() + content('ok', 'stop') + doneFrame(), wires);
+  for (const models of [[low, mid], [mid, low]] as const) {
+    assert.throws(
+      () => streamLimits(provider('https://api.example.test/v1', models), payload({ wire: 'shared' })),
+      (error: unknown) => error instanceof ServiceError && error.code === 'invalid-model' && error.status === 400,
+    );
+    await assert.rejects(
+      events(baseUrl, { wire: 'shared', models }),
+      (error: unknown) => error instanceof ServiceError && error.code === 'invalid-model' && error.status === 400,
+    );
+  }
+  assert.deepEqual(wires, []);
+});
+
+test('a built-in attempt without its catalog entry does not send', async t => {
+  const wires: string[] = [];
+  const baseUrl = await serve(t, content('ok', 'stop') + doneFrame(), wires);
+  const models: DeclaredModel[] = [
+    { id: 'wide', wireModelId: 'shared', streamByteLimit: 12 * MIB },
+    { id: 'tight', wireModelId: 'shared', streamByteLimit: 1024 },
+  ];
+  const request: FrozenRequest = {
+    model: 'prov/missing',
+    wireModel: 'shared',
+    maxOutputTokens: 8192,
+    origin: 'generation',
+    purpose: 'answer',
+    owner: { submissionId: 'req-1' },
+    messages: [{ role: 'user', content: 'hello' }],
+    frozenAt: '2026-01-01T00:00:00Z',
+  };
+  await assert.rejects(
+    runAttempt(chatCompletions, provider(baseUrl, models), request, 'secret', { signal: new AbortController().signal }),
+    (error: unknown) => error instanceof ServiceError && error.code === 'invalid-model' && error.status === 400,
+  );
+  request.model = 'other/wide';
+  await assert.rejects(
+    runAttempt(chatCompletions, provider(baseUrl, models), request, 'secret', { signal: new AbortController().signal }),
+    (error: unknown) => error instanceof ServiceError && error.code === 'invalid-model' && error.status === 400,
+  );
+  assert.deepEqual(wires, []);
+});
+
+/** One public generation of `key` against one provider whose models share a wire name. */
+async function generation(t: TestContext, baseUrl: string, models: readonly DeclaredModel[], key: string): Promise<{
+  result: { status: string; code?: string; output?: unknown; retryable?: boolean };
+  request: { model: string; wireModel: string };
+  attempt: Record<string, unknown> | undefined;
+}> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-stream-entry-'));
+  const server = createAgentServer({
+    dataDir,
+    channels: [defineGenerationChannel({
+      name: 'gen',
+      version: '1',
+      model: 'prov/wide',
+      instructions: 'Answer.',
+      configuration: { conversations: { generate: { model: ['prov/wide', 'prov/tight'] } } },
+    })],
+    providers: [provider(baseUrl, models)],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+  }) as AgentServer;
+  t.after(async () => {
+    await server.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const session = server.createSession({ channel: 'gen', sessionId: randomUUID(), principal: { namespace: 'test', id: 'alice' } });
+  session.configure({ conversations: { generate: { model: key } } });
+  const result = await (await session.submit('r1', 'hello')).wait();
+  await session.whenIdle();
+  const requests = [...session.journal.records.values()].filter((value): value is { model: string; wireModel: string } => {
+    return value !== null && typeof value === 'object' && 'wireModel' in value && 'origin' in value;
+  });
+  assert.equal(requests.length, 1);
+  const attempts = [...session.journal.records.entries()].filter(([id]) => id.startsWith('attempt:')).map(([, value]) => value as Record<string, unknown>);
+  assert.ok(attempts.length <= 1);
+  return { result, request: requests[0], attempt: attempts[0] };
+}
+
+test('public generation uses the selected entry when two ids share a wire name', async t => {
+  // The success text stays small: a body past the 1 MiB semantic floor cannot
+  // be journaled (`record-too-large` is 1 MiB). The token window is checked below.
+  const wide: DeclaredModel = {
+    id: 'wide', wireModelId: 'shared', contextTokens: 1_000_000, maxOutputTokens: 300_000, streamByteLimit: 12 * MIB,
+  };
+  const tight: DeclaredModel = {
+    id: 'tight', wireModelId: 'shared', contextTokens: 1_000_000, maxOutputTokens: 8192, streamByteLimit: 5_000_000,
+  };
+  const transport = usageFrame() + content('ok') + padding(MIB).repeat(6) + finishFrame() + doneFrame();
+  assert.ok(Buffer.byteLength(transport, 'utf8') > 5_000_000);
+  assert.ok(Buffer.byteLength(transport, 'utf8') < 12 * MIB);
+  const wires: string[] = [];
+  const baseUrl = await serve(t, transport, wires);
+
+  for (const models of [[wide, tight], [tight, wide]] as const) {
+    const before = wires.length;
+    const loose = await generation(t, baseUrl, models, 'prov/wide');
+    assert.deepEqual(loose.result, { status: 'completed', output: 'ok' });
+    assert.equal(loose.request.model, 'prov/wide');
+    assert.equal(loose.request.wireModel, 'shared');
+
+    const refused = await generation(t, baseUrl, models, 'prov/tight');
+    assert.deepEqual(refused.result, { status: 'failed', code: 'model-stream-too-large', retryable: false });
+    assert.equal(refused.request.model, 'prov/tight');
+    assert.equal(refused.request.wireModel, 'shared');
+    assert.equal(refused.attempt?.status, 'failed');
+    assert.deepEqual(refused.attempt?.error, { code: 'model-stream-too-large' });
+    assert.deepEqual(refused.attempt?.usage, { input: 9, output: 4 });
+    assert.deepEqual(wires.slice(before), ['shared', 'shared']);
+  }
+});
+
+test('the selected catalog entry contributes its own token window', async t => {
+  const wide: DeclaredModel = {
+    id: 'wide', wireModelId: 'shared', contextTokens: 1_000_000, maxOutputTokens: 300_000, streamByteLimit: 12 * MIB,
+  };
+  const tight: DeclaredModel = {
+    id: 'tight', wireModelId: 'shared', contextTokens: 1_000_000, maxOutputTokens: 8192, streamByteLimit: 12 * MIB,
+  };
+  const text = 'a'.repeat(1_100_000);
+  const body = usageFrame() + contents(text, true) + doneFrame();
+  assert.ok(Buffer.byteLength(text, 'utf8') > SEMANTIC_FLOOR && Buffer.byteLength(text, 'utf8') < 1_200_000);
+  assert.ok(Buffer.byteLength(body, 'utf8') < 12 * MIB);
+  const baseUrl = await serve(t, body);
+
+  for (const models of [[wide, tight], [tight, wide]] as const) {
+    for (const [key, output] of [['prov/wide', 300_000], ['prov/tight', 8192]] as const) {
+      const request: FrozenRequest = {
+        model: key,
+        wireModel: 'shared',
+        maxOutputTokens: output,
+        origin: 'generation',
+        purpose: 'answer',
+        owner: { submissionId: 'req-1' },
+        messages: [{ role: 'user', content: 'hello' }],
+        frozenAt: '2026-01-01T00:00:00Z',
+      };
+      try {
+        const result = await runAttempt(chatCompletions, provider(baseUrl, models), request, 'secret', { signal: new AbortController().signal });
+        assert.equal(key, 'prov/wide');
+        assert.equal(Buffer.byteLength(result.text, 'utf8'), 1_100_000);
+        assert.equal(result.stop, 'stop');
+      } catch (error) {
+        assert.equal(key, 'prov/tight');
+        assert.ok(error instanceof ModelError);
+        assert.equal(error.code, 'model-output-too-large');
+        assert.equal(error.retryable, false);
+        const record = failedAttempt(error.code, undefined, error);
+        assert.equal(record.status, 'failed');
+        assert.deepEqual('error' in record ? record.error : undefined, { code: 'model-output-too-large' });
+        assert.deepEqual(storedUsage(record), { input: 9, output: 4 });
+      }
+    }
   }
 });

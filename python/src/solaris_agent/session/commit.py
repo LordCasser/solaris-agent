@@ -61,7 +61,7 @@ def _point_ready(kind, records) -> bool:
             continue
         status = value.get("status")
         if key.startswith("input:"):
-            if status == "queued":
+            if status in ("queued", "pending"):
                 return False
             if value.get("turnId") is None and status not in FINISHED:
                 if kind != "workflow" or status != "accepted":

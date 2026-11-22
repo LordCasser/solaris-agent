@@ -24,6 +24,7 @@ It serves one generation channel named ``text``:
     POST   /channels/text/sessions/{sessionId}/cancellations
     GET    /channels/text/sessions/{sessionId}/safe-points
     POST   /channels/text/sessions/{sessionId}/rewinds
+    POST   /channels/text/sessions/{sessionId}/compactions
 
 Every response carries ``Cache-Control: no-store``; errors are
 ``{"error": {"code": ...}}`` with the SDK ``ServiceError`` status. Start it
@@ -43,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from solaris_agent import (ServiceError, create_agent_server,
-                           define_generation_channel)
+                           define_generation_channel, define_interactive_channel)
 
 #: The one channel this reference declares. Routes carry it in the path; any
 #: other name reaches the SDK and is refused there as `unknown-channel`.
@@ -113,6 +114,10 @@ def _input_body(view):
             "cancelRequested": view["cancelRequested"],
             "commitSeq": view["commitSeq"],
             "contentVersion": view["contentVersion"]}
+    if "delivery" in view:
+        for field in ("delivery", "turnId", "branchId", "historyHead"):
+            if field in view:
+                body[field] = view[field]
     if "output" in view:
         body["output"] = view["output"]
     if "error" in view:
@@ -142,15 +147,15 @@ class Application:
         self.host = environment.get("HOST") or "127.0.0.1"
         self.port = _integer(environment, "PORT", 3000)
         self.loop = None  # Bound by `serve` before any HTTP thread can call in.
+        declaration = dict(name=CHANNEL, version="1", model=f"{PROVIDER}/{model}",
+                           instructions="Answer the caller's input in a few sentences.",
+                           sampling={"maxOutputTokens": max_output_tokens})
+        channel = (define_interactive_channel(**declaration)
+                   if environment.get("SOLARIS_INTERACTIVE") == "1"
+                   else define_generation_channel(**declaration, read_output=lambda text, _content: {"text": text}))
         self.server = create_agent_server(
             data_dir=environment.get("SOLARIS_DATA_DIR") or "data",
-            channels=[define_generation_channel(
-                name=CHANNEL,
-                version="1",
-                model=f"{PROVIDER}/{model}",
-                instructions="Answer the caller's input in a few sentences.",
-                sampling={"maxOutputTokens": max_output_tokens},
-                read_output=lambda text, _content: {"text": text})],
+            channels=[channel],
             providers=[{
                 "id": PROVIDER,
                 "type": "chat-completions",
@@ -214,15 +219,23 @@ class Application:
 
     async def admit(self, channel, session_id, body):
         """Admit one input; the first commit answers 202, a replay 200."""
-        if "mode" in body:
-            # A generation channel has no followUp/steer selector.
-            raise ServiceError("unsupported-capability")
-        if set(body) - {"requestId", "content"}:
-            raise ServiceError("invalid-input")
         session = await self.open(channel, session_id)
+        if set(body) - {"requestId", "content", "mode", "branchId", "turnId"}:
+            raise ServiceError("invalid-input")
         request_id = body.get("requestId")
-        replay = session.find_input(request_id) if isinstance(request_id, str) else None
-        await session.submit(request_id=request_id, content=body.get("content"))
+        if not isinstance(request_id, str):
+            raise ServiceError("invalid-input")
+        replay = session.find_input(request_id)
+        if replay is None:
+            mode = body.get("mode", "followUp")
+            if "mode" in body and mode != "interrupt" and session.view()["kind"] != "interactive":
+                raise ServiceError("unsupported-capability")
+            branch = body.get("branchId")
+            if mode == "interrupt" and (not isinstance(branch, str) or not branch):
+                raise ServiceError("invalid-branch-id")
+            target = {"turn_id": body["turnId"]} if "turnId" in body else {}
+            await session.submit(request_id=request_id, content=body.get("content"),
+                                 mode=mode, branch_id=branch, **target)
         # `status` and `progress` are pinned to the admission instant and
         # built from what this call established instead of re-read: a fresh
         # read could already report `generating` if the model starts before
@@ -260,12 +273,20 @@ class Application:
             investigation_ref=values.get("investigationRef"))
 
     async def cancel(self, channel, session_id, body):
-        if body:
+        if set(body) - {"turnId", "branchId"}:
             raise ServiceError("invalid-input")
-        return await (await self.open(channel, session_id)).cancel()
+        session = await self.open(channel, session_id)
+        return await session.cancel(turn_id=body.get("turnId"), branch_id=body.get("branchId"))
 
     async def safe_points(self, channel, session_id):
         return (await self.open(channel, session_id)).safe_points()
+
+    async def compact(self, channel, session_id, body):
+        """Manual compaction. 201 is the commit; 200 is a same-argument replay."""
+        session = await self.open(channel, session_id)
+        receipt = await session.compact(body)
+        created = receipt.pop("created")
+        return (201 if created else 200), {}, receipt
 
     async def rewind(self, channel, session_id, body):
         receipt = (await self.open(channel, session_id)).rewind(
@@ -414,12 +435,23 @@ class Handler(BaseHTTPRequestHandler):
                 return _method_not_allowed(["POST"])
             return application.call(
                 application.rewind(channel, session_id, self._json_body()))
+        if resource == ["compactions"]:
+            if method != "POST":
+                return _method_not_allowed(["POST"])
+            return application.call(
+                application.compact(channel, session_id, self._json_value()))
         raise ServiceError("not-found", 404)
 
     # -- request and response bodies --------------------------------------
 
     def _json_body(self):
-        """Read one bounded JSON object body; an absent body is `{}`."""
+        value = self._json_value()
+        if not isinstance(value, dict):
+            raise ServiceError("invalid-json")
+        return value
+
+    def _json_value(self):
+        """Read bounded JSON, leaving route-specific shape validation to the SDK."""
         length = self.headers.get("Content-Length")
         if not length:
             return {}
@@ -438,8 +470,6 @@ class Handler(BaseHTTPRequestHandler):
             value = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ServiceError("invalid-json") from None
-        if not isinstance(value, dict):
-            raise ServiceError("invalid-json")
         return value
 
     def _error(self, error):

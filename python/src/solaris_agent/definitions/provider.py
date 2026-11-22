@@ -1,5 +1,7 @@
 """Provider declaration validation and provider/model catalog identity."""
 
+import hashlib
+import json
 import re
 from urllib.parse import urlsplit
 
@@ -7,6 +9,16 @@ from ..errors import ServiceError
 from ..util.json_copy import clone
 
 _SCHEMES = ("bearer", "x-api-key")
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_PRINTABLE_ASCII = re.compile(r"[ -~]+")
+_MANAGED_HEADERS = frozenset({
+    "authorization", "content-type", "accept", "host", "content-length",
+    "transfer-encoding", "connection", "proxy-connection", "proxy-authorization",
+    "keep-alive", "te", "trailer", "upgrade", "expect",
+})
+_AUTH_RESERVED_HEADERS = _MANAGED_HEADERS | {"cookie", "set-cookie"}
+_ENDPOINT_RESERVED_HEADERS = _MANAGED_HEADERS | {"x-api-key"}
+
 _C0_OR_SPACE = re.compile("[\u0000-\u0020]")
 # RFC 3986 has no production for these, and no parser here repairs them, so
 # they are decided on the raw string. `urljoin` hands them to `yarl`, which
@@ -47,15 +59,12 @@ _MAX_STREAM_BYTES = 64 * 1024 * 1024
 
 
 def _http_url(value) -> None:
-    """Admit an `http`/`https` base URL that composes as declared.
+    """Admit an HTTP(S) address with its declared components intact.
 
-    The protocol layer resolves `chat/completions` against this **raw**
-    string, while `urlsplit` repairs what RFC 3986 forbids: a leading C0
-    character or space is stripped, a tab or newline anywhere is dropped,
-    `https://h/v1?` and `https://h#` lose their empty query and fragment,
-    and `http://@h` loses its empty userinfo. An address admitted through
-    one of those repairs would reach the wire in a different shape than the
-    deployment wrote, so each is refused here instead.
+    The address is kept as a raw string. `urlsplit` strips leading C0
+    characters and spaces and drops tabs and newlines. Check the raw string
+    for these characters and for the delimiters of query, fragment and
+    userinfo, including when those components are empty.
 
     Characters RFC 3986 has no production for survive every one of those
     repairs, so they are decided on the raw string too: a backslash, DEL,
@@ -73,6 +82,7 @@ def _http_url(value) -> None:
     if "?" in value or "#" in value:
         raise ServiceError("invalid-provider-url")
     try:
+        value.encode("utf-8")
         url = urlsplit(value)
         url.port
     except ValueError:
@@ -81,6 +91,61 @@ def _http_url(value) -> None:
         raise ServiceError("invalid-provider-url")
     if "@" in url.netloc:
         raise ServiceError("invalid-provider-url")
+
+
+def _header_name(value, code: str) -> str:
+    if type(value) is not str or not _HEADER_NAME.fullmatch(value):
+        raise ServiceError(code)
+    return value.lower()
+
+
+def _auth_header(auth) -> str | None:
+    _keys(auth, {"scheme", "credentialRef", "header"}, "invalid-auth")
+    scheme = auth.get("scheme")
+    if scheme not in _SCHEMES:
+        raise ServiceError("invalid-auth")
+    if not isinstance(auth.get("credentialRef"), str) or not auth["credentialRef"]:
+        raise ServiceError("invalid-auth")
+    if "header" not in auth:
+        return None
+    if scheme != "x-api-key":
+        raise ServiceError("invalid-auth")
+    name = _header_name(auth["header"], "invalid-auth")
+    if name in _AUTH_RESERVED_HEADERS:
+        raise ServiceError("invalid-auth")
+    return name
+
+
+def _endpoint_query(query) -> None:
+    if not isinstance(query, dict):
+        raise ServiceError("invalid-endpoint")
+    for key, value in query.items():
+        if type(key) is not str or not key or type(value) is not str:
+            raise ServiceError("invalid-endpoint")
+        try:
+            key.encode("utf-8")
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ServiceError("invalid-endpoint") from None
+
+
+def _endpoint_headers(headers, auth_header: str | None) -> None:
+    if not isinstance(headers, dict):
+        raise ServiceError("invalid-endpoint")
+    used = set(_ENDPOINT_RESERVED_HEADERS)
+    if auth_header is not None:
+        used.add(auth_header)
+    for key, value in headers.items():
+        name = _header_name(key, "invalid-endpoint")
+        if name in used:
+            raise ServiceError("invalid-endpoint")
+        if (
+            type(value) is not str
+            or not _PRINTABLE_ASCII.fullmatch(value)
+            or value != value.strip(" ")
+        ):
+            raise ServiceError("invalid-endpoint")
+        used.add(name)
 
 
 def _models(models) -> None:
@@ -105,20 +170,69 @@ def _models(models) -> None:
 
 def validate_provider(provider: dict) -> dict:
     """Validate one provider declaration and return an independent copy."""
-    _keys(provider, {"id", "type", "baseUrl", "auth", "models", "outputLimitField"}, "invalid-provider")
+    _keys(
+        provider,
+        {"id", "type", "baseUrl", "endpoint", "auth", "models", "outputLimitField"},
+        "invalid-provider",
+    )
     if not isinstance(provider.get("id"), str) or not provider["id"] or "/" in provider["id"]:
         raise ServiceError("invalid-provider-id")
     if provider.get("type", "chat-completions") != "chat-completions":
         raise ServiceError("unsupported-provider")
-    _http_url(provider.get("baseUrl"))
-    _keys(provider.get("auth"), {"scheme", "credentialRef"}, "invalid-auth")
-    auth = provider["auth"]
-    if auth.get("scheme") not in _SCHEMES:
-        raise ServiceError("invalid-auth")
-    if not isinstance(auth.get("credentialRef"), str) or not auth["credentialRef"]:
-        raise ServiceError("invalid-auth")
+    endpoint = provider.get("endpoint", {})
+    if not isinstance(endpoint, dict) or any(
+        type(key) is not str or key not in {"url", "query", "headers"}
+        for key in endpoint
+    ):
+        raise ServiceError("invalid-endpoint")
+    has_base_url = "baseUrl" in provider
+    if has_base_url == ("url" in endpoint):
+        raise ServiceError("invalid-provider-url")
+    _http_url(provider["baseUrl"] if has_base_url else endpoint["url"])
+    auth_header = _auth_header(provider.get("auth"))
+    _endpoint_query(endpoint.get("query", {}))
+    _endpoint_headers(endpoint.get("headers", {}), auth_header)
     fields = ("max_tokens", "max_completion_tokens")
     if provider.get("outputLimitField", "max_completion_tokens") not in fields:
         raise ServiceError("invalid-output-limit-field")
     _models(provider.get("models"))
     return clone(provider)
+
+
+def model_binding_hash(model: str, provider: dict, entry: dict) -> str:
+    """Fingerprint the full catalog key and its resolved provider and entry."""
+    endpoint = provider.get("endpoint", {})
+    address = (
+        {"url": endpoint["url"]} if "url" in endpoint
+        else {"baseUrl": provider["baseUrl"]}
+    )
+    auth = provider["auth"]
+    scheme = auth["scheme"]
+    auth_header = (
+        "authorization" if scheme == "bearer"
+        else auth.get("header", "x-api-key").lower()
+    )
+    descriptor = {
+        "model": model,
+        "entry": {"wireModelId": entry["id"], **entry},
+        **address,
+        "query": endpoint.get("query", {}),
+        "headers": {
+            name.lower(): value
+            for name, value in endpoint.get("headers", {}).items()
+        },
+        "type": provider.get("type", "chat-completions"),
+        "outputLimitField": provider.get(
+            "outputLimitField", "max_completion_tokens"
+        ),
+        "auth": {
+            "scheme": scheme,
+            "header": auth_header,
+            "credentialRef": auth["credentialRef"],
+        },
+    }
+    canonical = json.dumps(
+        descriptor, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":"), allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

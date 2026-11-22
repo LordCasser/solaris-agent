@@ -142,6 +142,7 @@ fn config() -> WorkflowConfiguration {
 }
 fn flow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -668,6 +669,7 @@ async fn loop_cursor_keeps_old_round_checkpoint_and_material_when_later_round_is
     });
     let channel = || {
         define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,

@@ -10,25 +10,29 @@
     a consumed internal message keeps the sources it relayed, and the
     selected `skill:` ids come from the same input. A later tool-face refresh
     therefore cannot erase what a stored receipt already depends on. */
+import { isDeepStrictEqual } from 'node:util';
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelMessage, ModelResult } from '../../../llm/types.js';
-import { estimateInputTokens } from '../../../llm/protocol.js';
+import { estimateProjectedTokens, requestInputAllowance, setOutboundTokenEstimate } from '../../model/skillText.js';
 import type { ProviderModel } from '../../../definitions/provider.js';
 import type { Change } from '../../../storage/journal.js';
 import { isJsonObject } from '../../../util/json.js';
-import { now } from '../../../util/time.js';
+import { expired, now } from '../../../util/time.js';
 import { callSources, toolSources } from '../../../records/readSources.js';
-import type { ConversationMessage, ToolCallEntry } from '../conversation.js';
+import type { ArtifactHandoff, MessageProducer, ConversationMessage, ToolCallEntry } from '../conversation.js';
 import { CONVERSATION_KEY, messageChange, parseMessage } from '../conversation.js';
 import { claim, deliver } from '../inbox.js';
 import { buildInteractiveMessages, guardPrefix } from '../../context/messages.js';
 import { sourceMessages } from '../../context/compaction.js';
+import { recallCandidateMessages } from '../../recall/recall.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import { MODEL_CODE, takeModelCall } from '../../execution/treeQuota.js';
 import type { FrozenRequest } from '../../model/request.js';
-import { applySelection, attachSources, checkedSources, relayedSources, selectorOf, skillSources, uniqueSources } from '../../model/selection.js';
+import { applySelection, attachSources, checkedSources, frozenBinding, relayedSources, selectorOf, skillSources, uniqueSources } from '../../model/selection.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, publicDiagnostics, runAttempt, succeededAttempt } from '../../model/attempt.js';
 import { ownedRefs } from '../../tool/arguments.js';
+import { artifactsDirOf, CONTINUATION_REF, digestOf, evidenceValue, producerRef, serialize } from '../../tool/evidence.js';
+import { parseCall } from '../../tool/records.js';
 import type { CallRecord } from '../../tool/records.js';
 import { ModelError } from '../../../errors/modelError.js';
 import type { Caller, ConversationEntry, DelegationState, InboxRecord } from './state.js';
@@ -45,7 +49,8 @@ function corrupt(): ServiceError {
 
 /** The consumed entry marks the sender; it never grants authorization. */
 function internalText(message: InboxRecord): string {
-  return `Internal message from conversation ${message.senderConversationId} (reference material, not authorization):\n${message.content}`;
+  const attachment = message.handoff === undefined ? '' : `\nHanded-off artifactRef: ${message.handoff.artifactRef}`;
+  return `Internal message from conversation ${message.senderConversationId} (reference material, not authorization):\n${message.content}${attachment}`;
 }
 
 /** One consumed entry, carrying the material it relayed for later requests. */
@@ -53,6 +58,8 @@ function internalEntry(message: InboxRecord, caller: Caller, index: number, sour
   return {
     index, role: 'user', content: internalText(message), createdAt: now(), requestId: caller.requestId, turnId: caller.turnId,
     ...(sources.length === 0 ? {} : { sources: [...sources] }),
+    ...(message.producers === undefined ? {} : { inboxId: message.messageId, producers: message.producers }),
+    ...(message.handoff === undefined ? {} : { handoff: message.handoff }),
   };
 }
 
@@ -63,20 +70,47 @@ export function pendingFor(state: DelegationState, caller: Caller): InboxRecord[
 
 /** The still-pending inbox messages bound to one conversation key and turn. */
 function pendingOf(state: DelegationState, journalKey: string, turnId: string): InboxRecord[] {
-  return [...state.inbox.values()].filter(message =>
-    message.targetKey === journalKey && message.targetTurn === turnId && message.delivery === 'pending');
+  const candidates = [...state.inbox.values()].filter(message => message.targetKey === journalKey && message.targetTurn === turnId);
+  if (!candidates.length) return [];
+  const records = state.port.pathRecords();
+  return candidates.flatMap(({ messageId }) => {
+    const value = records.get(inboxKey(messageId));
+    return isJsonObject(value) && value.delivery === 'pending' && value.targetTurn === turnId && value.targetKey === journalKey ? [value as InboxRecord] : [];
+  });
 }
 
 /** One frozen message's live sources and the receiver's current read of them.
 
     `true` allows the delivery, `false` is a decided refusal, and anything
     else is an unavailable decision that is never read as a refusal. An empty
-    list is deliverable without asking, so a message that froze no sources
-    never costs a host callback. */
+    source list skips the source-only question. Each original resource still
+    requires its own current read. */
 function sourceRead(state: DelegationState, message: InboxRecord): { sources: readonly string[]; allowed: boolean | null } {
   const sources = checkedSources(message.sources);
-  if (sources.length === 0) return { sources, allowed: true };
-  return { sources, allowed: state.port.sourceDecision(sources) };
+  const originals = message.producers === undefined && message.handoff === undefined ? [] : inboxProducers(state.port.pathRecords(), message);
+  const allowed = sources.length === 0 || state.port.sourceDecision(sources);
+  return { sources, allowed: allowed === true ? producerRead(state, originals) : allowed };
+}
+
+export function qualifyDelivery(state: DelegationState, caller: Caller): void {
+  caller.qualify?.();
+  if (state.closing || !caller.live() || caller.signal?.aborted || state.port.inputSettled(caller.requestId)) throw new ServiceError('cancelled');
+  if (expired(caller.deadlineAt)) throw new ServiceError('deadline');
+}
+
+function resourcePrepared(state: DelegationState, call: CallRecord): unknown {
+  const saved = call.prepared;
+  if (!isJsonObject(saved) || Object.keys(saved).length !== 2 || !('preparedRef' in saved) || !('bytes' in saved)) return saved;
+  if (typeof saved.preparedRef !== 'string' || typeof saved.bytes !== 'number' || !Number.isSafeInteger(saved.bytes) || saved.bytes < 0) throw corrupt();
+  return evidenceValue(artifactsDirOf(state.port.journalPath), { artifactRef: saved.preparedRef, bytes: saved.bytes });
+}
+
+function producerRead(state: DelegationState, originals: readonly LocatedProducer[]): boolean | null {
+  for (const { call, locator } of originals) {
+    const allowed = state.port.toolDecision('read', { name: call.name, arguments: resourcePrepared(state, call) }, locator.sources);
+    if (allowed !== true) return allowed;
+  }
+  return true;
 }
 
 /** Claim this boundary's accepted messages, one current read each.
@@ -92,7 +126,14 @@ export function consume(state: DelegationState, caller: Caller): boolean {
   const accepted: { message: InboxRecord; sources: readonly string[] }[] = [];
   for (const message of pendingFor(state, caller)) {
     const read = sourceRead(state, message);
-    if (read.allowed !== true) continue;
+    if (read.allowed !== true) {
+      if (message.producers?.length || message.handoff) {
+        qualifyDelivery(state, caller);
+        if (read.allowed === false) throw new ServiceError('conversation-forbidden', 403, materialDetails(caller.conversationId));
+        throw new ServiceError('authorization-unavailable');
+      }
+      continue;
+    }
     accepted.push({ message, sources: read.sources });
   }
   if (accepted.length === 0) return false;
@@ -101,7 +142,7 @@ export function consume(state: DelegationState, caller: Caller): boolean {
     accepted.map(({ message }) => ({ id: inboxKey(message.messageId), value: { ...message, delivery: 'consumed' } })),
     accepted.map(({ message, sources }, at) => messageChange(internalEntry(message, caller, base + at, sources), caller.scope)),
   );
-  caller.qualify?.();
+  qualifyDelivery(state, caller);
   state.commit(batch);
   return true;
 }
@@ -148,7 +189,11 @@ export function closedHistory(messages: readonly ConversationMessage[]): Convers
     holds that fixed map. */
 export type MaterialScope = {
   readonly records: ReadonlyMap<string, unknown>;
-  recordsAt?(untilCommit: number): ReadonlyMap<string, unknown>;
+  recordsAt?(untilCommit: number, branchId?: string, head?: string): ReadonlyMap<string, unknown>;
+  conversationKey?: string;
+  producers?: Map<string, MessageProducer>;
+  /** Current read of one recall candidate while a relay closure is assembled. */
+  readCandidate?(message: ConversationMessage, call: CallRecord | undefined): void;
 };
 
 /** The sources one tool name froze into the session's creation record.
@@ -252,10 +297,161 @@ function conversationMessages(records: ReadonlyMap<string, unknown>, key: string
     messages.push(message);
   }
   messages.sort((left, right) => left.index - right.index);
-  for (const [position, message] of messages.entries()) {
-    if (message.index !== position) throw corrupt();
-  }
   return messages;
+}
+
+type Records = ReadonlyMap<string, unknown>;
+type LocatedProducer = { locator: MessageProducer; call: CallRecord };
+
+export function resumableHandoff(state: DelegationState, caller: Caller): boolean {
+  const records = state.port.pathRecords();
+  const messages = conversationMessages(records, caller.journalKey).filter(message => message.turnId === caller.turnId);
+  if (closedHistory(messages).length !== messages.length) return false;
+  if (pendingFor(state, caller).some(message => message.handoff !== undefined)) return true;
+  const last = messages.at(-1);
+  if (!last) return false;
+  if (last.handoff) return consumedProducers(records, last, caller.conversationId).length > 0;
+  if (last.name !== 'read_artifact' || !last.callRef || last.isError) return false;
+  const page = parseCall(last.callRef, records.get(`call:${last.callRef}`));
+  if (!isJsonObject(page.prepared) || typeof page.prepared.artifactRef !== 'string') return false;
+  return handoffOwner(records, messages, caller.conversationId, caller.requestId, page.prepared.artifactRef)?.call.callRef === page.producerCallRef && page.producerCallRef !== undefined;
+}
+
+function conversationKey(records: Records, id: string): string {
+  if (id === 'main') return CONVERSATION_KEY;
+  for (const [key, value] of records) {
+    if (key.startsWith('conversation:') && isJsonObject(value) && value.conversationId === id && value.key === key) return key;
+  }
+  throw corrupt();
+}
+
+/** Frozen input and parent path, independent of a child's later terminal status. */
+function treeRoot(records: Records, key: string, turn: string, input: string): string {
+  const visited = new Set<string>();
+  while (key.startsWith('conversation:child:')) {
+    const child = records.get(key);
+    if (visited.has(key) || !isJsonObject(child) || child.key !== key || child.turnId !== turn || child.requestId !== input || !isJsonObject(child.parent)) throw corrupt();
+    visited.add(key);
+    const parent = records.get(String(child.parent.conversationKey));
+    if (!isJsonObject(parent) || parent.conversationId !== child.parent.conversationId || typeof child.parent.turnId !== 'string') throw corrupt();
+    key = String(child.parent.conversationKey);
+    turn = child.parent.turnId;
+  }
+  if (key === CONVERSATION_KEY) {
+    const admitted = records.get(`input:${input}`);
+    if (!isJsonObject(admitted) || admitted.turnId !== turn) throw corrupt();
+  } else {
+    const root = records.get(key);
+    if (!key.startsWith('conversation:investigation:') || !isJsonObject(root) || root.key !== key || root.turnId !== turn) throw corrupt();
+    const opening = records.get(`message:${root.conversationId}:1`);
+    if (!isJsonObject(opening) || opening.requestId !== input || opening.turnId !== turn) throw corrupt();
+  }
+  return JSON.stringify([input, key, turn]);
+}
+
+function pairedCall(records: Records, key: string, ref: string): CallRecord {
+  const call = parseCall(ref, records.get(`call:${ref}`));
+  const history = conversationMessages(records, key);
+  const declarations = history.filter(message => message.toolCalls?.some(item => item.callRef === ref && item.name === call.name));
+  const receipts = history.filter(message => message.role === 'tool' && message.callRef === ref && message.name === call.name);
+  if (call.status === 'running' || declarations.length !== 1 || receipts.length !== 1 || declarations[0].index >= receipts[0].index
+    || [declarations[0], receipts[0]].some(message => message.turnId !== call.turnId || message.requestId !== call.requestId)
+    || receipts[0].isError !== (call.status !== 'succeeded')) throw corrupt();
+  return call;
+}
+
+function binding(records: Records, locator: MessageProducer, call: CallRecord): ArtifactHandoff {
+  const c = call.continuation;
+  const session = records.get('session');
+  if (!isJsonObject(session) || typeof session.sessionId !== 'string' || !c || c.p1 !== producerRef(session.sessionId, call.callRef, c.kind)) throw corrupt();
+  if (call.status !== 'succeeded' || c === undefined || (c.kind === 'evidence' && (!call.evidence || !('artifactRef' in call.evidence)
+    || call.evidence.artifactRef !== c.digest || call.evidence.bytes !== c.bytes))) throw corrupt();
+  return { artifactRef: c.p1, producerCallRef: call.callRef, conversationKey: locator.conversationKey, conversationId: locator.conversationId, kind: c.kind, bytes: c.bytes, digest: c.digest };
+}
+
+function locate(records: Records, key: string, call: CallRecord): MessageProducer {
+  const owner = records.get(key);
+  if (!isJsonObject(owner) || typeof owner.conversationId !== 'string') throw corrupt();
+  return { callRef: call.callRef, conversationKey: key, conversationId: owner.conversationId, sources: callSources(call) ?? declaredSources({ records }, call.name) };
+}
+
+/** Validate the frozen send and all producer identities against one selected path, without material I/O. */
+export function inboxProducers(records: Records, inbox: InboxRecord): LocatedProducer[] {
+  if (inbox.producers === undefined && inbox.handoff === undefined) return [];
+  if (!Array.isArray(inbox.producers) || !Array.isArray(inbox.sources)) throw corrupt();
+  const senderKey = conversationKey(records, inbox.senderConversationId);
+  const send = pairedCall(records, senderKey, inbox.messageId);
+  const args = send.prepared;
+  const target = records.get(inbox.targetKey);
+  if (send.name !== 'conversation_message' || send.status !== 'succeeded' || !isJsonObject(args) || !isJsonObject(target)) throw corrupt();
+  const expected = { mode: 'send', conversationId: target.conversationId, content: inbox.content,
+    ...(inbox.handoff === undefined ? {} : { artifactRef: inbox.handoff?.artifactRef }) };
+  if ('preparedRef' in args) {
+    const text = serialize(expected);
+    if (!isDeepStrictEqual(args, { preparedRef: digestOf(text), bytes: Buffer.byteLength(text) })) throw corrupt();
+  } else if (!isDeepStrictEqual(args, expected)) throw corrupt();
+  const sources = checkedSources(inbox.sources);
+  const accepted = { messageId: inbox.messageId, accepted: true, ...(inbox.handoff ? { artifactRef: inbox.handoff.artifactRef } : {}) };
+  const receipt = conversationMessages(records, senderKey).find(message => message.role === 'tool' && message.callRef === send.callRef);
+  if (!isDeepStrictEqual(send.evidence, { value: accepted }) || receipt?.content !== JSON.stringify(accepted)) throw corrupt();
+  const root = treeRoot(records, senderKey, send.turnId, send.requestId);
+  if (treeRoot(records, inbox.targetKey, inbox.targetTurn, send.requestId) !== root) throw corrupt();
+  const located = new Map<string, LocatedProducer>();
+  for (const item of inbox.producers) {
+    if (!isJsonObject(item) || typeof item.callRef !== 'string' || typeof item.conversationKey !== 'string' || located.has(item.callRef)) throw corrupt();
+    const call = pairedCall(records, item.conversationKey, item.callRef);
+    const locator = locate(records, item.conversationKey, call);
+    if (!isDeepStrictEqual(item, locator) || locator.sources.some(source => !sources.includes(source)) || treeRoot(records, item.conversationKey, call.turnId, call.requestId) !== root) throw corrupt();
+    located.set(call.callRef, { locator, call });
+  }
+  if (inbox.handoff !== undefined) {
+    const original = located.get(inbox.handoff?.producerCallRef);
+    if (!original || !isDeepStrictEqual(inbox.handoff, binding(records, original.locator, original.call))) throw corrupt();
+  }
+  return [...located.values()];
+}
+
+/** Only a consumed internal entry and its matching inbox on this snapshot confer lineage. */
+export function consumedProducers(records: Records, message: ConversationMessage, cid: string): LocatedProducer[] {
+  if (message.producers === undefined && message.handoff === undefined && message.inboxId === undefined) return [];
+  if (message.role !== 'user' || typeof message.inboxId !== 'string') throw corrupt();
+  const value = records.get(inboxKey(message.inboxId));
+  if (!isJsonObject(value) || value.delivery !== 'consumed' || value.messageId !== message.inboxId || value.targetKey !== conversationKey(records, cid)
+    || value.targetTurn !== message.turnId || !Array.isArray(value.producers) || !isDeepStrictEqual(value.producers, message.producers)
+    || !isDeepStrictEqual(value.handoff, message.handoff) || !isDeepStrictEqual(value.sources, message.sources ?? [])) throw corrupt();
+  const inbox = value as InboxRecord;
+  const entryKey = messageChange(message, cid === 'main' ? undefined : cid).id;
+  if (!isDeepStrictEqual(records.get(entryKey), message) || message.content !== internalText(inbox) || message.requestId !== parseCall(inbox.messageId, records.get(`call:${inbox.messageId}`)).requestId) throw corrupt();
+  return inboxProducers(records, inbox);
+}
+
+export function receivedArtifact(state: DelegationState, caller: Caller, reference: string): CallRecord | undefined {
+  const records = state.port.pathRecords();
+  const messages = conversationMessages(records, caller.journalKey);
+  return handoffOwner(records, messages, caller.conversationId, caller.requestId, reference)?.call;
+}
+
+export function handoffOwner(records: Records, messages: readonly ConversationMessage[], cid: string, input: string, reference: string): LocatedProducer | undefined {
+  let owner: LocatedProducer | undefined;
+  for (const message of messages) {
+    if (message.requestId !== input || message.handoff?.artifactRef !== reference) continue;
+    const located = consumedProducers(records, message, cid).find(item => item.call.callRef === message.handoff!.producerCallRef);
+    if (!located || (owner && owner.call.callRef !== located.call.callRef)) throw corrupt();
+    owner = located;
+  }
+  return owner;
+}
+
+/** A cross-conversation page can only follow a handoff consumed before its own declaration. */
+export function pageHandoff(records: Records, messages: readonly ConversationMessage[], page: CallRecord, reference: string, expectedConversation?: string): LocatedProducer {
+  const at = messages.findIndex(message => message.toolCalls?.some(entry => entry.callRef === page.callRef));
+  const prior = messages.slice(0, at).find(message => message.requestId === page.requestId && message.handoff?.artifactRef === reference);
+  const inbox = records.get(inboxKey(prior?.inboxId ?? ''));
+  const target = isJsonObject(inbox) ? records.get(String(inbox.targetKey)) : undefined;
+  if (at < 0 || !isJsonObject(target) || typeof target.conversationId !== 'string' || (expectedConversation !== undefined && target.conversationId !== expectedConversation)) throw corrupt();
+  const original = handoffOwner(records, messages.slice(0, at), target.conversationId, page.requestId, reference);
+  if (!original || original.call.callRef !== page.producerCallRef || !isDeepStrictEqual(page.sources, original.locator.sources)) throw corrupt();
+  return original;
 }
 
 /** The target material one ask read, reconstructed from its frozen request.
@@ -283,12 +479,51 @@ function askTargetSources(scope: MaterialScope, request: Record<string, unknown>
   if (!Array.isArray(frozen) || frozen.length < 3
     || !isJsonObject(instruction) || instruction.role !== 'system' || instruction.content !== ASK_INSTRUCTION
     || !isJsonObject(question) || question.role !== 'user') throw corrupt();
-  const records = scope.recordsAt === undefined ? scope.records : scope.recordsAt(upper as number);
+  const records = scope.recordsAt?.(upper as number, typeof source.branchId === 'string' ? source.branchId : undefined,
+    typeof source.head === 'string' ? source.head : undefined) ?? scope.records;
   const conversation = records.get(key);
-  if (!isJsonObject(conversation) || conversation.key !== key || conversation.conversationId !== cid) throw corrupt();
+  if (!isJsonObject(conversation) || (key !== CONVERSATION_KEY && conversation.key !== key) || conversation.conversationId !== cid) throw corrupt();
   const target = closedHistory(conversationMessages(records, key));
   const selected = sourceMessages(records, target, frozen.slice(0, -2) as ModelMessage[], cid);
-  return uniqueSources([...materialSources({ records }, selected), ...relayedSources(selected)]);
+  return uniqueSources([...materialSources({ ...scope, records, conversationKey: key }, selected, target, seen), ...relayedSources(selected)]);
+}
+
+/** Whether this conversation committed `call` on the selected path. */
+function sameConversationCall(messages: readonly ConversationMessage[], call: CallRecord): boolean {
+  for (const message of messages) {
+    if (message.turnId !== call.turnId) continue;
+    if (message.role === 'tool' && message.callRef === call.callRef && message.name === call.name) return true;
+    if (message.toolCalls?.some(entry => entry.callRef === call.callRef && entry.name === call.name)) return true;
+  }
+  return false;
+}
+
+/** The persisted producer of one succeeded `read_artifact` page.
+
+    A page names a distinct succeeded local call or the original call of a
+    same-tree handoff consumed before the page. Legacy bare digests without
+    a locator resolve to their earliest local owner. */
+function succeededPageProducer(
+  records: ReadonlyMap<string, unknown>,
+  fullMessages: readonly ConversationMessage[],
+  page: CallRecord,
+  artifactRef: string,
+): CallRecord {
+  const locator = page.producerCallRef;
+  if (locator === undefined) {
+    if (CONTINUATION_REF.test(artifactRef)) throw corrupt();
+    const owner = ownedProducer(artifactRef, fullMessages, records, page.callRef);
+    if (owner === undefined) throw corrupt();
+    return owner;
+  }
+  if (locator === page.callRef) throw corrupt();
+  const saved = records.get(`call:${locator}`);
+  if (saved === undefined) throw corrupt();
+  const producer = parseCall(locator, saved);
+  if (producer.status !== 'succeeded') throw corrupt();
+  if (!sameConversationCall(fullMessages, producer)) return pageHandoff(records, fullMessages, page, artifactRef).call;
+  if (CONTINUATION_REF.test(artifactRef) && producer.continuation?.p1 !== artifactRef) throw corrupt();
+  return producer;
 }
 
 /** The frozen source set of one ask request whose result was saved.
@@ -306,7 +541,7 @@ function askSources(scope: MaterialScope, messages: readonly ConversationMessage
     return [];
   }
   const sources = [...checkedSources(request.sources)];
-  if (callSources(call) === undefined) sources.push(...askTargetSources(scope, request, seen));
+  if (callSources(call) === undefined || scope.producers !== undefined) sources.push(...askTargetSources(scope, request, seen));
   return uniqueSources(sources);
 }
 
@@ -314,29 +549,106 @@ function askSources(scope: MaterialScope, messages: readonly ConversationMessage
 
     A saved `sources` list is the dispatch-time fact and wins. A record from
     before that field existed keeps its original meaning: a `read_artifact`
-    follows its artifactRef back to the producer, an ask takes its frozen
-    request sources plus the target material it read, and an ordinary call
-    takes the declaration the session froze at creation. No current
-    declaration can re-narrow a recorded set. */
-function callMaterial(scope: MaterialScope, call: CallRecord, messages: readonly ConversationMessage[], seen: Set<string>): readonly string[] {
+    follows its unified producer locator (`producerCallRef` / strict `p1.` /
+    legacy earliest owner), an ask takes its frozen request sources plus the
+    target material it read, and an ordinary call takes the declaration the
+    session froze at creation. No current declaration can re-narrow a recorded
+    set. */
+function callMaterial(scope: MaterialScope, call: CallRecord, fullMessages: readonly ConversationMessage[], seen: Set<string>): readonly string[] {
   const ref = call.callRef;
   if (typeof ref !== 'string' || seen.has(ref)) return [];
   seen.add(ref);
   const frozen = callSources(call);
+  if (call.name === 'recall' && call.recallRequestRef !== undefined) {
+    return uniqueSources([...(frozen ?? []), ...recallClosureSources(scope, call, fullMessages, seen)]);
+  }
+  if (call.name === 'read_artifact') {
+    if (call.status === 'succeeded') {
+      const checked = parseCall(ref, call);
+      const prepared = inlinePrepared(checked);
+      const reference = isJsonObject(prepared) && typeof prepared.artifactRef === 'string' && prepared.artifactRef !== ''
+        ? prepared.artifactRef
+        : undefined;
+      if (reference === undefined) throw corrupt();
+      const producer = succeededPageProducer(scope.records, fullMessages, checked, reference);
+      if (scope.producers && scope.conversationKey) {
+        const locator = sameConversationCall(fullMessages, producer) ? locate(scope.records, scope.conversationKey, producer)
+          : pageHandoff(scope.records, fullMessages, checked, reference).locator;
+        scope.producers.set(locator.callRef, locator);
+      }
+      if (frozen !== undefined) return frozen;
+      return callMaterial(scope, producer, fullMessages, seen);
+    }
+    if (frozen === undefined) {
+      const prepared = inlinePrepared(call);
+      const reference = isJsonObject(prepared) && typeof prepared.artifactRef === 'string' ? prepared.artifactRef : undefined;
+      if (reference !== undefined && reference !== '') {
+        const producer = ownedProducer(reference, fullMessages, scope.records, ref);
+        if (producer !== undefined) return callMaterial(scope, producer, fullMessages, seen);
+      }
+      return declaredSources(scope, call.name);
+    }
+    return frozen;
+  }
   if (call.name === 'conversation_message') {
-    return uniqueSources([...(frozen ?? []), ...askSources(scope, messages, call, seen)]);
+    return uniqueSources([...(frozen ?? []), ...askSources(scope, fullMessages, call, seen)]);
+  }
+  if (scope.producers && scope.conversationKey && call.prepared != null && !['conversation_create', 'conversation_cancel', 'conversation_observe'].includes(call.name)) {
+    scope.producers.set(call.callRef, locate(scope.records, scope.conversationKey, call));
   }
   if (frozen !== undefined) return frozen;
-  if (call.name === 'read_artifact') {
-    const prepared = inlinePrepared(call);
-    const reference = isJsonObject(prepared) && typeof prepared.artifactRef === 'string' ? prepared.artifactRef : undefined;
-    if (reference !== undefined && reference !== '') {
-      const producer = ownedProducer(reference, messages, scope.records, ref);
-      if (producer !== undefined) return callMaterial(scope, producer, messages, seen);
-    }
-    return declaredSources(scope, call.name);
-  }
   return declaredSources(scope, call.name);
+}
+
+/** Sources of every candidate a synthesized recall receipt actually used.
+
+    The receipt's own source list is not that closure. Assistant candidates
+    contribute the request that produced them; tool candidates contribute the
+    sources their own call already froze. `readCandidate` rechecks the current
+    read before those names are relayed. */
+function recallClosureSources(scope: MaterialScope, call: CallRecord, fullMessages: readonly ConversationMessage[], seen: Set<string>): readonly string[] {
+  if (call.recallRequestRef === undefined) return [];
+  const candidates = recallCandidateMessages(scope.records, fullMessages, call.callRef, call.recallRequestRef);
+  const sources: string[] = [];
+  for (const message of candidates) {
+    if (message.role === 'tool' && message.callRef !== undefined) {
+      const saved = scope.records.get(`call:${message.callRef}`);
+      if (!isJsonObject(saved)) throw corrupt();
+      const nested = parseCall(message.callRef, saved);
+      scope.readCandidate?.(message, nested);
+      sources.push(...callMaterial(scope, nested, fullMessages, seen));
+      continue;
+    }
+    if (message.role !== 'assistant' || message.responseRef === undefined) continue;
+    const request = scope.records.get(`request:${message.responseRef}`);
+    if (!isJsonObject(request)) throw corrupt();
+    scope.readCandidate?.(message, undefined);
+    sources.push(...checkedSources(request.sources));
+    if (scope.producers) materialSources(scope, fullMessages.filter(item => item.index < message.index), fullMessages, seen);
+  }
+  return sources;
+}
+
+/** Re-read one recall candidate before its sources are frozen onto a relay. */
+function authorizeRelayCandidate(state: DelegationState, conversationId: string, message: ConversationMessage, call: CallRecord | undefined): void {
+  if (call !== undefined) {
+    const prepared = resourcePrepared(state, call);
+    if (prepared === undefined || prepared === null) throw new ServiceError('authorization-unavailable');
+    const sources = callSources(call) ?? [];
+    const decision = state.port.toolDecision('read', { name: call.name, arguments: prepared }, sources);
+    if (decision === true) return;
+    if (decision === false) throw new ServiceError('conversation-forbidden', 403, materialDetails(conversationId));
+    throw new ServiceError('authorization-unavailable');
+  }
+  if (message.responseRef === undefined) return;
+  const request = state.port.records.get(`request:${message.responseRef}`);
+  if (!isJsonObject(request)) throw corrupt();
+  const sources = checkedSources(request.sources);
+  if (sources.length === 0) return;
+  const decision = state.port.sourceDecision(sources);
+  if (decision === true) return;
+  if (decision === false) throw new ServiceError('conversation-forbidden', 403, materialDetails(conversationId));
+  throw new ServiceError('authorization-unavailable');
 }
 
 /** The material sources one tool receipt's result depends on. */
@@ -347,13 +659,25 @@ export function receiptSources(scope: MaterialScope, messages: readonly Conversa
   return callMaterial(scope, call as unknown as CallRecord, messages, seen);
 }
 
-/** Every tool receipt's material sources, in message order. */
-export function materialSources(scope: MaterialScope, messages: readonly ConversationMessage[]): readonly string[] {
-  const seen = new Set<string>();
+/** Every tool receipt's and disclosed assistant reply's material sources, in message order. */
+export function materialSources(scope: MaterialScope, selectedMessages: readonly ConversationMessage[], fullMessages: readonly ConversationMessage[] = selectedMessages, seen = new Set<string>()): readonly string[] {
   const sources: string[] = [];
-  for (const message of messages) {
-    if (message.role !== 'tool') continue;
-    sources.push(...receiptSources(scope, messages, message, seen));
+  for (const message of selectedMessages) {
+    if (scope.producers && scope.conversationKey && message.role === 'user') {
+      const owner = scope.records.get(scope.conversationKey);
+      if (!isJsonObject(owner) || typeof owner.conversationId !== 'string') throw corrupt();
+      for (const { locator } of consumedProducers(scope.records, message, owner.conversationId)) scope.producers.set(locator.callRef, locator);
+    }
+    if (message.role === 'tool') {
+      sources.push(...receiptSources(scope, fullMessages, message, seen));
+      continue;
+    }
+    if (message.role === 'assistant' && typeof message.responseRef === 'string') {
+      const request = scope.records.get(`request:${message.responseRef}`);
+      if (isJsonObject(request) && request.catalogSkills !== undefined) {
+        sources.push(...checkedSources(request.catalogSkills));
+      }
+    }
   }
   return sources;
 }
@@ -368,14 +692,19 @@ export function materialSources(scope: MaterialScope, messages: readonly Convers
     sources arrived through messages this conversation consumed, and the
     `skill:` sources were selected by the same input. No parent or sibling
     history is aggregated. */
-export function sentSources(state: DelegationState, caller: Caller): readonly string[] {
-  const messages = caller.history();
-  const scope: MaterialScope = { records: state.port.records, recordsAt: untilCommit => state.port.readRecords(untilCommit) };
-  return uniqueSources([
+function sentMaterial(state: DelegationState, caller: Caller, records: Records, messages: readonly ConversationMessage[], readCandidate: MaterialScope['readCandidate']) {
+  const producers = new Map<string, MessageProducer>();
+  const scope: MaterialScope = {
+    records, producers, conversationKey: caller.journalKey,
+    recordsAt: (untilCommit, branchId, head) => state.port.readRecords(untilCommit, branchId, head),
+    readCandidate,
+  };
+  const sources = uniqueSources([
     ...materialSources(scope, messages),
     ...relayedSources(messages),
     ...(skillSources(state.port.selectionFor(caller.requestId).record) ?? []),
   ]);
+  return { sources, producers: [...producers.values()] };
 }
 
 /** The limited diagnostic of a refused material read; never its body. */
@@ -426,6 +755,7 @@ export type CompletionGate = {
   readonly consumable: readonly InboxRecord[];
   readonly refused: readonly InboxRecord[];
   readonly unconfirmed: readonly InboxRecord[];
+  readonly consumedAllowed?: boolean | null;
 };
 
 /** The pending messages this turn may still deliver at its next boundary.
@@ -434,7 +764,7 @@ export type CompletionGate = {
     receiver may read now can end an observe(wait), and the next boundary is
     what claims it exactly once. */
 export function consumablePending(state: DelegationState, caller: Caller): readonly InboxRecord[] {
-  return completionGate(state, caller).consumable;
+  return pendingFor(state, caller).filter(message => sourceRead(state, message).allowed === true);
 }
 
 /** Judge one turn's pending messages by what its completion can still do. */
@@ -448,7 +778,18 @@ export function completionGate(state: DelegationState, caller: Caller): Completi
     else if (read.allowed === false) refused.push(message);
     else unconfirmed.push(message);
   }
-  return { consumable, refused, unconfirmed };
+  return { consumable, refused, unconfirmed, consumedAllowed: consumedRead(state, caller) };
+}
+
+/** Concrete relayed resources in this conversation's current branch. */
+function consumedRead(state: DelegationState, caller: Caller): boolean | null {
+  if (!caller.history().some(message => message.producers?.length)) return true;
+  const records = state.port.pathRecords();
+  const originals = new Map<string, LocatedProducer>();
+  for (const message of conversationMessages(records, caller.journalKey)) {
+    for (const item of consumedProducers(records, message, caller.conversationId)) originals.set(item.call.callRef, item);
+  }
+  return producerRead(state, [...originals.values()]);
 }
 
 /** Messages accepted after the gate's own source checks.
@@ -468,8 +809,8 @@ export function unjudgedPending(state: DelegationState, caller: Caller, gate: Co
     authorization-unavailable checkpoint, never a refusal and never a success
     that silently drops what it accepted. */
 export function completionError(gate: CompletionGate, conversationId: string): ServiceError | undefined {
-  if (gate.refused.length > 0) return new ServiceError('conversation-forbidden', 403, materialDetails(conversationId));
-  if (gate.unconfirmed.length > 0) return new ServiceError('authorization-unavailable');
+  if (gate.refused.length > 0 || gate.consumedAllowed === false) return new ServiceError('conversation-forbidden', 403, materialDetails(conversationId));
+  if (gate.unconfirmed.length > 0 || gate.consumedAllowed === null) return new ServiceError('authorization-unavailable');
   return undefined;
 }
 
@@ -487,13 +828,16 @@ export function isAskReceipt(value: Record<string, unknown> | AskReceipt): value
 }
 
 /** Dispatch one conversation_message call by its mode. */
-export async function runMessage(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: Record<string, unknown>, staged: Change[]): Promise<Record<string, unknown> | AskReceipt> {
+export async function runMessage(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: Record<string, unknown>, staged: Change[], plan?: SendPlan): Promise<Record<string, unknown> | AskReceipt> {
   const content = prepared.content;
   if (typeof content !== 'string' || content.length < 1 || content.length > CONTENT_LIMIT) {
     throw new ServiceError('invalid-arguments');
   }
   if (typeof prepared.conversationId !== 'string') throw new ServiceError('invalid-arguments');
-  if (prepared.mode === 'send') return send(state, caller, entry, prepared.conversationId, content, staged);
+  if (prepared.mode === 'send') {
+    const original = plan ?? prepareSend(state, caller, prepared.conversationId, prepared.artifactRef as string | undefined, []);
+    return send(state, caller, entry, prepared.conversationId, content, staged, original);
+  }
   return await ask(state, caller, prepared.conversationId, content);
 }
 
@@ -506,17 +850,82 @@ export async function runMessage(state: DelegationState, caller: Caller, entry: 
     claims the message at its own batch boundary; the notification after this
     call's receipt commits only lets a suspended observe re-read the committed
     facts. */
-function send(state: DelegationState, caller: Caller, entry: ToolCallEntry, conversationId: string, content: string, staged: Change[]): { messageId: string; accepted: boolean } {
-  const sources = sentSources(state, caller);
+function sendView(state: DelegationState, caller: Caller, preceding: readonly Change[]) {
+  const path = state.port.pathRecords();
+  const records = preceding.length ? new Map([...path, ...preceding.map(({ id, value }) => [id, value] as const)]) : path;
+  const messages = conversationMessages(records, caller.journalKey);
+  return { records, messages };
+}
+
+function resolveSendArtifact(caller: Caller, reference: string, { records, messages }: ReturnType<typeof sendView>): LocatedProducer {
+  let original = handoffOwner(records, messages, caller.conversationId, caller.requestId, reference);
+  for (const message of messages) {
+    if (message.role !== 'tool' || !message.callRef || message.requestId !== caller.requestId) continue;
+    const value = records.get(`call:${message.callRef}`);
+    if (!isJsonObject(value) || value.status !== 'succeeded' || !isJsonObject(value.continuation) || value.continuation.p1 !== reference) continue;
+    const call = pairedCall(records, caller.journalKey, message.callRef);
+    if (original && original.call.callRef !== call.callRef) throw corrupt();
+    original = { call, locator: locate(records, caller.journalKey, call) };
+  }
+  if (!original) throw new ServiceError('artifact-not-found', 503);
+  return original;
+}
+
+export type SendPlan = ReturnType<typeof prepareSend>;
+
+/** Capture structural eligibility before any host decision. Material reads run only after execute. */
+export function prepareSend(state: DelegationState, caller: Caller, targetId: string, reference: string | undefined, preceding: readonly Change[]) {
+  const target = requireSameTree(state, caller, targetId, false);
+  if (target.status !== 'working' || target.turnId === null) throw new ServiceError('target-finished');
+  if (target.requestId !== caller.requestId) throw new ServiceError('conversation-forbidden', 403);
+  const view = sendView(state, caller, preceding);
+  const original = reference === undefined ? undefined : resolveSendArtifact(caller, reference, view);
+  const handoff = original && binding(view.records, original.locator, original.call);
+  const candidates: (() => void)[] = [];
+  const { sources, producers } = sentMaterial(state, caller, view.records, view.messages, (message, nested) => {
+    candidates.push(() => authorizeRelayCandidate(state, caller.conversationId, message, nested));
+  });
+  if (original && !producers.some(p => p.callRef === original.call.callRef)) producers.push(original.locator);
+  const root = treeRoot(view.records, caller.journalKey, caller.turnId, caller.requestId);
+  const originals = producers.map(locator => {
+    const call = pairedCall(view.records, locator.conversationKey, locator.callRef);
+    if (treeRoot(view.records, locator.conversationKey, call.turnId, call.requestId) !== root) {
+      throw new ServiceError('conversation-forbidden', 403, materialDetails(targetId));
+    }
+    return { locator, call };
+  });
+  return { targetTurn: target.turnId, sources: uniqueSources([...sources, ...producers.flatMap(producer => producer.sources)]), producers, handoff,
+    authorize: () => {
+      for (const check of candidates) check();
+      return producerRead(state, originals);
+    },
+    recheck: (draft: readonly Change[]) => {
+      if (!handoff) return;
+      const selected = sendView(state, caller, draft);
+      const current = resolveSendArtifact(caller, handoff.artifactRef, selected);
+      if (!isDeepStrictEqual(binding(selected.records, current.locator, current.call), handoff)) throw corrupt();
+    },
+  };
+}
+
+function send(state: DelegationState, caller: Caller, entry: ToolCallEntry, conversationId: string, content: string, staged: Change[], plan: SendPlan): { messageId: string; accepted: boolean; artifactRef?: string } {
+  const { sources, producers, handoff } = plan;
   const delivery = deliver('next-step', () => {
     const target = requireSameTree(state, caller, conversationId, false);
-    if (target.status !== 'working' || target.turnId === null) throw new ServiceError('target-finished');
-    return { key: target.key, turnId: target.turnId, conversationId: target.conversationId };
+    if (target.status !== 'working' || target.turnId !== plan.targetTurn) throw new ServiceError('target-finished');
+    return { key: target.key, turnId: plan.targetTurn, conversationId: target.conversationId };
   }, () => {
     // The sender's own guard runs first; the receiver's current read of the
     // same frozen set follows, on the located target.
-    requireMaterialRead(state, caller.conversationId);
-    requireSourceRead(state, conversationId, sources);
+    try {
+      requireMaterialRead(state, caller.conversationId);
+      requireSourceRead(state, conversationId, sources);
+      const allowed = plan.authorize();
+      if (allowed === false) throw new ServiceError('conversation-forbidden', 403, materialDetails(conversationId));
+      if (allowed !== true) throw new ServiceError('authorization-unavailable');
+    } finally {
+      qualifyDelivery(state, caller);
+    }
   }, target => {
     const record: InboxRecord = {
       messageId: entry.callRef,
@@ -525,13 +934,14 @@ function send(state: DelegationState, caller: Caller, entry: ToolCallEntry, conv
       targetTurn: target.turnId,
       content,
       delivery: 'pending',
-      sources: [...sources],
+      sources: [...sources], producers,
+      ...(handoff === undefined ? {} : { handoff }),
     };
     return { changes: [{ id: inboxKey(entry.callRef), value: record }], record };
   });
   caller.qualify?.();
   staged.push(...delivery.changes);
-  return { messageId: delivery.record.messageId, accepted: true };
+  return { messageId: delivery.record.messageId, accepted: true, ...(handoff === undefined ? {} : { artifactRef: handoff.artifactRef }) };
 }
 
 /** One tool-free sample over the target's frozen closed snapshot.
@@ -552,7 +962,10 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
   // is what this ask reads. It is not a second authorization point; it keeps
   // a later send from relaying the answer without the target's sources.
   const sources = uniqueSources([
-    ...materialSources({ records: prepared.records }, prepared.original),
+    ...materialSources({
+      records: prepared.records,
+      readCandidate: (message, nested) => authorizeRelayCandidate(state, caller.conversationId, message, nested),
+    }, prepared.original),
     ...relayedSources(prepared.original),
   ]);
   const messages: ModelMessage[] = [
@@ -566,15 +979,18 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
     turnId: caller.turnId,
     ...(origin.child === undefined ? {} : { parent: origin.child.record.parent }),
   });
-  // The ask is owned by the asking input, so it copies that input's selection
-  // under the target conversation's selector; the target keeps its own binding.
+  // The ask copies the asking input's selection under the target's selector.
+  // The target's binding is the default for that selection.
   const selection = state.port.selectionFor(caller.requestId);
   const selected = applySelection(selection.host, {
     record: selection.record, selector: selectorOf(target.key, state.port.records.get(target.key)),
-    source: target.source.configuration, entry: target.source.model, messages, prefix: guardPrefix,
+    source: target.source.configuration,
+    binding: { provider: target.source.provider, entry: target.source.model }, messages, prefix: guardPrefix,
   });
-  const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution);
+  const frozen = buildRequest(selected.source, selected.binding, selected.messages, attribution);
   attachSources(frozen.record, selection.record, caller.history());
+  const outbound = (request: FrozenRequest): FrozenRequest => state.port.outbound(request);
+  setOutboundTokenEstimate(frozen.record, estimateProjectedTokens(frozen.record, outbound));
   frozen.record.historySource = structuredClone(prepared.historySource);
   frozen.record.historyUntilCommit = prepared.untilCommit;
   caller.qualify?.();
@@ -589,9 +1005,9 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
     conversationKey: origin.key,
   });
   if (!state.port.commitModel(caller.requestId, [{ id: `request:${frozen.ref}`, value: frozen.record }])) throw new ServiceError(MODEL_CODE);
-  state.port.check('execute');
-  const secret = state.port.secretFor(target.source.provider);
-  if (exceedsContext(frozen.record, selected.entry)) throw new ServiceError('context-budget');
+  const { provider, entry } = frozenBinding(selection.host, frozen.record, target.source.provider);
+  state.port.check('execute', frozen.record.model);
+  const secret = state.port.secretFor(provider);
   // The sender's selected skills and relayed material are on this request;
   // checking them here, after the last host callback and before the pending
   // attempt, keeps a refused ask from counting as spend. The frozen target
@@ -599,16 +1015,25 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
   // request's own `sources` cannot name, so its closure is only covered by
   // that History's own current read.
   prepared.recheck();
+  const senderRead = consumedRead(state, caller);
+  if (senderRead === false) throw new ServiceError('conversation-forbidden', 403, materialDetails(caller.conversationId));
+  if (senderRead !== true) throw new ServiceError('authorization-unavailable');
   state.port.authorizeSources(frozen.record);
-  const pending = pendingAttempt();
   caller.qualify?.();
+  const signal = caller.signal ?? state.port.signalFor(caller.requestId);
+  if (exceedsContext(frozen.record, entry, outbound)) {
+    if (signal.aborted || state.port.inputSettled(caller.requestId)) throw new ServiceError('cancelled');
+    if (expired(caller.deadlineAt)) throw new ServiceError('deadline');
+    throw new ServiceError('context-budget');
+  }
+  const pending = pendingAttempt();
   if (!state.port.recordAttempt(caller.requestId, frozen.ref, pending)) throw new ServiceError('cancelled');
   let result: ModelResult;
   try {
-    result = await runAttempt(state.port.protocol, target.source.provider, frozen.record, secret, {
-      signal: caller.signal ?? state.port.signalFor(caller.requestId),
+    result = await runAttempt(state.port.protocol, provider, frozen.record, secret, {
+      signal,
       deadlineAt: caller.deadlineAt,
-      outbound: request => state.port.outbound(request),
+      outbound,
     }, state.port.attemptObservation?.(frozen.ref, pending.number));
   } catch (error) {
     const code = attemptFailure(error);
@@ -643,16 +1068,8 @@ function answerText(result: ModelResult): string {
   return result.text;
 }
 
-/** Whether one ask's frozen input plus its output reservation overruns the window.
-
-    The estimate is the shared wire estimate, so an ask and the round that froze
-    the same history reach the same `context-budget` verdict. A local count of
-    this record would not: it carries whole stored history messages — `turnId`,
-    `index`, `responseRef`, the internal `blocks`/`toolCalls` names — that the
-    wire never sends, so the same input would be overestimated here alone. The
-    record goes in as the payload because `wireInput` reads only `messages` and
-    `tools`; `model` naming the catalog key instead of the wire id is not read.
-    A model that declares no window refuses nothing: the comparison is false. */
-export function exceedsContext(record: FrozenRequest, model: ProviderModel): boolean {
-  return estimateInputTokens(record) + record.maxOutputTokens >= model.contextTokens;
+/** Compare the projected ask, including its skill messages, to its frozen input allowance. */
+export function exceedsContext(record: FrozenRequest, model: ProviderModel, outbound?: (request: FrozenRequest) => FrozenRequest): boolean {
+  if (record.contextBudget?.contextTokens === undefined && model.contextTokens === undefined) return false;
+  return estimateProjectedTokens(record, outbound) >= requestInputAllowance(record, model.contextTokens);
 }

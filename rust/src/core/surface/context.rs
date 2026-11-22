@@ -18,7 +18,7 @@ pub(crate) fn context_budget_view(
         return Err(Error::new("request-not-found", 404));
     }
     let saved = request(records, reference)?;
-    owner(records, saved)?;
+    owner(records, reference, saved)?;
     let model = text(saved, "model")?;
     let session = records.get("session").ok_or_else(corrupt)?;
     let session_id = text(session, "sessionId")?;

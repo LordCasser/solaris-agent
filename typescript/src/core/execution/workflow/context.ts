@@ -299,7 +299,7 @@ export class WorkflowInvocation implements WorkflowContext {
     this.check();
     const call = this.ownedCall(callRef);
     const prepared = preparedValue(this.port, call);
-    this.port.checkTool('read', { name: call.name, arguments: prepared });
+    this.authorizeSavedRead(call, prepared);
     const facts: ToolFacts = { callRef: call.callRef, name: call.name, status: call.status, prepared: clone(prepared) };
     if (call.error !== undefined) facts.error = clone(call.error);
     return facts;
@@ -310,8 +310,21 @@ export class WorkflowInvocation implements WorkflowContext {
     this.check();
     const call = this.ownedCall(callRef);
     if (call.evidence === undefined) throw new ServiceError('invalid-workflow-call');
-    this.port.checkTool('read', { name: call.name, arguments: preparedValue(this.port, call) });
+    const prepared = preparedValue(this.port, call);
+    this.authorizeSavedRead(call, prepared);
     return evidenceValue(artifactsDirOf(this.port.journalPath), call.evidence);
+  }
+
+  /** Re-read one saved call. Directory and skill receipts carry delivered sources on the record. */
+  private authorizeSavedRead(call: CallRecord, prepared: unknown): void {
+    if ((call.name === 'search_tools' || call.name === 'search_skills' || call.name === 'load_skill') && call.sources !== undefined) {
+      const decision = this.port.toolDecision('read', { name: call.name, arguments: prepared }, call.sources);
+      if (decision === true) return;
+      if (decision === false) throw new ServiceError('forbidden', 403);
+      throw new ServiceError('authorization-unavailable', 503);
+    }
+    const extra = call.sources?.filter(source => source.startsWith('skill:'));
+    this.port.checkTool('read', { name: call.name, arguments: prepared }, extra !== undefined && extra.length > 0 ? extra : undefined);
   }
 
   /** Session owns current and inherited tree selection; unknown calls raise zero auth. */
@@ -385,7 +398,7 @@ export class WorkflowInvocation implements WorkflowContext {
       that entry like it does for any completed investigation. The key is held
       as this invocation's active work, exactly as `investigate` holds the one it
       opened, so the candidate commit reads the same live ownership. */
-  async continueInvestigation(carrier: Investigation, position: FrozenAnswer): Promise<void> {
+  async continueInvestigation(carrier: Investigation, position?: FrozenAnswer): Promise<void> {
     this.check();
     if (this.active.has(carrier.key)) throw new ServiceError('invalid-workflow-call');
     this.active.add(carrier.key);

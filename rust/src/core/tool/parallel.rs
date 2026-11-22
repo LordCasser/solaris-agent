@@ -11,11 +11,11 @@ use super::{arguments, batch, dispatch, receipt};
 use crate::definitions::ToolDefinition;
 use crate::errors::{Error, Result};
 use crate::session::{Session, Submission};
-use crate::util::{expired, remaining};
+use crate::util::remaining;
 
 /// 准备与授权只产生内存结果；组内后项不得先提交回执。
 enum Prepared {
-    Ready(Arc<ToolDefinition>, Value),
+    Ready(Arc<ToolDefinition>, Value, Vec<String>),
     /// code、已知快照、可保存的诊断。
     Rejected(String, Option<Value>, Option<Value>),
     Failed(String, Option<Value>),
@@ -27,8 +27,9 @@ pub(super) async fn run(
     session: &Arc<Session>,
     submission: &Submission,
     record: &Value,
-    batch: &batch::Batch<'_>,
+    batch: &batch::Batch<'_, '_>,
     calls: &[Value],
+    submitter: Option<&Value>,
 ) -> Result<batch::Flow> {
     let width = usize::try_from(session.channel().max_concurrent_tools().unwrap_or(1))
         .unwrap_or(usize::MAX);
@@ -37,7 +38,7 @@ pub(super) async fn run(
         if !dispatch_allowed(session, submission, record, batch)? {
             return Ok(batch::Flow::Stopped);
         }
-        if barrier(&calls[offset]) {
+        if barrier(&calls[offset], batch) {
             let call = &calls[offset];
             if batch::oversized(call) {
                 batch::reject(
@@ -49,7 +50,7 @@ pub(super) async fn run(
                     None,
                 )?;
             } else {
-                match batch::run_one(session, submission, record, batch, call).await? {
+                match batch::run_one(session, submission, record, batch, call, None).await? {
                     batch::Flow::Continue => {}
                     flow => return Ok(flow),
                 }
@@ -60,7 +61,7 @@ pub(super) async fn run(
         let count = calls[offset..]
             .iter()
             .take(width)
-            .take_while(|call| !barrier(call))
+            .take_while(|call| !barrier(call, batch))
             .count();
         let group = &calls[offset..offset + count];
         match run_group(
@@ -70,6 +71,7 @@ pub(super) async fn run(
             batch,
             group,
             &calls[offset + count..],
+            submitter,
         )
         .await?
         {
@@ -80,25 +82,31 @@ pub(super) async fn run(
     Ok(batch::Flow::Continue)
 }
 
-fn barrier(call: &Value) -> bool {
+fn barrier(call: &Value, batch: &batch::Batch<'_, '_>) -> bool {
     let name = call["name"].as_str().unwrap_or_default();
-    name == "read_artifact" || crate::core::conversation::delegation::is_system_tool(name)
+    name == "read_artifact"
+        || (name == "recall" && batch.declares_system_recall())
+        || (name == super::discovery::SEARCH_TOOL_NAME && batch.declares_system_search())
+        || (name == super::skill_tools::SEARCH_SKILLS_NAME && batch.declares_system_skill_search())
+        || (name == super::skill_tools::LOAD_SKILL_NAME && batch.declares_system_skill_load())
+        || crate::core::conversation::delegation::is_system_tool(name)
 }
 
 async fn run_group(
     session: &Arc<Session>,
     submission: &Submission,
     record: &Value,
-    batch: &batch::Batch<'_>,
+    batch: &batch::Batch<'_, '_>,
     calls: &[Value],
     later: &[Value],
+    submitter: Option<&Value>,
 ) -> Result<batch::Flow> {
     let mut prepared = Vec::with_capacity(calls.len());
     for call in calls {
         if !dispatch_allowed(session, submission, record, batch)? {
             return Ok(batch::Flow::Stopped);
         }
-        let entry = prepare(session, batch, call);
+        let entry = prepare(session, batch, call, submitter);
         // 授权/parse 回调可能同步取消输入；已保存的停止决定优先。
         if !dispatch_allowed(session, submission, record, batch)? {
             return Ok(batch::Flow::Stopped);
@@ -132,9 +140,9 @@ async fn run_group(
                         }
                         entry => {
                             let value = match entry {
-                                Some(Prepared::Ready(_, value) | Prepared::Unavailable(value)) => {
-                                    Some(value)
-                                }
+                                Some(
+                                    Prepared::Ready(_, value, _) | Prepared::Unavailable(value),
+                                ) => Some(value),
                                 _ => None,
                             };
                             batch::reject_prepared(
@@ -168,9 +176,7 @@ async fn run_group(
         .iter()
         .zip(&prepared)
         .filter_map(|(call, entry)| match entry {
-            Prepared::Ready(definition, value) => {
-                Some((call, value, definition.sources.as_slice()))
-            }
+            Prepared::Ready(_, value, sources) => Some((call, value, sources.as_slice())),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -183,19 +189,33 @@ async fn run_group(
     )? {
         return Ok(batch::Flow::Stopped);
     }
-    // 每个 async 块在首次 poll 时才调用宿主 execute，并在此前重新检查停止。
-    // 因此第一个同步 execute 重入取消时，后续 future 不会启动处理器。
+    // 进入 execute 前仍复查停止。有提交者时,同步回调返回后、第一次轮询前再查一次:
+    // 回调期间取消或期限移过则丢掉尚未轮询的 future,这次调用不会出站。
+    // 没有提交者时不增加这次轮询前复查。
     let waits = calls.iter().zip(&prepared).map(|(call, entry)| async move {
-        let Prepared::Ready(definition, value) = entry else {
+        let Prepared::Ready(definition, value, _) = entry else {
             return Ok(None);
         };
         if !dispatch_allowed(session, submission, record, batch)? {
             return Ok(None);
         }
-        let context =
-            dispatch::tool_context(session, batch.target, batch.turn, record, call, value);
+        let context = dispatch::tool_context(
+            session,
+            batch.target,
+            batch.turn,
+            record,
+            call,
+            value,
+            submitter,
+        );
         let _activity = session.track_tool(call["callRef"].as_str().unwrap_or_default());
-        Ok(Some((definition.execute)(context).await))
+        let execution = (definition.execute)(context);
+        // 有提交者时,签发等同步回调返回后、第一次轮询前再查停止与原期限。
+        // 无提交者的旧路径不在这里复查,构造出的 future 仍立即轮询。
+        if submitter.is_some() && !dispatch_allowed(session, submission, record, batch)? {
+            return Ok(None);
+        }
+        Ok(Some(execution.await))
     });
     let outcomes: Vec<Result<Option<Result<Value>>>> = tokio::select! {
         biased;
@@ -229,7 +249,7 @@ async fn run_group(
             Prepared::Unavailable(_) => {
                 unreachable!("authorization unknown closes the entire batch before dispatch")
             }
-            Prepared::Ready(definition, _) => match outcome? {
+            Prepared::Ready(definition, _, _) => match outcome? {
                 Some(Ok(value)) => {
                     batch::settle(session, record, batch, call, Some(definition), value)?
                 }
@@ -249,7 +269,12 @@ async fn run_group(
     Ok(batch::Flow::Continue)
 }
 
-fn prepare(session: &Session, batch: &batch::Batch<'_>, call: &Value) -> Result<Prepared> {
+fn prepare(
+    session: &Session,
+    batch: &batch::Batch<'_, '_>,
+    call: &Value,
+    submitter: Option<&Value>,
+) -> Result<Prepared> {
     if batch::oversized(call) {
         return Ok(Prepared::Rejected(
             "tool-arguments-too-large".into(),
@@ -286,9 +311,10 @@ fn prepare(session: &Session, batch: &batch::Batch<'_>, call: &Value) -> Result<
         ));
     }
     crate::core::execution::qualification::check(session, batch.qualification.as_deref())?;
+    let sources = batch::frozen_call_material(batch, definition);
     let tool = json!({"name": name, "arguments": value});
-    match dispatch::authorize(session, "execute", tool, &definition.sources) {
-        Ok(()) => Ok(Prepared::Ready(Arc::clone(definition), value)),
+    match dispatch::authorize_execute(session, tool, &sources, submitter) {
+        Ok(()) => Ok(Prepared::Ready(Arc::clone(definition), value, sources)),
         Err(error) if error.code == "forbidden" => {
             Ok(Prepared::Rejected(error.code, Some(value), None))
         }
@@ -302,16 +328,9 @@ fn dispatch_allowed(
     session: &Session,
     submission: &Submission,
     record: &Value,
-    batch: &batch::Batch<'_>,
+    batch: &batch::Batch<'_, '_>,
 ) -> Result<bool> {
-    crate::core::execution::qualification::check(session, batch.qualification.as_deref())?;
-    if session.closing() || session.input_settled(&submission.request_id) {
-        return Ok(false);
-    }
-    if expired(record["deadlineAt"].as_str()) {
-        return Err(Error::deadline());
-    }
-    Ok(true)
+    batch::execution_window(session, submission, record, batch.qualification.as_deref())
 }
 
 async fn expire(deadline: Option<&str>) {

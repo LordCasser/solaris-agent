@@ -1,6 +1,6 @@
 # interactive-channel Specification
 
-共同 Schema：`interactive-channel@0.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+共同 Schema：`interactive-channel@0.2.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
 
 ## Purpose
 让分析人员在同一个受权限约束的 session 中连续提问和观察调查，通过可恢复的输入队列、流式正文和持久历史，在网页刷新、慢连接或服务重启后仍能正确识别每条输入及其回答。
@@ -118,6 +118,22 @@ interactive SHALL 区分 delta/partial、持久 message 和业务终态。请求
 #### Scenario: 带工具调用的 assistant 正文保存
 - **WHEN** assistant 消息已持久保存而工具仍在执行
 - **THEN** 观察先交付 message 再清空 partial，仍显示该输入正在处理；重连不重复显示旧草稿
+
+### Requirement: 主轮以最终助手回复完成
+
+新冻结的 interactive 主请求 SHALL 省略保留工具 `end`。主轮 SHALL 通过无工具调用的正常助手回复完成。运行时 SHALL 在现有完成资格检查通过后提交助手消息及终态，终态输出使用该回复正文。工具已启用的主轮若收到 `end` 调用，SHALL 按未启用工具配对拒绝回执，且不得把调用参数采用为输出。合法同批调用沿原派发规则处理。无工具请求的意外调用沿用原失败规则。
+
+显式声明 `end` schema 的调查或委派子对话 SHALL 沿用结构化候选的完成合同，包括从 interactive 主轮创建的委派子对话。已有的终态和历史按原记录读取。如恢复路径续发旧冻结请求，SHALL 保持其内容；返回的 `end` 调用仍按主轮规则拒绝。
+
+#### Scenario: 查询工具后提交最终回复
+
+- **WHEN** interactive 主轮完成普通工具批次，随后模型正常返回最终助手正文
+- **THEN** SDK 在现有完成边界提交该正文，主轮新请求的工具面始终省略 `end`
+
+#### Scenario: 主轮意外收到 end 调用
+
+- **WHEN** 有工具的 interactive 主轮收到单独的 `end` 或 `end` 与合法普通工具同批的响应
+- **THEN** 拒绝并配对 `end`，其参数不成为终态输出，合法工具继续按原规则处理，主轮等待模型最终回复
 
 ### Requirement: 重连与跨输入补历史
 

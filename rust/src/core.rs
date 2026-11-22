@@ -7,6 +7,7 @@ pub(crate) mod context;
 pub(crate) mod conversation;
 pub(crate) mod execution;
 pub(crate) mod model;
+pub(crate) mod recall;
 pub(crate) mod surface;
 pub(crate) mod tool;
 

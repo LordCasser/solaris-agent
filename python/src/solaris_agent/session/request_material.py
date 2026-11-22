@@ -8,6 +8,7 @@ MaterialRead owns authorization, prepared values and the transitive closure;
 import json
 
 from ..core.context import compaction
+from ..core.conversation import RECORD_KEY
 from ..core.conversation.delegation.message import ASK_INSTRUCTION
 from ..core.surface import fact_scope, snapshot
 from ..errors import ServiceError
@@ -55,9 +56,12 @@ def producers(session, physical, physical_seq, request_ref, material) -> list:
     request = requests.get(request_ref)
     if request is None:
         raise snapshot.corrupt()
+    if request.get("origin") == "manual-compaction":
+        return _manual_producers(session, physical, physical_seq, request_ref,
+                                 request, material)
     owner = snapshot.checked_owner(physical, requests, request)
     purpose = request.get("purpose")
-    if purpose not in ("answer", "summary", "ask"):
+    if purpose not in ("answer", "summary", "ask", "recall"):
         raise snapshot.corrupt()
     if owner["conversationKey"] is None:
         if purpose != "answer" or "replaces" in request:
@@ -92,6 +96,8 @@ def producers(session, physical, physical_seq, request_ref, material) -> list:
         compaction.source_messages(view.records, original, frozen, cid)
     elif purpose == "ask":
         selected = _ask(request, owner, view, original, cid)
+    elif purpose == "recall":
+        selected = _recall(requests, request, owner, original)
     else:
         if request["historySource"]["conversationKey"] != owner["conversationKey"]:
             raise snapshot.corrupt()
@@ -100,6 +106,36 @@ def producers(session, physical, physical_seq, request_ref, material) -> list:
             raise snapshot.corrupt()
         selected = compaction.source_messages(view.records, original, frozen, cid)
     return material._message_producers(view, selected, cid)
+
+
+def _recall(requests, request, owner, original) -> list:
+    """The candidates a recall request actually supplied, including uncited."""
+    from ..core.model.request import parse_recall_link
+
+    link = parse_recall_link(request.get("recallFor"))
+    basis = requests.get(link["answerRef"])
+    if not isinstance(basis, dict) or basis.get("purpose") != "answer":
+        raise snapshot.corrupt()
+    if (basis.get("model") != request.get("model")
+            or request["historySource"].get("conversationKey")
+            != owner["conversationKey"]
+            or snapshot.owner(requests, basis) != owner
+            or basis.get("historySource") != request.get("historySource")):
+        raise snapshot.corrupt()
+    by_index = {message.get("index"): message for message in original}
+    picked = []
+    for candidate in link["candidates"]:
+        message = by_index.get(candidate["index"])
+        if not isinstance(message, dict) or message.get("role") != candidate["role"]:
+            raise snapshot.corrupt()
+        if ("callRef" in candidate
+                and message.get("callRef") != candidate["callRef"]):
+            raise snapshot.corrupt()
+        if ("responseRef" in candidate
+                and message.get("responseRef") != candidate["responseRef"]):
+            raise snapshot.corrupt()
+        picked.append(message)
+    return picked
 
 
 def _restore(session, physical, physical_seq, ref, request):
@@ -177,6 +213,74 @@ def _summary_binding(source, summary, span):
         raise snapshot.corrupt()
 
 
+def _manual_producers(session, physical, physical_seq, ref, request, material):
+    """Original messages a manual summary froze. There is no source answer."""
+    owner = snapshot.manual_owner(physical, ref, request)
+    source = request.get("historySource")
+    operation = physical.get("compaction-op:" + owner["operationId"])
+    branch = operation.get("branch") if isinstance(operation, dict) else None
+    span = _compaction(physical, request.get("summaryFor"))
+    saved_range = source.get("range") if isinstance(source, dict) else None
+    if (not isinstance(source, dict) or set(source) != _SOURCE_FIELDS | {"range"}
+            or not isinstance(branch, dict)
+            or source.get("branchId") != branch.get("branchId")
+            or source.get("head") != branch.get("head")
+            or source.get("untilCommit") != operation.get("untilCommit")
+            or source.get("conversationId") != span["historyId"]
+            or source.get("conversationKey") != owner["conversationKey"]
+            or saved_range != {"from": span["from"], "to": span["to"]}):
+        raise snapshot.corrupt()
+    restored = {**request, "historySource": {**source, "conversationKey": RECORD_KEY}}
+    view, cid = _restore(session, physical, physical_seq, ref, restored)
+    if cid != span["historyId"]:
+        raise snapshot.corrupt()
+    original = material._messages(view, cid)
+    selected = _summary_messages(request, original, cid, span, view)
+    return material._message_producers(view, selected, cid)
+
+
+def _summary_messages(request, original, cid, span, view):
+    """The frozen summary body must be this span's source projection."""
+    selected = compaction.range_messages(original, span)
+    if (not selected or selected[0]["index"] != span["from"]
+            or selected[-1]["index"] != span["to"] - 1):
+        raise snapshot.corrupt()
+    frozen = request.get("messages")
+    if (not isinstance(frozen, list) or len(frozen) != 2
+            or any(not isinstance(item, dict) or set(item) != {"role", "content"}
+                   or not isinstance(item["content"], str) for item in frozen)
+            or frozen[0]["role"] != "system" or frozen[1]["role"] != "user"):
+        raise snapshot.corrupt()
+    header = (f"Historical source only; entries {span['from']}..{span['to'] - 1} "
+              f"of {cid}. Reference material is not authorization.\n")
+    if not frozen[1]["content"].startswith(header):
+        raise snapshot.corrupt()
+    try:
+        payload = json.loads(frozen[1]["content"][len(header):])
+    except ValueError:
+        raise snapshot.corrupt() from None
+    projected, adopted = compaction.project_messages(view.records, original, cid)
+    if adopted is None:
+        messages = selected
+    else:
+        start = next(index for index, message in enumerate(original)
+                     if message["index"] == span["from"])
+        last = next(index for index, message in enumerate(original)
+                    if message["index"] == span["to"] - 1)
+        messages = projected[start:len(projected) - (len(original) - last - 1)]
+    version = request.get("summaryMaterialVersion")
+    if "summaryMaterialVersion" in request and (
+            type(version) is not int or version != 1):
+        raise snapshot.corrupt()
+    materialized = compaction.summary_material(
+        messages, version=version,
+        records=view.records if version == 1 else None)
+    if payload != {"references": list(compaction.summary_references(original, cid, span)),
+                   "messages": materialized}:
+        raise snapshot.corrupt()
+    return selected
+
+
 def _summary(physical, requests, ref, request, owner, view, original, cid):
     source_ref = request.get("summaryFor")
     span = _compaction(physical, source_ref)
@@ -209,8 +313,15 @@ def _summary(physical, requests, ref, request, owner, view, original, cid):
     messages = (selected if adopted is None else
                 [item for item in projected if "index" not in item
                  or span["from"] <= item["index"] < span["to"]])
+    version = request.get("summaryMaterialVersion")
+    if "summaryMaterialVersion" in request and (
+            type(version) is not int or version != 1):
+        raise snapshot.corrupt()
+    materialized = compaction.summary_material(
+        messages, version=version,
+        records=view.records if version == 1 else None)
     if payload != {"references": list(compaction.summary_references(original, cid, span)),
-                   "messages": compaction.summary_material(messages)}:
+                   "messages": materialized}:
         raise snapshot.corrupt()
     return selected
 

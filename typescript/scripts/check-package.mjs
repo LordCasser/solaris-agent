@@ -30,7 +30,9 @@ const FORBIDDEN_PREFIXES = ['package/src/', 'package/test/', 'package/openspec/'
 const CONSUMER_ESM = `/** Installed-package consumer: imports nothing but the bare package specifier. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { createAgentServer, defineGenerationChannel } from 'solaris-agent';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ModelError, ServiceError, createAgentServer, defineGenerationChannel, defineInteractiveChannel, defineTool } from 'solaris-agent';
 
 const installed = new URL('./node_modules/solaris-agent/', import.meta.url).href;
 assert.ok(import.meta.resolve('solaris-agent').startsWith(installed), 'solaris-agent must resolve from the consumer install');
@@ -94,12 +96,647 @@ assert.deepEqual(await repeated.wait(), { status: 'completed', output: { text: '
 await reopened.close();
 assert.equal(replay.calls, 0, 'a reopened session must replay the saved result without calling the model');
 
-console.log(JSON.stringify({ firstCalls: first.calls, replayCalls: replay.calls }));
+// Real interactive channel from the public entry only: full-page parseable JSON to done,
+// report suffix readable, single business execution, and zero delivery after revocation.
+const escapeUnit = 'A"\\\\中\\n😀';
+const fullReport = \`\\uFEFF\${escapeUnit.repeat(2000)}SUFFIX_TAIL\`;
+const markerPattern = /^(?<prefix>[\\s\\S]*)\\n\\[truncated model text; source=(?<kind>evidence|projection)]\\nread_artifact\\(\\{"artifactRef":"(?<ref>p1\\.[0-9a-f]{64})","offset":(?<offset>\\d+),"limit":8192\\}\\)$/;
+let executions = 0;
+let formats = 0;
+let denyPrepared = false;
+let revokedCalls = 0;
+let p1 = '';
+let prefix = '';
+let collected = '';
+let pageCount = 0;
+let phase = 'run';
+
+const reportTool = defineTool({
+  name: 'report',
+  description: 'Return a small value expanded into a long escape-dense report.',
+  parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  sources: ['vault'],
+  execute: () => { executions += 1; return { id: 'rep-1' }; },
+  toModel: () => { formats += 1; return fullReport; },
+});
+const interactive = defineInteractiveChannel({
+  name: 'chat',
+  version: '1',
+  model: 'prov/text',
+  instructions: 'Answer with tools.',
+  tools: ['report'],
+});
+const roomyProviders = [{
+  id: 'prov',
+  type: 'chat-completions',
+  baseUrl: 'https://example.invalid/v1',
+  auth: { scheme: 'bearer', credentialRef: 'key' },
+  models: [{ id: 'text', contextTokens: 65536, maxOutputTokens: 512 }],
+}];
+const interactiveProtocol = {
+  async *stream(request) {
+    if (phase === 'revoked') {
+      revokedCalls += 1;
+      yield { type: 'result', text: 'must-not-send', stop: 'stop' };
+      return;
+    }
+    const last = request.payload.messages.at(-1);
+    if (last?.role === 'user') {
+      yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 't1', name: 'report', arguments: '{"id":"rep-1"}' }] };
+      return;
+    }
+    assert.equal(last?.role, 'tool');
+    if (p1 === '') {
+      const m = markerPattern.exec(last.content);
+      assert.ok(m?.groups, 'truncated receipt must carry two-line p1 marker');
+      assert.equal(m.groups.kind, 'projection');
+      prefix = m.groups.prefix;
+      p1 = m.groups.ref;
+      yield {
+        type: 'result', text: '', stop: 'tools',
+        toolCalls: [{ id: 'p0', name: 'read_artifact', arguments: JSON.stringify({ artifactRef: p1, offset: Number(m.groups.offset), limit: 8192 }) }],
+      };
+      return;
+    }
+    assert.ok(Buffer.byteLength(last.content, 'utf8') <= 8192, 'full page JSON must stay <= 8192 UTF-8 bytes');
+    const page = JSON.parse(last.content);
+    assert.equal(page.artifactRef, p1);
+    pageCount += 1;
+    collected += page.text;
+    if (!page.done) {
+      assert.ok(page.text.length > 0, 'non-terminal page must advance');
+      yield {
+        type: 'result', text: '', stop: 'tools',
+        toolCalls: [{ id: \`p\${pageCount}\`, name: 'read_artifact', arguments: JSON.stringify({ artifactRef: p1, offset: page.nextOffset, limit: 8192 }) }],
+      };
+      return;
+    }
+    yield { type: 'result', text: 'all-read', stop: 'stop' };
+  },
+};
+const chatServer = createAgentServer({
+  dataDir,
+  channels: [interactive],
+  providers: roomyProviders,
+  registeredTools: [reportTool],
+  authorize: access => {
+    if (denyPrepared && access.action === 'read' && access.tool?.name === 'report' && access.tool.arguments?.id === 'rep-1') return false;
+    return true;
+  },
+  resolveCredential: () => 'secret',
+  protocol: interactiveProtocol,
+});
+const chatSession = chatServer.createSession({ channel: 'chat', sessionId: randomUUID(), principal });
+assert.deepEqual(await (await chatSession.submit('i1', 'read report')).wait(), { status: 'completed', output: 'all-read' });
+assert.ok(pageCount >= 2, 'escape-dense report must span multiple full pages');
+assert.equal(prefix + collected, fullReport, 'prefix + paged text must reconstruct the full report suffix verbatim');
+assert.equal(executions, 1, 'business tool must execute once');
+assert.equal(formats, 1, 'formatter must execute once');
+phase = 'revoked';
+denyPrepared = true;
+assert.throws(() => chatSession.messages(), error => error instanceof ServiceError && error.code === 'forbidden');
+assert.deepEqual(await (await chatSession.submit('i2', 'after revoke')).wait(), { status: 'failed', code: 'forbidden' });
+assert.equal(revokedCalls, 0, 'revoked history must trigger zero model calls');
+await chatServer.close();
+
+// The child publishes its formatted report. The parent starts at offset zero with only the explicit handoff.
+const handoffChannel = defineInteractiveChannel({ name: 'handoff', version: '1', model: 'prov/text', instructions: 'PARENT',
+  delegation: { maxGeneration: 2, maxChildren: 1, targets: { leaf: { model: 'prov/text', instructions: 'LEAF', tools: ['report'], end: { type: 'object' } } } },
+  tools: ['report'],
+});
+const sent = Promise.withResolvers();
+const handoffToolCall = (name, args) => ({ type: 'result', stop: 'tools', text: '', toolCalls: [{ id: name, name, arguments: JSON.stringify(args) }] });
+let handoffCalls = 0, handoffPages = 0, handoffText = '', handoffRevoked = false;
+const handoffProtocol = { async *stream(request) {
+  handoffCalls++;
+  const messages = request.payload.messages, last = messages.at(-1);
+  if (messages[0].content.includes('LEAF')) {
+    if (last.role === 'user') yield handoffToolCall('report', { id: 'rep-1' });
+    else if (last.callId === 'report') yield handoffToolCall('conversation_message', { mode: 'send', conversationId: 'main', content: 'report', artifactRef: markerPattern.exec(last.content).groups.ref });
+    else { assert.equal(JSON.parse(last.content).accepted, true); sent.resolve(); yield handoffToolCall('end', {}); }
+    return;
+  }
+  if (last.callId === 'read_artifact') {
+    const page = JSON.parse(last.content);
+    assert.ok(Buffer.byteLength(last.content) <= 8192);
+    handoffPages++; handoffText += page.text;
+    if (page.done) yield { type: 'result', stop: 'stop', text: 'received' };
+    else yield handoffToolCall('read_artifact', { artifactRef: page.artifactRef, offset: page.nextOffset, limit: 8192 });
+  } else if (last.content.includes('Internal message from conversation')) {
+    yield handoffToolCall('read_artifact', { artifactRef: /p1[.][a-f0-9]{64}/.exec(last.content)[0], offset: 0, limit: 8192 });
+  } else if (last.callId === 'conversation_create') {
+    await sent.promise; yield { type: 'result', stop: 'stop', text: 'stale' };
+  } else yield handoffToolCall('conversation_create', { key: 'leaf', target: 'leaf', material: 'Produce report' });
+} };
+const openHandoff = () => createAgentServer({ dataDir, channels: [handoffChannel], providers: roomyProviders,
+  registeredTools: [reportTool], protocol: handoffProtocol, resolveCredential: () => 'secret',
+  authorize: a => !(handoffRevoked && a.action === 'read' && a.tool?.name === 'report' && a.tool.arguments?.id === 'rep-1'),
+});
+const handoffId = { channel: 'handoff', sessionId: randomUUID(), principal };
+const handoffServer = openHandoff();
+const beforeExec = executions, beforeFmt = formats;
+assert.deepEqual(await (await handoffServer.createSession(handoffId).submit('e', 'start')).wait(), { status: 'completed', output: 'received' });
+assert.equal(handoffText, fullReport); assert.ok(handoffPages >= 2);
+await handoffServer.close();
+const beforeCold = handoffCalls;
+const coldHandoffServer = openHandoff();
+const handoffCold = coldHandoffServer.openSession(handoffId);
+assert.deepEqual(await (await handoffCold.submit('e', 'start')).wait(), { status: 'completed', output: 'received' });
+handoffRevoked = true;
+assert.throws(() => handoffCold.messages(), error => error.code === 'forbidden');
+assert.equal((await (await handoffCold.submit('denied', 'after revoke')).wait()).status, 'failed');
+assert.deepEqual([handoffCalls - beforeCold, executions - beforeExec, formats - beforeFmt], [0, 1, 1]);
+await coldHandoffServer.close();
+
+// Real recall main chain from the public entry only: W-05 adoption -> Chinese recall with synthesis ->
+// precise read to end -> read_artifact(p1) to done -> revoke uncited candidate zero delivery.
+async function checkRecallPackage(manual) {
+const recallFullReport = \`初测耗时17秒：\${escapeUnit.repeat(1800)}RECALL_PKG_TAIL\`;
+const recallCorrection = '更正耗时5秒，替代初测17秒';
+const shortSummary = ['任务与约束', '事实与证据', '已完成动作', '未决问题', '当时的工作位置'].map(h => \`\${h}\\n无记录\`).join('\\n');
+let recallReportExec = 0;
+let recallAmendExec = 0;
+let recallSynthCalls = 0;
+let recallRevokeUncited = false;
+let recallRevokedCalls = 0;
+let recallR1Stage = 0;
+let summaries = 0;
+let overflowSent = false;
+let checkingOldRef = false;
+let recallInitialRef = '';
+let recallPreciseOffset = 0;
+let recallPrecisePages = 0;
+let recallReassembled = '';
+let recallP1 = '';
+let recallPrefix = '';
+let recallCollected = '';
+let recallArtPages = 0;
+
+const recallReportTool = defineTool({
+  name: 'fetch_report',
+  description: 'Fetch long report for recall.',
+  parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  sources: ['reports'],
+  execute: () => { recallReportExec += 1; return recallFullReport; },
+  toModel: value => value,
+});
+const recallAmendTool = defineTool({
+  name: 'amend_note',
+  description: 'Fetch correction for recall.',
+  parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  sources: ['corrections'],
+  execute: () => { recallAmendExec += 1; return recallCorrection; },
+  toModel: value => value,
+});
+const recallChannel = defineInteractiveChannel({
+  name: 'recall-chat',
+  version: '1',
+  model: 'prov/text',
+  instructions: 'Recall consumer.',
+  tools: ['fetch_report', 'amend_note'],
+  recall: { synthesis: true },
+});
+const recallProviders = [{
+  id: 'prov',
+  type: 'chat-completions',
+  baseUrl: 'https://example.invalid/v1',
+  auth: { scheme: 'bearer', credentialRef: 'key' },
+  models: [{ id: 'text', contextTokens: manual ? 128000 : 30000, maxOutputTokens: 200 }],
+}];
+const recallProtocol = {
+  async *stream(request) {
+    if (recallRevokeUncited) {
+      recallRevokedCalls += 1;
+      yield { type: 'result', text: 'must-not-send', stop: 'stop' };
+      return;
+    }
+    if (request.payload.tools === undefined) {
+      const userText = request.payload.messages.find(m => m.role === 'user')?.content ?? '';
+      if (userText.startsWith('Historical source only')) {
+        summaries += 1;
+        if (overflowSent) assert.ok(userText.includes('FIRST_SUMMARY'), 'W-05 must extend the manual summary');
+        yield { type: 'result', text: shortSummary + (overflowSent ? ' ROLLED_SUMMARY' : ' FIRST_SUMMARY'), stop: 'stop' };
+        return;
+      }
+      recallSynthCalls += 1;
+      const body = JSON.parse(userText.slice(userText.indexOf('\\n') + 1));
+      assert.equal(body.candidates.length, 2, 'recall synthesis must see both candidates');
+      yield {
+        type: 'result',
+        text: JSON.stringify({ status: 'answered', answer: '初测17秒', citations: [body.candidates[0].ref] }),
+        stop: 'stop',
+        usage: { input: 50, output: 12 },
+        finalFields: ['input', 'output'],
+      };
+      return;
+    }
+    const last = request.payload.messages.at(-1);
+    if (last.role === 'user' && last.content.startsWith('roll ')) {
+      if (!overflowSent) { overflowSent = true; throw new ModelError('context-overflow'); }
+      assert.ok(request.payload.messages.some(m => m.content.includes('ROLLED_SUMMARY')));
+      checkingOldRef = true;
+      yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'stale', name: 'recall', arguments: JSON.stringify({ ref: recallInitialRef }) }] };
+      return;
+    }
+    if (checkingOldRef) {
+      assert.equal(last.role, 'tool'); assert.ok(last.content.includes('recall-not-found'));
+      checkingOldRef = false;
+      yield { type: 'result', text: 'stale confirmed', stop: 'stop' }; return;
+    }
+    if (last.role === 'user' && ['before adoption', 'after adoption'].includes(last.content)) {
+      const inherited = last.content === 'after adoption';
+      assert.equal(request.payload.tools.some(t => t.name === 'recall'), inherited);
+      assert.equal(request.payload.messages.some(m => m.content.includes('FIRST_SUMMARY')), inherited);
+      yield { type: 'result', text: 'branch confirmed', stop: 'stop' }; return;
+    }
+    if (request.payload.tools.some(t => t.name === 'recall')) {
+      if (last.role === 'user') assert.ok(request.payload.messages.some(m => m.content.includes('FIRST_SUMMARY')));
+      if (recallInitialRef === '') {
+        if (last?.role === 'user') {
+          yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'rq1', name: 'recall', arguments: '{"query":"耗时"}' }] };
+          return;
+        }
+        const found = JSON.parse(last.content);
+        assert.equal(found.status, 'matches');
+        assert.equal(found.synthesis, 'answered');
+        assert.equal(found.evidence.length, 2);
+        recallInitialRef = found.evidence[0].ref;
+        yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'rp0', name: 'recall', arguments: JSON.stringify({ ref: recallInitialRef, offset: 0, limit: 1500 }) }] };
+        return;
+      }
+      if (recallP1 === '') {
+        assert.ok(Buffer.byteLength(last.content, 'utf8') <= 4096);
+        const page = JSON.parse(last.content);
+        recallReassembled += page.text;
+        recallPreciseOffset = page.nextOffset;
+        recallPrecisePages += 1;
+        if (!page.done) {
+          yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: \`rp\${recallPrecisePages}\`, name: 'recall', arguments: JSON.stringify({ ref: recallInitialRef, offset: recallPreciseOffset, limit: 1500 }) }] };
+          return;
+        }
+        const m = markerPattern.exec(recallReassembled);
+        assert.ok(m?.groups, 'reassembled recall receipt must expose p1 marker');
+        recallPrefix = m.groups.prefix;
+        recallP1 = m.groups.ref;
+        yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'ra0', name: 'read_artifact', arguments: JSON.stringify({ artifactRef: recallP1, offset: Number(m.groups.offset), limit: 8192 }) }] };
+        return;
+      }
+      assert.ok(Buffer.byteLength(last.content, 'utf8') <= 8192);
+      const art = JSON.parse(last.content);
+      assert.equal(art.artifactRef, recallP1);
+      recallArtPages += 1;
+      recallCollected += art.text;
+      if (!art.done) {
+        yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: \`ra\${recallArtPages}\`, name: 'read_artifact', arguments: JSON.stringify({ artifactRef: recallP1, offset: art.nextOffset, limit: 8192 }) }] };
+        return;
+      }
+      yield { type: 'result', text: 'recall-chain-done', stop: 'stop' };
+      return;
+    }
+    recallR1Stage += 1;
+    if (recallR1Stage === 1) {
+      yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'rb1', name: 'fetch_report', arguments: '{"id":"r1"}' }] };
+      return;
+    }
+    if (recallR1Stage === 2) {
+      yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'rb2', name: 'amend_note', arguments: '{"id":"a1"}' }] };
+      return;
+    }
+    yield { type: 'result', text: 'a'.repeat(manual ? 105000 : 66000), stop: 'stop' };
+  },
+};
+const openRecallServer = () => createAgentServer({
+  dataDir,
+  channels: [recallChannel],
+  providers: recallProviders,
+  registeredTools: [recallReportTool, recallAmendTool],
+  authorize: access => {
+    if (recallRevokeUncited && access.action === 'read' && (access.tool?.name === 'amend_note' || access.sources?.includes('corrections'))) return false;
+    return true;
+  },
+  resolveCredential: () => 'secret',
+  protocol: recallProtocol,
+});
+let recallServer = openRecallServer();
+const identity = { channel: 'recall-chat', sessionId: randomUUID(), principal };
+let recallSession = recallServer.createSession(identity);
+assert.equal((await (await recallSession.submit('rc1', 'seed')).wait()).status, 'completed');
+const beforePoint = recallSession.safePoints().items.at(-1).pointId;
+if (manual) {
+  await recallSession.whenIdle();
+  const points = recallSession.safePoints();
+  const request = { operationId: 'rc1', expectedHead: points.branch };
+  const inputUsage = recallSession.usage({ requestId: 'rc1' }).totals;
+  const receipt = await recallSession.compact(request);
+  assert.equal(receipt.status, 'adopted', JSON.stringify(receipt));
+  assert.equal(receipt.created, true);
+  assert.deepEqual(recallSession.safePoints().items, points.items);
+  assert.deepEqual(recallSession.safePoints().branch, points.branch);
+  await recallServer.close();
+  recallServer = openRecallServer();
+  recallSession = recallServer.openSession(identity);
+  assert.deepEqual(await recallSession.compact(request), { ...receipt, created: false });
+  await assert.rejects(recallSession.compact({ ...request, expectedHead: { ...points.branch, head: 'other' } }),
+    error => error.status === 409 && error.code === 'compaction-id-conflict');
+  assert.deepEqual(recallSession.usage({ requestId: 'rc1' }).totals, inputUsage);
+  assert.equal(recallSession.usage().byOrigin.find(g => g.origin === 'manual-compaction')?.usage.attempts, 1);
+}
+assert.deepEqual(await (await recallSession.submit('rc2', manual ? 'find report' : 'u'.repeat(27000))).wait(), { status: 'completed', output: 'recall-chain-done' });
+assert.equal(recallReportExec, 1, 'long business tool must execute once');
+assert.equal(recallAmendExec, 1, 'correction business tool must execute once');
+assert.equal(recallSynthCalls, 1, 'synthesis must execute once');
+assert.ok(recallArtPages >= 2, 'read_artifact must span multiple pages');
+assert.equal(recallPrefix + recallCollected, recallFullReport, 'recall + read_artifact must restore full report verbatim');
+assert.equal(recallSession.usage({ requestId: 'rc2' }).byPurpose.find(g => g.purpose === 'recall')?.usage.attempts, 1);
+await recallSession.whenIdle();
+const after = recallSession.safePoints();
+const afterPoint = after.items.at(-1).pointId;
+if (manual) {
+  const again = await recallSession.compact({ operationId: 'again', expectedHead: after.branch });
+  assert.equal(again.status, 'noop', JSON.stringify(again));
+  assert.equal(summaries, 1);
+}
+recallRevokeUncited = true;
+assert.throws(() => recallSession.messages(), error => error instanceof ServiceError && error.code === 'forbidden');
+assert.deepEqual(await (await recallSession.submit('rc3', 'after-revoke')).wait(), { status: 'failed', code: 'forbidden' });
+assert.equal(recallRevokedCalls, 0, 'revoking uncited recall candidate must trigger zero model calls');
+if (manual) {
+  recallRevokeUncited = false;
+  await recallSession.whenIdle();
+  const result = await (await recallSession.submit('roll', 'roll ' + 'x'.repeat(105000))).wait();
+  assert.deepEqual(result, { status: 'completed', output: 'stale confirmed' });
+  assert.equal(summaries, 2);
+  for (const [id, point, input] of [['inherited', afterPoint, 'after adoption'], ['earlier', beforePoint, 'before adoption']]) {
+    await recallSession.whenIdle();
+    recallSession.rewind({ operationId: id, expectedHead: recallSession.safePoints().branch, pointId: point });
+    assert.deepEqual(await (await recallSession.submit(id, input)).wait(), { status: 'completed', output: 'branch confirmed' });
+  }
+  assert.equal(recallReportExec, 1);
+}
+await recallServer.close();
+return { recallSynthCalls, recallArtPages, recallReportExec, recallRevokedCalls };
+}
+await checkRecallPackage(false);
+const { recallSynthCalls, recallArtPages, recallReportExec, recallRevokedCalls } = await checkRecallPackage(true);
+
+// Real deferred tool discovery main chain from public entry only:
+// deferredTools hides schema -> search_tools hits + same-batch guess refused (tool-not-allowed) ->
+// next answer freezes real schema -> original-name call executes once -> cold reopen idempotent replay zero calls.
+const deferredSchema = { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] };
+let deferredExecs = 0;
+let deferredStage = 0;
+const deferredClock = defineTool({
+  name: 'clock',
+  description: 'Read the clock.',
+  parameters: { type: 'object', properties: {} },
+  execute: () => '12:00',
+});
+const deferredOrders = defineTool({
+  name: 'orders_lookup',
+  description: 'Look up order status by id.',
+  parameters: deferredSchema,
+  sources: ['orders-catalog'],
+  execute: () => { deferredExecs += 1; return { status: 'shipped' }; },
+});
+const deferredChannel = defineInteractiveChannel({
+  name: 'deferred-chat',
+  version: '1',
+  model: 'prov/text',
+  instructions: 'Deferred consumer.',
+  tools: ['clock', 'orders_lookup'],
+  deferredTools: ['orders_lookup'],
+});
+const deferredProtocol = {
+  async *stream(request) {
+    deferredStage += 1;
+    const toolNames = (request.payload.tools ?? []).map(t => t.name);
+    if (deferredStage === 1) {
+      assert.ok(toolNames.includes('clock'), 'first answer must include direct tool');
+      assert.ok(toolNames.includes('search_tools'), 'first answer must include search_tools');
+      assert.ok(!toolNames.includes('orders_lookup'), 'first answer must hide deferred tool schema');
+      yield {
+        type: 'result',
+        text: '',
+        stop: 'tools',
+        toolCalls: [
+          { id: 'ds1', name: 'search_tools', arguments: '{"query":"orders"}' },
+          { id: 'dg1', name: 'orders_lookup', arguments: '{"id":"guess"}' },
+        ],
+      };
+      return;
+    }
+    if (deferredStage === 2) {
+      const spec = (request.payload.tools ?? []).find(t => t.name === 'orders_lookup');
+      assert.ok(spec !== undefined, 'second answer must freeze admitted deferred schema');
+      assert.deepEqual(spec.parameters, deferredSchema, 'admitted schema must match registered definition');
+      yield {
+        type: 'result',
+        text: '',
+        stop: 'tools',
+        toolCalls: [{ id: 'du1', name: 'orders_lookup', arguments: '{"id":"ord-1"}' }],
+      };
+      return;
+    }
+    yield { type: 'result', text: 'deferred-pkg-done', stop: 'stop' };
+  },
+};
+const deferredSessionId = randomUUID();
+const deferredServer = createAgentServer({
+  dataDir,
+  channels: [deferredChannel],
+  providers,
+  registeredTools: [deferredClock, deferredOrders],
+  authorize: () => true,
+  resolveCredential: () => 'secret',
+  protocol: deferredProtocol,
+});
+const deferredSession = deferredServer.createSession({ channel: 'deferred-chat', sessionId: deferredSessionId, principal });
+assert.deepEqual(
+  await (await deferredSession.submit('d1', 'find order')).wait(),
+  { status: 'completed', output: 'deferred-pkg-done' },
+  'deferred discovery chain must complete',
+);
+assert.equal(deferredExecs, 1, 'admitted deferred target must execute exactly once');
+const deferredFacts = deferredSession.toolFacts({ requestId: 'd1', conversationId: 'main' }).items;
+const deferredGuess = deferredFacts.find(item => item.name === 'orders_lookup' && item.status === 'not-executed');
+assert.equal(deferredGuess?.code, 'tool-not-allowed', 'guessed deferred call must refuse with tool-not-allowed');
+await deferredServer.close();
+
+let deferredReplayCalls = 0;
+const deferredReplayServer = createAgentServer({
+  dataDir,
+  channels: [deferredChannel],
+  providers,
+  registeredTools: [deferredClock, deferredOrders],
+  authorize: () => true,
+  resolveCredential: () => 'secret',
+  protocol: {
+    async *stream() {
+      deferredReplayCalls += 1;
+      yield { type: 'result', text: 'must-not-run', stop: 'stop' };
+    },
+  },
+});
+const deferredCold = deferredReplayServer.openSession({ channel: 'deferred-chat', sessionId: deferredSessionId, principal });
+assert.deepEqual(
+  await (await deferredCold.submit('d1', 'find order')).wait(),
+  { status: 'completed', output: 'deferred-pkg-done' },
+  'cold reopen must replay deferred turn idempotently',
+);
+assert.equal(deferredReplayCalls, 0, 'cold reopen replay must trigger zero model calls');
+assert.equal(deferredExecs, 1, 'cold reopen replay must trigger zero additional tool executions');
+await deferredReplayServer.close();
+
+// Real discover-and-load-skills main chain from public entry only:
+// host-declared discoverableSkills (incl. plain no-frontmatter SKILL.md) -> large catalog search_skills +
+// same-batch guess rejected (tool-not-allowed) -> next-answer load_skill delivers exact snapshot body once ->
+// revoke skill:<id> blocks messages/toolFacts/readToolValue (forbidden) and next turn (zero model calls) ->
+// delete disk dir + cold reopen idempotent replay zero calls & zero rescan.
+const skillRoot = join(dataDir, '..', 'pkg-skills');
+const skillPlainBody = 'PKG_PLAIN_NO_FRONTMATTER_9e1a\\nNo YAML header.';
+const skillWrite = (id, body) => {
+  const dir = join(skillRoot, ...id.split('/'));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'SKILL.md'), body, 'utf8');
+};
+skillWrite('plain/guide', skillPlainBody);
+for (const name of ['s1', 's2', 's3', 's4', 's5']) skillWrite(name, \`BODY_\${name}\`);
+const skillChannel = defineInteractiveChannel({
+  name: 'skill-chat',
+  version: '1',
+  model: 'prov/text',
+  instructions: 'Skill discovery consumer.',
+  sampling: { maxOutputTokens: 32 },
+  configuration: {
+    discoverableSkills: {
+      directory: skillRoot,
+      entries: [
+        { id: 'plain/guide', description: '宿主写的说明', whenToUse: '宿主写的时机' },
+        { id: 's1', description: '宿主写的说明', whenToUse: '宿主写的时机' },
+        { id: 's2', description: '宿主写的说明', whenToUse: '宿主写的时机' },
+        { id: 's3', description: '宿主写的说明', whenToUse: '宿主写的时机' },
+        { id: 's4', description: '宿主写的说明', whenToUse: '宿主写的时机' },
+        { id: 's5', description: '宿主写的说明', whenToUse: '宿主写的时机' },
+      ],
+      catalogBudgetTokens: 250,
+    },
+  },
+});
+let skillStage = 0;
+let skillRevoked = false;
+let skillRevokedCalls = 0;
+const skillProtocol = {
+  async *stream(request) {
+    if (skillRevoked) {
+      skillRevokedCalls += 1;
+      yield { type: 'result', text: 'must-not-dispatch', stop: 'stop' };
+      return;
+    }
+    skillStage += 1;
+    const names = (request.payload.tools ?? []).map(t => t.name);
+    const bodyText = JSON.stringify(request.payload.messages ?? []);
+    if (skillStage === 1) {
+      assert.ok(names.includes('search_skills'), 'first skill answer must expose search_skills');
+      assert.ok(!names.includes('load_skill'), 'large catalog first answer must not expose load_skill');
+      assert.ok(!bodyText.includes('PKG_PLAIN_NO_FRONTMATTER_9e1a'), 'catalog must not inject skill body');
+      yield {
+        type: 'result', text: '', stop: 'tools',
+        toolCalls: [
+          { id: 'sks1', name: 'search_skills', arguments: '{"query":"plain"}' },
+          { id: 'skg1', name: 'load_skill', arguments: '{"id":"plain/guide"}' },
+        ],
+      };
+      return;
+    }
+    if (skillStage === 2) {
+      assert.ok(names.includes('search_skills') && names.includes('load_skill'), 'second skill answer must expose load_skill');
+      yield {
+        type: 'result', text: '', stop: 'tools',
+        toolCalls: [{ id: 'skl1', name: 'load_skill', arguments: '{"id":"plain/guide"}' }],
+      };
+      return;
+    }
+    assert.equal(bodyText.split('PKG_PLAIN_NO_FRONTMATTER_9e1a').length - 1, 1, 'loaded body must appear once in receipt');
+    yield { type: 'result', text: 'skill-pkg-done', stop: 'stop' };
+  },
+};
+const skillSessionId = randomUUID();
+const skillServer = createAgentServer({
+  dataDir,
+  channels: [skillChannel],
+  providers,
+  authorize: access => !(skillRevoked && access.action === 'read' && access.sources?.includes('skill:plain/guide')),
+  resolveCredential: () => 'secret',
+  protocol: skillProtocol,
+});
+const skillSession = skillServer.createSession({ channel: 'skill-chat', sessionId: skillSessionId, principal });
+assert.deepEqual(
+  await (await skillSession.submit('sk1', 'find plain guide')).wait(),
+  { status: 'completed', output: 'skill-pkg-done' },
+  'discover-and-load-skills chain must complete',
+);
+const skillFacts = skillSession.toolFacts({ requestId: 'sk1', conversationId: 'main' }).items;
+const skillGuess = skillFacts.find(i => i.name === 'load_skill' && i.status === 'not-executed');
+const skillLoad = skillFacts.find(i => i.name === 'load_skill' && i.status === 'completed');
+assert.equal(skillGuess?.code, 'tool-not-allowed', 'same-batch skill guess must refuse with tool-not-allowed');
+assert.ok(skillLoad !== undefined, 'exact load_skill must complete');
+assert.deepEqual(
+  JSON.parse(skillSession.readToolValue({ requestId: 'sk1', conversationId: 'main', callRef: skillLoad.callRef, field: 'evidence' }).text),
+  { id: 'plain/guide', body: skillPlainBody },
+);
+skillRevoked = true;
+assert.throws(() => skillSession.messages(), error => error instanceof ServiceError && error.code === 'forbidden');
+assert.throws(() => skillSession.toolFacts({ requestId: 'sk1', conversationId: 'main' }), error => error instanceof ServiceError && error.code === 'forbidden');
+assert.throws(() => skillSession.readToolValue({ requestId: 'sk1', conversationId: 'main', callRef: skillLoad.callRef, field: 'evidence' }), error => error instanceof ServiceError && error.code === 'forbidden');
+assert.equal((await (await skillSession.submit('sk2', 'after-revoke')).wait()).status, 'failed');
+assert.equal(skillRevokedCalls, 0, 'revoked skill must trigger zero model calls');
+await skillServer.close();
+
+rmSync(skillRoot, { recursive: true, force: true });
+let skillReplayCalls = 0;
+const skillReplayServer = createAgentServer({
+  dataDir,
+  channels: [skillChannel],
+  providers,
+  authorize: () => true,
+  resolveCredential: () => 'secret',
+  protocol: {
+    async *stream() {
+      skillReplayCalls += 1;
+      yield { type: 'result', text: 'must-not-run', stop: 'stop' };
+    },
+  },
+});
+const skillCold = skillReplayServer.openSession({ channel: 'skill-chat', sessionId: skillSessionId, principal });
+assert.deepEqual(
+  await (await skillCold.submit('sk1', 'find plain guide')).wait(),
+  { status: 'completed', output: 'skill-pkg-done' },
+  'cold reopen must replay skill turn after deleting disk directory',
+);
+assert.equal(skillReplayCalls, 0, 'cold reopen skill replay must trigger zero model calls');
+await skillReplayServer.close();
+
+console.log(JSON.stringify({
+  firstCalls: first.calls,
+  replayCalls: replay.calls,
+  artifactPages: pageCount,
+  artifactExecutions: beforeExec,
+  handoffPages,
+  artifactRevokedCalls: revokedCalls,
+  recallSynthesisAttempts: recallSynthCalls,
+  recallArtifactPages: recallArtPages,
+  recallExecutions: recallReportExec,
+  recallRevokedCalls,
+  deferredExecutions: deferredExecs,
+  deferredReplayCalls,
+  skillRevokedCalls,
+  skillReplayCalls,
+}));
 `;
 
 /** The type-only consumer: one bare import, every required name exercised. */
 const CONSUMER_TS = `/** Strict consumer of the published declarations: only 'solaris-agent' is imported. */
-import { createAgentServer, defineGenerationChannel } from 'solaris-agent';
+import { createAgentServer, defineGenerationChannel, defineInteractiveChannel } from 'solaris-agent';
 import type { AgentServerHandle, SessionHandle, SubmissionHandle } from 'solaris-agent';
 
 /** Assembly options exactly as the package root types them for createAgentServer. */
@@ -121,6 +758,16 @@ const channel = defineGenerationChannel({
   instructions: 'Answer briefly.',
   sampling: { maxOutputTokens: 256 },
   readOutput: (text: string) => ({ text }),
+});
+
+export const recallInteractive = defineInteractiveChannel({
+  name: 'chat',
+  version: '1',
+  model: 'prov/text',
+  instructions: 'Recall typed.',
+  tools: ['clock', 'orders_lookup'],
+  deferredTools: ['orders_lookup'],
+  recall: { synthesis: true },
 });
 
 const options: ServerOptions = {
@@ -260,6 +907,8 @@ function report(filename, manifest, entryCount, tarballSize, evidence) {
   const kib = (tarballSize / 1024).toFixed(1);
   return `${filename} (${manifest.name}@${manifest.version}, ${String(entryCount)} entries, ${kib} KiB, LICENSE included): `
     + `ESM consumer completed in ${String(evidence.firstCalls)} model call, replay ${String(evidence.replayCalls)}, `
+    + `handoff ${evidence.handoffPages} pages, cold replay and revoked dispatch 0, `
+    + `manual compact adopted, recall/read_artifact ${evidence.recallArtifactPages} pages, noop and rolling rewind passed, `
     + `tsc ${evidence.tsc} --noEmit --strict ok against ${evidence.resolved}`;
 }
 
@@ -314,7 +963,27 @@ async function main() {
     writeFileSync(join(consumerDir, 'consumer.mjs'), CONSUMER_ESM);
     const output = run(process.execPath, ['consumer.mjs', dataDir], { cwd: consumerDir });
     const evidence = JSON.parse(output.trim().split('\n').at(-1));
-    assert.deepEqual(evidence, { firstCalls: 1, replayCalls: 0 }, 'consumer evidence must report one model call and a replay without a second call');
+    assert.equal(evidence.firstCalls, 1, 'consumer evidence must report one generation model call');
+    assert.equal(evidence.replayCalls, 0, 'consumer evidence must report zero replay model calls');
+    assert.ok(evidence.artifactPages >= 2, 'consumer evidence must report multi-page p1 reconstruction');
+    assert.equal(evidence.artifactExecutions, 1, 'consumer evidence must report one business tool execution');
+    assert.equal(evidence.artifactRevokedCalls, 0, 'consumer evidence must report zero model calls after revocation');
+    assert.equal(evidence.recallSynthesisAttempts, 1, 'consumer evidence must report one recall synthesis attempt');
+    assert.ok(evidence.recallArtifactPages >= 2, 'consumer evidence must report multi-page recall -> p1 reconstruction');
+    assert.equal(evidence.recallExecutions, 1, 'consumer evidence must report one recall business tool execution');
+    assert.equal(evidence.recallRevokedCalls, 0, 'consumer evidence must report zero model calls after uncited recall revocation');
+    assert.equal(evidence.deferredExecutions, 1, 'consumer evidence must report one deferred target tool execution');
+    assert.equal(evidence.deferredReplayCalls, 0, 'consumer evidence must report zero replay model calls for deferred turn');
+    assert.equal(evidence.skillRevokedCalls, 0, 'consumer evidence must report zero model calls after skill revocation');
+    assert.equal(evidence.skillReplayCalls, 0, 'consumer evidence must report zero replay model calls for skill turn');
+
+    // Re-run the public interrupt scenarios against the installed tarball.
+    const milestone = readFileSync(join(packageDir, 'dist/test/interrupt-milestone.test.js'), 'utf8');
+    const installedMilestone = milestone.replace("from '../src/index.js'", "from 'solaris-agent'");
+    assert.notEqual(installedMilestone, milestone);
+    writeFileSync(join(consumerDir, 'interrupt-milestone.test.mjs'), installedMilestone);
+    run(process.execPath, ['--test', 'interrupt-milestone.test.mjs'], { cwd: consumerDir });
+    console.log('tarball interrupt passed: live child and unclaimed cold recovery');
 
     // Compile a consumer file against the installed declarations only.
     const { tsc, typesDir, version } = toolchain(manifest.devDependencies ?? {});

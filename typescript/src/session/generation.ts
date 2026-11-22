@@ -3,15 +3,14 @@ import { buildGenerationMessages, fencePrefix } from '../core/context/messages.j
 import { dispatchAttempt } from '../core/execution/dispatch.js';
 import type { Change } from '../storage/journal.js';
 import { buildRequest, requestAttribution } from '../core/model/request.js';
-import { applySelection, attachSources } from '../core/model/selection.js';
+import { applySelection, attachSources, frozenBinding } from '../core/model/selection.js';
 import type { FrozenRequest } from '../core/model/request.js';
 import type { GenerationChannel } from '../definitions/generationChannel.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ModelResult } from '../llm/types.js';
-import { authorizeRequestRead, skillOutbound } from '../core/model/skillText.js';
+import { authorizeRequestRead, estimateOutboundTokens, setOutboundTokenEstimate, skillOutbound } from '../core/model/skillText.js';
 import { isJsonObject } from '../util/json.js';
 import { nextAttemptNumber } from './attempts.js';
-import { resolveSecret } from './credential.js';
 import type { InputRecord, Session } from './session.js';
 import type { Submission } from './submission.js';
 
@@ -36,20 +35,22 @@ function validatedOutput(channel: GenerationChannel, result: ModelResult, conten
 function freezeRequest(session: Session, channel: GenerationChannel, record: InputRecord): { requestRef: string; record: FrozenRequest } | null {
   const selection = session.selectionFor(record.requestId);
   const selected = applySelection(selection.host, {
-    record: selection.record, selector: 'generate', source: channel, entry: session.model,
+    record: selection.record, selector: 'generate', source: channel,
+    binding: { provider: session.provider, entry: session.model },
     messages: buildGenerationMessages(channel.instructions, record.content), prefix: fencePrefix,
   });
   const attribution = requestAttribution('generation', 'answer', record.requestId);
-  const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
+  const frozen = buildRequest(selected.source, selected.binding, selected.messages, attribution, selected.specs);
   attachSources(frozen.record, selection.record);
+  setOutboundTokenEstimate(frozen.record, estimateOutboundTokens(session, frozen.record));
   const changes: Change[] = [{ id: `request:${frozen.ref}`, value: frozen.record }];
   if (!session.commitOwnedModel(record.requestId, changes, batch => { session.commitChanges(batch); })) return null;
   return { requestRef: frozen.ref, record: frozen.record };
 }
 
 /** Decide dispatch: deny fails, unknown blocks, allow proceeds. */
-function authorizeDispatch(session: Session, submission: Submission, record: InputRecord): boolean {
-  const decision = session.executeDecision();
+function authorizeDispatch(session: Session, submission: Submission, record: InputRecord, model: string): boolean {
+  const decision = session.executeDecision(model);
   if (decision === true) return true;
   if (decision === false) session.failInput(submission, record, 'forbidden');
   else session.blockInput(submission, record, 'authorization-unavailable');
@@ -111,21 +112,23 @@ export function frozenAnswerRef(session: Session, requestId: string): string | n
     as failed with no usage. A resume sends the same request at the next
     attempt number. */
 async function dispatch(session: Session, submission: Submission, record: InputRecord, frozen: { requestRef: string; record: FrozenRequest }, attemptNumber: number): Promise<ModelResult | null> {
+  const { provider, entry } = frozenBinding(session.selectionFor(record.requestId).host, frozen.record, session.provider);
   return await dispatchAttempt({
     requestRef: frozen.requestRef,
     ...(attemptNumber === 1 ? {} : { attemptNumber }),
     attemptObservation: (ref, number) => session.attemptObservation(ref, number),
     request: frozen.record,
     protocol: session.protocol,
-    provider: session.provider,
+    provider,
+    contextTokens: entry.contextTokens,
     deadlineAt: session.deadlineAt(),
     signal: submission.signal,
-    secret: () => resolveSecret(session),
+    secret: () => session.secretFor(provider),
     outbound: request => skillOutbound(session, request),
     authorizeSources: request => authorizeRequestRead(session, request),
     record: attempt => session.recordAttempt(frozen.requestRef, attempt),
     reauthorize: () => {
-      session.check('execute');
+      session.check('execute', frozen.record.model);
       // The execute callback is the last host callback before dispatch and may
       // have revoked a source right while still allowing execution, so the
       // whole frozen set is checked again under the registered attempt. A
@@ -155,7 +158,7 @@ async function dispatch(session: Session, submission: Submission, record: InputR
 export async function runGeneration(session: Session, channel: GenerationChannel, submission: Submission, record: InputRecord, resumeRef?: string): Promise<void> {
   const frozen = resumeRef === undefined ? freezeRequest(session, channel, record) : loadFrozen(session, resumeRef);
   if (frozen === null) return;
-  if (!authorizeDispatch(session, submission, record)) return;
+  if (!authorizeDispatch(session, submission, record, frozen.record.model)) return;
   const number = resumeRef === undefined ? 1 : nextAttemptNumber(session.journal.records, frozen.requestRef);
   const result = await dispatch(session, submission, record, frozen, number);
   if (result === null) return;

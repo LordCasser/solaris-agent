@@ -43,14 +43,16 @@ export function factScope(value: unknown): FactScope {
 
 function inputOf(records: ReadonlyMap<string, unknown>, id: string): Record<string, unknown> {
   const value = object(records.get(`input:${id}`));
-  if (value.requestId !== id || !['accepted', 'completed', 'failed', 'cancelled', 'blocked', 'included', 'queued', 'discarded'].includes(text(value.status))) throw corrupt();
+  if (value.requestId !== id || !['accepted', 'completed', 'failed', 'cancelled', 'blocked', 'included', 'queued', 'pending', 'discarded'].includes(text(value.status))) throw corrupt();
   return value;
 }
 
 function mainTurn(records: ReadonlyMap<string, unknown>, requestId: string): { turnId: string; canonical: string } | null {
   const input = inputOf(records, requestId);
-  if (input.status === 'queued' || input.status === 'discarded') {
-    if (input.turnId !== undefined) throw corrupt();
+  if (input.status === 'queued' || input.status === 'pending' || input.status === 'discarded') {
+    if (input.status === 'queued' && input.turnId !== undefined) throw corrupt();
+    if (input.status === 'pending' && (typeof input.turnId !== 'string' || input.turnId === '')) throw corrupt();
+    if (input.status === 'discarded' && input.turnId !== undefined && (typeof input.turnId !== 'string' || input.turnId === '')) throw corrupt();
     return null;
   }
   if (input.status !== 'included') throw corrupt();

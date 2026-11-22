@@ -178,6 +178,7 @@ fn delegating_chat_channel() -> Channel {
 
 fn flow_channel() -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -212,6 +213,7 @@ fn generation_channel() -> Channel {
 
 fn loop_channel() -> Channel {
     define_loop_channel(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -1203,6 +1205,12 @@ async fn each_open_source_of_work_keeps_points_and_busy_rewind() {
         );
         let branch = page["branch"].clone();
         let journal = journal_text(data_dir.path(), "chat", &session_id);
+        let refusal = session.compact("compact", &branch).await.unwrap_err();
+        assert_eq!(
+            (refusal.code.as_str(), refusal.status),
+            ("compaction-busy", 409),
+            "{name}"
+        );
         let error = session
             .rewind(
                 &Uuid::new_v4().to_string(),

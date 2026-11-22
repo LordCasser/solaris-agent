@@ -80,7 +80,7 @@ pub(crate) fn decorate(
 }
 
 /// point 采用本批之后的完整事实;workflow 的 accepted 父输入可在 save 时仍开放。
-/// 调查/child turn、未配对调用、pending attempt 与待消费材料必须已经收尾。
+/// 调查/child turn、未配对调用、pending attempt、排队或 pending 打断输入与待消费材料必须已经收尾。
 fn settled_boundary(kind: SessionKind, records: &BTreeMap<String, Value>) -> bool {
     let mut calls = BTreeSet::new();
     let mut receipts = BTreeSet::new();
@@ -90,7 +90,7 @@ fn settled_boundary(kind: SessionKind, records: &BTreeMap<String, Value>) -> boo
             return false;
         }
         if id.starts_with(INPUT_PREFIX) {
-            if status == "queued" {
+            if status == "queued" || status == "pending" {
                 return false;
             }
             if record["turnId"].is_null()

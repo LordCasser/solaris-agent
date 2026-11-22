@@ -57,7 +57,7 @@ export type ConversationSpend = {
 };
 
 /** The sampling roles that spend the conversation they run in. */
-const SPENDING_PURPOSES: readonly unknown[] = ['answer', 'summary', 'ask'];
+const SPENDING_PURPOSES: readonly unknown[] = ['answer', 'summary', 'ask', 'recall'];
 
 /** Distinct frozen logical requests owned by one external submission.
 
@@ -126,7 +126,25 @@ export function takeModelCall(spend: ConversationSpend): void {
   if (conversationModelCalls(spend) >= spend.ceiling) throw new ServiceError('model-limit');
 }
 
-/** Attempts of this conversation's own answer, summary and ask requests. */
+/** Remaining logical model calls under the input's shared quota, or undefined when unbounded. */
+export function remainingSharedModelCalls(records: ReadonlyMap<string, unknown>, input: unknown, submissionId: string): number | undefined {
+  if (!isJsonObject(input)) return undefined;
+  const selection = input.selection;
+  if (!isJsonObject(selection)) return undefined;
+  const limits = selection.limits;
+  if (!isJsonObject(limits) || !('maxModelCalls' in limits)) return undefined;
+  const ceiling = limits.maxModelCalls;
+  if (typeof ceiling !== 'number') return undefined;
+  return ceiling - logicalModelCalls(records, submissionId);
+}
+
+/** Remaining model calls under one conversation's channel ceiling, or undefined when unbounded. */
+export function remainingConversationModelCalls(spend: ConversationSpend): number | undefined {
+  if (spend.ceiling === undefined) return undefined;
+  return spend.ceiling - conversationModelCalls(spend);
+}
+
+/** Attempts of this conversation's own answer, summary, ask and recall requests. */
 function conversationModelCalls(spend: ConversationSpend): number {
   const owned = new Set<string>();
   for (const [id, value] of spend.records) {

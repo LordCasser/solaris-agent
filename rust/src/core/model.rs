@@ -7,10 +7,15 @@ mod attempt;
 pub(crate) mod observation;
 mod request;
 pub(crate) mod selection;
+pub(crate) mod skill_catalog;
 pub(crate) mod skill_text;
 
 pub(crate) use attempt::{
-    failed_attempt, pending_attempt, public_diagnostics, run_attempt, started_at,
-    stopped_unknown_attempt, succeeded_attempt, with_number,
+    ATTEMPT_INTERRUPTED, cancelled_attempt_at, failed_attempt, pending_attempt, public_diagnostics,
+    run_attempt, started_at, stopped_unknown_attempt, succeeded_attempt, with_number,
 };
-pub(crate) use request::{Attribution, Purpose, Sampling, build_request, reestimate_budget};
+pub(crate) use request::{
+    Attribution, Purpose, RecallCandidateLocator, RecallNext, RecallRequestLink, Sampling,
+    build_request, parse_recall_link, reestimate_budget, save_estimated_input, submitter_input_id,
+    submitter_snapshot,
+};

@@ -9,12 +9,271 @@ use std::sync::Arc;
 use super::handle::{Session, start, validate_input};
 use super::interactive::{admission, admission_on_branch, require_capacity};
 use super::r#loop as loop_session;
-use super::state::{OPEN_TURNS, SessionState, change, input_id};
+use super::state::{OPEN_TURNS, SessionState, change, input_id, stopped_turn};
 use super::submission::Submission;
-use super::{SessionKind, workflow};
+use super::{SessionKind, SubmitMode, SubmitOptions, Submitter, workflow};
 use crate::core::conversation::inbox::{self, TargetKind};
+use crate::core::conversation::{INTERRUPT_NOTE, RECORD_KEY, append_messages};
 use crate::errors::{Error, Result};
+use crate::records::attempt::select_attempts;
 use crate::records::timeline;
+
+/// 统一选项接纳入口:分派 followUp、steer 与同轮原位打断(`mode = Interrupt`)。
+pub(crate) fn submit_with_options(
+    session: &Arc<Session>,
+    request_id: &str,
+    content: &str,
+    options: SubmitOptions<'_>,
+) -> Result<Arc<Submission>> {
+    let mode = options.mode.unwrap_or(SubmitMode::FollowUp);
+    if mode == SubmitMode::Interrupt {
+        return submit_interrupt(session, request_id, content, options);
+    }
+    let state = match replay(
+        session,
+        session.lock(),
+        request_id,
+        options.submitter.as_ref(),
+    )? {
+        Replay::Existing(existing) => return Ok(existing),
+        Replay::Open(state) => state,
+    };
+    if options.turn_id.is_some() {
+        return Err(Error::new("invalid-input", 400));
+    }
+    drop(state);
+    submit(
+        session,
+        request_id,
+        content,
+        options.branch_id,
+        mode == SubmitMode::Steer,
+        options.submitter,
+    )
+}
+
+/// 同轮原位打断接纳:首个宿主回调前捕获分支与候选采样,最终同步段单批落盘生效。
+fn submit_interrupt(
+    session: &Arc<Session>,
+    request_id: &str,
+    content: &str,
+    options: SubmitOptions<'_>,
+) -> Result<Arc<Submission>> {
+    let state = match replay(
+        session,
+        session.lock(),
+        request_id,
+        options.submitter.as_ref(),
+    )? {
+        Replay::Existing(existing) => return Ok(existing),
+        Replay::Open(state) => state,
+    };
+    let Some(turn_id) = options.turn_id.filter(|id| !id.is_empty()) else {
+        return Err(Error::new("invalid-input", 400));
+    };
+    if options.branch_id.is_some_and(str::is_empty) {
+        return Err(Error::new("invalid-branch-id", 400));
+    }
+    validate_input(request_id, content)?;
+    if let Some(submitter) = options.submitter.as_ref() {
+        require_submitter_shape(submitter)?;
+    }
+    if state.kind != SessionKind::Interactive || options.submitter.is_some() {
+        return Err(Error::new("unsupported-capability", 400));
+    }
+    let entry_branch = current_branch(&state, None)?;
+    let branch_id = options
+        .branch_id
+        .map_or_else(|| entry_branch.clone(), str::to_owned);
+    let captured = interrupt_candidate(&state, turn_id)?;
+    drop(state);
+
+    session.check("submit")?;
+    let at = crate::util::now();
+
+    let mut state = session.lock();
+    state = match replay(session, state, request_id, None)? {
+        Replay::Existing(existing) => return Ok(existing),
+        Replay::Open(state) => state,
+    };
+    super::summary_resume::require_no_manual(&state)?;
+    let _ = current_branch(&state, Some(&entry_branch))?;
+    let _ = current_branch(&state, Some(&branch_id))?;
+
+    let Some(turn) = state.turns.get(turn_id).cloned() else {
+        return Err(Error::new("turn-not-found", 404));
+    };
+    let Some(turn_owner_id) = turn["requestId"].as_str() else {
+        return Err(corrupt());
+    };
+    let Some(turn_owner) = state.input(turn_owner_id) else {
+        return Err(Error::new("turn-not-found", 404));
+    };
+    if turn_owner["turnId"].as_str() != Some(turn_id) {
+        return Err(Error::new("turn-not-found", 404));
+    }
+    let other_open = state.inputs.values().any(|inp| {
+        matches!(inp["status"].as_str(), Some("accepted" | "included"))
+            && inp["turnId"].as_str().is_some_and(|tid| {
+                tid != turn_id
+                    && state.turns.get(tid).is_some_and(|t| {
+                        OPEN_TURNS.contains(&t["status"].as_str().unwrap_or_default())
+                    })
+            })
+    });
+    if turn_owner["branchId"].as_str() != Some(branch_id.as_str()) || other_open {
+        return Err(Error::new("turn-mismatch", 409));
+    }
+    let effective_dl = match (
+        turn_owner["deadlineAt"].as_str(),
+        turn["deadlineAt"].as_str(),
+    ) {
+        (Some(a), Some(b)) => Some(if crate::util::epoch_ms(a) <= crate::util::epoch_ms(b) {
+            a
+        } else {
+            b
+        }),
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+    let at_ms = crate::util::epoch_ms(&at);
+    if !OPEN_TURNS.contains(&turn["status"].as_str().unwrap_or_default())
+        || stopped_turn(state.stop.as_ref(), &turn).is_some()
+        || effective_dl.is_some_and(|dl| crate::util::epoch_ms(dl) <= at_ms)
+    {
+        return Err(Error::new("turn-finished", 409));
+    }
+    if state.journal.closed() {
+        return Err(Error::new("session-closed", 503));
+    }
+    let current = interrupt_candidate(&state, turn_id)?;
+    let (Some(captured), Some((request_ref, attempt_num))) = (&captured, current) else {
+        return Err(Error::new("no-interruptible-answer", 409));
+    };
+    if session.closing()
+        || turn["status"] != "running"
+        || captured.0 != request_ref
+        || captured.1 != attempt_num
+        || state.inputs.values().any(|inp| inp["status"] == "pending")
+    {
+        return Err(Error::new("no-interruptible-answer", 409));
+    }
+
+    let timeout_ms =
+        super::selection::selected_timeout(&state)?.or_else(|| session.channel().timeout_ms());
+    let mut input_record = serde_json::json!({
+        "requestId": request_id,
+        "content": content,
+        "branchId": branch_id,
+        "status": "pending",
+        "turnId": turn_id,
+        "interrupt": {"requestRef": request_ref, "attempt": attempt_num},
+        "acceptedAt": at,
+        "admittedSeq": state.order.len() as u64 + 1,
+    });
+    if let (Some(ms), Some(base_ms)) = (timeout_ms, at_ms) {
+        input_record["deadlineAt"] = serde_json::json!(crate::util::iso_at(base_ms + ms as i64));
+    }
+
+    let selected = select_attempts(state.journal.records(), state.journal.order())?
+        .into_iter()
+        .find(|item| item.request_reference == request_ref && item.number == attempt_num)
+        .ok_or_else(|| Error::new("no-interruptible-answer", 409))?;
+    let attempt_key = selected.id.to_owned();
+    let pending_attempt_val = selected.value.clone();
+    let conversation = state.conversation.as_ref().ok_or_else(corrupt)?.clone();
+    let index = conversation["messageCount"].as_u64().ok_or_else(corrupt)? as usize;
+
+    let mut changes = vec![
+        change(input_id(request_id), input_record),
+        change(
+            format!("interrupt:{request_ref}:{attempt_num}"),
+            serde_json::json!({
+                "requestId": request_id,
+                "turnId": turn_id,
+                "branchId": branch_id,
+                "requestRef": request_ref,
+                "attempt": attempt_num,
+                "index": index,
+            }),
+        ),
+    ];
+    append_messages(
+        &mut changes,
+        RECORD_KEY,
+        &conversation,
+        vec![serde_json::json!({
+            "role": "system",
+            "kind": "interrupt",
+            "content": INTERRUPT_NOTE,
+            "requestId": request_id,
+            "createdAt": at,
+        })],
+        turn_id,
+    );
+    changes.push(change(attempt_key, pending_attempt_val));
+
+    let obs_handle = state.commit_interrupt_batch(&request_ref, attempt_num, &mut changes)?;
+    let submission = Arc::new(Submission::new(request_id.to_owned()));
+    state
+        .submissions
+        .insert(request_id.to_owned(), Arc::clone(&submission));
+    drop(state);
+
+    crate::core::model::observation::lock(&obs_handle).interrupt();
+    session.notify_waiters();
+    Ok(submission)
+}
+
+/// 按物理登记序取指定主轮最新冻结的 `interactive-turn/answer` 请求。
+pub(crate) fn latest_main_answer(
+    state: &SessionState,
+    turn_id: &str,
+) -> Option<(String, serde_json::Value)> {
+    let records = state.journal.records();
+    state.journal.order().iter().rev().find_map(|id| {
+        let reference = id.strip_prefix("request:")?;
+        let record = records.get(id)?;
+        (record["origin"] == "interactive-turn"
+            && record["purpose"] == "answer"
+            && record["owner"]["turnId"].as_str() == Some(turn_id)
+            && record["owner"]["conversationKey"].as_str() == Some(RECORD_KEY))
+        .then(|| (reference.to_owned(), record.clone()))
+    })
+}
+
+/// 当前进程内已实际启动(`started == true`)且尚未持久采纳结果或失效决定的主回答采样。
+pub(crate) fn interrupt_candidate(
+    state: &SessionState,
+    turn_id: &str,
+) -> Result<Option<(String, u64)>> {
+    let Some((request_ref, answer)) = latest_main_answer(state, turn_id) else {
+        return Ok(None);
+    };
+    if answer.get("result").is_some() {
+        return Ok(None);
+    }
+    let records = state.journal.records();
+    let attempt = crate::core::execution::next_attempt_number_in(records, &request_ref) - 1;
+    if attempt < 1 || records.contains_key(&format!("interrupt:{request_ref}:{attempt}")) {
+        return Ok(None);
+    }
+    let is_pending = select_attempts(records, state.journal.order())?
+        .into_iter()
+        .any(|item| {
+            item.request_reference == request_ref
+                && item.number == attempt
+                && item.value["status"] == "pending"
+        });
+    if !is_pending {
+        return Ok(None);
+    }
+    let started = state
+        .attempt_observations
+        .get(&(request_ref.clone(), attempt))
+        .is_some_and(|handle| crate::core::model::observation::lock(handle).started);
+    Ok(started.then_some((request_ref, attempt)))
+}
 
 /// 在最终提交锁内接纳输入。`branch_id == None` 表示捕获此刻的 current。
 ///
@@ -33,28 +292,47 @@ pub(crate) fn submit(
     content: &str,
     branch_id: Option<&str>,
     steer: bool,
+    submitter: Option<Submitter>,
 ) -> Result<Arc<Submission>> {
-    let state = session.lock();
-    if let Some(existing) = state.submissions.get(request_id).cloned() {
-        // 授权回调可以重入本 session 的只读入口，故先放锁再问宿主。
-        drop(state);
-        session.check("read")?;
-        return Ok(existing);
-    }
+    let state = match replay(session, session.lock(), request_id, submitter.as_ref())? {
+        Replay::Existing(existing) => return Ok(existing),
+        Replay::Open(state) => state,
+    };
 
     if steer && state.kind != SessionKind::Interactive {
         return Err(Error::new("unsupported-capability", 400));
     }
     // requestId 形状与正文先于授权与业务校验:多错误输入的错误优先级固化为
-    // "格式→授权→业务"(design-f12 D1)。
+    // "格式→授权→业务"(design-f12 D1)。带提交者的新 ID 紧接着校验两个非空
+    // 字段，再拒绝非 interactive followUp，然后才过 submit 门。
     validate_input(request_id, content)?;
+    if let Some(submitter) = submitter.as_ref() {
+        require_submitter_shape(submitter)?;
+        if steer || state.kind != SessionKind::Interactive {
+            return Err(Error::new("unsupported-capability", 400));
+        }
+    }
     // 新 ID 的 submit 门:在幂等查找与格式校验之后、任何宿主 staging 回调与
     // 业务校验(branch/current/容量)之前;拒绝或无法确认时零追加、零宿主回调
     // (design-f12 D1)。replay 路径维持上面的 read。普通 submit、steer、
     // continue_workflow 与忙时 interrupt_and_send 的四个接纳入口共用同一位。
+    // 只有这次可信新接纳才把 submitter 附在原授权描述上。
     drop(state);
-    session.check("submit")?;
+    if let Some(submitter) = submitter.as_ref() {
+        session.check_submit(submitter)?;
+    } else {
+        session.check("submit")?;
+    }
     let mut state = session.lock();
+    // 授权回调可能重入并接纳同一个 ID。重新拿锁后先按原 read 复核，
+    // 已有记录直接返回或冲突，不能再用本次批次覆盖它。
+    state = match replay(session, state, request_id, submitter.as_ref())? {
+        Replay::Existing(existing) => return Ok(existing),
+        Replay::Open(state) => state,
+    };
+    if state.kind == SessionKind::Interactive {
+        super::summary_resume::require_no_manual(&state)?;
+    }
     if matches!(state.kind, SessionKind::Generation | SessionKind::Loop) {
         if branch_id.is_some() {
             return Err(Error::new("unsupported-capability", 400));
@@ -118,11 +396,10 @@ pub(crate) fn submit(
         };
         state = session.lock();
         // 同 ID 在回调里成功接纳时优先返回原句柄,仍锁外复核当前读取权。
-        if let Some(existing) = state.submissions.get(request_id).cloned() {
-            drop(state);
-            session.check("read")?;
-            return Ok(existing);
-        }
+        state = match replay(session, state, request_id, submitter.as_ref())? {
+            Replay::Existing(existing) => return Ok(existing),
+            Replay::Open(state) => state,
+        };
         if session.closing() {
             return Err(Error::new("session-closed", 503));
         }
@@ -214,6 +491,12 @@ pub(crate) fn submit(
     let point_kind = (state.kind == SessionKind::Workflow).then_some("workflow-start");
     // 全部宿主 staging(initial/progress)已经返回;本同步段里的 configure 决定
     // 的才是这一批。选择与输入同批提交,之后 configure/rebind 不改变它。
+    if let Some(submitter) = submitter.as_ref() {
+        record["submitter"] = serde_json::json!({
+            "namespace": submitter.namespace,
+            "id": submitter.id,
+        });
+    }
     super::selection::stamp_admitted(&state, &mut changes, &mut record)?;
     let seq = state.journal.seq();
     if super::selection::skill_read_needed(&record)? {
@@ -221,10 +504,12 @@ pub(crate) fn submit(
         drop(state);
         super::selection::authorize_selected(session, &record)?;
         state = session.lock();
-        if let Some(existing) = state.submissions.get(request_id).cloned() {
-            drop(state);
-            session.check("read")?;
-            return Ok(existing);
+        state = match replay(session, state, request_id, submitter.as_ref())? {
+            Replay::Existing(existing) => return Ok(existing),
+            Replay::Open(state) => state,
+        };
+        if state.kind == SessionKind::Interactive {
+            super::summary_resume::require_no_manual(&state)?;
         }
         super::selection::skill_read_current(session, &state, seq)?;
     }
@@ -289,6 +574,53 @@ fn is_initial_branch(state: &SessionState, branch_id: &str) -> Result<bool> {
 
 fn corrupt() -> Error {
     Error::new("corrupt-session", 503)
+}
+
+/// 已登记 requestId 的重读：先放锁过当前 `read`，再比较本次提交者。
+enum Replay<'a> {
+    Existing(Arc<Submission>),
+    Open(std::sync::MutexGuard<'a, SessionState>),
+}
+
+fn replay<'a>(
+    session: &'a Session,
+    state: std::sync::MutexGuard<'a, SessionState>,
+    request_id: &str,
+    submitter: Option<&Submitter>,
+) -> Result<Replay<'a>> {
+    let Some(existing) = state.submissions.get(request_id).cloned() else {
+        return Ok(Replay::Open(state));
+    };
+    // 未声明提交者的普通重读只交还句柄，不读取或复制记录上的身份。
+    let bound = submitter.and_then(|_| state.input(request_id).and_then(stored_submitter));
+    // 授权回调可以重入本 session 的只读入口，故先放锁再问宿主。
+    drop(state);
+    session.check("read")?;
+    if let Some(claimed) = submitter {
+        require_submitter_shape(claimed)?;
+        if bound.as_ref() != Some(claimed) {
+            return Err(Error::new("submitter-conflict", 409));
+        }
+    }
+    Ok(Replay::Existing(existing))
+}
+
+fn require_submitter_shape(submitter: &Submitter) -> Result<()> {
+    if submitter.namespace.is_empty() || submitter.id.is_empty() {
+        return Err(Error::new("invalid-submitter", 400));
+    }
+    Ok(())
+}
+
+/// 首次接纳写下的身份。缺字段或形状不完整都视为没有身份。
+fn stored_submitter(record: &serde_json::Value) -> Option<Submitter> {
+    let value = record.get("submitter")?;
+    let namespace = value.get("namespace")?.as_str()?.to_owned();
+    let id = value.get("id")?.as_str()?.to_owned();
+    if namespace.is_empty() || id.is_empty() {
+        return None;
+    }
+    Some(Submitter { namespace, id })
 }
 
 #[cfg(test)]
@@ -399,6 +731,7 @@ mod workflow_call_status {
             })
         };
         let channel = define_workflow_channel(WorkflowChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -461,6 +794,7 @@ mod workflow_call_status {
             Ok(json!({}))
         });
         let channel = define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,

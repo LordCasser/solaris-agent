@@ -20,21 +20,41 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
-use super::provider::{split_model, SAFE_INTEGER};
 use super::Channel;
+use super::provider::{SAFE_INTEGER, split_model};
 use crate::errors::{Error, Result};
 use crate::util::clone;
 
 /// 公开配置面声明的顶层字段。
-const SURFACE_FIELDS: [&str; 4] = ["conversations", "limits", "delegation", "knowledge"];
+const SURFACE_FIELDS: [&str; 5] = [
+    "conversations",
+    "limits",
+    "delegation",
+    "knowledge",
+    "discoverableSkills",
+];
 /// 一个 conversation 选择可开放的字段。
 const CONVERSATION_FIELDS: [&str; 4] = ["instructions", "model", "maxOutputTokens", "tools"];
 /// 委派选择可开放的字段。
 const DELEGATION_FIELDS: [&str; 3] = ["maxGeneration", "maxChildren", "targets"];
 /// knowledge 声明的字段:目录是宿主私有,`ids` 是公开选择。
 const KNOWLEDGE_FIELDS: [&str; 2] = ["directory", "ids"];
+/// discoverableSkills 声明的字段:目录、元数据与预算均不进公开配置视图。
+const DISCOVERABLE_FIELDS: [&str; 3] = ["directory", "entries", "catalogBudgetTokens"];
+/// 单条可发现技能元数据的精确字段集合。
+const DISCOVERABLE_ENTRY_FIELDS: [&str; 3] = ["id", "description", "whenToUse"];
+/// 可发现技能目录默认 token 预算。
+pub(crate) const DEFAULT_CATALOG_BUDGET: u64 = 512;
+
+/// 宿主声明的一条可发现技能元数据(私有快照保存,不进公开配置)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoverableSkillEntry {
+    pub id: String,
+    pub description: String,
+    pub when_to_use: String,
+}
 
 /// session 初始化记录里保存公开快照 `{options, values}` 的字段名。
 ///
@@ -220,6 +240,11 @@ fn limits(channel: &Channel) -> BTreeMap<&'static str, u64> {
         }
         Channel::Interactive(declared) => {
             limits.extend(declared.timeout_ms.map(|value| ("timeoutMs", value)));
+            limits.extend(
+                declared
+                    .max_model_calls
+                    .map(|value| ("maxModelCalls", value)),
+            );
             limits.extend(declared.max_tool_calls.map(|value| ("maxToolCalls", value)));
         }
         Channel::Workflow(declared) => {
@@ -604,6 +629,14 @@ pub(crate) fn freeze_surface(
         options.insert("knowledge".to_owned(), json!(ids));
         values.insert("knowledge".to_owned(), json!(empty));
     }
+    if declared.contains_key("discoverableSkills") {
+        let Some((_, entries, _)) = capture_discoverable(declared)? else {
+            return Err(invalid());
+        };
+        let ids: Vec<String> = entries.into_iter().map(|entry| entry.id).collect();
+        options.insert("discoverableSkills".to_owned(), json!(ids));
+        values.insert("discoverableSkills".to_owned(), json!(ids));
+    }
     Ok(Some(json!({
         "options": Value::Object(options),
         "values": Value::Object(values),
@@ -707,14 +740,17 @@ pub(crate) fn capture_instruction_presets(declaration: Option<&Value>) -> Instru
     InstructionPresets(captured)
 }
 
-/// 声明期留下的 skills 目录。`ids == None` 表示省略,初始化时打开发现到的全部 id。
+/// 声明期留下的 skills 目录与可发现目录声明。`ids == None` 表示省略,初始化时打开发现到的全部 id。
 ///
-/// 公开快照与 Debug 都不带目录。再次冻结已经去掉目录的快照时,调用方保留
-/// 第一次捕获的值,不把这份记录清掉。
+/// 公开快照与 Debug 都不带目录、元数据或预算。再次冻结已经去掉私有字段的快照时,
+/// 调用方保留第一次捕获的值,不把这份记录清掉。
 #[derive(Clone, Default)]
 pub struct KnowledgeCapture {
     pub directory: Option<String>,
     pub ids: Option<Vec<String>>,
+    pub discoverable_directory: Option<String>,
+    pub discoverable_entries: Option<Vec<DiscoverableSkillEntry>>,
+    pub catalog_budget_tokens: Option<u64>,
 }
 
 impl std::fmt::Debug for KnowledgeCapture {
@@ -723,42 +759,121 @@ impl std::fmt::Debug for KnowledgeCapture {
     }
 }
 
-/// 从原始声明取出目录,以及 `ids` 是省略还是一份列表。不读目录。
+/// 校验并捕获一份 `discoverableSkills` 声明。不扫描磁盘。
+fn capture_discoverable(
+    declaration: &Map<String, Value>,
+) -> Result<Option<(Option<String>, Vec<DiscoverableSkillEntry>, u64)>> {
+    let Some(declared) = declaration.get("discoverableSkills") else {
+        return Ok(None);
+    };
+    let declared = object(declared)?;
+    if !declared
+        .keys()
+        .all(|key| DISCOVERABLE_FIELDS.contains(&key.as_str()))
+        || !declared.contains_key("entries")
+    {
+        return Err(invalid());
+    }
+    let has_knowledge = declaration.contains_key("knowledge");
+    let directory = if has_knowledge {
+        if declared.contains_key("directory") {
+            return Err(invalid());
+        }
+        None
+    } else {
+        let dir = declared
+            .get("directory")
+            .and_then(Value::as_str)
+            .filter(|dir| !dir.is_empty())
+            .ok_or_else(invalid)?;
+        Some(dir.to_owned())
+    };
+    let raw_entries = declared["entries"].as_array().ok_or_else(invalid)?;
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    let mut seen = HashSet::with_capacity(raw_entries.len());
+    for item in raw_entries {
+        let fields = object(item)?;
+        if fields.len() != DISCOVERABLE_ENTRY_FIELDS.len()
+            || !DISCOVERABLE_ENTRY_FIELDS
+                .iter()
+                .all(|key| fields.contains_key(*key))
+        {
+            return Err(invalid());
+        }
+        let id = required_text(&fields["id"])?;
+        let description = required_text(&fields["description"])?;
+        let when_to_use = required_text(&fields["whenToUse"])?;
+        if !seen.insert(id.clone()) {
+            return Err(invalid());
+        }
+        entries.push(DiscoverableSkillEntry {
+            id,
+            description,
+            when_to_use,
+        });
+    }
+    let catalog_budget_tokens = match declared.get("catalogBudgetTokens") {
+        None => DEFAULT_CATALOG_BUDGET,
+        Some(budget) => safe_integer(budget, 1).ok_or_else(invalid)?,
+    };
+    Ok(Some((directory, entries, catalog_budget_tokens)))
+}
+
+fn required_text(value: &Value) -> Result<String> {
+    let text = value.as_str().ok_or_else(invalid)?;
+    if text.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(text.to_owned())
+}
+
+/// 从原始声明取出目录、`ids` 以及可发现技能声明。不读目录。
 pub(crate) fn capture_knowledge(declaration: Option<&Value>) -> KnowledgeCapture {
     let Some(declared) = declaration.and_then(Value::as_object) else {
         return KnowledgeCapture::default();
     };
-    let Some(knowledge) = declared.get("knowledge").and_then(Value::as_object) else {
-        return KnowledgeCapture::default();
+    let (directory, ids) = match declared.get("knowledge").and_then(Value::as_object) {
+        Some(knowledge) => match knowledge
+            .get("directory")
+            .and_then(Value::as_str)
+            .filter(|directory| !directory.is_empty())
+        {
+            Some(directory) => {
+                let ids = match knowledge.get("ids") {
+                    None => None,
+                    Some(Value::Array(items)) => Some(
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                    ),
+                    Some(_) => None,
+                };
+                (Some(directory.to_owned()), ids)
+            }
+            None => (None, None),
+        },
+        None => (None, None),
     };
-    let Some(directory) = knowledge
-        .get("directory")
-        .and_then(Value::as_str)
-        .filter(|directory| !directory.is_empty())
-    else {
-        return KnowledgeCapture::default();
-    };
-    let ids = match knowledge.get("ids") {
-        None => None,
-        Some(Value::Array(items)) => Some(
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
-        ),
-        Some(_) => None,
-    };
+    let (discoverable_directory, discoverable_entries, catalog_budget_tokens) =
+        match capture_discoverable(declared).ok().flatten() {
+            Some((dir, entries, budget)) => (dir, Some(entries), Some(budget)),
+            None => (None, None, None),
+        };
     KnowledgeCapture {
-        directory: Some(directory.to_owned()),
+        directory,
         ids,
+        discoverable_directory,
+        discoverable_entries,
+        catalog_budget_tokens,
     }
 }
 
-/// 只在这份声明仍带着目录时覆盖。已冻结快照没有目录,第二次装配必须留住首次捕获。
+/// 只在这份声明仍带着私有技能声明时覆盖。已冻结快照没有这些私有字段,第二次装配必须留住首次捕获。
 pub(crate) fn adopt_knowledge(slot: &mut KnowledgeCapture, declaration: Option<&Value>) {
     let captured = capture_knowledge(declaration);
-    if captured.directory.is_some() {
+    if captured.directory.is_some() || captured.discoverable_entries.is_some() {
         *slot = captured;
     }
 }
@@ -855,7 +970,31 @@ pub(crate) fn accept_explicit(
             json!(unique_strings(declared, &options["knowledge"])?),
         );
     }
+    // 成员资格只在 session 逐项核对 `read(skill:<id>)` 后再报告,防止无权主体探测隐藏 ID。
+    if let Some(declared) = declared.get("discoverableSkills") {
+        explicit.insert(
+            "discoverableSkills".to_owned(),
+            json!(exact_strings(declared)?),
+        );
+    }
     Ok(Value::Object(explicit))
+}
+
+fn exact_strings(value: &Value) -> Result<Vec<String>> {
+    let Some(items) = value.as_array() else {
+        return Err(invalid());
+    };
+    let mut names = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.as_str().filter(|name| !name.is_empty()) else {
+            return Err(invalid());
+        };
+        names.push(name.to_owned());
+    }
+    if names.iter().collect::<HashSet<_>>().len() != names.len() {
+        return Err(invalid());
+    }
+    Ok(names)
 }
 
 fn corrupt() -> Error {

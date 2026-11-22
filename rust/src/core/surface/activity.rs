@@ -26,7 +26,7 @@ pub(crate) struct ActivityRuntime {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Owner<'a> {
-    submission: &'a str,
+    submission: Option<&'a str>,
     turn: Option<&'a str>,
     conversation: Option<&'a str>,
 }
@@ -135,7 +135,7 @@ pub(crate) fn activity_view(
     let selected: Vec<_> = requests
         .iter()
         .filter(|request| {
-            selected_input.is_none_or(|input| request.owner.submission == input)
+            selected_input.is_none_or(|input| request.owner.submission == Some(input))
                 && conversation_id.is_none_or(|id| request.conversation_id == Some(id))
         })
         .collect();
@@ -155,7 +155,7 @@ pub(crate) fn activity_view(
         "sessionId": text(session, "sessionId")?, "commitSeq": commit_seq,
         "conversations": conversations, "requests": request_rows,
     });
-    let partials = partials(&selected, runtime);
+    let partials = partials(records, &selected, runtime);
     if !partials.is_empty() {
         view["partials"] = json!(partials);
     }
@@ -188,11 +188,19 @@ pub(super) fn visible_bindings(
     let session = record(records, "session")?;
     let selected_input = loop_input(records, order, text(session, "kind")?)?;
     let mut bindings: BTreeMap<String, TurnBinding> = BTreeMap::new();
-    for (_, request) in records
+    for (key, request) in records
         .iter()
         .filter(|(key, _)| key.starts_with("request:"))
     {
+        let reference = key.strip_prefix("request:").ok_or_else(corrupt)?;
+        if request["origin"] == "manual-compaction" {
+            super::request::manual_owner(records, reference, request)?;
+            continue;
+        }
         let owner = request.get("owner").ok_or_else(corrupt)?;
+        if owner.get("operationId").is_some() {
+            return Err(corrupt());
+        }
         let submission = text(owner, "submissionId")?;
         let conversation_key = optional_text(owner, "conversationKey")?;
         let Some(turn) = optional_text(owner, "turnId")? else {
@@ -325,33 +333,75 @@ fn requests<'a>(
             continue;
         }
         let value = request_record(records, reference)?;
+        if value["origin"] == "manual-compaction" {
+            let op_id = super::request::manual_owner(records, reference, value)?;
+            let op = record(records, &format!("compaction-op:{op_id}"))?;
+            let main_cid = text(record(records, "conversation:main")?, "conversationId")?;
+            let attempts = attempts.remove(reference).unwrap_or_default();
+            let current = attempts.iter().max_by_key(|attempt| attempt.number);
+            let stopped = op["status"] == "cancelled";
+            let finished = !matches!(op["status"].as_str(), Some("pending" | "blocked"));
+            let status = if value.get("result").is_some_and(|result| !result.is_null())
+                || attempts
+                    .iter()
+                    .any(|attempt| attempt.value["status"] == "succeeded")
+            {
+                "completed"
+            } else if stopped {
+                "cancelled"
+            } else {
+                match current.and_then(|attempt| attempt.value["status"].as_str()) {
+                    None if current.is_none() => "pending",
+                    Some("failed") => "failed",
+                    Some("pending") if !finished && runtime.active_requests.contains(reference) => {
+                        "running"
+                    }
+                    Some("pending") => "unknown",
+                    _ => return Err(corrupt()),
+                }
+            };
+            result.push(Request {
+                reference,
+                value,
+                owner: Owner {
+                    submission: None,
+                    turn: None,
+                    conversation: Some("conversation:main"),
+                },
+                conversation_id: Some(main_cid),
+                attempts,
+                status,
+            });
+            continue;
+        }
         let owner = owner(records, value)?;
+        let submission = owner.submission.ok_or_else(corrupt)?;
         let conversation_id = owner
             .conversation
             .map(|key| {
-                conversation_identity(
-                    records,
-                    key,
-                    owner.turn.ok_or_else(corrupt)?,
-                    owner.submission,
-                )
+                conversation_identity(records, key, owner.turn.ok_or_else(corrupt)?, submission)
             })
             .transpose()?;
         let attempts = attempts.remove(reference).unwrap_or_default();
         let current = attempts.iter().max_by_key(|attempt| attempt.number);
         let owner_state = owner_state(records, owner)?;
+        let invalidated = current.is_some_and(|attempt| {
+            attempt.value["status"] == "cancelled"
+                || records.contains_key(&format!("interrupt:{reference}:{}", attempt.number))
+        });
         let status = if value.get("result").is_some_and(|result| !result.is_null())
             || attempts
                 .iter()
                 .any(|attempt| attempt.value["status"] == "succeeded")
         {
             "completed"
-        } else if owner_state.stopped {
+        } else if owner_state.stopped || invalidated {
             "cancelled"
         } else {
             match current.and_then(|attempt| attempt.value["status"].as_str()) {
                 None if current.is_none() => "pending",
                 Some("failed") => "failed",
+                Some("cancelled") => "cancelled",
                 Some("pending")
                     if !owner_state.finished && runtime.active_requests.contains(reference) =>
                 {
@@ -380,8 +430,11 @@ fn requests<'a>(
 // activity does not depend on another surface's private aggregation helpers.
 fn own(value: &Value) -> Result<Owner<'_>> {
     let value = value.get("owner").ok_or_else(corrupt)?;
+    if value.get("operationId").is_some() {
+        return Err(corrupt());
+    }
     Ok(Owner {
-        submission: text(value, "submissionId")?,
+        submission: Some(text(value, "submissionId")?),
         turn: optional_text(value, "turnId")?,
         conversation: optional_text(value, "conversationKey")?,
     })
@@ -391,6 +444,7 @@ fn owner<'a>(records: &'a Records, mut value: &'a Value) -> Result<Owner<'a>> {
     let mut seen = BTreeSet::new();
     loop {
         let owner = own(value)?;
+        let submission = owner.submission.ok_or_else(corrupt)?;
         if let Some(source) = optional_text(value, "summaryFor")? {
             if !seen.insert(source) {
                 return Err(corrupt());
@@ -399,10 +453,34 @@ fn owner<'a>(records: &'a Records, mut value: &'a Value) -> Result<Owner<'a>> {
             if own(value)? != owner {
                 return Err(corrupt());
             }
+        } else if value["purpose"] == "recall" || value.get("recallFor").is_some() {
+            if value["purpose"] != "recall" {
+                return Err(corrupt());
+            }
+            let link =
+                crate::core::model::parse_recall_link(value.get("recallFor").ok_or_else(corrupt)?)?;
+            let answer_ref = value["recallFor"]["answerRef"]
+                .as_str()
+                .ok_or_else(corrupt)?;
+            if !seen.insert(answer_ref) {
+                return Err(corrupt());
+            }
+            let served = request_record(records, answer_ref)?;
+            if served["purpose"] != "answer" || own(served)? != owner {
+                return Err(corrupt());
+            }
+            let call = record(records, &format!("call:{}", link.call_ref))?;
+            if call["callRef"].as_str() != Some(link.call_ref.as_str())
+                || call["turnId"].as_str() != owner.turn
+                || call["requestId"].as_str() != Some(submission)
+            {
+                return Err(corrupt());
+            }
+            value = served;
         } else {
-            input_record(records, owner.submission)?;
+            input_record(records, submission)?;
             if let Some(turn) = owner.turn {
-                if turn_owner(records, turn)? != owner.submission {
+                if turn_owner(records, turn)? != submission {
                     return Err(corrupt());
                 }
             }
@@ -543,15 +621,15 @@ struct OwnerState {
 }
 
 fn owner_state(records: &Records, owner: Owner<'_>) -> Result<OwnerState> {
-    let input_status = text(input_record(records, owner.submission)?, "status")?;
+    let submission = owner.submission.ok_or_else(corrupt)?;
+    let input_status = text(input_record(records, submission)?, "status")?;
     let turn_status = owner
         .turn
         .map(|turn| text(turn_record(records, turn)?, "status"))
         .transpose()?;
     let stop = records.get("stop").is_some_and(|stop| {
-        stop["requestId"]
-            .as_str()
-            .is_none_or(|id| id == owner.submission)
+        stop.get("operationId").is_none_or(Value::is_null)
+            && stop["requestId"].as_str().is_none_or(|id| id == submission)
     });
     let cancelled = |status| matches!(status, "cancelled" | "discarded");
     Ok(OwnerState {
@@ -641,16 +719,18 @@ fn last_event<'a>(
     Ok(latest.map(|(_, at)| at))
 }
 
-fn partials(selected: &[&Request<'_>], runtime: &ActivityRuntime) -> Vec<Value> {
+fn partials(records: &Records, selected: &[&Request<'_>], runtime: &ActivityRuntime) -> Vec<Value> {
     runtime.partials.iter().filter_map(|partial| {
         let reference = partial["requestRef"].as_str()?;
         let request = selected.iter().find(|request| request.reference == reference)?;
         let current = request.attempts.iter().max_by_key(|attempt| attempt.number)?;
-        // 保留资格归持有进程;纯投影只核原 attempt 身份与未失效 owner 的已
-        // 提交身份,不以 pending/running、dispatch 活性或 owner 生命周期为
-        // 必要条件——消费退出未采用、已采用未写消息两个窗口都沿原身份可读。
-        // 身份字段仅在运行摘要显式携带时才比对(镜像 Python 的 `field in
-        // preview`),缺省由这里绑定已提交身份。
+        // 失效决定或已取消的最新 attempt 不再算在途预览。保留资格仍归持有
+        // 进程;除此之外只核原 attempt 身份,不以 owner 生命周期为必要条件。
+        if current.value["status"] == "cancelled"
+            || records.contains_key(&format!("interrupt:{reference}:{}", current.number))
+        {
+            return None;
+        }
         if current.number != partial["attempt"].as_u64()?
             || partial
                 .get("conversationId")
@@ -833,6 +913,39 @@ mod tests {
         fn call(&mut self, reference: &str, name: &str, prepared: Value) {
             self.put(&format!("call:{reference}"), json!({"callRef":reference,"name":name,"requestId":"r1","turnId":"root-turn","status":"running","prepared":prepared,"rawArguments":"SECRET", "evidence":{"value":"SECRET"}}));
         }
+    }
+
+    #[test]
+    fn an_invalidated_attempt_is_not_running_and_drops_its_preview() {
+        let mut snapshot = Snapshot::new("interactive");
+        snapshot.put(
+            MAIN,
+            json!({"conversationId": "main-id", "messageCount": 1}),
+        );
+        snapshot.turn("open", "r1", "running");
+        snapshot.input("r1", "accepted", Some("open"));
+        snapshot.request("current", "r1", Some("open"), Some(MAIN), "answer");
+        snapshot.attempt("current", 1, "pending");
+        snapshot.runtime.active_requests.insert("current".into());
+        snapshot.runtime.partials = vec![json!({
+            "requestRef": "current", "attempt": 1, "conversationId": "main-id",
+            "turnId": "open", "blocks": [{"kind": "text", "text": "SECRET"}],
+        })];
+        assert_eq!(snapshot.view(None)["requests"][0]["status"], "running");
+        assert!(snapshot.view(None).get("partials").is_some());
+        snapshot.put(
+            "interrupt:current:1",
+            json!({"requestRef": "current", "attempt": 1}),
+        );
+        let invalidated = snapshot.view(None);
+        assert_eq!(invalidated["requests"][0]["status"], "cancelled");
+        assert!(invalidated.get("partials").is_none());
+        assert_eq!(invalidated["conversations"][0]["modelCalls"], 1);
+        snapshot.records.remove("interrupt:current:1");
+        snapshot.records.get_mut("attempt:current:1").unwrap()["status"] = json!("cancelled");
+        snapshot.records.get_mut("attempt:current:1").unwrap()["usage"] = json!({"input": 2});
+        assert_eq!(snapshot.view(None)["requests"][0]["status"], "cancelled");
+        assert!(snapshot.view(None).get("partials").is_none());
     }
 
     #[test]

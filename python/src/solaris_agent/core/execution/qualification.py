@@ -27,7 +27,6 @@ class ConversationRun:
         self.generation = carrier.generation
         self._messages = carrier._messages
         self.end_parameters = carrier.end_parameters
-        self._end_validate = carrier._end_validate
         self._journal = carrier._journal
         self.protocol = carrier.protocol
         self.channel = carrier.channel
@@ -45,9 +44,9 @@ class ConversationRun:
         self.qualify()
         return self._carrier._append(batch)
 
-    def _check(self, action):
+    def _check(self, action, *, model=None):
         try:
-            self._carrier._check(action)
+            self._carrier._check(action, model=model)
         finally:
             self.qualify()
 

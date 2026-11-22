@@ -631,7 +631,8 @@ class WatchPreviewTests(unittest.IsolatedAsyncioTestCase):
                 await anext(observer)
                 submission = await session.submit(request_id="r1", content="go")
                 session.authorize = lambda access: (
-                    decision if ("model" in access or access.get("sources"))
+                    decision if (access.get("action") == "read"
+                                 and ("model" in access or access.get("sources")))
                     else True)
                 while True:
                     try:

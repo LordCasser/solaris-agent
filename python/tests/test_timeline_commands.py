@@ -515,8 +515,14 @@ class SafePointQueryTests(TimelineCommandTestCase):
                                                 principal=PRINCIPAL)
                 view = session.view()
                 self.assertEqual(view["kind"], kind)
-                self.assertEqual(view["capabilities"], {"rewind": expected},
-                                 "按 kind 判,不按是否已有分支记录")
+                self.assertEqual(view["capabilities"], {
+                    "manualCompact": kind == "interactive", "rewind": expected,
+                    "interruptInTurn": kind == "interactive",
+                }, "按 kind 判,不按是否已有分支记录")
+                if kind != "interactive":
+                    with self.assertRaises(ServiceError) as error:
+                        await session.compact({"operationId": "", "expectedHead": {}})
+                    self.assertEqual((error.exception.code, error.exception.status), ("unsupported-capability", 400))
 
 
 # --------------------------------------------------------------- rewind 命令
@@ -727,6 +733,9 @@ class OpenWorkTests(TimelineCommandTestCase):
         ("排队输入",
          {"input:r8": {"requestId": "r8", "status": "queued", "content": "hi"}},
          {"queued_inputs": 1}),
+        ("未领取 steer",
+         {"input:s": {"requestId": "s", "status": "queued", "delivery": "next-step", "branchId": "b1", "content": "later"}},
+         {"queued_inputs": 1}),
         ("在途工具调用",
          {"call:x1": {"callRef": "x1", "status": "running", "turnId": "t1"}},
          {"unpaired_calls": 1}),
@@ -771,6 +780,9 @@ class OpenWorkTests(TimelineCommandTestCase):
                 await self._assert_code("rewind-busy", 409, session.rewind,
                                         operation_id="op1", point_id="pn3",
                                         expected_head=self._head(session))
+                with self.assertRaises(ServiceError) as error:
+                    await session.compact({"operationId": "compact", "expectedHead": self._head(session)})
+                self.assertEqual((error.exception.code, error.exception.status), ("compaction-busy", 409))
                 self.assertEqual(self._lines(session), committed, "忙时不写任何事实")
                 self.assertEqual(_ids(session.safe_points()),
                                  _interactive_ids(session, "pn1", "pn2", "pn3", "pn4"),

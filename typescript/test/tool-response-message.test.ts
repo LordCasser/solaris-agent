@@ -123,7 +123,7 @@ test('pure declaration clones every ordered block and only explicit references c
 test('controlled record refusal through real dispatch preserves late pairing without body or forged reference', async t => {
   const source = { type: 'result', ...response(), responseRef: 'provider-forgery' } satisfies ModelEvent & { responseRef: string };
   const before = structuredClone(source);
-  const request = buildRequest({ model: 'prov/text', sampling: {} }, provider.models[0], [{ role: 'user', content: 'go' }], {
+  const request = buildRequest({ model: 'prov/text', sampling: {} }, { provider, entry: provider.models[0] }, [{ role: 'user', content: 'go' }], {
     origin: 'interactive-turn', purpose: 'answer', owner: { submissionId: 'input', turnId: 'turn', conversationKey: 'conversation' },
   });
   const statuses: string[] = [];
@@ -237,10 +237,16 @@ test('safe/unsafe/parallel/end public paths retain original declaration commit b
       assert.equal(facts[0].status, 'running');
       assert.equal(facts[1].dispatchStarted, false);
       assert.equal(declarationBatch.changes.filter(change => change.id.startsWith('message:')).length, 1, 'receipts follow the entry commit');
+    } else if (mode === 'end') {
+      const terminal = object([...session.journal.records.values()].find(value => object(value).name === 'end'));
+      assert.equal(terminal.status, 'not-executed');
+      assert.equal(object(terminal.error).code, 'tool-not-allowed');
+      const receipt = entries(session, 'message:').filter(([, value]) => value.role === 'tool' && value.callRef === terminal.callRef);
+      assert.equal(receipt.length, 1);
+      assert.ok(message.index < Number(receipt[0][1].index));
     } else {
-      assert.ok(facts.every(fact => fact.status === (mode === 'end' ? 'succeeded' : 'running')));
+      assert.ok(facts.every(fact => fact.status === 'running'));
       if (mode === 'parallel') assert.ok(facts.every(fact => fact.dispatchStarted === false));
-      if (mode === 'end') assert.equal(declarationBatch.changes.filter(change => change.id.startsWith('message:')).length, calls.length + 1);
     }
   });
 });

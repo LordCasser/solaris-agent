@@ -99,12 +99,18 @@ def _rows(records) -> list:
 def _checked(attempt) -> tuple:
     """One attempt's reported values and finally confirmed fields.
 
-    Only the cross-field constraints a committed attempt must already satisfy
-    are checked: a final component depends on its final total and never exceeds
-    it, and a confirmation cannot exist without the reported value it confirms.
+    ``cancelled`` is the settled in-turn interrupt. Observed usage and final
+    fields stay in the totals; cancellation itself does not add an incomplete
+    attempt when both totals were already confirmed. Only the cross-field
+    constraints a committed attempt must already satisfy are checked: a final
+    component depends on its final total and never exceeds it, and a
+    confirmation cannot exist without the reported value it confirms.
     Temporary values may still be corrected by a later snapshot, so they are
     not compared here.
     """
+    if attempt.get("status") not in ("pending", "succeeded", "failed",
+                                     "cancelled"):
+        raise snapshot.corrupt()
     values = _values(attempt.get("usage"))
     final = _final(attempt.get("finalFields"), values)
     for part, total in _COMPONENTS:
@@ -157,10 +163,19 @@ def _in_input(records, rows, item, request_id) -> list:
     Input views may overlap when one turn carries several inputs, so a caller
     never adds two input subtotals to get a session total.
     """
+    status = item.get("status")
     turn_id = item.get("turnId")
     if turn_id is not None and not isinstance(turn_id, str):
         raise snapshot.corrupt()
-    if turn_id is None and item.get("status") in ("queued", "discarded"):
+    # Pending names its target turn but has not joined that execution.
+    # Discarded before claim may keep the turn id and still includes nothing.
+    if status == "pending":
+        if not turn_id:
+            raise snapshot.corrupt()
+        return []
+    if status in ("queued", "discarded"):
+        if status == "discarded" and (turn_id is not None or item.get("interrupt") is not None) and not turn_id:
+            raise snapshot.corrupt()
         return []
     submissions = {request_id}
     if turn_id is not None:
@@ -173,6 +188,10 @@ def _in_input(records, rows, item, request_id) -> list:
     selected = []
     for row in rows:
         owner = snapshot.owner(requests, row[0])
+        # A manual summary names an operation, never this input — including
+        # when the operation id equals the input's request id.
+        if "submissionId" not in owner:
+            continue
         # Shared main-turn inputs also share descendants with separate turns:
         # those frozen requests retain the canonical submission, not the steer.
         if (owner["submissionId"] in submissions
@@ -201,9 +220,15 @@ def _in_investigation(records, rows, request_id, investigation_ref) -> list:
     snapshot.checked_conversation(records, investigation_ref, request_id)
     members = _members(conversations, investigation_ref)
     requests = snapshot.requests(records)
-    return [row for row in rows
-            if snapshot.owner(requests, row[0])["conversationKey"] in members
-            and snapshot.owner(requests, row[0])["submissionId"] == request_id]
+    selected = []
+    for row in rows:
+        owner = snapshot.owner(requests, row[0])
+        if "submissionId" not in owner:
+            continue
+        if (owner["conversationKey"] in members
+                and owner["submissionId"] == request_id):
+            selected.append(row)
+    return selected
 
 
 def _owned(turns, conversation, request_id) -> bool:

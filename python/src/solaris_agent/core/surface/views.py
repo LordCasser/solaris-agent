@@ -7,6 +7,8 @@ from ..conversation import RECORD_KEY, read_messages
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 DEFAULT_CURSOR = 0
+# Fixed public text of one in-turn interrupt note. The journal stores it.
+INTERRUPT_NOTE = "本轮回答采样已被打断。"
 # 只有声明了四类 point kind 的 channel 才能分叉(design-f9 六节):判据是 kind,
 # 不是"日志里是否已有分支记录"。
 REWIND_KINDS = ("interactive", "workflow")
@@ -135,7 +137,9 @@ def session_view(session_id, channel, kind, status, created_at, loop=None,
         "kind": kind,
         "status": status,
         "createdAt": created_at,
-        "capabilities": {"rewind": kind in REWIND_KINDS},
+        "capabilities": {"rewind": kind in REWIND_KINDS,
+                         "manualCompact": kind == "interactive",
+                         "interruptInTurn": kind == "interactive"},
     }
     if loop is not None:
         view["loop"] = loop
@@ -148,20 +152,49 @@ def message_page(messages, cursor=DEFAULT_CURSOR, limit=DEFAULT_LIMIT) -> dict:
     """Paginate public turn messages by physical index; the prefix stays private.
 
     `messages` is the full physical history including the system prefix at
-    index 0. Only user/assistant/tool turn messages are public — tool entries
-    carry the bounded projection text, never the raw evidence value — and
-    `cursor` is the physical index to read from, `nextCursor` continues after
-    the page. `limit` is bounded by 1..`MAX_LIMIT`.
+    index 0. User, assistant and tool messages are public, and one in-turn
+    interrupt note is projected once from its own physical index. Tool entries
+    carry the bounded projection text, never the raw evidence value. `cursor`
+    is the physical index to read from, `nextCursor` continues after the page.
+    `limit` is bounded by 1..`MAX_LIMIT`.
 
     This is the list-layer page used by `history_page`; a caller reading a
     records snapshot goes through that entry so the snapshot owns its history.
     """
     bounds(cursor, limit)
-    public = [message for message in messages if message["index"] >= max(cursor, 1)
-              and message["role"] in ("user", "assistant", "tool")]
+    public = []
+    for message in messages:
+        if message["index"] < max(cursor, 1):
+            continue
+        entry = _public_entry(message)
+        if entry is not None:
+            public.append(entry)
     page = public[:limit]
     next_cursor = page[-1]["index"] + 1 if len(public) > limit else None
     return {"messages": clone(page), "nextCursor": next_cursor}
+
+
+def _public_entry(message):
+    """One public message, or None for a private system slot.
+
+    An interrupt note is projected once from its physical index. The body is
+    the fixed sentence, not a model instruction, and the slot is not renumbered.
+    Any other shape of that kind is damage.
+    """
+    if message.get("kind") == "interrupt":
+        request_id = message.get("requestId")
+        turn_id = message.get("turnId")
+        if (message.get("role") != "system"
+                or message.get("content") != INTERRUPT_NOTE
+                or not isinstance(request_id, str) or not request_id
+                or not isinstance(turn_id, str) or not turn_id):
+            raise ServiceError("corrupt-session", 503)
+        return {"index": message["index"], "role": "system",
+                "kind": "interrupt", "content": INTERRUPT_NOTE,
+                "requestId": request_id, "turnId": turn_id}
+    if message.get("role") in ("user", "assistant", "tool"):
+        return message
+    return None
 
 
 def history_page(records, *, cursor=None, limit=DEFAULT_LIMIT) -> dict:

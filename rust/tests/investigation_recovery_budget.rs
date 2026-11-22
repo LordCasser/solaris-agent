@@ -112,6 +112,7 @@ fn channel(looping: bool, boundary: Boundary, model_allowance: u64, advance: Adv
     let tool = (boundary != Boundary::Model).then_some(1);
     if looping {
         define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -133,6 +134,7 @@ fn channel(looping: bool, boundary: Boundary, model_allowance: u64, advance: Adv
         .into()
     } else {
         define_workflow_channel(WorkflowChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,

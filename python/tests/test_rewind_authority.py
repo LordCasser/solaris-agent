@@ -357,7 +357,7 @@ class RewindAuthorityTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ServiceError) as raised:
             session.rewind(operation_id="after-input", point_id=point["pointId"],
                            expected_head=expected)
-        self.assertEqual(raised.exception.code, "stale-branch")
+        self.assertEqual(raised.exception.code, "rewind-busy")
         self.assertEqual(self.unchanged(session, protocol), observed[-1])
         current = session._journal.records["current"]
         self.assertEqual(current["branchId"], expected["branchId"])

@@ -117,6 +117,7 @@ fn channel(kind: &str, initial_calls: Arc<AtomicUsize>) -> Channel {
         .unwrap()
         .into(),
         "workflow" => define_workflow_channel(WorkflowChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -136,6 +137,7 @@ fn channel(kind: &str, initial_calls: Arc<AtomicUsize>) -> Channel {
         .unwrap()
         .into(),
         "loop" => define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,

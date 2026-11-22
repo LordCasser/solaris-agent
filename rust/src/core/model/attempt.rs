@@ -3,19 +3,54 @@
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
+use crate::definitions::split_model;
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::util::{now, remaining};
 
 const STOP_VALUES: [&str; 3] = ["stop", "tools", "length"];
+/// 单次采样被同轮原位打断取消时的内部传输信号。
+pub(crate) const ATTEMPT_INTERRUPTED: &str = "attempt-interrupted";
+
+struct DeadlineGuard(Option<tokio::task::AbortHandle>);
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn arm_deadline(
+    deadline: Option<&str>,
+    expired_tx: &tokio::sync::watch::Sender<bool>,
+) -> Option<tokio::task::AbortHandle> {
+    let deadline = deadline?;
+    let delay = remaining(deadline);
+    if delay.is_zero() {
+        let _ = expired_tx.send(true);
+        return None;
+    }
+    let tx = expired_tx.clone();
+    Some(
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(true);
+        })
+        .abort_handle(),
+    )
+}
 
 /// 用冻结 payload 发送恰好一次并返回 result 事件。
 ///
-/// usage/result 事件的计量保存到本次观测句柄;协议失败转成
-/// [`Error`] 交给 Session 在原终态批冻结已观测值。已声明的期限约束等待:到期即停止
-/// 消费(流被丢弃,远端连接随之关闭),并以 `deadline` 结算。
+/// `protocol` 为 `None` 时走内置 Chat：`request.model` 的完整 key 必须指向
+/// 这次传入的 provider，并精确对应一条目录项。注入协议仍接收原来的
+/// `{provider, payload, secret}`。usage/result 事件的计量保存到本次观测句柄;
+/// 协议失败转成 [`Error`] 交给 Session 在原终态批冻结已观测值。已声明或运行中收紧
+/// 的期限约束等待:到期即停止消费(流被丢弃,远端连接随之关闭),并以 `deadline` 结算。
 pub(crate) async fn run_attempt(
-    protocol: &dyn Protocol,
+    protocol: Option<&dyn Protocol>,
     provider: &Value,
     request: &Value,
     secret: &str,
@@ -23,12 +58,24 @@ pub(crate) async fn run_attempt(
     observations: super::observation::Observations,
 ) -> Result<Value> {
     let _dispatch = super::observation::DispatchGuard(observations.clone());
-    {
+    let (mut interrupted_rx, mut deadline_rx) = {
         let mut observation = super::observation::lock(&observations);
-        if !observation.frozen {
-            observation.active = true;
+        if !observation.start(deadline) {
+            return Err(Error::model("invalid-stream", false));
         }
+        (
+            observation.subscribe_interrupt(),
+            observation.subscribe_deadline(),
+        )
+    };
+    if *interrupted_rx.borrow_and_update() {
+        return Err(Error::new(ATTEMPT_INTERRUPTED, 499));
     }
+    let initial_deadline = deadline_rx.borrow_and_update().clone();
+    if crate::util::expired(initial_deadline.as_deref()) {
+        return Err(Error::deadline());
+    }
+    // 只复制协议字段。submitterInputId 与提交者身份由 outbound 剥离，也不在这里补回。
     let mut payload = json!({
         "model": request["wireModel"],
         "messages": request["messages"],
@@ -38,40 +85,144 @@ pub(crate) async fn run_attempt(
         payload["tools"] = tools.clone();
     }
     let outgoing = json!({"provider": provider, "payload": payload, "secret": secret});
-    let attempt = async {
-        let mut events = protocol.stream(outgoing).await?;
-        let mut result = None;
-        while let Some(event) = events.next().await {
-            let event = event?;
-            match event["type"].as_str() {
-                Some("usage" | "result") => {
-                    super::observation::lock(&observations).observe(&event)?;
-                }
-                // delta 在实际协议消费点折入观测句柄;非法已知字段沿原
-                // invalid-stream 失败语义结束本次尝试。唤醒回调只在释放
-                // observation 锁之后调用:observation 锁不得反向取得 state 锁,
-                // 折叠完成后的通知是非阻塞的本地事件,失败静默丢弃。
-                Some("delta") => {
-                    let notify = super::observation::lock(&observations).observe_delta(&event)?;
-                    if let Some(notify) = notify {
-                        notify();
-                    }
-                }
-                _ => {}
-            }
-            if event["type"] == "result" {
-                result = Some(event);
+    let (expired_tx, mut expired_rx) = tokio::sync::watch::channel(false);
+    let mut _timer = DeadlineGuard(arm_deadline(initial_deadline.as_deref(), &expired_tx));
+    if *expired_rx.borrow_and_update() {
+        return Err(Error::deadline());
+    }
+    let open_stream = async {
+        match protocol {
+            Some(protocol) => protocol.stream(outgoing).await,
+            None => {
+                let entry = selected_entry(provider, request)?;
+                crate::llm::chat_completions::stream_selected(outgoing, entry).await
             }
         }
-        validate(result)
     };
-    match deadline {
-        Some(deadline) => match tokio::time::timeout(remaining(deadline), attempt).await {
-            Ok(outcome) => outcome,
-            Err(_elapsed) => Err(Error::deadline()),
-        },
-        None => attempt.await,
+    tokio::pin!(open_stream);
+    let mut events = loop {
+        tokio::select! {
+            biased;
+            changed = interrupted_rx.changed() => {
+                if changed.is_ok() && *interrupted_rx.borrow_and_update() {
+                    return Err(Error::new(ATTEMPT_INTERRUPTED, 499));
+                }
+            }
+            changed = expired_rx.changed() => {
+                if changed.is_ok() && *expired_rx.borrow_and_update() {
+                    return Err(Error::deadline());
+                }
+            }
+            changed = deadline_rx.changed() => {
+                if changed.is_ok() {
+                    let next = deadline_rx.borrow_and_update().clone();
+                    if crate::util::expired(next.as_deref()) {
+                        return Err(Error::deadline());
+                    }
+                    _timer = DeadlineGuard(arm_deadline(next.as_deref(), &expired_tx));
+                    if *expired_rx.borrow_and_update() {
+                        return Err(Error::deadline());
+                    }
+                }
+            }
+            opened = &mut open_stream => break opened?,
+        }
+    };
+    let mut result = None;
+    loop {
+        tokio::select! {
+            biased;
+            changed = interrupted_rx.changed() => {
+                if changed.is_ok() && *interrupted_rx.borrow_and_update() {
+                    for _ in 0..64 {
+                        use futures_util::FutureExt;
+                        let Some(Some(Ok(event))) = events.next().now_or_never() else {
+                            break;
+                        };
+                        if event["type"] == "usage" {
+                            let _ = super::observation::lock(&observations).observe(&event);
+                        }
+                    }
+                    return Err(Error::new(ATTEMPT_INTERRUPTED, 499));
+                }
+            }
+            changed = expired_rx.changed() => {
+                if changed.is_ok() && *expired_rx.borrow_and_update() {
+                    return Err(Error::deadline());
+                }
+            }
+            changed = deadline_rx.changed() => {
+                if changed.is_ok() {
+                    let next = deadline_rx.borrow_and_update().clone();
+                    if crate::util::expired(next.as_deref()) {
+                        return Err(Error::deadline());
+                    }
+                    _timer = DeadlineGuard(arm_deadline(next.as_deref(), &expired_tx));
+                    if *expired_rx.borrow_and_update() {
+                        return Err(Error::deadline());
+                    }
+                }
+            }
+            item = events.next() => {
+                let Some(event) = item else {
+                    return validate(result);
+                };
+                let event = event?;
+                match event["type"].as_str() {
+                    Some("usage") => {
+                        super::observation::lock(&observations).observe(&event)?;
+                    }
+                    Some("result") => {
+                        let mut obs = super::observation::lock(&observations);
+                        if !obs.discarded {
+                            obs.observe(&event)?;
+                        }
+                    }
+                    // delta 在实际协议消费点折入观测句柄;非法已知字段沿原
+                    // invalid-stream 失败语义结束本次尝试。唤醒回调只在释放
+                    // observation 锁之后调用:observation 锁不得反向取得 state 锁,
+                    // 折叠完成后的通知是非阻塞的本地事件,失败静默丢弃。
+                    Some("delta") => {
+                        let notify = super::observation::lock(&observations).observe_delta(&event)?;
+                        if let Some(notify) = notify {
+                            notify();
+                        }
+                    }
+                    _ => {}
+                }
+                if event["type"] == "result" {
+                    result = Some(event);
+                }
+            }
+        }
     }
+}
+
+/// 完整 key 在同一次路由选中的 provider 上只对应一条目录项。
+///
+/// 不按 wire 名取第一条。缺项、provider 不一致或 id 重复都是 `invalid-model`,
+/// 并且发生在发送之前。
+fn selected_entry<'a>(provider: &'a Value, request: &Value) -> Result<&'a Value> {
+    let invalid = || Error::new("invalid-model", 400);
+    let key = request["model"].as_str().unwrap_or("");
+    let (provider_id, model_id) = split_model(key).map_err(|_| invalid())?;
+    if provider.get("id").and_then(Value::as_str) != Some(provider_id) {
+        return Err(invalid());
+    }
+    let models = provider
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    let mut found = None;
+    for entry in models {
+        if entry.get("id").and_then(Value::as_str) == Some(model_id) {
+            if found.is_some() {
+                return Err(invalid());
+            }
+            found = Some(entry);
+        }
+    }
+    found.ok_or_else(invalid)
 }
 
 /// result 事件必须带文本、已知停止原因及与正文一致的有序 blocks。
@@ -367,5 +518,13 @@ pub(crate) fn stopped_unknown_attempt(attempt: &Value) -> Value {
     record["status"] = json!("failed");
     record["error"] = json!({"code": "stop-unknown"});
     record["finishedAt"] = json!(now());
+    record
+}
+
+/// 同轮原位打断失效并排空后的旧 attempt 终态记录;保留原计量与确认字段。
+pub(crate) fn cancelled_attempt_at(attempt: &Value, finished_at: &str) -> Value {
+    let mut record = attempt.clone();
+    record["status"] = json!("cancelled");
+    record["finishedAt"] = json!(finished_at);
     record
 }

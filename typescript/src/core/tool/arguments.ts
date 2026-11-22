@@ -14,7 +14,7 @@
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { canPersist, clone, isJsonObject, persistableReplacer } from '../../util/json.js';
-import { artifactBytes, digestOf, refFor, serialize, writeArtifact } from './evidence.js';
+import { CONTINUATION_REF, artifactBytes, digestOf, refFor, serialize, writeArtifact } from './evidence.js';
 import type { Schema } from './schema.js';
 import { argumentViolation } from './schema.js';
 
@@ -202,6 +202,10 @@ export function ownedRefs(record: unknown): string[] {
   if (isJsonObject(evidence)) {
     if (typeof evidence.artifactRef === 'string') pushRef(refs, evidence.artifactRef);
     if ('value' in evidence) pushRef(refs, refFor(evidence.value));
+  }
+  const continuation = record.continuation;
+  if (isJsonObject(continuation) && typeof continuation.p1 === 'string' && CONTINUATION_REF.test(continuation.p1)) {
+    pushRef(refs, continuation.p1);
   }
   return refs;
 }

@@ -33,6 +33,7 @@ pub(crate) const CALL_PREFIX: &str = "call:";
 pub(crate) const MESSAGE_PREFIX: &str = "message:";
 pub(crate) const CHILD_PREFIX: &str = "conversation:child:";
 pub(crate) const INBOX_PREFIX: &str = "inbox:";
+pub(crate) const COMPACTION_OP_PREFIX: &str = "compaction-op:";
 /// 已结束:不再属于可继续的排队或活动项。重复取消只返回原结果的是 `TERMINAL`。
 pub(crate) const FINISHED: [&str; 4] = ["completed", "failed", "cancelled", "discarded"];
 pub(crate) const TERMINAL: [&str; 3] = ["completed", "failed", "cancelled"];
@@ -122,6 +123,8 @@ pub(crate) struct SessionState {
     pub(crate) stop: Option<Value>,
     pub(crate) submissions: HashMap<String, Arc<Submission>>,
     pub(crate) recovering: Option<Arc<Submission>>,
+    /// 在途空闲手动压缩的协作取消与停稳等待句柄。
+    pub(crate) manual_driver: Option<Arc<Submission>>,
     /// Only process-local dispatch observations, keyed by the exact frozen request and attempt.
     pub(crate) attempt_observations:
         HashMap<(String, u64), crate::core::model::observation::Observations>,
@@ -153,6 +156,7 @@ impl SessionState {
             stop: None,
             submissions: HashMap::new(),
             recovering: None,
+            manual_driver: None,
             attempt_observations: HashMap::new(),
             observers: Vec::new(),
         }
@@ -217,12 +221,19 @@ impl SessionState {
         reference: &str,
         attempt: &Value,
     ) -> crate::errors::Result<bool> {
-        if self.settled_for(request_id) {
-            return Ok(false);
-        }
         let number = attempt["number"]
             .as_u64()
             .ok_or_else(|| crate::errors::Error::new("corrupt-session", 503))?;
+        let invalidated = self
+            .journal
+            .records()
+            .contains_key(&format!("interrupt:{reference}:{number}"));
+        if invalidated && attempt["status"] != "cancelled" {
+            return Ok(false);
+        }
+        if !(invalidated && attempt["status"] == "cancelled") && self.settled_for(request_id) {
+            return Ok(false);
+        }
         let existing =
             crate::records::attempt::select_attempts(self.journal.records(), self.journal.order())?
                 .into_iter()
@@ -240,6 +251,37 @@ impl SessionState {
             .unwrap_or_else(|| format!("attempt:{reference}:{number}"));
         self.append_attempt_result(request_id, reference, &id, attempt, Vec::new())?;
         Ok(true)
+    }
+
+    /// 同轮原位打断生效批的原子提交:在 state→observation 锁序下把已观测计量写入
+    /// pending attempt,落盘成功才经 settle_previews 失效预览;失败不改观测也不改投影。
+    pub(crate) fn commit_interrupt_batch(
+        &mut self,
+        reference: &str,
+        number: u64,
+        changes: &mut [Value],
+    ) -> crate::errors::Result<crate::core::model::observation::Observations> {
+        let identity = (reference.to_owned(), number);
+        let handle = self
+            .attempt_observations
+            .get(&identity)
+            .cloned()
+            .ok_or_else(|| crate::errors::Error::new("no-interruptible-answer", 409))?;
+        let attempt_index = changes
+            .iter()
+            .position(|change| {
+                change["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("attempt:"))
+            })
+            .ok_or_else(|| crate::errors::Error::new("corrupt-session", 503))?;
+        let mut guard = crate::core::model::observation::lock(&handle);
+        guard.merge_into(&mut changes[attempt_index]["value"]);
+        let mut held = [(reference.to_owned(), number, &mut *guard)];
+        self.commit_held(changes, &mut held, true)?;
+        drop(guard);
+        self.apply(changes);
+        Ok(handle)
     }
 
     /// Adopt only this successful candidate on its exact frozen request, in the
@@ -306,6 +348,101 @@ impl SessionState {
         &mut self,
         changes: &[Value],
     ) -> crate::errors::Result<u64> {
+        self.append_observed_attempts_inner(changes, true)
+    }
+
+    pub(crate) fn append_manual_batch(&mut self, changes: &[Value]) -> crate::errors::Result<u64> {
+        let seq = self.append_observed_attempts_inner(changes, false)?;
+        self.apply(changes);
+        Ok(seq)
+    }
+
+    pub(crate) fn record_manual_attempt(
+        &mut self,
+        operation_id: &str,
+        reference: &str,
+        attempt: &Value,
+        op_change: Value,
+    ) -> crate::errors::Result<bool> {
+        let number = attempt["number"]
+            .as_u64()
+            .ok_or_else(|| crate::errors::Error::new("corrupt-session", 503))?;
+        let existing =
+            crate::records::attempt::select_attempts(self.journal.records(), self.journal.order())?
+                .into_iter()
+                .find(|selected| {
+                    selected.request_reference == reference && selected.number == number
+                });
+        if existing
+            .as_ref()
+            .is_some_and(|selected| selected.value["status"] != "pending")
+        {
+            return Ok(false);
+        }
+        let id = existing
+            .map(|selected| selected.id.to_owned())
+            .unwrap_or_else(|| format!("attempt:{reference}:{number}"));
+        let mut terminal = attempt.clone();
+        let mut changes = Vec::new();
+        if terminal["status"] == "succeeded" {
+            let req_id = format!("request:{reference}");
+            let mut request = self
+                .journal
+                .records()
+                .get(&req_id)
+                .filter(|request| {
+                    request["origin"] == "manual-compaction"
+                        && request["owner"]["operationId"].as_str() == Some(operation_id)
+                        && request
+                            .get("requestRef")
+                            .is_none_or(|value| value.as_str() == Some(reference))
+                })
+                .cloned()
+                .ok_or_else(|| crate::errors::Error::new("corrupt-session", 503))?;
+            request["result"] = json!({
+                "text": terminal["text"],
+                "blocks": terminal["blocks"],
+                "stop": terminal["stop"],
+            });
+            terminal["responseRef"] = json!(reference);
+            changes.push(change(req_id, request));
+        }
+        changes.push(change(id.clone(), terminal));
+        changes.push(op_change.clone());
+        if let Err(error) = self.append_observed_attempts_inner(&changes, false) {
+            if attempt["status"] == "succeeded" && error.code == "storage-failed" {
+                let mut failed = attempt.clone();
+                let object = failed.as_object_mut().expect("attempt object");
+                for field in [
+                    "text",
+                    "blocks",
+                    "stop",
+                    "responseRef",
+                    "summaryHadToolCalls",
+                ] {
+                    object.remove(field);
+                }
+                failed["status"] = json!("failed");
+                failed["error"] = json!({"code": "storage-failed"});
+                let fallback = [change(id, failed), op_change];
+                if self
+                    .append_observed_attempts_inner(&fallback, false)
+                    .is_ok()
+                {
+                    self.apply(&fallback);
+                }
+            }
+            return Err(error);
+        }
+        self.apply(&changes);
+        Ok(true)
+    }
+
+    fn append_observed_attempts_inner(
+        &mut self,
+        changes: &[Value],
+        decorate: bool,
+    ) -> crate::errors::Result<u64> {
         let selected =
             crate::records::attempt::select_attempts(self.journal.records(), self.journal.order())?;
         let mut handles = Vec::new();
@@ -341,9 +478,10 @@ impl SessionState {
             .zip(guards.iter_mut())
             .map(|((identity, _, _), guard)| (identity.0.clone(), identity.1, &mut **guard))
             .collect();
-        let seq = self.commit_held(&frozen, &mut held)?;
+        let seq = self.commit_held(&frozen, &mut held, decorate)?;
         drop(held);
         for observation in guards.iter_mut() {
+            observation.draining = false;
             observation.frozen = true;
             observation.active = false;
         }
@@ -418,16 +556,23 @@ impl SessionState {
             u64,
             &mut crate::core::model::observation::Observation,
         )],
+        decorate: bool,
     ) -> crate::errors::Result<u64> {
-        let decorated = super::timeline_commit::decorate(
-            self.kind,
-            self.journal.records(),
-            self.journal.seq() + 1,
-            changes,
-            None,
-        )?;
-        let seq = self.journal.append(&decorated)?;
-        self.settle_previews(&decorated, held);
+        let decorated;
+        let committed = if decorate {
+            decorated = super::timeline_commit::decorate(
+                self.kind,
+                self.journal.records(),
+                self.journal.seq() + 1,
+                changes,
+                None,
+            )?;
+            decorated.as_slice()
+        } else {
+            changes
+        };
+        let seq = self.journal.append(committed)?;
+        self.settle_previews(committed, held);
         let previews: Vec<super::watch::HeldPreview> = held
             .iter()
             .map(
@@ -438,7 +583,7 @@ impl SessionState {
                 },
             )
             .collect();
-        super::watch::publish(self, seq, &decorated, &previews);
+        super::watch::publish(self, seq, committed, &previews);
         Ok(seq)
     }
 
@@ -462,8 +607,25 @@ impl SessionState {
         for change in changes {
             let key = change["id"].as_str().unwrap_or_default();
             let value = &change["value"];
+            if key.starts_with("interrupt:") && value.is_object() {
+                if let (Some(reference), Some(number)) =
+                    (value["requestRef"].as_str(), value["attempt"].as_u64())
+                {
+                    if let Some(slot) = held.iter_mut().find(|(held_ref, held_number, _)| {
+                        held_ref.as_str() == reference && *held_number == number
+                    }) {
+                        slot.2.invalidate();
+                    } else if let Some(handle) = self
+                        .attempt_observations
+                        .get(&(reference.to_owned(), number))
+                    {
+                        crate::core::model::observation::lock(handle).invalidate();
+                    }
+                }
+                continue;
+            }
             if let Some(rest) = key.strip_prefix("attempt:") {
-                if !value.is_object() {
+                if !value.is_object() || value["status"] == "pending" {
                     continue;
                 }
                 let Some((reference, number)) = settle_attempt_identity(rest, value) else {
@@ -607,6 +769,8 @@ impl SessionState {
             self.checkpoint = Some(value.clone());
         } else if id == schedule::LOOP_KEY {
             self.schedule = Some(value.clone());
+        } else if id == "stop" {
+            self.stop = Some(value.clone());
         } else if let Some(rest) = id.strip_prefix(MESSAGE_PREFIX) {
             let conversation_id = rest.split(':').next().unwrap_or_default();
             self.push_message(conversation_id, value.clone());
@@ -760,6 +924,12 @@ impl SessionState {
     /// 没有 turn 的输入按自己的状态词汇收尾(generation/workflow/loop 的
     /// 终态与被丢弃的排队投递)。
     pub(crate) fn settled_view(&self, record: &Value) -> Option<Value> {
+        if record["status"] == "pending" {
+            return None;
+        }
+        if record["status"] == "discarded" {
+            return Some(crate::core::surface::submission_view(record, None));
+        }
         if let Some(turn) = record["turnId"]
             .as_str()
             .and_then(|turn| self.turns.get(turn))
@@ -774,15 +944,18 @@ impl SessionState {
 
     /// 一条输入的工作是否被打断、需要显式恢复。
     ///
-    /// 绑定了 turn 的输入只在 turn 仍 running 时待恢复;没有 turn 的输入
+    /// 绑定了 turn 的输入只在原根输入且 turn 仍 running 时待恢复;没有 turn 的输入
     /// 是 generation/loop/workflow 已接纳但未收尾的那一条(interactive 的
-    /// 排队投递没有工作可恢复,等它自己的提升)。
+    /// 排队投递与 pending 打断输入等其所属入口或原轮处置)。
     pub(crate) fn awaits_recovery(&self, record: &Value) -> bool {
+        if matches!(record["status"].as_str(), Some("pending" | "discarded")) {
+            return false;
+        }
         match record["turnId"]
             .as_str()
             .and_then(|turn| self.turns.get(turn))
         {
-            Some(turn) => turn["status"] == "running",
+            Some(turn) => turn["status"] == "running" && turn["requestId"] == record["requestId"],
             None => !self.interactive() && record["status"] == "accepted",
         }
     }
@@ -884,7 +1057,10 @@ pub(crate) const PRESERVE: &str = "preserve";
 /// 这只是"决定里写着什么",不是"这次收尾该不该读它":后者由 [`keeps_queue`]
 /// 结合收尾来源判定,否则一条早已用过的决定会永久豁免之后的所有失败。
 pub(crate) fn stop_preserves_queue(stop: Option<&Value>) -> bool {
-    stop.is_some_and(|stop| stop["queue"].as_str() == Some(PRESERVE))
+    stop.is_some_and(|stop| {
+        stop.get("operationId").is_none_or(Value::is_null)
+            && stop["queue"].as_str() == Some(PRESERVE)
+    })
 }
 
 /// 一次 turn 收尾的来源:结局是被判定的,还是被崩溃丢掉的。
@@ -929,11 +1105,13 @@ pub(crate) fn deadline_of(record: &Value) -> Option<String> {
     record["deadlineAt"].as_str().map(str::to_owned)
 }
 
-/// 停止决定是否点名该输入;旧形状没有 `requestId`,视为覆盖整个 session。
-fn addresses(stop: &Value, request_id: &str) -> bool {
-    stop["requestId"]
-        .as_str()
-        .is_none_or(|target| target == request_id)
+/// 停止决定是否点名该输入;旧形状没有 `requestId`,视为覆盖整个 session;
+/// 带 `operationId` 的决定仅针对空闲手动压缩,不作用于任何业务输入。
+pub(crate) fn addresses(stop: &Value, request_id: &str) -> bool {
+    stop.get("operationId").is_none_or(Value::is_null)
+        && stop["requestId"]
+            .as_str()
+            .is_none_or(|target| target == request_id)
 }
 
 /// input 记录在日志里的变更 id。
@@ -1008,12 +1186,17 @@ fn held_mut<'a, 'b>(
 
 /// 把一条 input 记录收尾:沿用原事实,只改状态并加盖时间。
 pub(crate) fn settled_as(record: &Value, status: &str, code: Option<&str>) -> Value {
+    settled_as_at(record, status, code, &crate::util::now())
+}
+
+/// 同一收尾形状,使用调用方已在锁外读取的时间戳。
+pub(crate) fn settled_as_at(record: &Value, status: &str, code: Option<&str>, at: &str) -> Value {
     let mut settled = record.clone();
     settled["status"] = json!(status);
     if let Some(code) = code {
         settled["code"] = json!(code);
     }
-    settled[format!("{status}At")] = json!(crate::util::now());
+    settled[format!("{status}At")] = json!(at);
     settled
 }
 

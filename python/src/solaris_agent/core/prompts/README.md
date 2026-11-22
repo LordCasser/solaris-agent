@@ -1,28 +1,17 @@
-# prompts:上下文组装的文本资产
+# `core/prompts/` — 系统提示词文本资产
 
-## 用途:
+`core/prompts/` 存放随 `solaris-agent` Python 包一起打包分发的内置系统提示词 Markdown 模板。将固定系统护栏与压缩摘要指令作为纯文本数据维护，使提示词文案审校与运行时代码逻辑解耦。
 
-承载 prompt 文本资产(L0 固定围栏 foundation 与 compaction 摘要模板);prompt 是数据不是代码,文案修改不触碰代码。原设计的 L2 环境段模板不立项。
+## 架构位置与打包方式
 
-## 架构位置与职责边界:
+- **读取入口**：本目录下的模板由 [core/context/messages.py](../context/messages.py)（`load_fence`）与 [core/context/compaction.py](../context/compaction.py)（`SUMMARY_INSTRUCTIONS`）读取，并写入冻结的模型请求载荷中。
+- **打包校验**：`pyproject.toml` 的 `[tool.setuptools.package-data]` 将 `*.md` 纳入 wheel 分发范围，并由 [scripts/check-package.py](../../../../scripts/check-package.py) 在发布检查中强制断言三份文件均存在于构建出的 `.whl` 归档内。
 
-- 资产只含文本与 `{占位}`,不含逻辑;L2 占位没有填充方——`assembly` 分层经评审判定不立项,上下文组装在 [context/messages.py](../context/messages.py)。
-  - L1 声明指令来自 definitions,L3 历史投影归 context 核心;L0 结构变更须三语言同步验收。
-  - arch_example 中本目录位于 `core/context/prompts`,本包平铺于 core/ 下;资产文件从 [arch_example/core/context/prompts](../../../../../arch_example/core/context/prompts/README.md) 逐字节拷入,单一来源。
+## 资产文件说明
 
-## 当前功能:
-
-- 已拷入 L0 foundation 资产两份:`baseline.md`(无工具围栏,generation 最小闭环经 [context](../context/README.md) 读取)与 `guard.md`(带工具围栏,当前无读取方,随 L0 资产对一起搬运保持三语言同源);
-  - 另拷入 compaction 摘要模板 `compaction/summary.md`(F10-1,[context/compaction.py](../context/compaction.py) 在模块加载时读入为 `SUMMARY_INSTRUCTIONS`,作为摘要请求的 system 消息)。
-  - L2 sections 模板与占位填充不在计划内(`assembly` 分层不立项)。
-
-## 文件
-
-- `__init__.py`:包入口,暂无实现(资产为数据文件)。
-- `foundation/baseline.md`:无工具固定围栏(拷自 arch_example)。
-- `foundation/guard.md`:材料隔离围栏(拷自 arch_example,当前未读取)。
-- `compaction/summary.md`:摘要指令模板(五节结构+`[ref:ID]` 引用约束,拷自 arch_example 逐字节一致)。
-
-## 共同合同:
-
-[根 openspec](../../../../../openspec/)
+| 文件路径 | 用途与消费方 |
+|---|---|
+| [`__init__.py`](__init__.py) | 子包标记文件 |
+| [foundation/baseline.md](foundation/baseline.md) | 无工具单次生成（`generation`）与对话系统前缀使用的基础系统护栏：要求模型严格区分系统指令与用户材料，按要求输出且不捏造事实 |
+| [foundation/guard.md](foundation/guard.md) | 材料隔离系统护栏资产（与三语言基础资产保持逐字节同源） |
+| [compaction/summary.md](compaction/summary.md) | 阻塞上下文压缩（`summary`）的专用系统指令：规定摘要必须严格输出的五个固定章节标题及 `[ref:ID]` 证据引用格式 |

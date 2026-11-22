@@ -122,7 +122,12 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
                 self.executed.clear()
                 self.accesses.clear()
                 event = response(("work", '{"index":0}'))
-                finish = response(("end", '{"answer":"done"}'), text="end text")
+                if kind == "interactive":
+                    finish = text_result("done")
+                    expected = "done"
+                else:
+                    finish = response(("end", '{"answer":"done"}'), text="end text")
+                    expected = {"answer": "done"}
                 protocol = ScriptProtocol([event, finish])
                 limits = {"maxToolCalls": 2}
                 if kind != "interactive":
@@ -131,15 +136,16 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
                 session = self.create(protocol, channel)
                 self.assertEqual(await (await session.submit(
                     request_id="r1", content="go")).wait(),
-                    {"status": "completed", "output": {"answer": "done"}})
+                    {"status": "completed", "output": expected})
                 declaration, _ = self.assert_declaration(session, event)
-                self.assert_declaration(session, finish)
+                if kind != "interactive":
+                    self.assert_declaration(session, finish)
                 self.assert_wire(protocol.requests[1]["payload"]["messages"], event)
                 self.assertEqual(protocol.calls, 2)
                 self.assertEqual(len(self.executed), 1)
                 self.assertEqual([access["tool"]["name"] for access in self.accesses
                                   if access["action"] == "execute" and "tool" in access],
-                                 ["work", "end"])
+                                 ["work"] if kind == "interactive" else ["work", "end"])
                 saved = copy.deepcopy(session._journal.records)
                 before = session._journal.path.read_bytes()
                 directory = session._journal.path.parent.parent
@@ -195,14 +201,19 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
     async def test_large_unicode_and_escaped_body_has_one_canonical_artifact(self):
         for text in ('"' * 300000, '汉🙂"\\\n' * 60000):
             with self.subTest(body=text[:4]):
-                event = response(("end", '{"answer":"small"}'), text=text)
+                event = text_result(text)
+                event["blocks"] = response(("work", "{}"), text=text)["blocks"]
                 protocol = ScriptProtocol([event])
                 channel = self._channel("interactive", {"maxToolCalls": 1})
                 session = self.create(protocol, channel)
                 self.assertEqual(await (await session.submit(
                     request_id="r1", content="go")).wait(),
-                    {"status": "completed", "output": {"answer": "small"}})
-                message, _ = self.assert_declaration(session, event)
+                    {"status": "completed", "output": text})
+                [pair] = [(key, value) for key, value in session._journal.records.items()
+                          if key.startswith("message:") and value.get("role") == "assistant"]
+                key, message = pair
+                self.assertEqual(message["content"], text)
+                self.assertEqual(message["blocks"], event["blocks"])
                 path = session._journal.path
                 self.assertTrue(all(len(line) <= MAX_RECORD_BYTES
                                     for line in path.read_bytes().splitlines(keepends=True)))
@@ -324,25 +335,37 @@ class ToolResponseMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["result"]["blocks"], event["blocks"])
 
     async def test_unadopted_result_does_not_claim_a_response_reference(self):
-        event = response(("end", '{"answer":"small"}'))
-        protocol = ScriptProtocol([event])
-        session = self.create(protocol, self._channel("interactive", None))
+        event = response(("work", '{"index":0}'))
+        protocol = ScriptProtocol([event, text_result(event["text"])])
+        session = self.create(protocol, self._channel(
+            "interactive", {"maxToolCalls": 2}))
         record_attempt = session._record_attempt
 
         def reject(request_id, reference, attempt):
-            if attempt["status"] == "succeeded":
+            if attempt["status"] == "succeeded" and attempt.get("toolCalls"):
                 return False
             return record_attempt(request_id, reference, attempt)
 
         with mock.patch.object(session, "_record_attempt", side_effect=reject):
             result = await (await session.submit(request_id="r1", content="go")).wait()
-        self.assertEqual(result, {"status": "completed", "output": {"answer": "small"}})
+        self.assertEqual(result, {"status": "completed", "output": event["text"]})
         [message] = self.declarations(session).values()
         self.assertEqual(message["content"], "")
         self.assertNotIn("blocks", message)
         self.assertNotIn("responseRef", message)
-        self.assertTrue(all("result" not in value
-                            for key, value in session._journal.records.items()
-                            if key.startswith("request:")))
-        self.assertEqual(protocol.calls, 1)
+        requests = [value for key, value in session._journal.records.items()
+                    if key.startswith("request:")]
+        [unadopted] = [value for value in requests if "result" not in value]
+        self.assertEqual([item["role"] for item in unadopted["messages"]],
+                         ["system", "user"])
+        [followed] = [value for value in requests if "result" in value]
+        [declared] = [item for item in followed["messages"] if item.get("toolCalls")]
+        self.assertEqual(declared["content"], "")
+        self.assertNotIn("responseRef", declared)
+        self.assertNotIn("blocks", declared)
+        adopted = [value for value in session.messages()["messages"]
+                   if value.get("role") == "assistant" and not value.get("toolCalls")]
+        self.assertEqual([value["content"] for value in adopted], [event["text"]])
+        self.assertTrue(all(value.get("responseRef") for value in adopted))
+        self.assertEqual(protocol.calls, 2)
 

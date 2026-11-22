@@ -24,6 +24,12 @@ CONVERSATION_ID = re.compile(r'"conversationId": "([0-9a-f-]{36})"')
 PARENT_ID = re.compile(r"parent conversation ID is ([0-9a-f-]{36})")
 
 
+async def _until(predicate):
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(0)
+
+
 def text_result(text):
     """One plain completion result event."""
     return {"type": "result", "text": text, "stop": "stop"}
@@ -140,10 +146,10 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             await self.server.close()
         self._temp.cleanup()
 
-    def _create(self, protocol, delegation=DELEGATION, session_id=None):
+    def _create(self, protocol, delegation=DELEGATION, session_id=None, *, limits=None, configuration=None):
         channel = define_interactive_channel(
             name="chat", version="1", model="prov/text",
-            instructions=PARENT_MARKER, delegation=delegation)
+            instructions=PARENT_MARKER, delegation=delegation, limits=limits, configuration=configuration)
         self.server = create_agent_server(
             data_dir=self.data_dir, channels=[channel], providers=[PROVIDER],
             authorize=lambda _access: True,
@@ -222,7 +228,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         names = [spec["name"] for spec in protocol.requests[0]["payload"]["tools"]]
         self.assertEqual(names, ["conversation_create", "conversation_observe",
                                  "conversation_cancel", "conversation_message",
-                                 "read_artifact", "end"])
+                                 "read_artifact"])
 
     def _parent_turn(self, session):
         turns = self._records(session, "turn:")
@@ -347,6 +353,83 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                         if call.get("error", {}).get("code") == "delegation-capacity")
         self.assertEqual(rejected["status"], "failed")
         self.assertEqual(len(self._records(session, "conversation:child:")), 1)
+
+    async def test_parent_interrupt_consumes_send_then_waits_for_live_child(self):
+        parent_gate, child_gate = asyncio.Event(), asyncio.Event()
+        send_gate = asyncio.Event()
+        def send(request):
+            parent_id = PARENT_ID.search(request["payload"]["messages"][0]["content"]).group(1)
+            return tool_result(("conversation_message", json.dumps({"conversationId": parent_id,
+                "mode": "send", "content": "child evidence"})))
+        parent = Lane([create_call("a"), (parent_gate, text_result("stale")), text_result("fresh")])
+        child = Lane([(send_gate, send), (child_gate, tool_result(("end", '{"answer":"done"}')))])
+        protocol = RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child})
+        session = self._create(protocol)
+        root = await session.submit(request_id="r1", content="q")
+        await _until(lambda: parent.streams == 2 and child.streams == 1)
+        send_gate.set()
+        await _until(lambda: child.streams == 2)
+        fix = await session.submit(request_id="fix", content="correction", mode="interrupt", turn_id=self._parent_turn(session))
+        await _until(lambda: parent.streams == 3)
+        messages = protocol.requests[-1]["payload"]["messages"]
+        self.assertLess(next(i for i, m in enumerate(messages) if "child evidence" in m["content"]),
+                        next(i for i, m in enumerate(messages) if m["content"] == "correction"))
+        self.assertEqual(next(iter(session._children.values())).conversation["status"], "working")
+        self.assertFalse(root._done.is_set())
+        child_gate.set()
+        self.assertEqual(await asyncio.wait_for(fix.wait(), 2), {"status": "completed", "output": "fresh"})
+
+    async def test_running_child_and_continuation_share_last_frozen_slot(self):
+        child_gate = asyncio.Event()
+        child = Lane([(child_gate, text_result("one more round"))])
+        parent = Lane([create_call("a"), (asyncio.Event(), text_result("old")), text_result("join")])
+        protocol = RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child})
+        session = self._create(protocol, limits={"maxModelCalls": 4},
+                               configuration={"limits": {"maxModelCalls": {"min": 1, "max": 4}}})
+        root = await session.submit(request_id="r1", content="q")
+        await _until(lambda: parent.streams == 2 and child.streams == 1)
+        fix = await session.submit(request_id="fix", content="correct", mode="interrupt", turn_id=self._parent_turn(session))
+        await _until(lambda: parent.streams == 3)
+        child_gate.set()
+        outcome = await asyncio.wait_for(root.wait(), 2)
+        self.assertEqual(outcome["code"], "model-call-limit")
+        self.assertEqual(await fix.wait(), outcome)
+        self.assertEqual(len(self._records(session, "request:")), 4)
+        self.assertEqual(child.streams, 1)
+
+    async def test_claim_rearms_active_child_sampling_deadline(self):
+        child = Lane([(asyncio.Event(), text_result("late"))])
+        parent = Lane([create_call("a"), (asyncio.Event(), text_result("stale")), text_result("wait")])
+        protocol = RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child})
+        session = self._create(protocol, limits={"timeoutMs": 60000},
+                               configuration={"limits": {"timeoutMs": {"min": 100, "max": 60000}}})
+        root = await session.submit(request_id="r1", content="q")
+        await _until(lambda: parent.streams == 2 and child.streams == 1)
+        child_observation = next(obs for (ref, _), obs in session._attempt_observations.items()
+                                 if session._journal.records["request:" + ref]["origin"] == "child-interactive")
+        session.configure({"limits": {"timeoutMs": 200}}, branch_id=session._inputs["r1"]["branchId"])
+        fix = await session.submit(request_id="fix", content="correct", mode="interrupt", turn_id=self._parent_turn(session))
+        await _until(lambda: parent.streams == 3)
+        self.assertEqual(child_observation.deadline_at, session._inputs["fix"]["deadlineAt"])
+        outcome = await asyncio.wait_for(root.wait(), 2)
+        self.assertEqual(await fix.wait(), outcome)
+        self.assertEqual(outcome["code"], "deadline")
+        self.assertTrue(child_observation.deadline_reached)
+
+    async def test_observe_wait_excludes_parent_interrupt(self):
+        from solaris_agent import ServiceError
+        released = asyncio.Event()
+        child = Lane([(released, tool_result(("end", '{"answer":"done"}')))])
+        parent = Lane([create_call("a"), observe_child(), text_result("done")])
+        session = self._create(RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child}))
+        root = await session.submit(request_id="r1", content="q")
+        await _until(lambda: any(c["name"] == "conversation_observe" and c["status"] == "running" for c in session._calls.values()))
+        for turn, code in [(self._parent_turn(session), "no-interruptible-answer"),
+                           (next(iter(session._children.values())).turn_id, "turn-not-found")]:
+            with self.subTest(turn=turn), self.assertRaisesRegex(ServiceError, code):
+                await session.submit(request_id="fix", content="correct", mode="interrupt", turn_id=turn)
+        released.set()
+        self.assertEqual((await asyncio.wait_for(root.wait(), 2))["status"], "completed")
 
     async def test_parent_completion_waits_for_the_children(self):
         gate = asyncio.Event()

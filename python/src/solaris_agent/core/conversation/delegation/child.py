@@ -51,7 +51,6 @@ class Child:
         self.generation = record["generation"]
         self.request_id = record["requestId"]
         self.end_parameters = configuration.end
-        self._end_validate = None
         self._journal = session._journal
         self.protocol = session.protocol
         self.channel = session.channel
@@ -317,11 +316,10 @@ async def drive(session, carrier, *, resume=None) -> None:
     escalated = {}
 
     async def complete(output, extra):
-        if not await wait_graph.ready_to_finish(session, carrier, carrier.turn_id,
-                                                record):
-            _retain_extra(carrier, extra)
-            return True
         try:
+            if not await wait_graph.ready_to_finish(session, carrier, carrier.turn_id, record):
+                _retain_extra(carrier, extra)
+                return True
             return not close(session, carrier, "completed", candidate=output,
                              extra=extra)
         except ServiceError as error:
@@ -333,7 +331,7 @@ async def drive(session, carrier, *, resume=None) -> None:
                 escalated["owner"] = True
             raise
 
-    async def handle(result):
+    async def handle(result, *, request=None):
         if _own_close_code(carrier) is not None \
                 or session._input_settled(record["requestId"]):
             return _discard_late(session, carrier, record, result)
@@ -342,7 +340,8 @@ async def drive(session, carrier, *, resume=None) -> None:
             return True
         return await tool_batch.run_batch(carrier, owner,
                                           tool_batch.adopted_calls(result),
-                                          complete, response=result)
+                                          complete, response=result,
+                                          answer=request)
 
     def fail(code, details=None):
         # A child conversation's own terminal keeps its `code`; the diagnostic
@@ -358,7 +357,16 @@ async def drive(session, carrier, *, resume=None) -> None:
     frozen = resume
     while carrier.conversation.get("status") == "working" \
             and not session._input_settled(record["requestId"]):
-        await observe.before_round(session, carrier, carrier.turn_id, record)
+        if session.interactive:
+            record = session._effective_record(record)
+        try:
+            await observe.before_round(session, carrier, carrier.turn_id, record)
+        except ServiceError as error:
+            if error.code == "authorization-unavailable":
+                _block_owner(session, carrier)
+            else:
+                fail(error.code)
+            return
         if carrier.conversation.get("status") != "working":
             return
         try:
@@ -791,6 +799,8 @@ def _rounds_in_flight(session) -> set:
         if request is None:
             raise snapshot.corrupt()
         if not any(attempt.get("status") == "pending" for attempt in attempts):
+            continue
+        if request.get("origin") == "manual-compaction":
             continue
         key = snapshot.owner(requests, request)["conversationKey"]
         if key is not None:

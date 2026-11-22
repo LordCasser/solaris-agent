@@ -218,7 +218,7 @@ test('a later sibling that never reaches its turn stays not-executed', async t =
   ]);
 });
 
-test('a batch rejected as invalid-batch stays not-executed', async t => {
+test('an uninvited end is unknown and the legal sibling still runs', async t => {
   const mixed = {
     tool_calls: [
       { index: 0, id: 'call-1', type: 'function', function: { name: 'end', arguments: '{"answer":"x"}' } },
@@ -226,11 +226,12 @@ test('a batch rejected as invalid-batch stays not-executed', async t => {
     ],
   };
   const seen = await turn(t, [frame('stop', mixed), frame('stop', { content: 'done' })]);
-  assert.equal(seen.executed, 0);
+  assert.equal(seen.executed, 1);
   assert.deepEqual(seen.outcome, { status: 'completed', output: 'done' });
-  assert.deepEqual(seen.calls.map(call => [call.value.status, (call.value.error as { code?: string }).code]), [
-    ['not-executed', 'invalid-batch'],
-    ['not-executed', 'invalid-batch'],
+  const latest = new Map(seen.calls.map(call => [call.id, call.value]));
+  assert.deepEqual([...latest.values()].map(value => [value.name, value.status, (value.error as { code?: string } | undefined)?.code]), [
+    ['end', 'not-executed', 'tool-not-allowed'],
+    ['echo', 'succeeded', undefined],
   ]);
 });
 

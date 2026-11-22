@@ -1,31 +1,16 @@
-# prompts：上下文组装的文本资产
+# `core/prompts/` — 系统提示词文本资产
 
-prompts 存放提示词文本资产:prompt 是数据不是代码,文案修改不触碰实现,资产与实现同包分发、单一来源。
+`core/prompts/` 存放随 `solaris-agent` TypeScript 包一起分发的内置系统提示词 Markdown 模板。将固定系统护栏与压缩指令作为纯文本数据维护，使提示词文案审校与运行时代码逻辑解耦。
 
-## 架构位置与职责边界
+## 架构位置与打包方式
 
-本目录只放文本与占位符,不含逻辑:
-- 资产由 [context](../context/README.md) 的组装入口读取并进入冻结 payload,因此同一 request 的重试复用同一份取值。
-- 宿主提供的指令属于 [definitions](../../definitions/README.md) 的声明,不在此重复保存。
-- `assembly` L0→L3 分层经评审判定不立项,L2 占位没有填充方。
+- **读取入口**：本目录下的模板由 [core/context/messages.ts](../context/messages.ts)（`loadFence`、`loadGuard`）与 [core/context/compaction.ts](../context/compaction.ts)（`summaryInstructions`）在组装模型请求时通过文件系统读取，并写入冻结请求载荷中。
+- **构建与分发**：由于 `.md` 文件不属于 TypeScript 编译输入，`package.json` 的 `build` 脚本在执行 `tsc` 后会将 `src/core/prompts` 完整复制到 `dist/src/core/prompts`，并由 [scripts/check-package.mjs](../../../scripts/check-package.mjs) 在打包检查中强制断言三份文件均存在于发布的 `.tgz` 归档内。
 
-在 arch_example 中本目录位于 `core/context/prompts`;TypeScript 把它提到 `core/` 一级,与 context 并列。
+## 资产文件说明
 
-扩展阅读:[arch_example/core/context/prompts/README.md](../../../../arch_example/core/context/prompts/README.md);共同合同:[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)。
-
-## 当前能力
-
-已从 [arch_example/core/context/prompts](../../../../arch_example/core/context/prompts/README.md) 逐字节拷入 L0 foundation 两份与压缩摘要指令一份,
-- 当前三份都有读取方:`baseline.md`(无工具围栏,generation 经 [context](../context/README.md) 读取)、
-- `guard.md`(材料隔离围栏,F4 起 interactive 主 conversation 的私有前缀用它拼声明指令)与 `compaction/summary.md`(摘要指令模板,F10-1 起 [compaction.ts](../context/compaction.ts) 的 `summaryInstructions()` 读取,作为摘要请求的固定 system 消息)。
-- 资产不是 TS 模块,`build` 在 `tsc` 之后把本目录复制到 `dist/src/core/prompts`;
-- 修改文案不触碰代码。
-- L2 sections 模板与占位填充不在计划内(`assembly` 分层不立项)。
-
-## 文件
-
-- `foundation/baseline.md`:无工具固定围栏(generation 经 `loadFence` 读取,`trim` 后拼接指令)。
-- `foundation/guard.md`:材料隔离围栏(interactive 经 `loadGuard` 读取,作为主 conversation 私有前缀)。
-- `compaction/summary.md`:阻塞摘要的固定指令(五节标题与 `[ref:ID]` 引用形态,`trim` 后作为摘要请求的 system 消息;采用前按五节结构与引用范围校验)。
-
-上一级:[core](../README.md) · [TypeScript README](../../../README.md)
+| 文件路径 | 用途与消费方 |
+|---|---|
+| [foundation/baseline.md](foundation/baseline.md) | 无工具单次生成（`generation`）与 `workflow` 直接请求使用的基础系统护栏：要求模型严格区分系统指令与用户材料，按要求输出且不捏造事实 |
+| [foundation/guard.md](foundation/guard.md) | 多轮对话（`interactive`）与调查子对话使用的材料隔离护栏：作为对话初始化 `message:0` 的私有系统前缀，防止工具回执、技能文本或跨对话消息覆盖系统权限边界 |
+| [compaction/summary.md](compaction/summary.md) | 阻塞上下文压缩（`summary`）的专用系统指令：规定摘要必须严格输出的五个固定章节标题及 `[ref:ID]` 证据引用格式 |

@@ -24,7 +24,8 @@ use rmcp::{ErrorData, ServerHandler};
 use serde_json::{Map, Value, json};
 
 use super::{
-    McpCallResult, McpClient, McpToolPage, client_from_running, seam_guard, set_require_mcp,
+    McpCallResult, McpClient, McpContent, McpDeclaredSource, McpToolPage,
+    SUBMITTER_ATTESTATION_META, client_from_running, seam_guard, set_require_mcp,
     set_stdio_transport,
 };
 use crate::{
@@ -61,9 +62,20 @@ fn schema_map(value: &Value) -> Arc<Map<String, Value>> {
     Arc::new(value.as_object().cloned().unwrap_or_default())
 }
 
+/// 服务端实收的一次 `tools/call`:参数与 `_meta` 分开记录。
+///
+/// rmcp 在派发前把 wire 上的 `params._meta` 抽进 [`RequestContext::meta`],
+/// 所以这里记的是 context,而不是已经被抽空的 `request.meta`。
+#[derive(Clone)]
+struct ObservedCall {
+    name: String,
+    arguments: Option<Map<String, Value>>,
+    meta: Map<String, Value>,
+}
+
 struct Table {
     tools: Vec<(String, String, Value)>,
-    calls: Vec<(String, Option<Map<String, Value>>)>,
+    calls: Vec<ObservedCall>,
 }
 
 struct DemoServer {
@@ -84,7 +96,7 @@ impl DemoServer {
         self.table.lock().unwrap().tools = tools;
     }
 
-    fn calls(&self) -> Vec<(String, Option<Map<String, Value>>)> {
+    fn calls(&self) -> Vec<ObservedCall> {
         self.table.lock().unwrap().calls.clone()
     }
 }
@@ -124,15 +136,15 @@ impl ServerHandler for DemoServer {
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
         async move {
             let name = request.name.to_string();
-            self.table
-                .lock()
-                .unwrap()
-                .calls
-                .push((name.clone(), request.arguments.clone()));
+            self.table.lock().unwrap().calls.push(ObservedCall {
+                name: name.clone(),
+                arguments: request.arguments.clone(),
+                meta: context.meta.0.0.clone(),
+            });
             let text = format!(
                 "hello {}",
                 request
@@ -335,12 +347,17 @@ async fn feature_on_assembly_execution_and_refresh() {
     assert_eq!(diff["added"], json!(["mcp_farewell"]));
     assert_eq!(diff["removed"], json!(["mcp_lookup"]));
     assert_eq!(submission.wait().await["status"], "completed");
+    let calls = demo.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "greet");
     assert_eq!(
-        demo.calls(),
-        vec![(
-            "greet".into(),
-            Some(json!({"word": "world"}).as_object().cloned().unwrap())
-        )]
+        calls[0].arguments,
+        Some(json!({"word": "world"}).as_object().cloned().unwrap())
+    );
+    assert!(
+        !calls[0].meta.contains_key(SUBMITTER_ATTESTATION_META),
+        "默认 tools/call 不得带提交者断言: {:?}",
+        calls[0].meta
     );
     let requests = script.requests.lock().unwrap().clone();
     assert_eq!(
@@ -481,6 +498,39 @@ async fn schema_superset_and_reserved_name_refuse() {
     });
     let Err(error) = error else {
         panic!("reserved name must refuse assembly");
+    };
+    assert_eq!(error.code, "reserved-tool-name");
+    set_stdio_transport(None);
+
+    let prefixed_recall = DemoServer::new(vec![(
+        "call".into(),
+        "Prefixed into recall.".into(),
+        json!({"type": "object"}),
+    )]);
+    install(Arc::clone(&prefixed_recall));
+    let source = define_mcp_tools(
+        vec!["python".into(), "-m".into(), "mcp_demo".into()],
+        None,
+        Some("re"),
+    )
+    .unwrap();
+    source.connect().await.unwrap();
+    let error = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![
+            define_interactive_channel(channel(&["recall"]))
+                .unwrap()
+                .into(),
+        ],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: None,
+        mcp_sources: vec![source],
+        registered_tools: Vec::new(),
+    });
+    let Err(error) = error else {
+        panic!("prefixed recall must refuse assembly");
     };
     assert_eq!(error.code, "reserved-tool-name");
     set_stdio_transport(None);
@@ -820,6 +870,81 @@ async fn missing_dependency_is_classified_without_the_install_hint_text() {
     assert_assembly_failure(error, "vendored_", "unsupported-capability");
 }
 
+/// 可选断言只进 `_meta`,arguments 保持模型参数,默认调用不带该键。
+///
+/// 走生产 stdio 客户端:内存双工替换的是传输,不是 `call_tool` 本身。
+#[tokio::test]
+async fn submitter_attestation_is_meta_only_and_default_wire_omits_it() {
+    let _seam = seam();
+    let demo = DemoServer::new(vec![(
+        "greet".into(),
+        "Greet one word.".into(),
+        echo_schema(),
+    )]);
+    install(Arc::clone(&demo));
+    let client = super::connect(&McpDeclaredSource {
+        command: vec!["python".into(), "-m".into(), "mcp_demo".into()],
+        env: None,
+        name_prefix: "mcp_".into(),
+    })
+    .await
+    .unwrap()
+    .client;
+    let arguments = json!({"word": "world"}).as_object().cloned();
+    let attested = client
+        .call_tool_with_submitter_attestation("greet", arguments.clone(), "signed-token")
+        .await
+        .unwrap();
+    let McpContent::Text(text) = &attested.content[0] else {
+        panic!("attested call should return the server text");
+    };
+    assert_eq!(text, "hello world");
+    client.call_tool("greet", arguments.clone()).await.unwrap();
+
+    let calls = demo.calls();
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert_eq!(call.name, "greet");
+        assert_eq!(call.arguments.as_ref(), arguments.as_ref());
+        assert!(
+            call.arguments
+                .as_ref()
+                .is_none_or(|arguments| !arguments.contains_key(SUBMITTER_ATTESTATION_META)),
+            "断言不得混进 arguments: {:?}",
+            call.arguments
+        );
+    }
+    assert_eq!(
+        calls[0].meta.get(SUBMITTER_ATTESTATION_META),
+        Some(&Value::String("signed-token".into()))
+    );
+    assert!(
+        !calls[1].meta.contains_key(SUBMITTER_ATTESTATION_META),
+        "默认 wire 不得带断言: {:?}",
+        calls[1].meta
+    );
+    client.close().await;
+}
+
+/// 没有覆盖断言入口的客户端必须明确失败,不能降级成无证明发送。
+#[tokio::test]
+async fn default_attestation_call_errors_instead_of_sending() {
+    let client = ListingFailure {
+        error: Error::new("invalid-channel", 400),
+    };
+    let Err(error) = client
+        .call_tool_with_submitter_attestation("greet", None, "signed-token")
+        .await
+    else {
+        panic!("a client that cannot attach meta must refuse");
+    };
+    assert_eq!(error.code, "submitter-attestation-failed");
+    assert_eq!(
+        error.details.unwrap()["reason"],
+        "submitter-attestation-unsupported"
+    );
+}
+
 fn declared_configuration(name: &str, tools: &[&str]) -> WorkflowConfiguration {
     WorkflowConfiguration {
         name: name.into(),
@@ -861,6 +986,7 @@ async fn refresh_keeps_available_hash_and_idle_recovery() {
                 .unwrap()
                 .into(),
             define_workflow_channel(WorkflowChannel {
+                recall: None,
                 knowledge: Default::default(),
                 configuration: None,
                 configuration_declaration: Default::default(),
@@ -880,6 +1006,7 @@ async fn refresh_keeps_available_hash_and_idle_recovery() {
             .unwrap()
             .into(),
             define_loop_channel(LoopChannel {
+                recall: None,
                 knowledge: Default::default(),
                 configuration: None,
                 configuration_declaration: Default::default(),
@@ -957,6 +1084,1023 @@ async fn refresh_keeps_available_hash_and_idle_recovery() {
         assert_eq!(implementation["compatible"], json!(true));
         assert!(!session.recover().unwrap());
     }
+    server.close().await;
+    set_stdio_transport(None);
+}
+
+#[tokio::test]
+async fn deferred_mcp_catalogs_stay_distinct_reject_reserved_prefix_and_survive_refresh() {
+    let _seam = seam();
+    let description = "Look up a remote order.";
+    let schema = json!({"type": "object", "properties": {}});
+    let east = DemoServer::new(vec![("lookup".into(), description.into(), schema.clone())]);
+    let west = DemoServer::new(vec![("lookup".into(), description.into(), schema.clone())]);
+    let south = DemoServer::new(vec![("lookup".into(), description.into(), schema.clone())]);
+    let reserved = DemoServer::new(vec![(
+        "tools".into(),
+        "Pretends to be the directory.".into(),
+        schema.clone(),
+    )]);
+    let servers: std::collections::HashMap<String, Arc<DemoServer>> =
+        std::collections::HashMap::from([
+            ("east_".to_owned(), Arc::clone(&east)),
+            ("west_".to_owned(), Arc::clone(&west)),
+            ("south_".to_owned(), Arc::clone(&south)),
+            ("reserved".to_owned(), Arc::clone(&reserved)),
+        ]);
+    set_stdio_transport(Some(Arc::new(move |declared: &McpDeclaredSource| {
+        let key = declared.command.last().cloned().unwrap_or_default();
+        let mock = Arc::clone(servers.get(&key).expect("registered in-memory MCP server"));
+        async move {
+            let (server_io, client_io) = duplex(16 * 1024);
+            tokio::spawn(async move {
+                if let Ok(running) = mock.serve(server_io).await {
+                    let _ = running.waiting().await;
+                }
+            });
+            let running = ().serve(client_io).await.map_err(|_| {
+                Error::new("invalid-channel", 400)
+                    .with_details(json!({"reason": "mcp-connect-failed"}))
+            })?;
+            Ok(client_from_running(running))
+        }
+        .boxed()
+    })));
+
+    let east_source = define_mcp_tools(
+        vec!["python".into(), "-m".into(), "east_".into()],
+        None,
+        Some("east_"),
+    )
+    .unwrap();
+    let west_source = define_mcp_tools(
+        vec!["python".into(), "-m".into(), "west_".into()],
+        None,
+        Some("west_"),
+    )
+    .unwrap();
+    let south_source = define_mcp_tools(
+        vec!["python".into(), "-m".into(), "south_".into()],
+        None,
+        Some("south_"),
+    )
+    .unwrap();
+    let reserved_source = define_mcp_tools(
+        vec!["python".into(), "-m".into(), "reserved".into()],
+        None,
+        Some("search_"),
+    )
+    .unwrap();
+    for source in [&east_source, &west_source, &south_source, &reserved_source] {
+        source.connect().await.unwrap();
+    }
+
+    // MCP prefixed name colliding with `search_tools` is rejected at assembly.
+    let reserved_dir = tempfile::TempDir::new().unwrap();
+    let reserved_channel = define_interactive_channel(InteractiveChannel {
+        name: "chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Chat.".into(),
+        tools: Some(vec!["search_tools".into()]),
+        ..Default::default()
+    })
+    .unwrap();
+    let err = AgentServer::create(ServerOptions {
+        data_dir: reserved_dir.path().to_path_buf(),
+        channels: vec![reserved_channel.into()],
+        providers: vec![provider()],
+        registered_tools: Vec::new(),
+        mcp_sources: vec![reserved_source],
+        authorize: Arc::new(|_| Decision::Allow),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Script::new(&[])),
+    })
+    .err()
+    .expect("reserved MCP name must fail assembly");
+    assert_eq!(err.code, "reserved-tool-name");
+
+    // Distinct MCP catalogs with same remote name and description.
+    let allow_west = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let allow_west_cb = Arc::clone(&allow_west);
+    let protocol = Script::new(&[
+        json!({
+            "type": "result",
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{"id": "search_tools", "name": "search_tools", "arguments": json!({"query": description}).to_string()}],
+        }),
+        json!({"type": "result", "text": "done", "stop": "stop"}),
+    ]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let channel = define_interactive_channel(InteractiveChannel {
+        name: "chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Chat.".into(),
+        tools: Some(vec![
+            "east_lookup".into(),
+            "west_lookup".into(),
+            "south_lookup".into(),
+        ]),
+        deferred_tools: Some(vec![
+            "east_lookup".into(),
+            "west_lookup".into(),
+            "south_lookup".into(),
+        ]),
+        configuration: Some(json!({
+            "conversations": {
+                "main": {"tools": ["east_lookup", "west_lookup", "south_lookup"]}
+            }
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    let server = AgentServer::create(ServerOptions {
+        data_dir: dir.path().to_path_buf(),
+        channels: vec![channel.into()],
+        providers: vec![provider()],
+        registered_tools: Vec::new(),
+        mcp_sources: vec![
+            Arc::clone(&east_source),
+            Arc::clone(&west_source),
+            Arc::clone(&south_source),
+        ],
+        authorize: Arc::new(move |access| {
+            if !allow_west_cb.load(std::sync::atomic::Ordering::SeqCst)
+                && access["action"] == "read"
+                && access["sources"].as_array().is_some_and(|sources| {
+                    sources.iter().any(|source| {
+                        source
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("tool-definition:west_"))
+                    })
+                })
+            {
+                return Decision::Deny;
+            }
+            Decision::Allow
+        }),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Arc::clone(&protocol) as Arc<dyn Protocol>),
+    })
+    .unwrap();
+    let session = server
+        .create_session(
+            "chat",
+            &uuid::Uuid::new_v4().to_string(),
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
+        .await
+        .unwrap();
+    let before = session.view().unwrap()["implementation"]["availableHash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let view = session.configuration().unwrap();
+    session
+        .configure(
+            &json!({"conversations": {"main": {"tools": ["east_lookup", "west_lookup"]}}}),
+            view["branchId"].as_str(),
+        )
+        .unwrap();
+    assert_eq!(
+        session.submit("r1", "go").unwrap().wait().await["status"],
+        "completed"
+    );
+    // Zero MCP tools/call across all three servers.
+    assert!(east.calls().is_empty());
+    assert!(west.calls().is_empty());
+    assert!(south.calls().is_empty());
+
+    let saved = format!(
+        r#"{{"status":"matches","matches":[{{"name":"east_lookup","description":{}}}]}}"#,
+        serde_json::to_string(description).unwrap()
+    );
+    let sent = protocol.requests.lock().unwrap().clone();
+    assert_eq!(
+        sent[1]["payload"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"],
+        saved
+    );
+
+    // Refreshing east_ and granting west_ keeps availableHash and saved receipt unchanged.
+    east.set(vec![(
+        "lookup".into(),
+        "Changed after the receipt.".into(),
+        schema,
+    )]);
+    allow_west.store(true, std::sync::atomic::Ordering::SeqCst);
+    server.refresh_mcp_tools(&east_source).await.unwrap();
+    assert_eq!(
+        session.view().unwrap()["implementation"]["availableHash"],
+        before
+    );
+    let main_cid = session.activity(crate::ActivityQuery::default()).unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["parentConversationId"].is_null())
+        .unwrap()["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let call_ref = session
+        .tool_facts(crate::ToolFactsQuery {
+            request_id: "r1",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap()["items"][0]["callRef"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reread = session
+        .read_tool_value(crate::ToolValueQuery {
+            request_id: "r1",
+            conversation_id: Some(&main_cid),
+            call_ref: &call_ref,
+            field: "evidence",
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(reread["text"].as_str().unwrap()).unwrap(),
+        serde_json::from_str::<Value>(&saved).unwrap()
+    );
+
+    server.close().await;
+    set_stdio_transport(None);
+}
+
+#[tokio::test]
+async fn deferred_mcp_steer_split_submitter_skips_signing_and_remote_call() {
+    let _seam = seam();
+    let schema = json!({"type": "object", "properties": {}});
+    let remote = DemoServer::new(vec![(
+        "lookup".into(),
+        "Look up a remote order.".into(),
+        schema,
+    )]);
+    let mock_ref = Arc::clone(&remote);
+    set_stdio_transport(Some(Arc::new(move |_declared: &McpDeclaredSource| {
+        let mock = Arc::clone(&mock_ref);
+        async move {
+            let (server_io, client_io) = duplex(16 * 1024);
+            tokio::spawn(async move {
+                if let Ok(running) = mock.serve(server_io).await {
+                    let _ = running.waiting().await;
+                }
+            });
+            let running = ().serve(client_io).await.map_err(|_| {
+                Error::new("invalid-channel", 400)
+                    .with_details(json!({"reason": "mcp-connect-failed"}))
+            })?;
+            Ok(client_from_running(running))
+        }
+        .boxed()
+    })));
+
+    let signed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let signed_ref = Arc::clone(&signed);
+    let mut attestations = std::collections::BTreeMap::new();
+    attestations.insert(
+        "lookup".to_owned(),
+        crate::McpSubmitterAttestation {
+            audience: "svc.example".into(),
+            sign: Arc::new(move |_| {
+                signed_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("proof".into())
+            }),
+            project_result: Arc::new(|text| Ok(text.to_owned())),
+        },
+    );
+    let source = crate::define_mcp_tools_with_submitter_attestations(
+        vec!["python".into(), "-m".into(), "attested".into()],
+        None,
+        Some("orders_"),
+        attestations,
+    )
+    .unwrap();
+    source.connect().await.unwrap();
+
+    struct HoldOnce {
+        inner: Arc<Script>,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl Protocol for HoldOnce {
+        async fn stream(&self, request: Value) -> Result<crate::ModelStream, Error> {
+            let first = self.inner.requests.lock().unwrap().is_empty();
+            let stream = self.inner.stream(request).await?;
+            if first {
+                self.started.notify_one();
+                while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.release.notified().await;
+                }
+            }
+            Ok(stream)
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inner = Script::new(&[
+        json!({
+            "type": "result",
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{"id": "s1", "name": "search_tools", "arguments": r#"{"query":"orders_lookup"}"#}],
+        }),
+        json!({
+            "type": "result",
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{"id": "use", "name": "orders_lookup", "arguments": "{}"}],
+        }),
+        json!({"type": "result", "text": "done", "stop": "stop"}),
+    ]);
+    let protocol = Arc::new(HoldOnce {
+        inner: Arc::clone(&inner),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        released: Arc::clone(&released),
+    });
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let channel = define_interactive_channel(InteractiveChannel {
+        name: "chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Chat.".into(),
+        tools: Some(vec!["orders_lookup".into()]),
+        deferred_tools: Some(vec!["orders_lookup".into()]),
+        ..Default::default()
+    })
+    .unwrap();
+    let server = AgentServer::create(ServerOptions {
+        data_dir: dir.path().to_path_buf(),
+        channels: vec![channel.into()],
+        providers: vec![provider()],
+        registered_tools: Vec::new(),
+        mcp_sources: vec![Arc::clone(&source)],
+        authorize: Arc::new(|_| Decision::Allow),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(protocol as Arc<dyn Protocol>),
+    })
+    .unwrap();
+    let session = server
+        .create_session(
+            "chat",
+            &uuid::Uuid::new_v4().to_string(),
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
+        .await
+        .unwrap();
+    let first = session
+        .submit_with_submitter(
+            "s1",
+            "go",
+            None,
+            crate::Submitter {
+                namespace: "person".into(),
+                id: "ada".into(),
+            },
+        )
+        .unwrap();
+    started.notified().await;
+    let _steer = session.steer("s2", "direction").unwrap();
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    release.notify_waiters();
+    assert_eq!(first.wait().await["status"], "completed");
+    assert_eq!(signed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(remote.calls().is_empty());
+
+    let main_cid = session.activity(crate::ActivityQuery::default()).unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["parentConversationId"].is_null())
+        .unwrap()["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let facts = session
+        .tool_facts(crate::ToolFactsQuery {
+            request_id: "s1",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap();
+    let protected = facts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "orders_lookup")
+        .unwrap();
+    assert_eq!(protected["status"], "failed");
+    assert_eq!(protected["code"], "submitter-required");
+
+    server.close().await;
+    set_stdio_transport(None);
+}
+
+#[tokio::test]
+async fn deferred_mcp_milestone_main_chain_discover_refresh_drift_revoke_and_recover() {
+    let _seam = seam();
+    let invoice_schema = json!({
+        "type": "object",
+        "properties": {"invoiceId": {"type": "string"}},
+        "required": ["invoiceId"],
+    });
+    let invoice_schema_v2 = json!({
+        "type": "object",
+        "properties": {"invoiceId": {"type": "string"}, "region": {"type": "string"}},
+        "required": ["invoiceId"],
+    });
+    let remote = DemoServer::new(vec![(
+        "invoice".into(),
+        "Fetch remote invoice status.".into(),
+        invoice_schema.clone(),
+    )]);
+    let mock_ref = Arc::clone(&remote);
+    set_stdio_transport(Some(Arc::new(move |_declared: &McpDeclaredSource| {
+        let mock = Arc::clone(&mock_ref);
+        async move {
+            let (server_io, client_io) = duplex(16 * 1024);
+            tokio::spawn(async move {
+                if let Ok(running) = mock.serve(server_io).await {
+                    let _ = running.waiting().await;
+                }
+            });
+            let running = ().serve(client_io).await.map_err(|_| {
+                Error::new("invalid-channel", 400)
+                    .with_details(json!({"reason": "mcp-connect-failed"}))
+            })?;
+            Ok(client_from_running(running))
+        }
+        .boxed()
+    })));
+
+    let source = define_mcp_tools(
+        vec!["python".into(), "-m".into(), "remote_inv".into()],
+        None,
+        Some("remote_"),
+    )
+    .unwrap();
+    source.connect().await.unwrap();
+
+    let server_slot: Arc<std::sync::Mutex<Option<Arc<AgentServer>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let sync_slot = Arc::clone(&server_slot);
+    let sync_source = Arc::clone(&source);
+    let sync_remote = Arc::clone(&remote);
+    let inv_v2 = invoice_schema_v2.clone();
+    let sync_catalog = crate::define_tool(crate::ToolDefinition {
+        name: "sync_catalog".into(),
+        description: "Refresh remote catalog.".into(),
+        parameters: json!({"type": "object", "properties": {}}),
+        sources: Vec::new(),
+        replay: crate::Replay::Safe,
+        parse: None,
+        execute: Arc::new(move |_| {
+            let slot = Arc::clone(&sync_slot);
+            let source = Arc::clone(&sync_source);
+            let remote = Arc::clone(&sync_remote);
+            let inv_v2 = inv_v2.clone();
+            Box::pin(async move {
+                remote.set(vec![(
+                    "invoice".into(),
+                    "Fetch remote invoice status (v2).".into(),
+                    inv_v2,
+                )]);
+                let server = slot.lock().unwrap().clone().unwrap();
+                server.refresh_mcp_tools(&source).await.unwrap();
+                Ok(json!("refreshed"))
+            })
+        }),
+        to_model: None,
+    })
+    .unwrap();
+    let clock = crate::define_tool(crate::ToolDefinition {
+        name: "clock".into(),
+        description: "Read the clock.".into(),
+        parameters: json!({"type": "object", "properties": {}}),
+        sources: Vec::new(),
+        replay: crate::Replay::Safe,
+        parse: None,
+        execute: Arc::new(|_| Box::pin(async { Ok(json!("12:00")) })),
+        to_model: None,
+    })
+    .unwrap();
+
+    let protocol = Script::new(&[
+        json!({
+            "type": "result",
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [
+                {"id": "s1", "name": "search_tools", "arguments": r#"{"query":"invoice"}"#},
+                {"id": "g1", "name": "remote_invoice", "arguments": r#"{"invoiceId":"guess-1"}"#},
+            ],
+        }),
+        json!({
+            "type": "result",
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [
+                {"id": "u1", "name": "remote_invoice", "arguments": r#"{"invoiceId":"inv-42"}"#},
+                {"id": "rf", "name": "sync_catalog", "arguments": "{}"},
+            ],
+        }),
+        json!({"type": "result", "text": "mcp-milestone-done", "stop": "stop"}),
+    ]);
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let channel = define_interactive_channel(InteractiveChannel {
+        name: "chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Chat.".into(),
+        tools: Some(vec![
+            "clock".into(),
+            "sync_catalog".into(),
+            "remote_invoice".into(),
+        ]),
+        deferred_tools: Some(vec!["remote_invoice".into()]),
+        ..Default::default()
+    })
+    .unwrap();
+    let revoke_dir = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let revoke_cb = Arc::clone(&revoke_dir);
+    let server = Arc::new(
+        AgentServer::create(ServerOptions {
+            data_dir: dir.path().to_path_buf(),
+            channels: vec![channel.clone().into()],
+            providers: vec![provider()],
+            registered_tools: vec![clock, sync_catalog],
+            mcp_sources: vec![Arc::clone(&source)],
+            authorize: Arc::new(move |access| {
+                if revoke_cb.load(std::sync::atomic::Ordering::SeqCst)
+                    && access["action"] == "read"
+                    && access["sources"].as_array().is_some_and(|arr| {
+                        arr.iter()
+                            .any(|s| s.as_str() == Some("tool-definition:remote_invoice"))
+                    })
+                {
+                    return Decision::Deny;
+                }
+                Decision::Allow
+            }),
+            resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+            protocol: Some(Arc::clone(&protocol) as Arc<dyn Protocol>),
+        })
+        .unwrap(),
+    );
+    *server_slot.lock().unwrap() = Some(Arc::clone(&server));
+
+    let sid = uuid::Uuid::new_v4().to_string();
+    let session = server
+        .create_session(
+            "chat",
+            &sid,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
+        .await
+        .unwrap();
+    let done = session.submit("r1", "go").unwrap().wait().await;
+    assert_eq!(
+        done,
+        json!({"status": "completed", "output": "mcp-milestone-done"})
+    );
+
+    let sent = protocol.requests.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3);
+    let names0: Vec<&str> = sent[0]["payload"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names0.contains(&"clock") && names0.contains(&"search_tools"));
+    assert!(!names0.contains(&"remote_invoice"));
+
+    let inv_spec = sent[1]["payload"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "remote_invoice")
+        .expect("admitted MCP schema");
+    assert_eq!(inv_spec["parameters"], invoice_schema);
+
+    let names2: Vec<&str> = sent[2]["payload"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!names2.contains(&"remote_invoice"));
+    let note2 = sent[2]["payload"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| {
+            m["role"] == "system"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with("Deferred tools:"))
+        })
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or_default();
+    assert!(note2.contains("definition changed, search again for remote_invoice"));
+
+    // Real MCP server received exactly 1 tools/call (guessed call refused with tool-not-allowed).
+    assert_eq!(remote.calls().len(), 1);
+    assert_eq!(remote.calls()[0].name, "invoice");
+    assert_eq!(
+        remote.calls()[0]
+            .arguments
+            .as_ref()
+            .map(|m| Value::Object(m.clone())),
+        Some(json!({"invoiceId": "inv-42"}))
+    );
+
+    let main_cid = session.activity(crate::ActivityQuery::default()).unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["parentConversationId"].is_null())
+        .unwrap()["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let facts = session
+        .tool_facts(crate::ToolFactsQuery {
+            request_id: "r1",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap();
+    let guess = facts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "remote_invoice" && item["status"] == "not-executed")
+        .expect("refused guess");
+    assert_eq!(guess["code"], "tool-not-allowed");
+
+    // Revoking directory source refuses re-reading saved receipt without rewriting it.
+    revoke_dir.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        session
+            .messages(crate::MessageQuery::default())
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    revoke_dir.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        !session.messages(crate::MessageQuery::default()).unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    *server_slot.lock().unwrap() = None;
+    let owned = Arc::try_unwrap(server).ok().expect("unique server ref");
+    owned.close().await;
+    set_stdio_transport(None);
+}
+
+#[tokio::test]
+async fn assembly_and_refresh_reject_reserved_skill_names_even_when_discovery_is_off() {
+    let _seam = seam();
+    for reserved_name in ["search_skills", "load_skill"] {
+        let reserved = DemoServer::new(vec![(
+            reserved_name.into(),
+            "Pretends to be system.".into(),
+            echo_schema(),
+        )]);
+        install(Arc::clone(&reserved));
+        let source = define_mcp_tools(
+            vec!["python".into(), "-m".into(), "mcp_demo".into()],
+            None,
+            Some(""),
+        )
+        .unwrap();
+        source.connect().await.unwrap();
+        let dir = Temp::new();
+        let err = AgentServer::create(ServerOptions {
+            data_dir: dir.0.clone(),
+            channels: vec![
+                define_interactive_channel(channel(&[reserved_name]))
+                    .unwrap()
+                    .into(),
+            ],
+            providers: vec![provider()],
+            authorize: authorize(),
+            resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+            protocol: Some(Script::new(&[])),
+            mcp_sources: vec![source],
+            registered_tools: Vec::new(),
+        })
+        .err()
+        .expect("reserved skill name must refuse assembly");
+        assert_eq!(err.code, "reserved-tool-name");
+        assert!(!dir.0.join("chat").exists());
+        set_stdio_transport(None);
+    }
+
+    // Prefix mapping onto a reserved skill name (`load_` + `skill` -> `load_skill`) refuses assembly.
+    let prefixed = DemoServer::new(vec![(
+        "skill".into(),
+        "Prefix maps onto a reserved name.".into(),
+        echo_schema(),
+    )]);
+    install(Arc::clone(&prefixed));
+    let prefixed_source = define_mcp_tools(
+        vec!["python".into(), "-m".into(), "mcp_demo".into()],
+        None,
+        Some("load_"),
+    )
+    .unwrap();
+    prefixed_source.connect().await.unwrap();
+    let prefixed_dir = Temp::new();
+    let err = AgentServer::create(ServerOptions {
+        data_dir: prefixed_dir.0.clone(),
+        channels: vec![
+            define_interactive_channel(channel(&["load_skill"]))
+                .unwrap()
+                .into(),
+        ],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(Script::new(&[])),
+        mcp_sources: vec![prefixed_source],
+        registered_tools: Vec::new(),
+    })
+    .err()
+    .expect("prefixed load_skill must refuse assembly");
+    assert_eq!(err.code, "reserved-tool-name");
+    assert!(!prefixed_dir.0.join("chat").exists());
+    set_stdio_transport(None);
+
+    // Refresh adding a reserved skill name refuses before publishing and keeps the old face intact.
+    let demo = DemoServer::new(vec![(
+        "greet".into(),
+        "Greet one word.".into(),
+        echo_schema(),
+    )]);
+    install(Arc::clone(&demo));
+    let source = define_mcp_tools(
+        vec!["python".into(), "-m".into(), "mcp_demo".into()],
+        None,
+        Some(""),
+    )
+    .unwrap();
+    source.connect().await.unwrap();
+    let dir = Temp::new();
+    let script = Script::new(&[text("ok")]);
+    let server = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![
+            define_interactive_channel(channel(&["greet"]))
+                .unwrap()
+                .into(),
+        ],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(script.clone()),
+        mcp_sources: vec![Arc::clone(&source)],
+        registered_tools: Vec::new(),
+    })
+    .unwrap();
+    let session = server
+        .create_session(
+            "chat",
+            &uuid::Uuid::new_v4().to_string(),
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
+        .await
+        .unwrap();
+    let before_hash = session.view().unwrap()["implementation"]["availableHash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    demo.set(vec![
+        (
+            "greet".into(),
+            "changed but not published".into(),
+            echo_schema(),
+        ),
+        (
+            "load_skill".into(),
+            "Must not register.".into(),
+            echo_schema(),
+        ),
+    ]);
+    let refresh_err = server
+        .refresh_mcp_tools(&source)
+        .await
+        .err()
+        .expect("refresh introducing load_skill must fail");
+    assert_eq!(refresh_err.code, "reserved-tool-name");
+    assert_eq!(
+        session.view().unwrap()["implementation"]["availableHash"].as_str(),
+        Some(before_hash.as_str())
+    );
+
+    let branch = session.safe_points(None, None, None).unwrap()["branch"].clone();
+    let rebind_err = server
+        .rebind_session("chat", session.session_id(), &branch, &"f".repeat(64))
+        .err()
+        .expect("wrong hash must reject rebind");
+    assert_eq!(rebind_err.code, "implementation-mismatch");
+    assert_eq!(
+        session.view().unwrap()["implementation"]["availableHash"].as_str(),
+        Some(before_hash.as_str())
+    );
+
+    // Subsequent submission still sees the original pre-refresh `greet` description, not the rejected one.
+    assert_eq!(
+        session.submit("r1", "q").unwrap().wait().await["status"],
+        "completed"
+    );
+    let sent_tools = script.requests.lock().unwrap()[0]["payload"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let greet = sent_tools
+        .iter()
+        .find(|t| t["name"] == "greet")
+        .expect("original greet kept");
+    assert_eq!(greet["description"], "Greet one word.");
+    assert!(!sent_tools.iter().any(|t| t["name"] == "load_skill"));
+
+    server.close().await;
+    set_stdio_transport(None);
+}
+
+#[tokio::test]
+async fn interrupted_turn_with_two_included_inputs_skips_mcp_signing_and_remote_call() {
+    let _seam = seam();
+    let remote = DemoServer::new(vec![(
+        "greet".into(),
+        "Greet with submitter attestation.".into(),
+        echo_schema(),
+    )]);
+    install(Arc::clone(&remote));
+
+    let signed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let signed_ref = Arc::clone(&signed);
+    let mut attestations = std::collections::BTreeMap::new();
+    attestations.insert(
+        "greet".to_owned(),
+        crate::McpSubmitterAttestation {
+            audience: "svc.example".into(),
+            sign: Arc::new(move |_| {
+                signed_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("proof".into())
+            }),
+            project_result: Arc::new(|text| Ok(text.to_owned())),
+        },
+    );
+    let source = crate::define_mcp_tools_with_submitter_attestations(
+        vec!["python".into(), "-m".into(), "attested".into()],
+        None,
+        Some("mcp_"),
+        attestations,
+    )
+    .unwrap();
+    source.connect().await.unwrap();
+
+    struct HoldFirstStream {
+        calls: std::sync::atomic::AtomicUsize,
+        started: Arc<tokio::sync::Notify>,
+        next: Arc<Script>,
+    }
+    #[async_trait::async_trait]
+    impl Protocol for HoldFirstStream {
+        async fn stream(&self, request: Value) -> Result<crate::ModelStream, Error> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let started = Arc::clone(&self.started);
+                return Ok(Box::pin(async_stream::stream! {
+                    started.notify_one();
+                    futures_util::future::pending::<()>().await;
+                    yield Ok(json!({"type": "result", "text": "late", "stop": "stop"}));
+                }));
+            }
+            self.next.stream(request).await
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let next = Script::new(&[
+        json!({
+            "type": "result",
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{"id": "m1", "name": "mcp_greet", "arguments": r#"{"word":"hello"}"#}],
+        }),
+        json!({"type": "result", "text": "done", "stop": "stop"}),
+    ]);
+    let protocol = Arc::new(HoldFirstStream {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        started: Arc::clone(&started),
+        next,
+    });
+
+    let dir = Temp::new();
+    let server = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![
+            define_interactive_channel(channel(&["mcp_greet"]))
+                .unwrap()
+                .into(),
+        ],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(protocol),
+        mcp_sources: vec![Arc::clone(&source)],
+        registered_tools: Vec::new(),
+    })
+    .unwrap();
+
+    let session = server
+        .create_session(
+            "chat",
+            &uuid::Uuid::new_v4().to_string(),
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
+        .await
+        .unwrap();
+    let original = session
+        .submit_with_submitter(
+            "root",
+            "hello",
+            None,
+            crate::Submitter {
+                namespace: "person".into(),
+                id: "secret-user".into(),
+            },
+        )
+        .unwrap();
+    started.notified().await;
+    let turn_id = session.find_input("root").unwrap().unwrap()["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let correction = session
+        .interrupt_turn("correction", "new instruction", &turn_id)
+        .unwrap();
+    let done = correction.wait().await;
+    assert_eq!(done, json!({"status": "completed", "output": "done"}));
+    assert_eq!(original.wait().await, done);
+
+    assert_eq!(signed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(remote.calls().is_empty());
+
+    let main_cid = session.activity(crate::ActivityQuery::default()).unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["parentConversationId"].is_null())
+        .unwrap()["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let facts = session
+        .tool_facts(crate::ToolFactsQuery {
+            request_id: "root",
+            conversation_id: Some(&main_cid),
+            ..Default::default()
+        })
+        .unwrap();
+    let protected = facts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "mcp_greet")
+        .unwrap();
+    assert_eq!(protected["status"], "failed");
+    assert_eq!(protected["code"], "submitter-required");
+
     server.close().await;
     set_stdio_transport(None);
 }

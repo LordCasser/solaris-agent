@@ -204,6 +204,7 @@ fn investigation(
         })
     });
     let channel = define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,

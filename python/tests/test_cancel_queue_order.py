@@ -50,6 +50,32 @@ class CancelQueueOrderTests(unittest.IsolatedAsyncioTestCase):
         return [json.loads(line)["changes"]
                 for line in path.read_text(encoding="utf-8").splitlines()]
 
+    async def test_whole_turn_stops_on_either_side_of_correction_claim(self):
+        for combined in (False, True):
+            for claimed in (False, True):
+                with self.subTest(combined=combined, claimed=claimed):
+                    protocol = _DispatchGateProtocol()
+                    self.server = make_interactive_server(self.data_dir, protocol)
+                    session = self.server.create_session(channel="chat", session_id=str(uuid4()), principal=PRINCIPAL)
+                    root = await session.submit(request_id="root", content="q")
+                    await asyncio.wait_for(protocol.started[0].wait(), 2)
+                    turn = session._inputs["root"]["turnId"]
+                    fix = await session.submit(request_id="fix", content="correction", mode="interrupt", turn_id=turn)
+                    if claimed:
+                        await asyncio.wait_for(protocol.started[1].wait(), 2)
+                    if combined:
+                        follow = await session.interrupt_and_send(request_id="follow", content="next", turn_id=turn, queue="preserve")
+                        protocol.release[2 if claimed else 1].set()
+                        self.assertEqual((await asyncio.wait_for(follow.wait(), 2))["status"], "completed")
+                    else:
+                        await session.cancel(turn_id=turn, queue="preserve")
+                    self.assertEqual(await root.wait(), {"status": "cancelled"})
+                    expected = {"status": "cancelled"} if claimed else {"status": "discarded", "code": "cancelled"}
+                    self.assertEqual(await fix.wait(), expected)
+                    self.assertEqual(session._inputs["fix"]["turnId"], turn)
+                    await self.server.close()
+                    self.server = None
+
     async def test_named_turn_cancel_preserves_queued_inputs_in_fifo_order(self):
         protocol = _DispatchGateProtocol()
         self.server = make_interactive_server(

@@ -79,7 +79,7 @@ async def _await_targets(session, carrier, turn_id, entries, record) -> str:
         if any(not state.working(state.find(session, identity)) for identity in ids):
             return "completed"
         try:
-            await wait_graph.watch(session, record.get("deadlineAt"))
+            await wait_graph.watch(session, wait_graph.tree_deadline(session, record))
         except TimeoutError:
             raise ServiceError("deadline") from None
 

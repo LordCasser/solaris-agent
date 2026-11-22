@@ -460,6 +460,15 @@ abstract class Observer<N, E extends AnyWatchEvent> implements WatchRegistration
     return item.delta;
   }
 
+  /** Reentrant read checks can invalidate the exact sample while a buffered chunk is delivered. */
+  protected deliverQueuedDelta(deliver: (item: PreviewDelta) => E): Step<E> {
+    const item = this.shiftDelta();
+    const key = `interrupt:${item.delta.requestRef}:${item.delta.attempt}`;
+    if (this.session.journal.records.has(key)) return 'retry';
+    const event = deliver(item);
+    return this.session.journal.records.has(key) ? 'retry' : { event };
+  }
+
   /** Whether this observation still holds a queued notice. */
   protected get waiting(): boolean {
     return this.queue.length > 0;
@@ -583,7 +592,7 @@ class ActivityObserver extends Observer<ActivityNotice, WatchEvent> implements W
     if (this.current !== null) return { event: this.deliverTool() };
     if (!this.waiting) return 'wait';
     // delta 通知是本地事件,排在原通知组之后按同一队列推进。
-    if (this.head()?.kind === 'delta') return { event: this.deliverDelta(this.shiftDelta()) };
+    if (this.head()?.kind === 'delta') return this.deliverQueuedDelta(item => this.deliverDelta(item));
     // No await separates the item's two reads from its return: a commit
     // reentering through a callback queues behind this item instead of
     // interleaving a second event.
@@ -614,8 +623,11 @@ class ActivityObserver extends Observer<ActivityNotice, WatchEvent> implements W
     const initial = this.initial;
     this.initial = false;
     // 预览接通后显式携 partials:空数组清除旧值,真实草稿逐项授权。
-    const event: WatchActivityEvent = { ...view, partials: view.partials ?? [], type: initial ? 'snapshot' : 'activity' };
+    const visible = (preview: WatchActivityEvent['partials'][number]): boolean =>
+      !session.journal.records.has(`interrupt:${preview.requestRef}:${preview.attempt}`);
+    const event: WatchActivityEvent = { ...view, partials: (view.partials ?? []).filter(visible), type: initial ? 'snapshot' : 'activity' };
     this.authorizePartials(event, notice.seq, records, owner);
+    event.partials = event.partials.filter(visible);
     // The fixed path's own records and this notice's runtime: the tools of this
     // group interpret exactly the snapshot its activity item just projected.
     const cursor = toolEventCursor(snapshot.records, notice.seq, {
@@ -757,14 +769,15 @@ class InputObserver extends Observer<InputNotice, WatchInputEvent> implements Wa
   protected acceptsDelta(event: PreviewDelta): boolean {
     if (!this.interactive || !event.mainAnswer) return false;
     const record = this.session.journal.records.get(`input:${this.requestId}`);
-    return isJsonObject(record) && record.turnId === event.turnId;
+    if (!isJsonObject(record) || record.status !== 'included' || record.turnId !== event.turnId) return false;
+    return !this.session.journal.records.has(`interrupt:${event.delta.requestRef}:${event.delta.attempt}`);
   }
 
   protected step(): Step<WatchInputEvent> {
     if (this.events.length > 0) return { event: this.deliver() };
     if (!this.waiting) return 'wait';
     // delta 通知是本地事件,排在已备组之后、下一通知之前按同一队列推进。
-    if (this.head()?.kind === 'delta') return { event: this.deliverInputDelta(this.shiftDelta()) };
+    if (this.head()?.kind === 'delta') return this.deliverQueuedDelta(item => this.deliverInputDelta(item));
     this.prepare(this.shift());
     // A notice inside the same committed input state owes no event at all: the
     // caller must not receive an empty item for it.
@@ -870,6 +883,7 @@ class InputObserver extends Observer<InputNotice, WatchInputEvent> implements Wa
       item after the message commit clears it; the draft's material is
       authorized at the current boundary and its copies are charged here. */
   private turnPartial(view: InputView): readonly ContentBlock[] | null {
+    if (view.delivery !== 'included') return null;
     const found = turnPreview(this.session, view.turnId);
     if (found === null) return null;
     const session = this.session;
@@ -879,7 +893,7 @@ class InputObserver extends Observer<InputNotice, WatchInputEvent> implements Wa
     this.qualifyRead(owner, physical);
     this.retain(blocksBytes(found.blocks));
     authorizePreview(session, found.requestRef, session.journal.seq, physical, owner, material);
-    return clone(found.blocks);
+    return session.journal.records.has(`interrupt:${found.requestRef}:${found.attempt}`) ? null : clone(found.blocks);
   }
 
   /** One main-turn preview chunk for this actually included input. */
@@ -937,8 +951,10 @@ class InputObserver extends Observer<InputNotice, WatchInputEvent> implements Wa
       const committed = physical.get(id);
       if (position < 1 || indexes.includes(position) || !isJsonObject(message) || !isJsonObject(committed)
         || message.index !== position || serialize(message) !== serialize(committed)
-        || message.turnId !== view.turnId
-        || (message.role !== 'user' && message.role !== 'assistant' && message.role !== 'tool')) continue;
+        || message.turnId !== view.turnId) continue;
+      const interrupt = message.kind === 'interrupt';
+      if (!interrupt && message.role !== 'user' && message.role !== 'assistant' && message.role !== 'tool') continue;
+      if (interrupt && message.role !== 'system') continue;
       indexes.push(position);
     }
     return indexes.sort((left, right) => left - right);

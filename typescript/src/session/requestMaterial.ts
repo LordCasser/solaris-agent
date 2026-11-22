@@ -6,6 +6,7 @@ import { buildInteractiveMessages } from '../core/context/messages.js';
 import { checkPairing } from '../core/conversation/conversation.js';
 import type { ConversationMessage } from '../core/conversation/conversation.js';
 import { ASK_INSTRUCTION } from '../core/conversation/delegation/message.js';
+import { parseRecallLink } from '../core/model/request.js';
 import { usageOwner } from '../core/surface/usageScope.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ModelMessage } from '../llm/types.js';
@@ -61,7 +62,7 @@ export function requestProducers(session: Session, physical: ReadonlyMap<string,
   requestRef: string, material: FactRead): FactProducer[] {
   const request = object(physical.get(`request:${requestRef}`));
   const owner = usageOwner(physical, requestRef, request);
-  if (!['answer', 'summary', 'ask'].includes(String(request.purpose))) throw corrupt();
+  if (!['answer', 'summary', 'ask', 'recall'].includes(String(request.purpose))) throw corrupt();
   if (owner.conversationKey === undefined) {
     if (request.purpose !== 'answer' || 'replaces' in request) throw corrupt();
     return [];
@@ -101,13 +102,21 @@ export function requestProducers(session: Session, physical: ReadonlyMap<string,
   let selected: readonly ConversationMessage[];
   if (request.purpose === 'summary') {
     const span = spanOf(request.summaryFor);
-    const basis = object(physical.get(`request:${request.summaryFor}`));
-    if (span.summary !== requestRef || basis.purpose !== 'answer' || 'replaces' in basis
-      || basis.model !== request.model || source.conversationKey !== owner.conversationKey
-      || !isDeepStrictEqual(usageOwner(physical, String(request.summaryFor), basis), owner)) throw corrupt();
-    summaryBinding(basis, request, span);
-    restore(session, physical, commitSeq, String(request.summaryFor), basis);
-    sourceMessages(view.records, original, messages(basis), cid);
+    if (request.origin === 'manual-compaction') {
+      const op = object(physical.get(`compaction-op:${owner.operationId}`));
+      const branch = object(op.branch);
+      if (source.branchId !== branch.branchId || source.head !== branch.head || source.untilCommit !== op.untilCommit
+        || cid !== span.historyId || source.conversationKey !== owner.conversationKey
+        || !isDeepStrictEqual(source.range, { from: span.from, to: span.to })) throw corrupt();
+    } else {
+      const basis = object(physical.get(`request:${request.summaryFor}`));
+      if (span.summary !== requestRef || basis.purpose !== 'answer' || 'replaces' in basis
+        || basis.model !== request.model || source.conversationKey !== owner.conversationKey
+        || !isDeepStrictEqual(usageOwner(physical, String(request.summaryFor), basis), owner)) throw corrupt();
+      summaryBinding(basis, request, span);
+      restore(session, physical, commitSeq, String(request.summaryFor), basis);
+      sourceMessages(view.records, original, messages(basis), cid);
+    }
     selected = original.filter(message => message.index >= span.from && message.index < span.to);
     const start = original.findIndex(message => message.index === span.from);
     const last = original.findIndex(message => message.index === span.to - 1);
@@ -122,11 +131,15 @@ export function requestProducers(session: Session, physical: ReadonlyMap<string,
     // Match summaryInput's visible slice rule without reading its prompt asset.
     const summaryMessages = projected.compaction === null ? selected
       : projected.messages.slice(start, projected.messages.length - (original.length - last - 1));
-    if (!isDeepStrictEqual(payload, { references: summaryReferences(original, cid, span), messages: summaryMaterial(summaryMessages) })) throw corrupt();
+    const version = request.summaryMaterialVersion;
+    if (version !== undefined && version !== 1) throw corrupt();
+    const materialized = summaryMaterial(summaryMessages, version === 1 ? { version: 1, records: view.records } : undefined);
+    if (!isDeepStrictEqual(payload, { references: summaryReferences(original, cid, span), messages: materialized })) throw corrupt();
   } else if (request.purpose === 'ask') {
     if (request.historyUntilCommit !== source.untilCommit || !count(request.historyUntilCommit)) throw corrupt();
     const senderKey = owner.conversationKey;
     const targetKey = source.conversationKey as string;
+    if (owner.submissionId === undefined) throw corrupt();
     const canonical = canonicalInput(view.records, owner.submissionId);
     const target = object(view.records.get(targetKey));
     const targetTurn = targetKey === 'conversation' ? object(view.records.get(`input:${canonical}`)).turnId : target.turnId;
@@ -138,6 +151,24 @@ export function requestProducers(session: Session, physical: ReadonlyMap<string,
       || !isJsonObject(question) || !exact(question, ['role', 'content']) || question.role !== 'user' || !nonempty(question.content)) throw corrupt();
     selected = sourceMessages(view.records, original, frozen.slice(0, -2), cid);
     checkPairing(selected);
+  } else if (request.purpose === 'recall') {
+    const link = parseRecallLink(request.recallFor);
+    const basis = object(physical.get(`request:${link.answerRef}`));
+    if (basis.purpose !== 'answer' || basis.model !== request.model || source.conversationKey !== owner.conversationKey
+      || !isDeepStrictEqual(usageOwner(physical, link.answerRef, basis), owner)
+      || !isDeepStrictEqual(basis.historySource, request.historySource)) throw corrupt();
+    const byIndex = new Map(original.map(message => [message.index, message]));
+    const picked: ConversationMessage[] = [];
+    for (const candidate of link.candidates) {
+      const message = byIndex.get(candidate.index);
+      if (message === undefined || message.role !== candidate.role) throw corrupt();
+      if (candidate.callRef !== undefined && message.callRef !== candidate.callRef) throw corrupt();
+      if (candidate.responseRef !== undefined && message.responseRef !== candidate.responseRef) throw corrupt();
+      picked.push(message);
+    }
+    // A recalled assistant reply also relays internal material present when it was produced.
+    const lastReply = picked.reduce((index, message) => message.role === 'assistant' ? Math.max(index, message.index) : index, -1);
+    selected = [...original.filter(message => message.index < lastReply && message.inboxId !== undefined), ...picked];
   } else {
     if (source.conversationKey !== owner.conversationKey) throw corrupt();
     selected = sourceMessages(view.records, original, messages(request), cid);

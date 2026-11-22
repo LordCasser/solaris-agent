@@ -13,7 +13,7 @@ from ...util.json_copy import clone
 from . import snapshot
 
 INPUT_STATUSES = ("accepted", "queued", "blocked", "completed", "failed",
-                  "cancelled", "discarded")
+                  "cancelled", "discarded", "included", "pending")
 _STOPPED = ("cancelled", "discarded")
 _TERMINAL = ("completed", "failed", "cancelled")
 _OPEN = ("running", "active", "working")
@@ -48,8 +48,17 @@ def session_activity(records, commit_seq, *, runtime=None,
         if ref not in requests:
             raise snapshot.corrupt()
     for record in inputs.values():
-        if record.get("status") not in INPUT_STATUSES:
+        status = record.get("status")
+        if status not in INPUT_STATUSES:
             raise snapshot.corrupt()
+        if status in ("included", "pending"):
+            turn_id = record.get("turnId")
+            if not isinstance(turn_id, str) or turn_id not in turns:
+                raise snapshot.corrupt()
+        elif status == "discarded" and "turnId" in record:
+            turn_id = record.get("turnId")
+            if not isinstance(turn_id, str) or not turn_id:
+                raise snapshot.corrupt()
     active = _active(runtime, "active_requests")
     active_calls = _active(runtime, "active_tool_calls")
     active_turns = _active(runtime, "active_turns")
@@ -69,6 +78,22 @@ def session_activity(records, commit_seq, *, runtime=None,
         raise ServiceError("conversation-not-found", 404)
     items = []
     for ref, request in requests.items():
+        if request.get("origin") == "manual-compaction":
+            owner = snapshot.manual_owner(records, ref, request)
+            cid = _axis(conversations[_MAIN], "conversationId")
+            if selected_input is not None:
+                continue
+            if conversation_id is not None and cid != conversation_id:
+                continue
+            items.append({
+                "requestRef": ref,
+                "origin": _axis(request, "origin"),
+                "purpose": _axis(request, "purpose"),
+                "status": _manual_status(
+                    records, request, attempts.get(ref, ()), owner),
+                "conversationId": cid,
+            })
+            continue
         owner, cid = bindings[ref]
         if selected_input is not None and owner["submissionId"] != selected_input:
             continue
@@ -80,14 +105,14 @@ def session_activity(records, commit_seq, *, runtime=None,
             "purpose": _axis(request, "purpose"),
             "status": _request_status(
                 ref, request, attempts.get(ref, ()),
-                _owner_status(inputs, turns, owner), active),
+                _owner_status(inputs, turns, owner), active, records),
             "conversationId": cid,
         })
     result = {"sessionId": identity["sessionId"], "commitSeq": commit_seq,
               "conversations": [row for row in rows if conversation_id is None
                                 or row["conversationId"] == conversation_id],
               "requests": items}
-    partials = _partials(requests, attempts, bindings, runtime,
+    partials = _partials(records, requests, attempts, bindings, runtime,
                          {item["requestRef"] for item in items})
     if partials:
         result["partials"] = partials
@@ -154,7 +179,11 @@ def _bindings(records, inputs, turns, requests, conversations) -> dict:
                 opening.setdefault(turn_id, set()).add(cid)
     result = {}
     for ref, request in requests.items():
+        if request.get("origin") == "manual-compaction":
+            snapshot.manual_owner(records, ref, request)
+            continue
         owner = snapshot.owner(requests, request)
+        snapshot.check_recall_owner(records, requests, request, owner)
         _owner_status(inputs, turns, owner)
         key = owner["conversationKey"]
         turn_id = owner["turnId"]
@@ -302,8 +331,8 @@ def _conversation(key, record, records, inputs, turns, requests, attempts,
     if turn is not None and status not in _TERMINAL:
         if any(ref in active and _request_status(
                 ref, requests[ref], attempts.get(ref, ()),
-                _owner_status(inputs, turns, bindings[ref][0]), active)
-               == "running" for ref in refs):
+                _owner_status(inputs, turns, bindings[ref][0]), active,
+                records) == "running" for ref in refs):
             activity = "model"
         elif any(call["callRef"] in active_calls
                  and call.get("status") == "running"
@@ -377,6 +406,28 @@ def _timestamp(value) -> datetime:
     return parsed
 
 
+def _manual_status(records, request, attempts, owner) -> str:
+    """Status of a manual summary follows its operation, not an input."""
+    operation = records.get("compaction-op:" + owner["operationId"])
+    if not isinstance(operation, dict):
+        raise snapshot.corrupt()
+    if operation.get("status") == "cancelled":
+        return "cancelled"
+    if request.get("result") is not None or any(
+            attempt.get("status") == "succeeded" for attempt in attempts):
+        return "completed"
+    if operation.get("status") == "failed":
+        return "failed"
+    if not attempts:
+        return "pending"
+    latest = attempts[-1].get("status")
+    if latest == "failed":
+        return "failed"
+    if latest == "pending":
+        return "running" if operation.get("status") in ("pending", "blocked") else "unknown"
+    raise snapshot.corrupt()
+
+
 def _owner_status(inputs, turns, owner) -> str:
     record = inputs.get(owner["submissionId"])
     if record is None or record.get("status") not in INPUT_STATUSES:
@@ -390,7 +441,8 @@ def _owner_status(inputs, turns, owner) -> str:
     return turn["status"]
 
 
-def _request_status(ref, request, attempts, owner_status, active) -> str:
+def _request_status(ref, request, attempts, owner_status, active,
+                    records) -> str:
     if request.get("result") is not None or any(
             attempt.get("status") == "succeeded" for attempt in attempts):
         return "completed"
@@ -398,10 +450,16 @@ def _request_status(ref, request, attempts, owner_status, active) -> str:
         return "cancelled"
     if not attempts:
         return "pending"
-    latest = attempts[-1].get("status")
-    if latest == "failed":
+    latest = attempts[-1]
+    number = latest.get("number")
+    # A cancelled attempt, or the interrupt decision for that ordinal, is not
+    # still running. Its observed usage stays on the attempt record.
+    if (latest.get("status") == "cancelled"
+            or records.get("interrupt:%s:%s" % (ref, number)) is not None):
+        return "cancelled"
+    if latest.get("status") == "failed":
         return "failed"
-    if latest != "pending":
+    if latest.get("status") != "pending":
         raise snapshot.corrupt()
     return "running" if _pending_active(ref, owner_status, active) else "unknown"
 
@@ -411,7 +469,7 @@ def _pending_active(ref, owner_status, active) -> bool:
     return owner_status not in (*_TERMINAL, *_STOPPED) and ref in active
 
 
-def _partials(requests, attempts, bindings, runtime, visible) -> list:
+def _partials(records, requests, attempts, bindings, runtime, visible) -> list:
     """Bind the process-held preview drafts to their committed identities.
 
     Retention is the holding handle's own qualification — the runtime list
@@ -429,11 +487,14 @@ def _partials(requests, attempts, bindings, runtime, visible) -> list:
         if (not isinstance(ref, str) or type(number) is not int or number < 1
                 or not isinstance(blocks, list)):
             raise ServiceError("invalid-input", 400)
-        if ref not in visible:
+        if ref not in visible or ref not in bindings:
             continue
         owner, cid = bindings[ref]
         items = attempts.get(ref, ())
-        if not items or items[-1]["number"] != number:
+        if (not items or items[-1]["number"] != number
+                or items[-1].get("status") == "cancelled"):
+            continue
+        if records.get("interrupt:%s:%s" % (ref, number)) is not None:
             continue
         if any(field in preview and preview[field] != committed
                for field, committed in (("conversationId", cid),

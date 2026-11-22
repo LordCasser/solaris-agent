@@ -98,6 +98,7 @@ fn channel(advance: Advance, looping: bool, read_output: Option<ValidateOutput>)
     }];
     if looping {
         define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -119,6 +120,7 @@ fn channel(advance: Advance, looping: bool, read_output: Option<ValidateOutput>)
         .into()
     } else {
         define_workflow_channel(WorkflowChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,

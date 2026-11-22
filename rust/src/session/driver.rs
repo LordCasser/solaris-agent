@@ -24,11 +24,22 @@ pub(crate) async fn drive(
     request_id: &str,
     resume_ref: Option<&str>,
 ) {
+    drive_with_turn(session, submission, request_id, resume_ref, None, false).await;
+}
+
+pub(crate) async fn drive_with_turn(
+    session: &Arc<Session>,
+    submission: &Arc<Submission>,
+    request_id: &str,
+    resume_ref: Option<&str>,
+    turn_resume: Option<(String, Value)>,
+    claimed: bool,
+) {
     let record = session.record(request_id).unwrap_or_default();
     let channel = session.channel();
     let guarded = AssertUnwindSafe(async {
         if channel.is_interactive() {
-            run_turn(session, submission, &record).await
+            run_turn(session, submission, &record, turn_resume, claimed).await
         } else if channel.is_workflow() {
             run_workflow(session, submission, &record).await
         } else if channel.is_loop() {

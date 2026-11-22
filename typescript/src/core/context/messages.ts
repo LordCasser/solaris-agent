@@ -40,6 +40,8 @@ export function buildGenerationMessages(instructions: string, content: string): 
 export type HistoryMessage = {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  /** Control slot. Model, summary and recall projections drop it; the physical index stays. */
+  kind?: 'interrupt';
   /** Raw historical value; Session/codec own model-content validity. */
   blocks?: unknown;
   responseRef?: string;
@@ -74,6 +76,16 @@ export function isStopExplanation(message: { readonly role?: unknown; readonly c
   if (matched === null) return false;
   const receipts = Number(matched[3]);
   return Number.isSafeInteger(receipts) && message.content === stopNote(matched[1], matched[2], receipts).content;
+}
+
+/** A persisted in-turn interrupt note. It occupies a dense physical slot and is not model input. */
+export function isInterruptNote(message: { readonly kind?: unknown }): boolean {
+  return message.kind === 'interrupt';
+}
+
+/** Drop interrupt notes without renumbering survivors. Callers that pair by array index must use this same list. */
+export function withoutInterruptNotes<T extends { readonly kind?: unknown }>(messages: readonly T[]): T[] {
+  return messages.filter(message => !isInterruptNote(message));
 }
 
 /** Preserve referenced assistants' source identity; receipts use provider ids. */
@@ -119,20 +131,26 @@ function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string
  * message. `isStopExplanation` marks that injection. Source binding drops it
  * from both the payload and the rebuilt wire before the one-to-one prefix
  * check; counting it would bind the next original.
+ *
+ * Interrupt notes are the opposite shape: they are stored physical slots.
+ * They are removed here, before provider pairing and before the stop-note
+ * splice, so a later one-to-one cursor that also drops them stays aligned.
+ * The public page reads the slot from the journal; this list never reinserts it.
  */
 export function buildInteractiveMessages(history: readonly HistoryMessage[], turns?: FactTable, calls?: FactTable): ModelMessage[] {
+  const visible = withoutInterruptNotes(history);
   const providerIds = new Map<string, string>();
   const messages: ModelMessage[] = [];
-  for (const message of history) {
+  for (const message of visible) {
     if (message.role === 'assistant') {
       for (const call of message.toolCalls ?? []) providerIds.set(call.callRef, call.id);
     }
     messages.push(historyMessage(message, providerIds));
   }
-  const note = adjacentStopNote(history, turns, calls);
+  const note = adjacentStopNote(visible, turns, calls);
   if (note === undefined) return messages;
-  const current = turnIds(history).at(-1);
-  const index = current === undefined ? -1 : history.findIndex(message => message.turnId === current);
+  const current = turnIds(visible).at(-1);
+  const index = current === undefined ? -1 : visible.findIndex(message => message.turnId === current);
   if (index < 0) return messages;
   messages.splice(index, 0, note);
   return messages;

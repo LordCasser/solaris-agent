@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use solaris_agent::{
     Advance, AgentServer, Authorize, CancelOptions, Decision, Delegation, Execute,
     InteractiveChannel, ModelStream, Parse, Protocol, Replay, ServerOptions, Session, ToModel,
@@ -351,6 +352,7 @@ fn workflow_channel(
     advance: Advance,
 ) -> WorkflowChannel {
     WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -556,14 +558,12 @@ async fn late_end_after_stop_is_closed_and_keeps_the_wire_pairable() {
     let accesses = Arc::new(Mutex::new(Vec::<Value>::new()));
     let authorize = stop_window_authorize(
         journal_path(data_dir.path(), "chat", &session_id),
-        "end",
+        "probe",
         Arc::clone(&gate),
         Arc::clone(&accesses),
     );
-    let protocol = ScriptProtocol::new(&[
-        tool_result(&[("end", r#"{"answer":"late"}"#)]),
-        text_result("second"),
-    ]);
+    let protocol =
+        ScriptProtocol::new(&[tool_result(&[("probe", r#"{}"#)]), text_result("second")]);
     let probe = echo_tool(
         Arc::new(|_context: Value| Box::pin(async { Ok(json!({})) })),
         json!({"type": "object"}),
@@ -583,7 +583,7 @@ async fn late_end_after_stop_is_closed_and_keeps_the_wire_pairable() {
         .await
         .unwrap();
     let first = session.submit("r1", "go").unwrap();
-    wait_for("end authorization window", || gate.load(Ordering::SeqCst));
+    wait_for("probe authorization window", || gate.load(Ordering::SeqCst));
     let cancelling = Arc::clone(&session);
     let cancel_task =
         tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
@@ -591,19 +591,19 @@ async fn late_end_after_stop_is_closed_and_keeps_the_wire_pairable() {
     let _ = tokio::time::timeout(Duration::from_secs(10), cancel_task).await;
 
     assert_eq!(first_view, json!({"status": "cancelled"}));
-    let end_call = final_call_records(data_dir.path(), "chat", &session_id)
+    let stopped = final_call_records(data_dir.path(), "chat", &session_id)
         .into_iter()
-        .find(|call| call["name"] == "end")
+        .find(|call| call["name"] == "probe")
         .unwrap();
     assert_ne!(
-        end_call["status"], "running",
+        stopped["status"], "running",
         "open_running 不改写已被停止批闭合的调用"
     );
     let receipts = receipts_for(
         data_dir.path(),
         "chat",
         &session_id,
-        end_call["callRef"].as_str().unwrap(),
+        stopped["callRef"].as_str().unwrap(),
     );
     assert_eq!(receipts.len(), 1, "恰好一条回执");
     assert_eq!(receipts[0]["content"], "Tool error: cancelled.");
@@ -622,9 +622,9 @@ async fn late_end_after_stop_is_closed_and_keeps_the_wire_pairable() {
                 .is_some_and(|id| id.starts_with("message:"))
         })
         .map(|change| change["value"].clone())
-        .filter(|message| message["role"] == "tool" && message["callRef"] == end_call["callRef"])
+        .filter(|message| message["role"] == "tool" && message["callRef"] == stopped["callRef"])
         .count();
-    assert_eq!(carried, 1, "wire 上的 end toolCall 保持恰好一条回执");
+    assert_eq!(carried, 1, "wire 上的 probe toolCall 保持恰好一条回执");
     server.close().await;
 }
 
@@ -1126,29 +1126,18 @@ async fn read_artifact_authorizes_with_producer_sources_and_fails_on_unreadable_
         vec!["notes".into()],
     );
     let protocol = DynamicProtocol::new(|index, request: &Value| {
-        // 从上一轮 tool 回执的截断标记里取出真实 artifactRef。
+        // 回执里的引用已是 p1. 定位符。这次读取仍按证据文件的内容摘要寻址。
         let reference = |index: usize| {
-            let marker = "artifactRef=";
-            request["payload"]["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|message| message["role"] == "tool")
-                .find_map(|message| {
-                    let content = message["content"].as_str()?;
-                    let start = content.rfind(marker)? + marker.len();
-                    let hex: String = content[start..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_hexdigit())
-                        .collect();
-                    (hex.len() == 64).then_some(hex)
-                })
-                .map(|hex| match index {
-                    1 => json!({"artifactRef": hex, "offset": 9, "limit": 1}),
-                    _ => json!({"artifactRef": hex, "offset": 10, "limit": 8}),
-                })
-                .map(|prepared| tool_result(&[("read_artifact", &prepared.to_string())]))
-                .expect("截断标记携带 artifactRef")
+            let digest = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&json!({"blob": "é".repeat(8096)})).unwrap())
+            );
+            let prepared = match index {
+                1 => json!({"artifactRef": digest, "offset": 9, "limit": 1}),
+                _ => json!({"artifactRef": digest, "offset": 10, "limit": 8}),
+            };
+            let _ = request;
+            tool_result(&[("read_artifact", &prepared.to_string())])
         };
         match index {
             0 => tool_result(&[("probe", "{}")]),
@@ -1509,7 +1498,7 @@ async fn crash_between_attempt_and_cache_keeps_the_original_answer() {
 
 // ------------------------------------- P1-9 内联放大的可读引用
 
-/// 证据内联而投影超限:截断标记携带可读回原值的 artifactRef。
+/// 证据内联而展示文本超限:另存展示字节,原值留在内联证据里。
 #[tokio::test]
 async fn amplified_inline_projection_carries_a_readable_reference() {
     let data_dir = TempDir::new();
@@ -1547,14 +1536,13 @@ async fn amplified_inline_projection_carries_a_readable_reference() {
         .map(|change| change["value"].clone())
         .next()
         .unwrap();
-    let content = receipt["content"].as_str().unwrap();
-    let marker = "[truncated; artifactRef=";
-    let start = content.rfind(marker).expect("截断标记携带引用") + marker.len();
-    let reference: String = content[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_hexdigit())
-        .collect();
-    assert_eq!(reference.len(), 64);
+    let call = final_call_records(data_dir.path(), "chat", &session_id)
+        .into_iter()
+        .find(|call| call["name"] == "probe")
+        .unwrap();
+    assert_eq!(call["evidence"], json!({"value": {"n": 1}}));
+    assert_eq!(call["continuation"]["kind"], "projection");
+    let reference = call["continuation"]["digest"].as_str().unwrap();
     let saved = std::fs::read_to_string(
         data_dir
             .path()
@@ -1563,7 +1551,22 @@ async fn amplified_inline_projection_carries_a_readable_reference() {
             .join(format!("{reference}.json")),
     )
     .unwrap();
-    assert_eq!(saved, r#"{"n":1}"#, "标记指向的 artifact 可读回原值");
+    assert_eq!(saved, "y".repeat(20_000));
+    let original = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&json!({"n": 1})).unwrap())
+    );
+    assert!(
+        !data_dir
+            .path()
+            .join("chat")
+            .join(format!("{session_id}.artifacts"))
+            .join(format!("{original}.json"))
+            .exists()
+    );
+    let content = receipt["content"].as_str().unwrap();
+    assert!(content.contains("\n[truncated model text; source=projection]\n"));
+    assert!(content.len() <= 8192);
     server.close().await;
 }
 

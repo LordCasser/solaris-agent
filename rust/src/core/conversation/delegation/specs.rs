@@ -49,7 +49,8 @@ static MESSAGE_SPEC: LazyLock<Value> = LazyLock::new(|| {
         "parameters": {"type": "object",
                        "properties": {"mode": {"type": "string", "enum": ["ask", "send"]},
                                       "conversationId": {"type": "string"},
-                                      "content": {"type": "string"}},
+                                      "content": {"type": "string"},
+                                      "artifactRef": {"type":"string", "pattern":"^p1\\.[0-9a-f]{64}$", "description":"Send only. Explicitly hand off one reachable artifact to the target."}},
                        "required": ["mode", "conversationId", "content"]},
     })
 });

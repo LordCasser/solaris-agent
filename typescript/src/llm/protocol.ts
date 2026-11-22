@@ -1,6 +1,7 @@
 import type { ProviderProtocol, ModelEvent, ModelPayload, ModelRequest, ModelResult, ModelToolCall, Usage, UsageField, ContentBlock } from './types.js';
-import type { Provider } from '../definitions/provider.js';
+import type { Provider, ProviderModel } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
+import { ServiceError } from '../errors/serviceError.js';
 import type { ModelErrorDetails, UpstreamDiagnostic } from '../errors/modelError.js';
 import { usage, usageFields } from './usage.js';
 import { emitTransportDiagnostic } from './transportDiagnostics.js';
@@ -288,20 +289,38 @@ const TRANSPORT_CAP = 64*MIB;
 /** One SSE frame, or an unfinished residual, stays small even when the stream may grow. */
 const FRAME_LIMIT = MIB;
 
-/** The two ceilings one request runs under: decoded text bytes, raw stream bytes.
+/** The one catalog entry that sends `wire`, when a direct call has no frozen id.
 
-    Semantic bytes are `min(maxOutputTokens, contextTokens) * 4`, clamped to
-    1–8 MiB, read off the model entry this payload's wire name selects; a
-    request that names no declared entry falls back to its own output cap, so a
-    direct call still has both bounds. Transport bytes are
-    `max(4 MiB, semantic * 8)` clamped to 64 MiB, and the entry's declared
-    `streamByteLimit` replaces only that transport ceiling. */
-export function streamLimits(provider: Provider, payload: ModelPayload): { semantic: number; transport: number } {
-  const model = provider.models.find(entry => (entry.wireModelId ?? entry.id) === payload.model);
+    Zero matches leave the output-cap fallback. Two matches are not ordered:
+    the call is `invalid-model` before any byte ceiling or HTTP request. */
+function uniqueWireEntry(provider: Provider, wire: string): ProviderModel | undefined {
+  let matched: ProviderModel | undefined;
+  for (const entry of provider.models) {
+    if ((entry.wireModelId ?? entry.id) !== wire) continue;
+    if (matched !== undefined) throw new ServiceError('invalid-model', 400);
+    matched = entry;
+  }
+  return matched;
+}
+
+function ceilings(model: ProviderModel | undefined, payload: ModelPayload): { semantic: number; transport: number } {
   const tokens = model === undefined ? payload.maxOutputTokens : Math.min(model.maxOutputTokens, model.contextTokens);
   const semantic = Math.min(SEMANTIC_CAP, Math.max(SEMANTIC_FLOOR, tokens*4));
   const transport = model?.streamByteLimit ?? Math.min(TRANSPORT_CAP, Math.max(TRANSPORT_FLOOR, semantic*8));
   return { semantic, transport };
+}
+
+/** The two ceilings one request runs under: decoded text bytes, raw stream bytes.
+
+    Semantic bytes are `min(maxOutputTokens, contextTokens) * 4`, clamped to
+    1–8 MiB. An explicit catalog entry is that window. Without one, a wire name
+    selects an entry only when exactly one entry sends it; no match falls back
+    to the request's own output cap, and more than one match is `invalid-model`.
+    Transport bytes are `max(4 MiB, semantic * 8)` clamped to 64 MiB, and the
+    selected entry's declared `streamByteLimit` replaces only that transport ceiling. */
+export function streamLimits(provider: Provider, payload: ModelPayload, entry?: ProviderModel): { semantic: number; transport: number } {
+  const model = arguments.length >= 3 ? entry : uniqueWireEntry(provider, payload.model);
+  return ceilings(model, payload);
 }
 
 /** Count one decoded text fragment against the semantic ceiling, or refuse it. */
@@ -357,25 +376,41 @@ function completeToolCalls(calls: Map<number, PartialToolCall>): ModelToolCall[]
   return complete;
 }
 
-// This protocol performs exactly one HTTP request; retry accounting belongs to core.
-export const chatCompletions: ProviderProtocol = {
-  async *stream(request: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelEvent> {
+/** Decode one built-in Chat Completions stream under one catalog entry's ceilings.
+
+    `entry` is the directory item the SDK already selected. A direct call omits
+    it and then accepts only a unique wire match, refusing a shared wire name
+    before the request is sent. `payload.model` stays the wire name and is what
+    the request body sends. One call performs exactly one HTTP request; retry
+    accounting belongs to core. */
+export async function* streamChatCompletions(request: ModelRequest, signal: AbortSignal, entry?: ProviderModel): AsyncGenerator<ModelEvent> {
     const { provider, payload, secret } = request;
+    // Resolve before `fetch`. An ambiguous wire, and an SDK entry that was not
+    // selected, must not open a connection under another item's ceiling.
+    const selected = arguments.length >= 3 ? entry : uniqueWireEntry(provider, payload.model);
+    const {semantic: semanticLimit, transport: transportLimit}=ceilings(selected, payload);
     // Duration of every diagnostic is from this call, including the stderr default.
     const started = Date.now();
-    // `validateProvider` refused every address that does not resolve here (scheme, host,
-    // userinfo, query, fragment, C0 control or space), so this build cannot throw on a
-    // declaration that came through assembly; it stays outside the `try` on purpose.
-    const url = new URL('chat/completions',provider.baseUrl.replace(/\/?$/,'/'));
+    // Assembly validates the address choice, query, and ownership of the configured headers.
+    const url = provider.baseUrl === undefined
+      ? new URL(provider.endpoint.url)
+      : new URL('chat/completions', provider.baseUrl.replace(/\/?$/, '/'));
+    for (const [name, value] of Object.entries(provider.endpoint?.query ?? {})) {
+      url.searchParams.append(name, value);
+    }
     let response: Response;
     try {
       // `manual` keeps a 3xx as a response, so the status table below classifies it as a
       // configuration error (invalid-request); `error` would hide the status behind a
       // transport failure and `follow` would send the request somewhere else.
-      response = await fetch(url, { method:'POST',signal,redirect:'manual', headers:{
-        'content-type':'application/json',accept:'text/event-stream',
-        ...(provider.auth.scheme==='bearer' ? {authorization:`Bearer ${secret}`} : {'x-api-key':secret}),
-      }, body:JSON.stringify({model:payload.model,...wireInput(payload),stream:true,stream_options:{include_usage:true},[provider.outputLimitField ?? 'max_completion_tokens']:payload.maxOutputTokens}) });
+      response = await fetch(url, { method:'POST',signal,redirect:'manual', headers: [
+        ...Object.entries(provider.endpoint?.headers ?? {}),
+        ['content-type', 'application/json'],
+        ['accept', 'text/event-stream'],
+        provider.auth.scheme === 'bearer'
+          ? ['authorization', `Bearer ${secret}`]
+          : [provider.auth.header ?? 'x-api-key', secret],
+      ], body:JSON.stringify({model:payload.model,...wireInput(payload),stream:true,stream_options:{include_usage:true},[provider.outputLimitField ?? 'max_completion_tokens']:payload.maxOutputTokens}) });
     } catch { signal.throwIfAborted(); emitTransportDiagnostic('send-exception', started); throw new ModelError('transport',true); }
     if (!response.ok) {
       let code: string|undefined;
@@ -399,8 +434,6 @@ export const chatCompletions: ProviderProtocol = {
     if (!response.body) throw new ModelError('invalid-stream');
     const reader=response.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true});
     let buffer='', bufferBytes=0, total=0, semantic=0, text='', blocks:ContentBlock[]=[], finish: ModelResult['stop']|undefined, done=false, sawLegacyFunctionCall=false;
-    // Raw stream bytes and decoded response text are counted against separate ceilings.
-    const {semantic: semanticLimit, transport: transportLimit}=streamLimits(provider,payload);
     const appendContent=(kind:ContentBlock['type'],value:string)=>{if(!value)return;const last=blocks.at(-1);if(last?.type===kind)last.text+=value;else blocks.push({type:kind,text:value});};
     const toolCalls = new Map<number, PartialToolCall>();
     let tally: UsageTally = { usage: {}, final: new Set() };
@@ -497,5 +530,13 @@ export const chatCompletions: ProviderProtocol = {
       };
     } catch(error) { signal.throwIfAborted(); if(error instanceof ModelError)throw error; emitTransportDiagnostic('stream-read-exception', started, { bytes: total }); throw new ModelError('transport',true); }
     finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }
+}
+
+// Host protocols keep this shape. The selected catalog entry is not part of it.
+export const chatCompletions: ProviderProtocol = {
+  stream(request: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelEvent> {
+    // No frozen catalog id. A shared wire name fails here, before the body is sent.
+    const entry = uniqueWireEntry(request.provider, request.payload.model);
+    return streamChatCompletions(request, signal, entry);
   },
 };

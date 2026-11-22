@@ -231,6 +231,7 @@ impl Fixture {
             }
             .into(),
             "flow" => WorkflowChannel {
+                recall: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 configuration: None,

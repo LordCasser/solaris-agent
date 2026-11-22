@@ -23,7 +23,7 @@ def channel(kind, version):
     if kind == "interactive":
         return define_interactive_channel(
             name="content", version=version, model="prov/text",
-            instructions="Chat.", read_output=unexpected)
+            instructions="Chat.")
     factory = (define_loop_channel if kind == "loop"
                else define_workflow_channel)
     options = {"interval_ms": 3600000} if kind == "loop" else {}

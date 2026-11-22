@@ -7,6 +7,7 @@ import type { ToolAccess, ToolDefinition } from '../../../definitions/tool.js';
 import type { WorkflowBinding, WorkflowChannel } from '../../../definitions/workflowChannel.js';
 import type { LoopChannel } from '../../../definitions/loopChannel.js';
 import type { ProviderProtocol } from '../../../llm/types.js';
+import type { Provider } from '../../../definitions/provider.js';
 import type { DelegationState } from '../../conversation/delegation/state.js';
 import type { InvestigationEntry, WorkflowRecord } from '../../../records/checkpoint.js';
 import type { Change } from '../../../storage/journal.js';
@@ -14,7 +15,9 @@ import type { AttemptRecord } from '../../model/attempt.js';
 import type { ObservationPort } from '../../model/observation.js';
 import type { SelectionSource } from '../../model/selection.js';
 import type { FrozenRequest } from '../../model/request.js';
+import type { SkillCatalogView } from '../../model/skillCatalog.js';
 import type { CallRecord } from '../../tool/records.js';
+import type { RecallExecution, RecallOutcome } from '../../tool/batch.js';
 import type { Investigation } from './investigation.js';
 import type { ToolCleanup, ToolCleanupOwner } from '../../tool/batch.js';
 import type { ContextHistory } from '../compaction.js';
@@ -75,15 +78,21 @@ export type WorkflowPort = ObservationPort & {
   readInvestigation(entry: InvestigationEntry): void;
   /** Current read of every source one frozen request is about to send. */
   authorizeSources(request: FrozenRequest): void;
+  /** System recall against one frozen answer. The session owns history, synthesis and authorization. */
+  recall(execution: RecallExecution): Promise<RecallOutcome>;
   /** Report whether the admitted input already reached a terminal or checkpoint state. */
   settled(): boolean;
   /** The absolute deadline this input persisted at admission, when one was declared. */
   deadline(): string | undefined;
-  check(action: 'read' | 'execute'): void;
+  check(action: 'read' | 'execute', model?: string): void;
   toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;
+  /** The host's current read decision for one bare material source set. */
+  sourceDecision(sources: readonly string[]): boolean | null;
+  /** Discoverable catalog frozen with the session. */
+  skillCatalog(): SkillCatalogView;
   /** Require an allowing decision for one committed call's fact read. */
-  checkTool(action: 'read' | 'execute', tool: ToolAccess): void;
-  secretFor(binding: WorkflowBinding): string;
+  checkTool(action: 'read' | 'execute', tool: ToolAccess, extraSources?: readonly string[]): void;
+  secretFor(provider: Provider): string;
   /** Copy one frozen request for the provider, appending snapshot skill text. */
   outbound(request: FrozenRequest): FrozenRequest;
   recordAttempt(requestRef: string, attempt: AttemptRecord): boolean;

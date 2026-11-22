@@ -3,12 +3,15 @@
 import asyncio
 
 from ....errors import ModelError, ServiceError
-from ....records import checkpoint
+from ....records import call_sources, checkpoint
 from ....util.json_copy import clone
 from ....util.time import expired
 from ...context import build_generation_messages
-from ...model import (build_request, pending_attempt, public_diagnostics,
-                      run_attempt, stopped_unknown_attempt, succeeded_attempt)
+from ...model import (build_request, exceeds_context, pending_attempt,
+                      public_diagnostics, run_attempt, stopped_unknown_attempt,
+                      succeeded_attempt)
+from ...model.request import reestimate_budget
+from ...model.route import FINGERPRINT_FIELD, route_persisted
 from ...model.selection import apply_selection, attach_sources
 from ...model.skill_text import authorize_request_read, outbound
 from ...surface import snapshot
@@ -67,7 +70,7 @@ class WorkflowContext:
         request_id = self._record["requestId"]
         stop = session._stop
         if (self._closed or session._closing or session._input_settled(request_id)
-                or (stop is not None
+                or (stop is not None and "operationId" not in stop
                     and stop.get("requestId") in (None, request_id))):
             self._revoke()
             raise asyncio.CancelledError
@@ -188,7 +191,7 @@ class WorkflowContext:
         stop = session._stop
         if (self._active_investigations or session._closing
                 or current is None or current["status"] != "accepted"
-                or (stop is not None
+                or (stop is not None and "operationId" not in stop
                     and stop.get("requestId") in (None, request_id))):
             raise ServiceError("invalid-workflow-call")
         if session.kind == "workflow":
@@ -227,7 +230,7 @@ class WorkflowContext:
         self._check()
         call = self._owned_call(call_ref)
         tool = self._facts_tool(call)
-        self._session._check_tool("read", tool)
+        self._authorize_saved_read(call, tool)
         facts = {"callRef": call["callRef"], "name": call["name"],
                  "status": call["status"], "prepared": clone(call.get("prepared"))}
         if call.get("error") is not None:
@@ -241,8 +244,29 @@ class WorkflowContext:
         tool = self._facts_tool(call)
         if "evidence" not in call:
             raise ServiceError("invalid-workflow-call")
-        self._session._check_tool("read", tool)
+        self._authorize_saved_read(call, tool)
         return clone(investigation.evidence_value(self._session, call["evidence"]))
+
+    def _authorize_saved_read(self, call, tool) -> None:
+        """Re-read one saved call with its frozen system/catalog skill sources."""
+        name = call.get("name")
+        if (name in ("search_tools", "search_skills", "load_skill")
+                and "sources" in call):
+            sources = call_sources(call)
+            self._session._check_tool("read", tool,
+                                      sources=[] if sources is None else sources)
+            return
+        frozen = call_sources(call)
+        extra = [source for source in (frozen or ())
+                 if source.startswith("skill:")]
+        if not extra:
+            self._session._check_tool("read", tool)
+            return
+        merged = list(self._session._sources_for(tool))
+        for source in extra:
+            if source not in merged:
+                merged.append(source)
+        self._session._check_tool("read", tool, sources=merged)
 
     def _owned_call(self, call_ref) -> dict:
         """Read this submission's tree or its explicitly inherited fixed prefix."""
@@ -282,16 +306,19 @@ async def _sample(context, key, config, entry, provider, material) -> str:
     request_ref = None
     attempt = None
     messages = build_generation_messages(config.instructions, clone(material or ""))
-    source, entry, messages, _specs = apply_selection(
-        session, record, config.name, config, entry, messages)
+    source, entry, provider, messages, _specs = apply_selection(
+        session, record, config.name, config, entry, messages,
+        provider=provider)
     origin, owner = request_attribution(session.kind, record)
     request_ref, request = build_request(source, entry, messages,
                                          origin=origin, purpose="answer",
-                                         owner=owner)
+                                         owner=owner, provider=provider)
     attach_sources(request, record)
+    request["contextBudget"] = reestimate_budget(request, session)
     context._execution_check()
     # Stop and deadline keep deciding first; only then does an already
-    # judged failure of this same request replace the dispatch.
+    # judged failure of this same request replace the dispatch. The
+    # rebuilt estimate is not part of that match.
     replay = _failed_sample(session, request)
     if replay is not None:
         raise replay
@@ -299,7 +326,8 @@ async def _sample(context, key, config, entry, provider, material) -> str:
             session, record,
             [{"id": "request:" + request_ref, "value": request}]):
         raise ServiceError(MODEL_CODE)
-    session._check("execute")
+    provider, entry = route_persisted(session, request, provider)
+    session._check("execute", model=request["model"])
     context._execution_check()
     secret = resolve_secret(provider, session)
     context._execution_check()
@@ -307,6 +335,8 @@ async def _sample(context, key, config, entry, provider, material) -> str:
     # callback and before the attempt exists: a refused sample registers
     # no spend.
     authorize_request_read(session, request)
+    if exceeds_context(request, entry, session):
+        raise ServiceError("context-budget")
     attempt = pending_attempt()
     context._execution_check()
     if not session._record_attempt(record["requestId"], request_ref, attempt):
@@ -378,16 +408,23 @@ _UNJUDGED = ("stop-unknown",)
 
 
 def _semantics(request: dict) -> dict:
-    """The part of one frozen request that identifies it across a re-drive.
+    """The logical request a re-drive must match, without derived metadata.
 
-    `frozenAt` is the one field a later process cannot reproduce: it is the
-    earlier process's clock reading, not a property of what was asked. Every
-    other field — model, payload, attribution and budget — is frozen from the
-    admitted input and its configuration, so the same stable key rebuilds the
-    same value.
+    `frozenAt` is the earlier process's clock. `modelBindingHash` is the
+    private dispatch fingerprint, and `estimatedInputTokens` is derived
+    again from the outbound projection. Neither is part of what was asked.
+    The logical payload and the window identity — model, messages, tools,
+    sources, attribution, and the budget's window, output and headroom —
+    still have to match.
     """
-    return {field: value for field, value in request.items()
-            if field != "frozenAt"}
+    body = {field: value for field, value in request.items()
+            if field not in ("frozenAt", FINGERPRINT_FIELD)}
+    budget = body.get("contextBudget")
+    if isinstance(budget, dict):
+        body["contextBudget"] = {
+            field: value for field, value in budget.items()
+            if field != "estimatedInputTokens"}
+    return body
 
 
 def _failed_sample(session, request):

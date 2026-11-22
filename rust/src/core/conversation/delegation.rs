@@ -11,6 +11,7 @@
 //! (系统调用回执)、`tools`(派发入口)。
 
 mod child;
+pub(crate) mod handoff;
 mod message;
 mod observe;
 mod receipts;
@@ -20,10 +21,10 @@ mod tools;
 mod wait_graph;
 
 pub(crate) use child::{
-    adopt_children, cancel_tasks, continue_child, has_parked_child, join_tasks, quiesce_input,
-    resume_after_restart, resume_parked, stage_turn_closures,
+    adopt_children, cancel_tasks, continue_child, continue_child_plain, has_parked_child,
+    join_tasks, quiesce_input, resume_after_restart, resume_parked, stage_turn_closures,
 };
-pub(crate) use message::ASK_INSTRUCTION;
+pub(crate) use message::{ASK_INSTRUCTION, resumable_handoff};
 pub(crate) use observe::before_round;
 pub(crate) use receipts::commit_deferred;
 pub(crate) use specs::{is_system_tool, specs_for};

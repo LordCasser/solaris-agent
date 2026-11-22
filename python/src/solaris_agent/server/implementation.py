@@ -12,10 +12,10 @@ the sorted names when listed. Omitting `tools` and declaring `[]` are
 different deployment statements, so they must not share a hash. An MCP
 refresh replaces the resolved face and must not move this hash, so an
 existing session is not implementation-drift merely because a server listed
-or dropped a tool. Everything else (serve-side transport declarations of
-providers, other channels' surfaces, credential values, callbacks) stays out,
-so an unrelated channel or assembly change can never make a session
-incompatible.
+or dropped a tool. Each model binding that uses a custom gateway also carries
+its effective gateway configuration, including the credential reference.
+Legacy provider bindings retain their original shape. Resolved credential
+values, other channels' surfaces and callbacks stay out of the descriptor.
 
 The descriptor is plain JSON and hashes through canonical serialization
 (sorted keys, no whitespace), so the same declarations produce the same hash
@@ -26,9 +26,46 @@ import hashlib
 import json
 
 
+def _gateway_fields(provider) -> dict:
+    """Add the effective gateway only when a routing extension is active."""
+    endpoint = provider.get("endpoint", {})
+    exact_url = endpoint.get("url")
+    query = endpoint.get("query", {})
+    headers = endpoint.get("headers", {})
+    auth = provider.get("auth", {})
+    default_header = (
+        "authorization" if auth.get("scheme") == "bearer" else "x-api-key"
+    )
+    auth_header = auth.get("header", default_header).lower()
+    if (
+        exact_url is None and not query and not headers
+        and auth_header == default_header
+    ):
+        return {}
+
+    address = (
+        {"baseUrl": provider["baseUrl"]} if exact_url is None else {"url": exact_url}
+    )
+    return {"gateway": {
+        **address,
+        "query": query,
+        "headers": {name.lower(): value for name, value in headers.items()},
+        "type": provider.get("type", "chat-completions"),
+        "outputLimitField": provider.get(
+            "outputLimitField", "max_completion_tokens"
+        ),
+        "auth": {
+            "scheme": auth["scheme"],
+            "header": auth_header,
+            "credentialRef": auth["credentialRef"],
+        },
+    }}
+
+
 def _model_identity(provider, entry) -> dict:
     """The resolved catalog identity a channel's requests freeze against."""
-    return {"provider": provider["id"], "entry": entry}
+    return {"provider": provider["id"], "entry": entry,
+            **_gateway_fields(provider)}
 
 
 #: Declared limits that resumed work is re-checked against: a recovered turn
@@ -60,21 +97,37 @@ def _declared_tools(names):
     return sorted(set(names))
 
 
-def _configuration(config) -> dict:
-    """One workflow/loop configuration's execution-relevant declaration."""
+def _declared_deferred(names):
+    """Non-empty deferred names, sorted and de-duplicated.
+
+    Omission and an empty list both mean "every ordinary tool shown" and are
+    one deployment statement, so neither enters the descriptor. A non-empty
+    list is part of the channel's implementation binding: a directory
+    refresh or a hit ordering never changes it.
+    """
+    if not names:
+        return None
+    return sorted(set(names))
+
+
+def _configuration(config, provider) -> dict:
+    """One named configuration or delegation target's execution identity."""
+    deferred = _declared_deferred(config.deferred_tools)
     return {"instructions": config.instructions,
             "model": config.model,
             "sampling": dict(config.sampling),
             "tools": _declared_tools(config.tools),
-            "end": config.end}
+            "end": config.end,
+            **({} if deferred is None else {"deferredTools": deferred}),
+            **_gateway_fields(provider)}
 
 
 def _delegation(delegation) -> dict | None:
     """The delegation targets' declared conversations and recursion bounds."""
     if delegation is None:
         return None
-    return {"targets": {name: _configuration(config)
-                        for name, (config, _entry, _provider, _tools)
+    return {"targets": {name: _configuration(config, provider)
+                        for name, (config, _entry, provider, _tools)
                         in delegation["targets"].items()},
             "maxGeneration": delegation["maxGeneration"],
             "maxChildren": delegation["maxChildren"]}
@@ -102,12 +155,16 @@ def implementation_descriptor(channel, provider, entry, tools, configurations,
                       "limits": _limits(channel.limits)}
         if channel.kind == "interactive":
             descriptor["tools"] = _declared_tools(channel.tools)
+            deferred = _declared_deferred(
+                getattr(channel, "deferred_tools", None))
+            if deferred is not None:
+                descriptor["deferredTools"] = deferred
             descriptor["delegation"] = _delegation(delegation)
     else:
         descriptor = {"kind": channel.kind,
                       "limits": _limits(channel.limits),
-                      "configurations": {name: _configuration(config)
-                                         for name, (config, _entry, _provider,
+                      "configurations": {name: _configuration(config, provider)
+                                         for name, (config, _entry, provider,
                                                     _tools)
                                          in configurations.items()},
                       "delegation": _delegation(delegation)}

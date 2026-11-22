@@ -3,7 +3,10 @@
 //! 全部 `rmcp` 引用都在 `feature = "mcp"` 之后。默认构建不编译客户端,
 //! `connect` 直接返回带安装提示的 `unsupported-capability`。生产传输始终是
 //! stdio;测试替换 [`stdio_transport`] 为内存双工,握手、分页列出与
-//! `call_tool` 仍走真实客户端。
+//! `call_tool` 仍走真实客户端。可选提交者断言只经
+//! `call_tool_with_submitter_attestation` 进入
+//! `tools/call.params._meta["dev.solaris-agent/submitter-attestation"]`,
+//! 不进 `arguments`,也不改变未带断言的默认 wire 与并发计数。
 //!
 //! 装配失败只对外表达两件事:来源是宿主声明的 `name_prefix`,失败属于哪个
 //! [`Stage`]。原始错误来自 rmcp 与 `std::io`,长度与内容不受本 crate 控制,
@@ -20,6 +23,13 @@ use crate::errors::{Error, Result};
 
 /// 可选依赖的安装提示。本地工具路径不需要它。
 pub(crate) const MCP_INSTALL: &str = "cargo feature mcp (depend on rmcp 3.9.0)";
+
+/// `tools/call.params._meta` 里承载宿主签发断言的扩展键。
+///
+/// 只由 [`McpClient::call_tool_with_submitter_attestation`] 写入。模型参数、
+/// 工具列表和默认 `call_tool` 都不能合成它。
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+pub(crate) const SUBMITTER_ATTESTATION_META: &str = "dev.solaris-agent/submitter-attestation";
 
 /// 运行时需要的声明字段。源类型在 definitions。
 pub struct McpDeclaredSource {
@@ -41,6 +51,28 @@ pub trait McpClient: Send + Sync {
         name: &str,
         arguments: Option<serde_json::Map<String, Value>>,
     ) -> Pin<Box<dyn Future<Output = Result<McpCallResult>> + Send + '_>>;
+
+    /// 带提交者断言的 `tools/call`。
+    ///
+    /// 默认实现明确失败,不得降级成无证明的 [`Self::call_tool`]。只有真正会把
+    /// `attestation` 放进 `params._meta` 的客户端才覆盖它。feature 关闭时没有
+    /// 这样的客户端,方法保留给后续策略装配,不参与默认 wire。
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+    fn call_tool_with_submitter_attestation(
+        &self,
+        name: &str,
+        arguments: Option<serde_json::Map<String, Value>>,
+        attestation: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<McpCallResult>> + Send + '_>> {
+        let _ = (name, arguments, attestation);
+        Box::pin(async {
+            Err(
+                Error::new("submitter-attestation-failed", 400).with_details(json!({
+                    "reason": "submitter-attestation-unsupported",
+                })),
+            )
+        })
+    }
 }
 
 /// 一页 `tools/list`。
@@ -309,13 +341,17 @@ mod stdio {
 
     use rmcp::model::{
         CallToolRequestParams, CallToolResponse, ContentBlock, PaginatedRequestParams,
+        RequestMetaObject,
     };
     use rmcp::service::{RoleClient, RunningService, ServiceExt};
     use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
     use serde_json::{Map, Value};
     use tokio::process::Command;
 
-    use super::{McpCallResult, McpClient, McpContent, McpToolListing, McpToolPage, Stage};
+    use super::{
+        McpCallResult, McpClient, McpContent, McpToolListing, McpToolPage,
+        SUBMITTER_ATTESTATION_META, Stage,
+    };
     use crate::errors::{Error, Result};
 
     struct StdioClient {
@@ -406,26 +442,54 @@ mod stdio {
             name: &str,
             arguments: Option<Map<String, Value>>,
         ) -> Pin<Box<dyn Future<Output = Result<McpCallResult>> + Send + '_>> {
-            let name = name.to_owned();
-            Box::pin(async move {
-                self.begin_call();
-                let outcome = self.call_tool_now(name, arguments).await;
-                self.end_call();
-                outcome
-            })
+            self.dispatch_call(name, arguments, None)
+        }
+
+        fn call_tool_with_submitter_attestation(
+            &self,
+            name: &str,
+            arguments: Option<Map<String, Value>>,
+            attestation: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<McpCallResult>> + Send + '_>> {
+            self.dispatch_call(name, arguments, Some(attestation.to_owned()))
         }
     }
 
     impl StdioClient {
+        /// 两条调用入口共用同一次 in-flight 计数:开始前加一,完成或失败后减一。
+        fn dispatch_call(
+            &self,
+            name: &str,
+            arguments: Option<Map<String, Value>>,
+            attestation: Option<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<McpCallResult>> + Send + '_>> {
+            let name = name.to_owned();
+            Box::pin(async move {
+                self.begin_call();
+                let outcome = self.call_tool_now(name, arguments, attestation).await;
+                self.end_call();
+                outcome
+            })
+        }
+
         async fn call_tool_now(
             &self,
             name: String,
             arguments: Option<Map<String, Value>>,
+            attestation: Option<String>,
         ) -> Result<McpCallResult> {
             let running = self.running().await?;
             let mut params = CallToolRequestParams::new(name);
             if let Some(arguments) = arguments {
                 params = params.with_arguments(arguments);
+            }
+            if let Some(attestation) = attestation {
+                let mut meta = RequestMetaObject::new();
+                meta.insert(
+                    SUBMITTER_ATTESTATION_META.to_owned(),
+                    Value::String(attestation),
+                );
+                params.meta = Some(meta);
             }
             let response = running
                 .call_tool_once(params)

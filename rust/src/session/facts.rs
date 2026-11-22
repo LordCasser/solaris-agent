@@ -303,7 +303,8 @@ pub(super) fn capture_path(
     if range.until_seq.is_some_and(|seq| seq > upper) {
         return Err(invalid_commit());
     }
-    let records = state.journal.snapshot(range.seqs.as_ref(), Some(upper));
+    let seqs = super::history::history_seqs(&state.journal, &index, &range, upper)?;
+    let records = state.journal.snapshot(seqs.as_ref(), Some(upper));
     let order = state
         .journal
         .order()

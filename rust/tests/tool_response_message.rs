@@ -28,9 +28,12 @@ fn result(text: &str, calls: &[(&str, &str)]) -> Value {
         "toolCalls":calls.iter().enumerate().map(|(i,(name,args))| json!({
             "id":format!("provider-{i}"),"name":name,"arguments":args})).collect::<Vec<_>>()})
 }
+// Investigation, loop, and child controls still finish through the enabled end tool.
 fn end() -> Value {
     result("end narration", &[("end", "{\"answer\":\"done\"}")])
 }
+// An interactive main turn only accepts this plain final. An unexpected end there
+// is an ordinary tool-not-allowed, not a completion and not an invalid batch.
 fn plain() -> Value {
     json!({"type":"result","text":"done","stop":"stop"})
 }
@@ -184,6 +187,7 @@ impl Fixture {
             }
             .into(),
             "flow" => WorkflowChannel {
+                recall: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 configuration: None,
@@ -202,6 +206,7 @@ impl Fixture {
             }
             .into(),
             "loop" => LoopChannel {
+                recall: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 configuration: None,
@@ -296,7 +301,7 @@ fn assert_message(message: &Value, expected: &Value, reference: &str) {
 async fn main_declaration_enters_the_next_frozen_request_with_the_actual_adopted_response() {
     let f = Fixture::new();
     let first = result("声明正文🙂\\\"", &[("fetch", "{\"q\":1}")]);
-    f.script.lane("parent", vec![first.clone(), end()]);
+    f.script.lane("parent", vec![first.clone(), plain()]);
     let server = f.server("chat", Replay::Safe, false, false, None, WINDOW);
     let session = f.open(&server, "chat").await;
     done(&session, "chat").await;
@@ -345,11 +350,7 @@ async fn safe_unsafe_parallel_end_and_invalid_batches_keep_declaration_first_and
             _ => vec![("fetch", "{}")],
         };
         let first = result("original batch narration", &calls);
-        let mut replies = vec![first.clone()];
-        if mode != "end" {
-            replies.push(end());
-        }
-        f.script.lane("parent", replies);
+        f.script.lane("parent", vec![first.clone(), plain()]);
         let server = f.server(
             "chat",
             if mode == "unsafe" {
@@ -406,17 +407,17 @@ async fn safe_unsafe_parallel_end_and_invalid_batches_keep_declaration_first_and
             assert_eq!(call["id"], format!("provider-{i}"));
             assert_eq!(call["arguments"], calls[i].1);
             let key = format!("call:{}", call["callRef"].as_str().unwrap());
+            // Enabled end rejects a mixed batch as invalid-batch. On this main
+            // turn end is not enabled, so the call is an ordinary refusal and a
+            // sibling fetch still runs.
+            let refused = call["name"] == "end";
             let terminal_row = rows
                 .iter()
                 .find(|row| {
                     row["changes"].as_array().unwrap().iter().any(|c| {
                         c["id"] == key
                             && c["value"]["status"]
-                                == if mode == "invalid" {
-                                    "not-executed"
-                                } else {
-                                    "succeeded"
-                                }
+                                == if refused { "not-executed" } else { "succeeded" }
                     })
                 })
                 .unwrap();
@@ -432,17 +433,40 @@ async fn safe_unsafe_parallel_end_and_invalid_batches_keep_declaration_first_and
                         && c["value"]["callRef"] == call["callRef"]
                         && c["value"]["callId"] == call["id"])
             );
-            if mode == "invalid" {
-                assert_eq!(records[&key]["error"]["code"], "invalid-batch");
+            if refused {
+                let receipt = terminal_row["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| {
+                        c["value"]["role"] == "tool" && c["value"]["callRef"] == call["callRef"]
+                    })
+                    .unwrap();
+                assert_eq!(receipt["value"]["isError"], true);
+                assert_eq!(receipt["value"]["name"], "end");
+                assert!(
+                    receipt["value"]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("tool-not-allowed")
+                );
+                assert_eq!(records[&key]["error"]["code"], "tool-not-allowed");
+                assert_ne!(records[&key]["error"]["code"], "invalid-batch");
+                assert_eq!(
+                    records[&key]["error"]["details"]["constraint"],
+                    "conversation-tools"
+                );
+                assert_eq!(records[&key]["error"]["details"]["tool"], "end");
+                assert!(records[&key]["prepared"].is_null());
             }
         }
         let executions = f.policy.execution_rows.lock().unwrap();
         assert_eq!(
             executions.len(),
-            if matches!(mode, "end" | "invalid") {
-                0
-            } else {
-                calls.len()
+            match mode {
+                "end" => 0,
+                "invalid" => 1,
+                _ => calls.len(),
             }
         );
         for snapshot in executions.iter() {
@@ -597,7 +621,10 @@ async fn ordinary_and_workflow_children_pass_their_adopted_body_in_the_child_con
             )],
         );
         let child = result("child own narration", &[("fetch", "{}")]);
-        f.script.lane("parent", vec![parent.clone(), end()]);
+        f.script.lane(
+            "parent",
+            vec![parent.clone(), if kind == "chat" { plain() } else { end() }],
+        );
         f.script.lane("child", vec![child.clone(), end()]);
         let server = f.server(kind, Replay::Safe, false, true, None, WINDOW);
         let session = f.open(&server, kind).await;
@@ -653,7 +680,7 @@ async fn ordinary_and_workflow_children_pass_their_adopted_body_in_the_child_con
 async fn original_model_and_producer_current_read_have_three_states_warm_and_cold() {
     let f = Fixture::new();
     let first = result("sourced narration", &[("fetch", "{\"q\":\"original\"}")]);
-    f.script.lane("parent", vec![first.clone(), end()]);
+    f.script.lane("parent", vec![first.clone(), plain()]);
     let server = f.server("chat", Replay::Safe, false, false, None, WINDOW);
     let session = f.open(&server, "chat").await;
     done(&session, "chat").await;
@@ -666,16 +693,18 @@ async fn original_model_and_producer_current_read_have_three_states_warm_and_col
         .as_str()
         .unwrap()
         .to_owned();
-    let end_ref = declarations(&records)
+    let later_ref = records
         .iter()
-        .find(|(_, m)| m["toolCalls"][0]["name"] == "end")
+        .find(|(k, v)| {
+            k.starts_with("message:") && v["role"] == "assistant" && v.get("toolCalls").is_none()
+        })
         .unwrap()
         .1["responseRef"]
         .as_str()
         .unwrap()
         .to_owned();
     let original = session.response(&first_ref).unwrap();
-    let later = session.response(&end_ref).unwrap();
+    let later = session.response(&later_ref).unwrap();
     let bytes = std::fs::read(f.file("chat")).unwrap();
     let counts = (
         f.script.requests().len(),
@@ -693,7 +722,7 @@ async fn original_model_and_producer_current_read_have_three_states_warm_and_col
             session.clone()
         };
         f.policy.reads.lock().unwrap().clear();
-        assert_eq!(selected.response(&end_ref).unwrap(), later);
+        assert_eq!(selected.response(&later_ref).unwrap(), later);
         let reads = f.policy.reads.lock().unwrap().clone();
         assert_eq!(
             reads
@@ -724,7 +753,7 @@ async fn original_model_and_producer_current_read_have_three_states_warm_and_col
             f.policy.producer.store(mode, Ordering::SeqCst);
             // The first response was produced before fetch and has no producer material.
             assert_eq!(selected.response(&first_ref).unwrap(), original);
-            let error = selected.response(&end_ref).unwrap_err();
+            let error = selected.response(&later_ref).unwrap_err();
             assert_eq!((error.code.as_str(), error.status), expected);
             f.policy.producer.store(0, Ordering::SeqCst);
         }
@@ -804,10 +833,7 @@ async fn large_tool_response_uses_one_canonical_artifact_and_the_real_next_wire_
     response.push_str(&sse(json!({"content":text}), None));
     response.push_str(&sse(json!({"reasoning_content":"后", "tool_calls":[{"index":0,"id":"large-provider","type":"function","function":{"name":"fetch","arguments":"{\"q\":\"large\"}"}}]}), Some("tool_calls")));
     response.push_str("data: [DONE]\n\n");
-    let mut terminal = sse(
-        json!({"tool_calls":[{"index":0,"id":"end-provider","type":"function","function":{"name":"end","arguments":"{\"answer\":\"done\"}"}}]}),
-        Some("tool_calls"),
-    );
+    let mut terminal = sse(json!({"content":"done"}), Some("stop"));
     terminal.push_str("data: [DONE]\n\n");
     let (base, worker) = endpoint(vec![response, terminal]);
     let server = f.server("chat", Replay::Safe, false, false, Some(&base), WINDOW);
@@ -965,6 +991,11 @@ async fn compacted_main_workflow_and_loop_declarations_reference_the_dispatched_
             .map(|i| result(&format!("step {i}"), &[("fetch", "{}")]))
             .collect();
         replies.extend([summary, end()]);
+        // The replacement is still that end declaration. Chat does not accept it
+        // as completion, so the main turn finishes on the following plain final.
+        if kind == "chat" {
+            replies.push(plain());
+        }
         f.script.lane("parent", replies);
         let server = f.server(kind, Replay::Safe, false, false, None, 6000);
         let session = f.open(&server, kind).await;

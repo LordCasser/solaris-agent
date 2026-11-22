@@ -39,6 +39,7 @@ impl Protocol for Script {
 
 fn channel(initial_calls: Arc<AtomicUsize>, advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -984,6 +985,7 @@ async fn idempotency_validation_and_reentrant_authority_are_atomic() {
         let directory = tempfile::tempdir().unwrap();
         let channel: Channel = if is_loop {
             solaris_agent::define_loop_channel(solaris_agent::LoopChannel {
+                recall: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 configuration: None,

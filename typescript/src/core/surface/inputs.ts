@@ -16,7 +16,7 @@ export type InputView = {
   progress: { phase: string; details?: unknown };
   branchId?: string;
   historyHead?: string;
-  delivery?: 'queued' | 'included' | 'discarded';
+  delivery?: 'queued' | 'pending' | 'included' | 'discarded';
   turnId?: string;
   source?: string;
   scheduledAt?: string;
@@ -32,7 +32,7 @@ export type InputViewOptions = {
   /** Interactive original node identity, already resolved by Session. */
   historyHead?: string;
 };
-const INPUT_STATUSES: readonly string[] = ['accepted', 'included', 'queued', 'blocked', 'completed', 'failed', 'cancelled', 'discarded'];
+const INPUT_STATUSES: readonly string[] = ['accepted', 'included', 'queued', 'pending', 'blocked', 'completed', 'failed', 'cancelled', 'discarded'];
 const TERMINAL: readonly string[] = ['completed', 'failed', 'cancelled', 'discarded'];
 
 function corrupt(): ServiceError { return new ServiceError('corrupt-session', 503); }
@@ -82,20 +82,37 @@ export function inputView(records: ReadonlyMap<string, unknown>, commitSeq: numb
       const canonical = inputOf(records, canonicalId);
       if (canonical.status !== 'included' || canonical.turnId !== turnId || canonical.branchId !== input.branchId) throw corrupt();
       result = turn;
-    } else if (!['queued', 'discarded'].includes(input.status as string) || input.turnId !== undefined) throw corrupt();
-  } else if (input.turnId !== undefined || ['included', 'queued', 'discarded'].includes(input.status as string)) throw corrupt();
+    } else if (input.status === 'pending') {
+      // Bound to the target turn, but not yet a user message and not a local sample.
+      turnId = text(input.turnId);
+    } else if (input.status === 'discarded') {
+      if (input.turnId !== undefined) turnId = text(input.turnId);
+    } else if (input.status !== 'queued' || input.turnId !== undefined) throw corrupt();
+  } else if (input.turnId !== undefined || ['included', 'queued', 'pending', 'discarded'].includes(input.status as string)) throw corrupt();
 
   const savedStatus = text(result.status);
   let status: InputStatus;
   let phase: string;
-  if (TERMINAL.includes(savedStatus)) status = savedStatus as InputStatus;
-  else if (savedStatus === 'blocked') status = 'blocked';
-  else if (input.status === 'queued') status = 'accepted';
-  else if (!driving.has(canonicalId)) status = 'blocked';
-  else status = 'working';
-  phase = status;
-  if (input.status === 'queued') phase = 'queued';
-  else if (status === 'working') {
+  if (input.status === 'pending') {
+    status = 'accepted';
+    phase = 'pending';
+  } else if (TERMINAL.includes(savedStatus)) {
+    status = savedStatus as InputStatus;
+    phase = status;
+  } else if (savedStatus === 'blocked') {
+    status = 'blocked';
+    phase = status;
+  } else if (input.status === 'queued') {
+    status = 'accepted';
+    phase = 'queued';
+  } else if (!driving.has(canonicalId)) {
+    status = 'blocked';
+    phase = status;
+  } else {
+    status = 'working';
+    phase = status;
+  }
+  if (input.status !== 'pending' && input.status !== 'queued' && status === 'working') {
     if (kind === 'interactive') phase = 'conversation';
     else if (kind === 'generation') {
       phase = generationPhase(records, requestId);
@@ -103,8 +120,8 @@ export function inputView(records: ReadonlyMap<string, unknown>, commitSeq: numb
     } else phase = 'workflow';
   }
   const stop = records.get('stop');
-  const cancelRequested = savedStatus === 'cancelled' || (isJsonObject(stop) && stop.status === 'cancelled'
-    && (stop.requestId === requestId || stop.requestId === canonicalId));
+  const cancelRequested = input.status !== 'pending' && (savedStatus === 'cancelled' || (isJsonObject(stop) && stop.status === 'cancelled'
+    && (stop.requestId === requestId || stop.requestId === canonicalId)));
   const view: InputView = {
     sessionId, requestId, commitSeq, contentVersion,
     status, cancelRequested, progress: { phase },
@@ -113,7 +130,7 @@ export function inputView(records: ReadonlyMap<string, unknown>, commitSeq: numb
     if (input[field] !== undefined) view[field] = text(input[field]);
   }
   if (kind === 'interactive') {
-    view.delivery = input.status as 'queued' | 'included' | 'discarded';
+    view.delivery = input.status as 'queued' | 'pending' | 'included' | 'discarded';
     if (turnId !== undefined) view.turnId = turnId;
     if (options.historyHead !== undefined) view.historyHead = text(options.historyHead);
   }

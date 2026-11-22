@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use solaris_agent::{
     AgentServer, Authorize, Decision, Delegation, Error, InteractiveChannel, MessageQuery,
     ModelStream, Protocol, Replay, ServerOptions, Session, ToolDefinition, WorkflowConfiguration,
@@ -240,15 +241,12 @@ async fn imported_artifact_readers_keep_the_original_producer_authority() {
                 .rev()
                 .find(|message| message["role"] == "tool" && message["name"] == "fetch")
                 .unwrap();
-            let reference = receipt["content"]
-                .as_str()
-                .unwrap()
-                .split_once("artifactRef=")
-                .unwrap()
-                .1
-                .split_once(']')
-                .unwrap()
-                .0;
+            // 回执公布的是 p1. 定位符。读取仍用证据文件自己的内容摘要。
+            let _ = receipt;
+            let reference = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&json!({"blob": "x".repeat(9000)})).unwrap())
+            );
             tool(
                 "read_artifact",
                 json!({"artifactRef": reference, "offset": 100, "limit": 32}),

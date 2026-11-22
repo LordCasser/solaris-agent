@@ -1,9 +1,11 @@
 /** Single model attempt: one protocol send consumed to its result event. */
-import type { Provider } from '../../definitions/provider.js';
+import type { Provider, ProviderModel } from '../../definitions/provider.js';
 import { ModelError } from '../../errors/modelError.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import { chatCompletions, streamChatCompletions } from '../../llm/protocol.js';
 import type { ContentBlock, ModelEvent, ModelPayload, ModelResult, ProviderProtocol, Usage, UsageField } from '../../llm/types.js';
 import { expired, millisecondsUntil, now } from '../../util/time.js';
-import type { FrozenRequest } from './request.js';
+import { providerRequest, type FrozenRequest } from './request.js';
 import { AttemptObservation } from './observation.js';
 import type { Observation } from './observation.js';
 import { isJsonObject } from '../../util/json.js';
@@ -25,7 +27,7 @@ export type PendingAttempt = { number: number; status: 'pending'; startedAt: str
 
 export type AttemptRecord =
   | PendingAttempt
-  | { number: number; status: 'succeeded'; startedAt?: string; text: string; blocks: ContentBlock[]; stop: ModelResult['stop']; finishedAt: string; usage?: Usage; finalFields?: readonly UsageField[] }
+  | { number: number; status: 'succeeded'; startedAt?: string; text: string; blocks: ContentBlock[]; stop: ModelResult['stop']; toolCalls?: ModelResult['toolCalls']; finishedAt: string; usage?: Usage; finalFields?: readonly UsageField[] }
   | { number: number; status: 'failed'; startedAt?: string; error: { code: string; details?: PublicDiagnostics }; finishedAt: string; usage?: Usage; finalFields?: readonly UsageField[] };
 
 /** Observations keyed by the failure that ended their attempt.
@@ -120,13 +122,35 @@ function reported(result: ModelResult, observed: Observation): ModelResult {
   };
 }
 
+/** The one catalog item the frozen `provider/model` key names on this provider.
+
+    The built-in decoder does not send until this resolves. A key for another
+    provider, a missing id, or two entries with that id are `invalid-model`.
+    None of those is replaced by wire order. */
+function selectedEntry(provider: Provider, modelKey: string): ProviderModel {
+  const slash = modelKey.indexOf('/');
+  if (slash <= 0 || slash === modelKey.length - 1) throw new ServiceError('invalid-model', 400);
+  if (modelKey.slice(0, slash) !== provider.id) throw new ServiceError('invalid-model', 400);
+  const modelId = modelKey.slice(slash + 1);
+  let matched: ProviderModel | undefined;
+  for (const entry of provider.models) {
+    if (entry.id !== modelId) continue;
+    if (matched !== undefined) throw new ServiceError('invalid-model', 400);
+    matched = entry;
+  }
+  if (matched === undefined) throw new ServiceError('invalid-model', 400);
+  return matched;
+}
+
 /** Iterate the protocol stream, keep its last result event and fold every usage report.
 
     The accumulator belongs to the dispatch, not to this iteration: a stream cut
     short by a bound or a provider failure still leaves everything it reported
     in `observed`, where the failure terminal picks it up. Delta events fold
     into the handle's preview at this actual consumption point; a chunk with
-    invalid known fields fails the stream like any protocol failure. */
+    invalid known fields fails the stream like any protocol failure. The built-in
+    decoder is the only caller that receives the selected catalog entry; a host
+    protocol keeps `stream(request, signal)` and the same request value. */
 async function consume(protocol: ProviderProtocol, provider: Provider, request: FrozenRequest, secret: string, signal: AbortSignal, observed: AttemptObservation): Promise<ModelResult | null> {
   const payload: ModelPayload = {
     model: request.wireModel,
@@ -134,9 +158,13 @@ async function consume(protocol: ProviderProtocol, provider: Provider, request: 
     maxOutputTokens: request.maxOutputTokens,
     ...(request.tools === undefined ? {} : { tools: request.tools }),
   };
+  const sent = { provider, payload, secret };
+  const events = protocol === chatCompletions
+    ? streamChatCompletions(sent, signal, selectedEntry(provider, request.model))
+    : protocol.stream(sent, signal);
   let result: ModelResult | null = null;
-  for await (const event of protocol.stream({ provider, payload, secret }, signal)) {
-    if (event.type === 'usage' || event.type === 'result') observed.observe(event);
+  for await (const event of events) {
+    if (event.type === 'usage' || (event.type === 'result' && !observed.discarded)) observed.observe(event);
     else if (event.type === 'delta') observed.observeDelta(event);
     result = keepResult(event, result);
   }
@@ -202,16 +230,20 @@ function validated(result: ModelResult | null): ModelResult & { blocks: ContentB
 export async function runAttempt(protocol: ProviderProtocol, provider: Provider, request: FrozenRequest, secret: string, bounds: AttemptBounds, observed = new AttemptObservation()): Promise<ModelResult> {
   const late = abortReason(bounds);
   if (late !== null) throw new AttemptAborted(late);
-  if (!observed.start()) throw new ModelError('invalid-stream');
   const controller = new AbortController();
   const relay = (): void => controller.abort();
   bounds.signal.addEventListener('abort', relay, { once: true });
   const timer = armDeadline(controller, bounds.deadlineAt);
+  let started = false;
   // The attempt's observation outlives this dispatch's failure, so it is the
   // one accumulator both the stream and the failure terminal read.
   try {
-    const sent = bounds.outbound === undefined ? request : bounds.outbound(request);
+    const visible = providerRequest(request);
+    const sent = bounds.outbound === undefined ? visible : bounds.outbound(visible);
+    started = observed.start(controller);
+    if (!started) throw new ModelError('invalid-stream');
     const pending = consume(protocol, provider, sent, secret, controller.signal, observed);
+    observed.trackStream(pending);
     // The race may abandon this stream; the abort is the terminal, not its failure.
     pending.catch(() => undefined);
     const outcome = await Promise.race([pending, aborted(controller)]);
@@ -227,7 +259,7 @@ export async function runAttempt(protocol: ProviderProtocol, provider: Provider,
     if (reason !== null) throw remember(new AttemptAborted(reason), observed.snapshot());
     throw remember(error, observed.snapshot());
   } finally {
-    observed.finish();
+    if (started) observed.finish();
     clearTimeout(timer);
     bounds.signal.removeEventListener('abort', relay);
   }

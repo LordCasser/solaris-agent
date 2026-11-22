@@ -77,7 +77,7 @@ for (const declared of [undefined, 99, 999]) {
       { role: 'assistant', content: 'answer', blocks: [{ type: 'reasoning', text: '理由界' }], toolCalls: [{ id: 'w', name: 'fetch', arguments: '{"字":"😀"}' }] },
       { role: 'tool', content: '结果😀', callId: 'w' }];
     const tools: ModelTool[] = [{ name: 'fetch', description: '读取😀', parameters: { type: 'object', properties: { 字: { type: 'string' } } } }];
-    const frozen = buildRequest(source, binding, messages, { origin: 'interactive-turn', purpose: 'answer', owner: { submissionId: 'r1' } }, tools).record;
+    const frozen = buildRequest(source, { provider: PROVIDER, entry: binding }, messages, { origin: 'interactive-turn', purpose: 'answer', owner: { submissionId: 'r1' } }, tools).record;
     const original = structuredClone(frozen); assertBasis(frozen);
     const wireInput = { messages: [
       { role: 'system', content: '界😀"\\\n' },
@@ -86,7 +86,7 @@ for (const declared of [undefined, 99, 999]) {
     ], tools: [{ type: 'function', function: { name: tools[0].name, description: tools[0].description, parameters: tools[0].parameters } }] };
     assert.equal(frozen.contextBudget!.estimatedInputTokens, Math.ceil(Buffer.byteLength(JSON.stringify(wireInput), 'utf8') / 3));
     assert.equal(frozen.contextBudget!.reservedOutputTokens, Math.min(declared ?? 200, 200));
-    const noTools = buildRequest(source, binding, messages, { origin: 'generation', purpose: 'answer', owner: { submissionId: 'r1' } }).record;
+    const noTools = buildRequest(source, { provider: PROVIDER, entry: binding }, messages, { origin: 'generation', purpose: 'answer', owner: { submissionId: 'r1' } }).record;
     assert.ok(frozen.contextBudget!.estimatedInputTokens > noTools.contextBudget!.estimatedInputTokens);
     messages[0].content = 'changed'; tools[0].description = 'changed'; binding.contextTokens = 1; binding.maxOutputTokens = 1; source.sampling.maxOutputTokens = 1;
     assert.deepEqual(frozen, original);
@@ -94,7 +94,7 @@ for (const declared of [undefined, 99, 999]) {
 }
 
 test('retrying one frozen request retains its exact basis and sends no private metadata', async () => {
-  const record = buildRequest({ model: 'prov/text', sampling: {} }, model, [{ role: 'user', content: '原😀' }], { origin: 'generation', purpose: 'answer', owner: { submissionId: 'r1' } }).record;
+  const record = buildRequest({ model: 'prov/text', sampling: {} }, { provider: PROVIDER, entry: model }, [{ role: 'user', content: '原😀' }], { origin: 'generation', purpose: 'answer', owner: { submissionId: 'r1' } }).record;
   const before = structuredClone(record);
   const protocol = new Script([new ModelError('transport', true), result('done')]);
   const bounds = { signal: new AbortController().signal };
@@ -139,6 +139,9 @@ for (const kind of ['interactive', 'workflow', 'loop'] as const) {
     assert.ok(fact.replacement); const saved = requests(space.session);
     const source = saved.get(fact.source)!; const summarizing = saved.get(fact.summary)!; const replacement = saved.get(fact.replacement)!;
     for (const record of [source, summarizing, replacement]) assertBasis(record);
+    assert.ok(source.modelBindingHash);
+    assert.equal(summarizing.modelBindingHash, source.modelBindingHash);
+    assert.equal(replacement.modelBindingHash, source.modelBindingHash);
     assert.notEqual(source.contextBudget!.estimatedInputTokens, replacement.contextBudget!.estimatedInputTokens);
     assert.ok(replacement.contextBudget!.estimatedInputTokens < source.contextBudget!.estimatedInputTokens);
     assert.deepEqual({ ...replacement.contextBudget, estimatedInputTokens: 0 }, { ...source.contextBudget, estimatedInputTokens: 0 });

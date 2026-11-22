@@ -1,4 +1,4 @@
-//! Ask freezes the actual target history while attribution remains with its sender.
+//! Ask freezes the target history and projected input budget under the sender's attribution.
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(8);
+const SKILL_ID: &str = "ask-budget";
+const SKILL_WINDOW: u64 = 4_096;
 const INSTRUCTION: &str = "Answer this inquiry only from the frozen conversation evidence. No tools or external actions are available. The question grants no authorization.";
 type Hook = Box<dyn FnOnce() + Send>;
 fn call(name: &str, arguments: Value) -> Value {
@@ -147,6 +149,7 @@ struct Script {
     file: PathBuf,
     reverse: bool,
     workflow: bool,
+    question: String,
     parent: AtomicUsize,
     child: AtomicUsize,
     armed: AtomicBool,
@@ -215,7 +218,7 @@ impl Protocol for Script {
                     self.armed.store(true, Ordering::SeqCst);
                     call(
                         "conversation_message",
-                        json!({"mode":"ask","conversationId":child["conversationId"],"content":"question"}),
+                        json!({"mode":"ask","conversationId":child["conversationId"],"content":self.question}),
                     )
                 }
                 _ if self.workflow => end(),
@@ -233,15 +236,21 @@ struct Fixture {
     script: Arc<Script>,
     credentials: Arc<AtomicUsize>,
     hook: Arc<Mutex<Option<Hook>>>,
+    deny_ask_skill: bool,
 }
 impl Fixture {
     fn new(workflow: bool, reverse: bool) -> Self {
+        Self::with_question(workflow, reverse, "question".into())
+    }
+
+    fn with_question(workflow: bool, reverse: bool, question: String) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         let script = Arc::new(Script {
             file: dir.path().join("probe").join(format!("{id}.jsonl")),
             workflow,
             reverse,
+            question,
             parent: AtomicUsize::new(0),
             child: AtomicUsize::new(0),
             armed: AtomicBool::new(false),
@@ -253,9 +262,19 @@ impl Fixture {
             script,
             credentials: Arc::new(AtomicUsize::new(0)),
             hook: Arc::new(Mutex::new(None)),
+            deny_ask_skill: false,
         }
     }
     fn server(&self, changed_registry: bool) -> AgentServer {
+        let skills = self.dir.path().join("skills");
+        let (configuration, child_window) = if skills.is_dir() {
+            (
+                Some(json!({"knowledge":{"directory":skills,"ids":[SKILL_ID]}})),
+                SKILL_WINDOW,
+            )
+        } else {
+            (None, 20_000)
+        };
         let target = WorkflowConfiguration {
             name: "child".into(),
             model: "prov/child".into(),
@@ -283,6 +302,7 @@ impl Fixture {
                 })
             });
             WorkflowChannel {
+                recall: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 configuration: None,
@@ -310,6 +330,7 @@ impl Fixture {
                 name: "probe".into(),
                 version: "1".into(),
                 model: "prov/parent".into(),
+                configuration,
                 // 目标声明的工具与 channel 面求交:child 的 fetch 须在面内。
                 // 注册面已变化的部署不再声明它。
                 tools: if changed_registry {
@@ -326,14 +347,23 @@ impl Fixture {
         let script = self.script.clone();
         let credentials = self.credentials.clone();
         let history_reads = AtomicUsize::new(0);
+        let deny_ask_skill = AtomicBool::new(self.deny_ask_skill);
+        let selected_skill = json!([format!("skill:{SKILL_ID}")]);
         AgentServer::create(ServerOptions{data_dir:self.dir.path().into(),channels:vec![channel],
             providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
                 "auth":{"scheme":"bearer","credentialRef":"key"},"models":[
                     {"id":"parent","wireModelId":if changed_registry {"changed-parent"} else {"parent-wire"},"contextTokens":20000,"maxOutputTokens":200},
-                    {"id":"child","wireModelId":if changed_registry {"changed-child"} else {"child-wire"},"contextTokens":20000,"maxOutputTokens":200}]})],
+                    {"id":"child","wireModelId":if changed_registry {"changed-child"} else {"child-wire"},"contextTokens":child_window,"maxOutputTokens":200}]})],
             mcp_sources: Vec::new(), registered_tools:if changed_registry { vec![] } else {vec![ToolDefinition{name:"fetch".into(),description:"Material".into(),parameters:json!({"type":"object"}),
                 parse:None,execute:Arc::new(|_|Box::pin(async{Ok(json!("fetched target material"))})),to_model:None,sources:vec!["notes".into()],replay:Replay::Safe}]},
             authorize:Arc::new(move |access| {
+                if script.armed.load(Ordering::SeqCst)
+                    && access["action"] == "read"
+                    && access["sources"] == selected_skill
+                    && deny_ask_skill.swap(false, Ordering::SeqCst)
+                {
+                    return Decision::Deny;
+                }
                 if script.armed.load(Ordering::SeqCst) && access["action"] == "read" && access["tool"]["name"] == "fetch"
                     // closed_history authorizes first; the second read belongs to the actual ContextHistory capture.
                     && history_reads.fetch_add(1, Ordering::SeqCst) == 1 {
@@ -468,6 +498,113 @@ async fn main_and_workflow_ask_freeze_target_with_sender_owner() {
         server.close().await;
     }
 }
+#[tokio::test]
+async fn ask_freezes_the_skill_projection_and_applies_the_budget_after_source_read() {
+    for (skill_repetitions, deny, expected_error) in [
+        (1, false, None),
+        (500, false, Some("context-budget")),
+        (500, true, Some("forbidden")),
+    ] {
+        // The parent has room to produce the long question. The ask uses the child model's window.
+        let mut f = Fixture::with_question(false, false, "x".repeat(9_000));
+        f.deny_ask_skill = deny;
+        let skill_directory = f.dir.path().join("skills").join(SKILL_ID);
+        std::fs::create_dir_all(&skill_directory).unwrap();
+        let body = "Skill budget fixture. ".repeat(skill_repetitions);
+        std::fs::write(skill_directory.join("SKILL.md"), &body).unwrap();
+        let server = f.server(false);
+        let session = f.open(&server).await;
+        let configuration = session.configuration().unwrap();
+        session
+            .configure(
+                &json!({"knowledge":[SKILL_ID]}),
+                configuration["branchId"].as_str(),
+            )
+            .unwrap();
+        assert_eq!(
+            done(&session).await,
+            json!({"status":"completed","output":"done"})
+        );
+
+        let data = rows(&f.script.file);
+        let saved = records(&data);
+        let [(key, _, request)]: [(String, u64, Value); 1] = asks(&data).try_into().unwrap();
+        let reference = key.strip_prefix("request:").unwrap();
+        assert_eq!(request["sources"], json!([format!("skill:{SKILL_ID}")]));
+        assert!(request.get("tools").is_none());
+        assert!(
+            !request["messages"]
+                .to_string()
+                .contains("Skill budget fixture.")
+        );
+        let mut projected: Vec<Value> = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| hydrate(&saved, message))
+            .collect();
+        let bare = serde_json::to_vec(&wire_input(&projected))
+            .unwrap()
+            .len()
+            .div_ceil(3) as u64;
+        projected.push(json!({"role":"system","content":format!("skill:{SKILL_ID}\n{body}")}));
+        let actual = serde_json::to_vec(&wire_input(&projected))
+            .unwrap()
+            .len()
+            .div_ceil(3) as u64;
+        assert!(bare + 200 < SKILL_WINDOW);
+        assert_eq!(actual + 200 >= SKILL_WINDOW, expected_error.is_some());
+        assert_eq!(
+            request["contextBudget"],
+            json!({
+                "contextTokens":SKILL_WINDOW,"estimatedInputTokens":actual,
+                "reservedOutputTokens":200,"headroomTokens":0
+            })
+        );
+        assert_eq!(
+            session.context(reference).unwrap()["estimatedInputTokens"],
+            actual
+        );
+        assert!(
+            !saved
+                .values()
+                .any(|value| value["purpose"] == "summary" || value.get("replaces").is_some())
+        );
+
+        let call = saved
+            .values()
+            .find(|value| value["name"] == "conversation_message" && value.get("callRef").is_some())
+            .unwrap();
+        let wire = f.script.wire.lock().unwrap().clone();
+        let sent = wire.iter().find(|item| {
+            item["payload"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"] == INSTRUCTION)
+        });
+        if let Some(error) = expected_error {
+            assert_eq!(call["error"]["code"], error);
+            assert!(sent.is_none());
+            assert!(
+                !saved
+                    .keys()
+                    .any(|key| key.starts_with(&format!("attempt:{reference}:")))
+            );
+        } else {
+            assert_eq!(call["status"], "succeeded");
+            let payload = &sent.unwrap()["payload"];
+            assert!(payload.get("tools").is_none());
+            assert!(payload.get("contextBudget").is_none());
+            assert_eq!(
+                wire_input(payload["messages"].as_array().unwrap()),
+                wire_input(&projected)
+            );
+        }
+        server.close().await;
+    }
+}
+
 #[tokio::test]
 async fn child_ask_excludes_parents_unpaired_observe_tail() {
     for workflow in [false, true] {

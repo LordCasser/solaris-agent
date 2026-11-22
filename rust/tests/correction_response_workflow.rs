@@ -200,6 +200,7 @@ impl Fixture {
         };
         match kind {
             "flow" => WorkflowChannel {
+                recall: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 configuration: None,
@@ -218,6 +219,7 @@ impl Fixture {
             }
             .into(),
             "loop" => LoopChannel {
+                recall: None,
                 configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 configuration: None,

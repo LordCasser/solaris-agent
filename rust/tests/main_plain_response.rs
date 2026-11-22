@@ -600,12 +600,11 @@ async fn non_completed_plain_terminals_never_carry_a_turn_reference() {
     }
 }
 
-/// A structured end completes the turn without a plain-answer reference.
+/// 主轮自发 end 不成为输出；随后的无工具正文才完成，并带原回复引用。
 #[tokio::test]
-async fn structured_end_completion_carries_no_plain_turn_reference() {
+async fn rejected_end_does_not_replace_the_plain_reply() {
     let end = json!({"type":"result","text":"结束语","stop":"tools","toolCalls":[
         {"id":"end-1","name":"end","arguments":"{\"answer\":\"done\"}"}]});
-    // A declared user tool keeps the end obligation in the frozen schema.
     let fetch = define_tool(ToolDefinition {
         name: "fetch".into(),
         description: "Fetch".into(),
@@ -617,32 +616,38 @@ async fn structured_end_completion_carries_no_plain_turn_reference() {
         replay: Replay::Safe,
     })
     .unwrap();
-    let f = Fixture::new(vec![run(end.clone())]);
+    let f = Fixture::new(vec![run(end.clone()), run(plain("最终回复"))]);
     let server = f.server(chat(Some(vec!["fetch"])), vec![fetch], None, WINDOW);
     let session = f.open(&server).await;
     assert_eq!(
         ask(&session, "r1", "question").await,
-        json!({"status":"completed","output":{"answer":"done"}})
+        json!({"status":"completed","output":"最终回复"})
     );
     let records = f.records();
     let turns = turn_keys(&records);
     assert_eq!(turns.len(), 1);
     assert_eq!(records[&turns[0]]["status"], "completed");
-    assert!(
-        records[&turns[0]].get("responseRef").is_none(),
-        "the end candidate is not the model body"
-    );
-    assert_eq!(records[&turns[0]]["output"], json!({"answer":"done"}));
+    assert!(records[&turns[0]].get("output").is_none());
+    let reference = records[&turns[0]]["responseRef"].as_str().unwrap();
+    assert_eq!(session.response(reference).unwrap()["text"], "最终回复");
+    let requests = f.script.requests();
+    let names: Vec<_> = requests[0]["payload"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|spec| spec["name"].as_str().unwrap())
+        .collect();
+    assert!(!names.contains(&"end"));
     let messages = page(&session);
+    assert!(messages.iter().any(|message| {
+        message["role"] == "tool" && message["name"] == "end" && message["isError"] == true
+    }));
     let assistant = messages
         .iter()
-        .find(|message| message["role"] == "assistant")
+        .rev()
+        .find(|message| message["role"] == "assistant" && message["content"] == "最终回复")
         .unwrap();
-    assert!(
-        assistant.get("toolCalls").is_some(),
-        "only the tool declaration carries an adopted body here"
-    );
-    assert_ne!(assistant["responseRef"], json!("provider-forgery"));
+    assert_eq!(assistant["responseRef"], reference);
     server.close().await;
 }
 

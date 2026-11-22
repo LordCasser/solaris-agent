@@ -266,6 +266,11 @@ test('every open source withholds the points and refuses the switch', async t =>
       records: [{ id: 'input:r8', value: { requestId: 'r8', content: 'hi', status: 'queued', acceptedAt: 'now' } }],
     },
     {
+      name: 'unclaimed steer',
+      open: { queuedInputs: 1 },
+      records: [{ id: 'input:s', value: { requestId: 's', status: 'queued', delivery: 'next-step', branchId: 'b1', content: 'later', acceptedAt: 'now' } }],
+    },
+    {
       name: 'in-flight tool call',
       open: { unpairedCalls: 1 },
       records: [{ id: 'call:x1', value: { callRef: 'x1', status: 'running', turnId: 't1' } }],
@@ -307,6 +312,8 @@ test('every open source withholds the points and refuses the switch', async t =>
       (error: unknown) => isCode(error, 'rewind-busy', 409),
       row.name,
     );
+    await assert.rejects(session.compact({ operationId: 'compact', expectedHead: expected }),
+      (error: unknown) => isCode(error, 'compaction-busy', 409), row.name);
     assert.equal(lines(harness.dataDir, session).length, committed, `${row.name}: a refusal writes no fact`);
     assert.deepEqual(ids(session.safePoints()), fixturePoints(session), `${row.name}: busy work does not hide previously committed points`);
     assert.deepEqual(session.safePoints().branch, expected, `${row.name}: the branch snapshot still resolves`);
@@ -506,7 +513,7 @@ test('a frozen branch stays readable, keeps forking, and the sibling commit stay
   assert.deepEqual(session.journal.records.get(`branch:${expected.branchId}`), { ...original, frozen: true }, 'the first branch keeps its head');
 });
 
-test('capabilities declare rewind by kind, and the unsupported kinds refuse before authorizing', t => {
+test('capabilities declare rewind and manual compaction by kind, rejecting unsupported controls', async t => {
   const harness = start(t);
   const rows: readonly { channel: string; kind: string; rewind: boolean }[] = [
     { channel: 'chat', kind: 'interactive', rewind: true },
@@ -517,7 +524,11 @@ test('capabilities declare rewind by kind, and the unsupported kinds refuse befo
   for (const row of rows) {
     const session = open(harness, row.channel);
     assert.equal(session.view().kind, row.kind);
-    assert.deepEqual(session.view().capabilities, { rewind: row.rewind }, row.kind);
+    assert.deepEqual(session.view().capabilities, { rewind: row.rewind, manualCompact: row.kind === 'interactive', interruptInTurn: row.kind === 'interactive' }, row.kind);
+    if (row.kind !== 'interactive') {
+      await assert.rejects(session.compact({ operationId: '', expectedHead: { branchId: '', head: '' } }),
+        (error: unknown) => isCode(error, 'unsupported-capability', 400), row.kind);
+    }
   }
 
   const seen: string[] = [];

@@ -90,7 +90,8 @@ function stageCompaction(session: Session, to: number, label: string, key = CONV
   assert.ok(entry !== undefined);
   const template = entry[1] as FrozenRequest;
   const freeze = (purpose: RequestPurpose, messages: ModelMessage[], tools?: FrozenRequest['tools']) => buildRequest(
-    { model: template.model, sampling: { maxOutputTokens: template.maxOutputTokens } }, PROVIDER.models[0], messages,
+    { model: template.model, sampling: { maxOutputTokens: template.maxOutputTokens } },
+    { provider: session.provider, entry: session.model }, messages,
     { origin: template.origin, purpose, owner: template.owner }, tools,
   );
   // The real answer/summary writers clone the actual History preparation source
@@ -291,6 +292,70 @@ test('an adopted summary and its recheck still require original prepared resourc
   assert.equal(accesses.length, 1, 'session read is checked before source material or projection');
   assert.equal(session.journal.seq, seq);
   assert.equal(protocol.calls, 5);
+});
+
+test('a new answer recalls an original tool receipt and reads its p1 attachment after idle adoption', async t => {
+  const evidence = 'original-needle ' + 'x'.repeat(9900) + ' end-of-evidence';
+  const lookup = defineTool({ name: 'lookup', description: 'Fetch the original.', parameters: { type: 'object' }, execute: () => evidence, toModel: v => String(v) });
+  const actions: string[] = [];
+  const call = (name: string, args: object) => {
+    actions.push(name);
+    return { type: 'result' as const, stop: 'tools' as const, text: '', toolCalls: [{ id: randomUUID(), name, arguments: JSON.stringify(args) }] };
+  };
+  const protocol: ProviderProtocol = { async *stream({ payload }) {
+    const last = payload.messages.at(-1)!;
+    if (last.content.startsWith('Historical source only;')) {
+      yield { type: 'result', stop: 'stop', text: HEADINGS.map(h => `${h}\n简`).join('\n') };
+    } else if (last.role === 'user' && last.content === 'seed') yield call('lookup', {});
+    else if (last.role === 'user' && last.content === 'recent') yield { type: 'result', stop: 'stop', text: 'b'.repeat(6400) };
+    else if (last.role === 'user' && last.content === 'retrieve') yield call('recall', { query: 'original-needle' });
+    else if (last.role === 'tool' && last.content.includes('"synthesis"')) {
+      const found = JSON.parse(last.content).evidence[0];
+      assert.equal(found.role, 'tool'); yield call('recall', { ref: found.ref, offset: 7600, limit: 1024 });
+    } else if (last.role === 'tool' && last.content.includes('"ref"') && last.content.includes('read_artifact')) {
+      const locator = String(JSON.parse(last.content).text).match(/read_artifact\((\{.*\})\)/);
+      assert.ok(locator); yield call('read_artifact', JSON.parse(locator[1]));
+    } else {
+      yield { type: 'result', stop: 'stop', text: last.content.includes('end-of-evidence') ? 'verified original tail' : 'done' };
+    }
+  } };
+  const { session } = new Workspace(t).open(protocol, { tools: [lookup] });
+  await completed(session, 'seed'); await completed(session, 'recent');
+  const adopted = await session.compact({ operationId: 'manual', expectedHead: session.safePoints().branch! });
+  assert.equal(adopted.status, 'adopted');
+  assert.deepEqual(await bounded((await session.submit('retrieve', 'retrieve')).wait()), { status: 'completed', output: 'verified original tail' });
+  assert.deepEqual(actions, ['lookup', 'recall', 'recall', 'read_artifact']);
+});
+
+test('manual summary checks the covered tool’s original prepared resource at send and adoption', async t => {
+  const lookup = defineTool({ name: 'lookup', description: 'Read', sources: ['records'], parameters: { type: 'object' },
+    parse: (arg: unknown) => ({ resource: (arg as { resource: string }).resource.trim() }), execute: () => 'material' });
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [{ id: 'call1', name: 'lookup', arguments: '{"resource":" private "}' }] },
+    { text: 'a'.repeat(7000) }, { text: 'b'.repeat(7000) }, { text: HEADINGS.map(h => `${h}\n简`).join('\n') },
+  ]);
+  let gate: 'open' | 'deny' | 'block-after-send' = 'open';
+  const reads: Access[] = [];
+  const { session } = new Workspace(t).open(protocol, { tools: [lookup], authorize: access => {
+    if (access.action !== 'read' || access.tool?.name !== 'lookup') return true;
+    reads.push(access);
+    if (gate === 'deny') return false;
+    return gate === 'block-after-send' && protocol.calls === 4 ? null : true;
+  } });
+  await completed(session, 'first'); await completed(session, 'second');
+  const expectedHead = session.safePoints().branch!;
+  reads.length = 0; gate = 'deny';
+  const denied = await session.compact({ operationId: 'denied', expectedHead });
+  assert.equal(denied.status, 'failed'); assert.equal(denied.reason, 'forbidden'); assert.equal(protocol.calls, 3);
+  assert.deepEqual(reads.at(-1)?.tool?.arguments, { resource: 'private' });
+  assert.deepEqual(reads.at(-1)?.sources, ['records']);
+  gate = 'block-after-send';
+  const op = { operationId: 'blocked', expectedHead };
+  const blocked = await session.compact(op);
+  assert.equal(blocked.status, 'blocked'); assert.equal(protocol.calls, 4);
+  gate = 'deny'; assert.equal(session.recover(), true); await session.whenIdle();
+  assert.equal((await session.compact(op)).reason, 'forbidden'); assert.equal(protocol.calls, 4);
+  gate = 'open'; assert.equal(readContext(session, captureHistory(session)).compaction, null);
 });
 
 test('non-main preparation uses its stored conversation id and survives real cold replay', async t => {

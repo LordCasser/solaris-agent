@@ -15,11 +15,13 @@ use super::super::state::{
     stopped_turn, turn_id,
 };
 use super::super::submission::Submission;
-use super::batch::{Discarded, publish_discards, stage_discards, stage_message};
-use crate::core::conversation::{closed_turn, new_turn};
+use super::batch::{
+    Discarded, publish_discards, stage_discards, stage_message, stage_pending_discard,
+};
+use crate::core::conversation::{closed_turn_at, new_turn};
 use crate::core::surface::submission_view;
 use crate::errors::{Error, Result};
-use crate::util::expired;
+use crate::util::{expired, now};
 
 impl Session {
     /// 提交一个 turn 终态:turn 关闭、追加消息与队列处置同批。
@@ -63,6 +65,7 @@ impl Session {
         extra_messages: &[Value],
         finalize: Finalize,
     ) -> Result<bool> {
+        let finished_at = now();
         let mut state = self.lock();
         let Some(current) = state.turns.get(turn).cloned() else {
             return Ok(false);
@@ -76,7 +79,7 @@ impl Session {
         }
         let by_stop = stopped_turn(state.stop.as_ref(), &current);
         let claim = if status == "completed" && by_stop.is_none() {
-            super::super::steer::pending(&state, request_id)?
+            super::super::steer::pending(&state, request_id, &finished_at)?
         } else {
             Default::default()
         };
@@ -93,12 +96,16 @@ impl Session {
             state.apply(&changes);
             publish_discards(&state, &claim.discarded);
             drop(state);
-            self.notify_waiters();
+            if let Some(ref deadline_at) = claim.tightened_deadline {
+                self.tighten_tree_deadline(request_id, deadline_at);
+            } else {
+                self.notify_waiters();
+            }
             return Ok(true);
         }
-        let mut terminal = by_stop
-            .clone()
-            .unwrap_or_else(|| closed_turn(&current, status, output.as_ref(), code));
+        let mut terminal = by_stop.clone().unwrap_or_else(|| {
+            closed_turn_at(&current, status, output.as_ref(), code, &finished_at)
+        });
         if let Some(deadline) = current.get("deadlineAt") {
             terminal["deadlineAt"] = deadline.clone();
         }
@@ -130,9 +137,10 @@ impl Session {
             // 那个匹配同时守着迟到终态不得改写决定,放宽会让任意业务失败都读到
             // 一份与它无关的旧决定。
             let preserved = keeps_queue(state.stop.as_ref(), by_stop.is_some(), finalize);
+            discarded = stage_pending_discard(&state, &mut changes, turn, &cause, &finished_at);
             // 丢弃时 `keep`/`pending` 都不传:这里没有同批接纳的输入。
             if !preserved {
-                discarded = stage_discards(&state, &mut changes, &cause, None, &[]);
+                discarded.extend(stage_discards(&state, &mut changes, &cause, None, &[]));
             }
             crate::core::tool::stage_open_closures(
                 &state,
@@ -316,63 +324,6 @@ impl Session {
         Ok(deferred)
     }
 
-    /// 以 end 参数作为 turn output 收尾:end 回执与终态同批入史,随后启动队首。
-    pub(crate) fn complete_turn_with(
-        self: &Arc<Self>,
-        submission: &Submission,
-        record: &Value,
-        output: Value,
-        extra_changes: &[Value],
-        extra_messages: &[Value],
-    ) -> Result<bool> {
-        let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
-        let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
-        let deferred = self.close_turn(
-            submission,
-            &request_id,
-            &turn,
-            "completed",
-            Some(output),
-            None,
-            None,
-            None,
-            // end 的结构化候选不是模型正文,不携带任何响应引用。
-            None,
-            extra_changes,
-            extra_messages,
-            // end 完成同样是判定:退出码路径不经过恢复。
-            Finalize::Judged,
-        )?;
-        if !deferred {
-            self.pump()?;
-        }
-        Ok(deferred)
-    }
-
-    /// 完成被内部消息、child join 或 steer 推迟时，先配齐原 end，再纳入 pending。
-    pub(crate) fn defer_main_end(
-        &self,
-        record: &Value,
-        extra_changes: &[Value],
-        extra_messages: &[Value],
-    ) -> Result<()> {
-        let mut state = self.lock();
-        let request_id = record["requestId"].as_str().ok_or_else(corrupt)?;
-        if self.closing() || state.settled_for(request_id) {
-            return Ok(());
-        }
-        let turn = record["turnId"].as_str().ok_or_else(corrupt)?;
-        let claim = super::super::steer::pending(&state, request_id)?;
-        let mut changes = extra_changes.to_vec();
-        super::super::steer::stage(&state, turn, &claim, &mut changes, extra_messages.to_vec())?;
-        state.append(&changes)?;
-        state.apply(&changes);
-        publish_discards(&state, &claim.discarded);
-        drop(state);
-        self.notify_waiters();
-        Ok(())
-    }
-
     /// 一条输入所属的 turn;记录缺失或没有绑定的 turn 是会话损坏。
     fn turn_of(&self, request_id: &str) -> Result<String> {
         let state = self.lock();
@@ -545,6 +496,9 @@ pub(crate) fn cancel_target(state: &SessionState) -> Option<Value> {
     if state.interactive() {
         for request_id in &state.order {
             let record = &state.inputs[request_id];
+            if !matches!(record["status"].as_str(), Some("accepted" | "included")) {
+                continue;
+            }
             let open = record["turnId"]
                 .as_str()
                 .and_then(|turn| state.turns.get(turn))
@@ -557,7 +511,9 @@ pub(crate) fn cancel_target(state: &SessionState) -> Option<Value> {
         }
         for request_id in state.order.iter().rev() {
             let record = &state.inputs[request_id];
-            if record["turnId"].is_string() {
+            if record["turnId"].is_string()
+                && matches!(record["status"].as_str(), Some("accepted" | "included"))
+            {
                 return Some(record.clone());
             }
         }
@@ -579,7 +535,10 @@ pub(crate) fn turn_target(state: &SessionState, turn: &str) -> Option<Value> {
         .order
         .iter()
         .filter_map(|request_id| state.input(request_id))
-        .find(|record| record["turnId"].as_str() == Some(turn))
+        .find(|record| {
+            record["turnId"].as_str() == Some(turn)
+                && matches!(record["status"].as_str(), Some("accepted" | "included"))
+        })
         .cloned()
 }
 

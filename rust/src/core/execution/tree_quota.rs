@@ -114,6 +114,9 @@ pub(crate) fn take_model_call(
     conversation_key: &str,
     turn: &str,
 ) -> Result<()> {
+    if conversation_key == crate::core::conversation::RECORD_KEY {
+        return Ok(());
+    }
     let Some(ceiling) = session.channel().max_model_calls() else {
         return Ok(());
     };
@@ -131,7 +134,40 @@ pub(crate) fn take_model_call(
     Ok(())
 }
 
-/// 一条 conversation 自己 answer/summary/ask 请求上的 attempt 数。
+/// 输入共享模型额度的剩余逻辑请求数;未设置共享上限时返回 `None`。
+pub(crate) fn remaining_shared_model_calls(
+    state: &SessionState,
+    submission_id: &str,
+) -> Option<u64> {
+    let ceiling = stored_limit(selection_of(state, submission_id), "maxModelCalls")?;
+    Some(ceiling.saturating_sub(logical_model_calls(state.journal.records(), submission_id)))
+}
+
+/// 单条 conversation 在 channel `maxModelCalls` 下的剩余尝试数;未设置上限时返回 `None`。
+pub(crate) fn remaining_conversation_model_calls(
+    session: &Session,
+    submission_id: &str,
+    conversation_key: &str,
+    turn: &str,
+) -> Result<Option<u64>> {
+    if conversation_key == crate::core::conversation::RECORD_KEY {
+        return Ok(None);
+    }
+    let Some(ceiling) = session.channel().max_model_calls() else {
+        return Ok(None);
+    };
+    let state = session.lock();
+    let used = conversation_model_calls(
+        state.journal.records(),
+        state.journal.order(),
+        submission_id,
+        conversation_key,
+        turn,
+    )?;
+    Ok(Some(ceiling.saturating_sub(used)))
+}
+
+/// 一条 conversation 自己 answer/summary/ask/recall 请求上的 attempt 数。
 fn conversation_model_calls(
     records: &std::collections::BTreeMap<String, Value>,
     order: &[String],
@@ -148,7 +184,7 @@ fn conversation_model_calls(
             (own_round(request["origin"].as_str())
                 && matches!(
                     request["purpose"].as_str(),
-                    Some("answer" | "summary" | "ask")
+                    Some("answer" | "summary" | "ask" | "recall")
                 )
                 && owner["submissionId"].as_str() == Some(submission_id)
                 && owner["conversationKey"].as_str() == Some(conversation_key)
@@ -384,6 +420,8 @@ mod tests {
             ("attempt:s:1", attempt(1)),
             ("request:q", request("ask", "child-workflow", key, "ct")),
             ("attempt:q:1", attempt(1)),
+            ("request:rc", request("recall", "child-workflow", key, "ct")),
+            ("attempt:rc:1", attempt(1)),
             (
                 "request:o",
                 request("answer", "child-loop", "conversation:child:t:other", "ct"),
@@ -392,7 +430,7 @@ mod tests {
         ]);
         assert_eq!(
             conversation_model_calls(&saved, &order, "r1", key, "ct").unwrap(),
-            3
+            4
         );
         assert_eq!(
             conversation_model_calls(&saved, &order, "r1", "conversation:child:t:other", "ct")

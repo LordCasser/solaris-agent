@@ -65,6 +65,49 @@ pub(crate) fn build_generation_messages(instructions: &str, content: &str) -> Ve
     ]
 }
 
+/// 持久打断说明的 `kind`。它占稠密物理槽,不是模型输入。
+pub(crate) fn is_interrupt_note(message: &Value) -> bool {
+    message.get("kind").and_then(Value::as_str) == Some("interrupt")
+}
+
+/// 丢掉打断说明,不重排、不改写存活消息的物理 index。
+pub(crate) fn without_interrupt_notes(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .filter(|message| !is_interrupt_note(message))
+        .cloned()
+        .collect()
+}
+
+/// 投影注入的停止说明,不是已存储的来源消息。
+///
+/// 只承认按捕获字段原样重建的那一句,避免把普通 system 正文当成可跳过的注入。
+pub(crate) fn is_stop_explanation(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("system") {
+        return false;
+    }
+    let Some(content) = message.get("content").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(rest) = content.strip_prefix("停止说明 turnId=") else {
+        return false;
+    };
+    let Some((head, receipts)) = rest.rsplit_once(" stopReceipts=") else {
+        return false;
+    };
+    let Some((turn_id, code)) = head.split_once(" code=") else {
+        return false;
+    };
+    if turn_id.is_empty()
+        || turn_id.chars().any(char::is_whitespace)
+        || code.is_empty()
+        || receipts.parse::<u64>().is_err()
+    {
+        return false;
+    }
+    content == format!("停止说明 turnId={turn_id} code={code} stopReceipts={receipts}")
+}
+
 /// 把已提交的主 conversation 历史投影成模型 payload。
 ///
 /// `history` 物理上以 0 号前缀消息开头:payload 保留它恰好一次,再按顺序
@@ -72,6 +115,9 @@ pub(crate) fn build_generation_messages(instructions: &str, content: &str) -> Ve
 /// assistant 显式带 responseRef 时保留完整原消息身份与正文,供冻结 payload
 /// 后续核对原来源;无引用时沿旧字段投影,但保留显式 blocks。tool 配对字段
 /// 仍随历史进入下一请求。端点 wire 的字段白名单由 adapter 负责。
+///
+/// 打断说明在 provider 配对和停止说明插入之前按 `kind` 滤除,存活消息不跳号。
+/// 公开页仍从物理槽投影这一条;这里不把它插回去。
 ///
 /// 不传 turn/call 记录时不插入停止说明。压缩 replacement 的 prefix/tail
 /// 比较走这个入口,因此说明不进入已保存的 replacement。主回答的来源前缀
@@ -85,12 +131,19 @@ pub(crate) fn build_interactive_messages(history: &[Value]) -> Vec<Value> {
 /// `turns` 与 `calls` 是调用方此刻读到的持久记录,按 turnId / callRef 索引。
 /// 只在紧邻当前 turn 的上一个 turn 为 `cancelled` 且其工具调用都已有回执时,
 /// 在当前 turn 首条消息前插入一条 system 说明。说明只有 role/content,按
-/// 原历史的 turn 间隙定位,不改已提交消息的投影,也不写回历史。
+/// 滤除打断槽之后的 turn 间隙定位,不改已提交消息的投影,也不写回历史。
 pub(crate) fn project_interactive_messages(
     history: &[Value],
     turns: Option<&HashMap<String, Value>>,
     calls: Option<&HashMap<String, Value>>,
 ) -> Vec<Value> {
+    let filtered;
+    let history = if history.iter().any(is_interrupt_note) {
+        filtered = without_interrupt_notes(history);
+        filtered.as_slice()
+    } else {
+        history
+    };
     let mut messages: Vec<Value> = history.iter().map(project_message).collect();
     let Some(note) = adjacent_stop_note(history, turns, calls) else {
         return messages;
@@ -683,6 +736,35 @@ mod stop_explanation {
         assert_eq!(
             project_interactive_messages(&history, Some(&turns), None),
             project_interactive_messages(&history, None, None)
+        );
+    }
+
+    #[test]
+    fn an_interrupt_note_is_removed_before_pairing_and_does_not_renumber_survivors() {
+        let mut history = history();
+        history.insert(
+            2,
+            json!({
+                "index": 2, "role": "system", "kind": "interrupt",
+                "content": "本轮回答采样已被打断。", "turnId": "t1", "requestId": "intr",
+            }),
+        );
+        let projected = project_interactive_messages(&history, Some(&turns()), Some(&calls()));
+        assert!(
+            projected
+                .iter()
+                .all(|message| message.get("kind").and_then(|kind| kind.as_str())
+                    != Some("interrupt"))
+        );
+        assert_eq!(projected[2]["content"], "partial");
+        assert_eq!(projected[2]["responseRef"], "req-1");
+        let roles: Vec<&str> = projected
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "system", "user"]
         );
     }
 

@@ -1,17 +1,20 @@
 /** Interactive channel tests: main-conversation history, FIFO queue, message pages, stop semantics. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 
-import { defineInteractiveChannel, ModelError, ServiceError } from '../src/index.js';
+import { defineInteractiveChannel, defineTool, ModelError, ServiceError } from '../src/index.js';
 import type { ProviderProtocol } from '../src/llm/types.js';
+import { HEADINGS, sourceMessages } from '../src/core/context/compaction.js';
+import { captureHistory, readContext } from '../src/session/history.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 import type { Session } from '../src/session/session.js';
-import { lastContent, makeInteractiveServer, makeServer, PendingProtocol, PRINCIPAL, ScriptProtocol } from './fakes.js';
+import { lastContent, makeInteractiveServer, makeServer, makeToolsServer, PendingProtocol, PRINCIPAL, ScriptProtocol, ScriptedProtocol } from './fakes.js';
 
 type JournalLine = { version: number; seq: number; changes: { id: string; value: Record<string, unknown> }[] };
 
@@ -83,7 +86,7 @@ test('a second turn reuses the committed main-conversation history', async t => 
     kind: 'interactive',
     status: 'completed',
     createdAt: session.createdAt,
-    capabilities: { rewind: true },
+    capabilities: { rewind: true, manualCompact: true, interruptInTurn: true },
     branch: session.safePoints().branch,
     active: false,
     implementation: { boundHash: binding.availableHash, availableHash: binding.availableHash, compatible: true },
@@ -146,6 +149,264 @@ test('a second turn reuses the committed main-conversation history', async t => 
     assert.ok(succeeded[0].id.startsWith(`attempt:${ref}:`));
   }
 });
+
+test('an interrupt wins the exact gap between transport exit and successful result adoption', async t => {
+  const protocol = new ScriptProtocol({ holdFirst: true });
+  const { session } = start(t, protocol);
+  const root = await session.submit('root', 'initial');
+  await protocol.started.promise;
+  const turnId = session.findInput('root')!.turnId!;
+  const originalCommit = session.commitAttempt.bind(session);
+  let correction: ReturnType<Session['submit']> | undefined;
+  let loser: Promise<void> | undefined;
+  session.commitAttempt = (...args) => {
+    const [, ref, attempt] = args;
+    if (attempt.status === 'succeeded' && correction === undefined) {
+      const observation = session.findAttemptObservation(ref, attempt.number)!;
+      assert.equal(observation.isActive, false);
+      assert.equal(observation.started, true);
+      correction = session.submit('correction', 'revised', { mode: 'interrupt', turnId });
+      loser = assert.rejects(session.submit('concurrent', 'too late', { mode: 'interrupt', turnId }),
+        error => isCode(error, 'no-interruptible-answer'));
+    }
+    return originalCommit(...args);
+  };
+  protocol.release();
+  assert.deepEqual(await root.wait(), { status: 'completed', output: 'echo:revised' });
+  assert.ok(correction && loser);
+  await loser;
+  assert.deepEqual(await (await correction).wait(), await root.wait());
+  assert.equal(protocol.requests.length, 2);
+  assert.deepEqual(session.messages().messages.map(message => message.content),
+    ['initial', '本轮回答采样已被打断。', 'revised', 'echo:revised']);
+});
+
+test('late metering during drain completes only the invalidated attempt', async t => {
+  const measured = Promise.withResolvers<void>();
+  let first = true;
+  const { session } = start(t, { async *stream(_request, signal) {
+    if (first) {
+      first = false;
+      yield { type: 'usage', usage: { input: 10, output: 1 }, finalFields: ['input'] };
+      measured.resolve();
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      yield { type: 'usage', usage: { output: 2 }, finalFields: ['output'] };
+      yield { type: 'delta', kind: 'text', text: 'abandoned' };
+      return;
+    }
+    yield { type: 'result', stop: 'stop', text: 'fresh', usage: { input: 15, output: 3 }, finalFields: ['input', 'output'] };
+  } });
+  const original = await session.submit('root', 'initial');
+  await measured.promise;
+  const fixed = await session.submit('fix', 'correct', { mode: 'interrupt', turnId: session.findInput('root')!.turnId });
+  assert.deepEqual(await fixed.wait(), await original.wait());
+  const totals = session.usage({ requestId: 'fix' }).totals;
+  assert.equal(totals.attempts, 2);
+  assert.equal(totals.incompleteAttempts, 0);
+  assert.equal(totals.tokens.input.observed, 25);
+  assert.equal(totals.tokens.output.observed, 5);
+});
+
+test('input and activity watchers drop buffered deltas after the attempt is interrupted', async t => {
+  const release = Promise.withResolvers<void>();
+  const buffered = Promise.withResolvers<void>();
+  let round = 0;
+  const protocol: ProviderProtocol = { async *stream(_request, signal) {
+    if (++round === 1) {
+      await release.promise;
+      yield { type: 'delta', kind: 'reasoning', text: 'stale preview' };
+      buffered.resolve();
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      return;
+    }
+    yield { type: 'result', stop: 'stop', text: 'new reply' };
+  } };
+  const { session } = start(t, protocol);
+  const root = await session.submit('root', 'question');
+  const turnId = session.findInput('root')!.turnId!;
+  const input = session.watch({ requestId: 'root' });
+  const activity = session.watch();
+  try {
+    release.resolve();
+    await buffered.promise;
+    assert.deepEqual(session.activity().partials?.[0]?.blocks, [{ type: 'reasoning', text: 'stale preview' }]);
+    await session.submit('fix', 'correct', { mode: 'interrupt', turnId });
+    await root.wait();
+    const seq = session.journal.seq;
+    for await (const event of input) {
+      assert.notEqual(event.type, 'delta');
+      assert.ok(!JSON.stringify(event.partial ?? null).includes('stale preview'));
+      if (event.type === 'result') break;
+    }
+    for await (const event of activity) {
+      assert.notEqual(event.type, 'delta');
+      assert.ok(!JSON.stringify(event).includes('stale preview'));
+      if (event.commitSeq >= seq) break;
+    }
+  } finally { await input.return(); await activity.return(); }
+});
+
+test('compaction and frozen source mapping skip the physical control slot', async t => {
+  const started = Promise.withResolvers<void>();
+  let calls = 0;
+  const summaries: string[] = [];
+  const { session } = start(t, { async *stream(request, signal) {
+    if (++calls === 1) {
+      started.resolve();
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      return;
+    }
+    const source = request.payload.messages[1]?.content;
+    if (source?.startsWith('Historical source only;')) {
+      summaries.push(source);
+      yield { type: 'result', stop: 'stop', text: HEADINGS.map(heading => `${heading}\nknown`).join('\n') };
+      return;
+    }
+    yield { type: 'result', stop: 'stop', text: calls === 2 ? 'material '.repeat(500) : 'kept tail '.repeat(1000) };
+  } });
+  const root = await session.submit('root', 'original');
+  await started.promise;
+  await session.submit('fix', 'corrected', { mode: 'interrupt', turnId: session.findInput('root')!.turnId });
+  await root.wait();
+  await (await session.submit('next', 'keep this tail')).wait();
+  await session.whenIdle();
+  const all = session.messages().messages;
+  const note = all.find(message => message.kind === 'interrupt')!;
+  const fixed = captureHistory(session);
+  const history = readContext(session, fixed);
+  const frozen = [...session.journal.records.values()].find(value => {
+    const record = value as { owner?: { submissionId?: string }; purpose?: string };
+    return record.owner?.submissionId === 'next' && record.purpose === 'answer';
+  }) as { messages: Parameters<typeof sourceMessages>[2] };
+  const original = sourceMessages(fixed.records, session.interactive!.history, frozen.messages, 'main');
+  assert.deepEqual(original.map(m => m.content).slice(-2), ['material '.repeat(500), 'keep this tail']);
+  assert.ok(!history.original.some(m => m.index === note.index));
+  const receipt = await session.compact({ operationId: 'summary', expectedHead: session.safePoints().branch! });
+  assert.equal(receipt.status, 'adopted');
+  assert.equal(summaries.length, 1);
+  assert.ok(!summaries[0].includes(note.content));
+  assert.ok(!summaries[0].includes(`"message:${note.index}"`));
+  assert.equal(session.messages().messages.find(m => m.kind === 'interrupt')!.index, note.index);
+});
+
+function crashTool(execute: (args: unknown) => string) {
+  return defineTool({ name: 'echo', description: 'Record a mark',
+    parameters: { type: 'object', properties: { mark: { type: 'string' } }, required: ['mark'] }, execute, toModel: value => String(value) });
+}
+
+for (const point of ['half-effect', 'effect', 'half-claim', 'claimed', 'frozen', 'registered', 'candidates'] as const) {
+  test(`hard process exit at interrupt ${point} resumes only proven work`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'solaris-interrupt-exit-'));
+    const id = randomUUID();
+    const servers = cleanup(t, dir);
+    const writer = `
+      import { appendFileSync, writeSync } from 'node:fs';
+      import { makeToolsServer, PRINCIPAL } from ${JSON.stringify(new URL('./fakes.js', import.meta.url).href)};
+      import { defineTool } from ${JSON.stringify(new URL('../src/index.js', import.meta.url).href)};
+      const tool = (${crashTool.toString()})(() => 'echo');
+      const [dir, id, point] = process.argv.slice(1);
+      const entered = Promise.withResolvers();
+      let samples = 0;
+      let samplingSignal;
+      const protocol = { async *stream(request, signal) {
+        if (++samples === 1) {
+          samplingSignal = signal;
+          entered.resolve();
+          await new Promise(resolve => signal.addEventListener('abort', resolve, {once:true}));
+          return;
+        }
+        yield {type:'result', text:'', stop:'tools', toolCalls:['a','b'].map(mark => ({id:mark, name:'echo', arguments:JSON.stringify({mark})}))};
+      }};
+      const server = makeToolsServer(dir, protocol, {tools:[tool]});
+      const session = server.createSession({channel:'chat', sessionId:id, principal:PRINCIPAL});
+      await session.submit('root','question'); await entered.promise;
+      const turnId = session.findInput('root').turnId;
+      if (point === 'half-effect') {
+        session.journal.writeAll = (fd, bytes) => {
+          writeSync(fd, bytes.subarray(0, Math.floor(bytes.length / 2)));
+          throw new Error('simulated partial write');
+        };
+        try { await session.submit('fix','correct',{mode:'interrupt',turnId}); }
+        catch (error) {
+          if (error.code === 'storage-failed' && !samplingSignal.aborted && !session.journal.records.has('input:fix')) process.exit(71);
+        }
+        process.exit(11);
+      }
+      const original = session.journal.append.bind(session.journal);
+      let claimed = false;
+      session.journal.append = changes => {
+        const claim = changes.some(c => c.id === 'input:fix' && c.value.status === 'included');
+        if (claim && point === 'half-claim') {
+          appendFileSync(session.journal.path, '{"version":1,"seq":');
+          process.exit(71);
+        }
+        const seq = original(changes);
+        if (point === 'effect' && changes.some(c => c.id.startsWith('interrupt:'))) process.exit(71);
+        if (claim) { claimed = true; if (point === 'claimed') process.exit(71); }
+        if (claimed && changes.some(c => c.id.startsWith('request:') && !c.value.result) && point === 'frozen') process.exit(71);
+        if (claimed && changes.some(c => c.id.startsWith('attempt:') && c.value.status === 'pending') && point === 'registered') process.exit(71);
+        if (claimed && changes.some(c => c.id.startsWith('request:') && c.value.result) && point === 'candidates') process.exit(71);
+        return seq;
+      };
+      await session.submit('fix','correct',{mode:'interrupt',turnId}); await session.whenIdle(); process.exit(10);
+    `;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', writer, dir, id, point], { encoding: 'utf8', timeout: 20_000 });
+    assert.equal(child.status, 71, child.stderr || child.error?.message);
+    const dispatched: unknown[] = [];
+    const protocol = new ScriptedProtocol([{ text: 'recovered' }]);
+    let execute = true;
+    const server = makeToolsServer(dir, protocol, { tools: [crashTool(args => { dispatched.push(args); return 'echo'; })],
+      authorize: access => access.action !== 'execute' || execute });
+    servers.push(server);
+    const session = server.openSession({ channel: 'chat', sessionId: id, principal: PRINCIPAL });
+    if (point === 'half-effect') {
+      assert.equal(session.findInput('fix'), null);
+      assert.ok(!session.messages().messages.some(message => message.kind === 'interrupt'));
+      session.recover();
+      await session.whenIdle();
+      assert.equal(session.findInput('root')!.error?.code, 'result-unknown');
+      assert.equal(protocol.calls, 0);
+      return;
+    }
+    const originalSeq = session.journal.seq;
+    const requests = () => [...session.journal.records.keys()].filter(key => key.startsWith('request:'));
+    const frozen = requests().at(-1)!;
+    const handle = await session.submit('fix', 'ignored');
+    assert.equal(session.findInput('fix')!.delivery, point === 'effect' || point === 'half-claim' ? 'pending' : 'included');
+    assert.equal(session.journal.seq, originalSeq);
+    assert.equal(protocol.calls, 0);
+    if (point === 'registered') {
+      execute = false;
+      assert.throws(() => session.recover(), error => isCode(error, 'forbidden'));
+      assert.equal(session.journal.seq, originalSeq);
+      execute = true;
+    }
+    assert.equal(session.recover(), true);
+    session.recover();
+    await session.whenIdle();
+    assert.equal(session.messages().messages.filter(m => m.role === 'user' && m.requestId === 'fix').length, 1);
+    assert.equal(session.journal.versions('input:fix').filter(v => (v.value as { status?: string }).status === 'included').length, 1);
+    assert.equal(requests().length, point === 'candidates' ? 3 : 2);
+    if (point === 'registered') {
+      assert.deepEqual(await handle.wait(), { status: 'failed', code: 'result-unknown' });
+      assert.equal(protocol.calls, 0);
+    } else {
+      assert.deepEqual(await handle.wait(), { status: 'completed', output: 'recovered' });
+      assert.equal(protocol.calls, 1);
+    }
+    if (point === 'frozen') {
+      assert.equal(requests().at(-1), frozen);
+      assert.equal(session.journal.records.has(`attempt:${frozen.slice(8)}:1`), true);
+    }
+    if (point === 'candidates') {
+      assert.deepEqual(dispatched, [{ mark: 'a' }, { mark: 'b' }]);
+      const decisions = session.messages().messages.filter(message => message.toolCalls !== undefined);
+      assert.equal(decisions.length, 1);
+      assert.deepEqual(decisions[0].toolCalls!.map(call => [call.id, call.name]), [['a', 'echo'], ['b', 'echo']]);
+      assert.deepEqual(protocol.requests[0].payload.messages.filter(m => m.role === 'tool').map(m => m.callId), ['a', 'b']);
+    }
+  });
+}
 
 test('inputs arriving during a turn queue FIFO and start automatically after it', async t => {
   const protocol = new ScriptProtocol({ holdFirst: true, answer: content => `answer:${content}` });

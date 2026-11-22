@@ -9,8 +9,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from solaris_agent import ServiceError, create_agent_server, define_interactive_channel
+from solaris_agent.core.tool.evidence import producer_ref
 from solaris_agent.definitions import define_tool
 
+from .test_artifact_continuation import assert_receipt
 from .fakes import PROVIDER, PRINCIPAL, make_interactive_server
 
 
@@ -133,7 +135,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         await (await session.submit(request_id="r1", content="q")).wait()
         specs = protocol.requests[0]["payload"]["tools"]
         self.assertEqual([spec["name"] for spec in specs],
-                         ["echo", "read_artifact", "end"])
+                         ["echo", "read_artifact"])
         self.assertEqual(specs[0]["parameters"], _ECHO_SCHEMA)
         self.assertEqual(specs[0]["description"], "Echo one word.")
 
@@ -234,32 +236,30 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                           session.messages()["messages"]],
                          ["user", "assistant", "tool"])
 
-    async def test_end_mixed_with_other_calls_rejects_the_whole_batch(self):
+    async def test_end_mixed_with_other_calls_rejects_only_the_end_call(self):
         session, _protocol, view = await self._run(
             [tool_result(("echo", '{"word": "hi"}'),
                          ("end", '{"answer": "final"}')),
              text_result("done")])
         self.assertEqual(view, {"status": "completed", "output": "done"})
-        self.assertEqual(self.executed, [])
-        for name in ("echo", "end"):
-            terminal = self._calls(session, name)[-1]
-            self.assertEqual((terminal["status"], terminal["error"]["code"]),
-                             ("not-executed", "invalid-batch"))
-        receipts = self._tool_messages(session)
-        self.assertEqual([receipt["content"] for receipt in receipts],
-                         ["Tool error: invalid-batch."] * 2)
+        self.assertEqual(self.executed[0]["name"], "echo")
+        echo = self._calls(session, "echo")[-1]
+        end = self._calls(session, "end")[-1]
+        self.assertEqual(echo["status"], "succeeded")
+        self.assertEqual((end["status"], end["error"]["code"]),
+                         ("not-executed", "tool-not-allowed"))
+        self.assertNotEqual(view["output"], {"answer": "final"})
 
-    async def test_standalone_end_completes_the_turn_with_its_arguments(self):
+    async def test_standalone_end_is_paired_and_does_not_finish_the_turn(self):
         session, _protocol, view = await self._run(
-            [tool_result(("end", '{"answer": "final"}'))])
-        self.assertEqual(view, {"status": "completed", "output": {"answer": "final"}})
+            [tool_result(("end", '{"answer": "final"}')),
+             text_result("done")])
+        self.assertEqual(view, {"status": "completed", "output": "done"})
         terminal = self._calls(session, "end")[-1]
-        self.assertEqual(terminal["status"], "succeeded")
+        self.assertEqual((terminal["status"], terminal["error"]["code"]),
+                         ("not-executed", "tool-not-allowed"))
         receipt = self._tool_messages(session)[0]
-        self.assertEqual((receipt["isError"], receipt["name"]), (False, "end"))
-        self.assertEqual([message["role"] for message in
-                          session.messages()["messages"]],
-                         ["user", "assistant", "tool"])
+        self.assertEqual((receipt["isError"], receipt["name"]), (True, "end"))
 
     async def test_oversized_evidence_becomes_a_readable_artifact(self):
         blob = "x" * 9000
@@ -281,11 +281,31 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                     (session.session_id + ".artifacts") / (reference + ".json"))
         self.assertEqual(artifact.read_bytes(), serialized)
         receipt = self._tool_messages(session)[0]
-        self.assertTrue(receipt["content"].endswith(
-            f"\n[truncated; artifactRef={reference}]"))
+        # 无 to_model 的展示文本是默认分隔符的 JSON,与紧凑序列化的证据字节
+        # 不同:展示文本按自己的摘要另存,原证据不动,回执携带 projection 标记。
+        display = json.dumps({"blob": blob}, ensure_ascii=False)
+        display_digest = hashlib.sha256(display.encode("utf-8")).hexdigest()
+        link = terminal["continuation"]
+        self.assertEqual(
+            link,
+            {"p1": producer_ref(session.session_id, terminal["callRef"],
+                                "projection"),
+             "kind": "projection", "bytes": len(display.encode("utf-8")),
+             "digest": display_digest})
+        artifacts = (self.data_dir / "chat" /
+                     (session.session_id + ".artifacts"))
+        self.assertEqual(sorted(path.name for path in artifacts.iterdir()),
+                         sorted([reference + ".json",
+                                 display_digest + ".json"]))
+        self.assertEqual((artifacts / (display_digest + ".json")).read_bytes(),
+                         display.encode("utf-8"))
+        assert_receipt(self, receipt["content"], display, "projection",
+                       link["p1"])
         self.assertLessEqual(len(receipt["content"].encode("utf-8")), 8192)
         read_terminal = self._calls(session, "read_artifact")[-1]
         self.assertEqual(read_terminal["status"], "succeeded")
+        self.assertEqual(read_terminal["producerCallRef"], terminal["callRef"])
+        self.assertNotIn("continuation", read_terminal)
         self.assertEqual(read_terminal["evidence"]["value"],
                          {"artifactRef": reference, "text": '{"bl',
                           "nextOffset": 4, "done": False})
@@ -425,6 +445,10 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.code, "reserved-tool-name")
         with self.assertRaises(ServiceError) as raised:
             define_tool(name="read_artifact", description="d",
+                        parameters={"type": "object"}, execute=lambda _c: None)
+        self.assertEqual(raised.exception.code, "reserved-tool-name")
+        with self.assertRaises(ServiceError) as raised:
+            define_tool(name="recall", description="d",
                         parameters={"type": "object"}, execute=lambda _c: None)
         self.assertEqual(raised.exception.code, "reserved-tool-name")
         with self.assertRaises(ServiceError) as raised:

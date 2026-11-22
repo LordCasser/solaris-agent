@@ -16,7 +16,7 @@ import type { Channel } from '../src/definitions/channel.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
 import type { Authorize, Session } from '../src/session/session.js';
 import type { ModelEvent, ProviderProtocol } from '../src/llm/types.js';
-import { digestOf } from '../src/core/tool/evidence.js';
+import { artifactsDirOf, digestOf, writeArtifact } from '../src/core/tool/evidence.js';
 import { HEADINGS, adopted, newCompaction, replacementMessages, closedRange, compactionKey, summaryInput } from '../src/core/context/compaction.js';
 import { buildInteractiveMessages } from '../src/core/context/messages.js';
 import { buildRequest } from '../src/core/model/request.js';
@@ -207,7 +207,7 @@ test('unknown uninterpreted call is metadata-only and needs neither declared sou
   const page = session.toolFacts(scope);
   assert.equal(page.items[0].name, 'unknown_tool');
   assert.equal(page.items[0].status, 'not-executed');
-  assert.equal(page.items[0].code, 'unknown-tool');
+  assert.equal(page.items[0].code, 'tool-not-allowed');
   assert.equal(page.items[0].prepared, undefined);
   assert.equal(page.items[0].evidence, undefined);
 });
@@ -458,12 +458,14 @@ test('read_artifact authorizes self then earliest original producer recursively,
   const value = 'x'.repeat(18000);
   const artifactRef = digestOf(JSON.stringify(value));
   const firstRead = { artifactRef, text: JSON.stringify(value).slice(0, 8192), nextOffset: 8192, done: false };
-  const firstReadRef = digestOf(JSON.stringify(firstRead));
+  const firstReadText = JSON.stringify(firstRead);
+  const firstReadRef = digestOf(firstReadText);
   const protocol = new ScriptedProtocol([
     { toolCalls: [{ id: 'source', name: 'work', arguments: '{"value":"original"}' }] },
     { toolCalls: [{ id: 'read1', name: 'read_artifact', arguments: JSON.stringify({ artifactRef, offset: 0, limit: 8192 }) }] },
-    { toolCalls: [{ id: 'read2', name: 'read_artifact', arguments: JSON.stringify({ artifactRef: firstReadRef, offset: 0, limit: 32 }) }] },
     { toolCalls: [{ id: 'later', name: 'later', arguments: '{}' }] }, { text: 'done' },
+    { toolCalls: [{ id: 'read2', name: 'read_artifact', arguments: JSON.stringify({ artifactRef: firstReadRef, offset: 0, limit: 32 }) }] },
+    { text: 'done-2' },
   ]);
   const source = defineTool({ name: 'work', description: 'Source.', parameters: PARAMETERS, sources: ['original'], execute: () => value });
   const space = workspace(t, chat(['work', 'later']), protocol, [source, work('later', ['later'])], access => {
@@ -472,20 +474,119 @@ test('read_artifact authorizes self then earliest original producer recursively,
     return !access.sources?.some(source => denied.has(source));
   });
   await completed(space.session);
-  const publicReads = space.session.toolFacts(scope).items.filter(item => item.name === 'read_artifact');
-  assert.equal(publicReads.length, 2);
-  assert.ok(publicReads.every(item => item.status === 'completed'));
-  const occurrence = publicReads.findIndex(item => item.prepared && 'value' in item.prepared && (item.prepared.value as { artifactRef: string }).artifactRef === firstReadRef);
-  assert.ok(occurrence >= 0);
-  const query = pageFor(space.session, scope, 'read_artifact', occurrence);
+  // New-format read_artifact page stays inline (<= 8192 JSON), records producerCallRef, and authorizes its producer via factRead.
+  const workFact = space.session.toolFacts(scope).items.find(item => item.name === 'work');
+  const firstPageFact = space.session.toolFacts(scope).items.find(item => item.name === 'read_artifact');
+  assert.ok(workFact !== undefined && firstPageFact !== undefined);
+  assert.equal(firstPageFact.status, 'completed');
+  const firstPageRecord = space.session.journal.records.get(`call:${firstPageFact.callRef}`) as Record<string, unknown>;
+  assert.equal(firstPageRecord.producerCallRef, workFact.callRef);
+  assert.equal('value' in (firstPageRecord.evidence as Record<string, unknown>), true);
+  assert.equal(Object.hasOwn(firstPageRecord, 'continuation'), false);
+  const inlineQuery = pageFor(space.session, scope, 'read_artifact', 0);
+  enabled = true; denied.add('later');
+  assert.equal(space.session.toolFacts(inlineQuery).items.length, 1);
+  assert.deepEqual(reads, ['read_artifact', 'work', 'read_artifact', 'work']);
+  denied.add('original'); reads.length = 0;
+  assert.throws(() => space.session.toolFacts(inlineQuery), error('forbidden', 403));
+  // The page froze the producer's sources, so revoking them stops at the operation gate.
+  assert.deepEqual(reads, ['read_artifact']);
+  // Legacy two-hop regression: a pre-existing externalized page artifact from an older log still authorizes read2 -> read1 -> work recursively.
+  enabled = false; denied.clear(); reads.length = 0;
+  writeArtifact(artifactsDirOf(space.session.journal.path), firstReadRef, firstReadText);
+  const { producerCallRef: _omit, ...legacyRead1 } = firstPageRecord;
+  space.session.appendBusiness([{
+    id: `call:${firstPageFact.callRef}`,
+    value: { ...legacyRead1, evidence: { artifactRef: firstReadRef, bytes: Buffer.byteLength(firstReadText, 'utf8') } },
+  }]);
+  await completed(space.session, 'r2');
+  const r2Scope = { requestId: 'r2', conversationId: 'main' };
+  const publicReads = space.session.toolFacts(r2Scope).items.filter(item => item.name === 'read_artifact');
+  assert.equal(publicReads.length, 1);
+  assert.equal(publicReads[0].status, 'completed');
+  const query = pageFor(space.session, r2Scope, 'read_artifact', 0);
   enabled = true; denied.add('later');
   const before = space.bytes(space.session);
   assert.equal(space.session.toolFacts(query).items.length, 1);
   assert.deepEqual(reads, ['read_artifact', 'read_artifact', 'work', 'read_artifact', 'read_artifact', 'work']);
   denied.add('original'); reads.length = 0;
   assert.throws(() => space.session.toolFacts(query), error('forbidden', 403));
-  assert.deepEqual(reads, ['read_artifact', 'read_artifact', 'work']);
+  assert.deepEqual(reads, ['read_artifact']);
   assert.deepEqual(space.bytes(space.session), before);
+});
+
+test('fact and history reauthorization gates a page before the producer snapshot', async t => {
+  const blob = 'A'.repeat(70_000);
+  const value = 'S'.repeat(18_000);
+  const artifactRef = digestOf(JSON.stringify(value));
+  const pageArgs = { artifactRef, offset: 0, limit: 32 };
+  let mode: 'off' | 'operation' | 'resource' | 'both' | 'sources' = 'off';
+  let artifactReads = 0;
+  const reads: { name: string; sources: readonly string[] | undefined; arguments: unknown; artifactReads: number }[] = [];
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [{ id: 'source', name: 'work', arguments: JSON.stringify({ blob }) }] },
+    { toolCalls: [{ id: 'read1', name: 'read_artifact', arguments: JSON.stringify(pageArgs) }] },
+    { text: 'done' },
+  ]);
+  const source = defineTool({
+    name: 'work', description: 'Source.', parameters: { type: 'object', properties: { blob: { type: 'string' } }, required: ['blob'] },
+    sources: ['vault'], execute: () => value,
+  });
+  const space = workspace(t, chat(['work']), protocol, [source], access => {
+    if (mode === 'off' || access.action !== 'read') return true;
+    const name = access.tool?.name;
+    const sourceOnly = access.tool === undefined && access.sources?.includes('vault') === true;
+    if (name === 'read_artifact' || name === 'work' || sourceOnly) {
+      reads.push({ name: name ?? '(sources)', sources: access.sources, arguments: access.tool?.arguments, artifactReads });
+    }
+    if (mode === 'operation' && name === 'read_artifact') return false;
+    if (mode === 'resource' && name === 'work') return false;
+    if (mode === 'both' && (name === 'read_artifact' || name === 'work')) return false;
+    if (mode === 'sources' && access.sources?.includes('vault') === true && (name === 'read_artifact' || name === 'work' || sourceOnly)) return false;
+    return true;
+  });
+  await completed(space.session);
+  const query = pageFor(space.session, scope, 'read_artifact', 0);
+  const originalRead = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+    if (String(args[0]).includes('/artifacts/')) artifactReads += 1;
+    return originalRead(...args);
+  });
+  syncBuiltinESMExports();
+  const callsBefore = protocol.calls;
+  try {
+    const refuse = (read: () => void, names: string[], opened: number): void => {
+      reads.length = 0;
+      artifactReads = 0;
+      assert.throws(read, error('forbidden', 403));
+      assert.deepEqual(reads.map(item => item.name), names);
+      assert.equal(artifactReads, opened);
+      assert.equal(protocol.calls, callsBefore);
+    };
+    mode = 'operation';
+    refuse(() => { space.session.toolFacts(query); }, ['read_artifact'], 0);
+    assert.deepEqual(reads[0].arguments, pageArgs);
+    assert.deepEqual(reads[0].sources, ['vault']);
+    assert.equal(reads[0].artifactReads, 0);
+    refuse(() => { space.session.messages(); }, ['read_artifact'], 0);
+    mode = 'both';
+    refuse(() => { space.session.toolFacts(query); }, ['read_artifact'], 0);
+    refuse(() => { space.session.messages(); }, ['read_artifact'], 0);
+    mode = 'sources';
+    refuse(() => { space.session.toolFacts(query); }, ['read_artifact'], 0);
+    refuse(() => { space.session.messages(); }, ['read_artifact'], 0);
+    mode = 'resource';
+    refuse(() => { space.session.toolFacts(query); }, ['read_artifact', '(sources)', 'work'], 1);
+    assert.equal(reads[0].artifactReads, 0);
+    assert.equal(reads[1].artifactReads, 0);
+    assert.deepEqual(reads[2].arguments, { blob });
+    assert.deepEqual(reads[2].sources, ['vault']);
+    assert.equal(reads[2].artifactReads, 1);
+    refuse(() => { space.session.messages(); }, ['read_artifact', 'work'], 1);
+    assert.equal(reads[0].artifactReads, 0);
+    assert.deepEqual(reads[1].arguments, { blob });
+    assert.equal(reads[1].artifactReads, 1);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 });
 
 test('failed artifact lookup cannot borrow a later producer; evidence without earlier producer is corrupt', async t => {
@@ -571,7 +672,8 @@ function adoptPrefix(session: Session, key: string): void {
     && 'owner' in value && (value.owner as { conversationKey: string }).conversationKey === key)![1] as FrozenRequest;
   const freeze = (purpose: 'answer' | 'summary', messages: FrozenRequest['messages']) => {
     const frozen = buildRequest(
-      { model: template.model, sampling: { maxOutputTokens: template.maxOutputTokens } }, PROVIDER.models[0], messages,
+      { model: template.model, sampling: { maxOutputTokens: template.maxOutputTokens } },
+      { provider: session.provider, entry: session.model }, messages,
       { origin: template.origin, purpose, owner: template.owner }, purpose === 'answer' ? template.tools : undefined,
     );
     // Actual answer preparation copies the same captured history source; the

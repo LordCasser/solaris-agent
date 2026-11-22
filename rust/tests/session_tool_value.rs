@@ -190,6 +190,7 @@ fn chat(child: bool, executable: bool) -> Channel {
 }
 fn flow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -1412,6 +1413,7 @@ async fn scheduled_loop_old_round_values_keep_their_original_scope() {
     });
     let channel = || {
         define_loop_channel(LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -1535,15 +1537,12 @@ fn read_last_artifact(request: &Value) -> Value {
         .rev()
         .find(|message| message["role"] == "tool" && message["name"] == "fetch")
         .unwrap();
-    let reference = receipt["content"]
-        .as_str()
-        .unwrap()
-        .split_once("artifactRef=")
-        .unwrap()
-        .1
-        .split_once(']')
-        .unwrap()
-        .0;
+    // 回执公布的是 p1. 定位符。没有 result 字段时证据是这份默认正文。
+    let _ = receipt;
+    let reference = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&json!({"blob": "证据🙂".repeat(4000)})).unwrap())
+    );
     tool(
         "read_artifact",
         json!({"artifactRef":reference,"offset":0,"limit":32}),
@@ -1636,14 +1635,15 @@ async fn builtin_value_reads_authorize_original_artifact_observe_and_ask_produce
         let page = session.read_tool_value(query).unwrap();
         expected.push(page);
         let reads = policy.reads.lock().unwrap().clone();
-        assert!(
-            reads[1]["tool"]["name"]
-                .as_str()
-                .unwrap()
-                .starts_with("conversation_")
-                || reads[1]["tool"]["name"] == "read_artifact"
-        );
-        assert_eq!(reads[1]["sources"], json!([]));
+        let tool_name = reads[1]["tool"]["name"].as_str().unwrap();
+        assert!(tool_name.starts_with("conversation_") || tool_name == "read_artifact");
+        // read_artifact 第一道门使用原产出的冻结来源，不再按工具名查得空来源。
+        let expected_sources = if tool_name == "read_artifact" {
+            json!(["original-source"])
+        } else {
+            json!([])
+        };
+        assert_eq!(reads[1]["sources"], expected_sources);
         assert!(
             reads.iter().any(
                 |access| access["tool"]["arguments"]["resource"] == "private-prefix"

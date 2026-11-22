@@ -328,7 +328,7 @@ async fn request_carries_the_frozen_tool_schema() {
         .iter()
         .map(|spec| spec["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["echo", "read_artifact", "end"]);
+    assert_eq!(names, ["echo", "read_artifact"]);
     assert_eq!(specs[0]["parameters"], echo_schema());
     assert_eq!(specs[0]["description"], "Echo one word.");
     server.close().await;
@@ -613,36 +613,39 @@ async fn end_mixed_with_other_calls_rejects_the_whole_batch() {
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
     assert_eq!(view, json!({"status": "completed", "output": "done"}));
-    assert!(executed.lock().unwrap().is_empty(), "混合批整批不派发");
-    for name in ["echo", "end"] {
-        let terminal = call_records(data_dir.path(), &session, name).pop().unwrap();
-        assert_eq!(
-            (
-                terminal["status"].as_str(),
-                terminal["error"]["code"].as_str()
-            ),
-            (Some("not-executed"), Some("invalid-batch"))
-        );
-    }
-    let receipts = tool_messages(&session);
+    let end = call_records(data_dir.path(), &session, "end")
+        .pop()
+        .unwrap();
     assert_eq!(
-        receipts
-            .iter()
-            .map(|receipt| receipt["content"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["Tool error: invalid-batch.", "Tool error: invalid-batch."]
+        (end["status"].as_str(), end["error"]["code"].as_str()),
+        (Some("not-executed"), Some("tool-not-allowed"))
     );
+    let echo = call_records(data_dir.path(), &session, "echo")
+        .pop()
+        .unwrap();
+    assert_eq!(echo["status"], "succeeded");
+    let receipts = tool_messages(&session);
+    assert!(receipts.iter().any(|receipt| {
+        receipt["name"] == "end"
+            && receipt["isError"] == true
+            && receipt["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("tool-not-allowed"))
+    }));
     fixture.server.close().await;
 }
 
 #[tokio::test]
-async fn standalone_end_completes_the_turn_with_its_arguments() {
+async fn standalone_end_is_rejected_and_plain_text_completes() {
     let data_dir = TempDir::new();
     let accesses = Arc::new(Mutex::new(Vec::<Value>::new()));
     let executed = Arc::new(Mutex::new(Vec::<Value>::new()));
     let fixture = assemble(
         data_dir.path(),
-        &[tool_result(&[("end", r#"{"answer": "final"}"#)])],
+        &[
+            tool_result(&[("end", r#"{"answer": "final"}"#)]),
+            text_result("done"),
+        ],
         Some(echo_tool(plain_execute(), None)),
         Decision::Allow,
         None,
@@ -655,21 +658,20 @@ async fn standalone_end_completes_the_turn_with_its_arguments() {
         .await
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
-    assert_eq!(
-        view,
-        json!({"status": "completed", "output": {"answer": "final"}})
-    );
+    assert_eq!(view, json!({"status": "completed", "output": "done"}));
     let terminal = call_records(data_dir.path(), &session, "end")
         .pop()
         .unwrap();
-    assert_eq!(terminal["status"], "succeeded");
+    assert_eq!(terminal["status"], "not-executed");
+    assert_eq!(terminal["error"]["code"], "tool-not-allowed");
+    assert_ne!(terminal.get("prepared"), Some(&json!({"answer": "final"})));
     let receipt = &tool_messages(&session)[0];
-    assert_eq!(receipt["isError"], false);
+    assert_eq!(receipt["isError"], true);
     assert_eq!(receipt["name"], "end");
     let page = session.messages(Default::default()).unwrap();
     assert_eq!(
         payload_messages(&page["messages"].as_array().cloned().unwrap_or_default()),
-        ["user", "assistant", "tool"]
+        ["user", "assistant", "tool", "assistant"]
     );
     fixture.server.close().await;
 }
@@ -726,16 +728,28 @@ async fn oversized_evidence_becomes_a_readable_artifact() {
 
     let receipt = &tool_messages(&session)[0];
     let content = receipt["content"].as_str().unwrap();
-    assert!(content.ends_with(&format!("\n[truncated; artifactRef={reference}]")));
     assert!(content.len() <= 8192);
+    assert!(content.contains("\n[truncated model text; source=evidence]\n"));
+    assert!(!content.contains("[truncated; artifactRef="));
+    assert_eq!(terminal["continuation"]["kind"], "evidence");
+    assert_eq!(terminal["continuation"]["digest"], reference);
 
     let read_terminal = call_records(data_dir.path(), &session, "read_artifact")
         .pop()
         .unwrap();
     assert_eq!(read_terminal["status"], "succeeded");
+    assert_eq!(read_terminal["producerCallRef"], terminal["callRef"]);
+    assert!(read_terminal.get("continuation").is_none());
     assert_eq!(
         read_terminal["evidence"]["value"],
         json!({"artifactRef": reference, "text": "{\"bl", "nextOffset": 4, "done": false})
+    );
+    let read_receipt = &tool_messages(&session)[1];
+    let read_content = read_receipt["content"].as_str().unwrap();
+    assert!(read_content.len() <= 8192);
+    assert_eq!(
+        serde_json::from_str::<Value>(read_content).unwrap(),
+        read_terminal["evidence"]["value"]
     );
     let accesses = accesses.lock().unwrap().clone();
     let index = accesses

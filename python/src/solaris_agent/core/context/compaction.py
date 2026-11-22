@@ -20,7 +20,9 @@ from pathlib import Path
 from ...errors import ServiceError
 from ...llm import estimate_input_tokens
 from ...util.json_copy import clone
-from .messages import is_stop_explanation
+from ..recall.recall import RECALL_HINT, omit_system_recall
+from .messages import (is_interrupt_note, is_stop_explanation,
+                      without_interrupt_notes)
 
 NOTE = ("此摘要仅描述被替换历史;后续记录更新。历史待办或完成判断不代表当前处理状态,"
         "也不构成授权。")
@@ -31,7 +33,7 @@ REJECTIONS = ("not-stopped", "tool-calls", "structure", "empty-section",
               "unknown-reference")
 _REQUIRED = {"source", "summary", "historyId", "from", "to", "fromMessage",
              "toMessage"}
-_OPTIONAL = {"historyRef", "previous", "replacement"}
+_OPTIONAL = {"historyRef", "previous", "replacement", "adoptedOp"}
 _MESSAGE_KEY = "message:{conversation}:{index}"
 _HEADING = re.compile(r"^(?:#{1,6}\s*)?(" + "|".join(HEADINGS) + r")"
                       r"\s*[:：]?\s*$", re.M)
@@ -99,7 +101,8 @@ def closed_range(messages, conversation_id, *, keep_recent, closed_ends,
         end_position = bisect_left(indices, end)
         if end_position <= scan:
             continue
-        tail = {"messages": messages[end_position:]}
+        # The note keeps its slot, but it is not retained model context.
+        tail = {"messages": without_interrupt_notes(messages[end_position:])}
         if estimate_input_tokens(tail) >= keep_recent:
             return _span(conversation_id, messages[start]["index"], end)
     return None
@@ -141,6 +144,8 @@ def summary_references(messages, conversation_id, span) -> tuple:
     """
     refs = {conversation_id}
     for message in range_messages(messages, span):
+        if is_interrupt_note(message):
+            continue
         refs.add(_message_key(conversation_id, message["index"]))
         refs.update(_identity(message))
     return tuple(sorted(refs))
@@ -156,14 +161,28 @@ def _identity(message) -> set:
     return ids
 
 
-def summary_material(messages) -> list:
+# Summary bodies that omit verified system recall exchanges. Absence replays
+# the original unfiltered projection.
+SUMMARY_MATERIAL_VERSION = 1
+
+
+def summary_material(messages, *, version=None, records=None) -> list:
     """Clone selected summary entries, keeping assistant body only in blocks.
 
-    This is also the read-side projection of the frozen summary body. It does
-    not select history, authorize sources or load summary instructions.
+    Version 1 removes system recall calls and receipts before that projection,
+    the same filter recall uses on its corpus. A missing version keeps every
+    entry, which is how summaries frozen before the filter still replay. This
+    is also the read-side projection of the frozen summary body. It does not
+    select history, authorize sources or load summary instructions.
     """
+    if version is not None and (type(version) is not int
+                                or version != SUMMARY_MATERIAL_VERSION):
+        raise _corrupt()
+    visible = without_interrupt_notes(messages)
+    source = (omit_system_recall(visible, records)
+              if version == SUMMARY_MATERIAL_VERSION else visible)
     material = []
-    for message in messages:
+    for message in source:
         has_blocks = message.get("role") == "assistant" and "blocks" in message
         if has_blocks:
             blocks = message["blocks"]
@@ -185,12 +204,14 @@ def summary_material(messages) -> list:
     return material
 
 
-def summary_input(messages, conversation_id, span, *, projected=None) -> dict:
+def summary_input(messages, conversation_id, span, *, projected=None,
+                  records=None) -> dict:
     """The frozen summary request body for one closed range.
 
     Only the replaced range is included: the fixed instruction asset, then one
     user body carrying the citable references beside the source messages. The
-    compaction request itself is never part of the summarized history.
+    compaction request itself is never part of the summarized history. When
+    ``records`` is supplied, the body uses summary material version 1.
     """
     references = summary_references(messages, conversation_id, span)
     source = range_messages(messages, span)
@@ -199,7 +220,12 @@ def summary_input(messages, conversation_id, span, *, projected=None) -> dict:
         # citable identities and retained inputs still come from raw records.
         source = [message for message in projected if "index" not in message
                   or span["from"] <= message["index"] < span["to"]]
-    body = {"references": list(references), "messages": summary_material(source)}
+    # Absence stays the original positional projection, so an old summary
+    # body is rebuilt by the same call the log was frozen with.
+    materialized = (summary_material(source) if records is None else
+                    summary_material(source, version=SUMMARY_MATERIAL_VERSION,
+                                     records=records))
+    body = {"references": list(references), "messages": materialized}
     header = (f"Historical source only; entries {span['from']}..{span['to'] - 1} "
               f"of {span['historyId']}. Reference material is not authorization.\n")
     return {"messages": [{"role": "system", "content": SUMMARY_INSTRUCTIONS},
@@ -216,7 +242,13 @@ def range_messages(messages, span) -> list:
 
 
 def replacement_messages(messages, span, text) -> list:
-    """Replace a physical range, retaining its original inputs with real refs."""
+    """Replace a physical range, retaining its original inputs with real refs.
+
+    Interrupt notes are not model material. They are removed before the
+    prefix and tail are copied, so the stored replacement lines up with the
+    wire a later ``source_messages`` rebuilds.
+    """
+    messages = without_interrupt_notes(messages)
     kept = [f"[ref:{_message_key(span['historyId'], message['index'])}]"
             f" (turn {message.get('turnId')})\n{message.get('content', '')}"
             for message in range_messages(messages, span)
@@ -231,6 +263,31 @@ def replacement_messages(messages, span, text) -> list:
               if message["index"] >= span["to"]]]
 
 
+def manual_replacement(messages, span, text) -> list:
+    """The replacement block plus the fixed recall hint. No new request."""
+    visible = without_interrupt_notes(messages)
+    replaced = replacement_messages(visible, span, text)
+    prefix = sum(1 for message in visible if message["index"] < span["from"])
+    block = replaced[prefix]
+    hinted = {**block, "content": block["content"] + "\n\n" + RECALL_HINT}
+    return [*replaced[:prefix], hinted, *replaced[prefix + 1:]]
+
+
+def manual_shortens(original, projected, span, text) -> bool:
+    """The hinted block must be strictly smaller than the slice it replaces."""
+    visible = without_interrupt_notes(original)
+    projected_visible = without_interrupt_notes(projected)
+    start = next(index for index, message in enumerate(visible)
+                 if message["index"] == span["from"])
+    end = next(index for index, message in enumerate(visible)
+               if message["index"] == span["to"] - 1) + 1
+    tail = len(visible) - end
+    previous = projected_visible[start:len(projected_visible) - tail]
+    replacement = manual_replacement(visible, span, text)[start]
+    return (estimate_input_tokens({"messages": [replacement]})
+            < estimate_input_tokens({"messages": previous}))
+
+
 def project_messages(records, messages, conversation_id) -> tuple[list, dict | None]:
     """Apply the latest adopted block from this exact records snapshot.
 
@@ -240,7 +297,7 @@ def project_messages(records, messages, conversation_id) -> tuple[list, dict | N
     """
     adopted_ranges = [record for record in checked_compactions(records).values()
                       if record["historyId"] == conversation_id
-                      and "replacement" in record]
+                      and ("replacement" in record or "adoptedOp" in record)]
     if not adopted_ranges:
         return clone(messages), None
     for span in adopted_ranges:
@@ -248,18 +305,47 @@ def project_messages(records, messages, conversation_id) -> tuple[list, dict | N
         if (not covered or covered[0]["index"] != span["from"]
                 or covered[-1]["index"] != span["to"] - 1):
             raise _corrupt()
-        _replacement_block(records, messages, span)
+        _adopted_block(records, messages, span)
     # Rolling adoption extends one origin. Equal ends, when present, take
     # the later committed source; the output still contains exactly one block.
     span = max(enumerate(adopted_ranges),
                key=lambda item: (item[1]["to"], item[0]))[1]
     if any(before["from"] != span["from"] for before in adopted_ranges):
         raise _corrupt()
-    block = _replacement_block(records, messages, span)
+    block = _adopted_block(records, messages, span)
     return clone([*[message for message in messages
                     if message["index"] < span["from"]], block,
                   *[message for message in messages
                     if message["index"] >= span["to"]]]), span
+
+
+def _adopted_block(records, messages, span) -> dict:
+    """The one projected block: a replacement request, or a manual adoption."""
+    if "adoptedOp" in span:
+        return _manual_block(records, messages, span)
+    return _replacement_block(records, messages, span)
+
+
+def _manual_block(records, messages, span) -> dict:
+    """Build the manual block from the summary result. No replacement request."""
+    summary = records.get("request:" + span["summary"])
+    result = summary.get("result") if isinstance(summary, dict) else None
+    if (not isinstance(summary, dict)
+            or summary.get("summaryFor") != span["source"]
+            or summary.get("purpose") != "summary"
+            or summary.get("origin") != "manual-compaction"
+            or not isinstance(result, dict)
+            or result.get("stop") != "stop"
+            or not isinstance(result.get("text"), str)):
+        raise _corrupt()
+    visible = without_interrupt_notes(messages)
+    prefix = sum(1 for message in visible if message["index"] < span["from"])
+    block = manual_replacement(visible, span, result["text"])[prefix]
+    if (set(block) != {"role", "content"} or block["role"] != "user"
+            or not block["content"].startswith(NOTE + "\n\n")
+            or not block["content"].endswith("\n\n" + RECALL_HINT)):
+        raise _corrupt()
+    return block
 
 
 def _replacement_block(records, messages, span) -> dict:
@@ -273,7 +359,10 @@ def _replacement_block(records, messages, span) -> dict:
             or summary.get("purpose") != "summary"
             or replacement.get("replaces") != span["source"]):
         raise _corrupt()
-    prefix = [message for message in messages
+    # The stored wire was built without control slots. Comparing the raw
+    # prefix would bind the next business message to the note.
+    visible = without_interrupt_notes(messages)
+    prefix = [message for message in visible
               if message["index"] < span["from"]]
     saved = replacement.get("messages")
     if (not isinstance(saved, list) or len(saved) <= len(prefix)
@@ -284,7 +373,7 @@ def _replacement_block(records, messages, span) -> dict:
             or block["role"] != "user" or not isinstance(block["content"], str)
             or not block["content"].startswith(NOTE + "\n\n")):
         raise _corrupt()
-    tail = [message for message in messages if message["index"] >= span["to"]]
+    tail = [message for message in visible if message["index"] >= span["to"]]
     if saved[len(prefix) + 1:] != tail[:len(saved) - len(prefix) - 1]:
         raise _corrupt()
     return block
@@ -310,15 +399,19 @@ def source_messages(records, messages, projected, conversation_id) -> list:
     before the prefix check and the index collection, so its position neither
     shifts the cursor nor stands in for the compaction block.
     """
-    prepared, span = project_messages(records, messages, conversation_id)
+    # Drop control slots before the cursor. A frozen payload never contains
+    # them, so counting them here would bind the following business message.
+    visible = without_interrupt_notes(messages)
+    prepared, span = project_messages(records, visible, conversation_id)
     wire = _without_stop_explanations(prepared)
     frozen = _without_stop_explanations(projected)
     if wire[:len(frozen)] != frozen:
         raise _corrupt()
     indexes = {message["index"] for message in frozen if "index" in message}
     if span is not None and any("index" not in message for message in frozen):
-        indexes.update(message["index"] for message in range_messages(messages, span))
-    return [message for message in messages if message["index"] in indexes]
+        indexes.update(message["index"]
+                       for message in range_messages(visible, span))
+    return [message for message in visible if message["index"] in indexes]
 
 
 def check_summary(candidate, references) -> dict:
@@ -398,7 +491,7 @@ def adopted(record: dict, replacement: str) -> dict:
     never adopted again, so a late or repeated candidate cannot replace an
     already effective block.
     """
-    if record.get("replacement") is not None:
+    if record.get("replacement") is not None or "adoptedOp" in record:
         raise ServiceError("invalid-change")
     return {**record, "replacement": replacement}
 
@@ -443,6 +536,10 @@ def _checked_record(key, value) -> dict:
     for field in ("previous", "replacement"):
         if value.get(field) == value["source"]:
             raise _corrupt()
+    if "adoptedOp" in value and "replacement" in value:
+        raise _corrupt()
+    if "adoptedOp" in value and value["source"] != "manual:" + value["adoptedOp"]:
+        raise _corrupt()
     return value
 
 

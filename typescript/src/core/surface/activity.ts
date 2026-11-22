@@ -1,8 +1,10 @@
 /** Activity over one fixed records snapshot and plain local dispatch identities.
  * No Session dependency, I/O, authorization, clock or execution belongs here.
  */
+import { manualOwner } from './usageScope.js';
 import { loadTurns } from '../conversation/turn.js';
 import type { TurnRecord } from '../conversation/turn.js';
+import { parseRecallLink } from '../model/request.js';
 import { ATTEMPT_PREFIX, parseAttemptKey, uniqueAttemptForms } from '../../records/attempt.js';
 import { INVESTIGATION_PREFIX } from '../../records/checkpoint.js';
 import { ServiceError } from '../../errors/serviceError.js';
@@ -12,8 +14,8 @@ const INPUT_PREFIX = 'input:';
 const REQUEST_PREFIX = 'request:';
 const SESSION_KEY = 'session';
 const CHILD_PREFIX = 'conversation:child:';
-const ATTEMPT_STATUSES: readonly string[] = ['pending', 'succeeded', 'failed'];
-const INPUT_STATUSES: readonly string[] = ['accepted', 'completed', 'failed', 'cancelled', 'blocked', 'included', 'queued', 'discarded'];
+const ATTEMPT_STATUSES: readonly string[] = ['pending', 'succeeded', 'failed', 'cancelled'];
+const INPUT_STATUSES: readonly string[] = ['accepted', 'completed', 'failed', 'cancelled', 'blocked', 'included', 'queued', 'pending', 'discarded'];
 const SETTLED: readonly string[] = ['completed', 'failed', 'cancelled'];
 
 export type RequestStage = 'pending' | 'running' | 'unknown' | 'completed' | 'failed' | 'cancelled';
@@ -51,10 +53,10 @@ export type ActivityView = {
   requests: ActivityRequest[];
   partials?: ActivityPreview[];
 };
-type AttemptState = { number: number; status: 'pending' | 'succeeded' | 'failed'; value: Record<string, unknown> };
+type AttemptState = { number: number; status: 'pending' | 'succeeded' | 'failed' | 'cancelled'; value: Record<string, unknown> };
 type AttemptForm = { id: string; requestRef: string; number: number; value: Record<string, unknown>; state: AttemptState };
 type Owner = { submissionId: string; turnId: string | null; conversationKey: string | null };
-type RequestFact = { view: ActivityRequest; owner: Owner; ownerFinished: boolean; value: Record<string, unknown> };
+type RequestFact = { view: ActivityRequest; owner: Owner | { submissionId: null; turnId: null; conversationKey: string }; ownerFinished: boolean; value: Record<string, unknown> };
 type ConversationFact = { key: string; value: Record<string, unknown>; turnId: string | null; inputId: string | null; status: string; generation: number; parent: string | null };
 
 function corrupt(): ServiceError { return new ServiceError('corrupt-session', 503); }
@@ -99,7 +101,7 @@ export function sessionActivity(records: ReadonlyMap<string, unknown>, commitSeq
     conversations: conversations.filter(row => conversationId === undefined || row.conversationId === conversationId),
     requests: selected.map(fact => fact.view),
   };
-  const partials = partialsOf(attempts, runtime, selected);
+  const partials = partialsOf(records, attempts, runtime, selected);
   if (partials.length > 0) view.partials = partials;
   return view;
 }
@@ -119,7 +121,8 @@ function inputsOf(records: ReadonlyMap<string, unknown>, turns: ReadonlyMap<stri
     const value = object(raw);
     const id = key.slice(INPUT_PREFIX.length);
     if (id === '' || value.requestId !== id || !INPUT_STATUSES.includes(value.status as string)) throw corrupt();
-    if (value.status === 'included' && !turns.has(text(value.turnId))) throw corrupt();
+    if ((value.status === 'included' || value.status === 'pending') && !turns.has(text(value.turnId))) throw corrupt();
+    if (value.status === 'discarded' && value.turnId !== undefined) text(value.turnId);
     inputs.set(id, value);
   }
   return inputs;
@@ -199,6 +202,17 @@ function ownerOf(records: ReadonlyMap<string, unknown>, requestRef: string, valu
     if (identity.submissionId !== original.submissionId || identity.turnId !== original.turnId
       || identity.conversationKey !== original.conversationKey) throw corrupt();
   }
+  if (value.purpose === 'recall' || value.recallFor !== undefined) {
+    if (value.purpose !== 'recall') throw corrupt();
+    const link = parseRecallLink(value.recallFor);
+    const source = object(records.get(`${REQUEST_PREFIX}${link.answerRef}`));
+    if (source.purpose !== 'answer') throw corrupt();
+    const original = ownerOf(records, link.answerRef, source, inputs, seen);
+    if (identity.submissionId !== original.submissionId || identity.turnId !== original.turnId
+      || identity.conversationKey !== original.conversationKey) throw corrupt();
+    const call = object(records.get(`call:${link.callRef}`));
+    if (call.callRef !== link.callRef || call.turnId !== identity.turnId || call.requestId !== identity.submissionId) throw corrupt();
+  }
   return identity;
 }
 
@@ -263,7 +277,9 @@ export function visibleTurnBindings(records: ReadonlyMap<string, unknown>): {
   const bindings = new Map<string, TurnBinding>();
   for (const key of sortedKeys(records, REQUEST_PREFIX)) {
     const requestRef = text(key.slice(REQUEST_PREFIX.length));
-    const owner = ownerOf(records, requestRef, object(records.get(key)), inputs);
+    const value = object(records.get(key));
+    if (value.origin === 'manual-compaction') { manualOwner(records, requestRef, value); continue; }
+    const owner = ownerOf(records, requestRef, value, inputs);
     const conversationId = requestConversation(records, owner, inputs, turns);
     if (owner.turnId === null) {
       if (conversationId !== null) throw corrupt();
@@ -299,6 +315,16 @@ function requestsOf(records: ReadonlyMap<string, unknown>, attempts: ReadonlyMap
   for (const key of sortedKeys(records, REQUEST_PREFIX)) {
     const requestRef = text(key.slice(REQUEST_PREFIX.length));
     const value = object(records.get(key));
+    if (value.origin === 'manual-compaction') {
+      const manual = manualOwner(records, requestRef, value);
+      const op = object(records.get(`compaction-op:${manual.operationId}`));
+      const stopped = op.status === 'cancelled';
+      const ownerFinished = op.status !== 'pending' && op.status !== 'blocked';
+      requests.push({ value, owner: { submissionId: null, turnId: null, conversationKey: manual.conversationKey }, ownerFinished,
+        view: { requestRef, origin: value.origin, purpose: 'summary', conversationId: 'main',
+          status: requestStage(attempts.get(requestRef), active.has(requestRef) && !ownerFinished, stopped, value) } });
+      continue;
+    }
     const owner = ownerOf(records, requestRef, value, inputs);
     const conversationId = requestConversation(records, owner, inputs, turns);
     const input = inputs.get(owner.submissionId)!;
@@ -311,8 +337,10 @@ function requestsOf(records: ReadonlyMap<string, unknown>, attempts: ReadonlyMap
     const ownerFinished = stopped || SETTLED.includes(input.status as string) || input.status === 'discarded'
       || (turn !== undefined && SETTLED.includes(turn.status))
       || (isJsonObject(conversation) && conversation.turnId === owner.turnId && SETTLED.includes(conversation.status as string));
+    const latest = latestOf(attempts.get(requestRef));
+    const invalidated = latest !== undefined && (latest.status === 'cancelled' || records.has(`interrupt:${requestRef}:${latest.number}`));
     requests.push({ owner, ownerFinished, value, view: { requestRef, origin: text(value.origin), purpose: text(value.purpose),
-      status: requestStage(attempts.get(requestRef), active.has(requestRef) && !ownerFinished, stopped, value), conversationId } });
+      status: requestStage(attempts.get(requestRef), active.has(requestRef) && !ownerFinished, stopped || invalidated, value), conversationId } });
   }
   return requests;
 }
@@ -329,6 +357,7 @@ function requestStage(attempts: readonly AttemptState[] | undefined, active: boo
   const attempt = latestOf(attempts);
   if (attempt === undefined) return 'pending';
   if (attempt.status === 'failed') return 'failed';
+  if (attempt.status === 'cancelled') return 'cancelled';
   return active ? 'running' : 'unknown';
 }
 
@@ -446,15 +475,16 @@ export function attemptsOf(records: ReadonlyMap<string, unknown>): ReadonlyMap<s
     stays deliverable while its request is no longer running. A preview naming
     a request or attempt outside this boundary cannot be delivered against it
     either, and entries the caller carried for another scope are invisible. */
-function partialsOf(attempts: ReadonlyMap<string, readonly AttemptState[]>, runtime: ActivityRuntime | undefined, requests: readonly RequestFact[]): ActivityPreview[] {
+function partialsOf(records: ReadonlyMap<string, unknown>, attempts: ReadonlyMap<string, readonly AttemptState[]>, runtime: ActivityRuntime | undefined, requests: readonly RequestFact[]): ActivityPreview[] {
   const partials: ActivityPreview[] = [];
   const selected = new Map(requests.map(request => [request.view.requestRef, request]));
   for (const entry of section(runtime, 'partials')) {
     const preview = previewOf(entry);
     const request = selected.get(preview.requestRef);
     if (request === undefined) continue;
+    if (records.has(`interrupt:${preview.requestRef}:${preview.attempt}`)) continue;
     const last = attempts.get(preview.requestRef)?.at(-1);
-    if (last === undefined || last.number !== preview.attempt) continue;
+    if (last === undefined || last.number !== preview.attempt || last.status === 'cancelled') continue;
     if ((preview.conversationId !== null && preview.conversationId !== request.view.conversationId)
       || (preview.turnId !== null && preview.turnId !== request.owner.turnId)) continue;
     partials.push({

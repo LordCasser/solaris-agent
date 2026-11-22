@@ -1,249 +1,44 @@
-# tool：从模型调用到可审计回执
+# `core/tool/` — 工具执行门、证据持久化、有界投影与批次调度
 
-tool 管理模型 ToolCall 的准备、授权、派发、证据保存、模型可见投影、回执配对与批次纪律。
-- 原 ToolCall 身份由模型响应决定:证据保存宿主执行的原始结果,投影派生有界的模型可见内容,回执把 assistant tool-call 消息与该调用的终态在同批配对,之后由 [conversation/execution](../execution/README.md) 推进下一次模型请求。
+`core/tool/` 负责模型工具调用（`ToolCall`）的全生命周期管理：服务级工具注册表与三级可见性求交、参数 JSON Schema 校验与大参数不可变附件持久化、串行与按 `maxConcurrentTools` 有界并发批次调度、原始证据落盘、有界模型投影格式化、内置 `read_artifact` 与 `end` 工具处理，以及 stdio MCP 客户端协议交互。
 
 ## 架构位置与职责边界
 
-"证据—投影—配对"是单向链:投影不是新证据,回执也不能替代原结果。
-- 调用路径是:选定已注册且在 channel 上限内的工具 → 批次校验(end 独占)→ 固定原始与解析参数(schema 与 parse 产物各校验一次,物化时拒绝无法原样落盘的值,包括 `toJSON` 的结果)→ 逐 call 对 prepared 值检查当前执行权,并在派发前复查停止决定 → 派发宿主回调或系统工具 → 保存证据(内联或 artifact 文件)→ 有界投影 → 与原 ToolCall 成对提交。
-- 公开声明归 [definitions](../../definitions/README.md)(`defineTool`),server 级注册表与有效工具集归本模块 `registry.ts`;
-- 持久化经 [session](../../session/README.md) 的提交边界(`ToolChain` 端口),本模块不直接追加 Journal。
-- 停止与恢复由原 conversation/input 所有者收束；
-- 已保存的终态及回执不被迟到结果改写，关闭开始后不追加工具事实。
+本模块位于 [core/execution/](../execution/README.md) 之下，通过 `ToolChain` 结构化端口与会话提交边界协作：
 
-实际执行的本地存活由 `ToolChain.trackTool(callRef)` 转交原 Session：`batch.ts` 在参数、当前授权与停止资格通过后，进入普通 execute、`read_artifact` 或 end 操作之前登记。
-- 普通串行和并行 worker 都将 release 挂在真实工作 Promise 的 `finally`；
-- driver 的 abort race 提前退出不会释放尚未结算的 host 工作，迟到 rejection 仍被消费。
-- 同步 execute 重入时已能看到原 ref；
-- 声明、解析、拒绝和授权未知不登记。
-- 协调调用由 delegation 在其解析后的实际消费边界登记，避免同 ref 双层释放。
-- 该集合不授予派发权。
-- safe 在进入 `execute` 之前不造持久事实，冷开为空；
-- 一旦进入，声明、`running` 调用、prepared 与 sources 已经落盘，冷开读作结果未知。
+- **“证据 → 投影 → 配对回执”单向流水线**：每个外部工具调用先在执行门内完成参数解析、权限复核与 `running` 派发标记落盘；宿主 `execute` 返回后，先将原始结果保存为不可变证据（内联或写入 `<stem>.artifacts/` 文件），再经纯函数 `toModel` 格式化为受 UTF-8 字节上限约束的模型可见投影，最后与 `call:<callRef>` 终态及对话 `tool` 回执消息同批提交。展示文本被截断时，该终态同时带上 `continuation`。
+- **配对与收口保证**：在写入 `running` 派发标记前，运行时预先核算崩溃恢复（`recover`）收口批次所需的单行 JSON 字节数；若超出单批 1 MiB 上限则直接以 `not-executed / record-too-large` 拒绝派发，确保任何已落盘 `running` 的工具调用在崩溃或异常后都必定能写入配对回执。
 
-扩展阅读:
-- [arch_example/core/tool/README.md](../../../../arch_example/core/tool/README.md);
-- 共同合同与记录形状:[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[F5 工具层共同记录形状](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f5-tools.md)。
+## 核心能力
 
-## 当前能力
+1. **工具注册表与三级求交（`registry.ts`）**：
+   - 汇总本机注册工具与已连接 `McpToolSource` 的工具定义，提供 `resolveConversationTools` 按通道上限与对话声明计算有效用户工具集合。每个启用工具的对话面都有 `read_artifact`；`end` 只在调用方显式传入锁定完成工具时加入（调查与委派子对话）。委派协调工具 Schema 由委派装配另行放入。
+2. **大参数一次解析与附件持久化（`arguments.ts`）**：
+   - 将模型输出的参数 JSON 字符串解析并校验一次（上限 1 MiB，超出报 `tool-arguments-too-large`）。参数的内联上限是 64 KiB；超限的原参数用 `{argumentsRef, bytes}`、已准备参数用 `{preparedRef, bytes}` 引用会话附件。冷恢复时直接从该快照还原 `prepared`，绝不重复解析或重复拷贝大参数。
+3. **串行与按 `maxConcurrentTools` 有界并发批次执行（`batch.ts`）**：
+   - **批次纪律**：定义面上确有系统 `end` 时，它必须独占批次；与其他工具同批则整批以 `not-executed / invalid-batch` 拒绝。面上没有 `end` 时，该名字走普通 `tool-not-allowed` 配对，同批合法工具照常派发。
+   - **执行分组**：当 `maxConcurrentTools = 1`（默认）时按序串行执行；当 `maxConcurrentTools > 1` 时，将连续的普通外部工具调用按上限切分为有界并发组同时派发，`read_artifact`、系统 `recall`、系统 `search_tools`、系统 `search_skills`/`load_skill` 与委派协调工具（`conversation_*`）均构成串行边界。并发组先一次性提交组内各调用的派发状态，待组内全部工具完成证据与投影后，按模型原始调用顺序一次性提交终态与配对回执。
+   - **延迟目录**：`search_tools` 只认冻结 answer 上的系统 schema。它先复核搜索操作的当前 `read`，再从一次已发布注册表快照里取该 answer 的可发现上限；条目被拒绝就不参与匹配，授权不可确认则整次检索零交付。成功回执是完整 JSON `{status,matches}`，至多 5 项、2048 字节，并保存交付条目的 `tool-definition:` 与声明来源。同一次提交写入有序候选（含空命中）及其定义指纹；失败、未执行和明确拒绝不替换。它不执行目标、不刷新目录、不采样。下一次普通 answer 才按命中序试放完整 schema。
+4. **原始证据、有界投影与 `read_artifact`（`evidence.ts`、`projection.ts`）**：
+   - 原始证据的序列化结果超过 8192 字节时写入会话的 `artifacts/`，调用记录保留 `{artifactRef, bytes}`。不超过该上限的证据保持内联。
+   - 展示文本不超过 8192 个 UTF-8 字节时，模型回执保持原样；证据已经外置时仍可在正文后附加 `[artifact:<digest>]` 行。
+   - 展示文本超过 8192 字节时，回执是完整码点前缀、一个 LF 和两行标记：`[truncated model text; source=<kind>]` 与 `read_artifact({"artifactRef":"p1.<hex>","offset":<N>,"limit":8192})`，没有末尾换行。`N` 是前缀的 UTF-8 字节数，整份回执不超过 8192 字节。`kind` 为 `evidence`（展示字节与已有证据附件相同，复用该文件）或 `projection`（把该次展示文本的 UTF-8 按内容摘要另存，原证据保持原样）。内联原值不再因投影超限而被物化。
+   - 产出 `call:` 记录在同一次提交里写入可选 `continuation`（`p1`、`kind`、`bytes`、`digest`）。`p1` 由 `producerRef` 从 sessionId、callRef 与 kind 推导，不是附件文件名；没有这条关联就不会发布续读标记。
+   - `read_artifact({artifactRef,offset,limit})` 在所选路径、目标 conversation 的已提交调用及本批已 staged draft 中解析生产者：`p1.` 引用按 `continuation.p1` 精确解析（重复或矛盾报 `corrupt-session`），裸 64-hex 保持既有最早拥有者规则；不可寻址报 `artifact-not-found`（零宿主问询、零附件 I/O）。可寻址时依序复核 `read_artifact` 操作与原工具具体资源的当前 `read`（均携生产者冻结 sources）；两门通过后，`p1.` 按 `continuation.digest` 读字节并校验 SHA-256 与 `continuation.bytes`，文件缺失、长度或摘要不符报 `artifact-unavailable`（503，有界失败回执，零正文交付）。
+   - `read_artifact` 成功页用专用编码直接生成完整可解析 JSON `{artifactRef,text,nextOffset,done}`，同时受 `limit`（1..8192 原始字节）与整份 JSON ≤ 8192 UTF-8 字节约束，保留 U+FEFF 码点，非尾页严格推进；不再走通用投影、不再截断、不产生页附件或 `continuation`。页证据内联 `{value: 页对象}`，并在成功页的 `call:` 记录持久 `producerCallRef`（裸引用与 `p1.` 读取均写入）。
 
-F5 已实现 interactive 主 conversation 的工具层(generation 仍无工具):
+## 文件说明
 
-- **批次执行**
-  - (`batch.ts`):`runToolBatch` 在缺省或 `maxConcurrentTools=1` 时沿原串行路径按模型顺序执行一批 toolCalls;
-  - 批内含 `end` 与其他调用 → 整批 `not-executed`/`invalid-batch`;
-  - `end` 单独成批 → 参数校验后作为 turn 的显式完成信号收束当前 turn(交互主对话里参数即 turn output;workflow 调查里参数即候选,由父流程 `ctx.investigate` 采用);
-  - `limits.maxToolCalls` 在批次派发前检查,超出 → turn failed/`tool-limit`。
-  - 输入 selection 固定的 `maxToolCalls` 是另一份整棵提交树的额度,在这条 per-conversation 检查之前判定;
-  - 整批放不下时先保存原调用与 `not-executed`/`tool-call-limit` 回执,再让整棵输入以 `tool-call-limit` 收尾,批内零执行。
-  - 未声明则不介入。
-  - 每个 call 的链路顺序固定:定义查找(未启用名 → not-executed/`unknown-tool`,details `{constraint:"conversation-tools", tool, callRef, conversationId}`)→ schema 校验 + `parse`,
-  - 并对 parse 产物再过一次 schema,
-  - 通过后先用 `canPersist` 看原始树,
-  - 再以 `persistableReplacer` 做那一次物化,
-  - 从而看见 `toJSON` 的结果(失败 → failed/`invalid-arguments`,details 取第一个违规点 `{constraint:"arguments", field, expected}`,field 从 `$` 起,expected 是类型或 `json`/`enum`/`required`/`schema`,不可持久化时为 `$`/`schema`,不含提交值;
-  - 停在授权之前,也不把 `NaN` 写成 `null`)→ prepared 序列化 >1MiB → not-executed/`tool-arguments-too-large`(同样不派发、不落 artifact)→ 授权:`tool.arguments` 携带的是 prepared 对象本身(rawArguments 原文与 prepared 一并持久),宿主看到的就是将要执行的值;
-  - false → not-executed/`forbidden`,unknown → 整个 turn blocked → 派发前复查停止信号:停止已落盘而本调用尚未派发 → not-executed/`cancelled`(保存的停止优先于宿主刚给出的放行,外部动作零次)→ 执行同一份 prepared → 证据 → 投影。
-  - 宿主 execute 由 turn 的取消信号协作限定(执行中被停止即以 failed/`result-unknown` 收尾,不提交成功);
-  - 提交粒度按 `replay` 分档直到进入 `execute`(D1,根合同「派发前登记时机由 replay 声明决定」):`replay:'safe'` 在授权与派发前停止复检期间什么都不写,此前进程终止不落声明也不落 call,恢复视为未执行;
-  - `replay:'unsafe'`(缺省)与 `safe` 都在各自进入 `execute` 的那一刻(`dispatch` 里授权通过、停止复检之后、`executeCall` 之前)经 `markDispatch` + `flush` 落一条 `running` 派发标记(带已 parse 的 prepared 与冻结 sources)。
-  - 该提交同批携带声明与本批此前调用已产生的事实,并给尚无记录的同批调用补标记以保持声明配对。
-  - 占位与 `replay` 无关:尚未轮到的兄弟一律 `dispatchStarted:false`(prepared 为 null、无 sources),冷开与恢复都按 not-executed 收束。
-  - 进入之后的硬崩溃重放为"已派发、结果未确认",由恢复收束为 failed/`result-unknown` 并配对收尾回执,不谎报 not-executed、不自动重派发、不判 corrupt。
-  - 终态仍在随后的 flush 覆盖这条标记。
-  - 批内含协调调用时声明必须先落盘(E2,该调用可能挂起等待),同批为每个声明调用写 `running`/`dispatchStarted:false`(`declareRunning`,prepared 为 null)。
-  - 这只是配对占位,不是派发。
-  - 普通调用进入 `execute` 时 `markDispatch` 覆盖该调用自己的占位(prepared 与 sources,串行不写 `dispatchStarted`);
-  - 协调等待的接纳由 `admitCall` 换掉该调用的 `false`。
-  - 尚未被覆盖的兄弟冷开与恢复都是 not-executed,不再出现只声明而未配对、被重放判为 corrupt 的历史。
-- **显式有界并行**
-  - (`batch.ts`, S6):interactive、workflow、loop 与其 child 的 ToolChain 传入原 session 固定的 `maxConcurrentTools`、原期限和派发资格；
-  - 大于1时，先整体检查调用额度与 end 独占，再一次提交完整 assistant 声明及每项 `running/dispatchStarted:false`。
-  - 连续普通声明位置按最多 N 项固定分组，`read_artifact` 与全部保留 conversation 名称各自成为屏障；
-  - 组内原序准备参数、字节边界和 prepared/sources 当前授权，明确拒绝与非法参数只在内存保留到组尾，授权未知则本组零派发并原序配对后交原 owner blocked。
-  - 非法参数在组尾记为 failed/`invalid-arguments`；
-  - 其余明确拒绝与未轮到的位置仍是 not-executed。
-  - 允许项的同一份 prepared 与 `dispatchStarted:true` 在同一真实 Journal 批提交后才逐项复查停止、关闭和原期限并执行，只重叠异步等待；
-  - 普通错误不丢同组其它项。
-  - 全组结束按原序配对提交后才准备后组或请求下一模型。
-  - 派发拒写零新外部动作，已提交前组结果保持；
-  - 仍可写的失败会按 false/true 闭合未配对项，存储故障保留原检查点供显式恢复。
-  - 取消、关闭或期限到达会结束原 driver 的等待，吞取消的迟到工具无写入、后组或新模型资格；
-  - 投影回调中的同步取消在配对前再次复查。
-  - 恢复时 false 是未执行，true 与旧 absent 标记保持结果未知，不自动重做 unsafe。
-- **workflow invocation 资格**
-  - （S7）：调查及其 child 的 ToolChain 可选传入原 invocation 的 `qualify` 与固定批 `cleanup`，主 turn／普通 child 缺省沿原路径。
-  - 开始批次时固定原 assistant 声明、callRef 和位置，cleanup 的 raw 参数复用声明已有的 `argumentsRef`；
-  - 进入 execute 前在原资格内固定纯 JSON prepared 快照，经 `referencePrepared` 保存为内联值或 `preparedRef`，已有持久派发记录则复用其原快照。
-  - 引用准备失败不标记 entered，实际执行仍使用原 prepared 对象。
-  - 撤销后只消费这些固定 metadata，不重新解析、授权、调用宿主 JSON 回调或物化参数 artifact。
-  - 实际进入 execute 才记录 entered；
-  - parse／授权后、证据物化前及投影回调后重新消费原资格。
-  - 宿主结果的 JSON 回调先完成（`jsonCopy`，非有限数在此按 `invalid-tool-result` 拒绝，不经通用 `clone` 写成 `null`），再允许证据 I/O；
-  - 超长投影在回调后的资格复核之前不生成新 artifact。
-  - 撤销后的 sink 只将原已派发项配为失败／结果未知、未派发项配为未执行，不写新 evidence、成功或候选；
-  - safe 尚未进入 `execute`、声明也未落盘且 `entered` 为空时不补写。
-  - 已有终态不重写，真实拒写零部分采用。
-  - 终态仍由批末或下一次派发 flush 提交。
-- **已采用响应正文**：
-  - `runToolBatch` 的可选 response 参数接收调用方实际拿到的内部 dispatch 结果，不依赖 execution runtime。
-  - 另有可选 `face`:本批派发时捕获的定义表;
-  - 缺省仍用链上的 definitions。
-  - interactive 主轮在轮首传入,使之后的 MCP refresh 不能改写这一轮的派发面。
-  - `begin` 在原 declaration 中消费显式 `responseRef`，保存同一结果的 `text`、完整有序 `blocks` 独立副本与真实引用；
-  - safe、unsafe、parallel、coordination、end 和 invocation cleanup 共用这份声明。
-  - 工具 id/name/callRef 与原参数表示保持原链，不复制进 result。
-  - 不带引用的迟到或旧结果仍声明空 content，不附 blocks/ref，不按文本或最新 request 猜来源；
-  - 归属与正文一致性由 storage codec 核对。
-- **证据与 artifact**
-  - (`evidence.ts`):结果 JSON ≤8KiB 内联 `{value}`;
-  - 超限写 session 目录 `artifacts/<sha256>.json` 不可变文件,记录 `{artifactRef, bytes}`。
-  - `NaN`/`±Infinity`(含嵌套,以及装箱 `Number`)和孤立 surrogate(含装箱 `String`、对象键)不是可持久化 JSON:`serialize` 抛 `ServiceError('invalid-tool-result')`(status 400),调用 failed 且不写内联值或 artifact,不把非有限数改写成 `null`,也不把 surrogate 留到终态批被 Journal 拒成 `invalid-json`。
-  - 带 `qualify` 的调查在 `storeEvidence` 之前物化宿主结果,这次物化用同一拒绝,避免通用 `clone` 先把非有限数换成 `null` 再被当成合法证据落盘;
-  - end 候选在同一资格下也先走这次物化。
-  - `readArtifact` 按 artifactRef(64 位十六进制,防路径穿越)+ 字节 offset/limit 有界读取(每次上限 8192 字节,offset 对齐 UTF-8 字符边界,不可前进的分片报 `invalid-arguments`),返回 `{artifactRef, text, nextOffset, done}`。
-  - 系统 `read_artifact` 的读取按材料而非读者裁决:引用先对**本对话 own 引用集**核对(`arguments.ts` 的 `ownedRefs`:本对话已声明 call 的 `argumentsRef`/`preparedRef` 标记与 `evidence`,含本批已 staged 的 call)——不属于 → failed/`artifact-not-found`,不泄露存在性,且核对先于授权(宿主零问询);
-  - 属于 → 依次两次 `action:'read'` 授权：先以 `read_artifact` 自身的读取参数核验原操作策略，再以产出工具的 prepared 参数核验材料权限，两次均携带**产出调用的冻结来源**(`callSources`；旧记录回退到固定派发面里的声明、再回退到 session 的 `toolSources` 快照，未声明不按空集放行)；
-  - 只有前一问放行才为资源问询物化产出的 preparedRef 并询问后一项；
-  - 任一拒绝 → not-executed/`forbidden`,details 为 `{constraint:"material-read", sourceTool, sourceCallRef, conversationId}`(只指名产出调用);
-  - 操作拒绝时不读 artifact，资源拒绝时不读请求的证据结果正文或交付切片；
-  - 授权不明不附 details。
-  - 全放行后读出一页。
-- **投影**
-  - (`projection.ts`):`toModel` 收证据独立副本,缺省用有界 JSON 文本;
-  - UTF-8 字节上限 8192,截断标记与 `[artifact:<ref>]` 引用行始终保留在界内。
-  - 副本生成前若证据含 `NaN`/`±Infinity`,抛 `ServiceError('invalid-tool-projection')`(status 400),不把非有限数交给 `toModel` 或写成 `null`。
-  - `toModel` 的返回值在拼进终态回执之前用与证据相同的 `canPersist` 判据:孤立 surrogate 字符串(含截断界之外的尾部)抛 `ServiceError('invalid-tool-result')`,call 以 failed/`invalid-tool-result` 收尾,该码元不进入 Journal,也不会把已经落盘的 `running` 标记留到整批 `invalid-json`。
-  - 证据 I/O 仍在投影回调之前(invocation 资格要求如此),所以这次失败保留已经写好的合法 execute 证据,和其它投影失败一样;
-  - 非字符串返回(装箱 `String`、`toJSON`、`NaN`、装箱 `Number`)仍是 `toModel must return text`,call 以 failed/`invalid-projection` 收尾。
-  - 投影只影响本轮可见,不改证据。
-  - 错误回执在没有 details 时仍是 `code: message`;
-  - 有非空 details 时是 `{error:{code,message,details}}` 的 JSON,两者都经 `boundedText`。
-  - message 保持原诊断句,details 不折进 message。
-  - 失败回执入批前自检:`code` 不能持久化时换成固定的 `internal-error`,`message` 不能持久化时记录只留 `code`(回执重复该码),`details` 不能持久化时整段省略且不写成 `null`。
-  - `toString` 或 `String()` 再抛时记 `unreadable error`,不让异常逃出收口;
-  - message 不是字符串但能转成字符串时,记录这个字符串。
-  - 收口草稿的构造也不再把异常冒出批外:回执读宿主时钟失败时改记固定宽度的 `PREVIEW_STAMP` 并继续配对,期限判断仍读 `deadlineAt` 与另一次 `now()`,不读这条回执时间,时钟异常不把 turn 收成 `internal-error`。
-  - `details` 的键枚举或 getter 抛出则省略 details,`code` 与 `message` 保留。
-  - 其余构造期抛出先提交只含净化 `code` 的终态与最小回执,再退到 `internal-error`;
-  - 只有 Journal 写不进才沿原拒绝阶梯。
-  - 串行路径上,若这份收口批仍被 Journal 以 `invalid-json` 或 `record-too-large` 拒绝,且已有 `running` 调用否则会失去终态,则先按调用拆开提交并保留原 `code`、`message` 与 `details`；
-  - 只有拆开后仍放不下的那一条才重试只含净化后 `code` 的回执(不带 message、details 与证据投影),再退到 `internal-error`。
-  - 提交 `running` 之前先量 `recover()` 在这条标记落盘后会写的那一行:会话用与收口相同的构造器(调用终态与回执、仍在工作的 child 子树、workflow checkpoint 修订、turn 或 input 终态、时间线节点)在「标记已提交」的副本上组批,`JSON.stringify` 计字节,不写盘也不改内存。
-  - 这行放不下就不写 `running`,调用以 not-executed/`record-too-large` 收尾且不进入 execute。
-  - 测量本身抛出(宿主时钟、构造、序列化或内部断言)与放不下相同,走同一拒绝,不把异常交给 turn。
-  - 预检不读宿主时钟:时间戳用固定宽度常量;
-  - interactive 有期限时按较大的 `result-unknown` 收口计字节,workflow/loop 有期限时对存活收口与到期收口取较大者。
-  - 单条降到 `internal-error` 之后若仍被 `record-too-large` 或 `invalid-json` 拒绝,保持该错误,不再合成 `storage-failed`。
-  - 只有 Journal 的 write/fsync 失败才是 `storage-failed` 并标 faulted。
-  - 并行组的派发提交前做同一估算;
-  - 组派发行本身写不进时仍按原 `record-too-large` 失败,不留下 `running`。
-  - 合法失败码与可持久化的 message/details 保持原样。
-- **记录形状**
-  - (`records.ts`):`call:<callRef>`(uuid)持 `{callRef, name, rawArguments, prepared(null=未到达 parse), status: running|succeeded|failed|not-executed, evidence?, error?{code,message,details?}, sources?, turnId, requestId}`;
-  - 可选 `sources` 是这次派发冻结的材料集合(普通调用取定义声明;`read_artifact` 取原 producer 的派发事实或它运行时的声明;ask 成功取目标闭合材料闭包),旧记录缺失合法、存在则必须非空唯一,由 [records/readSources](../../records/README.md) 的 `callSources` 校验;
-  - `details` 只在保存了非空 JSON 对象时出现,与终态和回执同批提交;
-  - `running` 有四种来源——协调等待的接纳(`admitCall`,带 prepared 快照)、提前落盘的批次声明标记(`declareRunning`,prepared:null)、`declareUnrecorded` 给尚未记录的兄弟补 `dispatchStarted:false`(prepared 为 null,与 `replay` 无关),以及两档调用进入 `execute` 那一刻的派发标记(`markDispatch`,带 prepared 与 sources,终态按同 id 覆盖);
-  - assistant 消息 `{role:'assistant', content, blocks?, responseRef?, toolCalls:[{callRef, id(=providerCallId), name, arguments}], turnId, requestId}`（显式已采用引用携原正文，否则 content 为空串）;
-  - tool 回执消息 `{role:'tool', callRef, name, content(有界), isError, turnId, requestId}`(两种消息都记产生它们的 turn),call 终态与回执同批、下一请求按历史顺序携带。
-- **schema 校验**(`schema.ts`):受支持的 JSON Schema 子集(`type`/`enum`/`properties`/`required`/`items`),不实现完整 schema 类型系统;根节点必须为 object(由 `defineTool` 声明期保证)。
-- **注册表与系统工具**
-  - (`registry.ts`):server 级 `registeredTools`(重名 → `invalid-tool-name`);
-  - channel `tools` 为上限,装配时未知名 → `invalid-channel`。
-  - conversation 级 `tools` 是三态:`resolveConversationTools` 把省略(或 null)解析为可继承面(workflow/loop 为全部注册用户工具,interactive 委派 target 为该 channel 已解析工具),`[]` 解析为空名单,显式名单按声明序与该面求交;
-  - 装配期未注册名 → `invalid-channel`,刷新则丢弃已不在注册面的名字而不拒绝。
-  - 启用了用户工具的 conversation 额外注入系统 `end` 与 `read_artifact`(保留名,宿主注册被 `defineTool` 拒绝)。
-  - F6 起 `end` 可按场景锁定参数 schema(`lockedEndTool`,workflow 调查声明的候选 schema),`effectiveTools` 接受该替换。
-- **end 收束**
-  - (`end.ts` 的完成义务文本 + `batch.ts` 的 end 批次)：工具批准备 end evidence、assistant 声明与成功回执。
-  - 调查提供显式 `ToolChain.completeEnd(candidate, extra)` 完成端口，接管待提交 facts 与候选：无新材料时经原 Session 一次 append facts + candidate checkpoint；
-  - 合法材料使候选 deferred 时先提交 end 配对，再消费材料并返回原循环。
-  - 主 turn 与 child 未提供该端口，保留 end 声明／回执先配齐、异步完成门后最终同步 `settle` 的路径；
-  - 主 turn 返回 false 时 `BatchOutcome.done=false`，继续处理新 steer，旧候选不提交成功。
-  - 错误 end 仍按原完整回执路径处理。
-  - `END_OBLIGATION`(调查 system 前缀声明的 end 义务)与 `END_FEEDBACK`(纯文本停止后的运行时完成协议反馈)由 SDK 自动组装，宿主不手写控制提示。
-  - end 的 call 终态带 `evidence`：候选结构化值走与其它工具结果相同的证据路径(序列化 ≤8KB 内联 `{value}`，超限写内容寻址 artifact 并记 `{artifactRef,bytes}`)，回执只是候选的有界投影。
-  - 因此父流程在 `read` 授权下用 `ctx.toolFacts`/`ctx.readToolValue(endRef)` 读回与候选一致的值。
-- **证据读回**(`evidence.ts` 的 `evidenceValue`):按 call 的 `evidence` 记录读回完整值(内联直接复制,artifact 从文件解析),供 workflow 的 `ctx.readToolValue`。
-
-活动投影与按边界的工具事实页在 [surface](../surface/README.md)：`sessionActivity`（[activity.ts](../surface/activity.ts)）与 `toolFacts`（[facts.ts](../surface/facts.ts)），由 `Session.watch` / `Session.toolFacts`（[session.ts](../../session/session.ts)、[facts.ts](../../session/facts.ts)）接线。
-- F6 已提供 `callRef` 定点读取:`WorkflowContext.toolFacts`/`readToolValue` 读本流程已提交的 call 与完整证据值,不遍历内部日志树。
-- MCP 客户端运行时已实现(`mcp.ts`):只在连接时动态导入 `@modelcontextprotocol/sdk@1.32.2`,stdio 传输,分页 list 与 `callTool`;
-- 声明、schema 子集转换与注册面替换分别在 [definitions/mcpTool.ts](../../definitions/mcpTool.ts) 与 [server](../../server/README.md)。
-- 不做 MCP server、自动重连、resources 或 prompts。
-- `McpConnection.drain()` 在该连接已进入的 `callTool`(含失败退出)全部离开后解决;
-- `refreshMcpTools` 在候选面校验通过并切换注册面之后、关闭旧连接之前等待它,已冻结请求上的在途调用不会被旧连接关闭掐断。
-
-## 文件
-
-- `batch.ts`:
-  - `ToolChain`/
-  - `CoordinationChain`/
-  - `CoordinationOutcome`/
-  - `BatchOutcome` 端口(`conversationId` 把消息 id 定到所属 conversation;`coordination`/`readyToFinish` 是 F7 委派钩子，调查专用可选 `completeEnd` 接管成功 end facts 的提交——保留名调用即使未出现在工具列表里也路由到 [delegation](../conversation/delegation/README.md),
-  - `staged` 事实与回执同批提交,`start` 在批次落盘后才跑)与 `runToolBatch` 批次执行(end 独占、缺省串行与显式固定组并行、授权三态、参数准备、证据/投影/终态回执、tool-limit、end 收束;
-  - 按 `replay` 分档直到进入 `execute`——`declareRunning` 为协调批次、共享额度预留和并行组全体落 `dispatchStarted:false` 占位，`markDispatch` 在串行调用进入 `execute` 前保存 prepared 与 sources，`declareUnrecorded` 同批给尚无记录的声明调用写 `dispatchStarted:false`,与 `replay` 无关。
-  - `dispatchStarted: false` 表示声明、配对占位或额度预留,调用还没跨过自己的派发线性化点,公开读取与恢复收尾都是 not-executed。
-  - `true` 只由并行组的一次派发提交(及其覆盖的准派发成员)写下,冷开是结果未知。
-  - 字段缺席是串行 `markDispatch` 与已接纳协调等待的形状,也是旧记录:不是未派发,冷开按结果未知;已接纳等待另靠 `running` 加 prepared 快照续等。
-  - `admitCall` 整段替换当前调用并去掉 `false`,不改同批仍为 `false` 的兄弟);
-  - `read_artifact` 分支的 `ownedArtifacts` 只收当前固定分支 History 与本批 draft 的原调用引用，`scopeOf` 按操作和原产出资源依次授权，`producerSources` 解析产出的冻结来源；
-  - 每次派发把这份集合随 running 标记与终态写入 call 记录，协调结果可经 `CoordinationOutcome.sources` 交回成功回执。
-  - 宿主 `execute` 的上下文在既有 `callRef`/`name`/`requestId`/`turnId` 之外带上当前 conversation 记录的 `configurationKey`（`configuration` 优先，否则 `target`，否则 null）、`generation`（无 parent 为 0，否则为记录代数）和 `parentConversationId`（根为 null）；
-  - 这三项不写 Journal，也不进入授权 access。
-  - 失败回执（`failCall`/`refuse`）在入批前自检 `code`、`message` 与 `details`：不能持久化的 code 换成 `internal-error`，不能持久化的 message 只留 `code`，不能持久化的 details 省略且不写成 `null`。
-  - `messageOf` 在 `toString` 抛出时退回 `unreadable error`。
-  - 回执时间戳抛出时改用 `PREVIEW_STAMP` 继续配对,不冒泡成 turn 的 `internal-error`;
-  - `savedDetails` 的键枚举在持久化尝试之内,抛出则省略 details 并保留 `code`/`message`。
-  - `failCall`/`refuse` 构造失败时先退到只含净化 `code` 的终态,再退到 `internal-error`,草稿仍留在批内等待提交。
-  - 串行收口（`commitDraft`）在已有 `running` 而被 `invalid-json` 或 `record-too-large` 拒绝时，先按调用拆批并保留原诊断；
-  - 只有拆开后仍被拒的那一条才重试只含净化 code 的回执，再换固定 `internal-error`。
-  - 单条仍被拒则保持原来的 `record-too-large`/`invalid-json`，不改写成 `storage-failed`。
-  - `running` 只在 `recover()` 的真实收口行放得进时才提交。
-  - 预检测量抛出时与放不下相同,调用 not-executed/`record-too-large` 且不进入 execute;
-  - 测量不读宿主时钟。
-  - 并行终态仍走 `flush`，组派发提交前做同一预检。
-- `evidence.ts`:
-  - 内联/artifact 证据存储(`storeEvidence`)、`artifactsDirOf`、`readArtifact` 有界读取、`evidenceValue`(按证据记录读回完整值)与常量(8KiB 内联界、4096 读取上限)。
-  - `serialize` 用 `persistableReplacer` 拒绝非有限数和孤立 surrogate(`invalid-tool-result`),不把它们写成 `null` 或留到 Journal;
-  - `jsonCopy` 走同一节点规则,因此跨 realm 装箱 `NaN`、以及会把数字写成 `null` 或把字符串写成孤立 surrogate 的钩子也不会先被抄成替身,`bigint` 仍留给原来的 `TypeError`;
-  - 引擎表示不了的 `length`(`RangeError`)同样是 `invalid-tool-result`;
-  - 通用 `clone` 仍不抛错。
-- `projection.ts`:
-  - `projectedContent`(toModel/缺省 JSON + 引用行 + 截断标记的统一字节界；可选原资格在宿主投影返回后、额外 artifact 物化前复查)、`boundedText`、`errorContent`。
-  - 投影入口在复制前拒绝非有限数(`invalid-tool-projection`);
-  - `toModel` 返回的字符串在截断和回执入批之前拒绝 `canPersist` 不接受的值(`invalid-tool-result`)。
-- `records.ts`:
-  - `CallRecord`/
-  - `CallEvidence` 与结构型 `ToolBatchResponse`（不依赖 execution runtime）形状、
-  - 显式已采用正文的 assistant 声明构造（完整 blocks 独立副本，
-  - 无引用保持空正文）（S6 私有可选 `dispatchStarted` 布尔标记区分声明未派发与可能已派发，
-  - 旧 absent 保持原含义）、
-  - call/回执消息构造、
-  - `parseCall`/
-  - `loadCalls` 重放校验、
-  - `countTurnCalls`（按原 conversation 的唯一 turn 身份统计既有调用，
-  - 修订不重复计费，
-  - 供主 turn/child 恢复与多批额度检查）、
-  - `callsAlreadyClosed`(迟到提交不重写已收尾 call)。
-- `arguments.ts`:
-  - `prepare`(schema → `parse` → 再校验 → `canPersist` → `persistableReplacer` 物化成独立快照;不改通用 `clone`。
-  - replacer 的 `non-finite number` / `unpaired surrogate` / `bigint` `TypeError`,以及引擎表示不了的 `length` 抛出的 `RangeError`,都收成同一个 `$`/`schema` `ArgumentError`,其它 stringify 异常原样抛出。
-  - 第一个违规点的 details 为 `{constraint:"arguments", field, expected}`)、`oversizedRaw`/`oversizedPrepared`(派发前 1MiB 界)、`referenceArguments`/`referencePrepared`(>64KiB 只留 artifact + `argumentsRef`/`preparedRef` 标记)、`originalArguments`(内联原文原样返回;
-  - 精确 `argumentsRef` 标记读回 artifact 并解码为原字符串;字段类型非法、文件缺失、摘要或声明长度不符、内容不是字符串 → `corrupt-session`,不把标记当原文;多一个键的普通参数仍是内联)、`ownedRefs`(一条 call 可供读回的 artifact 引用集)。
-- `registry.ts`:`buildRegistry`/`requireKnownTools`/`resolveConversationTools`(三态打开、与可继承面求交,可选丢弃未注册名供刷新使用)/`effectiveTools`(可注入锁定的 end 工具)/`modelTools`/`lockedEndTool` 与系统工具 `END_TOOL`/`READ_ARTIFACT_TOOL` 声明。
-- `end.ts`:调查完成义务的系统前缀文本 `END_OBLIGATION` 与运行时纠正反馈 `END_FEEDBACK`;end 终态记录(含候选作为 `evidence`)由 `batch.ts` 的 end 收束路径构造。
-- `schema.ts`:`schemaError` 与 `argumentViolation` 的最小 JSON Schema 子集校验;路径从 `$` 起,不回显被拒值。
-- `mcp.ts`:
-  - 可选 peer 的运行时边界。
-  - `mcpRuntime.requireMcp` 同步解析 SDK(未安装 → `unsupported-capability` 与 `npm install @modelcontextprotocol/sdk`);
-  - `mcpRuntime.stdioTransport` 是测试可替换的传输缝,生产始终为 stdio。
-  - `connect` 握手、分页 `tools/list` 并存入 `McpConnection`;
-  - 传输/握手/列举失败为 `invalid-channel` 并先关掉已打开的客户端。
-  - 公开 `details` 只有 `toolSource`(宿主声明的 `namePrefix`)与固定阶段标识 `reason`(`McpConnectFailure`:`connect-failed` 传输交接(客户端建立前的传输缝拒绝)、`handshake-failed` 客户端初始化交换(真实 stdio 的子进程无法启动或提前退出也在此出现——SDK 先 spawn、错误在 initialize 请求上到达)、`list-failed` 列举工具;
-  - 按实际到达的阶段取值,分不清就留更粗的前一阶段),不回显启动命令、命令行参数、env 值、子进程输出或异常文本——原始异常挂在 `ServiceError` 的标准 `cause` 上,由宿主接入自己的诊断渠道。
-  - `McpConnection.serverId` 仍是 `mcp:<launch command>:<tool>` 的 `sources` 身份,与失败详情无关。
-  - 包入口与本地工具路径不导入 SDK。
-
-上一级:[core](../README.md) · [TypeScript README](../../../README.md)
+| 文件 | 功能说明 |
+|---|---|
+| [registry.ts](registry.ts) | 实现 `ToolRegistry`：管理全局工具注册、三级工具集合求交（`resolveConversationTools`）与模型可见工具 Schema 生成。`read_artifact` 的说明告诉模型：见到两行续读标记就用其中的参数调用，并用返回的 `nextOffset` 翻到 `done` |
+| [schema.ts](schema.ts) | 实现工具参数与 `end` 候选的运行时 JSON Schema 校验器（支持 `type`、`enum`、`properties`、`required`、`items`、`additionalProperties`） |
+| [arguments.ts](arguments.ts) | 实现工具已校验参数的 64 KiB 内联 / `.artifacts/<sha256>.json` 附件落盘、1 MiB 上限检查、冷重放还原，以及 `ownedRefs`（枚举单条调用对外暴露的裸引用与合法 `continuation.p1` 引用） |
+| [evidence.ts](evidence.ts) | 实现工具原始证据的内联/不可变附件写入、展示文本的内容寻址复用或另存（`addressDisplay`）、`p1` 定位（`producerRef`）、SHA-256 与长度校验（`artifactBytes`、`continuationBytes`），以及内置 `read_artifact` 的保留 BOM、UTF-8 码点对齐与整页 ≤ 8192 字节 JSON 专用编码（`encodeArtifactPage`、`readArtifactPage`） |
+| [projection.ts](projection.ts) | 实现工具输出的纯文本格式化与 UTF-8 字节有界截断（`boundedText`）。放得下的正文保持原回执；超长正文截到完整码点并接上两行续读标记 |
+| [end.ts](end.ts) | 实现内置 `end` 工具的 Schema 构造与候选参数校验 |
+| [discovery.ts](discovery.ts) | 按带有业务输入与轮次归属的请求恢复已准入工具，实现延迟目录的展示（`presentDeferred`）、系统 `search_tools` schema、一次快照内的排序和有界回执，以及候选准入（`admitDeferred`）。精确注册名优先，同分按注册名 UTF-8 字节序；用途可缩短，名称不截断。准入只追加放得下的完整 schema，并用 `Deferred tools:` 说明装入、预算落选、定义漂移和当前不可读。预算落选项留到下一次成功搜索。冻结时钉住当时的定义，刷新不能把已冻结请求交给同名新处理函数 |
+| [skillTools.ts](skillTools.ts) | 系统 `search_skills` 与 `load_skill`。只认冻结 answer 上的 schema、`skillDisclosure` 和可加载 id；搜索只查快照元数据，加载只返回快照正文。完整 JSON 回执超过 8192 字节时以 `skill-too-large` 失败且不带正文。历史同名业务工具不因此变成系统工具。显式恢复只在结果未知、且该 turn 的冻结请求声明了对应系统 schema 时，用该调用已经提交的回执证据补上缺失配对并写回交付项 `skill:` 来源；没有这份证据就按结果未知收束，不重新搜索或加载。停止、取消和到期不采纳迟到正文 |
+| [records.ts](records.ts) | 定义 `call:<callRef>` 结构与状态转换构造器。成功且截断的记录可带 `continuation`（`p1`、`kind`、`bytes`、`digest`），成功读页记录可带 `producerCallRef`，触发辅助合成的 `recall` 记录可带 `recallRequestRef`，成功的系统目录搜索可带 `discovery`（产生它的 requestRef 与有序候选指纹），成功的系统技能搜索可带 `skillHits`，均在 `parseCall` 中严格校验；缺少这些字段的旧记录仍按原样解析 |
+| [batch.ts](batch.ts) | 实现 `runToolBatch`：协调输入树与单对话工具配额检查、串行与有界并发分组派发、收口字节预检、证据与投影流水线、显式 `send(artifactRef)` 的执行授权前归属预检，`read_artifact` 对本地 `p1.`/裸引用及同树已消费 `p1.` 交接的归属解析与专用成功页落盘（含 `producerCallRef`）以及 `end`/协调工具路由。系统 `recall` 只认冻结声明里的 `system: 'recall'`，作为串行边界并支持异步辅助合成，成功回执保持内联且不超过 4096 字节（含可选 `recallRequestRef`），额度耗尽/停止/期限/绑定漂移沿原有终态穿透；历史同名业务工具不因此获得该身份。`deferredDispatchFace` 只派发该请求冻结表上的直接工具和指纹仍相符的已准入延迟工具。普通工具在冻结归属存在时，向 execute 上下文和授权描述各附一份独立的 `submitter` 快照及 `sessionId`，并在该上下文上非枚举挂上 `recheckMcpDispatch`（只复查当前 signal、deadline 与 dispatch，不再授权）。该门自己检出的原 deadline 走批次既有的 deadline 关闭；保存的 stop 优先，宿主抛出的 `deadline` 不充当这个信号 |
+| [mcp.ts](mcp.ts) | 封装对可选 peer 依赖 `@modelcontextprotocol/sdk`（`Client` 与 `StdioClientTransport`）的动态导入、工具列表/调用适配，以及仅由带断言调用写入的 `params._meta` 键；`recheckMcpDispatch` 是不进入包入口的私有派发门 |

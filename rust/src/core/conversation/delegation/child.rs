@@ -23,11 +23,10 @@ use crate::core::execution::{
     dispatch_qualified as dispatch, prepare_qualified as prepare, recover_overflow, stop_text,
     tree_quota,
 };
-use crate::core::model::Sampling;
 use crate::core::model::selection::{self, apply};
 use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::core::tool::{
-    Batch, FEEDBACK, Flow, OBLIGATION, adopted_calls, receipt, request_specs, run_batch,
+    Batch, End, FEEDBACK, Flow, OBLIGATION, adopted_calls, receipt, request_specs, run_batch,
     stage_open_closures,
 };
 use crate::definitions::{Channel, ToolDefinition};
@@ -411,7 +410,6 @@ pub(crate) async fn drive(
     resume: Option<(String, Value)>,
 ) -> Result<()> {
     let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
-    let deadline = deadline_of(record);
     let submission = session.child_submission(key).ok_or_else(corrupt)?;
     // 本 child 的执行者事实:原输入的 requestId + 本 child 自己的 turn。
     // 嵌套创建/取消按执行方 turn 归属直接 child,不借用发起输入的 turn。
@@ -422,6 +420,12 @@ pub(crate) async fn drive(
     loop {
         if session.input_settled(&request_id) || !working(session, key) {
             return Ok(());
+        }
+        let deadline = session
+            .effective_tree_deadline(&request_id)
+            .or_else(|| deadline_of(record));
+        if let Some(ref dl) = deadline {
+            owner["deadlineAt"] = json!(dl);
         }
         observe::before_round(
             session,
@@ -435,6 +439,12 @@ pub(crate) async fn drive(
         if session.input_settled(&request_id) || !working(session, key) {
             return Ok(());
         }
+        let deadline = session
+            .effective_tree_deadline(&request_id)
+            .or_else(|| deadline_of(record));
+        if let Some(ref dl) = deadline {
+            owner["deadlineAt"] = json!(dl);
+        }
         tree_quota::take_model_call(session, &request_id, key, &turn)?;
         let resolved = resolved_target(session, key)?;
         let end = resolved
@@ -447,53 +457,75 @@ pub(crate) async fn drive(
         // 普通工具面只读出生记录。采样身份仍取原输入在该目标上的冻结选择。
         let selector = format!("delegate:{}", resolved.configuration.name);
         let tools = offered_tools(session, key)?;
-        let offered = request_specs(&tools, Some(&end), &system);
         let history = session.history_context(Target::Child(key))?;
-        let messages = build_interactive_messages(&history.messages);
-        let base = resolved.sampling();
-        let selected = apply(session, record, Some(&selector), base, &messages)?;
-        let sampling = selected.sampling(base.provider);
-        let sources = selection::skill_sources(record)?.unwrap_or_default();
-        // child 的采样沿创建链归发起它的业务输入,执行类记为后代自身份。
-        let attribution = attribution(
-            session,
-            Carrier::Conversation(Target::Child(key), Some(&turn)),
-            &request_id,
-            Purpose::Answer,
+        let offered = crate::core::recall::adopted_answer_tools(
+            &request_specs(&tools, Some(&end), &system),
+            history.compaction.is_some(),
         );
-        // 恢复采用的 replacement 已经提交:同一引用与 payload 直接派发,不新建
-        // 请求、不重估窗口;其余轮次按本 child 自己的选择冻结一条新请求。
-        let frozen = match resumed.take() {
+        let messages = build_interactive_messages(&history.messages);
+        // 已提交的 replacement 沿自己的冻结绑定续发。其他轮次按本 child
+        // 自己的选择冻结一条新请求。
+        let restored;
+        let selected;
+        let (sampling, frozen) = match resumed.take() {
             Some((reference, request)) => {
-                let frozen = Sampling {
-                    model: request["model"].as_str().unwrap_or(sampling.model),
-                    max_output_tokens: request["maxOutputTokens"].as_u64(),
-                    ..sampling
-                };
                 if crate::util::expired(deadline.as_deref()) {
                     return Err(Error::deadline());
                 }
-                session.check("execute")?;
-                let secret = session.resolve_secret_for(frozen.provider)?;
+                restored = selection::resolve_frozen(session, &request, &resolved.provider)?;
+                let sampling = restored.sampling();
+                session.check_model_execute(sampling.model)?;
+                let secret = session.resolve_secret_for(sampling.provider)?;
                 qualification::check(session, qualification.as_deref())?;
-                Some((reference, request, secret))
+                (sampling, Some((reference, request, secret)))
             }
             None => {
-                let Some(frozen) = prepare(
+                selected = apply(
+                    session,
+                    record,
+                    Some(&selector),
+                    resolved.sampling(),
+                    &messages,
+                )?;
+                let sampling = selected.sampling();
+                let sources = selection::skill_sources(record)?.unwrap_or_default();
+                // child 的采样归发起它的业务输入，执行类记为后代自身份。
+                let attribution = attribution(
+                    session,
+                    Carrier::Conversation(Target::Child(key), Some(&turn)),
+                    &request_id,
+                    Purpose::Answer,
+                );
+                let presented = crate::core::tool::present_deferred(
+                    &offered,
+                    resolved.configuration.deferred_tools.as_deref(),
+                );
+                let prepared = prepare(
                     session,
                     sampling,
                     selected.messages(),
-                    Some(&history.history_source),
-                    &offered,
+                    Some(&history),
+                    &presented.specs,
+                    &presented.discoverable,
                     &sources,
                     attribution,
                     deadline.as_deref(),
                     qualification.as_deref(),
-                )?
-                else {
+                    None,
+                );
+                let Some(frozen) = (match prepared {
+                    Ok(frozen) => frozen,
+                    Err(error) if error.code == "authorization-unavailable" => {
+                        if !session.closing() && own_close_code(session, key)?.is_none() {
+                            block_owner(session, key)?;
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                }) else {
                     return Ok(());
                 };
-                compact_before_dispatch(
+                let frozen = compact_before_dispatch(
                     session,
                     &submission,
                     Target::Child(key),
@@ -504,7 +536,8 @@ pub(crate) async fn drive(
                     qualification.as_deref(),
                     false,
                 )
-                .await?
+                .await?;
+                (sampling, frozen)
             }
         };
         let Some(mut frozen) = frozen else {
@@ -580,7 +613,7 @@ pub(crate) async fn drive(
                     )? {
                         return Ok(());
                     }
-                    break (reference, result);
+                    break (reference, request, result);
                 }
                 Err(error) => {
                     if !qualification::record_attempt(
@@ -637,7 +670,7 @@ pub(crate) async fn drive(
                 }
             }
         };
-        let (reference, result) = sent;
+        let (reference, request, result) = sent;
         // carrier 自己的终态是迟到结果的唯一门:局部取消只把 child 自己的记录
         // 写成 cancelled,接纳它的输入仍在运行,所以 input-settled 看不见它。
         if let Some(code) = own_close_code(session, key)? {
@@ -667,6 +700,7 @@ pub(crate) async fn drive(
             &calls,
             qualification.clone(),
             Some((&result, &reference)),
+            Some((&reference, &request)),
         )
         .await?;
         match flow {
@@ -687,6 +721,7 @@ async fn run_child_batch(
     calls: &[Value],
     qualification: Option<Arc<dyn Qualification>>,
     response: Option<(&Value, &str)>,
+    answer: Option<(&str, &Value)>,
 ) -> Result<Flow> {
     let turn = turn_of(session, key)?;
     let session_for_close = Arc::clone(session);
@@ -784,13 +819,23 @@ async fn run_child_batch(
         }
         .boxed()
     };
+    let registry = session.registration().registry;
+    let dispatch_tools = match answer {
+        Some((answer_ref, answer_request)) => {
+            crate::core::tool::deferred_dispatch_face(tools, &registry, answer_ref, answer_request)
+        }
+        None => tools.to_vec(),
+    };
     let batch = Batch {
         target: Target::Child(key),
         turn: &turn,
-        tools,
-        end,
-        complete: &complete,
+        tools: &dispatch_tools,
+        end: Some(End {
+            schema: end,
+            complete: &complete,
+        }),
         qualification,
+        answer,
     };
     let flow = run_batch(session, submission, record, &batch, calls, response).await;
     flow
@@ -1021,7 +1066,7 @@ fn close_qualified(
                 code,
             );
             push_messages(&mut batch, &mut conversation, messages, &turn);
-            message::discard_pending(&state, &mut batch, key);
+            message::discard_pending(&state, &mut batch, &turn);
         }
         stage_terminal_at(
             state,
@@ -1102,13 +1147,14 @@ pub(crate) fn cancel(
     Ok(json!({"conversationId": conversation_id, "status": "cancelled"}))
 }
 
-/// 在停止/终态批里闭合一个 turn 创建的全部 working child(级联取消)。
+/// 在停止/终态批里丢弃该轮待收件，并级联关闭它创建的 working child。
 pub(crate) fn stage_turn_closures(
     state: &crate::session::SessionState,
     changes: &mut Vec<Value>,
     turn_id: &str,
     code: &str,
 ) {
+    message::discard_pending(state, changes, turn_id);
     for key in state::children_of_by_state(state, turn_id) {
         stage_cascade(state, changes, &key, "cancelled", code);
     }
@@ -1175,7 +1221,7 @@ fn stage_cascade_at(
             code,
         );
         push_messages(changes, &mut conversation, messages, &turn);
-        message::discard_pending(state, changes, key);
+        message::discard_pending(state, changes, &turn);
         stage_terminal_at(
             state,
             changes,
@@ -1436,6 +1482,27 @@ pub(crate) async fn continue_child(
     let _ = finished.await;
 }
 
+/// 召回配对恢复后继续一个仍在 working 的 child(无需预冻结 replacement,正常进入下一轮)。
+pub(crate) async fn continue_child_plain(session: &Arc<Session>, record: &Value, key: &str) {
+    let child_turn = {
+        let state = session.lock();
+        match state.child(key) {
+            Some(child) if child.conversation["status"] == "working" && !has_live_driver(child) => {
+                child.conversation["turnId"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        }
+    };
+    let Some(child_turn) = child_turn else {
+        return;
+    };
+    if resume_after_restart(session, record, &child_turn).is_err() {
+        return;
+    }
+    let finished = spawn_with(session, record, key, None, None);
+    let _ = finished.await;
+}
+
 /// 恢复重启前的子树:挂起等待的 child 续跑,其余按这一轮自己的判定闭合。
 ///
 /// 只有仍 working 的 child 才是重启中断的位置:它要么重建已接纳的等待,要么连子树
@@ -1464,7 +1531,9 @@ pub(crate) fn resume_after_restart(
             }
             None => continue,
         };
-        if state::suspended_wait(session, Target::Child(&key), &child_turn).is_some() {
+        if state::suspended_wait(session, Target::Child(&key), &child_turn).is_some()
+            || message::resumable_handoff(session, Target::Child(&key), &child_turn)?
+        {
             spawn(session, record, &key, None);
             resume_after_restart(session, record, &child_turn)?;
         } else {

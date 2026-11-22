@@ -13,10 +13,13 @@ use crate::util::clone;
 /// server 级注册表:工具名 → 冻结声明。
 pub(crate) type Registry = HashMap<String, Arc<ToolDefinition>>;
 
-/// 校验 server 级注册:名称必须唯一。
+/// 校验 server 级注册:禁止系统保留名且名称必须唯一。
 pub(crate) fn build_registry(registered: Vec<ToolDefinition>) -> Result<Registry> {
     let mut registry = Registry::new();
     for tool in registered {
+        if crate::definitions::RESERVED_TOOL_NAMES.contains(&tool.name.as_str()) {
+            return Err(Error::new("reserved-tool-name", 400));
+        }
         if registry.contains_key(&tool.name) {
             return Err(Error::new("invalid-tool", 400));
         }
@@ -138,12 +141,12 @@ pub(crate) fn refreshed_conversation_tools(
 
 /// 投影请求冻结的工具 schema:用户工具加注入的系统工具。
 ///
-/// `end` 是本次请求锁定的候选 schema:interactive turn 用系统默认,
-/// workflow 调查与委派 child 用其配置声明的候选。`system` 携带场景注入的
-/// 系统工具 schema(声明了委派目标的 channel 注入 conversation_* 工具)。
-/// 带 `end` 合同却没有用户工具的场景(无工具调查)仍注入系统工具,因为
-/// 它的完成只能经 `end` 达成。没有用户工具、系统工具也没有 `end` 合同的
-/// 请求不带工具,模型伪调即 `unexpected-tool-call`。
+/// `end` 只在调用方显式给出候选 schema 时列入请求。`None` 保留实际启用的
+/// 用户工具、委派系统工具和 `read_artifact`,不补 `end`。`system` 携带场景
+/// 注入的系统工具 schema(声明了委派目标的 channel 注入 conversation_* 工具)。
+/// 带 `end` 合同却没有用户工具的场景(无工具调查)仍注入 `read_artifact` 与
+/// `end`,因为完成只能经 `end` 达成。没有用户工具、系统工具也没有 `end`
+/// 合同的请求不带工具,模型伪调即 `unexpected-tool-call`。
 pub(crate) fn request_specs(
     tools: &[Arc<ToolDefinition>],
     end: Option<&Value>,
@@ -162,7 +165,9 @@ pub(crate) fn request_specs(
     specs.extend(system.iter().cloned());
     if !specs.is_empty() || end.is_some() {
         specs.push(read_artifact::spec());
-        specs.push(end::spec_for(end));
+    }
+    if let Some(parameters) = end {
+        specs.push(end::spec_for(parameters));
     }
     specs
 }

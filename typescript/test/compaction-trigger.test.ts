@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { createAgentServer, defineInteractiveChannel, defineLoopChannel, defineTool, defineWorkflowChannel, ModelError } from '../src/index.js';
+import { createAgentServer, defineInteractiveChannel, defineLoopChannel, defineTool, defineWorkflowChannel, ModelError, ServiceError } from '../src/index.js';
 import type { ModelEvent, ModelRequest, ModelResult, ProviderProtocol } from '../src/llm/types.js';
 import type { Provider } from '../src/definitions/provider.js';
 import type { Authorize, Session } from '../src/session/session.js';
@@ -80,11 +80,18 @@ async function bounded<T>(promise: Promise<T>): Promise<T> {
 }
 
 type Harness = { server: AgentServer; session: Session; path: string; executed: string[]; reopen: (protocol: ProviderProtocol) => Session };
-function harness(t: TestContext, protocol: ProviderProtocol, kind: 'interactive' | 'workflow' | 'loop', authorize: Authorize = () => true, contextTokens = 6000): Harness {
+function harness(t: TestContext, protocol: ProviderProtocol, kind: 'interactive' | 'workflow' | 'loop', authorize: Authorize = () => true, contextTokens = 6000, options: { toolText?: string; sources?: readonly string[]; onFormat?: () => void } = {}): Harness {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-compaction-trigger-'));
   const servers: AgentServer[] = [];
   const executed: string[] = [];
-  const fetch = defineTool({ name: 'fetch', description: 'Fetch material.', parameters: FETCH, execute: (_args, context) => { executed.push(context.callRef); return TOOL_TEXT; }, toModel: value => value });
+  const fetchInput = {
+    name: 'fetch', description: 'Fetch material.', parameters: FETCH,
+    ...(options.sources === undefined ? {} : { sources: options.sources }),
+    execute: (_args: unknown, context: { callRef: string }) => { executed.push(context.callRef); return options.toolText ?? TOOL_TEXT; },
+  };
+  const fetch = options.onFormat === undefined
+    ? defineTool({ ...fetchInput, toModel: value => value })
+    : defineTool({ ...fetchInput, toModel: value => { options.onFormat?.(); return value; } });
   const common = {
     name: kind, version: '1',
     execute: { configurations: { probe: { model: 'prov/text', instructions: 'Probe briefly.', tools: ['fetch'], end: END } } },
@@ -92,7 +99,10 @@ function harness(t: TestContext, protocol: ProviderProtocol, kind: 'interactive'
     advance: async (_progress: unknown, ctx: import('../src/index.js').WorkflowContext) => { ctx.finish(await ctx.investigate('lookup', 'probe', MATERIAL)); },
   };
   const channel = kind === 'interactive'
-    ? defineInteractiveChannel({ name: kind, version: '1', model: 'prov/text', instructions: 'Chat briefly.' })
+    ? defineInteractiveChannel({
+      name: kind, version: '1', model: 'prov/text', instructions: 'Chat briefly.',
+      ...(options.toolText === undefined ? {} : { tools: ['fetch'] as const }),
+    })
     : kind === 'loop' ? defineLoopChannel({ ...common, intervalMs: 3600000 }) : defineWorkflowChannel(common);
   const open = (injected: ProviderProtocol) => {
     const provider = { ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens }] };
@@ -546,4 +556,76 @@ test('summary completion rechecks original tool resources before adopting or dis
   const [span] = compactions(h.session);
   assert.equal(span.replacement, undefined);
   assert.ok([...requests(h.session).values()].every(record => record.replaces === undefined));
+});
+
+test('adopted compaction and cold reopen recheck a p1 page through its original producer', async t => {
+  const body = 'Q'.repeat(20_000);
+  let formats = 0;
+  let allow = true;
+  const protocol: ProviderProtocol = { async *stream(request: ModelRequest) {
+    if (request.payload.tools === undefined) {
+      yield { type: 'result', text: SHORT_SUMMARY, stop: 'stop' };
+      return;
+    }
+    const lastUser = [...request.payload.messages].reverse().find(message => message.role === 'user');
+    if (lastUser?.content.startsWith('u'.repeat(8))) {
+      yield { type: 'result', text: 'done', stop: 'stop' };
+      return;
+    }
+    const paged = [...request.payload.messages].reverse().find(message => message.role === 'tool' && message.content.includes('"nextOffset"'));
+    if (paged) {
+      yield { type: 'result', text: 'paged', stop: 'stop' };
+      return;
+    }
+    const produced = [...request.payload.messages].reverse().find(message => message.role === 'tool' && message.content.includes('[truncated model text'));
+    if (produced) {
+      const marker = /read_artifact\((\{.*\})\)$/.exec(produced.content);
+      assert.ok(marker);
+      const args = JSON.parse(marker[1]) as { artifactRef: string };
+      yield {
+        type: 'result', text: '', stop: 'tools',
+        toolCalls: [
+          { id: 'side', name: 'fetch', arguments: '{"q":"side"}' },
+          { id: 'page', name: 'read_artifact', arguments: JSON.stringify({ artifactRef: args.artifactRef, offset: 0, limit: 64 }) },
+        ],
+      };
+      return;
+    }
+    yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'first', name: 'fetch', arguments: '{"q":"0"}' }] };
+  } };
+  const h = harness(t, protocol, 'interactive', access => {
+    if (!allow && access.action === 'read' && access.sources?.includes('vault')) return false;
+    return true;
+  }, 16_000, { toolText: body, sources: ['vault'], onFormat: () => { formats += 1; } });
+  assert.deepEqual(await bounded((await h.session.submit('r1', 'q1')).wait()), { status: 'completed', output: 'paged' });
+  const question = 'u'.repeat(36_000);
+  assert.deepEqual(await bounded((await h.session.submit('r2', question)).wait()), { status: 'completed', output: 'done' });
+  await bounded(h.session.whenIdle());
+  const [span] = compactions(h.session);
+  assert.ok(span?.replacement !== undefined);
+  const stored = original(h.session, 'main');
+  const mixed = stored.find(message => message.toolCalls?.some(call => call.name === 'fetch') && message.toolCalls.some(call => call.name === 'read_artifact'));
+  assert.ok(mixed, 'the ordinary tool and read_artifact stay paired in one declaration');
+  const receipts = stored.filter(message => message.role === 'tool');
+  assert.equal(receipts.filter(message => message.name === 'fetch').length, 2);
+  assert.equal(receipts.filter(message => message.name === 'read_artifact' && message.isError !== true).length, 1);
+  assert.equal(h.executed.length, 2);
+  assert.equal(formats, 2);
+  assert.ok(h.session.toolFacts({ requestId: 'r1', conversationId: 'main' }).items.some(item => item.name === 'read_artifact' && item.status === 'completed'));
+  assert.equal(h.session.messages().messages.at(-1)?.content, 'done');
+  await h.server.close();
+  const coldProtocol = new Script([]);
+  const cold = h.reopen(coldProtocol);
+  assert.equal(cold.messages().messages.at(-1)?.content, 'done');
+  assert.ok(cold.toolFacts({ requestId: 'r1', conversationId: 'main' }).items.some(item => item.name === 'read_artifact' && item.status === 'completed'));
+  assert.equal(h.executed.length, 2);
+  assert.equal(formats, 2);
+  assert.equal(coldProtocol.requests.length, 0);
+  allow = false;
+  assert.throws(() => cold.messages(), (error: unknown) => error instanceof ServiceError && error.code === 'forbidden');
+  assert.throws(() => cold.toolFacts({ requestId: 'r1', conversationId: 'main' }), (error: unknown) => error instanceof ServiceError && error.code === 'forbidden');
+  assert.deepEqual(await bounded((await cold.submit('r3', 'again')).wait()), { status: 'failed', code: 'forbidden' });
+  assert.equal(coldProtocol.requests.length, 0);
+  assert.equal(h.executed.length, 2);
+  assert.equal(formats, 2);
 });

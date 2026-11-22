@@ -60,23 +60,25 @@ pub(crate) fn usage_view(
         if let Some(reference) = investigation_ref {
             let members = investigation_members(records, session, request_id, reference)?;
             selected.retain(|row| {
-                row.owner
-                    .conversation
-                    .is_some_and(|key| members.contains(key))
+                row.owner.submission.is_some()
+                    && row
+                        .owner
+                        .conversation
+                        .is_some_and(|key| members.contains(key))
             });
             scope["investigationRef"] = json!(reference);
+        } else if execution_unbound(input)? {
+            // pending 与认领前 discarded 可以带目标 turnId,但执行范围仍为空。
+            // queued 带 turnId 是损坏;不占已纳入轮的共享归属。
+            selected.clear();
         } else {
             let turn = optional_text(input, "turnId")?;
-            if turn.is_none() && matches!(input["status"].as_str(), Some("queued" | "discarded")) {
-                selected.clear();
-            } else {
-                let canonical = turn.map(|turn| turn_owner(records, turn)).transpose()?;
-                selected.retain(|row| {
-                    row.owner.submission == request_id
-                        || canonical == Some(row.owner.submission)
-                        || turn.is_some() && row.owner.turn == turn
-                });
-            }
+            let canonical = turn.map(|turn| turn_owner(records, turn)).transpose()?;
+            selected.retain(|row| {
+                row.owner.submission == Some(request_id)
+                    || (canonical.is_some() && row.owner.submission == canonical)
+                    || (turn.is_some() && row.owner.turn == turn)
+            });
         }
     }
     Ok(json!({
@@ -101,7 +103,7 @@ fn rows<'a>(records: &'a Records, order: &'a [String]) -> Result<Vec<Row<'a>>> {
         }
         agrees(value, "requestRef", attempt.request_reference)?;
         let request = request(records, attempt.request_reference)?;
-        let owner = owner(records, request)?;
+        let owner = owner(records, attempt.request_reference, request)?;
         let (values, final_fields) = checked_usage(value)?;
         rows.push(Row {
             model: text(request, "model")?,
@@ -175,7 +177,7 @@ fn investigation_members<'a>(
         check_owner(
             records,
             Owner {
-                submission: parent_owner,
+                submission: Some(parent_owner),
                 turn: Some(parent_turn),
                 conversation: Some(parent_key),
             },
@@ -206,7 +208,44 @@ fn investigation_members<'a>(
     Ok(members)
 }
 
+/// pending、未纳入或排队输入没有执行范围。queued 出现 turnId 是损坏。
+fn execution_unbound(input: &Value) -> Result<bool> {
+    let turn = input.get("turnId");
+    match input["status"].as_str() {
+        Some("pending") => {
+            if optional_text(input, "turnId")?.is_none() {
+                return Err(corrupt());
+            }
+            Ok(true)
+        }
+        Some("queued") => {
+            if turn.is_some() {
+                return Err(corrupt());
+            }
+            Ok(true)
+        }
+        Some("discarded") => {
+            if let Some(value) = turn
+                && value
+                    .as_str()
+                    .filter(|turn_id| !turn_id.is_empty())
+                    .is_none()
+            {
+                return Err(corrupt());
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn checked_usage(attempt: &Value) -> Result<([Option<u64>; 5], [bool; 5])> {
+    if !matches!(
+        attempt["status"].as_str(),
+        Some("pending" | "succeeded" | "failed" | "cancelled")
+    ) {
+        return Err(corrupt());
+    }
     let mut values = [None; 5];
     if let Some(usage) = attempt.get("usage").filter(|usage| !usage.is_null()) {
         for (field, value) in usage.as_object().ok_or_else(corrupt)? {
@@ -697,6 +736,59 @@ mod tests {
     }
 
     #[test]
+    fn pending_or_unclaimed_discard_has_an_empty_range_and_included_shares_the_turn() {
+        let mut snapshot = Snapshot::new("interactive");
+        snapshot.turn("main", "r1");
+        snapshot.put(
+            "input:r1",
+            json!({"requestId": "r1", "status": "accepted", "turnId": "main"}),
+        );
+        snapshot.root("conversation:main", "main-id", "main");
+        snapshot.sample(
+            "main",
+            owned("main", "conversation:main"),
+            json!({"input": 4, "output": 1}),
+            json!(["input", "output"]),
+        );
+        snapshot.put(
+            "input:intr",
+            json!({"requestId": "intr", "status": "pending", "turnId": "main"}),
+        );
+        assert_eq!(snapshot.view(Some("intr"), None)["totals"]["attempts"], 0);
+        snapshot.put(
+            "input:intr",
+            json!({"requestId": "intr", "status": "discarded", "turnId": "main", "reason": "stopped"}),
+        );
+        assert_eq!(snapshot.view(Some("intr"), None)["totals"]["attempts"], 0);
+        snapshot.put(
+            "input:intr",
+            json!({"requestId": "intr", "status": "included", "turnId": "main"}),
+        );
+        let included = snapshot.view(Some("intr"), None);
+        assert_eq!(included["totals"]["attempts"], 1);
+        assert_eq!(included["totals"]["tokens"]["input"]["observed"], 4);
+    }
+
+    #[test]
+    fn a_cancelled_attempt_keeps_confirmed_usage_without_adding_incomplete() {
+        let mut snapshot = Snapshot::new("generation");
+        snapshot.sample(
+            "a",
+            direct(),
+            json!({"input": 3, "output": 2}),
+            json!(["input", "output"]),
+        );
+        snapshot.records.get_mut("attempt:a:1").unwrap()["status"] = json!("cancelled");
+        let view = snapshot.view(None, None);
+        assert_eq!(view["totals"]["attempts"], 1);
+        assert_eq!(view["totals"]["incompleteAttempts"], 0);
+        assert_eq!(view["totals"]["tokens"]["input"]["observed"], 3);
+        assert_eq!(view["totals"]["tokens"]["total"], 5);
+        snapshot.records.get_mut("attempt:a:1").unwrap()["status"] = json!("aborted");
+        assert_eq!(snapshot.error(None, None).0, "corrupt-session");
+    }
+
+    #[test]
     fn shared_main_turn_includes_canonical_owner_descendants_and_sender_ask() {
         let mut snapshot = Snapshot::new("interactive");
         snapshot.turn("main-turn", "r1");
@@ -921,6 +1013,61 @@ mod tests {
             snapshot.records["conversation:child:t1:child"]["parent"]["conversationId"],
             "old-root"
         );
+    }
+
+    #[test]
+    fn recall_purpose_validates_recall_for_and_aggregates_under_by_purpose() {
+        let mut snapshot = investigations();
+        let key = "conversation:investigation:r1:scan";
+        snapshot.records.insert(
+            "call:rc-1".into(),
+            json!({
+                "callRef": "rc-1",
+                "name": "recall",
+                "status": "succeeded",
+                "turnId": "t1",
+                "requestId": "r1",
+            }),
+        );
+        snapshot.order.push("call:rc-1".into());
+        snapshot.sample(
+            "recall-1",
+            owned("t1", key),
+            json!({"input": 17, "output": 6}),
+            json!(["input", "output"]),
+        );
+        let req = snapshot.records.get_mut("request:recall-1").unwrap();
+        req["purpose"] = json!("recall");
+        req["recallFor"] = json!({
+            "callRef": "rc-1",
+            "answerRef": "old",
+            "query": "耗时",
+            "status": "matches",
+            "next": null,
+            "cap": 4096,
+            "candidates": [
+                {"ref": "r-a", "messageId": "message:old-root:2", "role": "tool", "index": 2}
+            ]
+        });
+        let view = snapshot.view(Some("r1"), Some(key));
+        let group = view["byPurpose"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["purpose"] == "recall")
+            .expect("byPurpose.recall");
+        assert_eq!(group["usage"]["attempts"], 1);
+        assert_eq!(group["usage"]["tokens"]["input"]["observed"], 17);
+        assert_eq!(group["usage"]["tokens"]["output"]["observed"], 6);
+
+        // 损坏的 recallFor 或 purpose 不匹配均报 corrupt-session (503)。
+        snapshot.records.get_mut("request:recall-1").unwrap()["recallFor"]["callRef"] =
+            json!("missing-call");
+        assert_eq!(snapshot.error(None, None), ("corrupt-session".into(), 503));
+        snapshot.records.get_mut("request:recall-1").unwrap()["recallFor"]["callRef"] =
+            json!("rc-1");
+        snapshot.records.get_mut("request:recall-1").unwrap()["purpose"] = json!("answer");
+        assert_eq!(snapshot.error(None, None), ("corrupt-session".into(), 503));
     }
 
     #[test]

@@ -647,7 +647,7 @@ class ParallelToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_mixed_end_and_full_batch_quota_reject_before_dispatch(self):
         cases = [
             (tool_result(("work", '{"index":0}'), ("end", '{}')),
-             {"maxConcurrentTools": 2}, "invalid-batch", "completed"),
+             {"maxConcurrentTools": 2}, "tool-not-allowed", "completed"),
             (ordinary_calls(5), {"maxConcurrentTools": 2, "maxToolCalls": 4},
              "tool-limit", "failed"),
         ]
@@ -659,15 +659,17 @@ class ParallelToolTests(unittest.IsolatedAsyncioTestCase):
                                        kind="interactive", limits=limits)
                 submission = await session.submit(request_id="r1", content="work")
                 self.assertEqual((await submission.wait())["status"], status)
-                self.assertEqual(executed, [])
                 if code == "tool-limit":
+                    self.assertEqual(executed, [])
                     self.assertEqual(self._receipts(session), [])
                     self.assertEqual(self._latest(session, "call:"), {})
                     self.assertEqual(protocol.calls, 1)
                 else:
-                    calls = self._latest(session, "call:").values()
-                    self.assertEqual([call["error"]["code"] for call in calls],
-                                     [code] * 2)
+                    self.assertEqual(len(executed), 1)
+                    calls = {call["name"]: call
+                             for call in self._latest(session, "call:").values()}
+                    self.assertEqual(calls["work"]["status"], "succeeded")
+                    self.assertEqual(calls["end"]["error"]["code"], code)
                 await self.server.close()
                 self.server = None
 

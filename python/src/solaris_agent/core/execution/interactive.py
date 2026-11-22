@@ -2,6 +2,7 @@
 
 import asyncio
 
+from ...errors import ServiceError
 from ..conversation import delegation
 from ..tool import batch as tool_batch
 from ..tool import receipt
@@ -52,8 +53,13 @@ async def _ready_to_complete(session, record, *, extra=None) -> bool:
     return False
 
 
-async def _after_result(session, submission, record, specs, tools, result) -> bool:
-    """Close the turn on a plain completion; otherwise run the tool batch."""
+async def _after_result(session, submission, record, specs, tools, result,
+                        request=None) -> bool:
+    """Close the turn on a plain completion; otherwise run the tool batch.
+
+    `request` is the frozen request this round sent. Only the ordinary tool
+    batch receives it; a plain completion does not consult it.
+    """
     if session._input_settled(record["requestId"]):
         return _discard_late(session, record)
     if not result.get("toolCalls"):
@@ -62,26 +68,31 @@ async def _after_result(session, submission, record, specs, tools, result) -> bo
             return True
         return not session._complete_turn(submission, record, text,
                                           assistant_text=text, _response=result)
-    if not specs:
+    offered = specs or (isinstance(request, dict) and request.get("tools"))
+    if not offered:
         session._fail_input(submission, record, "unexpected-tool-call")
         return False
 
-    async def complete(output, extra):
-        if not await _ready_to_complete(session, record, extra=extra):
-            return True
-        return not session._complete_turn(submission, record, output, extra=extra)
-
+    # The main turn has no end contract. A spontaneous `end` is an ordinary
+    # tool that was not offered; allowed calls in the same batch still run.
+    # `request` is also the frozen answer: system recall reads it, while
+    # ordinary tools still use it only for the submitter.
     return await tool_batch.run_batch(session, session._effective_record(record),
-                                      tool_batch.adopted_calls(result), complete,
-                                      response=result, tools=tools)
+                                      tool_batch.adopted_calls(result), None,
+                                      response=result, tools=tools,
+                                      submitter_request=request, answer=request)
 
 
 def _handler(session, submission, record, specs, tools):
-    """The turn's one result handler and its terminal failure mapping."""
+    """The turn's one result handler and its terminal failure mapping.
 
-    async def handle(result):
+    `request` is the frozen request when this round named a submitter input.
+    A round without that id calls `handle(result)` and the default stays None.
+    """
+
+    async def handle(result, *, request=None):
         return await _after_result(session, submission, record, specs, tools,
-                                   result)
+                                   result, request=request)
 
     def fail(code, details=None):
         fail_or_block(session, submission, record, code, details)
@@ -98,14 +109,14 @@ def _sweep_stranded(session) -> None:
         session._apply_batch(batch)
 
 
-async def run_turn(session, submission, record, *, resume=None) -> None:
+async def run_turn(session, submission, record, *, resume=None, claimed=False) -> None:
     """Drive one accepted interactive turn to its persisted terminal state.
 
     Rounds repeat while the model answers with tool calls: each batch
-    executes serially under the turn's tool budget, its receipts join the
-    history, and the next request carries them in order. A standalone end
-    call completes the turn with its validated arguments as the output, and
-    a plain completion first joins the turn's delegated children.
+    executes under the turn's tool budget, its receipts join the history,
+    and the next request carries them in order. The turn completes on a
+    normal assistant reply with no tool calls, after delegated children
+    that still owe a message have joined.
 
     `resume` is the `(request_ref, request)` pair a compaction adopted before
     the interruption: it is this turn's next round, not a new logical answer,
@@ -130,9 +141,15 @@ async def run_turn(session, submission, record, *, resume=None) -> None:
     while not session._input_settled(record["requestId"]):
         if session._closing:
             raise asyncio.CancelledError
-        await delegation.observe.before_round(
-            session, session, record["turnId"], session._effective_record(record))
-        session._claim_steer(record)
+        if not claimed:
+            try:
+                await delegation.observe.before_round(
+                    session, session, record["turnId"], session._effective_record(record))
+                session._claim_steer(record)
+            except ServiceError as error:
+                fail(error.code, error.details)
+                return
+        claimed = False
         if session._closing:
             raise asyncio.CancelledError
         if session._turn_interrupted(record):

@@ -33,6 +33,7 @@ from .test_delegation import (CHILD_MARKER, PARENT_ID, PARENT_MARKER, Lane,
                               tool_result)
 
 END = tool_result(("end", '{"answer": "ok"}'))
+MAIN_DONE = text_result("ok")
 INTERNAL = "Internal message from conversation"
 GRANDCHILD_MARKER = "Dig deeper."
 SKILL_BODY = "SKILLBODY_SEND_SOURCES_5c1d"
@@ -399,7 +400,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_refused_message_fails_the_receiving_turn(self):
         gate = asyncio.Event()
-        parent = Lane([create_call("a"), (gate, END), *([END] * 6)])
+        parent = Lane([create_call("a"), (gate, MAIN_DONE), *([MAIN_DONE] * 6)])
         child = Lane([query_call(), send_to_parent("relay me"), END])
         session = self._create(RouterProtocol({PARENT_MARKER: parent,
                                                CHILD_MARKER: child}))
@@ -421,7 +422,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_readable_message_still_defers_the_receiving_turn(self):
         gate = asyncio.Event()
-        parent = Lane([create_call("a"), (gate, END), END])
+        parent = Lane([create_call("a"), (gate, MAIN_DONE), MAIN_DONE])
         child = Lane([query_call(), send_to_parent("focus"), END])
         session = self._create(RouterProtocol({PARENT_MARKER: parent,
                                                CHILD_MARKER: child}))
@@ -431,7 +432,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
                          ["delivery"], "pending")
         gate.set()
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
-                         {"status": "completed", "output": {"answer": "ok"}})
+                         {"status": "completed", "output": "ok"})
         # 可消费的消息仍推迟完成:它进入接收方历史后才收尾
         self.assertEqual(next(iter(self._records(session, "inbox:").values()))
                          ["delivery"], "consumed")
@@ -442,7 +443,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_unavailable_read_blocks_the_receiving_turn(self):
         gate = asyncio.Event()
-        parent = Lane([create_call("a"), (gate, END), *([END] * 6)])
+        parent = Lane([create_call("a"), (gate, MAIN_DONE), *([MAIN_DONE] * 6)])
         child = Lane([query_call(), send_to_parent("relay me"), END])
         session = self._create(RouterProtocol({PARENT_MARKER: parent,
                                                CHILD_MARKER: child}))

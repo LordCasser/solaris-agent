@@ -34,7 +34,7 @@ impl Delegation {
 ///
 /// 目标配置复用 workflow 命名配置的冻结规则(模型目录身份、采样上限、工具
 /// 名单与 `end` schema),另要求每个目标带 `end` schema 且名字唯一。
-pub fn define_delegation(declaration: Delegation) -> Result<Delegation> {
+pub fn define_delegation(mut declaration: Delegation) -> Result<Delegation> {
     let invalid = || Error::new("invalid-delegation", 400);
     if declaration.max_generation > SAFE_INTEGER
         || !(1..=SAFE_INTEGER).contains(&declaration.max_children)
@@ -42,8 +42,8 @@ pub fn define_delegation(declaration: Delegation) -> Result<Delegation> {
         return Err(invalid());
     }
     let mut names = HashSet::new();
-    for target in &declaration.targets {
-        if !valid_name(&target.name) || !names.insert(target.name.as_str()) {
+    for target in &mut declaration.targets {
+        if !valid_name(&target.name) || !names.insert(target.name.clone()) {
             return Err(invalid());
         }
         frozen(target)?;

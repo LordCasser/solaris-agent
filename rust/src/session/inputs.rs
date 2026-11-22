@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::storage::Journal;
 
@@ -273,14 +273,16 @@ pub(super) fn capture(
         ),
         _ => return Err(corrupt()),
     };
-    let boundary = if let Some(turn) = turn.filter(|turn| terminal(turn)) {
+    let included = state.kind == SessionKind::Interactive
+        && matches!(item["status"].as_str(), Some("accepted" | "included"));
+    let boundary = if let Some(turn) = turn.filter(|_| included).filter(|turn| terminal(turn)) {
         first_terminal(
             &state
                 .journal
                 .versions(&format!("turn:{}", text(turn, "turnId")?), Some(seq)),
             range.seqs.as_ref(),
         )?
-    } else if turn.is_none() && terminal(item) {
+    } else if !included && terminal(item) {
         first_terminal(&versions, range.seqs.as_ref())?
     } else if turn.is_none() && item["status"] == "queued" {
         *birth_seq
@@ -364,11 +366,7 @@ fn producers(
         )?;
         let material = MaterialRead::new(session, owner, full);
         let messages = material.messages(&captured.view, cid)?;
-        let calls = material.message_producers(&captured.view, &messages, cid)?;
-        let items = calls
-            .iter()
-            .map(|call| json!({"callRef":call["callRef"],"conversationId":cid}))
-            .collect();
+        let items = material.message_producers(&captured.view, &messages, cid)?;
         return Ok(vec![ProducerGroup {
             view: clone_view(&captured.view),
             items,

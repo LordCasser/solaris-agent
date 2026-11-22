@@ -170,6 +170,7 @@ fn workflow_channel(
     delegation: Option<Delegation>,
 ) -> WorkflowChannel {
     WorkflowChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -406,6 +407,7 @@ fn the_channel_exposes_its_delegation_like_an_interactive_one() {
 #[test]
 fn a_loop_channel_declares_delegation_like_a_flow() {
     let looped = Channel::from(LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
@@ -438,6 +440,7 @@ fn a_loop_channel_declares_delegation_like_a_flow() {
         configuration: None,
         delegation: None,
         ..LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -521,6 +524,7 @@ fn a_loop_delegation_rejects_like_the_workflow_one() {
 
 fn loop_channel_base() -> LoopChannel {
     LoopChannel {
+        recall: None,
         configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,

@@ -8,9 +8,13 @@ use serde_json::Value;
 use crate::errors::{Error, Result};
 
 /// 系统保留名:宿主不得注册,由 SDK 按场景注入。
-pub const RESERVED_TOOL_NAMES: [&str; 6] = [
+pub const RESERVED_TOOL_NAMES: [&str; 10] = [
     "end",
     "read_artifact",
+    "recall",
+    "search_tools",
+    "search_skills",
+    "load_skill",
     "conversation_create",
     "conversation_observe",
     "conversation_cancel",
@@ -67,9 +71,9 @@ impl std::fmt::Debug for ToolDefinition {
 
 /// 校验并冻结一份宿主工具声明。
 ///
-/// 保留名 `end`/`read_artifact` 与四个 `conversation_*` 委派系统工具名拒绝
-/// 注册(`reserved-tool-name`);名字、描述、schema、来源列表不合形状一律
-/// `invalid-tool`。
+/// 保留名 `end`/`read_artifact`/`recall`/`search_tools`/`search_skills`/`load_skill`
+/// 与四个 `conversation_*` 委派系统工具名拒绝注册(`reserved-tool-name`);名字、描述、
+/// schema、来源列表不合形状一律 `invalid-tool`。
 pub fn define_tool(tool: ToolDefinition) -> Result<ToolDefinition> {
     if !valid_tool_name(&tool.name) {
         return Err(Error::new("invalid-tool", 400));
@@ -96,8 +100,33 @@ pub fn define_tool(tool: ToolDefinition) -> Result<ToolDefinition> {
     Ok(tool)
 }
 
+/// 校验并归一化一份 `deferred_tools` 声明:省略与 `[]` 同义,均归为 `None`。
+///
+/// 重复项、非法工具名或系统保留名在声明期拒绝(`invalid-channel`);是否已注册
+/// 且落在该位置静态普通工具上限内留给装配期核对。
+pub(super) fn normalize_deferred_tools(
+    deferred: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>> {
+    let Some(names) = deferred else {
+        return Ok(None);
+    };
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(names.len());
+    for name in &names {
+        if !valid_tool_name(name)
+            || !seen.insert(name.as_str())
+            || RESERVED_TOOL_NAMES.contains(&name.as_str())
+        {
+            return Err(Error::new("invalid-channel", 400));
+        }
+    }
+    Ok(Some(names))
+}
+
 /// 工具名形状:字母数字起始,允许 `-`/`_`,至多 64 个字符。
-fn valid_tool_name(name: &str) -> bool {
+pub(super) fn valid_tool_name(name: &str) -> bool {
     let mut chars = name.chars();
     let head = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
     head && (1..=64).contains(&name.chars().count())
@@ -147,7 +176,14 @@ mod tests {
             ))),
             "reserved-tool-name"
         );
+        assert_eq!(
+            code(define_tool(tool("recall", json!({"type": "object"})))),
+            "reserved-tool-name"
+        );
         for name in [
+            "search_tools",
+            "search_skills",
+            "load_skill",
             "conversation_create",
             "conversation_observe",
             "conversation_cancel",

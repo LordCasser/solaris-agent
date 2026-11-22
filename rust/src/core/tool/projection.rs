@@ -3,12 +3,39 @@
 use serde_json::Value;
 
 use super::evidence;
+pub(crate) use super::evidence::Continuation;
 use crate::definitions::ToolDefinition;
 use crate::errors::{Error, Result};
 use crate::util::clone;
 
 /// 模型可见文本的 UTF-8 字节上限。
 pub(crate) const PROJECTION_LIMIT: usize = 8192;
+
+/// 写入续读定位符所用的 session id。日志里没有可用 id 就是会话损坏。
+///
+/// 只在展示正文确实放不下时调用,所以放得下的回执不读取它。
+pub(crate) fn committed_session_id(session: &crate::session::Session) -> Result<String> {
+    let saved = session.session_record();
+    let session_id = saved
+        .as_ref()
+        .and_then(|record| record["sessionId"].as_str())
+        .filter(|session_id| !session_id.is_empty());
+    session_id
+        .map(str::to_owned)
+        .ok_or_else(|| Error::new("corrupt-session", 503))
+}
+
+/// 一次投影的模型正文,以及实际省略后缀时的生产者关联。
+pub(crate) struct Projected {
+    pub content: String,
+    pub continuation: Option<Continuation>,
+}
+
+/// 截断回执所发布的原调用。session id 只在真正截断时读取。
+pub(crate) struct ContinuationProducer<'a> {
+    pub call_ref: &'a str,
+    pub session_id: &'a dyn Fn() -> Result<String>,
+}
 
 /// 把一段文本压到字节上限内;截断时附上标记(artifact 证据附引用)。
 ///
@@ -34,72 +61,130 @@ pub(crate) fn bound_text(text: &str, artifact_ref: Option<&str>) -> String {
     }
 }
 
-/// 从证据副本派生模型可见文本。
+/// 从证据副本派生模型可见文本。没有生产者时不能发布 `p1.` 关联。
 ///
-/// 有 `to_model` 用其返回文本;否则字符串原样、其余取 JSON 文本。投影只
-/// 影响本轮可见,不改已保存证据;`to_model` 失败即 `invalid-tool-projection`。
-/// 内联证据的投影超出上限时,先把同一值物化为 artifact:截断标记携带模型
-/// 实际可读回的引用,而不是一个死标记。
+/// 有 `to_model` 用其返回文本,每个结果只求值一次;否则字符串原样、其余取
+/// JSON 文本。放得下的正文保持既有回执,包括旧的 `[truncated; artifactRef=...]`
+/// 标记。内联证据被放大时仍物化原值:这条路径没有 call 关联。
+#[cfg(test)]
 pub(crate) fn project(
     evidence_record: &Value,
     definition: Option<&ToolDefinition>,
     directory: &std::path::Path,
 ) -> Result<String> {
-    project_with(evidence_record, definition, directory, |value| {
-        evidence::materialize(value, directory)
-    })
+    let value = value(evidence_record, directory)?;
+    let text = display_text(definition, &value)?;
+    legacy_receipt(evidence_record, &value, &text, directory)
 }
 
-/// Investigation projection rechecks its captured qualification after the host callback.
+/// 业务成功回执的投影。`to_model` 只求值一次,之后才复查资格;只有正文放不下
+/// 时才读取 session id 并准备续读字节。
 pub(crate) fn project_qualified(
     session: &crate::session::Session,
     qualification: Option<&dyn crate::core::execution::qualification::Qualification>,
     evidence_record: &Value,
     definition: Option<&ToolDefinition>,
     directory: &std::path::Path,
-) -> Result<String> {
-    use crate::core::execution::qualification;
-    qualification::check(session, qualification)?;
-    let text = project_with(evidence_record, definition, directory, |value| {
-        qualification::qualified(session, qualification, |_| {
-            evidence::materialize(value, directory)
-        })
-    })?;
-    qualification::check(session, qualification)?;
-    Ok(text)
+    producer: ContinuationProducer<'_>,
+) -> Result<Projected> {
+    let value = value(evidence_record, directory)?;
+    let text = display_text(definition, &value)?;
+    crate::core::execution::qualification::check(session, qualification)?;
+    if text.len() <= PROJECTION_LIMIT {
+        return Ok(Projected {
+            content: legacy_receipt(evidence_record, &value, &text, directory)?,
+            continuation: None,
+        });
+    }
+    continued_receipt(evidence_record, &text, directory, &producer)
 }
 
-fn project_with(
-    evidence_record: &Value,
-    definition: Option<&ToolDefinition>,
-    directory: &std::path::Path,
-    materialize: impl FnOnce(&Value) -> Result<String>,
-) -> Result<String> {
-    let value = value(evidence_record, directory)?;
-    let text = match definition.and_then(|definition| definition.to_model.as_ref()) {
-        Some(to_model) => {
-            to_model(&value).map_err(|_| Error::new("invalid-tool-projection", 400))?
-        }
-        None => match &value {
-            Value::String(text) => text.clone(),
-            other => serde_json::to_string(other).unwrap_or_default(),
+/// 宿主回调的返回值;缺省时字符串原样,其余是紧凑 JSON。
+fn display_text(definition: Option<&ToolDefinition>, value: &Value) -> Result<String> {
+    match definition.and_then(|definition| definition.to_model.as_ref()) {
+        Some(to_model) => to_model(value).map_err(|_| Error::new("invalid-tool-projection", 400)),
+        None => match value {
+            Value::String(text) => Ok(text.clone()),
+            other => Ok(serde_json::to_string(other).unwrap_or_default()),
         },
-    };
-    let materialized;
+    }
+}
+
+/// 续读标记出现之前的回执:证据引用行,然后是旧截断标记。
+fn legacy_receipt(
+    evidence_record: &Value,
+    value: &Value,
+    text: &str,
+    directory: &std::path::Path,
+) -> Result<String> {
+    let owned;
     let reference = match evidence_record["artifactRef"].as_str() {
         Some(reference) => Some(reference),
-        None if over_bound(&text) => {
-            materialized = materialize(&value)?;
-            Some(materialized.as_str())
+        None if text.len() > PROJECTION_LIMIT => {
+            owned = evidence::materialize(value, directory)?;
+            Some(owned.as_str())
         }
         None => None,
     };
-    Ok(bound_text(&text, reference))
+    Ok(bound_text(text, reference))
 }
 
-/// 一段文本是否超出模型可见字节上限。
-fn over_bound(text: &str) -> bool {
-    text.len() > PROJECTION_LIMIT
+/// 码点前缀加两行续读标记,以及命名这些字节的生产者关联。
+///
+/// session id 在写任何新文件之前解析,缺失的会话什么都不写。标记里的十进制
+/// offset 就是实际保留的前缀字节数;切点迭代到前缀加这个标记放进上限为止。
+fn continued_receipt(
+    evidence_record: &Value,
+    text: &str,
+    directory: &std::path::Path,
+    producer: &ContinuationProducer<'_>,
+) -> Result<Projected> {
+    let session_id = (producer.session_id)()?;
+    let (kind, digest) = evidence::address_display(directory, evidence_record, text)?;
+    let continuation = Continuation {
+        p1: evidence::producer_ref(session_id.as_str(), producer.call_ref, kind),
+        kind,
+        bytes: u64::try_from(text.len()).unwrap_or(u64::MAX),
+        digest,
+    };
+    Ok(Projected {
+        content: continued_text(text.as_bytes(), &continuation)?,
+        continuation: Some(continuation),
+    })
+}
+
+/// 一个 LF、来源行和 `read_artifact` 调用。没有末尾换行。
+fn continuation_marker(continuation: &Continuation, offset: usize) -> String {
+    format!(
+        "\n[truncated model text; source={}]\nread_artifact({{\"artifactRef\":\"{}\",\"offset\":{},\"limit\":8192}})",
+        continuation.kind.as_str(),
+        continuation.p1,
+        offset,
+    )
+}
+
+/// 有界回执。offset 的十进制位数算进标记预算,所以切点反复调整到完全放下。
+fn continued_text(bytes: &[u8], continuation: &Continuation) -> Result<String> {
+    let mut offset = cut_boundary(bytes, PROJECTION_LIMIT);
+    for _ in 0..8 {
+        let marker = continuation_marker(continuation, offset);
+        if offset < bytes.len() && offset + marker.len() <= PROJECTION_LIMIT {
+            let prefix = std::str::from_utf8(&bytes[..offset])
+                .map_err(|_| Error::new("invalid-tool-projection", 400))?;
+            return Ok(format!("{prefix}{marker}"));
+        }
+        offset = cut_boundary(bytes, PROJECTION_LIMIT.saturating_sub(marker.len()));
+    }
+    Err(Error::new("invalid-tool-projection", 400))
+}
+
+/// 回退到完整码点边界,不低于零。切点落在末尾时不再向后读一个字节。
+fn cut_boundary(bytes: &[u8], limit: usize) -> usize {
+    let mut end = limit.min(bytes.len());
+    while end > 0 && end < bytes.len() && bytes[end] & 0xC0 == 0x80 {
+        end -= 1;
+    }
+    end
 }
 
 /// 从内联副本或 artifact 文件还原证据原值(给父流程读回已提交取值)。
@@ -114,6 +199,7 @@ pub(crate) fn value(evidence_record: &Value, directory: &std::path::Path) -> Res
 
 #[cfg(test)]
 mod tests {
+    use super::super::evidence::ContinuationKind;
     use super::{PROJECTION_LIMIT, bound_text, project};
     use crate::definitions::{Execute, ToolDefinition};
     use serde_json::json;
@@ -180,6 +266,69 @@ mod tests {
             project(&string_evidence, None, directory.path()).unwrap(),
             "plain"
         );
+    }
+
+    #[test]
+    fn continuation_cut_recomputes_offset_digits_and_keeps_code_points() {
+        let bytes = "中".repeat(5000);
+        let continuation = super::Continuation {
+            p1: format!("p1.{}", "a".repeat(7200)),
+            kind: ContinuationKind::Projection,
+            bytes: bytes.len() as u64,
+            digest: "cd".repeat(32),
+        };
+        let first = super::cut_boundary(bytes.as_bytes(), PROJECTION_LIMIT);
+        assert!(first >= 1000, "首刀仍是四位偏移");
+        let content = super::continued_text(bytes.as_bytes(), &continuation).unwrap();
+        assert!(content.len() <= PROJECTION_LIMIT);
+        let marker = "\n[truncated model text; source=projection]\n";
+        let start = content.find(marker).unwrap();
+        let prefix = &content[..start];
+        let offset: usize = content[start + marker.len()..]
+            .split("read_artifact(")
+            .nth(1)
+            .unwrap()
+            .split("\"offset\":")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(offset < 1000, "位数变短后按实际数字重切");
+        assert_eq!(offset, prefix.len());
+        assert_eq!(
+            content,
+            format!(
+                "{prefix}{marker}read_artifact({{\"artifactRef\":\"{}\",\"offset\":{offset},\"limit\":8192}})",
+                continuation.p1
+            )
+        );
+        assert_ne!(bytes.as_bytes()[offset] & 0xC0, 0x80);
+        assert!(!prefix.starts_with('\u{FEFF}'));
+        let bom = format!("\u{FEFF}{bytes}");
+        let marked = super::continued_text(bom.as_bytes(), &continuation).unwrap();
+        assert_eq!(&marked.as_bytes()[..3], &[0xEF, 0xBB, 0xBF]);
+    }
+
+    #[test]
+    fn a_missing_session_writes_no_display_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let producer = super::ContinuationProducer {
+            call_ref: "call",
+            session_id: &|| Err(crate::errors::Error::new("corrupt-session", 503)),
+        };
+        let Err(error) = super::continued_receipt(
+            &json!({"value": {"n": 1}}),
+            &"中".repeat(5000),
+            directory.path(),
+            &producer,
+        ) else {
+            panic!("a missing session must not write a continuation");
+        };
+        assert_eq!(error.code, "corrupt-session");
+        assert!(directory.path().read_dir().unwrap().next().is_none());
     }
 
     fn plain_tool() -> ToolDefinition {

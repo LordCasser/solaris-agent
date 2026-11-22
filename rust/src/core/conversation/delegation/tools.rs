@@ -51,6 +51,32 @@ pub(crate) async fn run_tool(
     let Some(spec) = specs::spec_of(name) else {
         return Err(Error::new("tool-not-allowed", 400));
     };
+    let parse = || {
+        let prepared = arguments::prepare(
+            call["arguments"].as_str().unwrap_or_default(),
+            &spec["parameters"],
+            None,
+        )?;
+        declared_only(&prepared, &spec["parameters"])?;
+        Ok::<_, Error>(prepared)
+    };
+    let (parsed, plan) = if name == "conversation_message" {
+        match parse().and_then(|args| {
+            Ok((
+                message::prepare_message(session, target, record, &args)?,
+                args,
+            ))
+        }) {
+            Ok((plan, args)) => (Some(args), plan),
+            Err(error) if PASSTHROUGH.contains(&error.code.as_str()) => return Err(error),
+            Err(error) => {
+                receipts::fail(session, target, record, call, turn, &error, qualification)?;
+                return Ok(Flow::Continue);
+            }
+        }
+    } else {
+        (None, None)
+    };
     let tool = json!({"name": name, "arguments": call["arguments"]});
     let authorized = dispatch::authorize(session, "execute", tool, &[]);
     qualification::check(session, qualification)?;
@@ -70,21 +96,13 @@ pub(crate) async fn run_tool(
         }
         Err(error) => return Err(error),
     }
-    let prepared = match arguments::prepare(
-        call["arguments"].as_str().unwrap_or_default(),
-        &spec["parameters"],
-        None,
-    ) {
+    let prepared = match parsed.map_or_else(parse, Ok) {
         Ok(prepared) => prepared,
         Err(error) => {
             receipts::fail(session, target, record, call, turn, &error, qualification)?;
             return Ok(Flow::Continue);
         }
     };
-    if let Err(error) = declared_only(&prepared, &spec["parameters"]) {
-        receipts::fail(session, target, record, call, turn, &error, qualification)?;
-        return Ok(Flow::Continue);
-    }
     if session.closing() || session.input_settled(&submission.request_id) {
         return Ok(Flow::Stopped);
     }
@@ -118,6 +136,7 @@ pub(crate) async fn run_tool(
             call,
             &prepared,
             qualification,
+            plan,
         )
         .await
     } {
@@ -131,7 +150,7 @@ pub(crate) async fn run_tool(
     let Handled::Value(receipt, staged, spawn) = handled else {
         return Ok(Flow::Stopped);
     };
-    receipts::succeed(
+    let committed = receipts::succeed(
         session,
         target,
         record,
@@ -142,7 +161,17 @@ pub(crate) async fn run_tool(
         receipt.sources.as_deref(),
         &staged,
         qualification,
-    )?;
+    );
+    if let Err(error) = committed {
+        if error.code == "cancelled" {
+            return Ok(Flow::Stopped);
+        }
+        if error.code != "target-finished" {
+            return Err(error);
+        }
+        receipts::fail(session, target, record, call, turn, &error, qualification)?;
+        return Ok(Flow::Continue);
+    }
     // 接纳已提交的 send 唤醒挂起的 observe:后者只重读收件事实,接收方仍在自己
     // 的批次边界消费;拒绝/失败的 send 到不了这里,不通知也不会唤醒任何人。
     if name == "conversation_message" && prepared["mode"] == "send" {
@@ -164,6 +193,7 @@ async fn handle(
     call: &Value,
     prepared: &Value,
     qualification: Option<&dyn Qualification>,
+    plan: Option<message::SendPlan>,
 ) -> Result<Handled> {
     match call["name"].as_str().unwrap_or_default() {
         "conversation_create" => {
@@ -220,6 +250,7 @@ async fn handle(
                 call,
                 prepared,
                 qualification,
+                plan,
             )
             .await?;
             Ok(match value {

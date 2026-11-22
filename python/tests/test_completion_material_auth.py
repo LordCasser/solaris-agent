@@ -44,6 +44,7 @@ from .test_send_material_sources import (Authority, query_call, query_tool,
                                          send_to_parent)
 
 END = tool_result(("end", '{"answer": "ok"}'))
+MAIN_DONE = text_result("ok")
 INTERNAL = "Internal message from conversation"
 PARENT_MARKER = "Chat briefly."
 DEEP_MARKER = "Deep child path."
@@ -171,7 +172,7 @@ class CompletionMaterialAuthTests(unittest.IsolatedAsyncioTestCase):
     async def _receiver_with_a_message(self, *, limits=None):
         """A parent that accepts one send from its child, then completes."""
         gate = asyncio.Event()
-        parent = Lane([create_call("a"), (gate, END), *([END] * 6)])
+        parent = Lane([create_call("a"), (gate, MAIN_DONE), *([MAIN_DONE] * 6)])
         child = Lane([query_call(), send_to_parent("relay me"), END])
         session = self._create(RouterProtocol({PARENT_MARKER: parent,
                                                CHILD_MARKER: child}),
@@ -207,7 +208,7 @@ class CompletionMaterialAuthTests(unittest.IsolatedAsyncioTestCase):
         self.authority.unavailable.clear()
         self.assertTrue(session.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 3),
-                         {"status": "completed", "output": {"answer": "ok"}})
+                         {"status": "completed", "output": "ok"})
         # 获准恢复后在下一边界消费一次并进入历史
         self.assertEqual(self._deliveries(session), ["consumed"])
         self.assertEqual(len(self._internal(session)), 1)
@@ -216,41 +217,60 @@ class CompletionMaterialAuthTests(unittest.IsolatedAsyncioTestCase):
         session, submission, gate = await self._receiver_with_a_message()
         record = session._inputs["r1"]
         original = message.completion_pending
+        during = {}
 
         def gate_then_stop(session_, carrier_, turn_id):
             found = original(session_, carrier_, turn_id)
+            if carrier_ is not session_:
+                return found
             stopped = stop_session._commit_stop(session_, record,
                                                 "current-turn", "discard")
             steer.publish(session_, stopped)
+            # 回调返回前停止已经落盘,后续成功提交不得覆盖它。
+            during["stop"] = session_._stop.get("requestId")
+            during["turn"] = session_._turns[record["turnId"]]["status"]
             return found
 
         with mock.patch.object(message, "completion_pending",
                                side_effect=gate_then_stop):
             gate.set()
-            self.assertEqual(await asyncio.wait_for(submission.wait(), 3),
-                             {"status": "cancelled"})
-        # 停止批先赢:回调之后不再提交 completed,消息同批明确未处理
-        self.assertEqual(session._turns[record["turnId"]]["status"], "cancelled")
-        self.assertEqual(self._deliveries(session), ["discarded"])
-        self.assertEqual(self._internal(session), [])
+            result = await asyncio.wait_for(submission.wait(), 3)
+        # 停止决定先于成功提交存在。可读消息在进门前已经消费并写入历史,
+        # 后续停止不回滚这条已持久事实。
+        self.assertEqual(
+            (during.get("stop"), during.get("turn"), result,
+             session._turns[record["turnId"]]["status"],
+             self._deliveries(session), len(self._internal(session))),
+            ("r1", "cancelled", {"status": "cancelled"}, "cancelled",
+             ["consumed"], 1))
 
     async def test_a_deadline_reached_in_the_gate_callback_wins(self):
         session, submission, gate = await self._receiver_with_a_message(
             limits={"timeoutMs": 1000})
         original = message.completion_pending
+        during = {}
 
         def gate_then_expire(session_, carrier_, turn_id):
             found = original(session_, carrier_, turn_id)
+            if carrier_ is not session_:
+                return found
             self.clock.advance(2000)
+            deadline = session_._inputs["r1"].get("deadlineAt")
+            during["expired"] = time_util.expired(deadline)
+            during["deadline"] = deadline
             return found
 
         with mock.patch.object(message, "completion_pending",
                                side_effect=gate_then_expire):
             gate.set()
-            self.assertEqual(await asyncio.wait_for(submission.wait(), 3),
-                             {"status": "failed", "code": "deadline"})
-        self.assertEqual(self._deliveries(session), ["discarded"])
-        self.assertEqual(self._internal(session), [])
+            result = await asyncio.wait_for(submission.wait(), 3)
+        # 同一完成窗口里期限已经越过,成功提交不得落地。可读消息同样
+        # 在进门前已经消费,期限失败不回滚这条已持久历史。
+        self.assertEqual(
+            (during.get("expired"), during.get("deadline"), result,
+             self._deliveries(session), len(self._internal(session))),
+            (True, session._inputs["r1"].get("deadlineAt"),
+             {"status": "failed", "code": "deadline"}, ["consumed"], 1))
 
     async def test_a_message_accepted_in_the_gate_callback_is_not_bypassed(self):
         gate = asyncio.Event()
@@ -291,7 +311,7 @@ class CompletionMaterialAuthTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_readable_message_still_defers_the_completion(self):
         gate = asyncio.Event()
-        parent = Lane([create_call("a"), (gate, END), END])
+        parent = Lane([create_call("a"), (gate, MAIN_DONE), MAIN_DONE])
         child = Lane([query_call(), send_to_parent("focus"), END])
         session = self._create(RouterProtocol({PARENT_MARKER: parent,
                                                CHILD_MARKER: child}))
@@ -300,7 +320,7 @@ class CompletionMaterialAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._deliveries(session), ["pending"])
         gate.set()
         self.assertEqual(await asyncio.wait_for(submission.wait(), 3),
-                         {"status": "completed", "output": {"answer": "ok"}})
+                         {"status": "completed", "output": "ok"})
         # 可投递的消息仍推迟完成:进入历史恰好一次后才收尾
         self.assertEqual(self._deliveries(session), ["consumed"])
         internal = self._internal(session)

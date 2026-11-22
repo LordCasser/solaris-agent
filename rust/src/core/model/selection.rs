@@ -15,8 +15,9 @@ use serde_json::{Map, Value, json};
 use super::Sampling;
 use crate::core::context::init_message;
 use crate::definitions::ToolDefinition;
+use crate::definitions::provider::model_binding_hash;
 use crate::errors::{Error, Result};
-use crate::session::{Session, Target};
+use crate::session::{BoundModel, Session, Target};
 
 /// 一条对话对应的配置选择器。
 ///
@@ -105,23 +106,22 @@ pub(crate) fn attach_sources(request: &mut Value, record: &Value) -> Result<()> 
 
 /// 一次请求按已固定选择得到的采样身份与消息面。
 ///
-/// `entry` 与 `messages` 都是拥有的副本:选择一旦落到输入上,后续 configure、
-/// 清空或 rebind 都不改变本次请求。
+/// Provider、模型条目和消息都是本次采样所用的副本。
 pub(crate) struct Selected {
     model: String,
     max_output_tokens: Option<u64>,
+    provider: Value,
     entry: Value,
     messages: Vec<Value>,
 }
 
 impl Selected {
-    /// 本次请求的采样身份;provider 仍取调用方的绑定。
-    pub(crate) fn sampling<'a>(&'a self, provider: &'a Value) -> Sampling<'a> {
+    pub(crate) fn sampling(&self) -> Sampling<'_> {
         Sampling {
             model: &self.model,
             max_output_tokens: self.max_output_tokens,
             entry: &self.entry,
-            provider,
+            provider: &self.provider,
         }
     }
 
@@ -146,33 +146,83 @@ pub(crate) fn apply(
         return Ok(Selected {
             model: sampling.model.to_owned(),
             max_output_tokens: sampling.max_output_tokens,
+            provider: sampling.provider.clone(),
             entry: sampling.entry.clone(),
             messages: messages.to_vec(),
         });
     };
-    let model = match choice.get("model") {
-        Some(model) => model
-            .as_str()
-            .filter(|model| !model.is_empty())
-            .ok_or_else(corrupt)?
-            .to_owned(),
-        None => sampling.model.to_owned(),
+    let (model, provider, entry) = match choice.get("model") {
+        Some(model) => {
+            let model = model.as_str().ok_or_else(corrupt)?;
+            let bound = session.resolve_bound_model(model)?;
+            (model, bound.provider, bound.entry)
+        }
+        None => (
+            sampling.model,
+            sampling.provider.clone(),
+            sampling.entry.clone(),
+        ),
     };
     let max_output_tokens = match choice.get("maxOutputTokens") {
         Some(output) => Some(output.as_u64().ok_or_else(corrupt)?),
         None => sampling.max_output_tokens,
     };
-    let entry = if model == sampling.model {
-        sampling.entry.clone()
-    } else {
-        configured_entry(session, &model)?
-    };
     let messages = prefix(session, selector, choice, messages)?;
     Ok(Selected {
-        model,
+        model: model.to_owned(),
         max_output_tokens,
+        provider,
         entry,
         messages,
+    })
+}
+
+/// 已冻结请求的采样身份。发送仍使用请求原有的 wire 名与输出上限。
+pub(crate) struct FrozenModel {
+    model: String,
+    max_output_tokens: Option<u64>,
+    bound: BoundModel,
+}
+
+impl FrozenModel {
+    pub(crate) fn sampling(&self) -> Sampling<'_> {
+        Sampling {
+            model: &self.model,
+            max_output_tokens: self.max_output_tokens,
+            entry: &self.bound.entry,
+            provider: &self.bound.provider,
+        }
+    }
+}
+
+/// 续发前比对目录条目、wire 名和冻结指纹。旧请求须仍匹配原执行位置的 Provider。
+pub(crate) fn resolve_frozen(
+    session: &Session,
+    request: &Value,
+    carrier_provider: &Value,
+) -> Result<FrozenModel> {
+    let incompatible = || Error::new("implementation-incompatible", 409);
+    let model = request["model"].as_str().ok_or_else(incompatible)?;
+    let bound = session
+        .resolve_bound_model(model)
+        .map_err(|_| incompatible())?;
+    let wire = bound.entry["wireModelId"]
+        .as_str()
+        .or_else(|| bound.entry["id"].as_str());
+    if request["wireModel"].as_str() != wire {
+        return Err(incompatible());
+    }
+    let matches = match request.get("modelBindingHash") {
+        Some(hash) => hash == &model_binding_hash(model, &bound.provider, &bound.entry),
+        None => bound.provider["id"] == carrier_provider["id"],
+    };
+    if !matches {
+        return Err(incompatible());
+    }
+    Ok(FrozenModel {
+        model: model.to_owned(),
+        max_output_tokens: request["maxOutputTokens"].as_u64(),
+        bound,
     })
 }
 
@@ -199,19 +249,6 @@ fn choice<'a>(record: &'a Value, selector: Option<&str>) -> Result<Option<&'a Ma
         .get(selector)
         .map(|choice| choice.as_object().ok_or_else(corrupt))
         .transpose()
-}
-
-/// 选中模型在本次会话绑定位置上的目录条目。
-fn configured_entry(session: &Session, model: &str) -> Result<Value> {
-    let entry = session
-        .configuration_models()
-        .get(model)
-        .cloned()
-        .ok_or_else(corrupt)?;
-    if entry.get("maxOutputTokens").is_none() {
-        return Err(corrupt());
-    }
-    Ok(entry)
 }
 
 /// 按选中的预设 id 重建系统前缀;未知预设或非 system 首条保持原消息面。

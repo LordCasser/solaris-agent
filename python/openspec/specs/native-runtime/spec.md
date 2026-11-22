@@ -8,6 +8,8 @@
 
 实现位于 `python/src/solaris_agent/`(src 布局,包根 `solaris_agent`)。本规格的每条约束都以该树中现有模块为落点并可在其中核对。重写后从零生长的包只实现了进程内 SDK:HTTP/SSE 交付、认证与部署归使用方,`python/` 不含 http/skill/adapters 目录。根合同已规定而当前未实现的能力(input 消息观察与真实预览的余项、压缩触发与提交)没有 Python 实现约束落点,因此不在本规格登记;它们的缺口由根合同与[实现矩阵](../../../../docs/implementation-matrix.md)记录,不因本文件存在而被视为已交付。skills 目录扫描的落点见「skills 私有快照」。MCP 工具源已交付,落点见「MCP 工具源的模块落点」。
 
+开发中的提交者能力由 `session/admission.py` 同批保存输入，`core/execution/round.py` 显式交接实际冻结请求。MCP 策略在 `definitions/mcp_tool.py` 装配，`core/tool/batch.py` 在等待受保护调用的协程前复查执行资格。 [根变更](../../../../openspec/changes/2026-11-19-tool-submitter/design.md)
+
 ## Requirements
 
 ### Requirement: 已提交活动观察归Session唯一所有
@@ -141,7 +143,7 @@ output、progress.details 和 error.details 的存在 SHALL 触发原材料读�
 
 `session/fact_read.py` SHALL 仅授权最终交付 items 的实际原 producer，使用固定 records 的 `records.read_sources.tool_sources` 和原 prepared，不查当前工具定义或调用 `Session._sources_for/check_tool`。preparedRef SHALL 先执行无 tool/body 的原 source-only read，再核验完整 digest/声明 bytes 并物化参数，然后执行实际 producer read；内联直接 producer read。每次宿主 callback SHALL 取得独立参数/来源副本并前后复核固定 owner、当前主体及 lifecycle。无 prepared/evidence 的记录只作 metadata；原来源缺失或未声明不得解释为已声明空来源。
 
-材料闭包 SHALL 沿原 conversation 声明/回执的第一 ownedRef producer 解释 `read_artifact`；observe 仅使用原 evidence 目标与原 modelCalls/toolCalls 前缀；ask 复用原串行请求窗口、同路径 historyUntilCommit 和原 compaction/source_messages，不读取 later ask 或新 adoption 的材料。系统调用 SHALL 先通过自身 read，再准备依赖；矛盾/循环按 corrupt-session 拒绝，create/send/cancel 不递归未来目标正文。第二次基础 read 后 SHALL 对实际闭包重新执行当前授权，允许缓存纯值/依赖但不能缓存 grant；拒绝、Unknown、close、主体变化均零交付。读取 SHALL 不写日志、不执行工具或模型、不调用凭证/parse/toModel/业务/recover，也不修改既有 History/F12 消费者。
+材料闭包对成功 `read_artifact` 页 SHALL 先以原页冻结来源做 self read，再优先按持久 `producerCallRef` 解析生产者（`p1.` 页缺省或矛盾为 `corrupt-session`，不回退），仅旧裸引用沿原 conversation 声明/回执的第一 ownedRef producer 解释；截断成功调用另在 `call:` 记录同批持久可选 `continuation:{p1,kind,bytes,digest}`。observe 仅使用原 evidence 目标与原 modelCalls/toolCalls 前缀；ask 复用原串行请求窗口、同路径 historyUntilCommit 和原 compaction/source_messages，不读取 later ask 或新 adoption 的材料。系统调用 SHALL 先通过自身 read，再准备依赖；矛盾/循环按 corrupt-session 拒绝，create/send/cancel 不递归未来目标正文。第二次基础 read 后 SHALL 对实际闭包重新执行当前授权，允许缓存纯值/依赖但不能缓存 grant；拒绝、Unknown、close、主体变化均零交付。读取 SHALL 不写日志、不执行工具或模型、不调用凭证/parse/toModel/业务/recover，也不修改既有 History/F12 消费者。
 
 #### Scenario: 固定公开页和继承原身份
 - **WHEN** 主/child、并行程序根、loop 新轮或恢复换根完成后读取旧事实，或分页之间提交/rewind，再通过明确 continuation 读取已闭合前缀
@@ -257,7 +259,7 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 
 > 来源:旧 native-runtime「注册工具受 channel 与 conversation 上限约束」;改写(按新树的 server 注册、channel 名单、配置与 delegation target 解析)。
 
-`create_agent_server(registered_tools=...)` SHALL 是唯一的用户工具注册入口;`core/tool/registry.py` 的 `build_registry` SHALL 拒绝非 `ToolDefinition` 条目与重名(`invalid-tool`)。interactive channel 声明的 `tools` SHALL 是该主 conversation 的用户工具上限;workflow/loop channel 的每个 `execute.configurations[name].tools` 与 delegation 每个 target 的 `tools` SHALL 在装配期各自解析为独立上限;名单中出现未注册名 SHALL 使装配以 `invalid-channel` 失败,且不创建任何 session 记录。generation channel 与 `ctx.request` 的直接采样 SHALL 结构上不获得工具。`core/tool/registry.request_specs` SHALL 把本次请求的有效用户工具、注入的 `read_artifact`、`end`(调查/child 用配置声明的候选 schema)以及声明 delegation 时的四个 `conversation_*` 系统工具冻结进请求;保留名 SHALL 在 `define_tool` 阶段以 `reserved-tool-name` 拒绝。
+`create_agent_server(registered_tools=...)` SHALL 是唯一的用户工具注册入口;`core/tool/registry.py` 的 `build_registry` SHALL 拒绝非 `ToolDefinition` 条目与重名(`invalid-tool`)。interactive channel 声明的 `tools` SHALL 是该主 conversation 的用户工具上限;workflow/loop channel 的每个 `execute.configurations[name].tools` 与 delegation 每个 target 的 `tools` SHALL 在装配期各自解析为独立上限;名单中出现未注册名 SHALL 使装配以 `invalid-channel` 失败,且不创建任何 session 记录。generation channel 与 `ctx.request` 的直接采样 SHALL 结构上不获得工具。`core/tool/registry.request_specs` SHALL 把本次请求的有效用户工具、注入的 `read_artifact` 以及声明 delegation 时适用的 `conversation_*` 系统工具冻结进请求；显式带结束 schema 的调查与 child 才加入 `end`。interactive 主轮用正常助手回复完成，批次按未启用工具配对拒绝 `end`。保留名 SHALL 在 `define_tool` 阶段以 `reserved-tool-name` 拒绝（含 `recall`、`search_tools`、`search_skills` 与 `load_skill`；已采用压缩的 answer 按根 `recall-compacted-history` 合同冻结系统 `recall` 及可选 `purpose="recall"`/`recallFor`/`recallRequestRef` 内部记录；启用延迟发现的 answer 按根 `discover-deferred-tools` 合同冻结系统 `search_tools` 及 `discoverableTools`/`admittedTools` 内部记录；启用按需技能发现的 answer 按根 `discover-and-load-skills` 合同冻结系统 `search_skills`/`load_skill` 及 `skillDisclosure`/`catalogSkills` 内部记录）。
 
 #### Scenario: 装配期出现未注册名
 - **WHEN** channel、workflow 配置或 delegation target 声明了 server 未注册的工具名
@@ -271,7 +273,7 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 
 > 来源:旧 native-runtime「Python provider 目录与请求模型身份」;改写(目录在装配期绑定，attempt 不重复持久模型身份；F11 正文 read 通过可选 model 表达原请求资源)。
 
-`create_agent_server` SHALL 以 providers 列表建立唯一目录,重复 id 以 `invalid-provider-id` 拒绝;每条角色 `provider/model` 字符串 SHALL 经 `definitions/provider.split_model` 解析成目录项,未知 provider → `unknown-provider`、未知 model → `invalid-model`。provider、目录项与工具名单的绑定 SHALL 在装配期固定并随 session 持有,执行期不重查声明。`core/model/request.build_request` SHALL 冻结一个请求记录:目录 key(`model`)、锁定 wire(`wireModel`)、取采样声明与目录上限较小值的 `maxOutputTokens`、执行归属 `purpose` 与 `owner`(取值与语义见 [usage-statistics](../../../../openspec/specs/usage-statistics/spec.md)「冻结请求携带执行归属」)、消息与工具 schema 的克隆、`frozenAt`;`core/model/attempt.run_attempt` SHALL 只以该冻结 payload 发送。授权回调 SHALL 接收基础 `{action, channel, sessionId, principal}`、usage/activity/facts/context 元数据读取的空 sources 形状、preparedRef 物化前携原来源且无 tool/body 的 source-only read，或工具动作的 `{action, channel, sessionId, principal, tool, sources}`。含正文的 response 及后续 preview 原模型 read SHALL 使用 `{action:'read', channel, sessionId, principal, sources:[], model:<原完整目录key>}`，不携带 tool、不借当前目录重新解析；其余 metadata read 不携 model。
+`create_agent_server` SHALL 以 providers 列表建立唯一目录,重复 id 以 `invalid-provider-id` 拒绝;每条角色 `provider/model` 字符串 SHALL 经 `definitions/provider.split_model` 解析成目录项,未知 provider → `unknown-provider`、未知 model → `invalid-model`。Provider、目录项与工具名单的绑定 SHALL 在装配期解析并随 session 持有。输入选择和冻结请求在该范围按完整 key 解析 Provider 与条目的同一绑定，按根 [model-catalog](../../../../openspec/specs/model-catalog/spec.md) 核对私有指纹、认证引用及流上限。`core/model/request.build_request` SHALL 冻结一个请求记录:目录 key(`model`)、锁定 wire(`wireModel`)、取采样声明与目录上限较小值的 `maxOutputTokens`、执行归属 `purpose` 与 `owner`(取值与语义见 [usage-statistics](../../../../openspec/specs/usage-statistics/spec.md)「冻结请求携带执行归属」)、消息与工具 schema 的克隆、`frozenAt`;`core/model/attempt.run_attempt` SHALL 只以该冻结 payload 发送。授权回调 SHALL 接收基础 `{action, channel, sessionId, principal}`、usage/activity/facts/context 元数据读取的空 sources 形状、preparedRef 物化前携原来源且无 tool/body 的 source-only read，或工具动作的 `{action, channel, sessionId, principal, tool, sources}`。含正文的 response 及后续 preview 原模型 read SHALL 使用 `{action:'read', channel, sessionId, principal, sources:[], model:<原完整目录key>}`，不携带 tool、不借当前目录重新解析；其余 metadata read 不携 model。
 
 #### Scenario: 相同 wire 的不同目录 key
 - **WHEN** 两个目录项声明相同 `wireModelId`,channel 分别绑定这两个 key
@@ -413,6 +415,8 @@ Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversati
 
 已发布的逻辑值 SHALL 在冷重放、完整尾修或 fsync 成功时解析一次,放进按 id 的 `_versions`(升序 `(commitSeq, value)`),不保留第二份 JSON 文本。`snapshot`/`versions` SHALL 从该索引取上界内的最后值或该 id 的版本,并返回本次调用的新 dict/list 与可变值副本;当前末端上界只取每个 id 的最新缓存值,`seqs` 与更早上界仍在该 id 的版本里选择,键序保持首次发布插入序。重复读取 SHALL NOT 重解析已发布的值。`Journal.first_commit_seq(identifier, *, until_seq=None)` SHALL 只返回该 id 在上界内的首次提交序号,不复制 value、不扫描其他 id,不解释 `input:`/round/workflow,且不得加入包入口导出。校验仍只在打开与 append;拒写与 faulted SHALL NOT 发布索引。`trace_reads` 缺省关闭,不是存储合同。
 
+派生读索引的区间读取 SHALL 使用二进制文件描述符。平台提供 `os.pread` 时可直接按偏移读取，其他平台可在该次读取独有的描述符上 seek/read。Windows 上派生文件仍刷盘，manifest 仍在同目录替换。派生目录项缺失或验证失败时沿用日志重放。 [Windows 实现变更](../../changes/windows-volume-storage/proposal.md)
+
 #### Scenario: 批次追加抛错
 - **WHEN** 写入、刷新或 fsync 失败,或只完成部分追加
 - **THEN** 不发布本批记录与序号,调用方得到 `storage-failed`,该 Journal 进入 faulted;后续 append 一律拒绝,不以旧内存快照继续确认成功
@@ -443,18 +447,16 @@ Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversati
 - **WHEN** 接纳或完成结果已交付给调用方,进程未执行 close 即被 SIGKILL
 - **THEN** 新进程从原数据目录找到完整批次,原输入与已完成结果不丢失、不重跑
 
-### Requirement: 数据卷由 POSIX 生命周期锁独占
+### Requirement: 数据卷由操作系统生命周期锁独占
 
-> 来源:旧 native-runtime「可写数据卷由 OS 生命周期锁独占」;改写(新树在装配时取锁、只支持 POSIX、用进程内锚定代替 `_volumes` 登记,删除 Windows 分支)。
-
-`AgentServer` SHALL 在装配时、打开任何 Journal 之前,对 data_dir 取得非阻塞独占锁(`storage/lock.py`):`<data_dir>/.solaris-agent.lock` 上的 `fcntl.flock(LOCK_EX | LOCK_NB)`。冲突 SHALL 以 `volume-already-open`/409 拒绝,details 为 `{"constraint":"storage-owner"}`;其他文件系统错误 SHALL 映射 `storage-failed`,不得伪装为卷冲突。锁 SHALL 持有到 `AgentServer.close()` 完成或进程退出;`AgentServer._owners` 在进程内锚定实例,SHALL NOT 依赖 GC 或 `__del__` 释放锁;锁文件 SHALL NOT 被 unlink。实现只支持 POSIX(模块级 `import fcntl`),不声明 Windows 支持,也不宣称跨主机或分布式文件系统语义。
+`AgentServer` SHALL 在装配时、打开任何 Journal 之前，取得 `<data_dir>/.solaris-agent.lock` 上的非阻塞独占锁。`storage/lock.py` SHALL 在 POSIX 使用 `fcntl.flock(LOCK_EX | LOCK_NB)`，在 Windows 使用 `msvcrt.locking(LK_NBLCK)` 锁定从偏移 0 开始的一个字节。平台锁模块 SHALL 在取得锁时才加载。`AgentServer._owners` SHALL 在进程内锚定实例，避免 GC 提前释放锁。锁文件 SHALL 保留在原址。冲突、其他失败与持有期遵循 [根 session-service 卷独占合同](../../../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占)。
 
 #### Scenario: 第二个进程或符号链接别名
 - **WHEN** 另一进程以原路径或 symlink 别名打开同一数据卷
 - **THEN** 非阻塞失败并返回 `volume-already-open`/409,不读取、不修尾、不修改任何 Journal
 
 #### Scenario: 正常关闭与异常退出
-- **WHEN** owner 正常 `close()`、构造在取得锁后失败,或持锁进程被 SIGKILL
+- **WHEN** owner 正常 `close()`、构造在取得锁后失败，或持锁进程被强制终止
 - **THEN** 锁由 close 或操作系统释放,锁文件保留;后续 owner 可取得锁并沿冷重放恢复原记录
 
 ### Requirement: 提交不可取消,关闭按序收尾
@@ -503,7 +505,7 @@ Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversati
 
 > 来源:旧 native-runtime「模型 HTTP 客户端有明确所有者」;改写(删除 core 许可与 `AgentServer` 关闭自建协议语句——新树无许可池,server 也不关闭协议)。
 
-`llm/chat_completions.py` SHALL 在实例内惰性建立一个 `aiohttp.ClientSession`,配置 `TCPConnector(limit=0)`(不设总连接上限,不添加第二层并发限制)、`ClientTimeout(total=None)` 与 `DummyCookieJar`(不继承 cookie)。每个请求 SHALL 只发送自身凭证解析出的 header(`bearer` 或 `x-api-key`),不缓存或复用前一请求的认证头。响应 SHALL 在成功、失败和取消时由 `async with` 释放。`close()` SHALL 幂等,并发调用等待同一关闭任务(`asyncio.shield`),关闭后 `stream` SHALL 以 `ModelError("protocol-closed")` 拒绝。协议实例由装配方拥有:`AgentServer` 只持有引用并传给 session,不在 `close()` 中关闭;注入协议的关闭由宿主负责。
+`llm/chat_completions.py` SHALL 在实例内惰性建立一个 `aiohttp.ClientSession`,配置 `TCPConnector(limit=0)`(不设总连接上限,不添加第二层并发限制)、`ClientTimeout(total=None)` 与 `DummyCookieJar`(不继承 cookie)。每个请求 SHALL 只发送自身凭证解析出的认证 header，不缓存或复用前一请求的认证头。网关地址、查询参数和 header 组装按根 [model-catalog](../../../../openspec/specs/model-catalog/spec.md)；对应 `aiohttp` POST SHALL 禁止重定向。响应 SHALL 在成功、失败和取消时由 `async with` 释放。`close()` SHALL 幂等,并发调用等待同一关闭任务(`asyncio.shield`),关闭后 `stream` SHALL 以 `ModelError("protocol-closed")` 拒绝。协议实例由装配方拥有:`AgentServer` 只持有引用并传给 session,不在 `close()` 中关闭;注入协议的关闭由宿主负责。
 
 #### Scenario: 多请求使用不同凭证
 - **WHEN** 同一协议实例先后或并发处理不同 BYOK 请求
@@ -531,7 +533,7 @@ Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversati
 
 > 来源:旧 native-runtime「session 按 channel 绑定实现并显式 rebind」与「session metadata 与静止删除」的打开语义;改写(新树无 rebind、metadata、list/delete,只保留绑定核对与显式恢复)。
 
-`AgentServer.create_session(channel, session_id, principal)` SHALL 按 `(channel, session_id)` 幂等,并把 session 映射到 `data_dir/<channel>/<sessionId>.jsonl`。重开已有日志时,`server/agent_server.py` 的 `_verify_logged` SHALL 要求持久 `session` 记录的 `channel` 与请求一致(不一致 → `corrupt-session`/503),并按 `{namespace, id}` 核对 owner(不一致 → `forbidden`/403,不泄露是否存在;无 owner 的旧记录不声明归属,保持可重开)。`create_session` SHALL NOT 自动恢复或派发工作;只有宿主显式调用 `AgentServer.recover()` 才收尾未终态 input(workflow 以检查点为锚续行、loop 重算下一时点、interactive 以 `result-unknown` 收尾或续跑队首)。
+`AgentServer.create_session(channel, session_id, principal)` SHALL 按 `(channel, session_id)` 幂等,并把 session 映射到 `data_dir/<channel>/<sessionId>.jsonl`。重开已有日志时,`server/agent_server.py` 的 `_verify_logged` SHALL 要求持久 `session` 记录的 `channel` 与请求一致(不一致 → `corrupt-session`/503),并按 `{namespace, id}` 核对 owner(不一致 → `forbidden`/403,不泄露是否存在;无 owner 的旧记录不声明归属,保持可重开)。`create_session` SHALL NOT 自动恢复或派发工作;只有宿主显式调用 `AgentServer.recover()` 才收尾未终态 input(workflow 以检查点为锚续行、loop 重算下一时点、interactive 的同轮打断按[已提交的检查点](../../../../openspec/changes/interrupt-in-turn/specs/session-service/spec.md)显式恢复，普通结果未知的主轮以 `result-unknown` 收尾或续跑队首)。
 
 #### Scenario: 错放日志或 channel 不一致
 - **WHEN** 请求的 channel 名与日志中 `session` 记录不一致
@@ -601,7 +603,7 @@ rawArguments 序列化后超过 64 KiB 时,`core/tool/receipt.py` SHALL 把 assi
 
 > 来源:旧 native-runtime「Python 摘要候选基础与采用结果保持原记录」;改写(仅 F10-1 的记录与规则层已实现,候选账本与 full/hot/cold 一致性未实现)。
 
-`core/context/compaction.py` SHALL 以 journal 键前缀保存 compaction 记录:`new_compaction` 写入闭合区间(`historyId`/`fromMessage`/`toMessage`/`from`/`to`)、摘要 request 与原来源;`previous` 滚动记录 SHALL 与原记录同起点且终点严格更晚;`adopted` SHALL 只允许为尚无 `replacement` 的记录补入一次字符串 replacement,二次采用 SHALL 以 `invalid-change` 拒绝;`checked_compactions` SHALL 在冷重放校验形状与滚动关系,偏离即 `corrupt-session`,并按摘要 `source` 索引记录(`replacement` 是同一记录的已采用结果)。压缩 SHALL NOT 修改前驱消息或删除原消息。
+`core/context/compaction.py` SHALL 以 journal 键前缀保存 compaction 记录:`new_compaction` 写入闭合区间(`historyId`/`fromMessage`/`toMessage`/`from`/`to`)、摘要 request 与原来源;`previous` 滚动记录 SHALL 与原记录同起点且终点严格更晚;`adopted` SHALL 只允许为尚无 `replacement` 且无 `adoptedOp` 的记录补入一次字符串 replacement,二次采用 SHALL 以 `invalid-change` 拒绝。空闲手动压缩的记录键为 `compaction:manual:<operationId>`,来源为 `manual:<operationId>`,`adoptedOp` 与 `replacement` 互斥,采用时不另写替换请求;`project_messages` SHALL 从该摘要结果直接投影同一形状的替换块。`checked_compactions` SHALL 在冷重放校验形状与滚动关系,偏离即 `corrupt-session`,并按摘要 `source` 索引记录。压缩 SHALL NOT 修改前驱消息或删除原消息。
 
 #### Scenario: 二次采用或改写已采用记录
 - **WHEN** 一个已带 `replacement` 的记录被再次 `adopted`,或重放记录的滚动起点不同、终点不前移
@@ -706,7 +708,7 @@ SDK SHALL 以 ISO-8601 UTC 文本保存全部持久时间戳(记录 `createdAt`/
 
 ### Requirement: MCP 工具源的模块落点
 
-`definitions/mcp_tool.py` SHALL 承载 `define_mcp_tools`(同步惰性声明)、`McpToolSource.connect`(显式异步连接,幂等)与 0.1.0 参数 schema 子集校验和 face 转换;`core/tool/mcp.py` SHALL 独占对可选依赖 `mcp` 的 import 与连接生命周期(握手、分页 `list_tools`、关闭);`server/agent_server.py` SHALL 在同步装配中以已连接源的工具名构建注册面,并提供 `refresh_mcp_tools` 的整体替换语义,刷新失败沿用旧面;`core/execution/interactive` SHALL 在轮首捕获工具面,使已冻结请求不随刷新改参。未安装可选依赖时本地工具路径与装配 SHALL 不受影响。依赖声明 SHALL 只出现在 `pyproject.toml` 的 `mcp` 可选组,核心 `dependencies` 保持为空。
+`definitions/mcp_tool.py` SHALL 承载 `define_mcp_tools`(同步惰性声明)、`McpToolSource.connect`(显式异步连接,幂等)与 0.1.0 参数 schema 子集校验和 face 转换。可选 `submitter_attestations` SHALL 在该声明期按远端工具名冻结 `{audience, sign, project_result}`(两个回调均须同步);启用策略的 execute SHALL 在返回 `tools/call` 协程之前同步调用 `sign`,并把独立 claims 副本交给它。`core/tool/mcp.py` 的 `McpConnection.call_tool` SHALL 只在收到非空断言时用 `mcp.types.RequestParamsMeta` 写入 `params._meta["dev.solaris-agent/submitter-attestation"]`,缺省调用保持原 `call_tool()` 且不传 `meta`。行为见根 change [tool-submitter](../../../../openspec/changes/2026-11-19-tool-submitter/specs/tool-conversations/spec.md)。`core/tool/mcp.py` SHALL 独占对可选依赖 `mcp` 的 import 与连接生命周期(握手、分页 `list_tools`、关闭);`server/agent_server.py` SHALL 在同步装配中以已连接源的工具名构建注册面,并提供 `refresh_mcp_tools` 的整体替换语义,刷新失败沿用旧面;`core/execution/interactive` SHALL 在轮首捕获工具面,使已冻结请求不随刷新改参。未安装可选依赖时本地工具路径与装配 SHALL 不受影响。依赖声明 SHALL 只出现在 `pyproject.toml` 的 `mcp` 可选组,核心 `dependencies` 保持为空。
 
 #### Scenario: 未安装可选依赖
 - **WHEN** 环境未安装 `mcp`,宿主只登记本地工具并装配服务

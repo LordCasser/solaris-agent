@@ -27,7 +27,7 @@ use crate::core::model::selection::{self, apply};
 use crate::core::model::{
     Purpose, Sampling, failed_attempt, pending_attempt, started_at, succeeded_attempt,
 };
-use crate::core::tool::{self, Batch, Flow, adopted_calls, request_specs, run_batch};
+use crate::core::tool::{self, Batch, End, Flow, adopted_calls, request_specs, run_batch};
 use crate::definitions::{ToolDefinition, WorkflowConfiguration};
 use crate::errors::{Error, Result};
 use crate::records::checkpoint;
@@ -236,9 +236,12 @@ pub(crate) async fn drive(
         target,
         turn: &carrier.turn,
         tools: &carrier.tools,
-        end,
-        complete: &complete,
+        end: Some(End {
+            schema: end,
+            complete: &complete,
+        }),
         qualification: Some(Arc::clone(&invocation) as Arc<dyn Qualification>),
+        answer: None,
     };
     let deadline = deadline_of(record);
     while !session.input_settled(&submission.request_id) {
@@ -393,7 +396,7 @@ async fn round(
     record: &Value,
     carrier: &Investigation,
     specs: &[Value],
-    batch: &Batch<'_>,
+    batch: &Batch<'_, '_>,
     deadline: Option<&str>,
 ) -> Result<Flow> {
     let history = session.history_context(carrier.target())?;
@@ -407,7 +410,7 @@ async fn round(
         base,
         &messages,
     )?;
-    let sampling = selected.sampling(base.provider);
+    let sampling = selected.sampling();
     let sources = selection::skill_sources(record)?.unwrap_or_default();
     let attribution = attribution(
         session,
@@ -415,16 +418,24 @@ async fn round(
         &submission.request_id,
         Purpose::Answer,
     );
+    let round_specs =
+        crate::core::recall::adopted_answer_tools(specs, history.compaction.is_some());
+    let presented = crate::core::tool::present_deferred(
+        &round_specs,
+        carrier.configuration.deferred_tools.as_deref(),
+    );
     let Some(frozen) = prepare(
         session,
         sampling,
         selected.messages(),
-        Some(&history.history_source),
-        specs,
+        Some(&history),
+        &presented.specs,
+        &presented.discoverable,
         &sources,
         attribution,
         deadline,
         batch.qualification.as_deref(),
+        None,
     )?
     else {
         return Ok(Flow::Stopped);
@@ -555,11 +566,29 @@ async fn round(
                     )?;
                     return Ok(Flow::Continue);
                 }
+                let registry = session.registration().registry;
+                let dispatch_tools = tool::deferred_dispatch_face(
+                    batch.tools,
+                    &registry,
+                    reference.as_str(),
+                    &request,
+                );
+                let round_batch = Batch {
+                    target: batch.target,
+                    turn: batch.turn,
+                    tools: &dispatch_tools,
+                    end: batch.end.as_ref().map(|end| End {
+                        schema: end.schema,
+                        complete: end.complete,
+                    }),
+                    qualification: batch.qualification.clone(),
+                    answer: Some((reference.as_str(), &request)),
+                };
                 return run_batch(
                     session,
                     submission,
                     record,
-                    batch,
+                    &round_batch,
                     &adopted_calls(&result)?,
                     adopted.then_some((&result, reference.as_str())),
                 )

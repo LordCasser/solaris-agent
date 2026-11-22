@@ -3,14 +3,16 @@
 import asyncio
 import copy
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from solaris_agent import (ModelError, create_agent_server,
+from solaris_agent import (ModelError, ServiceError, create_agent_server,
                            define_interactive_channel, define_loop_channel,
                            define_tool, define_workflow_channel)
+from solaris_agent.llm.chat_completions import estimate_input_tokens
 from solaris_agent.core.execution import compaction
 from solaris_agent.util import time as time_util
 
@@ -38,6 +40,56 @@ SUMMARY = "\n".join(heading + "\n" + body for heading, body in _SECTIONS)
 SHORT_SUMMARY = "\n".join(heading + "\n无记录" for heading, _ in _SECTIONS)
 TOOL_TEXT = "x" * 6000
 MATERIAL = "Keep this original investigation constraint verbatim."
+_PAGE_MARKER = re.compile(r"read_artifact\((\{.*\})\)$")
+
+
+class _P1HistoryProtocol:
+    """Warm compaction script, then one cold continuation of the saved p1."""
+
+    def __init__(self):
+        self.requests = []
+        self.p1 = None
+        self.cold = False
+
+    def stream(self, request):
+        self.requests.append(request)
+        return self._stream(request["payload"])
+
+    async def _stream(self, payload):
+        if "tools" not in payload:
+            yield {"type": "result", "text": SHORT_SUMMARY, "stop": "stop"}
+            return
+        last = payload["messages"][-1]
+        content = last.get("content") or ""
+        if last.get("role") == "user" and content.startswith("u" * 8):
+            yield {"type": "result", "text": "done", "stop": "stop"}
+            return
+        if last.get("role") == "user" and content == "page-more":
+            yield {"type": "result", "text": "", "stop": "tools",
+                   "toolCalls": [{"id": "more", "name": "read_artifact",
+                                  "arguments": json.dumps({
+                                      "artifactRef": self.p1, "offset": 0,
+                                      "limit": 64})}]}
+            return
+        if last.get("role") == "tool" and '"nextOffset"' in content:
+            yield {"type": "result", "text": "continued" if self.cold else "paged",
+                   "stop": "stop"}
+            return
+        if last.get("role") == "tool" and "[truncated model text" in content:
+            matched = _PAGE_MARKER.search(content)
+            if matched is None:
+                raise AssertionError("truncated receipt has no read_artifact marker")
+            args = json.loads(matched.group(1))
+            self.p1 = args["artifactRef"]
+            yield {"type": "result", "text": "", "stop": "tools", "toolCalls": [
+                {"id": "side", "name": "fetch", "arguments": '{"q":"side"}'},
+                {"id": "page", "name": "read_artifact", "arguments": json.dumps({
+                    "artifactRef": args["artifactRef"], "offset": 0, "limit": 64})},
+            ]}
+            return
+        yield {"type": "result", "text": "", "stop": "tools",
+               "toolCalls": [{"id": "first", "name": "fetch",
+                              "arguments": '{"q":"0"}'}]}
 
 
 def _investigation_script():
@@ -153,14 +205,15 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self._temp.cleanup()
 
     def _session(self, protocol, *, tools=(), session_id=None, limits=None,
-                 authorize=None):
+                 authorize=None, provider=None):
         channel = define_interactive_channel(name="chat", version="1",
                                             model="prov/text",
                                             instructions="Chat briefly.",
                                             tools=[tool.name for tool in tools]
                                             or None, limits=limits)
         self.server = create_agent_server(
-            data_dir=self.data_dir, channels=[channel], providers=[PROVIDER],
+            data_dir=self.data_dir, channels=[channel],
+            providers=[provider or PROVIDER],
             registered_tools=tools,
             authorize=authorize if authorize is not None else (lambda _access: True),
             resolve_credential=lambda _principal, _ref: "secret",
@@ -242,7 +295,8 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(label):
                 carrier = _Carrier(_Session(), heavy)
                 result = await compaction.compact_before_dispatch(
-                    carrier, None, entry, {}, ("ref-1", request), None, None)
+                    carrier, None, entry, {}, ("ref-1", request), None, None,
+                    provider=None)
                 self.assertEqual(result, ("ref-1", request))
                 self.assertEqual(carrier._journal.batches, [])
 
@@ -459,9 +513,9 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replacement["origin"], origin)
         self.assertNotIn("tools", summary)
         budget = ENTRY["contextTokens"] - ENTRY["maxOutputTokens"]
-        self.assertGreaterEqual(compaction.estimate_input_tokens(source), budget)
-        self.assertLess(compaction.estimate_input_tokens(summary), budget)
-        self.assertLess(compaction.estimate_input_tokens(replacement), budget)
+        self.assertGreaterEqual(estimate_input_tokens(source), budget)
+        self.assertLess(estimate_input_tokens(summary), budget)
+        self.assertLess(estimate_input_tokens(replacement), budget)
 
         original = observed["original"]
         self.assertEqual({message["turnId"] for message in original[1:]},
@@ -872,6 +926,115 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(executed), 1)
         for key, request in frozen.items():
             self.assertEqual(restored._journal.records[key], request)
+
+    async def test_adopted_compaction_rechecks_a_p1_page_after_cold_reopen(self):
+        body = "Q" * 20_000
+        executed = []
+        formats = []
+        allow = {"value": True}
+
+        def execute(context):
+            executed.append(context["callRef"])
+            return body
+
+        def to_model(value):
+            formats.append(1)
+            return value
+
+        tool = define_tool(name="fetch", description="Fetch material.",
+                           parameters=FETCH_SCHEMA, sources=["vault"],
+                           execute=execute, to_model=to_model)
+
+        def authorize(access):
+            sources = access.get("sources") or []
+            if (not allow["value"] and access.get("action") == "read"
+                    and "vault" in sources):
+                return False
+            return True
+
+        protocol = _P1HistoryProtocol()
+        roomy = {**PROVIDER, "models": [{**ENTRY, "contextTokens": 16_000}]}
+        session = self._session(protocol, tools=[tool], authorize=authorize,
+                                provider=roomy)
+        first = await session.submit(request_id="r1", content="q1")
+        self.assertEqual(await first.wait(),
+                         {"status": "completed", "output": "paged"})
+        question = "u" * 36_000
+        second = await session.submit(request_id="r2", content=question)
+        self.assertEqual(await second.wait(),
+                         {"status": "completed", "output": "done"})
+        await session.when_idle()
+        spans = [value for key, value in session._journal.records.items()
+                 if key.startswith("compaction:") and value.get("replacement")]
+        self.assertEqual(len(spans), 1)
+        original = session.messages(limit=200)["messages"]
+        mixed = [message for message in original
+                 if message.get("role") == "assistant"
+                 and {call.get("name") for call in message.get("toolCalls") or ()}
+                 == {"fetch", "read_artifact"}]
+        self.assertEqual(len(mixed), 1)
+        receipts = [message for message in original if message.get("role") == "tool"]
+        self.assertEqual(sum(message.get("name") == "fetch" for message in receipts), 2)
+        self.assertEqual(sum(message.get("name") == "read_artifact"
+                             and not message.get("isError") for message in receipts), 1)
+        self.assertEqual(len(executed), 2)
+        self.assertEqual(len(formats), 2)
+        facts = session.tool_facts(
+            request_id="r1",
+            conversation_id=session.conversation["conversationId"])
+        self.assertTrue(any(item["name"] == "read_artifact"
+                            and item["status"] == "completed"
+                            for item in facts["items"]))
+        self.assertEqual(original[-1]["content"], "done")
+        page = next(call for call in session._calls.values()
+                    if call["name"] == "read_artifact" and call["status"] == "succeeded")
+        self.assertEqual(page["prepared"]["artifactRef"], protocol.p1)
+        producer_ref = page["producerCallRef"]
+        warm_requests = len(protocol.requests)
+        await self.server.close()
+        self.server = None
+        restored = self._session(protocol, tools=[tool], authorize=authorize,
+                                 provider=roomy, session_id=session.session_id)
+        self.assertEqual(restored.messages(limit=200)["messages"][-1]["content"], "done")
+        cold_facts = restored.tool_facts(
+            request_id="r1",
+            conversation_id=restored.conversation["conversationId"])
+        self.assertTrue(any(item["name"] == "read_artifact"
+                            and item["status"] == "completed"
+                            for item in cold_facts["items"]))
+        self.assertEqual(len(executed), 2)
+        self.assertEqual(len(formats), 2)
+        self.assertEqual(len(protocol.requests), warm_requests)
+        replayed = await restored.submit(request_id="r2", content="ignored")
+        self.assertEqual(await replayed.wait(),
+                         {"status": "completed", "output": "done"})
+        self.assertEqual(len(protocol.requests), warm_requests)
+        protocol.cold = True
+        continued = await restored.submit(request_id="r3", content="page-more")
+        self.assertEqual(await continued.wait(),
+                         {"status": "completed", "output": "continued"})
+        follow = next(call for call in restored._calls.values()
+                      if call.get("requestId") == "r3" and call["name"] == "read_artifact")
+        self.assertEqual(follow["status"], "succeeded")
+        self.assertEqual(follow["producerCallRef"], producer_ref)
+        self.assertEqual(len(executed), 2)
+        self.assertEqual(len(formats), 2)
+        paged_requests = len(protocol.requests)
+        allow["value"] = False
+        with self.assertRaises(ServiceError) as messages_denied:
+            restored.messages(limit=200)
+        self.assertEqual(messages_denied.exception.code, "forbidden")
+        with self.assertRaises(ServiceError) as facts_denied:
+            restored.tool_facts(
+                request_id="r1",
+                conversation_id=restored.conversation["conversationId"])
+        self.assertEqual(facts_denied.exception.code, "forbidden")
+        denied = await restored.submit(request_id="r4", content="again")
+        self.assertEqual(await denied.wait(),
+                         {"status": "failed", "code": "forbidden"})
+        self.assertEqual(len(protocol.requests), paged_requests)
+        self.assertEqual(len(executed), 2)
+        self.assertEqual(len(formats), 2)
 
     async def _reset(self):
         """Close the open server and hand this test a fresh volume."""

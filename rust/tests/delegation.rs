@@ -545,7 +545,7 @@ async fn observe_wait_returns_when_the_child_completes() {
     assert!(ids.iter().any(|id| id.starts_with("call:")));
     assert!(ids.iter().any(|id| id.starts_with("message:")));
 
-    // 主对话请求注入四个委派系统工具,排序为系统工具、read_artifact、end。
+    // 主对话请求注入四个委派系统工具,随后是 read_artifact,不列 end。
     let parent_requests = router.lane(PARENT_MARKER).requests();
     let names: Vec<&str> = parent_requests[0]["payload"]["tools"]
         .as_array()
@@ -560,8 +560,7 @@ async fn observe_wait_returns_when_the_child_completes() {
             "conversation_observe",
             "conversation_cancel",
             "conversation_message",
-            "read_artifact",
-            "end"
+            "read_artifact"
         ]
     );
     server.close().await;

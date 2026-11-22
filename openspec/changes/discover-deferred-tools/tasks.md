@@ -1,0 +1,50 @@
+# 延迟工具发现待实施与验收
+
+以下工作按 [共同增量](specs/tool-conversations/spec.md) 验收。模型侧断言取自实际交给受控 provider 的请求，业务次数按本机 handler 计数或独立 MCP 服务收到的 `tools/call` 计数。
+
+## 1. 共同行为样例
+
+- [x] 1.1 建立主轮、具名调查、loop 和 child 的对照：省略/空名单、完整注册名和交集、两源同名、`tools=[]` 的有效位置、无工具调用入口、跨作用域和同批猜名。逐个核对首个和下一冻结 answer 的完整工具名及 schema，固定工具和各场景系统工具仍齐全。
+  - 证据：TS（`test/discover-deferred-tools.test.ts` 12 项 + `test/discover-deferred-admission.test.ts`：`same-batch searches, a guessed name, and steer...`、`a child, a loop round, a follow-up, and a rewound input...`、`milestone main chain...`）、Python（`tests/test_discover_deferred_tools.py` 13 项 + `tests/test_discover_deferred_admission.py` 对齐场景 + `test_milestone_main_chain`）、Rust（`tests/discover_deferred_tools.rs` 12 项 + `tests/discover_deferred_admission.rs` 对齐场景 + `milestone_main_chain_discover_drift_revoke_cold_reopen_and_recover` + `src/core/tool/mcp_tests.rs::deferred_mcp_catalogs_stay_distinct...`）；三端同批猜名与未准入调用均统一以 `not-executed / tool-not-allowed` 拒绝且零派发。
+- [x] 1.2 覆盖有效/空/超限查询、完整 JSON 回执、精确匹配和相同分值、超五项、目录 read 拒绝与 unknown、空命中清空、多次搜索原序替换、同轮及回退新轮的 `steer`。检验猜名零派发、父子和并行调查的候选隔离。
+  - 证据：TS（`test/discover-deferred-tools.test.ts`：`a search returns at most five readable entries...`、`a readable miss, a blank query, an extra field, and an unknown directory read...`、`denying the search operation...`；`test/discover-deferred-admission.test.ts`：`same-batch searches...`、`a steer that misses the open turn...`、`a second empty search clears the candidate...`、`an invalid search does not replace...`、`a child, a loop round, a follow-up, and a rewound input...`）、Python（`tests/test_discover_deferred_tools.py` + `tests/test_discover_deferred_admission.py` 对应 1:1 场景）、Rust（`tests/discover_deferred_tools.rs` + `tests/discover_deferred_admission.rs` 对应 1:1 场景）。
+- [x] 1.3 比较申请和实际 `tools`：部分装入、单个超大 schema 跳过后仍可装入小项、零项可装、必需内容已满、额度超出整批、模型额度用尽、W-05 本地触发和 endpoint overflow。检查首次 replacement 的实际 `P < B`、来源与继承工具集、summary 无 schema、一次压缩及降级说明。
+  - 证据：TS（`test/discover-deferred-admission.test.ts`：`an oversized schema is skipped and a sole oversized hit leaves an explicit empty set`、`a summary replacement keeps the admitted tool and does not restore the drifted one`、`a summary that no longer fits is rejected and does not start a second summary`、`an over-quota batch writes nothing executable, and the last sample does not dispatch the hit`）、Python（`tests/test_discover_deferred_admission.py` 对应 4 项）、Rust（`tests/discover_deferred_admission.rs` 对应 4 项）。
+- [x] 1.4 注入显式 refresh 成功/失败、相同名字或描述但来源变化、schema 漂移、旧请求已冻结、同名旧业务工具、搜索前后及使用旧证据时撤权、unknown、目标 execute 拒绝和缺失绑定。检查旧表不被改写、当前 read/execute 走不同授权、敏感来源和断言不出现在 provider 消息里。
+  - 证据：TS（`test/discover-deferred-tools.test.ts`：`two MCP catalogs...`、`revoking a delivered directory source...`；`test/discover-deferred-admission.test.ts`：`definition drift drops the changed tool...`、`execute denial, cancellation, and a steer-split submitter...`、`a historical business search_tools receipt...`、`milestone main chain...`）、Python（`tests/test_discover_deferred_tools.py` + `tests/test_discover_deferred_admission.py` 对应场景 + `test_milestone_main_chain`）、Rust（`tests/discover_deferred_tools.rs` + `tests/discover_deferred_admission.rs` 对应场景 + `src/core/tool/mcp_tests.rs::deferred_mcp_*` 3 项）。
+- [ ] 1.5 在搜索证据/配对/请求冻结和目标持久派发/结果/终态边界逐个中断并冷开，检查读取零执行、显式恢复的原回执/来源/额度、首个停止优先、迟到结果不采纳。通过真实 stdio MCP 检查 prepared 参数、原远端名、稳定 callRef、唯一提交者、无身份/签发中取消零调用，以及远端已写本地失联时 `result-unknown` 和零重派发。
+  - 状态（部分完成，保留未勾）：搜索证据/配对/请求冻结/目标派发/冷开幂等零派发/显式恢复补完回执不重搜/原 deadline 优先/unsafe 目标 `result-unknown` 零重派发，以及内存 MCP 传输下的提交者拆分/取消零调用，已在三端全部验证（TS `test/discover-deferred-admission.test.ts`、Python `tests/test_discover_deferred_admission.py`、Rust `tests/discover_deferred_admission.rs` + `src/core/tool/mcp_tests.rs`）。**尚未覆盖**：经独立真实 stdio MCP 子进程（`scripts/submitter-mcp-fixture.py` / `SOLARIS_SUBMITTER_STDIO=1`）串联 `deferredTools` 的端到端签发与远端已写失联复核。
+
+## 2. TypeScript
+
+- [x] 2.1 在 [宿主声明](../../../typescript/src/definitions/README.md)、[工具注册及批次](../../../typescript/src/core/tool/README.md)、[answer 与 W-05](../../../typescript/src/core/execution/README.md) 和 [会话恢复](../../../typescript/src/session/README.md) 实现 1.1–1.5，同步 [原生约束](../../../typescript/openspec/specs/native-runtime/spec.md)、公开 API 与受影响模块说明。
+  - 证据：已完成核心实现并将未启用/猜名工具拒绝码从 `unknown-tool` 统一为 `tool-not-allowed`（`src/core/tool/batch.ts`、`src/core/tool/README.md`、`openspec/specs/native-runtime/spec.md` 与受影响 11 个测试文件），同步 `search_tools` 保留名约束。
+- [x] 2.2 经公开 SDK 扩充 [分层声明](../../../typescript/test/tool-declaration-layers.test.ts)、[阻塞压缩恢复](../../../typescript/test/summary-resume.test.ts)、[失败重放](../../../typescript/test/recover-failure-replay.test.ts) 和 [真实签发 MCP](../../../typescript/test/submitter-mcp-stdio.test.ts)。覆盖 1.1–1.5，对照 provider 请求、会话可读事实与远端计数。Node ≥24 在 `typescript/` 执行 `PATH=/opt/homebrew/bin:$PATH npm test`。
+  - 证据：新增并全绿通过 `test/discover-deferred-tools.test.ts`（12/12）与 `test/discover-deferred-admission.test.ts`（15/15，含共享主链 `milestone main chain: deferred MCP + local discovery, drift refresh, revoke, cold reopen, and recovery`）；Node ≥24 全量 `cd typescript && PATH=/opt/homebrew/bin:$PATH npm test` → **2844 pass / 0 fail / 2 skipped**（真实 stdio MCP 延迟串联缺口见 1.5）。
+- [x] 2.3 扩充 [实际 tarball 消费](../../../typescript/scripts/check-package.mjs)，执行 `PATH=/opt/homebrew/bin:$PATH npm run test:package`；仓库外仅依赖该 `.tgz` 的公开类型/API，跑通搜索、下一 answer 原名调用一次、冷开幂等重读零业务动作。
+  - 证据：`cd typescript && PATH=/opt/homebrew/bin:$PATH npm run test:package` → `solaris-agent-0.2.1.tgz (solaris-agent@0.2.1, 255 entries, 545.7 KiB, LICENSE included): ESM consumer completed in 1 model call, replay 0, tsc typescript 5.9.3 --noEmit --strict ok against dist/src/index.d.ts`（含延迟发现主链 `deferredExecutions=1`、`deferredReplayCalls=0`、猜名 `tool-not-allowed` 与 `deferredTools` 严格类型校验）。
+
+## 3. Python
+
+- [x] 3.1 在 [宿主声明](../../../python/src/solaris_agent/definitions/README.md)、[工具运行时](../../../python/src/solaris_agent/core/tool/README.md)、[请求驱动](../../../python/src/solaris_agent/core/execution/README.md) 和 [会话恢复](../../../python/src/solaris_agent/session/README.md) 实现 1.1–1.5，同步 [原生约束](../../../python/openspec/specs/native-runtime/spec.md)、公开 API 与受影响模块说明。
+  - 证据：已完成三阶段声明/检索/准入/恢复实现并同步 `python/openspec/specs/native-runtime/spec.md` 的 `search_tools` 保留名与内部记录澄清。
+- [x] 3.2 经公开 SDK 扩充 [分层声明](../../../python/tests/test_tool_declaration_layers.py)、[压缩恢复](../../../python/tests/test_summary_resume.py)、[MCP 已出站恢复](../../../python/tests/test_submitter_mcp_recovery.py) 和 [真实签发 MCP](../../../python/tests/test_submitter_mcp_stdio.py)。覆盖 1.1–1.5，对照 provider 请求、取消/超时竞态、已提交状态与派发计数。在 `python/` 执行 `.venv/bin/python -m pytest -q tests`。
+  - 证据：新增并全绿通过 `tests/test_discover_deferred_tools.py`（13/13）与 `tests/test_discover_deferred_admission.py`（15/15，含共享主链 `test_milestone_main_chain`）；全量 `cd python && .venv/bin/python -m pytest -q tests` → **2015 passed, 1863 subtests passed, 0 failed**（真实 stdio MCP 延迟串联缺口见 1.5）。
+- [x] 3.3 扩充 [实际 wheel 消费](../../../python/scripts/check-package.py)，在仓库外全新 venv 安装 `.whl`，通过公开 API 跑通本机发现、原名执行、冷开幂等；另以 `--mcp` 核验可选 MCP 路径，记录真实派发次数。
+  - 证据：默认 wheel：`cd python && .venv/bin/python scripts/check-package.py` → `package-check: OK solaris_agent-0.2.1-py3-none-any.whl version=0.2.1 mode=default entries=142 size=431785B readme=text/markdown license=LICENSE consumer_calls=1 replay_calls=0 artifact_pages=3 recall_attempts=1 recall_pages=2 deferred_execs=1 deferred_replays=0`；可选 MCP extra：`cd python && .venv/bin/python scripts/check-package.py --mcp` → `package-check: OK ... mode=mcp ... deferred_execs=1 deferred_replays=0`（验证 `[mcp]` extra 安装、`define_mcp_tools` 公开声明与本机延迟发现主链；真实远端 stdio MCP 派发见 1.5 缺口）。
+
+## 4. Rust
+
+- [x] 4.1 在 [宿主声明](../../../rust/src/definitions/README.md)、[工具注册及批次](../../../rust/src/core/tool/README.md)、[请求驱动](../../../rust/src/core/execution/README.md) 和 [会话恢复](../../../rust/src/session/README.md) 实现 1.1–1.5，同步 [原生约束](../../../rust/openspec/specs/native-runtime/spec.md)、公开 API 与受影响模块说明。
+  - 证据：已完成核心实现并同步 `rust/openspec/specs/native-runtime/spec.md` 的八个保留名（含 `search_tools`）与延迟发现内部记录澄清。
+- [x] 4.2 经公开 SDK 扩充 [分层声明](../../../rust/tests/tool_declaration_layers.rs)、[压缩恢复](../../../rust/tests/summary_resume.rs)、[失败重放](../../../rust/tests/recover_failure_replay.rs) 和 [MCP 签发](../../../rust/tests/submitter_mcp.rs)。覆盖 1.1–1.5，对照 provider 请求、原 deadline、取消与持久提交竞态及真实 MCP 写入次数。在 `rust/` 执行 `cargo test` 与 `cargo test --features mcp`。
+  - 证据：新增并全绿通过 `tests/discover_deferred_tools.rs`（12/12）、`tests/discover_deferred_admission.rs`（15/15，含共享主链 `milestone_main_chain_discover_drift_revoke_cold_reopen_and_recover`）及 `src/core/tool/mcp_tests.rs::deferred_mcp_*`（3/3，含 `deferred_mcp_milestone_main_chain_discover_refresh_drift_revoke_and_recover`）；全量 `cargo test` → **1642 passed, 0 failed, 0 ignored**（137 binaries），`cargo test --features mcp` → **1661 passed, 0 failed, 0 ignored**（137 binaries；验证后已删除 `rust/target/` 并保留 `rust/Cargo.lock`；真实 stdio MCP 延迟串联缺口见 1.5）。
+- [x] 4.3 扩充 [实际 crate 消费](../../../rust/scripts/check-package.py)，在源码外从 `.crate` 解包构建独立 consumer，通过公开 API 跑通本机发现、原名执行、冷开幂等；可选 MCP feature 单独验证。按项目规则清理本项目测试生成的 `target/` 并保留锁文件。
+  - 证据：`cd rust && python3 scripts/check-package.py` → `solaris-agent 0.2.1: crate 1598268 bytes, 319 files, consumer model calls 1`（源码外独立 consumer crate 4/4 passed，含 `packaged_crate_discover_deferred_tools_main_chain`：`CONSUMER_DEFERRED_EXECS=1`、`CONSUMER_DEFERRED_REPLAY_CALLS=0`、猜名 `tool-not-allowed`；可选 MCP feature 已通过 crate 内 `cargo test --features mcp` 验证，源码外 consumer 启用 `--features mcp` 尚未独立脚本化；`rust/target/` 已清理并保留 `rust/Cargo.lock`）。
+
+## 5. 对照与交付
+
+- [ ] 5.1 分别记录受控 provider、真实 MCP 和真实模型对照的条件与结果。以相同任务、小型固定目录及大量长尾工具比较直接展示与延迟展示：首轮 schema 字节、正确工具与参数率、额外往返、实报 token/缓存、响应延迟、未声明目标的外部派发次数。未实测的账单或缓存收益标为未知。
+  - 状态：本轮仅完成受控 scripted provider 与内存 MCP 合同/恢复/源码外包消费验收；真实线上模型对照（首轮 schema 字节、正确率、实报 token/缓存与延迟）尚未执行，相关收益标为未知。
+- [ ] 5.2 三语言均完成后复核 [治理与发布规则](../../README.md)，评估 `tool-conversations` 共同 schema 及保留名迁移，按实际发包统一提高包版本并同步 [验收矩阵](../../../docs/implementation-matrix.md)。运行根及三语言严格校验和实际产物消费后，再登记已交付版本并归档。
+  - 状态：归档与发包门禁保持未勾；`docs/implementation-matrix.md` 已更新为“三语言已实现，里程碑验收记录见 tasks.md”，三语言 `native-runtime/spec.md` 已补最小冲突澄清；正式发包版本递增、严格校验与归档留待上线门禁执行。

@@ -101,11 +101,12 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_end_receipt_precedes_claim_without_reusing_its_index(self):
         gate = asyncio.Event()
-        lane = Lane([(gate, tool_result(("end", '{"answer":"obsolete"}'))),
+        lane = Lane([(gate, tool_result(("work", '{"index":0}'))),
                      text_result("revised")])
         protocol = RouterProtocol({PARENT_MARKER: lane})
         work = define_tool(name="work", description="Work.",
-                           parameters=INDEX_SCHEMA, execute=lambda _ctx: {})
+                           parameters=INDEX_SCHEMA,
+                           execute=lambda _ctx: {"answer": "obsolete"})
         session = self.create(protocol, tools=[work])
         original = await session.submit(request_id="owner", content="question")
         await self.until(lambda: lane.streams == 1)
@@ -137,10 +138,8 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
         clock = FakeClock()
         time_util.use_clock(clock)
         gate = asyncio.Event()
-        lane = Lane([(gate, tool_result(("end", '{"answer":"kept"}')))])
-        work = define_tool(name="work", description="Work.",
-                           parameters=INDEX_SCHEMA, execute=lambda _ctx: {})
-        session = self.create(RouterProtocol({PARENT_MARKER: lane}), tools=[work],
+        lane = Lane([(gate, text_result("kept"))])
+        session = self.create(RouterProtocol({PARENT_MARKER: lane}),
                               limits={"timeoutMs": 60000})
         original = await session.submit(request_id="owner", content="question")
         await self.until(lambda: lane.streams == 1)
@@ -149,12 +148,13 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
         clock.advance(60000)
         gate.set()
         self.assertEqual(await asyncio.wait_for(original.wait(), 2),
-                         {"status": "completed", "output": {"answer": "kept"}})
+                         {"status": "completed", "output": "kept"})
         self.assertEqual(await stale.wait(), {"status": "discarded", "code": "deadline"})
         terminal = self.rows(session)[-1]["changes"]
-        end_call = next(call for call in session._calls.values() if call["name"] == "end")
-        self.assertIn({"id": "call:" + end_call["callRef"], "value": end_call}, terminal)
-        self.assertTrue(any(change["value"].get("role") == "tool" for change in terminal))
+        self.assertFalse(any(change["id"].startswith("call:") for change in terminal))
+        messages = [change["value"] for change in terminal
+                    if change["id"].startswith("message:")]
+        self.assertEqual([item.get("role") for item in messages], ["assistant"])
         self.assertTrue(any(change["id"].startswith("point:") for change in terminal))
         self.assertEqual(lane.streams, 1)
 
@@ -166,7 +166,7 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
             return tool_result(("conversation_message", json.dumps({
                 "mode": "send", "conversationId": parent_id, "content": "new material"})))
 
-        parent = Lane([create_call("probe"), tool_result(("end", '{"answer":"obsolete"}')),
+        parent = Lane([create_call("probe"), text_result("obsolete"),
                        text_result("revised")])
         child = Lane([(send_gate, send_parent), tool_result(("end", '{"answer":"child"}'))])
         protocol = RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child})
@@ -178,12 +178,11 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
                          {"status": "completed", "output": "revised"})
         messages = session._messages
         self.assertEqual([message["role"] for message in messages],
-                         ["system", "user", "assistant", "tool", "assistant",
-                          "tool", "user", "assistant"])
-        self.assertEqual(messages[5]["name"], "end")
-        self.assertEqual(messages[5]["callRef"], messages[4]["toolCalls"][0]["callRef"])
-        self.assertIn("new material", messages[6]["content"])
-        self.assertEqual([message["index"] for message in messages], list(range(8)))
+                         ["system", "user", "assistant", "tool", "user",
+                          "assistant"])
+        self.assertNotIn("end", [message.get("name") for message in messages])
+        self.assertIn("new material", messages[4]["content"])
+        self.assertEqual([message["index"] for message in messages], list(range(6)))
         self.assertEqual(parent.streams, 3)
 
     async def test_parallel_batch_pairs_all_receipts_before_fifo_steers(self):
@@ -279,6 +278,40 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
                          ["input:stale", "input:valid"])
         self.assertEqual([item["content"] for item in session._messages[1:]],
                          ["question", "focus", "done"])
+
+    async def test_expired_only_interrupt_continues_without_tightening_parent(self):
+        from .test_interrupt_in_turn import HeldAnswer
+        clock = FakeClock()
+        time_util.use_clock(clock)
+        protocol = HeldAnswer()
+        session = self.create(protocol, limits={"timeoutMs": 60000})
+        root = await session.submit(request_id="root", content="question")
+        await asyncio.wait_for(protocol.started.wait(), 2)
+        turn = session._inputs["root"]["turnId"]
+        clock.advance(-60001)
+        fix = await session.submit(request_id="fix", mode="interrupt", turn_id=turn, content="expired")
+        clock.advance(60001)
+        protocol.release.set()
+        self.assertEqual(await asyncio.wait_for(root.wait(), 2), {"status": "completed", "output": "fresh"})
+        self.assertEqual(await fix.wait(), {"status": "discarded", "code": "deadline"})
+        self.assertEqual(session._inputs["fix"]["turnId"], turn)
+        self.assertEqual([m["content"] for m in session._messages if m["role"] == "user"], ["question"])
+        self.assertEqual(len(protocol.requests), 2)
+
+    async def test_steers_on_both_sides_of_interrupt_keep_physical_order(self):
+        from .test_interrupt_in_turn import HeldAnswer
+        protocol = HeldAnswer()
+        session = self.create(protocol)
+        root = await session.submit(request_id="root", content="q")
+        await asyncio.wait_for(protocol.started.wait(), 2)
+        turn = session._inputs["root"]["turnId"]
+        await session.submit(request_id="z", mode="steer", content="first")
+        await session.submit(request_id="m", mode="interrupt", turn_id=turn, content="second")
+        await session.submit(request_id="a", mode="steer", content="third")
+        protocol.release.set()
+        await asyncio.wait_for(root.wait(), 2)
+        self.assertEqual([m["content"] for m in protocol.requests[1]["payload"]["messages"] if m["role"] == "user"],
+                         ["q", "first", "second", "third"])
 
     async def test_expired_only_does_not_invalidate_the_original_candidate(self):
         clock = FakeClock()
@@ -559,10 +592,7 @@ class SteerConsumptionTests(unittest.IsolatedAsyncioTestCase):
         await self._final_sync_gate(text_result("obsolete"))
 
     async def test_final_end_gate_claims_reentrant_input_after_its_receipt(self):
-        work = define_tool(name="work", description="Work.",
-                           parameters=INDEX_SCHEMA, execute=lambda _ctx: {})
-        await self._final_sync_gate(
-            tool_result(("end", '{"answer":"obsolete"}')), tools=[work])
+        await self._final_sync_gate(text_result("obsolete"))
 
     async def _final_sync_gate(self, candidate, *, tools=()):
         gate = asyncio.Event()

@@ -8,6 +8,7 @@
     A channel that declared delegation binds this state as the delegation
     tree's commit boundary: investigations create children through it, and
     every input terminal cascades the closure over their subtrees. */
+import type { Provider } from '../definitions/provider.js';
 import type { WorkflowBinding } from '../definitions/workflowChannel.js';
 import type { ToolAccess, ToolDefinition } from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
@@ -26,6 +27,8 @@ import { deadlineAfter, now } from '../util/time.js';
 import { newRef } from '../util/ids.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { authorizeRequestRead, skillOutbound } from '../core/model/skillText.js';
+import type { RecallExecution, RecallOutcome } from '../core/tool/batch.js';
+import { runRecall } from './recall.js';
 import type { FrozenRequest } from '../core/model/request.js';
 import type { CompactionContinuation } from '../core/execution/compaction.js';
 import { WorkflowInvocation } from '../core/execution/workflow/context.js';
@@ -160,6 +163,10 @@ export class WorkflowSession implements WorkflowPort {
   /** Current read of every source one frozen request is about to send. */
   authorizeSources(request: FrozenRequest): void {
     authorizeRequestRead(this.session, request);
+  }
+
+  recall(execution: RecallExecution): Promise<RecallOutcome> {
+    return runRecall(this.session, execution);
   }
 
   get tools(): ReadonlyMap<string, ToolDefinition> {
@@ -332,7 +339,7 @@ export class WorkflowSession implements WorkflowPort {
       rebuilt and the answer is not sampled again. The caller has already bound
       the awaiting input and passed the `execute` gate; every write of this
       drive still rechecks that grant. */
-  async continueInvestigation(position: CompactionContinuation): Promise<void> {
+  async continueInvestigation(position: CompactionContinuation | { readonly conversationKey: string; readonly replacement?: string; readonly replacementRequest?: FrozenRequest }): Promise<void> {
     const carrier = this.investigationByHistory(position.conversationKey);
     if (carrier === undefined) throw new ServiceError('corrupt-session', 503);
     // The investigation's own completion gate joins its children, so the
@@ -343,11 +350,21 @@ export class WorkflowSession implements WorkflowPort {
     if (delegation !== null) resumeAfterRestart(delegation, carrier.conversation.turnId);
     const context = new WorkflowInvocation(this);
     try {
-      await context.continueInvestigation(carrier, { requestRef: position.replacement, record: position.replacementRequest });
+      await context.continueInvestigation(
+        carrier,
+        position.replacement === undefined ? undefined : { requestRef: position.replacement, record: position.replacementRequest! },
+      );
     } finally {
       context.close();
       await context.drain();
     }
+  }
+
+  /** @internal Commit a recovered recall pairing batch onto an open investigation. */
+  commitRecallPairing(changes: readonly Change[]): void {
+    if (this.session.closing || this.settled()) throw new ServiceError('cancelled');
+    if (this.channel.kind === 'workflow') requireCurrentBranch(this.records, this.session.inputs.get(this.requestId)?.branchId);
+    this.append(changes);
   }
 
   /** Resolve one configuration name to its frozen runtime binding. */
@@ -554,20 +571,36 @@ export class WorkflowSession implements WorkflowPort {
     return this.session.inputs.get(this.requestId)?.deadlineAt;
   }
 
-  check(action: 'read' | 'execute'): void {
-    this.session.check(action);
+  check(action: 'read' | 'execute', model?: string): void {
+    this.session.check(action, model);
   }
 
   toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null {
     return this.session.toolDecision(action, tool, sources);
   }
 
-  checkTool(action: 'read' | 'execute', tool: ToolAccess): void {
-    this.session.checkTool(action, tool);
+  sourceDecision(sources: readonly string[]): boolean | null {
+    return this.session.sourceDecision(sources);
   }
 
-  secretFor(binding: WorkflowBinding): string {
-    return this.session.secretFor(binding.provider);
+  skillCatalog(): { readonly entries: readonly { readonly id: string; readonly description: string; readonly whenToUse: string }[]; readonly catalogBudgetTokens: number } {
+    return this.session.skillCatalog;
+  }
+
+  checkTool(action: 'read' | 'execute', tool: ToolAccess, extraSources?: readonly string[]): void {
+    if (extraSources === undefined || extraSources.length === 0) {
+      this.session.checkTool(action, tool);
+      return;
+    }
+    const merged = [...this.session.sourcesOf(tool.name)];
+    for (const source of extraSources) {
+      if (!merged.includes(source)) merged.push(source);
+    }
+    this.session.checkTool(action, tool, merged);
+  }
+
+  secretFor(provider: Provider): string {
+    return this.session.secretFor(provider);
   }
 
   trackTool(callRef: string): () => void {

@@ -86,6 +86,7 @@ fn channel(kind: &str) -> Channel {
         }
         .into(),
         "loop" => LoopChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
@@ -105,6 +106,7 @@ fn channel(kind: &str) -> Channel {
         }
         .into(),
         _ => WorkflowChannel {
+            recall: None,
             configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,

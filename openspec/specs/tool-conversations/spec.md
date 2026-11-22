@@ -1,6 +1,6 @@
 # tool-conversations Specification
 
-共同 Schema：`tool-conversations@0.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+共同 Schema：`tool-conversations@0.2.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
 
 设计依据：[对话执行与委派](../../../docs/design/runtime/05-conversations.md)、[服务接口](../../../docs/design/service/02-api.md)。
 
@@ -17,11 +17,39 @@
 - **WHEN** 模型请求不在允许范围内的工具或资源
 - **THEN** 服务不得执行该动作，返回有界工具错误；模型不得借改名或重启获得额外权限和额度
 
+### Requirement: 工具派发携带可选的可信输入提交者
+
+普通工具派发 SHALL 从产生该调用的冻结请求定位本次 interactive 主 turn 的输入归属。恰有一条已纳入的外部输入，且它带可信 `submitter` 时，原生执行上下文与当前工具 execute 授权描述附该提交者的独立快照。来源集合以请求冻结时的当前 turn 为准，历史、排队输入、委派及内部消息不能成为归属。身份 SHALL 不进入 provider 请求、工具 schema、模型参数、公开查询或模型可见结果。既有未参与本能力的路径省略该字段。
+
+宿主 MAY 为某个已声明 MCP 来源的确切工具名配置身份断言策略。该工具 SHALL 在外部派发之前拒绝缺少唯一可信提交者的调用（`submitter-required`）。当前授权和持久派发资格成立时，SDK SHALL 用实际将发送的 prepared 参数、冻结提交者、原输入 ID、稳定调用 ID、宿主配置的目标受众和实际 MCP 工具名请求宿主签发。当前执行授权未通过、签发失败或调用失去派发资格时 SHALL 零 `tools/call`。断言只以 `tools/call.params._meta` 的 `dev.solaris-agent/submitter-attestation` 扩展键发送，禁止从模型参数或工具列表合成该键。宿主与最终服务约定签名和验签策略，验签和业务授权成功后才允许有副作用。每个启用此策略的工具 SHALL 通过其宿主结果投影后才将允许的结果交给 SDK 证据与回执管道。未启用策略时不调用签发器且保持原 wire 形状。
+
+断言不得写入输入、请求、调用证据或公开错误。已经可能执行的 MCP 调用保持原 `unsafe` 未知结果和零自动重派发合同。
+
+#### Scenario: B 在 A 的在途调用中排队
+- **WHEN** A 的请求已冻结并派发工具后 B 提交下一轮输入
+- **THEN** 此次调用及其接收端验证仍对应 A，B 的下一轮调用对应 B
+
+#### Scenario: 多条外部投递纳入同一轮
+- **WHEN** A 的主 turn 已纳入另一条 steer 后冻结请求，模型请求必须有身份的工具
+- **THEN** 派发前拒绝该受保护调用，其他工具按原合同继续
+
+#### Scenario: 签发回调期间达到原期限
+- **WHEN** 宿主签发已开始，而输入在外部派发前达到原期限
+- **THEN** SDK 不发送该调用，按输入期限收尾并配对已接纳的工具调用；已保存的停止决定优先
+
+#### Scenario: 外部写入后没有收到回执
+- **WHEN** 独立工具服务已写入登记，而 SDK 恢复时只有原 unsafe 派发记录
+- **THEN** SDK 按 `result-unknown` 收束该调用，不再次签发或发送
+
+#### Scenario: MCP 代理改变参数或遗失身份
+- **WHEN** 独立服务接到签名覆盖的参数已变动或缺少断言的调用
+- **THEN** 独立服务拒绝副作用，SDK 不把断言或敏感错误正文写入模型回执
+
 ### Requirement: 显式有界普通工具批并行
 
 interactive、workflow及loop的宿主声明 SHALL 可选提供正安全整数 `limits.maxConcurrentTools`，省略等价于1；generation不支持该字段。该上限随session原配置固定，作用于同一conversation的单批普通工具，不是全服务或委派子项上限。宿主声明大于1表示允许该channel的普通工具相互重叠；服务 SHALL NOT 从 `replay: safe` 推断并行资格，也不得通过运行时配置选择器放大此宿主私有值。
 
-服务 SHALL 按模型原序把连续普通工具分为至多N个声明位置的一组，整组收尾后才开始下一组。`read_artifact`与保留的conversation系统工具 SHALL 作为串行边界；end仍须独占原批。每组每项仍经原schema/parse、字节预算、同prepared与sources的当前授权和停止/原deadline检查。明确拒绝和参数错误仅影响该项；授权未知时本组不得开始外部动作，并沿原blocked收束。调用额度仍先检查整个模型批，不因分组重置。
+服务 SHALL 按模型原序把连续普通工具分为至多N个声明位置的一组，整组收尾后才开始下一组。`read_artifact`与保留的conversation系统工具 SHALL 作为串行边界；有结束候选合同的调查或委派子对话中的 `end` SHALL 独占原批。interactive 主轮按[最终助手回复合同](../interactive-channel/spec.md#requirement-主轮以最终助手回复完成)处置未启用的 `end`。每组每项仍经原schema/parse、字节预算、同prepared与sources的当前授权和停止/原deadline检查。明确拒绝和参数错误仅影响该项；授权未知时本组不得开始外部动作，并沿原blocked收束。调用额度仍先检查整个模型批，不因分组重置。
 
 服务 SHALL 在外部调用前持久保存该组所有准派发调用的原prepared及可能派发事实，保存失败则该组零派发；已声明但尚未进入派发组的调用不得误记为已执行。外部结果允许以任意顺序返回，但模型可见回执 SHALL 按原声明顺序持久配对。全部原批配对前不得派发下一模型或进行历史压缩。已保存证据用于剩余配对，不为了格式化重做外部动作。
 
@@ -99,7 +127,11 @@ interactive、workflow及loop的宿主声明 SHALL 可选提供正安全整数 `
 
 ### Requirement: 完整上下文预算
 
-服务 SHALL 在每次模型调用前对固定内容、历史、工具定义和输出预留检查完整预算。conversation 主请求超预算时仅可采用下文规定的 W-05 阻塞压缩；无合法压缩机会、压缩失败或仍超预算时 SHALL 按 context-budget 收尾，不删除约束或截断历史。generation 和 workflow 的无 conversation 直接请求不进入该压缩路径。恢复不得重置原额度和期限。
+服务 SHALL 在每次模型调用前对固定内容、历史、工具定义、模型会实际收到的技能正文和输出预留检查完整预算。估算与派发 SHALL 使用相同的模型可见正文，技能由本次请求冻结的来源和会话快照提供。发送前仍须核对当前读取授权。conversation 主请求超预算时仅可采用下文规定的 W-05 阻塞压缩；无合法压缩机会、压缩失败或仍超预算时 SHALL 按 context-budget 收尾，不删除约束或截断历史。generation 和 workflow 的无 conversation 直接请求不进入该压缩路径。恢复不得读取新部署的技能正文来替换原快照，不重置原额度和期限。
+
+#### Scenario: 技能正文使请求达到预算
+- **WHEN** 一条请求在实际加入快照中的技能正文后达到或超过输入预算
+- **THEN** 依既有一次性压缩规则处理；压缩不可用或仍不够时返回 `context-budget`，超预算请求零发送
 
 #### Scenario: 工具结果加入后预算不足
 - **WHEN** 工具回执已保存且配对，下一模型请求超预算，且没有合法压缩机会或压缩后仍无法满足预算

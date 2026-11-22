@@ -4,18 +4,21 @@ import { ServiceError } from '../errors/serviceError.js';
 import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
 import type { Limits, Sampling } from './configOptions.js';
-import { captureDeclaration, captureInstructionPresets, freezeSurface, keepKnowledge } from './configuration.js';
+import { captureDeclaration, captureInstructionPresets, freezeSurface, keepDiscoverable, keepKnowledge } from './configuration.js';
+import type { DiscoverableSkillEntry } from './configuration.js';
 import type { ConfigurationDeclaration, ConfigurationSurface, InstructionPresetTable } from './configuration.js';
+import { readRecall } from './channel.js';
+import type { RecallDeclaration } from './channel.js';
 import { parseDelegation } from './delegation.js';
 import type { Delegation, DelegationInput } from './delegation.js';
 import { splitModel } from './provider.js';
 import type { Provider, ProviderModel } from './provider.js';
-import { TOOL_NAME } from './tool.js';
+import { readDeferredNames, TOOL_NAME } from './tool.js';
 import type { ToolDefinition } from './tool.js';
 
-const INPUT_KEYS = ['name', 'version', 'execute', 'initial', 'advance', 'progress', 'readOutput', 'delegation', 'limits', 'configuration'];
+const INPUT_KEYS = ['name', 'version', 'execute', 'initial', 'advance', 'progress', 'readOutput', 'delegation', 'limits', 'configuration', 'recall'];
 const EXECUTE_KEYS = ['configurations'];
-const CONFIGURATION_KEYS = ['model', 'instructions', 'sampling', 'tools', 'end'];
+const CONFIGURATION_KEYS = ['model', 'instructions', 'sampling', 'tools', 'deferredTools', 'end'];
 
 /** The declared budgets of one workflow: its deadline and its investigation ceilings.
 
@@ -34,6 +37,8 @@ export type WorkflowConfiguration = {
   sampling: Sampling;
   /** The declared user tools, three-state; see `readTools` for the assembly meaning. */
   tools?: readonly string[];
+  /** Ordinary tools whose schemas stay hidden. Omission and `[]` show the effective tools. */
+  deferredTools?: readonly string[];
   /** The investigation completion schema; a configuration without it cannot investigate. */
   end?: Record<string, unknown>;
 };
@@ -98,6 +103,14 @@ export type WorkflowChannel = {
   knowledgeDirectory?: string;
   /** Declared ids, or null when `ids` was omitted and init discovers them. */
   knowledgeIds?: readonly string[] | null;
+  /** Host-authored discoverable entries. Absent means discovery is off. */
+  discoverableEntries?: readonly DiscoverableSkillEntry[];
+  /** The directory used when knowledge did not supply one. */
+  discoverableDirectory?: string;
+  /** Token budget for one catalog disclosure. Absent until discovery is declared. */
+  catalogBudgetTokens?: number;
+  /** Host synthesis choice. Absent and `{synthesis:false}` both freeze evidence-only recall. */
+  recall?: RecallDeclaration;
 };
 
 export type WorkflowChannelInput = {
@@ -112,6 +125,8 @@ export type WorkflowChannelInput = {
   limits?: Limits;
   /** The public configuration surface this channel opens to callers. */
   configuration?: ConfigurationDeclaration;
+  /** Optional compacted-history recall. Omission keeps lexical evidence only. */
+  recall?: RecallDeclaration;
 };
 
 /** One host-authored configuration: the sampling and tool defaults are omitted. */
@@ -120,6 +135,8 @@ export type WorkflowConfigurationInput = {
   instructions: string;
   sampling?: Sampling;
   tools?: readonly string[];
+  /** Registered ordinary names to hide. Omission and `[]` show every selected tool. */
+  deferredTools?: readonly string[];
   end?: Record<string, unknown>;
 };
 
@@ -167,6 +184,8 @@ export function readConversationConfiguration(name: string, value: unknown): Wor
   };
   const tools = readTools(value.tools);
   if (tools !== undefined) configuration.tools = tools;
+  const deferredTools = readDeferredNames(value.deferredTools);
+  if (deferredTools !== undefined) configuration.deferredTools = deferredTools;
   const end = readEnd(value.end);
   if (end !== undefined) configuration.end = end;
   return configuration;
@@ -230,5 +249,8 @@ export function defineWorkflowChannel(input: WorkflowChannelInput): WorkflowChan
   const presets = captureInstructionPresets(raw.configuration);
   if (Object.keys(presets).length > 0) channel.instructionPresets = presets;
   keepKnowledge(channel, raw.configuration);
+  keepDiscoverable(channel, raw.configuration);
+  const recall = readRecall(raw.recall);
+  if (recall !== undefined) channel.recall = recall;
   return channel;
 }

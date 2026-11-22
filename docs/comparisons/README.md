@@ -2,6 +2,7 @@
 
 | 文档 | 一句话定位 |
 |---|---|
+| [按需工具、技能和历史召回](on-demand-tools-skills-and-recall.md) | 对照 Grow、Pi 和 DeepSeek Harness，评估 Solaris 的引用分页、按需发现和带来源的历史问答。 |
 | [Grow 压缩摘要与权限 Sideband](grow-compaction-and-permission-sideband.md) | 实际选区、摘要结构与自动权限分类；区分源码事实和 Solaris 接入建议。 |
 | [从输入到完成的执行路径](input-to-completion.md) | 按实际用户/宿主入口连续追踪各层调用与回流，作为系统阅读的第一入口。 |
 | [Prompt cache 与上下文 token 预估](cache-and-token-estimation.md) | 区分远端缓存、本地上下文缓存、usage 锚点与请求预算，对照四种 agent 运行时。 |
