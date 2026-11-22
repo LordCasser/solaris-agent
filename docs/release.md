@@ -4,8 +4,8 @@
 
 ## 当前发布概览
 
-- **本地交付版本**：三语言清单与锁文件统一为 `0.2.1`，另提供独立 Python 源码与可安装归档。采用指定的包版本，包含 interactive 配置迁移与新增的可信提交者接口。 [变更与升级说明](../CHANGELOG.md#021--本地交付)
-- **当前已冻结的发布基线**：`0.2.0`（附注 tag `v0.2.0` 指向提交 `ffc4342`）。在该基线中，三语言包版本统一为 `0.2.0`，`workflow-channel` 与 `session-configuration` schema 为 `0.2.0`，其余 9 项为 `0.1.0`。
+- **当前本地发布基线（`0.3.0`）**　三语言包与锁文件统一递增，七项归档能力涉及六项共同 schema 升版。[变更与升级说明](../CHANGELOG.md)
+- **最近带附注 tag 的发布基线**：`0.2.0`（附注 tag `v0.2.0` 指向提交 `ffc4342`）。在该基线中，三语言包版本统一为 `0.2.0`，`workflow-channel` 与 `session-configuration` schema 为 `0.2.0`，其余 9 项为 `0.1.0`。
 - **首个发布基线**：`0.1.0`（附注 tag `v0.1.0` 指向提交 `4a8f68f`）。
 - **许可证与分发范围**：本项目采用 **Proprietary / All rights reserved** 许可（见 [LICENSE](../LICENSE)）。三个语言包仅允许上传至私有 registry 或在书面许可下交付，不得发布到公共 npm、PyPI 或 crates.io。
 
@@ -74,6 +74,24 @@ shasum -a 256 dist/sdk/*
 构建核验结束后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本地编译产物。
 
 ## 发布记录
+
+### v0.3.0 发布记录（2026-11-22）
+
+| 项目 | 记录 |
+|---|---|
+| 整体与语言包版本 | 整体、TypeScript、Python、Rust 均为 `0.3.0` |
+| 共同 schema 升至 `0.3.0` | `tool-conversations`、`session-configuration`、`interactive-channel` |
+| 共同 schema 升至 `0.2.0` | `timeline-branches`、`usage-statistics`、`conversation-delegation` |
+| 发布范围 | 七项共同 change 已归档并合入主规格，完整版本映射及升级动作见[根 README](../README.md#版本与兼容性) 和 [CHANGELOG](../CHANGELOG.md) |
+| 交付状态 | 本地源码版本基线。附注 tag、正式分发产物与 registry 上传待执行 |
+
+本次发布一致性检查通过，覆盖三份包清单、三份锁文件及 11 项共同 schema。根主规格严格校验 12/12 通过，三份原生实现主规格也各自通过严格校验。
+
+| 快速回归 | 结果 |
+|---|---|
+| TypeScript，Node.js `26.13.1` | 2,945 项通过，2 项可选 stdio 用例跳过 |
+| Python | 全量重跑 2,112 项及 1,894 个子测试通过。首轮一项 20 毫秒期限用例失败，该用例单独复核通过 |
+| Rust，默认特性 | 142 个测试目标全部通过，共 1,735 项通过，0 项忽略 |
 
 ### v0.2.0 发布记录（2026-11-19）
 

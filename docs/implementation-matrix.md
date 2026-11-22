@@ -4,46 +4,46 @@
 
 阅读说明：
 
-- **当前验收基线（v0.2.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.3.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
 
-## 当前共同规格与三语言验收总表（v0.2.0）
+## 当前共同规格与三语言验收总表（v0.3.0）
 
 | 共同规格 | Schema 版本 | TypeScript | Rust | Python | 核心覆盖与验证入口 |
 |---|---|---|---|---|---|
-| [session-service](../openspec/specs/session-service/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 持久接纳、按 `requestId` 幂等返回、三态授权、停止优先、显式 `recover`、元数据/列表/静止删除、实现绑定与 `rebind`、有界 `watch` 观察流 |
-| [session-configuration](../openspec/specs/session-configuration/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | 有限配置选项暴露与修改、`skills` 目录扫描与冻结、输入树共享执行预算、声明期限的 workflow `limits.timeoutMs` |
+| [session-service](../openspec/specs/session-service/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | 持久接纳、按 `requestId` 幂等返回、三态授权、停止优先、显式 `recover`、元数据/列表/静止删除、实现绑定与 `rebind`、有界 `watch` 观察流 |
+| [session-configuration](../openspec/specs/session-configuration/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 有限配置选项暴露与修改、`skills` 目录扫描与冻结、输入树共享执行预算、声明期限的 workflow `limits.timeoutMs` |
 | [generation-channel](../openspec/specs/generation-channel/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 单会话单输入、无工具生成、输出结构校验、流式过程不泄露未校验正文 |
 | [workflow-channel](../openspec/specs/workflow-channel/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | `initial`/`advance` 检查点、稳定 key 缓存、直接请求同 key 在途唯一、同阶段并行子调查、必备 `end` 工具与漏调纠正、通道级 `timeoutMs` |
-| [interactive-channel](../openspec/specs/interactive-channel/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 多轮主对话、`followUp` 忙碌队列、`steer` 同轮安全边界补充、`interruptAndSend` 原子打断发送、流式正文与推理块观察 |
+| [interactive-channel](../openspec/specs/interactive-channel/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 多轮主对话、`followUp` 忙碌队列、`steer` 同轮安全边界补充、`interruptAndSend` 原子打断发送、流式正文与推理块观察 |
 | [loop-channel](../openspec/specs/loop-channel/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 首次输入触发固定间隔调度、轮次不重叠、跳过错过时间点、各轮独立上下文、单轮取消与整个调度停止 |
-| [tool-conversations](../openspec/specs/tool-conversations/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 本机与 MCP 工具、大参数与大结果不可变附件、有界模型投影、回执配对、`maxConcurrentTools` 批次并发、已闭合范围阻塞压缩 |
-| [timeline-branches](../openspec/specs/timeline-branches/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 同文件多分支时间线、安全截点、空闲 `rewind`、固定分支历史游标、workflow 显式续行与分支级接纳/取消控制 |
-| [model-catalog](../openspec/specs/model-catalog/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | `providerId/modelId` 唯一身份、wire 映射、请求材料与技能来源冻结、模型响应引用消重、上下文预算只读查询 |
-| [usage-statistics](../openspec/specs/usage-statistics/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 逐字段确认的 token 与缓存用量、累计覆盖更新、未知值不补零、按会话/输入/对话/轮次的只读统计 |
-| [conversation-delegation](../openspec/specs/conversation-delegation/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 受监督父子对话创建、`observe(wait=true)` 无采样等待与死锁检测、`ask` 闭合快照问答、`send` 线索投递、局部取消与代数上限 |
+| [tool-conversations](../openspec/specs/tool-conversations/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 本机与 MCP 工具、大参数与大结果不可变附件、有界模型投影、回执配对、`maxConcurrentTools` 批次并发、已闭合范围阻塞压缩 |
+| [timeline-branches](../openspec/specs/timeline-branches/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | 同文件多分支时间线、安全截点、空闲 `rewind`、固定分支历史游标、workflow 显式续行与分支级接纳/取消控制 |
+| [model-catalog](../openspec/specs/model-catalog/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | `providerId/modelId` 唯一身份、wire 映射、请求材料与技能来源冻结、模型响应引用消重、上下文预算只读查询 |
+| [usage-statistics](../openspec/specs/usage-statistics/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | 逐字段确认的 token 与缓存用量、累计覆盖更新、未知值不补零、按会话/输入/对话/轮次的只读统计 |
+| [conversation-delegation](../openspec/specs/conversation-delegation/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | 受监督父子对话创建、`observe(wait=true)` 无采样等待与死锁检测、`ask` 闭合快照问答、`send` 线索投递、局部取消与代数上限 |
 
 ---
 
-## 待实施的按需能力
+## v0.3.0 七项按需能力与核心交互验收
 
 | 根 change 与验收清单 | TypeScript | Rust | Python |
 |---|---|---|---|
-| [大工具结果的分页与展示文本续读](../openspec/changes/make-artifact-references-readable/tasks.md) | 三语言已实现，里程碑验收记录见 tasks.md | 三语言已实现，里程碑验收记录见 tasks.md | 三语言已实现，里程碑验收记录见 tasks.md |
-| [已压缩历史精读、检索与可选合成](../openspec/changes/recall-compacted-history/tasks.md) | 三语言已实现，里程碑验收记录见 tasks.md | 三语言已实现，里程碑验收记录见 tasks.md | 三语言已实现，里程碑验收记录见 tasks.md |
-| [延迟展示工具的按需发现](../openspec/changes/discover-deferred-tools/tasks.md) | 三语言已实现，里程碑验收记录见 tasks.md | 三语言已实现，里程碑验收记录见 tasks.md | 三语言已实现，里程碑验收记录见 tasks.md |
-| [按需发现与加载技能](../openspec/changes/discover-and-load-skills/tasks.md) | 三语言已实现，里程碑验收记录见 tasks.md | 三语言已实现，里程碑验收记录见 tasks.md | 三语言已实现，里程碑验收记录见 tasks.md |
-| [E 同树附件显式交接](../openspec/changes/hand-off-artifacts-within-tree/tasks.md) | 两跳读页、撤权、冷恢复及 tarball 消费通过 | 两跳读页、撤权、冷恢复及 wheel 消费通过 | 两跳读页（含 `.crate` 消费链）、撤权、冷恢复及 20 项交接专项通过；归属接线回归已修复 |
-| [F 空闲手动压缩](../openspec/changes/manual-idle-compaction/tasks.md) | tarball 公开入口通过 | 解包 `.crate` 公开入口通过 | wheel 公开入口通过 |
-| [G 同轮原位打断](../openspec/changes/interrupt-in-turn/tasks.md) | 存活 child、旧采样计量、固定游标、显式冷恢复及 tarball 消费通过 | 同链与真实进程硬退出恢复、解包 `.crate` 消费通过 | 同链与 wheel 消费通过；HTTP 目标轮接线、终态材料读取和旧 queued/discarded 空 turnId 已修复 |
+| [A 大工具结果的分页与展示文本续读](../openspec/changes/archive/2026-11-22-make-artifact-references-readable/tasks.md) | 已实现 | 已实现 | 已实现 |
+| [B 已压缩历史精读、检索与可选合成](../openspec/changes/archive/2026-11-22-recall-compacted-history/tasks.md) | 已实现 | 已实现 | 已实现 |
+| [C 延迟展示工具的按需发现](../openspec/changes/archive/2026-11-22-discover-deferred-tools/tasks.md) | 已实现 | 已实现 | 已实现 |
+| [D 按需发现与加载技能](../openspec/changes/archive/2026-11-22-discover-and-load-skills/tasks.md) | 已实现 | 已实现 | 已实现 |
+| [E 同树附件显式交接](../openspec/changes/archive/2026-11-22-hand-off-artifacts-within-tree/tasks.md) | 两跳读页、撤权、冷恢复及 tarball 消费通过 | 两跳读页（含 `.crate` 消费链）、撤权、冷恢复及 20 项交接专项通过 | 两跳读页、撤权、冷恢复及 wheel 消费通过 |
+| [F 空闲手动压缩](../openspec/changes/archive/2026-11-22-manual-idle-compaction/tasks.md) | tarball 公开入口通过 | 解包 `.crate` 公开入口通过 | wheel 公开入口通过 |
+| [G 同轮原位打断](../openspec/changes/archive/2026-11-22-interrupt-in-turn/tasks.md) | 存活 child、旧采样计量、固定游标、显式冷恢复及 tarball 消费通过 | 同链与真实进程硬退出恢复、解包 `.crate` 消费通过 | 同链与 wheel 消费通过；HTTP 目标轮接线、终态材料读取和旧 queued/discarded 空 turnId 已修复 |
 
-Python 已有公开入口可复现旧版满页回执再次被截断。此项记录作为回归基线；目标行为的验收证据在实现后逐项登记。[对照结果](comparisons/on-demand-tools-skills-and-recall.md)
+Python 旧版满页回执再次被截断的复现记录提供回归基线。A 项归档记录核对了分页后的完整正文。[旧版对照结果](comparisons/on-demand-tools-skills-and-recall.md)
 
 ## 开发分支增量验收
 
 ### Chat Completions 网关配置
 
-TypeScript、Python、Rust 均通过声明校验、真实回环 HTTP 发送及显式恢复测试。已在源码目录外用 npm tarball、Python wheel 和解包的 Rust `.crate` 连接同一个受控 SSE 网关，核对精确地址与标准后缀模式。绑定漂移后显式恢复零发送，同凭证引用可以轮换值。网关增量对应 `model-catalog@0.2.0`，待下一包版本发布。 [变更与各语言测试](../openspec/changes/configure-chat-gateway/tasks.md)
+TypeScript、Python、Rust 均通过声明校验、真实回环 HTTP 发送及显式恢复测试。已在源码目录外用 npm tarball、Python wheel 和解包的 Rust `.crate` 连接同一个受控 SSE 网关，核对精确地址与标准后缀模式。绑定漂移后显式恢复零发送，同凭证引用可以轮换值。网关增量对应 `model-catalog@0.2.0`，纳入 `0.3.0` 包版本。 [变更与各语言测试](../openspec/changes/configure-chat-gateway/tasks.md)
 
 ### 模型请求绑定与上下文预算
 

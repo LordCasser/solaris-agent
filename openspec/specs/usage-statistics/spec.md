@@ -3,7 +3,7 @@
 ## Purpose
 定义原 attempt 上的逐字段确认、token 与缓存覆盖统计、scope 和当前授权读取。
 
-共同 Schema：`usage-statistics@0.1.0`。
+共同 Schema：`usage-statistics@0.2.0`。
 
 ## Requirements
 
@@ -25,11 +25,23 @@
 
 ### Requirement: 冻结请求携带执行归属
 
-冻结的模型请求记录 SHALL 携带两个正交的归属字段与一个所有权字段：`origin`（取值 `interactive-turn`、`investigation`、`generation`、`loop-round`、`child-<kind>` 之一，表明本次采样由哪类执行发起）；`purpose`（取值 `answer`、`summary`、`ask` 之一，表明采样角色：主回答采样为 `answer`，预算触发的阻塞摘要为 `summary`，委派问答为 `ask`）；`owner`（发起该请求的输入 requestId；委派后代 conversation 的请求 owner 为其 child 的创建输入链上最近的业务输入）。`origin` 与 `purpose` 不得合并为单一字段。统计按 scope 聚合与活动视图的执行关联 SHALL 以这三个字段为依据，不得以会话全量代替范围。
+冻结的模型请求记录 SHALL 携带两个正交归属字段及所有权字段。`origin` 取 `interactive-turn`、`investigation`、`generation`、`loop-round`、`child-<kind>` 或 `manual-compaction`，表明采样的执行类别。`purpose` 取 `answer`（主回答）、`summary`（阻塞或空闲手动压缩）、`ask`（委派问答）或 `recall`（宿主启用的历史证据合成）。业务请求的 `owner` 关联发起请求的输入 requestId，委派后代沿 child 创建输入链取最近的业务输入。空闲手动摘要的 owner 关联当前会话的 operationId 与主 conversation，无所属业务输入。`origin` 与 `purpose` 不得合并。统计与活动视图 SHALL 按这三个字段和所选范围关联。
+
+历史合成 SHALL 使用独立 requestRef，关联原 ToolCall、发起它的 answer、conversation、turn/调查及输入 owner，继承调用方冻结的完整 provider/model。session 与父子、输入、调查、loop 轮次的既有归属规则均包含该真实 attempt。各维度只计原 attempt 一次。`byPurpose` 仅在实际登记过该类 attempt 时产生 `recall` 行。模型额度按首次冻结逻辑请求在同一提交中扣除，额度查询、精读、确定性搜索、恢复再读配对结果均不得伪造模型调用。已知失败、格式拒绝、取消和结果未知仍按原逐字段统计，不能将未知消耗计为零。
+
+手动摘要 SHALL 冻结 `origin=manual-compaction` 和 `purpose=summary`。其真实 attempt 计入 session 的 totals、byModel、byOrigin 的 `manual-compaction` 行及 byPurpose 的 `summary` 行，独立于输入树的模型额度；单输入用量不得包含该操作。
 
 #### Scenario: 按 input 范围聚合用量
 - **WHEN** 读取方以某 requestId 为范围查询用量，该输入发起过多次采样且其委派 child 也发起过采样
 - **THEN** 结果只包含 owner 为该输入的记录；child 自身份发起的采样按 child 的 owner 链归属，不并入父输入除非归属链如此声明
+
+#### Scenario: 同一输入查找两次只合成一次
+- **WHEN** 一次确定性召回与另一次有辅助 attempt 的召回属于同一调查；后者发生格式错误，随后冷开再次读取已提交回执
+- **THEN** 两次各占一次工具调用，逻辑模型额度只扣该次辅助请求一次；`byPurpose.recall` 只含一个 attempt，正常加入相同输入、调查和 session，保留供应商已报字段；重开不增加消耗或业务 step
+
+#### Scenario: 操作与业务输入同名
+- **WHEN** 已完成输入的 requestId 与之后空闲手动压缩的 operationId 相同，摘要产生一次 attempt
+- **THEN** session 的 `manual-compaction` 和 `summary` 分组各计该 attempt 一次，查询同名输入仍返回其原用量且其剩余模型额度不变
 
 ### Requirement: 逐字段最终确认
 
@@ -190,3 +202,19 @@ byModel、byOrigin 和 byPurpose SHALL 分别把同一范围的 attempt 完整�
 #### Scenario: 交付前撤权
 - **WHEN** 聚合完成后交付前当前 session 读取权被撤销
 - **THEN** 拒绝交付，不返回之前已计算的聚合，也不修改原业务状态
+
+### Requirement: 同轮失效采样与续采的计量
+
+服务 SHALL 按原 `requestRef/attempt` 身份独立计入已经登记的旧采样和新采样，保留冻结的模型身份、`origin=interactive-turn`、`purpose=answer` 及同一业务根输入、conversation、turn 所有权。打断操作本身不登记模型调用。旧 attempt 的 `cancelled` 结算不得撤销已消耗的模型次数或抹去已观测 usage/finalFields。有界排空期间合法到达的计量仅可更新对应旧 attempt，按原字段累计快照规则结算；本地结算封口后丢弃残留回调。不得按取消、出字数或缺失最终块补零或推算最终值。`incompleteAttempts` 仅在 input 或 output 缺少最终确认时为该 attempt 增一，两项都最终确认则不因取消而增一。
+
+服务 SHALL 从 session 实际 attempt 集合派生 `totals/byModel/byOrigin/byPurpose`。按 `requestId` 查打断输入，`pending` 或未纳入即 `discarded` 的执行范围为空；`included` 后沿既有共享 turn 归属规则可与原输入看到重叠的旧、新 answer 用量。子调查和辅助请求各按原归属链计量，不因输入认领复制 owner。冻结、重开、重复认领检查、重投或跨分支继承均不增加计数。
+
+#### Scenario: 旧输出只有临时值
+
+- **WHEN** T 的旧 attempt 已最终确认 input=10、仅临时报告 output=2，局部取消后新 attempt 最终确认 input=15、output=3
+- **THEN** 仅考虑这两个 attempt 的 session 范围得到 attempts=2、incompleteAttempts=1、input.observed=25、output.observed=5、tokens.total=null，两次均归 answer。认领前按打断输入查为 0 次，认领后可见这两个 attempt；不将两份输入查询小计再相加
+
+#### Scenario: 取消与最终计量分别判断
+
+- **WHEN** 旧 attempt 的 input 和 output 均有协议最终确认后被打断，且输入树只剩零次模型额度
+- **THEN** 旧 attempt 仍为 cancelled，原计数与最终字段保留，对 incompleteAttempts 贡献 0；不能以打断返还的额度派发，触发输入树共享限制时原轮按 `model-call-limit` 收尾

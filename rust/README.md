@@ -1,6 +1,6 @@
 # Solaris Agent for Rust
 
-`solaris-agent`（Rust crate，当前版本 **`0.2.1`**，Rust Edition 2024）是 Solaris Agent 的原生异步进程内 SDK。业务应用通过 crate 根导出的声明工厂装配模型服务商（`providers`）、本机工具与可选 stdio MCP 工具源（`registered_tools`/`mcp_sources`）、四类业务通道（`generation`、`workflow`、`interactive`、`loop`）以及三态授权（`Authorize`）与凭证解析（`ResolveCredential`）回调；SDK 基于 Tokio 运行时与 OS 级文件锁（`VolumeLock`）管理会话生命周期、JSONL 原子提交、上下文组装与闭合步阻塞压缩、工具取证、受监督父子对话委派、同文件分支时间线 `rewind`、显式恢复（`recover`）与有界观察流（`watch`）。
+`solaris-agent`（Rust crate，当前版本 **`0.3.0`**，Rust Edition 2024）是 Solaris Agent 的原生异步进程内 SDK。业务应用通过 crate 根导出的声明工厂装配模型服务商（`providers`）、本机工具与可选 stdio MCP 工具源（`registered_tools`/`mcp_sources`）、四类业务通道（`generation`、`workflow`、`interactive`、`loop`）以及三态授权（`Authorize`）与凭证解析（`ResolveCredential`）回调；SDK 基于 Tokio 运行时与 OS 级文件锁（`VolumeLock`）管理会话生命周期、JSONL 原子提交、上下文组装与闭合步阻塞压缩、工具取证、受监督父子对话委派、同文件分支时间线 `rewind`、显式恢复（`recover`）与有界观察流（`watch`）。
 
 对外 HTTP 路由、SSE 编码、身份认证与端口监听由宿主服务自行包装；基于标准库 `TcpListener` 的最小参考交付层见 [examples/http_server.rs](examples/http_server.rs)。跨语言共同行为规格由根 [OpenSpec](../openspec/README.md) 定义，Rust 运行时特有的实现约束见 [rust/openspec/](openspec/README.md)。
 

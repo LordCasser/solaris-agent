@@ -533,7 +533,7 @@ Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversati
 
 > 来源:旧 native-runtime「session 按 channel 绑定实现并显式 rebind」与「session metadata 与静止删除」的打开语义;改写(新树无 rebind、metadata、list/delete,只保留绑定核对与显式恢复)。
 
-`AgentServer.create_session(channel, session_id, principal)` SHALL 按 `(channel, session_id)` 幂等,并把 session 映射到 `data_dir/<channel>/<sessionId>.jsonl`。重开已有日志时,`server/agent_server.py` 的 `_verify_logged` SHALL 要求持久 `session` 记录的 `channel` 与请求一致(不一致 → `corrupt-session`/503),并按 `{namespace, id}` 核对 owner(不一致 → `forbidden`/403,不泄露是否存在;无 owner 的旧记录不声明归属,保持可重开)。`create_session` SHALL NOT 自动恢复或派发工作;只有宿主显式调用 `AgentServer.recover()` 才收尾未终态 input(workflow 以检查点为锚续行、loop 重算下一时点、interactive 的同轮打断按[已提交的检查点](../../../../openspec/changes/interrupt-in-turn/specs/session-service/spec.md)显式恢复，普通结果未知的主轮以 `result-unknown` 收尾或续跑队首)。
+`AgentServer.create_session(channel, session_id, principal)` SHALL 按 `(channel, session_id)` 幂等,并把 session 映射到 `data_dir/<channel>/<sessionId>.jsonl`。重开已有日志时,`server/agent_server.py` 的 `_verify_logged` SHALL 要求持久 `session` 记录的 `channel` 与请求一致(不一致 → `corrupt-session`/503),并按 `{namespace, id}` 核对 owner(不一致 → `forbidden`/403,不泄露是否存在;无 owner 的旧记录不声明归属,保持可重开)。`create_session` SHALL NOT 自动恢复或派发工作;只有宿主显式调用 `AgentServer.recover()` 才收尾未终态 input(workflow 以检查点为锚续行、loop 重算下一时点、interactive 的同轮打断按[已提交的检查点](../../../../openspec/specs/session-service/spec.md)显式恢复，普通结果未知的主轮以 `result-unknown` 收尾或续跑队首)。
 
 #### Scenario: 错放日志或 channel 不一致
 - **WHEN** 请求的 channel 名与日志中 `session` 记录不一致

@@ -1,6 +1,6 @@
 # Solaris Agent for TypeScript
 
-`solaris-agent`（TypeScript，当前版本 **`0.2.1`**）是 Solaris Agent 的 Node.js 原生进程内 SDK。业务应用通过包根入口装配模型服务商（`providers`）、本机与 MCP 工具（`registeredTools`/`mcpSources`）、四类业务通道（`generation`、`workflow`、`interactive`、`loop`）以及三态授权与凭证解析回调；SDK 在单数据卷独占锁保护下管理会话生命周期、JSONL 原子提交、上下文构建与阻塞压缩、工具取证、受监督父子对话委派、分支时间线 `rewind`、显式恢复（`recover`）与有界观察流（`watch`）。
+`solaris-agent`（TypeScript，当前版本 **`0.3.0`**）是 Solaris Agent 的 Node.js 原生进程内 SDK。业务应用通过包根入口装配模型服务商（`providers`）、本机与 MCP 工具（`registeredTools`/`mcpSources`）、四类业务通道（`generation`、`workflow`、`interactive`、`loop`）以及三态授权与凭证解析回调；SDK 在单数据卷独占锁保护下管理会话生命周期、JSONL 原子提交、上下文构建与阻塞压缩、工具取证、受监督父子对话委派、分支时间线 `rewind`、显式恢复（`recover`）与有界观察流（`watch`）。
 
 对外 HTTP 路由、SSE 帧传输、身份认证与进程监听由宿主应用负责；可复制裁剪的参考交付层见 [examples/http-server.ts](examples/http-server.ts)。跨语言共同行为规格由根 [OpenSpec](../openspec/README.md) 定义，TypeScript 运行时特有的实现约束见 [typescript/openspec/](openspec/README.md)。
 

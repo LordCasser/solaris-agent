@@ -37,9 +37,9 @@
 
 ### 2. 待实施的按需加载
 
-宿主可单列供模型按需查阅的技能。模型从简短目录按 `load_skill({id})` 读取会话快照中的 `SKILL.md`；目录超出预算时先 `search_skills({query})`。输入已选定、首步必须送达的技能仍由请求准备负责。子资源需要独立的快照和授权合同，本期接口只接收技能 ID。[详细方案](../../../openspec/changes/discover-and-load-skills/design.md)
+宿主可单列供模型按需查阅的技能。模型从简短目录按 `load_skill({id})` 读取会话快照中的 `SKILL.md`；目录超出预算时先 `search_skills({query})`。输入已选定、首步必须送达的技能仍由请求准备负责。子资源需要独立的快照和授权合同，本期接口只接收技能 ID。[详细方案](../../../openspec/changes/archive/2026-11-22-discover-and-load-skills/design.md)
 
-已被 W-05 移出上下文的业务证据通过另一个系统工具 `recall` 查询或精读，候选范围由声明该调用的冻结 answer 确定。后续出站应同时核对所用历史与技能的当前读取权。[召回方案](../../../openspec/changes/recall-compacted-history/design.md)
+已被 W-05 移出上下文的业务证据通过另一个系统工具 `recall` 查询或精读，候选范围由声明该调用的冻结 answer 确定。后续出站应同时核对所用历史与技能的当前读取权。[召回方案](../../../openspec/changes/archive/2026-11-22-recall-compacted-history/design.md)
 
 ## 15.3 冻结请求预算读取
 

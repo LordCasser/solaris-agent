@@ -1,6 +1,6 @@
 # 交付记录与未交付规划
 
-本文档记录 Solaris Agent 从早期分阶段原型（MVP-0 至 MVP-2）到三语言原生 SDK 正式发布（`0.1.0` 与 `0.2.0`）的交付轨迹，并列出尚未纳入核心包的候选能力。各特性的详细测试计数与跨语言验证证据见 [跨语言实施与验收矩阵](../implementation-matrix.md)。
+本文档记录 Solaris Agent 从早期分阶段原型（MVP-0 至 MVP-2）到三语言原生 SDK 的 `0.3.0` 本地发布基线的交付轨迹，并列出尚未纳入核心包的候选能力。各特性的详细测试计数与跨语言验证证据见 [跨语言实施与验收矩阵](../implementation-matrix.md)。
 
 ## 优先级阶段总览
 
@@ -8,8 +8,8 @@
 |---|---|---|
 | P0 | 持久接纳、幂等重试、三态授权、停止优先、显式恢复与单次 `generation` | 三语言已交付并归档 |
 | P1 | 工具调用、不可变附件、固定程序 `workflow`、必备 `end` 工具与漏调纠正、已提交工具事实读取 | 三语言已交付并归档；`0.2.0` 新增直接请求同 key 在途唯一与 workflow 通道级期限声明 |
-| P2 | `interactive` 多轮对话、固定间隔 `loop`、已闭合范围阻塞压缩、受监督父子对话委派、同文件 `timeline` 分支与 `rewind`、模型目录身份与用量统计、有限配置与共享预算、会话元数据/删除与 `rebind` | 除 W-06（动态调查计划）、C-09（额外协议）、C-10（跨会话报表）、C-11（按需 `load_skill`）外，其余全部在三语言交付并归档 |
-| P3 | 交互增强与执行效率扩展 | `steer` 同轮补充、`interruptAndSend` 原子打断、普通工具批次有界并发（`maxConcurrentTools`）、同阶段多 key 并行调查已提前交付；手动/提前后台压缩、权限模型自动分类与缓存估算校正待排期 |
+| P2 | `interactive` 多轮对话、固定间隔 `loop`、已闭合范围阻塞压缩、受监督父子对话委派、同文件 `timeline` 分支与 `rewind`、模型目录身份与用量统计、有限配置与共享预算、会话元数据/删除与 `rebind` | 除 W-06（动态调查计划）、C-09（额外协议）、C-10（跨会话报表）外，其余全部在三语言交付并归档 |
+| P3 | 交互增强与执行效率扩展 | `steer` 同轮补充、`interruptAndSend` 原子打断、普通工具批次有界并发（`maxConcurrentTools`）、同阶段多 key 并行调查已提前交付；`0.3.0` 交付空闲手动压缩和同轮原位打断。提前后台压缩、权限模型自动分类与缓存估算校正待排期 |
 | P4 | 待业务侧确认的领域规则与 Feedback 改进闭环 | 暂缓，详见 [待确认事项](deferred-decisions.md) |
 
 ## 早期三个 MVP 的验证目标与演进说明
@@ -44,15 +44,15 @@
 | [unique-direct-request-key](../../openspec/changes/archive/2026-11-18-unique-direct-request-key/proposal.md) | `0.2.0`：workflow 同一次 `advance` 内直接请求同 key 在途唯一 |
 | [workflow-deadline-declaration](../../openspec/changes/archive/2026-11-19-workflow-deadline-declaration/proposal.md) | `0.2.0`：workflow 通道级 `timeoutMs` 期限声明与配置面上限接入 |
 
-## 待排期候选能力（尚未交付）
+## 2026-11-19 架构裁定与交付状态
 
-以下能力按实际业务需求独立排期，未立项前不在核心包中预留空壳接口。2026-11-19 双模型架构裁定（gemini-4-neon 与 gpt-6.2-sol 独立判定）已给出纳入顺序与延后触发条件，详见各行备注；已裁定纳入的三项在对应根 change 立项后开工。
+下表保留裁定纳入的 E、F、G 三项及其余候选能力的延后条件。`0.3.0` 全部七项变更的验收入口见[实施矩阵](../implementation-matrix.md)。
 
-| 需求编号 | 优先级 | 候选方向 | 最小闭环范围说明 |
+| 需求编号 | 状态或优先级 | 能力方向 | 范围与裁定依据 |
 |---|---|---|---|
-| 跨对话附件引用交付 | 已裁定纳入（E 波） | 同一输入归属树内显式交接 | 先补 `send`/收件记录的原生产者谱系持久化（现仅存 sources），再以显式交接字段把已闭合调用的 `p1.` 交给父/同树对话续读；两道读门、撤权零交付、原工具恰执行一次。两模型一致裁定核心 |
-| I-04a 手动触发压缩 | 已裁定纳入（F 波） | 空闲 `interactive` 显式 `compact` 入口 | 复用 W-05 闭合选区/原文保留/摘要采用；与新输入、`rewind`、`rebind` 互斥；`capabilities.manualCompact` 能力位；排序在历史召回（B 波）之后，使手动压缩范围可被 recall。两模型一致裁定核心 |
-| 同轮原位打断 | 已裁定纳入（G 波，排最后） | `pending` 投递态 + 精确 `turnId` 的 `interrupt` 模式 | 停止当前采样但保留原 `Turn`；设计已预留 pending 状态。双模型分歧项（Sol 即做 / Neon 延后至慢模型+存活子调查实测痛点），架构裁定纳入但排 E/F 之后 |
+| 跨对话附件引用交付 | `0.3.0` 已交付（E 波） | 同一输入归属树内显式交接 | `send` 保留原生产者谱系，接收方沿 `p1.` 引用分页，读取时复核原生产者权限 |
+| I-04a 手动触发压缩 | `0.3.0` 已交付（F 波） | 空闲 `interactive` 显式 `compact` 入口 | 通过 `capabilities.manualCompact` 发现能力，采用后的范围可在后续主轮召回 |
+| 同轮原位打断 | `0.3.0` 已交付（G 波） | `pending` 投递态与精确 `turnId` 的 `interrupt` 模式 | 停止当前主回答采样，保留原轮的证据及存活的子调查 |
 | W-06 动态调查计划 | P2 | `add-dynamic-investigation-plans` | 延后。触发：≥2 个真实工作流在 `advance` 上重复编写“规划→阶段 ID→限次修订→检查点恢复”样板并收敛出稳定 schema。两模型一致 |
 | C-09 额外模型协议 | P2 | `extend-byok-protocols` | 延后。触发：生产目标必须直连原生 Anthropic Messages / OpenAI Responses 且兼容网关不可用（两模型共同给出的排序反例：该条件成立时 C-09+缓存控制跃升最优先） |
 | I-04b 提前后台压缩 | P3 | `add-background-compaction` | 延后（Neon 主张纳入、Sol 主张延后，裁定取保守侧）。触发：手动压缩落地后，W-05 阻塞等待实测使首 token P95 超标且软硬阈值间有可利用时间窗 |

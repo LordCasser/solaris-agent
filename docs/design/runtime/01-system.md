@@ -130,4 +130,4 @@ flowchart TB
 
 SDK 在启用了工具的对话请求中提供系统工具 `read_artifact({artifactRef,offset,limit})`。`offset` 使用 UTF-8 字节偏移，`limit` 为 1–8192 的切片字节上限。成功页有 `artifactRef`、`text`、`nextOffset`、`done` 四个字段。当前实现把字符内部的起点向后对齐到下一字符边界。
 
-读取先核对所选分支及本对话的原产出，再先后复核读取工具操作与原产出工具具体资源的当前 `read` 权限，来源取自原产出。拟议的完整页编码、展示文本的首个续读偏移及恢复边界见[附件续读设计](../../../openspec/changes/make-artifact-references-readable/design.md)。
+读取先核对所选分支及本对话的原产出，再先后复核读取工具操作与原产出工具具体资源的当前 `read` 权限，来源取自原产出。完整页编码、展示文本的首个续读偏移及恢复边界见[附件续读设计](../../../openspec/changes/archive/2026-11-22-make-artifact-references-readable/design.md)。
