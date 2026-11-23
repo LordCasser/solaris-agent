@@ -21,6 +21,16 @@ PATH=/opt/homebrew/bin:$PATH node --test dist/test/<name>.test.js
 
 测试默认通过 [fakes.ts](fakes.ts) 注入可控的内存模型协议与内存/临时目录夹具，不依赖外部网络或真实 LLM 密钥；涉及跨进程锁竞争与崩溃尾修的测试通过启动 [fixtures/](fixtures/README.md) 下的真实子进程并发送 `SIGKILL` 验证。
 
+[real-provider.test.ts](real-provider.test.ts) 串行验证真实 Chat Completions 模型的工具分页、延迟工具发现、技能加载、手动压缩与召回、流式打断和子对话附件交接。默认跳过六项。完成上述构建后，可用本机网关运行：
+
+```sh
+SOLARIS_REAL_PROVIDER=1 SOLARIS_REAL_ENDPOINT=http://127.0.0.1:3425/v1 \
+  SOLARIS_REAL_MODEL=opencode-go/glm-5.3-flash PATH=/opt/homebrew/bin:$PATH \
+  node --test dist/test/real-provider.test.js
+```
+
+`SOLARIS_REAL_KEY` 默认为占位凭证，`SOLARIS_REAL_OUTPUT_FIELD` 默认为 `max_tokens`。每个场景有独立会话和五分钟时限，输出预算为 16,384 token。手动压缩场景声明 32,768 token 窗口以便六轮历史覆盖保留尾部，其余场景使用 1,000,000。失败时日志给出调用序列、转录、用量和保留的数据目录。S6 失败属已知披露缺口（delegation target discoverability），已登记为后续 change 候选，不视为适配缺陷。
+
 ## 测试文件分类索引
 
 ### 1. 基础支撑与装配边界
