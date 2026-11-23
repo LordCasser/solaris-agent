@@ -7,6 +7,7 @@
 | 文件 | 覆盖范围 |
 | --- | --- |
 | `macro-service.test.ts` | 服务装配、周期调度、报告发布、自动纠偏、中断恢复、证据快照复用与失败轮次 `stderr` 告警验证。 |
+| `macro-real-smoke.test.ts` | 真实模型在 `macro-hourly` 上执行一个调查轮，用生产工具读取超限合成快照，验证每页字节、终页标志、报告格式与证据引用。[运行方式](../README.md#真实模型单轮冒烟) |
 | `macro-dashboard.test.ts` | HTTP API 投影：Bearer 鉴权、`GET`/`POST` 方法与参数校验、结构化错误码、静态资源服务与缓存安全头。 |
 | `macro-sdk.test.ts` | 示例对 `solaris-agent` 公开包入口的消费验证（频道声明、会话提交、历史会话分页导入与退役）。 |
 | `macro-changes.test.ts` | 与上一份有效简报的增量变化比较及安静时段（Quiet Round）判定。 |

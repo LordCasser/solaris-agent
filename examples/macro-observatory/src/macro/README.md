@@ -7,8 +7,8 @@
 | 文件 | 职责说明 |
 | --- | --- |
 | `types.ts` | 时间窗口常量与共享业务类型定义（证据快照、简报、行情报价、知识条目、图表计划、留档复核等）。 |
-| `channels.ts` | 使用 `defineLoopChannel` 声明 `macro-hourly` 与 `macro-daily` 两个周期频道，绑定模型、工具面、`end` 输出 Schema 与轮次推进规则。 |
-| `service.ts` | 应用装配核心：创建 `AgentServer`、注册 MCP 知识源与采集工具、提交首轮输入、按节拍同步归档、计算 `macroImplementationHash` 并提供只读 `status()`。 |
+| `channels.ts` | 使用 `defineLoopChannel` 声明 `macro-hourly` 与 `macro-daily` 两个周期频道，绑定分析员模型、`macro_snapshot` 工具、`end` 输出 Schema 与轮次推进规则。超限快照按 `read_artifact` 回执的 `nextOffset` 续读至 `done`。 |
+| `service.ts` | 应用装配核心：创建 `AgentServer`、通过 `macroSnapshotTool` 将证据采集与模型投影装配为 `macro_snapshot`、接入 MCP 知识源、提交首轮输入、按节拍同步归档、计算 `macroImplementationHash` 并提供只读 `status()`。 |
 | `main.ts` | 进程入口：加载并校验环境变量、启动内置知识库 MCP 服务、初始化业务服务与 HTTP 监听、处理退出信号。 |
 | `http.ts` | 只读 HTTP API 与静态资源服务：无参读取使用 `GET`，带筛选或寻址参数的读取使用 `POST`（`/api/reports/queries`、`/api/reports/lookups`、`/api/market-history/queries`），统一错误体与缓存安全头。 |
 | `protocol.ts` | 示例侧流式传输预算适配封装：在 SDK 协议之上控制逐帧与累计体积上限。 |

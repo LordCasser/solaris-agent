@@ -19,7 +19,7 @@ function answer(snapshot:Snapshot):Draft {return {snapshotId:snapshot.id,title:'
 const protocol=(mutate?:(draft:Draft)=>void):ProviderProtocol=>({async *stream(request){
   const tool=request.payload.messages.find(m=>m.role==='tool');
   if(!tool){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
-  const snapshot=JSON.parse(tool.content.split('\n[truncated]')[0].split('\n[artifact:')[0]) as Snapshot;
+  const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
   const draft=answer(snapshot);mutate?.(draft);
   yield finish(JSON.stringify(draft));
 }});
@@ -34,7 +34,7 @@ function correctionProtocol(plan:CorrectionPlan={}) {
     const key=`${material.task}:${material.scheduledAt}`;
     const tool=request.payload.messages.find(m=>m.role==='tool');
     if(!tool){toolRequests.set(key,(toolRequests.get(key)??0)+1);yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
-    const snapshot=JSON.parse(tool.content.split('\n[truncated]')[0].split('\n[artifact:')[0]) as Snapshot;
+    const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
     const values=snapshots.get(key)??[];values.push(JSON.stringify(snapshot));snapshots.set(key,values);
     const attempt=(candidates.get(key)??0)+1;
     if(material.previousOutput!==undefined) {
@@ -143,7 +143,7 @@ test('an explicit quiet result retains the check but creates no report or foreca
   const service=await f.open({implementationHash:'c'.repeat(64),protocol:{async *stream(request){
     const tool=request.payload.messages.find(m=>m.role==='tool');
     if(!tool){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
-    const snapshot=JSON.parse(tool.content.split('\n[truncated]')[0].split('\n[artifact:')[0]) as Snapshot;
+    const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
     yield finish(JSON.stringify(snapshot.kind==='hourly'?{snapshotId:snapshot.id,skipped:true,reason:'闭市，无重要更新。'}:answer(snapshot)));
   }}});await settle(service);
   const input=service.sessions.get('hourly')!.listInputs({limit:200}).items.filter((item:InputView)=>item.source!==undefined).at(-1)!;
@@ -296,20 +296,29 @@ test('a snapshot larger than the tool projection completes through artifact pagi
   const f=await fixture(t,{
     collect:async()=>({sources,quotes:[],gaps:[]}),
     protocol:{async *stream(request){
-      const assistantCalls=request.payload.messages.flatMap(message=>message.role==='assistant'?(message.toolCalls??[]):[]);
-      const reads=assistantCalls.filter(call=>call.name==='read_artifact').length;
-      const first=request.payload.messages.find(message=>message.role==='tool'&&message.content.includes('[artifact:')) as {content:string}|undefined;
-      if(first===undefined) {
+      const [receipt,...pages]=request.payload.messages.filter(message=>message.role==='tool');
+      if(!receipt) {
         yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;
       }
-      if(reads<8) {
-        const ref=/\[artifact:([0-9a-f]{64})\]/.exec(first.content)?.[1];
-        assert.ok(ref!==undefined);
-        yield {type:'result',stop:'tools',text:'',toolCalls:[{id:`read-${reads}`,name:'read_artifact',arguments:JSON.stringify({artifactRef:ref,offset:reads*7000,limit:7000})}]};return;
+      const marker=/\nread_artifact\((\{[^\n]+\})\)$/.exec(receipt.content);
+      assert.ok(marker,'oversized snapshot should advertise a continuation');
+      const {artifactRef,limit}=JSON.parse(marker[1]);
+      const chunks:string[]=[];
+      let offset=0,done=false;
+      for(const pageReceipt of pages) {
+        const page=JSON.parse(pageReceipt.content);
+        assert.equal(page.artifactRef,artifactRef);
+        assert.equal(typeof page.done,'boolean');
+        assert.equal(page.nextOffset,offset+Buffer.byteLength(page.text));
+        assert.ok(page.nextOffset>offset);
+        chunks.push(page.text);offset=page.nextOffset;done=page.done;
       }
-      const id=/"id":"([^"]+)"/.exec(first.content)?.[1];
-      assert.ok(id!==undefined);
-      yield finish(JSON.stringify(answer({id,history:{total:0}} as Snapshot)));
+      if(!done) {
+        yield {type:'result',stop:'tools',text:'',toolCalls:[{id:`read-${offset}`,name:'read_artifact',arguments:JSON.stringify({artifactRef,offset,limit})}]};return;
+      }
+      const snapshot=JSON.parse(chunks.join('')) as Snapshot;
+      assert.ok(pages.length>1);assert.equal(snapshot.sources.at(-1)?.id,sources.at(-1)!.id);
+      yield finish(JSON.stringify(answer(snapshot)));
     }},
   });
   const service=await f.open();await settle(service);
@@ -345,7 +354,7 @@ test('closed rounds retain material information once, survive restart, and hand 
   const restProtocol:ProviderProtocol={async *stream(request){
     const tool=request.payload.messages.find(m=>m.role==='tool');
     if(!tool){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
-    const snapshot=JSON.parse(tool.content.split('\n[truncated]')[0].split('\n[artifact:')[0]) as Snapshot;
+    const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
     const item={region:'US',headline:'重大政策变化',detail:'新增政策可能影响开市后的宏观判断。',sourceIds:['source']};
     const output=snapshot.market?.closed?{snapshotId:snapshot.id,held:true,developments:[item]}:answer(snapshot);
     if(!snapshot.market?.closed&&snapshot.heldInformation?.length) {
@@ -388,7 +397,7 @@ test('legacy results without market metadata are not promoted into material clos
   const f=await fixture(t,{now:()=>Date.UTC(2026,9,25,12),protocol:{async *stream(request){
     const tool=request.payload.messages.find(m=>m.role==='tool');
     if(!tool){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
-    const snapshot=JSON.parse(tool.content.split('\n[truncated]')[0].split('\n[artifact:')[0]) as Snapshot;
+    const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
     await gate;
     // Simulate an old deployment's saved schema; production snapshots remain immutable.
     const legacy=service.store.snapshot(snapshot.id)!;delete legacy.market;
@@ -416,7 +425,7 @@ test('an old open-market result replayed after a weekend is held for fresh analy
   const f=await fixture(t,{now:()=>clock,protocol:{async *stream(request){
     const tool=request.payload.messages.find(m=>m.role==='tool');
     if(!tool){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
-    const snapshot=JSON.parse(tool.content.split('\n[truncated]')[0].split('\n[artifact:')[0]) as Snapshot;
+    const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
     if(++waiting===2){clock=Date.UTC(2026,10,2,12);release();}
     await gate;yield finish(JSON.stringify(answer(snapshot)));
   }}});
@@ -432,7 +441,7 @@ test('a failed private archive write retries the same retained result without co
   const f=await fixture(t,{now:()=>Date.UTC(2026,9,25,12),protocol:{async *stream(request){
     const tool=request.payload.messages.find(m=>m.role==='tool');
     if(!tool){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
-    const snapshot=JSON.parse(tool.content.split('\n[truncated]')[0].split('\n[artifact:')[0]) as Snapshot;
+    const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
     waiting++;await gate;yield finish(JSON.stringify({snapshotId:snapshot.id,held:true,developments:answer(snapshot).developments}));
   }}});
   const service=await f.open();for(let n=0;n<500&&waiting<2;n++)await delay(5);assert.equal(waiting,2);

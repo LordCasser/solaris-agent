@@ -6,7 +6,7 @@
 
 ## 1. SDK 包消费与版本更新
 
-本应用仅从包根 `solaris-agent` 导入公开 API（`createAgentServer`、`defineLoopChannel`、`defineTool`、`hashArtifacts` 及公开类型）。当前生产依赖使用 `vendor/` 下的本地 tarball，生成与更新步骤见 [vendor/README.md](../vendor/README.md)。
+本应用从包根 `solaris-agent` 导入 `createAgentServer`、`defineLoopChannel`、`defineTool` 及公开类型。生产依赖固定为 `vendor/solaris-agent-0.3.0.tgz`，由 `package-lock.json` 锁定完整性。打包基线、摘要与更新步骤见 [vendor/README.md](../vendor/README.md)。
 
 - **历史会话交接**：服务启动时通过携带当前 `principal` 的 `listSessions` 分页扫描 `macro-hourly` 与 `macro-daily` 两个频道的历史会话，先将已完成的终端结果幂等导入 SQLite 归档，再调用 `stopSession` 停止旧计划。
 - **实现摘要计算**：`macroImplementationHash` 综合计算金融应用编译产物、已安装 SDK 的运行时文件以及应用锁文件。当业务代码或 SDK 包字节发生变化时，摘要随之改变，宿主自动完成旧计划退役与新计划启动。
@@ -141,7 +141,7 @@ API 仅使用 `GET`（及 `HEAD`）与 `POST`：不携带任何参数的读取�
 
 `macro-hourly`（每小时）与 `macro-daily`（每 24 小时）以首次接纳时刻为调度锚点，长任务不重叠执行，错过的调度点自动跳过。
 
-1. **不可变证据快照**：模型在每轮调查中调用 `macro_snapshot` 工具完成新闻、行情与知识采集，生成绑定 `(sessionId, scheduledAt)` 的不可变快照；同一轮次内的重试或纠偏直接复用该快照，不重复请求外部接口。当证据材料较大被 Runtime 落盘为 artifact 时，模型通过内置 `read_artifact` 工具分页读取完整快照后再调用 `end` 提交结构化结果。
+1. **不可变证据快照**：模型在每轮调查中调用 `macro_snapshot` 工具完成新闻、行情与知识采集，生成绑定 `(sessionId, scheduledAt)` 的不可变快照；同一轮次内的重试或纠偏直接复用该快照，不重复请求外部接口。模型可见的快照正文超限时，SDK 0.3.0 在截断处给出 `read_artifact` 参数。分析员用同一 `artifactRef` 读取快照，按每页的 `nextOffset` 继续，收到 `done=true` 后调用 `end` 提交结构化结果。
 2. **归档前自动纠偏**：初稿提交后，业务层使用 Ajv 校验 JSON Schema，并核对来源引用 ID、预测基线报价、图表计划与开市复核绑定。若校验未通过，任务将具体错误诊断与可用来源对照表反馈给模型修正（含初稿最多尝试 3 次），纠偏状态通过 Runtime checkpoint 持久化。三次尝试仍不合格则本轮标记失败，保留上一份有效简报。
 3. **安静时段跳过（Quiet Rounds）**：在交易时段内，若本轮既无带发布时间的新增重要事件、无超过阈值的行情异动，也无待复核的休市线索，模型可提交 `skipped: true` 结果；宿主保存证据快照与审计记录，但不生成重复简报或新预测。
 4. **小时简报去重（Report Deduplication）**：`report_duplicates` 表支持在单事务中将无实质增量事实的历史重复小时简报归并至保留报告。列表查询、日期过滤、最新简报与后续上下文摘要自动排除已标记重复的简报；按 ID 精确查询与预测校准结算仍可读取原始记录。

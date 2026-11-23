@@ -1,6 +1,6 @@
 # Solaris Macro Observatory
 
-`examples/macro-observatory/` 是基于 `solaris-agent` TypeScript SDK 公开包入口构建的自包含宏观金融研究与监测示例应用。
+`examples/macro-observatory/` 是基于 `solaris-agent` TypeScript SDK 0.3.0 公开包入口构建的自包含宏观金融研究与监测示例应用。
 
 ## 职责边界
 
@@ -33,6 +33,17 @@ npm run demo
 - `npm test`：编译应用并运行全部金融业务测试。
 - `npm run test:package`：在隔离临时目录中仅安装生产依赖与打包产物并运行测试套件，验证应用在脱离仓库源码树时的独立包消费行为。
 - 正式运行：将 `.env.example` 复制为 `.env` 并填写模型、DeepSeek Search、FMP 行情与 API 令牌配置，随后执行 `npm run build && npm start`，或通过 `docker compose up -d --build` 启动容器服务。
+
+## 真实模型单轮冒烟
+
+在本目录执行以下命令，使用合成证据运行一个 `macro-hourly` 轮次。测试从真实模型请求中核对超限快照的连续分页，收到 `done=true` 后校验最终报告及其引用。
+
+```sh
+npm run build
+SOLARIS_REAL_PROVIDER=1 node --test dist/test/macro-real-smoke.test.js
+```
+
+`SOLARIS_REAL_PROVIDER` 为空时，常规测试和隔离包测试都会跳过此用例。默认端点为 `http://127.0.0.1:3425/v1`，模型为 `opencode-go/glm-5.3-flash`。可通过 `SOLARIS_REAL_ENDPOINT`、`SOLARIS_REAL_MODEL` 和 `SOLARIS_REAL_KEY` 覆盖连接配置。每次请求的输出额度为 16,384 token，整轮限时 5 分钟。输出上限字段默认为 `max_tokens`，需要时可用 `SOLARIS_REAL_OUTPUT_FIELD=max_completion_tokens` 切换。
 
 ## 部署与升级注意事项
 

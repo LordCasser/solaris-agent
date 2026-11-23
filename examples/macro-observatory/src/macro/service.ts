@@ -54,6 +54,15 @@ export function snapshotMaterial(snapshot:Snapshot,evidenceBudget:number) {
   throw new Error('macro-context-budget');
 }
 
+export function macroSnapshotTool(evidenceBudget:number, load:(requestId:string)=>Promise<Snapshot>|Snapshot) {
+  return defineTool<Record<string,never>,Snapshot>({
+    name:'macro_snapshot',description:'Collect this scheduled round’s policy and market evidence, all-history rolling memory, recent briefs and calibration observations. No arguments; repeated calls return the same saved snapshot.',
+    parameters:{type:'object',properties:{},additionalProperties:false},parse:value=>value as Record<string,never>,
+    replay:'safe',sources:['public-macro-data','macro-archive'],
+    execute:(_,context)=>load(context.requestId),toModel:value=>snapshotMaterial(value,evidenceBudget),
+  });
+}
+
 async function hashArtifacts(paths:string[]) {
   const hash=createHash('sha256');
   const files:string[]=[];
@@ -103,15 +112,12 @@ export async function createMacroService(options:MacroOptions) {
   const core=createAgentServer({
     dataDir:join(options.dataDir,'runtime'),
     providers:[options.provider],channels:macroChannels(options.modelId,options.maxOutputTokens,intervals,(kind,at)=>store.snapshot(snapshotId(currentIds.get(kind)!,at))),
-    registeredTools:[defineTool<Record<string,never>,Snapshot>({
-      name:'macro_snapshot',description:'Collect this scheduled round’s policy and market evidence, all-history rolling memory, recent briefs and calibration observations. No arguments; repeated calls return the same saved snapshot.',
-      parameters:{type:'object',properties:{},additionalProperties:false},parse:value=>value as Record<string,never>,
-      replay:'safe',sources:['public-macro-data','macro-archive'],
-      async execute(_,context) {
+    registeredTools:[macroSnapshotTool(evidenceBudget,
+      async requestId=>{
         await sync();
         // Request ids are only unique inside one session (`start` and `loop-<instant>`), so the
         // round is the single live session that actually admitted this id.
-        const bound=roundFor(context.requestId);
+        const bound=roundFor(requestId);
         if(!bound?.input.scheduledAt)throw new Error('missing-schedule');
         const scheduledAt=Date.parse(bound.input.scheduledAt);
         if(!Number.isFinite(scheduledAt))throw new Error('missing-schedule');
@@ -167,8 +173,7 @@ export async function createMacroService(options:MacroOptions) {
         }
         return store.saveSnapshot(snapshot);
       },
-      toModel:value=>snapshotMaterial(value,evidenceBudget),
-    })],
+    )],
     authorize:access=>{
       const actor=access.principal as {namespace?:string;id?:string;scope?:string};
       const allowedPrincipal=actor?.namespace===principal.namespace&&actor?.id===principal.id&&actor?.scope===principal.scope;
