@@ -16,7 +16,7 @@ import type { CallFields, FactsRuntime, PairCall, ToolFactStatus } from './facts
 
 const CALL_PREFIX = 'call:';
 /** The writer's committed call statuses; any other saved value is damage. */
-const CALL_STATUSES: readonly string[] = ['running', 'succeeded', 'failed', 'not-executed'];
+const CALL_STATUSES: readonly string[] = ['running', 'succeeded', 'failed', 'not-executed', 'backgrounded'];
 const SHA256 = /^[0-9a-f]{64}$/;
 /** The writer's persisted form of oversized raw arguments: an address, not the text. */
 const ARGUMENTS_MARKER = /^\{"argumentsRef":"[0-9a-f]{64}","bytes":(?:0|[1-9][0-9]*)\}$/;

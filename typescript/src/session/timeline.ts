@@ -145,6 +145,19 @@ export function openWork(session: Session): OpenWork {
   return work;
 }
 
+/** Live background work that may still be running. Not an `openWork` count.
+
+    `whenIdle` stays on committed business facts, so a detached or ready
+    service does not hold the turn cycle. `rewind`, delete and rebind read
+    this separately and refuse while original work, including a stop that is
+    still unconfirmed, may run. Project 2 also refuses while ordinary host
+    work is still in `activeToolCalls`. A ready service's `backgrounded`
+    call is not that ordinary job; it blocks here only while the service
+    table still reports it unsettled. */
+export function backgroundResourcesActive(session: Session): boolean {
+  return session.background?.hasActive() === true || session.schedulingResourcesActive();
+}
+
 /** Count one committed record against the source it belongs to. */
 function counted(work: OpenWork, id: string, value: Record<string, unknown>, turns: ReadonlyMap<string, string>): void {
   if (id.startsWith('compaction-op:') && (value.status === 'pending' || value.status === 'blocked')) work.pendingAuxiliary += 1;
@@ -400,7 +413,7 @@ export function rewind(session: Session, request: RewindRequest): RewindReceipt 
   if (stored !== undefined) replay(stored, command, expected);
   else currentForRewind(index);
   const point = requirePoint(index, command.pointId);
-  if (stored === undefined && hasOpenWork(openWork(session))) throw new ServiceError('rewind-busy', 409);
+  if (stored === undefined && (hasOpenWork(openWork(session)) || backgroundResourcesActive(session))) throw new ServiceError('rewind-busy', 409);
   readRewindTarget(session, index, point);
 
   // Synchronous host read callbacks may admit work or finish another rewind.
@@ -409,7 +422,7 @@ export function rewind(session: Session, request: RewindRequest): RewindReceipt 
   const committed = session.journal.records.get(RECEIPT_PREFIX + command.operationId);
   if (committed !== undefined) return replay(committed, command, expected);
   const current = currentForRewind(latest);
-  if (hasOpenWork(openWork(session))) throw new ServiceError('rewind-busy', 409);
+  if (hasOpenWork(openWork(session)) || backgroundResourcesActive(session)) throw new ServiceError('rewind-busy', 409);
   return fork(session, latest, current, requirePoint(latest, command.pointId), command, expected);
 }
 

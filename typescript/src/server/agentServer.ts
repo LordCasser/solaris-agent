@@ -26,7 +26,7 @@ import { hasOpenWork } from '../records/timeline.js';
 import { removeSnapshot } from '../session/skills.js';
 import { authorityDecision, requireAuthority, Session } from '../session/session.js';
 import type { Action, Authorize, ResolveCredential, SessionOptions } from '../session/session.js';
-import { openWork } from '../session/timeline.js';
+import { backgroundResourcesActive, openWork } from '../session/timeline.js';
 import { holdsNoWait } from '../session/loop.js';
 import { closeWatchers } from '../session/watch.js';
 import { Journal } from '../storage/journal.js';
@@ -104,6 +104,99 @@ function configuredChannel(channel: Channel): channel is WorkflowChannel | LoopC
   return channel.kind === 'workflow' || channel.kind === 'loop';
 }
 
+/** Scheduling fields the `control` tier appends to every published tool schema.
+
+    A host definition that already occupies one of them at its root cannot be
+    told apart from the experiment's own projection, so a `control` channel
+    refuses it at assembly and at refresh. The `overlap` tier appends nothing,
+    so a business tool may own these names. */
+const RESERVED_SCHEDULING_FIELDS: readonly string[] = ['queue_id', 'force_serial'];
+
+/** Whether one object schema already declares a reserved scheduling field at its root. */
+function occupiesSchedulingField(schema: Record<string, unknown>): boolean {
+  const properties = schema.properties;
+  if (isJsonObject(properties) && RESERVED_SCHEDULING_FIELDS.some(field => Object.hasOwn(properties, field))) return true;
+  const required = schema.required;
+  return Array.isArray(required) && required.some(item => RESERVED_SCHEDULING_FIELDS.includes(item as string));
+}
+
+/** Whether a tool's background declaration marks it a long-running service (project 2). */
+function isService(tool: ToolDefinition): boolean {
+  return tool.background?.kind === 'service';
+}
+
+/** The scheduling-relevant rules over one channel's reachable tool definitions.
+
+    Reachable means this channel's main face, its deferred names (already
+    inside `tools`) and each delegation target's face: a tool that is only
+    registered but unreachable from this channel does not bind it. Every
+    refusal is `invalid-channel`, at assembly and again at refresh, so a
+    refreshed face that would break the channel's contract never swaps in.
+    An omitted `mode` is `control`.
+
+    - A service (`background.kind: 'service'`) needs the `control` tier: a
+      channel without `toolScheduling` keeps the project 1 contract and
+      refuses it (`service-requires-tool-scheduling`), and the `overlap` tier
+      never mounts the control tool a service's lifecycle needs, so admitting
+      one would leak an unmanageable task (`service-requires-control-mode`).
+    - With either tier, only a service may declare `allowDetach`; an ordinary
+      P1 tool that keeps `allowDetach` is refused (`detach-requires-service`).
+      Without the experiment the P1 declaration stands unchanged.
+    - With the `control` tier, a reachable definition whose root schema
+      already occupies `queue_id` or `force_serial` is refused, as is a
+      delegation target whose `end` schema does. The `overlap` tier appends
+      no scheduling fields, so those names stay the host's own.
+    - At assembly, `serialTools` must name registered ordinary tools inside
+      `tools`, for both tiers. A refresh does not repeat that check: like the
+      channel's own `tools`, a serial name the registry no longer lists drops
+      out of the face instead of refusing the refresh, and a call to it lands
+      on the existing `tool-not-allowed` path. The declaration and the hash
+      keep it. */
+function requireSchedulingTools(channel: InteractiveChannel, registry: ReadonlyMap<string, ToolDefinition>, delegation: DelegationBinding | undefined, phase: 'assembly' | 'refresh'): void {
+  const scheduling = channel.toolScheduling;
+  const mode = scheduling === undefined ? undefined : scheduling.mode ?? 'control';
+  const reachable: ToolDefinition[] = [];
+  const seen = new Set<string>();
+  const add = (name: string): void => {
+    if (seen.has(name)) return;
+    const tool = registry.get(name);
+    if (tool === undefined) return;
+    seen.add(name);
+    reachable.push(tool);
+  };
+  for (const name of channel.tools) add(name);
+  for (const target of delegation?.targets.values() ?? []) {
+    for (const tool of target.tools) add(tool.name);
+  }
+  for (const tool of reachable) {
+    if (scheduling === undefined) {
+      if (isService(tool)) throw new ServiceError('invalid-channel', 400, { tool: tool.name, reason: 'service-requires-tool-scheduling' });
+      continue;
+    }
+    if (mode === 'overlap' && isService(tool)) {
+      throw new ServiceError('invalid-channel', 400, { tool: tool.name, reason: 'service-requires-control-mode' });
+    }
+    if (tool.background?.allowDetach === true && !isService(tool)) {
+      throw new ServiceError('invalid-channel', 400, { tool: tool.name, reason: 'detach-requires-service' });
+    }
+    if (mode === 'control' && occupiesSchedulingField(tool.parameters)) {
+      throw new ServiceError('invalid-channel', 400, { tool: tool.name, reason: 'reserved-scheduling-field' });
+    }
+  }
+  if (mode === 'control') {
+    for (const target of delegation?.targets.values() ?? []) {
+      if (target.configuration.end !== undefined && occupiesSchedulingField(target.configuration.end)) {
+        throw new ServiceError('invalid-channel', 400, { tool: 'end', reason: 'reserved-scheduling-field' });
+      }
+    }
+  }
+  if (phase !== 'assembly' || scheduling?.serialTools === undefined) return;
+  const allowed = new Set(channel.tools);
+  for (const name of scheduling.serialTools) {
+    if (!registry.has(name) || !allowed.has(name)) throw new ServiceError('invalid-channel');
+  }
+}
+
 /** Resolve one channel's declared model key; a configured channel has several.
 
     The resolved face also fixes the channel's implementation identity: the
@@ -123,15 +216,41 @@ function binding(catalog: Map<string, Provider>, registry: ReadonlyMap<string, T
   const resolved = resolveModel(catalog, channel.model);
   if (channel.kind === 'interactive') requireDeferred(channel.deferredTools, channel.tools, registry);
   const delegation = channel.kind === 'interactive' ? delegationBinding(catalog, registry, channel, channel.tools) : undefined;
+  if (channel.kind === 'interactive') requireSchedulingTools(channel, registry, delegation, 'assembly');
   return {
     channel, provider: resolved.provider, model: resolved.model, configurations: new Map(), delegation,
-    availableHash: availableHashOf(channel, resolved.provider, resolved.model, new Map(), delegation),
+    availableHash: availableHashOf(channel, resolved.provider, resolved.model, new Map(), delegation, undefined, backgroundToolsFor(channel, registry, delegation)),
   };
 }
 
 /** The deployed implementation identity of one channel's resolved declaration. */
-function availableHashOf(channel: Channel, provider: Provider, model: ProviderModel, configurations: ReadonlyMap<string, WorkflowBinding>, delegation: DelegationBinding | undefined, interactiveTools?: readonly string[]): string {
-  return implementationHash(implementationDescriptor(channel, provider, model, configurations, delegation, interactiveTools));
+function availableHashOf(channel: Channel, provider: Provider, model: ProviderModel, configurations: ReadonlyMap<string, WorkflowBinding>, delegation: DelegationBinding | undefined, interactiveTools?: readonly string[], backgroundTools?: readonly ToolDefinition[]): string {
+  return implementationHash(implementationDescriptor(channel, provider, model, configurations, delegation, interactiveTools, backgroundTools));
+}
+
+/** Background-capable tools on this channel's main face and delegation faces.
+
+    Other channel kinds omit the argument, and a channel that enabled neither
+    experiment does too: tool opt-in then stays out of the hash. The
+    scheduling experiment (project 2) binds every reachable background policy
+    even without a `background` declaration, because its services are that
+    experiment's own declarations. A repeated name is one definition. */
+function backgroundToolsFor(channel: Channel, registry: ReadonlyMap<string, ToolDefinition>, delegation: DelegationBinding | undefined): readonly ToolDefinition[] | undefined {
+  if (channel.kind !== 'interactive' || (channel.background === undefined && channel.toolScheduling === undefined)) return undefined;
+  const seen = new Set<string>();
+  const tools: ToolDefinition[] = [];
+  const add = (tool: ToolDefinition | undefined): void => {
+    if (tool?.background === undefined || seen.has(tool.name)) return;
+    seen.add(tool.name);
+    tools.push(tool);
+  };
+  for (const name of channel.tools) add(registry.get(name));
+  if (delegation !== undefined) {
+    for (const target of delegation.targets.values()) {
+      for (const tool of target.tools) add(tool);
+    }
+  }
+  return tools;
 }
 
 /** One channel's binding re-resolved after an MCP refresh.
@@ -142,7 +261,8 @@ function availableHashOf(channel: Channel, provider: Provider, model: ProviderMo
     ceiling again — the whole registry for a workflow/loop configuration, the
     re-resolved channel tools for an interactive target. The implementation
     identity is recomputed from the declarations, not this face: a refresh
-    that adds, drops or re-schemas a tool leaves the hash unchanged. */
+    that adds, drops or re-schemas a tool leaves the hash unchanged, except
+    a background opt-in on an enabled channel's main or delegation face. */
 function refreshedBinding(binding: Binding, registry: ReadonlyMap<string, ToolDefinition>): Binding {
   // The interactive channel's resolved tools are its delegation targets' ceiling.
   const ceiling = binding.channel.kind === 'interactive'
@@ -162,13 +282,16 @@ function refreshedBinding(binding: Binding, registry: ReadonlyMap<string, ToolDe
     }
     delegation = { maxGeneration: delegation.maxGeneration, maxChildren: delegation.maxChildren, targets };
   }
+  // The refreshed faces must keep the channel's scheduling contract: a
+  // service, detach or reserved-field conflict refuses before anything swaps.
+  if (binding.channel.kind === 'interactive') requireSchedulingTools(binding.channel, registry, delegation, 'refresh');
   return {
     channel: binding.channel,
     provider: binding.provider,
     model: binding.model,
     configurations,
     delegation,
-    availableHash: availableHashOf(binding.channel, binding.provider, binding.model, configurations, delegation, ceiling),
+    availableHash: availableHashOf(binding.channel, binding.provider, binding.model, configurations, delegation, ceiling, backgroundToolsFor(binding.channel, registry, delegation)),
   };
 }
 
@@ -396,12 +519,14 @@ function loggedRecord(journal: Journal, channel: string): Record<string, unknown
 
 /** Whether one session still holds work a delete may not cut through.
 
-    The open-work counts are the same committed facts `whenIdle` and
-    `rewind` read. A loop schedule that still holds future triggers also
-    keeps the session busy: deleting it would strand those triggers, and
-    stopping them is the explicit cancel decision delete must not imply. */
+    The open-work counts are the committed facts `whenIdle` reads. Live
+    background work is a separate read: a task that may still be running,
+    including one whose stop is unconfirmed, also refuses the delete.
+    A loop schedule that still holds future triggers keeps the session
+    busy too: deleting it would strand those triggers, and stopping them
+    is the explicit cancel decision delete must not imply. */
 function deleteBusy(session: Session): boolean {
-  if (hasOpenWork(openWork(session))) return true;
+  if (hasOpenWork(openWork(session)) || backgroundResourcesActive(session)) return true;
   const schedule = session.loop?.record;
   return schedule !== undefined && schedule !== null && !holdsNoWait(schedule);
 }
@@ -996,6 +1121,8 @@ function adoptInteractive(channel: InteractiveChannel): InteractiveChannel {
     tools: clone(channel.tools),
   };
   if (channel.deferredTools !== undefined) adopted.deferredTools = clone(channel.deferredTools);
+  if (channel.background !== undefined) adopted.background = clone(channel.background);
+  if (channel.toolScheduling !== undefined) adopted.toolScheduling = clone(channel.toolScheduling);
   if (channel.delegation !== undefined) adopted.delegation = adoptDelegation(channel.delegation);
   if (channel.recall !== undefined) adopted.recall = { synthesis: channel.recall.synthesis };
   return adopted;
@@ -1051,6 +1178,7 @@ function adoptTool(tool: ToolDefinition): ToolDefinition {
   if (tool.system !== undefined) adopted.system = tool.system;
   if (tool.parse !== undefined) adopted.parse = tool.parse;
   if (tool.toModel !== undefined) adopted.toModel = tool.toModel;
+  if (tool.background !== undefined) adopted.background = clone(tool.background);
   return adopted;
 }
 

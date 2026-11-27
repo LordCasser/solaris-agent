@@ -2,15 +2,17 @@
 
     Waiting never creates a task or a ledger: a waiter registers one wakeup,
     the notification only wakes it, and the committed facts decide the
-    return. Dependency edges derive from two committed shapes — the implicit
-    parent-joins-child edges and each conversation's admitted observe(wait)
-    call — so a restart rebuilds the same graph. */
+    return. Dependency edges come from parent joins and admitted observe(wait)
+    calls. A live scheduled wait also has an in-process owner. Legacy waits
+    can rebuild their edges on explicit restart recovery. */
 import { ServiceError } from '../../../errors/serviceError.js';
 import { expired, millisecondsUntil } from '../../../util/time.js';
-import { originalArguments } from '../../tool/arguments.js';
+import { originalArguments, originalPrepared } from '../../tool/arguments.js';
 import { artifactsDirOf } from '../../tool/evidence.js';
 import type { Caller, ConversationEntry, DelegationState } from './state.js';
-import { callRecord, childrenOf, conversations, suspendedCall } from './state.js';
+import { activeObserveCall, childrenOf, conversations } from './state.js';
+import type { CallRecord } from '../../tool/records.js';
+import { isJsonObject } from '../../../util/json.js';
 import { completionError, completionGate, consumablePending, consume, unjudgedPending } from './message.js';
 
 /** Wake every registered waiter; each re-checks the committed facts. */
@@ -183,28 +185,16 @@ function waitEdges(state: DelegationState, graph: Map<string, Set<string>>, entr
     history: () => entry.history(),
     live: () => entry.status === 'working' && !state.closing,
   };
-  const call = suspendedCall(state, caller);
+  const call = activeObserveCall(state, caller);
   if (call === undefined) return;
-  for (const target of waitTargets(state, caller, call.rawArguments)) addEdge(graph, entry.key, target.key);
+  for (const target of blockingTargets(state, caller, call)) addEdge(graph, entry.key, target.key);
 }
 
-/** The resolved targets of one admitted wait, the same set its edges use. */
-export function blockingTargets(state: DelegationState, caller: Caller, rawArguments: string): ConversationEntry[] {
-  return waitTargets(state, caller, rawArguments);
-}
-
-/** The resolved targets of one admitted wait's raw arguments.
-
-    A persisted marker is restored before it is parsed. A missing artifact is
-    session damage, not an omitted target list. */
-function waitTargets(state: DelegationState, caller: Caller, rawArguments: string): ConversationEntry[] {
-  const original = originalArguments(rawArguments, artifactsDirOf(state.port.journalPath));
-  let declared: unknown;
-  try {
-    declared = (JSON.parse(original) as { conversationIds?: unknown }).conversationIds;
-  } catch {
-    throw new ServiceError('corrupt-session', 503);
-  }
+/** A scheduled observe uses the prepared business arguments shared with execution and authorization. */
+export function blockingTargets(state: DelegationState, caller: Caller, call: string | CallRecord): ConversationEntry[] {
+  const declared = typeof call === 'string' || call.schedule === undefined
+    ? declaredTargets(state, typeof call === 'string' ? call : call.rawArguments)
+    : preparedTargets(originalPrepared(call.prepared, artifactsDirOf(state.port.journalPath)));
   if (declared === undefined) return childrenOf(state, caller.turnId).map(child => child.entry());
   if (!Array.isArray(declared) || declared.some(id => typeof id !== 'string')) {
     throw new ServiceError('corrupt-session', 503);
@@ -214,6 +204,21 @@ function waitTargets(state: DelegationState, caller: Caller, rawArguments: strin
     if (target === undefined) throw new ServiceError('corrupt-session', 503);
     return target;
   });
+}
+
+/** Legacy waits restore their original declaration, including referenced arguments. */
+function declaredTargets(state: DelegationState, rawArguments: string): unknown {
+  const original = originalArguments(rawArguments, artifactsDirOf(state.port.journalPath));
+  try {
+    return (JSON.parse(original) as { conversationIds?: unknown }).conversationIds;
+  } catch {
+    throw new ServiceError('corrupt-session', 503);
+  }
+}
+
+function preparedTargets(prepared: unknown): unknown {
+  if (!isJsonObject(prepared) || prepared.wait !== true) throw new ServiceError('corrupt-session', 503);
+  return prepared.conversationIds;
 }
 
 function addEdge(graph: Map<string, Set<string>>, from: string, to: string): void {

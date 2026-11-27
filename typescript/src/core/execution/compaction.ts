@@ -18,6 +18,7 @@ import type { AttemptRecord, PublicDiagnostics } from '../model/attempt.js';
 import { buildRequest } from '../model/request.js';
 import type { ObservationPort } from '../model/observation.js';
 import type { FrozenRequest } from '../model/request.js';
+import { retainedScheduleHistory } from '../model/scheduleProjection.js';
 import { estimateProjectedTokens, requestInputAllowance, setOutboundTokenEstimate } from '../model/skillText.js';
 import { disclosurePrompt } from '../model/skillCatalog.js';
 import { discoveryStatusText } from '../tool/discovery.js';
@@ -310,6 +311,12 @@ function adoptSummary(port: CompactionPort, history: ContextHistory, frozen: Fro
     record.skillDisclosure = source.skillDisclosure;
   }
   if (source.historySource !== undefined) record.historySource = structuredClone(source.historySource);
+  if (source.scheduling !== undefined) record.scheduling = structuredClone(source.scheduling);
+  if (source.schedulingHistory !== undefined) {
+    const retained = retainedScheduleHistory(record.messages, source.schedulingHistory);
+    if (retained.length === 0) delete record.schedulingHistory;
+    else record.schedulingHistory = structuredClone(retained);
+  }
   // The replacement changes input only: retain the source's original W/O/H,
   // while estimating its actual new messages and original frozen tool schemas.
   const estimate = estimateProjectedTokens(record, candidate => port.outbound?.(candidate) ?? candidate);

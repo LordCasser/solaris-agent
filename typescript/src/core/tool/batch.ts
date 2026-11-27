@@ -3,18 +3,20 @@
     With a frozen maxConcurrentTools above one, the full declaration commits
     with undispatched markers, each ordinary group commits its prepared dispatch
     facts before any handler, and receipts commit in model order after all of
-    that group's waits. Artifact and conversation calls remain serial barriers.
+    that group's waits. Artifact, conversation and background control calls
+    remain serial barriers. A background-eligible wait may end with a handoff.
+    The original call and receipt commit before the Session task is published.
+    A control call commits its own receipt before applying any task changes.
     The original replay-tier commit behavior below applies to the default path.
 
     Per call the chain is fixed: parse+schema first (over the raw value and
     again over the `parse` result), then an evidence read resolves its
     reference against the current path's own material. Ordinary execution is
-    authorized with the prepared value it will run; an evidence read is
-    authorized twice over the producer's sources — first the read_artifact
-    operation with the reader's own read arguments, then the producing call's
-    original prepared value — so the operation policy and the specific material
-    are each re-decided without presenting the guessed reference as a resource.
-    The saved stop is then re-read before dispatch. A call whose arguments
+    authorized with the prepared value it will run. An evidence read first
+    authorizes the read_artifact operation, then the producing call's
+    original prepared value, both over the producer's sources. A background
+    continuation then authorizes the original tools over their own frozen
+    prepared values and sources. The saved stop is re-read before dispatch. A call whose arguments
     cannot be parsed or validated was accepted and interpreted, so it closes
     `failed`/`invalid-arguments` before authorization. An unaddressable
     reference also stays before authorization. A stop that landed while an
@@ -83,25 +85,33 @@
     `execute`, replaces it for that call alone. A crash before either point
     reads the call as not-executed, never as a declaration whose calls have
     no record at all. */
-import type { Submitter, ToolAccess, ToolContext, ToolDefinition } from '../../definitions/tool.js';
-import { COORDINATION_TOOL_NAMES } from '../../definitions/tool.js';
+import type { ToolSchedulingMode } from '../../definitions/interactiveChannel.js';
+import type { Submitter, ToolAccess, ToolBackground, ToolContext, ToolDefinition } from '../../definitions/tool.js';
+import { COORDINATION_TOOL_NAMES, DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_MAX_LIFETIME_MS } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelToolCall } from '../../llm/types.js';
 import { MAX_RECORD_BYTES, type Change } from '../../storage/journal.js';
 import { canPersist, clone, isJsonObject, persistableReplacer } from '../../util/json.js';
-import { callLater, expired, millisecondsUntil, now } from '../../util/time.js';
+import { callLater, deadlineAfter, epochMs, expired, millisecondsUntil, now } from '../../util/time.js';
+import type { Timer } from '../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
 import type { FrozenRequest } from '../model/request.js';
 import { CONVERSATION_KEY, messageChange } from '../conversation/conversation.js';
-import { PREVIEW_STAMP } from '../conversation/delegation/receipts.js';
-import type { SendPlan } from '../conversation/delegation/message.js';
+import { overlayMessages, PREVIEW_STAMP } from '../conversation/delegation/receipts.js';
+import type { ReceivedArtifact, SendPlan } from '../conversation/delegation/message.js';
 import { COORDINATION_TOOLS, prepareArguments } from '../conversation/delegation/specs.js';
 import { terminalTurn, turnChange, type TurnOutcome, type TurnRecord } from '../conversation/turn.js';
-import { ARGUMENTS_INLINE_BYTES, ArgumentError, oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
-import { CONTINUATION_REF, evidenceValue, jsonCopy, readArtifactPage, storeEvidence } from './evidence.js';
+import { ARGUMENTS_INLINE_BYTES, ArgumentError, originalPrepared, oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
+import { BACKGROUND_STOP_CONFIRM_MS } from './background.js';
+import type { BackgroundTasks } from './background.js';
+import type { BackgroundControlOutcome } from './backgroundControl.js';
+import { backgroundOriginPrepared, backgroundOriginSources, backgroundOrigins } from './backgroundMaterial.js';
+import { authorizeBackgroundOperation, runBackgroundOperation, type BackgroundOperationScope } from './backgroundOperations.js';
+import { parseBackgroundArguments } from './backgroundSpec.js';
+import { CONTINUATION_REF, INLINE_EVIDENCE_BYTES, evidenceValue, jsonCopy, readArtifactPage, storeEvidence } from './evidence.js';
 import type { EncodedArtifactPage } from './evidence.js';
-import { boundedText, errorContent, projectedContent } from './projection.js';
-import { assistantToolCallsMessage, callChange, callsAlreadyClosed, newCallRef, parseContinuation, toolReceiptMessage } from './records.js';
+import { MODEL_OUTPUT_BYTES, boundedText, errorContent, projectedContent } from './projection.js';
+import { assistantToolCallsMessage, callChange, callsAlreadyClosed, isCallResultProducer, newCallRef, parseCall, parseContinuation, toolReceiptMessage } from './records.js';
 import type { CallContinuation, CallEvidence, CallRecord, ToolBatchResponse } from './records.js';
 import { BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, type PointKind } from '../../records/timeline.js';
 import { callSources, toolSources } from '../../records/readSources.js';
@@ -115,6 +125,14 @@ import type { DirectoryEntry } from './discovery.js';
 import { READ_ARTIFACT_TOOL, RECALL_TOOL } from './registry.js';
 import { recheckMcpDispatch } from './mcp.js';
 import type { TreeAdmission } from '../execution/treeQuota.js';
+import { commitScheduledTerminal, markScheduledDispatch, markScheduledDispatchBatch, onceScheduledBatch, pairScheduledBatch, scheduledPlaceholder, scheduledRecord } from './scheduledBatch.js';
+import type { CallSchedule, ScheduledMark, StagedScheduledDispatch } from './scheduledBatch.js';
+import { parseScheduleControlArguments, runScheduledBackgroundOperation, schedulingControlScope } from './schedulingControl.js';
+import type { SchedulingControlOutcome } from './schedulingControl.js';
+import { splitSchedulingArguments } from './schedulingSchema.js';
+import { nextScheduleTerminalOrder, scheduleDeliveredAt } from './schedulingTurn.js';
+import type { SchedulingTurn } from './schedulingTurn.js';
+import type { ScheduledCall } from './turnScheduler.js';
 
 /** Context passed to the session's system recall executor. */
 export type RecallExecution = {
@@ -143,7 +161,9 @@ export type ToolChain = {
   readonly maxToolCalls?: number;
   /** One frozen channel limit; omission keeps the original serial path. */
   readonly maxConcurrentTools?: number;
-  /** Original input deadline and live dispatch gate, used only by parallel batches. */
+  /** Opt-in scheduler owned by this conversation's current Turn. */
+  readonly scheduling?: SchedulingTurn;
+  /** Original input deadline and live dispatch gate. */
   readonly deadlineAt?: string;
   dispatchOpen?(): boolean;
   /** Workflow invocation checks; other consumers keep their original lifecycle. */
@@ -157,11 +177,20 @@ export type ToolChain = {
   readonly conversationId?: string;
   /** The supervised-conversation port of a delegation-enabled channel. */
   coordination?: CoordinationChain;
+  /** The Session task owner for a conversation that enables background execution. */
+  background?: {
+    readonly tasks: BackgroundTasks;
+    readonly branchId: string;
+    readonly conversationKey: string;
+    readonly allowDetach: boolean;
+    onBoundary?(wake: () => void): () => void;
+    hasBoundary?(): boolean;
+  };
   /** Gate one completion candidate; false keeps the loop running. */
   readyToFinish?: () => Promise<boolean>;
   /** This conversation's physical committed history for append allocation. */
   messages(): readonly ConversationMessage[];
-  /** The current path's committed history for artifact ownership only. */
+  /** This conversation's full committed history on the current path, for material ownership and lineage. */
   artifactMessages(): readonly ConversationMessage[];
   /** System recall of one frozen answer. Absent means this chain has no adopted range. */
   recall?(execution: RecallExecution): Promise<RecallOutcome> | RecallOutcome;
@@ -195,12 +224,9 @@ export type ToolChain = {
 
 /** The authorization fact of one tool action: what is used, and its material scope.
 
-    Execute actions carry the prepared value they will run. A read is asked as
-    two actions over the producing call's sources: the read_artifact operation
-    keeps the reader's own read arguments, and the producer resource carries
-    that call's original prepared value — so the operation policy and the
-    specific material are each re-decided without presenting the reader's
-    guessed reference as a producing resource. */
+    Execute actions carry the prepared value they will run. For an artifact
+    read, the read_artifact operation keeps the page arguments. Each resource
+    scope carries the producing call's own frozen prepared value and sources. */
 export type ToolAction = {
   action: 'execute' | 'read';
   tool: { name: string; arguments: unknown };
@@ -219,10 +245,10 @@ export type ToolAttribution = {
 
 /** One coordination system call, run inside its owning conversation. */
 export type CoordinationChain = {
-  run(entry: ToolCallEntry, plan?: SendPlan): Promise<CoordinationOutcome>;
+  run(entry: ToolCallEntry, plan?: SendPlan, signal?: AbortSignal): Promise<CoordinationOutcome>;
   prepareSend(target: string, reference: string | undefined, preceding: readonly Change[]): SendPlan;
   qualifySend(target: string, turn: string): void;
-  handoffOwner(reference: string): CallRecord | undefined;
+  handoffOwner(reference: string): ReceivedArtifact | undefined;
 };
 
 /** What one coordination handler hands back to the tool batch.
@@ -236,6 +262,7 @@ export type CoordinationOutcome = {
   staged: readonly Change[];
   /** The material a successful result actually read, when the handler resolved it. */
   sources?: readonly string[];
+  askRequestRef?: string;
   start?: () => void;
 };
 
@@ -258,10 +285,34 @@ export type ToolCleanup = {
   /** Actually entered calls only; snapshots are pure inline JSON or preparedRef. */
   readonly entered: Map<string, unknown>;
 };
-type Batch = { draft: Draft; entries: ToolCallEntry[]; cleanup: ToolCleanup };
-type Draft = { changes: Change[]; index: number; cleanup?: ToolCleanup };
+type BackgroundTask = NonNullable<ReturnType<BackgroundTasks['start']>>;
+type BackgroundBatch = { port: NonNullable<ToolChain['background']>; ownerSignal: AbortSignal; unpublished: Set<BackgroundTask> };
+type Batch = { draft: Draft; entries: ToolCallEntry[]; cleanup: ToolCleanup; background?: BackgroundBatch };
+type Draft = {
+  changes: Change[];
+  index: number;
+  cleanup?: ToolCleanup;
+  /** Inline terminals for a refused declaration or the standalone end tool. */
+  schedules?: ReadonlyMap<string, CallSchedule>;
+  terminalOrder?: number;
+  /** Out-of-order execution stages never allocate physical message positions. */
+  commitScheduled?: (changes: readonly Change[], verify?: () => void) => boolean;
+};
+type ScheduledDispatch = {
+  readonly raw: string;
+  mark(prepared: unknown, sources: readonly string[]): ScheduledMark;
+  markWave?(prepared: unknown, sources: readonly string[]): ScheduledMark | Promise<ScheduledMark>;
+  stop(): 'cancelled' | 'deadline' | null;
+  block(): void;
+  expire(): void;
+  fail(error: unknown): void;
+};
+type BackgroundResult =
+  | { background: 'handoff'; running: Record<string, unknown>; task: BackgroundTask }
+  | { background: 'capacity'; running: Record<string, unknown> };
+type StagedHandoff = { callRef: string; receiptId: string; task: BackgroundTask };
 type ExecutionResult = { value: unknown } | { failure: unknown };
-type ExecutionOutcome = { stopped: true } | { deadline: true } | ExecutionResult;
+type ExecutionOutcome = { stopped: true } | { deadline: true } | ExecutionResult | BackgroundResult;
 
 /** The complete authorization action one dispatch presents to its owner. */
 type Scope = ToolAction;
@@ -271,6 +322,12 @@ const TOO_LARGE = 'arguments exceed the persisted bound';
 
 /** Refusal text when the running mark could be stored but its recovery close could not. */
 const UNPAIRABLE = 'the dispatch record cannot be paired';
+
+/** Reserved ordinary-work backlog; a control can still run at capacity. */
+const SCHEDULED_BACKLOG_LIMIT = 256;
+
+/** JSON can expand each projection byte to six bytes. Set aside inline evidence and terminal metadata too. */
+const SCHEDULED_TERMINAL_SLACK = 6 * MODEL_OUTPUT_BYTES + INLINE_EVIDENCE_BYTES + 1024;
 
 /** Code and sentence `recover()` writes for an interrupted dispatched call. */
 const RECOVERY_CODE = 'result-unknown';
@@ -398,9 +455,19 @@ function skillFace(face: ReadonlyMap<string, ToolDefinition>, answer: { record: 
 
 export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number, response?: ToolBatchResponse, face?: ReadonlyMap<string, ToolDefinition>, attribution?: ToolAttribution, answer?: { requestRef: string; record: FrozenRequest }): Promise<BatchOutcome> {
   const pinned = chainWithFace(chain, face, attribution, answer);
+  if (pinned.scheduling === undefined) return await runBatch(pinned, signal, calls, used, response);
+  if (calls.length === 0) return { done: false, used };
+  const batchRef = pinned.answer?.requestRef;
+  if (batchRef === undefined) throw new ServiceError('internal-error', 500);
+  return await onceScheduledBatch(pinned, pinned.scheduling, batchRef, calls, used, () => runBatch(pinned, signal, calls, used, response, batchRef));
+}
+
+async function runBatch(pinned: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number, response?: ToolBatchResponse, batchRef?: string): Promise<BatchOutcome> {
   const total = used + calls.length;
   pinned.qualify?.();
   const batch = begin(pinned, calls, response);
+  if (batchRef !== undefined) batch.draft.schedules = new Map(batch.entries.map(entry => [entry.callRef, { batchRef, callId: entry.id }]));
+  if (pinned.background !== undefined && batchRef === undefined) batch.background = { port: pinned.background, ownerSignal: signal, unpublished: new Set() };
   const decision = pinned.tree?.admit(batch.entries) ?? 'execute';
   if (decision === 'settled') return { done: true, used };
   if (decision === 'over') {
@@ -421,7 +488,7 @@ export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls:
   // sibling batch can pass the same remainder. Parallel batches already
   // reserve inside their own declaration; a mixed end batch is refused
   // synchronously and does not need a placeholder.
-  if (reservesSharedQuota(pinned, calls)) {
+  if (batchRef === undefined && reservesSharedQuota(pinned, calls)) {
     declareRunning(pinned, batch);
     flush(pinned, batch.draft);
   }
@@ -429,6 +496,9 @@ export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls:
   try {
     return await driveBatch(pinned, signal, calls, batch, total);
   } finally {
+    if (batch.background !== undefined) {
+      for (const task of batch.background.unpublished) task.abandon();
+    }
     if (pinned.dispatchOpen?.() === false) pinned.cleanup?.(batch.cleanup);
   }
 }
@@ -439,7 +509,15 @@ async function driveBatch(chain: ToolChain, signal: AbortSignal, calls: readonly
     flush(chain, batch.draft);
     return { done: false, used: total };
   }
-  if (systemEnd(chain) && batch.entries.length === 1 && batch.entries[0].name === 'end') return await endBatch(chain, signal, batch, total);
+  if (systemEnd(chain) && batch.entries.length === 1 && batch.entries[0].name === 'end') {
+    if (chain.scheduling === undefined) return await endBatch(chain, signal, batch, total);
+    const item = splitScheduledEntry(chain, batch.entries[0], chain.scheduling.limit, chain.scheduling.mode);
+    batch.draft.schedules = new Map([[item.entry.callRef, item.schedule]]);
+    if ('raw' in item) return await endBatch(chain, signal, batch, total, item.raw);
+    rejectScheduledArguments(chain, batch.draft, item);
+    return closedEnd(chain, batch.draft, total);
+  }
+  if (chain.scheduling !== undefined) return await driveScheduledBatch(chain, chain.scheduling, signal, batch, total);
   if ((chain.maxConcurrentTools ?? 1) > 1) {
     try {
       return await runParallelBatch(chain, signal, batch, total);
@@ -448,7 +526,7 @@ async function driveBatch(chain: ToolChain, signal: AbortSignal, calls: readonly
       // those open positions before the original owner settles the failure;
       // a faulted journal still leaves its original recovery checkpoint.
       try {
-        closeFailedParallel(chain, batch.entries, error);
+        closeFailedBatch(chain, batch.entries, error);
       } catch {
         // Preserve the original failure when the journal cannot close calls.
       }
@@ -463,12 +541,292 @@ async function driveBatch(chain: ToolChain, signal: AbortSignal, calls: readonly
     flush(chain, batch.draft);
   }
   for (const [at, entry] of batch.entries.entries()) {
-    const flow = await runOne(chain, signal, batch.draft, entry, batch.entries);
+    const flow = await runOne(chain, signal, batch, entry);
     if (flow === 'deadline') return closeParallel(chain, batch, at, 'deadline', total);
     if (flow !== 'next') return exitEarly(chain, batch, at, flow, total, true);
   }
   commitDraft(chain, batch.draft);
   return { done: false, used: total };
+}
+
+type ScheduledEntry = { entry: ToolCallEntry; schedule: CallSchedule } &
+  ({ raw: string } | { tooLarge: true } | { invalid: unknown });
+type ScheduledStop = 'cancelled' | 'deadline' | 'authorization-unavailable';
+
+function splitScheduledEntry(chain: ToolChain, entry: ToolCallEntry, limit: number, mode: ToolSchedulingMode): ScheduledEntry {
+  const batchRef = chain.answer?.requestRef;
+  if (batchRef === undefined) throw new ServiceError('internal-error', 500);
+  const schedule: CallSchedule = { batchRef, callId: entry.id };
+  if (oversizedRaw(entry.arguments)) return { entry, schedule, tooLarge: true };
+  try {
+    const { raw, queueId, forceSerial } = splitSchedulingArguments(entry.arguments, limit, mode);
+    return { entry, raw, schedule: { ...schedule, ...(queueId === undefined ? {} : { queueId }), ...(forceSerial ? { forceSerial } : {}) } };
+  } catch (invalid) {
+    return { entry, schedule, invalid };
+  }
+}
+
+function rejectScheduledArguments(chain: ToolChain, draft: Draft, item: Exclude<ScheduledEntry, { raw: string }>): void {
+  if ('tooLarge' in item) refuse(chain, draft, item.entry, 'tool-arguments-too-large', TOO_LARGE);
+  else failArguments(chain, draft, item.entry, item.invalid);
+}
+
+function schedulingMode(chain: ToolChain, scheduling: SchedulingTurn, item: ScheduledEntry): ScheduledCall['mode'] {
+  if (item.schedule.forceSerial === true) return 'force';
+  const name = item.entry.name;
+  const system = chain.definitions.get(name)?.system;
+  if (system === 'background-task') return 'control';
+  if (scheduling.serialTools.has(name) || (chain.coordination !== undefined && COORDINATION_TOOL_NAMES.includes(name))
+    || system === 'read-artifact' || system === 'recall' || system === 'search' || system === 'skill-search') return 'serial';
+  return 'parallel';
+}
+
+/** Reserve all positions before the scheduler may enter the first dispatch. */
+async function driveScheduledBatch(chain: ToolChain, scheduling: SchedulingTurn, signal: AbortSignal, batch: Batch, used: number): Promise<BatchOutcome> {
+  const items = batch.entries.map(entry => splitScheduledEntry(chain, entry, scheduling.limit, scheduling.mode));
+  const pending = [batch.cleanup.declaration, ...items.map((item, at) => {
+    const definition = chain.definitions.get(item.entry.name);
+    const sources = definition === undefined ? [] : frozenCallMaterial(chain, definition);
+    return scheduledPlaceholder(chain, batch.cleanup.entries[at], item.schedule, sources);
+  })];
+  const fits = (changes: readonly Change[]): boolean => scheduledRecoveryFits(chain, changes);
+  const exceedsCapacity = scheduledOverCapacity(chain, scheduling, items);
+  if (exceedsCapacity || !fits(pending)) {
+    const code = exceedsCapacity ? 'tool-scheduling-capacity' : 'record-too-large';
+    const reason = exceedsCapacity ? 'the scheduled tool backlog is full' : UNPAIRABLE;
+    batch.draft.schedules = new Map(items.map(item => [item.entry.callRef, item.schedule]));
+    for (const { entry } of items) refuse(chain, batch.draft, entry, code, reason);
+    commitDraft(chain, batch.draft);
+    return { done: false, used };
+  }
+  chain.commit(pending);
+  if (!chain.records.has(pending[0].id)) return { done: true, used };
+
+  const { scheduler } = scheduling;
+  const round = new AbortController();
+  const waitSignal = AbortSignal.any([signal, round.signal]);
+  let stopping: ScheduledStop | undefined;
+  let fatal: { error: unknown } | undefined;
+  let returned = false;
+  const ownerStop = (): 'cancelled' | 'deadline' | null => backgroundStop(chain, signal);
+  const settle = (code: ScheduledStop): void => {
+    if (code === 'authorization-unavailable') chain.settle({ status: 'blocked', code });
+    else if (code === 'deadline') chain.settle({ status: 'failed', code });
+  };
+  const stop = (code: ScheduledStop): void => {
+    if (stopping !== undefined || fatal !== undefined) return;
+    stopping = code;
+    scheduler.stop();
+    round.abort();
+    if (returned && code !== 'cancelled') scheduling.fail(new ServiceError(ownerStop() ?? code));
+  };
+  const pair = (): boolean => pairScheduledBatch(chain, batch.entries, receiptStamp(), scheduling.mode);
+  const fitsLine = (changes: readonly Change[]): boolean => lineBytes(chain.records, changes, false) <= MAX_RECORD_BYTES;
+  const dispatchFits = (changes: readonly Change[]): boolean =>
+    lineBytes(chain.records, changes, false) + SCHEDULED_TERMINAL_SLACK <= MAX_RECORD_BYTES && fits(changes);
+  const commit = (entry: ToolCallEntry, changes: readonly Change[], entered: boolean, verify?: () => void): boolean => {
+    const openBatch = entered && stopping === undefined && fatal === undefined;
+    return commitScheduledTerminal(
+      chain, scheduling, entry, changes, openBatch, { fits, fitsLine, pair }, verify,
+      openBatch && !returned ? batch.entries : undefined, scheduling.mode,
+    );
+  };
+  const close = (entry: ToolCallEntry, code: string, error: unknown, entered = false): void => {
+    const record = scheduledRecord(chain, entry.callRef);
+    if (record?.status !== 'running') return;
+    const draft: Draft = { changes: [], index: 0 };
+    if (record.dispatchStarted === true) failCall(chain, draft, entry, record, code, error);
+    else refuse(chain, draft, entry, code, messageOf(error));
+    commit(entry, draft.changes, entered);
+  };
+  let wave: StagedScheduledDispatch[] | null = null;
+  const jobs: ScheduledCall[] = [];
+  try {
+    for (const item of items) {
+      const { entry, schedule } = item;
+      if (!('raw' in item)) {
+        const draft: Draft = { changes: [], index: 0 };
+        rejectScheduledArguments(chain, draft, item);
+        commit(entry, draft.changes, false);
+        continue;
+      }
+      jobs.push({
+        callRef: entry.callRef, queueId: schedule.queueId, mode: schedulingMode(chain, scheduling, item),
+        cancelQueued: () => {
+          const code = ownerStop() ?? stopping ?? (fatal !== undefined ? failureCode(fatal.error) : 'cancelled');
+          close(entry, code, new ServiceError(code));
+        },
+        start: async (queueId, schedulerSignal) => {
+          const dispatch: ScheduledDispatch = {
+            raw: item.raw,
+            mark: (prepared, sources) => {
+              chain.qualify?.();
+              return markScheduledDispatch(chain, entry, queueId, prepared, sources,
+                () => dispatch.stop() === null, { fits: dispatchFits, pair });
+            },
+            markWave: (prepared, sources) => {
+              if (wave === null) return dispatch.mark(prepared, sources);
+              const { promise, resolve, reject } = Promise.withResolvers<ScheduledMark>();
+              wave.push({ entry, queueId, prepared, sources, open: () => dispatch.stop() === null, resolve, reject });
+              return promise;
+            },
+            stop: () => ownerStop() ?? (schedulerSignal.aborted || stopping !== undefined || fatal !== undefined ? 'cancelled' : null),
+            block: () => stop('authorization-unavailable'),
+            expire: () => {
+              const owner = ownerStop();
+              if (owner !== null) stop(owner);
+              const code = owner ?? 'timed_out';
+              close(entry, code, new ServiceError(code), owner === null);
+            },
+            fail: error => {
+              const owner = ownerStop();
+              if (owner !== null) {
+                stop(owner);
+                return;
+              }
+              fatal ??= { error };
+              round.abort();
+              scheduling.fail(error);
+            },
+          };
+          const draft: Draft = {
+            changes: [], index: 0, cleanup: batch.cleanup,
+            commitScheduled: (changes, verify) => commit(entry, changes, true, verify),
+          };
+          const local: Batch = { draft, entries: [entry], cleanup: batch.cleanup };
+          try {
+            const current = dispatch.stop();
+            if (current !== null) {
+              stop(current);
+              close(entry, current, new ServiceError(current));
+              return;
+            }
+            const workSignal = AbortSignal.any([signal, schedulerSignal]);
+            const flow = await runScheduledOne(chain, scheduling, workSignal, local, entry, dispatch);
+            const owner = ownerStop() ?? (flow === 'deadline' ? 'deadline' : null);
+            if (owner !== null) stop(owner);
+            if (owner !== null || (schedulerSignal.aborted && flow !== 'blocked') || flow === 'stopped') {
+              const code = owner ?? stopping ?? (fatal === undefined ? 'cancelled' : failureCode(fatal.error));
+              close(entry, code, new ServiceError(code), owner === null);
+            } else {
+              if (flow === 'blocked') stop('authorization-unavailable');
+              commitDraft(chain, draft);
+            }
+            if (ownerStop() === null && scheduledRecord(chain, entry.callRef)?.status === 'running') {
+              throw new ServiceError('storage-failed', 503);
+            }
+          } catch (error) {
+            fatal ??= { error };
+            round.abort();
+            // The scheduler seals the turn and surfaces a late failure to its owner.
+            try { close(entry, failureCode(error), error); } catch { /* Keep the original failure. */ }
+            throw error;
+          }
+        },
+      });
+    }
+    const before = ownerStop();
+    if (before !== null) stop(before);
+    else {
+      const staged: StagedScheduledDispatch[] = [];
+      wave = staged;
+      let admitted = false;
+      try {
+        scheduler.admit(jobs);
+        admitted = true;
+      } finally {
+        wave = null;
+        if (admitted) {
+          if (staged.length > 0) markScheduledDispatchBatch(chain, staged, { fits: dispatchFits, pair });
+        } else {
+          for (const item of staged) item.resolve('closed');
+        }
+      }
+    }
+    if (stopping === undefined && fatal === undefined) {
+      await scheduling.waitForRound(batch.entries.map(entry => entry.callRef), waitSignal, chain.deadlineAt);
+    }
+  } catch (error) {
+    if (stopping === undefined && ownerStop() === null && fatal === undefined) fatal = { error };
+  }
+  if (fatal !== undefined) {
+    scheduler.stop();
+    try {
+      for (const { entry } of items) close(entry, failureCode(fatal.error), fatal.error);
+      pair();
+    } catch { /* A faulted journal keeps its recovery checkpoint. */ }
+    throw fatal.error;
+  }
+  const stamp = receiptStamp();
+  const stopped = ownerStop() ?? stopping;
+  if (stopped !== undefined) {
+    stop(stopped);
+    for (const { entry } of items) close(entry, stopped, new ServiceError(stopped));
+  }
+  const paired = pairScheduledBatch(chain, batch.entries, stamp, scheduling.mode);
+  if (stopped !== undefined) settle(stopped);
+  returned = true;
+  return { done: stopped !== undefined || !paired, used };
+}
+
+function scheduledOverCapacity(chain: ToolChain, scheduling: SchedulingTurn, entries: readonly ScheduledEntry[]): boolean {
+  const ordinary = entries.filter(item => chain.definitions.get(item.entry.name)?.system !== 'background-task').length;
+  if (ordinary === 0) return false;
+  const delivered = scheduleDeliveredAt(chain.records, chain.turnId);
+  const active = new Set(scheduling.scheduler.snapshot().map(item => item.callRef));
+  let outstanding = 0;
+  for (const [id, value] of chain.records) {
+    if (!id.startsWith('call:') || !isJsonObject(value) || value.turnId !== chain.turnId
+      || value.schedule === undefined || value.name === 'background_task') continue;
+    const callRef = id.slice('call:'.length);
+    if (value.status === 'running' || active.has(callRef) || !delivered.has(callRef)) outstanding += 1;
+  }
+  return outstanding + ordinary > SCHEDULED_BACKLOG_LIMIT;
+}
+
+function failureCode(error: unknown): string {
+  return error instanceof ServiceError ? error.code : 'internal-error';
+}
+
+async function runScheduledOne(chain: ToolChain, scheduling: SchedulingTurn, signal: AbortSignal, batch: Batch, entry: ToolCallEntry, dispatching: ScheduledDispatch): Promise<CallFlow> {
+  chain.qualify?.();
+  const definition = chain.definitions.get(entry.name);
+  if (chain.coordination !== undefined && (definition?.system === 'conversation'
+    || (definition === undefined && COORDINATION_TOOL_NAMES.includes(entry.name)))) {
+    return await coordination(chain, batch.draft, entry, signal, false, { dispatching, scheduling });
+  }
+  if (definition === undefined) {
+    refuse(chain, batch.draft, entry, 'tool-not-allowed', 'not an enabled tool of this channel', null, conversationTools(chain, entry));
+    return 'next';
+  }
+  if (definition.system === 'background-task') return await controlScheduled(chain, scheduling.limit, signal, batch.draft, entry, definition, dispatching);
+  return await dispatch(chain, signal, batch, entry, definition, false, dispatching);
+}
+
+/** Use the owner's real recovery constructors; lightweight consumers measure their own closure. */
+function scheduledRecoveryFits(chain: ToolChain, pending: readonly Change[]): boolean {
+  try {
+    if (chain.recoveryBytes !== undefined) return chain.recoveryBytes(pending) <= MAX_RECORD_BYTES;
+    const after = new Map(chain.records);
+    for (const change of pending) after.set(change.id, change.value);
+    const closure: Change[] = [];
+    const history = overlayMessages(chain.messages(), chain.conversationId, pending);
+    let index = history.length;
+    const paired = new Set(history.filter(message => message.role === 'tool').map(message => message.callRef));
+    for (const [id, value] of after) {
+      if (!id.startsWith('call:') || !isJsonObject(value) || !isJsonObject(value.schedule) || value.turnId !== chain.turnId) continue;
+      const call = parseCall(id.slice('call:'.length), value);
+      if (call.status === 'running') closure.push({ id, value: { ...recoveryFromStored(value), schedule: value.schedule } });
+      if (paired.has(call.callRef)) continue;
+      closure.push(call.schedule?.content === undefined ? recoveryReceipt(chain, index, call.callRef, call.name)
+        : messageChange(toolReceiptMessage(index, call.callRef, call.name, call.schedule.content,
+          call.status === 'failed' || call.status === 'not-executed', PREVIEW_STAMP, chain.requestId, chain.turnId), chain.conversationId));
+      index += 1;
+    }
+    return lineBytes(after, closure, true) + PAIRING_SLACK <= MAX_RECORD_BYTES;
+  } catch {
+    return false;
+  }
 }
 
 type PreparedCall = {
@@ -480,20 +838,11 @@ type PreparedCall = {
   argumentFailure?: unknown;
 };
 
-/** System recall is a serial barrier. A historical business tool of the same name is not. */
-function recallBarrier(chain: ToolChain, name: string): boolean {
-  return chain.definitions.get(name)?.system === 'recall';
-}
-
-/** System search is a serial barrier. A historical business tool of the same name is not. */
-function searchBarrier(chain: ToolChain, name: string): boolean {
-  return chain.definitions.get(name)?.system === 'search';
-}
-
-/** System skill search and load are serial barriers. A historical business tool is not. */
-function skillBarrier(chain: ToolChain, name: string): boolean {
+/** System controls of the frozen face delimit ordinary execution groups. */
+function serialBarrier(chain: ToolChain, name: string): boolean {
+  if (name === 'read_artifact' || COORDINATION_TOOL_NAMES.includes(name)) return true;
   const system = chain.definitions.get(name)?.system;
-  return system === 'skill-search' || system === 'skill-load';
+  return system === 'recall' || system === 'search' || system === 'skill-search' || system === 'skill-load' || system === 'background-task';
 }
 
 /** Parallel batches own one physical receipt index; only external awaits overlap. */
@@ -506,8 +855,8 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
     const blocked = parallelStop(chain, signal);
     if (blocked !== null) return closeParallel(chain, batch, at, blocked, used);
     const entry = entries[at];
-    if (entry.name === 'read_artifact' || recallBarrier(chain, entry.name) || searchBarrier(chain, entry.name) || skillBarrier(chain, entry.name) || COORDINATION_TOOL_NAMES.includes(entry.name)) {
-      const flow = await runOne(chain, signal, batch.draft, entry, entries, true);
+    if (serialBarrier(chain, entry.name)) {
+      const flow = await runOne(chain, signal, batch, entry, true);
       const stopped = parallelStop(chain, signal);
       if (stopped !== null) {
         batch.draft = { changes: [], index: chain.messages().length };
@@ -520,7 +869,7 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
       continue;
     }
     let end = at;
-    while (end < entries.length && end - at < limit && entries[end].name !== 'read_artifact' && !recallBarrier(chain, entries[end].name) && !searchBarrier(chain, entries[end].name) && !skillBarrier(chain, entries[end].name) && !COORDINATION_TOOL_NAMES.includes(entries[end].name)) end += 1;
+    while (end < entries.length && end - at < limit && !serialBarrier(chain, entries[end].name)) end += 1;
     const group = entries.slice(at, end);
     const prepared: PreparedCall[] = [];
     let undecided = false;
@@ -561,7 +910,11 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
         for (const item of dispatch) item.refusal = { code: 'record-too-large', message: UNPAIRABLE, prepared: item.prepared };
         runnable = [];
       } else {
-        chain.commit(dispatch.map(item => callChange({ ...callBase(chain, item.entry, item.prepared, item.definition === undefined ? undefined : frozenCallMaterial(chain, item.definition)), status: 'running', dispatchStarted: true } as CallRecord)));
+        chain.commit(dispatch.map(item => {
+          const snapshot = backgroundPolicy(chain, item.definition) === undefined ? item.prepared : clone(item.prepared);
+          const sources = item.definition === undefined ? undefined : frozenCallMaterial(chain, item.definition);
+          return callChange({ ...callBase(chain, item.entry, snapshot, sources), status: 'running', dispatchStarted: true } as CallRecord);
+        }));
       }
     }
     const results = new Map<string, Promise<ExecutionOutcome>>();
@@ -576,7 +929,7 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
         // handler may run without its actual durable dispatch marker.
         const record = chain.records.get(`call:${item.entry.callRef}`);
         if (!isJsonObject(record) || record.status !== 'running' || record.dispatchStarted !== true) break;
-        results.set(item.entry.callRef, executeCall(chain, runningSignal, item.definition as ToolDefinition, item.entry, item.prepared, batch.cleanup));
+        results.set(item.entry.callRef, executeCall(chain, runningSignal, item.definition as ToolDefinition, item.entry, item.prepared, batch));
       }
       const finished = await Promise.all([...results].map(async ([ref, result]) => [ref, await result] as const));
       const outcomeByRef = new Map(finished);
@@ -589,17 +942,29 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
       if (results.size !== runnable.length || [...outcomeByRef.values()].some(value => 'stopped' in value)) {
         return closeParallel(chain, batch, at, 'cancelled', used);
       }
+      const handoffs: StagedHandoff[] = [];
       for (const item of prepared) {
         if (item.argumentFailure !== undefined) failArguments(chain, batch.draft, item.entry, item.argumentFailure);
         else if (item.refusal !== undefined) refuse(chain, batch.draft, item.entry, item.refusal.code, item.refusal.message, item.refusal.prepared, item.refusal.details);
-        else complete(chain, batch.draft, item.entry, item.definition as ToolDefinition, item.prepared, outcomeByRef.get(item.entry.callRef) as ExecutionResult, item.definition === undefined ? undefined : frozenCallMaterial(chain, item.definition));
-        const stoppedBeforePairing = parallelStop(chain, signal, controller.signal);
+        else {
+          const outcome = outcomeByRef.get(item.entry.callRef) as ExecutionResult | BackgroundResult;
+          if ('background' in outcome) {
+            const handoff = stageBackground(chain, batch.draft, item.entry, outcome);
+            if (handoff !== undefined) handoffs.push(handoff);
+          } else {
+            complete(chain, batch.draft, item.entry, item.definition as ToolDefinition, item.prepared, outcome, item.definition === undefined ? undefined : frozenCallMaterial(chain, item.definition));
+          }
+        }
+        const stoppedBeforePairing = handoffs.length === 0
+          ? parallelStop(chain, signal, controller.signal)
+          : backgroundStop(chain, signal, controller.signal);
         if (stoppedBeforePairing !== null) {
           batch.draft = { changes: [], index: chain.messages().length };
           return closeParallel(chain, batch, at, stoppedBeforePairing, used);
         }
       }
       flush(chain, batch.draft);
+      for (const handoff of handoffs) publishBackground(chain, batch, handoff);
     } finally {
       timer?.cancel();
     }
@@ -608,8 +973,8 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
   return { done: false, used };
 }
 
-/** Pair a declared batch's still-open positions after an escaped failure. */
-function closeFailedParallel(chain: ToolChain, entries: readonly ToolCallEntry[], error: unknown): void {
+/** Pair a declared batch's still-open positions after a rejected append. */
+function closeFailedBatch(chain: ToolChain, entries: readonly ToolCallEntry[], error: unknown): void {
   const draft: Draft = { changes: [], index: chain.messages().length };
   const code = error instanceof ServiceError ? error.code : 'internal-error';
   for (const entry of entries) {
@@ -618,7 +983,7 @@ function closeFailedParallel(chain: ToolChain, entries: readonly ToolCallEntry[]
     if (record.dispatchStarted === false) refuse(chain, draft, entry, code, messageOf(error));
     else failCall(chain, draft, entry, record, code, error);
   }
-  flush(chain, draft);
+  commitDraft(chain, draft);
 }
 
 /** A preparation decision is held in memory until every earlier position can pair. */
@@ -654,6 +1019,12 @@ function parallelStop(chain: ToolChain, signal: AbortSignal, deadlineSignal?: Ab
   if (signal.aborted || chain.dispatchOpen?.() === false) return 'cancelled';
   if (deadlineSignal?.aborted || expired(chain.deadlineAt)) return 'deadline';
   return null;
+}
+
+/** The deadline's clock can re-enter the owner and save a stop. */
+function backgroundStop(chain: ToolChain, signal: AbortSignal, deadlineSignal?: AbortSignal): 'cancelled' | 'deadline' | null {
+  const stop = parallelStop(chain, signal, deadlineSignal);
+  return signal.aborted || chain.dispatchOpen?.() === false ? 'cancelled' : stop;
 }
 
 /** Pair all remaining declared positions from their durable dispatch facts. */
@@ -718,6 +1089,11 @@ function flush(chain: ToolChain, draft: Draft): void {
     close would not fit. */
 function commitDraft(chain: ToolChain, draft: Draft): void {
   if (draft.changes.length === 0) return;
+  if (draft.commitScheduled !== undefined) {
+    draft.commitScheduled(draft.changes);
+    draft.changes = [];
+    return;
+  }
   if (callsAlreadyClosed(chain.records, draft.changes)) {
     draft.changes = [];
     return;
@@ -858,7 +1234,8 @@ function closeRemaining(chain: ToolChain, draft: Draft, entries: readonly ToolCa
 function begin(chain: ToolChain, calls: readonly ModelToolCall[], response?: ToolBatchResponse): Batch {
   const entries = calls.map(call => ({ callRef: newCallRef(), id: call.id, name: call.name, arguments: call.arguments }));
   const metadata = declared(chain, entries);
-  const message = assistantToolCallsMessage(chain.messages().length, metadata, now(), chain.requestId, chain.turnId, response);
+  const createdAt = now();
+  const message = assistantToolCallsMessage(chain.messages().length, metadata, createdAt, chain.requestId, chain.turnId, response);
   const declaration = messageChange(message, chain.conversationId);
   const cleanup: ToolCleanup = { declaration, entries: metadata, entered: new Map() };
   return { draft: { changes: [declaration], index: message.index + 1, cleanup }, entries, cleanup };
@@ -1112,7 +1489,7 @@ function runningBusiness(chain: ToolChain, draft: Draft, candidates: readonly Di
   for (const change of changes) if (change.id.startsWith('call:')) recorded.add(change.id);
   for (const candidate of candidates) {
     const id = `call:${candidate.entry.callRef}`;
-    if (recorded.has(id)) continue;
+    // Dispatch replaces the earlier undispatched placeholder, if there is one.
     changes.push({ id, value: runningValue(chain, candidate) });
     recorded.add(id);
   }
@@ -1207,7 +1584,8 @@ function declared(chain: ToolChain, entries: readonly ToolCallEntry[]): ToolCall
 }
 
 /** Run one call of the batch: definition, argument budget, then dispatch. */
-async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry, entries: readonly ToolCallEntry[], parallel = false): Promise<CallFlow> {
+async function runOne(chain: ToolChain, signal: AbortSignal, batch: Batch, entry: ToolCallEntry, parallel = false): Promise<CallFlow> {
+  const { draft } = batch;
   if (oversizedRaw(entry.arguments)) {
     refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
     return 'next';
@@ -1226,22 +1604,224 @@ async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry
     if (chain.coordination === undefined) throw new ServiceError('internal-error', 500);
     return await coordination(chain, draft, entry, signal, parallel);
   }
-  return await dispatch(chain, signal, draft, entry, definition, entries, parallel);
+  if (definition.system === 'background-task') {
+    const port = chain.background;
+    if (port === undefined) {
+      refuse(chain, draft, entry, 'tool-not-allowed', 'not an enabled tool of this channel');
+      return 'next';
+    }
+    try {
+      return await controlBackground(chain, signal, batch, entry, definition, port, parallel);
+    } catch (error) {
+      if (!parallel) {
+        try { closeFailedBatch(chain, batch.entries, error); } catch { /* Keep the original failure. */ }
+      }
+      throw error;
+    }
+  }
+  return await dispatch(chain, signal, batch, entry, definition, parallel);
 }
 
-/** Run one coordination call; its staged facts commit with its receipt.
+/** One background control is a serial dispatch and owns its durable receipt. */
+async function controlBackground(
+  chain: ToolChain,
+  signal: AbortSignal,
+  batch: Batch,
+  entry: ToolCallEntry,
+  definition: ToolDefinition,
+  port: NonNullable<ToolChain['background']>,
+  parallel: boolean,
+): Promise<CallFlow> {
+  const { draft, entries } = batch;
+  let prepared;
+  try {
+    prepared = parseBackgroundArguments(prepare(definition, entry.arguments), port.tasks.maxTasks());
+  } catch (error) {
+    failArguments(chain, draft, entry, error);
+    return 'next';
+  }
 
-    A coordination call authorizes its raw arguments: its reserved schema has
-    no `parse` conversion, so the raw string is the value that runs. */
-async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry, signal: AbortSignal, parallel: boolean): Promise<CallFlow> {
+  const stop = backgroundStop(chain, signal);
+  if (stop === 'deadline') return 'deadline';
+  if (stop === 'cancelled') {
+    refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran', prepared);
+    return 'stopped';
+  }
+  const sources = definition.sources;
+  if (runningBudget(chain, draft, [{ entry, prepared, sources, parallel }], parallel ? undefined : entries) === 'refuse') {
+    refuse(chain, draft, entry, 'record-too-large', UNPAIRABLE, prepared);
+    return 'next';
+  }
+  markDispatch(chain, draft, entry, prepared, sources, parallel);
+  if (!parallel) declareUnrecorded(chain, draft, entries);
+  // This also publishes any staged earlier receipts before target lookup.
+  commitDraft(chain, draft);
+  const callId = `call:${entry.callRef}`;
+  const running = chain.records.get(callId);
+  if (!isJsonObject(running) || running.status !== 'running' || running.dispatchStarted === false) return 'stopped';
+
+  const scope: BackgroundOperationScope = {
+    tasks: port.tasks,
+    records: chain.records,
+    messages: () => chain.artifactMessages(),
+    branchId: port.branchId,
+    conversationKey: port.conversationKey,
+    turnId: chain.turnId,
+    allowDetach: port.allowDetach,
+    artifactsDir: chain.artifactsDir,
+    signal,
+    get deadlineAt() { return chain.deadlineAt; },
+    authorize: action => {
+      try {
+        return chain.authorize(action);
+      } finally {
+        if (chain.dispatchOpen?.() === false) throw new ServiceError('cancelled');
+      }
+    },
+    onBoundary: port.onBoundary?.bind(port),
+    hasBoundary: port.hasBoundary?.bind(port),
+  };
+
+  const closing: Draft = { changes: [], index: draft.index };
+  let outcome: BackgroundControlOutcome;
+  let receipt: Change;
+  try {
+    requireBackgroundOpen(chain, signal);
+    outcome = await runBackgroundOperation(prepared, scope);
+    requireBackgroundOpen(chain, signal);
+    if (outcome.format !== undefined) {
+      authorizeBackgroundOperation(prepared, scope);
+      requireBackgroundOpen(chain, signal);
+    }
+    try {
+      receipt = stageControlReceipt(chain, closing, entry, definition, running, outcome);
+    } finally {
+      // A formatter or receipt clock can re-enter the host. Decide the
+      // original material again before adopting any success or projection error.
+      requireBackgroundOpen(chain, signal);
+      authorizeBackgroundOperation(prepared, scope);
+    }
+    requireBackgroundOpen(chain, signal);
+    // The final permission check can cancel the task by re-entering the host.
+    // Keep the durable detach proof consistent with the ownership change.
+    if (prepared.action === 'detach' && port.tasks.get(prepared.taskId)?.status !== 'running') {
+      throw new ServiceError('background-task-not-running');
+    }
+  } catch (error) {
+    const code = backgroundStop(chain, signal) ?? (error instanceof ServiceError ? error.code : 'tool-error');
+    if (code === 'deadline') return 'deadline';
+    if (code === 'cancelled') {
+      failCall(chain, draft, entry, running, 'result-unknown', ABANDONED);
+      return 'stopped';
+    }
+    if (code !== 'authorization-unavailable' && PASSTHROUGH.includes(code)) throw error;
+    failCall(chain, draft, entry, running, code, error);
+    return code === 'authorization-unavailable' ? 'blocked' : 'next';
+  }
+
+  // A success pair is indivisible. A rejected payload closes from the running
+  // marker in the failure path, without retrying the successful receipt.
+  flush(chain, closing);
+  const terminal = chain.records.get(callId);
+  const saved = chain.records.get(receipt.id);
+  if (!isJsonObject(terminal) || terminal.status === 'running' || !isJsonObject(saved) || saved.role !== 'tool' || saved.callRef !== entry.callRef) {
+    draft.index = chain.messages().length;
+    if (isJsonObject(terminal) && terminal.status === 'running') {
+      failCall(chain, draft, entry, running, 'result-unknown', ABANDONED);
+    }
+    return 'stopped';
+  }
+  draft.index = closing.index;
+  if (terminal.status === 'succeeded' && saved.isError === false && isJsonObject(receipt.value) && saved.content === receipt.value.content) {
+    outcome.commit?.();
+  }
+  return 'next';
+}
+
+/** The P2 control closes its own work record before applying the planned action. */
+async function controlScheduled(
+  chain: ToolChain, limit: number, signal: AbortSignal, draft: Draft, entry: ToolCallEntry,
+  definition: ToolDefinition, scheduled: ScheduledDispatch,
+): Promise<CallFlow> {
+  let prepared;
+  try {
+    prepared = parseScheduleControlArguments(prepare(definition, scheduled.raw), { concurrencyLimit: limit });
+  } catch (error) {
+    failArguments(chain, draft, entry, error);
+    return 'next';
+  }
+  const release = chain.trackTool(entry.callRef);
+  try {
+    const mark = scheduled.mark(prepared, definition.sources);
+    if (mark === 'closed') return 'stopped';
+    if (mark === 'too-large') {
+      refuse(chain, draft, entry, 'record-too-large', UNPAIRABLE, prepared);
+      return 'next';
+    }
+    const running = scheduledRecord(chain, entry.callRef);
+    if (running?.status !== 'running') return 'stopped';
+    let outcome: SchedulingControlOutcome;
+    let committed: boolean;
+    try {
+      requireBackgroundOpen(chain, signal);
+      const decided = await runScheduledBackgroundOperation(prepared, schedulingControlScope(chain, entry.callRef, signal));
+      outcome = decided;
+      const recheck = (): void => {
+        requireBackgroundOpen(chain, signal);
+        decided.recheck();
+        requireBackgroundOpen(chain, signal);
+      };
+      try {
+        stageControlReceipt(chain, draft, entry, definition, {
+          ...running,
+          ...(outcome.backgroundPrepared === undefined ? {} : { prepared: outcome.backgroundPrepared }),
+          schedule: {
+            ...(outcome.scheduleOriginRefs === undefined ? {} : { originRefs: [...outcome.scheduleOriginRefs] }),
+            ...(outcome.deliveredRef === undefined ? {} : { deliveredRef: outcome.deliveredRef }),
+          },
+        }, outcome);
+      } finally {
+        recheck();
+      }
+      committed = commitCoordination(chain, draft, recheck);
+    } catch (error) {
+      draft.changes = [];
+      const code = scheduled.stop() ?? (error instanceof ServiceError ? error.code : 'tool-error');
+      if (code === 'deadline') return 'deadline';
+      if (code === 'cancelled') return 'stopped';
+      if (code !== 'authorization-unavailable' && PASSTHROUGH.includes(code)) throw error;
+      failCall(chain, draft, entry, running, code, error);
+      return code === 'authorization-unavailable' ? 'blocked' : 'next';
+    }
+    if (committed) outcome.commit?.();
+    return 'next';
+  } finally {
+    release();
+  }
+}
+
+function requireBackgroundOpen(chain: ToolChain, signal: AbortSignal): void {
+  const stop = backgroundStop(chain, signal);
+  if (stop !== null) throw new ServiceError(stop);
+}
+
+/** Run a coordination call and commit the staged effects with its terminal.
+
+    The fixed-batch path authorizes the raw string. A scheduled call authorizes
+    the same structured arguments that its dispatch and later wait checks use. */
+async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry, signal: AbortSignal, parallel: boolean, scheduled?: { dispatching: ScheduledDispatch; scheduling: SchedulingTurn }): Promise<CallFlow> {
   const port = chain.coordination as CoordinationChain;
   const definition = COORDINATION_TOOLS.get(entry.name);
   if (definition === undefined) throw new ServiceError('internal-error', 500);
+  const raw = scheduled?.dispatching.raw ?? entry.arguments;
+  let prepared: Record<string, unknown> | undefined;
   let plan: SendPlan | undefined;
-  if (entry.name === 'conversation_message') {
+  if (entry.name === 'conversation_message' || scheduled !== undefined) {
     try {
-      const args = prepareArguments(definition, entry.arguments);
-      if (args.mode === 'send') plan = port.prepareSend(String(args.conversationId), args.artifactRef as string | undefined, draft.changes);
+      prepared = prepareArguments(definition, raw);
+      if (entry.name === 'conversation_message' && prepared.mode === 'send') {
+        plan = port.prepareSend(String(prepared.conversationId), prepared.artifactRef as string | undefined, draft.changes);
+      }
     } catch (error) {
       if (!(error instanceof ServiceError) || PASSTHROUGH.includes(error.code)) throw error;
       failCall(chain, draft, entry, callBase(chain, entry, null), error.code, error);
@@ -1249,8 +1829,9 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
       return 'next';
     }
   }
-  const decision = chain.authorize({ action: 'execute', tool: { name: entry.name, arguments: entry.arguments }, sources: definition.sources });
-  if (plan) {
+  const authorized = scheduled === undefined ? raw : structuredClone(prepared);
+  const decision = chain.authorize({ action: 'execute', tool: { name: entry.name, arguments: authorized }, sources: definition.sources });
+  if (plan || scheduled !== undefined) {
     const stop = parallelStop(chain, signal);
     if (stop === 'deadline') return 'deadline';
     if (stop === 'cancelled') {
@@ -1265,8 +1846,20 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
   }
   if (decision === null) {
     // The whole turn blocks; the undecided call still pairs as not-executed.
-    refuse(chain, draft, entry, 'authorization-unavailable', 'execution undecided');
+    refuse(chain, draft, entry, 'authorization-unavailable', 'execution undecided', prepared);
+    if (scheduled !== undefined) {
+      commitCoordination(chain, draft);
+      scheduled.dispatching.block();
+    }
     return 'blocked';
+  }
+  if (scheduled !== undefined) {
+    const mark = scheduled.dispatching.mark(prepared ?? null, definition.sources);
+    if (mark === 'closed') return 'stopped';
+    if (mark === 'too-large') {
+      refuse(chain, draft, entry, 'record-too-large', UNPAIRABLE, prepared);
+      return 'next';
+    }
   }
   if (parallel) {
     if (parallelStop(chain, signal) !== null) {
@@ -1289,14 +1882,28 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
     return 'stopped';
   }
   let outcome: CoordinationOutcome;
+  const endWait = scheduled !== undefined && entry.name === 'conversation_observe' && prepared?.wait === true
+    ? holdObserveRound(scheduled.scheduling, signal) : undefined;
   try {
-    draft.cleanup?.entered.set(entry.callRef, null);
-    outcome = await port.run(entry, plan);
+    draft.cleanup?.entered.set(entry.callRef, scheduledRecord(chain, entry.callRef)?.prepared ?? null);
+    outcome = scheduled === undefined ? await port.run(entry, plan) : await port.run({ ...entry, arguments: raw }, plan, signal);
+    if (scheduled !== undefined && scheduledRecord(chain, entry.callRef)?.status !== 'running') return 'next';
     if (plan && isJsonObject(outcome.prepared)) {
       port.qualifySend(String(outcome.prepared.conversationId), plan.targetTurn);
       plan.recheck(draft.changes);
     }
   } catch (error) {
+    if (scheduled !== undefined) {
+      const stop = scheduled.dispatching.stop();
+      if (stop === 'deadline') return 'deadline';
+      if (stop === 'cancelled') return 'stopped';
+      if (error instanceof ServiceError && error.code === 'authorization-unavailable') {
+        failCall(chain, draft, entry, callBase(chain, entry, prepared ?? null), error.code, error);
+        commitCoordination(chain, draft);
+        scheduled.dispatching.block();
+        return 'blocked';
+      }
+    }
     if (!(error instanceof ServiceError) || PASSTHROUGH.includes(error.code)) {
       // Commit what already happened; the failing turn closes its own calls.
       commitCoordination(chain, draft);
@@ -1306,8 +1913,13 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
     if (parallel) commitCoordination(chain, draft);
     else commitDraft(chain, draft);
     return 'next';
+  } finally {
+    endWait?.();
   }
-  if (parallel && parallelStop(chain, signal) !== null) {
+  if (scheduled !== undefined) {
+    const stop = scheduled.dispatching.stop();
+    if (stop !== null) return stop === 'deadline' ? 'deadline' : 'stopped';
+  } else if (parallel && parallelStop(chain, signal) !== null) {
     closeStopped(chain, draft, entry, outcome.prepared);
     return 'stopped';
   }
@@ -1315,14 +1927,38 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
   complete(chain, draft, entry, definition, outcome.prepared, { value: outcome.value }, outcome.sources);
   const terminal = staged(chain, draft, entry.callRef);
   const succeeded = isJsonObject(terminal) && terminal.status === 'succeeded';
-  if (succeeded) draft.changes.splice(insertAt, 0, ...outcome.staged);
+  if (succeeded) {
+    if (scheduled !== undefined && outcome.askRequestRef !== undefined) {
+      terminal.schedule = { askRequestRef: outcome.askRequestRef };
+    }
+    draft.changes.splice(insertAt, 0, ...outcome.staged);
+  }
   const committed = commitCoordination(chain, draft);
   if (succeeded && committed && outcome.start !== undefined) outcome.start();
   return 'next';
 }
 
+/** A released force barrier can start an observe while the preceding answer still owns sampling. */
+function holdObserveRound(scheduling: SchedulingTurn, signal: AbortSignal): () => void {
+  let release: (() => void) | undefined;
+  let acquiring = false;
+  const park = (): void => {
+    if (release !== undefined || acquiring || signal.aborted || !scheduling.canParkWait()) return;
+    acquiring = true;
+    try { release = scheduling.beginWait(); } finally { acquiring = false; }
+  };
+  const unsubscribe = scheduling.subscribe(park);
+  try { park(); } catch (error) { unsubscribe(); throw error; }
+  return () => { unsubscribe(); release?.(); };
+}
+
 /** Commit one coordination call's staged facts, receipt and terminal. */
-function commitCoordination(chain: ToolChain, draft: Draft): boolean {
+function commitCoordination(chain: ToolChain, draft: Draft, verify?: () => void): boolean {
+  if (draft.commitScheduled !== undefined) {
+    const committed = draft.commitScheduled(draft.changes, verify);
+    draft.changes = [];
+    return committed;
+  }
   const committed = draft.changes.length > 0 && !callsAlreadyClosed(chain.records, draft.changes);
   if (committed) chain.commit(draft.changes);
   draft.changes = [];
@@ -1335,16 +1971,17 @@ function commitCoordination(chain: ToolChain, draft: Draft): boolean {
     → an evidence read's reference resolved against this conversation's own
     material (not addressable → artifact-not-found, no authorization asked) →
     authorization on the value(s) relevant to that action (the execution's own
-    prepared value, or an evidence read's read_artifact operation then its
-    producer snapshot) → a stop re-read before dispatch →
-    execution of that same value. The re-read matters because the stop of an
+    prepared value, or an evidence read's operation, producer, and any
+    background origins) → a stop re-read before dispatch → execution of
+    that same value. The re-read matters because the stop of an
     earlier call's await window lands *between* calls: this call was never
     dispatched, so it closes not-executed instead of starting an external
     action the saved stop already forbids. */
-async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, entries: readonly ToolCallEntry[], parallel = false): Promise<CallFlow> {
+async function dispatch(chain: ToolChain, signal: AbortSignal, batch: Batch, entry: ToolCallEntry, definition: ToolDefinition, parallel = false, scheduled?: ScheduledDispatch): Promise<CallFlow> {
+  const { draft, entries } = batch;
   let prepared: unknown;
   try {
-    prepared = prepare(definition, entry.arguments);
+    prepared = prepare(definition, scheduled?.raw ?? entry.arguments);
   } catch (error) {
     failArguments(chain, draft, entry, error);
     return 'next';
@@ -1354,27 +1991,27 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
     return 'next';
   }
   const producer = definition.system === 'read-artifact' ? resolveArtifactOwner(chain, draft, readReference(prepared), entry.callRef) : undefined;
-  // The material set this dispatch freezes on its record and authorizes with:
-  // an artifact read carries its producer's original sources, an ordinary
-  // call its own declaration. Nothing here reads a deployment's later face.
-  const sources = producer === undefined ? frozenCallMaterial(chain, definition) : producerSources(chain, producer);
-  const scopes = scopeOf(chain, definition, prepared, producer, sources);
-  if (scopes === null) {
-    // An artifact no call of this conversation wrote is not addressable here:
-    // the refusal comes before the authorization question, so a known reference
-    // stays a reference the host is never asked to judge.
+  if (definition.system === 'read-artifact' && producer === undefined) {
     const unaddressable = new ServiceError('artifact-not-found', 503);
     failCall(chain, draft, entry, callBase(chain, entry, prepared), 'artifact-not-found', unaddressable);
     return 'next';
   }
-  // Execute asks one question; an evidence read asks the read_artifact
-  // operation and then the producer resource. Each scope is resolved just
-  // before it is asked, so the producer snapshot — which may read a prepared
-  // artifact's bytes — is materialized only once the operation is allowed: an
-  // operation denial reads nothing. Either denial refuses this call before any
-  // evidence I/O, and either undecided answer blocks the turn.
-  for (const toScope of scopes) {
-    const decision = chain.authorize(toScope());
+  // The material set this dispatch freezes on its record and authorizes with:
+  // an artifact read carries its producer's original sources, an ordinary
+  // call its own declaration. Nothing here reads a deployment's later face.
+  const sources = producer === undefined ? frozenCallMaterial(chain, definition) : producerSources(chain, producer);
+  for (const toScope of scopeOf(chain, definition, prepared, producer, sources)) {
+    const scope = toScope();
+    const decision = chain.authorize(scheduled === undefined ? scope : { ...scope, tool: { ...scope.tool, arguments: structuredClone(scope.tool.arguments) }, sources: [...scope.sources] });
+    if (producer?.backgroundOrigins !== undefined || scheduled !== undefined) {
+      // A host gate can stop its owner before the next scope restores parameters.
+      const stop = scheduled?.stop() ?? backgroundStop(chain, signal);
+      if (stop === 'deadline') return 'deadline';
+      if (stop === 'cancelled') {
+        refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran', prepared);
+        return 'stopped';
+      }
+    }
     if (decision === false) {
       const details = producer === undefined ? undefined : materialRead(chain, producer);
       refuse(chain, draft, entry, 'forbidden', 'execution denied', prepared, details);
@@ -1383,10 +2020,17 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
     if (decision === null) {
       // The whole turn blocks; the undecided call still pairs as not-executed.
       refuse(chain, draft, entry, 'authorization-unavailable', 'execution undecided', prepared);
+      if (scheduled !== undefined) {
+        commitDraft(chain, draft);
+        scheduled.block();
+      }
       return 'blocked';
     }
   }
-  if (signal.aborted || chain.dispatchOpen?.() === false || (parallel && parallelStop(chain, signal) !== null)) {
+  const policy = backgroundPolicy(chain, definition);
+  const beforeDispatch = scheduled !== undefined ? scheduled.stop() : policy === undefined ? null : backgroundStop(chain, signal);
+  if (beforeDispatch === 'deadline') return 'deadline';
+  if (beforeDispatch === 'cancelled' || signal.aborted || chain.dispatchOpen?.() === false || (parallel && parallelStop(chain, signal) !== null)) {
     refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran', prepared);
     return 'stopped';
   }
@@ -1411,23 +2055,56 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   // along and the crash shape is a call whose outcome is unconfirmed, never a
   // declaration whose calls have no record. A call that already carries its
   // parsed running snapshot is left as declared.
-  if (!parallel && !alreadyRunning(chain, entry.callRef)) {
+  if (scheduled === undefined && !parallel && !alreadyRunning(chain, entry.callRef)) {
     if (runningBudget(chain, draft, [{ entry, prepared, sources, parallel: false }], entries) === 'refuse') {
       refuse(chain, draft, entry, 'record-too-large', UNPAIRABLE, prepared);
       return 'next';
     }
-    markDispatch(chain, draft, entry, prepared, sources);
+    const snapshot = policy === undefined ? prepared : clone(prepared);
+    markDispatch(chain, draft, entry, snapshot, sources);
     declareUnrecorded(chain, draft, entries);
     commitDraft(chain, draft);
   }
-  const outcome = await executeCall(chain, signal, definition, entry, prepared, draft.cleanup, producer);
+  const outcome = scheduled === undefined
+    ? await executeCall(chain, signal, definition, entry, prepared, batch, producer)
+    : await executeScheduledCall(chain, signal, definition, entry, prepared, sources, draft, scheduled, producer);
+  if ('handled' in outcome) return 'next';
+  if ('refusal' in outcome) {
+    const { code, message } = outcome.refusal;
+    refuse(chain, draft, entry, code, message, prepared);
+    return 'next';
+  }
   if ('stopped' in outcome) {
-    closeStopped(chain, draft, entry, prepared, sources);
+    if (scheduled === undefined) closeStopped(chain, draft, entry, prepared, sources);
     return 'stopped';
   }
   // The gate's own deadline signal — not a host ServiceError('deadline').
   // closeParallel pairs this running call and every sibling not yet run.
   if ('deadline' in outcome) return 'deadline';
+  if ('background' in outcome) {
+    const offset = draft.changes.length;
+    const index = draft.index;
+    const handoff = stageBackground(chain, draft, entry, outcome);
+    if (handoff === undefined) return 'next';
+    const stop = backgroundStop(chain, signal);
+    if (stop !== null) {
+      draft.changes.length = offset;
+      draft.index = index;
+      if (stop === 'deadline') return 'deadline';
+      failCall(chain, draft, entry, outcome.running, 'result-unknown', ABANDONED);
+      return 'stopped';
+    }
+    try {
+      commitDraft(chain, draft);
+    } catch (error) {
+      // A rejected handoff payload leaves the original call and siblings open.
+      // Close them from the durable markers if the journal can still write.
+      try { closeFailedBatch(chain, entries, error); } catch { /* Keep the original storage error. */ }
+      throw error;
+    }
+    publishBackground(chain, batch, handoff);
+    return 'next';
+  }
   if ('failure' in outcome && definition.system === 'recall') {
     const failure = outcome.failure;
     if (failure instanceof ServiceError && failure.code === 'authorization-unavailable') {
@@ -1478,30 +2155,38 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   return 'next';
 }
 
-/** The deferred authorization actions of one dispatch: an evidence read follows its producer.
+/** Build each authorization scope only after the previous gate allows the call.
 
-    A read is resolved against the current path's own artifact set before the
-    authorization. It yields two host questions over the producing call's
-    sources, each built only when it is about to be asked: the read_artifact
-    operation keeps the reader's own read arguments, so the host's original "no
-    read_artifact" policy still applies, and the producer resource carries that
-    call's original prepared value, so the specific material is re-decided. The
-    producer thunk is the one that may read a prepared artifact's bytes, so it
-    stays deferred until the operation question is allowed — an operation denial
-    reads nothing. null means the reference is not addressable here, so neither
-    authorization nor evidence I/O can happen. */
-function scopeOf(chain: ToolChain, definition: ToolDefinition, prepared: unknown, producer: ArtifactOwner | undefined, sources: readonly string[]): readonly (() => Scope)[] | null {
+    A page first authorizes its own arguments, then the producer's prepared
+    snapshot over its frozen sources. For a background result, the consumer
+    is that producer. Each original tool then supplies its own
+    prepared snapshot and sources. Restoring any prepared attachment waits
+    for the preceding gate, and reading the page waits for every gate. */
+function* scopeOf(chain: ToolChain, definition: ToolDefinition, prepared: unknown, producer: ArtifactOwner | undefined, sources: readonly string[]): Iterable<() => Scope> {
   if (definition.system === 'search' || definition.system === 'skill-search' || definition.system === 'skill-load') {
-    return [() => ({ action: 'read', tool: { name: definition.name, arguments: prepared }, sources: [] })];
+    yield () => ({ action: 'read', tool: { name: definition.name, arguments: prepared }, sources: [] });
+    return;
   }
-  if (definition.system !== 'read-artifact') {
-    return [() => executeAuthorization(chain, definition.name, prepared, sources, definition.system === undefined)];
+  if (producer === undefined) {
+    yield () => executeAuthorization(chain, definition.name, prepared, sources, definition.system === undefined);
+    return;
   }
-  if (producer === undefined) return null;
-  return [
-    () => ({ action: 'read', tool: { name: definition.name, arguments: prepared }, sources }),
-    () => ({ action: 'read', tool: { name: producer.name, arguments: ownerPrepared(chain, producer.record) }, sources }),
-  ];
+  yield () => ({ action: 'read', tool: { name: definition.name, arguments: prepared }, sources });
+  yield () => ({ action: 'read', tool: { name: producer.name, arguments: ownerPrepared(chain, producer.record) }, sources });
+  for (const origin of producer.backgroundOrigins?.() ?? []) {
+    yield () => ({
+      action: 'read',
+      tool: { name: origin.name, arguments: backgroundOriginPrepared(chain.artifactsDir, origin) },
+      sources: backgroundOriginSources(origin),
+    });
+  }
+  for (const origin of producer.scheduledOrigins?.() ?? []) {
+    yield () => ({
+      action: 'read',
+      tool: { name: origin.name, arguments: ownerPrepared(chain, origin) },
+      sources: backgroundOriginSources(origin),
+    });
+  }
 }
 
 /** The producer's material: its dispatch fact, else the declaration it ran under.
@@ -1531,6 +2216,8 @@ type ArtifactOwner = {
   name: string;
   record: unknown;
   continuation?: CallContinuation;
+  backgroundOrigins?: () => readonly CallRecord[];
+  scheduledOrigins?: () => readonly CallRecord[];
 };
 
 /** Resolve one `read_artifact` reference against this path's own calls.
@@ -1545,8 +2232,12 @@ function resolveArtifactOwner(chain: ToolChain, draft: Draft, reference: string,
     const local = continuationOwners(chain, draft, currentCallRef).get(reference);
     const transferred = chain.coordination?.handoffOwner(reference);
     if (!transferred) return local;
-    if (local && local.callRef !== transferred.callRef) throw new ServiceError('corrupt-session', 503);
-    return { callRef: transferred.callRef, name: transferred.name, record: transferred, continuation: transferred.continuation };
+    const { call } = transferred;
+    if (local && local.callRef !== call.callRef) throw new ServiceError('corrupt-session', 503);
+    return {
+      callRef: call.callRef, name: call.name, record: call, continuation: call.continuation,
+      ...(transferred.backgroundOrigins.length === 0 ? {} : { backgroundOrigins: () => transferred.backgroundOrigins }),
+    };
   }
   return ownedArtifacts(chain, draft, currentCallRef).get(reference);
 }
@@ -1560,7 +2251,7 @@ function continuationOwners(chain: ToolChain, draft: Draft, currentCallRef: stri
     seen.add(call.callRef);
     const record = staged(chain, draft, call.callRef);
     if (!isJsonObject(record) || record.continuation === undefined) continue;
-    if (record.callRef !== call.callRef || record.name !== call.name || record.status !== 'succeeded') {
+    if (record.name !== call.name || !isCallResultProducer(parseCall(call.callRef, record))) {
       throw new ServiceError('corrupt-session', 503);
     }
     const continuation = parseContinuation(record.continuation);
@@ -1571,7 +2262,7 @@ function continuationOwners(chain: ToolChain, draft: Draft, currentCallRef: stri
       }
     }
     if (owners.has(continuation.p1)) throw new ServiceError('corrupt-session', 503);
-    owners.set(continuation.p1, { callRef: call.callRef, name: call.name, record, continuation });
+    owners.set(continuation.p1, localArtifactOwner(chain, call, record, continuation));
   }
   return owners;
 }
@@ -1588,15 +2279,46 @@ function ownedArtifacts(chain: ToolChain, draft: Draft, currentCallRef: string):
     if (call.callRef === currentCallRef) continue;
     const record = staged(chain, draft, call.callRef);
     for (const ref of ownedRefs(record)) {
-      if (!ref.startsWith('p1.') && !owned.has(ref)) owned.set(ref, { callRef: call.callRef, name: call.name, record });
+      if (!ref.startsWith('p1.') && !owned.has(ref)) owned.set(ref, localArtifactOwner(chain, call, record));
     }
   }
   return owned;
 }
 
+function localArtifactOwner(chain: ToolChain, call: ToolCallEntry, record: unknown, continuation?: CallContinuation): ArtifactOwner {
+  const owner: ArtifactOwner = { callRef: call.callRef, name: call.name, record, continuation };
+  if (!isJsonObject(record)) return owner;
+  if (record.schedule !== undefined) {
+    const consumer = parseCall(call.callRef, record);
+    const refs = consumer.schedule?.originRefs ?? consumer.backgroundOriginRefs;
+    if (refs !== undefined) owner.scheduledOrigins = () => scheduledArtifactOrigins(chain, consumer, refs);
+  } else if (record.backgroundOriginRefs !== undefined) {
+    owner.backgroundOrigins = () => backgroundOrigins(chain.records, chain.artifactMessages(), parseCall(call.callRef, record));
+  }
+  return owner;
+}
+
+/** The control already pinned these identities. The current path must still reach each producer. */
+function scheduledArtifactOrigins(chain: ToolChain, consumer: CallRecord, refs: readonly string[]): readonly CallRecord[] {
+  const preceding = new Set<string>();
+  for (const message of chain.artifactMessages()) {
+    for (const entry of message.toolCalls ?? []) {
+      if (entry.callRef === consumer.callRef) {
+        return refs.map(ref => {
+          if (!preceding.has(ref)) throw new ServiceError('corrupt-session', 503);
+          return parseCall(ref, chain.records.get(`call:${ref}`));
+        });
+      }
+      preceding.add(entry.callRef);
+    }
+  }
+  throw new ServiceError('corrupt-session', 503);
+}
+
 /** Restore the producing call's prepared snapshot for the current read check. */
 function ownerPrepared(chain: ToolChain, record: unknown): unknown {
   if (!isJsonObject(record)) throw new ServiceError('corrupt-session', 503);
+  if (record.schedule !== undefined) return originalPrepared(record.prepared, chain.artifactsDir);
   const prepared = record.prepared;
   if (!isJsonObject(prepared) || Object.keys(prepared).length !== 2 || !('preparedRef' in prepared) || !('bytes' in prepared)) {
     return prepared;
@@ -1630,15 +2352,19 @@ function staged(chain: ToolChain, draft: Draft, callRef: string): unknown {
   return chain.records.get(`call:${callRef}`);
 }
 
-/** Await one execution, bounded by the turn's cooperative stop signal. */
 /** Set only when this call's own gate observes the original deadline. */
 type DeadlineMark = { hit: boolean };
 
-async function executeCall(chain: ToolChain, signal: AbortSignal, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown, cleanup?: ToolCleanup, producer?: ArtifactOwner): Promise<ExecutionOutcome> {
+function backgroundPolicy(chain: ToolChain, definition: ToolDefinition | undefined): ToolBackground | undefined {
+  return chain.background !== undefined && definition?.system === undefined ? definition?.background : undefined;
+}
+
+/** Await one execution, bounded by the turn's cooperative stop signal. */
+async function executeCall(chain: ToolChain, signal: AbortSignal, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown, batch: Batch, producer?: ArtifactOwner): Promise<ExecutionOutcome> {
   const deadlineMark: DeadlineMark | undefined = chain.attribution === undefined ? undefined : { hit: false };
   try {
     if (signal.aborted || chain.dispatchOpen?.() === false) return { stopped: true };
-    if (chain.cleanup !== undefined && cleanup !== undefined) {
+    if (chain.cleanup !== undefined) {
       chain.qualify?.();
       const previous = chain.records.get(`call:${entry.callRef}`);
       let metadata: unknown;
@@ -1652,7 +2378,12 @@ async function executeCall(chain: ToolChain, signal: AbortSignal, definition: To
       }
       chain.qualify?.();
       if (signal.aborted || chain.dispatchOpen?.() === false) return { stopped: true };
-      cleanup.entered.set(entry.callRef, metadata);
+      batch.cleanup.entered.set(entry.callRef, metadata);
+    }
+    const policy = backgroundPolicy(chain, definition);
+    if (policy !== undefined && batch.background !== undefined) {
+      return await executeBackground(chain, batch.background, signal, definition, entry, policy, context =>
+        executionWork(chain, context.signal, deadlineMark, definition, entry, prepared, undefined, context));
     }
     const work = executionWork(chain, signal, deadlineMark, definition, entry, prepared, producer);
     const stopped = await Promise.race([settledExecution(work), stopSignal(signal)]);
@@ -1663,6 +2394,287 @@ async function executeCall(chain: ToolChain, signal: AbortSignal, definition: To
     if (signal.aborted || chain.dispatchOpen?.() === false) return { stopped: true };
     if (deadlineMark?.hit === true) return { deadline: true };
     return { failure };
+  }
+}
+
+type ScheduledExecutionOutcome = ExecutionResult | { stopped: true } | { deadline: true } | { handled: true }
+  | { refusal: { code: string; message: string } };
+
+function scheduledRefusal(code: string, message: string): ScheduledExecutionOutcome {
+  return { refusal: { code, message } };
+}
+
+/** The scheduler owns the slot until the real work settles, even after a timeout was reported. */
+async function executeScheduledCall(
+  chain: ToolChain,
+  signal: AbortSignal,
+  definition: ToolDefinition,
+  entry: ToolCallEntry,
+  prepared: unknown,
+  sources: readonly string[],
+  draft: Draft,
+  scheduled: ScheduledDispatch,
+  producer?: ArtifactOwner,
+): Promise<ScheduledExecutionOutcome> {
+  const deadlineMark: DeadlineMark | undefined = chain.attribution === undefined ? undefined : { hit: false };
+  const enter = (): ScheduledMark => {
+    const mark = scheduled.mark(prepared, sources);
+    if (mark === 'entered') draft.cleanup?.entered.set(entry.callRef, scheduledRecord(chain, entry.callRef)?.prepared);
+    return mark;
+  };
+  const work = (workSignal: AbortSignal, context?: Pick<ToolContext, 'signal' | 'expiresAt' | 'reportProgress' | 'ready'>): Promise<unknown> =>
+    executionWork(chain, workSignal, deadlineMark, definition, entry, prepared, producer, context);
+  const interruption = (): { stopped: true } | { deadline: true } | undefined => {
+    const stop = scheduled.stop();
+    if (stop === 'cancelled') return { stopped: true };
+    if (stop === 'deadline' || deadlineMark?.hit === true) return { deadline: true };
+    return undefined;
+  };
+  const owner = chain.background;
+  const policy = backgroundPolicy(chain, definition);
+  if (owner !== undefined && policy !== undefined) {
+    return await executeScheduledBackground(chain, owner, signal, entry, definition, prepared, sources, draft, scheduled, policy, enter, work, interruption);
+  }
+
+  const life = new AbortController();
+  const workSignal = AbortSignal.any([signal, life.signal]);
+  const lifetime = definition.system === undefined ? deadlineAfter(DEFAULT_TOOL_MAX_LIFETIME_MS) : undefined;
+  const deadline = chain.deadlineAt;
+  const expiresAt = lifetime === undefined || (deadline !== undefined && epochMs(deadline) <= epochMs(lifetime)) ? deadline : lifetime;
+  let lifetimeFailure: { error: unknown } | undefined;
+  const expire = (): void => {
+    if (life.signal.aborted || signal.aborted) return;
+    life.abort();
+    try { scheduled.expire(); } catch (error) {
+      lifetimeFailure = { error };
+      try { scheduled.fail(error); } catch { /* The failed terminal append remains the cause. */ }
+    }
+  };
+  const timer = expiresAt === undefined ? undefined : callLater(Math.max(0, millisecondsUntil(expiresAt)), expire);
+  try {
+    const stopped = interruption();
+    if (stopped !== undefined) return stopped;
+    if (expired(expiresAt) || life.signal.aborted) {
+      expire();
+      return { handled: true };
+    }
+    const marked = definition.system === undefined && scheduled.markWave !== undefined
+      ? scheduled.markWave(prepared, sources)
+      : scheduled.mark(prepared, sources);
+    const mark = marked instanceof Promise ? await marked : marked;
+    if (mark === 'entered') draft.cleanup?.entered.set(entry.callRef, scheduledRecord(chain, entry.callRef)?.prepared);
+    if (mark === 'too-large') return scheduledRefusal('record-too-large', UNPAIRABLE);
+    if (mark === 'closed') return interruption() ?? { stopped: true };
+    if (lifetimeFailure !== undefined) throw lifetimeFailure.error;
+    const afterMark = interruption();
+    if (afterMark !== undefined) return afterMark;
+    if (expired(expiresAt) || life.signal.aborted) {
+      expire();
+      const failure = lifetimeFailure as { error: unknown } | undefined;
+      if (failure !== undefined) throw failure.error;
+      return { handled: true };
+    }
+    let outcome: ExecutionResult;
+    const confirm = confirmScheduledStop(workSignal, scheduled);
+    try {
+      outcome = await settledExecution(work(workSignal, definition.system === undefined ? { signal: workSignal, expiresAt } : undefined));
+    } catch (failure) {
+      outcome = { failure };
+    } finally {
+      confirm();
+    }
+    const postWorkFailure = lifetimeFailure as { error: unknown } | undefined;
+    if (postWorkFailure !== undefined) throw postWorkFailure.error;
+    const interrupted = interruption();
+    if (interrupted !== undefined) return interrupted;
+    if (expired(expiresAt) || life.signal.aborted) {
+      expire();
+      const failure = lifetimeFailure as { error: unknown } | undefined;
+      if (failure !== undefined) throw failure.error;
+      return { handled: true };
+    }
+    return outcome;
+  } finally {
+    timer?.cancel();
+  }
+}
+
+/** Maintain actual liveness independently of the Turn's bounded confirmation. */
+function confirmScheduledStop(signal: AbortSignal, scheduled: ScheduledDispatch): () => void {
+  let timer: Timer | undefined;
+  const onStop = (): void => {
+    timer = callLater(BACKGROUND_STOP_CONFIRM_MS, () => {
+      try { scheduled.fail(new ServiceError('stop-unconfirmed')); } catch { /* The scheduler was already sealed. */ }
+    });
+  };
+  if (signal.aborted) onStop();
+  else signal.addEventListener('abort', onStop, { once: true });
+  return () => {
+    signal.removeEventListener('abort', onStop);
+    timer?.cancel();
+  };
+}
+
+/** Session capacity is reserved before the Journal can mark dispatch. For a service, ready is the startup result. */
+async function executeScheduledBackground(
+  chain: ToolChain,
+  port: NonNullable<ToolChain['background']>,
+  signal: AbortSignal,
+  entry: ToolCallEntry,
+  definition: ToolDefinition,
+  prepared: unknown,
+  sources: readonly string[],
+  draft: Draft,
+  scheduled: ScheduledDispatch,
+  policy: ToolBackground,
+  enter: () => ScheduledMark,
+  work: (signal: AbortSignal, context: Pick<ToolContext, 'signal' | 'expiresAt' | 'reportProgress' | 'ready'>) => Promise<unknown>,
+  interruption: () => { stopped: true } | { deadline: true } | undefined,
+): Promise<ScheduledExecutionOutcome> {
+  const service = policy.kind === 'service';
+  const maxLifetimeMs = policy.maxLifetimeMs ?? DEFAULT_TOOL_MAX_LIFETIME_MS;
+  let mark: ScheduledMark | undefined;
+  let markError: { error: unknown } | undefined;
+  let managed: { signal: AbortSignal; expiresAt: string } | undefined;
+  const task = port.tasks.start({
+    taskId: entry.callRef, branchId: port.branchId, conversationKey: port.conversationKey,
+    turnId: chain.turnId, requestId: chain.requestId, toolName: entry.name,
+    allowDetach: service && policy.allowDetach === true && port.allowDetach && port.conversationKey === CONVERSATION_KEY,
+  }, {
+    // In scheduled mode the original call owns the result. The manager owns its resource and lifetime.
+    foregroundTimeoutMs: maxLifetimeMs,
+    maxLifetimeMs,
+    ownerDeadlineAt: chain.deadlineAt,
+    ...(service ? { kind: 'service' } : {}),
+    onStopUnconfirmed: () => scheduled.fail(new ServiceError('stop-unconfirmed')),
+  }, signal, context => {
+    managed = context;
+    try { mark = enter(); } catch (error) { markError = { error }; throw error; }
+    if (mark !== 'entered' || context.signal.aborted) return undefined;
+    return work(context.signal, context);
+  });
+  if (task === null) return interruption() ?? scheduledRefusal('background-capacity', 'background task capacity is full');
+
+  const readyStop = (): 'deadline' | 'cancelled' | 'timed_out' | null => {
+    const timedOut = managed?.signal.reason === 'timed_out' || expired(managed?.expiresAt);
+    const stopped = interruption();
+    if (stopped !== undefined) return 'deadline' in stopped ? 'deadline' : 'cancelled';
+    if (managed?.signal.aborted) return managed.signal.reason === 'timed_out' ? 'timed_out' : 'cancelled';
+    return timedOut ? 'timed_out' : null;
+  };
+  const requireReady = (): void => {
+    const reason = readyStop();
+    if (reason !== null) throw new ServiceError(reason);
+  };
+  const waitForExit = async (): Promise<void> => {
+    task.abandon();
+    await task.exited;
+  };
+  let published = false;
+  try {
+    const foreground = await task.foreground;
+    if (markError !== undefined) throw markError.error;
+    if (mark === 'too-large') return scheduledRefusal('record-too-large', UNPAIRABLE);
+    if (foreground.kind === 'stopped' && foreground.reason === 'timed_out') scheduled.expire();
+    if (mark !== 'entered' || foreground.kind === 'stopped' || interruption() !== undefined) {
+      await waitForExit();
+      return interruption() ?? (foreground.kind === 'stopped' && foreground.reason === 'timed_out' ? { handled: true } : { stopped: true });
+    }
+    if (foreground.kind === 'finished') {
+      if (service && 'failure' in foreground.outcome && managed?.signal.aborted) {
+        // A rejected ready value is already a startup failure. The process still has to exit.
+        complete(chain, draft, entry, definition, prepared, foreground.outcome, sources);
+        commitDraft(chain, draft);
+        await waitForExit();
+        return { handled: true };
+      }
+      await task.exited;
+      if (service && 'value' in foreground.outcome) return { failure: new ServiceError('service-not-ready') };
+      return interruption() ?? foreground.outcome;
+    }
+    if (foreground.kind === 'handoff') return interruption() ?? await task.exited;
+
+    try {
+      requireReady();
+      complete(chain, draft, entry, definition, prepared, { value: foreground.value }, sources);
+      requireReady();
+      const terminal = staged(chain, draft, entry.callRef);
+      if (isJsonObject(terminal) && terminal.status === 'succeeded') {
+        terminal.status = 'backgrounded';
+        if (commitCoordination(chain, draft, requireReady)) published = task.publish();
+      } else {
+        commitDraft(chain, draft);
+      }
+    } catch (error) {
+      if (!(error instanceof ServiceError)) throw error;
+      const stop = readyStop();
+      if (stop === null || error.code !== stop) throw error;
+      draft.changes = [];
+      if (stop === 'timed_out') scheduled.expire();
+      await waitForExit();
+      return stop === 'timed_out' ? { handled: true } : stop === 'deadline' ? { deadline: true } : { stopped: true };
+    }
+    if (!published) await waitForExit();
+    return { handled: true };
+  } finally {
+    if (!published) task.abandon();
+  }
+}
+
+/** Reserve and run once under the original owner. The shorter wait only bounds this batch. */
+async function executeBackground(
+  chain: ToolChain,
+  batch: BackgroundBatch,
+  signal: AbortSignal,
+  definition: ToolDefinition,
+  entry: ToolCallEntry,
+  policy: ToolBackground,
+  work: Parameters<BackgroundTasks['start']>[3],
+): Promise<ExecutionOutcome> {
+  const before = backgroundStop(chain, batch.ownerSignal, signal);
+  if (before !== null) return before === 'deadline' ? { deadline: true } : { stopped: true };
+  const running = chain.records.get(`call:${entry.callRef}`);
+  if (!isJsonObject(running) || running.status !== 'running' || running.dispatchStarted === false) return { stopped: true };
+  const { port } = batch;
+  const task = port.tasks.start({
+    taskId: entry.callRef,
+    branchId: port.branchId,
+    conversationKey: port.conversationKey,
+    turnId: chain.turnId,
+    requestId: chain.requestId,
+    toolName: entry.name,
+    allowDetach: policy.allowDetach === true && port.allowDetach && port.conversationKey === CONVERSATION_KEY,
+  }, {
+    foregroundTimeoutMs: policy.foregroundTimeoutMs ?? DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS,
+    maxLifetimeMs: policy.maxLifetimeMs ?? DEFAULT_TOOL_MAX_LIFETIME_MS,
+    ownerDeadlineAt: chain.deadlineAt,
+    toModel: definition.toModel,
+  }, batch.ownerSignal, work);
+  if (task === null) {
+    const stop = backgroundStop(chain, batch.ownerSignal, signal);
+    if (stop !== null) return stop === 'deadline' ? { deadline: true } : { stopped: true };
+    return { background: 'capacity', running };
+  }
+  batch.unpublished.add(task);
+
+  const { promise, resolve } = Promise.withResolvers<'stopped'>();
+  const onStop = (): void => resolve('stopped');
+  if (signal.aborted) onStop();
+  else signal.addEventListener('abort', onStop, { once: true });
+  try {
+    const foreground = await Promise.race([task.foreground, promise]);
+    const stop = backgroundStop(chain, batch.ownerSignal, signal);
+    if (stop !== null) return stop === 'deadline' ? { deadline: true } : { stopped: true };
+    if (foreground === 'stopped') return { stopped: true };
+    if (foreground.kind === 'stopped') {
+      return foreground.reason === 'cancelled' ? { stopped: true } : { failure: new ServiceError('timed_out') };
+    }
+    if (foreground.kind === 'handoff') return { background: 'handoff', running, task };
+    if (foreground.kind === 'ready') throw new ServiceError('internal-error', 500);
+    batch.unpublished.delete(task);
+    return foreground.outcome;
+  } finally {
+    signal.removeEventListener('abort', onStop);
   }
 }
 
@@ -1766,8 +2778,9 @@ function executeAuthorization(chain: ToolChain, name: string, prepared: unknown,
 }
 
 /** The pending work of one call: a system tool runs internally, others call the host. */
-function executionWork(chain: ToolChain, signal: AbortSignal, deadlineMark: DeadlineMark | undefined, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown, producer?: ArtifactOwner): Promise<unknown> {
+function executionWork(chain: ToolChain, signal: AbortSignal, deadlineMark: DeadlineMark | undefined, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown, producer?: ArtifactOwner, task?: Pick<ToolContext, 'signal' | 'expiresAt' | 'reportProgress' | 'ready'>): Promise<unknown> {
   const context = toolContext(chain, signal, deadlineMark, entry);
+  if (task !== undefined) Object.assign(context, task);
   const release = chain.trackTool(entry.callRef);
   try {
     let work: unknown;
@@ -1999,6 +3012,60 @@ function readArtifactCall(chain: ToolChain, prepared: unknown, producer: Artifac
   return readArtifactPage(chain.artifactsDir, read.artifactRef, read.offset, read.limit, producer.continuation);
 }
 
+/** Use the dispatch's frozen record. The running task owns any later result. */
+function stageBackground(chain: ToolChain, draft: Draft, entry: ToolCallEntry, outcome: BackgroundResult): StagedHandoff | undefined {
+  if (outcome.background === 'capacity') {
+    const code = 'background-capacity';
+    const identity = { ...outcome.running, dispatchStarted: false };
+    stageDiagnosed(chain, draft, entry, identity, 'not-executed', code, () => callError(code, 'background task capacity is full', undefined));
+    return undefined;
+  }
+  const content = JSON.stringify({
+    status: 'backgrounded', taskId: entry.callRef,
+    use: 'background_task: status/cancel(taskId), wait(taskIds)',
+  });
+  const record = { ...outcome.running, status: 'backgrounded' } as CallRecord;
+  const receipt = receiptChange(chain, draft, entry, content, false);
+  draft.changes.push(callChange(record), receipt);
+  return { callRef: entry.callRef, receiptId: receipt.id, task: outcome.task };
+}
+
+/** A stopped owner can decline an append. Publish only after both facts are adopted. */
+function publishBackground(chain: ToolChain, batch: Batch, handoff: StagedHandoff): void {
+  const { callRef, receiptId, task } = handoff;
+  const record = chain.records.get(`call:${callRef}`);
+  const receipt = chain.records.get(receiptId);
+  const committed = isJsonObject(record) && record.status === 'backgrounded' && isToolReceipt({ id: receiptId, value: receipt }, callRef);
+  if (!committed || !task.publish()) task.abandon();
+  batch.background?.unpublished.delete(task);
+}
+
+/** Stage material under the control call's identity, with the original tool's display for a claimed result. */
+function stageControlReceipt(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, running: Record<string, unknown>, outcome: Pick<BackgroundControlOutcome, 'value' | 'sources' | 'format'> & { originRefs?: readonly string[] }): Change {
+  const value = jsonCopy(outcome.value);
+  const evidence = storeEvidence(value, chain.artifactsDir);
+  const projection = { ...definition, toModel: outcome.format };
+  let projected;
+  try {
+    projected = projectedContent(projection, evidence, value, chain.artifactsDir, chain.qualify, {
+      callRef: entry.callRef,
+      sessionId: () => committedSessionId(chain),
+    });
+  } catch {
+    // A host formatter may put the result into a thrown diagnostic.
+    throw new ServiceError('invalid-projection');
+  }
+  const record = {
+    ...running,
+    status: 'succeeded',
+    sources: [...outcome.sources],
+    evidence,
+    ...(outcome.originRefs === undefined ? {} : { backgroundOriginRefs: [...outcome.originRefs] }),
+    ...(projected.continuation === undefined ? {} : { continuation: projected.continuation }),
+  };
+  return appendTerminal(chain, draft, entry, record, projected.content, false);
+}
+
 /** Store one finished call: evidence first, then the bounded projection. */
 function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, prepared: unknown, outcome: ExecutionResult, sources?: readonly string[], producer?: ArtifactOwner): void {
   if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared, sources); return; }
@@ -2022,7 +3089,10 @@ function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definiti
     // eligibility check, then evidence I/O only consumes the pure value.
     // A plain clone would spell NaN / ±Infinity as null and this write would
     // persist that stand-in; jsonCopy refuses them as invalid-tool-result.
-    if (chain.qualify !== undefined) { value = jsonCopy(value); chain.qualify(); }
+    if (chain.qualify !== undefined || draft.commitScheduled !== undefined) {
+      value = jsonCopy(value);
+      chain.qualify?.();
+    }
     evidence = storeEvidence(value, chain.artifactsDir);
   } catch (error) {
     failCall(chain, draft, entry, base, 'invalid-evidence', error);
@@ -2153,7 +3223,7 @@ function closeStopped(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prep
 }
 
 /** One standalone end call: validate its arguments, then hand the candidate to the owner. */
-async function endBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, used: number): Promise<BatchOutcome> {
+async function endBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, used: number, raw = batch.entries[0].arguments): Promise<BatchOutcome> {
   const entry = batch.entries[0];
   const draft = batch.draft;
   const definition = chain.definitions.get('end');
@@ -2164,7 +3234,7 @@ async function endBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, use
   }
   let prepared: unknown;
   try {
-    prepared = prepare(definition, entry.arguments);
+    prepared = prepare(definition, raw);
   } catch (error) {
     failCall(chain, draft, entry, callBase(chain, entry, null), 'invalid-arguments', error);
     return closedEnd(chain, draft, used);
@@ -2314,7 +3384,7 @@ function stageDiagnosed(
     const error = diagnose();
     kept = error.code;
     const record = { ...identity, status, error } as CallRecord;
-    draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(error.code, error.message, error.details), true));
+    appendTerminal(chain, draft, entry, record, receiptText(error.code, error.message, error.details), true);
   } catch {
     stageCodeOnly(chain, draft, entry, identity, status, kept);
   }
@@ -2325,16 +3395,24 @@ function stageCodeOnly(chain: ToolChain, draft: Draft, entry: ToolCallEntry, ide
   const kept = persistedCode(code);
   try {
     const record = { ...identity, status, error: { code: kept } } as CallRecord;
-    draft.changes.push(callChange(record), receiptChange(chain, draft, entry, errorContent(kept, kept), true));
+    appendTerminal(chain, draft, entry, record, errorContent(kept, kept), true);
   } catch {
     const record = { ...identity, status, error: { code: SAFE_CODE } } as CallRecord;
-    draft.changes.push(callChange(record), receiptChange(chain, draft, entry, errorContent(SAFE_CODE, SAFE_CODE), true));
+    appendTerminal(chain, draft, entry, record, errorContent(SAFE_CODE, SAFE_CODE), true);
   }
 }
 
 /** Append one terminal call record and its paired receipt to the batch. */
-function appendTerminal(chain: ToolChain, draft: Draft, entry: ToolCallEntry, record: Record<string, unknown>, content: string, isError: boolean): void {
-  draft.changes.push(callChange(record as CallRecord), receiptChange(chain, draft, entry, content, isError));
+function appendTerminal(chain: ToolChain, draft: Draft, entry: ToolCallEntry, record: Record<string, unknown>, content: string, isError: boolean): Change {
+  const receipt = receiptChange(chain, draft, entry, content, isError);
+  const identity = draft.schedules?.get(entry.callRef);
+  if (identity !== undefined) {
+    const terminalOrder = Math.max(draft.terminalOrder ?? 1, nextScheduleTerminalOrder(chain.records, chain.turnId));
+    record = { ...record, schedule: { ...identity, content, terminalOrder } };
+    draft.terminalOrder = terminalOrder + 1;
+  }
+  draft.changes.push(callChange(record as CallRecord), receipt);
+  return receipt;
 }
 
 /** The receipt's timestamp. A throwing host clock does not fail the close.
@@ -2353,7 +3431,8 @@ function receiptStamp(): string {
 
 /** Build one receipt message change and advance the physical index. */
 function receiptChange(chain: ToolChain, draft: Draft, entry: ToolCallEntry, content: string, isError: boolean): Change {
-  const message = toolReceiptMessage(draft.index, entry.callRef, entry.name, content, isError, receiptStamp(), chain.requestId, chain.turnId);
+  const stamp = draft.commitScheduled === undefined ? receiptStamp() : PREVIEW_STAMP;
+  const message = toolReceiptMessage(draft.index, entry.callRef, entry.name, content, isError, stamp, chain.requestId, chain.turnId);
   draft.index += 1;
   return messageChange(message, chain.conversationId);
 }

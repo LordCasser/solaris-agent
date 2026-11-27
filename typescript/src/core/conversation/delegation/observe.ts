@@ -3,8 +3,9 @@
     A snapshot reads committed facts only. A blocking wait is decided on one
     synchronous boundary: this call's own release first, then every other
     admitted wait that can already return is settled, then the wait graph.
-    Settling commits that other wait's paired receipt before the graph is
-    built. Mail and a finished target can make a wait returnable; neither
+    Settling commits that other wait's terminal before the graph is built.
+    An opted-in scheduled batch pairs its own receipt in declaration order.
+    Mail and a finished target can make a wait returnable; neither
     removes its edges, and a receipt that cannot be committed leaves them
     in place. Only a passing wait is persisted `running` and suspended — no
     model request, no task, no polling. A cycle throws `wait-deadlock` and
@@ -15,7 +16,7 @@
     yield, and only a wait that is still blocked can be `wait-deadlock`. */
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { Change } from '../../../storage/journal.js';
-import { originalArguments } from '../../tool/arguments.js';
+import { originalArguments, originalPrepared } from '../../tool/arguments.js';
 import { artifactsDirOf } from '../../tool/evidence.js';
 import { expired, now } from '../../../util/time.js';
 import type { ToolCallEntry } from '../conversation.js';
@@ -25,7 +26,7 @@ import { toolReceiptMessage } from '../../tool/records.js';
 import { prepareArguments } from './specs.js';
 import { COORDINATION_TOOLS } from './specs.js';
 import type { Caller, ConversationEntry, DelegationState } from './state.js';
-import { childrenOf, conversations, requireSameTree, summary, suspendedCall } from './state.js';
+import { activeObserveCall, callRecord, childrenOf, conversations, requireSameTree, summary, suspendedCall } from './state.js';
 import { admitCall, callRunning, closeInterruptedBatch, completeCall, stageOpenClosures } from './receipts.js';
 import { blockingTargets, deadlockTarget, notify, releasedWait, watch } from './waitGraph.js';
 import { consume } from './message.js';
@@ -62,8 +63,13 @@ export async function runObserve(state: DelegationState, caller: Caller, entry: 
   const cycle = deadlockTarget(state, state.entryOf(caller), targets);
   if (cycle !== null) throw waitDeadlock(caller.conversationId, cycle.conversationId);
   admitCall(state, caller, entry, prepared);
-  const reason = await awaitTargets(state, targets, caller, entry.callRef);
-  return observeValue(state, targets, caller, reason);
+  if (callRecord(state, entry.callRef)?.schedule !== undefined) state.activeScheduledObserves.add(entry.callRef);
+  try {
+    const reason = await awaitTargets(state, targets, caller, entry.callRef);
+    return observeValue(state, targets, caller, reason);
+  } finally {
+    state.activeScheduledObserves.delete(entry.callRef);
+  }
 }
 
 /** Commit paired receipts for admitted waits that can already return.
@@ -79,7 +85,7 @@ function settleReleasedWaits(state: DelegationState): void {
   for (const entry of conversations(state).values()) {
     const waiter = callerFor(state, entry);
     if (waiter === undefined) continue;
-    const call = suspendedCall(state, waiter);
+    const call = activeObserveCall(state, waiter);
     if (call === undefined) continue;
     try {
       if (settleOne(state, waiter, call)) settled = true;
@@ -123,17 +129,22 @@ function canFinish(state: DelegationState, caller: Caller): boolean {
     made the wait look finished. False means no receipt was committed. */
 function settleOne(state: DelegationState, caller: Caller, call: CallRecord): boolean {
   if (!callRunning(state, call.callRef) || !canFinish(state, caller)) return false;
-  const rawArguments = originalArguments(call.rawArguments, artifactsDirOf(state.port.journalPath));
-  if (releasedWait(state, caller, blockingTargets(state, caller, rawArguments)) === null) return false;
+  const artifactsDir = artifactsDirOf(state.port.journalPath);
+  const rawArguments = call.schedule === undefined ? originalArguments(call.rawArguments, artifactsDir) : undefined;
+  const targetArguments = rawArguments ?? call;
+  if (releasedWait(state, caller, blockingTargets(state, caller, targetArguments)) === null) return false;
   caller.qualify?.();
   if (!callRunning(state, call.callRef) || !canFinish(state, caller)) return false;
-  if (state.port.toolDecision('execute', { name: call.name, arguments: rawArguments }, []) !== true) return false;
-  const targets = blockingTargets(state, caller, rawArguments);
+  const sources = call.schedule === undefined ? [] : call.sources;
+  if (sources === undefined) throw new ServiceError('corrupt-session', 503);
+  const authorized = rawArguments ?? originalPrepared(call.prepared, artifactsDir);
+  if (state.port.toolDecision('execute', { name: call.name, arguments: authorized }, sources) !== true) return false;
+  const targets = blockingTargets(state, caller, targetArguments);
   const reason = releasedWait(state, caller, targets);
-  if (reason === null || !callRunning(state, call.callRef)) return false;
+  if (reason === null || (call.schedule !== undefined && !canFinish(state, caller)) || !callRunning(state, call.callRef)) return false;
   const spec = COORDINATION_TOOLS.get('conversation_observe');
   if (spec === undefined) throw new ServiceError('internal-error', 500);
-  const prepared = prepareArguments(spec, rawArguments);
+  const prepared = rawArguments === undefined ? call.prepared : prepareArguments(spec, rawArguments);
   completeCall(state, caller, declaredCall(caller, call.callRef), prepared, observeValue(state, targets, caller, reason));
   return !callRunning(state, call.callRef);
 }

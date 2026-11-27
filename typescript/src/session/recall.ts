@@ -32,7 +32,7 @@ import type { Change } from '../storage/journal.js';
 import { valueDigestOf } from '../storage/journalIndex.js';
 import {
   recallArguments, recallEvidenceExcerpts, recallItem, recallPage, recallQuery, recallUnits,
-  RECALL_RECEIPT_BYTES, searchRecallQuery,
+  RECALL_RECEIPT_BYTES, scanRecallQuery, searchRecallQuery,
 } from '../core/recall/recall.js';
 import type { RecallItem } from '../core/recall/recall.js';
 import {
@@ -81,7 +81,7 @@ export function instanceOf(session: Session): string {
     and delegated material. Either denial fails the whole call. */
 export function authorizeRecallItem(session: Session, history: BoundHistory, item: RecallItem): void {
   const message = item.message;
-  const reader = new FactRead(session, history.records);
+  const reader = new FactRead(session, session.journal.sharedSnapshot({ untilSeq: history.snapshot.untilCommit }));
   if (message.role === 'tool') {
     if (message.callRef === undefined) throw unavailable();
     const saved = history.records.get(`call:${message.callRef}`);
@@ -96,7 +96,10 @@ export function authorizeRecallItem(session: Session, history: BoundHistory, ite
   if (!isJsonObject(request)) throw corrupt();
   authorizeRequestRead(session, request);
   const consumed = history.messages.filter(entry => entry.index < message.index);
-  reader.authorize(reader.historyProducers(history.snapshot, history.span.historyId, consumed));
+  reader.authorize([
+    ...reader.historyProducers(history.snapshot, history.span.historyId, consumed),
+    ...reader.historySchedulingProducers(history.snapshot, history.span.historyId, [message]),
+  ]);
 }
 
 function receiptCap(request: FrozenRequest): number {
@@ -108,7 +111,7 @@ function receiptCap(request: FrozenRequest): number {
 }
 
 /** The one adopted range this frozen answer may read, at its own history endpoint. */
-export function recallHistoryOf(session: Session, request: FrozenRequest, requestRef: string): BoundHistory {
+export function recallHistoryOf(session: Session, request: FrozenRequest, requestRef: string, adoptionRecords: ReadonlyMap<string, unknown> = session.journal.records): BoundHistory {
   const source = request.historySource;
   if (source === undefined) throw unavailable();
   const snapshot = captureHistory(session, {
@@ -119,7 +122,7 @@ export function recallHistoryOf(session: Session, request: FrozenRequest, reques
   if (snapshot.branchId !== source.branchId || snapshot.untilCommit !== source.untilCommit) throw corrupt();
   const messages = checkedMessages(session, snapshot, source.conversationKey);
   if (typeof request.replaces === 'string') {
-    const span = checkedCompactions(session.journal.records).get(request.replaces);
+    const span = checkedCompactions(adoptionRecords).get(request.replaces);
     if (span === undefined || span.replacement !== requestRef || span.historyId !== source.conversationId) throw corrupt();
     if (!messages.some(message => message.index === span.from) || !messages.some(message => message.index === span.to - 1)) throw corrupt();
     return { span, messages, records: snapshot.records, snapshot, branch: source.branchId ?? '' };
@@ -227,28 +230,38 @@ export function recallCarrier(
   throw corrupt();
 }
 
+function recallCorpus(session: Session, history: BoundHistory) {
+  const identity = {
+    instance: instanceOf(session), branch: history.branch,
+    conversation: history.span.historyId, adoption: history.span.source,
+  };
+  const { from, to } = history.span;
+  const scope = [identity.instance, identity.branch, identity.conversation, identity.adoption, String(from), String(to)].join('\0');
+  return { units: recallUnits(history.messages, history.span, identity, history.records), scope };
+}
+
+/** Recover the material a persisted recall used, without scoring or formatting a second receipt. */
+export function persistedRecallMaterial(session: Session, request: FrozenRequest, requestRef: string, prepared: unknown, consumer: HistorySnapshot) {
+  const history = recallHistoryOf(session, request, requestRef, consumer.records);
+  const { units, scope } = recallCorpus(session, history);
+  const args = recallArguments(prepared);
+  const items = args.kind === 'read' ? [recallItem(units, args.ref)]
+    : scanRecallQuery(units, args.query, scope, args.cursor).scanned.flatMap(unit => unit.items);
+  return { history, items };
+}
+
 /** Run one synchronous deterministic recall call (preserves B1 direct test helper). */
 export function executeRecall(session: Session, prepared: unknown, requestRef: string, request: FrozenRequest): string {
   const args = recallArguments(prepared);
   session.check('read');
   const history = recallHistoryOf(session, request, requestRef);
-  const identity = {
-    instance: instanceOf(session),
-    branch: history.branch,
-    conversation: history.span.historyId,
-    adoption: history.span.source,
-  };
-  const units = recallUnits(history.messages, history.span, identity, history.records);
+  const { units, scope } = recallCorpus(session, history);
   const cap = receiptCap(request);
   if (args.kind === 'read') {
     const item = recallItem(units, args.ref);
     authorizeRecallItem(session, history, item);
     return recallPage(item, args.offset, args.limit, cap).content;
   }
-  const scope = [
-    identity.instance, identity.branch, identity.conversation, identity.adoption,
-    String(history.span.from), String(history.span.to),
-  ].join('\0');
   return recallQuery(units, args.query, scope, args.cursor, cap, items => {
     for (const item of items) authorizeRecallItem(session, history, item);
   }).content;
@@ -259,23 +272,13 @@ export async function runRecall(session: Session, execution: RecallExecution): P
   const args = recallArguments(execution.prepared);
   session.check('read');
   const history = recallHistoryOf(session, execution.answer, execution.answerRef);
-  const identity = {
-    instance: instanceOf(session),
-    branch: history.branch,
-    conversation: history.span.historyId,
-    adoption: history.span.source,
-  };
-  const units = recallUnits(history.messages, history.span, identity, history.records);
+  const { units, scope } = recallCorpus(session, history);
   const cap = receiptCap(execution.answer);
   if (args.kind === 'read') {
     const item = recallItem(units, args.ref);
     authorizeRecallItem(session, history, item);
     return recallPage(item, args.offset, args.limit, cap).content;
   }
-  const scope = [
-    identity.instance, identity.branch, identity.conversation, identity.adoption,
-    String(history.span.from), String(history.span.to),
-  ].join('\0');
   const search = searchRecallQuery(units, args.query, scope, args.cursor, items => {
     for (const item of items) authorizeRecallItem(session, history, item);
   });

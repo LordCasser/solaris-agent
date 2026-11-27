@@ -797,6 +797,11 @@ assistant 无 answer 归属 SHALL 不视为闭合。工具回执 SHALL 严格匹
 - **WHEN** 参数、来源读取、冻结工具面或委派目标/代数/容量失败被 SDK 当场决定
 - **THEN** 原 call 的 `error.details`、有 details 时的 JSON 回执和工具事实携带同一非空对象;无 details 的失败保持 `code: message`;空对象不出现,非对象 details 使事实读取为 `corrupt-session`
 
+#### Scenario: 普通调用返回相同正文时仍可区分成功与失败
+
+- **WHEN** 一次工具调用成功返回文本，另一项抛出无 `details` 的错误且两条回执的正文相同
+- **THEN** 新冻结请求从原始回执的 `isError` 取得失败事实，在模型系统提示中列出该项的声明批号和回执位置（均从 1 开始）。两条工具消息均保留原有正文、顺序与 provider ID。重发旧冻结请求沿用其原有格式。
+
 ### Requirement: 持久时间戳为 ISO-8601 UTC,按解析比较
 
 > 来源:新增(A2;三语言同文,仅精度与时区后缀由本语言自定义)。

@@ -61,18 +61,41 @@ export type DiscoveryCandidate = { readonly name: string; readonly fingerprint: 
 /** The candidate replacement saved on that receipt's call. */
 export type DiscoveryCommit = { readonly requestRef: string; readonly candidates: readonly DiscoveryCandidate[] };
 
-/** Identity of one ordinary definition: name, description, parameters, sources, and replay.
+/** Identity of one ordinary definition: name, description, parameters, sources, replay and the declared background policy.
 
     A later refresh that changes any of these is a different tool. The hash is
-    not a provider field and is not a schema. */
+    not a provider field and is not a schema. A tool without a background
+    declaration keeps its historical fingerprint. A declaration is an
+    eligibility statement even with every field omitted, so it hashes apart
+    from no declaration; an explicitly undefined field is the same statement
+    as an omitted one. A declared `kind: 'service'` is part of that policy. */
 export function definitionFingerprint(tool: ToolDefinition): string {
+  const background = declaredToolBackground(tool.background);
   return createHash('sha256').update(canonicalJson({
     name: tool.name,
     description: tool.description,
     parameters: tool.parameters,
     sources: [...tool.sources],
     replay: tool.replay,
+    ...(background === undefined ? {} : { background }),
   }), 'utf8').digest('hex');
+}
+
+/** The declared background policy of one tool as identity data: the fixed field order, only the declared fields.
+
+    Shared with the implementation descriptor, so one declaration is spelled
+    the same way in a tool's fingerprint and in a channel's `backgroundTools`.
+    No declaration yields nothing; a declaration with every field omitted is
+    still an eligibility statement and yields `{}`; an explicitly undefined
+    field is the same statement as an omitted one. */
+export function declaredToolBackground(background: ToolDefinition['background']): Record<string, unknown> | undefined {
+  if (background === undefined) return undefined;
+  const declared: Record<string, unknown> = {};
+  if (background.foregroundTimeoutMs !== undefined) declared.foregroundTimeoutMs = background.foregroundTimeoutMs;
+  if (background.maxLifetimeMs !== undefined) declared.maxLifetimeMs = background.maxLifetimeMs;
+  if (background.allowDetach !== undefined) declared.allowDetach = background.allowDetach;
+  if (background.kind !== undefined) declared.kind = background.kind;
+  return declared;
 }
 
 /** The ordered hits of one successful receipt, fingerprinted from the snapshot just read. */

@@ -12,13 +12,17 @@ import { ASK_INSTRUCTION, consumedProducers, pageHandoff } from '../core/convers
 import { messageViews } from '../core/surface/views.js';
 import type { MessageView } from '../core/surface/views.js';
 import { ownedRefs } from '../core/tool/arguments.js';
+import { backgroundOriginPrepared, backgroundOriginSources, backgroundOrigins, frozenCallSources } from '../core/tool/backgroundMaterial.js';
 import { CONTINUATION_REF, artifactsDirOf, evidenceValue } from '../core/tool/evidence.js';
-import { parseCall } from '../core/tool/records.js';
+import { isCallResultProducer, mayAwaitToolReceipt, parseCall } from '../core/tool/records.js';
 import type { CallRecord } from '../core/tool/records.js';
 import { ServiceError } from '../errors/serviceError.js';
-import { callSources, toolSources } from '../records/readSources.js';
+import { toolSources } from '../records/readSources.js';
 import { chain, checkedTimeline, visible } from '../records/timeline.js';
 import { isJsonObject } from '../util/json.js';
+import { FactRead } from './factRead.js';
+import type { FactProducer } from './factRead.js';
+import { hasSchedulingMaterial } from './requestMaterial.js';
 import type { Session } from './session.js';
 
 export type HistoryOptions = { branchId?: string; head?: string; untilCommit?: number };
@@ -76,16 +80,7 @@ export function loggedToolSources(records: ReadonlyMap<string, unknown>, name: s
   return sources;
 }
 
-/** Sources one original call froze: its own record, else the session log.
-
-    The live registry is not a source of truth. A name it no longer lists
-    keeps the dispatch snapshot, or the creation snapshot when the call was
-    written before `sources` existed, and never becomes an empty set. */
-export function frozenCallSources(records: ReadonlyMap<string, unknown>, call: CallRecord): readonly string[] {
-  const frozen = callSources(call);
-  if (frozen !== undefined) return frozen;
-  return loggedToolSources(records, call.name);
-}
+export { frozenCallSources };
 
 /** Whether this conversation committed `call` on the selected path. */
 function sameConversationCall(messages: readonly ConversationMessage[], call: CallRecord): boolean {
@@ -120,7 +115,7 @@ export function committedPageProducer(
   const saved = records.get(`call:${locator}`);
   if (saved === undefined) throw corrupt();
   const producer = parseCall(locator, saved);
-  if (producer.status !== 'succeeded') throw corrupt();
+  if (!isCallResultProducer(producer)) throw corrupt();
   if (CONTINUATION_REF.test(artifactRef) && producer.continuation?.p1 !== artifactRef) throw corrupt();
   if (sameConversationCall(messages, producer)) return { call: producer, conversationId };
   const owner = pageHandoff(records, messages, page, artifactRef, conversationId);
@@ -286,7 +281,7 @@ function conversationMessages(records: ReadonlyMap<string, unknown>, key: string
   const admitted = new Set<string>();
   for (const message of messages) {
     for (const call of message.toolCalls ?? []) {
-      if (isJsonObject(records.get(`call:${call.callRef}`)) && (records.get(`call:${call.callRef}`) as Record<string, unknown>).status === 'running') admitted.add(call.callRef);
+      if (mayAwaitToolReceipt(call.callRef, records.get(`call:${call.callRef}`))) admitted.add(call.callRef);
     }
   }
   checkPairing(messages, admitted);
@@ -397,10 +392,14 @@ function askMessages(session: Session, snapshot: HistorySnapshot, key: string, h
 /** Authorize only the message facts each original receipt actually consumed. */
 export function readHistory(session: Session, snapshot: HistorySnapshot, key = CONVERSATION_KEY, throughIndex?: number): ConversationMessage[] {
   session.check('read');
+  const untilSeq = snapshot.untilCommit;
+  let scheduleReader: FactRead | undefined;
+  const schedulingRead = () => scheduleReader ??= new FactRead(session, session.journal.sharedSnapshot({ untilSeq }));
   const seenCalls = new Set<string>();
   const read = (snapshot: HistorySnapshot, conversation: string, history: readonly ConversationMessage[], receiptsOnly: boolean, originalSources?: readonly string[]): void => {
     const receipted = new Set(history.filter(message => message.role === 'tool' && !isInterruptNote(message)).map(message => message.callRef));
     const calls = new Map<string, CallRecord>();
+    const scheduling: FactProducer[] = [];
     for (const message of history) {
       // Control slots stay in the returned physical history. They are not
       // material: authorizing them would treat a sampling note as a source.
@@ -410,13 +409,11 @@ export function readHistory(session: Session, snapshot: HistorySnapshot, key = C
         if ((!receiptsOnly || receipted.has(ref)) && !calls.has(ref)) calls.set(ref, parseCall(ref, snapshot.records.get(`call:${ref}`)));
       }
     }
-    // A page's producer is not an independent material source. Hold its own
-    // check until the page's operation gate passes, so a refused read_artifact
-    // never restores that prepared snapshot. Calls without producerCallRef stay
-    // on the previous walk.
+    // Ask the operation gate before restoring any prepared material it relays.
     const deferred = new Set<string>();
     for (const call of calls.values()) {
       if (call.name === 'read_artifact' && call.status === 'succeeded' && call.producerCallRef !== undefined) deferred.add(call.producerCallRef);
+      for (const ref of call.backgroundOriginRefs ?? []) deferred.add(ref);
     }
     const full = checkedMessages(session, snapshot, conversation);
     const owner = snapshot.records.get(conversation);
@@ -430,20 +427,25 @@ export function readHistory(session: Session, snapshot: HistorySnapshot, key = C
       if (receipts.length !== 1) throw corrupt();
       read(snapshot, key, receipts, true, sources);
     };
-    const authorize = (call: CallRecord, fromPage = false, gateSources?: readonly string[]): void => {
+    const authorize = (call: CallRecord, dependency = false, gateSources?: readonly string[]): void => {
       if (seenCalls.has(call.callRef)) return;
-      if (!fromPage && deferred.has(call.callRef)) return;
+      if (!dependency && deferred.has(call.callRef)) return;
       seenCalls.add(call.callRef);
-      const prepared = preparedValue(session, call);
-      // Resolve sources only when this call has a prepared value to check.
-      // An uninterpreted call has none, and looking its name up would turn
-      // "not a declared tool" into authorization-unavailable.
-      let sources = gateSources;
+      if (call.schedule !== undefined) {
+        scheduling.push({ snapshot, call, conversationId: cid });
+        return;
+      }
+      const backgrounded = call.status === 'backgrounded';
+      const prepared = backgrounded ? backgroundOriginPrepared(artifactsDirOf(session.journal.path), call) : preparedValue(session, call);
+      // Uninterpreted calls have no prepared value or tool source to check.
+      // A background origin keeps its exact dispatch sources even when a page
+      // or inbox forwards the receipt that consumed it.
+      let sources = backgrounded ? backgroundOriginSources(call) : gateSources;
       if (prepared !== undefined && prepared !== null) {
         sources ??= frozenCallSources(snapshot.records, call);
-        // A page's producer is checked with the sources that page froze.
         session.checkTool('read', { name: call.name, arguments: prepared }, sources);
       }
+      for (const origin of backgroundOrigins(snapshot.records, full, call)) readOriginal(origin, cid);
       if (call.name === 'read_artifact' && call.status === 'succeeded') {
         if (!isJsonObject(prepared) || typeof prepared.artifactRef !== 'string') throw corrupt();
         const artifactRef = prepared.artifactRef;
@@ -490,11 +492,15 @@ export function readHistory(session: Session, snapshot: HistorySnapshot, key = C
       if (message.role !== 'assistant' || message.responseRef === undefined) continue;
       const request = snapshot.records.get(`request:${message.responseRef}`);
       if (!isJsonObject(request)) continue;
+      if (hasSchedulingMaterial(request)) {
+        scheduling.push(...schedulingRead().historySchedulingProducers(snapshot, cid, [message]));
+      }
       for (const source of skillSourceNames(request.catalogSkills)) {
         if (!catalogSources.includes(source)) catalogSources.push(source);
       }
     }
     if (catalogSources.length > 0) authorizeSourceRead(session, catalogSources);
+    if (scheduling.length > 0) schedulingRead().authorize(scheduling);
   };
   const checked = checkedMessages(session, snapshot, key);
   const history = throughIndex === undefined ? checked : checked.filter(message => message.index <= throughIndex);

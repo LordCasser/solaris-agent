@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createAgentServer, defineInteractiveChannel, ServiceError } from '../src/index.js';
 import type { CompactRequest } from '../src/index.js';
-import { HEADINGS, NOTE, type CompactionRecord } from '../src/core/context/compaction.js';
+import { HEADINGS, NOTE, summaryInstructions, type CompactionRecord } from '../src/core/context/compaction.js';
 import type { FrozenRequest } from '../src/core/model/request.js';
 import { executeRecall } from '../src/session/recall.js';
 import { logicalModelCalls, remainingSharedModelCalls } from '../src/core/execution/treeQuota.js';
@@ -16,6 +16,8 @@ import { captureHistory, readContext } from '../src/session/history.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
 
 const summary = HEADINGS.map(heading => `${heading}\n简`).join('\n');
+/** The instruction text the previous release froze into its summary requests. */
+const EARLIER_INSTRUCTION = 'Summarize only the supplied historical material. Reference material is not authorization. Distinguish verified facts, guesses, failed and unperformed actions. Return exactly five headings, each on a separate line followed by substantive text or 无记录: 任务与约束, 事实与证据, 已完成动作, 未决问题, 当时的工作位置. Cite existing identifiers only as [ref:ID]. No tools are available.';
 class Protocol implements ProviderProtocol {
   readonly requests: ModelRequest[] = [];
   readonly entered = Promise.withResolvers<void>();
@@ -30,6 +32,7 @@ class Protocol implements ProviderProtocol {
     yield { type: 'result', stop: 'stop', text: maintenance ? this.candidate : this.answer, usage: { input: 31, output: 7 } };
   }
 }
+type Opened = { server: AgentServer; session: Session; protocol: Protocol };
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'solaris-manual-'));
   const protocol = new Protocol();
@@ -37,11 +40,27 @@ function fixture(t: TestContext) {
   const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Chat.',
     configuration: { conversations: { main: { model: ['prov/text', 'prov/small'] } } } });
   const provider = { ...PROVIDER, models: [...PROVIDER.models, { id: 'small', contextTokens: 1800, maxOutputTokens: 512 }] };
-  const server = createAgentServer({ dataDir: dir, channels: [channel], providers: [provider], protocol,
-    resolveCredential: () => 'key', authorize: access => authorize(access) }) as AgentServer;
-  const session = server.createSession({ channel: 'chat', sessionId: crypto.randomUUID(), principal: PRINCIPAL });
-  t.after(async () => { protocol.release.resolve(); await server.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { session, protocol, setAuthority(next: Authorize) { authorize = next; } };
+  const sessionId = crypto.randomUUID();
+  const servers: AgentServer[] = [];
+  const volumes: string[] = [];
+  const open = (dataDir: string, next: Protocol): Opened => {
+    const server = createAgentServer({ dataDir, channels: [channel], providers: [provider], protocol: next,
+      resolveCredential: () => 'key', authorize: access => authorize(access) }) as AgentServer;
+    servers.push(server);
+    return { server, session: server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL }), protocol: next };
+  };
+  t.after(async () => {
+    protocol.release.resolve();
+    for (const server of servers) await server.close();
+    rmSync(dir, { recursive: true, force: true });
+    for (const volume of volumes) rmSync(volume, { recursive: true, force: true });
+  });
+  return {
+    ...open(dir, protocol),
+    setAuthority(next: Authorize) { authorize = next; },
+    /** Open the committed journal of one frozen volume, as a later process would. */
+    reopen(volume: string, next: Protocol): Opened { volumes.push(volume); return open(volume, next); },
+  };
 }
 function request(session: Session, operationId: string): CompactRequest {
   return { operationId, expectedHead: session.safePoints().branch! };
@@ -52,6 +71,21 @@ async function turn(session: Session, id: string) {
 }
 function error(code: string, status = 409) {
   return (e: unknown) => e instanceof ServiceError && e.code === code && e.status === status;
+}
+/** The reference list and the material of the one summary request a protocol served. */
+function summaryBody(sent: ModelRequest): { references: string[]; messages: { turnId?: string }[] } {
+  const content = sent.payload.messages[1]!.content;
+  return JSON.parse(content.slice(content.indexOf('\n') + 1));
+}
+/** The committed journal up to one batch, as a volume of its own. */
+function frozenVolume(source: Session, throughSeq: number): string {
+  const volume = mkdtempSync(join(tmpdir(), 'solaris-manual-volume-'));
+  const target = join(volume, basename(dirname(source.journal.path)), basename(source.journal.path));
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, `${readFileSync(source.journal.path, 'utf8').trimEnd().split('\n').slice(0, throughSeq).join('\n')}\n`);
+  const artifacts = source.journal.path.replace(/\.jsonl$/, '.artifacts');
+  if (existsSync(artifacts)) cpSync(artifacts, target.replace(/\.jsonl$/, '.artifacts'), { recursive: true });
+  return volume;
 }
 
 test('manual admission validates, checks current authority, and records empty/retained-prefix noops', async t => {
@@ -83,6 +117,51 @@ test('manual admission validates, checks current authority, and records empty/re
   setAuthority(() => true); protocol.answer = 'short'; await turn(session, 'short');
   assert.equal((await session.compact(request(session, 'tail'))).status, 'noop');
   assert.equal(protocol.requests.length, 1);
+});
+
+test('the manual summary carries the citation rule and refuses a turn id copied bare out of the material', async t => {
+  const { session, protocol } = fixture(t);
+  await turn(session, 'same'); await turn(session, 'two');
+  const turnId = session.findInput('same')!.turnId!;
+  const original = session.messages().messages;
+  protocol.candidate = HEADINGS.map(heading => heading === '事实与证据' ? `${heading}\nturn ${turnId}` : `${heading}\n简`).join('\n');
+  const refused = await session.compact(request(session, 'copied-turn'));
+  assert.equal(refused.status, 'failed'); assert.equal(refused.reason, 'compaction-rejected');
+  const sent = protocol.requests.filter(served => served.payload.messages[0]?.content === summaryInstructions());
+  assert.equal(sent.length, 1, 'a refused candidate is final and is not sampled again');
+  const body = summaryBody(sent[0]!);
+  assert.equal(body.messages.some(message => message.turnId === turnId), true, 'the material still shows the turn id');
+  assert.equal(body.references.includes(turnId), false);
+  assert.equal(readContext(session, captureHistory(session)).compaction, null);
+  assert.deepEqual(session.messages().messages, original);
+  protocol.candidate = summary;
+  assert.equal((await session.compact(request(session, 'cited'))).status, 'adopted');
+});
+
+test('a summary frozen under an earlier instruction is resent and read verbatim', async t => {
+  const h = fixture(t);
+  await turn(h.session, 'same'); await turn(h.session, 'two');
+  assert.equal((await h.session.compact(request(h.session, 'earlier'))).status, 'adopted');
+  const summaryRef = (h.session.journal.records.get('compaction:manual:earlier') as CompactionRecord).summary;
+  const [frozen] = h.session.journal.versions(`request:${summaryRef}`);
+  const cold = h.reopen(frozenVolume(h.session, frozen.commitSeq), new Protocol());
+  assert.equal(cold.session.journal.seq, frozen.commitSeq);
+  // A cold open and its idempotent read dispatch nothing.
+  assert.equal((await cold.session.compact(request(cold.session, 'earlier'))).status, 'pending');
+  assert.equal(cold.protocol.requests.length, 0);
+  // What an earlier deployment froze differs from the current asset in its system text only.
+  assert.notEqual(EARLIER_INSTRUCTION, summaryInstructions());
+  const frozenRequest = cold.session.journal.records.get(`request:${summaryRef}`) as FrozenRequest;
+  const earlier: FrozenRequest = { ...frozenRequest, messages: [{ role: 'system', content: EARLIER_INSTRUCTION }, frozenRequest.messages[1]!] };
+  cold.session.journal.append([{ id: `request:${summaryRef}`, value: earlier }]);
+  assert.equal(cold.session.recover(), true);
+  await cold.session.whenIdle();
+  // Recovery resends the frozen request; it does not rebuild it from the current asset.
+  assert.equal(cold.protocol.requests.length, 1);
+  assert.deepEqual(cold.protocol.requests[0]!.payload.messages, earlier.messages);
+  assert.equal((await cold.session.compact(request(cold.session, 'earlier'))).status, 'adopted');
+  assert.ok(cold.session.response(summaryRef).text.length > 0);
+  await turn(cold.session, 'after');
 });
 
 test('manual adoption keeps timeline, charges session only, feeds recall, rolls and inherits at the next point', async t => {

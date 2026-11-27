@@ -336,6 +336,33 @@ test('definition drift drops the changed tool, and the frozen request keeps the 
   assert.deepEqual(seen, ['original']);
 });
 
+test('a changed background policy is definition drift: the old search does not admit under the new policy', async t => {
+  // 搜索提交后 alpha 的后台策略改变:下一次 answer 不把那次搜索的授权静默用于新策略,
+  // 按 definition changed 退出;beta 的策略未变,仍被准入。
+  const alpha: ToolDefinition = { ...tool('alpha', 'alpha orders', () => 'alpha'), background: { maxLifetimeMs: 30_000 } };
+  const beta: ToolDefinition = { ...tool('beta', 'beta orders', () => 'beta'), background: { allowDetach: true } };
+  const clock = tool('clock', 'Read the clock.');
+  let session: Session | undefined;
+  const protocol = new Script([
+    { toolCalls: [call('s1', 'search_tools', { query: 'orders' }), call('touch', 'touch', {})] },
+    { toolCalls: [call('use', 'beta', {})] },
+    { text: 'done' },
+  ]);
+  const touch = tool('touch', 'Mark the drift.', () => {
+    const registered = session?.tools.get('alpha');
+    if (registered === undefined) throw new Error('registered alpha missing');
+    registered.background = { maxLifetimeMs: 60_000 };
+    return 'marked';
+  });
+  session = serverFor(t, chat(['alpha', 'beta'], ['clock', 'touch', 'alpha', 'beta']), protocol, [clock, touch, alpha, beta])
+    .createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
+  assert.equal((await (await session.submit('r1', 'go')).wait()).status, 'completed');
+  assert.equal(namesOf(protocol.requests[1]).includes('alpha'), false);
+  assert.equal(namesOf(protocol.requests[1]).includes('beta'), true);
+  assert.match(noteOf(protocol.requests[1]) ?? '', /definition changed, search again for alpha/);
+  assert.match(noteOf(protocol.requests[1]) ?? '', /admitted beta/);
+});
+
 test('a summary replacement keeps the admitted tool and does not restore the drifted one', async t => {
   let session: Session | undefined;
   const short = HEADINGS.map(heading => `${heading}\n无记录`).join('\n');

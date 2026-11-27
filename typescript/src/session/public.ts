@@ -21,7 +21,7 @@ import type { ToolFactPage, ToolFactsQuery } from './facts.js';
 import type { MessagePage, MessageQuery } from './history.js';
 import type { InputPage, InputQuery } from './inputList.js';
 import type { SubmitOptions } from './input.js';
-import type { CancelOptions, ConfigureOptions, SessionStopReceipt } from './session.js';
+import type { BackgroundTaskListing, CancelOptions, ConfigureOptions, SessionStopReceipt } from './session.js';
 import type { RewindReceipt, RewindRequest, SafePointPage, SafePointQuery } from './timeline.js';
 import type { ToolValuePage, ToolValueQuery } from './toolValue.js';
 import type { WatchActivityQuery, WatchInputStream, WatchInputQuery, WatchStream } from './watch.js';
@@ -58,6 +58,10 @@ export interface SessionHandle {
   interruptAndSend(requestId: string, content: string, options?: CancelOptions & { turnId?: string }): Promise<SubmissionHandle>;
   /** Return once no committed fact is still open and no driver is still running. */
   whenIdle(): Promise<void>;
+  /** List same-branch main-conversation background tasks. The host may call this when no turn is active. */
+  listBackgroundTasks(): BackgroundTaskListing[];
+  /** Ask one of those tasks to stop. The host may call this when no turn is active. The listing never includes its raw result. */
+  cancelBackgroundTask(taskId: string): BackgroundTaskListing;
   /** Settle interrupted work that this process may resume under current authority. */
   recover(): boolean;
   /** End this host's use of the session: cancel in-flight work, then close the journal. */

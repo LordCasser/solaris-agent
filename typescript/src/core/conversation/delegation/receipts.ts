@@ -1,22 +1,21 @@
-/** Receipt writes shared by the coordination wait resume and closures.
+/** Receipt writes shared by wait resumption, stop and cold recovery.
 
-    The normal tool batch pairs a coordination call's receipt itself; these
-    helpers cover the paths it cannot: the resumed wait (its batch died with
-    the process), the closure of a conversation that still holds an
-    unreceipted call, and the plain session's own replayed history, whose
-    unpaired dispatch markers close by the same rule without a delegation port. */
+    Scheduled work can have an early receipt or an independently saved
+    terminal. Only the original declaration is paired into tool history. */
 import type { Change } from '../../../storage/journal.js';
+import { MAX_RECORD_BYTES } from '../../../storage/journal.js';
 import { ServiceError } from '../../../errors/serviceError.js';
 import { isJsonObject } from '../../../util/json.js';
 import { now } from '../../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation.js';
 import { messageChange } from '../conversation.js';
 import { artifactsDirOf, storeEvidence } from '../../tool/evidence.js';
-import type { CallEvidence } from '../../tool/records.js';
+import type { CallEvidence, CallRecord, CallSchedule } from '../../tool/records.js';
 import { savedDirectoryReceipt, turnDeclaresSystemSearch } from '../../tool/discovery.js';
 import { savedSkillReceipt, turnDeclaresSystemSkill } from '../../tool/skillTools.js';
-import { toolReceiptMessage } from '../../tool/records.js';
+import { callChange, parseCall, toolReceiptMessage } from '../../tool/records.js';
 import { errorContent, projectedContent } from '../../tool/projection.js';
+import { nextScheduleTerminalOrder, scheduleBarrierAt } from '../../tool/schedulingTurn.js';
 import { COORDINATION_TOOLS } from './specs.js';
 import type { Caller, DelegationState } from './state.js';
 
@@ -42,21 +41,28 @@ function base(caller: Caller, entry: ToolCallEntry, prepared: unknown, status: s
   };
 }
 
-/** Persist one call as admitted: its wait may suspend after this batch.
-
-    Admission is this call's dispatch linearization point. The replacement
-    omits `dispatchStarted`, so a coordination placeholder of `false` does not
-    survive: a cold read is an admitted wait, not not-executed. Siblings keep
-    the records this commit does not touch, including their `false` markers. */
+/** Admit an observe that is about to suspend. Scheduled observes already
+    have their prepared dispatch facts from the batch owner. A legacy wait
+    replaces its placeholder here and becomes eligible for explicit resume. */
 export function admitCall(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: unknown): void {
   caller.qualify?.();
+  const scheduled = scheduledCall(entry.callRef, state.port.records.get(`call:${entry.callRef}`));
+  if (scheduled !== undefined) {
+    if (scheduled.status !== 'running') throw new ServiceError('cancelled');
+    if (scheduled.dispatchStarted !== true || scheduled.prepared == null) throw new ServiceError('corrupt-session', 503);
+    return;
+  }
   state.commit([{ id: `call:${entry.callRef}`, value: base(caller, entry, prepared, 'running') }]);
 }
 
-/** Whether one call record is still the admitted running wait.
+type ScheduledCall = CallRecord & { schedule: CallSchedule };
 
-    A paired receipt replaces that record, so the same call cannot be
-    completed twice and its dependency edges are already gone. */
+function scheduledCall(callRef: string, value: unknown): ScheduledCall | undefined {
+  if (!isJsonObject(value) || value.schedule === undefined) return undefined;
+  return parseCall(callRef, value) as ScheduledCall;
+}
+
+/** A persisted work terminal removes the active wait and its dependency edges. */
 export function callRunning(state: DelegationState, callRef: string): boolean {
   const value = state.port.records.get(`call:${callRef}`);
   return isJsonObject(value) && value.status === 'running';
@@ -79,6 +85,24 @@ export function completeCall(state: DelegationState, caller: Caller, entry: Tool
     callRef: entry.callRef,
     sessionId: () => committedSessionId(state.port.records),
   });
+  const scheduled = scheduledCall(entry.callRef, state.port.records.get(`call:${entry.callRef}`));
+  if (scheduled !== undefined) {
+    if (scheduled.status !== 'running') return;
+    const record: CallRecord = {
+      ...scheduled, status: 'succeeded', evidence,
+      ...(projected.continuation === undefined ? {} : { continuation: projected.continuation }),
+      schedule: {
+        ...scheduled.schedule, content: projected.content,
+        terminalOrder: nextScheduleTerminalOrder(state.port.records, scheduled.turnId),
+        ...(scheduled.schedule.forceSerial === true ? { awaitingSend: true } : {}),
+      },
+    };
+    // A different conversation can settle this observe. The original batch
+    // still owns receipt order and the lifetime of its other calls.
+    const changes = [callChange(record)];
+    if (state.port.recoveryBytes(changes) <= MAX_RECORD_BYTES) state.commit(changes);
+    return;
+  }
   const receipt = toolReceiptMessage(caller.history().length, entry.callRef, entry.name, projected.content, false, now(), caller.requestId, caller.turnId);
   const changes: Change[] = [
     {
@@ -151,31 +175,23 @@ export function overlayMessages(base: readonly ConversationMessage[], scope: str
     `scope` is the conversation's message-id scope, absent for the main one. */
 type ClosureCaller = { requestId: string; turnId: string; scope?: string };
 
-/** Stage the closure of every unreceipted call of one closing conversation.
-
-    The shared closing rule runs on the conversation's own replayed history:
-    each declared call without a receipt — and which no kept wait holds open —
-    closes from its dispatch facts: false means not-executed, while an actual
-    or legacy unknown dispatch fails with the given code and paired receipt.
-    The resumed wait of an interrupted batch keeps its record open, because
-    the caller is about to write its own result for that same callRef. */
+/** Stage a closing conversation's work terminals and any missing original receipts. */
 export function stageOpenClosures(batch: Change[], state: DelegationState, history: readonly ConversationMessage[], caller: ClosureCaller, code: string, scope: ClosureScope = {}, view?: ClosureView, at?: string): void {
   const records = view?.records ?? state.port.records;
-  // A preview history already includes the dispatch that has not landed, so
-  // its length is the committed length recover() will see. The live path
+  // The preview includes the dispatch that has not landed. Live history
   // keeps the carrier's own count.
   const length = view === undefined ? historyLength(state, caller.scope) : history.length;
-  closeUnreceipted(batch, records, history, caller, length, code, scope.keep ?? new Set<string>(), scope.message ?? 'conversation closed', at);
+  closePendingCalls(batch, records, history, caller, length, { ...scope, code, at, includeUnscheduled: true });
 }
 
-/** Close the unpaired running calls of one conversation outside the delegation tree.
-
-    A plain session has no port to close with, so the session's own replayed
-    history and journal records carry the same rule: every dispatch marker a
-    crash left without a receipt closes as failed with the given code and its
-    paired receipt, and the history stays pairable. */
+/** A plain session uses its replayed journal and history to close after a crash. */
 export function stageRunningClosures(batch: Change[], history: readonly ConversationMessage[], records: ReadonlyMap<string, unknown>, caller: ClosureCaller, committedLength: number, code: string, reason = 'conversation closed', at?: string): void {
-  closeUnreceipted(batch, records, history, caller, committedLength, code, new Set<string>(), reason, at);
+  closePendingCalls(batch, records, history, caller, committedLength, { code, message: reason, at, includeUnscheduled: true });
+}
+
+/** A plain session's live stop owns scheduled calls; legacy batches finish themselves. */
+export function stageScheduledClosures(batch: Change[], history: readonly ConversationMessage[], records: ReadonlyMap<string, unknown>, caller: ClosureCaller, code: string, at?: string): void {
+  closePendingCalls(batch, records, history, caller, history.length, { code, at });
 }
 
 /** The committed length of one conversation's history inside the tree. */
@@ -191,22 +207,57 @@ function historyLength(state: DelegationState, scope: string | undefined): numbe
   return investigation === undefined ? 0 : investigation.history().length;
 }
 
-/** The one closure scan: pair each unreceipted call from its dispatch facts.
+type Closing = ClosureScope & { code: string; at?: string; includeUnscheduled?: true };
 
-    Receipts append at the conversation's own tail — the committed length plus
-    the messages this batch already staged for the same conversation — so each
-    new receipt advances one index past the previous one. */
-function closeUnreceipted(batch: Change[], records: ReadonlyMap<string, unknown>, history: readonly ConversationMessage[], caller: ClosureCaller, committedLength: number, code: string, kept: ReadonlySet<string>, reason: string, at?: string): void {
-  const receipts = new Set(history.filter(item => item.role === 'tool').map(item => item.callRef));
-  const prefix = caller.scope === undefined ? 'message:' : `message:${caller.scope}:`;
-  let index = committedLength + batch.filter(change => change.id.startsWith(prefix)).length;
+/** Pair in declaration order, after any receipts already staged in this scope. */
+function closePendingCalls(batch: Change[], records: ReadonlyMap<string, unknown>, history: readonly ConversationMessage[], caller: ClosureCaller, committedLength: number, closing: Closing): void {
+  const stagedHistory = overlayMessages(history, caller.scope, batch);
+  const receipts = new Map(stagedHistory.filter(item => item.role === 'tool').map(item => [item.callRef, item]));
+  const stagedCalls = new Map<string, number>();
+  for (const [position, change] of batch.entries()) {
+    if (change.id.startsWith('call:')) stagedCalls.set(change.id, position);
+  }
+  const { code, at } = closing;
+  const reason = closing.message ?? 'conversation closed';
+  let index = committedLength + stagedHistory.length - history.length;
+  let terminalOrder: number | undefined;
   for (const message of history) {
     if (message.role !== 'assistant' || message.toolCalls === undefined) continue;
     for (const call of message.toolCalls) {
-      if (receipts.has(call.callRef) || kept.has(call.callRef)) continue;
+      if (closing.keep?.has(call.callRef)) continue;
+      const receipt = receipts.get(call.callRef);
+      if (message.turnId !== caller.turnId && (closing.includeUnscheduled !== true || receipt !== undefined)) continue;
+      const id = `call:${call.callRef}`;
+      const position = stagedCalls.get(id);
+      const saved = position === undefined ? records.get(id) : batch[position].value;
+      const scheduled = scheduledCall(call.callRef, saved);
+      if (scheduled !== undefined) {
+        if (message.turnId !== caller.turnId) continue;
+        const abandonSend = scheduled.schedule.awaitingSend === true && (closing.keep?.size ?? 0) === 0
+          && scheduleBarrierAt(records, caller.turnId) === scheduled.callRef;
+        const closed = closeScheduledCall(scheduled, call, message, receipt, code, reason, abandonSend);
+        if (closed !== scheduled) {
+          if (scheduled.status === 'running') {
+            terminalOrder ??= nextScheduleTerminalOrder(records, caller.turnId);
+            closed.schedule.terminalOrder = terminalOrder;
+          }
+          const change = callChange(closed);
+          if (position === undefined) batch.push(change);
+          else batch[position] = change;
+        }
+        if (receipt === undefined) {
+          const content = closed.schedule.content;
+          if (content === undefined) throw new ServiceError('corrupt-session', 503);
+          const failed = closed.status === 'failed' || closed.status === 'not-executed';
+          batch.push(messageChange(toolReceiptMessage(index, closed.callRef, closed.name, content, failed,
+            at ?? now(), closed.requestId, closed.turnId), caller.scope));
+          index += 1;
+        }
+        continue;
+      }
+      if (receipt !== undefined || closing.includeUnscheduled !== true) continue;
       const open = openBase(records, call, caller);
       const neverDispatched = open.dispatchStarted === false;
-      const saved = records.get(`call:${call.callRef}`);
       // Only a lost result may reuse evidence that already committed. A saved
       // stop or an expired deadline keeps that code and does not adopt a body.
       const recoverable = code === 'result-unknown' && !neverDispatched && isJsonObject(saved) ? saved : undefined;
@@ -231,6 +282,28 @@ function closeUnreceipted(batch: Change[], records: ReadonlyMap<string, unknown>
       index += 1;
     }
   }
+}
+
+/** Preserve the original ACK or real terminal; only the unresolved work changes. */
+function closeScheduledCall(saved: ScheduledCall, entry: ToolCallEntry, declaration: ConversationMessage, receipt: ConversationMessage | undefined, code: string, reason: string, abandonSend: boolean): ScheduledCall {
+  const { schedule } = saved;
+  if (saved.name !== entry.name || saved.rawArguments !== entry.arguments || schedule.callId !== entry.id
+    || saved.turnId !== declaration.turnId || saved.requestId !== declaration.requestId
+    || (declaration.responseRef !== undefined && schedule.batchRef !== declaration.responseRef)) throw new ServiceError('corrupt-session', 503);
+  if (receipt === undefined) {
+    if (schedule.ack !== undefined) throw new ServiceError('corrupt-session', 503);
+  } else if (receipt.name !== saved.name || receipt.turnId !== saved.turnId || receipt.requestId !== saved.requestId
+    || (saved.status === 'running' && schedule.ack === undefined)) throw new ServiceError('corrupt-session', 503);
+  if (saved.status !== 'running') {
+    if (!abandonSend) return saved;
+    const { awaitingSend: _abandoned, ...terminal } = schedule;
+    return { ...saved, schedule: terminal };
+  }
+  const dispatched = saved.dispatchStarted === true;
+  return {
+    ...saved, status: dispatched ? 'failed' : 'not-executed', error: { code },
+    schedule: { ...schedule, content: errorContent(code, dispatched ? reason : 'the call was never dispatched') },
+  };
 }
 
 /** Close the calls an interrupted batch left beside its admitted wait.

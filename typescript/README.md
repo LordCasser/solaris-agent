@@ -21,6 +21,29 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 - `npm run check`：执行 `tsc --noEmit` 严格类型检查。
 - `npm run test:package`：运行 [scripts/check-package.mjs](scripts/check-package.mjs)，在源码目录之外的临时工程中安装 `npm pack` 生成的实际 `.tgz` 产物，验证 ESM 运行时导入与 TypeScript 类型消费。
 
+## 后台工具实验
+
+通过 `defineInteractiveChannel({ ..., background: { maxTasks: 8, allowDetach: true } })` 启用实验，再对允许转后台的本机工具设置 `defineTool({ ..., background: { foregroundTimeoutMs: 15000, maxLifetimeMs: 1800000, allowDetach: true } })`。`allowDetach` 默认关闭。达到前台等待上限时，模型收到交接回执，可继续独立工作，随后通过 `background_task` 进行有界等待。已获准 `detach` 的任务由 Session 收尾，当前 Turn 完成后可继续运行。
+
+宿主管理进程类工具创建的进程树。启用后台的执行上下文提供任务的 `signal` 和 `expiresAt`，进程类工具应在响应停止并确认退出后结束 `execute`。宿主也可用 Session 句柄查询和取消后台任务。详细的范围、围栏、授权和恢复语义见 [TypeScript 实验设计](../docs/design/validation/typescript-background-tools-experiment.md)。
+
+## 异步工具调度实验
+
+在 `defineInteractiveChannel` 中设置 `toolScheduling: {}` 即启用完整编排档（`control`）。`toolScheduling.mode` 在装配时静态选择能力档位：`'control'`（省略时的默认值，与 `{}` 是同一份声明）保留显式队列、发送屏障与 `background_task` 控制工具；`'overlap'` 只启用并发重叠、微批合并、迟到结果交付与完成门，不向业务工具追加 `queue_id`/`force_serial`，也不挂载控制工具。档位进入通道实现指纹与会话绑定，委派子对话继承同一档位。`limits.maxConcurrentTools` 决定同一对话、同一 Turn 的队列数，省略时为 1。下面的通道有八条队列，其中 `bash` 需要独占执行。
+
+```ts
+const chat = defineInteractiveChannel({
+  name: 'chat', version: '1', model: 'prov/text', instructions: 'Use the tools.',
+  tools: ['generate_client', 'check_client', 'fetch_issue', 'bash'],
+  toolScheduling: { serialTools: ['bash'] },
+  limits: { maxConcurrentTools: 8 },
+});
+```
+
+模型可以把 `generate_client` 和 `check_client` 都投递到 `queue_id: 3`，让 `fetch_issue` 省略队列号。生成与查询可同时启动，检查在 3 号队依次执行。队列全忙时，查询保留原调用 ID，首个合格队列释放时立即启动。若检查需要生成工具返回的参数，模型可调用 `background_task` 的 `wait` 等待原调用，等待期间该对话暂停采样。固定的调度说明来自随包发布的提示词资产，同一会话每轮字节一致；每轮动态注入只在模型必须感知时才出现：存在在途/排队/屏障任务时给出紧凑通知，迟到结果经 `tool_scheduling_results` 交付，上一轮在途任务刚排空时给出终结提示。首轮、纯串行链与已合并回原序回执的干净轮次不注入任何状态快照，也不写空调度历史锚点。
+
+单次调用的 `force_serial: true` 会排空此前的工作。其结果随下一次普通模型请求发送并获得传输确认后，队列即可继续推进。交互通道的委派子对话使用自己的队列，共享原输入树额度。启动长期服务时，工具声明 `background.kind: 'service'`，在服务可用后调用 `context.ready?.(value)`，并让 `execute` 的 Promise 持续至实际退出。服务的就绪结果持久化后，其他工作即可使用该启动槽。[调度规则与执行时序](../docs/design/validation/typescript-async-tool-scheduling-experiment.md)
+
 ## 公开导出入口（`src/index.ts`）
 
 包根 `solaris-agent`（对应 `dist/src/index.js` 与 `dist/src/index.d.ts`）仅暴露应用装配与会话操作所需的最小稳定表面，内部 `Journal`、状态表与模块实现类不对外导出：
@@ -28,8 +51,8 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 | 类别 | 导出符号 | 说明 |
 |---|---|---|
 | 运行时入口 | `createAgentServer` | 校验通道、模型目录与工具定义，获取数据卷独占锁并返回 `AgentServerHandle`。`providers` 支持 Chat 网关地址、query、header 与单凭证配置，模型派发按选中的完整目录 key 使用其 Provider 和当前执行权。[模型目录合同](../openspec/specs/model-catalog/spec.md) |
-| 通道声明工厂 | `defineGenerationChannel`、`defineWorkflowChannel`、`defineInteractiveChannel`、`defineLoopChannel` | 声明四类通道的模型配置、系统指令、采样限额、工具上限、委派拓扑与输出校验回调 |
-| 工具声明工厂 | `defineTool`、`defineMcpTools`、`McpToolSource`、`McpSubmitterAttestation`、`McpSubmitterClaims` | 定义本机工具（含参数 Schema、幂等重放属性、来源解析与模型有界投影）及 stdio MCP 工具源；可选按远端原名冻结提交者断言的签发与结果投影 |
+| 通道声明工厂 | `defineGenerationChannel`、`defineWorkflowChannel`、`defineInteractiveChannel`、`defineLoopChannel` | 声明四类通道的模型配置、系统指令、采样限额、工具上限、委派拓扑与输出校验回调；交互通道可用 `background` 声明后台任务名额和 `allowDetach`，用 `toolScheduling` 启用普通工具跨轮调度及 `serialTools` 独占名单 |
+| 工具声明工厂 | `defineTool`、`defineMcpTools`、`McpToolSource`、`McpSubmitterAttestation`、`McpSubmitterClaims` | 定义本机工具（含参数 Schema、幂等重放属性、来源解析、模型有界投影与可选后台执行资格 `background`：前台窗口 100..60000ms、任务寿命 1000..7200000ms、默认 15000/1800000，`allowDetach` 声明归属切换资格）及 stdio MCP 工具源；可选按远端原名冻结提交者断言的签发与结果投影 |
 | 错误类型 | `ServiceError`、`ModelError` | 携带稳定 `code`、状态提示值与受限脱敏 `details` 的结构化错误类 |
 | 公开句柄与查询类型 | `AgentServerHandle`、`SessionHandle`、`SubmissionHandle`、`WorkflowContext`、`SubmitMode`、`SubmitOptions`、`Submitter`、`UsageQuery`、`UsageView`、`ActivityQuery`、`ActivityView` | 供宿主进行类型安全调用的只读接口与参数类型 |
 

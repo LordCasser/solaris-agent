@@ -28,6 +28,7 @@ import type { ConversationMessage, MessageMaterial } from '../conversation.js';
 import { parseMessage } from '../conversation.js';
 import { isJsonObject } from '../../../util/json.js';
 import type { ToolCleanup, ToolCleanupOwner } from '../../tool/batch.js';
+import type { BackgroundTasks } from '../../tool/background.js';
 import type { Child } from './child.js';
 
 /** Journal id prefix of one child conversation record. */
@@ -113,6 +114,13 @@ export type DelegationPort = ObservationPort & {
   toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;
   /** The host's current read decision for one bare material source set. */
   sourceDecision(sources: readonly string[]): boolean | null;
+  /** The Session's single background task table; absent or null keeps the experiment closed.
+
+      Only an interactive channel that enabled it has one, and every child of
+      that session shares it with the main conversation. */
+  readonly background?: BackgroundTasks | null;
+  /** The branch the session's current path is on; a child's tasks bind to it. */
+  backgroundBranch?(): string;
   /** Discoverable catalog frozen with the session. */
   skillCatalog(): import('../../model/skillCatalog.js').SkillCatalogView;
   /** The selected ancestor path of a frozen ask. */
@@ -173,6 +181,26 @@ export function inboxKey(messageId: string): string {
   return `${INBOX_PREFIX}${messageId}`;
 }
 
+/** Whether this session's conversations run under the tool-scheduling experiment.
+
+    Only an interactive channel that declared `toolScheduling` opts in; the
+    Session then wires the control table the scheduler's zero-sampling waits
+    address. A workflow or loop channel has no such declaration, so its
+    investigations and children keep the fixed-group batch contract. */
+export function schedulingEnabled(state: DelegationState): boolean {
+  return state.port.channel.kind === 'interactive' && state.port.channel.toolScheduling !== undefined;
+}
+
+/** Whether this interactive channel mounts the scheduling control tool.
+
+    {@link schedulingEnabled} is the experiment itself and is true for both
+    tiers. Only `control` — the tier when `mode` is omitted — has a control
+    plane. `overlap` does not. */
+export function schedulingControl(state: DelegationState): boolean {
+  const channel = state.port.channel;
+  return channel.kind === 'interactive' && channel.toolScheduling !== undefined && (channel.toolScheduling.mode ?? 'control') === 'control';
+}
+
 /** The live state of one session's delegation tree. */
 export class DelegationState {
   readonly maxGeneration: number;
@@ -182,6 +210,8 @@ export class DelegationState {
   readonly inbox = new Map<string, InboxRecord>();
   /** Registered wakeups; a notification only wakes, facts decide. */
   readonly waiters: (() => void)[] = [];
+  /** Scheduled observes currently waiting in this process. These are never resumed from disk. */
+  readonly activeScheduledObserves = new Set<string>();
   /** Set once the session begins closing: drives stop without writing. */
   closing = false;
   private boundary: ((changes: readonly Change[]) => void) | null = null;
@@ -206,9 +236,14 @@ export class DelegationState {
     this.boundary = commit;
   }
 
-  /** Begin the session close: wake every waiter, stop writing, keep facts. */
+  /** Begin the session close: wake every waiter, stop writing, keep facts.
+
+      The closing flag is set first, so every dispatch and write gate a
+      child's scheduler rechecks already observes the close before the
+      scheduler is asked to stop its in-flight work. */
   beginClose(): void {
     this.closing = true;
+    for (const child of this.children.values()) child.stopScheduling();
     for (const wake of [...this.waiters]) wake();
   }
 
@@ -220,15 +255,32 @@ export class DelegationState {
     boundary(changes);
   }
 
-  /** Route one committed batch into the live carriers of the tree. */
+  /** Route one committed batch into the live carriers of the tree.
+
+      A child record that just left `working` also stops that child turn's
+      background tasks and its tool scheduler: the terminal is already
+      durable, so both are requests to terminate what the closed turn still
+      runs, never a rewrite. The scheduler stops after the record is adopted,
+      so a dispatch gate it wakes reads the terminal, not the working record. */
   adopt(changes: readonly Change[]): void {
-    for (const change of changes) this.adoptChange(change.id, change.value);
+    const closed: Child[] = [];
+    for (const change of changes) this.adoptChange(change.id, change.value, closed);
+    for (const child of closed) {
+      child.stopScheduling();
+      this.port.background?.stopTurn(child.record.key, child.record.turnId);
+    }
   }
 
-  private adoptChange(id: string, value: unknown): void {
+  private adoptChange(id: string, value: unknown, closed: Child[]): void {
     if (id.startsWith(CHILD_PREFIX)) {
       const child = this.children.get(id);
-      if (child !== undefined) child.adoptRecord(value);
+      if (child !== undefined) {
+        const working = child.record.status === 'working';
+        child.adoptRecord(value);
+        // Abort callbacks can re-enter the host. Mirror the full terminal
+        // batch first so every affected child already fails its dispatch gate.
+        if (working && child.record.status !== 'working') closed.push(child);
+      }
       return;
     }
     if (id.startsWith(INBOX_PREFIX)) {
@@ -359,18 +411,11 @@ export function callRecord(state: DelegationState, callRef: string): CallRecord 
   return isJsonObject(value) ? (value as CallRecord) : undefined;
 }
 
-/** The trailing admitted observe(wait) call of one conversation, if any.
+/** The trailing legacy observe(wait) position that can resume after restart.
 
-    Only a suspended wait keeps a `running` coordination call: every other
-    call commits its receipt inside its own batch, so the newest assistant
-    tool-call message of the turn is the wait position. The messages of one
-    turn are addressed by its `turnId`, not by the input that opened it: a
-    turn may carry several inputs, and only the turn identity is shared. A
-    `running` record without a prepared snapshot is not such a wait — the
-    batch declaration of a mixed batch marks its calls before parse runs — so
-    only a persisted admission resumes. `dispatchStarted: false` is still that
-    placeholder even if a snapshot were attached; admission drops the flag.
-    The marker is closed by recovery. */
+    A real admission has a prepared snapshot and crossed its dispatch point.
+    Scheduled observes belong to their live scheduler; cold recovery closes
+    them using their dispatch and terminal facts. */
 export function suspendedCall(state: DelegationState, caller: Caller): CallRecord | undefined {
   for (const message of [...caller.history()].reverse()) {
     if (message.turnId !== undefined && message.turnId !== caller.turnId) continue;
@@ -378,11 +423,20 @@ export function suspendedCall(state: DelegationState, caller: Caller): CallRecor
     for (const call of message.toolCalls) {
       if (call.name !== 'conversation_observe') continue;
       const record = callRecord(state, call.callRef);
-      if (record !== undefined && admittedWait(record)) return record;
+      if (record !== undefined && record.schedule === undefined && admittedWait(record)) return record;
     }
     return undefined;
   }
   return undefined;
+}
+
+/** A live scheduled observe or the legacy admitted wait used by the wait graph. */
+export function activeObserveCall(state: DelegationState, caller: Caller): CallRecord | undefined {
+  for (const ref of state.activeScheduledObserves) {
+    const record = callRecord(state, ref);
+    if (record !== undefined && record.turnId === caller.turnId && admittedWait(record)) return record;
+  }
+  return suspendedCall(state, caller);
 }
 
 /** Whether one running call record is an admitted wait rather than a placeholder.

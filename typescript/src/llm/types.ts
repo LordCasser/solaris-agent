@@ -43,7 +43,18 @@ export type ModelEvent =
   | { type: 'usage'; usage: Usage; finalFields?: UsageField[] }
   | ({ type: 'result' } & ModelResult);
 
-export type ModelRequest = { provider: Provider; payload: ModelPayload; secret: string };
+export type ModelRequest = {
+  provider: Provider;
+  payload: ModelPayload;
+  secret: string;
+  /** Built-in transport evidence. Not a stream event, so existing consumers stay exhaustive.
+
+      The built-in adapter calls this once after a 2xx `text/event-stream` response
+      has headers and a body, and before it reads the first token. A custom adapter
+      may call it at an equivalent point. Absent means that adapter has no earlier
+      evidence; the attempt then confirms from the first provider event instead. */
+  onTransportConfirmed?: () => void;
+};
 
 export type ProviderProtocol = {
   stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent>;

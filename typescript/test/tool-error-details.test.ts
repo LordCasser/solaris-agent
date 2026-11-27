@@ -15,11 +15,16 @@ import type { TestContext } from 'node:test';
 import { createAgentServer, defineInteractiveChannel, defineTool, ServiceError } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
+import { estimateInputTokens } from '../src/llm/protocol.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
+import { sourceMessages } from '../src/core/context/compaction.js';
+import { withoutToolReceiptError } from '../src/core/context/messages.js';
+import { providerRequest, type FrozenRequest } from '../src/core/model/request.js';
 import { requireMaterialRead } from '../src/core/conversation/delegation/message.js';
 import type { DelegationState } from '../src/core/conversation/delegation/state.js';
 import { refFor } from '../src/core/tool/evidence.js';
 import type { AgentServer } from '../src/server/agentServer.js';
+import { captureHistory, checkedMessages } from '../src/session/history.js';
 import type { Authorize, Session } from '../src/session/session.js';
 import { PRINCIPAL, PROVIDER, ScriptedProtocol, makeToolsServer } from './fakes.js';
 
@@ -172,6 +177,7 @@ test('argument failures name the field and use a json receipt', async t => {
   }
   const echoed = protocol.requests[1]?.payload.messages.at(-1);
   assert.equal(echoed?.content, receipt(session, typed).content);
+  assert.equal(protocol.requests[1]?.payload.messages[0].content, protocol.requests[0]?.payload.messages[0].content);
   assert.deepEqual(facts(session).map(item => item.details), [errorOf(typed).details, errorOf(missing).details]);
 });
 
@@ -266,6 +272,52 @@ test('a failure without details keeps the legacy receipt', async t => {
   assert.equal(fact?.code, 'tool-error');
   assert.equal(fact !== undefined && 'details' in fact, false);
   assert.equal(JSON.stringify(fact).includes(SECRET), false);
+});
+
+test('model receipt errors distinguish identical bytes within each original batch', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-tool-receipt-errors-'));
+  const code = 'report-unavailable';
+  const body = `${code}: ${code}`;
+  const step = (words: readonly string[]) => ({ toolCalls: words.map((word, index) => ({
+    id: `call_${index}`, name: 'echo', arguments: JSON.stringify({ word }),
+  })) });
+  const tool = defineTool({
+    ...echoTool(args => {
+      if ((args as { word: string }).word === 'throw') throw new ServiceError(code);
+      return body;
+    }),
+    toModel: () => body,
+  });
+  const protocol = new ScriptedProtocol([step(['return', 'throw']), step(['throw', 'return']), { text: 'done' }]);
+  const server = makeToolsServer(dataDir, protocol, { tools: [tool] });
+  t.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
+  const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
+  assert.deepEqual(await (await session.submit('r1', 'q')).wait(), { status: 'completed', output: 'done' });
+
+  const stored = calls(session, 'echo');
+  assert.deepEqual(stored.map(call => call.status), ['succeeded', 'failed', 'failed', 'succeeded']);
+  assert.deepEqual(stored.map(call => call.error), [undefined, { code, message: code }, { code, message: code }, undefined]);
+  assert.deepEqual(stored.map(call => [receipt(session, call).content, receipt(session, call).isError]),
+    [[body, false], [body, true], [body, true], [body, false]]);
+  const sent = protocol.requests[2].payload;
+  const firstBatch = sent.messages.findIndex(message => message.role === 'assistant');
+  const expectedReceipts = [0, 1].map(index => ({ role: 'tool', callId: `call_${index}`, content: body }));
+  assert.deepEqual(sent.messages.map(message => message.role), ['system', 'user', 'assistant', 'tool', 'tool', 'assistant', 'tool', 'tool']);
+  assert.deepEqual(sent.messages.slice(firstBatch + 1, firstBatch + 3), expectedReceipts);
+  assert.deepEqual(sent.messages.slice(firstBatch + 4), expectedReceipts);
+  assert.match(sent.messages[0].content, /SDK tool receipt errors \(one-based \[batch, receipt\] pairs\) \[\[1,2\],\[2,1\]\]\./);
+
+  const frozen = [...session.journal.records].filter(([id]) => id.startsWith('request:')).at(-1)?.[1] as FrozenRequest;
+  assert.ok(frozen.historySource);
+  assert.equal(frozen.contextBudget?.estimatedInputTokens, estimateInputTokens(sent));
+  const snapshot = captureHistory(session, { untilCommit: frozen.historySource.untilCommit });
+  const original = checkedMessages(session, snapshot, 'conversation');
+  const legacy = { ...frozen, messages: frozen.messages.map(withoutToolReceiptError) };
+  assert.deepEqual(providerRequest(legacy).messages, legacy.messages);
+  assert.deepEqual(sourceMessages(snapshot.records, original, legacy.messages, 'main'), original);
+  assert.deepEqual(sourceMessages(snapshot.records, original, frozen.messages, 'main'), original);
+  const forged = frozen.messages.map((message, index) => index === firstBatch + 1 ? { ...message, isError: true } : message);
+  assert.throws(() => sourceMessages(snapshot.records, original, forged, 'main'), { code: 'corrupt-session' });
 });
 
 test('details remain readable from facts after a cold reopen', async t => {

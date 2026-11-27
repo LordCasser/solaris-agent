@@ -13,20 +13,40 @@
     declaring `[]` are different deployment statements, so they must not
     share a hash. The interactive channel's own `tools` stays normalised by
     the channel declaration (omission becomes `[]`), so it never carries the
-    inherited state. An MCP tool-list refresh replaces the resolved face and
-    must not move this hash. A binding to a custom Chat gateway also keeps
-    the provider's effective access configuration for recovery. The gateway
-    descriptor carries the credential reference and uses only validated
-    static declarations, so rotating the resolved secret keeps the hash.
+    inherited state. An interactive channel's declared background policy
+    enters the same way, at channel level: the main conversation and its
+    delegation children share one capacity, and a session bound under one
+    policy must not run under another without an explicit rebind. Once the
+    experiment is enabled, the policies of the available tools that opted in
+    enter as `backgroundTools`, so a direct tool's changed lifetime or detach
+    eligibility is another deployment for a frozen request that named it,
+    not a dispatch under a policy the request never saw. An MCP tool-list
+    refresh replaces the resolved face and must not move this hash. The
+    interactive channel's declared tool-scheduling policy (project 2) enters
+    the same way at channel level: `{}` enables the default `control` tier
+    and the sorted `serialTools` names follow. Only `mode: 'overlap'` is
+    written, because `control` is the default and freezes as `{}`. A session
+    bound under one tier or policy must not run under another without an
+    explicit rebind. With the scheduling experiment enabled, the reachable
+    tools' background policies enter as
+    `backgroundTools` even without a `background` declaration, since the
+    services it admits are that experiment's own declarations. A binding
+    to a custom Chat gateway also keeps the provider's effective access
+    configuration for recovery. The gateway descriptor carries the
+    credential reference and uses only validated static declarations, so
+    rotating the resolved secret keeps the hash.
 
     The descriptor is plain JSON and hashes through canonical serialization
     (sorted keys, no whitespace), so the same declarations produce the same
     hash across restarts and processes. */
 import { createHash } from 'node:crypto';
+import { declaredToolBackground } from '../core/tool/discovery.js';
 import type { Channel } from '../definitions/channel.js';
 import type { DelegationBinding } from '../definitions/delegation.js';
 import type { Provider, ProviderModel } from '../definitions/provider.js';
 import type { Limits, Sampling } from '../definitions/configOptions.js';
+import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
+import type { ToolDefinition } from '../definitions/tool.js';
 import type { WorkflowBinding } from '../definitions/workflowChannel.js';
 import { canonicalJson } from '../util/json.js';
 
@@ -95,6 +115,63 @@ function declaredDeferred(names: readonly string[] | undefined): string[] | unde
   return [...new Set(names)].sort();
 }
 
+/** The interactive channel's declared background policy, spelling only the declared fields.
+
+    The declaration enables the experiment: a channel without one keeps its
+    historical hash, and a declaration with every field omitted (all defaults)
+    is a different deployment from no declaration. An explicitly undefined
+    field is the same statement as an omitted one. Delegation targets and
+    workflow/loop configurations declare no policy of their own; they share
+    the channel's, so nothing is added to their descriptors. */
+function backgroundDescriptor(background: InteractiveChannel['background']): Record<string, unknown> | undefined {
+  if (background === undefined) return undefined;
+  const declared: Record<string, unknown> = {};
+  if (background.maxTasks !== undefined) declared.maxTasks = background.maxTasks;
+  if (background.allowDetach !== undefined) declared.allowDetach = background.allowDetach;
+  return declared;
+}
+
+/** The background policies of the available tools that opted in, keyed by sorted name.
+
+    Written only when the channel enabled an experiment: a closed channel
+    ignores tool opt-ins, so they stay out of its hash. Only a definition that
+    declares `background` is written, spelled exactly as its definition
+    fingerprint spells it. The caller passes one selection rule for both the
+    main face and the delegation faces; a repeated name collapses to one
+    entry, and the order of the passed list does not matter. */
+function backgroundToolsDescriptor(channel: InteractiveChannel, tools: readonly ToolDefinition[] | undefined): Record<string, Record<string, unknown>> | undefined {
+  if ((channel.background === undefined && channel.toolScheduling === undefined) || tools === undefined) return undefined;
+  const declared: Record<string, Record<string, unknown>> = {};
+  for (const tool of tools) {
+    const background = declaredToolBackground(tool.background);
+    if (background !== undefined) declared[tool.name] = background;
+  }
+  const names = Object.keys(declared).sort();
+  if (names.length === 0) return undefined;
+  return Object.fromEntries(names.map(name => [name, declared[name]]));
+}
+
+/** The interactive channel's declared tool-scheduling policy (project 2), spelling only declared fields.
+
+    The declaration enables the experiment: a channel without one keeps its
+    historical hash, and a declaration with every field omitted (`{}`) is a
+    different deployment from no declaration. Only `mode: 'overlap'` is
+    written, because `control` is the default and freezes as the same
+    declaration as `{}`. Names are sorted and deduplicated, and an empty
+    list is omitted, since it narrows nothing. Delegation targets
+    inherit the tier and the policy through the channel, so nothing is added
+    to their descriptors. */
+function toolSchedulingDescriptor(scheduling: InteractiveChannel['toolScheduling']): Record<string, unknown> | undefined {
+  if (scheduling === undefined) return undefined;
+  const declared: Record<string, unknown> = {};
+  if (scheduling.mode === 'overlap') declared.mode = 'overlap';
+  // An empty list narrows nothing, the same descriptor as an omitted one.
+  if (scheduling.serialTools !== undefined && scheduling.serialTools.length > 0) {
+    declared.serialTools = [...new Set(scheduling.serialTools)].sort();
+  }
+  return declared;
+}
+
 /** One workflow/loop configuration's execution-relevant declaration.
 
     Tool names are `configuration.tools`, read through the same helper as
@@ -137,10 +214,17 @@ function delegationDescriptor(delegation: DelegationBinding | undefined): Record
     through `declaredToolNames`. The channel's own `tools` is already
     normalised by its declaration, while a configuration or delegation target
     keeps its declared state: `null` (omitted, inherit), `[]` (explicitly
-    empty) or the sorted names. Generation and loop channels carry no user
-    tools at channel level. The optional sixth argument is the refresh-time
-    resolved face; it does not enter the descriptor, so an MCP list change
-    cannot move `availableHash`. */
+    empty) or the sorted names. An interactive channel's declared background
+    policy enters at channel level only when declared, and only then do the
+    policies of its available opted-in tools enter as `backgroundTools`; the
+    declared tool-scheduling policy (project 2) enters beside it and also
+    turns on `backgroundTools` for the reachable tools.
+    Generation and loop channels carry no user tools at channel level. The
+    optional sixth argument is the refresh-time resolved face; it does not
+    enter the descriptor, so an MCP list change cannot move `availableHash`.
+    The optional seventh argument is the registry's opted-in definitions for
+    this channel's main and delegation faces, selected by the same rule at
+    binding and at refresh. */
 export function implementationDescriptor(
   channel: Channel,
   provider: Provider,
@@ -148,6 +232,7 @@ export function implementationDescriptor(
   configurations: ReadonlyMap<string, WorkflowBinding>,
   delegation: DelegationBinding | undefined,
   _resolvedInteractiveTools?: readonly string[],
+  backgroundTools?: readonly ToolDefinition[],
 ): Record<string, unknown> {
   if (channel.kind === 'generation' || channel.kind === 'interactive') {
     const descriptor: Record<string, unknown> = {
@@ -161,6 +246,12 @@ export function implementationDescriptor(
       descriptor.tools = declaredToolNames(channel.tools);
       const deferredTools = declaredDeferred(channel.deferredTools);
       if (deferredTools !== undefined) descriptor.deferredTools = deferredTools;
+      const background = backgroundDescriptor(channel.background);
+      if (background !== undefined) descriptor.background = background;
+      const backgroundTools_ = backgroundToolsDescriptor(channel, backgroundTools);
+      if (backgroundTools_ !== undefined) descriptor.backgroundTools = backgroundTools_;
+      const toolScheduling = toolSchedulingDescriptor(channel.toolScheduling);
+      if (toolScheduling !== undefined) descriptor.toolScheduling = toolScheduling;
       descriptor.delegation = delegationDescriptor(delegation);
     }
     return descriptor;

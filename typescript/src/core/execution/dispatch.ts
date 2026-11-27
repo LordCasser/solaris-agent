@@ -18,9 +18,9 @@ import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelResult, ProviderProtocol } from '../../llm/types.js';
 import { expired } from '../../util/time.js';
-import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, stoppedUnknownAttempt, succeededAttempt } from '../model/attempt.js';
+import { AttemptAborted, failedAttempt, isAdoptableSchedulingReply, pendingAttempt, runAttempt, stoppedUnknownAttempt, succeededAttempt } from '../model/attempt.js';
 import type { AttemptRecord } from '../model/attempt.js';
-import type { ObservationPort } from '../model/observation.js';
+import { AttemptObservation, type ObservationPort } from '../model/observation.js';
 import type { FrozenRequest } from '../model/request.js';
 import { estimateProjectedTokens, requestInputAllowance } from '../model/skillText.js';
 
@@ -41,6 +41,14 @@ export type AttemptDispatch = ObservationPort & {
   readonly deadlineAt: string | undefined;
   /** Cooperative cancellation of the owning input. */
   readonly signal: AbortSignal;
+  /** Scheduler abort of this live send. Not `signal`, and not the input deadline.
+
+      Only an experimental answer sets it. A `ServiceError` reason fails this
+      dispatch through the policy's `fail` with that code; it is not a user
+      cancel. The owning signal and deadline still win. Any other reason is ignored. */
+  readonly schedulingSignal?: AbortSignal;
+  /** Recheck an experimental answer's original confirmation window before sending or retrying. */
+  readonly checkSchedulingWindow?: () => void;
   /** The credential this dispatch sends with; resolved inside the dispatch's bounds. */
   readonly secret: () => string;
   /** Persist one attempt record; false means the owning input already settled. */
@@ -64,6 +72,16 @@ export type AttemptDispatch = ObservationPort & {
   readonly reauthorize?: () => void;
   /** Copy the frozen request for the provider. The journal record stays unchanged. */
   readonly outbound?: (request: FrozenRequest) => FrozenRequest;
+  /** Notify once when this send has transport evidence. Not local `started`.
+
+      `attempt` is the ordinal of this send, the same number as its pending
+      record. The built-in adapter reports a 2xx SSE response that has a body,
+      before the first token. A custom adapter that never calls the request
+      hook is reported on its first provider event. Abort, an expired deadline,
+      or a failure before that evidence does not call this, and one attempt
+      calls it at most once. The callback runs on the attempt's stack, before
+      the first token is read, and must not wait for that attempt to finish. */
+  readonly onTransportConfirmed?: (requestRef: string, attempt: number) => void;
   /** Recheck the frozen history's current read right once, before the attempt exists.
 
       The round's host callbacks after the round-start read authorization (the
@@ -79,7 +97,8 @@ export type AttemptDispatch = ObservationPort & {
       itself. This runs in the same window as `recheck` — after the last host
       callback and before the pending attempt exists — so a refused send leaves
       no attempt counting as spend, and the post-overflow replacement repeats
-      it. A refusal maps through the policy's own failed/blocked terminal. */
+      it. A scheduled answer rechecks the same sources at its final outbound
+      boundary, after registration. Refusals use the policy's own terminal. */
   readonly authorizeSources: (request: FrozenRequest) => void;
   /** Spend this request's one compaction chance after endpoint `context-overflow`.
 
@@ -117,7 +136,7 @@ export type FailurePolicy = {
       passes nothing and keeps its previous shape. */
   readonly fail: (code: string, details?: unknown) => void;
   /** Close the attempt a stop decision abandoned before it confirmed its stop. */
-  readonly cancel: (startedAt: string | undefined, error: unknown) => void;
+  readonly cancel: (startedAt: string | undefined, error: unknown, requestRef: string, attempt: number) => void;
 };
 
 /** The attempt record of a dispatch that a stop decision abandoned.
@@ -143,7 +162,7 @@ function failedRecord(policy: FailurePolicy, code: string, startedAt: string | u
 function failed(dispatch: AttemptDispatch, policy: FailurePolicy, error: unknown, startedAt: string | undefined): void {
   if (error instanceof AttemptAborted) {
     if (error.reason === 'cancelled') {
-      policy.cancel(startedAt, error);
+      policy.cancel(startedAt, error, dispatch.requestRef, dispatch.attemptNumber ?? 1);
       return;
     }
     dispatch.record(failedRecord(policy, 'deadline', startedAt, error));
@@ -153,6 +172,14 @@ function failed(dispatch: AttemptDispatch, policy: FailurePolicy, error: unknown
   if (policy.deadlineFirst && expired(dispatch.deadlineAt)) {
     dispatch.record(failedRecord(policy, 'deadline', startedAt, error));
     policy.fail('deadline');
+    return;
+  }
+  // The attempt was already registered. Record it even when `recordsUnsent`
+  // is false: that flag is only for a failure before the call. This is not a
+  // user cancel, so it does not take the cancel path above.
+  if (error instanceof ServiceError && error === dispatch.schedulingSignal?.reason) {
+    dispatch.record(failedRecord(policy, error.code, startedAt, error));
+    policy.fail(error.code);
     return;
   }
   if (error instanceof ModelError) {
@@ -173,13 +200,14 @@ function failed(dispatch: AttemptDispatch, policy: FailurePolicy, error: unknown
   throw error;
 }
 
-/** Send one frozen request and commit the attempt it produced.
+/** Send a frozen request and commit each attempt it produces.
 
-    A conversation dispatch that receives `context-overflow` before its compaction
-    chance is spent records that failed attempt, then sends only an adopted
-    replacement. The same payload is not sent again. A second overflow, or a
-    chance that cannot be adopted, closes as `context-budget`. Generation and any
-    dispatch without `recoverOverflow` still fail with the provider code.
+    An experimental ordinary answer carrying a force barrier can retry its
+    frozen payload once after a retryable transport failure. The same dispatch
+    also retains its existing compaction chance for `context-overflow`: record
+    the failed attempt and send only an adopted replacement. An exhausted or
+    unavailable replacement closes as `context-budget`. A dispatch without
+    `recoverOverflow` still fails with the provider code.
 
     Null means this dispatch closed without a result: the policy's own terminal
     was written, registration was refused before the call, or a stop won during
@@ -189,6 +217,9 @@ function failed(dispatch: AttemptDispatch, policy: FailurePolicy, error: unknown
     later business refusal does not undo adoption. */
 export async function dispatchAttempt(source: AttemptDispatch, policy: FailurePolicy): Promise<DispatchResult | null> {
   let current = source;
+  const { interrupted, signal, schedulingSignal } = source;
+  const deadlineAt = () => source.deadlineAt;
+  let transportRetryRef: string | undefined;
   for (;;) {
     // Every send of the same conversation is charged before it exists. The
     // refusal is that conversation's own terminal, not this call's failure:
@@ -202,12 +233,36 @@ export async function dispatchAttempt(source: AttemptDispatch, policy: FailurePo
       }
       throw error;
     }
-    const number = current.attemptNumber ?? 1;
-    const dispatch: AttemptDispatch = number === 1 ? current : {
-      ...current,
-      record: attempt => current.record({ ...attempt, number }),
+    const carrier = current;
+    const number = carrier.attemptNumber ?? 1;
+    const retryingTransport = transportRetryRef === carrier.requestRef;
+    const dispatch: AttemptDispatch = number === 1 ? carrier : {
+      ...carrier,
+      get deadlineAt() { return retryingTransport ? deadlineAt() : carrier.deadlineAt; },
+      record: attempt => carrier.record({ ...attempt, number }),
+    };
+    const scheduling = dispatch.request.purpose === 'answer' ? dispatch.request.scheduling : undefined;
+    const canRetryTransport = scheduling?.barrier !== undefined && transportRetryRef === undefined && (source.attemptNumber ?? 1) === 1;
+    const copyPayload = canRetryTransport || retryingTransport;
+    const checkBeforeSend = scheduling !== undefined || dispatch.checkSchedulingWindow !== undefined;
+    const requireSendBounds = (): void => {
+      const overdue = expired(deadlineAt());
+      if (interrupted?.(dispatch.requestRef, number)) throw new AttemptAborted('cancelled');
+      if (overdue) throw new AttemptAborted('deadline');
+      if (signal.aborted) throw new AttemptAborted('cancelled');
+      if (schedulingSignal?.reason instanceof ServiceError) throw schedulingSignal.reason;
+    };
+    const checkSendWindow = (): void => {
+      requireSendBounds();
+      try {
+        dispatch.checkSchedulingWindow?.();
+      } finally {
+        requireSendBounds();
+      }
     };
     let startedAt: string | undefined;
+    let sending: AttemptObservation | undefined;
+    let checkingOutboundSources = false;
     try {
       dispatch.check?.();
       const secret = dispatch.secret();
@@ -250,16 +305,58 @@ export async function dispatchAttempt(source: AttemptDispatch, policy: FailurePo
           return null;
         }
       }
+      const observed = dispatch.attemptObservation?.(dispatch.requestRef, pending.number)
+        ?? (canRetryTransport ? new AttemptObservation() : undefined);
+      // The observation starts after outbound preparation and immediately before
+      // protocol consumption. Only a failure from that send can use the retry.
+      sending = canRetryTransport && observed?.started === false ? observed : undefined;
       const result = await runAttempt(dispatch.protocol, dispatch.provider, dispatch.request, secret, {
         signal: dispatch.signal,
         deadlineAt: dispatch.deadlineAt,
-        ...(dispatch.outbound === undefined ? {} : { outbound: request => dispatch.outbound!(request) }),
-      }, dispatch.attemptObservation?.(dispatch.requestRef, pending.number));
+        ...(dispatch.outbound === undefined && !checkBeforeSend && !copyPayload ? {} : { outbound: request => {
+          const outbound = dispatch.outbound === undefined ? request : dispatch.outbound(request);
+          // A custom protocol receives mutable messages and tools. Isolate its
+          // copy so the first stream cannot change the source of the retry.
+          const visible = copyPayload ? {
+            ...outbound, messages: structuredClone(outbound.messages),
+            ...(outbound.tools === undefined ? {} : { tools: structuredClone(outbound.tools) }),
+          } : outbound;
+          if (checkBeforeSend) checkSendWindow();
+          if (scheduling !== undefined) {
+            // The frozen request still carries the producer references.
+            checkingOutboundSources = true;
+            try {
+              dispatch.authorizeSources(dispatch.request);
+            } finally {
+              checkSendWindow();
+            }
+            checkingOutboundSources = false;
+          }
+          return visible;
+        } }),
+        ...(dispatch.onTransportConfirmed === undefined ? {} : {
+          onTransportConfirmed: () => {
+            try {
+              dispatch.onTransportConfirmed!(dispatch.requestRef, pending.number);
+            } catch (error) {
+              sending = undefined;
+              throw error;
+            }
+          },
+        }),
+        ...(dispatch.schedulingSignal === undefined ? {} : { schedulingSignal: dispatch.schedulingSignal }),
+      }, observed);
+      sending = undefined;
       if (dispatch.interrupted?.(dispatch.requestRef, number)) return null;
       dispatch.qualifyResult?.(dispatch.request);
       const success = succeededAttempt(result, startedAt);
       if (success.status === 'succeeded' && dispatch.request.origin === 'interactive-turn'
         && dispatch.request.purpose === 'answer' && result.toolCalls !== undefined) success.toolCalls = structuredClone(result.toolCalls);
+      // One proof on this success, and only for an experimental ordinary answer.
+      // Absent means not adoptable, or the experiment is off. Main and child
+      // share this write; a later refusal does not add the field to a failure.
+      if (success.status === 'succeeded' && dispatch.request.purpose === 'answer' && dispatch.request.scheduling !== undefined
+        && isAdoptableSchedulingReply(result)) success.schedulingAccepted = true;
       const adopted = dispatch.record(success);
       // runAttempt owns the validated body, but protocol extras cannot claim an
       // internal reference. Return a separate object without rewriting its result.
@@ -273,9 +370,36 @@ export async function dispatchAttempt(source: AttemptDispatch, policy: FailurePo
         failed(dispatch, policy, error, startedAt);
         return null;
       }
-      // Local budget and this overflow share one chance. The failed attempt keeps
-      // the provider code; the input ends as context-budget when that chance is
-      // already spent or cannot be adopted. The same payload is not sent again.
+      if (checkingOutboundSources && error instanceof ServiceError) {
+        // A failure in this window closes the attempt that was already registered.
+        if (dispatch.record(failedRecord(policy, error.code, startedAt, error))) policy.fail(error.code);
+        return null;
+      }
+      if (sending?.started === true && error instanceof ModelError && error.code === 'transport' && error.retryable === true) {
+        if (!dispatch.record(failedRecord(policy, error.code, startedAt, error))) return null;
+        try {
+          checkSendWindow();
+        } catch (bound) {
+          // This failed send owns the transport record and its usage. A bound
+          // reached before the next send closes the owner without a new attempt.
+          if (dispatch.interrupted?.(dispatch.requestRef, number)) return null;
+          if (bound instanceof AttemptAborted) {
+            if (bound.reason === 'deadline') policy.fail('deadline');
+          } else if (bound instanceof ServiceError) {
+            policy.fail(bound.code);
+          } else if (policy.settlesUnknown) {
+            policy.fail('internal-error');
+          } else {
+            throw bound;
+          }
+          return null;
+        }
+        transportRetryRef = dispatch.requestRef;
+        current = { ...current, attemptNumber: number + 1 };
+        continue;
+      }
+      // Local budget and provider overflow share one compaction chance. An
+      // overflow can move to an adopted replacement only.
       if (error instanceof ModelError && error.code === 'context-overflow' && current.recoverOverflow !== undefined) {
         if (!dispatch.record(failedRecord(policy, error.code, startedAt, error))) return null;
         if (current.request.compactionAttempted === true) {

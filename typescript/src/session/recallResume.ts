@@ -68,8 +68,9 @@ export function unfinishedRecalls(records: ReadonlyMap<string, unknown>, request
     const rawCall = records.get(`call:${link.callRef}`);
     if (rawCall === undefined) throw corrupt();
     const call = parseCall(link.callRef, rawCall);
-    // Row 5: already paired/closed.
-    if (call.status !== 'running') continue;
+    // Scheduled calls close through the scheduling recovery owner. Its
+    // persisted dispatch mark and terminal take precedence over candidates.
+    if (call.status !== 'running' || call.schedule !== undefined) continue;
     // Row 1: never crossed the tool dispatch point.
     if (call.dispatchStarted === false) continue;
     const conversationKey = value.owner.conversationKey;
@@ -160,11 +161,7 @@ export async function resumeInterruptedRecall(
   for (const position of pending.positions) {
     if (session.closing || submission.signal.aborted || session.stopAddresses(requestId)) return 'stopped';
     if (expired(pending.subject.deadlineAt)) return { failed: 'deadline' };
-    const latestCall = session.journal.records.get(`call:${position.call.callRef}`);
-    if (!isJsonObject(latestCall) || latestCall.status !== 'running'
-      || hasCommittedReceipt(session.journal.records, position.conversationId, position.call.callRef)) {
-      continue;
-    }
+    if (!openRecallCall(session.journal.records, position)) continue;
 
     try {
       const history = recallHistoryOf(session, position.answerRequest, position.link.answerRef);
@@ -233,11 +230,7 @@ function pairRecallSuccess(session: Session, position: InterruptedRecall, conten
   }
   let value: unknown;
   try { value = JSON.parse(content); } catch { throw new ServiceError('internal-error', 500); }
-  const current = session.journal.records.get(`call:${position.call.callRef}`);
-  if (!isJsonObject(current) || current.status !== 'running'
-    || hasCommittedReceipt(session.journal.records, position.conversationId, position.call.callRef)) {
-    return;
-  }
+  if (!openRecallCall(session.journal.records, position)) return;
   const { dispatchStarted: _dropped, ...base } = position.call;
   const record: CallRecord = {
     ...base,
@@ -250,11 +243,7 @@ function pairRecallSuccess(session: Session, position: InterruptedRecall, conten
 }
 
 function pairRecallFailure(session: Session, position: InterruptedRecall, code: string, message: string): void {
-  const current = session.journal.records.get(`call:${position.call.callRef}`);
-  if (!isJsonObject(current) || current.status !== 'running'
-    || hasCommittedReceipt(session.journal.records, position.conversationId, position.call.callRef)) {
-    return;
-  }
+  if (!openRecallCall(session.journal.records, position)) return;
   const { dispatchStarted: _dropped, ...base } = position.call;
   const record: CallRecord = {
     ...base,
@@ -291,7 +280,7 @@ function buildPairingBatch(
     if (entry.callRef === position.call.callRef) continue;
     if (hasCommittedReceipt(session.journal.records, position.conversationId, entry.callRef)) continue;
     const sibling = session.journal.records.get(`call:${entry.callRef}`);
-    if (!isJsonObject(sibling) || sibling.status !== 'running' || sibling.dispatchStarted !== false) continue;
+    if (!isJsonObject(sibling) || sibling.status !== 'running' || sibling.schedule !== undefined || sibling.dispatchStarted !== false) continue;
     const parsed = parseCall(entry.callRef, sibling);
     const { dispatchStarted: _dropped, ...siblingBase } = parsed;
     const closed: CallRecord = {
@@ -332,6 +321,12 @@ function savedModelResult(attempt: Record<string, unknown>): Pick<ModelResult, '
   if (stop !== 'stop' && stop !== 'tools' && stop !== 'length') throw corrupt();
   const text = typeof attempt.text === 'string' ? attempt.text : '';
   return { stop, text, toolCalls: [] };
+}
+
+function openRecallCall(records: ReadonlyMap<string, unknown>, position: InterruptedRecall): boolean {
+  const saved = records.get(`call:${position.call.callRef}`);
+  return isJsonObject(saved) && saved.status === 'running' && saved.schedule === undefined
+    && !hasCommittedReceipt(records, position.conversationId, position.call.callRef);
 }
 
 function hasCommittedReceipt(records: ReadonlyMap<string, unknown>, conversationId: string, callRef: string): boolean {

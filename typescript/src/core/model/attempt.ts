@@ -12,6 +12,26 @@ import { isJsonObject } from '../../util/json.js';
 
 const STOPS: readonly string[] = ['stop', 'tools', 'length'];
 
+/** Whether this result is a reply a scheduling turn may adopt.
+
+    A plain stop has no calls. A tool stop has at least one call, and every
+    call has its own non-empty id, a name and an arguments string. `length`
+    is truncated, so it is not adoptable. The same rules apply to main and
+    child; a request that is not running the experiment never records the mark. */
+export function isAdoptableSchedulingReply(result: { readonly stop: unknown; readonly toolCalls?: unknown }): boolean {
+  const { stop, toolCalls } = result;
+  if (toolCalls !== undefined && !Array.isArray(toolCalls)) return false;
+  if (stop === 'stop') return toolCalls === undefined || toolCalls.length === 0;
+  if (stop !== 'tools' || toolCalls === undefined || toolCalls.length === 0) return false;
+  const ids = new Set<string>();
+  for (const call of toolCalls) {
+    if (!isJsonObject(call) || typeof call.id !== 'string' || call.id === '' || ids.has(call.id)
+      || typeof call.name !== 'string' || call.name === '' || typeof call.arguments !== 'string') return false;
+    ids.add(call.id);
+  }
+  return true;
+}
+
 /** The upstream token a failure may keep beside its code: a code shape, never prose. */
 const UPSTREAM_TOKEN = /^[0-9A-Za-z_.:-]{1,64}$/;
 
@@ -27,7 +47,7 @@ export type PendingAttempt = { number: number; status: 'pending'; startedAt: str
 
 export type AttemptRecord =
   | PendingAttempt
-  | { number: number; status: 'succeeded'; startedAt?: string; text: string; blocks: ContentBlock[]; stop: ModelResult['stop']; toolCalls?: ModelResult['toolCalls']; finishedAt: string; usage?: Usage; finalFields?: readonly UsageField[] }
+  | { number: number; status: 'succeeded'; startedAt?: string; text: string; blocks: ContentBlock[]; stop: ModelResult['stop']; toolCalls?: ModelResult['toolCalls']; finishedAt: string; usage?: Usage; finalFields?: readonly UsageField[]; schedulingAccepted?: true }
   | { number: number; status: 'failed'; startedAt?: string; error: { code: string; details?: PublicDiagnostics }; finishedAt: string; usage?: Usage; finalFields?: readonly UsageField[] };
 
 /** Observations keyed by the failure that ended their attempt.
@@ -84,6 +104,17 @@ export type AttemptBounds = {
   deadlineAt?: string;
   /** Protocol copy of the frozen request. Absent sends the frozen messages unchanged. */
   outbound?: (request: FrozenRequest) => FrozenRequest;
+  /** One transport-evidence notification. The caller binds request identity.
+
+      This is not local start. The attempt calls it from the protocol hook or,
+      when a custom adapter never calls that hook, from the first provider
+      event. Deadline and abort suppress it. */
+  onTransportConfirmed?: () => void;
+  /** Scheduler abort for this live attempt. Not the caller's cancel signal.
+
+      A `ServiceError` reason ends the attempt with that error. The caller's
+      signal and deadline still win. Any other reason is ignored. */
+  schedulingSignal?: AbortSignal;
 };
 
 /** The attempt ended on one of its bounds instead of a result. */
@@ -94,6 +125,21 @@ export class AttemptAborted extends Error {
   }
 }
 
+/** One guarded notification for this attempt, or nothing when nobody is listening.
+
+    The flag is the whole once-rule: the protocol hook and the first provider
+    event share it. Evidence that arrives after abort or deadline is dropped
+    and does not count as the one confirmation. */
+function confirmTransport(bounds: AttemptBounds, signal: AbortSignal): (() => void) | undefined {
+  if (bounds.onTransportConfirmed === undefined) return undefined;
+  let confirmed = false;
+  return () => {
+    if (confirmed || signal.aborted || expired(bounds.deadlineAt)) return;
+    confirmed = true;
+    bounds.onTransportConfirmed?.();
+  };
+}
+
 /** Report which bound already ended the attempt, deadline first; null means neither. */
 function abortReason(bounds: AttemptBounds): 'deadline' | 'cancelled' | null {
   if (expired(bounds.deadlineAt)) return 'deadline';
@@ -101,10 +147,36 @@ function abortReason(bounds: AttemptBounds): 'deadline' | 'cancelled' | null {
   return null;
 }
 
-/** Report the bound that stopped this attempt: the internal abort reason first. */
+/** The scheduling abort's `ServiceError`, and only when it is that signal's reason. */
+function schedulingFailure(bounds: AttemptBounds, reason: unknown): ServiceError | undefined {
+  if (!(reason instanceof ServiceError) || bounds.schedulingSignal?.reason !== reason) return undefined;
+  return reason;
+}
+
+/** Report the bound that stopped this attempt: the internal abort reason first.
+
+    A scheduling `ServiceError` is not the caller's cancel. Deadline and the
+    owning signal still outrank it; with neither, this returns null and the
+    caller reports the service error itself. */
 function stopReason(controller: AbortController, bounds: AttemptBounds): 'deadline' | 'cancelled' | null {
-  if (controller.signal.aborted) return controller.signal.reason === 'deadline' ? 'deadline' : 'cancelled';
+  if (controller.signal.aborted) {
+    if (schedulingFailure(bounds, controller.signal.reason) !== undefined) {
+      if (expired(bounds.deadlineAt)) return 'deadline';
+      if (bounds.signal.aborted) return 'cancelled';
+      return null;
+    }
+    return controller.signal.reason === 'deadline' ? 'deadline' : 'cancelled';
+  }
   return abortReason(bounds);
+}
+
+/** The bound or scheduling failure that already ended this attempt. */
+function boundTerminal(controller: AbortController, bounds: AttemptBounds): AttemptAborted | ServiceError | null {
+  const reason = stopReason(controller, bounds);
+  if (reason !== null) return new AttemptAborted(reason);
+  const scheduled = schedulingFailure(bounds, controller.signal.reason);
+  if (controller.signal.aborted && scheduled !== undefined) return scheduled;
+  return null;
 }
 
 /** Arm the deadline on the internal controller; returns the timer to clear. */
@@ -142,6 +214,11 @@ function selectedEntry(provider: Provider, modelKey: string): ProviderModel {
   return matched;
 }
 
+/** A provider event that can prove a response, as opposed to local start. */
+function providerResponse(event: ModelEvent): boolean {
+  return event.type === 'delta' || event.type === 'usage' || event.type === 'result';
+}
+
 /** Iterate the protocol stream, keep its last result event and fold every usage report.
 
     The accumulator belongs to the dispatch, not to this iteration: a stream cut
@@ -150,20 +227,23 @@ function selectedEntry(provider: Provider, modelKey: string): ProviderModel {
     into the handle's preview at this actual consumption point; a chunk with
     invalid known fields fails the stream like any protocol failure. The built-in
     decoder is the only caller that receives the selected catalog entry; a host
-    protocol keeps `stream(request, signal)` and the same request value. */
-async function consume(protocol: ProviderProtocol, provider: Provider, request: FrozenRequest, secret: string, signal: AbortSignal, observed: AttemptObservation): Promise<ModelResult | null> {
+    protocol keeps `stream(request, signal)`. The optional transport hook is the
+    only field added, and only when this attempt is listening. */
+async function consume(protocol: ProviderProtocol, provider: Provider, request: FrozenRequest, secret: string, signal: AbortSignal, observed: AttemptObservation, confirm: (() => void) | undefined): Promise<ModelResult | null> {
   const payload: ModelPayload = {
     model: request.wireModel,
     messages: request.messages,
     maxOutputTokens: request.maxOutputTokens,
     ...(request.tools === undefined ? {} : { tools: request.tools }),
   };
-  const sent = { provider, payload, secret };
+  const sent = { provider, payload, secret, ...(confirm === undefined ? {} : { onTransportConfirmed: confirm }) };
   const events = protocol === chatCompletions
     ? streamChatCompletions(sent, signal, selectedEntry(provider, request.model))
     : protocol.stream(sent, signal);
   let result: ModelResult | null = null;
   for await (const event of events) {
+    // Adapters with no header hook confirm here, once, on real response evidence.
+    if (confirm !== undefined && providerResponse(event)) confirm();
     if (event.type === 'usage' || (event.type === 'result' && !observed.discarded)) observed.observe(event);
     else if (event.type === 'delta') observed.observeDelta(event);
     result = keepResult(event, result);
@@ -230,9 +310,18 @@ function validated(result: ModelResult | null): ModelResult & { blocks: ContentB
 export async function runAttempt(protocol: ProviderProtocol, provider: Provider, request: FrozenRequest, secret: string, bounds: AttemptBounds, observed = new AttemptObservation()): Promise<ModelResult> {
   const late = abortReason(bounds);
   if (late !== null) throw new AttemptAborted(late);
+  // Already decided before this call. Deadline and the owning signal won above.
+  const preset = bounds.schedulingSignal?.aborted ? schedulingFailure(bounds, bounds.schedulingSignal.reason) : undefined;
+  if (preset !== undefined) throw preset;
   const controller = new AbortController();
   const relay = (): void => controller.abort();
   bounds.signal.addEventListener('abort', relay, { once: true });
+  const onScheduling = (): void => {
+    const reason = schedulingFailure(bounds, bounds.schedulingSignal?.reason);
+    if (reason !== undefined && !controller.signal.aborted) controller.abort(reason);
+  };
+  bounds.schedulingSignal?.addEventListener('abort', onScheduling, { once: true });
+  if (bounds.schedulingSignal?.aborted) onScheduling();
   const timer = armDeadline(controller, bounds.deadlineAt);
   let started = false;
   // The attempt's observation outlives this dispatch's failure, so it is the
@@ -242,26 +331,27 @@ export async function runAttempt(protocol: ProviderProtocol, provider: Provider,
     const sent = bounds.outbound === undefined ? visible : bounds.outbound(visible);
     started = observed.start(controller);
     if (!started) throw new ModelError('invalid-stream');
-    const pending = consume(protocol, provider, sent, secret, controller.signal, observed);
+    // `started` is local liveness only. Transport confirmation waits for evidence.
+    const pending = consume(protocol, provider, sent, secret, controller.signal, observed, confirmTransport(bounds, controller.signal));
     observed.trackStream(pending);
     // The race may abandon this stream; the abort is the terminal, not its failure.
     pending.catch(() => undefined);
     const outcome = await Promise.race([pending, aborted(controller)]);
-    if (outcome === 'aborted') throw remember(new AttemptAborted(stopReason(controller, bounds) ?? 'cancelled'), observed.snapshot());
-    const reason = stopReason(controller, bounds);
-    if (reason !== null) throw remember(new AttemptAborted(reason), observed.snapshot());
+    const bound = boundTerminal(controller, bounds);
+    if (outcome === 'aborted' || bound !== null) throw remember(bound ?? new AttemptAborted('cancelled'), observed.snapshot());
     // A received result is a terminal too: a business rejection of it still
     // records a failed attempt, which keeps what this send already spent.
     return remember(validated(outcome), observed.snapshot());
   } catch (error) {
     if (error instanceof AttemptAborted) throw error;
-    const reason = stopReason(controller, bounds);
-    if (reason !== null) throw remember(new AttemptAborted(reason), observed.snapshot());
+    const bound = boundTerminal(controller, bounds);
+    if (bound !== null) throw remember(bound, observed.snapshot());
     throw remember(error, observed.snapshot());
   } finally {
     if (started) observed.finish();
     clearTimeout(timer);
     bounds.signal.removeEventListener('abort', relay);
+    bounds.schedulingSignal?.removeEventListener('abort', onScheduling);
   }
 }
 

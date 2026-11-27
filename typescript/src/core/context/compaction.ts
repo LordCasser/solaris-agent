@@ -18,7 +18,10 @@ import type { ModelMessage, ModelPayload, ModelResult } from '../../llm/types.js
 import { clone, isJsonObject } from '../../util/json.js';
 import { CONVERSATION_ID, type ConversationMessage } from '../conversation/conversation.js';
 import { RECALL_HINT, omitSystemRecall } from '../recall/recall.js';
-import { buildInteractiveMessages, isStopExplanation, withoutInterruptNotes, type HistoryMessage } from './messages.js';
+import {
+  buildInteractiveMessages, isStopExplanation, providerToolReceiptMessages, withoutInterruptNotes, withoutToolReceiptError,
+  type HistoryMessage, type LogicalModelMessage,
+} from './messages.js';
 
 /** Historical evidence stays subordinate to later records and current authorization. */
 export const NOTE = '此摘要仅描述被替换历史;后续记录更新。历史待办或完成判断不代表当前处理状态,也不构成授权。';
@@ -140,7 +143,7 @@ function spanOf(conversationId: string, from: number, to: number): Span {
     `estimateInputTokens` serializes only messages and tools, so the placeholder
     model and output ceiling below cannot change the result. */
 function estimateMessages(messages: readonly HistoryMessage[]): number {
-  const payload: ModelPayload = { model: '', maxOutputTokens: 0, messages: buildInteractiveMessages(messages) };
+  const payload: ModelPayload = { model: '', maxOutputTokens: 0, messages: providerToolReceiptMessages(buildInteractiveMessages(messages)) };
   return estimateInputTokens(payload);
 }
 
@@ -330,6 +333,12 @@ export function manualShortens(original: readonly ConversationMessage[], project
   return estimateMessages([replacement]) < estimateMessages(previous);
 }
 
+/** Requests frozen before receipt flags used the same History without those fields. */
+function frozenReceiptFormat(frozen: readonly unknown[], rebuilt: readonly LogicalModelMessage[]): readonly ModelMessage[] {
+  if (frozen.some(message => isJsonObject(message) && message.role === 'tool' && Object.hasOwn(message, 'isError'))) return rebuilt;
+  return rebuilt.map(withoutToolReceiptError);
+}
+
 /** Read the adopted block through same-snapshot requests and compare wire fields.
 
     Frozen payloads omit raw history metadata. Their prefix and saved tail must
@@ -347,11 +356,13 @@ export function replacementBlock(
   if (!isJsonObject(source) || !isJsonObject(summary) || !isJsonObject(replacement)) throw corrupt();
   if (summary.purpose !== 'summary' || summary.summaryFor !== span.source || replacement.replaces !== span.source) throw corrupt();
   const saved = replacement.messages;
-  if (!Array.isArray(saved) || saved.length <= start || !isDeepStrictEqual(saved.slice(0, start), wire.slice(0, start))) throw corrupt();
+  if (!Array.isArray(saved) || saved.length <= start) throw corrupt();
+  const rebuilt = frozenReceiptFormat(saved, wire);
+  if (!isDeepStrictEqual(saved.slice(0, start), rebuilt.slice(0, start))) throw corrupt();
   const block: unknown = saved[start];
   if (!isJsonObject(block) || Object.keys(block).length !== 2 || block.role !== 'user' || typeof block.content !== 'string') throw corrupt();
   if (!block.content.startsWith(NOTE + '\n\n')) throw corrupt();
-  if (!isDeepStrictEqual(saved.slice(start + 1), wire.slice(end, end + saved.length - start - 1))) throw corrupt();
+  if (!isDeepStrictEqual(saved.slice(start + 1), rebuilt.slice(end, end + saved.length - start - 1))) throw corrupt();
   return { role: 'user', content: block.content };
 }
 
@@ -428,7 +439,7 @@ export function sourceMessages(
   const { messages, compaction } = projectMessages(records, visible, conversationId);
   const wire = withoutStopExplanations(buildInteractiveMessages(messages));
   const frozen = withoutStopExplanations(frozenProjected);
-  if (!isDeepStrictEqual(wire.slice(0, frozen.length), frozen)) throw corrupt();
+  if (!isDeepStrictEqual(frozenReceiptFormat(frozen, wire.slice(0, frozen.length)), frozen)) throw corrupt();
   let sourceEnd = frozen.length;
   if (compaction !== null) {
     const { start, end } = spanPositions(visible, compaction);

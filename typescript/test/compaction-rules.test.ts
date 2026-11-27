@@ -370,6 +370,26 @@ test('the instruction asset carries the five headings and the citation form', ()
   const asset = summaryInstructions();
   for (const heading of HEADINGS) assert.ok(asset.includes(heading), heading);
   assert.ok(asset.includes('[ref:ID]'));
+  // The only citable source is the reference list the request body carries, under that exact key.
+  const body = summaryInput(history(), CONVERSATION, span()).messages[1].content;
+  assert.equal(body.includes('"references"'), true);
+  assert.equal(asset.includes('"references"'), true);
+  // An identifier that merely appears inside a message is not a citation, bare or bracketed.
+  assert.match(asset, /bare ID or UUID/);
+});
+
+test('a turn id visible in the material is not a citable reference', () => {
+  const turnId = '0b6f9c2e-1f5f-4d1f-9c83-2cbf4c1f9a11';
+  const messages = history().map(message => message.requestId === undefined ? message : { ...message, turnId });
+  const payload = summaryInput(messages, CONVERSATION, span({ messages }));
+  assert.equal(payload.messages[1].content.includes(turnId), true, 'the material still shows the turn id');
+  assert.equal(payload.references.includes(turnId), false);
+  for (const citation of [turnId, `[ref:${turnId}]`]) {
+    const copied = summaryText(undefined, `\n${citation}`);
+    assert.deepEqual(checkSummary(candidate(copied), payload.references), { accepted: false, text: null, reason: 'unknown-reference' }, citation);
+  }
+  const cited = summaryText(undefined, '\nSee [ref:t2].');
+  assert.deepEqual(checkSummary(candidate(cited), payload.references), { accepted: true, text: cited, reason: null });
 });
 
 test('references name only objects inside the range', () => {

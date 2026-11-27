@@ -3,7 +3,7 @@
  * path selection, current read authorization and public cursor/page budgets. */
 
 import { digestOf, serialize } from '../tool/evidence.js';
-import type { CallRecord } from '../tool/records.js';
+import { parseCall, type CallRecord } from '../tool/records.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { factScope, selectFactCalls } from './factScope.js';
@@ -22,8 +22,11 @@ const PREPARED_KEYS: readonly string[] = ['preparedRef', 'bytes'];
 /** The marker the writer leaves in place of an oversized evidence value. */
 const EVIDENCE_KEYS: readonly string[] = ['artifactRef', 'bytes'];
 
-/** The public fact status of one committed call. */
-export type ToolFactStatus = 'not-executed' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown';
+/** The public fact status of one committed call.
+
+    `backgrounded` reports a handoff while the underlying work may still be
+    running. A scheduled service can also supply its saved readiness value. */
+export type ToolFactStatus = 'not-executed' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown' | 'backgrounded';
 
 /** The one stored value a reference addresses. */
 export type FactField = 'arguments' | 'evidence';
@@ -45,6 +48,7 @@ export type CallFields = {
   turnId?: unknown;
   status?: unknown;
   dispatchStarted?: unknown;
+  schedule?: unknown;
   evidence?: unknown;
   error?: unknown;
 };
@@ -159,10 +163,14 @@ function errorDetailsOf(error: unknown): Record<string, unknown> | undefined {
   return clone(details);
 }
 
-/** Persistent state never turns evidence or a stale runtime ref into success. */
+/** Persistent state never turns evidence or a stale runtime ref into success.
+
+    A handoff stays a handoff whatever the runtime lists: live dispatch behind
+    it is not a success, and neither is a receipt another call received. */
 export function statusOf(call: CallFields, active: ReadonlySet<string>, completed: ReadonlySet<string>): ToolFactStatus {
   if (call.status === 'succeeded') return evidencePresent(call) && completed.has(call.callRef) ? 'completed' : 'unknown';
   if (call.status === 'not-executed') return 'not-executed';
+  if (call.status === 'backgrounded') return 'backgrounded';
   if (call.status === 'running') return call.dispatchStarted === false ? 'not-executed' : active.has(call.callRef) ? 'running' : 'unknown';
   const code = errorCodeOf(call.error);
   return code === 'cancelled' ? 'cancelled' : code === 'result-unknown' || code === 'stop-unknown' ? 'unknown' : 'failed';
@@ -230,10 +238,9 @@ function valueRef(callRef: string, field: FactField, marker: { ref: string; byte
   return { callRef, field, bytes: marker.bytes, sha256: marker.ref };
 }
 
-/** Success requires the original declaration and a later successful receipt.
- * Only identity metadata is inspected. Receipts in TS carry no provider id.
- * The pairing is interpreted over the calls a projection actually reads, each
- * beside the real conversation its own messages live in. */
+/** Success requires the original declaration and later pairing. A scheduled
+ * ACK counts as pairing only alongside the independently saved terminal
+ * projection. Each call is checked in its own conversation and snapshot. */
 export function pairedCalls(records: ReadonlyMap<string, unknown>, calls: readonly PairCall[]): ReadonlySet<string> {
   const selected = new Map(calls.map(entry => [entry.call.callRef, entry]));
   const declared = new Map<string, number>();
@@ -274,7 +281,11 @@ export function pairedCalls(records: ReadonlyMap<string, unknown>, calls: readon
     // An isolated receipt is not evidence of an original assistant decision.
     if (prior === undefined) continue;
     if (prior >= (value.index as number)) throw corrupt();
-    if (!value.isError) completed.add(entry.call.callRef);
+    if (value.isError) continue;
+    const schedule = entry.call.schedule === undefined ? undefined : parseCall(entry.call.callRef, entry.call).schedule;
+    if (schedule === undefined || (schedule.content !== undefined && (schedule.ack !== undefined || value.content === schedule.content))) {
+      completed.add(entry.call.callRef);
+    }
   }
   return completed;
 }

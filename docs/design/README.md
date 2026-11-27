@@ -82,6 +82,7 @@ SDK 不引入跨通道混用的通用 Task 或脱离会话的后台 Agent，而�
 | [15. 模型上下文](runtime/15-context.md) | `design/runtime/15-context.md` | 请求分层组装顺序、行为护栏、`configuration.knowledge` 技能选择、按需 `load_skill` 目标设计与冻结预算查询 |
 | [16. Timeline 分支与 rewind](runtime/16-timeline-branches.md) | `design/runtime/16-timeline-branches.md` | 同文件不可变前驱分支、父子安全点判定、原子 `rewind` 切换、显式续行与分支上下文索引 |
 | [17. 模型身份与用量](runtime/17-model-identity-and-usage.md) | `design/runtime/17-model-identity-and-usage.md` | `providerId/modelId` 唯一身份、五项 Token 计数与 `finalFields` 逐字段确认、多范围聚合与缓存覆盖率计算 |
+| [18. 异步工具调度](runtime/18-async-tool-scheduling.md) | `design/runtime/18-async-tool-scheduling.md` | 四阶段解耦、上下文四区自动分层（静态提示词资产/工具单点契约/每轮即时变动通知）、实测时延自适应的事件驱动微批合并唤醒、提交合并与档位化回执，以及 TypeScript 实现指导（当前仅 TypeScript 实施） |
 | [待排期特性](validation/deferred-features.md) | `design/validation/deferred-features.md` | 暂不纳入当前排期的扩展特性，以及长耗时命令前台等待后转后台的候选设计边界 |
 | [参考附录](references/appendix-references.md) | `design/references/appendix-references.md` | Pi Durable、Grow 等外部参考项目的固定源码版本、核实依据与采用边界 |
 | [审查记录](references/review-history.md) | `design/references/review-history.md` | 历次架构审查、对抗推演与方案修订记录（历史追溯档案） |

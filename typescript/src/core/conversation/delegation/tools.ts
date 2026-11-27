@@ -25,6 +25,8 @@ export type CoordinationOutcome = {
   staged: Change[];
   /** The material a successful result actually read, when the handler resolved it. */
   sources?: readonly string[];
+  /** The actual adopted model request of a successful ask. */
+  askRequestRef?: string;
   /** Runs once the receipt batch is durable (the child drive start). */
   start?: () => void;
 };
@@ -65,7 +67,7 @@ export async function runCoordination(state: DelegationState, caller: Caller, en
     // A send stages its inbox fact: it commits with the accepted receipt.
     const staged: Change[] = [];
     const value = await runMessage(state, caller, entry, prepared, staged, plan);
-    if (isAskReceipt(value)) return { value: value.value, prepared, staged, sources: value.sources };
+    if (isAskReceipt(value)) return { value: value.value, prepared, staged, sources: value.sources, askRequestRef: value.askRequestRef };
     return { value, prepared, staged, ...(acceptedSend(entry, prepared) ? { start: () => notify(state) } : {}) };
   } finally {
     release();

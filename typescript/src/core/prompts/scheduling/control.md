@@ -1,0 +1,3 @@
+queue_id picks one queue from 1 to {{limit}}. Calls that share a queue_id run in the order they were accepted; omit it and the call starts on a free queue.
+force_serial: true runs after earlier work drains, alone, and holds later calls until an ordinary request carries its result. A later call declared after it in the same tool_calls starts by itself once that result reaches the model.
+Call background_task with action: "wait" at most once per reply, and only when nothing else can proceed and the next step needs a specific task's actual result. Pass mode: "any" and until: "terminal". Never mode: "all", never wait to drain a batch, never poll status or list.

@@ -18,6 +18,7 @@ import { modelBindingHash } from '../definitions/provider.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { checkedCompactions, checkSummary, closedRange, compactionKey, fits, manualShortens, newCompaction, projectMessages, summaryInput, summaryReferences } from '../core/context/compaction.js';
 import { CONVERSATION_KEY } from '../core/conversation/conversation.js';
+import { closeChildSchedule } from '../core/conversation/delegation/child.js';
 import { withoutInterruptNotes } from '../core/context/messages.js';
 import {
   adoptedContinuations, resumeCompaction, sampleSummary, savedCandidate, SUMMARY_ADOPTED, SUMMARY_ATTEMPTS, SUMMARY_BUDGET, unfinishedCompactions, willResendSummary,
@@ -106,8 +107,9 @@ export async function resumeInterruptedSummary(session: Session, submission: Sub
 
 /** Resume one unfinished compaction, then adopt its block or end the position. */
 async function finish(session: Session, submission: Submission, subject: SummarySubject, position: UnfinishedCompaction): Promise<SummaryResume> {
-  const stopped = (): boolean => session.treeSettled(subject.requestId) || submission.signal.aborted
-    || session.stopAddresses(subject.requestId) || expired(subject.deadlineAt);
+  const requestId = subject.requestId;
+  const stopped = (deadlineAt = subject.deadlineAt): boolean => session.treeSettled(requestId) || submission.signal.aborted
+    || session.stopAddresses(requestId) || expired(deadlineAt);
   if (stopped()) return null;
   const key = conversationKey(position.sourceRequest);
   if (!continuable(session, key)) return null;
@@ -115,13 +117,23 @@ async function finish(session: Session, submission: Submission, subject: Summary
   const records = session.journal.records;
   const saved = savedCandidate(records, position.summary);
   const resend = saved === null && willResendSummary(records, position.summary);
-  const port = conversationCarrier(session, submission, subject, key, position.sourceRequest,
+  const scheduledResend = resend && session.interactive?.channel.toolScheduling !== undefined;
+  const deadlineAt = scheduledResend ? session.deadlineFor(requestId) ?? subject.deadlineAt : subject.deadlineAt;
+  const port = conversationCarrier(session, submission, { requestId, deadlineAt }, key, position.sourceRequest,
     resend ? position.summaryRequest : undefined);
   if (port.settled()) return null;
+  if (scheduledResend) {
+    if (stopped(deadlineAt)) return null;
+    // Authorize the frozen model before closing old work. The host decision
+    // can synchronously stop the original position.
+    port.check(position.summaryRequest.model);
+    if (stopped(deadlineAt) || !closeRestoredSchedule(session, requestId, key, position.sourceRequest)) return null;
+    if (stopped(deadlineAt) || port.settled()) return null;
+  }
   // Exhaustion already decided the budget outcome. Only a resend or a saved
   // candidate needs to read and authorize the conversation material again.
   const history = saved !== null || resend ? readContext(session, captureHistory(session), key) : null;
-  if (stopped() || port.settled()) return null;
+  if (stopped(deadlineAt) || port.settled()) return null;
   if (saved === null) {
     // The dispatch died with the process. Settle its pending attempt before a
     // resend at the next ordinal or the already decided budget terminal.
@@ -131,6 +143,25 @@ async function finish(session: Session, submission: Submission, subject: Summary
   if (history === null) return SUMMARY_BUDGET;
   const number = resend ? nextAttemptNumber(session.journal.records, position.summary) : 0;
   return await resumeCompaction(port, history, position, { saved, number });
+}
+
+/** Let the original carrier close its restored Turn's scheduled work before a resend. */
+function closeRestoredSchedule(session: Session, requestId: string, key: string, source: FrozenRequest): boolean {
+  const interactive = session.interactive;
+  const turn = interactive?.currentTurn();
+  if (interactive === null || turn?.status !== 'running' || turn.requestId !== requestId) return false;
+  const branchId = interactive.inputs.get(requestId)?.branchId;
+  requireCurrentBranch(session.journal.records, branchId);
+  if (source.historySource?.branchId != null && source.historySource.branchId !== branchId) return false;
+  if (key === CONVERSATION_KEY) {
+    return turn.turnId === source.owner.turnId && interactive.closeRestoredSchedulingWork(requestId);
+  }
+  const delegation = session.delegation;
+  const child = delegation?.children.get(key);
+  if (delegation === null || delegation.closing || child === undefined || child.isDriving || child.signal.aborted
+    || child.record.status !== 'working' || child.record.requestId !== requestId || child.record.turnId !== source.owner.turnId) return false;
+  closeChildSchedule(delegation, child);
+  return true;
 }
 
 /** Build the compaction port for the conversation that owns the summary.

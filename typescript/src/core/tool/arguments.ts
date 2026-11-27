@@ -153,9 +153,7 @@ function markerFields(rawArguments: string): { argumentsRef: unknown; bytes: unk
   } catch {
     return null;
   }
-  if (!isJsonObject(parsed)) return null;
-  const fields = Object.keys(parsed);
-  if (fields.length !== RAW_KEYS.length || fields.some(key => !RAW_KEYS.includes(key))) return null;
+  if (!hasMarkerFields(parsed, RAW_KEYS)) return null;
   return { argumentsRef: parsed.argumentsRef, bytes: parsed.bytes };
 }
 
@@ -177,6 +175,24 @@ export function referencePrepared(prepared: unknown, artifactsDir: string): unkn
   const artifactRef = digestOf(text);
   writeArtifact(artifactsDir, artifactRef, text);
   return { preparedRef: artifactRef, bytes };
+}
+
+/** Restore an independent copy of the prepared JSON for a producer read decision. */
+export function originalPrepared(prepared: unknown, artifactsDir: string): unknown {
+  if (!hasMarkerFields(prepared, PREPARED_KEYS)) return structuredClone(prepared);
+  const { preparedRef, bytes } = prepared;
+  if (typeof preparedRef !== 'string' || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  try {
+    const data = artifactBytes(artifactsDir, preparedRef);
+    if (data.byteLength === bytes) {
+      return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data)) as unknown;
+    }
+  } catch {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  throw new ServiceError('corrupt-session', 503);
 }
 
 /** One canonical marker text: the reference plus the payload size. */
@@ -220,11 +236,15 @@ function markerRef(value: unknown, keys: readonly string[]): string | null {
       return null;
     }
   }
-  if (!isJsonObject(parsed)) return null;
-  const fields = Object.keys(parsed);
-  if (fields.length !== keys.length || fields.some(key => !keys.includes(key))) return null;
+  if (!hasMarkerFields(parsed, keys)) return null;
   const ref = parsed[keys[0]];
   return typeof ref === 'string' ? ref : null;
+}
+
+function hasMarkerFields(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  if (!isJsonObject(value)) return false;
+  const fields = Object.keys(value);
+  return fields.length === keys.length && fields.every(key => keys.includes(key));
 }
 
 function pushRef(refs: string[], ref: string | null): void {

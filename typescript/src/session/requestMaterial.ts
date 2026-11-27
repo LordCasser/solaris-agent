@@ -1,4 +1,4 @@
-/** Restore explicit original History versions and select material; never authorize. */
+/** Resolve the original material of frozen requests and apply their current read gates. */
 import { isDeepStrictEqual } from 'node:util';
 import { checkedCompactions, projectMessages, replacementBlock, sourceMessages, summaryMaterial, summaryReferences } from '../core/context/compaction.js';
 import type { CompactionRecord } from '../core/context/compaction.js';
@@ -6,15 +6,23 @@ import { buildInteractiveMessages } from '../core/context/messages.js';
 import { checkPairing } from '../core/conversation/conversation.js';
 import type { ConversationMessage } from '../core/conversation/conversation.js';
 import { ASK_INSTRUCTION } from '../core/conversation/delegation/message.js';
-import { parseRecallLink } from '../core/model/request.js';
+import { parseRecallLink, readBackgroundNotes } from '../core/model/request.js';
+import type { FrozenRequest } from '../core/model/request.js';
+import { assertScheduleProjection, readScheduleHistory, readScheduleProjection, retainedScheduleHistory } from '../core/model/scheduleProjection.js';
+import type { ScheduleProjection } from '../core/model/scheduleProjection.js';
+import { recallSchema } from '../core/recall/recall.js';
 import { usageOwner } from '../core/surface/usageScope.js';
+import { SCHEDULE_CONTROL_TOOL } from '../core/tool/schedulingControl.js';
+import { backgroundOrigin } from '../core/tool/backgroundMaterial.js';
+import { scheduleBarrierAt, scheduleDeliveredAt, scheduleViewsAt } from '../core/tool/schedulingTurn.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ModelMessage } from '../llm/types.js';
 import { checkedTimeline } from '../records/timeline.js';
 import { isJsonObject } from '../util/json.js';
 import { authorizeSavedSkills } from '../core/model/skillText.js';
 import { path } from './facts.js';
-import type { FactProducer, FactRead } from './factRead.js';
+import { FactRead } from './factRead.js';
+import type { FactProducer } from './factRead.js';
 import type { HistorySnapshot } from './history.js';
 import type { Session } from './session.js';
 import { checkOwnerRead, requireMetadataOpen } from './usage.js';
@@ -57,12 +65,125 @@ export function authorizePreview(session: Session, requestRef: string, commitSeq
   requireMetadataOpen(session);
 }
 
+const SCHEDULING_CONTROL = recallSchema(SCHEDULE_CONTROL_TOOL);
+
+/** The original P2 control declaration also signals when required material is missing. */
+export function hasSchedulingMaterial(request: Record<string, unknown>): boolean {
+  return request.scheduling !== undefined || request.schedulingHistory !== undefined
+    || (request.purpose === 'answer' && Array.isArray(request.tools)
+      && request.tools.some(tool => isDeepStrictEqual(tool, SCHEDULING_CONTROL)));
+}
+
+/** Qualify a new freeze or a resend against the same captured producer versions. */
+export function authorizeSchedulingSources(session: Session, request: FrozenRequest): void {
+  if (!hasSchedulingMaterial(request)) return;
+  const commitSeq = session.journal.seq;
+  const physical = session.journal.sharedSnapshot({ untilSeq: commitSeq });
+  const material = new FactRead(session, physical);
+  material.authorize(schedulingProducers(session, physical, commitSeq, request, material));
+  material.checkOpenOwner();
+}
+
+/** An adopted assistant may quote its private scheduling input in its visible output. */
+export function assistantSchedulingProducers(session: Session, physical: ReadonlyMap<string, unknown>, snapshot: HistorySnapshot,
+  conversationId: string, message: ConversationMessage, material: FactRead): FactProducer[] {
+  if (message.role !== 'assistant' || message.responseRef === undefined) return [];
+  const ref = message.responseRef;
+  const request = snapshot.records.get(`request:${ref}`);
+  if (!isJsonObject(request) || !hasSchedulingMaterial(request)) return [];
+  const source = object(request.historySource);
+  const owner = object(request.owner);
+  if (source.conversationId !== conversationId || owner.turnId !== message.turnId || owner.submissionId !== message.requestId) throw corrupt();
+  return schedulingProducers(session, physical, snapshot.untilCommit, request, material, ref, snapshot);
+}
+
+function schedulingProducers(session: Session, physical: ReadonlyMap<string, unknown>, commitSeq: number,
+  request: Record<string, unknown>, material: FactRead, ref?: string, consumer?: HistorySnapshot): FactProducer[] {
+  if (!hasSchedulingMaterial(request)) return [];
+  const view = schedulingHistoryView(session, physical, commitSeq, request, ref, consumer);
+  const scheduling = readScheduleProjection(request.scheduling);
+  if (scheduling === undefined) throw corrupt();
+  const producers = projectionProducers(view, request, scheduling, material);
+  const retained = readScheduleHistory(request.schedulingHistory);
+  if (retained.length === 0) return producers;
+  const projection = messages(request);
+  if (!isDeepStrictEqual(retainedScheduleHistory(projection, retained), retained)) throw corrupt();
+  const cid = object(request.historySource).conversationId as string;
+  const originals = material.historyMessages(view, cid);
+  const anchors = new Map(originals.filter(message => message.role === 'assistant' && message.responseRef !== undefined)
+    .map(message => [message.responseRef, message]));
+  const logical = new Map<string, ModelMessage>();
+  for (const message of projection) {
+    if (!isJsonObject(message)) throw corrupt();
+    if (message.role === 'assistant' && 'responseRef' in message && nonempty(message.responseRef)) logical.set(message.responseRef, message);
+  }
+  let previous = -1;
+  for (const { responseRef, scheduling } of retained) {
+    const anchor = anchors.get(responseRef);
+    if (anchor === undefined || anchor.index <= previous || !isDeepStrictEqual(logical.get(responseRef), anchor)) throw corrupt();
+    previous = anchor.index;
+    const source = object(view.records.get(`request:${responseRef}`));
+    const owner = object(source.owner);
+    if (owner.turnId !== anchor.turnId || owner.submissionId !== anchor.requestId
+      || !isDeepStrictEqual(readScheduleProjection(source.scheduling), scheduling)) throw corrupt();
+    const original = schedulingHistoryView(session, physical, view.untilCommit, source, responseRef, view);
+    if (object(source.historySource).conversationId !== cid) throw corrupt();
+    producers.push(...projectionProducers(original, source, scheduling, material));
+  }
+  return producers;
+}
+
+function schedulingHistoryView(session: Session, physical: ReadonlyMap<string, unknown>, commitSeq: number,
+  request: Record<string, unknown>, ref?: string, consumer?: HistorySnapshot): HistorySnapshot {
+  if (request.purpose !== 'answer' || !('historySource' in request)) throw corrupt();
+  const view = restoreRequestHistory(session, physical, commitSeq, undefined, request);
+  const source = object(request.historySource);
+  const owner = usageOwner(view.records, ref ?? 'scheduling', request);
+  const sessionRecord = object(view.records.get('session'));
+  if (sessionRecord.kind !== 'interactive' || view.seqs === null || view.branchId === null
+    || owner.conversationKey !== source.conversationKey || !nonempty(owner.submissionId) || !nonempty(owner.turnId)
+    || request.origin !== (owner.conversationKey === 'conversation' ? 'interactive-turn' : 'child-interactive')
+    || object(view.records.get(`input:${owner.submissionId}`)).branchId !== view.branchId) throw corrupt();
+  if (ref !== undefined) {
+    const birth = session.journal.versions(`request:${ref}`, { untilSeq: commitSeq })[0];
+    if (birth === undefined || view.untilCommit >= birth.commitSeq) throw corrupt();
+    const initial = object(birth.value);
+    for (const field of ['historySource', 'scheduling', 'schedulingHistory']) {
+      if (!isDeepStrictEqual(request[field], initial[field])) throw corrupt();
+    }
+    if (consumer !== undefined) {
+      const prefix = consumer.seqs;
+      if (prefix === null || !prefix.has(birth.commitSeq) || [...view.seqs].some(seq => !prefix.has(seq))) throw corrupt();
+    }
+  }
+  return view;
+}
+
+function projectionProducers(view: HistorySnapshot, request: Record<string, unknown>, scheduling: ScheduleProjection,
+  material: FactRead): FactProducer[] {
+  const { records } = view;
+  const owner = object(request.owner);
+  const turnId = owner.turnId as string;
+  const cid = object(request.historySource).conversationId as string;
+  if (object(records.get('session')).maxConcurrentTools !== scheduling.limit
+    || scheduling.barrier !== scheduleBarrierAt(records, turnId)) throw corrupt();
+  assertScheduleProjection(scheduling, scheduleViewsAt(records, turnId), scheduleDeliveredAt(records, turnId));
+  const producers = material.scheduledProducers(view, cid, scheduling.origins, true);
+  for (const { call } of producers) {
+    if (call.turnId !== turnId || call.requestId !== owner.submissionId) throw corrupt();
+  }
+  return producers;
+}
+
 /** Selection uses only the captured physical map and immutable Journal versions. */
 export function requestProducers(session: Session, physical: ReadonlyMap<string, unknown>, commitSeq: number,
   requestRef: string, material: FactRead): FactProducer[] {
   const request = object(physical.get(`request:${requestRef}`));
   const owner = usageOwner(physical, requestRef, request);
   if (!['answer', 'summary', 'ask', 'recall'].includes(String(request.purpose))) throw corrupt();
+  const scheduling = schedulingProducers(session, physical, commitSeq, request, material, requestRef);
+  const notes = readBackgroundNotes(request.backgroundNotes);
+  if (notes.length > 0 && (request.purpose !== 'answer' || owner.conversationKey === undefined)) throw corrupt();
   if (owner.conversationKey === undefined) {
     if (request.purpose !== 'answer' || 'replaces' in request) throw corrupt();
     return [];
@@ -81,21 +202,25 @@ export function requestProducers(session: Session, physical: ReadonlyMap<string,
     if (sourceRef === requestRef || source.purpose !== 'answer' || 'replaces' in source || span.replacement !== requestRef
       || request.model !== source.model || !isDeepStrictEqual(usageOwner(physical, String(sourceRef), source), owner)
       || !isDeepStrictEqual(source.historySource, request.historySource)
+      || !isDeepStrictEqual(source.backgroundNotes, request.backgroundNotes)
+      || !isDeepStrictEqual(source.scheduling, request.scheduling)
+      || (hasSchedulingMaterial(source) && !isDeepStrictEqual(retainedScheduleHistory(messages(request), readScheduleHistory(source.schedulingHistory)),
+        readScheduleHistory(request.schedulingHistory)))
       || summary.purpose !== 'summary' || summary.summaryFor !== sourceRef || summary.model !== source.model
       || !isDeepStrictEqual(usageOwner(physical, span.summary, summary), owner)) throw corrupt();
     summaryBinding(source, summary, span);
     // The newly adopted block belongs to the captured physical map, while its
     // unchanged wire prefix/tail are interpreted at the source preparation version.
-    const view = restore(session, physical, commitSeq, String(sourceRef), source);
-    restore(session, physical, commitSeq, requestRef, request);
+    const view = restoreRequestHistory(session, physical, commitSeq, String(sourceRef), source);
+    restoreRequestHistory(session, physical, commitSeq, requestRef, request);
     const original = material.historyMessages(view, span.historyId);
     const start = original.findIndex(message => message.index === span.from);
     const last = original.findIndex(message => message.index === span.to - 1);
     if (start < 0 || last < start) throw corrupt();
     replacementBlock(physical, buildInteractiveMessages(original), span, start, last + 1);
-    return requestProducers(session, physical, commitSeq, String(sourceRef), material);
+    return [...requestProducers(session, physical, commitSeq, String(sourceRef), material), ...scheduling];
   }
-  const view = restore(session, physical, commitSeq, requestRef, request);
+  const view = restoreRequestHistory(session, physical, commitSeq, requestRef, request);
   const source = object(request.historySource);
   const cid = source.conversationId as string;
   const original = material.historyMessages(view, cid);
@@ -114,7 +239,7 @@ export function requestProducers(session: Session, physical: ReadonlyMap<string,
         || basis.model !== request.model || source.conversationKey !== owner.conversationKey
         || !isDeepStrictEqual(usageOwner(physical, String(request.summaryFor), basis), owner)) throw corrupt();
       summaryBinding(basis, request, span);
-      restore(session, physical, commitSeq, String(request.summaryFor), basis);
+      restoreRequestHistory(session, physical, commitSeq, String(request.summaryFor), basis);
       sourceMessages(view.records, original, messages(basis), cid);
     }
     selected = original.filter(message => message.index >= span.from && message.index < span.to);
@@ -173,10 +298,18 @@ export function requestProducers(session: Session, physical: ReadonlyMap<string,
     if (source.conversationKey !== owner.conversationKey) throw corrupt();
     selected = sourceMessages(view.records, original, messages(request), cid);
   }
-  return material.historyProducers(view, cid, selected);
+  const producers = [...material.historyProducers(view, cid, selected), ...scheduling];
+  if (notes.length === 0) return producers;
+  const included = new Set(producers.map(({ call }) => call.callRef));
+  for (const { taskId } of notes) {
+    const call = backgroundOrigin(view.records, original, taskId);
+    if (!included.has(call.callRef)) producers.push({ snapshot: view, call, conversationId: cid });
+  }
+  return producers;
 }
 
-function restore(session: Session, physical: ReadonlyMap<string, unknown>, commitSeq: number, ref: string, request: Record<string, unknown>): HistorySnapshot {
+export function restoreRequestHistory(session: Session, physical: ReadonlyMap<string, unknown>, commitSeq: number, ref: string | undefined,
+  request: Record<string, unknown>): HistorySnapshot {
   if (!('historySource' in request)) throw unavailable();
   const source = object(request.historySource);
   if (!exact(source, request.purpose === 'summary' ? [...SOURCE_FIELDS, 'range'] : SOURCE_FIELDS)) throw corrupt();
@@ -188,8 +321,10 @@ function restore(session: Session, physical: ReadonlyMap<string, unknown>, commi
     const range = object(source.range);
     if (!exact(range, ['from', 'to']) || !count(range.from) || !count(range.to) || range.from >= range.to) throw corrupt();
   }
-  const birth = session.journal.versions(`request:${ref}`, { untilSeq: commitSeq })[0];
-  if (birth === undefined || untilCommit > birth.commitSeq || birth.commitSeq > commitSeq) throw corrupt();
+  if (ref !== undefined) {
+    const birth = session.journal.versions(`request:${ref}`, { untilSeq: commitSeq })[0];
+    if (birth === undefined || untilCommit > birth.commitSeq || birth.commitSeq > commitSeq) throw corrupt();
+  }
   let view: HistorySnapshot;
   try { view = path(session, checkedTimeline(physical), branchId as string | null, untilCommit, head === null ? undefined : head as string); }
   catch (error) { if (error instanceof ServiceError) throw corrupt(); throw error; }

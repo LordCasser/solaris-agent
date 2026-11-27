@@ -6,7 +6,8 @@
 
 本模块处于最底层的网络出向边界，被 [core/model/](../core/model/README.md) 调用：
 
-- **单次请求、零重试与零持久化**：`chatCompletions.stream(request, signal)` 每次调用仅发起一次 `fetch` 请求并将响应流解析为有序的 `delta`、`usage`、`result` 事件流。本层不读会话历史、不写 Journal 日志，也不在内部隐式重发失败请求（重试裁决归 `core/model` 与 `core/execution`）。宿主协议仍是这个二元调用；请求值不变，`payload.model` 仍是 wire 名。
+- **单次请求、零重试与零持久化**：`chatCompletions.stream(request, signal)` 每次调用仅发起一次 `fetch` 请求并将响应流解析为有序的 `delta`、`usage`、`result` 事件流。本层不读会话历史、不写 Journal 日志，也不在内部隐式重发失败请求（重试裁决归 `core/model` 与 `core/execution`）。宿主协议仍是这个二元调用；未监听传输确认时请求值不变，`payload.model` 仍是 wire 名。
+- **传输确认不是流事件**：可选的 `ModelRequest.onTransportConfirmed` 只在 HTTP 成功、`Content-Type` 的 media type 本体（分号前的 type/subtype，去空白、忽略大小写）恰好是 `text/event-stream`、且响应体存在时调用一次，然后才读取首个 token。参数如 `charset` 不影响本体。`text/event-stream-bad` 或 `application/json; note=text/event-stream` 不是 SSE，按非 SSE 失败，不确认，也不产出可被后续兜底当成响应的事件。非 2xx、无响应体和发送失败同样不调用。回调抛错时取消响应体。未提供回调时事件序列与原来相同。
 - **静态 Token 估算唯一入口**：导出 `estimateInputTokens(request)`，按协议层实际待发送的 wire JSON UTF-8 字节数除以 3 向上取整（`ceil(bytes / 3)`），供请求冻结、阻塞压缩与 `ask` 预算检查共同调用。
 
 ## 核心能力
@@ -29,7 +30,7 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [types.ts](types.ts) | 定义 `ProviderProtocol` 接口、`ModelRequest`、`ModelMessage`、`ContentBlock`、`ToolCallRequest`、`ModelEvent`（`delta` / `usage` / `result`）与 `CredentialResolver` 类型 |
+| [types.ts](types.ts) | 定义 `ProviderProtocol` 接口、`ModelRequest`（含可选的传输确认回调，不是新的流事件）、`ModelMessage`、`ContentBlock`、`ToolCallRequest`、`ModelEvent`（`delta` / `usage` / `result`）与 `CredentialResolver` 类型 |
 | [protocol.ts](protocol.ts) | 实现默认的 `chatCompletions` 协议适配器、供内置派发传入精确目录项的 `streamChatCompletions`、SSE 帧解析器、双字节上限检查、错误分类器以及 `estimateInputTokens` 静态估算函数 |
 | [usage.ts](usage.ts) | 定义 `TokenUsage`、`ConfirmedUsageField` 与 `AttemptUsage`，实现协议 `usage` 对象的严格校验归一（`usage`）与流式多次上报的累计折叠（`foldUsage`） |
 | [transportDiagnostics.ts](transportDiagnostics.ts) | 模块内部传输归因诊断钩子：在发生 `transport` 归并错误时向 `stderr`（或测试注入收集器）输出单行只含封闭 `source`、`elapsedMs`、`bytes` 与 5xx `status` 的脱敏诊断记录 |

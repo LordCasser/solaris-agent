@@ -14,7 +14,7 @@
 1. **固定围栏与对话消息组装（`messages.ts`）**：
    - `loadFence()` 与 `loadGuard()` 从 [prompts/](../prompts/README.md) 加载无工具基础围栏（`baseline.md`）与多轮材料隔离围栏（`guard.md`）。
    - `buildGenerationMessages` 组装 `generation` 通道的 `[system, user]` 消息对。
-   - `buildInteractiveMessages` 将对话的物理消息序列投影为模型逻辑消息：先去掉 `kind: 'interrupt'` 的打断说明（公开页保留，模型、摘要和召回不可见），保留带 `responseRef` 助手消息的完整有序 `blocks`（供协议层回传 `reasoning_content`），建立 `callRef → providerCallId` 映射还原工具回执，并在紧邻当前轮且已完整配对的 `cancelled` 旧轮之后自动注入一条不落盘的 `system` 停止说明（标明旧轮 `turnId`、停止码与停止回执数），防止模型将已取消的历史请求误判为未完成待办。
+   - `buildInteractiveMessages` 将对话的物理消息序列投影为模型逻辑消息：先去掉 `kind: 'interrupt'` 的打断说明（公开页保留，模型、摘要和召回不可见），保留带 `responseRef` 助手消息的完整有序 `blocks`（供协议层回传 `reasoning_content`），建立 `callRef → providerCallId` 映射还原工具回执，并在紧邻当前轮且已完整配对的 `cancelled` 旧轮之后自动注入一条不落盘的 `system` 停止说明（标明旧轮 `turnId`、停止码与停止回执数），防止模型将已取消的历史请求误判为未完成待办。工具回执的私有 `isError: true` 来自原回执事实，随新逻辑消息冻结。`providerToolReceiptMessages` 将缺少完整结构化错误的失败回执位置附到模型的 system 前缀，批号和批内位置从 1 起算，回执正文、位置和 provider ID 保持原样。来源还原及压缩重建核对显式标记，并识别缺少该字段的旧冻结消息。
 2. **阻塞上下文压缩纯规则层（`compaction.ts`）**：
    - **预算算术**：`inputBudget` 与 `fits` 计算可用输入窗口 $B = W - O - H$ 并判断当前载荷是否满足预算。
    - **闭合步选区（`closedRange`）**：结合 [records/closure.ts](../../records/closure.ts) 识别的已闭合逻辑步边界与 `keepRecentTokens` 尾部保留预算，计算可安全替换为摘要的半开物理消息区间 `[from, to)`，确保绝不拆散未闭合的工具调用配对，也不吞没当前轮的新增输入。
@@ -25,5 +25,5 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [messages.ts](messages.ts) | 实现 `loadFence`、`loadGuard`、`fencePrefix`、`guardPrefix`、`buildGenerationMessages`、`buildInteractiveMessages`、`isStopExplanation` 与 `withoutInterruptNotes` |
+| [messages.ts](messages.ts) | 实现 `loadFence`、`loadGuard`、`fencePrefix`、`guardPrefix`、`buildGenerationMessages`、`buildInteractiveMessages`、`providerToolReceiptMessages`、`isStopExplanation` 与 `withoutInterruptNotes` |
 | [compaction.ts](compaction.ts) | 实现预算计算（`inputBudget`/`fits`）、闭合选区（`closedRange`）、摘要请求构造（`summaryInstructions`/`summaryReferences`/`summaryMaterial`/`summaryInput`）。`summaryMaterial` 的版本 1 与召回语料共用系统 recall 过滤；缺省版本保持原投影。空闲采用的 `adoptedOp` 与已保存摘要结果一起投影 `manualReplacement`，通过同一历史读取路径继承召回范围。另含候选校验（`checkSummary`）、替换投影（`replacementMessages`/`projectMessages`）、来源还原（`sourceMessages`）及 `CompactionRecord` 重放校验（`checkedCompactions`） |

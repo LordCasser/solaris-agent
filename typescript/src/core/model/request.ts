@@ -4,11 +4,15 @@ import type { Sampling } from '../../definitions/configOptions.js';
 import { modelBindingHash } from '../../definitions/provider.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelBinding } from './selection.js';
-import type { ModelMessage, ModelTool } from '../../llm/types.js';
+import type { ModelTool } from '../../llm/types.js';
 import { estimateInputTokens } from '../../llm/protocol.js';
-import { newRef } from '../../util/ids.js';
+import { isUuid, newRef } from '../../util/ids.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { now } from '../../util/time.js';
+import { providerToolReceiptMessages, type LogicalModelMessage } from '../context/messages.js';
+import { projectSchedulingSchema } from '../tool/schedulingSchema.js';
+import { readScheduleHistory, readScheduleProjection, schedulingMessages } from './scheduleProjection.js';
+import type { ScheduleHistoryEntry, ScheduleProjection } from './scheduleProjection.js';
 
 /** What a request freeze reads off its channel or named configuration. */
 export type RequestSource = { model: string; sampling: Sampling };
@@ -44,6 +48,15 @@ export type RecallRequestLink = {
   readonly candidates: readonly RecallCandidateLocator[];
 };
 
+/** One background task a request references: the identity the model acts on
+ * (the handed-over call's ref), its state when the request froze, and who
+ * closes it out. It names no body, tool or time. */
+export type BackgroundNote = {
+  readonly taskId: string;
+  readonly status: 'running' | 'stopping' | 'completed' | 'failed' | 'cancelled' | 'timed_out';
+  readonly retention: 'turn' | 'session';
+};
+
 /** A sampling belongs either to an admitted input or to an idle maintenance operation. */
 export type RequestOwner = { submissionId: string; turnId?: string; conversationKey?: string; operationId?: never }
   | { operationId: string; conversationKey: 'conversation'; submissionId?: never; turnId?: never };
@@ -71,7 +84,7 @@ export type FrozenRequest = {
   origin: RequestOrigin;
   purpose: RequestPurpose;
   owner: RequestOwner;
-  messages: ModelMessage[];
+  messages: LogicalModelMessage[];
   tools?: readonly ModelTool[];
   /** Internal `skill:<id>` sources the input selected; never wire input. */
   sources?: readonly string[];
@@ -114,6 +127,15 @@ export type FrozenRequest = {
   skillDisclosure?: { mode: 'list' | 'search'; entries: readonly { id: string; description: string; whenToUse: string }[]; loadable: readonly string[]; catalogBudgetTokens: number };
   /** Internal `skill:` sources disclosed as metadata or receipts. They authorize a read and never expand a body. */
   catalogSkills?: readonly string[];
+  /** Internal background-task list a producer froze for this one request. It is never stored as a message:
+   * `messages` stays physically aligned with the History `sourceMessages` recovers, and `providerRequest`
+   * strips this field and appends one bounded system note on its outbound copy only. A compaction summary
+   * does not inherit it; the replacement it adopts does. Not a provider or public field. */
+  backgroundNotes?: readonly BackgroundNote[];
+  /** Private P2 projection captured at freeze, with its exact producer references. */
+  scheduling?: ScheduleProjection;
+  /** Prior P2 blocks replayed before their adopted assistant responses, in History order. */
+  schedulingHistory?: readonly ScheduleHistoryEntry[];
 };
 
 /** The origin of a sampling that ran in a root conversation of each channel kind. */
@@ -154,7 +176,7 @@ export function requestAttribution(kind: ChannelKind, purpose: RequestPurpose, s
  * request takes the smaller of the two. The execution attribution freezes with
  * it, and tool schemas, when a conversation carries tools, freeze here too.
  */
-export function buildRequest(source: RequestSource, binding: ModelBinding, messages: ModelMessage[], attribution: RequestAttribution, tools?: readonly ModelTool[]): { ref: string; record: FrozenRequest } {
+export function buildRequest(source: RequestSource, binding: ModelBinding, messages: LogicalModelMessage[], attribution: RequestAttribution, tools?: readonly ModelTool[]): { ref: string; record: FrozenRequest } {
   const { provider, entry: model } = binding;
   const declared = source.sampling.maxOutputTokens;
   const contextTokens = model.contextTokens;
@@ -172,25 +194,32 @@ export function buildRequest(source: RequestSource, binding: ModelBinding, messa
   };
   record.contextBudget = {
     contextTokens,
-    estimatedInputTokens: estimateInputTokens(record),
+    estimatedInputTokens: estimateInputTokens({ ...record, messages: providerToolReceiptMessages(record.messages) }),
     reservedOutputTokens: record.maxOutputTokens,
     headroomTokens: 0,
   };
   return { ref: newRef(), record };
 }
 
-/** The request a provider or custom outbound may see.
+/** Strip private metadata and project model-visible tool state on the send copy.
 
-    The journal keeps route, submitter, recall, and discoverable-name metadata
-    for compaction, attribution, and recovery. The send copy omits those
-    private fields without changing the frozen record. */
+    History and compaction keep reading the original logical messages and tool
+    definitions. The wire estimate and each attempt use this same projection. */
 export function providerRequest(request: FrozenRequest): FrozenRequest {
-  if (request.submitterInputId === undefined && request.modelBindingHash === undefined
+  const messages = providerToolReceiptMessages(request.messages);
+  if (messages === request.messages && request.submitterInputId === undefined && request.modelBindingHash === undefined
     && request.recallSynthesis === undefined && request.recallFor === undefined
     && request.summaryMaterialVersion === undefined && request.discoverableTools === undefined
     && request.admittedTools === undefined && request.skillDisclosure === undefined
-    && request.catalogSkills === undefined) {
+    && request.catalogSkills === undefined && request.backgroundNotes === undefined
+    && request.scheduling === undefined && request.schedulingHistory === undefined) {
     return request;
+  }
+  const notes = readBackgroundNotes(request.backgroundNotes);
+  const scheduling = readScheduleProjection(request.scheduling);
+  const history = readScheduleHistory(request.schedulingHistory);
+  if ((scheduling === undefined && history.length > 0) || (scheduling !== undefined && request.purpose !== 'answer')) {
+    throw new ServiceError('corrupt-session', 503);
   }
   const {
     submitterInputId: _submitterInputId,
@@ -202,8 +231,17 @@ export function providerRequest(request: FrozenRequest): FrozenRequest {
     admittedTools: _admittedTools,
     skillDisclosure: _skillDisclosure,
     catalogSkills: _catalogSkills,
+    backgroundNotes: _backgroundNotes,
+    scheduling: _scheduling,
+    schedulingHistory: _schedulingHistory,
     ...visible
   } = request;
+  visible.messages = messages;
+  if (notes.length > 0) visible.messages = [...visible.messages, { role: 'system', content: backgroundNote(notes) }];
+  if (scheduling !== undefined) {
+    visible.messages = schedulingMessages(visible.messages, scheduling, history);
+    if (visible.tools !== undefined) visible.tools = projectSchedulingSchema(visible.tools, scheduling.limit, scheduling.mode ?? 'control');
+  }
   return visible;
 }
 
@@ -253,4 +291,65 @@ export function parseRecallLink(value: unknown): RecallRequestLink {
     seenRefs.add(item.ref);
   }
   return value as unknown as RecallRequestLink;
+}
+
+/** The most notes one request freezes: the Session's hard background-task capacity. */
+const BACKGROUND_NOTE_LIMIT = 32;
+const BACKGROUND_NOTE_KEYS = ['taskId', 'status', 'retention'];
+const BACKGROUND_NOTE_STATUSES: readonly BackgroundNote['status'][] = ['running', 'stopping', 'completed', 'failed', 'cancelled', 'timed_out'];
+
+function corruptBackgroundNotes(): ServiceError {
+  return new ServiceError('corrupt-session', 503);
+}
+
+function isBackgroundNoteStatus(value: unknown): value is BackgroundNote['status'] {
+  return BACKGROUND_NOTE_STATUSES.some(status => status === value);
+}
+
+/**
+ * Freeze the background-task list a producer attaches to one request.
+ *
+ * `undefined` means no task. Anything else must be an array of at most 32 exact
+ * `{taskId, status, retention}` objects with distinct task ids; any other value
+ * is refused whole, never repaired field by field. A task id is the UUID ref of
+ * the call that was handed over, so no other text can reach the model through
+ * it. The copy returned is sorted by task id, so one task set always freezes in
+ * the same order and every projection of this request carries the same note.
+ * `providerRequest` reads a persisted list through here as well: a journal copy
+ * never gets a shape or an order a frozen one could not have. A later change of
+ * the task table is read by the next request, not by this list.
+ */
+export function readBackgroundNotes(value: unknown): readonly BackgroundNote[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > BACKGROUND_NOTE_LIMIT) throw corruptBackgroundNotes();
+  const seen = new Set<string>();
+  const notes: BackgroundNote[] = [];
+  for (const item of value) {
+    if (!isJsonObject(item)) throw corruptBackgroundNotes();
+    const keys = Reflect.ownKeys(item);
+    if (keys.length !== BACKGROUND_NOTE_KEYS.length || keys.some(key => typeof key !== 'string' || !BACKGROUND_NOTE_KEYS.includes(key))) {
+      throw corruptBackgroundNotes();
+    }
+    const { taskId, status, retention } = item;
+    if (!isUuid(taskId) || !isBackgroundNoteStatus(status) || (retention !== 'turn' && retention !== 'session')) {
+      throw corruptBackgroundNotes();
+    }
+    if (seen.has(taskId)) throw corruptBackgroundNotes();
+    seen.add(taskId);
+    notes.push({ taskId, status, retention });
+  }
+  return notes.sort((left, right) => (left.taskId < right.taskId ? -1 : 1));
+}
+
+/** The one system note the outbound copy adds for a frozen list, in the frozen order.
+
+    Only identity, the frozen state and the instruction reach the model: no body,
+    tool name or time, and nothing read from the live task table. */
+function backgroundNote(notes: readonly BackgroundNote[]): string {
+  const lines = ['Background tasks frozen with this request: task id, status at freeze, and retention '
+    + '(turn: closed out by its turn; session: closed out by the Session). The list does not refresh while '
+    + 'this request is retried; use background_task to check, wait for, cancel or detach a task. '
+    + 'A single-target wait returns a finished task\'s result.'];
+  for (const note of notes) lines.push(`- ${note.taskId}: ${note.status}, ${note.retention}`);
+  return lines.join('\n');
 }

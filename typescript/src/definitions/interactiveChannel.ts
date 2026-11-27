@@ -13,7 +13,77 @@ import type { Delegation, DelegationInput } from './delegation.js';
 import { splitModel } from './provider.js';
 import { readDeferredNames, TOOL_NAME } from './tool.js';
 
-const INPUT_KEYS = ['name', 'version', 'model', 'instructions', 'sampling', 'limits', 'tools', 'deferredTools', 'delegation', 'configuration', 'recall'];
+const INPUT_KEYS = ['name', 'version', 'model', 'instructions', 'sampling', 'limits', 'tools', 'deferredTools', 'delegation', 'configuration', 'recall', 'background', 'toolScheduling'];
+
+/** System tools the batch already runs as ordered barriers; a channel cannot list them again. */
+const FORCED_SERIAL_TOOL_NAMES: readonly string[] = [
+  'end',
+  'read_artifact',
+  'recall',
+  'search_tools',
+  'search_skills',
+  'conversation_create',
+  'conversation_observe',
+  'conversation_cancel',
+  'conversation_message',
+  'background_task',
+];
+
+/** Freeze one optional tool-scheduling declaration; omission keeps the experiment closed.
+
+    The declaration enables the experiment for this channel's main conversation
+    and its delegation children and picks a static capability tier.
+    `mode: 'overlap'` is the lightweight tier: concurrent overlap, micro-batch
+    coalescing and late-result delivery, with no scheduling fields and no
+    control tool. `mode: 'control'` and an omitted `mode` are the full
+    orchestration tier, frozen as the same declaration so the implementation
+    hash and child inheritance have one canonical default. `serialTools` names
+    ordinary host tools that must not overlap other ordinary work; `load_skill`
+    may be listed, every other system name is already a serial barrier and is
+    refused here. An empty list narrows nothing and is omitted. The declaration
+    only freezes names: whether a name is registered and inside the channel's
+    `tools` is an assembly check. */
+function readToolScheduling(value: unknown): ToolScheduling | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw new ServiceError('invalid-channel');
+  onlyKeys(value, ['mode', 'serialTools'], 'invalid-channel');
+  const scheduling: ToolScheduling = {};
+  // Only the non-default tier is frozen. `control` and an omitted mode are
+  // one declaration, so hash comparison never needs a second default path.
+  if (value.mode !== undefined && value.mode !== 'control') {
+    if (value.mode !== 'overlap') throw new ServiceError('invalid-channel');
+    scheduling.mode = 'overlap';
+  }
+  if (value.serialTools !== undefined) {
+    if (!Array.isArray(value.serialTools) || value.serialTools.some(item => typeof item !== 'string' || !TOOL_NAME.test(item))) {
+      throw new ServiceError('invalid-channel');
+    }
+    if (new Set(value.serialTools).size !== value.serialTools.length) throw new ServiceError('invalid-channel');
+    for (const name of value.serialTools) {
+      if (FORCED_SERIAL_TOOL_NAMES.includes(name)) throw new ServiceError('invalid-channel');
+    }
+    // An empty list is no narrowing, the same declaration as `{}`.
+    if (value.serialTools.length > 0) scheduling.serialTools = clone(value.serialTools);
+  }
+  return scheduling;
+}
+
+
+/** Freeze one optional background declaration; omission keeps the experiment closed. */
+function readBackground(value: unknown): BackgroundDeclaration | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw new ServiceError('invalid-channel');
+  onlyKeys(value, ['maxTasks', 'allowDetach'], 'invalid-channel');
+  const maxTasks = value.maxTasks;
+  if (maxTasks !== undefined && (typeof maxTasks !== 'number' || !Number.isSafeInteger(maxTasks) || maxTasks < 1 || maxTasks > 32)) {
+    throw new ServiceError('invalid-channel');
+  }
+  if (value.allowDetach !== undefined && typeof value.allowDetach !== 'boolean') throw new ServiceError('invalid-channel');
+  const background: BackgroundDeclaration = {};
+  if (maxTasks !== undefined) background.maxTasks = maxTasks;
+  if (value.allowDetach !== undefined) background.allowDetach = value.allowDetach;
+  return clone(background);
+}
 
 /** One interactive channel: the configuration every turn of the main conversation reuses. */
 export type InteractiveChannel = {
@@ -48,6 +118,50 @@ export type InteractiveChannel = {
   catalogBudgetTokens?: number;
   /** Host synthesis choice. Absent and `{synthesis:false}` both freeze evidence-only recall. */
   recall?: RecallDeclaration;
+  /** The background-task experiment declaration; absent keeps the experiment closed for this channel. */
+  background?: BackgroundDeclaration;
+  /** The async tool-scheduling experiment (project 2); absent keeps the original batch contract. */
+  toolScheduling?: ToolScheduling;
+};
+
+/** Static capability tier of the tool-scheduling experiment.
+
+    `overlap` is the lightweight tier. `control` is the full orchestration
+    tier and the default when `mode` is omitted. */
+export type ToolSchedulingMode = 'overlap' | 'control';
+
+/** The interactive channel's async tool-scheduling declaration (project 2); absence keeps the original contract.
+
+    `{}` enables the full orchestration tier (`control`). `mode: 'overlap'`
+    selects the lightweight tier: concurrent overlap, micro-batch coalescing
+    and late-result delivery, without `queue_id`/`force_serial` on business
+    tools and without the `background_task` control tool. `mode: 'control'`
+    freezes as `{}`, so the two spellings are one declaration. `serialTools`
+    names host tools that never overlap other ordinary work in the same turn;
+    each must be a registered ordinary tool inside the channel's `tools`
+    (assembly refuses otherwise), and an empty list is omitted.
+    `load_skill` may be listed; other system names are already ordered and are
+    refused at declaration. Children inherit the tier and the policy
+    intersected with their own effective tools. Both enter the implementation
+    hash and the session binding, so a session bound under one tier cannot
+    execute under another without a rebind, and a refreshed registry or a
+    runtime selection cannot widen what an old request saw. */
+export type ToolScheduling = {
+  /** Static capability tier; omitted means 'control'. Frozen only for 'overlap'. */
+  mode?: ToolSchedulingMode;
+  serialTools?: readonly string[];
+};
+
+/** The interactive channel's background-task declaration; absence keeps the experiment closed.
+
+    `{}` enables the experiment; the runtime then grants the default quota of
+    8 background tasks. `maxTasks` bounds the session-wide quota shared by the
+    main conversation and its delegation children and accepts 1..32.
+    `allowDetach` admits `background_task(detach)` ownership transfer for this
+    channel's tasks; omission declines it. */
+export type BackgroundDeclaration = {
+  maxTasks?: number;
+  allowDetach?: boolean;
 };
 
 export type InteractiveChannelInput = {
@@ -65,6 +179,10 @@ export type InteractiveChannelInput = {
   configuration?: ConfigurationDeclaration;
   /** Optional compacted-history recall. Omission keeps lexical evidence only. */
   recall?: RecallDeclaration;
+  /** The background-task experiment declaration. Omission keeps it closed; `{}` enables it. */
+  background?: BackgroundDeclaration;
+  /** The async tool-scheduling declaration. Omission keeps the original contract; `{}` enables the `control` tier. */
+  toolScheduling?: ToolScheduling;
 };
 
 /** Read the declared tool names; an omitted list means no user tools. */
@@ -109,5 +227,9 @@ export function defineInteractiveChannel(input: InteractiveChannelInput): Intera
   keepDiscoverable(channel, raw.configuration);
   const recall = readRecall(raw.recall);
   if (recall !== undefined) channel.recall = recall;
+  const background = readBackground(raw.background);
+  if (background !== undefined) channel.background = background;
+  const toolScheduling = readToolScheduling(raw.toolScheduling);
+  if (toolScheduling !== undefined) channel.toolScheduling = toolScheduling;
   return channel;
 }

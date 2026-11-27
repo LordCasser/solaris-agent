@@ -5,7 +5,7 @@ import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelResult, ModelTool, ProviderProtocol } from '../../../llm/types.js';
 import { buildInteractiveMessages, guardPrefix } from '../../context/messages.js';
 import { isJsonObject } from '../../../util/json.js';
-import { expired } from '../../../util/time.js';
+import { epochMs, expired, now } from '../../../util/time.js';
 import type { Change } from '../../../storage/journal.js';
 import { compactBeforeDispatch, continuationState, followCompaction } from '../compaction.js';
 import type { ContextHistory, FrozenAnswer } from '../compaction.js';
@@ -15,6 +15,8 @@ import { adoptedAnswerTools, declaresSystemRecall, recallSchema } from '../../re
 import { deferredDispatchFace, runToolBatch } from '../../tool/batch.js';
 import { applyDeferredAdmission, directorySources, pinAdmission, presentDeferred } from '../../tool/discovery.js';
 import { RECALL_TOOL } from '../../tool/registry.js';
+import { attachSchedulingHistory, fitScheduleProjection } from '../../model/scheduleProjection.js';
+import { isAdoptableSchedulingReply } from '../../tool/schedulingTurn.js';
 import type { BatchOutcome, ToolAttribution, ToolChain } from '../../tool/batch.js';
 import type { ToolDefinition } from '../../../definitions/tool.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
@@ -27,7 +29,7 @@ import type { SelectionSource } from '../../model/selection.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import { publicDiagnostics } from '../../model/attempt.js';
 import type { ObservationPort } from '../../model/observation.js';
-import type { FrozenRequest } from '../../model/request.js';
+import type { BackgroundNote, FrozenRequest } from '../../model/request.js';
 import type { TurnOutcome } from '../../conversation/turn.js';
 import { dispatchAttempt } from '../dispatch.js';
 import type { DispatchResult } from '../dispatch.js';
@@ -48,6 +50,7 @@ export type TurnContext = ObservationPort & {
   readonly skillCatalog: SkillCatalogView;
   /** Capture and authorize original history and model projection once per round. */
   readContext(): ContextHistory;
+  backgroundNotes?(history: ContextHistory): readonly BackgroundNote[];
   settled(): boolean;
   appendContext(changes: readonly Change[]): boolean;
   recordSummaryAttempt(requestRef: string, attempt: AttemptRecord): boolean;
@@ -70,6 +73,8 @@ export type TurnContext = ObservationPort & {
   executeDecision(model: string): boolean | null;
   resolveSecret(provider: Provider): string;
   recordAttempt(requestRef: string, attempt: AttemptRecord): boolean;
+  /** The owner qualifies the transported attempt of this ordinary answer. */
+  onTransportConfirmed?(requestRef: string, attempt: number): void;
   restoreCandidates?(attempt: Record<string, unknown>): DispatchResult['toolCalls'];
   qualifyContinuation?(request: FrozenRequest): void;
   stopUnknown(): void;
@@ -140,9 +145,18 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
     specs: adoptedAnswerTools(tools.length > 0 ? tools : undefined, history.compaction !== null), ordinary: context.channel.tools,
   });
   const presented = presentDeferred(selected.specs, context.channel.deferredTools);
+  const notes = context.backgroundNotes?.(history);
+  if (context.settled() || signal.aborted) return null;
   const frozen = buildRequest(selected.source, selected.binding, selected.messages, attribution, presented.specs);
+  if (notes !== undefined && notes.length > 0) frozen.record.backgroundNotes = notes;
   if (presented.discoverable.length > 0) frozen.record.discoverableTools = presented.discoverable;
+  const scheduling = context.toolChain?.scheduling;
+  if (scheduling !== undefined) {
+    frozen.record.scheduling = scheduling.freeze(history.records, frozen.record.messages);
+    attachSchedulingHistory(frozen.record, history.records);
+  }
   const baseMessages = frozen.record.messages.map(message => ({ ...message }));
+  const outbound = (candidate: FrozenRequest) => context.outbound?.(candidate) ?? candidate;
   const registry = context.registry?.() ?? context.toolChain?.registry ?? new Map();
   applyDeferredAdmission(frozen.record, {
     records: history.records, history: history.original, registry,
@@ -153,7 +167,7 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
     },
     estimate: (tools, note) => estimateProjectedTokens({
       ...frozen.record, tools, messages: note === undefined ? baseMessages : [...baseMessages, { role: 'system', content: note }],
-    }, candidate => context.outbound?.(candidate) ?? candidate),
+    }, outbound),
     budget: requestInputAllowance(frozen.record),
   });
   pinAdmission(frozen.ref, frozen.record.admittedTools, registry);
@@ -171,14 +185,25 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
     read: id => context.readSources([`skill:${id}`]),
     estimate: (messages, tools) => estimateProjectedTokens(
       { ...frozen.record, messages: [...messages], tools: tools === undefined ? undefined : [...tools] },
-      candidate => context.outbound?.(candidate) ?? candidate,
+      outbound,
     ),
     allowance: requestInputAllowance(frozen.record),
   });
-  setOutboundTokenEstimate(frozen.record, estimateProjectedTokens(frozen.record, candidate => context.outbound?.(candidate) ?? candidate));
+  if (frozen.record.scheduling !== undefined) {
+    const allowance = requestInputAllowance(frozen.record);
+    frozen.record.scheduling = fitScheduleProjection(frozen.record.scheduling, candidate =>
+      estimateProjectedTokens({ ...frozen.record, scheduling: candidate }, outbound) < allowance);
+  }
+  setOutboundTokenEstimate(frozen.record, estimateProjectedTokens(frozen.record, outbound));
   frozen.record.historySource = structuredClone(history.historySource);
   attachSubmitterInput(frozen.record, history.records, context.turnId, context.requestId);
   if (context.settled() || signal.aborted) return null;
+  if (scheduling !== undefined) {
+    context.authorizeSources(frozen.record);
+    if (context.settled() || signal.aborted) return null;
+    if (expired(context.deadlineAt)) throw new ServiceError('deadline');
+    scheduling.failureSignal.throwIfAborted();
+  }
   if (context.persistRequest(frozen.ref, frozen.record) === false) return null;
   const { provider, entry } = frozenBinding(context.selection.host, frozen.record, context.provider);
   const port = {
@@ -230,6 +255,10 @@ function resumeRound(context: TurnContext, signal: AbortSignal, frozen: FrozenAn
     context.settle({ status: 'failed', code: state.cause.code, ...(state.cause.details === undefined ? {} : { details: state.cause.details }) });
     return null;
   }
+  if (state.saved !== null && context.toolChain?.scheduling !== undefined) {
+    context.authorizeSources(frozen.record);
+    if (context.settled() || signal.aborted) return null;
+  }
   if (state.abandoned !== null && !context.recordAttempt(frozen.requestRef, state.abandoned)) return null;
   return {
     frozen, recheck: history.recheck, recoverOverflow: () => null, attemptNumber: state.number,
@@ -242,7 +271,7 @@ function resumeRound(context: TurnContext, signal: AbortSignal, frozen: FrozenAn
     A delegated conversation first consumes accepted messages and joins its
     children: when that gate returns false the answer text is dropped and
     the next model round — with the messages in history — judges again. */
-async function accept(context: TurnContext, result: DispatchResult): Promise<boolean> {
+async function accept(context: TurnContext, signal: AbortSignal, result: DispatchResult): Promise<boolean> {
   let output: string;
   try {
     output = validatedOutput(result);
@@ -251,6 +280,8 @@ async function accept(context: TurnContext, result: DispatchResult): Promise<boo
     context.settle({ status: 'failed', code });
     return true;
   }
+  const scheduling = context.toolChain?.scheduling;
+  if (scheduling !== undefined && !(await scheduling.readyToFinish(signal))) return false;
   if (context.readyToFinish !== undefined && !(await context.readyToFinish())) return false;
   return context.settle({ status: 'completed', output, answer: output,
     // runAttempt has validated and copied the complete ordered blocks.
@@ -273,17 +304,24 @@ function checkExecute(context: TurnContext, model: string): void {
 async function send(context: TurnContext, signal: AbortSignal, round: Round): Promise<DispatchResult | null> {
   const request = round.frozen.record;
   const { provider, entry } = frozenBinding(context.selection.host, request, context.provider);
+  const scheduling = context.toolChain?.scheduling;
+  let attemptNumber = round.attemptNumber ?? 1;
   return await dispatchAttempt({
     requestRef: round.frozen.requestRef,
     interrupted: context.interrupted,
     qualifyResult: context.qualifyContinuation,
+    ...(scheduling === undefined ? {} : {
+      onTransportConfirmed: context.onTransportConfirmed,
+      schedulingSignal: scheduling.failureSignal,
+      checkSchedulingWindow: () => scheduling.checkSendWindow(),
+    }),
     ...(round.attemptNumber === undefined ? {} : { attemptNumber: round.attemptNumber }),
     attemptObservation: (ref, number) => context.attemptObservation?.(ref, number),
     request,
     protocol: context.protocol,
     provider,
     contextTokens: entry.contextTokens,
-    deadlineAt: context.deadlineAt,
+    get deadlineAt() { return context.deadlineAt; },
     signal,
     check: () => checkExecute(context, request.model),
     reauthorize: () => context.qualifyContinuation?.(round.frozen.record),
@@ -292,7 +330,10 @@ async function send(context: TurnContext, signal: AbortSignal, round: Round): Pr
     authorizeSources: (request: FrozenRequest) => context.authorizeSources(request),
     recoverOverflow: () => round.recoverOverflow(),
     ...(context.outbound === undefined ? {} : { outbound: (request: FrozenRequest) => context.outbound!(request) }),
-    record: attempt => context.recordAttempt(round.frozen.requestRef, attempt),
+    record: attempt => {
+      if (attempt.status === 'pending') attemptNumber = attempt.number;
+      return context.recordAttempt(round.frozen.requestRef, attempt);
+    },
   }, {
     // Each round's dispatch re-checks execute (dispatchAttempt.check) and the
     // frozen-history material window, so a refusal before any call keeps its
@@ -303,7 +344,7 @@ async function send(context: TurnContext, signal: AbortSignal, round: Round): Pr
     // An error outside the error contract escapes to the session's drive shell.
     settlesUnknown: false,
     fail: (code, details) => {
-      if (context.interrupted?.(round.frozen.requestRef, round.attemptNumber ?? 1)) return;
+      if (context.interrupted?.(round.frozen.requestRef, attemptNumber)) return;
       if (code === 'authorization-unavailable') context.settle({ status: 'blocked', code });
       else {
         // The turn terminal keeps only what the narrow gate allows, exactly
@@ -371,35 +412,64 @@ async function runTools(context: TurnContext, signal: AbortSignal, result: Dispa
 export async function runTurn(context: TurnContext, signal: AbortSignal, resume?: FrozenAnswer, claimed = false): Promise<void> {
   const tools = context.tools;
   const face = context.toolChain?.definitions;
+  const scheduling = context.toolChain?.scheduling;
   let frozen = resume;
   while (true) {
-    if (!claimed) {
-      const boundary = context.beforeRound?.();
-      if (boundary instanceof Promise) await boundary;
+    if (scheduling !== undefined && (signal.aborted || context.settled())) return;
+    const releaseAnswer = scheduling === undefined ? undefined : await scheduling.acquireAnswer(signal);
+    let round: Round;
+    let result: DispatchResult | null;
+    try {
+      if (scheduling !== undefined && (signal.aborted || context.settled())) return;
+      // Claim after entering the sampling gate so a wait that held it can
+      // contribute its result and any newly accepted input before freezing.
+      if (!claimed) {
+        const boundary = context.beforeRound?.();
+        if (boundary instanceof Promise) await boundary;
+      }
+      claimed = false;
+      const position = frozen;
+      frozen = undefined;
+      const prepared = position === undefined ? freeze(context, signal, tools) : resumeRound(context, signal, position);
+      const next = prepared instanceof Promise ? await prepared : prepared;
+      if (next === null) return;
+      round = next;
+      if (round.saved !== undefined) context.qualifyContinuation?.(round.frozen.record);
+      const sendStartedAt = round.saved === undefined && scheduling !== undefined ? epochMs(now()) : undefined;
+      result = round.saved ?? await send(context, signal, round);
+      if (sendStartedAt !== undefined && result !== null) {
+        scheduling?.recordModelLatency(Math.max(0, epochMs(now()) - sendStartedAt));
+      }
+    } finally {
+      releaseAnswer?.();
     }
-    claimed = false;
-    const position = frozen;
-    frozen = undefined;
-    const prepared = position === undefined ? freeze(context, signal, tools) : resumeRound(context, signal, position);
-    const round = prepared instanceof Promise ? await prepared : prepared;
-    if (round === null) return;
-    if (round.saved !== undefined) context.qualifyContinuation?.(round.frozen.record);
-    const result = round.saved ?? await send(context, signal, round);
     if (result === null) {
       if (await context.settleInterrupted?.(round.frozen.requestRef) && !signal.aborted && !context.settled()) continue;
       return;
     }
-    if ((result.toolCalls?.length ?? 0) === 0) {
-      if (await accept(context, result)) return;
+    const answer = round.frozen;
+    const hasTools = (result.toolCalls?.length ?? 0) > 0;
+    if (scheduling !== undefined) {
+      const pastDeadline = expired(context.deadlineAt);
+      if (signal.aborted || context.settled()) return;
+      if (pastDeadline) throw new ServiceError('deadline');
+      // Only the adopted, protocol-valid reply advances delivery. A plain
+      // candidate can still wait for work or yield to a newer boundary.
+      if (result.responseRef !== answer.requestRef) throw new ServiceError('result-unknown');
+      if (isAdoptableSchedulingReply(result)) scheduling.accepted(answer.requestRef, answer.record);
+      else if (result.stop !== 'length') throw new ServiceError(hasTools ? 'invalid-tool-response' : 'unexpected-tool-call');
+    }
+    if (!hasTools || (scheduling !== undefined && result.stop !== 'tools')) {
+      if (await accept(context, signal, result)) return;
       continue;
     }
     // A missing captured face is the no-tool contract: an empty map would build
     // a chain and turn a protocol-valid tool stop into a dispatched batch.
     const registry = context.registry?.() ?? context.toolChain?.registry ?? new Map();
     const dispatchFace = face === undefined
-      ? (round.frozen.record.skillDisclosure === undefined ? undefined : deferredDispatchFace(new Map(), registry, round.frozen))
-      : deferredDispatchFace(face, registry, round.frozen);
-    const outcome = await runTools(context, signal, result, dispatchFace, round.frozen);
+      ? (answer.record.skillDisclosure === undefined ? undefined : deferredDispatchFace(new Map(), registry, answer))
+      : deferredDispatchFace(face, registry, answer);
+    const outcome = await runTools(context, signal, result, dispatchFace, answer);
     if (outcome === null || outcome.done) return;
   }
 }

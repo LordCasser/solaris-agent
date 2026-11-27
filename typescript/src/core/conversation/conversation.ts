@@ -4,6 +4,7 @@ import { ServiceError } from '../../errors/serviceError.js';
 import type { Change } from '../../storage/journal.js';
 import { isJsonObject } from '../../util/json.js';
 import { guardPrefix } from '../context/messages.js';
+import { mayAwaitToolReceipt } from '../tool/records.js';
 
 export const CONVERSATION_ID = 'main';
 
@@ -142,23 +143,22 @@ export function loadMessages(records: ReadonlyMap<string, unknown>): Conversatio
   return messages;
 }
 
-/** The call refs whose persisted records are still running waits. */
+/** The persisted positions from which the owner can still commit the first receipt. */
 export function admittedCalls(records: ReadonlyMap<string, unknown>): Set<string> {
   const admitted = new Set<string>();
   for (const [key, value] of records) {
     if (!key.startsWith('call:')) continue;
-    if (isJsonObject(value) && value.status === 'running') admitted.add(key.slice('call:'.length));
+    const callRef = key.slice('call:'.length);
+    if (mayAwaitToolReceipt(callRef, value)) admitted.add(callRef);
   }
   return admitted;
 }
 
 /** Every assistant tool call must carry exactly one later receipt.
 
-    A trailing unpaired position still must have a running record:
-    an admitted coordination wait keeps its record until the wait returns,
-    and a replay-unsafe dispatch that died behind its running mark closes
-    through recovery as `result-unknown` (the observable triple of
-    05-conversations §5.5); any other unpaired call is damage on replay. */
+    The persisted exception is a running call or an async terminal that
+    already saved its projected receipt. The owner can close either position
+    without executing the call again. An early ACK itself is already paired. */
 export function checkPairing(messages: readonly ConversationMessage[], admitted: ReadonlySet<string> = new Set()): void {
   const open = new Set<string>();
   for (const message of messages) {

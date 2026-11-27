@@ -1,6 +1,4 @@
-/** Opt-in live Chat Completions acceptance. All six scenarios submit through the SDK.
- * S6 failure is a known disclosure gap (delegation target discoverability), registered as a future change candidate, not an adapter defect.
- */
+/** Opt-in live Chat Completions acceptance. All six scenarios submit through the SDK. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,16 +8,16 @@ import test, { after, type TestContext } from 'node:test';
 import { createAgentServer, defineInteractiveChannel, defineTool } from '../src/index.js';
 import type { InteractiveChannelInput } from '../src/definitions/interactiveChannel.js';
 import type { Provider } from '../src/definitions/provider.js';
-import type { ToolDefinition } from '../src/definitions/tool.js';
+import { RESERVED_TOOL_NAMES, type ToolDefinition } from '../src/definitions/tool.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 import type { Session } from '../src/session/session.js';
 import { chatCompletions } from '../src/llm/protocol.js';
 import type { ProviderProtocol, Usage } from '../src/llm/types.js';
 import { parseCall } from '../src/core/tool/records.js';
-import { loadMessages, parseMessage } from '../src/core/conversation/conversation.js';
-import { checkSummary, summaryReferences, type CompactionRecord } from '../src/core/context/compaction.js';
-import type { ModelResult } from '../src/llm/types.js';
-import type { InboxRecord } from '../src/core/conversation/delegation/state.js';
+import { parseMessage } from '../src/core/conversation/conversation.js';
+import type { CompactionRecord } from '../src/core/context/compaction.js';
+import type { ChildRecord } from '../src/core/conversation/delegation/child.js';
+import { CHILD_PREFIX, type InboxRecord } from '../src/core/conversation/delegation/state.js';
 
 const enabled = Boolean(process.env.SOLARIS_REAL_PROVIDER);
 const deadlineMs = 300_000;
@@ -278,26 +276,20 @@ scenario('S4', async s => {
   s.notes.compact = compact;
   const fact = session.journal.records.get(`compaction:manual:${operationId}`) as CompactionRecord | undefined;
   if (compact.status !== 'adopted' && fact) {
+    // A refused candidate stays with the data directory for diagnosis; it never counts as a pass.
     const request = session.journal.records.get(`request:${fact.summary}`) as { result?: unknown };
     if (request.result) writeFileSync(join(s.dataDir, 'summary-candidate.json'), JSON.stringify(session.response(fact.summary), null, 2));
   }
-  const rejectedCitation = compact.status === 'adopted' ? undefined : rejectedTurnCitation(session, fact);
-  if (rejectedCitation) {
-    // The summary validator refused a real candidate that cited a turnId outside the allowed set.
-    s.notes.summaryCitation = { positive: true, reason: 'unknown-reference', ...rejectedCitation };
-  } else assert.equal(compact.status, 'adopted', JSON.stringify(compact));
-  if (compact.status === 'adopted') {
-    assert.ok(fact);
-    for (const finding of findings.slice(0, 2)) {
-      assert.ok(session.messages({ limit: 100 }).messages.some(m => m.name === tool.name && m.content.includes(finding)
-        && m.index >= fact.from && m.index < fact.to), 'fixture must compact both original tool receipts');
-    }
+  assert.equal(compact.status, 'adopted', JSON.stringify(compact));
+  assert.ok(fact);
+  for (const finding of findings.slice(0, 2)) {
+    assert.ok(session.messages({ limit: 100 }).messages.some(m => m.name === tool.name && m.content.includes(finding)
+      && m.index >= fact.from && m.index < fact.to), 'fixture must compact both original tool receipts');
   }
   const usage = session.usage();
   assert.equal(usage.byOrigin.find(g => g.origin === 'manual-compaction')?.usage.attempts, 1);
   assert.equal(usage.byPurpose.find(g => g.purpose === 'summary')?.usage.attempts, 1);
   for (const [requestId, attempts] of before) assert.equal(session.usage({ requestId }).totals.attempts, attempts);
-  if (rejectedCitation) return;
   const output = await answer(session, '网关的最终超时值是多少、为什么改？', 'question');
   const questionUsage = session.usage({ requestId: 'question' });
   assert.ok(!questionUsage.byOrigin.some(g => g.origin === 'manual-compaction'));
@@ -317,44 +309,6 @@ scenario('S4', async s => {
   assert.match(output, /(?<![\d.])(?:5|五)\s*(?:秒|s\b)/i);
   assert.match(output, /冷启动|预热|启动开销|启动时间|cold start|warm.?up/i);
 });
-
-/** A summary attempt the SDK refused because every out-of-range citation is a turnId.
-
-    Recall stays optional. Citing a turnId the reference set does not allow is
-    `unknown-reference`: the validator correctly rejected the model, so the
-    scenario records that and does not fail. Any other refusal still fails. */
-function rejectedTurnCitation(session: Session, fact: CompactionRecord | undefined): { attempt: number; turnIds: string[] } | undefined {
-  if (fact === undefined) return undefined;
-  const attempt = [...session.journal.records].flatMap(([id, value]) => {
-    if (!id.startsWith(`attempt:${fact.summary}:`)) return [];
-    const parsed = succeededSummary(value);
-    return parsed === undefined ? [] : [parsed];
-  }).sort((left, right) => left.number - right.number).at(-1);
-  if (attempt === undefined) return undefined;
-  const messages = loadMessages(session.journal.records);
-  const allowed = new Set(summaryReferences(messages, fact.historyId, fact));
-  const verdict = checkSummary({ text: attempt.text, stop: attempt.stop, ...(attempt.toolCalls === undefined ? {} : { toolCalls: attempt.toolCalls }) }, allowed);
-  if (verdict.reason !== 'unknown-reference') return undefined;
-  const turnIds = new Set(messages.flatMap(message => message.turnId === undefined ? [] : [message.turnId]));
-  const cited = citedIds(attempt.text).filter(id => !allowed.has(id));
-  if (cited.length === 0 || cited.some(id => !turnIds.has(id))) return undefined;
-  return { attempt: attempt.number, turnIds: [...new Set(cited)] };
-}
-
-function succeededSummary(value: unknown): { number: number; text: string; stop: ModelResult['stop']; toolCalls?: ModelResult['toolCalls'] } | undefined {
-  if (typeof value !== 'object' || value === null) return undefined;
-  const record = value as Record<string, unknown>;
-  const { number, status, text, stop, toolCalls } = record;
-  if (status !== 'succeeded' || typeof number !== 'number' || typeof text !== 'string') return undefined;
-  if (stop !== 'stop' && stop !== 'tools' && stop !== 'length') return undefined;
-  if (toolCalls !== undefined && !Array.isArray(toolCalls)) return undefined;
-  return { number, text, stop, ...(toolCalls === undefined ? {} : { toolCalls: toolCalls as ModelResult['toolCalls'] }) };
-}
-
-function citedIds(text: string): string[] {
-  const pattern = /\[ref:([^\]\n]+)\]|(?<![\w:])([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/g;
-  return [...text.matchAll(pattern)].map(match => match[1] ?? match[2]);
-}
 
 scenario('S5', async s => {
   const firstDelta = Promise.withResolvers<string>();
@@ -403,22 +357,49 @@ scenario('S6', async s => {
   let executions = 0;
   const tool = defineTool({ name: 'fetch_report', description: '读取完整测量报告。', parameters: noArgs,
     execute() { executions++; return report; }, toModel: value => value });
-  const session = s.open([tool], { tools: [], delegation: { maxGeneration: 1, maxChildren: 1, targets: {
-    child: { model, sampling, instructions: '按主对话委派的任务工作。', tools: ['fetch_report'], end: noArgs },
-  } } });
+  const session = s.open([tool], {
+    instructions: '回答用户的问题。\n委派取报告时，conversation_create 的 target 填已配置的精确目标名 child，任务说明填写 material。',
+    tools: ['fetch_report'],
+    configuration: { conversations: { main: { tools: [] } } },
+    delegation: { maxGeneration: 1, maxChildren: 1, targets: {
+      child: { model, sampling, instructions: '按主对话委派的任务工作。', tools: ['fetch_report'], end: noArgs },
+    } },
+  });
+  const { branchId } = session.configuration();
+  assert.ok(branchId);
+  session.configure({ conversations: { main: { tools: [] } } }, { branchId });
   const output = await answer(session, '委派一个子对话用 fetch_report 取长报告；子对话拿到引用后，用 conversation_message 的 send 模式带 artifactRef 把它交给你；你读完后告诉我报告末尾的 tail code。');
   assert.equal(executions, 1);
+  const children = [...session.journal.records].filter(([key]) => key.startsWith(CHILD_PREFIX)).map(([, value]) => value as ChildRecord);
+  assert.equal(children.length, 1);
+  const [child] = children;
+  assert.equal(child.target, 'child');
+  assert.deepEqual(child.birthTools, ['fetch_report']);
   const record = calls(session).find(c => c.name === 'fetch_report');
+  assert.equal(record?.turnId, child.turnId);
   const ref = record?.continuation?.p1;
   assert.match(ref ?? '', /^p1\.[0-9a-f]{64}$/);
   const inbox = [...session.journal.records].filter(([key]) => key.startsWith('inbox:')).map(([, value]) => value as InboxRecord)
     .find(message => message.targetKey === 'conversation' && message.handoff?.artifactRef === ref && message.delivery === 'consumed');
-  assert.ok(inbox && inbox.senderConversationId !== 'main', 'main did not consume child artifact handoff');
+  assert.ok(inbox && inbox.senderConversationId === child.conversationId, 'main did not consume child artifact handoff');
+  assert.equal(inbox.handoff?.producerCallRef, record?.callRef);
   const send = calls(session).find(c => c.callRef === inbox.messageId);
   assert.equal(send?.name, 'conversation_message');
   assert.equal(JSON.parse(send.rawArguments).mode, 'send');
   assert.equal(JSON.parse(send.rawArguments).artifactRef, ref);
-  const parentRequests = s.wire.filter(request => !request.tools?.some(t => t.function.name === 'fetch_report'));
+  for (const page of calls(session).filter(c => c.name === 'read_artifact' && c.turnId === child.parent.turnId)) {
+    assert.equal(page.producerCallRef, record?.callRef);
+  }
+  const beginsInChild = (request: WireRequest) => request.messages[0]?.role === 'system'
+    && request.messages[0].content.includes(`Your conversation ID is ${child.conversationId};`);
+  const childRequests = s.wire.filter(beginsInChild);
+  const parentRequests = s.wire.filter(request => !beginsInChild(request));
+  assert.ok(parentRequests.length > 0 && childRequests.length > 0);
+  assert.ok(parentRequests.every(request => !request.tools?.some(t => t.function.name === 'fetch_report')));
+  for (const request of childRequests) {
+    const ordinary = request.tools?.map(t => t.function.name).filter(name => !RESERVED_TOOL_NAMES.includes(name));
+    assert.deepEqual(ordinary, ['fetch_report']);
+  }
   for (const request of parentRequests) for (const receipt of receipts(request, 'read_artifact')) pageOf(receipt, ref!);
   const pages = receipts(parentRequests.at(-1)!, 'read_artifact').map(receipt => pageOf(receipt, ref!));
   assert.ok(pages.length > 0, 'main did not read the handed-off artifact');

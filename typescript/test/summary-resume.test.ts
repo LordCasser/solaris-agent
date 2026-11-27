@@ -18,12 +18,17 @@ import { HEADINGS, NOTE } from '../src/core/context/compaction.js';
 import type { CompactionRecord } from '../src/core/context/compaction.js';
 import { logicalModelCalls } from '../src/core/execution/treeQuota.js';
 import type { FrozenRequest } from '../src/core/model/request.js';
+import { loadCalls, parseCall } from '../src/core/tool/records.js';
+import { scheduleBarrierAt } from '../src/core/tool/schedulingTurn.js';
+import type { InteractiveChannelInput } from '../src/definitions/interactiveChannel.js';
 import type { Provider } from '../src/definitions/provider.js';
+import type { ToolDefinition } from '../src/definitions/tool.js';
+import { ServiceError } from '../src/errors/serviceError.js';
 import type { ModelEvent, ModelRequest, ModelResult, ProviderProtocol } from '../src/llm/types.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 import type { Authorize, Session } from '../src/session/session.js';
 import { clock, useClock } from '../src/util/time.js';
-import { PRINCIPAL } from './fakes.js';
+import { PRINCIPAL, PROVIDER as SCHEDULING_PROVIDER } from './fakes.js';
 
 const PROVIDER: Provider = {
   id: 'prov', type: 'chat-completions', baseUrl: 'https://example.invalid/v1', auth: { scheme: 'bearer', credentialRef: 'key' },
@@ -119,25 +124,29 @@ function frozenVolume(source: Session): string {
 
 type Cold = { server: AgentServer; session: Session; protocol: ProviderProtocol };
 type ColdOptions = { authorize?: Authorize; provider?: Provider; resolveCredential?: () => string; throughSeq?: number };
-type Harness = {
+type Harness<Protocol extends ProviderProtocol = Script> = {
   readonly server: AgentServer;
   readonly session: Session;
-  readonly protocol: Script;
+  readonly protocol: Protocol;
   setAuthorize(next: Authorize): void;
   /** Freeze the committed journal into a volume of its own, as a killed process would. */
   cold(protocol: ProviderProtocol, options?: ColdOptions): Cold;
 };
 
-function harness(t: TestContext, protocol: Script, limits?: { timeoutMs?: number }): Harness {
+function harness<Protocol extends ProviderProtocol>(t: TestContext, protocol: Protocol, assembly: {
+  channel?: Pick<InteractiveChannelInput, 'limits' | 'toolScheduling' | 'tools' | 'delegation'>;
+  registeredTools?: readonly ToolDefinition[];
+  provider?: Provider;
+} = {}): Harness<Protocol> {
   const dataDir = mkdtempSync(join(tmpdir(), 'solaris-summary-resume-'));
   const servers: AgentServer[] = [];
   const volumes: string[] = [];
   const sessionId = randomUUID();
   let authorize: Authorize = () => true;
-  const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Chat briefly.', ...(limits === undefined ? {} : { limits }) });
+  const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Chat briefly.', ...assembly.channel });
   const open = (dir: string, next: ProviderProtocol, options?: ColdOptions): Cold => {
     const server = createAgentServer({
-      dataDir: dir, channels: [channel], providers: [options?.provider ?? PROVIDER],
+      dataDir: dir, channels: [channel], providers: [options?.provider ?? assembly.provider ?? PROVIDER], registeredTools: assembly.registeredTools,
       authorize: options?.authorize ?? (access => authorize(access)),
       resolveCredential: options?.resolveCredential ?? (() => 'secret'), protocol: next,
     }) as AgentServer;
@@ -369,6 +378,153 @@ test('an in-flight summary resumes its own request and adopts its second attempt
   assert.ok(replacement.messages.some(message => message.content.startsWith(NOTE)), 'the adopted block carries its source note');
 });
 
+/** Capture a real send with a terminal force-serial call and its original queued successor. */
+async function scheduledSummary(t: TestContext, scope: 'main' | 'child') {
+  const workerInstructions = 'Work on the delegated problem.';
+  const enteringSummary = Promise.withResolvers<ModelRequest>();
+  const executions: string[] = [];
+  const work = defineTool({
+    name: 'work', description: 'Return material for the conversation.', parameters: FETCH,
+    execute: ({ q }: { q: string }) => {
+      executions.push(q);
+      if (q === 'history') return 'h'.repeat(8_000);
+      if (q === 'force' && scope === 'child') return 'f'.repeat(6_200);
+      return q;
+    },
+    toModel: value => value,
+  });
+  let parentRounds = 0;
+  let ownerRounds = 0;
+  const protocol: ProviderProtocol = {
+    async *stream(request, signal) {
+      if (request.payload.tools === undefined) {
+        enteringSummary.resolve(request);
+      } else if (scope === 'child' && !request.payload.messages[0]?.content.includes(workerInstructions)) {
+        if (++parentRounds === 1) {
+          yield { type: 'result', ...tool('conversation_create', '{"key":"worker","target":"worker"}') };
+          return;
+        }
+      } else {
+        switch (++ownerRounds) {
+          case 1:
+            yield { type: 'result', ...(scope === 'main' ? text('a'.repeat(8_000)) : tool('work', '{"q":"history"}')) };
+            return;
+          case 2:
+            yield { type: 'result', stop: 'tools', text: '', toolCalls: [
+              { id: 'force', name: 'work', arguments: '{"q":"force","force_serial":true}' },
+              { id: 'tail', name: 'work', arguments: '{"q":"tail"}' },
+            ] };
+            return;
+          case 3:
+            throw new ModelError('context-overflow');
+        }
+      }
+      if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    },
+  };
+  const h = harness(t, protocol, {
+    channel: {
+      toolScheduling: {}, tools: ['work'],
+      ...(scope === 'child' ? { delegation: { maxGeneration: 1, maxChildren: 1, targets: {
+        worker: { model: 'prov/text', instructions: workerInstructions, tools: ['work'], end: END },
+      } } } : {}),
+    },
+    provider: SCHEDULING_PROVIDER,
+    registeredTools: [work],
+  });
+  if (scope === 'main') {
+    const prior = await h.session.submit('r1', 'Establish history.');
+    assert.equal((await bounded(prior.wait())).status, 'completed');
+  }
+  const submission = await h.session.submit('r2', QUESTION);
+  const outbound = await bounded(Promise.race([enteringSummary.promise, submission.wait().then(result => {
+    throw new Error(`Turn ended before the summary breakpoint: ${JSON.stringify(result)}`);
+  })]));
+  const records = h.session.journal.records;
+  const calls = [...loadCalls(records).values()];
+  const force = calls.find(call => call.schedule?.callId === 'force');
+  const tail = calls.find(call => call.schedule?.callId === 'tail');
+  assert.ok(force && tail);
+  assert.equal(scheduleBarrierAt(records, force.turnId), force.callRef);
+  assert.deepEqual([tail.status, tail.dispatchStarted, tail.schedule?.ack], ['running', false, 'queued']);
+  return { h, outbound, force, tail, span: spanOf(records), executions };
+}
+
+for (const scope of ['main', 'child'] as const) {
+  test(`a cold ${scope} summary closes the original scheduled calls before sending`, async t => {
+    const { h, outbound, force, tail, span, executions } = await scheduledSummary(t, scope);
+    let firstSend: { request: ModelRequest; records: ReadonlyMap<string, unknown> } | undefined;
+    const cold = h.cold({
+      async *stream(request) {
+        firstSend ??= { request, records: new Map(cold.session.journal.records) };
+        request.onTransportConfirmed?.();
+        const result = request.payload.tools === undefined ? text(SHORT_SUMMARY)
+          : scope === 'main' ? text('done') : tool('end', '{"answer":"done"}');
+        yield { type: 'result', ...result };
+      },
+    });
+    const submission = await cold.session.submit('r2', 'ignored on replay');
+    assert.equal(cold.session.recover(), true);
+    const result = await bounded(submission.wait());
+
+    const after = cold.session.journal.records;
+    const summaryAttempts = attempts(after, span.summary).map(attempt => [attempt?.status, attempt?.error]);
+    assert.ok(firstSend, `Expected summary send after recovery. ${JSON.stringify({ result, summaryAttempts })}`);
+    assert.deepEqual(firstSend.request.payload, outbound.payload);
+    assert.equal(firstSend.request.onTransportConfirmed, undefined);
+    const { records } = firstSend;
+    const closed = parseCall(tail.callRef, records.get(`call:${tail.callRef}`));
+    assert.deepEqual([closed.status, closed.schedule?.ack, closed.error?.code], ['not-executed', 'queued', 'result-unknown']);
+    assert.equal([...records].filter(([id, value]) => id.startsWith('message:')
+      && (value as Fact).role === 'tool' && (value as Fact).callRef === tail.callRef).length, 1);
+    const terminal = parseCall(force.callRef, records.get(`call:${force.callRef}`));
+    assert.equal(terminal.status, 'succeeded');
+    assert.deepEqual(terminal.evidence, force.evidence);
+    assert.equal(scheduleBarrierAt(records, force.turnId), undefined);
+    assert.equal(attempts(records, span.summary)[1]?.status, 'pending');
+    assert.equal(cold.session.journal.records.has(`schedule-release:${force.callRef}`), false);
+    assert.deepEqual(executions, scope === 'main' ? ['force'] : ['history', 'force']);
+  });
+}
+
+for (const failure of ['denied execute', 'refused owner', 'rejected commit'] as const) {
+  test(`a cold scheduled summary sends nothing after ${failure}`, async t => {
+    const { h, tail, span } = await scheduledSummary(t, 'main');
+    const protocol = new Script([text(SHORT_SUMMARY), text('unexpected answer')]);
+    const credentials = t.mock.fn(() => 'secret');
+    const cold = h.cold(protocol, {
+      authorize: ({ action, model }) => failure !== 'denied execute' || action !== 'execute' || model === undefined,
+      resolveCredential: credentials,
+    });
+    const owner = cold.session.interactive;
+    assert.ok(owner);
+    const close = t.mock.method(owner, 'closeRestoredSchedulingWork');
+    if (failure === 'refused owner') close.mock.mockImplementation(() => false);
+    let rejected = false;
+    if (failure === 'rejected commit') {
+      const append = cold.session.journal.append.bind(cold.session.journal);
+      t.mock.method(cold.session.journal, 'append', (changes: Parameters<Session['journal']['append']>[0]) => {
+        if (!rejected && changes.some(change => change.id === `call:${tail.callRef}`)) {
+          rejected = true;
+          throw new ServiceError('storage-failed', 503);
+        }
+        return append(changes);
+      });
+    }
+    const submission = await cold.session.submit('r2', 'ignored on replay');
+    assert.equal(cold.session.recover(), true);
+    await bounded(submission.wait());
+
+    assert.equal(close.mock.callCount(), failure === 'denied execute' ? 0 : 1);
+    assert.equal(rejected, failure === 'rejected commit');
+    assert.equal(credentials.mock.callCount(), 0);
+    assert.equal(protocol.requests.length, 0);
+    const [abandoned, next] = attempts(cold.session.journal.records, span.summary);
+    assert.equal(abandoned?.status, 'pending');
+    assert.equal(next, undefined);
+  });
+}
+
 /** Freeze a crash image after the candidate was saved and before adoption. */
 async function savedSummary(t: TestContext, coldProtocol: Script, options?: ColdOptions): Promise<Cold> {
   const protocol = new Script([text(REPLY), text(SHORT_SUMMARY), text('done')]);
@@ -517,7 +673,7 @@ test('a reached deadline keeps its settlement without sampling even when the rou
   try {
     const protocol = new Script([text(REPLY), text(SHORT_SUMMARY), text('done')]);
     protocol.hold = 1;
-    const h = harness(t, protocol, { timeoutMs: 60000 });
+    const h = harness(t, protocol, { channel: { limits: { timeoutMs: 60000 } } });
     const { span } = await heldSummary(h);
     const record = h.session.journal.records.get('input:r2') as { turnId: string; deadlineAt: string };
     const coldProtocol = new Script([]);

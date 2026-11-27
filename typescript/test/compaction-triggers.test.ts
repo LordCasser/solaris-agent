@@ -13,7 +13,7 @@ import type { TestContext } from 'node:test';
 import { createAgentServer, defineInteractiveChannel, defineTool, defineWorkflowChannel, ModelError } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
 import type { Provider } from '../src/definitions/provider.js';
-import { NOTE, HEADINGS } from '../src/core/context/compaction.js';
+import { checkSummary, NOTE, HEADINGS, summaryInstructions } from '../src/core/context/compaction.js';
 import type { CompactionRecord } from '../src/core/context/compaction.js';
 import type { FrozenRequest } from '../src/core/model/request.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
@@ -51,12 +51,21 @@ function tool(name: string, args: string): Outcome {
   return { text: '', stop: 'tools', toolCalls: [{ id: 'provider-reused', name, arguments: args }] };
 }
 
+/** The JSON body of one summary request: its citable references and its material. */
+type SummaryBody = { references: string[]; messages: { turnId?: string }[] };
+function summaryBody(request: ModelRequest): SummaryBody | undefined {
+  const [system, body] = request.payload.messages;
+  if (system?.content !== summaryInstructions()) return undefined;
+  return JSON.parse(body!.content.slice(body!.content.indexOf('\n') + 1)) as SummaryBody;
+}
+
 class Script implements ProviderProtocol {
   readonly requests: ModelRequest[] = [];
-  constructor(private readonly outcomes: Outcome[]) {}
+  constructor(private readonly outcomes: Outcome[], private readonly summarize?: (body: SummaryBody) => Outcome) {}
   async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
     this.requests.push(structuredClone(request));
-    const outcome = this.outcomes.shift();
+    const body = summaryBody(request);
+    const outcome = body !== undefined && this.summarize !== undefined ? this.summarize(body) : this.outcomes.shift();
     assert.ok(outcome !== undefined, 'unexpected extra dispatch');
     if (outcome instanceof ModelError) throw outcome;
     yield { type: 'result', ...outcome };
@@ -154,6 +163,36 @@ test('endpoint overflow compacts once then succeeds', async t => {
   assert.equal(summaries(session).length, 1);
   assert.equal(compactions(session).length, 1);
   assert.ok(protocol.requests.at(-1)!.payload.messages[1].content.startsWith(NOTE));
+});
+
+test('the blocking summary carries the citation rule and a turn id copied out of the material is refused', async t => {
+  const copied: string[] = [];
+  const protocol = new Script([text('ok'), OVERFLOW], body => {
+    const turnId = body.messages.find(message => message.turnId !== undefined)?.turnId;
+    assert.ok(turnId, 'the summarized material shows a turn id');
+    assert.equal(body.references.includes(turnId), false);
+    copied.push(turnId);
+    return text(`${SHORT_SUMMARY}\n补记：turn ${turnId}`);
+  });
+  const { session } = harness(t, protocol, 'interactive');
+  assert.deepEqual(await bounded((await session.submit('r1', 'q1')).wait()), { status: 'completed', output: 'ok' });
+  assert.deepEqual(await bounded((await session.submit('r2', QUESTION)).wait()), { status: 'failed', code: 'context-budget', retryable: false });
+  // The current instruction asset is what the automatic path sends.
+  assert.equal(copied.length, 1);
+  const summary = summaries(session)[0];
+  assert.ok(summary);
+  assert.equal(protocol.requests[2]!.payload.messages[0]!.content, summaryInstructions());
+  const copiedText = `${SHORT_SUMMARY}\n补记：turn ${copied[0]}`;
+  assert.deepEqual(checkSummary({ text: copiedText, stop: 'stop' }, summaryBody(protocol.requests[2]!)!.references),
+    { accepted: false, text: null, reason: 'unknown-reference' });
+  // One refused candidate ends the opportunity: no repair sample and no replacement.
+  assert.equal(protocol.requests.length, 3);
+  assert.equal(summaries(session).length, 1);
+  const [fact] = compactions(session);
+  assert.ok(fact);
+  assert.equal(fact.replacement, undefined);
+  assert.equal([...session.journal.records].filter(([id]) => id.startsWith(`attempt:${fact.summary}:`)).length, 1);
+  assert.equal([...requests(session).values()].some(request => 'replaces' in request), false);
 });
 
 test('second overflow is context-budget without another summary', async t => {

@@ -11,27 +11,36 @@ import { originalArguments, referenceArguments } from '../core/tool/arguments.js
 import { runRecall } from './recall.js';
 import { runTurn } from '../core/execution/interactive/turn.js';
 import type { TurnContext } from '../core/execution/interactive/turn.js';
-import type { FrozenAnswer } from '../core/execution/compaction.js';
-import type { FrozenRequest } from '../core/model/request.js';
+import type { ContextHistory, FrozenAnswer } from '../core/execution/compaction.js';
+import { readBackgroundNotes } from '../core/model/request.js';
+import type { BackgroundNote, FrozenRequest } from '../core/model/request.js';
 import { effectiveTools, modelTools } from '../core/tool/registry.js';
 import { loadCalls } from '../core/tool/records.js';
+import type { CallRecord } from '../core/tool/records.js';
+import { originalPrepared } from '../core/tool/arguments.js';
+import { BACKGROUND_TASK_TOOL } from '../core/tool/backgroundSpec.js';
+import { SCHEDULE_CONTROL_TOOL } from '../core/tool/schedulingControl.js';
+import { SchedulingTurn } from '../core/tool/schedulingTurn.js';
+import { backgroundOrigin, backgroundOriginPrepared, backgroundOriginSources } from '../core/tool/backgroundMaterial.js';
+import type { BackgroundStatus, BackgroundTaskView, BackgroundTasks } from '../core/tool/background.js';
 import type { ToolChain } from '../core/tool/batch.js';
 import type { ToolDefinition } from '../definitions/tool.js';
 import type { ModelTool } from '../llm/types.js';
 import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
 import type { ConfigurationValues } from '../definitions/configuration.js';
 import { selectedTools, skillSources } from '../core/model/selection.js';
-import { authorizeRequestRead, authorizeSourceRead, skillOutbound } from '../core/model/skillText.js';
+import { authorizeSourceRead, skillOutbound } from '../core/model/skillText.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { attemptKey } from '../records/attempt.js';
+import { callSources, toolSources } from '../records/readSources.js';
 import { nextAttemptNumber } from './attempts.js';
 import { remainingSharedModelCalls } from '../core/execution/treeQuota.js';
 import type { Change } from '../storage/journal.js';
 import type { PointKind } from '../records/timeline.js';
 import { newRef } from '../util/ids.js';
 import { isJsonObject } from '../util/json.js';
-import { deadlineAfter, epochMs, expired, now } from '../util/time.js';
+import { callLater, deadlineAfter, epochMs, expired, millisecondsUntil, now } from '../util/time.js';
 import { validSubmitter, validateInput } from './input.js';
 import type { SubmitMode, Submitter } from './input.js';
 import { assertAdmissionBranch, currentBranch } from './branchAdmission.js';
@@ -39,11 +48,11 @@ import { requireCurrentBranch } from './branchControl.js';
 import type { Caller, DelegationState } from '../core/conversation/delegation/state.js';
 import { resumableHandoff } from '../core/conversation/delegation/message.js';
 import { suspendedCall } from '../core/conversation/delegation/state.js';
-import { overlayMessages, PREVIEW_STAMP, stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
+import { overlayMessages, PREVIEW_STAMP, stageOpenClosures, stageRunningClosures, stageScheduledClosures } from '../core/conversation/delegation/receipts.js';
 import type { ClosureView } from '../core/conversation/delegation/receipts.js';
 import { resumeAfterRestart, hasParkedChild, resumeParked, stageTurnClosures } from '../core/conversation/delegation/child.js';
 import { beforeRound as delegationBeforeRound } from '../core/conversation/delegation/observe.js';
-import { discardClosedTurn, completionError, completionGate, unjudgedPending } from '../core/conversation/delegation/message.js';
+import { consumablePending, discardClosedTurn, completionError, completionGate, unjudgedPending } from '../core/conversation/delegation/message.js';
 import { readyToFinish as delegationReadyToFinish, notify } from '../core/conversation/delegation/waitGraph.js';
 import { coordinationChain } from '../core/conversation/delegation/tools.js';
 import { offer } from '../core/conversation/delegation/specs.js';
@@ -82,6 +91,10 @@ export type InteractiveInput = {
 
 /** One batch under construction: its changes and the next free physical message index. */
 type Draft = { changes: Change[]; nextIndex: number };
+
+function backgroundTerminal(status: BackgroundStatus): boolean {
+  return status !== 'running' && status !== 'stopping';
+}
 
 function corrupt(): ServiceError {
   return new ServiceError('corrupt-session', 503);
@@ -178,6 +191,11 @@ export class InteractiveSession {
   active: string | null = null;
   /** A restored running turn, by turn id; only an explicit recover() finalizes it. */
   private unfinished: string | null = null;
+  /** A cold-opened scheduling Turn still has work from the previous process. */
+  private restoredSchedulingTurn?: string;
+  private readonly backgroundWaiters = new Set<() => void>();
+  /** The scheduler belongs to the live driver of this main Turn. */
+  private scheduling?: { turnId: string; runtime: SchedulingTurn };
   /** The model-visible schema list; empty keeps the F4 no-tool contract.
 
       Replaced wholesale by `rebindTools`. A turn already driving captured
@@ -187,15 +205,8 @@ export class InteractiveSession {
   private definitions: ReadonlyMap<string, ToolDefinition> | null = null;
 
   constructor(readonly session: Session, readonly channel: InteractiveChannel) {
-    const delegation = session.delegation;
-    if (channel.tools.length > 0 || delegation !== null) {
-      const effective = effectiveTools(channel.tools, session.tools);
-      // The main conversation is generation 0: it keeps create while depth allows.
-      if (delegation !== null) for (const tool of offer(delegation.maxGeneration, 0)) effective.set(tool.name, tool);
-      this.definitions = effective;
-      this.tools = modelTools(effective);
-    }
-    delegation?.bindBoundary(changes => this.commit(changes));
+    this.rebindTools();
+    session.delegation?.bindBoundary(changes => this.commit(changes));
   }
 
   /** Rebuild the effective face from the session registry after an MCP refresh.
@@ -204,9 +215,15 @@ export class InteractiveSession {
       longer holds drops out; the next turn's context reads the new maps. */
   rebindTools(): void {
     const delegation = this.session.delegation;
-    if (this.channel.tools.length === 0 && delegation === null) return;
+    const background = this.channel.background !== undefined;
+    const scheduling = this.channel.toolScheduling !== undefined;
+    if (this.channel.tools.length === 0 && delegation === null && !background && !scheduling) return;
     const effective = effectiveTools(this.channel.tools, this.session.tools);
     if (delegation !== null) for (const tool of offer(delegation.maxGeneration, 0)) effective.set(tool.name, tool);
+    // `overlap` has no control plane. It keeps the project-1 tool only when
+    // this channel itself declared `background`.
+    if (scheduling && (this.channel.toolScheduling?.mode ?? 'control') === 'control') effective.set(SCHEDULE_CONTROL_TOOL.name, SCHEDULE_CONTROL_TOOL);
+    else if (background) effective.set(BACKGROUND_TASK_TOOL.name, BACKGROUND_TASK_TOOL);
     this.definitions = effective;
     this.tools = modelTools(effective);
   }
@@ -223,6 +240,7 @@ export class InteractiveSession {
     this.validateInterrupts();
     const openTurn = this.active === null ? undefined : this.turnOf(this.active);
     if (openTurn !== undefined && openTurn.status === 'running') this.unfinished = openTurn.turnId;
+    if (openTurn !== undefined && this.channel.toolScheduling !== undefined) this.restoredSchedulingTurn = openTurn.turnId;
     for (const requestId of this.inputs.keys()) this.session.submissions.set(requestId, new Submission(requestId));
     this.publish();
   }
@@ -318,7 +336,10 @@ export class InteractiveSession {
     this.session.submissions.set(requestId, submission);
     this.publish();
     if (delivery.wakeup) this.launch();
-    else if (this.session.delegation !== null) notify(this.session.delegation);
+    else {
+      for (const wake of [...this.backgroundWaiters]) wake();
+      if (this.session.delegation !== null) notify(this.session.delegation);
+    }
     return submission;
   }
 
@@ -530,7 +551,7 @@ export class InteractiveSession {
       ...(queue === 'preserve' ? { queue } : {}),
     };
     const changes: Change[] = [{ id: 'stop', value: stop }, turnChange(terminalTurn(turn, { status: 'cancelled' }, stoppedAt))];
-    this.stageClosures(changes, turn, 'cancelled');
+    this.stageClosures(changes, turn, 'cancelled', stoppedAt);
     return { changes, stop };
   }
 
@@ -553,6 +574,7 @@ export class InteractiveSession {
     this.assertQueueCapacity(changes);
     this.commit(changes, 'interactive-turn');
     this.session.adoptStop(stop);
+    this.stopScheduling(turn.turnId);
     this.unfinished = null;
     if (this.session.delegation !== null) notify(this.session.delegation);
     this.publish();
@@ -567,6 +589,7 @@ export class InteractiveSession {
       head can register attempts. */
   private async settleStop(turn: TurnRecord): Promise<void> {
     const submission = this.session.submissions.get(turn.requestId);
+    this.session.background?.stopTurn(CONVERSATION_KEY, turn.turnId);
     if (submission !== undefined) {
       submission.abort();
       await submission.join(stopWaitMs(this.inputs.get(turn.requestId)?.deadlineAt));
@@ -697,8 +720,10 @@ export class InteractiveSession {
     requireCurrentBranch(this.session.journal.records, branchId);
     settleQueued(this, staged.changes, branchId, code, staged.finishedAt, !this.session.stopPreservesQueue(turn.requestId, 'interrupted'));
     this.commit(staged.changes, 'interactive-turn');
+    this.stopScheduling(turn.turnId);
     this.discardExpiredHeads();
     this.unfinished = null;
+    this.session.background?.stopTurn(CONVERSATION_KEY, turn.turnId);
     if (delegation !== null) notify(delegation);
     this.publish();
     return () => {
@@ -767,15 +792,7 @@ export class InteractiveSession {
       const submission = this.session.submissions.get(input.requestId);
       if (submission === undefined || (submission.settling() && !submission.blocked())) continue;
       authorizeSourceRead(this.session, skillSources(input));
-      const opened: TurnRecord = {
-        turnId: turn.turnId,
-        requestId: turn.requestId,
-        status: 'running',
-        startedAt: turn.startedAt,
-        ...(turn.deadlineAt === undefined ? {} : { deadlineAt: turn.deadlineAt }),
-        ...(turn.resumeAfterInterrupt === undefined ? {} : { resumeAfterInterrupt: turn.resumeAfterInterrupt }),
-      };
-      this.commit([turnChange(opened)]);
+      if (!this.rearmBlocked(turn)) continue;
       submission.reopen();
       // The checkpoint a child's completion gate handed up has no finished
       // driver to restart: this turn's own driver is still suspended in the wait
@@ -806,12 +823,14 @@ export class InteractiveSession {
     const terminal = stoppedAt !== null ? terminalTurn(current, { status: 'cancelled' }, finishedAt) : terminalTurn(current, outcome, finishedAt);
     const draft: Draft = { changes: [turnChange(terminal)], nextIndex: this.history.length };
     const code = terminal.status === 'cancelled' ? 'cancelled' : terminal.code ?? 'deadline';
-    this.stageClosures(draft.changes, current, code);
+    this.stageClosures(draft.changes, current, code, finishedAt);
     const branchId = this.inputs.get(current.requestId)?.branchId;
     if (branchId === undefined) throw corrupt();
     requireCurrentBranch(this.session.journal.records, branchId);
     settleQueued(this, draft.changes, branchId, code, finishedAt, !this.session.stopPreservesQueue(current.requestId, 'judged'));
     this.commit(draft.changes, 'interactive-turn');
+    this.stopScheduling(current.turnId);
+    this.session.background?.stopTurn(CONVERSATION_KEY, current.turnId);
     if (this.session.delegation !== null) notify(this.session.delegation);
     this.publish();
   }
@@ -828,7 +847,7 @@ export class InteractiveSession {
       fallback reaches this promotion only behind the `execute` gate
       (design-f12 D3). */
   resumeQueue(): boolean {
-    if (this.active !== null) return false;
+    if (this.session.closing || (this.session.delegation?.closing ?? false) || this.active !== null) return false;
     const draft: Draft = { changes: [], nextIndex: this.history.length };
     const started = startNext(this, draft);
     if (draft.changes.length === 0) return false;
@@ -966,7 +985,7 @@ export class InteractiveSession {
 
   /** Start the driving promise of the open turn once its start batch is persisted. */
   private launch(): void {
-    if (this.unfinished !== null) return;
+    if (this.session.closing || (this.session.delegation?.closing ?? false) || this.unfinished !== null) return;
     const requestId = this.active;
     if (requestId === null) return;
     const turn = this.turnOf(requestId);
@@ -1018,6 +1037,12 @@ export class InteractiveSession {
     if (turn?.status !== 'blocked') return false;
     const submission = this.session.submissions.get(requestId);
     if (submission === undefined || (submission.settling() && !submission.blocked())) return false;
+    if (!this.rearmBlocked(turn)) return false;
+    submission.reopen();
+    return true;
+  }
+
+  private rearmBlocked(turn: TurnRecord): boolean {
     const opened: TurnRecord = {
       turnId: turn.turnId,
       requestId: turn.requestId,
@@ -1026,8 +1051,29 @@ export class InteractiveSession {
       ...(turn.deadlineAt === undefined ? {} : { deadlineAt: turn.deadlineAt }),
       ...(turn.resumeAfterInterrupt === undefined ? {} : { resumeAfterInterrupt: turn.resumeAfterInterrupt }),
     };
-    this.commit([turnChange(opened)]);
-    submission.reopen();
+    return this.commitSchedulingRecovery(turn, [turnChange(opened)]);
+  }
+
+  /** Close inherited work before a restored running Turn can send an auxiliary or ordinary request. */
+  closeRestoredSchedulingWork(requestId: string): boolean {
+    if (this.restoredSchedulingTurn === undefined) return true;
+    const turn = this.liveTurn(requestId);
+    if (turn?.turnId !== this.restoredSchedulingTurn) return false;
+    return this.commitSchedulingRecovery(turn, []);
+  }
+
+  /** Close inherited scheduling work once, under the recovered Turn's original owner. */
+  private commitSchedulingRecovery(turn: TurnRecord, changes: Change[]): boolean {
+    const restored = this.restoredSchedulingTurn === turn.turnId;
+    if (restored) {
+      const at = now();
+      if (this.session.closing || this.session.delegation?.closing === true || this.turnOf(turn.requestId) !== turn) return false;
+      requireCurrentBranch(this.session.journal.records, this.inputs.get(turn.requestId)?.branchId);
+      stageScheduledClosures(changes, this.history, this.session.journal.records,
+        { requestId: turn.requestId, turnId: turn.turnId }, 'result-unknown', at);
+    }
+    if (changes.length > 0) this.commit(changes);
+    if (restored) this.restoredSchedulingTurn = undefined;
     return true;
   }
 
@@ -1066,8 +1112,30 @@ export class InteractiveSession {
   /** Drive one started turn to its persisted outcome.
       `resume` continues an adopted replacement as this turn's next round. */
   private async drive(submission: Submission, requestId: string, resume?: FrozenAnswer, claimed = false): Promise<void> {
+    let releaseScheduling: (() => void) | undefined;
     try {
-      await runTurn(this.context(requestId), submission.signal, resume, claimed);
+      let scheduling: SchedulingTurn | undefined;
+      if (this.channel.toolScheduling !== undefined) {
+        const original = this.liveTurn(requestId);
+        if (original === null) return;
+        const { signal } = submission;
+        await this.session.waitForPriorScheduledTools(CONVERSATION_KEY, original.turnId, signal, this.effectiveDeadline(requestId));
+        const turn = this.liveTurn(requestId);
+        if (turn === null || !this.closeRestoredSchedulingWork(requestId)) return;
+        const runtime = this.startScheduling(turn);
+        scheduling = runtime;
+        const stop = () => {
+          if (this.scheduling?.runtime === runtime) this.stopScheduling(turn.turnId);
+        };
+        signal.addEventListener('abort', stop, { once: true });
+        releaseScheduling = () => {
+          signal.removeEventListener('abort', stop);
+          if (this.scheduling?.runtime !== runtime) return;
+          stop();
+          this.session.background?.stopTurn(CONVERSATION_KEY, turn.turnId);
+        };
+      }
+      await runTurn(this.context(requestId, scheduling), submission.signal, resume, claimed);
     } catch (error) {
       const code = error instanceof ServiceError ? error.code : 'internal-error';
       try {
@@ -1077,7 +1145,49 @@ export class InteractiveSession {
         // the waiter is released instead of the task rejecting unhandled.
         submission.finish(code === 'authorization-unavailable' ? { status: 'blocked', code } : { status: 'failed', code });
       }
+    } finally {
+      releaseScheduling?.();
     }
+  }
+
+  private startScheduling({ requestId, turnId }: TurnRecord): SchedulingTurn {
+    const state = this;
+    const mode = this.channel.toolScheduling?.mode ?? 'control';
+    const runtime = new SchedulingTurn(this.channel.limits.maxConcurrentTools ?? 1, this.channel.toolScheduling?.serialTools ?? [], {
+      turnId,
+      records: this.session.journal.records,
+      read: call => this.readScheduledCall(requestId, turnId, call),
+      commit: changes => {
+        if (this.liveTurn(requestId)?.turnId === turnId) this.commit(changes);
+      },
+      get deadlineAt() { return state.effectiveDeadline(requestId); },
+      onBoundary: wake => this.onBackgroundBoundary(wake),
+      hasBoundary: () => this.hasBackgroundBoundary(requestId),
+    }, mode);
+    this.scheduling = { turnId, runtime };
+    return runtime;
+  }
+
+  private stopScheduling(turnId: string): void {
+    if (this.restoredSchedulingTurn === turnId) this.restoredSchedulingTurn = undefined;
+    const active = this.scheduling;
+    if (active?.turnId !== turnId) return;
+    this.scheduling = undefined;
+    active.runtime.stop();
+  }
+
+  /** Qualify the call's exact frozen version on the current main path. */
+  private readScheduledCall(requestId: string, turnId: string, call: CallRecord): boolean | null {
+    if (call.turnId !== turnId || call.requestId !== requestId || this.liveTurn(requestId)?.turnId !== turnId) return false;
+    const snapshot = captureHistory(this.session);
+    const current = snapshot.records.get(`call:${call.callRef}`);
+    if (!isJsonObject(current) || current.callRef !== call.callRef || current.turnId !== turnId
+      || current.requestId !== requestId || current.name !== call.name) return false;
+    const sources = callSources(call) ?? toolSources(snapshot.records, call.name);
+    if (sources === undefined) return false;
+    const prepared = originalPrepared(call.prepared, artifactsDirOf(this.session.journal.path));
+    const decision = this.session.toolDecision('read', { name: call.name, arguments: prepared }, sources);
+    return this.liveTurn(requestId)?.turnId === turnId ? decision : false;
   }
 
   /** Read the tightened original turn deadline without changing any admission fact. */
@@ -1095,19 +1205,48 @@ export class InteractiveSession {
     return turn;
   }
 
-  /** A join may yield only for valid main material or a stopped original owner. */
-  private interruptCompletion(requestId: string): boolean {
-    const at = epochMs(now());
-    const turn = this.liveTurn(requestId);
-    if (turn === null) return true;
-    const deadline = this.effectiveDeadline(requestId);
-    if (deadline !== undefined && epochMs(deadline) <= at) return true;
+  /** Whether this main boundary has an accepted external correction to claim. */
+  private hasSteer(requestId: string, turn: TurnRecord, at: number): boolean {
     const branchId = this.inputs.get(requestId)?.branchId;
+    if (this.pendingInterrupt?.turnId === turn.turnId && this.pendingInterrupt.branchId === branchId) return true;
     return this.queue.some(id => {
       const input = this.inputs.get(id);
       return input?.status === 'queued' && input.delivery === 'next-step' && input.branchId === branchId
         && (input.deadlineAt === undefined || epochMs(input.deadlineAt) > at);
     });
+  }
+
+  /** A join may yield for accepted steer or a stopped original owner. */
+  private interruptCompletion(requestId: string): boolean {
+    const at = epochMs(now());
+    const turn = this.liveTurn(requestId);
+    if (turn === null) return true;
+    const deadline = this.effectiveDeadline(requestId);
+    return (deadline !== undefined && epochMs(deadline) <= at) || this.hasSteer(requestId, turn, at);
+  }
+
+  private hasBackgroundBoundary(requestId: string): boolean {
+    const at = epochMs(now());
+    const turn = this.liveTurn(requestId);
+    if (turn === null) return false;
+    if (this.hasSteer(requestId, turn, at)) return true;
+    const delegation = this.session.delegation;
+    if (delegation === null) return false;
+    const pending = consumablePending(delegation, this.mainCaller(turn));
+    return this.liveTurn(requestId) !== null && (pending.length > 0 || this.hasSteer(requestId, turn, at));
+  }
+
+  private onBackgroundBoundary(wake: () => void): () => void {
+    const delegation = this.session.delegation;
+    if (delegation === null) {
+      this.backgroundWaiters.add(wake);
+      return () => { this.backgroundWaiters.delete(wake); };
+    }
+    delegation.waiters.push(wake);
+    return () => {
+      const index = delegation.waiters.indexOf(wake);
+      if (index >= 0) delegation.waiters.splice(index, 1);
+    };
   }
 
   /** Claim all pending external steer at one paired main boundary, synchronously. */
@@ -1160,10 +1299,93 @@ export class InteractiveSession {
     const turn = this.liveTurn(requestId);
     if (turn === null) return false;
     const delegation = this.session.delegation;
-    if (delegation === null) return true;
-    const ready = await delegationReadyToFinish(delegation, this.mainCaller(turn), () => this.interruptCompletion(requestId));
-    if (this.claimSteer(requestId)) return false;
-    return ready;
+    if (delegation !== null) {
+      const ready = await delegationReadyToFinish(delegation, this.mainCaller(turn), () => this.interruptCompletion(requestId));
+      if (this.claimSteer(requestId) || !ready) return false;
+    }
+    const tasks = this.session.background;
+    return tasks === null || await this.backgroundReady(requestId, turn, tasks);
+  }
+
+  private backgroundTurnLive(requestId: string): boolean {
+    const pastDeadline = expired(this.effectiveDeadline(requestId));
+    if (this.liveTurn(requestId) === null) return false;
+    if (pastDeadline) throw new ServiceError('deadline');
+    return true;
+  }
+
+  /** A final answer holds its place while Turn-owned work runs. */
+  private async backgroundReady(requestId: string, turn: TurnRecord, tasks: BackgroundTasks): Promise<boolean> {
+    const branchId = this.inputs.get(requestId)?.branchId;
+    const own = () => tasks.list().filter(({ origin, retention }) => retention === 'turn'
+      && origin.branchId === branchId && origin.conversationKey === CONVERSATION_KEY && origin.turnId === turn.turnId);
+    while (this.backgroundTurnLive(requestId)) {
+      if (this.hasBackgroundBoundary(requestId) || !this.backgroundTurnLive(requestId)) return false;
+      const views = own();
+      if (views.some(task => task.stopUnconfirmed)) throw new ServiceError('stop-unconfirmed');
+      if (!views.some(task => !backgroundTerminal(task.status))) {
+        const unread = views.filter(task => !task.notified);
+        if (unread.length === 0) return true;
+        const snapshot = captureHistory(this.session);
+        const messages = checkedMessages(this.session, snapshot, CONVERSATION_KEY);
+        const notes = this.readBackgroundNotes(requestId, snapshot.records, messages, unread);
+        return notes.length === 0 && this.backgroundTurnLive(requestId) && !this.hasBackgroundBoundary(requestId);
+      }
+      await this.watchBackground(requestId, tasks);
+    }
+    return false;
+  }
+
+  private async watchBackground(requestId: string, tasks: BackgroundTasks): Promise<void> {
+    const signal = this.session.submissions.get(requestId)!.signal;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const offTask = tasks.subscribe(() => resolve());
+    const offBoundary = this.onBackgroundBoundary(resolve);
+    const deadline = this.effectiveDeadline(requestId);
+    const abort = () => resolve();
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      const timer = deadline === undefined ? undefined : callLater(Math.max(0, millisecondsUntil(deadline)), resolve);
+      try {
+        if (signal.aborted) resolve();
+        await promise;
+      } finally {
+        timer?.cancel();
+      }
+    } finally {
+      offTask();
+      offBoundary();
+      signal.removeEventListener('abort', abort);
+    }
+  }
+
+  /** Only the fixed branch and conversation that produced the handoff can supply guidance. */
+  private freezeBackgroundNotes(requestId: string, turnId: string, history: ContextHistory): readonly BackgroundNote[] {
+    const views = this.session.background?.list().filter(({ origin, retention, status, notified }) =>
+      origin.branchId === history.historySource.branchId && origin.conversationKey === history.historySource.conversationKey
+      && (retention === 'session' || origin.turnId === turnId) && (!backgroundTerminal(status) || !notified));
+    return this.readBackgroundNotes(requestId, history.records, history.original, views ?? []);
+  }
+
+  private readBackgroundNotes(requestId: string, records: ReadonlyMap<string, unknown>, messages: readonly ConversationMessage[],
+    views: readonly BackgroundTaskView[]): readonly BackgroundNote[] {
+    const notes: BackgroundNote[] = [];
+    const artifactsDir = artifactsDirOf(this.session.journal.path);
+    const limit = this.session.background?.maxTasks() ?? 0;
+    const prioritized = [...views].sort((left, right) => Number(right.retention === 'turn') - Number(left.retention === 'turn')
+      || (left.origin.taskId < right.origin.taskId ? -1 : 1));
+    for (const { origin, status, retention } of prioritized) {
+      if (notes.length >= limit) break;
+      const taskId = origin.taskId;
+      const stored = records.get(`call:${taskId}`);
+      if (!isJsonObject(stored) || stored.status !== 'backgrounded') continue;
+      const call = backgroundOrigin(records, messages, taskId);
+      const read = this.session.toolDecision('read', { name: call.name, arguments: backgroundOriginPrepared(artifactsDir, call) }, backgroundOriginSources(call));
+      if (!this.backgroundTurnLive(requestId)) return [];
+      if (read === null) throw new ServiceError('authorization-unavailable');
+      if (read) notes.push({ taskId, status, retention });
+    }
+    return readBackgroundNotes(notes);
   }
 
   /** Close only the attempt named by this durable invalidation. */
@@ -1200,7 +1422,21 @@ export class InteractiveSession {
     };
   }
 
-  private context(requestId: string): TurnContext {
+  /** A release must still belong to the pending attempt of the current answer. */
+  private confirmScheduling(requestId: string, turnId: string, scheduling: SchedulingTurn, requestRef: string, attempt: number): void {
+    if (expired(this.effectiveDeadline(requestId)) || this.liveTurn(requestId)?.turnId !== turnId
+      || this.scheduling?.runtime !== scheduling) return;
+    const records = this.session.journal.records;
+    const pending = records.get(attemptKey(requestRef, attempt));
+    if (!isJsonObject(pending) || pending.status !== 'pending' || pending.number !== attempt
+      || records.has(`interrupt:${requestRef}:${attempt}`) || nextAttemptNumber(records, requestRef) !== attempt + 1) return;
+    const answer = this.latestAnswer(turnId);
+    if (answer?.requestRef === requestRef && answer.record.scheduling !== undefined) {
+      scheduling.confirmed(requestRef, answer.record, attempt);
+    }
+  }
+
+  private context(requestId: string, scheduling?: SchedulingTurn): TurnContext {
     const session = this.session;
     const state = this;
     const turn = this.turnOf(requestId);
@@ -1212,17 +1448,20 @@ export class InteractiveSession {
       provider: session.provider,
       protocol: session.protocol,
       outbound: request => skillOutbound(session, request),
-      authorizeSources: request => authorizeRequestRead(session, request),
+      authorizeSources: request => session.authorizeAnswerSources(request),
+      backgroundNotes: history => turn === undefined ? [] : this.freezeBackgroundNotes(requestId, turn.turnId, history),
       readSources: sources => session.sourceDecision(sources),
       skillCatalog: session.skillCatalog,
       readContext: () => readContext(session, captureHistory(session), CONVERSATION_KEY),
-      settled: () => session.closing || this.turnOf(requestId)?.status !== 'running',
+      settled: () => scheduling === undefined
+        ? session.closing || this.turnOf(requestId)?.status !== 'running'
+        : this.liveTurn(requestId) === null,
       appendContext: changes => this.appendContext(requestId, changes),
       recordSummaryAttempt: (ref, attempt) => this.recordSummaryAttempt(requestId, ref, attempt),
       tools: face.tools,
-      toolChain: this.toolChain(requestId, turn, face.definitions),
+      toolChain: this.toolChain(requestId, turn, face.definitions, scheduling),
       registry: () => session.tools,
-      toolChainFor: definitions => this.toolChain(requestId, turn, definitions),
+      toolChainFor: definitions => this.toolChain(requestId, turn, definitions, scheduling),
       requestId,
       selection: session.selectionFor(requestId),
       turnId: turn?.turnId ?? '',
@@ -1231,6 +1470,9 @@ export class InteractiveSession {
       resolveSecret: provider => session.secretFor(provider),
       attemptObservation: (ref, number) => session.attemptObservation(ref, number),
       recordAttempt: (requestRef, attempt) => this.recordAttempt(requestId, requestRef, attempt),
+      ...(scheduling === undefined || turn === undefined ? {} : {
+        onTransportConfirmed: (requestRef, attempt) => this.confirmScheduling(requestId, turn.turnId, scheduling, requestRef, attempt),
+      }),
       restoreCandidates: attempt => {
         if (attempt.candidates === undefined) return undefined;
         if (!Array.isArray(attempt.candidates)) throw corrupt();
@@ -1253,7 +1495,13 @@ export class InteractiveSession {
       stopUnknown: () => session.recordStopUnknown(requestId),
       persistRequest: (ref, record) => {
         if (session.closing || session.submissions.get(requestId)?.signal.aborted || this.turnOf(requestId)?.status !== 'running') return false;
-        return session.commitOwnedModel(requestId, [{ id: `request:${ref}`, value: record }], changes => this.commit(changes));
+        const committed = session.commitOwnedModel(requestId, [{ id: `request:${ref}`, value: record }], changes => this.commit(changes));
+        if (committed) {
+          for (const note of record.backgroundNotes ?? []) {
+            if (backgroundTerminal(note.status)) session.background?.markNotified(note.taskId);
+          }
+        }
+        return committed;
       },
       sessionId: session.sessionId,
       qualifyContinuation: request => {
@@ -1264,7 +1512,7 @@ export class InteractiveSession {
           ...(source.branchId === null ? {} : { branchId: source.branchId }),
           ...(source.head === null ? {} : { head: source.head }), untilCommit: source.untilCommit,
         }), source.conversationKey);
-        authorizeRequestRead(session, request);
+        session.authorizeAnswerSources(request);
         session.check('execute', request.model);
         if (expired(this.effectiveDeadline(requestId))) throw new ServiceError('deadline');
       },
@@ -1291,7 +1539,7 @@ export class InteractiveSession {
   }
 
   /** Build the tool chain of one turn; null keeps the no-tool contract. */
-  private toolChain(requestId: string, turn: TurnRecord | undefined, definitions: ReadonlyMap<string, ToolDefinition> | null = this.definitions): ToolChain | null {
+  private toolChain(requestId: string, turn: TurnRecord | undefined, definitions: ReadonlyMap<string, ToolDefinition> | null, scheduling?: SchedulingTurn): ToolChain | null {
     if (definitions === null) return null;
     const session = this.session;
     const state = this;
@@ -1322,7 +1570,19 @@ export class InteractiveSession {
       settle: outcome => this.settle(requestId, outcome),
       readyToFinish: () => this.readyToFinish(requestId),
       recoveryBytes: pending => session.previewRecoveryBytes(pending),
+      ...(scheduling === undefined ? {} : { scheduling }),
     };
+    const branchId = this.inputs.get(requestId)?.branchId;
+    if (session.background !== null && turn !== undefined && branchId !== undefined) {
+      chain.background = {
+        tasks: session.background,
+        branchId,
+        conversationKey: CONVERSATION_KEY,
+        allowDetach: this.channel.background?.allowDetach === true,
+        onBoundary: wake => this.onBackgroundBoundary(wake),
+        hasBoundary: () => this.hasBackgroundBoundary(requestId),
+      };
+    }
     if (delegation !== null && turn !== undefined) {
       const caller = () => this.mainCaller(turn);
       chain.coordination = coordinationChain(delegation, caller());
@@ -1393,6 +1653,14 @@ export class InteractiveSession {
     if (turn === undefined || turn.status !== 'running') return false;
     const records = this.session.journal.records;
     if (records.has(`interrupt:${requestRef}:${attempt.number}`)) return false;
+    if (attempt.status === 'succeeded' && this.channel.toolScheduling !== undefined) {
+      const request = records.get(`request:${requestRef}`);
+      if (isJsonObject(request) && request.scheduling !== undefined) {
+        const pastDeadline = expired(this.effectiveDeadline(requestId));
+        if (this.liveTurn(requestId)?.turnId !== turn.turnId) return false;
+        if (pastDeadline) throw new ServiceError('deadline');
+      }
+    }
     if (attempt.status === 'succeeded' && attempt.toolCalls !== undefined) {
       const { toolCalls, ...body } = attempt;
       const dir = artifactsDirOf(this.session.journal.path);
@@ -1455,7 +1723,7 @@ export class InteractiveSession {
       if (outcome.status === 'completed') startNext(this, draft);
       else if (outcome.status !== 'blocked') {
         const code = outcome.status === 'cancelled' ? 'cancelled' : outcome.code;
-        this.stageClosures(draft.changes, turn, code);
+        this.stageClosures(draft.changes, turn, code, finishedAt);
       }
       if (outcome.status === 'completed') {
         // Staging clocks can admit steer after the async completion gate. Drop
@@ -1472,6 +1740,10 @@ export class InteractiveSession {
         settleQueued(this, draft.changes, branchId, code, finishedAt, !this.session.stopPreservesQueue(requestId, 'judged'));
       }
       this.commit(draft.changes, outcome.status === 'blocked' ? undefined : 'interactive-turn');
+      if (outcome.status !== 'blocked') {
+        this.stopScheduling(turn.turnId);
+        this.session.background?.stopTurn(CONVERSATION_KEY, turn.turnId);
+      }
       if (this.session.delegation !== null) notify(this.session.delegation);
       this.publish();
       if (outcome.status === 'completed') this.launch();
@@ -1543,9 +1815,10 @@ export class InteractiveSession {
     const records = preview?.records ?? this.session.journal.records;
     const caller = { requestId: turn.requestId, turnId: turn.turnId };
     if (delegation === null) {
-      stageRunningClosures(changes, history, records, caller, history.length, code, 'the interrupted turn never confirmed this call', preview === undefined ? undefined : PREVIEW_STAMP);
+      const at = preview !== undefined || this.channel.toolScheduling !== undefined ? finishedAt : undefined;
+      stageRunningClosures(changes, history, records, caller, history.length, code, 'the interrupted turn never confirmed this call', at);
     } else if (preview === undefined) {
-      this.stageClosures(changes, turn, code);
+      this.stageClosures(changes, turn, code, finishedAt);
     } else {
       stageOpenClosures(changes, delegation, history, caller, code, {}, preview.view, PREVIEW_STAMP);
       discardClosedTurn(delegation, changes, this.mainCaller(turn));
@@ -1560,10 +1833,15 @@ export class InteractiveSession {
       so its pending internal messages are marked unprocessed in this same
       terminal batch: they do not outlive the turn as work no later boundary
       may claim. */
-  private stageClosures(changes: Change[], turn: TurnRecord, code: string): void {
+  private stageClosures(changes: Change[], turn: TurnRecord, code: string, at: string): void {
     const delegation = this.session.delegation;
-    if (delegation === null) return;
-    stageOpenClosures(changes, delegation, this.history, { requestId: turn.requestId, turnId: turn.turnId }, code);
+    const caller = { requestId: turn.requestId, turnId: turn.turnId };
+    const scheduledAt = this.channel.toolScheduling === undefined ? undefined : at;
+    if (delegation === null) {
+      if (scheduledAt !== undefined) stageScheduledClosures(changes, this.history, this.session.journal.records, caller, code, scheduledAt);
+      return;
+    }
+    stageOpenClosures(changes, delegation, this.history, caller, code, {}, undefined, scheduledAt);
     discardClosedTurn(delegation, changes, this.mainCaller(turn));
     stageTurnClosures(delegation, changes, turn.turnId, code);
   }

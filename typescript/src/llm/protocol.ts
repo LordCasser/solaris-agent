@@ -223,6 +223,19 @@ function firstJsonObject(text: string | undefined): Record<string, unknown> | un
   return undefined;
 }
 
+/** Whether `Content-Type` is the event-stream media type, not a substring of one.
+
+    The essence is the type/subtype before the first parameter, trimmed and
+    compared case-insensitively. `text/event-stream; charset=utf-8` matches.
+    `text/event-stream-bad` and `application/json; note=text/event-stream` do
+    not: a substring check would treat both as SSE and confirm too early. */
+function eventStreamType(header: string | null): boolean {
+  if (header === null) return false;
+  const split = header.indexOf(';');
+  const essence = (split === -1 ? header : header.slice(0, split)).trim().toLowerCase();
+  return essence === 'text/event-stream';
+}
+
 /** Classify a 2xx body that is not `text/event-stream` from its bounded error
     object. Any other shape stays `invalid-stream`; neither the body nor its
     `message` is copied onto the error. */
@@ -427,11 +440,22 @@ export async function* streamChatCompletions(request: ModelRequest, signal: Abor
       if (failure.code==='transport') emitTransportDiagnostic('http-response-5xx', started, { status: response.status });
       throw failure;
     }
-    if (!response.headers.get('content-type')?.includes('text/event-stream')) {
+    if (!eventStreamType(response.headers.get('content-type'))) {
       const { sample, truncated, bytes } = await boundedBody(response);
       throw nonSseError(response.status,sample,truncated,started,bytes);
     }
     if (!response.body) throw new ModelError('invalid-stream');
+    // Headers plus a body are the evidence. Notify before the first read, so a
+    // held token cannot delay it. Status and media type already failed closed.
+    // An aborted attempt is not evidence. A missing hook leaves the stream unchanged.
+    // A throwing hook must not leave the body unread.
+    try {
+      signal.throwIfAborted();
+      request.onTransportConfirmed?.();
+    } catch (error) {
+      await response.body.cancel().catch(() => undefined);
+      throw error;
+    }
     const reader=response.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true});
     let buffer='', bufferBytes=0, total=0, semantic=0, text='', blocks:ContentBlock[]=[], finish: ModelResult['stop']|undefined, done=false, sawLegacyFunctionCall=false;
     const appendContent=(kind:ContentBlock['type'],value:string)=>{if(!value)return;const last=blocks.at(-1);if(last?.type===kind)last.text+=value;else blocks.push({type:kind,text:value});};

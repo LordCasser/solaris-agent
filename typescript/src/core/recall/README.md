@@ -18,5 +18,5 @@
 
 | 文件 | 功能 |
 |---|---|
-| [recall.ts](recall.ts) | 参数校验、引用、语料单元、精读分页、词法评分与查询页（`searchRecallQuery`、`recallQuery`） |
+| [recall.ts](recall.ts) | 参数校验、引用、语料单元、精读分页、词法查询窗口（`scanRecallQuery`）、评分与查询页（`searchRecallQuery`、`recallQuery`）。回执重读复用相同游标和扫描窗口来复核原材料，该步骤无需重新评分 |
 | [synthesis.ts](synthesis.ts) | 辅助合成固定指令与候选窗口组装、严格输出校验（`validateSynthesisResult`）、候选定位提取（`recallCandidateLocators`）及 `skipped`/`answered`/`ambiguous`/`unavailable` 回执打包 |

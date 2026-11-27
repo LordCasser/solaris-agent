@@ -88,8 +88,13 @@ export function withoutInterruptNotes<T extends { readonly kind?: unknown }>(mes
   return messages.filter(message => !isInterruptNote(message));
 }
 
+type ToolReceipt = Extract<ModelMessage, { role: 'tool' }> & { isError?: true };
+
+/** History-only receipt metadata, frozen before the provider projection. */
+export type LogicalModelMessage = Exclude<ModelMessage, { role: 'tool' }> | ToolReceipt;
+
 /** Preserve referenced assistants' source identity; receipts use provider ids. */
-function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string, string>): ModelMessage {
+function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string, string>): LogicalModelMessage {
   if (message.role === 'assistant') {
     // Session/codec own reference validity. Keep the whole original JSON message
     // for logical freezing; the adapter alone selects fields for endpoint wire.
@@ -103,9 +108,55 @@ function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string
   }
   if (message.role === 'tool') {
     const callRef = message.callRef ?? '';
-    return { role: 'tool', content: message.content, callId: providerIds.get(callRef) ?? callRef };
+    return {
+      role: 'tool', content: message.content, callId: providerIds.get(callRef) ?? callRef,
+      ...(message.isError === true ? { isError: true } : {}),
+    };
   }
   return { role: message.role, content: message.content };
+}
+
+/** The original provider receipt, without its private History flag. */
+export function withoutToolReceiptError(message: LogicalModelMessage): ModelMessage {
+  if (message.role !== 'tool' || message.isError !== true) return message;
+  const { isError: _isError, ...receipt } = message;
+  return receipt;
+}
+
+/** A confirmed error needs no added explanation when its structured receipt is intact. */
+function hasStructuredToolError(content: string): boolean {
+  if (!content.startsWith('{"error":')) return false;
+  try {
+    const body: unknown = JSON.parse(content);
+    const error = isJsonObject(body) ? body.error : undefined;
+    return isJsonObject(error) && typeof error.code === 'string' && typeof error.message === 'string' && isJsonObject(error.details);
+  } catch {
+    return false;
+  }
+}
+
+/** Describe ambiguous errors on the provider prefix without moving any receipt. */
+export function providerToolReceiptMessages(messages: LogicalModelMessage[]): ModelMessage[] {
+  if (!messages.some(message => message.role === 'tool' && message.isError === true)) return messages;
+  let batch = 0;
+  let position = 0;
+  const failures: [batch: number, receipt: number][] = [];
+  const projected = messages.map(message => {
+    if (message.role === 'assistant' && message.toolCalls?.length) {
+      batch += 1;
+      position = 0;
+    }
+    if (message.role !== 'tool') return message;
+    position += 1;
+    if (message.isError === true && !hasStructuredToolError(message.content)) failures.push([batch, position]);
+    return withoutToolReceiptError(message);
+  });
+  if (failures.length === 0) return projected;
+  const note = `SDK tool receipt errors (one-based [batch, receipt] pairs) ${JSON.stringify(failures)}. Count only assistant messages with tool calls as batches.`;
+  const prefix = projected.findIndex(message => message.role === 'system');
+  if (prefix === -1) projected.unshift({ role: 'system', content: note });
+  else projected[prefix] = { role: 'system', content: `${projected[prefix].content}\n\n${note}` };
+  return projected;
 }
 
 /**
@@ -137,10 +188,10 @@ function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string
  * splice, so a later one-to-one cursor that also drops them stays aligned.
  * The public page reads the slot from the journal; this list never reinserts it.
  */
-export function buildInteractiveMessages(history: readonly HistoryMessage[], turns?: FactTable, calls?: FactTable): ModelMessage[] {
+export function buildInteractiveMessages(history: readonly HistoryMessage[], turns?: FactTable, calls?: FactTable): LogicalModelMessage[] {
   const visible = withoutInterruptNotes(history);
   const providerIds = new Map<string, string>();
-  const messages: ModelMessage[] = [];
+  const messages: LogicalModelMessage[] = [];
   for (const message of visible) {
     if (message.role === 'assistant') {
       for (const call of message.toolCalls ?? []) providerIds.set(call.callRef, call.id);

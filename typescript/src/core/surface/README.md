@@ -1,6 +1,6 @@
 # `core/surface/` — 从持久事实派生的只读视图
 
-`core/surface/` 负责从已提交的 JSONL 记录快照（以及必要的内存活跃状态摘要）计算调用方可见的各类只读视图：会话摘要、输入状态与进度、已提交模型响应、冻结请求预算、会话/对话活动快照、已闭合工具事实分页、工具事件惰性游标以及五项 Token 与缓存统计。
+`core/surface/` 负责从已提交的 JSONL 记录快照（以及必要的内存活跃状态摘要）计算调用方可见的各类只读视图：会话摘要、输入状态与进度、已提交模型响应、冻结请求预算、会话/对话活动快照、工具事实分页、工具事件惰性游标以及五项 Token 与缓存统计。
 
 ## 架构位置与职责边界
 
@@ -19,11 +19,12 @@
    - `responseView`：从指定 `requestRef` 的 `request.result` 提取 `{sessionId, requestRef, commitSeq, model, text, stop, blocks}`。
    - `contextBudgetView`：从指定 `requestRef` 提取冻结时的 `contextTokens`、`estimatedInputTokens`、`reservedOutputTokens`、`headroomTokens` 并计算非负 `remainingInputTokens`。
 3. **活动快照与工具事件惰性游标（`activity.ts`、`toolEvents.ts`）**：
-   - `activityView`：汇总当前会话或指定 `conversationId` 下的对话运行状态、活跃模型请求（合并内存 `AttemptObservation` 的实时流式预览 `preview` 与累计 `usage`）及活跃工具调用列表。
-   - `toolEventCursor`：提供按需逐条解释的惰性工具元数据游标（产出 11 字段 `ToolEvent`，含 `callRef`、`name`、`status`、起止时间与 SHA-256 `argsDigest`），供 `session.watch` 在 32 条通知预算内按序推送。
-4. **已闭合工具事实分页（`facts.ts`、`factScope.ts`）**：
+   - `sessionActivity`：汇总当前会话或指定 `conversationId` 下的对话运行状态、活跃模型请求（合并内存 `AttemptObservation` 的实时流式预览 `preview` 与累计 `usage`）及活跃工具调用列表。对话的 `activity` 只把“持久为 `running` 且运行时仍持有派发”的调用算作前台 `tool`；已交接（`backgrounded`）的调用即使底层仍在运行也不再是前台工具，轮次未收尾时呈现 `waiting`，收尾后为 `idle`。
+   - `toolEventCursor`：提供按需逐条解释的惰性工具元数据游标（产出 11 字段 `ToolEvent`，含 `callRef`、`name`、`status`、起止时间与 SHA-256 `argsDigest`），供 `session.watch` 在 32 条通知预算内按序推送。`status` 与事实页共用 `statusOf`：交接调用交付 `backgrounded`，未保存的起止时间保持 `null`。
+4. **工具事实分页（`facts.ts`、`factScope.ts`）**：
    - `factScope` 解析指定外部输入与可选 `investigationRef` 所涵盖的合法对话范围（含同树受监督委派子对话及 `rewind` 续行继承前缀）。
-   - `toolFactsPage` 与 `factValueSlice` 生成已闭合工具调用的事实分页（状态 `succeeded`/`failed`/`cancelled`/`unknown`、内联小值或大值引用）及按 UTF-8 字符边界安全对齐的字节分片。
+   - `toolFacts` 生成工具调用的事实分页：公开状态为 `not-executed`/`running`/`completed`/`failed`/`cancelled`/`unknown`/`backgrounded`，参数与证据只给内联小值或内容寻址引用，证据值不内联。
+   - `statusOf` 是事实页与工具事件共用的状态规则。`completed` 需要已提交成功、证据和原声明配对。调度调用可先配对 ACK，成功工作终态还须保存实际投影；旧截点只呈现当时已有的工作事实。仍待派发的调用在公用事实中显示 `not-executed`。`backgrounded` 的底层工作可能仍在运行，调度服务可附带已提交的启动证据。
 5. **五项 Token 用量与缓存覆盖率聚合（`usage.ts`、`usageScope.ts`）**：
    - `usageView` 在选定作用域（整个会话、指定 `requestId` 或指定 `investigationRef`）内遍历权威 `attempt` 集合，按 `totals`、`byModel`（完整 `providerId/modelId`）、`byOrigin` 与 `byPurpose`（`answer`/`summary`/`ask`/`recall`）聚合五项 Token 计数与双最终确认样本下的缓存命中率 `hitRate`、`inputCoverage` 和 `attemptCoverage`。`usageScope` 与 `activity` 同步核验 `purpose: 'recall'` 请求的 `recallFor`（关联原 answer、callRef、owner 及候选定位）。空闲摘要按 `operationId` 核验操作与唯一的 summary 请求，计入会话总量及 `manual-compaction` 分组。单输入查询只匹配业务输入归属。
 
@@ -35,7 +36,7 @@
 | [inputs.ts](inputs.ts) | 实现 `inputView`：派生单条输入的实时阶段进度（`progress`）与终态输出/错误视图。`pending` 投影为 `accepted` + `phase: pending`，并携带目标 `turnId`；认领前丢弃仍带原 `turnId` |
 | [response.ts](response.ts) | 实现 `responseView`：投影指定 `requestRef` 的已提交完整模型响应与有序 `blocks` |
 | [context.ts](context.ts) | 实现 `contextBudgetView`：投影指定 `requestRef` 的冻结上下文窗口预算快照 |
-| [activity.ts](activity.ts) | 实现 `activityView` 与 `visibleTurnBindings`：投影会话或指定对话的实时活动快照与流式预览 |
+| [activity.ts](activity.ts) | 实现 `sessionActivity` 与 `visibleTurnBindings`：投影会话或指定对话的实时活动快照与流式预览 |
 | [toolEvents.ts](toolEvents.ts) | 实现 `toolEventCursor`：在固定记录快照上提供惰性求值的 `ToolEvent` 元数据游标 |
-| [factScope.ts](factScope.ts)、[facts.ts](facts.ts) | 实现工具事实的归属范围解析（`selectFactCalls`）、有界字节分页（`toolFactsPage`）与 UTF-8 安全字节切片（`factValueSlice`） |
+| [factScope.ts](factScope.ts)、[facts.ts](facts.ts) | 实现工具事实的归属范围解析（`selectFactCalls`）、有界事实分页（`toolFacts`）及事实页与工具事件共用的状态规则（`statusOf`）。`backgrounded` 表示原工具调用已提交交接。底层工作状态由 Session 持有。公开值按字节分片由 [session/toolValue.ts](../../session/toolValue.ts) 接线 |
 | [usageScope.ts](usageScope.ts)、[usage.ts](usage.ts) | 实现用量统计的作用域归属解析（`usageOwner`/`selectUsageAttempts`）与 `usageView` 多维 Token/缓存统计聚合 |

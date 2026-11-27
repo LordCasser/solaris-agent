@@ -7,7 +7,7 @@
 本模块维护对话级的数据不变量，被 [session/](../../session/README.md) 与 [core/execution/](../execution/README.md) 调用：
 
 - **消息命名空间隔离**：主对话消息使用 `message:<index>` 作为记录键；`workflow` 阶段调查与受监督委派子对话通过传入 `scope` 使用 `message:<conversationId>:<index>` 独立命名空间，确保子对话消息永不混入主对话公开历史。
-- **强制配对完整性**：`loadMessages` 与 `checkPairing` 在冷重放和提交校验时强制核对每条助手消息声明的 `toolCalls`（按 `callRef`）是否都恰好有一条对应的 `tool` 回执消息，任何悬空或重复回执均判定为 `503 corrupt-session`。
+- **原始工具配对**：`loadMessages` 与 `checkPairing` 核对每个 `callRef` 的唯一原回执。冷重放可接受有持久运行记录的未配对调用，或已有 `schedule.content`、尚未提交 ACK 的真实终态。显式恢复可补齐这两类位置。重复回执或缺少可恢复调用记录会返回 `503 corrupt-session`。
 
 ## 核心能力
 

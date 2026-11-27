@@ -587,6 +587,132 @@ assert.equal(deferredReplayCalls, 0, 'cold reopen replay must trigger zero model
 assert.equal(deferredExecs, 1, 'cold reopen replay must trigger zero additional tool executions');
 await deferredReplayServer.close();
 
+// Real P2 tool-scheduling main chain from the public entry only (projection version 5,
+// control tier). A clean first round carries the static control prefix and no dynamic
+// <tasks> notice. queue_id and force_serial stay on the business schema, and
+// background_task stays published. A later round injects <tasks view="snapshot"> or
+// tool_scheduling_results only once the model must perceive a running sibling or a late
+// result. Two calls of the same ordinary tool overlap under maxConcurrentTools 2,
+// scheduling fields are stripped from the host arguments, and the final answer lands
+// without assuming a fixed number of rounds.
+async function checkSchedulingPackage() {
+  const schedulingChannel = defineInteractiveChannel({
+    name: 'schedule-chat',
+    version: '1',
+    model: 'prov/text',
+    instructions: 'Scheduling consumer.',
+    tools: ['probe'],
+    toolScheduling: {},
+    limits: { maxConcurrentTools: 2, maxModelCalls: 6 },
+  });
+  const schedulingArgs = [];
+  let probeStarted = 0;
+  let probeFinished = 0;
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const secondProbe = Promise.withResolvers();
+  const slowProbe = Promise.withResolvers();
+  // Deadlock valve only: a serialized scheduler would never start the second probe, so
+  // the first one releases here instead of hanging. The overlap evidence is the observed
+  // peak in-flight count, never the timer. The second call stays running until a later
+  // round has seen it, which is what gives version 5 a sibling to put in the snapshot.
+  const serializedValve = new Promise(resolve => { setTimeout(resolve, 2000).unref(); });
+  const schedulingProbe = defineTool({
+    name: 'probe',
+    description: 'Probe whose two calls must overlap.',
+    parameters: { type: 'object', properties: { n: { type: 'integer' } }, required: ['n'] },
+    execute: value => {
+      schedulingArgs.push(value);
+      probeStarted += 1;
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      if (inFlight === 2) secondProbe.resolve();
+      const gate = value.n === 2 ? slowProbe.promise : secondProbe.promise;
+      return Promise.race([gate, serializedValve]).then(() => {
+        inFlight -= 1;
+        probeFinished += 1;
+        return \`probe-\${value.n}-ok\`;
+      });
+    },
+  });
+  const probeReceipts = ['probe-1-ok', 'probe-2-ok'];
+  let schedulingRounds = 0;
+  let sawDynamicNotice = false;
+  const schedulingProtocol = {
+    async *stream(request) {
+      schedulingRounds += 1;
+      const messages = request.payload.messages;
+      const tools = request.payload.tools ?? [];
+      const probe = tools.find(tool => tool.name === 'probe');
+      assert.ok(probe !== undefined, 'scheduled answer must publish the business tool');
+      assert.equal(probe.parameters.properties.queue_id.type, 'integer', 'projected schema must advertise queue_id');
+      assert.ok(probe.parameters.properties.queue_id.description.includes('1..2'), 'projected queue_id must bound the two declared queues');
+      assert.equal(probe.parameters.properties.force_serial.type, 'boolean', 'projected schema must advertise force_serial');
+      assert.ok(tools.some(tool => tool.name === 'background_task'), 'scheduled answer must publish the control tool');
+      const snapshotNotice = messages.some(message => message.role === 'system' && typeof message.content === 'string' && message.content.startsWith('<tasks view="snapshot"'));
+      const lateResults = messages.some(message => {
+        if (message.role !== 'user' || typeof message.content !== 'string') return false;
+        try {
+          return JSON.parse(message.content)?.type === 'tool_scheduling_results';
+        } catch {
+          return false;
+        }
+      });
+      if (snapshotNotice || lateResults) sawDynamicNotice = true;
+      if (schedulingRounds === 1) {
+        const firstSystem = messages.find(message => message.role === 'system');
+        assert.ok(firstSystem !== undefined, 'clean first round must carry a system prefix');
+        assert.equal(messages.some(message => message.role === 'system' && typeof message.content === 'string' && message.content.startsWith('<tasks ')), false, 'clean first round must not inject a dynamic task notice');
+        assert.ok(firstSystem.content.includes('queue_id') && firstSystem.content.includes('force_serial'), 'first system message must end with the control-tier static prefix');
+        assert.equal(firstSystem.content.includes('Example background_task arguments'), false, 'control prefix must not walk through background_task arguments');
+        assert.ok(firstSystem.content.endsWith('never poll status or list.'), 'control-tier static prefix must close the first system message');
+        yield {
+          type: 'result', text: '', stop: 'tools',
+          toolCalls: [
+            { id: 'sp1', name: 'probe', arguments: '{"n":1,"queue_id":1}' },
+            { id: 'sp2', name: 'probe', arguments: '{"n":2,"queue_id":2}' },
+          ],
+        };
+        return;
+      }
+      const delivered = probeReceipts.filter(body => messages.some(message =>
+        message.role !== 'assistant' && typeof message.content === 'string' && message.content.includes(body)));
+      if (snapshotNotice) slowProbe.resolve();
+      if (delivered.length === 2) {
+        yield { type: 'result', text: 'p2-schedule-done', stop: 'stop' };
+        return;
+      }
+      // Not every receipt has reached the model yet: end this round without claiming
+      // completion, then answer for real once the remaining result is delivered.
+      yield { type: 'result', text: 'waiting-for-receipts', stop: 'stop' };
+    },
+  };
+  const schedulingServer = createAgentServer({
+    dataDir,
+    channels: [schedulingChannel],
+    providers,
+    registeredTools: [schedulingProbe],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: schedulingProtocol,
+  });
+  const schedulingSession = schedulingServer.createSession({ channel: 'schedule-chat', sessionId: randomUUID(), principal });
+  assert.deepEqual(
+    await (await schedulingSession.submit('sc1', 'probe twice')).wait(),
+    { status: 'completed', output: 'p2-schedule-done' },
+    'scheduling chain must complete',
+  );
+  assert.equal(sawDynamicNotice, true, 'a later round must show a running-sibling snapshot or deliver tool_scheduling_results');
+  assert.equal(probeStarted, 2, 'both probe calls must start');
+  assert.equal(probeFinished, 2, 'both probe calls must complete');
+  assert.equal(peakInFlight, 2, 'two same-tool calls must overlap under maxConcurrentTools 2');
+  assert.ok(schedulingArgs.every(value => !Object.hasOwn(value, 'queue_id') && !Object.hasOwn(value, 'force_serial')), 'business arguments must stay free of scheduling fields');
+  assert.deepEqual([...schedulingArgs].sort((left, right) => left.n - right.n), [{ n: 1 }, { n: 2 }], 'both probes must receive their exact stripped business arguments');
+  await schedulingServer.close();
+  return { scheduleOverlap: peakInFlight, scheduleExecutions: probeFinished };
+}
+const { scheduleOverlap, scheduleExecutions } = await checkSchedulingPackage();
+
 // Real discover-and-load-skills main chain from public entry only:
 // host-declared discoverableSkills (incl. plain no-frontmatter SKILL.md) -> large catalog search_skills +
 // same-batch guess rejected (tool-not-allowed) -> next-answer load_skill delivers exact snapshot body once ->
@@ -729,6 +855,8 @@ console.log(JSON.stringify({
   recallRevokedCalls,
   deferredExecutions: deferredExecs,
   deferredReplayCalls,
+  scheduleOverlap,
+  scheduleExecutions,
   skillRevokedCalls,
   skillReplayCalls,
 }));
@@ -908,7 +1036,7 @@ function report(filename, manifest, entryCount, tarballSize, evidence) {
   return `${filename} (${manifest.name}@${manifest.version}, ${String(entryCount)} entries, ${kib} KiB, LICENSE included): `
     + `ESM consumer completed in ${String(evidence.firstCalls)} model call, replay ${String(evidence.replayCalls)}, `
     + `handoff ${evidence.handoffPages} pages, cold replay and revoked dispatch 0, `
-    + `manual compact adopted, recall/read_artifact ${evidence.recallArtifactPages} pages, noop and rolling rewind passed, `
+    + `scheduled same-tool overlap ${evidence.scheduleOverlap}, manual compact adopted, recall/read_artifact ${evidence.recallArtifactPages} pages, noop and rolling rewind passed, `
     + `tsc ${evidence.tsc} --noEmit --strict ok against ${evidence.resolved}`;
 }
 
@@ -948,6 +1076,12 @@ async function main() {
       assert.ok(paths.includes(target), `package.json exports points at ${target}, which the tarball does not contain`);
     }
     assert.ok(paths.some(path => path.startsWith('package/dist/src/core/prompts/')), 'tarball must carry the runtime prompt assets under dist/src/core/prompts');
+    for (const asset of [
+      'package/dist/src/core/prompts/scheduling/base.md',
+      'package/dist/src/core/prompts/scheduling/control.md',
+    ]) {
+      assert.ok(paths.includes(asset), `tarball must carry the scheduling prompt asset ${asset}`);
+    }
 
     // Install that tarball in a throwaway consumer outside the source tree.
     writeFileSync(join(consumerDir, 'package.json'), `${JSON.stringify({ name: 'solaris-agent-consumer', version: '0.0.0', private: true, type: 'module' }, null, 2)}\n`);
@@ -976,6 +1110,8 @@ async function main() {
     assert.equal(evidence.deferredReplayCalls, 0, 'consumer evidence must report zero replay model calls for deferred turn');
     assert.equal(evidence.skillRevokedCalls, 0, 'consumer evidence must report zero model calls after skill revocation');
     assert.equal(evidence.skillReplayCalls, 0, 'consumer evidence must report zero replay model calls for skill turn');
+    assert.equal(evidence.scheduleOverlap, 2, 'consumer evidence must report two overlapping same-tool executions');
+    assert.equal(evidence.scheduleExecutions, 2, 'consumer evidence must report two completed scheduled executions');
 
     // Re-run the public interrupt scenarios against the installed tarball.
     const milestone = readFileSync(join(packageDir, 'dist/test/interrupt-milestone.test.js'), 'utf8');

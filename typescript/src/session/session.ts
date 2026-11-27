@@ -19,6 +19,7 @@ import { frozenBinding, skillSources } from '../core/model/selection.js';
 import type { FrozenRequest } from '../core/model/request.js';
 import type { ModelBinding, SelectionHost, SelectionSource } from '../core/model/selection.js';
 import { authorizeRequestRead, authorizeSourceRead, skillOutbound } from '../core/model/skillText.js';
+import { readBackgroundNotes } from '../core/model/request.js';
 import { runRecall } from './recall.js';
 import { interruptedRecall, resumeInterruptedRecall } from './recallResume.js';
 import type { InterruptedRecall } from './recallResume.js';
@@ -29,6 +30,10 @@ import { LOOP_KEY } from '../records/loop.js';
 import { WORKFLOW_KEY } from '../records/checkpoint.js';
 import type { WorkflowRecord } from '../records/checkpoint.js';
 import type { CallRecord } from '../core/tool/records.js';
+import { BackgroundTasks, BACKGROUND_STOP_CONFIRM_MS } from '../core/tool/background.js';
+import type { BackgroundTaskView } from '../core/tool/background.js';
+import { backgroundOrigin, backgroundOriginPrepared, backgroundOriginSources } from '../core/tool/backgroundMaterial.js';
+import { artifactsDirOf } from '../core/tool/evidence.js';
 import { DelegationState } from '../core/conversation/delegation/state.js';
 import type { ConversationStatus, DelegationPort } from '../core/conversation/delegation/state.js';
 import { adoptChildren, continueChild, hasParkedChild, resumeParked } from '../core/conversation/delegation/child.js';
@@ -37,7 +42,7 @@ import type { DelegationBinding } from '../definitions/delegation.js';
 import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
 import { isJsonObject, clone, persistableReplacer, sameJson } from '../util/json.js';
 import type { Change, Journal } from '../storage/journal.js';
-import { deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
+import { callLater, deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
 import { resolveSecret } from './credential.js';
 import { frozenAnswerRef, runGeneration } from './generation.js';
 import { awaitingContinuation, interruptedSummary, resumeInterruptedSummary } from './summaryResume.js';
@@ -61,13 +66,14 @@ import { SETTLED, TERMINAL } from './status.js';
 import { stageAdmission as stageWorkflowAdmission, WorkflowSession } from './workflow.js';
 import { evaluateProgress } from './progress.js';
 import { Submission } from './submission.js';
-import { rewind as rewindBranch, safePoints as safePointPage, expectedHead, openWork } from './timeline.js';
+import { rewind as rewindBranch, safePoints as safePointPage, expectedHead, openWork, backgroundResourcesActive } from './timeline.js';
 import type { BranchRef, RewindReceipt, RewindRequest, SafePointPage, SafePointQuery } from './timeline.js';
 import { checkedTimeline, CURRENT_KEY, hasOpenWork, visible } from '../records/timeline.js';
 import type { PointKind } from '../records/timeline.js';
 import { PREVIEW_STAMP } from '../core/conversation/delegation/receipts.js';
 import { decorateTimeline } from './timelineCommit.js';
-import { captureHistory, historyConversations, readContext, readHistory } from './history.js';
+import { captureHistory, checkedMessages, historyConversations, readContext, readHistory } from './history.js';
+import { authorizeSchedulingSources } from './requestMaterial.js';
 import { captureSkills, loadSnapshot } from './skills.js';
 import type { MessagePage, MessageQuery } from './history.js';
 import { readActivity } from './activity.js';
@@ -154,6 +160,40 @@ export type StopRecord = { status: 'cancelled'; requestId?: string; operationId?
 export type CancelScope = 'current-turn' | 'session';
 export type QueueChoice = 'discard' | 'preserve';
 export type CancelOptions = { scope?: CancelScope; queue?: QueueChoice; branchId?: string };
+
+/** One same-branch main-conversation task, as the host may list or cancel it.
+
+    The raw staged result stays off this view. Progress is the latest summary
+    the task itself reported, and `stopUnconfirmed` means a requested stop has
+    not been confirmed. */
+export type BackgroundTaskListing = {
+  readonly origin: {
+    readonly taskId: string;
+    readonly branchId: string;
+    readonly conversationKey: string;
+    readonly turnId: string;
+    readonly requestId: string;
+    readonly toolName: string;
+    readonly allowDetach: boolean;
+  };
+  readonly expiresAt: string;
+  readonly retention: 'turn' | 'session';
+  readonly status: 'running' | 'stopping' | 'completed' | 'failed' | 'cancelled' | 'timed_out';
+  readonly progress?: string;
+  readonly stopUnconfirmed?: true;
+};
+
+/** Drop the staged result before a host sees the task. */
+function backgroundListing(view: BackgroundTaskView): BackgroundTaskListing {
+  return {
+    origin: { ...view.origin },
+    expiresAt: view.expiresAt,
+    retention: view.retention,
+    status: view.status,
+    ...(view.progress === undefined ? {} : { progress: view.progress }),
+    ...(view.stopUnconfirmed === true ? { stopUnconfirmed: true as const } : {}),
+  };
+}
 
 /** Receipt of a session-scoped loop stop that precedes the first round.
 
@@ -484,6 +524,14 @@ export class Session implements SessionHandle {
   readonly loop: LoopSession | null;
   /** Delegation state; only a channel that declared one owns it. */
   readonly delegation: DelegationState | null;
+  /** The one in-memory background task table. Null keeps both experiments closed.
+
+      An interactive channel that declared `background` or project 2
+      `toolScheduling` has one. Tool scheduling alone still gets the table:
+      services need a quota even when the host did not declare project 1.
+      The main conversation and every delegation child share it. The default
+      quota is 8; a declared `background.maxTasks` wins when both are set. */
+  readonly background: BackgroundTasks | null;
   /** Every admitted input record, by request id; a loop admits one per round. */
   readonly inputs = new Map<string, InputRecord>();
   inputRecord: InputRecord | null = null;
@@ -497,16 +545,141 @@ export class Session implements SessionHandle {
 
   private readonly attemptObservations = new AttemptObservations();
 
-  /** @internal Actual tool work still owned by this process. */
+  /** @internal Actual tool work still owned by this process.
+
+      Project 2 ordinary host work stays here until that work's own promise
+      settles. Ending or stopping the turn does not drop the entry. */
   readonly activeToolCalls = new Set<string>();
+
+  /** Wakes project 2 exit waits. Release is the only signal; nothing polls. */
+  private readonly toolExitWaiters = new Set<() => void>();
 
   /** @internal Existing committed observations of this session, whatever scope. */
   readonly watchers = new Set<WatchRegistration>();
 
-  /** @internal Register actual entry only; this grants no dispatch permission. */
+  /** @internal Register actual entry only; this grants no dispatch permission.
+
+      The returned function is the physical exit and releases once. A second
+      call does not wake waiters again. */
   trackTool(callRef: string): () => void {
     this.activeToolCalls.add(callRef);
-    return () => { this.activeToolCalls.delete(callRef); };
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeToolCalls.delete(callRef);
+      if (this.toolExitWaiters.size === 0) return;
+      for (const wake of [...this.toolExitWaiters]) wake();
+    };
+  }
+
+  /** Whether this live channel opted into project 2. */
+  private projectScheduling(): boolean {
+    return this.channel.kind === 'interactive' && this.channel.toolScheduling !== undefined;
+  }
+
+  /** One physically entered project 2 call that still holds an ordinary slot.
+
+      Attribution is the persisted `schedule.batchRef` and that answer's owner.
+      A ready service is stored as `backgrounded` and is not an ordinary job.
+      A call with no `schedule` is outside this experiment, including a
+      project 1 handoff. A missing owner still counts as physical work for
+      maintenance; the turn gate requires the conversation and does not
+      exempt the turn being entered. */
+  private ordinaryScheduledCall(callRef: string): { conversationKey?: string; turnId?: string } | undefined {
+    if (!this.projectScheduling()) return undefined;
+    const call = this.journal.records.get(`call:${callRef}`);
+    if (!isJsonObject(call) || call.status === 'backgrounded' || !isJsonObject(call.schedule)) return undefined;
+    const batchRef = call.schedule.batchRef;
+    if (typeof batchRef !== 'string') return undefined;
+    const request = this.journal.records.get(`request:${batchRef}`);
+    if (!isJsonObject(request) || !isJsonObject(request.owner)) return {};
+    const conversationKey = request.owner.conversationKey;
+    const turnId = request.owner.turnId;
+    return {
+      ...(typeof conversationKey === 'string' && conversationKey !== '' ? { conversationKey } : {}),
+      ...(typeof turnId === 'string' && turnId !== '' ? { turnId } : {}),
+    };
+  }
+
+  /** @internal Project 2 ordinary host work this process still owns.
+
+      Ready services are omitted. `whenIdle` does not read this; maintenance
+      does, through `backgroundResourcesActive`. */
+  schedulingResourcesActive(): boolean {
+    for (const callRef of this.activeToolCalls) {
+      if (this.ordinaryScheduledCall(callRef) !== undefined) return true;
+    }
+    return false;
+  }
+
+  /** Ordinary project 2 work already admitted for this conversation.
+
+      The entering turn is not an exemption. A new driver calls this before
+      it dispatches any tool of its own, including when it re-enters a turn
+      whose previous drive left host work running. */
+  private priorScheduledActive(conversationKey: string): boolean {
+    for (const callRef of this.activeToolCalls) {
+      const owner = this.ordinaryScheduledCall(callRef);
+      if (owner?.conversationKey === conversationKey) return true;
+    }
+    return false;
+  }
+
+  /** Wait until this conversation no longer owns ordinary project 2 host work.
+
+      The driver passes the turn it is about to start and calls this before
+      that turn dispatches anything. Project 2 only: every other channel
+      returns without reading `activeToolCalls`. A blocking call is still in
+      that set, its record has `schedule.batchRef`, and
+      `request:<batchRef>.owner.conversationKey` is this conversation. The
+      same turn is included; `turnId` names the drive being entered and does
+      not filter leftovers out. `status: 'backgrounded'` is a ready service
+      and does not block. The wait wakes when `trackTool` releases that call.
+      An aborted `signal` rejects `cancelled`. A `deadlineAt` that arrives
+      before the shared 5s grace rejects `deadline`. Work still running when
+      the grace ends rejects `stop-unconfirmed`. The grace is measured from
+      this call, so the wait cannot run forever. */
+  async waitForPriorScheduledTools(conversationKey: string, turnId: string, signal: AbortSignal, deadlineAt?: string): Promise<void> {
+    if (typeof conversationKey !== 'string' || conversationKey === '' || typeof turnId !== 'string' || turnId === ''
+      || !(signal instanceof AbortSignal) || (deadlineAt !== undefined && typeof deadlineAt !== 'string')) {
+      throw new ServiceError('invalid-input');
+    }
+    if (!this.projectScheduling()) return;
+    if (this.closing || this.journal.closed) throw new ServiceError('session-closed', 503);
+    if (signal.aborted) throw new ServiceError('cancelled');
+    if (deadlineAt !== undefined && expired(deadlineAt)) throw new ServiceError('deadline');
+    if (!this.priorScheduledActive(conversationKey)) return;
+    await new Promise<void>((resolve, reject) => {
+      let done = false;
+      const finish = (error?: ServiceError): void => {
+        if (done) return;
+        done = true;
+        timer.cancel();
+        signal.removeEventListener('abort', onAbort);
+        this.toolExitWaiters.delete(onExit);
+        if (error === undefined) resolve();
+        else reject(error);
+      };
+      const onExit = (): void => {
+        if (!this.priorScheduledActive(conversationKey)) finish();
+      };
+      const onAbort = (): void => finish(new ServiceError('cancelled'));
+      const remaining = deadlineAt === undefined ? BACKGROUND_STOP_CONFIRM_MS : Math.max(0, millisecondsUntil(deadlineAt));
+      const limit = Math.min(BACKGROUND_STOP_CONFIRM_MS, remaining);
+      const timer = callLater(limit, () => {
+        if (!this.priorScheduledActive(conversationKey)) {
+          finish();
+          return;
+        }
+        finish(deadlineAt !== undefined && expired(deadlineAt)
+          ? new ServiceError('deadline')
+          : new ServiceError('stop-unconfirmed', 503));
+      });
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.toolExitWaiters.add(onExit);
+      onExit();
+    });
   }
 
   /** Exact identity supplied by the dispatch that registered this attempt. */
@@ -525,6 +698,7 @@ export class Session implements SessionHandle {
         entry.observation.tightenDeadline(deadlineAt);
       }
     }
+    this.background?.tightenDeadline(requestId, deadlineAt);
     if (this.delegation !== null) notify(this.delegation);
   }
 
@@ -562,6 +736,9 @@ export class Session implements SessionHandle {
     this.skillSnapshot = loadedSkills.bodies;
     this.skillCatalog = { entries: loadedSkills.entries, catalogBudgetTokens: loadedSkills.catalogBudgetTokens };
     const channel = options.channel;
+    const declared = channel.kind === 'interactive' ? channel.background : undefined;
+    const scheduling = channel.kind === 'interactive' && channel.toolScheduling !== undefined;
+    this.background = declared === undefined && !scheduling ? null : new BackgroundTasks(declared?.maxTasks ?? 8);
     this.delegation = this.buildDelegation(channel, options.delegation);
     this.interactive = channel.kind === 'interactive' ? new InteractiveSession(this, channel) : null;
     this.loop = channel.kind === 'loop' ? new LoopSession(this, channel) : null;
@@ -605,6 +782,10 @@ export class Session implements SessionHandle {
       check: (action, model) => this.check(action, model),
       toolDecision: (action, tool, sources) => this.toolDecision(action, tool, sources),
       sourceDecision: sources => this.sourceDecision(sources),
+      ...(session.background === null ? {} : {
+        background: session.background,
+        backgroundBranch: () => currentBranch(session.journal.records),
+      }),
       readRecords: (untilCommit, branchId, head) => captureHistory(session, { untilCommit, branchId, head }).records,
       pathRecords: () => captureHistory(session).records,
       secretFor: provider => this.secretFor(provider),
@@ -625,7 +806,7 @@ export class Session implements SessionHandle {
       failTree: (requestId, code) => this.failOwnedTree(requestId, code),
       blockOwner: requestId => this.blockOwnedInput(requestId),
       outbound: request => skillOutbound(this, request),
-      authorizeSources: request => authorizeRequestRead(this, request),
+      authorizeSources: request => this.authorizeAnswerSources(request),
       recall: execution => runRecall(this, execution),
       recoveryBytes: pending => this.previewRecoveryBytes(pending),
       skillCatalog: () => this.skillCatalog,
@@ -2534,7 +2715,7 @@ export class Session implements SessionHandle {
     if (!isJsonObject(current)) throw new ServiceError('corrupt-session', 503);
     if (!currentMatches(current, expected)) throw new ServiceError('stale-branch', 409);
     if (implementationHash !== this.availableHash) throw new ServiceError('implementation-mismatch', 409);
-    if (hasOpenWork(openWork(this))) throw new ServiceError('session-busy', 409);
+    if (hasOpenWork(openWork(this)) || backgroundResourcesActive(this)) throw new ServiceError('session-busy', 409);
     this.commitRebind();
   }
 
@@ -2657,15 +2838,28 @@ export class Session implements SessionHandle {
       never reached a projection is released with `stop-unknown` — the same
       code the abandoned attempt recorded — while the journal still closes.
       The loop timer is dropped first, and once more before the journal
-      closes: a round settling during the wait may have armed a new one. */
+      closes: a round settling during the wait may have armed a new one.
+
+      Background work is sealed in the same first step. Every task this
+      session still manages is signalled immediately and joined in parallel
+      with the existing drivers, under one grace measured from this call.
+      Project 2 ordinary host work still in `activeToolCalls` shares that
+      same grace and is not reported done before it leaves. The journal
+      still closes when the grace ends without a confirmed exit; the host
+      then hears `stop-unconfirmed` and the original slot stays occupied.
+      A session that did not opt into project 2 does not wait on
+      `activeToolCalls`. */
   async close(): Promise<void> {
     this.closing = true;
+    const backgroundStopped = this.background?.close(BACKGROUND_STOP_CONFIRM_MS) ?? Promise.resolve(true);
+    const scheduledStopped = this.confirmScheduledExit(BACKGROUND_STOP_CONFIRM_MS);
     // Observations end where closing begins: a queued terminal is never
     // leaked to a caller whose session is gone, and no observer waits for the
     // business join below. The retained preview drafts are dropped right
     // after their owners are invalidated.
     closeWatchers(this.watchers);
     this.attemptObservations.dropRetained({}, this.journal.records);
+    let failure: unknown = null;
     try {
       // Wake the delegation tree first: its drives stop without writing, so
       // the recoverable checkpoints stay exactly as committed.
@@ -2677,15 +2871,157 @@ export class Session implements SessionHandle {
         await driver.join(stopWaitMs(getManual(this, driver.requestId)?.deadlineAt));
       }
       for (const submission of this.submissions.values()) submission.abort();
-      for (const [requestId, submission] of this.submissions) {
+      const joined = await Promise.allSettled([...this.submissions].map(async ([requestId, submission]) => {
         await submission.join(stopWaitMs(this.deadlineOf(requestId)));
         if (!submission.published()) submission.finish({ status: 'failed', code: 'stop-unknown' });
-      }
+      }));
+      const rejected = joined.find(item => item.status === 'rejected');
+      if (rejected?.status === 'rejected') throw rejected.reason;
       this.recordStopUnknown();
-    } finally {
+    } catch (error) {
+      failure = error;
+    }
+    let confirmed = true;
+    try {
+      confirmed = (await backgroundStopped) && (await scheduledStopped);
+    } catch (error) {
+      if (failure === null) failure = error;
+      confirmed = false;
+    }
+    try {
       this.loop?.cancelTimer();
       this.journal.close();
+    } catch (error) {
+      if (failure === null) failure = error;
     }
+    if (failure !== null) throw failure;
+    if (!confirmed) throw new ServiceError('stop-unconfirmed', 503);
+  }
+
+  /** Project 2 ordinary work shares close's grace. Any other session is already confirmed.
+
+      The promise stays pending until the calls leave or the grace fires.
+      Resolving `true` is the actual exit, not the decision to stop. */
+  private confirmScheduledExit(graceMs: number): Promise<boolean> {
+    if (!this.schedulingResourcesActive()) return Promise.resolve(true);
+    if (!(Number.isFinite(graceMs) && graceMs > 0)) return Promise.resolve(false);
+    return new Promise(resolve => {
+      let done = false;
+      const finish = (confirmed: boolean): void => {
+        if (done) return;
+        done = true;
+        timer.cancel();
+        this.toolExitWaiters.delete(onExit);
+        resolve(confirmed);
+      };
+      const onExit = (): void => {
+        if (!this.schedulingResourcesActive()) finish(true);
+      };
+      this.toolExitWaiters.add(onExit);
+      const timer = callLater(graceMs, () => finish(!this.schedulingResourcesActive()));
+      onExit();
+    });
+  }
+
+  /** Current read of one frozen answer, including each background note's original tool.
+
+      The note list is not material by itself. A non-empty list is re-read from
+      the request's own fixed history, restoring each handed-off call's prepared
+      value and dispatch sources, and asked as that original tool's current
+      `read`. An empty list keeps the request's existing source check only. */
+  authorizeAnswerSources(request: FrozenRequest): void {
+    authorizeRequestRead(this, request);
+    authorizeSchedulingSources(this, request);
+    const notes = readBackgroundNotes(request.backgroundNotes);
+    if (notes.length === 0) return;
+    const source = request.historySource;
+    if (source === undefined) throw new ServiceError('corrupt-session', 503);
+    const snapshot = captureHistory(this, {
+      ...(source.branchId === null ? {} : { branchId: source.branchId }),
+      ...(source.head === null ? {} : { head: source.head }),
+      untilCommit: source.untilCommit,
+    });
+    const messages = checkedMessages(this, snapshot, source.conversationKey);
+    const artifactsDir = artifactsDirOf(this.journal.path);
+    for (const { taskId } of notes) {
+      const origin = backgroundOrigin(snapshot.records, messages, taskId);
+      this.checkTool('read', {
+        name: origin.name,
+        arguments: backgroundOriginPrepared(artifactsDir, origin),
+      }, backgroundOriginSources(origin));
+    }
+  }
+
+  /** List the current branch's visible main-conversation tasks. No raw result.
+
+      The host may call this when no turn is active; an open later turn does
+      not by itself refuse the list. Each task is kept only when the current
+      `read` of its original prepared value and frozen sources allows it; a
+      denial omits that task, and an unavailable decision fails the whole list. */
+  listBackgroundTasks(): BackgroundTaskListing[] {
+    const tasks = this.requireBackground('read');
+    const snapshot = captureHistory(this);
+    const messages = checkedMessages(this, snapshot, CONVERSATION_KEY);
+    const branchId = currentBranch(this.journal.records);
+    const listed: BackgroundTaskListing[] = [];
+    for (const view of tasks.list()) {
+      if (view.origin.branchId !== branchId || view.origin.conversationKey !== CONVERSATION_KEY) continue;
+      const decision = this.backgroundRead(snapshot.records, messages, view.origin.taskId);
+      if (decision === false) continue;
+      if (decision !== true) throw new ServiceError('authorization-unavailable', 503);
+      listed.push(backgroundListing(view));
+    }
+    if (this.closing || this.journal.closed) throw new ServiceError('session-closed', 503);
+    return listed;
+  }
+
+  /** Ask one same-branch main-conversation task to stop, then return its listing.
+
+      `cancel` is checked before the task is identified. An open later turn
+      does not refuse this. The original tool is then read with the prepared
+      value and sources frozen on its handed-off call. The returned view
+      never carries the raw result. */
+  cancelBackgroundTask(taskId: string): BackgroundTaskListing {
+    if (typeof taskId !== 'string' || taskId === '') throw new ServiceError('invalid-input');
+    const tasks = this.requireBackground('cancel');
+    const view = tasks.get(taskId);
+    const branchId = currentBranch(this.journal.records);
+    if (view === undefined || view.origin.branchId !== branchId || view.origin.conversationKey !== CONVERSATION_KEY) {
+      throw new ServiceError('background-task-not-found', 404);
+    }
+    const snapshot = captureHistory(this);
+    const messages = checkedMessages(this, snapshot, CONVERSATION_KEY);
+    const decision = this.backgroundRead(snapshot.records, messages, taskId);
+    if (decision === false) throw new ServiceError('forbidden', 403);
+    if (decision !== true) throw new ServiceError('authorization-unavailable', 503);
+    if (this.closing || this.journal.closed) throw new ServiceError('session-closed', 503);
+    tasks.cancel(taskId);
+    const next = tasks.get(taskId);
+    if (next === undefined) throw new ServiceError('background-task-not-found', 404);
+    return backgroundListing(next);
+  }
+
+  /** The enabled table. The action gate runs before the close re-check.
+
+      An authorization callback can re-enter and start `close`, so a session
+      that was open at entry is closed again after the decision. An open turn
+      is not a refusal: the host may use this when no turn is active, and may
+      also stop a same-branch main task while a later turn is running. */
+  private requireBackground(action: 'read' | 'cancel'): BackgroundTasks {
+    if (this.background === null) throw new ServiceError('unsupported-capability');
+    if (this.closing || this.journal.closed) throw new ServiceError('session-closed', 503);
+    this.check(action);
+    if (this.closing || this.journal.closed) throw new ServiceError('session-closed', 503);
+    return this.background;
+  }
+
+  /** Current `read` of one published task's original tool, from the fixed path. */
+  private backgroundRead(records: ReadonlyMap<string, unknown>, messages: ReturnType<typeof checkedMessages>, taskId: string): boolean | null {
+    const origin = backgroundOrigin(records, messages, taskId);
+    return this.toolDecision('read', {
+      name: origin.name,
+      arguments: backgroundOriginPrepared(artifactsDirOf(this.journal.path), origin),
+    }, backgroundOriginSources(origin));
   }
 
   /** Append the terminal record, adopt it and publish the projection.

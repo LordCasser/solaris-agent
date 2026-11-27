@@ -422,6 +422,22 @@ function countOf(text: string, term: string): number {
   return count;
 }
 
+/** Restore the bounded lexical window before scoring or selecting excerpts. */
+export function scanRecallQuery(units: readonly RecallUnit[], query: string, scope: string, cursor: string | undefined): {
+  scanned: readonly RecallUnit[]; next: RecallSearchMatch['next'];
+} {
+  if (units.length === 0) {
+    if (cursor !== undefined) throw notFound();
+    return { scanned: [], next: null };
+  }
+  const start = cursor === undefined ? 0 : cursorIndex(scope, query, cursor, units.length);
+  if (start >= units.length) throw notFound();
+  const end = Math.min(units.length, start + RECALL_PAGE_UNITS);
+  const scanned = units.slice(units.length - end, units.length - start).reverse();
+  const next = end === units.length ? null : { query, cursor: cursorToken(scope, query, end) };
+  return { scanned, next };
+}
+
 /** Deterministic newest-to-oldest lexical selection before excerpt/synthesis formatting. */
 export function searchRecallQuery(
   units: readonly RecallUnit[],
@@ -430,19 +446,9 @@ export function searchRecallQuery(
   cursor: string | undefined,
   authorize: (items: readonly RecallItem[]) => void,
 ): RecallSearchMatch {
-  const newest = [...units].reverse();
-  if (newest.length === 0) {
-    if (cursor !== undefined) throw notFound();
-    authorize([]);
-    return { status: 'no-match', selected: [], phrase: query, next: null };
-  }
-  const start = cursor === undefined ? 0 : cursorIndex(scope, query, cursor, newest.length);
-  if (start >= newest.length) throw notFound();
-  const scanned = newest.slice(start, start + RECALL_PAGE_UNITS);
-  if (scanned.length === 0) throw notFound();
+  const { scanned, next } = scanRecallQuery(units, query, scope, cursor);
   const documents = scanned.flatMap(unit => unit.items);
   authorize(documents);
-  const reached = start + scanned.length >= newest.length;
   const terms = queryTerms(query);
   const ranked = documents.flatMap(item => {
     const score = lexicalScore(item.text, terms, documents);
@@ -463,9 +469,7 @@ export function searchRecallQuery(
     }
   }
   selected.sort((left, right) => left.index - right.index);
-  const nextIndex = start + scanned.length;
-  const next = reached ? null : { query, cursor: cursorToken(scope, query, nextIndex) };
-  const status = !reached ? 'partial' : selected.length === 0 ? 'no-match' : 'matches';
+  const status = next !== null ? 'partial' : selected.length === 0 ? 'no-match' : 'matches';
   return { status, selected, phrase: terms.phrase, next };
 }
 
