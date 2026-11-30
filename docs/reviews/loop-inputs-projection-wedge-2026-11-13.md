@@ -1,6 +1,8 @@
 # solaris-agent 0.1.0 Loop 频道输入投影把事件循环挂死（生产事故报告）
 
-> 归档说明：本报告由下游业务方（solaris-macro / macro-observatory，ori5）于 2026-11-13 提交上游，原文自其 `final-reports/solaris-agent-loop-inputs-projection-wedge-20261113.md` 原样归档。上游已逐条对照本仓库源码核实三层根因（`typescript/src/storage/journal.ts:177-199`、`typescript/src/session/inputs.ts:143-149`、`typescript/src/session/inputList.ts:22-57`），全部成立；ori5 实测（容器 24h 未自愈、CPU ~110%、RSS 1.96GiB、22MB journal mtime 缓慢推进）与报告一致。修复设计与任务拆分见 [实现交接](../handoff/loop-inputs-projection-fix-2026-11-13.md)。
+> 归档说明：本报告由下游业务方（solaris-macro / macro-observatory，ori5）于 2026-11-13 提交上游，原文自其 `final-reports/solaris-agent-loop-inputs-projection-wedge-20261113.md` 原样归档。上游已逐条对照本仓库源码核实三层根因（`typescript/src/storage/journal.ts:177-199`、`typescript/src/session/inputs.ts:143-149`、`typescript/src/session/inputList.ts:22-57`），全部成立；ori5 实测（容器 24h 未自愈、CPU ~110%、RSS 1.96GiB、22MB journal mtime 缓慢推进）与报告一致。
+>
+> **修复裁决与闭环记录（2026-11-13 ~ 2026-11-16）**：采纳解析缓存/索引、loop 兄弟扫描索引化与固定捕获复用方向，**否决将 `listInputs` 游标语义改为增量 feed**（保持 `timeline-branches` 固定 `untilCommit` 合同语义）；投影超时/yield 与 `scheduled-resume` loop 均不并入本修复。三语言先后交付 T1–T5（TS `126ecc2` / `ce5af51` 及后续投影与共享增量快照 `b28aefb`/`543acfc`/`d61118b`、`safePoints` 线性化 `0a480a5`，以及 Python/Rust 镜像）与 T6 持久化派生索引（详见 [11-16 T6 冷开测量](t6-cold-open-probe-results-2026-11-16.md)）。真实 ori5 样本（23,100,312B / 1,525 批 / 53 项）实测：冷开+首整页由修复前 `151,587.7ms` 降至 `133.7ms`，热读由 `139.5–161.1s` 降至 `1.574–2.092ms`，追加再读由 `168,879.0ms` 降至 `51.7ms`；T6 hydrate 落地后冷开 E1 中位进一步由 `140.7ms` 降至 `12.4ms`（2B 由 `270.2ms` 降至 `16.6ms`）。
 
 > 报告日期：2026-11-13（UTC）
 > 报告方：solaris-macro 生产服务（基于 vendor/solaris-agent-0.1.0.tgz 的自包含应用）

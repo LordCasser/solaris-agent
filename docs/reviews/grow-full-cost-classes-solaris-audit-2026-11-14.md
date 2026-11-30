@@ -1,6 +1,6 @@
 # Grow 全量成本问题类与 Solaris 对照审计
 
-审计日期：2026-11-14。依据：grow 仓库 `codex/resume-working-state` 工作区（HEAD `cc9ee17a1` + 未提交改动，`openspec/changes/resume-from-working-state/` 全套文档更新至 2026-11-14 00:36），对照本仓库 `typescript/src`（行号为当前 src）。Solaris 侧判定均以源码核实为准；归属沿用 [实现交接](../handoff/loop-inputs-projection-fix-2026-11-13.md) 的 T1–T5/T6 划分。
+审计日期：2026-11-14。依据：grow 仓库 `codex/resume-working-state` 工作区（HEAD `cc9ee17a1` + 未提交改动，`openspec/changes/resume-from-working-state/` 全套文档更新至 2026-11-14 00:36），对照本仓库 `typescript/src`（行号为当前 src）。Solaris 侧判定均以源码核实为准；归属沿用 2026-11-13 wedge 修复任务划分（T1 TS Journal 解析缓存与 `id→versions` 索引、T2 TS `capture()` loop 兄弟扫描索引化、T3 TS `listInputs` 固定捕获复用、T4 Python 镜像、T5 Rust 镜像、T6 持久化派生索引与前沿尾部重放）。
 
 ## 1. Grow 隔夜新证据（背景）
 

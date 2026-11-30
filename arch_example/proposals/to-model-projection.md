@@ -1,1 +1,0 @@
-<!-- SPEC GAP: 本条已改判——toModel 是 docs/design/runtime/01-system.md §1.8 字段表(:165)定义、三语言已实现(tools.ts:26 / tools.rs:22 / tools.py:13)的既有合同能力;arch_example 的 core/tool/model_projection.py 忠实于 §1.9 三分,予以保留。真实缺口是:根 openspec/specs/ 零条款(docs 权威 vs 根合同未收编)。应做的不是提案新能力,而是把 toModel 条款收进 tool-conversations spec 并三语言验收。本文件原提案(text)作废。 -->

@@ -115,7 +115,7 @@ loop 的合同比这个更硬。`openspec/specs/loop-channel/spec.md`「单轮�
 
 ## 排期
 
-在途事实以交接 [loop-inputs-projection-fix-2026-11-13](../handoff/loop-inputs-projection-fix-2026-11-13.md) 2026-11-16 一节为准：T6 的 TypeScript 片 0/3/4/5 已验收，Python/Rust 镜像未交付，且按语言内 change 另排，禁止打成一个语言包。父任务称该镜像进行中。本工作区看不到那份未入库的 transport 日志。
+在途事实以 2026-11-16 当时 T6 进展为准：TypeScript 侧片 0（冷开探针触发并列绝对门 E1 p95=272.3ms>250ms）、片 3（不可变生成索引文件 + manifest 发布）、片 4（loop/generation hydrate + 尾部等价，真实样本冷开 E1 中位 B 140.7→12.4ms、2B 270.2→16.6ms）与片 5（rewind 同代强制发布，B 136.8→12.8ms、2B 265.1→15.9ms）已验收，Python/Rust 镜像按语言内 change 另排且禁止打成一个大包（后于同日完成三语言收口）。本工作区看不到那份未入库的 transport 日志。
 
 建议顺序：
 

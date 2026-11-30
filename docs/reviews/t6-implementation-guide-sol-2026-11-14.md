@@ -2,7 +2,7 @@
 
 独立架构研判；指南日期 2026-11-14，文件核对日期以本次工作区为准。本文是实施建议，不是已交付声明。仓库中的交接材料已追加到 2026-11-15，本文引用这些后续证据时明确注明，不把它倒写成 11 月 14 日已经完成的验收。
 
-**裁决：持久化 T6 等触发，立即执行冷开 B/2B 评估；N2 与冷页增量推进可独立立项。** 当前已证实冷开全量读日志、历史大响应正文在 hydrate 时读回；本次指定材料中未找到一份满足固定工作集、固定尾部、fresh-process 对照及分段归因的 Solaris 冷开 B/2B 报告。已有热路径残留不能替代这个门槛。若评估触发，按本文的行为切片实施，第一版同时覆盖分支转换与恢复校验，不能先宣布“线性 session 完成”再补分支。依据：`typescript/src/storage/journal.ts:102`、`typescript/src/storage/newresponse.ts:347`、`docs/reviews/grow-resume-final-gaps-2026-11-14.md:34`；最新真实样本结果是冷开加首次整页 133.7ms，尚不是独立的 open p95（`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:890`）。
+**裁决：持久化 T6 等触发，立即执行冷开 B/2B 评估；N2 与冷页增量推进可独立立项。** 当前已证实冷开全量读日志、历史大响应正文在 hydrate 时读回；本次指定材料中未找到一份满足固定工作集、固定尾部、fresh-process 对照及分段归因的 Solaris 冷开 B/2B 报告。已有热路径残留不能替代这个门槛。若评估触发，按本文的行为切片实施，第一版同时覆盖分支转换与恢复校验，不能先宣布“线性 session 完成”再补分支。依据：`typescript/src/storage/journal.ts:102`、`typescript/src/storage/newresponse.ts:347`、`docs/reviews/grow-resume-final-gaps-2026-11-14.md:34`；最新真实样本（2026-11-15 ori5 卷 23,100,312B / 1,525 批 / 53 项，负载 18–30）结果是冷开加首次整页 133.7ms（修复前 151,587.7ms），尚不是独立的 open p95。
 
 ## 1. 决策必须服从的原则
 
@@ -17,7 +17,7 @@
 | P5 单写者与故障边界 | 卷锁先于 Journal 打开、写入或尾修；同进程复用句柄；写入结果不明即停止后续派发，重开查日志。备份仍是停服复制全卷。 | `docs/design/runtime/04-storage.md:50`、`:110`、`:118`；`typescript/src/storage/lock.ts:21` |
 | P6 分层与三语言 | 纯语言内部索引优化放语言 change；改变公开行为必须根合同和三语言验收。实现结构不机械互译，不要求三语言互开卷。 | `AGENTS.md:5`、`:7`、`:22`；`docs/README.md:13`、`:15`；`docs/design/runtime/04-storage.md:7` |
 | P7 版本与文档 | 首次正式发布前仍为整体、包与已声明 schema 的 0.1.0；内部索引格式有自身辨识，不冒充新公共 schema。README/架构/spec/change 各记自身事实，模块文件介绍随实现同步。 | `AGENTS.md:10`、`:11`、`:24`、`:26`；`README.md:15`、`:41` |
-| P8 对抗与证据 | 测持久接纳、幂等、当前授权、停止优先、冻结请求、工具配对、显式恢复；确定性工作量优先于单次耗时，受控与真实样本证据分开。 | `AGENTS.md:15`；`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:150` |
+| P8 对抗与证据 | 测持久接纳、幂等、当前授权、停止优先、冻结请求、工具配对、显式恢复；确定性工作量优先于单次耗时，受控与真实样本证据分开。 | `AGENTS.md:15`；2026-11-13 B/2B 五项最小充分验收法（正交扩大规模各自查末端、确定性工作量断言、冷建/热读/续页/追加分验、行为不变量、受控时间/内存补充） |
 
 **权威阅读顺序**：根 spec 判定当前行为，根 design 解释边界且可能含未来目标；语言 spec 规定实现约束，语言 README 和源码说明现状；review/handoff/research 是证据和建议，不能自行覆盖合同。本文后续“建议”“目标”“推断”均不等于当前实现。依据：`docs/README.md:3`、`:15`、`:62`；`README.md:77`、`:95`。本次按要求只写本文，以下所列文档同步均是将来实施任务，未修改其他文件。
 
@@ -45,11 +45,11 @@
 
 ### 2.2 既有数字能证明什么
 
-事故报告证实三层相乘与 22MB/1351 批/约 26 input 的生产形状；原报告建议改游标语义已被交接明确否决。依据：`docs/reviews/loop-inputs-projection-wedge-2026-11-13.md:11`、`:110`；`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:20`。
+事故报告证实三层相乘与 22MB/1351 批/约 26 input 的生产形状；原报告建议将 `listInputs` 游标语义改为增量 feed 已被 2026-11-13 裁决明确否决（`timeline-branches@0.1.0` 合同要求游标固定 `untilCommit` 不跟随 current，只优化同 `untilSeq` 的物化成本）。依据：`docs/reviews/loop-inputs-projection-wedge-2026-11-13.md:11`、`:110`。
 
-后续材料证实新 upper 的正文深复制成本显著下降，但仍约 51 次低于 sharedBase 的浅重放；N2 的 B=1351→2702 messages 11.20→22.88ms，主要成本是 snapshot clone，单独缓存 checkedTimeline 打不中主项。safePoints 的 point×chain 已修，不能列作待修事实。依据：`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:780`、`:810`、`:825`、`:852`、`:880`。（P2/P8）
+后续实测证实：增量共享快照（`b28aefb`/`543acfc`/`d61118b`，21.35MB / seq 1363 夹具）将新 upper 页读由 294.78ms / 39,844 clone 降至 5.61ms / 1,131 clone（热读 0.40ms / 0 clone），但仍约 51 次低于 `sharedBase` 的整段浅重放（批次访问 ~3.5 万次，耗时 ~0.93ms）；N2 的 B=1351→2702 `messages` 11.20→22.88ms（`B=1351` 中 `snapshot` 深克隆占 9.69ms / ~93%，`checkedTimeline` 仅 0.33ms / ~3%），单独缓存 `checkedTimeline` 打不中主项；`safePoints` 的 `creatingBranch` point×chain 二次项已由 `0a480a5` 线性化（B=1351 归属链步 217,511→1,351，中位 7.425ms→2.232ms；B=2702 870,044→2,702，27.675ms→4.261ms，独立评审 27 组 oracle 逐字节一致），不能列作待修事实。（P2/P8）
 
-11 月 15 日追加的真实 ori5 样本为 23,100,312 字节、1525 批、53 项；现版冷开加首次整页 133.7ms、热读 1.574–2.092ms、追加再读 51.7ms，宿主负载 18–30。它证明事故修复收益和 N1 真实存在（4 个正文 artifact 共约 64KB），不能证明冷开与总长解耦，也不能与早先“20.8MB journal 冷读 554MB/568ms”的合成页物化数字混用。依据：`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:890`。用户提及的 61MB 存量须另作清点，本文未读取其原件，大小、批数、开放工作与附件量均列为待核实。
+11 月 15 日追加的真实 ori5 样本（`macro-hourly/f16b87f3-…`，经公开入口 `listInputs({limit:200})` 对照 `126ecc2^` 与 `4dfe5e6`）为 23,100,312 字节、1,525 批、53 项；修复前冷开加首次整页 151,587.7ms、热读 139,463.9–161,127.0ms、追加再读 168,879.0ms，现版分别降至 133.7ms、1.574–2.092ms、51.7ms，宿主负载 18–30。它证明事故修复收益和 N1 真实存在（冷开同步读取全部 4 个正文 artifact 共约 64KB），不能证明冷开与总长解耦，也不能与早先“20.8MB journal 冷读 554MB/568ms”的合成页物化数字混用。用户提及的 61MB 存量须另作清点，本文未读取其原件，大小、批数、开放工作与附件量均列为待核实。
 
 ## 3. Grow：提炼机制、保留适用边界
 
@@ -76,15 +76,15 @@
 
 **建议协议，不是本轮实测结果。** 本轮仅只读核对与写本文；未执行会生成 fixture/构建物的测试或基准。将来评估记录源码内容摘要、包产物 SHA-256、Node 版本、机器/磁盘/宿主负载、配置、生成种子、journal/附件摘要、开放义务和固定尾部摘要；不用读取缓存命中率替代 API 端点。TS 必须 Node≥24，按项目指定 PATH（`AGENTS.md:30`）。
 
-B 表示完整提交批次数，S 表示物理日志字节，N 表示 input 数，W 表示执行必需的未决闭包及其字节，D 表示本页授权依赖，T 表示未发布尾部。测试每次查询**各自末端上界**，不能 B/2B 都查同一个旧上界；这是已有方法要求（`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:150`）。建议三组正交生成器：
+B 表示完整提交批次数，S 表示物理日志字节，N 表示 input 数，W 表示执行必需的未决闭包及其字节，D 表示本页授权依赖，T 表示未发布尾部。测试每次查询**各自末端上界**，不能 B/2B 都查同一个旧上界（否则会漏掉随规模增长的全扫描，这是 2026-11-13 B/2B 五项方法要求的第一条）。建议三组正交生成器：
 
 1. **闭合历史增长组**：B≈1351 / 2B≈2702，S≈22/44MB，再补 61MB 与约 122MB压力点；公共前缀一致。固定选中分支最后一页、W、D、N 和最近模型上下文；增加的是闭合工具/请求/usage 身份或不进入当前依赖的合法历史。单独扩大同 id 修订次数、无关 id 数，不能只加 padding。为闭合执行增长允许增加历史 input，但另报 N 并用正交组拆开影响。
-2. **生产形状组**：沿现有公开 loop fixture，26 轮、每轮 `work(7000B)+end`，加入真实 `read_artifact` offset/lineage、纠偏轮与多个历史 upper；N/2N、producers/2producers 分别扫。已有基座位于 `typescript/test/loop-fact-path-reuse.test.ts:10`、`:27`、`:59`；不能只用无材料 limit=1 的夹具冒充整页（既有评审已指出，`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:169`）。
+2. **生产形状组**：沿现有公开 loop fixture，26 轮、每轮 `work(7000B)+end`，加入真实 `read_artifact` offset/lineage、纠偏轮与多个历史 upper；N/2N、producers/2producers 分别扫。已有基座位于 `typescript/test/loop-fact-path-reuse.test.ts:10`、`:27`、`:59`；不能只用无材料 `limit: 1` 的夹具冒充整页（T1–T5 评审已指出：Journal `clones=0` 不覆盖 `deliverProjection` 每项 1 次的 `JSON.parse` 深复制，前期 0.003–0.005ms 仅测了 `limit: 1` 无材料页，不可外推至全页有材料读取）。
 3. **转换组**：A1..A3→A4，B 从 A3 分出并推进；固定 B 的 W/页/尾部，只增长 A 的不继承后缀；再测多代 rewind、仅摘要采用不增消息、空 B 与 A 同 head。逻辑结果必须先与 dense oracle 相等，依据 `openspec/specs/timeline-branches/spec.md:144`、`:149`、`:250`。
 
 fixture 用公开 SDK 的正常写路径及 stub provider/工具生成；纯存储合成数据只用于低层故障注入，分开标注。**固定W/D的可行性须先用计数核实**：压缩不免除被覆盖输入/具体资源的授权，增长选中路径的输入或工具可能连D一起增长（`docs/design/runtime/16-timeline-branches.md:81`、`:86`）。这类组用于“实际依赖增长”对照，不能冒充无关历史；固定组优先增长已经结束的其他loop轮、所选路径之外的闭合后缀或不影响该页闭包的合法修订。C2另选同一组目标页与依赖，生产整页组则保留真实D并拆出其成本。fixture的逻辑时钟/到期位置也须一致，不能让2B恰好多出deadline收尾。（P3/P4/P8）
 
-生产原件必须停服全卷复制、包含附件，在隔离位置使用，不向仓库提交；这延续 `docs/design/runtime/04-storage.md:118`、`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:73`。不为造 2B 原件随意拼接 JSONL，序号、owner、停止批和冻结引用都必须有效。（P3/P5/P8）
+生产原件必须停服全卷复制、包含附件，在隔离的 gitignore 目录（如 `/fixtures/`）使用，不向仓库提交；这延续 `docs/design/runtime/04-storage.md:118` 与 ori5 22MB 真实样本隔离取回纪律。不为造 2B 原件随意拼接 JSONL，序号、owner、停止批和冻结引用都必须有效。（P3/P5/P8）
 
 ### 4.2 必须测到 API 返回的端点
 
@@ -109,13 +109,13 @@ fixture 用公开 SDK 的正常写路径及 stub provider/工具生成；纯存�
 - 不触发：两条都不满足，或增长只属于实际 W/D/返回字节、业务 host 等待、fresh-process 启动。若只有 N2 读页失配，实施 N2 后复测，不以它强制引入磁盘协议。
 - 证据不足：样本数不足、两边尾部/依赖不同、只有 C2 无 C1、未区分句柄热开、全程高负载；维持“等触发”，不得记成不需要 T6。
 
-阈值应在运行前写入评估记录，不能看结果后调；若 22MB 已足够快而 GB 目标未定义，不以机械外推立项。当前 O(S) 源码事实是长期容量债务，不等于已经跨过本轮实测门槛（`typescript/src/storage/journal.ts:102`；既有交接 `docs/handoff/loop-inputs-projection-fix-2026-11-13.md:129`、`:670`）。（P2/P8）
+阈值应在运行前写入评估记录，不能看结果后调；若 22MB 已足够快而 GB 目标未定义，不以机械外推立项。当前 O(S) 源码事实是长期容量债务（T1 评审估算 100×/2.2GB journal 内存索引约 3–7GB，且整文件解码受 V8 字符串上限 536,870,888 UTF-16 单元约束；N1 历史正文冷开读回已登记为触发式语义决策项，需由生产冷开 p95 超预算或 T6 持久索引触发），不等于已经跨过本轮实测门槛（`typescript/src/storage/journal.ts:102`）。（P2/P8）
 
 ## 5. 独立立项裁决与边界
 
 **现在做**：触发评估；N2 的统一版本读取/冷页增量设计与低层可失败测试。**等触发**：持久化 T6 的编码及新增磁盘格式。**不做**：为等待评估预写未使用的序列化框架、把完整 Map 序列化为 working-state 文件、为了“跨语言”强推同一种内部文件编码。（P2/P6；`AGENTS.md:5`、`:14`）
 
-理由不是冷开没有线性成本，而是已有最新真实端点 133.7ms 没分离 C1，也没有 B/2B；历史“材料 × 全表”的触发已由内存级优化处理，且热路径优化与持久层成本是不同决策（`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:210`、`:264`、`:890`）。该裁决保留 G1 的条件，但推翻“所有剩余项都应合并成一个 T6 大任务”的实施方式：共享内部读取边界，分行为交付。（P2/P8）
+理由不是冷开没有线性成本，而是已有最新真实端点 133.7ms（2026-11-15 ori5 样本冷开+首整页）没分离 C1，也没有 B/2B；历史“材料 × 全表”的触发已由内存级材料定位复用（`3b1e960`，1,040 producers Map 遍历由 17,097,600 降至 8,220、双轮中位由 754.6ms 降至 9.2ms）处理，且热路径优化与持久层成本是不同决策。该裁决保留 G1 的条件，但推翻“所有剩余项都应合并成一个 T6 大任务”的实施方式：共享内部读取边界，分行为交付。（P2/P8）
 
 **合同分界必须提前定**：纯引用索引、版本定位和尾部重放在保持行为等价时是语言内 change，已有 MAY 足够（`openspec/specs/timeline-branches/spec.md:138`）。但 N1 将“历史正文丢失导致 open 失败”改成“open 成功、消费失败”是可观察错误时机变化，不能只因索引叫内部就自动豁免根 change。现有 F11 明确基础打开校验正文、snapshot/versions 读取不再附件 I/O（`openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md:19`、`:23`、`:80`）；TS 当前 spec 也描述冷开先 hydrate（`typescript/openspec/specs/native-runtime/spec.md:43`）。建议 N1 单独根 change 澄清冷开必需集与错误时机，并三语言逐项验收；不改写历史归档任务。版本均留 0.1.0。（P3/P6/P7）
 
@@ -307,7 +307,7 @@ generation只在完整canonical rewind批后发布，复用安全点当时的sta
 
 建议首版采用**停服全卷备份后的离线预建**，因为现有部署合同是单卷owner，无session级跨进程lease。步骤：
 
-1. 停服务，复制完整原卷含artifacts，给副本记录journal/附件清单和源身份；22MB真实样本按交接已确认形状，61MB另清点。不得重编码、截断、改JSONL或把索引生成当业务迁移（`docs/design/runtime/04-storage.md:118`；`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:890`）。（P1/P5）
+1. 停服务，复制完整原卷含artifacts，给副本记录journal/附件清单和源身份；22MB真实样本（2026-11-15 已核 ori5 `macro-hourly` 卷：23,100,312B / 1,525 批 / 53 项 + 4 个正文 artifact 共 ~64KB）按已确认形状，61MB另清点。不得重编码、截断、改JSONL或把索引生成当业务迁移（`docs/design/runtime/04-storage.md:118`）。（P1/P5）
 2. 在目标卷取得现有VolumeLock；**不先构造会打开writer并修尾的Journal**。用只读流式scanner固定最后完整边界，验证全量关系与必要正文，建候选索引。无换行尾仅记录为待writer处理，不在预建期修尾。锁必须先于任何卷内索引发布/日志修复；依据`docs/design/runtime/04-storage.md:110`、`typescript/src/server/agentServer.ts:441`、`typescript/src/storage/journal.ts:110`。（P3/P5）
 3. 候选完成后，在该session写入准入/最终发布串行段中重新open原文件，核目录/实体/stat/完整边界和竞争publication；没有变化才发布manifest，再进入正常Session还原/显式恢复。若变化，候选丢弃或在已证明纯append前提下验证delta后重建cut，不能拿旧校验释放执行。（P1/P3/P5）
 4. 启动服务；读取与recover分开，原loop停止/nextAt与pending工作保持原身份/期限。记录首次有索引开与第二次新进程开，验证没有重复派发。备份演练删全部索引后dense恢复，同样找回全部工作。（P1/P3/P8）
@@ -320,7 +320,7 @@ generation只在完整canonical rewind批后发布，复用安全点当时的sta
 
 ## 11. N2任务族的终点形态与T6关系
 
-**独立于落盘，先把内部读算法做对；T6复用相同版本根/引用语义再换磁盘后端。** 与“先缓存history.ts三函数”不同，N2要消除主成本snapshot全量物化和全量授权定位；现有实测clone约93%，checkedTimeline约3%（`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:835`）。不能以只省0.33ms的memoization验收全部族。（P2/P8）
+**独立于落盘，先把内部读算法做对；T6复用相同版本根/引用语义再换磁盘后端。** 与“先缓存history.ts三函数”不同，N2要消除主成本snapshot全量物化和全量授权定位；现有实测（2026-11-14 B=1351 / 2,868 条记录 `messages` 拆分）显示 `snapshot` 深克隆 9.69ms 占约 93%，`checkedTimeline` 仅 0.33ms 占约 3%，`readHistory` 1.06ms 占约 10%。不能以只省0.33ms的memoization验收全部族。（P2/P8）
 
 | 子问题 | 建议终点 | 与T6关系 |
 | --- | --- | --- |
@@ -329,13 +329,13 @@ generation只在完整canonical rewind批后发布，复用安全点当时的sta
 | conversationKey线性find | 同版本`conversationId→recordKey/生命周期ref`精确定位；还要证明属于固定路径，兄弟id不可读。 | 可先内存，后磁盘；不能只用当前CID→key表。现状`typescript/src/session/history.ts:245`。 |
 | messages全量后slice/G8 | 按原物理index lower_bound到本页，投影本页+真实配对/来源依赖；不改nextPosition含义。消息压缩不缩短公开原文页。 | 与磁盘页reader共享；不是新公开游标格式。现状`typescript/src/session/history.ts:178`；合同`openspec/specs/session-service/spec.md:176`。 |
 | 连续新upper冷页 | 状态根从上一验证版本apply新批次；旧终态的捕获按其firstTerminal/原history状态复用，当前runtime仍即时派生，当前授权逐次执行；不同历史upper不再反复从1浅重放。 | 先内存实现可验；T6冷开hydrate同一根。现状`typescript/src/session/inputs.ts:509`、`typescript/src/storage/journal.ts:269`。 |
-| 内存峰值/别名 | 按decode字节+传递引用给总预算，计入projection、askHold、dependencies、page临时对象；返回对象隔离、缓存内部不可变、close释放。条目LRU只作辅助手段。 | T6不能用页数遮掩全JSON对象驻留。既有内存反例`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:437`、`:579`。 |
+| 内存峰值/别名 | 按decode字节+传递引用给总预算，计入projection、askHold、dependencies、page临时对象；返回对象隔离、缓存内部不可变、close释放。条目LRU只作辅助手段。 | T6不能用页数遮掩全JSON对象驻留。既有内存反例：256条投影LRU在22MB样本上冷读前/后/追加后 `heapUsed` 达 54.9→1,202.2→2,327.0MB（连读10个上界达10.16GB）；改为仅留最近2个上界（`f2214d1`）后虽不再随上界数增长，但8/26轮净堆仍呈155/505MB线性（两上界328/1,031MB），随“页内input数×前缀正文×2”结构性增长。 |
 
 先建立一种内部版本读取边界，按行为分别派发写权；`inputs.ts/history.ts/facts.ts`的交叉点由同一任务持有，其他片不并行改它们。T6不要求N2所有墙钟优化先完成，但必须等版本接口和校验所有权稳定，避免落盘一个会立刻废弃的整Map格式。（P2/P6）
 
 ## 12. 行为切片：TS先行，逐项三语对照验收
 
-Tier在本文的操作含义：Tier 1=局部纯数据/只读成本；Tier 2=公开读取、固定历史或授权边界，须集成/差分；Tier 3=持久化发布、恢复/执行资格、进程崩溃，须真实子进程与分发消费。已有交接将Journal公共读底座定为Tier 2（`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:43`）；本表的Tier 3是针对新增故障面的建议，不冒充仓库统一规范。
+Tier在本文的操作含义：Tier 1=局部纯数据/只读成本；Tier 2=公开读取、固定历史或授权边界，须集成/差分；Tier 3=持久化发布、恢复/执行资格、进程崩溃，须真实子进程与分发消费。既有2026-11-13验收计划将Journal公共读底座（append失效、损坏不放过、缓存vs全量重放随机差分）定为Tier 2；本表的Tier 3是针对新增故障面的建议，不冒充仓库统一规范。
 
 每项先TS达成独立验收，再为Python/Rust实现同一行为；**不采用“TS全做完再打一个Python移植包、Rust移植包”**。每片都带各自语言change、模块README/测试和对应完成证据；尚未完成的语言不标共同完成。（P6/P7）
 
@@ -384,7 +384,7 @@ E6/E7尚未全部覆盖时可发布窄片的代码与测试，但未覆盖的ses
 
 - 已迁移indexed C1：median≤30ms、p95≤50ms；C1+首次整页listInputs：median≤100ms、p95≤200ms。若真实材料闭包本身越界，拆出D及实际读取字节后给证据，不靠换limit或去材料凑数。
 - 热整页及一次无关append后的同形页：p95≤20ms；分支messages固定50条：p95≤20ms（正文总输出≤64KiB的受控组），旧cursor与新页各验。
-- 22→约44MB的fixed-W/T对照满足§13.1，不因真实原件只有4个artifact就省略千级历史artifact增长组。真实现版133.7ms是“open+首整页”高负载单次结果，不能报“open从133ms降到30ms”而未先分离C1（`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:896`）。
+- 22→约44MB的fixed-W/T对照满足§13.1，不因真实原件只有4个artifact就省略千级历史artifact增长组。2026-11-15真实现版133.7ms是“冷开+首整页（limit:200，53项）”在宿主负载18–30下的合并结果（对照修复前151,587.7ms；热读1.574–2.092ms；追加再读51.7ms），不能报“open从133ms降到30ms”而未先分离C1。
 - 无索引首次迁移时间、峰值内存、artifact总量、正常提交新增索引字节/写放大独立报告，不纳入以上indexed指标。建议正常32KiB以下小批的索引维护p95≤5ms，强制publication另报sync开销；若做不到先归因数据库/目录sync，不偷偷调大tail掩盖。
 
 支持范围的61MB和其2倍样本用同协议，不机械外推22MB结果；GB级是压力与容量声明，不能从某次22MB验收宣称无限历史可持续。可执行容量上限若要公开化另走共同合同，不在内部索引里静默拒绝原来合法session。（P2/P6/P8）
@@ -403,7 +403,7 @@ E6/E7尚未全部覆盖时可发布窄片的代码与测试，但未覆盖的ses
 
 ### 14.2 本任务族不引入的能力
 
-- 不改变loop每轮执行语义，不做scheduled-resume产品模式；原交接已将其列为独立共同change（`docs/handoff/loop-inputs-projection-fix-2026-11-13.md:81`）。（P2/P6）
+- 不改变loop每轮执行语义，不做scheduled-resume产品模式（2026-11-13已裁决该模式改动loop channel语义、压缩边界与04章存储表述，须作为独立共同change走根目录流程，且不根治append-only读取耦合）。（P2/P6）
 - 不改input/messages游标为增量feed，不添加N3字节续读、不截断单条正文；公开合同保持固定分支/head/upper/位置（`openspec/specs/timeline-branches/spec.md:240`；`openspec/specs/session-service/spec.md:178`）。（P4/P6）
 - 不建设独立working-state权威文件、第二执行账本、后台日志压缩/GC、全局附件去重、热备份协议、分布式lease或跨语言互开数据卷（`docs/design/runtime/04-storage.md:7`、`:9`、`:34`、`:118`、`:124`）。（P1/P2/P5）
 - 不把listSessions的全部目录扫描顺便改成SQLite列表产品。它可另立投影任务；本次只改善单session冷加载，列表多session总成本另量（`typescript/src/server/agentServer.ts:569`；`docs/design/runtime/04-storage.md:92`）。（P2）
