@@ -13,9 +13,9 @@
 
 | 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
 |---|---|---|---|
-| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**351/351 通过**（含 `v0-8-0-dynamic-surface-and-tool-pool.test.ts` 16 项对抗测试，覆盖并发 `updateSurface`、同 Schema 重连、`locked/dynamic`、三层覆盖、Layer 7 `<tool_changes>`、`toolsMode: 'disabled'` 与 v4 `409` 预检） | `npm run test:package`：**PASS**（`0.8.0`, 205 entries, 8 prompts）；`examples/macro-observatory` **128/128 通过**（+ 1 环境跳过） | **APPROVED**（2 轮独立审查，`0 P0 / 0 P1 / 0 P2`） |
-| **Python** | `.venv/bin/python -m pytest -q tests`：**208 passed, 380 subtests passed**（含 `test_v0_8_0_dynamic_host_surface_and_tool_pool.py` 18 项对抗测试） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.8.0-py3-none-any.whl`, 117 entries, 8 prompts） | **APPROVED**（2 轮独立审查，`0 P0 / 0 P1 / 0 P2`） |
-| **Rust** | `cargo test --offline --locked --all-features`：**264 passed, 0 failed**（190 unit + 74 integration，含 `v0_8_0_dynamic_host_surface_and_tool_pool.rs` 11 项对抗测试）；`--lib`：**188 passed** | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.8.0.crate`, 156 entries, 8 prompts；已清理 `rust/target`） | **APPROVED**（2 轮独立审查，`0 P0 / 0 P1 / 0 P2`） |
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**351/351 通过**（含 `v0-8-0-dynamic-surface-and-tool-pool.test.ts` 16 项对抗测试）；`probe-scheduling-benchmark --self-test` 通过 | `npm run test:package`：**PASS**（`0.8.0`, 229 entries, 8 prompts）；`examples/macro-observatory` **129/129 通过**（+ 1 环境跳过） | 功能 2 轮 + 内部 6 层无环重构 2 轮全部 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，106 文件 774 边 0 向上/0 SCC） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**208 passed, 380 subtests passed**（含 `test_v0_8_0_dynamic_host_surface_and_tool_pool.py` 18 项对抗测试） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.8.0-py3-none-any.whl`, 122 entries, 8 prompts） | 功能 2 轮 + Pythonic 扁平 6 层重构 2 轮全部 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，AST 全作用域 0 向上/0 SCC） |
+| **Rust** | `cargo test --offline --locked --all-features`：**264 passed, 0 failed**（190 unit + 74 integration，含 `v0_8_0_dynamic_host_surface_and_tool_pool.rs` 11 项对抗测试）；`--lib`：**188 passed**；`v070_p0_2` 5× 压测通过 | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.8.0.crate`, 180 entries, 8 prompts；已清理 `rust/target`） | 功能 2 轮 + Edition 2024 6 层无环重构 2 轮全部 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，0 顶层/子模块/存储 SCC） |
 
 ## 2026-11-30 声明式存储布局、中性锁文件名、会话级排他锁与跨语言独立审计（v0.7.0 三语言齐平归档）
 

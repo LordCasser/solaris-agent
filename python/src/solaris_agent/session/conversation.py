@@ -1,0 +1,226 @@
+"""Public ConversationHandle bound to one conversationId inside a Session."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..errors import ServiceError
+from ..observation.views import (
+    project_conversation_activity,
+    project_last_response,
+)
+from ..records.conversation import (
+    load_conversation_messages,
+    load_conversation_turns,
+)
+from ..util.json_copy import clone
+
+
+class ConversationHandle:
+    """Public handle bound to one ``conversationId`` inside a ``Session``."""
+
+    def __init__(self, session: Any, conversation_id: str) -> None:
+        self._session = session
+        self.id = conversation_id
+
+    def record(self) -> dict[str, Any]:
+        self._session._ensure_open()
+        rec = self._session.get_conversation(self.id)
+        if rec is None:
+            raise ServiceError("conversation-not-found", 404, {"conversationId": self.id})
+        return clone(rec)
+
+    def messages(self) -> list[dict[str, Any]]:
+        self._session._ensure_open()
+        return clone(load_conversation_messages(self._session.records, self.id))
+
+    def turns(self) -> list[dict[str, Any]]:
+        self._session._ensure_open()
+        return clone(load_conversation_turns(self._session.records, self.id))
+
+    def activity(self) -> dict[str, Any]:
+        self._session._ensure_open()
+        drv = self._session.drivers.get(self.id)
+        return project_conversation_activity(
+            self._session.records,
+            self.id,
+            live_phase=drv.phase if drv else None,
+        )
+
+    def context(self) -> dict[str, Any]:
+        return self._session.context(self.id)
+
+    def context_budget(self) -> dict[str, Any]:
+        return self._session.context_budget(self.id)
+
+    def response(self) -> dict[str, Any] | None:
+        self._session._ensure_open()
+        return project_last_response(self._session.records, self.id)
+
+    def task_board(self) -> dict[str, Any] | None:
+        return self._session.task_board(self.id)
+
+    taskBoard = task_board
+
+    def list_tools(
+        self,
+        filter: dict[str, Any] | None = None,
+        *,
+        owner: str | None = None,
+        kind: str | None = None,
+        group: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._session.list_tools(
+            self.id,
+            filter,
+            owner=owner,
+            kind=kind,
+            group=group,
+        )
+
+    listTools = list_tools
+
+    async def steer(self, behaviors_or_content: str | list[dict[str, Any]], *, request_id: str | None = None) -> dict[str, Any]:
+        behaviors = (
+            [{"type": "message", "content": behaviors_or_content}]
+            if isinstance(behaviors_or_content, str)
+            else behaviors_or_content
+        )
+        return await self.directive("steer", behaviors, request_id=request_id)
+
+    async def interrupt(
+        self,
+        behaviors: list[dict[str, Any]] | None = None,
+        *,
+        request_id: str | None = None,
+        cancel_running_tools: bool = False,
+    ) -> dict[str, Any]:
+        return await self.directive(
+            "interrupt",
+            [] if behaviors is None else behaviors,
+            request_id=request_id,
+            cancel_running_tools=cancel_running_tools,
+        )
+
+    async def when_idle(self, *, timeout_s: float | None = None) -> None:
+        await self._session.when_idle(timeout_s=timeout_s)
+
+    async def submit(self, content: str | list[dict[str, Any]], *, request_id: str | None = None) -> dict[str, Any]:
+        return await self._session.directive(
+            "followUp",
+            [{"type": "message", "content": content}],
+            conversation_id=self.id,
+            request_id=request_id,
+        )
+
+    async def directive(
+        self,
+        control: str,
+        behaviors: list[dict[str, Any]],
+        *,
+        request_id: str | None = None,
+        cancel_running_tools: bool = False,
+        cascade_children: bool = True,
+    ) -> dict[str, Any]:
+        return await self._session.directive(
+            control,
+            behaviors,
+            conversation_id=self.id,
+            request_id=request_id,
+            cancel_running_tools=cancel_running_tools,
+            cascade_children=cascade_children,
+        )
+
+    async def cancel(self, *, cascade_children: bool = True, request_id: str | None = None) -> dict[str, Any]:
+        return await self._session.cancel_conversation(
+            self.id,
+            cascade_children=cascade_children,
+            request_id=request_id,
+        )
+
+    async def resume(self) -> dict[str, Any]:
+        return await self._session.resume(conversation_id=self.id)
+
+    async def compact(
+        self,
+        *,
+        focus: str | None = None,
+        model: str | None = None,
+        tools_mode: str | None = None,
+    ) -> dict[str, Any] | None:
+        return await self._session.compact(
+            conversation_id=self.id,
+            focus=focus,
+            model=model,
+            tools_mode=tools_mode,
+        )
+
+    async def post_event(
+        self,
+        *,
+        source: str,
+        content: str,
+        data: Any = None,
+        artifact_refs: list[str] | None = None,
+        coalesce_key: str | None = None,
+        request_id: str | None = None,
+        wake: str = "always",
+    ) -> dict[str, Any]:
+        return await self._session.post_event(
+            source=source,
+            content=content,
+            conversation_id=self.id,
+            data=data,
+            artifact_refs=artifact_refs,
+            coalesce_key=coalesce_key,
+            request_id=request_id,
+            wake=wake,
+        )
+
+    async def sideband(
+        self,
+        *,
+        directive_prompt: str,
+        model: str | None = None,
+        effort: str | None = None,
+        max_output_tokens: int | None = None,
+        output_schema: dict[str, Any] | None = None,
+        tools_mode: str = "inherit",
+        on_complete: Any = None,
+    ) -> dict[str, Any]:
+        return await self._session.run_sideband_for(
+            self.id,
+            directive_prompt=directive_prompt,
+            model=model,
+            effort=effort,
+            max_output_tokens=max_output_tokens,
+            output_schema=output_schema,
+            tools_mode=tools_mode,
+            on_complete=on_complete,
+        )
+
+    async def probe(
+        self,
+        *,
+        prompt: str,
+        model: str | None = None,
+        effort: str | None = None,
+        max_output_tokens: int | None = None,
+        output_schema: dict[str, Any] | None = None,
+        tools_mode: str = "inherit",
+    ) -> dict[str, Any]:
+        """Pure read-only sideband inspection (zero writeback)."""
+        return await self._session.run_sideband_for(
+            self.id,
+            directive_prompt=prompt,
+            purpose="probe",
+            model=model,
+            effort=effort,
+            max_output_tokens=max_output_tokens,
+            output_schema=output_schema,
+            tools_mode=tools_mode,
+            on_complete=None,
+        )
+
+    async def close(self) -> dict[str, Any]:
+        return await self._session.conversations.close(self.id)

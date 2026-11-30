@@ -1,9 +1,9 @@
 /** Session-owned exact attempt observations, ordinals, and append boundary settlement. */
-import { AttemptObservation } from '../core/model/observation.js';
-import { stoppedUnknownAttempt, type AttemptRecord } from '../core/model/attempt.js';
 import type { Usage, UsageField } from '../llm/types.js';
+import { AttemptObservation } from '../observation/observation.js';
 import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
 import { parseMessageKey, parseTurnKey } from '../records/conversation.js';
+import { stoppedUnknownAttempt, type AttemptRecord } from '../llm/attempt.js';
 import type { Change } from '../storage/journal.js';
 import { isJsonObject } from '../util/json.js';
 

@@ -2,7 +2,7 @@
 import { ServiceError } from '../errors/serviceError.js';
 import { newRef } from '../util/ids.js';
 import { isJsonObject } from '../util/json.js';
-import type { StoredMessage } from './conversation.js';
+import type { StoredMessage } from './message.js';
 
 export type SyntheticExchangeKind =
   | 'conversation_consulted'

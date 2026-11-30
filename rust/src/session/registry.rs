@@ -1,313 +1,38 @@
-//! ConversationHandle and ConversationRegistry enforcing topology, toolPool, and reparent invariants.
+//! Conversation tree registry: topology creation, reparenting, single foreground focus,
+//! child spawning reservation, peer wake, and observation snapshots.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
-use crate::core::execution::compaction::CompactOptions;
-use crate::core::model::selection::validate_model_for_profile;
-use crate::core::sideband::SidebandOptions;
-use crate::core::surface::views::{project_conversation_activity, project_last_response};
-use crate::core::tool::registry::{
-    child_cap_tools, conversation_pool_boundary_tools, parent_group_patterns,
-    parent_static_boundary, parse_conversation_tool_pool,
-};
 use crate::definitions::profile::valid_conversation_id;
 use crate::definitions::{
-    ContentPart, RESERVED_TOOL_NAMES, SidebandToolsMode, ToolPoolMode, valid_tool_group_pattern,
-    valid_tool_name,
+    RESERVED_TOOL_NAMES, ToolPoolMode,
+    valid_tool_group_pattern, valid_tool_name,
 };
 use crate::errors::{Error, Result};
 use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, ConversationToolPool, SESSION_META_KEY, conversation_change,
-    session_meta_change,
+    CONVERSATION_PREFIX, ConversationToolPool, SESSION_META_KEY, conversation_change, load_conversation_turns, message_change, session_meta_change,
+    turn_change,
 };
-use crate::records::task_board::{build_initial_task_board, task_board_change};
-use crate::server::surface::{
-    EffectiveSurface, SessionToolEntry, ToolListFilter, intersect_group_patterns,
+use crate::records::task_board::{build_initial_task_board, load_task_board, task_board_change};
+use crate::runtime::context::selection::validate_model_for_profile;
+use crate::runtime::taskboard::can_read_conversation_task_board;
+use crate::runtime::tools::registry::{
+    child_cap_tools, conversation_pool_boundary_tools, parent_group_patterns,
+    parent_static_boundary, parse_conversation_tool_pool,
 };
-use crate::session::directive::DirectiveOptions;
-use crate::session::{PostEventOptions, Session};
+use crate::definitions::ResolveSpawnMetadataContext;
+use crate::session::session::{Session, SessionState};
+use crate::surface::{EffectiveSurface, intersect_group_patterns};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
 
-/// Options for read-only [`ConversationHandle::probe_with`] inspection.
-#[derive(Clone, Debug, Default)]
-pub struct ProbeOptions {
-    pub prompt: String,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub output_schema: Option<Value>,
-    pub tools_mode: Option<SidebandToolsMode>,
-}
-
-impl ProbeOptions {
-    pub fn new(prompt: impl Into<String>) -> Self {
-        Self {
-            prompt: prompt.into(),
-            ..Default::default()
-        }
-    }
-
-    pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
-    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
-        self.effort = Some(effort.into());
-        self
-    }
-
-    pub fn with_output_schema(mut self, schema: Value) -> Self {
-        self.output_schema = Some(schema);
-        self
-    }
-
-    pub fn with_tools_mode(mut self, tools_mode: SidebandToolsMode) -> Self {
-        self.tools_mode = Some(tools_mode);
-        self
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CreateConversationOptions {
-    pub profile_id: String,
-    pub parent_id: Option<String>,
-    pub conversation_id: Option<String>,
-    pub retention: Option<String>,
-    pub tools: Option<Vec<String>>,
-    /// Optional explicit host-defined tool pool (ignored on `conversation_spawn` delegation,
-    /// which always enforces strict monotonic convergence from parent's toolPool boundary).
-    pub tool_pool: Option<ConversationToolPool>,
-    pub model: Option<String>,
-    pub instructions: Option<String>,
-    pub metadata: Option<Value>,
-    pub initial_tasks: Option<Vec<Value>>,
-}
-
-impl CreateConversationOptions {
-    pub fn new(profile_id: impl Into<String>) -> Self {
-        Self {
-            profile_id: profile_id.into(),
-            ..Default::default()
-        }
-    }
-}
-
-/// Public handle bound to one `conversationId` inside a `Session`.
-#[derive(Clone)]
-pub struct ConversationHandle {
-    session: Arc<Session>,
-    id: String,
-}
-
-impl std::fmt::Debug for ConversationHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationHandle")
-            .field("id", &self.id)
-            .finish()
-    }
-}
-
-impl ConversationHandle {
-    pub(crate) fn new(session: Arc<Session>, id: String) -> Self {
-        Self { session, id }
-    }
-
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub fn record(&self) -> Result<Value> {
-        self.session.with_state(|st| {
-            st.get_conversation(&self.id).ok_or_else(|| {
-                Error::new("conversation-not-found", 404)
-                    .with_details(json!({"conversationId": self.id}))
-            })
-        })
-    }
-
-    pub fn messages(&self) -> Result<Vec<Value>> {
-        self.session.messages(Some(&self.id))
-    }
-
-    pub fn turns(&self) -> Result<Vec<Value>> {
-        self.session.turns(Some(&self.id))
-    }
-
-    pub fn activity(&self) -> Result<Value> {
-        let phase = self.session.driver_phase(&self.id);
-        self.session.with_state(|st| {
-            Ok(project_conversation_activity(
-                st.journal.records(),
-                &self.id,
-                phase.as_deref(),
-            ))
-        })
-    }
-
-    pub fn context(&self) -> Result<Value> {
-        self.session.context(Some(&self.id))
-    }
-
-    pub fn context_budget(&self) -> Result<Value> {
-        self.session.context_budget(Some(&self.id))
-    }
-
-    pub fn response(&self) -> Result<Option<Value>> {
-        self.session
-            .with_state(|st| Ok(project_last_response(st.journal.records(), &self.id)))
-    }
-
-    pub fn task_board(&self) -> Result<Option<Value>> {
-        self.session.task_board(Some(&self.id))
-    }
-
-    pub fn list_tools(&self, filter: Option<ToolListFilter>) -> Result<Vec<SessionToolEntry>> {
-        self.session.list_tools(Some(&self.id), filter)
-    }
-
-    pub async fn submit(&self, content: &str, request_id: Option<&str>) -> Result<Value> {
-        self.session
-            .submit(content, Some(&self.id), request_id)
-            .await
-    }
-
-    pub async fn submit_parts(
-        &self,
-        content: Vec<ContentPart>,
-        request_id: Option<&str>,
-    ) -> Result<Value> {
-        self.session
-            .submit_parts(content, Some(&self.id), request_id)
-            .await
-    }
-
-    pub async fn post_event(&self, mut opts: PostEventOptions) -> Result<Value> {
-        opts.conversation_id = Some(self.id.clone());
-        self.session.post_event(opts).await
-    }
-
-    pub async fn directive(
-        &self,
-        control: &str,
-        behaviors: Vec<Value>,
-        mut options: DirectiveOptions,
-    ) -> Result<Value> {
-        options.conversation_id = Some(self.id.clone());
-        self.session.directive(control, behaviors, options).await
-    }
-
-    pub async fn cancel(
-        &self,
-        cascade_children: bool,
-        request_id: Option<&str>,
-    ) -> Result<Value> {
-        self.session
-            .cancel_conversation(&self.id, cascade_children, request_id)
-            .await
-    }
-
-    pub async fn resume(&self) -> Result<Value> {
-        self.session.resume(Some(&self.id)).await
-    }
-
-    pub async fn compact(&self, options: Option<CompactOptions>) -> Result<Option<Value>> {
-        self.session.compact(Some(&self.id), options).await
-    }
-
-    pub async fn sideband(&self, opts: SidebandOptions) -> Result<Option<Value>> {
-        self.session.run_sideband_for(&self.id, opts).await
-    }
-
-    /// Pure read-only sideband inspection (zero writeback).
-    pub async fn probe(
-        &self,
-        prompt: &str,
-        model: Option<String>,
-        effort: Option<String>,
-        output_schema: Option<Value>,
-    ) -> Result<Option<Value>> {
-        self.probe_with(ProbeOptions {
-            prompt: prompt.to_owned(),
-            model,
-            effort,
-            output_schema,
-            tools_mode: None,
-        })
-        .await
-    }
-
-    /// Pure read-only sideband inspection supporting configurable `tools_mode` (`Inherit | Disabled`).
-    pub async fn probe_with(&self, probe: ProbeOptions) -> Result<Option<Value>> {
-        let mut opts = SidebandOptions::new(probe.prompt);
-        opts.purpose = "probe".to_owned();
-        opts.model = probe.model;
-        opts.effort = probe.effort;
-        opts.output_schema = probe.output_schema;
-        if let Some(tm) = probe.tools_mode {
-            opts.tools_mode = tm;
-        }
-        opts.on_complete = None;
-        self.session.run_sideband_for(&self.id, opts).await
-    }
-
-    pub async fn close(&self) -> Result<Value> {
-        self.session.conversations().close(&self.id).await
-    }
-}
-
-/// Pure helper: list children of `parent_id` directly from journal records.
-pub(crate) fn children_of_in_records(
-    records: &BTreeMap<String, Value>,
-    parent_id: &str,
-    include_closed: bool,
-) -> Vec<Value> {
-    let mut out = Vec::new();
-    for (k, val) in records {
-        if k.starts_with(CONVERSATION_PREFIX)
-            && val.is_object()
-            && val["parentId"].as_str() == Some(parent_id)
-            && (include_closed || val["lifecycle"].as_str() != Some("closed"))
-        {
-            out.push(val.clone());
-        }
-    }
-    out
-}
-
-/// Pure helper: true iff `target_id` is a STRICT descendant of `ancestor_id`.
-pub(crate) fn is_descendant_in_records(
-    records: &BTreeMap<String, Value>,
-    ancestor_id: &str,
-    target_id: &str,
-) -> bool {
-    if ancestor_id == target_id {
-        return false;
-    }
-    let mut cur = records
-        .get(&format!("{CONVERSATION_PREFIX}{target_id}"))
-        .filter(|v| v.is_object());
-    let mut seen: HashSet<String> = HashSet::new();
-    while let Some(rec) = cur {
-        let Some(pid) = rec["parentId"].as_str() else {
-            return false;
-        };
-        if pid == ancestor_id {
-            return true;
-        }
-        if !seen.insert(pid.to_owned()) {
-            return false;
-        }
-        cur = records
-            .get(&format!("{CONVERSATION_PREFIX}{pid}"))
-            .filter(|v| v.is_object());
-    }
-    false
-}
+pub use super::conversation::{ConversationHandle, CreateConversationOptions, ProbeOptions};
+pub(crate) use crate::records::conversation::{children_of_in_records, is_descendant_in_records};
 
 /// Multi-Conversation tree registry enforcing structural safety invariants (Layer 1).
 #[derive(Clone)]
@@ -962,4 +687,401 @@ fn validate_host_custom_tool_pool(custom_tp: &ConversationToolPool) -> Result<()
         }
     }
     Ok(())
+}
+
+impl Session {
+    pub(crate) async fn spawn_child(
+        self: &Arc<Self>,
+        parent_cid: &str,
+        parent_turn_id: &str,
+        call_ref: &str,
+        args: &Value,
+        call_cancel: &watch::Receiver<bool>,
+        batch_abort: &watch::Receiver<bool>,
+    ) -> Result<Value> {
+        self.ensure_compatible()?;
+
+        struct SpawnReservationGuard<'a> {
+            session: &'a Session,
+            parent_cid: String,
+            child_cid: String,
+            active: bool,
+        }
+        impl Drop for SpawnReservationGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                {
+                    let mut st = self.session.lock_state_raw();
+                    st.pending_spawn_ids.remove(&self.child_cid);
+                    st.pending_spawn_profiles.remove(&self.child_cid);
+                    if let Some(cnt) = st.pending_spawn_counts_by_parent.get_mut(&self.parent_cid) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            st.pending_spawn_counts_by_parent.remove(&self.parent_cid);
+                        }
+                    }
+                }
+                self.session.notify_state_change();
+            }
+        }
+
+        let child_cid = args["conversationId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("conv_{}", &new_ref()[..12]));
+        let mut opts =
+            CreateConversationOptions::new(args["profileId"].as_str().unwrap_or_default());
+        opts.parent_id = Some(parent_cid.to_owned());
+        opts.conversation_id = Some(child_cid.clone());
+        opts.retention = args["retention"].as_str().map(str::to_owned);
+        opts.tools = args["tools"].as_array().map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        });
+        opts.model = args["model"].as_str().map(str::to_owned);
+        opts.instructions = args["instructions"].as_str().map(str::to_owned);
+        let rem_cap = args["remainingDepth"].as_u64();
+        let allow_ask_override = args["allowAskUser"].as_bool();
+
+        // Phase 1 (short commit lock, ZERO .await): dry-run validate topology & delegation + reserve ID & child slot!
+        let (parent_profile_id, parent_metadata) =
+            self.with_state(|st| -> Result<(String, Option<Value>)> {
+                if *call_cancel.borrow() || *batch_abort.borrow() {
+                    return Err(Error::new("cancelled", 499));
+                }
+                let parent = st.get_conversation(parent_cid).ok_or_else(|| {
+                    Error::new("conversation-not-found", 404)
+                        .with_details(json!({"conversationId": parent_cid}))
+                })?;
+                let active_tid = load_conversation_turns(st.journal.records(), parent_cid)
+                    .into_iter()
+                    .rev()
+                    .find(|t| t["status"].as_str() == Some("running"))
+                    .and_then(|t| t["turnId"].as_str().map(str::to_owned));
+                if parent["lifecycle"].as_str() != Some("active")
+                    || active_tid.as_deref() != Some(parent_turn_id)
+                {
+                    return Err(Error::new("cancelled", 499));
+                }
+                self.conversations().prepare_conversation_locked(
+                    st,
+                    &opts,
+                    true,
+                    rem_cap,
+                    allow_ask_override,
+                )?;
+                st.pending_spawn_ids.insert(child_cid.clone());
+                st.pending_spawn_profiles
+                    .insert(child_cid.clone(), opts.profile_id.clone());
+                *st.pending_spawn_counts_by_parent
+                    .entry(parent_cid.to_owned())
+                    .or_insert(0) += 1;
+                let ppid = parent["profileKey"].as_str().unwrap_or_default().to_owned();
+                let pmeta = parent.get("metadata").filter(|v| v.is_object()).cloned();
+                Ok((ppid, pmeta))
+            })?;
+
+        let mut guard = SpawnReservationGuard {
+            session: self,
+            parent_cid: parent_cid.to_owned(),
+            child_cid: child_cid.clone(),
+            active: true,
+        };
+
+        // Outside commit lock: invoke optional host `resolve_spawn_metadata` hook racing with cancellation!
+        if let Some(hook) = self.core.resolve_spawn_metadata() {
+            let mut cc_rx = call_cancel.clone();
+            let mut ba_rx = batch_abort.clone();
+            if *cc_rx.borrow() || *ba_rx.borrow() {
+                return Err(Error::new("cancelled", 499));
+            }
+            let ctx = ResolveSpawnMetadataContext {
+                session_id: self.session_id().to_owned(),
+                parent_conversation_id: parent_cid.to_owned(),
+                parent_profile_id,
+                parent_metadata,
+                child_conversation_id: child_cid.clone(),
+                profile_id: opts.profile_id.clone(),
+            };
+            let hook_res = tokio::select! {
+                res = hook(ctx) => res,
+                _ = async {
+                    while !*cc_rx.borrow_and_update() {
+                        if cc_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => return Err(Error::new("cancelled", 499)),
+                _ = async {
+                    while !*ba_rx.borrow_and_update() {
+                        if ba_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => return Err(Error::new("cancelled", 499)),
+            }?;
+            match hook_res {
+                Some(m) => {
+                    if !m.is_object() || m.to_string().len() > 16_384 {
+                        return Err(Error::new("invalid-input", 400)
+                            .with_details(json!({"field": "metadata"})));
+                    }
+                    opts.metadata = Some(m);
+                }
+                None => {
+                    opts.metadata = None;
+                }
+            }
+        } else {
+            opts.metadata = parent_metadata;
+        }
+
+        // Phase 2 (short commit lock, ZERO .await): re-verify parent still active on same turn, commit child + optional initial turn!
+        let (rec, launch_child) =
+            self.with_state(|st| -> Result<(Value, Option<(String, String)>)> {
+                if *call_cancel.borrow() || *batch_abort.borrow() {
+                    return Err(Error::new("cancelled", 499));
+                }
+                let parent = st
+                    .get_conversation(parent_cid)
+                    .ok_or_else(|| Error::new("cancelled", 499))?;
+                let active_tid = load_conversation_turns(st.journal.records(), parent_cid)
+                    .into_iter()
+                    .rev()
+                    .find(|t| t["status"].as_str() == Some("running"))
+                    .and_then(|t| t["turnId"].as_str().map(str::to_owned));
+                if parent["lifecycle"].as_str() != Some("active")
+                    || active_tid.as_deref() != Some(parent_turn_id)
+                {
+                    return Err(Error::new("cancelled", 499));
+                }
+
+                st.pending_spawn_ids.remove(&child_cid);
+                st.pending_spawn_profiles.remove(&child_cid);
+                if let Some(cnt) = st.pending_spawn_counts_by_parent.get_mut(parent_cid) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        st.pending_spawn_counts_by_parent.remove(parent_cid);
+                    }
+                }
+                guard.active = false;
+
+                let mut conv_rec = self.conversations().prepare_conversation_locked(
+                    st,
+                    &opts,
+                    true,
+                    rem_cap,
+                    allow_ask_override,
+                )?;
+                let stamp = conv_rec["createdAt"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                conv_rec["createdBy"] = json!({
+                    "kind": "delegation",
+                    "callerId": parent_cid,
+                    "turnId": parent_turn_id,
+                    "callRef": call_ref,
+                });
+
+                let mut changes = Vec::new();
+                let mut child_launch = None;
+                if let Some(init_msg) = args["initialMessage"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    let child_tid = new_ref();
+                    let child_rid = new_ref();
+                    conv_rec["lifecycle"] = json!("active");
+                    conv_rec["activeTurnId"] = json!(child_tid);
+                    conv_rec["messageCount"] = json!(1);
+                    changes.push(message_change(
+                        &child_cid,
+                        json!({
+                            "index": 0,
+                            "role": "user",
+                            "content": init_msg,
+                            "turnId": child_tid,
+                            "requestId": child_rid,
+                            "createdAt": stamp,
+                        }),
+                    ));
+                    changes.push(turn_change(json!({
+                        "turnId": child_tid,
+                        "conversationId": child_cid,
+                        "requestId": child_rid,
+                        "status": "running",
+                        "createdAt": stamp,
+                    })));
+                    child_launch = Some((child_tid, child_rid));
+                }
+                changes.push(conversation_change(conv_rec.clone()));
+                self.conversations().append_expanded_binding_if_needed(
+                    st,
+                    &opts.profile_id,
+                    &stamp,
+                    &mut changes,
+                );
+                st.commit_changes(&changes)?;
+                Ok((conv_rec, child_launch))
+            })?;
+
+        let launched_turn_id = if let Some((ref child_tid, ref child_rid)) = launch_child {
+            if !self.is_closing() {
+                self.driver_for(&child_cid).start_turn(
+                    child_tid.clone(),
+                    child_rid.clone(),
+                    true,
+                    None,
+                );
+            }
+            Some(child_tid.clone())
+        } else {
+            None
+        };
+        self.notify_state_change();
+
+        let mut out = json!({
+            "conversationId": child_cid,
+            "parentId": rec["parentId"],
+            "profileId": rec["profileKey"],
+            "retention": rec["retention"],
+            "lifecycle": rec["lifecycle"],
+            "depth": rec["depth"],
+            "remainingDepth": rec["remainingDepth"],
+        });
+        if let Some(tid) = launched_turn_id {
+            out["turnId"] = json!(tid);
+        }
+        if let Some(m) = rec.get("metadata").filter(|v| v.is_object()) {
+            out["metadata"] = m.clone();
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn resolve_observe_targets(
+        &self,
+        caller_id: &str,
+        requested: Option<&[String]>,
+    ) -> Vec<String> {
+        if let Some(ids) = requested {
+            return ids.to_vec();
+        }
+        self.with_state(|st| {
+            Ok(children_of_in_records(st.journal.records(), caller_id, true)
+                .into_iter()
+                .filter_map(|c| c["conversationId"].as_str().map(str::to_owned))
+                .collect())
+        })
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn snapshot_observe_item(&self, caller_id: &str, cid: &str) -> Option<Value> {
+        self.with_state(|st| {
+            let records = st.journal.records();
+            let Some(conv) = st.get_conversation(cid) else {
+                return Ok(None);
+            };
+            let turns = load_conversation_turns(records, cid);
+            let last_turn = turns.last();
+            let mut out = json!({
+                "conversationId": cid,
+                "parentId": conv["parentId"],
+                "profileKey": conv["profileKey"],
+                "retention": conv["retention"],
+                "lifecycle": conv["lifecycle"],
+                "messageCount": conv["messageCount"],
+            });
+            if let Some(pr) = conv.get("pauseReason").filter(|v| !v.is_null()) {
+                out["pauseReason"] = pr.clone();
+            }
+            if let Some(pn) = conv.get("pauseNote").filter(|v| !v.is_null()) {
+                out["pauseNote"] = pn.clone();
+            }
+            if let Some(lt) = last_turn {
+                out["lastTurnStatus"] = lt["status"].clone();
+                if lt["status"].as_str() == Some("completed") {
+                    out["lastOutput"] = lt["output"].clone();
+                    out["lastTurnOutput"] = lt["output"].clone();
+                }
+            }
+            let snap = self.surface_snapshot();
+            let caller_prof = st
+                .get_conversation(caller_id)
+                .and_then(|c| c["profileKey"].as_str().map(str::to_owned))
+                .and_then(|pk| snap.profiles.get(&pk));
+            let target_prof = conv["profileKey"]
+                .as_str()
+                .and_then(|pk| snap.profiles.get(pk));
+            let can_see_board = can_read_conversation_task_board(
+                caller_id,
+                cid,
+                caller_prof,
+                target_prof,
+                |anc, tgt| is_descendant_in_records(records, anc, tgt),
+            );
+            if can_see_board
+                && let Some(board) = load_task_board(records, cid)
+            {
+                out["activeHeadline"] = board["activeHeadline"].clone();
+                out["taskBoard"] = board["summary"].clone();
+            }
+            Ok(Some(out))
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// Wake target peer after durable inbox delivery (called inside `with_state` commit lock!).
+    pub(crate) fn wake_peer_locked(
+        self: &Arc<Self>,
+        st: &mut SessionState,
+        target_id: &str,
+        _mode: &str,
+    ) -> bool {
+        let Some(conv) = st.get_conversation(target_id) else {
+            return false;
+        };
+        let lc = conv["lifecycle"].as_str().unwrap_or_default();
+        if matches!(lc, "closed" | "paused") {
+            return false;
+        }
+        let drv = self.driver_for(target_id);
+        if lc == "idle" && !drv.is_running() {
+            let stamp = now();
+            let turn_id = new_ref();
+            let req_id = format!("inbox_{}", &new_ref()[..12]);
+            let mut upd = conv;
+            upd["lifecycle"] = json!("active");
+            upd["updatedAt"] = json!(stamp);
+            if st
+                .commit_changes(&[
+                    turn_change(json!({
+                        "turnId": turn_id,
+                        "conversationId": target_id,
+                        "requestId": req_id,
+                        "status": "running",
+                        "createdAt": stamp,
+                    })),
+                    conversation_change(upd),
+                ])
+                .is_ok()
+            {
+                drv.start_turn(turn_id, req_id, true, None);
+                return true;
+            }
+            return false;
+        }
+        if drv.is_running() {
+            drv.notify_boundary();
+            return true;
+        }
+        false
+    }
+
+    // ==================== Idle & Close ====================
+
 }

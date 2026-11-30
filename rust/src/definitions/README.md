@@ -1,12 +1,12 @@
-# `definitions/` — 声明与配置校验层
+# `definitions/` — 声明、回调类型与配置校验层（L1）
 
-本目录定义宿主应用向 Rust SDK 注册的不可变业务配置（统一 `ProfileDefinition`、领域 `ToolDefinition`、Provider 模型目录及可选 `McpToolSource`），所有工厂函数在构建期执行严格静态校验。对应模块入口为 [../definitions.rs](../definitions.rs)。
+本目录位于 L1（父模块 [../definitions.rs](../definitions.rs)，`pub mod definitions`），仅依赖 L0 `errors`，绝不依赖 `storage`、`runtime`、`session` 或 `server`（即使启用 `--features mcp` 亦无任何上层依赖）。
 
 ## 文件说明
 
 | 文件 | 功能说明 |
 |---|---|
-| [profile.rs](profile.rs) | 定义 `ProfileOptions`、`ProfileDefinition`、`ProfileModelsOptions`、`SidebandToolsMode`、`ToolPoolMode`、`ToolDiscoveryMode`、`ToolPoolConfig`（含 `groups` 通配模式校验 `400 invalid-profile`）、`CompletionPolicy`（`Open` / `Collaborative` / `Strict`）、`TurnValidationContext`（含 `conversation_metadata`）、通用结算门类型（`TurnSettleContext`、`SettleCandidate`、`SettleDecision`、`SettlePolicyFn`、`SettleProbeOptions`（含 `tools_mode`）、`SettleProbeResult`）、可选任务板配置（`TaskBoardConfig`、`TaskBoardVisibility`）、`ToolSchedulingOptions`、`BackgroundOptions`、`DelegationOptions`、`ContextOptions`、`CompactionOptions`（含 `tools_mode`）、`KnowledgeOptions`、`HumanInteractionOptions`、`ProfileLimits`、`RetentionPolicy` 与 `define_profile` 校验工厂 |
-| [tool.rs](tool.rs) | 定义 `ToolOptions`、`ToolDefinition`（含可选 `kind`/`group`/`delivery` 与 SHA-256 `tool_fingerprint`）、`ToolOwner`、`ToolDelivery`、`ToolStatus`、`DEFAULT_TOOL_KIND`、`DEFAULT_TOOL_GROUP`、`LAYER7_NOTICE_NAMES`、`ToolContext`、`ApprovalEvaluationContext`（均含 `conversation_metadata`）、`ToolBackground`、`ApprovalPolicy`（`Never`/`Always`/`Dynamic`）、`ApprovalDecision`、`RESERVED_TOOL_NAMES`（含 `task_board`、`tool_changes_notice` 及合成交换保留名）与 `define_tool` 校验工厂 |
-| [provider.rs](provider.rs) | 校验并索引 Provider 目录与 `providerId/modelId` 引用（含 `contextTokens`、`maxOutputTokens`、`wireModelId` 等） |
-| [mcp_tool.rs](mcp_tool.rs) | 定义 `McpToolSource` 与 `define_mcp_tools`，在开启 `mcp` feature 时校验传输配置与工具前缀，并在转换工具定义时自动设置 `kind = "mcp"` |
+| [profile.rs](profile.rs) | 不可变 `ProfileDefinition`/`ProfileOptions`、模型/工具池/结算策略/任务板/调度/后台/委派/上下文/压缩/HITL 配置、`define_profile` 校验工厂，以及跨层共享回调类型 `CredentialResolverFn`、`ResolveSpawnMetadataContext`、`ResolveSpawnMetadataFn` |
+| [tool.rs](tool.rs) | `ToolOptions`/`ToolDefinition`（含 `kind`/`group`/`delivery` 与 SHA-256 `tool_fingerprint`）、`ToolOwner`/`ToolDelivery`/`ToolStatus`、四回调共享 `conversation_metadata` 上下文、`ApprovalPolicy`、`RESERVED_TOOL_NAMES`、`LAYER7_NOTICE_NAMES` 与 `define_tool` 校验工厂 |
+| [provider.rs](provider.rs) | Provider 目录索引与 `providerId/modelId` 校验查找 `lookup_catalog_model`、`split_model`、`model_binding_hash` |
+| [mcp_tool.rs](mcp_tool.rs) | 纯 MCP 客户端契约类型（`McpClient` trait、`McpConnection`、`McpDeclaredSource`、`McpToolListing`/`Page`、`McpCallResult`/`McpContent`）、`McpToolSource`、`define_mcp_tools` 与 `#[cfg(feature = "mcp")]` 工具定义转换 `convert_face`（零 `rmcp` 或 `runtime/` 依赖） |

@@ -1,0 +1,16 @@
+# `runtime/collaboration/` — 跨对话协作、收件箱与防死锁等待图（L4）
+
+本目录位于 L4 执行内核（父模块 [../collaboration.rs](../collaboration.rs)，crate 私有），严格位于 [../host.rs](../host.rs) 与 [../sideband.rs](../sideband.rs) 之上、`execution/` 之下，零依赖 L5 `session/`。实现多对话树间持久化消息投递、同步 DFS 防死锁等待图及 5 个 `conversation_*` 协作协议。
+
+## 文件说明
+
+| 文件 | 功能说明 |
+|---|---|
+| [../collaboration.rs](../collaboration.rs) | 父模块声明 |
+| [inbox.rs](inbox.rs) | 持久化收件箱记录构造、外部事件按键合并 `build_or_coalesce_external_inbox_record`、边界排空转合成配对 `drain_inbox_to_synthetic_changes` 与唤醒判据 `has_wakeable_inbox` |
+| [wait_graph.rs](wait_graph.rs) | 实时跨对话依赖等待图 `DependencyWaitGraph` 与 RAII `WaitLease`，同步 DFS 环路检测拦截循环等待（`409 deadlock-detected`） |
+| [spawn.rs](spawn.rs) | `conversation_spawn` 参数解析与校验 |
+| [observe.rs](observe.rs) | `conversation_observe` 参数解析、即时快照与阻塞等待变化（集成 `WaitLease`） |
+| [ask.rs](ask.rs) | `conversation_ask` 参数解析与基于 `&Arc<SessionCore>` + `run_sideband` 的目标对话非侵入只读咨询 `run_conversation_ask` |
+| [send.rs](send.rs) | `conversation_send` 参数解析与短锁收件箱投递预备 `prepare_conversation_send_locked` |
+| [cancel.rs](cancel.rs) | `conversation_cancel` 参数解析 |

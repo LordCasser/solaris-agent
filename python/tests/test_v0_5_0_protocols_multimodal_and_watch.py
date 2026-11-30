@@ -965,7 +965,7 @@ def test_multimodal_images_inline_vs_artifact_bin_tool_parts_tile_budget_and_mod
 
             # P0-1: ChatCompletions wire encoding injects image_url on real user ONLY and NEVER fabricates role: "user"
             # after role: "tool" — instead appends deterministic placeholder in-place inside role: "tool"!
-            from solaris_agent.core.tool.projection import MAX_MODEL_TOOL_RECEIPT_CHARS, projected_content
+            from solaris_agent.runtime.tools.projection import MAX_MODEL_TOOL_RECEIPT_CHARS, projected_content
             from solaris_agent.llm.chat_completions import _wire_input as chat_wire
 
             step2_wire = chat_wire(captured_payloads[1])

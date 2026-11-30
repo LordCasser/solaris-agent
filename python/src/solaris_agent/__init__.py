@@ -19,22 +19,13 @@ from .definitions import (
 )
 from .errors import ModelError, ServiceError
 from .llm.default_protocol import DefaultProtocol
+from .observation import WatchStream
 from .records.conversation import SESSION_SCHEMA_VERSION
-from .server import (
-    AgentServer,
-    HostSurfaceSnapshot,
-    ToolGroupState,
-    create_agent_server,
-    intersect_group_patterns,
-)
-from .session import (
-    ConversationHandle,
-    ConversationRegistry,
-    InteractionChannel,
-    Session,
-    WatchStream,
-)
+from .runtime.interaction import InteractionChannel
+from .server import AgentServer, create_agent_server
+from .session import ConversationHandle, ConversationRegistry, Session
 from .storage.layout import StorageOptions
+from .surface import HostSurfaceSnapshot, ToolGroupState, intersect_group_patterns
 from .util.time import SystemClock, clock, use_clock
 
 __all__ = [

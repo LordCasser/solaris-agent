@@ -1,0 +1,18 @@
+# `runtime/execution/` 模块
+
+位于 L4 顶层子层（Layer 2 异步执行引擎），以单事件循环协调器 `ConversationTurnDriver` 编排 11 相位 ReAct 主循环。所有状态落盘经 `host.run_with_commit_lock` 同步执行，模型流式调用、工具协程、审批等待、压缩任务与取消收敛均在锁外异步推进，按自然执行阶段拆分为单职责模块。
+
+## 文件说明
+
+- `__init__.py`：聚合导出 `ConversationCompactor`、`ToolWatchdog` 与 `TurnQuotaTracker`。
+- `turn_driver.py`：精简 11 相位 `ConversationTurnDriver` 协调器，负责 Turn Start 核心表面锁定、主循环 `asyncio.Task` 生命周期、中断/转向入队与取消收敛。
+- `boundary.py`：单写者 `BoundaryCommit` 漏斗（`run_boundary_commit`）、支持属性/字典双访问的 `CallbackContext`、`conv_meta_pair` 与 `apply_binding_behaviors`，原子吸收 `stagedBackfills`、持久化 `Inbox`、晚到异步结果、转向/中断指令并执行 Tier 3 会话 Token 门限暂停检查。
+- `sampling.py`：单步请求装配、压缩水位触发、模型尝试流式执行（委托 L2 `llm/attempt.py`）与终态尝试记录（`build_step_payload`、`apply_compaction_watermarks`、`record_attempt_terminal`、`execute_sampling_step`）。
+- `dispatch.py`：模型响应 `BatchAdmit` 批量准入、批量上下文跟踪、五车道调度编排与声明序配对落盘（`BatchContext`、`commit_batch_receipts`、`execute_tool_batch`）。
+- `domain_dispatch.py`：领域工具执行管线（`schedule_domain_tool_call`），含三处派发前原子复核（点 1 审批前、点 2 派发前 `tool-disabled`/`tool-changed` 零执行守卫）、非阻塞审批挂起、工具租约跟踪、`reportProgress` 回调与证据/回执持久化。
+- `builtins.py`：全部保留内置系统工具的运行时分发执行（`schedule_submit_output_call`、`schedule_ask_user_call`、`schedule_conversation_tool_call`、`schedule_builtin_call`、`execute_builtin_tool`）。
+- `settle.py`：五步通用 `CompletionGate`（`drain_scheduled_tools_for_gate`、`drain_active_children_for_gate`、`execute_completion_gate`、`complete_turn`、`fail_turn`），含 `strict` 校验、`TaskBoard` 洁净守卫、`onBeforeSettle`/`settlePresets`、`ctx.probe()` 与 `Paused(host_pause)`。
+- `compaction.py`：单飞选择性压缩协调器 `ConversationCompactor`，经 `runtime/sideband.py` 统筹 0.75 后台异步压缩、0.95 阻塞降级压缩、带 `focus`/`model`/`tools_mode` 的手动抢占压缩与 4096 紧凑输出预算钳位。
+- `recall.py`：按物理消息序检索已压缩历史原文（0-call 原文召回或经 `runtime/sideband.py` 综合提炼）的内置 `recall_context` 执行器（`INLINE_RECALL_MAX_CHARS`、`parse_recall_arguments`、`run_recall_context`）。
+- `recovery.py`：冷打开后显式两阶段崩溃恢复与未过期 HITL 交互续跑（`await_interaction_or_abort`、`pair_unpaired_calls_locked`、`recover_session`、`commit_recovered_call_terminal`、`resume_recovered_interactions`，含点 3 批准派发前原子复核）。
+- `quotas.py`：三维正交配额与看门狗（`TurnQuotaTracker`、`ToolWatchdog`）。

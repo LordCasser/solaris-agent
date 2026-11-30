@@ -82,15 +82,15 @@ shasum -a 256 dist/sdk/*
 | 整体与语言包版本 | 整体、TypeScript、Python、Rust 均为 `0.8.0` |
 | 升版的 6 项共同 schema | `conversation-runtime@0.4.0`、`session-configuration@0.5.0`、`tool-conversations@0.7.0`、`conversation-delegation@0.6.0`、`sideband-and-collaboration@0.2.0`、`session-service@0.8.0` |
 | 维持原版的 6 项共同 schema | `async-execution-engine@0.3.0`、`context-compaction@0.2.0`、`human-interaction@0.1.0`、`timeline-branches@0.3.0`、`model-catalog@0.4.0`、`usage-statistics@0.3.0` |
-| 规格与代码独立审查 | 设计规格经 Claude Opus 5.5 与 Gemini 4 Carbon 独立双审 2 轮 `APPROVED (0 P0 / 0 P1)`；TS / Python / Rust 三语言实现分别经独立架构审查 2 轮 `APPROVED (0 P0 / 0 P1 / 0 P2)` |
-| 示例消费产物校验 | `examples/macro-observatory/vendor/solaris-agent-0.8.0.tgz`（205 files，SHA-256 `c622d0f829af350b0a3f21957078ee84d6e41d0c90b61a042839b85dac9dd77a`），`npm run check && npm test && npm run test:package` 128 passed / 1 skipped / 0 failed |
-| 交付状态 | 本地源码版本基线（归档 [v0-8-0-dynamic-host-surface-and-tool-pool](../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/proposal.md)）；附注 tag 与私有 registry 上传待执行 |
+| 规格与代码独立审查 | 设计规格经 Claude Opus 5.5 与 Gemini 4 Carbon 独立双审 2 轮 `APPROVED (0 P0 / 0 P1)`；三语言功能实现各经独立审查 2 轮 `APPROVED (0 P0 / 0 P1 / 0 P2)`；随后完成三语言贴合各自惯例的严格无环 6 层内部目录重分层（0 向上跨层依赖、0 顶层/子模块 SCC 环路），三路二次独立架构复审全部 **`APPROVED (0 P0 / 0 P1 / 0 P2)`** |
+| 示例消费产物校验 | `examples/macro-observatory/vendor/solaris-agent-0.8.0.tgz`（229 files，SHA-256 `0faca20e0d7616aa3fd58921329969a186eb22bec11b4867db8dee79cc108912`），已随 v0.8.0 优化（`toolPool.mode: 'locked'`、`compaction.toolsMode: 'disabled'`、旧 v4 会话优雅跳过、`status()` 工具观测），`npm run check && npm test && npm run test:package` 129 passed / 1 skipped / 0 failed |
+| 交付状态 | 附注 tag `v0.8.0`（归档 [v0-8-0-dynamic-host-surface-and-tool-pool](../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/proposal.md)）；私有 registry 上传待执行 |
 
 | 语言验证 | 单元测试 / 集成测试 | 源码外分发产物消费验证 |
 |---|---|---|
-| TypeScript（Node >= 24） | `npm run check` + `npm test`：351 / 351 通过（含 16 项 v0.8.0 对抗测试） | `npm run test:package`：PASS（`0.8.0`, 205 entries, 8 prompts） |
-| Python | `.venv/bin/python -m pytest -q tests`：208 passed, 380 subtests passed（含 18 项 v0.8.0 对抗测试） | `.venv/bin/python scripts/check-package.py`：OK（`solaris_agent-0.8.0-py3-none-any.whl`, 117 entries, 8 prompts） |
-| Rust | `cargo test --offline --locked --all-features`：264 passed, 0 failed（190 unit + 74 integration，含 11 项 v0.8.0 对抗测试）；`--lib`：188 passed | `python3 scripts/check-package.py`：OK（`solaris-agent-0.8.0.crate`, 156 entries, 8 prompts；已清理 `rust/target`） |
+| TypeScript（Node >= 24） | `npm run check` + `npm test`：351 / 351 通过（含 16 项 v0.8.0 对抗测试）；`probe-scheduling-benchmark --self-test` 通过 | `npm run test:package`：PASS（`0.8.0`, 229 entries, 8 prompts） |
+| Python | `.venv/bin/python -m pytest -q tests`：208 passed, 380 subtests passed（含 18 项 v0.8.0 对抗测试） | `.venv/bin/python scripts/check-package.py`：OK（`solaris_agent-0.8.0-py3-none-any.whl`, 122 entries, 8 prompts） |
+| Rust | `cargo test --offline --locked --all-features`：264 passed, 0 failed（190 unit + 74 integration，含 11 项 v0.8.0 对抗测试）；`--lib`：188 passed；`http_server` 示例编译通过 | `python3 scripts/check-package.py`：OK（`solaris-agent-0.8.0.crate`, 180 entries, 8 prompts；已清理 `rust/target`） |
 
 ### v0.3.0 发布记录（2026-11-22）
 

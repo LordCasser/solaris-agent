@@ -1,0 +1,300 @@
+//! Built-in system tool schema constructors for Layer 2–5 runtime capabilities.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::definitions::ToolDefinition;
+use crate::records::task_board::TASK_BOARD_STATUSES;
+
+pub(crate) const ASK_USER_TOOL_NAME: &str = "ask_user";
+pub(crate) const BACKGROUND_TASK_TOOL_NAME: &str = "background_task";
+pub(crate) const TASK_BOARD_TOOL_NAME: &str = "task_board";
+
+fn builtin_stub(
+    name: &str,
+    description: &str,
+    parameters: Value,
+    system: &str,
+    idempotent: bool,
+) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        parameters,
+        execute: Arc::new(|_, _| Box::pin(async { Ok(Value::Null) })),
+        system: Some(system.to_owned()),
+        kind: None,
+        group: None,
+        delivery: None,
+        usage_prompt: None,
+        parse: None,
+        to_model: None,
+        to_model_parts: None,
+        idempotent,
+        replay: if idempotent { "safe" } else { "unsafe" }.to_owned(),
+        background: None,
+        approval_policy: None,
+    }
+}
+
+pub(crate) fn build_read_artifact_tool() -> ToolDefinition {
+    builtin_stub(
+        "read_artifact",
+        "Read a character slice from a previously persisted tool call output artifact.",
+        json!({
+            "type": "object",
+            "required": ["callRef"],
+            "properties": {
+                "callRef": {"type": "string", "minLength": 1},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 32000},
+            }
+        }),
+        "read-artifact",
+        true,
+    )
+}
+
+pub(crate) fn build_recall_context_tool() -> ToolDefinition {
+    builtin_stub(
+        "recall_context",
+        "Recover verbatim or synthesized details from previously compacted context units.",
+        json!({
+            "type": "object",
+            "required": ["startUnitId", "endUnitId"],
+            "properties": {
+                "startUnitId": {"type": "string", "minLength": 1},
+                "endUnitId": {"type": "string", "minLength": 1},
+                "question": {"type": "string"},
+            }
+        }),
+        "recall",
+        true,
+    )
+}
+
+pub(crate) fn build_search_tools_tool() -> ToolDefinition {
+    builtin_stub(
+        "search_tools",
+        "Search deferred domain tools available on this conversation and activate matching ones.",
+        json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+            }
+        }),
+        "search-tools",
+        true,
+    )
+}
+
+pub(crate) fn build_search_skills_tool() -> ToolDefinition {
+    builtin_stub(
+        "search_skills",
+        "Search the discoverable skills catalog for relevant operational guidance.",
+        json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+            }
+        }),
+        "skill-search",
+        true,
+    )
+}
+
+pub(crate) fn build_load_skill_tool() -> ToolDefinition {
+    builtin_stub(
+        "load_skill",
+        "Load a declared skill's full Markdown instructions into this conversation's active context.",
+        json!({
+            "type": "object",
+            "required": ["skillId"],
+            "properties": {"skillId": {"type": "string", "minLength": 1}}
+        }),
+        "skill-load",
+        true,
+    )
+}
+
+pub(crate) fn build_conversation_spawn_tool() -> ToolDefinition {
+    builtin_stub(
+        "conversation_spawn",
+        "Spawn a supervised child conversation under an allowed profile.",
+        json!({
+            "type": "object",
+            "required": ["profileId"],
+            "additionalProperties": false,
+            "properties": {
+                "profileId": {"type": "string", "minLength": 1},
+                "conversationId": {"type": "string", "minLength": 1},
+                "retention": {"type": "string", "enum": ["persistent", "ephemeral"]},
+                "initialMessage": {"type": "string"},
+                "prompt": {"type": "string", "minLength": 1},
+                "remainingDepth": {"type": "integer", "minimum": 0},
+                "allowAskUser": {"type": "boolean"},
+                "tools": {"type": "array", "items": {"type": "string"}},
+                "model": {"type": "string"},
+                "instructions": {"type": "string"},
+            }
+        }),
+        "conversation",
+        false,
+    )
+}
+
+pub(crate) fn build_conversation_observe_tool() -> ToolDefinition {
+    builtin_stub(
+        "conversation_observe",
+        "Inspect target conversations immediately (wait=false) or suspend zero-slot waiting for settlement/messages (wait=true).",
+        json!({
+            "type": "object",
+            "properties": {
+                "conversationIds": {"type": "array", "items": {"type": "string"}},
+                "wait": {"type": "boolean"},
+                "timeoutMs": {"type": "integer", "minimum": 1},
+            }
+        }),
+        "conversation",
+        true,
+    )
+}
+
+pub(crate) fn build_conversation_ask_tool() -> ToolDefinition {
+    builtin_stub(
+        "conversation_ask",
+        "Ask a read-only question against another conversation's closed context via sideband without interrupting it.",
+        json!({
+            "type": "object",
+            "required": ["targetId", "question"],
+            "properties": {
+                "targetId": {"type": "string", "minLength": 1},
+                "question": {"type": "string", "minLength": 1},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
+            }
+        }),
+        "conversation",
+        true,
+    )
+}
+
+pub(crate) fn build_conversation_send_tool() -> ToolDefinition {
+    builtin_stub(
+        "conversation_send",
+        "Deliver a durable message to another conversation's inbox and optionally auto-wake idle persistent targets.",
+        json!({
+            "type": "object",
+            "required": ["targetId", "content"],
+            "properties": {
+                "targetId": {"type": "string", "minLength": 1},
+                "content": {"type": "string", "minLength": 1},
+                "autoWake": {"type": "boolean"},
+                "wakeMode": {"type": "string", "enum": ["followUp", "steer"]},
+                "artifactRefs": {"type": "array", "items": {"type": "string"}},
+            }
+        }),
+        "conversation",
+        false,
+    )
+}
+
+pub(crate) fn build_conversation_cancel_tool() -> ToolDefinition {
+    builtin_stub(
+        "conversation_cancel",
+        "Cancel a strict descendant conversation and its subtree.",
+        json!({
+            "type": "object",
+            "required": ["targetId"],
+            "properties": {"targetId": {"type": "string", "minLength": 1}}
+        }),
+        "conversation",
+        false,
+    )
+}
+
+pub(crate) fn build_ask_user_tool() -> ToolDefinition {
+    builtin_stub(
+        ASK_USER_TOOL_NAME,
+        "Ask the human user a clarifying question or request a decision, optionally providing structured options.",
+        json!({
+            "type": "object",
+            "required": ["question"],
+            "properties": {
+                "question": {"type": "string", "minLength": 1},
+                "options": {"type": "array", "items": {"type": "string"}},
+                "multiSelect": {"type": "boolean"},
+                "timeoutMs": {"type": "integer", "minimum": 1},
+                "responseSchema": {"type": "object"},
+            }
+        }),
+        "ask-user",
+        false,
+    )
+}
+
+pub(crate) fn build_background_task_tool() -> ToolDefinition {
+    builtin_stub(
+        BACKGROUND_TASK_TOOL_NAME,
+        "Inspect, wait for, detach, or cancel background/service tasks.",
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "list", "wait", "cancel", "detach"]},
+                "taskId": {"type": "string"},
+                "taskIds": {"type": "array", "items": {"type": "string"}},
+                "timeoutMs": {"type": "integer", "minimum": 1},
+            }
+        }),
+        "background-task",
+        false,
+    )
+}
+
+pub(crate) fn build_task_board_tool() -> ToolDefinition {
+    builtin_stub(
+        TASK_BOARD_TOOL_NAME,
+        concat!(
+            "Update this conversation's structured task board (`action: \"update\"`, supplying the full `items` list) ",
+            "or read your own / another authorized conversation's task board (`action: \"read\"`, optional `conversationId`). ",
+            "Runs in the zero-slot ImmediateControl lane and can be called in the same batch as domain tools."
+        ),
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["update", "read"]},
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "title": {"type": "string"},
+                            "status": {"type": "string", "enum": TASK_BOARD_STATUSES},
+                            "note": {"type": "string"},
+                        },
+                        "required": ["id", "title", "status"],
+                        "additionalProperties": false,
+                    }
+                },
+                "conversationId": {"type": "string"},
+            },
+            "required": ["action"],
+            "additionalProperties": false,
+        }),
+        "task-board",
+        false,
+    )
+}
+
+/// Zero-copy schema passthrough under unified single-mode async tool scheduling (Layer 2).
+pub(crate) fn project_scheduling_schema(schema: &Value) -> Value {
+    schema.clone()
+}
+

@@ -1,19 +1,36 @@
 # `solaris_agent` 源码根目录
 
-`solaris_agent` 按单向依赖分层组织，公开 API 仅经由 `__init__.py` 导出。
+`solaris_agent` 面向 Python 3.12+ `asyncio` 单事件循环模型设计，遵循 **“Flat is better than nested”** 与严格无环的 6 层依赖 DAG（L0 → L5，零跨层逆向导入、零子包/模块 SCC 环路）。1–3 个文件即可高内聚表达的领域直接采用单文件模块（`errors.py`、`runtime/taskboard.py`、`runtime/interaction.py`、`runtime/sideband.py`），仅在存在多个自然职责切面时组织为子包；公开 API 仅经由 `__init__.py` 导出。
+
+```text
+L0  errors.py  util/                    结构化异常契约与零状态基础工具
+L1  definitions/  records/              冻结声明配置（含延迟 MCP 客户端）与 Schema v5 纯字典记录
+L2  storage/  llm/                      声明式存储/锁/JSONL/分叉 与 三协议异步流式适配器/尝试执行
+L3  surface/                            不可变 HostSurfaceSnapshot、中性 ToolPool、技能快照与实现哈希
+L4  runtime/                            五层执行内核（单文件 taskboard/interaction/sideband + 专责子包）
+L5  observation/  session/  server/     只读视图与有界 WatchStream、asyncio Session 协调门面、AgentServer 门面
+```
+
+## Python 运行时不变量
+
+- **单事件循环无 `await` 临界区**：所有 `Journal` 写入经 `Session.run_with_commit_lock(sync_fn)` 在 `asyncio.Lock` 内同步执行（零 `await` 交错），并发重入通过 `contextvars.ContextVar`（`IN_COMMIT_LOCK_SESSIONS`）即时拦截返回 `409 reentrant-surface-update`。
+- **函数式纯逻辑与有状态协调器分离**：记录校验、工具池代数、消息投影与预算估算均为纯函数；仅 `Journal`、`VolumeLock`、`InteractionChannel`、`ConversationTurnDriver`、`Session`、`AgentServer` 持有可变运行时句柄。
+- **零必选第三方依赖**：核心包 `dependencies = []`；可选 `aiohttp` 与 `mcp` 仅在真实网络流或 stdio MCP 建连函数体内按需延迟导入。
 
 ## 文件说明
 
-- `__init__.py`：包根公开导出面（`create_agent_server`、`AgentServer`、`HostSurfaceSnapshot`、`ToolGroupState`、`StorageOptions`、`DefaultProtocol`、`define_profile`、`define_tool`、`define_mcp_tools`、`ProfileDefinition`、`ToolDefinition`、`ToolGroupUpdate`、`McpToolSource`、`RESERVED_TOOL_NAMES`、`LAYER7_NOTICE_NAMES`、`SESSION_SCHEMA_VERSION`、`DEFAULT_TOOL_GROUP`、`DEFAULT_TOOL_KIND`、`DEFAULT_MAX_SETTLE_BOUNCES`、`DEFAULT_TASK_BOARD_*`、`intersect_group_patterns`、`ServiceError`、`ModelError`、`Session`、`ConversationHandle`、`ConversationRegistry`、`InteractionChannel`、`WatchStream`、`SystemClock`、`clock`、`use_clock`）。
+- `__init__.py`：包根唯一公开导出面（33 个稳定公开符号，直接从各规范模块聚合，不暴露 `storage/` 内部实现）。
+- `errors.py`（L0）：结构化异常契约 `ServiceError`（自动经 `util/codes.py` 映射 HTTP-neutral `status`）与 `ModelError`（由 `llm/` 抛出、`runtime/execution/sampling.py` 决定重试或收敛）。
 
 ## 子模块
 
-- [definitions/](definitions/README.md)：Profile（含 `tool_pool`、通用 `onBeforeSettle`/`settlePresets`、`context.compaction.toolsMode` 与 `task_board`）、领域工具（含 `kind`/`group`/`delivery`/`to_model_parts`、`ToolGroupUpdate` 与 `tool_fingerprint`）、三协议 Provider 目录与可选 MCP 工具源声明与静态校验。
-- [errors/](errors/README.md)：`ServiceError` 与 `ModelError` 异常契约。
-- [records/](records/README.md)：Schema v5 正交会话记录键空间（`toolPool`、`session:overrides` 与版本守卫）、每对话 `conv:<cid>:board` 任务板记录、受检多模态图像块与内容寻址 `.bin` 存储、合成工具对、HITL 交互记录、时间线分支索引与闭合边界。
-- [storage/](storage/README.md)：声明式 `StorageOptions` 布局与路径解析（默认 `'per-session-dir'` + `.lock` + `skills.json`）、跨平台 `VolumeLock` 卷/会话独占锁、支持 `read_only` 的 fsync JSONL `Journal`、响应正文去重编码与显式 `sessionId` 派生索引。
-- [llm/](llm/README.md)：`ChatCompletions`、无状态 `OpenAIResponses`、`AnthropicMessages`（含循环剥离全部 `LAYER7_NOTICE_NAMES` 尾部折叠与 Extended Thinking/Breakpoint #3 保护）流式协议适配器与 `DefaultProtocol` 默认路由。
-- [core/](core/README.md)：不可变 `HostSurfaceSnapshot` 与中性 `ToolPool`/三层覆盖/Layer 7 `<tool_changes>` 内核（`host_surface.py`）、执行引擎（含 Turn Start 核心锁定、三处派发前原子复核与五步 `CompletionGate`）、四段稳定工具装配与五车道调度、冻结技能快照两阶段刷新、上下文单元与带 `focus`/`tools_mode` 选择性压缩、双模式旁路采样、跨对话协作、召回与实时预算只读视图。
-- [session/](session/README.md)：`Session`（支持动态表面视图、`set_overrides`/`overrides`、`list_tools`、显式 `artifacts_dir`/`skills_path` 与单飞 `close()`）、`ConversationRegistry`（含 `toolPool` 单调收敛、`resolve_spawn_metadata` 预占防竞态守卫与 `initial_tasks`）、正交 `Directive`（含 `tools: list[str] | None` + `403 tool-outside-pool`、`allowAskUser`、`settlePolicy` 与多模态消息）、`InteractionChannel`、时间线 `rewind` 与 14 事件有界 `WatchStream`。
-- [server/](server/README.md)：`AgentServer` 装配校验与单一原子热更新 `update_surface`（同步校验 `storage`/表面配置、全分支引用完整性、闭包刷新排空、两阶段技能刷新、`list_tools`、跨进程无锁历史 `fork_session` 与持锁原子清理）与 v5 每会话可达 Profile `implementationHash`。
-- [util/](util/README.md)：零业务状态的横切工具函数（错误码状态表、UUID、深拷贝、可注入 UTC 时钟）。
+- [util/](util/README.md)（L0）：零状态横切基础工具（错误码表、UUID、JSON 深拷贝、可注入 UTC 时钟）。
+- [definitions/](definitions/README.md)（L1）：冻结配置数据类（`ProfileDefinition`、`ToolDefinition`、`ToolGroupUpdate`、`McpToolSource`）、三协议 Provider 校验与按需延迟加载 `mcp` 的 stdio 客户端（`mcp_client.py`）。
+- [records/](records/README.md)（L1）：Schema v5 正交键空间记录构造与校验、`TaskBoard` 记录、受检多模态图片内容寻址 `.bin` 落盘、合成工具对、HITL 记录、时间线索引与闭合边界（`point_ready`）。
+- [storage/](storage/README.md)（L2）：声明式 `StorageOptions` 布局、跨平台 `VolumeLock`（POSIX `fcntl.flock` + `CLOEXEC` + `(st_dev, st_ino)` 核对 / Windows `msvcrt.locking`）与持锁原子清理、fsync JSONL `Journal`、大响应正文去重编码、派生读索引与原生存储级 `fork_session`。
+- [llm/](llm/README.md)（L2）：按需延迟导入 `aiohttp` 的三协议流式适配器（`ChatCompletions`、`OpenAIResponses`、`AnthropicMessages`）、单次模型尝试驱动（`attempt.py`）与 `DefaultProtocol` 路由。
+- [surface/](surface/README.md)（L3）：不可变版本化 `HostSurfaceSnapshot`、中性 `ToolPool` 与三层覆盖求值、Layer 7 `<tool_changes>` 与 `tools_changed` 差分、会话冻结技能快照两阶段原子刷新及 v5 每会话可达 Profile `implementationHash`。
+- [runtime/](runtime/README.md)（L4）：五层执行内核——扁平模块 `taskboard.py`、`interaction.py`、`sideband.py` 与 `prompts/`、`tools/`、`scheduler/`、`collaboration/`、`context/`、`execution/` 子包，构成严格无环子包 DAG。
+- [observation/](observation/README.md)（L5）：每订阅者独立有界的 `WatchStream` / `WatchHub`、纯同步只读视图投影及五维 Token 用量聚合。
+- [session/](session/README.md)（L5）：精简 `Session` 异步协调门面（`session.py`、`conversation.py`、`registry.py`、`directive.py`、`overrides.py`、`timeline.py`、`events.py`）。
+- [server/](server/README.md)（L5）：精简 `AgentServer` 生命周期门面（`agent_server.py`）与单一原子热更新编排（`surface_update.py`）。

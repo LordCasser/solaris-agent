@@ -23,8 +23,8 @@ from solaris_agent import (
     define_tool,
     intersect_group_patterns,
 )
-from solaris_agent.core.context.messages import fold_tool_history_to_text
-from solaris_agent.core.host_surface import compute_tool_changes_notice
+from solaris_agent.runtime.context.messages import fold_tool_history_to_text
+from solaris_agent.surface.tool_pool import compute_tool_changes_notice
 from solaris_agent.definitions.mcp_tool import McpToolSource, convert_face
 from solaris_agent.llm.anthropic_messages import _wire_input as anthropic_wire_input
 from solaris_agent.llm.chat_completions import _wire_input as chat_wire_input

@@ -1,0 +1,764 @@
+"""Two-phase explicit crash recovery convergence (SIGKILL) and Point 3 recovered HITL resumption."""
+
+import asyncio
+import inspect
+import json
+from typing import Any, Callable
+
+from ...errors import ServiceError
+from ...records.conversation import (
+    CONVERSATION_PREFIX,
+    conversation_change,
+    load_conversation_messages,
+    load_conversation_turns,
+    load_pending_directives,
+    load_session_overrides,
+    message_change,
+    turn_change,
+)
+from ...records.interaction import interaction_change, load_interactions
+from ...surface.tool_pool import recheck_domain_tool_dispatch
+from ...util.ids import new_ref
+from ...util.json_copy import clone
+from ...util.time import expired, now
+from ..interaction import (
+    approval_denied_receipt,
+    approval_timeout_receipt,
+    ask_user_fail_timeout_receipt,
+    ask_user_timeout_receipt,
+)
+from ..scheduler.turn_scheduler import ScheduledCall
+from ..tools.arguments import resolve_prepared_reference
+from ..tools.evidence import store_evidence
+from ..tools.projection import projected_content
+from ..tools.records import call_change, error_content
+from .boundary import CallbackContext, conv_meta_pair
+from .quotas import ToolWatchdog
+
+
+async def await_interaction_or_abort(
+    settled_fut: asyncio.Future[dict[str, Any]],
+    call_cancel: asyncio.Event,
+    batch_abort: asyncio.Event,
+    turn_cancel: asyncio.Event,
+) -> dict[str, Any] | None:
+    if settled_fut.done():
+        return settled_fut.result()
+    if call_cancel.is_set() or batch_abort.is_set() or turn_cancel.is_set():
+        return None
+    w_call = asyncio.create_task(call_cancel.wait())
+    w_batch = asyncio.create_task(batch_abort.wait())
+    w_turn = asyncio.create_task(turn_cancel.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {settled_fut, w_call, w_batch, w_turn},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            if p is not settled_fut:
+                p.cancel()
+        if settled_fut in done:
+            return settled_fut.result()
+        return None
+    finally:
+        w_call.cancel()
+        w_batch.cancel()
+        w_turn.cancel()
+
+
+def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: str) -> None:
+    """Pair ALL unpaired assistant toolCalls in original declaration order using persisted CallRecords."""
+    conv = host.get_conversation(cid)
+    if conv is None:
+        return
+    msgs = load_conversation_messages(host.journal.records, cid)
+    paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
+    changes: list[dict[str, Any]] = []
+    cursor = conv["messageCount"]
+    stamp = now()
+    for m in msgs:
+        if m.get("role") == "assistant" and m.get("toolCalls"):
+            for tc in m["toolCalls"]:
+                cref = tc.get("callRef")
+                if not cref or cref in paired_refs:
+                    continue
+                call_obj = host.journal.records.get(f"call:{cref}")
+                rc_parts: list[dict[str, Any]] | None = None
+                if isinstance(call_obj, dict) and call_obj.get("status") != "running":
+                    rc = call_obj.get("receiptContent") or error_content(
+                        "interrupted-by-crash", "Recovered terminal call."
+                    )
+                    is_err = bool(
+                        call_obj.get("receiptIsError", call_obj.get("status") in ("failed", "not-executed"))
+                    )
+                    if isinstance(call_obj.get("receiptParts"), list) and call_obj["receiptParts"]:
+                        rc_parts = call_obj["receiptParts"]
+                else:
+                    rc = error_content("interrupted-by-crash", "Tool call interrupted by process crash.")
+                    is_err = True
+                paired_refs.add(cref)
+                changes.append(
+                    message_change(
+                        cid,
+                        {
+                            "index": cursor,
+                            "role": "tool",
+                            "content": rc,
+                            **({"parts": rc_parts} if rc_parts else {}),
+                            "callRef": cref,
+                            "callId": tc["id"],
+                            "name": tc["name"],
+                            "isError": is_err,
+                            "turnId": m.get("turnId") or turn_id,
+                            "requestId": m.get("requestId") or request_id,
+                            "createdAt": stamp,
+                        },
+                    )
+                )
+                cursor += 1
+    if changes:
+        upd = clone(conv)
+        upd["messageCount"] = cursor
+        upd["updatedAt"] = stamp
+        changes.append(conversation_change(upd))
+        host.commit_changes(changes)
+
+
+async def recover_session(host: Any) -> dict[str, Any]:
+    """Explicit deterministic 2-phase recovery after cold open / SIGKILL."""
+    host._ensure_open()
+    expired_hitl_recs: list[dict[str, Any]] = []
+    resume_launches: list[dict[str, Any]] = []
+    idle_to_drain: list[str] = []
+
+    def _commit() -> dict[str, Any]:
+        stamp = now()
+        changes: list[dict[str, Any]] = []
+        live_running_cids = {cid for cid, d in host.drivers.items() if d.is_running}
+
+        pending_all = [
+            rec
+            for rec in load_interactions(host.journal.records, status="pending")
+            if rec["conversationId"] not in live_running_cids
+        ]
+        expired_ids: dict[str, dict[str, Any]] = {}
+        unexpired_by_id: dict[str, dict[str, Any]] = {}
+        unexpired_by_cid: dict[str, list[dict[str, Any]]] = {}
+
+        for rec in pending_all:
+            if expired(rec["expiresAt"]):
+                exp_rec = {**rec, "status": "expired", "settledAt": stamp}
+                changes.append(interaction_change(exp_rec))
+                expired_ids[rec["interactionId"]] = exp_rec
+                expired_hitl_recs.append(exp_rec)
+            else:
+                unexpired_by_id[rec["interactionId"]] = rec
+                unexpired_by_cid.setdefault(rec["conversationId"], []).append(rec)
+
+        updated_calls: dict[str, dict[str, Any]] = {}
+        for key, val in host.journal.records.items():
+            if not key.startswith("call:") or not isinstance(val, dict):
+                continue
+            if val.get("conversationId") in live_running_cids:
+                continue
+            if val.get("status") != "running":
+                continue
+            iid = val.get("interactionId")
+            if iid and iid in unexpired_by_id:
+                continue
+            if iid and iid in expired_ids:
+                exp_inter = expired_ids[iid]
+                if exp_inter["kind"] == "tool_approval":
+                    upd_call = {
+                        **val,
+                        "status": "failed",
+                        "error": {"code": "approval-timed-out"},
+                        "receiptContent": approval_timeout_receipt(),
+                        "receiptIsError": True,
+                        "finishedAt": stamp,
+                    }
+                else:
+                    tb = exp_inter.get("timeoutBehavior", "return_timeout_notice")
+                    rc = ask_user_fail_timeout_receipt() if tb == "fail_tool" else ask_user_timeout_receipt()
+                    upd_call = {
+                        **val,
+                        "status": "failed" if rc["isError"] else "succeeded",
+                        "receiptContent": rc["content"],
+                        "receiptIsError": rc["isError"],
+                        **(
+                            {"error": {"code": "ask-user-timed-out"}}
+                            if rc["isError"]
+                            else {"evidence": {"value": rc["value"]}}
+                        ),
+                        "finishedAt": stamp,
+                    }
+            else:
+                dispatched = bool(val.get("dispatchStarted", False))
+                status = "failed" if dispatched else "not-executed"
+                code = "interrupted-by-crash"
+                upd_call = {
+                    **val,
+                    "status": status,
+                    "error": {"code": code},
+                    "receiptContent": error_content(code, "Tool call interrupted by process crash."),
+                    "receiptIsError": True,
+                    "finishedAt": stamp,
+                }
+            updated_calls[val["callRef"]] = upd_call
+            changes.append(call_change(upd_call))
+
+        recovered_convs: list[str] = []
+        compatible = host.implementation_info()["compatible"]
+        for key, val in host.journal.records.items():
+            if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+                continue
+            cid = val["conversationId"]
+            if cid in live_running_cids:
+                continue
+            msgs = load_conversation_messages(host.journal.records, cid)
+            paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
+            live_pending = unexpired_by_cid.get(cid, [])
+            live_call_refs = {p["callRef"] for p in live_pending}
+
+            has_unpaired = False
+            has_live_unpaired = False
+            for m in msgs:
+                if m.get("role") == "assistant" and m.get("toolCalls"):
+                    for tc in m["toolCalls"]:
+                        cref = tc.get("callRef")
+                        if cref and cref not in paired_refs:
+                            has_unpaired = True
+                            if cref in live_call_refs:
+                                has_live_unpaired = True
+
+            turns = load_conversation_turns(host.journal.records, cid)
+            running_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
+
+            if has_live_unpaired and live_pending:
+                if compatible:
+                    t_id = running_turn["turnId"] if running_turn else live_pending[0]["turnId"]
+                    r_id = running_turn["requestId"] if running_turn else new_ref()
+                    pending_items = []
+                    for inter in live_pending:
+                        c_obj = host.journal.records.get(f"call:{inter['callRef']}")
+                        if isinstance(c_obj, dict):
+                            fut = host.interactions.attach_recovered_pending(inter)
+                            pending_items.append({"call": clone(c_obj), "interaction": clone(inter), "settled": fut})
+                    resume_launches.append({
+                        "cid": cid,
+                        "turn_id": t_id,
+                        "request_id": r_id,
+                        "pending_calls": pending_items,
+                    })
+                    recovered_convs.append(cid)
+                    continue
+                if val.get("lifecycle") != "paused" or val.get("pauseReason") != "implementation-drift":
+                    upd = clone(val)
+                    upd["lifecycle"] = "paused"
+                    upd["pauseReason"] = "implementation-drift"
+                    upd.pop("pauseNote", None)
+                    upd["updatedAt"] = stamp
+                    changes.append(conversation_change(upd))
+                recovered_convs.append(cid)
+                continue
+
+            cursor = val["messageCount"]
+            added_receipts = False
+            if has_unpaired:
+                for m in msgs:
+                    if m.get("role") == "assistant" and m.get("toolCalls"):
+                        for tc in m["toolCalls"]:
+                            cref = tc.get("callRef")
+                            if not cref or cref in paired_refs:
+                                continue
+                            paired_refs.add(cref)
+                            c_obj = updated_calls.get(cref) or host.journal.records.get(f"call:{cref}")
+                            if isinstance(c_obj, dict) and isinstance(c_obj.get("receiptContent"), str):
+                                rc = c_obj["receiptContent"]
+                                is_err = bool(
+                                    c_obj.get(
+                                        "receiptIsError",
+                                        c_obj.get("status") in ("failed", "not-executed"),
+                                    )
+                                )
+                            else:
+                                rc = error_content("interrupted-by-crash", "Tool call interrupted by process crash.")
+                                is_err = True
+                            changes.append(
+                                message_change(
+                                    cid,
+                                    {
+                                        "index": cursor,
+                                        "role": "tool",
+                                        "content": rc,
+                                        "callRef": cref,
+                                        "callId": tc["id"],
+                                        "name": tc["name"],
+                                        "isError": is_err,
+                                        "turnId": m.get("turnId") or (running_turn["turnId"] if running_turn else "recovered"),
+                                        "requestId": m.get("requestId") or (running_turn.get("requestId") if running_turn else "recovered"),
+                                        "createdAt": stamp,
+                                    },
+                                )
+                            )
+                            cursor += 1
+                            added_receipts = True
+
+            if val["lifecycle"] == "active":
+                had_offline_expired = any(r["conversationId"] == cid for r in expired_hitl_recs)
+                if had_offline_expired and running_turn is not None and host.implementation_info()["compatible"]:
+                    if added_receipts:
+                        upd = clone(val)
+                        upd["messageCount"] = cursor
+                        upd["updatedAt"] = stamp
+                        changes.append(conversation_change(upd))
+                    resume_launches.append({
+                        "cid": cid,
+                        "turn_id": running_turn["turnId"],
+                        "request_id": running_turn["requestId"],
+                        "pending_calls": None,
+                    })
+                    recovered_convs.append(cid)
+                    continue
+
+                if running_turn is not None:
+                    changes.append(
+                        turn_change({
+                            **running_turn,
+                            "status": "failed",
+                            "code": "interrupted-by-crash",
+                            "error": {"code": "interrupted-by-crash", "message": "Turn interrupted by crash."},
+                            "finishedAt": stamp,
+                        })
+                    )
+                upd = clone(val)
+                upd["messageCount"] = cursor
+                upd.pop("pauseReason", None)
+                upd.pop("pauseNote", None)
+                upd["lifecycle"] = "closed" if upd.get("retention") == "ephemeral" else "idle"
+                upd["updatedAt"] = stamp
+                changes.append(conversation_change(upd))
+                recovered_convs.append(cid)
+                if upd["lifecycle"] == "idle":
+                    idle_to_drain.append(cid)
+            elif added_receipts:
+                upd = clone(val)
+                upd["messageCount"] = cursor
+                upd["updatedAt"] = stamp
+                changes.append(conversation_change(upd))
+                recovered_convs.append(cid)
+            elif val["lifecycle"] == "idle":
+                if load_pending_directives(host.journal.records, cid, only_queued=True):
+                    idle_to_drain.append(cid)
+
+        if changes:
+            host.commit_with_timeline_point(changes, kind="conversation-turn")
+
+        return {
+            "recoveredConversations": recovered_convs,
+            "expiredInteractions": [r["interactionId"] for r in expired_hitl_recs],
+            "resumedInteractions": [r["interactionId"] for r in unexpired_by_id.values()],
+        }
+
+    res = await host.run_with_commit_lock(_commit)
+    if expired_hitl_recs:
+        host.interactions.finalize_settled_records(expired_hitl_recs)
+    for item in resume_launches:
+        host._driver_for(item["cid"]).start_turn(
+            turn_id=item["turn_id"],
+            request_id=item["request_id"],
+            fresh_turn=False,
+            recovered_pending_calls=item["pending_calls"],
+        )
+    if host.implementation_info()["compatible"]:
+        for cid in idle_to_drain:
+            await host._drain_one_follow_up(cid)
+    host.notify_state_change()
+    return res
+
+
+async def commit_recovered_call_terminal(
+    driver: Any,
+    call_rec: dict[str, Any],
+    *,
+    status: str,
+    content: str,
+    is_error: bool,
+    parts: list[dict[str, Any]] | None = None,
+    error: dict[str, Any] | None = None,
+    evidence: dict[str, Any] | None = None,
+    dispatch_started: bool | None = None,
+) -> None:
+    host = driver.host
+
+    def _write() -> None:
+        latest = host.records.get(f"call:{call_rec['callRef']}")
+        upd = dict(latest) if isinstance(latest, dict) else dict(call_rec)
+        upd["status"] = status
+        upd["receiptContent"] = content
+        upd["receiptIsError"] = is_error
+        if parts:
+            upd["receiptParts"] = parts
+        upd["finishedAt"] = now()
+        if dispatch_started is not None:
+            upd["dispatchStarted"] = dispatch_started
+        if error is not None:
+            upd["error"] = error
+        if evidence is not None:
+            upd["evidence"] = evidence
+        host.commit_changes([call_change(upd)])
+
+    await host.run_with_commit_lock(_write)
+
+
+async def resume_recovered_interactions(
+    driver: Any,
+    *,
+    turn_id: str,
+    request_id: str,
+    pending_calls: list[dict[str, Any]],
+    scheduling_enabled: bool,
+    pinned_profile: Any = None,
+) -> None:
+    """Resume unexpired pending ask_user / tool_approval interactions after SIGKILL recovery (Point 3 guard)."""
+    host = driver.host
+    cid = driver.cid
+    conv = host.get_conversation(cid)
+    if conv is None:
+        return
+    profile = pinned_profile if pinned_profile is not None else host.get_profile(conv["profileKey"])
+    limits = host.effective_limits(profile)
+    serial_set = set((profile.tool_scheduling or {}).get("serialTools") or [])
+    assert driver._scheduling_turn is not None
+    loop = asyncio.get_running_loop()
+
+    exit_susp = driver._enter_suspend_phase()
+    exit_hitl = driver.quota_tracker.enter_hitl_wait()
+    try:
+        futs: list[asyncio.Future[None]] = []
+        for item in pending_calls:
+            call_rec = item["call"]
+            inter_rec = item["interaction"]
+            settled_fut = item["settled"]
+            fut: asyncio.Future[None] = loop.create_future()
+            futs.append(fut)
+
+            async def _handle_one(
+                _call: dict[str, Any] = call_rec,
+                _inter: dict[str, Any] = inter_rec,
+                _sfut: asyncio.Future[dict[str, Any]] = settled_fut,
+                _dfut: asyncio.Future[None] = fut,
+            ) -> None:
+                try:
+                    outcome = await await_interaction_or_abort(
+                        _sfut, driver._cancel_event, asyncio.Event(), driver._cancel_event
+                    )
+                    kind = _inter["kind"]
+                    if kind == "ask_user":
+                        cfg = profile.human_interaction or {}
+                        tb = cfg.get("onAskTimeout", "return_timeout_notice")
+                        if outcome is None or outcome["status"] == "cancelled":
+                            status, content, is_err, err_obj, ev_obj = (
+                                "failed",
+                                error_content("cancelled", "ask_user cancelled."),
+                                True,
+                                {"code": "cancelled"},
+                                None,
+                            )
+                        elif outcome["status"] == "expired":
+                            rc = ask_user_fail_timeout_receipt() if tb == "fail_tool" else ask_user_timeout_receipt()
+                            status = "failed" if rc["isError"] else "succeeded"
+                            content, is_err = rc["content"], rc["isError"]
+                            err_obj = {"code": "ask-user-timed-out"} if is_err else None
+                            ev_obj = None if is_err else {"value": rc["value"]}
+                        else:
+                            payload = {
+                                "status": "answered",
+                                "interactionId": _inter["interactionId"],
+                                **(outcome.get("resolution") or {}),
+                            }
+                            status = "succeeded"
+                            content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                            is_err, err_obj, ev_obj = False, None, {"value": payload}
+                        await commit_recovered_call_terminal(
+                            driver, _call, status=status, content=content, is_error=is_err, error=err_obj, evidence=ev_obj
+                        )
+                        return
+
+                    if outcome is None or outcome["status"] == "cancelled":
+                        await commit_recovered_call_terminal(
+                            driver,
+                            _call,
+                            status="failed",
+                            content=error_content("cancelled", "Tool approval cancelled."),
+                            is_error=True,
+                            error={"code": "cancelled"},
+                        )
+                        return
+                    if outcome["status"] == "expired":
+                        await commit_recovered_call_terminal(
+                            driver,
+                            _call,
+                            status="failed",
+                            content=approval_timeout_receipt(),
+                            is_error=True,
+                            error={"code": "approval-timed-out"},
+                        )
+                        return
+                    res_obj = outcome.get("resolution") or {}
+                    if res_obj.get("approved") is not True:
+                        reason = res_obj.get("reason") if isinstance(res_obj.get("reason"), str) else None
+                        await commit_recovered_call_terminal(
+                            driver,
+                            _call,
+                            status="failed",
+                            content=approval_denied_receipt(reason),
+                            is_error=True,
+                            error={"code": "approval-denied", **({"message": reason} if reason else {})},
+                        )
+                        return
+
+                    pargs = resolve_prepared_reference(_call.get("prepared"), host.artifacts_dir)
+                    exec_done: asyncio.Future[None] = loop.create_future()
+
+                    async def _exec_recovered(call_cancel: asyncio.Event) -> None:
+                        watchdog = ToolWatchdog(limits.get("toolExecutionTimeoutMs"))
+                        tool_lease: Callable[[], None] | None = None
+                        try:
+                            if call_cancel.is_set() or driver._cancel_event.is_set():
+                                if not driver._cancel_event.is_set():
+                                    await commit_recovered_call_terminal(
+                                        driver,
+                                        _call,
+                                        status="not-executed",
+                                        content=error_content("cancelled", "Cancelled before execution."),
+                                        is_error=True,
+                                        error={"code": "cancelled"},
+                                        dispatch_started=False,
+                                    )
+                                return
+
+                            def _recheck_and_mark_recovered() -> tuple[Any | None, Callable[[], None] | None]:
+                                live_c = host.get_conversation(cid)
+                                if live_c is None:
+                                    bcode, bmsg = "tool-disabled", f"Tool '{_call['name']}' is no longer available."
+                                    latest = host.records.get(f"call:{_call['callRef']}")
+                                    upd = dict(latest) if isinstance(latest, dict) else dict(_call)
+                                    upd["status"] = "not-executed"
+                                    upd["dispatchStarted"] = False
+                                    upd["error"] = {"code": bcode, "message": bmsg}
+                                    upd["receiptContent"] = error_content(bcode, bmsg)
+                                    upd["receiptIsError"] = True
+                                    upd["finishedAt"] = now()
+                                    host.commit_changes([call_change(upd)])
+                                    return None, None
+                                live_def, bcode, bmsg = recheck_domain_tool_dispatch(
+                                    surface=host.surface,
+                                    conv_record=live_c,
+                                    memory_overrides=host._memory_overrides,
+                                    session_overrides=load_session_overrides(host.records),
+                                    tool_name=_call["name"],
+                                    expected_fingerprint=_call.get("toolFingerprint"),
+                                )
+                                if live_def is None:
+                                    assert bcode is not None
+                                    msg = bmsg or f"Tool '{_call['name']}' blocked before dispatch."
+                                    latest = host.records.get(f"call:{_call['callRef']}")
+                                    upd = dict(latest) if isinstance(latest, dict) else dict(_call)
+                                    upd["status"] = "not-executed"
+                                    upd["dispatchStarted"] = False
+                                    upd["error"] = {"code": bcode, "message": msg}
+                                    upd["receiptContent"] = error_content(bcode, msg)
+                                    upd["receiptIsError"] = True
+                                    upd["finishedAt"] = now()
+                                    host.commit_changes([call_change(upd)])
+                                    return None, None
+                                latest = host.records.get(f"call:{_call['callRef']}")
+                                upd = dict(latest) if isinstance(latest, dict) else dict(_call)
+                                upd["dispatchStarted"] = True
+                                host.commit_changes([call_change(upd)])
+                                return live_def, host.acquire_tool_lease(live_def)
+
+                            live_tdef, tool_lease = await host.run_with_commit_lock(
+                                _recheck_and_mark_recovered
+                            )
+                            if live_tdef is None:
+                                return
+
+                            live_c = host.get_conversation(cid)
+                            rec_call_id = _call.get("callId") or (_call.get("schedule") or {}).get("callId") or ""
+
+                            def _rec_report_progress(summary: str) -> None:
+                                if not isinstance(summary, str) or driver._cancel_event.is_set() or call_cancel.is_set():
+                                    return
+                                truncated = summary[:512]
+                                host.emit_watch({
+                                    "type": "tool_progress",
+                                    "conversationId": cid,
+                                    "turnId": turn_id,
+                                    "callRef": _call["callRef"],
+                                    "callId": rec_call_id,
+                                    "name": live_tdef.name,
+                                    "summary": truncated,
+                                    "progress": truncated,
+                                })
+
+                            ctx = CallbackContext({
+                                "sessionId": host.session_id,
+                                "session_id": host.session_id,
+                                "conversationId": cid,
+                                "conversation_id": cid,
+                                "parentConversationId": live_c.get("parentId") if live_c else None,
+                                "parent_conversation_id": live_c.get("parentId") if live_c else None,
+                                "depth": live_c.get("depth", 0) if live_c else 0,
+                                "profileKey": live_c.get("profileKey", "") if live_c else "",
+                                "profile_key": live_c.get("profileKey", "") if live_c else "",
+                                **conv_meta_pair(live_c),
+                                "turnId": turn_id,
+                                "turn_id": turn_id,
+                                "callId": rec_call_id,
+                                "call_id": rec_call_id,
+                                "callRef": _call["callRef"],
+                                "call_ref": _call["callRef"],
+                                "name": live_tdef.name,
+                                "cancelEvent": call_cancel,
+                                "cancel_event": call_cancel,
+                                "heartbeat": watchdog.heartbeat,
+                                "reportProgress": _rec_report_progress,
+                                "report_progress": _rec_report_progress,
+                            })
+                            raw_r = live_tdef.execute(clone(pargs), ctx)
+                            if inspect.isawaitable(raw_r):
+                                exec_task = asyncio.create_task(raw_r)
+                                w_task = asyncio.create_task(watchdog.cancel_event.wait())
+                                c_task = asyncio.create_task(call_cancel.wait())
+                                sc_task = asyncio.create_task(driver._cancel_event.wait())
+                                try:
+                                    done, pending = await asyncio.wait(
+                                        {exec_task, w_task, c_task, sc_task},
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                    for p in pending:
+                                        p.cancel()
+                                    if exec_task in done:
+                                        val = exec_task.result()
+                                    else:
+                                        exec_task.cancel()
+                                        try:
+                                            await exec_task
+                                        except (asyncio.CancelledError, Exception):
+                                            pass
+                                        if watchdog.timed_out:
+                                            raise ServiceError("tool-timeout", 408)
+                                        raise ServiceError("cancelled", 499)
+                                finally:
+                                    if not exec_task.done():
+                                        exec_task.cancel()
+                                        try:
+                                            await exec_task
+                                        except (asyncio.CancelledError, Exception):
+                                            pass
+                                    w_task.cancel()
+                                    c_task.cancel()
+                                    sc_task.cancel()
+                            else:
+                                val = raw_r
+                            ev = store_evidence(val, host.artifacts_dir)
+                            proj = projected_content(
+                                live_tdef,
+                                ev,
+                                val,
+                                call_ref=_call["callRef"],
+                                artifacts_dir=host.artifacts_dir,
+                            )
+                            await commit_recovered_call_terminal(
+                                driver,
+                                _call,
+                                status="succeeded",
+                                content=proj["content"],
+                                is_error=False,
+                                parts=proj["parts"],
+                                evidence=ev,
+                                dispatch_started=True,
+                            )
+                        except asyncio.CancelledError:
+                            if not driver._cancel_event.is_set():
+                                await commit_recovered_call_terminal(
+                                    driver,
+                                    _call,
+                                    status="failed",
+                                    content=error_content("cancelled", f"Tool '{_call['name']}' was cancelled."),
+                                    is_error=True,
+                                    error={"code": "cancelled"},
+                                    dispatch_started=True,
+                                )
+                        except Exception as exc:
+                            code = (
+                                "tool-timeout"
+                                if watchdog.timed_out
+                                else (exc.code if isinstance(exc, ServiceError) else "tool-error")
+                            )
+                            await commit_recovered_call_terminal(
+                                driver,
+                                _call,
+                                status="failed",
+                                content=error_content(code, str(exc)),
+                                is_error=True,
+                                error={"code": code, "message": str(exc)},
+                                dispatch_started=True,
+                            )
+                        finally:
+                            watchdog.dispose()
+                            if tool_lease is not None:
+                                tool_lease()
+                            if not exec_done.done():
+                                exec_done.set_result(None)
+
+                    def _cancel_recovered_queued(
+                        _c: dict[str, Any] = _call,
+                        _ed: asyncio.Future[None] = exec_done,
+                    ) -> None:
+                        async def _settle() -> None:
+                            try:
+                                if not driver._cancel_event.is_set():
+                                    await commit_recovered_call_terminal(
+                                        driver,
+                                        _c,
+                                        status="not-executed",
+                                        content=error_content("cancelled", "Recovered tool call cancelled while queued."),
+                                        is_error=True,
+                                        error={"code": "cancelled"},
+                                        dispatch_started=False,
+                                    )
+                            finally:
+                                if not _ed.done():
+                                    _ed.set_result(None)
+
+                        asyncio.create_task(_settle())
+
+                    mode = "serial" if _call["name"] in serial_set else "parallel"
+                    driver._scheduling_turn.scheduler.admit([
+                        ScheduledCall(
+                            call_ref=_call["callRef"],
+                            mode=mode,
+                            start=_exec_recovered,
+                            cancel_queued=_cancel_recovered_queued,
+                        )
+                    ])
+                    await exec_done
+                finally:
+                    if not _dfut.done():
+                        _dfut.set_result(None)
+
+            asyncio.create_task(_handle_one())
+
+        if futs:
+            await asyncio.gather(*futs)
+
+        if not driver._cancel_event.is_set():
+            await host.run_with_commit_lock(
+                lambda: pair_unpaired_calls_locked(host, cid, turn_id, request_id)
+            )
+    finally:
+        exit_hitl()
+        exit_susp()

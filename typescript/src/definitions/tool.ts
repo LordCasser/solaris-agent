@@ -1,6 +1,6 @@
 /** Public domain tool declaration: host-authored action with optional usagePrompt and HITL approvalPolicy. */
 import { ServiceError } from '../errors/serviceError.js';
-import type { InputContentPart } from '../llm/types.js';
+import type { InputContentPart } from './content.js';
 import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 
 /** Declared tool name shape; shared across local and MCP domain tools. */

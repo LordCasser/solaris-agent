@@ -29,16 +29,16 @@ REQUIRED_ENTRIES = (
     "README.md",
     "LICENSE",
     "src/lib.rs",
-    "src/server/surface.rs",
+    "src/surface/snapshot.rs",
     "src/storage/layout.rs",
-    "src/core/prompts/compaction/selective-plan.md",
-    "src/core/prompts/foundation/baseline.md",
-    "src/core/prompts/foundation/guard.md",
-    "src/core/prompts/interaction/ask-user.md",
-    "src/core/prompts/runtime/delegation.md",
-    "src/core/prompts/runtime/submit-output.md",
-    "src/core/prompts/runtime/task-board.md",
-    "src/core/prompts/scheduling/base.md",
+    "src/runtime/prompts/compaction/selective-plan.md",
+    "src/runtime/prompts/foundation/baseline.md",
+    "src/runtime/prompts/foundation/guard.md",
+    "src/runtime/prompts/interaction/ask-user.md",
+    "src/runtime/prompts/runtime/delegation.md",
+    "src/runtime/prompts/runtime/submit-output.md",
+    "src/runtime/prompts/runtime/task-board.md",
+    "src/runtime/prompts/scheduling/base.md",
     "tests/layer_1_conversation_core.rs",
     "tests/crash_recovery_sigkill.rs",
     "tests/v0_6_0_settle_gate_task_board_and_fork.rs",
@@ -480,7 +480,7 @@ def verify() -> int:
         )
         prompts = sum(
             1 for p in present
-            if p.startswith("src/core/prompts/") and p.endswith(".md") and not p.endswith("/README.md")
+            if p.startswith("src/runtime/prompts/") and p.endswith(".md") and not p.endswith("/README.md")
         )
         print(
             f"package-check: OK {crate_file.name} version={version} "

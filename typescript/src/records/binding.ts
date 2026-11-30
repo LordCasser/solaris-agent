@@ -6,7 +6,7 @@
     `Journal` exposes the latest revision through `records` (what a cold
     replay reads) and keeps every earlier revision addressable through
     `versions()`, so the initial record survives each rebind. The hash values
-    themselves are computed at server assembly ([server/implementation](../server/implementation.ts));
+    themselves are computed at server assembly ([surface/implementation](../surface/implementation.ts));
     this module owns only the record shape. */
 import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject } from '../util/json.js';

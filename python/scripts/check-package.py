@@ -33,14 +33,14 @@ EXPECTED_VERSION = re.search(
     re.M,
 ).group(1)
 EXPECTED_PROMPTS = {
-    "solaris_agent/core/prompts/compaction/selective-plan.md",
-    "solaris_agent/core/prompts/foundation/baseline.md",
-    "solaris_agent/core/prompts/foundation/guard.md",
-    "solaris_agent/core/prompts/interaction/ask-user.md",
-    "solaris_agent/core/prompts/runtime/delegation.md",
-    "solaris_agent/core/prompts/runtime/submit-output.md",
-    "solaris_agent/core/prompts/runtime/task-board.md",
-    "solaris_agent/core/prompts/scheduling/base.md",
+    "solaris_agent/runtime/prompts/compaction/selective-plan.md",
+    "solaris_agent/runtime/prompts/foundation/baseline.md",
+    "solaris_agent/runtime/prompts/foundation/guard.md",
+    "solaris_agent/runtime/prompts/interaction/ask-user.md",
+    "solaris_agent/runtime/prompts/runtime/delegation.md",
+    "solaris_agent/runtime/prompts/runtime/submit-output.md",
+    "solaris_agent/runtime/prompts/runtime/task-board.md",
+    "solaris_agent/runtime/prompts/scheduling/base.md",
 }
 EXTRA_MARKER = re.compile(r'extra\s*==\s*["\']([^"\']+)["\']')
 

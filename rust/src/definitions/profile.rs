@@ -69,6 +69,23 @@ pub enum ValidationVerdict {
 pub type OutputValidateFn =
     Arc<dyn Fn(Value, TurnValidationContext) -> BoxFuture<ValidationVerdict> + Send + Sync>;
 
+/// Async credential resolver callback: receives `provider.auth.credentialRef` and returns the secret token.
+pub type CredentialResolverFn = Arc<dyn Fn(String) -> BoxFuture<Result<String>> + Send + Sync>;
+
+/// Read-only context passed to `AgentServerOptions::resolve_spawn_metadata` when `conversation_spawn` creates a child conversation.
+#[derive(Clone, Debug)]
+pub struct ResolveSpawnMetadataContext {
+    pub session_id: String,
+    pub parent_conversation_id: String,
+    pub parent_profile_id: String,
+    pub parent_metadata: Option<Value>,
+    pub child_conversation_id: String,
+    pub profile_id: String,
+}
+
+pub type ResolveSpawnMetadataFn =
+    Arc<dyn Fn(ResolveSpawnMetadataContext) -> BoxFuture<Result<Option<Value>>> + Send + Sync>;
+
 /// Candidate turn output inspected by `on_before_settle` / `settle_presets`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettleCandidate {

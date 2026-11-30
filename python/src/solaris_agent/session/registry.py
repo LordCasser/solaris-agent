@@ -1,31 +1,30 @@
-"""ConversationHandle and ConversationRegistry enforcing topology, ToolPool convergence, and reparent invariants."""
+"""ConversationRegistry enforcing topology, ToolPool convergence, reparent invariants, and delegated spawn."""
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from typing import Any
 
-from ..core.surface.views import (
-    project_conversation_activity,
-    project_conversation_context,
-    project_last_response,
-)
 from ..definitions.config_options import CONVERSATION_ID
 from ..errors import ServiceError
+from ..records import binding as binding_rec
 from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
     conversation_change,
-    load_conversation_messages,
-    load_conversation_turns,
     session_meta_change,
     validate_conversation_metadata,
     validate_tool_pool_record,
 )
 from ..records.task_board import build_initial_task_board, task_board_change
-from ..core.host_surface import derive_child_tool_pool
+from ..runtime.context.selection import validate_model_for_profile
+from ..runtime.execution.boundary import CallbackContext
+from ..surface.tool_pool import derive_child_tool_pool
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
+from .conversation import ConversationHandle
 
 
 def _normalize_host_tool_pool(raw: Any) -> dict[str, Any]:
@@ -44,216 +43,6 @@ def _normalize_host_tool_pool(raw: Any) -> dict[str, Any]:
         else:
             out[k] = v
     return validate_tool_pool_record(out, code="invalid-profile", status=400)
-
-
-class ConversationHandle:
-    """Public handle bound to one ``conversationId`` inside a ``Session``."""
-
-    def __init__(self, session: Any, conversation_id: str) -> None:
-        self._session = session
-        self.id = conversation_id
-
-    def record(self) -> dict[str, Any]:
-        self._session._ensure_open()
-        rec = self._session.get_conversation(self.id)
-        if rec is None:
-            raise ServiceError("conversation-not-found", 404, {"conversationId": self.id})
-        return clone(rec)
-
-    def messages(self) -> list[dict[str, Any]]:
-        self._session._ensure_open()
-        return clone(load_conversation_messages(self._session.records, self.id))
-
-    def turns(self) -> list[dict[str, Any]]:
-        self._session._ensure_open()
-        return clone(load_conversation_turns(self._session.records, self.id))
-
-    def activity(self) -> dict[str, Any]:
-        self._session._ensure_open()
-        drv = self._session.drivers.get(self.id)
-        return project_conversation_activity(
-            self._session.records,
-            self.id,
-            live_phase=drv.phase if drv else None,
-        )
-
-    def context(self) -> dict[str, Any]:
-        return self._session.context(self.id)
-
-    def context_budget(self) -> dict[str, Any]:
-        return self._session.context_budget(self.id)
-
-    def response(self) -> dict[str, Any] | None:
-        self._session._ensure_open()
-        return project_last_response(self._session.records, self.id)
-
-    def task_board(self) -> dict[str, Any] | None:
-        return self._session.task_board(self.id)
-
-    taskBoard = task_board
-
-    def list_tools(
-        self,
-        filter: dict[str, Any] | None = None,
-        *,
-        owner: str | None = None,
-        kind: str | None = None,
-        group: str | None = None,
-    ) -> list[dict[str, Any]]:
-        return self._session.list_tools(
-            self.id,
-            filter,
-            owner=owner,
-            kind=kind,
-            group=group,
-        )
-
-    listTools = list_tools
-
-    async def steer(self, behaviors_or_content: str | list[dict[str, Any]], *, request_id: str | None = None) -> dict[str, Any]:
-        behaviors = (
-            [{"type": "message", "content": behaviors_or_content}]
-            if isinstance(behaviors_or_content, str)
-            else behaviors_or_content
-        )
-        return await self.directive("steer", behaviors, request_id=request_id)
-
-    async def interrupt(
-        self,
-        behaviors: list[dict[str, Any]] | None = None,
-        *,
-        request_id: str | None = None,
-        cancel_running_tools: bool = False,
-    ) -> dict[str, Any]:
-        return await self.directive(
-            "interrupt",
-            [] if behaviors is None else behaviors,
-            request_id=request_id,
-            cancel_running_tools=cancel_running_tools,
-        )
-
-    async def when_idle(self, *, timeout_s: float | None = None) -> None:
-        await self._session.when_idle(timeout_s=timeout_s)
-
-    async def submit(self, content: str | list[dict[str, Any]], *, request_id: str | None = None) -> dict[str, Any]:
-        return await self._session.directive(
-            "followUp",
-            [{"type": "message", "content": content}],
-            conversation_id=self.id,
-            request_id=request_id,
-        )
-
-    async def directive(
-        self,
-        control: str,
-        behaviors: list[dict[str, Any]],
-        *,
-        request_id: str | None = None,
-        cancel_running_tools: bool = False,
-        cascade_children: bool = True,
-    ) -> dict[str, Any]:
-        return await self._session.directive(
-            control,
-            behaviors,
-            conversation_id=self.id,
-            request_id=request_id,
-            cancel_running_tools=cancel_running_tools,
-            cascade_children=cascade_children,
-        )
-
-    async def cancel(self, *, cascade_children: bool = True, request_id: str | None = None) -> dict[str, Any]:
-        return await self._session.cancel_conversation(
-            self.id,
-            cascade_children=cascade_children,
-            request_id=request_id,
-        )
-
-    async def resume(self) -> dict[str, Any]:
-        return await self._session.resume(conversation_id=self.id)
-
-    async def compact(
-        self,
-        *,
-        focus: str | None = None,
-        model: str | None = None,
-        tools_mode: str | None = None,
-    ) -> dict[str, Any] | None:
-        return await self._session.compact(
-            conversation_id=self.id,
-            focus=focus,
-            model=model,
-            tools_mode=tools_mode,
-        )
-
-    async def post_event(
-        self,
-        *,
-        source: str,
-        content: str,
-        data: Any = None,
-        artifact_refs: list[str] | None = None,
-        coalesce_key: str | None = None,
-        request_id: str | None = None,
-        wake: str = "always",
-    ) -> dict[str, Any]:
-        return await self._session.post_event(
-            source=source,
-            content=content,
-            conversation_id=self.id,
-            data=data,
-            artifact_refs=artifact_refs,
-            coalesce_key=coalesce_key,
-            request_id=request_id,
-            wake=wake,
-        )
-
-    async def sideband(
-        self,
-        *,
-        directive_prompt: str,
-        model: str | None = None,
-        effort: str | None = None,
-        max_output_tokens: int | None = None,
-        output_schema: dict[str, Any] | None = None,
-        tools_mode: str = "inherit",
-        on_complete: Any = None,
-    ) -> dict[str, Any]:
-        return await self._session.run_sideband_for(
-            self.id,
-            directive_prompt=directive_prompt,
-            model=model,
-            effort=effort,
-            max_output_tokens=max_output_tokens,
-            output_schema=output_schema,
-            tools_mode=tools_mode,
-            on_complete=on_complete,
-        )
-
-    async def probe(
-        self,
-        *,
-        prompt: str,
-        model: str | None = None,
-        effort: str | None = None,
-        max_output_tokens: int | None = None,
-        output_schema: dict[str, Any] | None = None,
-        tools_mode: str = "inherit",
-    ) -> dict[str, Any]:
-        """Pure read-only sideband inspection (zero writeback)."""
-        return await self._session.run_sideband_for(
-            self.id,
-            directive_prompt=prompt,
-            purpose="probe",
-            model=model,
-            effort=effort,
-            max_output_tokens=max_output_tokens,
-            output_schema=output_schema,
-            tools_mode=tools_mode,
-            on_complete=None,
-        )
-
-    async def close(self) -> dict[str, Any]:
-        return await self._session.conversations.close(self.id)
 
 
 class ConversationRegistry:
@@ -407,11 +196,9 @@ class ConversationRegistry:
                     if retention is None and parent_deleg.get("defaultRetention"):
                         eff_retention = parent_deleg["defaultRetention"]
 
-                # Depth guard (enforced for delegation or whenever parent explicitly configured delegation)
                 if (from_delegation or parent_deleg is not None) and parent["remainingDepth"] <= 0:
                     raise ServiceError("delegation-depth-exceeded", 409, {"parentId": parent_id})
 
-                # P0-2 & [P1-1]: Enforce maxActiveChildren counting BOTH persisted non-closed children AND pending spawns!
                 if parent_deleg is not None:
                     max_children = parent_deleg.get("maxActiveChildren", 0)
                     non_closed = len(self.children_of(parent_id, include_closed=False))
@@ -433,8 +220,6 @@ class ConversationRegistry:
                 )
 
             chosen_model = model if model is not None else profile.models["default"]
-            from ..core.model.selection import validate_model_for_profile
-
             validate_model_for_profile(profile, self._session.providers, chosen_model)
 
             active_binding: dict[str, Any] = {
@@ -481,8 +266,6 @@ class ConversationRegistry:
                 )
                 if board_rec is not None:
                     changes.append(task_board_change(board_rec))
-            # Include newly created non-delegated child profile in session implementation binding atomically!
-            from ..records import binding as binding_rec
             meta = self._session.records.get(SESSION_META_KEY) or {}
             root_pid = meta.get("rootProfileId", "")
             existing_profiles = {
@@ -502,7 +285,7 @@ class ConversationRegistry:
         return ConversationHandle(self._session, cid)
 
     async def reparent(self, conversation_id: str, new_parent_id: str) -> dict[str, Any]:
-        """Atomically reparent ``conversation_id`` under ``new_parent_id`` enforcing all 4 structural invariants (P1-1)."""
+        """Atomically reparent ``conversation_id`` under ``new_parent_id`` enforcing all 4 structural invariants."""
         self._session.ensure_compatible()
 
         def _commit() -> dict[str, Any]:
@@ -519,7 +302,6 @@ class ConversationRegistry:
             if new_parent_id == conversation_id or self.is_descendant(conversation_id, new_parent_id):
                 raise ServiceError("conversation-cycle", 400, {"conversationId": conversation_id, "newParentId": new_parent_id})
 
-            # Enforce maxActiveChildren on new_parent (skip if already direct child of new_parent)
             if target.get("parentId") != new_parent_id:
                 np_profile = self._session.get_profile(new_parent["profileKey"])
                 np_deleg = np_profile.delegation
@@ -529,16 +311,13 @@ class ConversationRegistry:
                     if non_closed + pending_spawns >= np_deleg.get("maxActiveChildren", 0):
                         raise ServiceError("max-active-children", 409, {"parentId": new_parent_id})
 
-            # Validate depth & monotonically tighten remainingDepth across entire moved subtree (P1-1)!
             subtree = self._subtree_nodes(conversation_id)
-            depth_delta = (new_parent["depth"] + 1) - target["depth"]
             max_rel_depth = max(node["depth"] - target["depth"] for node in subtree)
             if new_parent["remainingDepth"] < 1 + max_rel_depth:
                 raise ServiceError("conversation-depth-exceeded", 409)
 
             stamp = now()
             updated_map: dict[str, dict[str, Any]] = {}
-            # BFS from target down so each parent's new remainingDepth is computed first!
             queue = [(conversation_id, new_parent["remainingDepth"], new_parent["depth"])]
             changes: list[dict[str, Any]] = []
             while queue:
@@ -552,7 +331,6 @@ class ConversationRegistry:
                 if cid == conversation_id:
                     upd["parentId"] = new_parent_id
                 upd["depth"] = parent_depth + 1
-                # P1-1: Monotonic tightening — remainingDepth can NEVER increase on reparent!
                 upd["remainingDepth"] = min(node["remainingDepth"], max(0, parent_rem - 1), own_max)
                 upd["updatedAt"] = stamp
                 updated_map[cid] = upd
@@ -574,7 +352,6 @@ class ConversationRegistry:
         if drv is not None and drv.is_running:
             await self._session.cancel_conversation(conversation_id, cascade_children=True)
         else:
-            # R2-P2-4: Cancel any in-flight compaction even when closing an idle conversation!
             await self._session.compactor.cancel_conversation(conversation_id)
 
         def _commit() -> dict[str, Any]:
@@ -596,3 +373,222 @@ class ConversationRegistry:
         res = await self._session.run_with_commit_lock(_commit)
         self._session.notify_state_change()
         return res
+
+
+async def spawn_child_conversation(
+    session: Any,
+    parent_cid: str,
+    turn_id: str,
+    _call_ref: str,
+    args: dict[str, Any],
+    *,
+    call_cancel: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """Pre-validate delegation & reserve ID + child slot BEFORE awaiting ``resolve_spawn_metadata``."""
+    session.ensure_compatible()
+
+    def _precheck_and_reserve() -> tuple[str, str, dict[str, Any] | None]:
+        parent = session.get_conversation(parent_cid)
+        if parent is None:
+            raise ServiceError("conversation-not-found", 404, {"conversationId": parent_cid})
+        if parent.get("lifecycle") == "closed":
+            raise ServiceError("conversation-closed", 409, {"conversationId": parent_cid})
+        parent_profile = session.get_profile(parent["profileKey"])
+        parent_deleg = parent_profile.delegation
+        if parent_deleg is None:
+            raise ServiceError("delegation-disabled", 403)
+
+        profile_id = args["profileId"]
+        profile = session.get_profile(profile_id)
+        allowed_profiles = parent_deleg.get("allowedProfiles") or []
+        if profile_id not in allowed_profiles:
+            raise ServiceError("delegation-profile-not-allowed", 400, {"profileId": profile_id})
+
+        cid = args.get("conversationId") or f"conv_{new_ref()[:12]}"
+        if not isinstance(cid, str) or CONVERSATION_ID.fullmatch(cid) is None:
+            raise ServiceError("invalid-input", 400, {"conversationId": cid})
+        if session.get_conversation(cid) is not None or cid in session._pending_spawn_ids:
+            raise ServiceError("conversation-already-exists", 409, {"conversationId": cid})
+
+        eff_retention = args.get("retention") or parent_deleg.get("defaultRetention") or profile.retention
+        if eff_retention not in ("persistent", "ephemeral"):
+            raise ServiceError("invalid-input", 400, {"retention": eff_retention})
+
+        if parent["remainingDepth"] <= 0:
+            raise ServiceError("delegation-depth-exceeded", 409, {"parentId": parent_cid})
+
+        max_children = parent_deleg.get("maxActiveChildren", 0)
+        non_closed = len(session.conversations.children_of(parent_cid, include_closed=False))
+        pending_count = session._pending_spawn_counts_by_parent.get(parent_cid, 0)
+        if non_closed + pending_count >= max_children:
+            raise ServiceError("max-active-children", 409, {"parentId": parent_cid, "limit": max_children})
+
+        derive_child_tool_pool(
+            parent_conv=parent,
+            child_profile=profile,
+            surface=session.surface,
+            requested_tools=args.get("tools"),
+        )
+
+        chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
+        validate_model_for_profile(profile, session.providers, chosen_model)
+
+        session._pending_spawn_ids.add(cid)
+        session._pending_spawn_counts_by_parent[parent_cid] = pending_count + 1
+        session._pending_spawn_profiles[cid] = profile_id
+        session._pending_spawn_models[cid] = (profile_id, chosen_model)
+        parent_meta = clone(parent["metadata"]) if isinstance(parent.get("metadata"), dict) else None
+        return cid, parent["profileKey"], parent_meta
+
+    reserved_cid, parent_profile_id, parent_meta = await session.run_with_commit_lock(_precheck_and_reserve)
+
+    try:
+        if session._resolve_spawn_metadata is None:
+            resolved_metadata = parent_meta
+        else:
+            hook_ctx = CallbackContext({
+                "sessionId": session.session_id,
+                "session_id": session.session_id,
+                "parentConversationId": parent_cid,
+                "parent_conversation_id": parent_cid,
+                "parentProfileId": parent_profile_id,
+                "parent_profile_id": parent_profile_id,
+                "parentMetadata": clone(parent_meta) if parent_meta is not None else None,
+                "parent_metadata": clone(parent_meta) if parent_meta is not None else None,
+                "childConversationId": reserved_cid,
+                "child_conversation_id": reserved_cid,
+                "profileId": args["profileId"],
+                "profile_id": args["profileId"],
+            })
+            raw_meta = session._resolve_spawn_metadata(hook_ctx)
+            if inspect.isawaitable(raw_meta):
+                raw_meta = await raw_meta
+            if raw_meta is None:
+                resolved_metadata = None
+            else:
+                resolved_metadata = validate_conversation_metadata(raw_meta)
+
+        def _commit_spawn() -> dict[str, Any]:
+            if session._closed or (call_cancel is not None and call_cancel.is_set()):
+                raise ServiceError("cancelled", 499)
+            parent = session.get_conversation(parent_cid)
+            parent_turn = session.journal.records.get(f"conv:{parent_cid}:turn:{turn_id}")
+            parent_drv = session.drivers.get(parent_cid)
+            if (
+                parent is None
+                or parent.get("lifecycle") != "active"
+                or not isinstance(parent_turn, dict)
+                or parent_turn.get("status") != "running"
+                or (parent_drv is not None and parent_drv.is_running and parent_drv._active_turn_id != turn_id)
+            ):
+                raise ServiceError("cancelled", 499)
+
+            if session.get_conversation(reserved_cid) is not None:
+                raise ServiceError("conversation-already-exists", 409, {"conversationId": reserved_cid})
+
+            parent_profile = session.get_profile(parent["profileKey"])
+            parent_deleg = parent_profile.delegation
+            if parent_deleg is None:
+                raise ServiceError("delegation-disabled", 403)
+            profile_id = args["profileId"]
+            profile = session.get_profile(profile_id)
+            max_children = parent_deleg.get("maxActiveChildren", 0)
+            non_closed = len(session.conversations.children_of(parent_cid, include_closed=False))
+            if non_closed >= max_children:
+                raise ServiceError("max-active-children", 409, {"parentId": parent_cid, "limit": max_children})
+
+            eff_retention = args.get("retention") or parent_deleg.get("defaultRetention") or profile.retention
+            depth = parent["depth"] + 1
+            own_max_depth = (profile.delegation or {}).get("maxDepth", 0)
+            remaining_depth = min(max(0, parent["remainingDepth"] - 1), own_max_depth)
+
+            child_tool_pool = derive_child_tool_pool(
+                parent_conv=parent,
+                child_profile=profile,
+                surface=session.surface,
+                requested_tools=args.get("tools"),
+            )
+
+            chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
+            validate_model_for_profile(profile, session.providers, chosen_model)
+            instructions = args.get("instructions")
+
+            active_binding: dict[str, Any] = {
+                "model": chosen_model,
+                "instructions": instructions if instructions is not None else profile.instructions,
+                "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
+                "loadedSkills": [],
+            }
+            if profile.models.get("defaultEffort") is not None:
+                active_binding["effort"] = profile.models["defaultEffort"]
+            if profile.models.get("maxOutputTokens") is not None:
+                active_binding["maxOutputTokens"] = profile.models["maxOutputTokens"]
+            if profile.limits.get("turnDurationMs") is not None:
+                active_binding["turnDurationMs"] = profile.limits["turnDurationMs"]
+
+            branch_id = (session.view().get("branch") or {}).get("branchId") or "main"
+            stamp = now()
+            conv_rec: dict[str, Any] = {
+                "conversationId": reserved_cid,
+                "parentId": parent_cid,
+                "depth": depth,
+                "remainingDepth": remaining_depth,
+                "profileKey": profile_id,
+                "retention": eff_retention,
+                "lifecycle": "idle",
+                "activeBranchId": branch_id,
+                "toolPool": child_tool_pool,
+                "activeBinding": active_binding,
+                "stagedBackfills": [],
+                "messageCount": 0,
+                "createdAt": stamp,
+                "updatedAt": stamp,
+            }
+            if resolved_metadata is not None:
+                conv_rec["metadata"] = clone(resolved_metadata)
+
+            changes: list[dict[str, Any]] = [conversation_change(conv_rec)]
+            meta = session.journal.records.get(SESSION_META_KEY) or {}
+            root_pid = meta.get("rootProfileId", "")
+            existing_profiles = {
+                val["profileKey"]
+                for key, val in session.journal.records.items()
+                if key.startswith(CONVERSATION_PREFIX)
+                and isinstance(val, dict)
+                and isinstance(val.get("profileKey"), str)
+            }
+            if profile_id not in existing_profiles:
+                existing_profiles.add(profile_id)
+                new_hash = session._compute_impl_hash(root_pid, sorted(existing_profiles))
+                changes.append({"id": binding_rec.BINDING_KEY, "value": binding_rec.record(new_hash, stamp)})
+
+            session.commit_changes(changes)
+            return conv_rec
+
+        await session.run_with_commit_lock(_commit_spawn)
+    finally:
+        session._pending_spawn_ids.discard(reserved_cid)
+        session._pending_spawn_profiles.pop(reserved_cid, None)
+        session._pending_spawn_models.pop(reserved_cid, None)
+        rem_count = session._pending_spawn_counts_by_parent.get(parent_cid, 0) - 1
+        if rem_count <= 0:
+            session._pending_spawn_counts_by_parent.pop(parent_cid, None)
+        else:
+            session._pending_spawn_counts_by_parent[parent_cid] = rem_count
+
+    session.notify_state_change()
+    handle = ConversationHandle(session, reserved_cid)
+    if args.get("initialMessage"):
+        if call_cancel is not None and call_cancel.is_set():
+            raise ServiceError("cancelled", 499)
+        await handle.submit(args["initialMessage"])
+    rec = handle.record()
+    return {
+        "conversationId": handle.id,
+        "profileId": rec["profileKey"],
+        "retention": rec["retention"],
+        "lifecycle": rec["lifecycle"],
+        "depth": rec["depth"],
+        "remainingDepth": rec["remainingDepth"],
+        **({"metadata": clone(rec["metadata"])} if "metadata" in rec else {}),
+    }

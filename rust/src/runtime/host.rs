@@ -1,0 +1,572 @@
+//! Layer 4 runtime session host: commit-locked [`SessionState`], [`SessionCore`],
+//! [`WatchEventSink`] event boundary, and atomic [`commit_with_timeline`].
+//!
+//! All state held here belongs strictly to Layers 0–4 so `runtime/` never depends upward on
+//! Layer 5 `observation/`, `session/`, or `server/`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use crate::definitions::{
+    CredentialResolverFn, ProfileDefinition, ProfileLimits, ResolveSpawnMetadataFn,
+};
+use crate::errors::{Error, Result};
+use crate::llm::Protocol;
+use crate::records::binding::BINDING_KEY;
+use crate::records::closure::point_ready;
+use crate::records::conversation::{
+    CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_OVERRIDES_KEY, conversation_change,
+    conversation_key, load_conversation_messages, message_change,
+};
+use crate::records::timeline::{
+    BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, branch_record, checked_timeline,
+    current_record, new_branch, new_current, new_node, new_point, node_record, point_record,
+    with_head,
+};
+use crate::runtime::scheduler::background::BackgroundTaskManager;
+use crate::runtime::tools::records::error_content;
+use crate::storage::Journal;
+use crate::surface::implementation::compute_session_implementation_hash;
+use crate::surface::skills::LoadedSkillSnapshot;
+use crate::surface::{
+    CommitReentrancyGuard, HostSurfaceSnapshot, InFlightToolTracker, OverridesLayer,
+};
+use crate::util::ids::new_ref;
+use crate::util::time::now;
+
+/// Sink boundary implemented by L5 `observation::watch::WatchHub` so L4 runtime commits and
+/// execution phases can emit watch events without depending upward on L5.
+pub(crate) trait WatchEventSink: Send + Sync {
+    fn derive_commit_events(
+        &self,
+        prev_records: &BTreeMap<String, Value>,
+        changes: &[Value],
+        commit_seq: u64,
+    ) -> Vec<Value>;
+    fn emit(&self, event: Value);
+    fn emit_many(&self, events: Vec<Value>);
+}
+
+/// Append changes alongside timeline node, branch advance, current marker, and optional safePoint (P0-1).
+pub(crate) fn commit_with_timeline(
+    journal: &mut Journal,
+    changes: &[Value],
+    kind: &str,
+    emit_safe_point: bool,
+    initial_branch_id: Option<&str>,
+) -> Result<u64> {
+    let mut candidate = journal.records().clone();
+    for ch in changes {
+        if let Some(id) = ch["id"].as_str() {
+            candidate.insert(id.to_owned(), ch["value"].clone());
+        }
+    }
+
+    let idx = checked_timeline(journal.records())?;
+    let next_seq = journal.seq() + 1;
+    let node_id = new_ref();
+    let mut extra: Vec<Value> = Vec::new();
+
+    if let Some(ref cur) = idx.current {
+        let parent_node = idx
+            .nodes
+            .get(&cur.head)
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        let node = new_node(&node_id, Some(parent_node), next_seq)?;
+        let cur_branch = idx
+            .branches
+            .get(&cur.branch_id)
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        let branch = with_head(cur_branch, &node_id)?;
+        let cur_rec = new_current(&cur.branch_id, &node_id);
+        extra.push(json!({"id": format!("{NODE_PREFIX}{node_id}"), "value": node_record(&node)}));
+        extra.push(
+            json!({"id": format!("{BRANCH_PREFIX}{}", cur.branch_id), "value": branch_record(&branch)}),
+        );
+        extra.push(json!({"id": CURRENT_KEY, "value": current_record(&cur_rec)}));
+    } else {
+        let node = new_node(&node_id, None, next_seq)?;
+        let branch_id = initial_branch_id
+            .map(str::to_owned)
+            .unwrap_or_else(new_ref);
+        let branch = new_branch(&branch_id, &node_id, &node_id, next_seq)?;
+        let cur_rec = new_current(&branch_id, &node_id);
+        extra.push(json!({"id": format!("{NODE_PREFIX}{node_id}"), "value": node_record(&node)}));
+        extra.push(
+            json!({"id": format!("{BRANCH_PREFIX}{branch_id}"), "value": branch_record(&branch)}),
+        );
+        extra.push(json!({"id": CURRENT_KEY, "value": current_record(&cur_rec)}));
+    }
+
+    if emit_safe_point && point_ready(&candidate) {
+        let point_id = new_ref();
+        let pt = new_point(&point_id, &node_id, kind)?;
+        extra.push(json!({"id": format!("{POINT_PREFIX}{point_id}"), "value": point_record(&pt)}));
+    }
+
+    let mut all = changes.to_vec();
+    all.extend(extra);
+    journal.append(&all)
+}
+
+/// Synchronous commit-locked session state (NEVER held across `.await`!).
+pub(crate) struct SessionState {
+    pub journal: Journal,
+    pub event_sink: Arc<dyn WatchEventSink>,
+    pub closed: bool,
+    pub limit_overrides: BTreeMap<String, u64>,
+    pub pending_directive_seq: u64,
+    pub pending_spawn_ids: HashSet<String>,
+    pub pending_spawn_counts_by_parent: HashMap<String, usize>,
+    /// In-flight `conversation_spawn` target profile reservations (`child_cid -> profile_id`)
+    /// checked by `update_surface` to prevent deleting an in-flight spawn target profile.
+    pub pending_spawn_profiles: HashMap<String, String>,
+    /// Layer 3 (highest) ephemeral process-memory override layer (never persisted, cleared on close).
+    pub memory_overrides: OverridesLayer,
+    /// Monotonically incremented on every `Session::set_overrides` call.
+    pub overrides_rev: u64,
+    /// Frozen per-session skill snapshot (`skills.json`) updated only on create, open, or `refresh_open_session_skills`.
+    pub skill_snapshot: LoadedSkillSnapshot,
+}
+
+impl SessionState {
+    pub(crate) fn session_overrides(&self) -> OverridesLayer {
+        self.journal
+            .records()
+            .get(SESSION_OVERRIDES_KEY)
+            .and_then(|v| OverridesLayer::from_json(v).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn get_conversation(&self, cid: &str) -> Option<Value> {
+        self.journal
+            .records()
+            .get(&conversation_key(cid))
+            .filter(|v| v.is_object())
+            .cloned()
+    }
+
+    pub(crate) fn effective_limits(&self, profile: &ProfileDefinition) -> ProfileLimits {
+        let mut lim = profile.limits.clone();
+        let mut merged = self.limit_overrides.clone();
+        if let Some(obj) = self
+            .journal
+            .records()
+            .get(SESSION_META_KEY)
+            .and_then(|m| m["limitOverrides"].as_object())
+        {
+            for (k, v) in obj {
+                if let Some(n) = v.as_u64() {
+                    merged.insert(k.clone(), n);
+                }
+            }
+        }
+        if let Some(&v) = merged.get("maxTurnSteps") {
+            lim.max_turn_steps = Some(v);
+        }
+        if let Some(&v) = merged.get("maxTurnModelCalls") {
+            lim.max_turn_model_calls = Some(v);
+        }
+        if let Some(&v) = merged.get("maxTurnToolCalls") {
+            lim.max_turn_tool_calls = Some(v);
+        }
+        if let Some(&v) = merged.get("turnDurationMs") {
+            lim.turn_duration_ms = Some(v);
+        }
+        if let Some(&v) = merged.get("maxQueuedInputs") {
+            lim.max_queued_inputs = Some(v as usize);
+        }
+        if let Some(&v) = merged.get("streamIdleTimeoutMs") {
+            lim.stream_idle_timeout_ms = Some(v);
+        }
+        if let Some(&v) = merged.get("toolExecutionTimeoutMs") {
+            lim.tool_execution_timeout_ms = Some(v);
+        }
+        if let Some(&v) = merged.get("maxSessionTokens") {
+            lim.max_session_tokens = Some(v);
+        }
+        lim
+    }
+
+    /// P0-1: Every branch-scoped commit advances the active branch's timeline node chain!
+    pub(crate) fn commit_changes(&mut self, changes: &[Value]) -> Result<u64> {
+        let next_seq = self.journal.seq() + 1;
+        let watch_events =
+            self.event_sink
+                .derive_commit_events(self.journal.records(), changes, next_seq);
+        let seq = commit_with_timeline(&mut self.journal, changes, "conversation-turn", false, None)?;
+        if !watch_events.is_empty() {
+            self.event_sink.emit_many(watch_events);
+        }
+        Ok(seq)
+    }
+
+    /// R2-P1-1: Session-global request/attempt accounting MUST NOT advance timeline:current.head!
+    pub(crate) fn commit_accounting_changes(&mut self, changes: &[Value]) -> Result<u64> {
+        self.journal.append(changes)
+    }
+
+    pub(crate) fn commit_with_timeline_point(
+        &mut self,
+        changes: &[Value],
+        kind: &str,
+    ) -> Result<u64> {
+        let next_seq = self.journal.seq() + 1;
+        let watch_events =
+            self.event_sink
+                .derive_commit_events(self.journal.records(), changes, next_seq);
+        let seq = commit_with_timeline(&mut self.journal, changes, kind, true, None)?;
+        if !watch_events.is_empty() {
+            self.event_sink.emit_many(watch_events);
+        }
+        Ok(seq)
+    }
+
+    pub(crate) fn pair_unpaired_calls_locked(
+        &mut self,
+        cid: &str,
+        turn_id: &str,
+        request_id: &str,
+    ) -> Result<()> {
+        let Some(conv) = self.get_conversation(cid) else {
+            return Ok(());
+        };
+        let msgs = load_conversation_messages(self.journal.records(), cid);
+        let mut paired_refs: HashSet<String> = msgs
+            .iter()
+            .filter(|m| m["role"].as_str() == Some("tool"))
+            .filter_map(|m| m["callRef"].as_str().map(str::to_owned))
+            .collect();
+        let mut changes = Vec::new();
+        let mut cursor = conv["messageCount"].as_u64().unwrap_or(0);
+        let stamp = now();
+        for m in &msgs {
+            if m["role"].as_str() == Some("assistant")
+                && let Some(tcs) = m["toolCalls"].as_array()
+            {
+                for tc in tcs {
+                    let Some(cref) = tc["callRef"].as_str() else {
+                        continue;
+                    };
+                    if paired_refs.contains(cref) {
+                        continue;
+                    }
+                    let call_obj = self
+                        .journal
+                        .records()
+                        .get(&format!("call:{cref}"))
+                        .filter(|v| v.is_object());
+                    let (rc, is_err) = match call_obj {
+                        Some(co) if co["status"].as_str() != Some("running") => (
+                            co["receiptContent"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    error_content(
+                                        "interrupted-by-crash",
+                                        Some("Recovered terminal call."),
+                                    )
+                                }),
+                            co["receiptIsError"].as_bool().unwrap_or_else(|| {
+                                matches!(co["status"].as_str(), Some("failed" | "not-executed"))
+                            }),
+                        ),
+                        _ => (
+                            error_content(
+                                "interrupted-by-crash",
+                                Some("Tool call interrupted by process crash."),
+                            ),
+                            true,
+                        ),
+                    };
+                    paired_refs.insert(cref.to_owned());
+                    let mut mrec = json!({
+                        "index": cursor,
+                        "role": "tool",
+                        "content": rc,
+                        "callRef": cref,
+                        "callId": tc["id"],
+                        "name": tc["name"],
+                        "isError": is_err,
+                        "turnId": m["turnId"].as_str().unwrap_or(turn_id),
+                        "requestId": m["requestId"].as_str().unwrap_or(request_id),
+                        "createdAt": stamp,
+                    });
+                    if !is_err
+                        && let Some(co) = call_obj
+                        && let Some(rp) = co.get("receiptParts")
+                    {
+                        mrec["parts"] = rp.clone();
+                    }
+                    changes.push(message_change(cid, mrec));
+                    cursor += 1;
+                }
+            }
+        }
+        if !changes.is_empty() {
+            let mut upd = conv;
+            upd["messageCount"] = json!(cursor);
+            upd["updatedAt"] = json!(stamp);
+            changes.push(conversation_change(upd));
+            self.commit_changes(&changes)?;
+        }
+        Ok(())
+    }
+}
+
+/// Core session state & lock funnel owned by Layer 4 (`runtime/`) and wrapped by Layer 5 [`crate::session::Session`].
+pub(crate) struct SessionCore {
+    session_id: String,
+    artifacts_dir: PathBuf,
+    skills_path: PathBuf,
+    surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
+    in_flight_tools: Arc<InFlightToolTracker>,
+    resolve_credential_fn: CredentialResolverFn,
+    resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
+    protocol: Option<Arc<dyn Protocol>>,
+    state: Mutex<SessionState>,
+    resources_closed: AtomicBool,
+    state_notify: Arc<Notify>,
+    event_sink: Arc<dyn WatchEventSink>,
+    background_tasks: BackgroundTaskManager,
+}
+
+impl SessionCore {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        session_id: String,
+        journal: Journal,
+        artifacts_dir: PathBuf,
+        skills_path: PathBuf,
+        skill_snapshot: LoadedSkillSnapshot,
+        surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
+        in_flight_tools: Arc<InFlightToolTracker>,
+        resolve_credential_fn: CredentialResolverFn,
+        resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
+        protocol: Option<Arc<dyn Protocol>>,
+        event_sink: Arc<dyn WatchEventSink>,
+        initial_pd_seq: u64,
+        max_bg: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            session_id,
+            artifacts_dir,
+            skills_path,
+            surface,
+            in_flight_tools,
+            resolve_credential_fn,
+            resolve_spawn_metadata,
+            protocol,
+            state: Mutex::new(SessionState {
+                journal,
+                event_sink: Arc::clone(&event_sink),
+                closed: false,
+                limit_overrides: BTreeMap::new(),
+                pending_directive_seq: initial_pd_seq,
+                pending_spawn_ids: HashSet::new(),
+                pending_spawn_counts_by_parent: HashMap::new(),
+                pending_spawn_profiles: HashMap::new(),
+                memory_overrides: OverridesLayer::default(),
+                overrides_rev: 0,
+                skill_snapshot,
+            }),
+            resources_closed: AtomicBool::new(false),
+            state_notify: Arc::new(Notify::new()),
+            event_sink,
+            background_tasks: BackgroundTaskManager::new(max_bg),
+        })
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.resources_closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_closing(&self) -> bool {
+        self.resources_closed.swap(true, Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_closed_or_closing(&self) -> bool {
+        self.resources_closed.load(Ordering::SeqCst) || self.state.lock().unwrap().closed
+    }
+
+    pub(crate) fn artifacts_dir(&self) -> &Path {
+        &self.artifacts_dir
+    }
+
+    pub(crate) fn skills_path(&self) -> &Path {
+        &self.skills_path
+    }
+
+    pub(crate) fn surface_snapshot(&self) -> Arc<HostSurfaceSnapshot> {
+        Arc::clone(&self.surface.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn in_flight_tools(&self) -> &Arc<InFlightToolTracker> {
+        &self.in_flight_tools
+    }
+
+    /// Acquire the raw session commit mutex (used by `AgentServer::update_surface` in strict
+    /// ascending `session_id` lock order and by `Session::close`).
+    pub(crate) fn lock_state_raw(&self) -> std::sync::MutexGuard<'_, SessionState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn protocol(&self) -> Option<&Arc<dyn Protocol>> {
+        self.protocol.as_ref()
+    }
+
+    pub(crate) fn resolve_spawn_metadata(&self) -> Option<&ResolveSpawnMetadataFn> {
+        self.resolve_spawn_metadata.as_ref()
+    }
+
+    pub(crate) fn background_tasks(&self) -> &BackgroundTaskManager {
+        &self.background_tasks
+    }
+
+    pub(crate) fn state_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.state_notify)
+    }
+
+    pub(crate) fn notify_state_change(&self) {
+        self.state_notify.notify_waiters();
+    }
+
+    pub(crate) fn emit_watch(&self, event: Value) {
+        self.event_sink.emit(event);
+    }
+
+    pub(crate) fn get_profile(&self, profile_id: &str) -> Result<ProfileDefinition> {
+        let snap = self.surface_snapshot();
+        snap.profiles.get(profile_id).cloned().ok_or_else(|| {
+            Error::new("unknown-profile", 404).with_details(json!({"profileId": profile_id}))
+        })
+    }
+
+    pub(crate) async fn resolve_credential(&self, cred_ref: &str) -> Result<String> {
+        let val = (self.resolve_credential_fn)(cred_ref.to_owned()).await?;
+        if val.is_empty() {
+            return Err(Error::new("invalid-credential", 503)
+                .with_details(json!({"credentialRef": cred_ref})));
+        }
+        Ok(val)
+    }
+
+    /// Execute `f` synchronously under the single-writer commit lock, enforcing `_ensure_open()`.
+    /// Installs [`CommitReentrancyGuard`] so any reentrant `update_surface` / `set_overrides`
+    /// fails fast with `409 reentrant-surface-update` instead of deadlocking.
+    pub(crate) fn with_state<R>(&self, f: impl FnOnce(&mut SessionState) -> Result<R>) -> Result<R> {
+        let mut st = self.state.lock().unwrap();
+        let _reentry = CommitReentrancyGuard::enter();
+        if st.closed || self.resources_closed.load(Ordering::SeqCst) {
+            return Err(Error::new("session-closed", 503));
+        }
+        f(&mut st)
+    }
+
+    /// Internal shutdown-only state lock used exclusively by RAII cancel guards (e.g.
+    /// `SidebandCancelGuard::drop`) while `Session::close()` is draining live tasks before
+    /// `st.closed` is finalized (R2-P1-3).
+    pub(crate) fn with_state_for_shutdown<R>(
+        &self,
+        f: impl FnOnce(&mut SessionState) -> Result<R>,
+    ) -> Result<R> {
+        let mut st = self.state.lock().unwrap();
+        let _reentry = CommitReentrancyGuard::enter();
+        if st.closed {
+            return Err(Error::new("session-closed", 503));
+        }
+        f(&mut st)
+    }
+
+    pub(crate) fn compute_impl_hash(
+        &self,
+        root_profile_id: &str,
+        extra_profile_ids: &[String],
+    ) -> String {
+        let snap = self.surface_snapshot();
+        compute_session_implementation_hash(
+            root_profile_id,
+            &snap.profiles,
+            &snap.providers,
+            &snap.core_tools,
+            snap.workspace_instructions.as_deref(),
+            extra_profile_ids,
+        )
+    }
+
+    pub(crate) fn implementation_info_for_surface_locked(
+        &self,
+        st: &SessionState,
+        snap: &HostSurfaceSnapshot,
+    ) -> Value {
+        let records = st.journal.records();
+        let root_pid = records
+            .get(SESSION_META_KEY)
+            .and_then(|m| m["rootProfileId"].as_str())
+            .unwrap_or_default();
+        let mut extra: Vec<String> = records
+            .iter()
+            .filter(|(k, v)| k.starts_with(CONVERSATION_PREFIX) && v.is_object())
+            .filter_map(|(_, v)| v["profileKey"].as_str().map(str::to_owned))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        extra.sort();
+        let available_hash = compute_session_implementation_hash(
+            root_pid,
+            &snap.profiles,
+            &snap.providers,
+            &snap.core_tools,
+            snap.workspace_instructions.as_deref(),
+            &extra,
+        );
+        let bound_hash = records
+            .get(BINDING_KEY)
+            .and_then(|b| b["boundHash"].as_str())
+            .unwrap_or(&available_hash)
+            .to_owned();
+        json!({
+            "boundHash": bound_hash,
+            "availableHash": available_hash,
+            "compatible": bound_hash == available_hash,
+        })
+    }
+
+    pub(crate) fn implementation_info_locked(&self, st: &SessionState) -> Value {
+        let snap = self.surface_snapshot();
+        self.implementation_info_for_surface_locked(st, &snap)
+    }
+
+    pub(crate) fn ensure_compatible_locked(&self, st: &SessionState) -> Result<()> {
+        let info = self.implementation_info_locked(st);
+        if info["compatible"].as_bool() != Some(true) {
+            return Err(Error::new("implementation-incompatible", 409).with_details(json!({
+                "boundHash": info["boundHash"],
+                "availableHash": info["availableHash"],
+            })));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_compatible(&self) -> Result<()> {
+        self.with_state(|st| self.ensure_compatible_locked(st))
+    }
+
+    pub(crate) fn foreground_id_locked(st: &SessionState) -> String {
+        st.journal
+            .records()
+            .get(SESSION_META_KEY)
+            .and_then(|m| m["foregroundConversationId"].as_str())
+            .unwrap_or("main")
+            .to_owned()
+    }
+}

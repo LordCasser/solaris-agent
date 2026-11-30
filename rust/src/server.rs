@@ -1,8 +1,18 @@
-//! In-process AgentServer assembly and per-session reachable-profile implementation fingerprinting.
+//! Layer 5: In-process `AgentServer` facade, session lifecycle management, and `update_surface`
+//! orchestration, re-exporting public surface & storage option types.
 
 pub mod agent_server;
-pub(crate) mod implementation;
-pub mod surface;
+mod lifecycle;
+mod surface_update;
+
+/// Backwards-compatible public re-export of surface option & view types moved to `crate::surface`.
+pub mod surface {
+    pub use crate::surface::{
+        EffectiveOverrideScope, OverrideScope, OverridesLayer, ServerToolEntry,
+        SessionOverridesPatch, SessionOverridesView, SessionToolEntry, ToolGroupUpdate,
+        ToolListFilter, ToolOverrideState, UpdateSurfacePatch, UpdateSurfaceResult,
+    };
+}
 
 pub use crate::storage::{
     DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE, DEFAULT_SESSIONS_DIR, StorageLayout,

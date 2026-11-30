@@ -7,7 +7,7 @@
 本模块处于零依赖的基础契约层：
 
 - **统一错误码与状态提示**：`ServiceError` 携带跨语言一致的稳定字符串错误码 `code`、与传输层无关的 HTTP 状态提示值 `status`（如 `400`、`403`、`404`、`409`、`413`、`503`）以及可选的受限诊断字典 `details`。
-- **模型协议错误分离**：`ModelError` 由 [llm/](../llm/README.md) 在模型调用失败时抛出，携带归一化错误码 `code`、是否可重试标志 `retryable`、可选退避提示 `retryAfterMs` 及受限上游诊断 `details`；由 [core/model/](../core/model/README.md) 与 [core/execution/](../core/execution/README.md) 根据重试策略和轮次状态决定继续重试或收敛为业务失败。
+- **模型协议错误分离**：`ModelError` 由 [llm/](../llm/README.md) 在模型调用失败时抛出，携带归一化错误码 `code`、是否可重试标志 `retryable`、可选退避提示 `retryAfterMs` 及受限上游诊断 `details`；由 [runtime/execution/](../runtime/execution/README.md) 根据重试策略和轮次状态决定继续重试或收敛为业务失败。
 - **零敏感数据外泄**：`details` 仅允许包含调用方有权获知的结构化定位字段（如 `constraint`、`limit`、`actual`、`conversationId` 或经严格过滤的上游错误 `type` token），原始异常可挂载在标准 `Error.cause` 上供宿主内部日志诊断，绝不将工具参数正文、模型密钥或本地路径拼入公开 `details`。
 
 ## 核心错误码分类

@@ -1,6 +1,6 @@
 //! Orthogonal Conversation, Turn, Message, Compaction, Inbox, PendingDirective, and SessionMeta records.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -339,4 +339,53 @@ pub(crate) fn load_compaction_view(records: &BTreeMap<String, Value>, cid: &str)
         .get(&compaction_key(cid))
         .filter(|v| v.is_object())
         .cloned()
+}
+
+/// Pure helper: return direct children of `parent_id` in the persisted conversation records.
+pub(crate) fn children_of_in_records(
+    records: &BTreeMap<String, Value>,
+    parent_id: &str,
+    include_closed: bool,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (k, val) in records {
+        if k.starts_with(CONVERSATION_PREFIX)
+            && val.is_object()
+            && val["parentId"].as_str() == Some(parent_id)
+            && (include_closed || val["lifecycle"].as_str() != Some("closed"))
+        {
+            out.push(val.clone());
+        }
+    }
+    out
+}
+
+/// Pure helper: true iff `target_id` is a STRICT descendant of `ancestor_id`.
+pub(crate) fn is_descendant_in_records(
+    records: &BTreeMap<String, Value>,
+    ancestor_id: &str,
+    target_id: &str,
+) -> bool {
+    if ancestor_id == target_id {
+        return false;
+    }
+    let mut cur = records
+        .get(&format!("{CONVERSATION_PREFIX}{target_id}"))
+        .filter(|v| v.is_object());
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some(rec) = cur {
+        let Some(pid) = rec["parentId"].as_str() else {
+            return false;
+        };
+        if pid == ancestor_id {
+            return true;
+        }
+        if !seen.insert(pid.to_owned()) {
+            return false;
+        }
+        cur = records
+            .get(&format!("{CONVERSATION_PREFIX}{pid}"))
+            .filter(|v| v.is_object());
+    }
+    false
 }

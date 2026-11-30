@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import test from 'node:test';
 
-import { BackgroundTasks } from '../src/core/tool/background.js';
-import type { BackgroundExecutionContext } from '../src/core/tool/background.js';
-import { runBackgroundWait } from '../src/core/tool/backgroundControl.js';
-import type { BackgroundControlPort, BackgroundTaskStore, BackgroundTaskView, WaitArguments } from '../src/core/tool/backgroundControl.js';
+import { BackgroundTasks } from '../src/runtime/scheduler/background.js';
+import type { BackgroundExecutionContext } from '../src/runtime/scheduler/background.js';
+import { runBackgroundWait } from '../src/runtime/scheduler/backgroundControl.js';
+import type { BackgroundControlPort, BackgroundTaskStore, BackgroundTaskView, WaitArguments } from '../src/runtime/scheduler/backgroundControl.js';
 import { ServiceError } from '../src/errors/serviceError.js';
 import { isoAt, useClock } from '../src/util/time.js';
 

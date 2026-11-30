@@ -30,7 +30,7 @@ license-files = ["LICENSE"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"solaris_agent.core.prompts" = ["**/*.md"]
+"solaris_agent.runtime.prompts" = ["**/*.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

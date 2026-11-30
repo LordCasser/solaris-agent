@@ -2,8 +2,8 @@
 
 This dict is the single registry for ``ServiceError`` codes: an error built
 without an explicit status takes its hint from here. Model protocol
-classifications (``ModelError``) carry no service status and are documented
-in ``errors/README.md``.
+classifications (``ModelError``) carry no service status and are defined in
+``errors.py``.
 """
 
 ERROR_STATUS: dict[str, int] = {

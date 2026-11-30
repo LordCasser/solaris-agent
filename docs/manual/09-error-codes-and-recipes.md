@@ -105,4 +105,4 @@
 - **两级禁用清晰分层**：
   - **仅在当前会话禁用（不落盘配置）**：调用 `session.setOverrides({ scope: 'memory', toolGroups: { 'mcp:github': { enabled: false } } })`（若希望随本会话重启/分叉保持，换用 `scope: 'session'`），3 点执行前复检立即拦截排队中调用为 `tool-disabled`；
   - **全局禁用（落盘宿主配置文件）**：宿主落盘 `config.json` 后调用 `server.updateSurface({ toolGroups: { 'mcp:github': { kind: 'mcp', enabled: false, tools } } })`（或传 `null` 卸载整组），热重载 `skills/` 时同步携带 `refreshOpenSessionSkills: true` 触发两阶段原子技能刷新；
-  - **UI 工具面板枚举**：直接调用 `session.listTools({ kind: 'mcp' })` 一次获取全部 MCP 工具的 6 态（`active`/`deferred`/`disabled_by_session`/`disabled_by_server`/`outside_pool`/`system`）与 `overrideScope`，并监听第 14 类 `tools_changed` 事件实时刷新面板。
+  - **UI 工具面板枚举**：直接调用 `session.listTools(undefined, { kind: 'mcp' })` 一次获取全部 MCP 工具的 6 态（`active`/`deferred`/`narrowed_by_binding`/`disabled_by_session`/`disabled_by_server`/`outside_pool`）与 `overrideScope`（`'memory' | 'session' | 'none'`），并监听第 14 类 `tools_changed` 事件实时刷新面板。

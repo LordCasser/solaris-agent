@@ -2089,17 +2089,16 @@ function computeTelemetry(index, events, wallMs, arm, sdkResult) {
 let cachedSdk = null;
 async function loadSdk() {
   if (!cachedSdk) {
-    const [sdk, protocolApi, schedulingPrompt, scheduleProjection] = await Promise.all([
+    const [sdk, protocolApi, scheduleProjection] = await Promise.all([
       import('../dist/src/index.js'),
       import('../dist/src/llm/protocol.js'),
-      import('../dist/src/core/model/schedulingPrompt.js'),
-      import('../dist/src/core/model/scheduleProjection.js'),
+      import('../dist/src/runtime/scheduler/scheduleProjection.js'),
     ]);
     cachedSdk = {
       sdk,
       chatCompletions: protocolApi.chatCompletions,
       estimateInputTokens: protocolApi.estimateInputTokens,
-      schedulingGuidance: schedulingPrompt.schedulingGuidance,
+      schedulingGuidance: scheduleProjection.schedulingGuidance,
       buildScheduleProjection: scheduleProjection.buildScheduleProjection,
       schedulingMessages: scheduleProjection.schedulingMessages,
     };

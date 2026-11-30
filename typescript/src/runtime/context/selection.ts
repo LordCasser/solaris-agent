@@ -1,0 +1,320 @@
+/** Co-located runtime capability assembly (Layer 4a), domain tool usagePrompt assembly (Layer 4b), and 4-segment tool mounting. */
+import type { ReasoningEffort } from '../../definitions/configOptions.js';
+import type { ProfileDefinition } from '../../definitions/profile.js';
+import type { ToolDefinition } from '../../definitions/tool.js';
+import type { ConversationRecord } from '../../records/conversation.js';
+import type { SkillDisclosureMode } from '../../surface/skills.js';
+import { toolFingerprint, type HostSurfaceSnapshot } from '../../surface/snapshot.js';
+import {
+  resolveConversationToolStates,
+  type ListToolsFilter,
+  type ResolvedConversationTools,
+  type SessionOverridesPair,
+  type SessionToolView,
+} from '../../surface/toolPool.js';
+import {
+  ASK_USER_TOOL,
+  BACKGROUND_TASK_TOOL,
+  CONVERSATION_ASK_TOOL,
+  CONVERSATION_CANCEL_TOOL,
+  CONVERSATION_OBSERVE_TOOL,
+  CONVERSATION_SEND_TOOL,
+  CONVERSATION_SPAWN_TOOL,
+  LOAD_SKILL_TOOL,
+  READ_ARTIFACT_TOOL,
+  RECALL_CONTEXT_TOOL,
+  SEARCH_SKILLS_TOOL,
+  SEARCH_TOOLS_TOOL,
+  TASK_BOARD_TOOL,
+} from './registry.js';
+import { buildSubmitTurnOutputTool } from '../tools/submitTurnOutput.js';
+import {
+  loadAskUserGuidance,
+  loadDelegationGuidance,
+  loadFence,
+  loadGuard,
+  loadSubmitOutputGuidance,
+  loadTaskBoardGuidance,
+} from './messages.js';
+import { schedulingGuidance } from '../scheduler/scheduleProjection.js';
+
+export type AssembledCapabilities = {
+  /** Exact active ToolDefinitions in 4-segment deterministic order:
+   *  [1: eager static core] -> [2: built-in system] -> [3: eager dynamic groups] -> [4: admitted deferred]. */
+  readonly tools: Map<string, ToolDefinition>;
+  /** Ordered domain tool definitions that are currently active & admitted (`[Seg1, Seg3, Seg4]`). */
+  readonly activeDomainTools: readonly ToolDefinition[];
+  /** Deferred tools still hidden pending `search_tools` admission. */
+  readonly deferredPool: readonly ToolDefinition[];
+  /** Complete resolved 3-layer registered tool states (shared with `listTools` & pre-dispatch check). */
+  readonly resolved: ResolvedConversationTools;
+  /** Complete deterministic static system prompt combining Layers 1, 2, 3, 4a, 4b, and 5. */
+  readonly systemPrefix: string;
+  /** Whether async scheduling is enabled on this conversation. */
+  readonly schedulingEnabled: boolean;
+  /** Concurrency limit N (>= 1). */
+  readonly concurrencyLimit: number;
+  /** Serial tools subset active for this conversation. */
+  readonly serialTools: readonly string[];
+  /** Whether `background_task` is mounted on demand. */
+  readonly backgroundControlMounted: boolean;
+};
+
+export type AssemblyInputs = {
+  readonly conversation: ConversationRecord;
+  readonly profile: ProfileDefinition;
+  readonly surface: HostSurfaceSnapshot;
+  readonly overrides?: SessionOverridesPair;
+  readonly workspaceInstructions?: string;
+  readonly admittedDeferredTools: readonly string[];
+  readonly hasCompactedHistory: boolean;
+  readonly hasTreePeers: boolean;
+  readonly hasActiveBackgroundTasks?: boolean;
+  readonly skillSnapshot: Readonly<Record<string, string>>;
+  readonly skillDisclosure: SkillDisclosureMode;
+  readonly defaultSkillIds?: readonly string[];
+  readonly effort?: ReasoningEffort;
+};
+
+/** Co-located capability assembly (Layers 1–5) with 3-layer override resolution and 4-segment outbound tool ordering. */
+export function assembleConversationCapabilities(inputs: AssemblyInputs): AssembledCapabilities {
+  const {
+    conversation,
+    profile,
+    surface,
+    overrides,
+    workspaceInstructions,
+    admittedDeferredTools,
+    hasCompactedHistory,
+    hasTreePeers,
+    hasActiveBackgroundTasks = false,
+    skillSnapshot,
+    skillDisclosure,
+    defaultSkillIds,
+  } = inputs;
+
+  const resolved = resolveConversationToolStates({
+    conversation,
+    profile,
+    surface,
+    overrides,
+    admittedOrdered: admittedDeferredTools,
+  });
+
+  const activeDomainTools: ToolDefinition[] = [
+    ...resolved.activeStaticCore,
+    ...resolved.activeEagerDynamic,
+    ...resolved.activeAdmittedDeferred,
+  ];
+  const deferredPool = resolved.deferredPool;
+
+  // Build Segment 2 (built-in system tools) in fixed constant order with co-located Layer 4a guidance.
+  const systemTools: ToolDefinition[] = [];
+  const layer4aSections: string[] = [];
+
+  // 2.1 CompletionPolicy (`submit_turn_output`)
+  if (profile.completion.mode === 'strict' || profile.completion.mode === 'collaborative') {
+    systemTools.push(buildSubmitTurnOutputTool(profile.completion));
+    layer4aSections.push(loadSubmitOutputGuidance());
+  }
+
+  // 2.2 Deferred tool discovery (`search_tools`): mounted when `discovery === 'always'` OR `deferredPool` non-empty
+  const discoveryMode = profile.toolPool?.discovery ?? 'auto';
+  if (discoveryMode === 'always' || deferredPool.length > 0) {
+    systemTools.push(SEARCH_TOOLS_TOOL);
+    layer4aSections.push(
+      '<deferred_tools>\nAdditional domain tools are available via `search_tools({ query })`. Call `search_tools` first to inspect and admit them before calling them by name.\n</deferred_tools>',
+    );
+  }
+
+  // 2.3 HITL `ask_user`
+  if (conversation.activeBinding.allowAskUser === true) {
+    systemTools.push(ASK_USER_TOOL);
+    layer4aSections.push(loadAskUserGuidance());
+  }
+
+  // 2.4 Optional `task_board`
+  if (profile.taskBoard !== undefined) {
+    systemTools.push(TASK_BOARD_TOOL);
+    layer4aSections.push(loadTaskBoardGuidance());
+  }
+
+  // 2.5 Delegation & cross-conversation collaboration
+  const delegation = profile.delegation;
+  const canSpawn = delegation !== undefined
+    && (delegation.allowedProfiles === undefined || delegation.allowedProfiles.length > 0)
+    && conversation.depth < conversation.maxDepthCeiling
+    && conversation.remainingDepth > 0
+    && delegation.maxActiveChildren > 0;
+  const canCommunicate = (delegation !== undefined && delegation.allowCommunication !== false) || hasTreePeers;
+
+  let mountedCollaboration = false;
+  if (canSpawn) {
+    systemTools.push(CONVERSATION_SPAWN_TOOL);
+    mountedCollaboration = true;
+  }
+  if (delegation !== undefined) {
+    systemTools.push(CONVERSATION_CANCEL_TOOL);
+    mountedCollaboration = true;
+  }
+  if (canCommunicate) {
+    systemTools.push(CONVERSATION_OBSERVE_TOOL);
+    systemTools.push(CONVERSATION_ASK_TOOL);
+    systemTools.push(CONVERSATION_SEND_TOOL);
+    mountedCollaboration = true;
+  }
+  if (mountedCollaboration) {
+    layer4aSections.push(loadDelegationGuidance());
+  }
+
+  // 2.6 On-demand `background_task`: mounted when `profile.background` declared, any reachable tool declares
+  //     `tool.background`, OR this conversation currently has an active/unconsumed background task!
+  const hasBackgroundTool = activeDomainTools.some(t => t.background !== undefined)
+    || deferredPool.some(t => t.background !== undefined);
+  const backgroundControlMounted = profile.background !== undefined || hasBackgroundTool || hasActiveBackgroundTasks;
+  if (backgroundControlMounted) {
+    systemTools.push(BACKGROUND_TASK_TOOL);
+  }
+
+  // 2.7 Skills discovery & loading (`search_skills` / `load_skill`)
+  const layer5Sections: string[] = [];
+  if (profile.knowledge?.staticText) {
+    layer5Sections.push(`<workspace_knowledge>\n${profile.knowledge.staticText}\n</workspace_knowledge>`);
+  }
+  for (const skillId of defaultSkillIds ?? profile.knowledge?.defaultSkills ?? []) {
+    const body = skillSnapshot[skillId];
+    if (body !== undefined) {
+      layer5Sections.push(`<skill id="${skillId}">\n${body}\n</skill>`);
+    }
+  }
+  if (skillDisclosure.kind === 'inline-index' && skillDisclosure.entries.length > 0) {
+    systemTools.push(LOAD_SKILL_TOOL);
+    const lines = skillDisclosure.entries.map(e => `- ${e.id}: ${e.description} (when: ${e.whenToUse})`).join('\n');
+    layer5Sections.push(`<available_skills>\nUse load_skill({ id }) to read a skill:\n${lines}\n</available_skills>`);
+  } else if (skillDisclosure.kind === 'search' && skillDisclosure.entries.length > 0) {
+    systemTools.push(SEARCH_SKILLS_TOOL);
+    if (skillDisclosure.searchHitIds.size > 0) {
+      systemTools.push(LOAD_SKILL_TOOL);
+    }
+    layer5Sections.push('<available_skills>\nUse search_skills({ query }) to discover relevant skills, then load_skill({ id }) to read matched entries.\n</available_skills>');
+  }
+
+  // 2.8 `recall_context` and `read_artifact`
+  const hasAnyOtherTool = activeDomainTools.length > 0 || systemTools.length > 0;
+  if (hasCompactedHistory) {
+    systemTools.push(RECALL_CONTEXT_TOOL);
+    systemTools.push(READ_ARTIFACT_TOOL);
+  } else if (hasAnyOtherTool) {
+    systemTools.push(READ_ARTIFACT_TOOL);
+  }
+
+  // Assemble exact 4-segment outbound `tools` Map:
+  // [Seg 1: eager static core] -> [Seg 2: built-in system] -> [Seg 3: eager dynamic groups] -> [Seg 4: admitted deferred]
+  const tools = new Map<string, ToolDefinition>();
+  for (const t of resolved.activeStaticCore) tools.set(t.name, t);
+  for (const t of systemTools) tools.set(t.name, t);
+  for (const t of resolved.activeEagerDynamic) tools.set(t.name, t);
+  for (const t of resolved.activeAdmittedDeferred) tools.set(t.name, t);
+
+  // Unified single-mode async scheduling guidance (Layer 2)
+  const schedulingEnabled = profile.toolScheduling !== undefined;
+  const concurrencyLimit = profile.toolScheduling !== undefined
+    ? (profile.toolScheduling.maxConcurrentTools ?? 4)
+    : 1;
+  const serialTools = (profile.toolScheduling?.serialTools ?? []).filter(name =>
+    resolved.effectiveAvailableTools.has(name),
+  );
+  if (schedulingEnabled && tools.size > 0) {
+    layer4aSections.push(schedulingGuidance(concurrencyLimit));
+  }
+
+  // Layer 4b: active admitted domain tool `usagePrompt` in deterministic order (`[Seg1, Seg3, Seg4]`)
+  const layer4bSections: string[] = [];
+  for (const tool of activeDomainTools) {
+    if (tool.usagePrompt !== undefined && tool.usagePrompt.length > 0) {
+      layer4bSections.push(`<tool_usage name="${tool.name}">\n${tool.usagePrompt}\n</tool_usage>`);
+    }
+  }
+
+  // Assemble deterministic 5-layer static system prefix (L1 -> L2 -> L3 -> L4a -> L4b -> L5).
+  const hasAnyTools = tools.size > 0;
+  const roleInstructions = conversation.activeBinding.instructionsPreset !== undefined
+    && profile.instructionPresets?.[conversation.activeBinding.instructionsPreset] !== undefined
+    ? profile.instructionPresets[conversation.activeBinding.instructionsPreset]!
+    : profile.instructions;
+
+  const prefixParts: string[] = [hasAnyTools ? loadGuard() : loadFence()];
+  if (workspaceInstructions && workspaceInstructions.trim().length > 0) {
+    prefixParts.push(workspaceInstructions.trim());
+  }
+  if (roleInstructions.trim().length > 0) {
+    prefixParts.push(roleInstructions.trim());
+  }
+  if (layer4aSections.length > 0) {
+    prefixParts.push(layer4aSections.join('\n\n'));
+  }
+  if (layer4bSections.length > 0) {
+    prefixParts.push(layer4bSections.join('\n\n'));
+  }
+  if (layer5Sections.length > 0) {
+    prefixParts.push(layer5Sections.join('\n\n'));
+  }
+
+  return {
+    tools,
+    activeDomainTools,
+    deferredPool,
+    resolved,
+    systemPrefix: prefixParts.join('\n\n'),
+    schedulingEnabled,
+    concurrencyLimit,
+    serialTools,
+    backgroundControlMounted,
+  };
+}
+
+/** Project read-only `session.listTools(conversationId?, filter?)` view from `AssembledCapabilities`. */
+export function listSessionToolsFromCapabilities(
+  caps: AssembledCapabilities,
+  filter: ListToolsFilter = {},
+): SessionToolView[] {
+  const out: SessionToolView[] = [];
+  if (filter.owner === undefined || filter.owner === 'system') {
+    for (const tool of caps.tools.values()) {
+      if (tool.system === undefined) continue;
+      if (filter.kind !== undefined && filter.kind !== 'system') continue;
+      if (filter.group !== undefined && filter.group !== 'system') continue;
+      out.push({
+        name: tool.name,
+        owner: 'system',
+        kind: 'system',
+        group: 'system',
+        delivery: 'eager',
+        description: tool.description,
+        fingerprint: toolFingerprint(tool),
+        status: 'active',
+        overrideScope: 'none',
+        admitted: false,
+      });
+    }
+  }
+  if (filter.owner === undefined || filter.owner === 'registered') {
+    for (const item of caps.resolved.registered) {
+      if (filter.kind !== undefined && item.kind !== filter.kind) continue;
+      if (filter.group !== undefined && item.group !== filter.group) continue;
+      out.push({
+        name: item.tool.name,
+        owner: 'registered',
+        kind: item.kind,
+        group: item.group,
+        delivery: item.delivery,
+        description: item.tool.description,
+        fingerprint: toolFingerprint(item.tool),
+        status: item.status,
+        overrideScope: item.overrideScope,
+        admitted: item.admitted,
+      });
+    }
+  }
+  return out;
+}

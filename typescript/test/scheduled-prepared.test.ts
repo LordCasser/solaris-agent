@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { originalPrepared, prepare, referencePrepared } from '../src/core/tool/arguments.js';
+import { originalPrepared, prepare, referencePrepared } from '../src/runtime/tools/arguments.js';
 import { defineTool } from '../src/definitions/tool.js';
 
 const corruptSession = { name: 'ServiceError', code: 'corrupt-session', status: 503 };

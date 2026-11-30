@@ -19,7 +19,7 @@
 - **统一工具分类、三层会话覆盖栈与 6 态实时视图（`conversation-runtime@0.4.0`、`session-service@0.8.0`）**：
   - 全部工具纳入统一 `Tool` 模型，具备正交元数据 `owner: 'system' | 'registered'`、`kind: 'system' | 'builtin' | 'mcp' | 'custom'`、`group`（核心工具固定 `'default'`，MCP 服务按 `'mcp:<server>'` 分组）、`delivery: 'eager' | 'deferred'`、`fingerprint`；新增 `server.listTools(filter?)`；
   - 新增 `session.setOverrides(patch)` 支持两级作用域叠加于服务器默认状态之上：**`scope: 'memory'`（仅当前进程内存） > `scope: 'session'`（持久化 `session:overrides` 随分支/分叉/恢复继承） > `HostSurface` 默认值**，支持针对工具组或单工具开关 `enabled` 与设置 `delivery`（单工具优先于组；`'locked'` 对话允许 L2/L3 覆盖但不能突破出生锁止边界；`'dynamic'` 对话可启用服务待命 `enabled: false` 组）；
-  - 新增 `session.listTools({ conversationId?, owner?, kind?, group?, status? })` 返回 6 态精确归因（`active`、`deferred`、`disabled_by_session`、`disabled_by_server`、`outside_pool`、`system`）与来源 `overrideScope`；`WatchStream` 新增第 14 类 **`tools_changed`** 观察事件。
+  - 新增 `session.listTools(conversationId?, { owner?, kind?, group? })` 返回 6 态精确归因（`active`、`deferred`、`narrowed_by_binding`、`disabled_by_session`、`disabled_by_server`、`outside_pool`）与来源 `overrideScope`（`'memory' | 'session' | 'none'`，内置工具按 `owner: 'system'` 标识）；`WatchStream` 新增第 14 类 **`tools_changed`** 观察事件。
 - **保 KV Cache 的 Layer 7 `<tool_changes>` 差量通知与 3 点原子执行前复检（`tool-conversations@0.7.0`）**：
   - 按 `BoundaryCommit` 对比各对话 `announcedToolPool` 基准，仅在可用工具集合发生实质增减时于 Layer 7 尾部追加极简 `<tool_changes>` 差量标签（仅列工具名或工具组级增减，绝不倾倒描述/Schema，仅在 `search_tools` 已挂载时提示按需调用 `search_tools`）；4 段确定性出站 `tools` 顺序保护静态前缀零漂移；
   - 在 `BatchAdmit` 准入、审批恢复派发与宿主 `execute` 调用前 3 个检查点原子复核工具可用性与 `FrozenRequest` 冻结的 Schema 指纹：中途被禁用返回结构化 `isError: true` 回执 **`tool-disabled`**，Schema 变更返回 **`tool-changed`**；已进入运行态的 `background_task` 保持挂载直至全部后台任务排空。

@@ -1,0 +1,899 @@
+/** Built-in system tool lane admission and execution (`submit_turn_output`, `ask_user`, collaboration, discovery, recall, task_board, background_task). */
+import { DEFAULT_ASK_TIMEOUT_MS, type ProfileDefinition } from '../../definitions/profile.js';
+import type { ToolDefinition } from '../../definitions/tool.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import { loadConversationMessages } from '../../records/conversation.js';
+import {
+  applyTaskBoardUpdate,
+  emptyTaskBoardSummary,
+  loadTaskBoard,
+  taskBoardChange,
+} from '../../records/taskBoard.js';
+import { newRef } from '../../util/ids.js';
+import { isJsonObject } from '../../util/json.js';
+import { now } from '../../util/time.js';
+import { parseAskArguments, runConversationAsk } from '../collaboration/ask.js';
+import { parseCancelArguments, runConversationCancel } from '../collaboration/cancel.js';
+import { hasActiveWakeableInbox, resolveSessionArtifactProducer } from '../collaboration/inbox.js';
+import { parseObserveArguments, runConversationObserve } from '../collaboration/observe.js';
+import { parseSendArguments, runConversationSend } from '../collaboration/send.js';
+import { parseSpawnArguments, runConversationSpawn } from '../collaboration/spawn.js';
+import {
+  loadSkillBody,
+  parseLoadSkillArguments,
+  parseSearchSkillsArguments,
+  parseSearchToolsArguments,
+  searchDeferredTools,
+  searchSkillCatalog,
+} from '../context/discovery.js';
+import {
+  collectCompactedRecallItems,
+  formatRecallEvidence,
+  parseRecallArguments,
+  readCompactedUnitRange,
+  recallPage,
+  searchCompactedRecall,
+} from '../context/recall.js';
+import { pendingAttempt, runAttempt, succeededAttempt } from '../../llm/attempt.js';
+import { computeContextBudget, effectiveMaxOutputTokens, providerRequest, type FrozenRequest } from '../context/request.js';
+import type { AssembledCapabilities } from '../context/selection.js';
+import { buildRecallSynthesisMessages, validateSynthesisResult } from '../context/synthesis.js';
+import {
+  askUserFailTimeoutReceipt,
+  askUserTimeoutReceipt,
+  parseAskUserArguments,
+} from '../interaction.js';
+import { runBackgroundWait } from '../scheduler/backgroundControl.js';
+import { parseBackgroundArguments } from '../scheduler/backgroundSpec.js';
+import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
+import type { ScheduledCall } from '../scheduler/turnScheduler.js';
+import { canReadConversationTaskBoard, parseTaskBoardArguments } from '../taskboard.js';
+import { referencePrepared } from '../tools/arguments.js';
+import { CONTINUATION_REF, readArtifactPage } from '../tools/evidence.js';
+import { errorContent } from '../tools/projection.js';
+import { callChange } from '../tools/records.js';
+import { evaluateTurnOutput } from '../tools/submitTurnOutput.js';
+import {
+  raceWithAbort,
+  type BatchEntry,
+  type BuiltinToolOutcome,
+  type CommitCallTerminalFn,
+  type DriverExecutionContext,
+  type FailCallImmediatelyFn,
+  type MakeCancelQueuedFn,
+} from './types.js';
+
+export type BuiltinAdmissionEnv = {
+  readonly ctx: DriverExecutionContext;
+  readonly cid: string;
+  readonly turnId: string;
+  readonly requestId: string;
+  readonly responseRef: string;
+  readonly batchProfile: ProfileDefinition;
+  readonly capabilities: AssembledCapabilities;
+  readonly schedulingTurn: SchedulingTurn;
+  readonly schedulingEnabled: boolean;
+  readonly batchAbort: AbortController;
+  readonly nonAckRefs: Set<string>;
+  readonly allCallPromises: Promise<void>[];
+  readonly scheduledBatch: ScheduledCall[];
+  readonly commitCallTerminal: CommitCallTerminalFn;
+  readonly failCallImmediately: FailCallImmediatelyFn;
+  readonly makeCancelQueued: MakeCancelQueuedFn;
+};
+
+/** Admit Lane 5 ExclusiveTerminal `submit_turn_output`. */
+export function admitSubmitTurnOutput(env: BuiltinAdmissionEnv, entry: BatchEntry): void {
+  const { ctx, cid, turnId, batchProfile, nonAckRefs, allCallPromises, scheduledBatch, commitCallTerminal, makeCancelQueued } = env;
+  nonAckRefs.add(entry.callRef);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  allCallPromises.push(promise);
+  scheduledBatch.push({
+    callRef: entry.callRef,
+    mode: 'serial',
+    start: async (_queueId, callSignal) => {
+      try {
+        const policy = batchProfile.completion;
+        if (policy.mode !== 'strict' && policy.mode !== 'collaborative') {
+          await commitCallTerminal(entry, {
+            status: 'failed',
+            content: errorContent('invalid-tool', 'submit_turn_output is not enabled on this profile.'),
+            isError: true,
+            error: { code: 'invalid-tool' },
+          });
+          return;
+        }
+        const conv = ctx.host.getConversation(cid)!;
+        const validationMeta = ctx.frozenConversationMetadata(conv);
+        const evaluation = await evaluateTurnOutput({
+          policy,
+          rawArguments: entry.rawArguments,
+          ctx: {
+            sessionId: ctx.host.sessionId,
+            conversationId: cid,
+            parentConversationId: conv.parentId,
+            depth: conv.depth,
+            profileKey: conv.profileKey,
+            turnId,
+            callRef: entry.callRef,
+            ...(validationMeta === undefined ? {} : { conversationMetadata: validationMeta }),
+          },
+          parentSignal: callSignal,
+          timeoutMs: batchProfile.limits.toolExecutionTimeoutMs,
+        });
+        if (evaluation.accepted) {
+          ctx.acceptedContractOutput = { hasOutput: true, value: evaluation.output };
+          await commitCallTerminal(entry, {
+            status: 'succeeded',
+            content: evaluation.receiptContent,
+            isError: false,
+            evidence: { value: evaluation.output },
+            dispatchStarted: true,
+          });
+        } else {
+          await commitCallTerminal(entry, {
+            status: 'failed',
+            content: evaluation.receiptContent,
+            isError: true,
+            error: { code: evaluation.code, message: evaluation.feedback },
+            dispatchStarted: true,
+          });
+        }
+      } finally {
+        resolve();
+      }
+    },
+    cancelQueued: makeCancelQueued(entry, undefined, resolve),
+  });
+}
+
+/** Admit Lane 2 SuspendWait `ask_user`. */
+export function admitAskUser(env: BuiltinAdmissionEnv, entry: BatchEntry, rawParsed: unknown): void {
+  const {
+    ctx, cid, turnId, requestId, responseRef, batchProfile, schedulingTurn, schedulingEnabled,
+    batchAbort, nonAckRefs, allCallPromises, scheduledBatch, commitCallTerminal, failCallImmediately, makeCancelQueued,
+  } = env;
+  const conv = ctx.host.getConversation(cid)!;
+  if (conv.activeBinding.allowAskUser !== true) {
+    failCallImmediately(entry, 'ask-user-not-allowed', 'ask_user is disabled on this conversation.');
+    return;
+  }
+  let askArgs: ReturnType<typeof parseAskUserArguments>;
+  try {
+    askArgs = parseAskUserArguments(rawParsed);
+  } catch {
+    failCallImmediately(entry, 'invalid-arguments', 'Invalid ask_user arguments.');
+    return;
+  }
+  nonAckRefs.add(entry.callRef);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  allCallPromises.push(promise);
+  scheduledBatch.push({
+    callRef: entry.callRef,
+    mode: 'suspend',
+    start: async (_queueId, callSignal) => {
+      const releaseWait = schedulingTurn.beginWait();
+      const exitSuspend = ctx.enterSuspendPhase();
+      const exitHitl = ctx.quotaTracker.enterHitlWait();
+      try {
+        const cfg = batchProfile.humanInteraction;
+        const timeoutMs = askArgs.timeoutMs ?? cfg?.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS;
+        const timeoutBehavior = cfg?.onAskTimeout ?? 'return_timeout_notice';
+        const { record: interaction, settled } = await ctx.host.interactions.createPending({
+          conversationId: cid,
+          turnId,
+          callRef: entry.callRef,
+          kind: 'ask_user',
+          payload: {
+            question: askArgs.question,
+            ...(askArgs.options === undefined ? {} : { options: askArgs.options }),
+            ...(askArgs.multiSelect === undefined ? {} : { multiSelect: askArgs.multiSelect }),
+            ...(askArgs.responseSchema === undefined ? {} : { responseSchema: askArgs.responseSchema }),
+          },
+          timeoutMs,
+          timeoutBehavior,
+          buildExtraChanges: interactionId => [
+            callChange({
+              callRef: entry.callRef,
+              conversationId: cid,
+              name: entry.name,
+              rawArguments: entry.persistedRawArguments,
+              prepared: referencePrepared(askArgs, ctx.host.artifactsDir),
+              status: 'running',
+              dispatchStarted: true,
+              interactionId,
+              turnId,
+              requestId,
+              ...(schedulingEnabled ? { schedule: { batchRef: responseRef, callId: entry.callId } } : {}),
+            }),
+          ],
+        });
+
+        const outcome = await raceWithAbort(settled, AbortSignal.any([callSignal, batchAbort.signal]));
+        if (outcome === 'aborted' || outcome.status === 'cancelled') {
+          await commitCallTerminal(entry, {
+            status: 'failed',
+            content: errorContent('cancelled', 'ask_user interaction was cancelled.'),
+            isError: true,
+            error: { code: 'cancelled' },
+            interactionId: interaction.interactionId,
+            prepared: askArgs,
+            dispatchStarted: true,
+          });
+          return;
+        }
+        if (outcome.status === 'expired') {
+          const receipt = timeoutBehavior === 'fail_tool'
+            ? askUserFailTimeoutReceipt()
+            : askUserTimeoutReceipt();
+          await commitCallTerminal(entry, {
+            status: receipt.isError ? 'failed' : 'succeeded',
+            content: receipt.content,
+            isError: receipt.isError,
+            ...(receipt.isError ? { error: { code: 'ask-user-timed-out' } } : { evidence: { value: JSON.parse(receipt.content) } }),
+            interactionId: interaction.interactionId,
+            prepared: askArgs,
+            dispatchStarted: true,
+          });
+          return;
+        }
+        const resolution = outcome.resolution ?? {};
+        const resultPayload = {
+          status: 'answered',
+          interactionId: interaction.interactionId,
+          ...resolution,
+        };
+        await commitCallTerminal(entry, {
+          status: 'succeeded',
+          content: JSON.stringify(resultPayload),
+          isError: false,
+          evidence: { value: resultPayload },
+          interactionId: interaction.interactionId,
+          prepared: askArgs,
+          dispatchStarted: true,
+        });
+      } finally {
+        exitHitl();
+        exitSuspend();
+        releaseWait?.();
+        resolve();
+      }
+    },
+    cancelQueued: makeCancelQueued(entry, askArgs, resolve),
+  });
+}
+
+/** Admit built-in Conversation Collaboration tools (`spawn` / `observe` / `ask` / `send` / `cancel`). */
+export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntry, rawParsed: unknown): void {
+  const {
+    ctx, cid, turnId, schedulingTurn, batchAbort, nonAckRefs, allCallPromises, scheduledBatch,
+    commitCallTerminal, failCallImmediately, makeCancelQueued,
+  } = env;
+
+  if (entry.name === 'conversation_observe') {
+    let obsArgs: ReturnType<typeof parseObserveArguments>;
+    try {
+      obsArgs = parseObserveArguments(rawParsed);
+    } catch {
+      failCallImmediately(entry, 'invalid-arguments', 'Invalid conversation_observe arguments.');
+      return;
+    }
+    if (!obsArgs.wait) {
+      nonAckRefs.add(entry.callRef);
+      const { promise, resolve } = Promise.withResolvers<void>();
+      allCallPromises.push(promise);
+      scheduledBatch.push({
+        callRef: entry.callRef,
+        mode: 'control',
+        start: async (_q, callSignal) => {
+          try {
+            const res = await runConversationObserve(obsArgs, {
+              callerId: cid,
+              signal: callSignal,
+              waitGraph: ctx.host.waitGraph,
+              resolveTargetIds: req => ctx.host.resolveObserveTargets(cid, req),
+              snapshotItem: id => ctx.host.snapshotObserveItem(cid, id),
+              hasQueuedInbox: id => hasActiveWakeableInbox(ctx.host.records, id),
+              hasExternalBoundary: () => ctx.hasExternalBoundary(),
+              onExternalBoundary: wake => ctx.onBoundary(wake),
+            });
+            await commitCallTerminal(entry, {
+              status: 'succeeded',
+              content: JSON.stringify(res),
+              isError: false,
+              evidence: { value: res },
+              prepared: obsArgs,
+              dispatchStarted: true,
+            });
+          } catch (err) {
+            const code = err instanceof ServiceError ? err.code : 'tool-error';
+            const msg = err instanceof Error ? err.message : 'conversation_observe failed';
+            await commitCallTerminal(entry, {
+              status: 'failed',
+              content: errorContent(code, msg),
+              isError: true,
+              error: { code, message: msg },
+              prepared: obsArgs,
+              dispatchStarted: true,
+            });
+          } finally {
+            resolve();
+          }
+        },
+        cancelQueued: makeCancelQueued(entry, obsArgs, resolve),
+      });
+      return;
+    }
+
+    // Lane 2 (`SuspendWait`): `conversation_observe({ wait: true })` with synchronous WaitGraph cycle check
+    let targetIds: string[];
+    try {
+      targetIds = ctx.host.resolveObserveTargets(cid, obsArgs.conversationIds);
+      for (const tid of targetIds) {
+        if (ctx.host.snapshotObserveItem(cid, tid) === undefined) {
+          throw new ServiceError('conversation-not-found', 404, { conversationId: tid });
+        }
+      }
+    } catch (err) {
+      const code = err instanceof ServiceError ? err.code : 'conversation-not-found';
+      failCallImmediately(entry, code, 'Unknown target conversation for observe.');
+      return;
+    }
+
+    let preAcquiredRelease: (() => void) | undefined;
+    try {
+      if (targetIds.length > 0) {
+        preAcquiredRelease = ctx.host.waitGraph.tryAcquireWaitEdge(cid, targetIds);
+      }
+    } catch (err) {
+      const code = err instanceof ServiceError ? err.code : 'deadlock-detected';
+      failCallImmediately(entry, code, 'Cyclic cross-conversation wait detected (deadlock-detected).');
+      return;
+    }
+
+    nonAckRefs.add(entry.callRef);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    allCallPromises.push(promise);
+    scheduledBatch.push({
+      callRef: entry.callRef,
+      mode: 'suspend',
+      start: async (_q, callSignal) => {
+        const releaseWait = schedulingTurn.beginWait();
+        const exitSuspend = ctx.enterSuspendPhase();
+        try {
+          const res = await runConversationObserve(
+            obsArgs,
+            {
+              callerId: cid,
+              signal: callSignal,
+              waitGraph: ctx.host.waitGraph,
+              resolveTargetIds: () => targetIds,
+              snapshotItem: id => ctx.host.snapshotObserveItem(cid, id),
+              hasQueuedInbox: id => hasActiveWakeableInbox(ctx.host.records, id),
+              hasExternalBoundary: () => ctx.hasInterruptiveBoundary(),
+              onExternalBoundary: wake => ctx.onBoundary(wake),
+            },
+            preAcquiredRelease,
+          );
+          await commitCallTerminal(entry, {
+            status: 'succeeded',
+            content: JSON.stringify(res),
+            isError: false,
+            evidence: { value: res },
+            prepared: obsArgs,
+            dispatchStarted: true,
+          });
+        } catch (err) {
+          preAcquiredRelease?.();
+          const code = err instanceof ServiceError ? err.code : 'tool-error';
+          const msg = err instanceof Error ? err.message : 'conversation_observe failed';
+          await commitCallTerminal(entry, {
+            status: 'failed',
+            content: errorContent(code, msg),
+            isError: true,
+            error: { code, message: msg },
+            prepared: obsArgs,
+            dispatchStarted: true,
+          });
+        } finally {
+          exitSuspend();
+          releaseWait?.();
+          resolve();
+        }
+      },
+      cancelQueued: makeCancelQueued(entry, obsArgs, resolve, () => {
+        preAcquiredRelease?.();
+      }),
+    });
+    return;
+  }
+
+  // `conversation_spawn`, `conversation_send`, `conversation_cancel` -> Lane 1 (`control`)
+  // `conversation_ask` -> Lane 3 (`parallel`, async sideband call, registered in DependencyWaitGraph!)
+  const isAsk = entry.name === 'conversation_ask';
+  let preAcquiredAskEdge: (() => void) | undefined;
+  let parsedAskArgs: ReturnType<typeof parseAskArguments> | undefined;
+  if (isAsk) {
+    try {
+      parsedAskArgs = parseAskArguments(rawParsed);
+    } catch {
+      failCallImmediately(entry, 'invalid-arguments', 'Invalid conversation_ask arguments.');
+      return;
+    }
+    if (parsedAskArgs.targetId === cid) {
+      failCallImmediately(entry, 'self-target-forbidden', 'A conversation cannot ask itself.');
+      return;
+    }
+    try {
+      preAcquiredAskEdge = ctx.host.waitGraph.tryAcquireWaitEdge(cid, [parsedAskArgs.targetId]);
+    } catch (err) {
+      const code = err instanceof ServiceError ? err.code : 'deadlock-detected';
+      failCallImmediately(entry, code, 'Cyclic cross-conversation ask/wait detected (deadlock-detected).');
+      return;
+    }
+  }
+  if (!isAsk) nonAckRefs.add(entry.callRef);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  allCallPromises.push(promise);
+  scheduledBatch.push({
+    callRef: entry.callRef,
+    mode: isAsk ? 'parallel' : 'control',
+    start: async (_q, callSignal) => {
+      try {
+        let value: Record<string, unknown>;
+        if (entry.name === 'conversation_spawn') {
+          const parsed = parseSpawnArguments(rawParsed);
+          value = await runConversationSpawn(parsed, {
+            callerId: cid,
+            turnId,
+            callRef: entry.callRef,
+            spawnChild: args =>
+              ctx.host.spawnChild(
+                cid,
+                turnId,
+                entry.callRef,
+                args,
+                AbortSignal.any([callSignal, batchAbort.signal]),
+              ),
+          });
+        } else if (entry.name === 'conversation_send') {
+          const parsed = parseSendArguments(rawParsed);
+          value = await ctx.host.runWithCommitLock(async () =>
+            runConversationSend(parsed, {
+              callerId: cid,
+              callRef: entry.callRef,
+              records: ctx.host.records,
+              getConversation: id => ctx.host.getConversation(id),
+              commitChanges: ch => ctx.host.commitChanges(ch),
+              wakeTarget: (targetId, mode) => ctx.host.wakePeer(targetId, mode),
+            }),
+          );
+        } else if (entry.name === 'conversation_cancel') {
+          const parsed = parseCancelArguments(rawParsed);
+          value = await runConversationCancel(parsed, {
+            callerId: cid,
+            isDescendant: (anc, tgt) => ctx.host.isDescendant(anc, tgt),
+            hasConversation: id => ctx.host.getConversation(id) !== undefined,
+            cancelSubtree: targetId => ctx.host.cancelSubtree(targetId),
+          });
+        } else {
+          ctx.activeToolCallRefs.add(entry.callRef);
+          value = await runConversationAsk(parsedAskArgs!, {
+            callerId: cid,
+            signal: AbortSignal.any([callSignal, batchAbort.signal]),
+            getConversation: id => ctx.host.getConversation(id),
+            runSideband: (targetId, spec) => ctx.host.runPeerSideband(targetId, spec),
+          });
+        }
+        await commitCallTerminal(entry, {
+          status: 'succeeded',
+          content: JSON.stringify(value),
+          isError: false,
+          evidence: { value },
+          prepared: rawParsed,
+          dispatchStarted: true,
+        });
+      } catch (err) {
+        const code = err instanceof ServiceError ? err.code : 'tool-error';
+        const msg = err instanceof Error ? err.message : `${entry.name} failed`;
+        await commitCallTerminal(entry, {
+          status: 'failed',
+          content: errorContent(code, msg),
+          isError: true,
+          error: { code, message: msg },
+          prepared: rawParsed,
+          dispatchStarted: true,
+        });
+      } finally {
+        preAcquiredAskEdge?.();
+        resolve();
+      }
+    },
+    cancelQueued: makeCancelQueued(entry, rawParsed, resolve, () => {
+      preAcquiredAskEdge?.();
+    }),
+  });
+}
+
+/** Admit built-in utility tools (`search_tools`, `search_skills`, `load_skill`, `read_artifact`, `recall_context`, `task_board`, `background_task`). */
+export function admitSystemBuiltin(
+  env: BuiltinAdmissionEnv,
+  entry: BatchEntry,
+  role: NonNullable<ToolDefinition['system']>,
+  rawParsed: unknown,
+): void {
+  const {
+    ctx, turnId, requestId, capabilities, schedulingTurn, nonAckRefs, allCallPromises, scheduledBatch,
+    commitCallTerminal, makeCancelQueued,
+  } = env;
+  const isBackgroundWait = role === 'background-task' && isJsonObject(rawParsed) && rawParsed.action === 'wait';
+  const isSerialBuiltin = role === 'read-artifact' || role === 'recall';
+  nonAckRefs.add(entry.callRef);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  allCallPromises.push(promise);
+  scheduledBatch.push({
+    callRef: entry.callRef,
+    mode: isBackgroundWait ? 'suspend' : isSerialBuiltin ? 'serial' : 'control',
+    start: async (_q, callSignal) => {
+      const releaseWait = isBackgroundWait ? schedulingTurn.beginWait() : undefined;
+      const exitSuspend = isBackgroundWait ? ctx.enterSuspendPhase() : undefined;
+      try {
+        const outcome = await executeBuiltinTool(ctx, role, entry, rawParsed, capabilities, turnId, requestId, callSignal);
+        await commitCallTerminal(entry, {
+          status: 'succeeded',
+          content: outcome.content,
+          isError: false,
+          evidence: outcome.evidence,
+          discovery: outcome.discovery,
+          skillHits: outcome.skillHits,
+          producerCallRef: outcome.producerCallRef,
+          recallRequestRef: outcome.recallRequestRef,
+          prepared: rawParsed,
+          dispatchStarted: true,
+        });
+      } catch (err) {
+        const code = err instanceof ServiceError ? err.code : 'tool-error';
+        const msg = err instanceof Error ? err.message : `${entry.name} failed`;
+        await commitCallTerminal(entry, {
+          status: 'failed',
+          content: errorContent(code, msg),
+          isError: true,
+          error: { code, message: msg },
+          prepared: rawParsed,
+          dispatchStarted: true,
+        });
+      } finally {
+        exitSuspend?.();
+        releaseWait?.();
+        resolve();
+      }
+    },
+    cancelQueued: makeCancelQueued(entry, rawParsed, resolve),
+  });
+}
+
+/** Execute built-in utility tools (`search_tools`, `search_skills`, `load_skill`, `read_artifact`, `recall_context`, `task_board`, `background_task`). */
+export async function executeBuiltinTool(
+  ctx: DriverExecutionContext,
+  role: NonNullable<ToolDefinition['system']>,
+  _entry: { callRef: string; name: string },
+  rawParsed: unknown,
+  capabilities: AssembledCapabilities,
+  turnId: string,
+  requestId: string,
+  signal: AbortSignal,
+): Promise<BuiltinToolOutcome> {
+  const cid = ctx.host.conversationId;
+  const surface = ctx.effectiveTurnSurface();
+  const profile = ctx.activeProfile(surface);
+
+  if (role === 'search-tools') {
+    const { query } = parseSearchToolsArguments(rawParsed);
+    const matches = searchDeferredTools(query, capabilities.deferredPool);
+    const value = { query, matches: matches.map(m => ({ name: m.name, description: m.description })) };
+    return {
+      content: JSON.stringify(value),
+      evidence: { value },
+      discovery: {
+        requestRef: requestId,
+        candidates: matches.map(m => ({ name: m.name, fingerprint: m.fingerprint })),
+      },
+    };
+  }
+
+  if (role === 'skill-search') {
+    const { query } = parseSearchSkillsArguments(rawParsed);
+    const entries = profile.knowledge?.discoverableSkills?.entries ?? [];
+    const hits = searchSkillCatalog(query, entries);
+    for (const h of hits) ctx.searchSkillHitIds.add(h.id);
+    const value = { query, matches: hits };
+    return {
+      content: JSON.stringify(value),
+      evidence: { value },
+      skillHits: hits,
+    };
+  }
+
+  if (role === 'skill-load') {
+    const { id } = parseLoadSkillArguments(rawParsed);
+    const allowedIds = new Set<string>([
+      ...(profile.knowledge?.defaultSkills ?? []),
+      ...(profile.knowledge?.onDemandSkills ?? []),
+      ...(profile.knowledge?.discoverableSkills?.entries.map(e => e.id) ?? []),
+      ...ctx.searchSkillHitIds,
+    ]);
+    const body = loadSkillBody(id, allowedIds, ctx.host.getSkillSnapshot());
+    const value = { id, content: body };
+    return { content: JSON.stringify(value), evidence: { value } };
+  }
+
+  if (role === 'read-artifact') {
+    if (!isJsonObject(rawParsed)
+      || typeof rawParsed.artifactRef !== 'string'
+      || typeof rawParsed.offset !== 'number'
+      || typeof rawParsed.limit !== 'number') {
+      throw new ServiceError('invalid-arguments');
+    }
+    const ref = rawParsed.artifactRef;
+    const producerCallRef = resolveSessionArtifactProducer(ctx.host.records, ref, cid);
+    const rawProducer = ctx.host.records.get(`call:${producerCallRef}`);
+    const producerCall = isJsonObject(rawProducer) ? rawProducer as Record<string, unknown> : undefined;
+    const continuation = CONTINUATION_REF.test(ref)
+      && isJsonObject(producerCall?.continuation)
+      && producerCall.continuation.p1 === ref
+      ? producerCall.continuation as { p1: string; kind: 'evidence' | 'projection'; digest: string; bytes: number }
+      : undefined;
+    const encoded = readArtifactPage(ctx.host.artifactsDir, ref, rawParsed.offset, rawParsed.limit, continuation);
+    return {
+      content: encoded.content,
+      evidence: { value: encoded.page },
+      producerCallRef,
+    };
+  }
+
+  if (role === 'recall') {
+    const args = parseRecallArguments(rawParsed);
+    const activeView = ctx.host.getActiveCompactionView(cid);
+    const allViews = ctx.host.getAllCompactionViews(cid);
+    const rawMessages = loadConversationMessages(ctx.host.records, cid);
+
+    if (args.kind === 'read_units') {
+      const res = readCompactedUnitRange({
+        rawMessages,
+        activeView,
+        allViews,
+        startUnitId: args.startUnitId,
+        endUnitId: args.endUnitId,
+        unitIds: args.unitIds,
+      });
+      return { content: res.content, evidence: { value: res.messages } };
+    }
+
+    const items = collectCompactedRecallItems(cid, rawMessages, activeView);
+    if (args.kind === 'read_ref') {
+      const item = items.find(i => i.ref === args.ref);
+      if (item === undefined) throw new ServiceError('recall-not-found', 404);
+      const page = recallPage(item, args.offset, args.limit);
+      return { content: page.content, evidence: { value: page.page } };
+    }
+
+    const scope = `${cid}:${activeView?.viewId ?? 'none'}`;
+    const found = searchCompactedRecall(items, args.query, scope, args.cursor);
+    let synthesisStatus: 'off' | 'skipped' | 'answered' | 'ambiguous' | 'unavailable' =
+      profile.context?.recall?.synthesis === true ? 'skipped' : 'off';
+    let answer: string | null = null;
+    let citations: string[] = [];
+    let recallRequestRef: string | undefined;
+
+    if (profile.context?.recall?.synthesis === true && found.selected.length > 0) {
+      const baseFormatted = formatRecallEvidence(found.selected, found.phrase, undefined, found.next);
+      const conv = ctx.host.getConversation(cid)!;
+      const binding = surface.modelCatalog.get(conv.activeBinding.model)!;
+      const maxOut = Math.min(512, effectiveMaxOutputTokens(binding.entry, 512, binding.provider));
+      const synthMessages = buildRecallSynthesisMessages(args.query, found.selected, found.phrase, {
+        model: binding.model,
+        maxOutputTokens: maxOut,
+        contextTokens: binding.entry.contextTokens,
+      });
+      if (synthMessages !== null) {
+        const budget = computeContextBudget({ entry: binding.entry, maxOutputTokens: maxOut, messages: synthMessages });
+        const reqRef = newRef();
+        const synthReq: FrozenRequest = {
+          requestRef: reqRef,
+          purpose: 'recall',
+          owner: { conversationId: cid, branchId: conv.activeBranchId, turnId, submissionId: requestId },
+          model: binding.model,
+          wireModel: binding.entry.wireModelId ?? binding.entry.id,
+          providerId: binding.provider.id,
+          maxOutputTokens: maxOut,
+          messages: synthMessages,
+          budget,
+          createdAt: now(),
+        };
+        const pending = pendingAttempt();
+        await ctx.host.runWithCommitLock(async () => {
+          ctx.host.commitChanges([
+            { id: `request:${reqRef}`, value: synthReq },
+            { id: `attempt:${reqRef}:1`, value: pending },
+          ]);
+        });
+        try {
+          const secret = await ctx.host.resolveSecret(binding.provider);
+          const res = await runAttempt(ctx.host.protocol, binding.provider, synthReq, secret, {
+            signal,
+            outbound: providerRequest,
+          });
+          await ctx.host.runWithCommitLock(async () => {
+            ctx.host.commitChanges([
+              { id: `attempt:${reqRef}:1`, value: succeededAttempt(res, pending.startedAt) },
+            ]);
+          });
+          recallRequestRef = reqRef;
+          const allowedRefs = new Set(baseFormatted.result.evidence.map(e => e.ref));
+          const validated = validateSynthesisResult(res, allowedRefs);
+          if (validated !== null) {
+            synthesisStatus = validated.status;
+            answer = validated.answer;
+            citations = [...validated.citations];
+          } else {
+            synthesisStatus = 'unavailable';
+          }
+        } catch {
+          synthesisStatus = 'unavailable';
+        }
+      }
+    }
+
+    const formatted = formatRecallEvidence(
+      found.selected,
+      found.phrase,
+      undefined,
+      found.next,
+      synthesisStatus,
+      answer,
+      citations,
+    );
+    return {
+      content: formatted.content,
+      evidence: { value: formatted.result },
+      recallRequestRef,
+    };
+  }
+
+  if (role === 'task-board') {
+    const args = parseTaskBoardArguments(rawParsed);
+    if (args.action === 'update') {
+      if (args.conversationId !== undefined && args.conversationId !== cid) {
+        throw new ServiceError('board-access-denied', 403, { conversationId: args.conversationId });
+      }
+      const boardCfg = profile.taskBoard;
+      if (boardCfg === undefined) {
+        throw new ServiceError('invalid-arguments', 400, { reason: 'task-board-disabled' });
+      }
+      const updated = await ctx.host.runWithCommitLock(async () => {
+        const conv = ctx.host.getConversation(cid)!;
+        const existing = loadTaskBoard(ctx.host.records, cid);
+        const stamp = now();
+        const msgIndex = Math.max(0, conv.messageCount - 1);
+        const predictedSeq = ctx.host.currentSeq() + 1;
+        const nextBoard = applyTaskBoardUpdate({
+          conversationId: cid,
+          existing,
+          rawItems: args.items,
+          maxItems: boardCfg.maxItems,
+          step: ctx.quotaTracker.snapshot().steps,
+          commitSeq: predictedSeq,
+          msgIndex,
+          updatedAt: stamp,
+        });
+        ctx.host.commitChanges([taskBoardChange(nextBoard)]);
+        return nextBoard;
+      });
+      const value = {
+        conversationId: cid,
+        rev: updated.rev,
+        activeHeadline: updated.activeHeadline,
+        summary: updated.summary,
+        items: updated.items,
+      };
+      return { content: JSON.stringify(value), evidence: { value } };
+    }
+
+    const targetId = args.conversationId ?? cid;
+    const targetConv = ctx.host.getConversation(targetId);
+    if (targetConv === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId: targetId });
+    }
+    const allowed = canReadConversationTaskBoard({
+      callerId: cid,
+      targetId,
+      callerProfile: profile,
+      targetProfile: surface.profiles.get(targetConv.profileKey),
+      isDescendant: (anc, tgt) => ctx.host.isDescendant(anc, tgt),
+    });
+    if (!allowed) {
+      throw new ServiceError('board-access-denied', 403, { conversationId: targetId });
+    }
+    const board = loadTaskBoard(ctx.host.records, targetId);
+    const value = board === null
+      ? {
+          conversationId: targetId,
+          rev: 0,
+          activeHeadline: null,
+          summary: emptyTaskBoardSummary(0),
+          items: [],
+        }
+      : {
+          conversationId: targetId,
+          rev: board.rev,
+          activeHeadline: board.activeHeadline,
+          summary: board.summary,
+          items: board.items,
+        };
+    return { content: JSON.stringify(value), evidence: { value } };
+  }
+
+  if (role === 'background-task') {
+    const tasks = ctx.host.backgroundTasks;
+    const args = parseBackgroundArguments(rawParsed, Math.max(1, tasks.maxTasks()));
+    if (args.action === 'list') {
+      const list = tasks.list().filter(t => t.origin.conversationKey === cid || t.retention === 'session');
+      const value = {
+        tasks: list.map(t => ({
+          taskId: t.origin.taskId,
+          toolName: t.origin.toolName,
+          status: t.status,
+          retention: t.retention,
+          ...(t.progress === undefined ? {} : { progress: t.progress }),
+          ...(t.errorCode === undefined ? {} : { errorCode: t.errorCode }),
+        })),
+      };
+      return { content: JSON.stringify(value), evidence: { value } };
+    }
+    if (args.action === 'cancel') {
+      const view = tasks.get(args.taskId);
+      if (view === undefined) throw new ServiceError('background-task-not-found', 404);
+      tasks.cancel(args.taskId);
+      const value = { taskId: args.taskId, status: tasks.get(args.taskId)?.status ?? 'cancelled' };
+      return { content: JSON.stringify(value), evidence: { value } };
+    }
+    if (args.action === 'detach') {
+      const view = tasks.get(args.taskId);
+      if (view === undefined) throw new ServiceError('background-task-not-found', 404);
+      if (!view.origin.allowDetach) throw new ServiceError('background-detach-not-allowed', 403);
+      tasks.detach(args.taskId);
+      const value = { taskId: args.taskId, retention: tasks.get(args.taskId)?.retention ?? 'session' };
+      return { content: JSON.stringify(value), evidence: { value } };
+    }
+    if (args.action === 'status') {
+      const view = tasks.get(args.taskId);
+      if (view === undefined) throw new ServiceError('background-task-not-found', 404);
+      const val = {
+        taskId: args.taskId,
+        status: view.status,
+        ...(view.progress === undefined ? {} : { progress: view.progress }),
+        ...(view.result === undefined ? {} : { result: view.result }),
+        ...(view.errorCode === undefined ? {} : { errorCode: view.errorCode }),
+      };
+      if (view.result?.state === 'available') tasks.consume(args.taskId);
+      tasks.markNotified(args.taskId);
+      return { content: JSON.stringify(val), evidence: { value: val } };
+    }
+    const waitOutcome = await runBackgroundWait(args, {
+      tasks,
+      signal,
+      resolveTargets: () => args.taskIds.map(taskId => {
+        const view = tasks.get(taskId);
+        if (view === undefined) throw new ServiceError('background-task-not-found', 404);
+        return { taskId, target: { view, originRef: view.origin.taskId } };
+      }),
+      onBoundary: wake => ctx.onBoundary(wake),
+      hasBoundary: () => ctx.hasInterruptiveBoundary(),
+    });
+    waitOutcome.commit?.();
+    const content = waitOutcome.format ? waitOutcome.format(waitOutcome.value) : JSON.stringify(waitOutcome.value);
+    return { content, evidence: { value: waitOutcome.value } };
+  }
+
+  throw new ServiceError('internal-error', 500);
+}

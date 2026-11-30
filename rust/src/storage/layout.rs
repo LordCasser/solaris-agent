@@ -1,14 +1,19 @@
 //! Declarative storage layout, neutral lock naming, configuration validation, and explicit per-session paths.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
+use crate::records::conversation::{SESSION_META_KEY, SESSION_SCHEMA_VERSION};
+use crate::util::ids::new_ref;
 
-/// Default neutral lock filename (replaces branded `.solaris-agent.lock` in v0.7.0).
-pub const DEFAULT_LOCK_FILE: &str = ".lock";
+use super::journal_index::remove_index_directory_at;
+pub use super::lock::DEFAULT_LOCK_FILE;
+use super::lock::{VolumeLock, cleanup_lock_file};
+
 /// Default sessions subdirectory relative to `data_dir`.
 pub const DEFAULT_SESSIONS_DIR: &str = "sessions";
 /// Default main journal filename inside each session directory for [`StorageLayout::PerSessionDir`].
@@ -493,4 +498,189 @@ pub(crate) fn detect_storage_layout_mismatch(
         }
     }
     None
+}
+
+/// Underlying filesystem identity of a journal file for case-insensitive FS alias detection
+/// (macOS APFS / Windows NTFS) while preserving full case-sensitive `sessionId` compatibility.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FileIdentity {
+    #[cfg(unix)]
+    Unix { dev: u64, ino: u64 },
+    #[cfg(not(unix))]
+    CanonicalPath(String),
+}
+
+pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some(FileIdentity::Unix {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let canonical = fs::canonicalize(path).ok()?;
+        Some(FileIdentity::CanonicalPath(
+            canonical.to_string_lossy().to_ascii_lowercase(),
+        ))
+    }
+}
+
+/// Fast zero-side-effect check of line 1's `session:meta.sessionId` and `schemaVersion` before
+/// opening a writable or read-only `Journal` (prevents tail repair or derived index mutation on
+/// case-insensitive aliases or unsupported v4 journals, and guarantees v6+ journals with extended
+/// line 2+ shapes return `409 session-schema-unsupported` instead of `503 corrupt-session`).
+fn verify_readonly_first_line_meta(first_line: &str, expected_session_id: &str) -> Result<()> {
+    if !first_line.ends_with('\n') {
+        return Ok(());
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(first_line) else {
+        return Ok(());
+    };
+    if let Some(changes) = parsed.get("changes").and_then(Value::as_array) {
+        for ch in changes {
+            if ch.get("id").and_then(Value::as_str) == Some(SESSION_META_KEY)
+                && let Some(meta) = ch.get("value").filter(|v| v.is_object())
+            {
+                if let Some(meta_sid) = meta.get("sessionId").and_then(Value::as_str)
+                    && meta_sid != expected_session_id
+                {
+                    return Err(Error::new("session-not-found", 404)
+                        .with_details(json!({"sessionId": expected_session_id})));
+                }
+                let found = meta.get("schemaVersion").cloned().unwrap_or(Value::Null);
+                if found.as_u64() != Some(SESSION_SCHEMA_VERSION) {
+                    return Err(
+                        Error::new("session-schema-unsupported", 409).with_details(json!({
+                            "found": found,
+                            "supported": SESSION_SCHEMA_VERSION,
+                        })),
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_readonly_meta_from_path(
+    journal_path: &Path,
+    expected_session_id: &str,
+) -> Result<()> {
+    let Ok(file) = File::open(journal_path) else {
+        return Ok(());
+    };
+    let mut reader = io::BufReader::new(file);
+    let mut first_line = String::new();
+    let Ok(n) = io::BufRead::read_line(&mut reader, &mut first_line) else {
+        return Ok(());
+    };
+    if n == 0 {
+        return Ok(());
+    }
+    verify_readonly_first_line_meta(&first_line, expected_session_id)
+}
+
+pub(crate) fn verify_readonly_meta_from_bytes(
+    bytes: &[u8],
+    expected_session_id: &str,
+) -> Result<()> {
+    let Some(nl_pos) = bytes.iter().position(|&b| b == b'\n') else {
+        return Ok(());
+    };
+    let Ok(first_line) = std::str::from_utf8(&bytes[..=nl_pos]) else {
+        return Ok(());
+    };
+    verify_readonly_first_line_meta(first_line, expected_session_id)
+}
+
+/// Atomically remove session artifacts and release `held_lock` without ANY post-unlock recursive
+/// deletion or lock-file unlink race against concurrent creators.
+pub(crate) fn locked_cleanup_session_paths(
+    sessions_root: &Path,
+    paths: &SessionPaths,
+    mut held_lock: Option<VolumeLock>,
+    owns_session_dir: bool,
+) {
+    if paths.layout == StorageLayout::PerSessionDir
+        && let Some(ref sdir) = paths.session_dir
+    {
+        if owns_session_dir {
+            let staging_candidate = sessions_root.join(format!(".delete-{}", new_ref()));
+            let staging_dir = match fs::rename(sdir, &staging_candidate) {
+                Ok(()) => Some(staging_candidate),
+                Err(_) => {
+                    // Fallback (e.g. Windows lock preventing directory rename): delete data while locked.
+                    let _ = fs::remove_file(&paths.journal_path);
+                    let _ = fs::remove_file(&paths.skills_path);
+                    let _ = fs::remove_dir_all(&paths.artifacts_dir);
+                    if paths.response_artifacts_dir != paths.artifacts_dir {
+                        let _ = fs::remove_dir_all(&paths.response_artifacts_dir);
+                    }
+                    let _ = remove_index_directory_at(&paths.index_dir);
+                    None
+                }
+            };
+            if let Some(mut lk) = held_lock.take() {
+                lk.close();
+            }
+            if let Some(staging) = staging_dir {
+                let _ = fs::remove_dir_all(&staging);
+            } else {
+                cleanup_lock_file(&paths.lock_path);
+                // Strictly non-recursive rmdir: never destroy a concurrently recreated directory.
+                let _ = fs::remove_dir(sdir);
+            }
+            return;
+        }
+
+        // Rollback on a pre-existing session directory we did NOT create: remove only our data
+        // and stage-rename our lock file while still holding the lock.
+        let _ = fs::remove_file(&paths.journal_path);
+        let _ = fs::remove_file(&paths.skills_path);
+        let _ = fs::remove_dir_all(&paths.artifacts_dir);
+        if paths.response_artifacts_dir != paths.artifacts_dir {
+            let _ = fs::remove_dir_all(&paths.response_artifacts_dir);
+        }
+        let _ = remove_index_directory_at(&paths.index_dir);
+        if let Some(mut lk) = held_lock.take() {
+            let staging_lock = paths
+                .lock_dir
+                .join(format!(".delete-lock-{}", new_ref()));
+            let staged = fs::rename(&paths.lock_path, &staging_lock).is_ok();
+            lk.close();
+            if staged {
+                let _ = fs::remove_file(&staging_lock);
+            } else {
+                cleanup_lock_file(&paths.lock_path);
+            }
+        }
+        return;
+    }
+
+    // Flat layout: remove ONLY `<sid>.jsonl`, `<sid>.skills.json`, `<sid>.artifacts`, `<sid>.index` (NEVER `sessions_root.join(sid)`!).
+    let _ = fs::remove_file(&paths.journal_path);
+    let _ = fs::remove_file(&paths.skills_path);
+    let _ = fs::remove_dir_all(&paths.artifacts_dir);
+    if paths.response_artifacts_dir != paths.artifacts_dir {
+        let _ = fs::remove_dir_all(&paths.response_artifacts_dir);
+    }
+    let _ = remove_index_directory_at(&paths.index_dir);
+
+    if let Some(mut lk) = held_lock.take() {
+        let staging_lock = paths
+            .lock_dir
+            .join(format!(".delete-lock-{}", new_ref()));
+        let staged = fs::rename(&paths.lock_path, &staging_lock).is_ok();
+        lk.close();
+        if staged {
+            let _ = fs::remove_file(&staging_lock);
+        } else {
+            cleanup_lock_file(&paths.lock_path);
+        }
+    }
 }

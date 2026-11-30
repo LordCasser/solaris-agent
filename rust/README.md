@@ -16,17 +16,18 @@
 
 ## 模块目录导航
 
-- [src/](src/README.md)：核心源码树，包含 [core/](src/core/README.md)、[definitions/](src/definitions/README.md)、[llm/](src/llm/README.md)、[records/](src/records/README.md)、[server/](src/server/README.md)、[session/](src/session/README.md)、[storage/](src/storage/README.md)、[util/](src/util/README.md)
+- [src/](src/README.md)：6 层无环核心源码树，包含 L0 [util/](src/util/README.md)、L1 [definitions/](src/definitions/README.md) / [records/](src/records/README.md)、L2 [storage/](src/storage/README.md) / [llm/](src/llm/README.md)、L3 [surface/](src/surface/README.md)、L4 [runtime/](src/runtime/README.md)、L5 [observation/](src/observation/README.md) / [session/](src/session/README.md) / [server/](src/server/README.md)
 - [tests/](tests/README.md)：Layers 1–5 + v0.5.0 + v0.6.0 + v0.7.0 + v0.8.0 集成测试、对抗回归与真实 OS `SIGKILL` 崩溃恢复测试
 - [examples/](examples/README.md)：不随 crate 分发的最小 HTTP/SSE 参考交付层
 - [scripts/](scripts/README.md)：源码外 `.crate` 打包与独立消费者验证脚本
 
-## 并发、锁与资源约束
+## 并发、锁与 Crate 分层约束
 
-1. **短锁状态转换 + 锁外异步 I/O**：`SessionState` 由同步 `std::sync::Mutex` 保护，`Journal` 追加仅在同步临界区内完成；`> 8 KiB` 多模态图片附件落盘、模型流、工具执行、旁路采样与 HITL 等待均在锁外执行，编译期杜绝跨 `.await` 持锁。
-2. **锁文件为 SDK 内部资源**：卷锁或会话锁文件（默认 `.lock`）由 `VolumeLock` 托管，宿主进程内代码不得直接打开、读写、删除或关闭锁文件；访问同一 `data_dir` 的协作进程须使用一致的 `StorageOptions::lock_scope` 与 `lock_file`。
-3. **可选依赖按需编译**：默认构建不编译 MCP 客户端；开启 `--features mcp` 时才启用 `rmcp` 与 `connect_stdio_mcp`。
-4. **纯计费提交分离**：`probe()`、失败/取消的旁路及普通请求计费走 `commit_accounting_changes`（仅追加 `request:*`/`attempt:*`），不推进 `timeline:current.head`。
+1. **6 层严格无环 DAG 与 Crate 私有边界**：`lib.rs` 仅公开 `definitions`、`errors`、`llm`、`server`、`session`、`util` 六个模块与根重导出；内部层 `records`、`storage`、`surface`、`runtime`、`observation` 均为 crate 私有（`mod ...;`）。L4 `runtime/host.rs` 持有 `SessionCore`、`SessionState` 与 `WatchEventSink` trait，L4 `runtime/execution/turn_driver.rs` 定义 `ExecutionHost` 回调边界，L5 `observation::watch::WatchHub` 与 `session::Session` 分别实现二者——整 crate（含 `--features mcp`）静态依赖图实现 0 反向导入、0 顶层 SCC、0 `runtime/` 内部 SCC。
+2. **短锁状态转换 + 锁外异步 I/O**：`SessionState` 由同步 `std::sync::Mutex` 保护，`Journal` 追加仅在同步临界区内完成；`> 8 KiB` 多模态图片附件落盘、模型流、工具执行、旁路采样与 HITL 等待均在锁外执行，编译期杜绝跨 `.await` 持锁；全局严守 `Session.state -> Session.drivers -> Driver.state` 与 `update_mutex -> lifecycle -> 升序 Session.state -> surface.write()` 无环锁序。
+3. **锁文件为 SDK 内部资源**：卷锁或会话锁文件（默认 `.lock`）由 `VolumeLock` 托管，宿主进程内代码不得直接打开、读写、删除或关闭锁文件；访问同一 `data_dir` 的协作进程须使用一致的 `StorageOptions::lock_scope` 与 `lock_file`。
+4. **可选依赖按需编译**：MCP 协议契约类型位于 L1 `definitions::mcp_tool`，stdio 客户端与 `rmcp` 依赖隔离在 `runtime/tools/mcp.rs` 并仅在 `--features mcp` 下编译；默认构建零 MCP 运行时依赖。
+5. **纯计费提交分离**：`probe()`、失败/取消的旁路及普通请求计费走 `commit_accounting_changes`（仅追加 `request:*`/`attempt:*`），不推进 `timeline:current.head`。
 
 ## 从 `0.7.0` 升级到 `0.8.0`
 

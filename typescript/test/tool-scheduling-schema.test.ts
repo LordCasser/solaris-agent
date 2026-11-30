@@ -12,20 +12,23 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
-import { ArgumentError, ARGUMENTS_MAX_BYTES, oversizedRaw, prepare } from '../src/core/tool/arguments.js';
-import { BACKGROUND_TASK_TOOL } from '../src/core/tool/backgroundSpec.js';
-import { mcpRuntime } from '../src/core/tool/mcp.js';
-import type { McpDeclaredSource } from '../src/core/tool/mcp.js';
+import { ArgumentError, ARGUMENTS_MAX_BYTES, oversizedRaw, prepare } from '../src/runtime/tools/arguments.js';
+import {
+  BACKGROUND_TASK_TOOL,
+  projectSchedulingSchema,
+  splitSchedulingArguments,
+} from '../src/runtime/scheduler/backgroundSpec.js';
+import { mcpRuntime } from '../src/runtime/tools/mcp.js';
+import type { McpDeclaredSource } from '../src/runtime/tools/mcp.js';
 import {
   buildRegistry,
   modelTools,
   READ_ARTIFACT_TOOL,
   RECALL_CONTEXT_TOOL,
   SEARCH_TOOLS_TOOL,
-} from '../src/core/tool/registry.js';
-import { buildSubmitTurnOutputTool } from '../src/core/tool/submitTurnOutput.js';
-import { projectSchedulingSchema, splitSchedulingArguments } from '../src/core/tool/schedulingSchema.js';
-import { convertFace, defineMcpTools } from '../src/definitions/mcpTool.js';
+} from '../src/runtime/context/registry.js';
+import { buildSubmitTurnOutputTool } from '../src/runtime/tools/submitTurnOutput.js';
+import { convertFace, defineMcpTools } from '../src/runtime/tools/mcpTool.js';
 import { defineTool } from '../src/definitions/tool.js';
 import type { ToolContext, ToolDefinition } from '../src/definitions/tool.js';
 import { ServiceError } from '../src/errors/serviceError.js';

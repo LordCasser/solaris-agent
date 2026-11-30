@@ -8,7 +8,7 @@ import {
   buildInboxDeliveryExchange,
   materializeSyntheticMessages,
 } from '../src/records/synthetic.js';
-import { buildConversationMessages } from '../src/core/context/messages.js';
+import { buildConversationMessages } from '../src/runtime/context/messages.js';
 
 test('synthetic exchanges materialize as 1 assistant(toolCalls) + k tool receipts, NEVER role=user, with reasoning_content="" on wire', () => {
   const consult = buildConsultedExchange({

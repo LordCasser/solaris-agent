@@ -1,0 +1,23 @@
+# `runtime/execution/` — 11 相位异步执行引擎（L4 顶层）
+
+本目录位于 L4 执行内核最顶层（父模块 [../execution.rs](../execution.rs)，crate 私有），通过多文件 `impl ConversationTurnDriver` 按执行阶段组织 11 相位状态机，同时承接依赖 `run_sideband` 的单飞选择性压缩与历史召回。依赖方向严格单向：驱动持有 `Arc<SessionCore>`（直接零开销调用 `with_state` 与底层设施）和 `Arc<dyn ExecutionHost>`（由 L5 `Session` 实现的 13 个跨对话协调回调），零导入 `crate::session::*` 或 `crate::observation::*`，严守 `Session.state -> Session.drivers -> Driver.state` 全局锁序。
+
+## 子目录说明
+
+- [dispatch/](dispatch/README.md)：分泳道工具准入与域工具执行体（`builtins.rs`、`collaboration.rs`、`domain_admit.rs`、`domain_exec.rs`）
+- [recovery/](recovery/README.md)：驱动侧 Phase 2 未过期 HITL 交互恢复续接（`interactions.rs`）
+
+## 文件说明
+
+| 文件 | 功能说明 |
+|---|---|
+| [../execution.rs](../execution.rs) | 父模块声明 |
+| [turn_driver.rs](turn_driver.rs) | `ExecutionHost` trait 与精简 `ConversationTurnDriver` 编排器：状态守卫、两阶段边界/打断信号、`start_turn`、`run_turn_loop`、主循环 `run_turn_body`、轮次终态提交与通道等待辅助 |
+| [boundary.rs](boundary.rs) | Phase 1 `BoundaryCommit` 漏斗与 `apply_binding_behaviors`：集中落地 steer/interrupt、收件箱、迟到调度结果、回填、会话级 Token 配额校验（调用 L1 `records::attempt::project_usage`）与动态工具池变更 |
+| [sampling.rs](sampling.rs) | Phase 2–3：Tier 1 配额校验、冻结请求与 Layer 7 通知组装、压缩水位（背景/阻塞补压）、调用 L2 [../../llm/attempt.rs](../../llm/attempt.rs) `run_model_attempt` 流式采样及 Commit 1 落盘 |
+| [dispatch.rs](dispatch.rs) | Phase 4–7：`BatchDispatchCtx`、3 处派发前 `check_tool_dispatch_allowed_locked`、Lane 5 `submit_turn_output` 独占执行、分泳道准入调度（委托 [dispatch/](dispatch/README.md)）、Coalescing/Wait 与 `PairReceipts` |
+| [settle.rs](settle.rs) | Phase 8 通用 `CompletionGate`：异步工具与子对话排空、`strict`/`task_board` 清理护栏、统一 `settle_presets`/`on_before_settle` + `SettleProbeFn` 评估与 `Paused(host_pause)` 结算 |
+| [recovery.rs](recovery.rs) | Phase 1 会话级显式恢复 `recover_session(&Arc<dyn ExecutionHost>)`：结算离线过期 HITL、修复孤儿运行态 Call/Turn/Attempt、配对缺失回执、重挂未过期定时器并启动驱动恢复（驱动侧续接位于 [recovery/interactions.rs](recovery/interactions.rs)） |
+| [quotas.rs](quotas.rs) | 三维配额与看门狗：`TurnQuotaTracker`（步数/模型调用/工具调用/轮次时长）与 Tier 2 `ToolWatchdog` |
+| [compaction.rs](compaction.rs) | 单飞 `ConversationCompactor`（按单调 `run_id` 管理后台/阻塞/手动聚焦补压，消费 `&Arc<SessionCore>` 与 `run_sideband`）与公开 `CompactOptions` |
+| [recall.rs](recall.rs) | 内置 `recall_context` 参数解析与 0-LLM-call 原文直返 / `run_sideband` 综合召回 `run_recall_context` |

@@ -112,16 +112,16 @@ await session.setOverrides({
 
 ### 3.2 `session.listTools(filter?)` 六态实时枚举视图
 
-宿主可随时以纯同步零副作用方式调用 `session.listTools({ conversationId?, owner?, kind?, group?, status? })`（省略 `conversationId` 默认前台焦点对话），每条 `SessionToolView` 均携带 `name`、`owner`、`kind`、`group`、`delivery`、`fingerprint`、精确的 6 态 **`status`** 与覆盖来源 **`overrideScope: 'memory' | 'session' | null`**：
+宿主可随时以纯同步零副作用方式调用 `session.listTools(conversationId?, { owner?, kind?, group? })`（省略 `conversationId` 默认前台焦点对话），每条 `SessionToolView` 均携带 `name`、`owner`（`'system' | 'registered'`）、`kind`、`group`、`delivery`、`fingerprint`、精确的 6 态 **`status`** 与覆盖来源 **`overrideScope: 'memory' | 'session' | 'none'`**（挂载的 SDK 系统工具按 `owner: 'system'`、`status: 'active'` 返回）：
 
 | `status` | 精确语义 |
 |---|---|
-| **`'active'`** | 当前对话可直接调用且以完整 Schema 注入模型（eager 或已由 `search_tools` 准入） |
+| **`'active'`** | 当前对话可直接调用且以完整 Schema 注入模型（eager、已由 `search_tools` 准入，或当前挂载的 `owner: 'system'` 系统工具） |
 | **`'deferred'`** | 属于当前对话有效工具池，等待模型经 `search_tools` 按需发现 |
+| **`'narrowed_by_binding'`** | 处于工具池与覆盖层允许范围内，但被当前对话 `Directive({ type: 'tools', tools: [...] })` 显式收窄排除 |
 | **`'disabled_by_session'`** | 因 `scope: 'memory'` 或 `scope: 'session'` 会话覆盖被禁用（可查看 `overrideScope` 定位具体来源层） |
 | **`'disabled_by_server'`** | 因 `HostSurface` 侧工具组 `enabled: false` 处于全局禁用/待命状态 |
-| **`'outside_pool'`** | 超出当前对话 `toolPool` 边界（如 `'locked'` 池外新增组、未命中 `allowedGroups` 或被 `Directive('tools')` 显式收窄排除） |
-| **`'system'`** | 当前对话按能力开关已挂载的 SDK 内置系统工具（如 `search_tools`、`task_board`、`ask_user`） |
+| **`'outside_pool'`** | 超出当前对话 `toolPool` 边界（如 `'locked'` 池外新增组或未命中 `allowedGroups`） |
 
 ---
 

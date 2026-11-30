@@ -1,0 +1,243 @@
+//! Per-conversation handle and options (`ConversationHandle`, `CreateConversationOptions`, `ProbeOptions`).
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::definitions::{ContentPart, SidebandToolsMode};
+use crate::errors::{Error, Result};
+use crate::observation::views::{project_conversation_activity, project_last_response};
+use crate::records::conversation::ConversationToolPool;
+use crate::runtime::execution::compaction::CompactOptions;
+use crate::runtime::sideband::SidebandOptions;
+use crate::session::directive::DirectiveOptions;
+use crate::session::{PostEventOptions, Session};
+use crate::surface::{SessionToolEntry, ToolListFilter};
+
+/// Options for read-only [`ConversationHandle::probe_with`] inspection.
+#[derive(Clone, Debug, Default)]
+pub struct ProbeOptions {
+    pub prompt: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub output_schema: Option<Value>,
+    pub tools_mode: Option<SidebandToolsMode>,
+}
+
+impl ProbeOptions {
+    pub fn new(prompt: impl Into<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
+        self.effort = Some(effort.into());
+        self
+    }
+
+    pub fn with_output_schema(mut self, schema: Value) -> Self {
+        self.output_schema = Some(schema);
+        self
+    }
+
+    pub fn with_tools_mode(mut self, tools_mode: SidebandToolsMode) -> Self {
+        self.tools_mode = Some(tools_mode);
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CreateConversationOptions {
+    pub profile_id: String,
+    pub parent_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub retention: Option<String>,
+    pub tools: Option<Vec<String>>,
+    /// Optional explicit host-defined tool pool (ignored on `conversation_spawn` delegation,
+    /// which always enforces strict monotonic convergence from parent's toolPool boundary).
+    pub tool_pool: Option<ConversationToolPool>,
+    pub model: Option<String>,
+    pub instructions: Option<String>,
+    pub metadata: Option<Value>,
+    pub initial_tasks: Option<Vec<Value>>,
+}
+
+impl CreateConversationOptions {
+    pub fn new(profile_id: impl Into<String>) -> Self {
+        Self {
+            profile_id: profile_id.into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Public handle bound to one `conversationId` inside a `Session`.
+#[derive(Clone)]
+pub struct ConversationHandle {
+    session: Arc<Session>,
+    id: String,
+}
+
+impl std::fmt::Debug for ConversationHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConversationHandle")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl ConversationHandle {
+    pub(crate) fn new(session: Arc<Session>, id: String) -> Self {
+        Self { session, id }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn record(&self) -> Result<Value> {
+        self.session.with_state(|st| {
+            st.get_conversation(&self.id).ok_or_else(|| {
+                Error::new("conversation-not-found", 404)
+                    .with_details(json!({"conversationId": self.id}))
+            })
+        })
+    }
+
+    pub fn messages(&self) -> Result<Vec<Value>> {
+        self.session.messages(Some(&self.id))
+    }
+
+    pub fn turns(&self) -> Result<Vec<Value>> {
+        self.session.turns(Some(&self.id))
+    }
+
+    pub fn activity(&self) -> Result<Value> {
+        let phase = self.session.driver_phase(&self.id);
+        self.session.with_state(|st| {
+            Ok(project_conversation_activity(
+                st.journal.records(),
+                &self.id,
+                phase.as_deref(),
+            ))
+        })
+    }
+
+    pub fn context(&self) -> Result<Value> {
+        self.session.context(Some(&self.id))
+    }
+
+    pub fn context_budget(&self) -> Result<Value> {
+        self.session.context_budget(Some(&self.id))
+    }
+
+    pub fn response(&self) -> Result<Option<Value>> {
+        self.session
+            .with_state(|st| Ok(project_last_response(st.journal.records(), &self.id)))
+    }
+
+    pub fn task_board(&self) -> Result<Option<Value>> {
+        self.session.task_board(Some(&self.id))
+    }
+
+    pub fn list_tools(&self, filter: Option<ToolListFilter>) -> Result<Vec<SessionToolEntry>> {
+        self.session.list_tools(Some(&self.id), filter)
+    }
+
+    pub async fn submit(&self, content: &str, request_id: Option<&str>) -> Result<Value> {
+        self.session
+            .submit(content, Some(&self.id), request_id)
+            .await
+    }
+
+    pub async fn submit_parts(
+        &self,
+        content: Vec<ContentPart>,
+        request_id: Option<&str>,
+    ) -> Result<Value> {
+        self.session
+            .submit_parts(content, Some(&self.id), request_id)
+            .await
+    }
+
+    pub async fn post_event(&self, mut opts: PostEventOptions) -> Result<Value> {
+        opts.conversation_id = Some(self.id.clone());
+        self.session.post_event(opts).await
+    }
+
+    pub async fn directive(
+        &self,
+        control: &str,
+        behaviors: Vec<Value>,
+        mut options: DirectiveOptions,
+    ) -> Result<Value> {
+        options.conversation_id = Some(self.id.clone());
+        self.session.directive(control, behaviors, options).await
+    }
+
+    pub async fn cancel(
+        &self,
+        cascade_children: bool,
+        request_id: Option<&str>,
+    ) -> Result<Value> {
+        self.session
+            .cancel_conversation(&self.id, cascade_children, request_id)
+            .await
+    }
+
+    pub async fn resume(&self) -> Result<Value> {
+        self.session.resume(Some(&self.id)).await
+    }
+
+    pub async fn compact(&self, options: Option<CompactOptions>) -> Result<Option<Value>> {
+        self.session.compact(Some(&self.id), options).await
+    }
+
+    pub async fn sideband(&self, opts: SidebandOptions) -> Result<Option<Value>> {
+        self.session.run_sideband_for(&self.id, opts).await
+    }
+
+    /// Pure read-only sideband inspection (zero writeback).
+    pub async fn probe(
+        &self,
+        prompt: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        output_schema: Option<Value>,
+    ) -> Result<Option<Value>> {
+        self.probe_with(ProbeOptions {
+            prompt: prompt.to_owned(),
+            model,
+            effort,
+            output_schema,
+            tools_mode: None,
+        })
+        .await
+    }
+
+    /// Pure read-only sideband inspection supporting configurable `tools_mode` (`Inherit | Disabled`).
+    pub async fn probe_with(&self, probe: ProbeOptions) -> Result<Option<Value>> {
+        let mut opts = SidebandOptions::new(probe.prompt);
+        opts.purpose = "probe".to_owned();
+        opts.model = probe.model;
+        opts.effort = probe.effort;
+        opts.output_schema = probe.output_schema;
+        if let Some(tm) = probe.tools_mode {
+            opts.tools_mode = tm;
+        }
+        opts.on_complete = None;
+        self.session.run_sideband_for(&self.id, opts).await
+    }
+
+    pub async fn close(&self) -> Result<Value> {
+        self.session.conversations().close(&self.id).await
+    }
+}
+

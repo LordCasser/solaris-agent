@@ -7,16 +7,17 @@ pub mod tool;
 
 pub use mcp_tool::{McpToolSource, define_mcp_tools};
 pub use profile::{
-    BackgroundOptions, CompactionOptions, CompletionPolicy, ContextOptions,
+    BackgroundOptions, CompactionOptions, CompletionPolicy, ContextOptions, CredentialResolverFn,
     DEFAULT_APPROVAL_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS, DEFAULT_BACKGROUND_TRIGGER_RATIO,
     DEFAULT_BLOCKING_LIMIT_RATIO, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_TASK_BOARD_MAX_ITEMS,
     DEFAULT_TASK_BOARD_STALE_STEPS, DEFAULT_TASK_BOARD_VISIBILITY, DelegationOptions,
     DiscoverableSkillsOptions, HumanInteractionOptions, KnowledgeOptions, OutputValidateFn,
-    ProfileDefinition, ProfileLimits, ProfileModelsOptions, ProfileOptions, RetentionPolicy,
-    SettleCandidate, SettleDecision, SettlePolicyFn, SettleProbeFn, SettleProbeOptions,
-    SettleProbeResult, SidebandToolsMode, SkillCatalogEntry, TaskBoardConfig, TaskBoardVisibility,
-    ToolDiscoveryMode, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, TurnSettleContext,
-    TurnValidationContext, ValidationVerdict, define_profile,
+    ProfileDefinition, ProfileLimits, ProfileModelsOptions, ProfileOptions,
+    ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, RetentionPolicy, SettleCandidate,
+    SettleDecision, SettlePolicyFn, SettleProbeFn, SettleProbeOptions, SettleProbeResult,
+    SidebandToolsMode, SkillCatalogEntry, TaskBoardConfig, TaskBoardVisibility, ToolDiscoveryMode,
+    ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, TurnSettleContext, TurnValidationContext,
+    ValidationVerdict, define_profile,
 };
 pub use tool::{
     ApprovalDecision, ApprovalEvaluationContext, ApprovalPolicy, BoxFuture, ContentPart,

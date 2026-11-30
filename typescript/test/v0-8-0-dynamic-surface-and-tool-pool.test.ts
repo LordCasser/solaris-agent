@@ -39,11 +39,11 @@ import {
   buildToolChangesNotice,
   providerRequest,
   type FrozenRequest,
-} from '../src/core/model/request.js';
+} from '../src/runtime/context/request.js';
 import { wireAnthropicMessagesInput } from '../src/llm/anthropicMessages.js';
 import { wireOpenaiResponsesInput } from '../src/llm/openaiResponses.js';
 import { wireInput } from '../src/llm/protocol.js';
-import { CommitMutex, assertNotReentrantForServer } from '../src/server/surface.js';
+import { CommitMutex, assertNotReentrantForServer } from '../src/surface/snapshot.js';
 import { getSessionServerControl } from '../src/session/session.js';
 import { DEFAULT_PROVIDER, makeProfile, MockProtocol, tempDataDir } from './fakes.js';
 
@@ -2019,7 +2019,7 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
   assert.equal(existsSync(manifestPath), false);
 
   // 2) Synthetic v6 journal with an extended future `request.result` record shape (which Journal's
-  //    `newresponse.ts` codec would otherwise reject as `503 corrupt-session`!).
+  //    `response.ts` codec would otherwise reject as `503 corrupt-session`!).
   const v6Dir = join(dataDir, 'sessions', 'S_FUTURE_V6_EXT');
   mkdirSync(v6Dir, { recursive: true });
   const v6JournalPath = join(v6Dir, 'journal.jsonl');
@@ -2050,7 +2050,7 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
           value: {
             id: 'req_future_1',
             result: {
-              // Future v6 responseRef format unrecognized by v5 `newresponse.ts` codec
+              // Future v6 responseRef format unrecognized by v5 `response.ts` codec
               responseRef: 'future_v6_non_hex_codec_ref',
               futureExtraField: { nested: true },
             },

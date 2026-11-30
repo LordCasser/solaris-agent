@@ -1,21 +1,24 @@
 //! Orthogonal Directive = Control x BehaviorSet validation, slot deduplication,
 //! multimodal image preflight/persistence, and commutative fingerprinting.
 
+mod commit;
+mod control;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::core::model::selection::validate_model_for_profile;
-use crate::core::tool::image_artifact::{
+use crate::runtime::context::selection::validate_model_for_profile;
+use crate::runtime::tools::image_artifact::{
     model_supports_image, store_validated_image, validate_image_part_json,
 };
-use crate::core::tool::registry::conversation_pool_boundary_tools;
+use crate::runtime::tools::registry::conversation_pool_boundary_tools;
 use crate::definitions::ProfileDefinition;
 use crate::definitions::provider::REASONING_EFFORTS;
 use crate::errors::{Error, Result};
-use crate::server::surface::EffectiveSurface;
+use crate::surface::EffectiveSurface;
 
 /// Strongly-typed helper enum for constructing Directive behaviors (e.g. `Tools(None)` -> `{"type":"tools","tools":null}`).
 #[derive(Clone, Debug, PartialEq)]

@@ -3,10 +3,14 @@
 import errno
 import os
 from pathlib import Path
+import shutil
 import threading
 
 from ..errors import ServiceError
-from .layout import DEFAULT_LOCK_FILE
+from ..util.ids import new_ref
+from .layout import DEFAULT_LOCK_FILE, SessionPaths
+
+FileIdentity = tuple[int, int] | str
 
 _WINDOWS = os.name == "nt"
 _POSIX_BUSY = (errno.EACCES, errno.EAGAIN)
@@ -203,3 +207,147 @@ def _contended(error: OSError) -> bool:
     if _WINDOWS:
         return error.errno == errno.EACCES
     return error.errno in _POSIX_BUSY
+
+
+def file_identity(path: Path) -> FileIdentity | None:
+    """Stable underlying file identity for case-insensitive FS aliasing checks."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if st.st_ino != 0:
+        return (st.st_dev, st.st_ino)
+    return os.path.realpath(path).casefold()
+
+
+def release_and_remove_lock(
+    lock: VolumeLock,
+    lock_path: Path,
+    *,
+    ignore_errors: bool = True,
+) -> None:
+    """Rename-stage a held lock file before closing.
+
+    On POSIX, if rename fails we NEVER unlink ``lock_path`` after unlocking,
+    because another process may already own a new inode at ``lock_path``.
+    Post-unlock best-effort unlink is permitted on Windows (``os.name == "nt"``)
+    only, where open files cannot be renamed while locked.
+    """
+    staging: Path | None = None
+    rename_error: OSError | None = None
+    try:
+        candidate = lock_path.parent / f".delete-lock-{new_ref()}"
+        os.rename(lock_path, candidate)
+        staging = candidate
+    except FileNotFoundError:
+        staging = None
+    except OSError as exc:
+        staging = None
+        rename_error = exc
+    finally:
+        try:
+            lock.close()
+        except Exception:
+            pass
+    if staging is not None:
+        cleanup_lock_artifacts(staging)
+    elif os.name == "nt":
+        cleanup_lock_artifacts(lock_path)
+    elif rename_error is not None and not ignore_errors:
+        raise ServiceError("storage-failed", 503) from None
+
+
+def atomic_cleanup_session_files(
+    sessions_dir: Path,
+    paths: SessionPaths,
+    held_lock: VolumeLock | None,
+    *,
+    remove_session_dir: bool,
+    rollback: bool = False,
+) -> None:
+    """Delete session files while still holding ``held_lock``; never do post-unlock recursive rmtree or POSIX lock unlink."""
+    if paths.layout == "per-session-dir" and paths.session_dir is not None and remove_session_dir:
+        staging_dir: Path | None = None
+        staging_lock: Path | None = None
+        cleanup_error: OSError | None = None
+        try:
+            candidate = sessions_dir / f".delete-{new_ref()}"
+            os.rename(paths.session_dir, candidate)
+            staging_dir = candidate
+        except FileNotFoundError:
+            staging_dir = None
+        except OSError:
+            for action in (
+                lambda: paths.journal_path.unlink(missing_ok=True),
+                lambda: paths.skills_path.unlink(missing_ok=True),
+                lambda: shutil.rmtree(paths.artifacts_dir) if paths.artifacts_dir.exists() else None,
+                lambda: shutil.rmtree(paths.index_dir) if paths.index_dir.exists() else None,
+            ):
+                try:
+                    action()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    cleanup_error = cleanup_error or exc
+            if held_lock is not None and os.name != "nt":
+                try:
+                    lock_candidate = sessions_dir / f".delete-lock-{new_ref()}"
+                    os.rename(paths.lock_path, lock_candidate)
+                    staging_lock = lock_candidate
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    cleanup_error = cleanup_error or exc
+        finally:
+            if held_lock is not None:
+                try:
+                    held_lock.close()
+                except Exception:
+                    pass
+        if staging_dir is not None:
+            try:
+                shutil.rmtree(staging_dir)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                cleanup_error = cleanup_error or exc
+        else:
+            if staging_lock is not None:
+                cleanup_lock_artifacts(staging_lock)
+            elif held_lock is not None and os.name == "nt":
+                cleanup_lock_artifacts(paths.lock_path)
+            try:
+                paths.session_dir.rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        if cleanup_error is not None and not rollback:
+            raise ServiceError("storage-failed", 503) from None
+        return
+
+    cleanup_error = None
+    try:
+        for action in (
+            lambda: paths.journal_path.unlink(missing_ok=True),
+            lambda: paths.skills_path.unlink(missing_ok=True),
+            lambda: shutil.rmtree(paths.artifacts_dir) if paths.artifacts_dir.exists() else None,
+            lambda: (
+                shutil.rmtree(paths.response_artifacts_dir)
+                if paths.response_artifacts_dir != paths.artifacts_dir
+                and paths.response_artifacts_dir.exists()
+                else None
+            ),
+            lambda: shutil.rmtree(paths.index_dir) if paths.index_dir.exists() else None,
+        ):
+            try:
+                action()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                cleanup_error = cleanup_error or exc
+    finally:
+        if held_lock is not None:
+            release_and_remove_lock(held_lock, paths.lock_path, ignore_errors=rollback)
+    if cleanup_error is not None and not rollback:
+        raise ServiceError("storage-failed", 503) from None

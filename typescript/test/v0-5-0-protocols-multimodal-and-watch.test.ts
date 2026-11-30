@@ -27,7 +27,7 @@ import {
   type WatchEvent,
 } from '../src/index.js';
 import { wireAnthropicMessagesInput } from '../src/llm/anthropicMessages.js';
-import { CONVERSATION_SPAWN_TOOL } from '../src/core/tool/registry.js';
+import { CONVERSATION_SPAWN_TOOL } from '../src/runtime/context/registry.js';
 import { makeProfile, makeTestServer, MockProtocol, tempDataDir } from './fakes.js';
 
 /** Build a valid PNG binary buffer of exact dimensions `(width, height)` and approximate payload byte size. */

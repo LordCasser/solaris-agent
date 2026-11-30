@@ -18,12 +18,12 @@ export type {
   UpdateSurfacePatch,
   UpdateSurfaceResult,
 } from './server/agentServer.js';
+export type { ToolGroupSnapshot } from './surface/snapshot.js';
 export type {
   OverrideScope,
   SessionToolStatus,
   SessionToolView,
-  ToolGroupSnapshot,
-} from './server/surface.js';
+} from './surface/toolPool.js';
 export { Session } from './session/session.js';
 export type {
   ConversationHandle,
@@ -39,7 +39,7 @@ export type {
   SessionPostEventOptions,
   SetOverridesOptions,
 } from './session/session.js';
-export type { PostEventDelivery, PostEventOptions, PostEventResult } from './core/conversation/inbox.js';
+export type { PostEventDelivery, PostEventOptions, PostEventResult } from './runtime/collaboration/inbox.js';
 
 // Declarative Profiles, Tools, Providers, MCP
 export {
@@ -118,7 +118,7 @@ export type {
   ToolOwner,
 } from './definitions/tool.js';
 
-export { defineMcpTools, McpToolSource } from './definitions/mcpTool.js';
+export { defineMcpTools, McpToolSource } from './runtime/tools/mcpTool.js';
 
 export { validateProvider, modelBindingHash, splitModel } from './definitions/provider.js';
 export type {
@@ -171,9 +171,14 @@ export type {
 } from './session/directive.js';
 
 // Sideband & Probe (Layer 3)
-export type { SidebandCommit, SidebandSnapshot } from './core/sideband/commit.js';
-export type { SidebandOutcome, SidebandSpec } from './core/sideband/sideband.js';
-export type { ProbeOptions, ProbeResult } from './session/probe.js';
+export type {
+  ProbeOptions,
+  ProbeResult,
+  SidebandCommit,
+  SidebandOutcome,
+  SidebandSnapshot,
+  SidebandSpec,
+} from './runtime/sideband.js';
 
 // Compaction & Context Units (Layer 4)
 export type {
@@ -182,9 +187,9 @@ export type {
   CompactionRunOptions,
   CompactionSettledStatus,
   CompactionTriggerKind,
-} from './core/execution/compaction.js';
-export type { ContextUnit, ContextUnitKind, ContextUnitsSnapshot } from './core/context/units.js';
-export type { CompactionPlan, CompactionPlanSpan } from './core/context/compactionPlan.js';
+} from './runtime/execution/compaction.js';
+export type { ContextUnit, ContextUnitKind, ContextUnitsSnapshot } from './runtime/context/units.js';
+export type { CompactionPlan, CompactionPlanSpan } from './runtime/context/compactionPlan.js';
 
 // HITL InteractionChannel (Layer 5)
 export type {
@@ -195,7 +200,7 @@ export type {
   InteractionResolution,
   InteractionSubscribeOptions,
   ToolApprovalResolution,
-} from './session/interactions.js';
+} from './runtime/interaction.js';
 export type {
   InteractionKind,
   InteractionRecord,
@@ -203,7 +208,7 @@ export type {
   InteractionTimeoutBehavior,
 } from './records/interaction.js';
 
-// Topology, Records, Timeline & Surface Projections
+// Topology, Records, Timeline & Observation Projections
 export type { ConversationListFilter, CreateConversationOptions, TopologyPolicy } from './session/registry.js';
 export { SESSION_SCHEMA_VERSION } from './records/conversation.js';
 export type {
@@ -246,13 +251,13 @@ export type {
   ContextBudgetSnapshot,
   Layer7Notice,
   Layer7NoticeName,
-} from './core/model/request.js';
-export type { ActivityConversation, ActivityRequest, ActivityView, RequestStage } from './core/surface/activity.js';
-export type { ContextView } from './core/surface/context.js';
-export type { ToolFactView } from './core/surface/facts.js';
-export type { TurnListEntry } from './core/surface/inputs.js';
-export type { ResponseView } from './core/surface/response.js';
-export type { ToolEvent } from './core/surface/toolEvents.js';
+} from './runtime/context/request.js';
+export type { ActivityConversation, ActivityRequest, ActivityView, RequestStage } from './observation/activity.js';
+export type { ContextView } from './observation/context.js';
+export type { ToolFactView } from './observation/facts.js';
+export type { TurnListEntry } from './observation/inputs.js';
+export type { ResponseView } from './observation/response.js';
+export type { ToolEvent } from './observation/toolEvents.js';
 export type {
   UsageCache,
   UsageConversationGroup,
@@ -263,21 +268,21 @@ export type {
   UsageTokens,
   UsageTotals,
   UsageView,
-} from './core/surface/usage.js';
+} from './observation/usage.js';
 export type {
   ImplementationView,
   MessagePage,
   MessageView,
   SessionView,
   TurnResultView,
-} from './core/surface/views.js';
+} from './observation/views.js';
 export type {
   WatchCompactionStatus,
   WatchCompactionTrigger,
   WatchEvent,
   WatchOptions,
   WatchStream,
-} from './session/watch.js';
+} from './observation/watch.js';
 
 // Clock hook for deterministic testing
 export { useClock, clock } from './util/time.js';

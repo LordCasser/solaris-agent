@@ -447,6 +447,25 @@ fn has_only(value: &Value, allowed: &[&str]) -> bool {
     keys.keys().all(|key| allowed.contains(&key.as_str()))
 }
 
+/// Look up `(provider, model_entry)` in the validated provider catalog by `<providerId>/<modelId>`.
+pub(crate) fn lookup_catalog_model<'a>(
+    providers: &'a std::collections::BTreeMap<String, Value>,
+    model_key: &str,
+) -> Result<(&'a Value, &'a Value)> {
+    let (provider_id, model_id) = split_model(model_key)?;
+    let provider = providers
+        .get(provider_id)
+        .ok_or_else(|| Error::new("unknown-provider", 400).with_details(json!({"provider": provider_id})))?;
+    let models = provider["models"]
+        .as_array()
+        .ok_or_else(|| Error::new("invalid-model", 400))?;
+    let entry = models
+        .iter()
+        .find(|m| m["id"].as_str() == Some(model_id))
+        .ok_or_else(|| Error::new("invalid-model", 400).with_details(json!({"model": model_key})))?;
+    Ok((provider, entry))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};

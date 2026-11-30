@@ -1,10 +1,25 @@
-/** Durable per-conversation `TaskBoard` (`conv:<cid>:board`), summary computation, and KV-cache-safe Layer 7 notice builder. */
+/** Durable per-conversation `TaskBoard` (`conv:<cid>:board`), schema validation, and summary computation. */
+import type {
+  TaskBoardItem,
+  TaskBoardItemInput,
+  TaskBoardNoticeProjection,
+  TaskBoardRecord,
+  TaskBoardStatus,
+  TaskBoardSummary,
+} from '../definitions/taskBoard.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { clone, isJsonObject, onlyKeys } from '../util/json.js';
-import type { Change } from '../storage/journal.js';
-import { CONV_PREFIX, type CompactionViewRecord, type StoredMessage } from './conversation.js';
+import type { Change } from './change.js';
+import { CONV_PREFIX } from './conversation.js';
 
-export type TaskBoardStatus = 'pending' | 'in_progress' | 'done' | 'blocked' | 'skipped';
+export type {
+  TaskBoardItem,
+  TaskBoardItemInput,
+  TaskBoardNoticeProjection,
+  TaskBoardRecord,
+  TaskBoardStatus,
+  TaskBoardSummary,
+};
 
 export const TASK_BOARD_STATUSES: readonly TaskBoardStatus[] = [
   'pending',
@@ -18,50 +33,6 @@ export const MAX_TASK_ID_CHARS = 64;
 export const MAX_TASK_TITLE_CHARS = 240;
 export const MAX_TASK_NOTE_CHARS = 1000;
 export const MAX_HEADLINE_CHARS = 240;
-
-export type TaskBoardItemInput = {
-  readonly id?: string;
-  readonly title: string;
-  readonly status?: TaskBoardStatus;
-  readonly note?: string;
-};
-
-export type TaskBoardItem = {
-  readonly id: string;
-  readonly title: string;
-  readonly status: TaskBoardStatus;
-  readonly note?: string;
-  readonly updatedAt: string;
-};
-
-export type TaskBoardSummary = {
-  readonly rev: number;
-  readonly total: number;
-  readonly pending: number;
-  readonly inProgress: number;
-  readonly done: number;
-  readonly blocked: number;
-  readonly skipped: number;
-};
-
-export type TaskBoardRecord = {
-  readonly conversationId: string;
-  readonly rev: number;
-  readonly updatedAt: string;
-  readonly lastUpdatedStep: number;
-  readonly lastUpdatedCommitSeq: number;
-  readonly lastUpdatedMsgIndex: number;
-  readonly activeHeadline: string | null;
-  readonly summary: TaskBoardSummary;
-  readonly items: readonly TaskBoardItem[];
-};
-
-export type TaskBoardNoticeProjection = {
-  readonly callId: string;
-  readonly reason: 'initial' | 'compacted' | 'stale';
-  readonly rev: number;
-  readonly content: string;
-};
 
 function corrupt(): ServiceError {
   return new ServiceError('corrupt-session', 503);
@@ -343,107 +314,4 @@ export function loadTaskBoard(records: ReadonlyMap<string, unknown>, cid: string
   const raw = records.get(taskBoardKey(cid));
   if (raw === undefined) return null;
   return parseTaskBoardRecord(cid, raw);
-}
-
-const XML_ENTITIES: Readonly<Record<string, string>> = {
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&apos;',
-};
-
-function escapeXml(text: string): string {
-  return text.replace(/[&<>"']/g, ch => XML_ENTITIES[ch] ?? ch);
-}
-
-export function formatTaskBoardXml(board: TaskBoardRecord): string {
-  const activeAttr = board.activeHeadline === null ? '' : ` active="${escapeXml(board.activeHeadline)}"`;
-  if (board.items.length === 0) {
-    return `<task_board rev="${board.rev}"/>`;
-  }
-  const rows = board.items.map(item => {
-    const noteAttr = item.note === undefined ? '' : ` note="${escapeXml(item.note)}"`;
-    return `  <item id="${escapeXml(item.id)}" status="${item.status}"${noteAttr}>${escapeXml(item.title)}</item>`;
-  });
-  return `<task_board rev="${board.rev}"${activeAttr}>\n${rows.join('\n')}\n</task_board>`;
-}
-
-export function formatTaskBoardStaleNoticeXml(board: TaskBoardRecord, stepsSinceUpdate: number): string {
-  const activeAttr = board.activeHeadline === null ? '' : ` active="${escapeXml(board.activeHeadline)}"`;
-  return `<task_board_notice reason="stale" rev="${board.rev}" steps="${stepsSinceUpdate}"${activeAttr}>Update task_board when task status changes or before finishing in-progress work.</task_board_notice>`;
-}
-
-/** Pure deterministic Layer 7 notice evaluation (100% Prefix KV Cache safe):
- *  - Returns `'initial'` snapshot when `initialTasks` has not yet been updated via a visible `task_board` tool call;
- *  - Returns `'compacted'` snapshot when `activeCompactionView` folded the last `task_board` tool call;
- *  - Returns `'stale'` single-line notice when `in_progress` items exist and `>= staleStepsReminder` tool steps elapsed;
- *  - Returns `undefined` (zero bytes!) when the board is already visible and fresh. */
-export function computeTaskBoardNotice(params: {
-  readonly board: TaskBoardRecord | null;
-  readonly rawMessages: readonly StoredMessage[];
-  readonly activeCompactionView: CompactionViewRecord | null;
-  readonly staleStepsReminder: number;
-}): TaskBoardNoticeProjection | undefined {
-  const { board, rawMessages, activeCompactionView, staleStepsReminder } = params;
-  if (board === null || board.items.length === 0) return undefined;
-
-  let staleNotice: string | undefined;
-  let stepsSinceUpdate = 0;
-  if (staleStepsReminder > 0 && board.summary.inProgress > 0) {
-    const tailRaw = rawMessages.at(-1);
-    const justReminded = tailRaw?.role === 'tool' && tailRaw.name === 'completion_gate_reminder';
-    if (!justReminded) {
-      for (const msg of rawMessages) {
-        if (msg.index <= board.lastUpdatedMsgIndex) continue;
-        if (msg.role === 'assistant' && msg.synthetic !== true && (msg.toolCalls?.length ?? 0) > 0) {
-          stepsSinceUpdate += 1;
-        }
-      }
-      if (stepsSinceUpdate >= staleStepsReminder) {
-        staleNotice = formatTaskBoardStaleNoticeXml(board, stepsSinceUpdate);
-      }
-    }
-  }
-
-  if (board.lastUpdatedMsgIndex < 0) {
-    const base = formatTaskBoardXml(board);
-    return {
-      callId: staleNotice === undefined
-        ? `syn_board_init_r${board.rev}`
-        : `syn_board_init_r${board.rev}_s${stepsSinceUpdate}`,
-      reason: 'initial',
-      rev: board.rev,
-      content: staleNotice === undefined ? base : `${base}\n${staleNotice}`,
-    };
-  }
-
-  if (
-    activeCompactionView !== null
-    && (
-      activeCompactionView.coveredThroughMsgIndex >= board.lastUpdatedMsgIndex
-      || activeCompactionView.coveredThroughSeq >= board.lastUpdatedCommitSeq
-    )
-  ) {
-    const base = formatTaskBoardXml(board);
-    return {
-      callId: staleNotice === undefined
-        ? `syn_board_cmp_r${board.rev}_${activeCompactionView.viewId.slice(0, 8)}`
-        : `syn_board_cmp_r${board.rev}_${activeCompactionView.viewId.slice(0, 8)}_s${stepsSinceUpdate}`,
-      reason: 'compacted',
-      rev: board.rev,
-      content: staleNotice === undefined ? base : `${base}\n${staleNotice}`,
-    };
-  }
-
-  if (staleNotice !== undefined) {
-    return {
-      callId: `syn_board_stale_r${board.rev}_s${stepsSinceUpdate}`,
-      reason: 'stale',
-      rev: board.rev,
-      content: staleNotice,
-    };
-  }
-
-  return undefined;
 }

@@ -2,12 +2,12 @@
 
     The unified async-scheduling guidance is the session-stable part of the
     system prefix, rendered from `scheduling/base.md` through
-    [schedulingPrompt.ts](../src/core/model/schedulingPrompt.ts). It states
+    [scheduleProjection.ts](../src/runtime/scheduler/scheduleProjection.ts). It states
     overlap concurrency, batching independent calls, interim ACKs, and automatic
     `tool_scheduling_results` delivery without injecting orchestration fields. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { schedulingGuidance } from '../src/core/model/schedulingPrompt.js';
+import { schedulingGuidance } from '../src/runtime/scheduler/scheduleProjection.js';
 
 /** The repo's documented prompt-size proxy: 4 UTF-8 bytes per token. */
 const BYTES_PER_TOKEN = 4;

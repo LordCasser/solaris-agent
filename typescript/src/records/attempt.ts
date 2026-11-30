@@ -3,7 +3,7 @@
     The journal stores one record per attempt under `attempt:<requestRef>:<number>`.
     The number is the attempt's own ordinal, so a retry writes a second record
     instead of replacing the first one. This module owns that key identity only:
-    the attempt record's fields stay in [core/model](../core/model/attempt.ts)
+    the attempt record's fields stay in [llm/attempt.ts](../llm/attempt.ts)
     and are validated by the surface read that consumes them.
 
     Older journals use `attempt:<requestRef>` with no ordinal. Those keys stay

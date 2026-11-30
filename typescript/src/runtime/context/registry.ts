@@ -1,0 +1,255 @@
+/** Server-level domain tool registry and built-in runtime tool definitions (Layers 1–5). */
+import type { ToolDefinition } from '../../definitions/tool.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import type { ModelTool } from '../../llm/types.js';
+import { ASK_USER_TOOL } from '../interaction.js';
+import { BACKGROUND_TASK_TOOL } from '../scheduler/backgroundSpec.js';
+import { TASK_BOARD_TOOL } from '../taskboard.js';
+
+export { ASK_USER_TOOL, BACKGROUND_TASK_TOOL, TASK_BOARD_TOOL };
+
+/** Built-in `read_artifact`: bounded UTF-8 byte paging over stored evidence / projection artifacts. */
+export const READ_ARTIFACT_TOOL: ToolDefinition = {
+  name: 'read_artifact',
+  description:
+    'Read one bounded UTF-8 byte slice of a saved tool result by artifactRef. '
+    + 'When a tool receipt shows "[truncated model text; source=...]" and "read_artifact({...})", '
+    + 'call this tool with those arguments and continue with nextOffset until done is true. '
+    + 'Parameters: {artifactRef, offset, limit} (limit 1..8192).',
+  parameters: {
+    type: 'object',
+    properties: {
+      artifactRef: { type: 'string' },
+      offset: { type: 'integer' },
+      limit: { type: 'integer' },
+    },
+    required: ['artifactRef', 'offset', 'limit'],
+  },
+  system: 'read-artifact',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `recall_context`: search or coordinate-read compacted ContextUnits from underlying journal history. */
+export const RECALL_CONTEXT_TOOL: ToolDefinition = {
+  name: 'recall_context',
+  description:
+    'Inspect compacted historical context without losing fidelity. '
+    + 'Use {query, cursor?} for lexical search, {startUnitId, endUnitId} (or {unitIds}) for exact compacted unit reading, '
+    + 'or {ref, offset?, limit?} for byte-paged reading of a specific returned reference.',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: { type: 'string' },
+      cursor: { type: 'string' },
+      startUnitId: { type: 'string' },
+      endUnitId: { type: 'string' },
+      unitIds: { type: 'array', items: { type: 'string' } },
+      ref: { type: 'string' },
+      offset: { type: 'integer' },
+      limit: { type: 'integer' },
+    },
+  },
+  system: 'recall',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `search_tools`: discover deferred domain tools allowed on this conversation. */
+export const SEARCH_TOOLS_TOOL: ToolDefinition = {
+  name: 'search_tools',
+  description:
+    'Search deferred domain tools available to this conversation by query string. '
+    + 'Matched tools become admitted with full parameter schemas and usage prompts on the next model turn.',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: { type: 'string' },
+    },
+    required: ['query'],
+  },
+  system: 'search-tools',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `search_skills`: search discoverable skills in the frozen session skill catalog. */
+export const SEARCH_SKILLS_TOOL: ToolDefinition = {
+  name: 'search_skills',
+  description: 'Search the session skill catalog by query to find relevant SKILL.md identifiers.',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: { type: 'string' },
+    },
+    required: ['query'],
+  },
+  system: 'skill-search',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `load_skill`: load the full SKILL.md body of an allowed skill identifier. */
+export const LOAD_SKILL_TOOL: ToolDefinition = {
+  name: 'load_skill',
+  description: 'Load the full SKILL.md content of a disclosed skill by its id.',
+  parameters: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+    },
+    required: ['id'],
+  },
+  system: 'skill-load',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `conversation_spawn`: spawn a supervised child conversation under an allowed profile. */
+export const CONVERSATION_SPAWN_TOOL: ToolDefinition = {
+  name: 'conversation_spawn',
+  description:
+    'Spawn a supervised child conversation bound to an allowed profile and immediately start its first turn. '
+    + 'Retention defaults to the profile setting ("persistent" or "ephemeral").',
+  parameters: {
+    type: 'object',
+    properties: {
+      conversationId: { type: 'string', description: 'Optional stable identifier for the child conversation.' },
+      profileId: { type: 'string', description: 'Profile id allowed by the parent delegation policy.' },
+      prompt: { type: 'string', description: 'Initial task prompt for the child conversation.' },
+      retention: { type: 'string', enum: ['persistent', 'ephemeral'] },
+      remainingDepth: { type: 'integer', description: 'Optional remaining subtree depth cap (>= 0).' },
+      tools: { type: 'array', items: { type: 'string' }, description: 'Optional subset of allowed business tools.' },
+      allowAskUser: { type: 'boolean', description: 'Optional override for ask_user permission.' },
+    },
+    required: ['profileId', 'prompt'],
+    additionalProperties: false,
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'unsafe',
+  idempotent: false,
+};
+
+/** Built-in `conversation_observe`: inspect or zero-slot wait on target conversations. */
+export const CONVERSATION_OBSERVE_TOOL: ToolDefinition = {
+  name: 'conversation_observe',
+  description:
+    'Inspect target conversation states (`wait: false`) or suspend zero-slot waiting (`wait: true`) until any target settles/pauses/reparents, '
+    + 'an inbound cross-conversation message arrives, external steer/interrupt arrives, or timeoutMs expires.',
+  parameters: {
+    type: 'object',
+    properties: {
+      conversationIds: { type: 'array', items: { type: 'string' } },
+      wait: { type: 'boolean' },
+      timeoutMs: { type: 'integer' },
+    },
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `conversation_ask`: non-intrusive read-only sideband consultation with double-ended trace. */
+export const CONVERSATION_ASK_TOOL: ToolDefinition = {
+  name: 'conversation_ask',
+  description:
+    'Ask another conversation in the same tree a read-only question using its non-intrusive sideband snapshot without interrupting its work. '
+    + 'Leaves a synthetic conversation_consulted trace on the target.',
+  parameters: {
+    type: 'object',
+    properties: {
+      targetId: { type: 'string' },
+      question: { type: 'string' },
+    },
+    required: ['targetId', 'question'],
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `conversation_send`: reliable 4-state inbox message delivery with auto-wake for idle persistent targets. */
+export const CONVERSATION_SEND_TOOL: ToolDefinition = {
+  name: 'conversation_send',
+  description:
+    'Send a message to another conversation inbox in the same tree. '
+    + 'Wakes idle persistent targets by default (`autoWake !== false`), queues for active/paused targets, and rejects closed targets.',
+  parameters: {
+    type: 'object',
+    properties: {
+      targetId: { type: 'string' },
+      content: { type: 'string' },
+      autoWake: { type: 'boolean' },
+      artifactRef: { type: 'string' },
+    },
+    required: ['targetId', 'content'],
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'unsafe',
+  idempotent: false,
+};
+
+/** Built-in `conversation_cancel`: cascade-cancel a strict descendant conversation subtree. */
+export const CONVERSATION_CANCEL_TOOL: ToolDefinition = {
+  name: 'conversation_cancel',
+  description: 'Cancel and close a strict descendant conversation subtree. Fails with not-descendant for non-descendants.',
+  parameters: {
+    type: 'object',
+    properties: {
+      targetId: { type: 'string' },
+    },
+    required: ['targetId'],
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'unsafe',
+  idempotent: false,
+};
+
+/** Build the server-level domain tool registry; duplicate names are rejected. */
+export function buildRegistry(tools: readonly ToolDefinition[]): Map<string, ToolDefinition> {
+  const registry = new Map<string, ToolDefinition>();
+  for (const tool of tools) {
+    if (registry.has(tool.name)) throw new ServiceError('invalid-tool-name');
+    registry.set(tool.name, tool);
+  }
+  return registry;
+}
+
+/** Project a tool definition map into the outbound model tool schema list. */
+export function modelTools(definitions: ReadonlyMap<string, ToolDefinition>): ModelTool[] {
+  return [...definitions.values()].map(tool => ({
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  }));
+}

@@ -43,7 +43,7 @@ cd python
 
 ## 模块导航
 
-- [src/solaris_agent/](src/solaris_agent/README.md)：源码分层与全部子模块入口。
+- [src/solaris_agent/](src/solaris_agent/README.md)：严格无环且扁平化的 6 层 Python 源码分层（L0 `errors.py`/`util/` -> L1 `definitions/`/`records/` -> L2 `storage/`/`llm/` -> L3 `surface/` -> L4 `runtime/` -> L5 `observation/`/`session/`/`server/`）与全部子模块入口。
 - [examples/](examples/README.md)：基于标准库的最小 HTTP 交付层示例。
 - [scripts/](scripts/README.md)：源码外 wheel 打包与独立虚拟环境消费验证脚本。
 - [tests/](tests/README.md)：Layers 1–5 功能、多协议与多模态、有界观察流、对抗回归、底层存储与真实子进程 `SIGKILL` 恢复测试套件。

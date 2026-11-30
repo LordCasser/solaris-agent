@@ -848,7 +848,7 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::context::messages::fold_tool_history_to_text;
+    use crate::runtime::context::messages::fold_tool_history_to_text;
 
     #[test]
     fn double_layer7_notices_preserve_bp3_and_extended_thinking() {

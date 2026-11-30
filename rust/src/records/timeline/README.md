@@ -4,7 +4,7 @@
 
 ## 架构位置与职责边界
 
-本子模块的父模块声明位于 [../timeline.rs](../timeline.rs)。本模块是纯函数层（无 I/O、无锁、无异步调用），被 [session/](../../session/README.md)（分支接纳、`safe_points`、`rewind`）、[core/context/](../../core/context/README.md)（历史组装）与 [core/surface/](../../core/surface/README.md)（按分支隔离的只读视图）调用。
+本子模块的父模块声明位于 [../timeline.rs](../timeline.rs)。本模块是纯函数层（无 I/O、无锁、无异步调用），被 [session/](../../session/README.md)（分支接纳、`safe_points`、`rewind`）、[storage/fork.rs](../../storage/fork.rs)（单分支分叉裁剪）、[runtime/context/](../../runtime/context/README.md)（历史组装）与 [observation/](../../observation/README.md)（按分支隔离的只读视图）调用。
 
 ## 核心规则与不变量
 

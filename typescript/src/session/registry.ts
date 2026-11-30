@@ -32,19 +32,19 @@ import {
   taskBoardChange,
   type TaskBoardItemInput,
 } from '../records/taskBoard.js';
-import type { HostSurfaceSnapshot } from '../server/surface.js';
-import type { Change } from '../storage/journal.js';
-import { newRef } from '../util/ids.js';
-import { clone } from '../util/json.js';
-import { now } from '../util/time.js';
-import { DependencyWaitGraph } from '../core/conversation/delegation/waitGraph.js';
+import type { HostSurfaceSnapshot } from '../surface/snapshot.js';
 import {
   conversationGroupPatterns,
   conversationPoolBoundaryTools,
   conversationStaticBoundary,
   intersectTools,
   profileCapTools,
-} from '../core/model/selection.js';
+} from '../surface/toolPool.js';
+import { DependencyWaitGraph } from '../runtime/collaboration/waitGraph.js';
+import type { Change } from '../storage/journal.js';
+import { newRef } from '../util/ids.js';
+import { clone } from '../util/json.js';
+import { now } from '../util/time.js';
 
 export type ConversationListFilter = {
   readonly parentId?: string | null;

@@ -1,0 +1,512 @@
+//! Cross-conversation collaboration tool admission (`conversation_observe`, `conversation_spawn`,
+//! `conversation_send`, `conversation_cancel`, `conversation_ask`) with `DependencyWaitGraph` checks.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::definitions::BoxFuture;
+use crate::errors::{Error, Result};
+use crate::runtime::collaboration::inbox::has_wakeable_inbox;
+use crate::runtime::collaboration::ask::{parse_ask_arguments, run_conversation_ask};
+use crate::runtime::collaboration::cancel::parse_cancel_arguments;
+use crate::runtime::collaboration::observe::{
+    parse_observe_arguments, run_conversation_observe,
+};
+use crate::runtime::collaboration::send::{
+    parse_send_arguments, prepare_conversation_send_locked,
+};
+use crate::runtime::collaboration::spawn::parse_spawn_arguments;
+use crate::runtime::scheduler::turn_scheduler::{LaneMode, ScheduledCall};
+use crate::runtime::tools::records::error_content;
+
+use super::BatchDispatchCtx;
+use crate::runtime::execution::turn_driver::{
+    BatchEntry, CallDoneGuard, ConversationTurnDriver,
+};
+
+impl ConversationTurnDriver {
+    pub(super) fn admit_collaboration_call(
+        self: &Arc<Self>,
+        ctx: &mut BatchDispatchCtx,
+        entry: BatchEntry,
+        raw_parsed: Value,
+    ) {
+        if entry.name == "conversation_observe" {
+            let obs_args = match parse_observe_arguments(&raw_parsed) {
+                Ok(a) => a,
+                Err(_) => {
+                    ctx.fail_immediately(
+                        &entry,
+                        "invalid-arguments",
+                        "Invalid conversation_observe arguments.",
+                    );
+                    return;
+                }
+            };
+            let is_wait = obs_args["wait"].as_bool() == Some(true);
+            if !is_wait {
+                ctx.non_ack_refs.lock().unwrap().insert(entry.call_ref.clone());
+                let (done_tx, done_rx) = watch::channel(false);
+                ctx.all_done_rxs.push(done_rx);
+
+                let e_s = entry.clone();
+                let oa_s = obs_args.clone();
+                let nar_s = Arc::clone(&ctx.non_ack_refs);
+                let dtx_s = done_tx.clone();
+                let cct_s = Arc::clone(&ctx.commit_call_terminal);
+                let drv_s = Arc::clone(self);
+
+                let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
+                    Box::pin(async move {
+                        let _guard =
+                            CallDoneGuard::new(e_s.call_ref.clone(), nar_s, dtx_s);
+                        let wake = drv_s.core.state_notifier();
+                        let res = run_conversation_observe(
+                            &oa_s,
+                            &drv_s.cid,
+                            &call_cancel,
+                            |req| drv_s.host.resolve_observe_targets(&drv_s.cid, req),
+                            |tid| drv_s.host.snapshot_observe_item(&drv_s.cid, tid),
+                            |i| {
+                                drv_s
+                                    .core
+                                    .with_state(|st| {
+                                        Ok(has_wakeable_inbox(st.journal.records(), i))
+                                    })
+                                    .unwrap_or(false)
+                            },
+                            || drv_s.has_interruptive_boundary(),
+                            wake,
+                            None,
+                        )
+                        .await;
+                        match res {
+                            Ok(v) => cct_s(
+                                &e_s,
+                                "succeeded",
+                                v.to_string(),
+                                false,
+                                Some(&oa_s),
+                                Some(json!({"value": v})),
+                                None,
+                                None,
+                                None,
+                                Some(true),
+                            ),
+                            Err(err) => cct_s(
+                                &e_s,
+                                "failed",
+                                error_content(&err.code, Some(&err.to_string())),
+                                true,
+                                Some(&oa_s),
+                                None,
+                                None,
+                                Some(json!({"code": err.code})),
+                                None,
+                                Some(true),
+                            ),
+                        }
+                    }) as BoxFuture<()>
+                });
+
+                let e_cq = entry.clone();
+                let oa_cq = obs_args;
+                let nar_cq = Arc::clone(&ctx.non_ack_refs);
+                let cct_cq = Arc::clone(&ctx.commit_call_terminal);
+                let cancel_queued = Box::new(move || {
+                    cct_cq(
+                        &e_cq,
+                        "not-executed",
+                        error_content("cancelled", Some("Queued observe cancelled.")),
+                        true,
+                        Some(&oa_cq),
+                        None,
+                        None,
+                        Some(json!({"code": "cancelled"})),
+                        None,
+                        Some(false),
+                    );
+                    nar_cq.lock().unwrap().remove(&e_cq.call_ref);
+                    let _ = done_tx.send(true);
+                });
+                ctx.scheduled_batch.push(ScheduledCall {
+                    call_ref: entry.call_ref,
+                    mode: LaneMode::Control,
+                    start: start_fn,
+                    cancel_queued: Some(cancel_queued),
+                });
+                return;
+            }
+
+            // Lane 2 (`SuspendWait`): synchronous WaitGraph check at BatchAdmit!
+            let explicit_ids: Option<Vec<String>> = obs_args
+                .get("conversationIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                });
+            let target_ids = self
+                .host
+                .resolve_observe_targets(&self.cid, explicit_ids.as_deref());
+            let mut missing = None;
+            for tid in &target_ids {
+                if self.host.snapshot_observe_item(&self.cid, tid).is_none() {
+                    missing = Some(tid.clone());
+                    break;
+                }
+            }
+            if let Some(m) = missing {
+                ctx.fail_immediately(
+                    &entry,
+                    "conversation-not-found",
+                    &format!("Unknown target conversation '{m}' for observe."),
+                );
+                return;
+            }
+            let pre_lease = if !target_ids.is_empty() {
+                match self
+                    .host
+                    .wait_graph()
+                    .try_acquire_wait_edge(&self.cid, &target_ids)
+                {
+                    Ok(lease) => Some(lease),
+                    Err(err) => {
+                        ctx.fail_immediately(
+                            &entry,
+                            &err.code,
+                            "Cyclic cross-conversation wait detected (deadlock-detected).",
+                        );
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            ctx.non_ack_refs.lock().unwrap().insert(entry.call_ref.clone());
+            let (done_tx, done_rx) = watch::channel(false);
+            ctx.all_done_rxs.push(done_rx);
+
+            let e_s = entry.clone();
+            let oa_s = obs_args.clone();
+            let tids_s = target_ids;
+            let nar_s = Arc::clone(&ctx.non_ack_refs);
+            let dtx_s = done_tx.clone();
+            let cct_s = Arc::clone(&ctx.commit_call_terminal);
+            let drv_s = Arc::clone(self);
+            let shared_lease = Arc::new(Mutex::new(pre_lease));
+            let lease_start = Arc::clone(&shared_lease);
+
+            let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
+                Box::pin(async move {
+                    let _guard = CallDoneGuard::new(e_s.call_ref.clone(), nar_s, dtx_s);
+                    let _susp = drv_s.enter_suspend_phase();
+                    let lease = lease_start.lock().unwrap().take();
+                    let wake = drv_s.core.state_notifier();
+                    let res = run_conversation_observe(
+                        &oa_s,
+                        &drv_s.cid,
+                        &call_cancel,
+                        |_| tids_s.clone(),
+                        |tid| drv_s.host.snapshot_observe_item(&drv_s.cid, tid),
+                        |i| {
+                            drv_s
+                                .core
+                                .with_state(|st| {
+                                    Ok(has_wakeable_inbox(st.journal.records(), i))
+                                })
+                                .unwrap_or(false)
+                        },
+                        || drv_s.has_interruptive_boundary(),
+                        wake,
+                        lease,
+                    )
+                    .await;
+                    match res {
+                        Ok(v) => cct_s(
+                            &e_s,
+                            "succeeded",
+                            v.to_string(),
+                            false,
+                            Some(&oa_s),
+                            Some(json!({"value": v})),
+                            None,
+                            None,
+                            None,
+                            Some(true),
+                        ),
+                        Err(err) => cct_s(
+                            &e_s,
+                            "failed",
+                            error_content(&err.code, Some(&err.to_string())),
+                            true,
+                            Some(&oa_s),
+                            None,
+                            None,
+                            Some(json!({"code": err.code})),
+                            None,
+                            Some(true),
+                        ),
+                    }
+                }) as BoxFuture<()>
+            });
+
+            let e_cq = entry.clone();
+            let oa_cq = obs_args;
+            let nar_cq = Arc::clone(&ctx.non_ack_refs);
+            let cct_cq = Arc::clone(&ctx.commit_call_terminal);
+            let lease_cq = shared_lease;
+            let cancel_queued = Box::new(move || {
+                drop(lease_cq.lock().unwrap().take());
+                cct_cq(
+                    &e_cq,
+                    "not-executed",
+                    error_content("cancelled", Some("Queued observe wait cancelled.")),
+                    true,
+                    Some(&oa_cq),
+                    None,
+                    None,
+                    Some(json!({"code": "cancelled"})),
+                    None,
+                    Some(false),
+                );
+                nar_cq.lock().unwrap().remove(&e_cq.call_ref);
+                let _ = done_tx.send(true);
+            });
+
+            ctx.scheduled_batch.push(ScheduledCall {
+                call_ref: entry.call_ref,
+                mode: LaneMode::Suspend,
+                start: start_fn,
+                cancel_queued: Some(cancel_queued),
+            });
+            return;
+        }
+
+        // spawn / send / cancel (Lane 1 control) & ask (Lane 3 parallel + WaitGraph!)
+        let is_ask = entry.name == "conversation_ask";
+        let mut parsed_ask: Option<Value> = None;
+        let mut pre_ask_lease = None;
+        if is_ask {
+            let pa = match parse_ask_arguments(&raw_parsed) {
+                Ok(a) => a,
+                Err(_) => {
+                    ctx.fail_immediately(
+                        &entry,
+                        "invalid-arguments",
+                        "Invalid conversation_ask arguments.",
+                    );
+                    return;
+                }
+            };
+            let target_id = pa["targetId"].as_str().unwrap_or_default().to_owned();
+            if target_id == self.cid {
+                ctx.fail_immediately(
+                    &entry,
+                    "self-target-forbidden",
+                    "A conversation cannot ask itself.",
+                );
+                return;
+            }
+            match self
+                .host
+                .wait_graph()
+                .try_acquire_wait_edge(&self.cid, &[target_id])
+            {
+                Ok(l) => pre_ask_lease = Some(l),
+                Err(err) => {
+                    ctx.fail_immediately(
+                        &entry,
+                        &err.code,
+                        "Cyclic cross-conversation ask/wait detected (deadlock-detected).",
+                    );
+                    return;
+                }
+            }
+            parsed_ask = Some(pa);
+        } else {
+            ctx.non_ack_refs.lock().unwrap().insert(entry.call_ref.clone());
+        }
+
+        let (done_tx, done_rx) = watch::channel(false);
+        ctx.all_done_rxs.push(done_rx);
+
+        let e_s = entry.clone();
+        let rp_s = raw_parsed.clone();
+        let pask_s = parsed_ask;
+        let shared_ask_lease = Arc::new(Mutex::new(pre_ask_lease));
+        let lease_s = Arc::clone(&shared_ask_lease);
+        let nar_s = Arc::clone(&ctx.non_ack_refs);
+        let dtx_s = done_tx.clone();
+        let cct_s = Arc::clone(&ctx.commit_call_terminal);
+        let drv_s = Arc::clone(self);
+        let babort_s = ctx.batch_abort_rx.clone();
+        let tid_s = ctx.turn_id.clone();
+
+        let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
+            Box::pin(async move {
+                let _guard = CallDoneGuard::new(e_s.call_ref.clone(), nar_s, dtx_s);
+                let _lease = lease_s.lock().unwrap().take();
+                if *call_cancel.borrow() || *babort_s.borrow() {
+                    cct_s(
+                        &e_s,
+                        "not-executed",
+                        error_content("cancelled", Some("Cancelled before execution.")),
+                        true,
+                        Some(&rp_s),
+                        None,
+                        None,
+                        Some(json!({"code": "cancelled"})),
+                        None,
+                        Some(false),
+                    );
+                    return;
+                }
+                let res: Result<Value> = match e_s.name.as_str() {
+                    "conversation_spawn" => match parse_spawn_arguments(&rp_s) {
+                        Ok(pa) => {
+                            drv_s
+                                .host
+                                .spawn_child(
+                                    drv_s.cid.clone(),
+                                    tid_s.clone(),
+                                    e_s.call_ref.clone(),
+                                    pa,
+                                    call_cancel.clone(),
+                                    babort_s.clone(),
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    },
+                    "conversation_send" => match parse_send_arguments(&rp_s) {
+                        Ok(pa) => {
+                            let r = drv_s.core.with_state(|st| {
+                                let (inbox_ch, tid, msg_id, wake_mode) =
+                                    prepare_conversation_send_locked(
+                                        &pa,
+                                        &drv_s.cid,
+                                        &e_s.call_ref,
+                                        st.journal.records(),
+                                    )?;
+                                st.commit_changes(&[inbox_ch])?;
+                                let woke = if let Some(ref mode) = wake_mode {
+                                    drv_s.host.wake_peer_locked(st, &tid, mode)
+                                } else {
+                                    false
+                                };
+                                Ok(json!({
+                                    "targetId": tid,
+                                    "messageId": msg_id,
+                                    "status": "queued",
+                                    "woke": woke,
+                                }))
+                            });
+                            // P1-7: Always notify state listeners so observe(wait=True) wakes even with autoWake=False!
+                            drv_s.core.notify_state_change();
+                            r
+                        }
+                        Err(e) => Err(e),
+                    },
+                    "conversation_cancel" => match parse_cancel_arguments(&rp_s) {
+                        Ok(pa) => {
+                            let tid = pa["targetId"].as_str().unwrap_or_default().to_owned();
+                            let (exists, is_desc) = drv_s
+                                .core
+                                .with_state(|st| {
+                                    Ok((
+                                        st.get_conversation(&tid).is_some(),
+                                        crate::records::conversation::is_descendant_in_records(
+                                            st.journal.records(),
+                                            &drv_s.cid,
+                                            &tid,
+                                        ),
+                                    ))
+                                })
+                                .unwrap_or((false, false));
+                            if !exists {
+                                Err(Error::new("conversation-not-found", 404)
+                                    .with_details(json!({"conversationId": tid})))
+                            } else if !is_desc {
+                                Err(Error::new("not-descendant", 403).with_details(
+                                    json!({"callerId": drv_s.cid, "targetId": tid}),
+                                ))
+                            } else {
+                                drv_s.host.cancel_conversation(tid, true, None).await
+                            }
+                        }
+                        Err(e) => Err(e),
+                    },
+                    _ => {
+                        let pa = pask_s.unwrap_or(Value::Null);
+                        run_conversation_ask(&drv_s.core, &drv_s.cid, &pa).await
+                    }
+                };
+                match res {
+                    Ok(v) => cct_s(
+                        &e_s,
+                        "succeeded",
+                        v.to_string(),
+                        false,
+                        Some(&rp_s),
+                        Some(json!({"value": v})),
+                        None,
+                        None,
+                        None,
+                        Some(true),
+                    ),
+                    Err(err) => cct_s(
+                        &e_s,
+                        "failed",
+                        error_content(&err.code, Some(&err.to_string())),
+                        true,
+                        Some(&rp_s),
+                        None,
+                        None,
+                        Some(json!({"code": err.code})),
+                        None,
+                        Some(true),
+                    ),
+                }
+            }) as BoxFuture<()>
+        });
+
+        let e_cq = entry.clone();
+        let rp_cq = raw_parsed;
+        let nar_cq = Arc::clone(&ctx.non_ack_refs);
+        let cct_cq = Arc::clone(&ctx.commit_call_terminal);
+        let lease_cq = shared_ask_lease;
+        let cancel_queued = Box::new(move || {
+            drop(lease_cq.lock().unwrap().take());
+            cct_cq(
+                &e_cq,
+                "not-executed",
+                error_content("cancelled", Some("Queued conversation tool cancelled.")),
+                true,
+                Some(&rp_cq),
+                None,
+                None,
+                Some(json!({"code": "cancelled"})),
+                None,
+                Some(false),
+            );
+            nar_cq.lock().unwrap().remove(&e_cq.call_ref);
+            let _ = done_tx.send(true);
+        });
+
+        ctx.scheduled_batch.push(ScheduledCall {
+            call_ref: entry.call_ref,
+            mode: if is_ask {
+                LaneMode::Parallel
+            } else {
+                LaneMode::Control
+            },
+            start: start_fn,
+            cancel_queued: Some(cancel_queued),
+        });
+    }
+}

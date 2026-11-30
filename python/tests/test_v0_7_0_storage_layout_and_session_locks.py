@@ -711,8 +711,8 @@ def test_v0_7_0_review_hardening_rollback_single_flight_and_artifact_completenes
 
             # [R2] Artifact copy OSError maps cleanly to 503 storage-failed (never raw OSError) and rolls back!
             with (
-                mock.patch("solaris_agent.server.agent_server.os.link", side_effect=OSError("EXDEV")),
-                mock.patch("solaris_agent.server.agent_server.shutil.copy2", side_effect=OSError("EIO")),
+                mock.patch("solaris_agent.storage.fork.os.link", side_effect=OSError("EXDEV")),
+                mock.patch("solaris_agent.storage.fork.shutil.copy2", side_effect=OSError("EIO")),
             ):
                 with pytest.raises(ServiceError) as exc_cp:
                     await srv1.fork_session("S_SRC", new_session_id="S_COPY_FAIL")
@@ -1595,14 +1595,16 @@ def test_v0_7_0_independent_review_p0_p1_p2_regressions(tmp_path: Path):
             await s_after_rb.close()
 
             # [P2-2] fork_session writes LF-only UTF-8 bytes and calls _fsync_directory on parent dir!
+            from solaris_agent.storage import fork as fork_mod
+
             synced_dirs: list[str] = []
-            real_fsync_dir = srv_mod._fsync_directory
+            real_fsync_dir = fork_mod._fsync_directory
 
             def _spy_fsync(d: str) -> None:
                 synced_dirs.append(d)
                 real_fsync_dir(d)
 
-            with mock.patch.object(srv_mod, "_fsync_directory", side_effect=_spy_fsync):
+            with mock.patch.object(fork_mod, "_fsync_directory", side_effect=_spy_fsync):
                 s_lf = await srv_e.fork_session("S_BASE", new_session_id="S_LF_CHECK")
                 await s_lf.close()
             raw_fork_bytes = (vol_p12 / "sessions" / "S_LF_CHECK" / "journal.jsonl").read_bytes()

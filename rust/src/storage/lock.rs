@@ -10,7 +10,8 @@ use serde_json::json;
 
 use crate::errors::{Error, Result};
 
-use super::layout::DEFAULT_LOCK_FILE;
+/// Default volume or per-session exclusive ownership lock filename.
+pub const DEFAULT_LOCK_FILE: &str = ".lock";
 
 const MAX_LOCK_RETRIES: usize = 8;
 

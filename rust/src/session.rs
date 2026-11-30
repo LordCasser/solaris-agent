@@ -1,16 +1,32 @@
-//! Session orchestration layer: Directives, Conversations, HITL InteractionChannel, Watch, Timeline/Rewind, and Session.
+//! Layer 5: Session orchestration facade — Directives, Conversations, Overrides, Timeline/Rewind,
+//! Events, and re-exports of HITL InteractionChannel & WatchStream for backwards-compatible paths.
 
+pub(crate) mod conversation;
 pub mod directive;
-pub mod interactions;
+pub(crate) mod events;
+pub(crate) mod overrides;
 pub mod registry;
 pub mod session;
-pub(crate) mod timeline_commit;
-pub mod watch;
+pub(crate) mod timeline;
 
+/// Backwards-compatible public re-export of HITL [`InteractionChannel`] moved to `crate::runtime::interaction`.
+pub mod interactions {
+    pub use crate::runtime::interaction::{
+        InteractionCallbackFn, InteractionChannel, InteractionSubscription,
+    };
+}
+
+/// Backwards-compatible public re-export of [`WatchStream`] moved to `crate::observation::watch`.
+pub mod watch {
+    pub use crate::observation::watch::{
+        MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS, WatchStream,
+    };
+}
+
+pub use conversation::{ConversationHandle, CreateConversationOptions, ProbeOptions};
 pub use directive::{DirectiveBehavior, DirectiveOptions};
+pub use events::PostEventOptions;
 pub use interactions::{InteractionCallbackFn, InteractionChannel, InteractionSubscription};
-pub use registry::{
-    ConversationHandle, ConversationRegistry, CreateConversationOptions, ProbeOptions,
-};
-pub use session::{CredentialResolverFn, PostEventOptions, Session};
+pub use registry::ConversationRegistry;
+pub use session::{CredentialResolverFn, Session};
 pub use watch::{MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS, WatchStream};

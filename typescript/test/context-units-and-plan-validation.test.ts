@@ -1,9 +1,9 @@
 /** Layer 4: Indivisible ContextUnit derivation, deterministic CompactionPlan validation, and 0-call unit recall. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deriveContextUnits, projectEffectiveMessages } from '../src/core/context/units.js';
-import { validateAndMaterializePlan } from '../src/core/context/compactionPlan.js';
-import { readCompactedUnitRange } from '../src/core/recall/recall.js';
+import { deriveContextUnits, projectEffectiveMessages } from '../src/runtime/context/units.js';
+import { validateAndMaterializePlan } from '../src/runtime/context/compactionPlan.js';
+import { readCompactedUnitRange } from '../src/runtime/context/recall.js';
 import type { StoredMessage } from '../src/records/conversation.js';
 
 function makeRawHistory(): StoredMessage[] {

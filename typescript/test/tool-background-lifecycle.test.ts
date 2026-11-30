@@ -6,13 +6,13 @@ import { ServiceError } from '../src/errors/serviceError.js';
 import {
   BACKGROUND_STOP_CONFIRM_MS,
   BackgroundTasks,
-} from '../src/core/tool/background.js';
+} from '../src/runtime/scheduler/background.js';
 import type {
   BackgroundForeground,
   BackgroundOrigin,
   BackgroundPolicy,
   BackgroundStarted,
-} from '../src/core/tool/background.js';
+} from '../src/runtime/scheduler/background.js';
 import { useClock } from '../src/util/time.js';
 import type { Clock, Timer } from '../src/util/time.js';
 

@@ -1,0 +1,428 @@
+/** Frozen model requests, context window budget computation, unified Layer 7 notice projection, and `<tool_changes>` diffing. */
+import type { ReasoningEffort } from '../../definitions/configOptions.js';
+import type { Provider, ProviderModel } from '../../definitions/provider.js';
+import {
+  DEFAULT_TOOL_GROUP,
+  DEFAULT_TOOL_KIND,
+  type ToolDefinition,
+} from '../../definitions/tool.js';
+import { estimateInputTokens } from '../../llm/protocol.js';
+import type { ContentBlock, ModelMessage, ModelTool } from '../../llm/types.js';
+import { newRef } from '../../util/ids.js';
+import { clone, isJsonObject } from '../../util/json.js';
+import { toolFingerprint } from '../../surface/snapshot.js';
+import { projectSchedulingSchema } from '../scheduler/backgroundSpec.js';
+import { providerToolReceiptMessages, type LogicalModelMessage } from './messages.js';
+import { schedulingMessages, type ScheduleHistoryEntry, type ScheduleProjection } from '../scheduler/scheduleProjection.js';
+
+export type RequestPurpose = 'turn' | 'sideband' | 'compaction' | 'recall';
+
+export type Layer7NoticeName = 'task_board_notice' | 'tool_changes_notice';
+
+/** Transient Layer 7 tail notice projected identically for budget estimation and outbound provider payloads. */
+export type Layer7Notice = {
+  readonly name: Layer7NoticeName;
+  readonly callId: string;
+  readonly arguments?: string;
+  readonly content: string;
+};
+
+/** Compact per-group summary stored in `FrozenRequest.announcedToolPool` (zero descriptions, zero schemas). */
+export type AnnouncedToolGroup = {
+  readonly kind: string;
+  readonly tools: readonly string[];
+};
+
+/** Persistent observation baseline for `<tool_changes>` diffing on `purpose === 'turn'` requests. */
+export type AnnouncedToolPool = {
+  readonly standalone: readonly string[];
+  readonly groups: Readonly<Record<string, AnnouncedToolGroup>>;
+};
+
+export type ContextBudgetSnapshot = {
+  readonly contextTokens: number;
+  readonly estimatedInputTokens: number;
+  readonly reservedOutputTokens: number;
+  readonly headroomTokens: number;
+  readonly availableInputBudget: number;
+  readonly remainingInputTokens: number;
+  readonly ratio: number;
+};
+
+export type RequestOwner = {
+  readonly conversationId: string;
+  readonly branchId: string;
+  readonly turnId?: string;
+  readonly submissionId?: string;
+  readonly sidebandRunId?: string;
+};
+
+export type FrozenRequest = {
+  readonly requestRef: string;
+  readonly purpose: RequestPurpose;
+  readonly owner: RequestOwner;
+  readonly model: string;
+  readonly wireModel: string;
+  readonly providerId: string;
+  readonly maxOutputTokens: number;
+  readonly effort?: ReasoningEffort;
+  readonly messages: ModelMessage[];
+  readonly tools?: readonly ModelTool[];
+  readonly toolChoice?: 'auto' | 'none';
+  readonly responseFormat?: {
+    readonly type: 'json_schema';
+    readonly name: string;
+    readonly schema: Record<string, unknown>;
+  };
+  readonly budget: ContextBudgetSnapshot;
+  readonly compactionViewId?: string | null;
+  readonly scheduling?: ScheduleProjection;
+  schedulingHistory?: readonly ScheduleHistoryEntry[];
+  /** Unified ordered Layer 7 tail notices (`[task_board_notice, tool_changes_notice]`); NEVER present on `sideband`. */
+  readonly layer7Notices?: readonly Layer7Notice[];
+  /** Lightweight tool-pool observation baseline (`purpose === 'turn'` only). */
+  readonly announcedToolPool?: AnnouncedToolPool;
+  /** Exact domain tool fingerprints exposed to the model in this request (`purpose === 'turn'` only). */
+  readonly toolFingerprints?: Readonly<Record<string, string>>;
+  result?: {
+    readonly text: string;
+    readonly blocks: ContentBlock[];
+    readonly stop: 'stop' | 'tools' | 'length';
+  };
+  readonly createdAt: string;
+};
+
+const MAX_TOOL_CHANGES_BYTES = 2048;
+
+const XML_ENTITIES: Readonly<Record<string, string>> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&apos;',
+};
+
+function escapeXml(text: string): string {
+  return text.replace(/[&<>"']/g, ch => XML_ENTITIES[ch] ?? ch);
+}
+
+function asciiCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Build the compact `AnnouncedToolPool` snapshot from effective available domain tools (`active ∪ deferred`). */
+export function buildAnnouncedToolPool(
+  activeDomainTools: readonly ToolDefinition[],
+  deferredPool: readonly ToolDefinition[],
+): AnnouncedToolPool {
+  const standaloneSet = new Set<string>();
+  const groupBuckets = new Map<string, { kind: string; tools: Set<string> }>();
+  const ingest = (tool: ToolDefinition): void => {
+    const group = tool.group ?? DEFAULT_TOOL_GROUP;
+    if (group === DEFAULT_TOOL_GROUP) {
+      standaloneSet.add(tool.name);
+      return;
+    }
+    let bucket = groupBuckets.get(group);
+    if (bucket === undefined) {
+      bucket = { kind: tool.kind ?? DEFAULT_TOOL_KIND, tools: new Set() };
+      groupBuckets.set(group, bucket);
+    }
+    bucket.tools.add(tool.name);
+  };
+  for (const t of activeDomainTools) ingest(t);
+  for (const t of deferredPool) ingest(t);
+
+  const standalone = [...standaloneSet].sort(asciiCompare);
+  const groups: Record<string, AnnouncedToolGroup> = {};
+  for (const gid of [...groupBuckets.keys()].sort(asciiCompare)) {
+    const bucket = groupBuckets.get(gid)!;
+    groups[gid] = {
+      kind: bucket.kind,
+      tools: [...bucket.tools].sort(asciiCompare),
+    };
+  }
+  return { standalone, groups };
+}
+
+/** Build exact exposed domain tool fingerprints for `FrozenRequest.toolFingerprints`. */
+export function buildToolFingerprints(activeDomainTools: readonly ToolDefinition[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const tool of activeDomainTools) {
+    out[tool.name] = toolFingerprint(tool);
+  }
+  return out;
+}
+
+/** Find the `announcedToolPool` of the most recent durably committed (`result !== undefined`) `purpose === 'turn'`
+ *  request for `conversationId` on the active branch. Returns `null` on the first turn (suppresses `<tool_changes>`). */
+export function findLastCommittedTurnAnnouncedPool(
+  records: ReadonlyMap<string, unknown>,
+  conversationId: string,
+  firstCommitSeq: (recordId: string) => number | undefined,
+): AnnouncedToolPool | null {
+  let bestSeq = -1;
+  let bestCreatedAt = '';
+  let bestPool: AnnouncedToolPool | null = null;
+
+  for (const [key, value] of records) {
+    if (!key.startsWith('request:') || !isJsonObject(value)) continue;
+    if (value.purpose !== 'turn') continue;
+    if (value.result === undefined || value.result === null) continue;
+    if (!isJsonObject(value.owner) || value.owner.conversationId !== conversationId) continue;
+    if (!isJsonObject(value.announcedToolPool)) continue;
+    const seq = firstCommitSeq(key) ?? 0;
+    const createdAt = typeof value.createdAt === 'string' ? value.createdAt : '';
+    if (seq > bestSeq || (seq === bestSeq && createdAt > bestCreatedAt)) {
+      bestSeq = seq;
+      bestCreatedAt = createdAt;
+      bestPool = value.announcedToolPool as unknown as AnnouncedToolPool;
+    }
+  }
+  return bestPool;
+}
+
+/** Compute bounded (`<= 2048` UTF-8 bytes) `<tool_changes>` Layer 7 notice diffing `prev` vs `curr`.
+ *  - Whole-group additions/removals emit group-level lines ONLY (never expanded into tool lists).
+ *  - Surviving-group internal tool additions/removals fold into `Added tools:` / `Removed tools:`.
+ *  - Appends `Use search_tools...` guidance ONLY when `searchToolsMounted === true`. */
+export function buildToolChangesNotice(params: {
+  readonly prev: AnnouncedToolPool | null;
+  readonly curr: AnnouncedToolPool;
+  readonly searchToolsMounted: boolean;
+}): Layer7Notice | undefined {
+  const { prev, curr, searchToolsMounted } = params;
+  if (prev === null) return undefined;
+
+  const addedGroups: string[] = [];
+  const removedGroups: string[] = [];
+  const addedToolsSet = new Set<string>();
+  const removedToolsSet = new Set<string>();
+
+  const prevGroupIds = new Set(Object.keys(prev.groups));
+  const currGroupIds = new Set(Object.keys(curr.groups));
+
+  for (const gid of [...currGroupIds].sort(asciiCompare)) {
+    if (!prevGroupIds.has(gid)) {
+      addedGroups.push(`${escapeXml(gid)} [${escapeXml(curr.groups[gid]!.kind)}]`);
+    }
+  }
+  for (const gid of [...prevGroupIds].sort(asciiCompare)) {
+    if (!currGroupIds.has(gid)) {
+      removedGroups.push(`${escapeXml(gid)} [${escapeXml(prev.groups[gid]!.kind)}]`);
+    }
+  }
+
+  // Standalone core tool diffs
+  const prevStandalone = new Set(prev.standalone);
+  const currStandalone = new Set(curr.standalone);
+  for (const name of curr.standalone) {
+    if (!prevStandalone.has(name)) addedToolsSet.add(name);
+  }
+  for (const name of prev.standalone) {
+    if (!currStandalone.has(name)) removedToolsSet.add(name);
+  }
+
+  // Surviving-group internal tool diffs
+  for (const gid of [...currGroupIds].sort(asciiCompare)) {
+    if (!prevGroupIds.has(gid)) continue;
+    const pSet = new Set(prev.groups[gid]!.tools);
+    const cSet = new Set(curr.groups[gid]!.tools);
+    for (const name of curr.groups[gid]!.tools) {
+      if (!pSet.has(name)) addedToolsSet.add(name);
+    }
+    for (const name of prev.groups[gid]!.tools) {
+      if (!cSet.has(name)) removedToolsSet.add(name);
+    }
+  }
+
+  const addedTools = [...addedToolsSet].sort(asciiCompare).map(escapeXml);
+  const removedTools = [...removedToolsSet].sort(asciiCompare).map(escapeXml);
+
+  if (addedGroups.length === 0 && removedGroups.length === 0 && addedTools.length === 0 && removedTools.length === 0) {
+    return undefined;
+  }
+
+  const sections: Array<{ readonly prefix: string; readonly items: readonly string[] }> = [];
+  if (addedGroups.length > 0) sections.push({ prefix: 'Added groups: ', items: addedGroups });
+  if (removedGroups.length > 0) sections.push({ prefix: 'Removed groups: ', items: removedGroups });
+  if (addedTools.length > 0) sections.push({ prefix: 'Added tools: ', items: addedTools });
+  if (removedTools.length > 0) sections.push({ prefix: 'Removed tools: ', items: removedTools });
+
+  const openTag = '<tool_changes>\n';
+  const tailGuide = searchToolsMounted
+    ? '\nUse search_tools to discover and load deferred tools on demand.'
+    : '';
+  const closeTag = `${tailGuide}\n</tool_changes>`;
+
+  const renderLines = (lines: readonly string[]): string => `${openTag}${lines.join('\n')}${closeTag}`;
+  const fullLines = sections.map(s => `${s.prefix}${s.items.join(', ')}`);
+  const fullXml = renderLines(fullLines);
+  if (Buffer.byteLength(fullXml, 'utf8') <= MAX_TOOL_CHANGES_BYTES) {
+    return {
+      name: 'tool_changes_notice',
+      callId: `syn_tools_${newRef().slice(0, 12)}`,
+      arguments: '{}',
+      content: fullXml,
+    };
+  }
+
+  // Entry-boundary bounded truncation (`<= 2048` UTF-8 bytes) reserving space so every non-empty section renders.
+  const overheadBytes = Buffer.byteLength(openTag, 'utf8')
+    + Buffer.byteLength(closeTag, 'utf8')
+    + Math.max(0, sections.length - 1); // `\n` separators between section lines
+  const minReservedPerSection = sections.map(s =>
+    Buffer.byteLength(`${s.prefix}... and ${s.items.length} more`, 'utf8'),
+  );
+  let remainingBodyBytes = MAX_TOOL_CHANGES_BYTES - overheadBytes;
+  const boundedLines: string[] = [];
+
+  for (let idx = 0; idx < sections.length; idx += 1) {
+    const sec = sections[idx]!;
+    let reservedLater = 0;
+    for (let j = idx + 1; j < sections.length; j += 1) {
+      reservedLater += minReservedPerSection[j]!;
+    }
+    const available = Math.max(minReservedPerSection[idx]!, remainingBodyBytes - reservedLater);
+    const fullLine = `${sec.prefix}${sec.items.join(', ')}`;
+    const fullLineBytes = Buffer.byteLength(fullLine, 'utf8');
+    if (fullLineBytes <= available) {
+      boundedLines.push(fullLine);
+      remainingBodyBytes -= fullLineBytes;
+      continue;
+    }
+
+    const kept: string[] = [];
+    for (let i = 0; i < sec.items.length; i += 1) {
+      const candidateItems = [...kept, sec.items[i]!];
+      const restCount = sec.items.length - candidateItems.length;
+      const candidateLine = restCount > 0
+        ? `${sec.prefix}${candidateItems.join(', ')}, ... and ${restCount} more`
+        : `${sec.prefix}${candidateItems.join(', ')}`;
+      if (Buffer.byteLength(candidateLine, 'utf8') <= available) {
+        kept.push(sec.items[i]!);
+      } else {
+        break;
+      }
+    }
+    const omitted = sec.items.length - kept.length;
+    const line = kept.length > 0
+      ? `${sec.prefix}${kept.join(', ')}, ... and ${omitted} more`
+      : `${sec.prefix}... and ${omitted} more`;
+    boundedLines.push(line);
+    remainingBodyBytes -= Buffer.byteLength(line, 'utf8');
+  }
+
+  const content = renderLines(boundedLines);
+  return {
+    name: 'tool_changes_notice',
+    callId: `syn_tools_${newRef().slice(0, 12)}`,
+    arguments: '{}',
+    content,
+  };
+}
+
+/** Single shared projection of `FrozenRequest.layer7Notices` into synthetic assistant/tool tail pairs.
+ *  Used identically by `computeContextBudget` (budget) and `providerRequest` (wire). */
+export function projectLayer7NoticeMessages(notices: readonly Layer7Notice[] | undefined): ModelMessage[] {
+  if (notices === undefined || notices.length === 0) return [];
+  const out: ModelMessage[] = [];
+  for (const notice of notices) {
+    out.push(
+      {
+        role: 'assistant',
+        content: '',
+        synthetic: true,
+        toolCalls: [
+          {
+            id: notice.callId,
+            name: notice.name,
+            arguments: notice.arguments ?? '{}',
+          },
+        ],
+      },
+      {
+        role: 'tool',
+        callId: notice.callId,
+        content: notice.content,
+        synthetic: true,
+      },
+    );
+  }
+  return out;
+}
+
+/** Compute default headroom `max(1024, ceil(0.05 * contextTokens))` unless overridden. */
+export function resolveHeadroomTokens(contextTokens: number, override?: number): number {
+  if (override !== undefined) return override;
+  return Math.min(Math.floor(contextTokens / 4), Math.max(1024, Math.ceil(contextTokens * 0.05)));
+}
+
+/** Compute deterministic context budget snapshot for a candidate model payload. */
+export function computeContextBudget(params: {
+  readonly entry: ProviderModel;
+  readonly maxOutputTokens: number;
+  readonly headroomOverride?: number;
+  readonly messages: ModelMessage[];
+  readonly tools?: readonly ModelTool[];
+  readonly toolChoice?: 'auto' | 'none';
+  readonly effort?: ReasoningEffort;
+}): ContextBudgetSnapshot {
+  const { entry, maxOutputTokens, headroomOverride, messages, tools, toolChoice, effort } = params;
+  const headroomTokens = resolveHeadroomTokens(entry.contextTokens, headroomOverride);
+  const availableInputBudget = Math.max(1, entry.contextTokens - maxOutputTokens - headroomTokens);
+  const estimatedInputTokens = estimateInputTokens({
+    model: entry.wireModelId ?? entry.id,
+    messages,
+    ...(tools === undefined ? {} : { tools }),
+    ...(toolChoice === undefined ? {} : { toolChoice }),
+    maxOutputTokens,
+    ...(effort === undefined ? {} : { effort }),
+  });
+  const remainingInputTokens = availableInputBudget - estimatedInputTokens;
+  const ratio = estimatedInputTokens / availableInputBudget;
+  return {
+    contextTokens: entry.contextTokens,
+    estimatedInputTokens,
+    reservedOutputTokens: maxOutputTokens,
+    headroomTokens,
+    availableInputBudget,
+    remainingInputTokens,
+    ratio,
+  };
+}
+
+/** Project one frozen request into the provider-ready payload copy (leaving frozen logical history intact). */
+export function providerRequest(request: FrozenRequest): FrozenRequest {
+  const logical = clone(request.messages) as LogicalModelMessage[];
+  const base = providerToolReceiptMessages(logical);
+  const scheduled = request.scheduling === undefined
+    ? base
+    : schedulingMessages(base, request.scheduling, request.schedulingHistory ?? []);
+  const noticeMessages = projectLayer7NoticeMessages(request.layer7Notices);
+  const messages: ModelMessage[] = noticeMessages.length === 0
+    ? scheduled
+    : [...scheduled, ...noticeMessages];
+  const tools = request.tools === undefined
+    ? undefined
+    : request.scheduling === undefined
+      ? request.tools
+      : projectSchedulingSchema(request.tools);
+  return {
+    ...request,
+    messages,
+    ...(tools === undefined ? {} : { tools }),
+  };
+}
+
+/** Resolve effective output token limit clamped against catalog entry bounds. */
+export function effectiveMaxOutputTokens(
+  entry: ProviderModel,
+  requested: number | undefined,
+  provider?: Provider,
+): number {
+  void provider;
+  const cap = Math.min(entry.maxOutputTokens, Math.max(1, entry.contextTokens - 1));
+  if (requested === undefined) return cap;
+  return Math.min(requested, cap);
+}

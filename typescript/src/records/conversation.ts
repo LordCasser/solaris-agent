@@ -10,10 +10,13 @@ import {
   TOOL_NAME,
 } from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
-import type { ContentBlock, StoredMessagePart } from '../llm/types.js';
-import type { Change } from '../storage/journal.js';
+import type { ContentBlock, StoredMessagePart } from '../definitions/content.js';
 import { canPersist, clone, isJsonObject } from '../util/json.js';
+import type { Change } from './change.js';
+import type { StoredMessage, StoredToolCallEntry } from './message.js';
 import { parseSyntheticExchange, type SyntheticExchangeRecord } from './synthetic.js';
+
+export type { StoredMessage, StoredToolCallEntry };
 
 export const SESSION_SCHEMA_VERSION = 5;
 export const MAX_CONVERSATION_METADATA_BYTES = 16 * 1024;
@@ -129,34 +132,6 @@ export type ConversationRecord = {
   readonly meta?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   readonly createdAt: string;
   readonly closedAt?: string;
-};
-
-export type StoredToolCallEntry = {
-  readonly callRef: string;
-  readonly id: string;
-  readonly name: string;
-  readonly arguments: string;
-};
-
-export type StoredMessage = {
-  readonly index: number;
-  readonly role: 'system' | 'user' | 'assistant' | 'tool';
-  readonly content: string;
-  /** Exact `<providerId>/<modelId>` that generated a non-synthetic assistant message (for reasoning signature binding). */
-  readonly model?: string;
-  readonly parts?: readonly StoredMessagePart[];
-  readonly blocks?: readonly ContentBlock[];
-  readonly responseRef?: string;
-  readonly toolCalls?: readonly StoredToolCallEntry[];
-  readonly callRef?: string;
-  readonly callId?: string;
-  readonly name?: string;
-  readonly isError?: boolean;
-  readonly synthetic?: true;
-  readonly kind?: 'interrupt';
-  readonly turnId?: string;
-  readonly requestId?: string;
-  readonly createdAt: string;
 };
 
 export type TurnRecord = {

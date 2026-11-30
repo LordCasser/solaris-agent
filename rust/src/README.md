@@ -1,18 +1,20 @@
-# `src/` — Solaris Agent Rust 核心源码树
+# `src/` — Solaris Agent Rust 核心源码树（Edition 2024 · 6 层无环 DAG）
 
-本目录承载 `solaris-agent` crate 的全部运行时实现，通过 [lib.rs](lib.rs) 统一导出公开 API，内部记录编码与存储细节保持在模块边界内。
+本目录承载 `solaris-agent` crate 的全部原生 Rust 实现（Edition 2024，MSRV `1.89`）。模块组织遵循严格单向 **L0 → L5 无环依赖图（0 反向导入、0 顶层 SCC、0 `runtime/` 内部 SCC、0 `storage/` 内部 SCC）**，并结合 Rust `pub` / `pub(crate)` 可见性与多文件 `impl Type` 惯例收敛模块边界。
 
-## 模块与文件说明
+## Crate 可见性与分层导航
 
-| 模块 / 文件 | 职责说明 |
-|---|---|
-| [lib.rs](lib.rs) | Crate 根公开导出面：声明模块并 re-export 声明工厂、服务/会话句柄、多对话/旁路、HITL、协议与错误类型 |
-| [errors.rs](errors.rs) | 统一 `Error`（稳定 `code`、HTTP 中性 `status`、`retryable`、`retry_after_ms`、可选结构化 `details`）与 `Result<T>` |
-| [definitions.rs](definitions.rs) / [definitions/](definitions/README.md) | 统一 `ProfileDefinition`（含 `ToolPoolConfig`、通用 `on_before_settle`/`settle_presets` 与可选 `TaskBoardConfig`）、`ToolDefinition`（含 `kind`/`group`/`delivery` 与指纹）、Provider 目录与 `McpToolSource` 声明及校验 |
-| [records.rs](records.rs) / [records/](records/README.md) | 持久化 JSONL 记录构造器与校验器（Schema v5、绑定、`ConversationToolPool`、`session:overrides`、对话、交互、合成配对含 `tool_changes_notice`、结构化任务板 `task_board`、时间线分支/节点/索引、请求/尝试） |
-| [storage.rs](storage.rs) / [storage/](storage/README.md) | 声明式存储布局 `StorageOptions`/`layout`（含每会话 `skills.json` 路径）、追加式 JSONL 日志 `Journal`（含只读快照、全分支扫描与物理提交序查询）、卷/会话双粒度排他锁 `VolumeLock`、内容寻址大响应与显式身份按需索引 |
-| [llm.rs](llm.rs) / [llm/](llm/README.md) | `Protocol` trait、公开 `DefaultProtocol` 三协议路由器（Chat Completions / OpenAI Responses / Anthropic Messages SSE，含多 Layer 7 合成对循环剥离与折叠）与传输诊断 |
-| [core.rs](core.rs) / [core/](core/README.md) | 执行引擎核心：上下文与工具历史折叠、选择性压缩、多对话委派、Turn 驱动（含轮次核心快照锁定、3 处派发前 `toolFingerprint` 复核、通用 `CompletionGate` 与 `TaskBoard`）、模型选择与 Layer 7 `<tool_changes>`/技能快照、提示词资产、召回、双模式旁路、投影与统一三层工具解析及 5 泳道调度 |
-| [session.rs](session.rs) / [session/](session/README.md) | `Session` 生命周期、三层覆盖 `set_overrides`/`overrides` 与 `list_tools`、时间线提交与多分支回退、`Directive`（含 `DirectiveBehavior::Tools(None)`）归一化与幂等、两阶段短锁 `spawn_child`、`ConversationRegistry`、`InteractionChannel` 与 `WatchStream`（含 `tools_changed`） |
-| [server.rs](server.rs) / [server/](server/README.md) | `AgentServer` 不可变 `HostSurfaceSnapshot` 与单一原子热更新 `update_surface`（[surface.rs](server/surface.rs)）、`implementationHash` v5 计算与会话创建/打开/分叉（`fork_session`）/列举/删除 |
-| [util.rs](util.rs) / [util/](util/README.md) | 引用 ID 生成、JSON 深拷贝与可注入测试时钟 `Clock`/`Timer` |
+| 层级 | 可见性 | 模块 / 文件 | 职责说明 |
+|---|---|---|---|
+| 入口 | `pub` | [lib.rs](lib.rs) | Crate 根公开导出面：声明 6 个 `pub mod` 与 5 个 crate 私有 `mod`，集中 re-export 稳定公开 API |
+| L0 基础 | `pub mod` | [errors.rs](errors.rs) | 统一 `Error`（稳定 `code`、HTTP 中性 `status`、`retryable`、`retry_after_ms`、`details`）与 `Result<T>` |
+| L0 基础 | `pub mod` | [util.rs](util.rs) / [util/](util/README.md) | 零状态叶子工具：RFC 4648 Base64、ID 生成、JSON 深拷贝与可注入测试时钟 `Clock`/`Timer` |
+| L1 声明与记录 | `pub mod` | [definitions.rs](definitions.rs) / [definitions/](definitions/README.md) | 不可变配置声明（`ProfileDefinition`、`ToolDefinition`、Provider 目录、`CredentialResolverFn`、`ResolveSpawnMetadataFn`、纯 MCP 客户端契约类型与 `McpToolSource`） |
+| L1 声明与记录 | `mod`（私有） | [records.rs](records.rs) / [records/](records/README.md) | 持久化 JSONL 记录契约与纯投影（Schema v5、对话树查询、任务板、时间线、`attempt` 用量聚合 `project_usage`、闭合判据、交互与合成配对） |
+| L2 存储与协议 | `mod`（私有） | [storage.rs](storage.rs) / [storage/](storage/README.md) | 声明式布局 `layout`、排他锁 `lock`（`VolumeLock` 与 `DEFAULT_LOCK_FILE`）、分层 `Journal`（`journal/{codec,replay}.rs`）、派生读索引 `journal_index`、大响应去重 `response` 与存储层单分支 `fork` |
+| L2 存储与协议 | `pub mod` | [llm.rs](llm.rs) / [llm/](llm/README.md) | `Protocol` trait、无状态 `DefaultProtocol`、三内置流式协议适配器、传输诊断与单次流式尝试看门狗 `attempt` |
+| L3 宿主表面 | `mod`（私有） | [surface.rs](surface.rs) / [surface/](surface/README.md) | 不可变版本化 `HostSurfaceSnapshot`、`CommitReentrancyGuard`、`InFlightToolTracker`、中性 `ToolPool` 与三层覆盖代数、冻结 `skills.json` 两阶段刷新及 `implementationHash` v5 |
+| L4 执行内核 | `mod`（私有） | [runtime.rs](runtime.rs) / [runtime/](runtime/README.md) | 无环内核：`prompts`、`tools`、`scheduler`、`taskboard.rs` → `host.rs`（`SessionCore`/`SessionState`/`WatchEventSink`）→ `context` / `interaction.rs` → `sideband.rs` → `collaboration` → `execution`（含 `ExecutionHost`、`compaction`、`recall` 与 11 相位驱动） |
+| L5 观测与门面 | `mod`（私有） | [observation.rs](observation.rs) / [observation/](observation/README.md) | 只读观测面：实现 `WatchEventSink` 的有界 `WatchHub`/`WatchStream`（含提交事件派生）、同步视图投影 `views` 及重导出用量聚合 `usage` |
+| L5 观测与门面 | `pub mod` | [session.rs](session.rs) / [session/](session/README.md) | `Session` 协调门面：封装 `Arc<SessionCore>` + `Arc<WatchHub>` + `Arc<InteractionChannel>` 并实现 `ExecutionHost`；按领域分文件 `impl Session`（`conversation`、`registry`、`directive`、`overrides`、`timeline`、`events`），并保留 `session::{interactions, watch}` 公开路径 |
+| L5 观测与门面 | `pub mod` | [server.rs](server.rs) / [server/](server/README.md) | `AgentServer` 服务门面：启动配置校验与会话创建/打开/分叉/列举（`agent_server`）、并发状态机与锁/删除/关闭（`lifecycle`）及严格锁序热更新编排（`surface_update`），保留 `server::surface` 公开路径 |

@@ -1,6 +1,6 @@
 //! Adversarial regression tests closing all Carbon Rust Round-2 Review findings & test gaps
 //! (`R2-P1-1` through `R2-P1-6`, `R2-P2-1`, `R2-P2-2`). (`R2-P0-1` stdio MCP cancellation &
-//! bounded close is verified directly in `core::tool::mcp::stdio::tests` under `--features mcp`.)
+//! bounded close is verified directly in `runtime::tools::mcp::stdio::tests` under `--features mcp`.)
 
 mod common;
 

@@ -16,7 +16,7 @@ PATH=/opt/homebrew/bin:$PATH npm test
 PATH=/opt/homebrew/bin:$PATH npm run test:package
 ```
 
-- `npm run build`：执行 `tsc -p tsconfig.json` 编译至 `dist/`，并将 `src/core/prompts/` 下的 8 份提示词 Markdown 资产复制到 `dist/src/core/prompts/`。
+- `npm run build`：执行 `tsc -p tsconfig.json` 编译至 `dist/`，并将 `src/runtime/prompts/` 下的 8 份提示词 Markdown 资产复制到 `dist/src/runtime/prompts/`。
 - `npm run check`：执行 `tsc --noEmit` 严格类型检查。
 - `npm test`：先执行构建，再通过 `node --test dist/test/*.test.js` 运行全量测试套件（含真实子进程 `SIGKILL` 崩溃恢复验证）。
 - `npm run test:package`：运行 [scripts/check-package.mjs](scripts/check-package.mjs)，在源码目录之外的临时工程中安装 `npm pack` 生成的实际 `.tgz` 产物，端到端验证 8 份提示词资产、Layers 1–5 ESM 运行时消费与严格 TypeScript 类型消费。
@@ -45,30 +45,29 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 | 错误类型 | `ServiceError`、`ModelError` | 携带稳定 `code`、HTTP 状态提示与受限详情的结构化错误类 |
 | 公开句柄与核心类型 | `AgentServer`、`UpdateSurfacePatch`、`UpdateSurfaceResult`、`ToolGroupUpdate`、`ToolGroupSnapshot`、`ListToolsFilter`、`ServerToolView`、`SessionToolView`、`SessionToolStatus`、`OverrideScope`、`SessionOverridesPatch`、`SessionOverridesView`、`ConversationToolPool`、`ToolPoolOptions`、`SidebandToolsMode`、`Layer7Notice`、`AnnouncedToolPool`、`StorageOptions`、`ForkSessionOptions`、`ResolveSpawnMetadata`、`ConversationHandle`、`ConversationRegistryHandle`、`InteractionChannel`、`DirectiveControl`、`DirectiveBehavior`、`SettlePolicyFn`、`TaskBoardRecord`、`SidebandSpec`、`ProbeResult`、`WatchEvent` 等 | 供宿主类型安全调用的只读接口、热更新/覆盖输入与投影视图类型 |
 
-## 源码模块分层与目录导航
+## 源码模块分层与目录导航（6 层无环 DAG）
 
-源码位于 [src/](src/README.md)，按单向依赖分层组织，每个代码目录均维护对应的 `README.md`：
+源码位于 [src/](src/README.md)，按严格 6 层单向依赖组织，每个代码目录（含最小叶子目录）均维护对应的 `README.md`：
 
-| 模块目录 | 架构位置与核心职责 |
-|---|---|
-| [src/definitions/](src/definitions/README.md) | 公开装配声明与静态校验：`defineProfile`、`defineTool`、`defineMcpTools`、`Provider` 目录与共享配置标量 |
-| [src/errors/](src/errors/README.md) | 错误契约：`ServiceError` 与 `ModelError` 类型定义与稳定错误码边界 |
-| [src/server/](src/server/README.md) | 进程内服务宿主：`createAgentServer` 装配校验、按会话可达集计算 `implementationHash`、会话内存表与卷锁生命周期 |
-| [src/session/](src/session/README.md) | 单会话协调核心：`Session`、`ConversationHandle`、`ConversationRegistry`、正交 `Directive` 归约、`InteractionChannel`、`probe`、显式 `recover`、`rewind` 与 `watch` |
-| [src/core/](src/core/README.md) | 核心执行组合层总入口 |
-| [src/core/execution/](src/core/execution/README.md) | 统一 11 相位 `ConversationTurnDriver`、三维配额与看门狗（`quotas`）及双水位单飞压缩协调器（`compaction`） |
-| [src/core/sideband/](src/core/sideband/README.md) | 非侵入三阶段 `conversation.sideband` 原语与单次有效封口的 `SidebandCommit` |
-| [src/core/conversation/](src/core/conversation/README.md) | 合成收件箱排空（`inbox`）与 [delegation/](src/core/conversation/delegation/README.md) 跨对话协作工具及有向等待图 |
-| [src/core/context/](src/core/context/README.md) | 不可分割 `ContextUnit` 切分、`CompactionPlan` 分区与净收益校验及 `CompactionView + RawTail` 消息组装 |
-| [src/core/model/](src/core/model/README.md) | 冻结模型请求与上下文预算、单次 `attempt` 流式执行、流式预览观察、v5 调度投影与技能目录披露 |
-| [src/core/tool/](src/core/tool/README.md) | 工具注册表、五车道 `TurnScheduler`、`SchedulingTurn`、`submit_turn_output`、`ask_user`、`approvalGate`、证据/附件、延迟发现与 MCP 客户端 |
-| [src/core/recall/](src/core/recall/README.md) | 闭合单元坐标精读与词法检索（0 模型调用精确召回 + 可选辅助合成） |
-| [src/core/surface/](src/core/surface/README.md) | 无 IAM 过滤的纯同步只读视图投影（会话/对话摘要、输入、响应、预算、活动、工具事实/事件与 Token 用量） |
-| [src/core/prompts/](src/core/prompts/README.md) | 随包分发的 8 份系统提示词资产（`foundation/`、`scheduling/`、`runtime/`、`compaction/`、`interaction/`） |
-| [src/records/](src/records/README.md) | 正交键空间持久记录语义与重放校验（`conversation`、`taskBoard`、`synthetic`、`interaction`、`timeline`、`closure`、`attempt`、`binding`） |
-| [src/storage/](src/storage/README.md) | 物理存储层：声明式 `StorageOptions`/`layout`（默认 `'per-session-dir'` + 中性 `.lock`）、`node:sqlite` 双粒度 `VolumeLock`、JSONL `Journal`（含 `readOnly` 快照）、`newresponse` 去重编码与 `journalIndex` 派生索引 |
-| [src/llm/](src/llm/README.md) | 内置三线协议适配（`chat-completions`、无状态 `openai-responses`、四断点缓存 `anthropic-messages`）、来源模型签名隔离、多模态编码与双上限 SSE 解码 |
-| [src/util/](src/util/README.md) | 零业务状态的横切基础函数：JSON 校验与规范序列化、UUID 生成与可注入时钟 |
+| 层级 | 模块目录 | 架构位置与核心职责 |
+|---|---|---|
+| L0 | [src/errors/](src/errors/README.md) | 错误契约：`ServiceError` 与 `ModelError` 类型定义与稳定错误码边界 |
+| L0 | [src/util/](src/util/README.md) | 零业务状态的横切基础函数：JSON 校验与规范序列化、UUID 生成与可注入时钟 |
+| L1 | [src/definitions/](src/definitions/README.md) | 纯声明工厂与共享基础 DTO：`defineProfile`、`defineTool`、`Provider` 目录、配置标量及零依赖内容/黑板 DTO（`content`、`taskBoard`） |
+| L1 | [src/records/](src/records/README.md) | Schema v5 正交键空间持久记录语义与重放校验（`change`、`message`、`conversation`、`taskBoard`、`synthetic`、`interaction`、`timeline`［含 `pointReady`］、`closure`、`attempt`、`binding`） |
+| L2 | [src/storage/](src/storage/README.md) | 物理存储层：声明式 `StorageOptions`/`layout`（默认 `'per-session-dir'` + 中性 `.lock`）、`node:sqlite` 双粒度 `VolumeLock`、JSONL `Journal` 与 `journalCodec`、`response` 去重编码、`journalIndex` 派生索引与原生跨会话 `fork` |
+| L2 | [src/llm/](src/llm/README.md) | 内置三线协议适配（`chat-completions`、无状态 `openai-responses`、四断点缓存 `anthropic-messages`）、来源模型签名隔离、多模态编码、双上限 SSE 解码与 L2 单次尝试原语（`attempt`） |
+| L3 | [src/surface/](src/surface/README.md) | 统一不可变版本化宿主表面：`HostSurfaceSnapshot` 与 `AsyncLocalStorage` `CommitMutex`/`ToolRetirementTracker`（`snapshot`）、中性 `ToolPool` 与三层 6 态求值（`toolPool`）、会话技能快照与两阶段刷新（`skills`）及可达核心实现指纹（`implementation`） |
+| L4 | [src/runtime/](src/runtime/README.md) | 五层统一执行内核总入口，直接承载内聚单文件 ESM 模块 [taskboard.ts](src/runtime/taskboard.ts)、[interaction.ts](src/runtime/interaction.ts) 与 [sideband.ts](src/runtime/sideband.ts) |
+| L4 | [src/runtime/prompts/](src/runtime/prompts/README.md) | 随包分发的 8 份系统提示词资产（`foundation/`、`scheduling/`、`runtime/`、`compaction/`、`interaction/`） |
+| L4 | [src/runtime/tools/](src/runtime/tools/README.md) | 零同级依赖的工具基础设施：参数/证据/图片附件持久引用、回执投影、Schema 校验、超时看门狗、MCP stdio 客户端与工具源（`mcp`/`mcpTool`）、`CallRecord` 与 `submit_turn_output` |
+| L4 | [src/runtime/scheduler/](src/runtime/scheduler/README.md) | Layer 2 五车道 `TurnScheduler`、`SchedulingTurn`、调度前缀与 `<tasks>` 投影（`scheduleProjection`）、后台任务管理器与 `background_task` 控制面 |
+| L4 | [src/runtime/context/](src/runtime/context/README.md) | Layer 4 上下文与发现：内置工具注册表（`registry`）、消息组装与折叠、不可分割 `ContextUnit`、选择性压缩计划（`compactionPlan`）、`FrozenRequest`、`selection` 能力装配、延迟工具/技能发现及 0 模型调用 `recall` |
+| L4 | [src/runtime/collaboration/](src/runtime/collaboration/README.md) | Layer 3 跨对话协作：`inbox`、`DependencyWaitGraph` 同步检环与五个正交协作工具（`spawn`/`observe`/`ask`/`send`/`cancel`） |
+| L4 | [src/runtime/execution/](src/runtime/execution/README.md) | Layer 2 统一 11 相位 ReActLoop 执行引擎：解耦为 `types`、`quotas`、`compaction`、`boundary`、`sampling`、`builtins`、`dispatch`、`settle`、`recovery` 与精简编排器 `turnDriver` |
+| L5 | [src/observation/](src/observation/README.md) | 零副作用只读视图投影（会话/对话、轮次、响应、预算、活动、工具事实/事件与 Token 用量）与 14 事件有界 `WatchStream` |
+| L5 | [src/session/](src/session/README.md) | 精简 `Session` 门面：`ConversationHandle`、`ConversationRegistry`、正交 `Directive`、三层覆盖、时间线 `rewind`/`rebind`、外部事件 `postEvent` 与活跃尝试跟踪 |
+| L5 | [src/server/](src/server/README.md) | 进程内服务宿主：`createAgentServer` 装配与会话生命周期（`agentServer`）及单一原子热更新编排（`surfaceUpdate`） |
 
 辅助目录：
 

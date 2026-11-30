@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { BACKGROUND_TASK_TOOL, parseBackgroundArguments } from '../src/core/tool/backgroundSpec.js';
-import { argumentViolation } from '../src/core/tool/schema.js';
+import { BACKGROUND_TASK_TOOL, parseBackgroundArguments } from '../src/runtime/scheduler/backgroundSpec.js';
+import { argumentViolation } from '../src/runtime/tools/schema.js';
 import type { ToolContext } from '../src/definitions/tool.js';
 import { ServiceError } from '../src/errors/serviceError.js';
 import { newRef } from '../src/util/ids.js';

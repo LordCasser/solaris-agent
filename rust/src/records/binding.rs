@@ -4,7 +4,7 @@
 //! 首存创建时的绑定快照,每次被接受的 rebind 在同名键下追加新接受的部署绑定。
 //! `Journal::records` 暴露最新 revision(冷重放读它),`Journal::versions` 保留
 //! 含初始在内的全部历史,所以初始记录在每次 rebind 之后仍然可寻址。哈希值本身
-//! 由 server 装配期计算([server/implementation](../../server/implementation.rs)),
+//! 由 surface 装配期计算([surface/implementation](../../surface/implementation.rs)),
 //! 本模块只定义记录形状与回放校验。
 
 use serde_json::Value;

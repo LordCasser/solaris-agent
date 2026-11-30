@@ -8,9 +8,9 @@ import copy
 from dataclasses import dataclass
 from typing import Any
 
-from ..core.tool import mcp as _mcp_runtime
 from ..errors import ServiceError
 from ..util.json_copy import clone
+from . import mcp_client
 
 _SUBSET = ("type", "required", "properties", "items", "enum", "description")
 
@@ -38,7 +38,7 @@ class McpToolSource:
     async def connect(self) -> Any:
         if self._connection is not None:
             return self._connection
-        conn = await _mcp_runtime.connect(self)
+        conn = await mcp_client.connect(self)
         self._store(conn)
         return conn
 
@@ -53,7 +53,7 @@ def define_mcp_tools(
     name_prefix: str = "mcp_",
 ) -> McpToolSource:
     """Validate and freeze one optional stdio MCP tool source."""
-    _mcp_runtime.require_mcp()
+    mcp_client.require_mcp()
     if (
         not isinstance(command, (list, tuple))
         or not command

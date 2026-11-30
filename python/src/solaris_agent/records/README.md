@@ -12,5 +12,5 @@
 - `interaction.py`：持久化 HITL `interaction:<id>` 记录结构校验与过滤读取。
 - `attempt.py`：`request:<ref>` 与 `attempt:<ref>:<n>` 键及变更构造器。
 - `binding.py`：会话 `binding` 实现指纹记录读写校验。
-- `closure.py`：基于正交消息流推导闭合边界 `closed_boundary_index` 与 `closed_step_ends`（支持 `"turn"` 与 `"answer"` 主轮请求用途）。
+- `closure.py`：基于正交消息流推导闭合边界 `closed_boundary_index`、`closed_step_ends`（支持 `"turn"` 与 `"answer"` 主轮请求用途）与静默安全点闭合判定 `point_ready`。
 - `timeline.py`：时间线节点、分支、安全点（含 `conversation-start` / `conversation-turn`）与可见历史推导。

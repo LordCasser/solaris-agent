@@ -1,7 +1,15 @@
 /** Timeline records: nodes, branches, quiescent safe points, current marker, and compaction-view inheritance. */
 import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject } from '../util/json.js';
-import { compactionViewPrefixFor, type CompactionViewRecord } from './conversation.js';
+import {
+  compactionViewPrefixFor,
+  CONVERSATION_PREFIX,
+  parseMessageKey,
+  parseTurnKey,
+  SIDEBAND_PREFIX,
+  type CompactionViewRecord,
+} from './conversation.js';
+import { INTERACTION_PREFIX } from './interaction.js';
 
 export const NODE_PREFIX = 'node:';
 export const BRANCH_PREFIX = 'branch:';
@@ -281,4 +289,43 @@ export function resolveEffectiveCompactionView(
     }
   }
   return best;
+}
+
+/** Check whether a branch record snapshot is completely quiescent across all conversations, calls,
+ *  attempts, interactions, sidebands, staged backfills, and inbox/directive queues. */
+export function pointReady(records: ReadonlyMap<string, unknown>): boolean {
+  const calls = new Set<string>();
+  const receipts = new Set<string>();
+  for (const [id, value] of records) {
+    if (!isJsonObject(value)) continue;
+    if (id.startsWith(CONVERSATION_PREFIX)) {
+      if (value.lifecycle === 'active') return false;
+      if (Array.isArray(value.stagedBackfills) && value.stagedBackfills.length > 0) return false;
+    } else if (parseTurnKey(id) !== null) {
+      if (value.status === 'running') return false;
+    } else if (id.startsWith('call:')) {
+      if (value.status === 'running') return false;
+    } else if (id.startsWith('attempt:')) {
+      if (value.status === 'pending') return false;
+    } else if (id.startsWith(INTERACTION_PREFIX)) {
+      if (value.status === 'pending') return false;
+    } else if (id.startsWith(SIDEBAND_PREFIX)) {
+      if (value.status === 'running') return false;
+    } else if (id.includes(':inbox:')) {
+      if (value.status === 'queued') return false;
+    } else if (id.includes(':pending-directive:')) {
+      if (value.status === 'queued') return false;
+    } else if (parseMessageKey(id) !== null) {
+      if (Array.isArray(value.toolCalls)) {
+        for (const call of value.toolCalls) {
+          if (isJsonObject(call) && typeof call.callRef === 'string') calls.add(call.callRef);
+        }
+      }
+      if (value.role === 'tool' && typeof value.callRef === 'string') receipts.add(value.callRef);
+    }
+  }
+  for (const callRef of calls) {
+    if (!receipts.has(callRef)) return false;
+  }
+  return true;
 }

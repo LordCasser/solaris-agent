@@ -1,0 +1,25 @@
+# `runtime/execution/` — 统一 11 相位 ReActLoop 执行引擎、单飞压缩与恢复收敛（L4 顶层）
+
+`runtime/execution/` 实现单对话的完整 11 相位 ReActLoop 异步执行内核，将边界提交、单飞压缩协调、采样相位、内置车道、领域工具派发与配对回执、结算门控、显式恢复以及主循环编排解耦为十个严格无环的子模块。
+
+## 架构位置与职责边界
+
+本模块处于 [runtime/](../README.md) 顶层，向下协调 [tools/](../tools/README.md)、[taskboard.ts](../taskboard.ts)、[interaction.ts](../interaction.ts)、[scheduler/](../scheduler/README.md)、[context/](../context/README.md)、[sideband.ts](../sideband.ts)、[collaboration/](../collaboration/README.md) 以及 L0–L3（含 L2 [llm/attempt.ts](../../llm/attempt.ts)）；对外由 [session/session.ts](../../session/session.ts) 实例化 `ConversationTurnDriver` 与调用 `recoverSessionState`。
+
+- **严格单向内部偏序**：`{ quotas, compaction } -> types -> { boundary, sampling, builtins } -> { dispatch, settle } -> recovery -> turnDriver`，零内部环路。
+- **轮次核心固定 + 实时动态工具**：轮次开启时固定核心 surface（含核心 Profile/Provider/核心工具 Schema），每步 `BoundaryCommit` 与三点原子派发前重检读取最新动态 `toolGroups` 与三层覆盖。
+
+## 文件说明
+
+| 文件 | 功能说明 |
+|---|---|
+| [quotas.ts](quotas.ts) | 实现 Tier 1 单轮软预算跟踪器 `TurnQuotaTracker`（暂停不计时、回 `idle` 清零）与 Tier 3 会话累计 Token 水位判定，并重导出 L2 `createStreamIdleWatchdog` 与 `tools/watchdog.ts` 的 `createToolWatchdog` |
+| [compaction.ts](compaction.ts) | 实现单飞双水位 `CompactionCoordinator`（75% 后台异步单飞 + 95% 阻塞单飞复用、手动 `focus` 抢占与故障隔离，基于 [sideband.ts](../sideband.ts) 与 [compactionPlan.ts](../context/compactionPlan.ts)） |
+| [types.ts](types.ts) | 定义 `DirectiveControl`、`ReducedBehaviorSet`、`TurnDriverHost`、`DriverExecutionContext`、`PendingDirectiveItem`、批次条目类型与 `raceWithAbort` |
+| [boundary.ts](boundary.ts) | 实现 `BoundaryCommit` 漏斗：有效 surface 合成、三点重检原子谓词 `recheckDomainToolBeforeDispatch`、能力装配与预算计算、持久化指令队列排空、`inbox`/迟到调度结果/`stagedBackfills` 合并与 `FrozenRequest` 构造 |
+| [sampling.ts](sampling.ts) | 基于 L2 [llm/attempt.ts](../../llm/attempt.ts) 实现 `Sampling` 相位编排（应用 `providerRequest` 与模态投影、处理中断/溢出压缩重试/错误收敛并落盘 accepted 响应） |
+| [builtins.ts](builtins.ts) | 实现全部内置系统工具的批次准入与执行：`submit_turn_output`、`ask_user`、`task_board`、`background_task`、`search_tools`、`search_skills`、`load_skill`、`read_artifact`、`recall_context` 及五大 `conversation_*` 协作工具 |
+| [dispatch.ts](dispatch.ts) | 实现领域工具批次准入（`BatchAdmit`）、五车道并发调度、Point 1/2 派发前原子复核（`tool-disabled`/`tool-changed`）、`ApprovalGate` 并发槽位释放、前台转后台与 `PairReceipts` 原序回执落盘 |
+| [settle.ts](settle.ts) | 实现 `CompletionGate`（排空后台工具与活跃子对话、`strict` 契约、TaskBoard 防悬空守卫、`onBeforeSettle`/`settlePresets` 结算策略与 `Paused(host_pause)`）以及轮次取消/失败终态收口 |
+| [recovery.ts](recovery.ts) | 实现两阶段显式 `Session.recover()` 收敛（`recoverSessionState`：离线过期 HITL、待决尝试、在途旁路、未配对/在途调用收口）与兼容会话存活待决 HITL 续跑（`resumeDriverRecoveredPendingInteractions` 含 Point 3 复核） |
+| [turnDriver.ts](turnDriver.ts) | 精简 `ConversationTurnDriver` 编排器：持有单对话运行态、对外暴露 `followUp`/`steer`/`interrupt`/`cancel`/`wakeForPendingWork`/`compactNow`/`stopForClose` 接口并串联 11 相位 ReActLoop |

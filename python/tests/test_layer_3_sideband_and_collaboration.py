@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from solaris_agent import ServiceError, create_agent_server, define_profile, define_tool
-from solaris_agent.core.conversation.delegation.wait_graph import DependencyWaitGraph
+from solaris_agent.runtime.collaboration.wait_graph import DependencyWaitGraph
 from .helpers import DEFAULT_PROVIDER, MockProtocol
 
 

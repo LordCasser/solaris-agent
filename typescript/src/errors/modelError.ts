@@ -12,7 +12,7 @@ export type UpstreamDiagnostic = {
     carries the response body and never changes the classification. */
 export type ModelErrorDetails = { upstream?: UpstreamDiagnostic };
 
-/** Model protocol failure classification; retry policy belongs to core/model. */
+/** Model protocol failure classification; retry policy belongs to runtime/execution. */
 export class ModelError extends Error {
   constructor(readonly code: string, readonly retryable = false, readonly retryAfterMs = 0, readonly details?: ModelErrorDetails) {
     super(code);

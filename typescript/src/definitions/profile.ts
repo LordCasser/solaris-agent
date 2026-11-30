@@ -1,7 +1,7 @@
 /** Declarative Profile contract: completion policy, retention, scheduling, HITL, compaction, TaskBoard, and 3-tier quotas. */
 import { ServiceError } from '../errors/serviceError.js';
-import type { Usage } from '../llm/types.js';
-import type { TaskBoardRecord } from '../records/taskBoard.js';
+import type { Usage } from './content.js';
+import type { TaskBoardRecord } from './taskBoard.js';
 import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 import {
   isReasoningEffort,

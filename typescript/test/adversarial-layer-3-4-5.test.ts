@@ -11,7 +11,7 @@ import {
   type InteractionRecord,
   type ModelRequest,
 } from '../src/index.js';
-import { schedulingGuidance } from '../src/core/model/schedulingPrompt.js';
+import { schedulingGuidance } from '../src/runtime/scheduler/scheduleProjection.js';
 import { DEFAULT_PROVIDER, MockProtocol, tempDataDir } from './fakes.js';
 
 function commitSeqsOf(journalPath: string, predicate: (id: string) => boolean): number[] {

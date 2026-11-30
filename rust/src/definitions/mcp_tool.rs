@@ -1,6 +1,11 @@
-//! Optional stdio MCP tool source declaration (zero business IAM / submitter attestations).
+//! Optional stdio MCP tool source declaration and pure MCP client/connection contract types
+//! (zero business IAM / submitter attestations).
 
 use std::collections::BTreeMap;
+#[cfg(feature = "mcp")]
+use std::future::Future;
+#[cfg(feature = "mcp")]
+use std::pin::Pin;
 #[cfg(feature = "mcp")]
 use std::sync::Arc;
 
@@ -9,11 +14,71 @@ use serde_json::Value;
 use serde_json::json;
 
 #[cfg(feature = "mcp")]
-use crate::core::tool::mcp::{McpConnection, McpContent};
-#[cfg(feature = "mcp")]
 use crate::definitions::tool::{ToolOptions, define_tool};
 use crate::definitions::tool::ToolDefinition;
 use crate::errors::{Error, Result};
+
+#[cfg(feature = "mcp")]
+pub struct McpDeclaredSource {
+    pub command: Vec<String>,
+    pub env: Option<Vec<(String, String)>>,
+    pub name_prefix: String,
+}
+
+#[cfg(feature = "mcp")]
+pub trait McpClient: Send + Sync {
+    fn close(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn list_tools(
+        &self,
+        cursor: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<McpToolPage>> + Send + '_>>;
+    fn call_tool(
+        &self,
+        name: &str,
+        arguments: Option<serde_json::Map<String, Value>>,
+    ) -> Pin<Box<dyn Future<Output = Result<McpCallResult>> + Send + '_>>;
+}
+
+#[cfg(feature = "mcp")]
+pub struct McpToolPage {
+    pub tools: Vec<McpToolListing>,
+    pub next_cursor: Option<String>,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Clone)]
+pub struct McpToolListing {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: Option<Value>,
+}
+
+#[cfg(feature = "mcp")]
+pub struct McpCallResult {
+    pub is_error: bool,
+    pub content: Vec<McpContent>,
+}
+
+#[cfg(feature = "mcp")]
+pub enum McpContent {
+    Text(String),
+    Other,
+}
+
+#[cfg(feature = "mcp")]
+pub struct McpConnection {
+    pub source: McpDeclaredSource,
+    pub server_id: String,
+    pub client: Arc<dyn McpClient>,
+    pub tools: Vec<McpToolListing>,
+}
+
+#[cfg(feature = "mcp")]
+impl McpConnection {
+    pub async fn close(&self) {
+        self.client.close().await;
+    }
+}
 
 #[derive(Clone)]
 pub struct McpToolSource {

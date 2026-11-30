@@ -1,0 +1,334 @@
+//! Phase 1 `BoundaryCommit` funnel: applies pending steers, interrupts, inbox messages,
+//! late scheduling results, staged backfills, dynamic tool pool updates, and `activeBinding` mutations.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::errors::{Error, Result};
+use crate::records::attempt::project_usage;
+use crate::records::conversation::{
+    conversation_change, message_change, pending_directive_change,
+};
+use crate::records::synthetic::materialize_synthetic_pair;
+use crate::runtime::collaboration::inbox::drain_inbox_to_synthetic_changes;
+use crate::runtime::context::schedule_projection::materialize_late_scheduling_results;
+use crate::surface::HostSurfaceSnapshot;
+use crate::util::time::now;
+
+use super::turn_driver::ConversationTurnDriver;
+
+/// Merge validated non-message behaviors into a copy of `activeBinding`.
+pub(crate) fn apply_binding_behaviors(binding: &Value, behaviors: &[Value]) -> Value {
+    let mut next_b = binding.clone();
+    for b in behaviors {
+        match b["type"].as_str() {
+            Some("model") => {
+                next_b["model"] = b["model"].clone();
+            }
+            Some("effort") => {
+                // P1-4: Preserve explicit null so cleared effort never falls back to defaultEffort!
+                next_b["effort"] = b["effort"].clone();
+            }
+            Some("maxOutputTokens") => {
+                next_b["maxOutputTokens"] = b["maxOutputTokens"].clone();
+            }
+            Some("instructions") => {
+                next_b["instructions"] = b["instructions"].clone();
+            }
+            Some("tools") => {
+                if b["tools"].is_null() {
+                    if let Some(obj) = next_b.as_object_mut() {
+                        obj.remove("tools");
+                    }
+                } else {
+                    next_b["tools"] = b["tools"].clone();
+                }
+            }
+            Some("skills") => {
+                next_b["loadedSkills"] = b["skills"].clone();
+            }
+            Some("timeout") => {
+                next_b["turnDurationMs"] = b["turnDurationMs"].clone();
+            }
+            Some("allowAskUser") => {
+                next_b["allowAskUser"] = b["allowAskUser"].clone();
+            }
+            Some("settlePolicy") => {
+                next_b["settlePreset"] = b["preset"].clone();
+            }
+            _ => {}
+        }
+    }
+    next_b
+}
+
+#[derive(Clone, Debug)]
+
+pub(super) enum BoundaryAction {
+    Continue,
+    Pause,
+    Cancelled,
+}
+
+pub(super) struct BoundaryResult {
+    pub(super) action: BoundaryAction,
+    pub(super) conv: Value,
+}
+
+
+impl ConversationTurnDriver {
+    pub(super) fn boundary_commit(
+        &self,
+        turn_id: &str,
+        request_id: &str,
+        pinned_core: &Arc<HostSurfaceSnapshot>,
+    ) -> Result<BoundaryResult> {
+        self.core.with_state(|st| -> Result<BoundaryResult> {
+            if *self.cancel_rx.borrow() {
+                return Ok(BoundaryResult {
+                    action: BoundaryAction::Cancelled,
+                    conv: Value::Null,
+                });
+            }
+            let Some(conv) = st.get_conversation(&self.cid) else {
+                return Ok(BoundaryResult {
+                    action: BoundaryAction::Cancelled,
+                    conv: Value::Null,
+                });
+            };
+            if conv["lifecycle"].as_str() == Some("closed") {
+                return Ok(BoundaryResult {
+                    action: BoundaryAction::Cancelled,
+                    conv: Value::Null,
+                });
+            }
+            let pk = conv["profileKey"].as_str().unwrap_or_default();
+            let profile = pinned_core
+                .profiles
+                .get(pk)
+                .ok_or_else(|| Error::new("unknown-profile", 404).with_details(json!({"profileId": pk})))?;
+            let limits = st.effective_limits(profile);
+            let mut updated = conv;
+            let mut changes: Vec<Value> = Vec::new();
+            let initial_cursor = updated["messageCount"].as_u64().unwrap_or(0);
+            let mut cursor = initial_cursor;
+            let stamp = now();
+
+            // 1. Drain stagedBackfills
+            if let Some(staged) = updated["stagedBackfills"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .cloned()
+            {
+                for ex in staged {
+                    let (a_msg, t_msg) =
+                        materialize_synthetic_pair(&ex, cursor, Some(turn_id), Some(request_id));
+                    changes.push(message_change(&self.cid, a_msg));
+                    changes.push(message_change(&self.cid, t_msg));
+                    cursor += 2;
+                }
+                updated["stagedBackfills"] = json!([]);
+            }
+
+            // 2. Claim queued inbox messages as paired synthetic exchanges
+            let (inbox_ch, inbox_msgs, next_cursor_inbox) = drain_inbox_to_synthetic_changes(
+                st.journal.records(),
+                &self.cid,
+                cursor,
+                Some(turn_id),
+                Some(request_id),
+            );
+            cursor = next_cursor_inbox;
+            if !inbox_ch.is_empty() {
+                changes.extend(inbox_ch);
+                for im in inbox_msgs {
+                    changes.push(message_change(&self.cid, im));
+                }
+            }
+
+            // 2.5. P0-4 / P1-3: Durably materialize undelivered late-settled scheduled tool results!
+            let (sched_call_ch, sched_msgs, next_cursor) = materialize_late_scheduling_results(
+                st.journal.records(),
+                &self.cid,
+                turn_id,
+                request_id,
+                cursor,
+            );
+            cursor = next_cursor;
+            if !sched_call_ch.is_empty() {
+                changes.extend(sched_call_ch);
+                for sm in sched_msgs {
+                    changes.push(message_change(&self.cid, sm));
+                }
+            }
+
+            // 3. Drain interrupt directives (takes precedence over steer!)
+            let (pending_ints, pending_steers) = {
+                let mut g = self.state.lock().unwrap();
+                let ints = std::mem::take(&mut g.interrupt_queue);
+                // P1-2: Reset interrupt_tx UNDER self.state lock so concurrent enqueue_interrupt cannot lose its edge!
+                if !ints.is_empty() {
+                    let _ = self.interrupt_tx.send(false);
+                }
+                let has_empty_int = ints.iter().last().is_some_and(|i| i.behaviors.is_empty());
+                let steers = if has_empty_int {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut g.steer_queue)
+                };
+                (ints, steers)
+            };
+
+            let mut should_pause_interrupt = false;
+            for item in pending_ints {
+                let pd_key = format!("conv:{}:pending-directive:{}", self.cid, item.request_id);
+                let pd_existing = st
+                    .journal
+                    .records()
+                    .get(&pd_key)
+                    .filter(|v| v.is_object())
+                    .cloned();
+                // P1-2: Skip if already absorbed (e.g., by drain_one_follow_up across turn transition)!
+                if pd_existing
+                    .as_ref()
+                    .is_some_and(|pd| pd["status"].as_str() != Some("queued"))
+                {
+                    continue;
+                }
+                if item.behaviors.is_empty() {
+                    should_pause_interrupt = true;
+                } else {
+                    should_pause_interrupt = false;
+                    updated["activeBinding"] =
+                        apply_binding_behaviors(&updated["activeBinding"], &item.behaviors);
+                    for b in &item.behaviors {
+                        if b["type"].as_str() == Some("message") {
+                            let mut mrec = json!({
+                                "index": cursor,
+                                "role": "user",
+                                "content": b["content"],
+                                "turnId": turn_id,
+                                "requestId": item.request_id,
+                                "createdAt": stamp,
+                            });
+                            if let Some(parts) = b.get("parts") {
+                                mrec["parts"] = parts.clone();
+                            }
+                            changes.push(message_change(&self.cid, mrec));
+                            cursor += 1;
+                        }
+                    }
+                }
+                if let Some(mut upd_pd) = pd_existing {
+                    upd_pd["status"] = json!("absorbed");
+                    upd_pd["absorbedAt"] = json!(stamp);
+                    changes.push(pending_directive_change(upd_pd));
+                }
+            }
+
+            // 4. Drain steer directives (NEVER drain followUpQueue mid-Turn! P0-6!)
+            if !should_pause_interrupt {
+                for item in pending_steers {
+                    let pd_key =
+                        format!("conv:{}:pending-directive:{}", self.cid, item.request_id);
+                    let pd_existing = st
+                        .journal
+                        .records()
+                        .get(&pd_key)
+                        .filter(|v| v.is_object())
+                        .cloned();
+                    // P1-2: Skip if already absorbed by post-turn drain!
+                    if pd_existing
+                        .as_ref()
+                        .is_some_and(|pd| pd["status"].as_str() != Some("queued"))
+                    {
+                        continue;
+                    }
+                    updated["activeBinding"] =
+                        apply_binding_behaviors(&updated["activeBinding"], &item.behaviors);
+                    for b in &item.behaviors {
+                        if b["type"].as_str() == Some("message") {
+                            let mut mrec = json!({
+                                "index": cursor,
+                                "role": "user",
+                                "content": b["content"],
+                                "turnId": turn_id,
+                                "requestId": item.request_id,
+                                "createdAt": stamp,
+                            });
+                            if let Some(parts) = b.get("parts") {
+                                mrec["parts"] = parts.clone();
+                            }
+                            changes.push(message_change(&self.cid, mrec));
+                            cursor += 1;
+                        }
+                    }
+                    if let Some(mut upd_pd) = pd_existing {
+                        upd_pd["status"] = json!("absorbed");
+                        upd_pd["absorbedAt"] = json!(stamp);
+                        changes.push(pending_directive_change(upd_pd));
+                    }
+                }
+            }
+
+            if cursor > initial_cursor {
+                let mut g = self.state.lock().unwrap();
+                g.accepted_contract_output = None;
+                g.pending_settle_candidate = None;
+            }
+
+            // 5. Check pause from empty interrupt([])
+            if should_pause_interrupt {
+                updated["messageCount"] = json!(cursor);
+                updated["lifecycle"] = json!("paused");
+                updated["pauseReason"] = json!("user_interrupt");
+                if let Some(obj) = updated.as_object_mut() {
+                    obj.remove("pauseNote");
+                }
+                updated["updatedAt"] = json!(stamp);
+                changes.push(conversation_change(updated.clone()));
+                st.commit_changes(&changes)?;
+                return Ok(BoundaryResult {
+                    action: BoundaryAction::Pause,
+                    conv: updated,
+                });
+            }
+
+            // 6. Check Tier 3 cumulative maxSessionTokens watermark -> Paused(quota_paused)
+            if let Some(max_sess_tok) = limits.max_session_tokens {
+                let usage_now = project_usage(st.journal.records(), None, None, st.journal.seq())
+                    ["totals"]["tokens"]["total"]
+                    .as_u64()
+                    .unwrap_or(0);
+                if usage_now >= max_sess_tok {
+                    updated["messageCount"] = json!(cursor);
+                    updated["lifecycle"] = json!("paused");
+                    updated["pauseReason"] = json!("quota_paused");
+                    if let Some(obj) = updated.as_object_mut() {
+                        obj.remove("pauseNote");
+                    }
+                    updated["updatedAt"] = json!(stamp);
+                    changes.push(conversation_change(updated.clone()));
+                    st.commit_changes(&changes)?;
+                    return Ok(BoundaryResult {
+                        action: BoundaryAction::Pause,
+                        conv: updated,
+                    });
+                }
+            }
+
+            if !changes.is_empty() {
+                updated["messageCount"] = json!(cursor);
+                updated["updatedAt"] = json!(stamp);
+                changes.push(conversation_change(updated.clone()));
+                st.commit_changes(&changes)?;
+            }
+
+            Ok(BoundaryResult {
+                action: BoundaryAction::Continue,
+                conv: updated,
+            })
+        })
+    }
+}

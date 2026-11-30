@@ -9,9 +9,9 @@ import http from 'node:http';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 
-import { failedAttempt, runAttempt, succeededAttempt } from '../src/core/model/attempt.js';
-import type { AttemptRecord } from '../src/core/model/attempt.js';
-import type { FrozenRequest } from '../src/core/model/request.js';
+import { failedAttempt, runAttempt, succeededAttempt } from '../src/llm/attempt.js';
+import type { AttemptRecord } from '../src/llm/attempt.js';
+import type { FrozenRequest } from '../src/runtime/context/request.js';
 import type { Provider } from '../src/definitions/provider.js';
 import { ModelError } from '../src/errors/modelError.js';
 import { chatCompletions } from '../src/llm/protocol.js';

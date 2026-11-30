@@ -1,7 +1,7 @@
 /** Persistent HITL interaction records for the non-destructive pending-reply queue (Layer 5). */
 import { ServiceError } from '../errors/serviceError.js';
-import type { Change } from '../storage/journal.js';
 import { isJsonObject } from '../util/json.js';
+import type { Change } from './change.js';
 
 export const INTERACTION_PREFIX = 'interaction:';
 

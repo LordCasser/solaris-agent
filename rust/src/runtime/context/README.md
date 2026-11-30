@@ -1,0 +1,15 @@
+# `runtime/context/` — 纯上下文投影与请求组装层（L4）
+
+本目录位于 L4 执行内核（父模块 [../context.rs](../context.rs)，crate 私有），严格位于 [../sideband.rs](../sideband.rs) 之下：仅执行纯无状态上下文投影、逻辑单元切分、压缩计划规划、模型选择、异步调度投影以及冻结请求与 Layer 7 通知组装（依赖 `run_sideband` 的单飞压缩器与召回执行位于 [../execution/](../execution/README.md)）。
+
+## 文件说明
+
+| 文件 | 功能说明 |
+|---|---|
+| [../context.rs](../context.rs) | 父模块声明 |
+| [messages.rs](messages.rs) | 系统提示词组装 `assemble_system_prompt`、逻辑消息投影 `build_model_messages_for_model`（含图片附件水合与无视觉模型降级占位）及跨三协议工具历史折叠 `fold_tool_history_to_text` |
+| [units.rs](units.rs) | 逻辑消息单元切分 `build_logical_units`、有效消息投影 `project_effective_messages`、单元物理范围解析及分支回退压缩视图裁剪 `trim_compaction_view_to_messages` |
+| [compaction_plan.rs](compaction_plan.rs) | 选择性压缩指令格式化、压缩计划 Schema 与校验物化 `validate_and_materialize_compaction_plan` |
+| [request.rs](request.rs) | 冻结请求记录 `build_request_record`、线载荷构造 `build_wire_payload` 及 Layer 7 尾部瞬态通知（`<task_board>` + `<tool_changes>`）构建与追加 |
+| [selection.rs](selection.rs) | Profile 白名单与推理力度校验 `validate_model_for_profile`、上下文窗口与软/硬压缩水位 `resolve_context_budget`（模型目录查找复用 `definitions::provider::lookup_catalog_model`） |
+| [schedule_projection.rs](schedule_projection.rs) | 异步调度迟到结果投影 `build_scheduling_delivery_messages`、`collect_undelivered_late_settled` 与边界物化 `materialize_late_scheduling_results` |

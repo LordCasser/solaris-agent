@@ -1,0 +1,455 @@
+"""Lean eleven-phase ConversationTurnDriver orchestrating ReActLoop phases across execution submodules."""
+
+import asyncio
+from typing import Any, Callable
+
+from ...errors import ServiceError
+from ...records.conversation import load_conversation_messages
+from ...surface.snapshot import HostSurfaceSnapshot
+from ...util.json_copy import clone
+from ..collaboration.inbox import load_queued_inbox
+from ..context.selection import resolve_context_budget, validate_model_for_profile
+from ..scheduler.scheduling_turn import SchedulingTurn
+from ..tools.evidence import load_evidence_value
+from ..tools.submit_turn_output import SUBMIT_TURN_OUTPUT_NAME
+from .boundary import CallbackContext, apply_binding_behaviors, run_boundary_commit
+from .dispatch import execute_tool_batch
+from .quotas import TurnQuotaTracker
+from .recovery import resume_recovered_interactions
+from .sampling import apply_compaction_watermarks, build_step_payload, execute_sampling_step
+from .settle import execute_completion_gate, fail_turn
+
+__all__ = [
+    "CallbackContext",
+    "ConversationTurnDriver",
+    "apply_binding_behaviors",
+]
+
+
+class ConversationTurnDriver:
+    """Drives one conversation's active Turn through all 11 ReActLoop phases."""
+
+    def __init__(self, host: Any, conversation_id: str) -> None:
+        self.host = host
+        self.cid = conversation_id
+        self._phase: str = "Idle"
+        self.quota_tracker = TurnQuotaTracker()
+
+        self._turn_task: asyncio.Task[None] | None = None
+        self._active_model_task: asyncio.Task[Any] | None = None
+        self._scheduling_turn: SchedulingTurn | None = None
+        self._cancel_event = asyncio.Event()
+        self._interrupt_event = asyncio.Event()
+        self._batch_abort_event: asyncio.Event | None = None
+        self._steer_queue: list[dict[str, Any]] = []
+        self._interrupt_queue: list[dict[str, Any]] = []
+        self._boundary_listeners: list[Callable[[], None]] = []
+        self._active_suspend_count = 0
+        self._accepted_contract_output: dict[str, Any] | None = None
+        self._pending_reply_candidate: dict[str, Any] | None = None
+        self._settle_bounce_count = 0
+        self._clean_board_reminded_rev: int | None = None
+        self._active_turn_id: str | None = None
+        self._active_request_id: str | None = None
+        self._pinned_core: HostSurfaceSnapshot | None = None
+        self._seen_failed_call_refs: set[str] = set()
+        self._inbox_wake_pending = False
+
+    @property
+    def phase(self) -> str:
+        return self._phase
+
+    @phase.setter
+    def phase(self, new_phase: str) -> None:
+        if self._phase == new_phase:
+            return
+        self._phase = new_phase
+        if getattr(self.host, "_closed", False):
+            return
+        conv = self.host.get_conversation(self.cid)
+        if conv is not None:
+            ev: dict[str, Any] = {
+                "type": "conversation_state",
+                "conversationId": self.cid,
+                "lifecycle": conv["lifecycle"],
+                "phase": new_phase,
+            }
+            if "pauseReason" in conv:
+                ev["pauseReason"] = conv["pauseReason"]
+            if "pauseNote" in conv:
+                ev["pauseNote"] = conv["pauseNote"]
+            if self._active_turn_id is not None:
+                ev["turnId"] = self._active_turn_id
+            self.host.emit_watch(ev)
+
+    @property
+    def is_running(self) -> bool:
+        return self._turn_task is not None and not self._turn_task.done()
+
+    def on_boundary(self, fn: Callable[[], None]) -> Callable[[], None]:
+        self._boundary_listeners.append(fn)
+
+        def _unsub() -> None:
+            if fn in self._boundary_listeners:
+                self._boundary_listeners.remove(fn)
+
+        return _unsub
+
+    def _notify_boundary(self) -> None:
+        if self._scheduling_turn is not None:
+            self._scheduling_turn.notify()
+        for fn in list(self._boundary_listeners):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def has_external_boundary(self) -> bool:
+        if self._steer_queue or self._interrupt_queue or self._cancel_event.is_set():
+            return True
+        if not self._inbox_wake_pending:
+            return False
+        return any(
+            m.get("wake", "always") != "never"
+            for m in load_queued_inbox(self.host.records, self.cid)
+        )
+
+    def has_interruptive_boundary(self) -> bool:
+        """Config-only steer MUST NOT wake ``conversation_observe(wait=True)``."""
+        if self._cancel_event.is_set() or bool(self._interrupt_queue):
+            return True
+        return any(item.get("has_message", False) for item in self._steer_queue)
+
+    def _enter_suspend_phase(self) -> Callable[[], None]:
+        self._active_suspend_count += 1
+        self.phase = "SuspendedWait"
+        exited = False
+
+        def _exit() -> None:
+            nonlocal exited
+            if not exited:
+                exited = True
+                self._active_suspend_count = max(0, self._active_suspend_count - 1)
+
+        return _exit
+
+    def enqueue_steer(self, entry: dict[str, Any]) -> None:
+        self._steer_queue.append(entry)
+        self._notify_boundary()
+
+    def enqueue_interrupt(self, entry: dict[str, Any]) -> None:
+        self._interrupt_queue.append(entry)
+        self._interrupt_event.set()
+        if self._active_model_task is not None and not self._active_model_task.done():
+            self._active_model_task.cancel()
+        if entry.get("cancel_running_tools"):
+            if self._batch_abort_event is not None:
+                self._batch_abort_event.set()
+            if self._scheduling_turn is not None:
+                self._scheduling_turn.scheduler.cancel_all_live()
+        self._notify_boundary()
+
+    async def abort_for_cancel(self) -> None:
+        """Stop in-flight model attempt and scheduler for conversation ``cancel()``."""
+        self._cancel_event.set()
+        self._interrupt_event.set()
+        if self._batch_abort_event is not None:
+            self._batch_abort_event.set()
+        if self._active_model_task is not None and not self._active_model_task.done():
+            self._active_model_task.cancel()
+        if self._scheduling_turn is not None:
+            await self._scheduling_turn.close()
+        self._notify_boundary()
+        task = self._turn_task
+        if task is not None and not task.done():
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._steer_queue.clear()
+        self._interrupt_queue.clear()
+        self.phase = "Idle"
+
+    def start_turn(
+        self,
+        *,
+        turn_id: str,
+        request_id: str,
+        fresh_turn: bool,
+        recovered_pending_calls: list[dict[str, Any]] | None = None,
+    ) -> asyncio.Task[None]:
+        """Launch the async Turn loop task on this conversation."""
+        self._cancel_event.clear()
+        self._interrupt_event.clear()
+        self._accepted_contract_output = None
+        self._pending_reply_candidate = None
+        self._active_turn_id = turn_id
+        self._active_request_id = request_id
+        self._pinned_core = self.host.surface
+        self._seen_failed_call_refs.clear()
+        if fresh_turn:
+            self.quota_tracker.reset_for_fresh_turn()
+            self._settle_bounce_count = 0
+            self._clean_board_reminded_rev = None
+        else:
+            self.quota_tracker.resume_clock()
+            if not recovered_pending_calls:
+                msgs = load_conversation_messages(self.host.records, self.cid)
+                if msgs:
+                    tail = msgs[-1]
+                    if (
+                        tail.get("turnId") == turn_id
+                        and tail.get("role") == "tool"
+                        and tail.get("name") == SUBMIT_TURN_OUTPUT_NAME
+                        and tail.get("isError") is not True
+                        and isinstance(tail.get("callRef"), str)
+                    ):
+                        call_rec = self.host.records.get(f"call:{tail['callRef']}")
+                        if isinstance(call_rec, dict) and call_rec.get("status") == "succeeded":
+                            val = load_evidence_value(call_rec.get("evidence"), self.host.artifacts_dir)
+                            self._accepted_contract_output = {"hasOutput": True, "value": clone(val)}
+                    elif (
+                        tail.get("turnId") == turn_id
+                        and tail.get("role") == "assistant"
+                        and not tail.get("toolCalls")
+                        and tail.get("synthetic") is not True
+                    ):
+                        self._pending_reply_candidate = {
+                            "kind": "reply",
+                            "text": tail.get("content", ""),
+                            "model": tail.get("model", ""),
+                            "responseRef": tail.get("responseRef"),
+                        }
+
+        async def _runner() -> None:
+            try:
+                await self._run_turn_loop(
+                    turn_id=turn_id,
+                    request_id=request_id,
+                    recovered_pending_calls=recovered_pending_calls,
+                )
+            finally:
+                self.quota_tracker.pause_clock()
+                if self._scheduling_turn is not None:
+                    try:
+                        await self._scheduling_turn.close()
+                    except Exception:
+                        pass
+                    self._scheduling_turn = None
+                await self.host.background_tasks.stop_turn(self.cid, turn_id)
+                self._pinned_core = None
+                self._active_turn_id = None
+                self._active_request_id = None
+                self.host.notify_state_change()
+                self.host.schedule_post_turn_drain(self.cid)
+
+        self._turn_task = asyncio.create_task(_runner())
+        return self._turn_task
+
+    async def wait_done(self) -> None:
+        if self._turn_task is not None and not self._turn_task.done():
+            try:
+                await self._turn_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _run_turn_loop(
+        self,
+        *,
+        turn_id: str,
+        request_id: str,
+        recovered_pending_calls: list[dict[str, Any]] | None,
+    ) -> None:
+        conv = self.host.get_conversation(self.cid)
+        if conv is None:
+            return
+        pinned_core = self._pinned_core if self._pinned_core is not None else self.host.surface
+        self._pinned_core = pinned_core
+        pinned_profile = pinned_core.profiles.get(conv["profileKey"]) or self.host.get_profile(conv["profileKey"])
+        sched_cfg = pinned_profile.tool_scheduling
+        scheduling_enabled = isinstance(sched_cfg, dict)
+        max_conc = int(sched_cfg.get("maxConcurrentTools", 8)) if scheduling_enabled else 1
+
+        def _get_rem_duration() -> float | None:
+            live = self.host.get_conversation(self.cid)
+            if live is None:
+                return None
+            eff_lim = self.host.effective_limits(pinned_profile)
+            dur = live["activeBinding"].get("turnDurationMs", eff_lim.get("turnDurationMs"))
+            return self.quota_tracker.remaining_duration_s(dur)
+
+        self._scheduling_turn = SchedulingTurn(
+            turn_id=turn_id,
+            max_concurrent_tools=max_conc,
+            get_remaining_duration_s=_get_rem_duration,
+        )
+
+        try:
+            if recovered_pending_calls:
+                await resume_recovered_interactions(
+                    self,
+                    turn_id=turn_id,
+                    request_id=request_id,
+                    pending_calls=recovered_pending_calls,
+                    scheduling_enabled=scheduling_enabled,
+                    pinned_profile=pinned_profile,
+                )
+
+            while not self._cancel_event.is_set():
+                # Phase 1: BoundaryCommit
+                self.phase = "BoundaryCommit"
+                boundary = await run_boundary_commit(
+                    self,
+                    turn_id=turn_id,
+                    request_id=request_id,
+                    pinned_profile=pinned_profile,
+                )
+                if boundary["action"] == "pause":
+                    self.phase = "Paused"
+                    return
+                if boundary["action"] == "cancelled":
+                    self.phase = "Idle"
+                    return
+
+                conv = boundary["conv"]
+                if boundary.get("appended_messages"):
+                    self._accepted_contract_output = None
+                    self._pending_reply_candidate = None
+
+                if self._accepted_contract_output is not None:
+                    finished = await execute_completion_gate(
+                        self,
+                        turn_id=turn_id,
+                        request_id=request_id,
+                        scheduling_enabled=scheduling_enabled,
+                        candidate={"kind": "contract", "output": clone(self._accepted_contract_output["value"])},
+                        pinned_profile=pinned_profile,
+                    )
+                    if finished:
+                        return
+                    continue
+
+                if self._pending_reply_candidate is not None:
+                    finished = await execute_completion_gate(
+                        self,
+                        turn_id=turn_id,
+                        request_id=request_id,
+                        scheduling_enabled=scheduling_enabled,
+                        candidate=clone(self._pending_reply_candidate),
+                        pinned_profile=pinned_profile,
+                    )
+                    if finished:
+                        return
+                    continue
+
+                profile = pinned_profile
+                active_binding = conv["activeBinding"]
+                limits = self.host.effective_limits(profile)
+                self.quota_tracker.check_before_step(limits, active_binding)
+
+                model_key = active_binding.get("model", profile.models["default"])
+                effort = active_binding["effort"] if "effort" in active_binding else profile.models.get("defaultEffort")
+                max_out_opt = active_binding.get("maxOutputTokens")
+                provider, model_entry, resolved_max_out = validate_model_for_profile(
+                    profile,
+                    pinned_core.providers,
+                    model_key,
+                    effort=effort,
+                    max_output_tokens=max_out_opt,
+                )
+                budget = resolve_context_budget(profile, model_entry, resolved_max_out)
+
+                def _rebuild() -> tuple[dict[str, Any], int, dict[str, Any], list[dict[str, Any]]]:
+                    return build_step_payload(
+                        self,
+                        conv=conv,
+                        turn_id=turn_id,
+                        pinned_core=pinned_core,
+                        profile=profile,
+                        active_binding=active_binding,
+                        model_key=model_key,
+                        model_entry=model_entry,
+                        resolved_max_out=resolved_max_out,
+                        effort=effort,
+                        scheduling_enabled=scheduling_enabled,
+                    )
+
+                payload, est_tokens, assembled, layer7_notices = _rebuild()
+
+                # Phase 2: Compaction Watermarks
+                wm_action, payload, est_tokens, assembled, layer7_notices = await apply_compaction_watermarks(
+                    self,
+                    profile=profile,
+                    budget=budget,
+                    payload=payload,
+                    est_tokens=est_tokens,
+                    assembled=assembled,
+                    layer7_notices=layer7_notices,
+                    rebuild_payload=_rebuild,
+                )
+                if wm_action == "return":
+                    return
+                if wm_action == "continue":
+                    continue
+
+                # Phase 3: Sampling
+                step_res = await execute_sampling_step(
+                    self,
+                    turn_id=turn_id,
+                    request_id=request_id,
+                    provider=provider,
+                    model_key=model_key,
+                    model_entry=model_entry,
+                    payload=payload,
+                    budget=budget,
+                    assembled=assembled,
+                    layer7_notices=layer7_notices,
+                    limits=limits,
+                    scheduling_enabled=scheduling_enabled,
+                    fail_turn_fn=lambda tid, rid, code, msg: fail_turn(self, tid, rid, code, msg),
+                )
+                if step_res["action"] == "return":
+                    return
+                if step_res["action"] == "continue":
+                    continue
+
+                # Phases 4..7: Tool Batch Execution
+                if step_res["action"] == "batch":
+                    await execute_tool_batch(
+                        self,
+                        turn_id=turn_id,
+                        request_id=request_id,
+                        response_ref=step_res["response_ref"],
+                        batch_entries=step_res["batch_entries"],
+                        scheduling_enabled=scheduling_enabled,
+                        profile=profile,
+                        pinned_core=pinned_core,
+                    )
+                    if self._cancel_event.is_set():
+                        return
+                    continue
+
+                # Phase 8: No Tool Calls -> CompletionGate
+                self._pending_reply_candidate = step_res["candidate"]
+                finished = await execute_completion_gate(
+                    self,
+                    turn_id=turn_id,
+                    request_id=request_id,
+                    scheduling_enabled=scheduling_enabled,
+                    candidate=clone(self._pending_reply_candidate),
+                    pinned_profile=pinned_profile,
+                )
+                if finished:
+                    return
+                continue
+
+        except ServiceError as exc:
+            if not self._cancel_event.is_set():
+                await fail_turn(self, turn_id, request_id, exc.code, str(exc))
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            if not self._cancel_event.is_set():
+                await fail_turn(self, turn_id, request_id, "internal-error", str(exc))
+        finally:
+            self._pinned_core = None

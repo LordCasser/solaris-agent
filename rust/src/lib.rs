@@ -1,19 +1,17 @@
 //! Solaris Agent Rust SDK — Unified orthogonal cloud agent runtime (Layers 1–5).
 
-mod core;
 pub mod definitions;
 pub mod errors;
 pub mod llm;
+mod observation;
 mod records;
+mod runtime;
 pub mod server;
 pub mod session;
 mod storage;
+mod surface;
 pub mod util;
 
-pub use crate::core::execution::compaction::CompactOptions;
-pub use crate::core::sideband::{SidebandCommit, SidebandCompleteFn, SidebandOptions};
-#[cfg(feature = "mcp")]
-pub use crate::core::tool::mcp::{McpConnection, connect_stdio_mcp};
 pub use crate::definitions::{
     ApprovalDecision, ApprovalEvaluationContext, ApprovalPolicy, BackgroundOptions, BoxFuture,
     CompactionOptions, CompletionPolicy, ContentPart, ContextOptions, DEFAULT_APPROVAL_TIMEOUT_MS,
@@ -34,6 +32,10 @@ pub use crate::definitions::{
 pub use crate::errors::{Error, Result};
 pub use crate::llm::{DefaultProtocol, ModelStream, Protocol};
 pub use crate::records::conversation::{ConversationToolPool, SESSION_SCHEMA_VERSION};
+pub use crate::runtime::execution::compaction::CompactOptions;
+pub use crate::runtime::sideband::{SidebandCommit, SidebandCompleteFn, SidebandOptions};
+#[cfg(feature = "mcp")]
+pub use crate::runtime::tools::mcp::{McpConnection, connect_stdio_mcp};
 pub use crate::server::{
     AgentServer, AgentServerOptions, CreateSessionOptions, DEFAULT_JOURNAL_FILE,
     DEFAULT_LOCK_FILE, DEFAULT_SESSIONS_DIR, EffectiveOverrideScope, ForkSessionOptions,

@@ -20,14 +20,14 @@ const ALLOWED_PREFIXES = ['package/dist/src/'];
 const FORBIDDEN_PREFIXES = ['package/src/', 'package/test/', 'package/openspec/'];
 
 const REQUIRED_PROMPT_ASSETS = [
-  'package/dist/src/core/prompts/foundation/baseline.md',
-  'package/dist/src/core/prompts/foundation/guard.md',
-  'package/dist/src/core/prompts/scheduling/base.md',
-  'package/dist/src/core/prompts/runtime/submit-output.md',
-  'package/dist/src/core/prompts/runtime/delegation.md',
-  'package/dist/src/core/prompts/runtime/task-board.md',
-  'package/dist/src/core/prompts/compaction/selective-plan.md',
-  'package/dist/src/core/prompts/interaction/ask-user.md',
+  'package/dist/src/runtime/prompts/foundation/baseline.md',
+  'package/dist/src/runtime/prompts/foundation/guard.md',
+  'package/dist/src/runtime/prompts/scheduling/base.md',
+  'package/dist/src/runtime/prompts/runtime/submit-output.md',
+  'package/dist/src/runtime/prompts/runtime/delegation.md',
+  'package/dist/src/runtime/prompts/runtime/task-board.md',
+  'package/dist/src/runtime/prompts/compaction/selective-plan.md',
+  'package/dist/src/runtime/prompts/interaction/ask-user.md',
 ];
 
 const CONSUMER_ESM = `import assert from 'node:assert/strict';

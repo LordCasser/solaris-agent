@@ -1,4 +1,4 @@
-/** Orthogonal Directive = Control × BehaviorSet parser, Stage 1 commutative slot reducer, and Stage 2 joint preflight (Layer 2).
+/** Orthogonal Directive = Control × BehaviorSet parser, Stage 1 commutative slot reducer, Stage 2 joint preflight, and Stage 3 execution (Layer 2).
  *
  *  Zero business IAM / `Submitter` / legacy channel dependencies. Works uniformly across
  *  every Conversation in a Session (`main` or any child conversation). */
@@ -6,18 +6,30 @@ import { isReasoningEffort, type ReasoningEffort } from '../definitions/configOp
 import type { ProfileDefinition } from '../definitions/profile.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, StoredMessagePart } from '../llm/types.js';
-import type { ActiveBinding, ConversationRecord } from '../records/conversation.js';
-import type { HostSurfaceSnapshot } from '../server/surface.js';
-import { canPersist, clone, isJsonObject, onlyKeys } from '../util/json.js';
-import { conversationPoolBoundaryTools, type ModelBinding } from '../core/model/selection.js';
-import { effectiveMaxOutputTokens } from '../core/model/request.js';
+import {
+  pendingDirectiveKey,
+  type ActiveBinding,
+  type ConversationRecord,
+  type PauseReason,
+} from '../records/conversation.js';
+import { effectiveMaxOutputTokens } from '../runtime/context/request.js';
+import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
+import type { DirectiveControl, ReducedBehaviorSet } from '../runtime/execution/types.js';
 import {
   persistValidatedParts,
   validateInputContentParts,
   type ValidatedContentPart,
-} from '../core/tool/imageArtifact.js';
+} from '../runtime/tools/imageArtifact.js';
+import type { Change } from '../storage/journal.js';
+import type { LoadedSkillSnapshot } from '../surface/skills.js';
+import type { CommitMutex, HostSurfaceSnapshot, ModelBinding } from '../surface/snapshot.js';
+import { conversationPoolBoundaryTools } from '../surface/toolPool.js';
+import { newRef } from '../util/ids.js';
+import { canPersist, canonicalJson, clone, isJsonObject, onlyKeys } from '../util/json.js';
+import { now } from '../util/time.js';
+import type { ConversationRegistry } from './registry.js';
 
-export type DirectiveControl = 'followUp' | 'steer' | 'interrupt' | 'cancel';
+export type { DirectiveControl, ReducedBehaviorSet };
 
 export type DirectiveBehavior =
   | { readonly type: 'message'; readonly content: string | readonly InputContentPart[] }
@@ -46,21 +58,6 @@ export type DirectiveSubmission = {
   readonly control: DirectiveControl;
   readonly behaviors?: readonly DirectiveBehavior[];
   readonly options?: DirectiveOptions;
-};
-
-export type ReducedBehaviorSet = {
-  readonly message?: string;
-  readonly messageParts?: readonly StoredMessagePart[];
-  readonly model?: string;
-  readonly effort?: ReasoningEffort;
-  readonly maxOutputTokens?: number;
-  readonly instructionsPreset?: string | null;
-  readonly settlePreset?: string | null;
-  readonly tools?: readonly string[] | null;
-  readonly allowAskUser?: boolean;
-  readonly skills?: readonly string[];
-  readonly turnDurationMs?: number | null;
-  readonly maxSessionTokens?: number | null;
 };
 
 const VALIDATED_PARTS = new WeakMap<ReducedBehaviorSet, readonly ValidatedContentPart[]>();
@@ -312,15 +309,7 @@ export type PreflightResult = {
   readonly nextMaxSessionTokens?: number | null;
 };
 
-/** Stage 2: Zero-side-effect joint preflight against Profile, ModelCatalog, and Conversation `toolPool`.
- *
- *  Fails atomically before ANY state mutation or journal write if:
- *  - Model is not in catalog or not in `profile.models.allowed`
- *  - Target model's `reasoningEfforts` does not support the resolved `effort`
- *  - `maxOutputTokens` exceeds target model/provider output ceiling
- *  - `instructions.preset` does not exist in `profile.instructionPresets`
- *  - `tools` attempts to exceed `conversation.toolPool` boundary (`403 tool-outside-pool`)
- *  - `allowAskUser: true` is requested when `profile.humanInteraction?.allowAskUser !== true` */
+/** Stage 2: Zero-side-effect joint preflight against Profile, ModelCatalog, and Conversation `toolPool`. */
 export function preflightDirectiveBinding(params: {
   readonly conversation: ConversationRecord;
   readonly profile: ProfileDefinition;
@@ -356,8 +345,6 @@ export function preflightDirectiveBinding(params: {
   }
 
   // 2. Effort validation against target model's `reasoningEfforts`
-  //    Per `provider.ts`, omitting `reasoningEfforts` allows any standard ReasoningEffort level;
-  //    when `reasoningEfforts` IS declared, enforce membership strictly!
   let nextEffort = reduced.effort !== undefined ? reduced.effort : current.effort;
   const supportedEfforts = modelBinding.entry.reasoningEfforts;
   if (reduced.effort !== undefined) {
@@ -490,4 +477,258 @@ export function preflightDirectiveBinding(params: {
     nextBinding,
     ...(reduced.maxSessionTokens === undefined ? {} : { nextMaxSessionTokens: reduced.maxSessionTokens }),
   };
+}
+
+export type DirectiveExecutionContext = {
+  readonly artifactsDir: string;
+  readonly commitMutex: CommitMutex;
+  readonly registry: ConversationRegistry;
+  readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
+  readonly inFlightDirectives: Map<string, { fingerprint: string; promise: Promise<DirectiveResult> }>;
+  requireOpen(): void;
+  requireCompatible(): void;
+  isCompatible(): boolean;
+  getBranchRecords(): ReadonlyMap<string, unknown>;
+  getSurface(): HostSurfaceSnapshot;
+  getSkillSnapshot(): LoadedSkillSnapshot;
+  ensureDriver(conversationId: string): ConversationTurnDriver;
+};
+
+/** Stage 1-3 directive submission with single-flight idempotency, atomic preflight, and driver dispatch. */
+export async function executeSessionDirective(
+  ctx: DirectiveExecutionContext,
+  conversationId: string,
+  control: DirectiveControl,
+  behaviors?: readonly DirectiveBehavior[],
+  options?: DirectiveOptions,
+): Promise<DirectiveResult> {
+  ctx.requireOpen();
+  const requestId = options?.requestId ?? newRef();
+
+  // Stage 1: Commutative slot reduction & control constraints (zero side effects!)
+  const reduced = reduceBehaviorSet(behaviors);
+  validateDirectiveControl(control, reduced, options);
+
+  const closeConv = options?.closeConversation === true;
+  const reclaimQueued = options?.reclaimQueuedInputs ?? (control === 'cancel');
+  const cancelRunningTools = options?.cancelRunningTools ?? (control === 'cancel');
+  const cascadeChildren = options?.cascadeChildren ?? (control === 'cancel');
+  const discardUncommittedDraft = options?.discardUncommittedDraft ?? false;
+
+  const fingerprint = canonicalJson({
+    control,
+    reduced,
+    closeConversation: closeConv,
+    reclaimQueuedInputs: reclaimQueued,
+    cancelRunningTools,
+    cascadeChildren,
+    discardUncommittedDraft,
+  });
+  const idemKey = `directive:${conversationId}:${requestId}`;
+
+  // Single-flight deduplication for concurrent identical requestIds.
+  const activeInFlight = ctx.inFlightDirectives.get(idemKey);
+  if (activeInFlight !== undefined) {
+    if (activeInFlight.fingerprint !== fingerprint) {
+      throw new ServiceError('request-id-conflict', 409, { requestId, conversationId });
+    }
+    const res = await activeInFlight.promise;
+    return { ...res, replayed: true };
+  }
+
+  const workPromise = (async (): Promise<DirectiveResult> => {
+    if (control === 'cancel') {
+      // Stage 2 (cancel): atomic preflight + idempotency check under lock.
+      const cancelPre = await ctx.commitMutex.run(async () => {
+        ctx.requireOpen();
+        const existing = ctx.getBranchRecords().get(idemKey);
+        if (isJsonObject(existing)) {
+          if (existing.fingerprint === fingerprint && isJsonObject(existing.result)) {
+            return { replayed: true as const, result: clone(existing.result) as DirectiveResult };
+          }
+          throw new ServiceError('request-id-conflict', 409, { requestId, conversationId });
+        }
+        // Universal `cancel` remains available even when `compatible === false`
+        // so drifted sessions with active HITL can always be cancelled and then rebound.
+        const conv = ctx.registry.peek(conversationId);
+        if (conv === undefined) throw new ServiceError('conversation-not-found', 404, { conversationId });
+        if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409, { conversationId });
+        if (options?.branchId !== undefined && options.branchId !== conv.activeBranchId) {
+          throw new ServiceError('stale-branch', 409, {
+            expected: conv.activeBranchId,
+            actual: options.branchId,
+          });
+        }
+        return { replayed: false as const };
+      });
+      if (cancelPre.replayed) {
+        return { ...cancelPre.result, replayed: true };
+      }
+
+      // Cancel strict descendants bottom-up when `cascadeChildren` is enabled (default true).
+      if (cascadeChildren) {
+        const descendants = ctx.registry.subtreeIds(conversationId).filter(id => id !== conversationId).reverse();
+        for (const cid of descendants) {
+          await ctx.ensureDriver(cid).submitCancel(newRef(), true, undefined, true);
+        }
+      }
+
+      // Cancel target conversation AND persist directive idempotency record in ONE atomic commit batch.
+      let capturedOutcome: DirectiveResult | null = null;
+      await ctx.ensureDriver(conversationId).submitCancel(
+        requestId,
+        closeConv,
+        nextConv => {
+          const res: DirectiveResult = {
+            control,
+            conversationId,
+            requestId,
+            branchId: nextConv.activeBranchId,
+            accepted: true,
+            lifecycle: nextConv.lifecycle,
+            binding: nextConv.activeBinding,
+          };
+          capturedOutcome = res;
+          return [{
+            id: idemKey,
+            value: { requestId, control, fingerprint, result: res, createdAt: now() },
+          }];
+        },
+        reclaimQueued,
+      );
+      if (capturedOutcome !== null) return capturedOutcome;
+      const latest = ctx.registry.get(conversationId)!;
+      return {
+        control,
+        conversationId,
+        requestId,
+        branchId: latest.activeBranchId,
+        accepted: true,
+        lifecycle: latest.lifecycle,
+        binding: latest.activeBinding,
+      };
+    }
+
+    // Stage 2 + 3 (`followUp` / `steer` / `interrupt`): ONE single commitMutex acquisition & ONE atomic batch.
+    return await ctx.commitMutex.run(async () => {
+      ctx.requireOpen();
+      const branchRecords = ctx.getBranchRecords();
+      const existing = branchRecords.get(idemKey);
+      if (isJsonObject(existing)) {
+        if (existing.fingerprint === fingerprint && isJsonObject(existing.result)) {
+          // If a durably queued directive survived SIGKILL and has not yet been drained,
+          // replaying the identical requestId while the conversation is idle wakes it cleanly.
+          const pendingRec = branchRecords.get(pendingDirectiveKey(conversationId, requestId));
+          const convRec = ctx.registry.peek(conversationId);
+          if (isJsonObject(pendingRec) && pendingRec.status === 'queued' && convRec?.lifecycle === 'idle' && ctx.isCompatible()) {
+            ctx.ensureDriver(conversationId).wakeForPendingWork('queued');
+          }
+          return { ...(clone(existing.result) as DirectiveResult), replayed: true };
+        }
+        throw new ServiceError('request-id-conflict', 409, { requestId, conversationId });
+      }
+
+      ctx.requireCompatible();
+
+      const conv = ctx.registry.peek(conversationId);
+      if (conv === undefined) throw new ServiceError('conversation-not-found', 404, { conversationId });
+      if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409, { conversationId });
+      if (options?.branchId !== undefined && options.branchId !== conv.activeBranchId) {
+        throw new ServiceError('stale-branch', 409, {
+          expected: conv.activeBranchId,
+          actual: options.branchId,
+        });
+      }
+
+      const existingDriver = ctx.drivers.get(conversationId);
+      const surface = (control === 'steer' || control === 'interrupt') && existingDriver !== undefined
+        ? existingDriver.effectiveTurnSurface()
+        : ctx.getSurface();
+      const profile = surface.profiles.get(conv.profileKey);
+      if (profile === undefined) throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
+
+      const skillBodies = ctx.getSkillSnapshot().bodies;
+      const availableSkills = Object.keys(skillBodies).length === 0
+        ? undefined
+        : new Set(Object.keys(skillBodies));
+      const checked = preflightDirectiveBinding({
+        conversation: conv,
+        profile,
+        reduced,
+        catalog: surface.modelCatalog,
+        surface,
+        availableSkillIds: availableSkills,
+      });
+
+      const persistedReduced = materializeDirectiveMessageParts(reduced, ctx.artifactsDir);
+      const driver = ctx.ensureDriver(conversationId);
+      const pendingItem = {
+        requestId,
+        control,
+        reduced: persistedReduced,
+        nextBinding: checked.nextBinding,
+        nextMaxSessionTokens: checked.nextMaxSessionTokens,
+        closeConversation: closeConv,
+        reclaimQueuedInputs: reclaimQueued,
+        cancelRunningTools,
+        discardUncommittedDraft,
+      };
+
+      let outcome: DirectiveResult | null = null;
+      const buildIdemChanges = (applied: {
+        turnId?: string;
+        lifecycle: ConversationRecord['lifecycle'];
+        pauseReason?: PauseReason;
+      }): readonly Change[] => {
+        const res: DirectiveResult = {
+          control,
+          conversationId,
+          requestId,
+          branchId: conv.activeBranchId,
+          accepted: true,
+          ...(applied.turnId === undefined ? {} : { turnId: applied.turnId }),
+          lifecycle: applied.lifecycle,
+          ...(applied.pauseReason === undefined ? {} : { pauseReason: applied.pauseReason }),
+          binding: checked.nextBinding,
+        };
+        outcome = res;
+        return [{
+          id: idemKey,
+          value: { requestId, control, fingerprint, result: res, createdAt: now() },
+        }];
+      };
+
+      const applied: {
+        turnId?: string;
+        lifecycle: ConversationRecord['lifecycle'];
+        pauseReason?: PauseReason;
+      } = control === 'followUp'
+        ? driver.submitFollowUp(pendingItem, buildIdemChanges)
+        : control === 'steer'
+          ? driver.submitSteer(pendingItem, buildIdemChanges)
+          : driver.submitInterrupt(pendingItem, buildIdemChanges);
+
+      if (outcome !== null) return outcome;
+      return {
+        control,
+        conversationId,
+        requestId,
+        branchId: conv.activeBranchId,
+        accepted: true,
+        ...(applied.turnId === undefined ? {} : { turnId: applied.turnId }),
+        lifecycle: applied.lifecycle,
+        ...(applied.pauseReason === undefined ? {} : { pauseReason: applied.pauseReason }),
+        binding: checked.nextBinding,
+      };
+    });
+  })();
+
+  ctx.inFlightDirectives.set(idemKey, { fingerprint, promise: workPromise });
+  try {
+    return await workPromise;
+  } finally {
+    if (ctx.inFlightDirectives.get(idemKey)?.promise === workPromise) {
+      ctx.inFlightDirectives.delete(idemKey);
+    }
+  }
 }

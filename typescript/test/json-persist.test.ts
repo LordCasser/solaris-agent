@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 
-import { prepare } from '../src/core/tool/arguments.js';
-import { jsonCopy, serialize } from '../src/core/tool/evidence.js';
+import { prepare } from '../src/runtime/tools/arguments.js';
+import { jsonCopy, serialize } from '../src/runtime/tools/evidence.js';
 import { ServiceError } from '../src/errors/serviceError.js';
 import { Journal } from '../src/storage/journal.js';
 import { canPersist, persistableReplacer } from '../src/util/json.js';

@@ -1,10 +1,11 @@
 //! 单次模型协议:可注入的 [`Protocol`] 与内置三协议（Chat Completions / OpenAI Responses / Anthropic Messages）分发。
 //!
 //! 协议层只负责一次发送与解码:不重读历史、不选择其他模型、不提交业务
-//! 成功;重试裁决与 attempt 计量归 core/model。未注入协议时,按 `provider.type`
+//! 成功;重试裁决与 attempt 计量归 runtime/execution。未注入协议时,按 `provider.type`
 //! 路由到对应内置 wire 适配器;测试可通过注入实现替换 wire。
 
 pub(crate) mod anthropic_messages;
+pub(crate) mod attempt;
 pub(crate) mod chat_completions;
 pub(crate) mod openai_responses;
 pub(crate) mod transport_diagnostics;

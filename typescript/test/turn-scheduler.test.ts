@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { TurnScheduler } from '../src/core/tool/turnScheduler.js';
-import type { ScheduledCall, ScheduledCallSnapshot, TurnSchedulerError } from '../src/core/tool/turnScheduler.js';
+import { TurnScheduler } from '../src/runtime/scheduler/turnScheduler.js';
+import type { ScheduledCall, ScheduledCallSnapshot, TurnSchedulerError } from '../src/runtime/scheduler/turnScheduler.js';
 
 type Start = [callRef: string, queueId: number | undefined];
 

@@ -1,0 +1,566 @@
+"""Immutable versioned HostSurfaceSnapshot, ToolGroupState, validation, diff, and canonical equality."""
+
+import contextvars
+from dataclasses import dataclass, replace
+from typing import Any, Sequence
+
+from ..definitions.profile import ProfileDefinition
+from ..definitions.provider import split_model, validate_provider
+from ..definitions.tool import (
+    DEFAULT_TOOL_GROUP,
+    DEFAULT_TOOL_KIND,
+    RESERVED_TOOL_NAMES,
+    TOOL_GROUP,
+    TOOL_KIND,
+    ToolDefinition,
+    ToolDelivery,
+    ToolGroupUpdate,
+    VALID_TOOL_DELIVERIES,
+    is_valid_group_pattern,
+    tool_descriptor,
+    tool_fingerprint,
+)
+from ..errors import ServiceError
+from ..util.json_copy import clone
+
+
+def lookup_catalog_model(
+    providers: dict[str, dict[str, Any]],
+    model_key: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    provider_id, model_id = split_model(model_key)
+    provider = providers.get(provider_id)
+    if provider is None:
+        raise ServiceError("unknown-provider", details={"provider": provider_id})
+    for entry in provider["models"]:
+        if entry["id"] == model_id:
+            return provider, entry
+    raise ServiceError("invalid-model", details={"model": model_key})
+
+
+# Task-local guard tracking session IDs whose commit_lock is currently held by this asyncio task.
+# Any reentrant call to `server.update_surface` or `session.set_overrides` while holding a
+# commit_lock immediately fails fast with `409 reentrant-surface-update` instead of deadlocking.
+IN_COMMIT_LOCK_SESSIONS: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "_solaris_in_commit_lock_sessions",
+    default=frozenset(),
+)
+
+
+@dataclass(frozen=True)
+class ToolGroupState:
+    """Normalized immutable state of one dynamic tool group (group != 'default')."""
+
+    group: str
+    kind: str
+    delivery: ToolDelivery | None
+    enabled: bool
+    tools: tuple[ToolDefinition, ...]
+    tool_names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class HostSurfaceSnapshot:
+    """Immutable versioned catalog snapshot owned by AgentServer."""
+
+    generation: int
+    providers: dict[str, dict[str, Any]]
+    profiles: dict[str, ProfileDefinition]
+    default_profile_id: str
+    startup_mcp_tools: dict[str, ToolDefinition]
+    static_core_tools: dict[str, ToolDefinition]
+    core_tools: dict[str, ToolDefinition]
+    tool_groups: dict[str, ToolGroupState]
+    all_tools: dict[str, ToolDefinition]
+    tool_fingerprints: dict[str, str]
+    workspace_instructions: str | None
+    canonical_descriptor: dict[str, Any]
+
+
+def _normalize_group_update(group_id: str, raw: Any) -> ToolGroupState:
+    if not isinstance(group_id, str) or TOOL_GROUP.fullmatch(group_id) is None or group_id == DEFAULT_TOOL_GROUP:
+        raise ServiceError("invalid-tool", 400, {"group": group_id})
+
+    if isinstance(raw, ToolGroupUpdate):
+        raw_tools = raw.tools
+        group_kind = raw.kind
+        group_delivery = raw.delivery
+        group_enabled = raw.enabled
+    elif isinstance(raw, dict):
+        extra = set(raw) - {"tools", "kind", "delivery", "enabled"}
+        if extra or "tools" not in raw:
+            raise ServiceError("invalid-tool", 400, {"group": group_id, "unknownFields": sorted(extra)})
+        raw_tools = raw["tools"]
+        group_kind = raw.get("kind")
+        group_delivery = raw.get("delivery")
+        group_enabled = raw.get("enabled", True)
+    else:
+        raise ServiceError("invalid-tool", 400, {"group": group_id})
+
+    if not isinstance(raw_tools, (list, tuple)):
+        raise ServiceError("invalid-tool", 400, {"group": group_id, "field": "tools"})
+    if type(group_enabled) is not bool:
+        raise ServiceError("invalid-tool", 400, {"group": group_id, "field": "enabled"})
+    if group_delivery is not None and (
+        not isinstance(group_delivery, str) or group_delivery not in VALID_TOOL_DELIVERIES
+    ):
+        raise ServiceError("invalid-tool", 400, {"group": group_id, "field": "delivery"})
+    if group_kind is not None and (not isinstance(group_kind, str) or TOOL_KIND.fullmatch(group_kind) is None):
+        raise ServiceError("invalid-tool", 400, {"group": group_id, "field": "kind"})
+
+    validated_tools: list[ToolDefinition] = []
+    explicit_kinds: set[str] = set()
+    seen_names: set[str] = set()
+
+    for tdef in raw_tools:
+        if not isinstance(tdef, ToolDefinition):
+            raise ServiceError("invalid-tool", 400, {"group": group_id})
+        if tdef.name in RESERVED_TOOL_NAMES:
+            raise ServiceError("reserved-tool-name", 400, {"tool": tdef.name})
+        if tdef.group is not None and tdef.group != group_id:
+            raise ServiceError(
+                "invalid-tool",
+                400,
+                {"group": group_id, "tool": tdef.name, "toolGroup": tdef.group},
+            )
+        if tdef.name in seen_names:
+            raise ServiceError(
+                "tool-name-conflict",
+                409,
+                {"tool": tdef.name, "existingGroup": group_id, "incomingGroup": group_id},
+            )
+        seen_names.add(tdef.name)
+        if tdef.kind is not None:
+            if TOOL_KIND.fullmatch(tdef.kind) is None:
+                raise ServiceError("invalid-tool", 400, {"tool": tdef.name, "kind": tdef.kind})
+            explicit_kinds.add(tdef.kind)
+        validated_tools.append(tdef)
+
+    if group_kind is not None:
+        for k in explicit_kinds:
+            if k != group_kind:
+                raise ServiceError(
+                    "invalid-tool",
+                    400,
+                    {"group": group_id, "groupKind": group_kind, "toolKind": k},
+                )
+        resolved_kind = group_kind
+    else:
+        if len(explicit_kinds) == 0:
+            resolved_kind = DEFAULT_TOOL_KIND
+        elif len(explicit_kinds) == 1:
+            resolved_kind = next(iter(explicit_kinds))
+        else:
+            raise ServiceError(
+                "invalid-tool",
+                400,
+                {"group": group_id, "reason": "mixed-tool-kinds", "kinds": sorted(explicit_kinds)},
+            )
+
+    norm_tools = tuple(
+        t if (t.kind == resolved_kind and t.group == group_id) else replace(t, kind=resolved_kind, group=group_id)
+        for t in validated_tools
+    )
+    return ToolGroupState(
+        group=group_id,
+        kind=resolved_kind,
+        delivery=group_delivery,
+        enabled=group_enabled,
+        tools=norm_tools,
+        tool_names=tuple(t.name for t in norm_tools),
+    )
+
+
+def _profile_canonical_descriptor(prof: ProfileDefinition) -> dict[str, Any]:
+    completion = dict(prof.completion)
+    if "validate" in completion:
+        completion = {k: v for k, v in completion.items() if k != "validate"}
+        completion["hasValidate"] = True
+    if "onBeforeSettle" in completion:
+        completion = {k: v for k, v in completion.items() if k != "onBeforeSettle"}
+        completion["hasSettlePolicy"] = True
+    if "settlePresets" in completion:
+        presets_raw = completion["settlePresets"]
+        completion = {k: v for k, v in completion.items() if k != "settlePresets"}
+        completion["settlePresetNames"] = (
+            sorted(presets_raw.keys()) if isinstance(presets_raw, dict) else []
+        )
+
+    hitl = None
+    if isinstance(prof.human_interaction, dict):
+        hitl = {k: v for k, v in prof.human_interaction.items() if k != "approvalPolicy"}
+        if "approvalPolicy" in prof.human_interaction:
+            pol = prof.human_interaction["approvalPolicy"]
+            hitl["approvalPolicy"] = pol if isinstance(pol, str) else "dynamic"
+
+    return {
+        "id": prof.id,
+        "instructions": prof.instructions,
+        "instructionPresets": prof.instruction_presets,
+        "models": prof.models,
+        "tools": list(prof.tools),
+        "deferredTools": list(prof.deferred_tools) if prof.deferred_tools else None,
+        "toolPool": prof.tool_pool,
+        "completion": completion,
+        "retention": prof.retention,
+        "delegation": prof.delegation,
+        "toolScheduling": prof.tool_scheduling,
+        "background": prof.background,
+        "humanInteraction": hitl,
+        "knowledge": prof.knowledge,
+        "context": prof.context,
+        "limits": prof.limits,
+        "taskBoard": prof.task_board,
+    }
+
+
+def _build_canonical_descriptor(
+    *,
+    default_profile_id: str,
+    workspace_instructions: str | None,
+    providers: dict[str, dict[str, Any]],
+    profiles: dict[str, ProfileDefinition],
+    core_tools: dict[str, ToolDefinition],
+    tool_groups: dict[str, ToolGroupState],
+) -> dict[str, Any]:
+    return {
+        "defaultProfileId": default_profile_id,
+        "workspaceInstructions": workspace_instructions,
+        "providers": {pid: clone(providers[pid]) for pid in sorted(providers)},
+        "profiles": {pid: _profile_canonical_descriptor(profiles[pid]) for pid in sorted(profiles)},
+        "coreTools": {name: tool_descriptor(core_tools[name]) for name in sorted(core_tools)},
+        "toolGroups": {
+            gid: {
+                "group": grp.group,
+                "kind": grp.kind,
+                "delivery": grp.delivery,
+                "enabled": grp.enabled,
+                "tools": [tool_descriptor(t) for t in sorted(grp.tools, key=lambda x: x.name)],
+            }
+            for gid, grp in sorted(tool_groups.items())
+        },
+    }
+
+
+def build_surface_snapshot(
+    *,
+    generation: int,
+    providers: Sequence[dict[str, Any]],
+    profiles: Sequence[ProfileDefinition],
+    default_profile_id: str | None = None,
+    startup_mcp_tools: dict[str, ToolDefinition] | None = None,
+    registered_tools: Sequence[ToolDefinition] = (),
+    existing_tool_groups: dict[str, ToolGroupState] | None = None,
+    tool_groups_patch: dict[str, Any] | None = None,
+    workspace_instructions: str | None = None,
+    allow_group_deletion: bool = False,
+) -> HostSurfaceSnapshot:
+    """Validate and construct a frozen immutable ``HostSurfaceSnapshot``."""
+    if not isinstance(profiles, (list, tuple)) or not profiles:
+        raise ServiceError("invalid-profile", 400, {"reason": "profiles-required"})
+    if not isinstance(providers, (list, tuple)) or not providers:
+        raise ServiceError("invalid-provider", 400, {"reason": "providers-required"})
+    if workspace_instructions is not None and not isinstance(workspace_instructions, str):
+        raise ServiceError("invalid-instructions", 400, {"field": "workspaceInstructions"})
+
+    provider_map: dict[str, dict[str, Any]] = {}
+    for raw_prov in providers:
+        prov = validate_provider(raw_prov)
+        pid = prov["id"]
+        if pid in provider_map:
+            raise ServiceError("invalid-provider", 400, {"duplicate": pid})
+        provider_map[pid] = prov
+
+    mcp_core: dict[str, ToolDefinition] = {}
+    for name, tdef in (startup_mcp_tools or {}).items():
+        if name in RESERVED_TOOL_NAMES:
+            raise ServiceError("reserved-tool-name", 400, {"tool": name})
+        if name in mcp_core:
+            raise ServiceError(
+                "tool-name-conflict",
+                409,
+                {"tool": name, "existingGroup": DEFAULT_TOOL_GROUP, "incomingGroup": DEFAULT_TOOL_GROUP},
+            )
+        eff_kind = tdef.kind if tdef.kind is not None else "mcp"
+        mcp_core[name] = (
+            tdef
+            if (tdef.kind == eff_kind and tdef.group == DEFAULT_TOOL_GROUP)
+            else replace(tdef, kind=eff_kind, group=DEFAULT_TOOL_GROUP)
+        )
+
+    static_core: dict[str, ToolDefinition] = {}
+    if not isinstance(registered_tools, (list, tuple)):
+        raise ServiceError("invalid-tool", 400, {"field": "registeredTools"})
+    for tdef in registered_tools:
+        if not isinstance(tdef, ToolDefinition):
+            raise ServiceError("invalid-tool", 400)
+        if tdef.name in RESERVED_TOOL_NAMES:
+            raise ServiceError("reserved-tool-name", 400, {"tool": tdef.name})
+        if tdef.group is not None and tdef.group != DEFAULT_TOOL_GROUP:
+            raise ServiceError(
+                "invalid-tool",
+                400,
+                {"tool": tdef.name, "group": tdef.group, "reason": "core-tool-must-be-default-group"},
+            )
+        if tdef.name in mcp_core or tdef.name in static_core:
+            raise ServiceError(
+                "tool-name-conflict",
+                409,
+                {"tool": tdef.name, "existingGroup": DEFAULT_TOOL_GROUP, "incomingGroup": DEFAULT_TOOL_GROUP},
+            )
+        eff_static_kind = tdef.kind if tdef.kind is not None else DEFAULT_TOOL_KIND
+        static_core[tdef.name] = (
+            tdef
+            if (tdef.kind == eff_static_kind and tdef.group == DEFAULT_TOOL_GROUP)
+            else replace(tdef, kind=eff_static_kind, group=DEFAULT_TOOL_GROUP)
+        )
+
+    core_tools: dict[str, ToolDefinition] = {**mcp_core, **static_core}
+
+    candidate_groups: dict[str, ToolGroupState] = dict(existing_tool_groups or {})
+    incoming_group_ids: list[str] = []
+    if tool_groups_patch is not None:
+        if not isinstance(tool_groups_patch, dict):
+            raise ServiceError("invalid-tool", 400, {"field": "toolGroups"})
+        for gid, gval in tool_groups_patch.items():
+            if not isinstance(gid, str) or TOOL_GROUP.fullmatch(gid) is None or gid == DEFAULT_TOOL_GROUP:
+                raise ServiceError("invalid-tool", 400, {"group": gid})
+            if gval is None:
+                if not allow_group_deletion:
+                    raise ServiceError("invalid-tool", 400, {"group": gid})
+                candidate_groups.pop(gid, None)
+            else:
+                candidate_groups[gid] = _normalize_group_update(gid, gval)
+                incoming_group_ids.append(gid)
+
+    incoming_set = set(incoming_group_ids)
+    seen_owner: dict[str, str] = {name: DEFAULT_TOOL_GROUP for name in core_tools}
+    all_tools: dict[str, ToolDefinition] = dict(core_tools)
+
+    unchanged_gids = [gid for gid in sorted(candidate_groups) if gid not in incoming_set]
+    ordered_gids = [*unchanged_gids, *sorted(incoming_set)]
+    for gid in ordered_gids:
+        grp = candidate_groups[gid]
+        for tdef in grp.tools:
+            if tdef.name in seen_owner:
+                raise ServiceError(
+                    "tool-name-conflict",
+                    409,
+                    {
+                        "tool": tdef.name,
+                        "existingGroup": seen_owner[tdef.name],
+                        "incomingGroup": gid,
+                    },
+                )
+            seen_owner[tdef.name] = gid
+            all_tools[tdef.name] = tdef
+
+    profile_map: dict[str, ProfileDefinition] = {}
+    for prof in profiles:
+        if not isinstance(prof, ProfileDefinition):
+            raise ServiceError("invalid-profile", 400)
+        if prof.id in profile_map:
+            raise ServiceError("invalid-profile", 400, {"duplicate": prof.id})
+        profile_map[prof.id] = prof
+
+    eff_default_profile_id = default_profile_id if default_profile_id is not None else profiles[0].id
+    if not isinstance(eff_default_profile_id, str) or eff_default_profile_id not in profile_map:
+        raise ServiceError("invalid-profile", 400, {"field": "defaultProfileId", "profileId": eff_default_profile_id})
+
+    for prof in profile_map.values():
+        tp = prof.tool_pool
+        if not isinstance(tp, dict) or tp.get("mode") not in ("locked", "dynamic"):
+            raise ServiceError("invalid-profile", 400, {"profile": prof.id, "field": "toolPool"})
+        for pat in tp.get("groups") or ():
+            if not is_valid_group_pattern(pat):
+                raise ServiceError("invalid-profile", 400, {"profile": prof.id, "pattern": pat})
+
+        check_models = [prof.models["default"], *(prof.models.get("allowed") or ())]
+        comp_model = ((prof.context or {}).get("compaction") or {}).get("model")
+        if comp_model:
+            check_models.append(comp_model)
+        for mkey in check_models:
+            _, entry = lookup_catalog_model(provider_map, mkey)
+            max_out = prof.models.get("maxOutputTokens")
+            if max_out is not None and max_out > entry["maxOutputTokens"]:
+                raise ServiceError("invalid-profile", 400, {"field": "models.maxOutputTokens"})
+
+        def_effort = prof.models.get("defaultEffort")
+        if def_effort is not None:
+            _, def_entry = lookup_catalog_model(provider_map, prof.models["default"])
+            supported = def_entry.get("reasoningEfforts")
+            if not supported or def_effort not in supported:
+                raise ServiceError("effort-not-allowed", 400, {"effort": def_effort})
+
+        for tname in prof.tools:
+            if tname not in core_tools:
+                raise ServiceError("tool-not-registered", 400, {"profileId": prof.id, "tool": tname})
+        profile_tool_set = set(prof.tools)
+        for tname in prof.deferred_tools or ():
+            if tname not in core_tools:
+                raise ServiceError("tool-not-registered", 400, {"profileId": prof.id, "tool": tname})
+            if tname not in profile_tool_set:
+                raise ServiceError("invalid-profile", 400, {"field": "deferredTools", "tool": tname})
+        for tname in (prof.tool_scheduling or {}).get("serialTools") or ():
+            if tname not in core_tools:
+                raise ServiceError("tool-not-registered", 400, {"profileId": prof.id, "tool": tname})
+            if tname not in profile_tool_set:
+                raise ServiceError("invalid-profile", 400, {"field": "toolScheduling.serialTools", "tool": tname})
+
+        if isinstance(prof.delegation, dict):
+            for target_pid in prof.delegation.get("allowedProfiles") or ():
+                if target_pid not in profile_map:
+                    raise ServiceError("unknown-profile", 400, {"profile": prof.id, "target": target_pid})
+
+    tool_fingerprints = {name: tool_fingerprint(tdef) for name, tdef in all_tools.items()}
+    canonical_desc = _build_canonical_descriptor(
+        default_profile_id=eff_default_profile_id,
+        workspace_instructions=workspace_instructions,
+        providers=provider_map,
+        profiles=profile_map,
+        core_tools=core_tools,
+        tool_groups=candidate_groups,
+    )
+
+    return HostSurfaceSnapshot(
+        generation=generation,
+        providers=provider_map,
+        profiles=profile_map,
+        default_profile_id=eff_default_profile_id,
+        startup_mcp_tools=mcp_core,
+        static_core_tools=static_core,
+        core_tools=core_tools,
+        tool_groups=candidate_groups,
+        all_tools=all_tools,
+        tool_fingerprints=tool_fingerprints,
+        workspace_instructions=workspace_instructions,
+        canonical_descriptor=canonical_desc,
+    )
+
+
+def _same_policy(a: Any, b: Any) -> bool:
+    if callable(a) or callable(b):
+        return a is b
+    return a == b
+
+
+def surface_descriptors_equal(old: HostSurfaceSnapshot, new: HostSurfaceSnapshot) -> bool:
+    return old.canonical_descriptor == new.canonical_descriptor
+
+
+def surface_callables_equal(old: HostSurfaceSnapshot, new: HostSurfaceSnapshot) -> bool:
+    """Compare identity (``is``) of EVERY executable callable across tools and profiles."""
+    if set(old.all_tools) != set(new.all_tools):
+        return False
+    for name, old_t in old.all_tools.items():
+        new_t = new.all_tools[name]
+        if (
+            old_t.execute is not new_t.execute
+            or old_t.parse is not new_t.parse
+            or old_t.to_model is not new_t.to_model
+            or old_t.to_model_parts is not new_t.to_model_parts
+            or not _same_policy(old_t.approval_policy, new_t.approval_policy)
+        ):
+            return False
+
+    if set(old.profiles) != set(new.profiles):
+        return False
+    for pid, old_p in old.profiles.items():
+        new_p = new.profiles[pid]
+        if old_p.completion.get("validate") is not new_p.completion.get("validate"):
+            return False
+        if old_p.completion.get("onBeforeSettle") is not new_p.completion.get("onBeforeSettle"):
+            return False
+        old_presets = old_p.completion.get("settlePresets") or {}
+        new_presets = new_p.completion.get("settlePresets") or {}
+        if set(old_presets) != set(new_presets):
+            return False
+        for k, fn in old_presets.items():
+            if fn is not new_presets[k]:
+                return False
+        old_hitl_pol = (old_p.human_interaction or {}).get("approvalPolicy")
+        new_hitl_pol = (new_p.human_interaction or {}).get("approvalPolicy")
+        if not _same_policy(old_hitl_pol, new_hitl_pol):
+            return False
+
+    return True
+
+
+def retired_tool_definitions(old: HostSurfaceSnapshot, new: HostSurfaceSnapshot) -> list[ToolDefinition]:
+    """Return old ToolDefinition instances that were removed or replaced (by schema or closure)."""
+    retired: list[ToolDefinition] = []
+    for name, old_t in old.all_tools.items():
+        new_t = new.all_tools.get(name)
+        if new_t is None:
+            retired.append(old_t)
+            continue
+        if (
+            old_t.group != new_t.group
+            or old.tool_fingerprints.get(name) != new.tool_fingerprints.get(name)
+            or old_t.execute is not new_t.execute
+            or old_t.parse is not new_t.parse
+            or old_t.to_model is not new_t.to_model
+            or old_t.to_model_parts is not new_t.to_model_parts
+            or not _same_policy(old_t.approval_policy, new_t.approval_policy)
+        ):
+            retired.append(old_t)
+    return retired
+
+
+def compose_turn_surface(
+    pinned_core: HostSurfaceSnapshot,
+    live_surface: HostSurfaceSnapshot,
+) -> HostSurfaceSnapshot:
+    """Combine turn-pinned core surface with live dynamic toolGroups for mid-turn BoundaryCommit.
+
+    If a pinned core tool also exists in ``live_surface.core_tools`` with an identical
+    ``tool_fingerprint``, adopt the live ``ToolDefinition`` so same-schema closure refreshes
+    (``execute`` / ``parse`` / ``to_model`` / ``to_model_parts`` / ``approval_policy``) take
+    effect seamlessly without fingerprint mismatch.
+    """
+    if pinned_core is live_surface:
+        return pinned_core
+    merged_core: dict[str, ToolDefinition] = {}
+    for name, pinned_tdef in pinned_core.core_tools.items():
+        live_tdef = live_surface.core_tools.get(name)
+        if (
+            live_tdef is not None
+            and live_surface.tool_fingerprints.get(name) == pinned_core.tool_fingerprints.get(name)
+        ):
+            merged_core[name] = live_tdef
+        else:
+            merged_core[name] = pinned_tdef
+
+    merged_groups: dict[str, ToolGroupState] = {}
+    all_tools: dict[str, ToolDefinition] = dict(merged_core)
+    fingerprints: dict[str, str] = {
+        name: pinned_core.tool_fingerprints[name] for name in merged_core
+    }
+    for gid, grp in live_surface.tool_groups.items():
+        kept_tools = tuple(t for t in grp.tools if t.name not in merged_core)
+        merged_groups[gid] = ToolGroupState(
+            group=grp.group,
+            kind=grp.kind,
+            delivery=grp.delivery,
+            enabled=grp.enabled,
+            tools=kept_tools,
+            tool_names=tuple(t.name for t in kept_tools),
+        )
+        for t in kept_tools:
+            all_tools[t.name] = t
+            fingerprints[t.name] = live_surface.tool_fingerprints[t.name]
+
+    return HostSurfaceSnapshot(
+        generation=live_surface.generation,
+        providers=pinned_core.providers,
+        profiles=pinned_core.profiles,
+        default_profile_id=pinned_core.default_profile_id,
+        startup_mcp_tools=pinned_core.startup_mcp_tools,
+        static_core_tools=pinned_core.static_core_tools,
+        core_tools=merged_core,
+        tool_groups=merged_groups,
+        all_tools=all_tools,
+        tool_fingerprints=fingerprints,
+        workspace_instructions=pinned_core.workspace_instructions,
+        canonical_descriptor=pinned_core.canonical_descriptor,
+    )
