@@ -1,0 +1,120 @@
+# 03 · Layer 1：统一会话、对话树拓扑与三维配额
+
+> 对应共同合同：[conversation-runtime@0.3.0](../../openspec/specs/conversation-runtime/spec.md) · [session-configuration@0.4.0](../../openspec/specs/session-configuration/spec.md)
+
+Layer 1 是 Solaris Agent 的实体模型核心：以**统一 `Session` + 树形 `Conversation` 注册表 + 声明式 `Profile`** 彻底替代早期四通道（`generation` / `workflow` / `interactive` / `loop`）与内置 IAM。根对话 `'main'`、宿主直接创建的专职子对话与模型委派派生的子对话在内核中 **100% 同构**。
+
+---
+
+## 1. 声明式 `Profile` 全字段参考手册
+
+宿主通过 `defineProfile` / `define_profile` 声明角色画像。纯数据字段在构建期冻结并计入 `implementationHash`，宿主函数回调（`completion.validate`、`completion.onBeforeSettle`、`completion.settlePresets`）作为显式函数槽保留。
+
+| 顶级字段 | 类型与默认值 | 职责与硬约束 |
+|---|---|---|
+| `id` | `string`（必填） | 匹配 `PROFILE_ID`，同服务内唯一 |
+| `instructions` | `string`（必填） | 角色核心系统指令（装入上下文 Layer 1） |
+| `instructionPresets` | `Record<string, string>` | 命名指令预设，可在运行期经 `Directive` `{ type: 'instructions', preset }` 切换 |
+| `models` | `{ default, allowed?, defaultEffort?, maxOutputTokens? }` | `default` 必须属于 `providers` 目录；若声明 `allowed`，`default` 必须在 `allowed` 中 |
+| `tools` | `string[]`（默认 `[]`） | 本角色允许装配的领域业务工具白名单（不含保留名，须全部已在 `registeredTools` 或 `mcpSources` 注册） |
+| `deferredTools` | `string[]` | 初始仅向模型暴露摘要、需经内置 `search_tools` 按需准入后才在下一请求装入完整 Schema 与 `usagePrompt` 的工具子集 |
+| `completion` | `{ mode: 'open' \| 'strict' \| 'collaborative', outputSchema?, validate?, onBeforeSettle?, settlePresets?, maxSettleBounces? }` | 轮次闭合策略（默认 `{ mode: 'open' }`）；`strict`/`collaborative` 必填 `outputSchema` 并自动装配 `submit_turn_output`；三种模式均支持通用 `CompletionGate`（详见 [第 04 章](04-layer2-react-scheduler-directives-and-settle.md#4-通用-completiongate-结算裁决器)） |
+| `retention` | `'persistent' \| 'ephemeral'`（默认 `'persistent'`） | `'persistent'` 完轮回 `idle` 并持续保留上下文与槽位直至显式关闭；`'ephemeral'` 完轮自动归档为 `closed` 并立即释放父对话活跃子槽位 |
+| `delegation` | `{ allowedProfiles?, maxDepth, maxActiveChildren, defaultRetention?, allowCommunication? }` | 开启后同源装配五正交跨对话协作工具（详见 [第 05 章](05-layer3-sideband-collaboration-and-events.md#3-五正交跨对话内置工具)） |
+| `toolScheduling` | `{ maxConcurrentTools?, serialTools? }` | `maxConcurrentTools`（默认 `1`）定义 `ConcurrentPool` 最大并行槽位；`serialTools` 声明需进入 `ExclusiveSerial` 严格互斥执行的工具名 |
+| `background` | `{ maxTasks?, allowDetach? }` | 配合工具的 `background` 声明启用长驻后台任务表并按需自动挂载 `background_task` 控制工具 |
+| `humanInteraction` | `{ allowAskUser?, askTimeoutMs?, onAskTimeout?, approvalTimeoutMs?, onApprovalTimeout?, approvalPolicy? }` | 默认 `askTimeoutMs = 300_000`、`approvalTimeoutMs = 300_000`、`onAskTimeout = 'return_timeout_notice'`、`onApprovalTimeout = 'deny_and_fail'`（详见 [第 07 章](07-layer5-hitl-watch-taskboard-and-surface.md#1-持久化非破坏性-hitl-interactionchannel)） |
+| `taskBoard` | `boolean \| TaskBoardOptions`（默认禁用） | `true` 展开为 `{ visibility: 'tree', staleStepsReminder: 4, requireCleanOnSettle: true, maxItems: 24 }`（详见 [第 07 章](07-layer5-hitl-watch-taskboard-and-surface.md#2-可选每对话结构化任务黑板-taskboard)） |
+| `knowledge` | `{ staticText?, skillsDirectory?, defaultSkills?, onDemandSkills?, discoverableSkills? }` | 静态知识注入、会话快照技能与按需 `search_skills` / `load_skill` 目录（详见 [第 06 章](06-layer4-context-compaction-and-recall.md#5-按需发现与大附件续读工具)） |
+| `context` | `{ headroomTokens?, compaction?, recall? }` | `compaction` 默认 `backgroundTriggerRatio: 0.75`、`blockingLimitRatio: 0.95`；`recall: { synthesis?: boolean }` 控制 `recall_context` 辅助合成 |
+| `limits` | `TurnQuotaOptions & WatchdogOptions & SessionLimitOptions` | 三维解耦配额（见本文 §4） |
+
+---
+
+## 2. `Conversation` 四态生命周期与 `ConversationRegistry`
+
+### 2.1 对话生命周期状态机
+
+每个 `Conversation` 在 `SessionJournal`（`conversation:<cid>`）中持有严格四态 `lifecycle`：
+
+```text
+          create / spawn
+                |
+                v
+           +---------+   followUp / postEvent(wake) / inbox
+           |  idle   |---------------------------------------+
+           +---------+                                       |
+             ^     |                                         v
+   turn完成  |     | cancel(closeConversation:true)     +----------+
+ (persistent)|     |                                    |  active  |
+             |     v                                    +----------+
+             |  +--------+   ephemeral 完轮 / cancel(close) |   ^
+             +--| closed |<---------------------------------+   |
+                +--------+                                  |   |
+                     ^          interrupt([]) / quota_paused|   | steer / resume()
+                     |          / host_pause                v   |
+                     | cancel(closeConversation:true)   +----------+
+                     +----------------------------------|  paused  |
+                                                        +----------+
+```
+
+- **`paused` 三类显式原因（`pauseReason`）**：
+  - `'user_interrupt'`：宿主发送空行为集 `interrupt([])` 主动挂起。
+  - `'quota_paused'`：会话累计 Token 达到 `maxSessionTokens` 水位线自动挂起（保留 Tier 1 计数器，宿主可通过 `session.updateLimits({ maxSessionTokens })` 扩容后再 `resume()`）。
+  - `'host_pause'`：`CompletionGate` `onBeforeSettle` 返回 `{ action: 'pause', reason? }` 挂起并持久化可选 `pauseNote`（详见 [第 04 章](04-layer2-react-scheduler-directives-and-settle.md#44-pausedhost_pause-冷恢复无损重入)）。
+- **停稳语义（`whenIdle()`）**：对话处于 `idle`、`paused` 或 `closed` 且无在途调度/后台任务/未消费唤醒时均视为停稳，**`paused` 绝不会让 `session.whenIdle()` 死等**。
+
+### 2.2 树拓扑不变量与守卫
+
+`Session.conversations`（`ConversationRegistry`）强制维护以下五条硬不变量：
+
+1. **单焦点路由（`foregroundConversationId`）**：会话初始化时指向根对话 `'main'`；`session.submit()` / `session.directive()` 省略 `conversationId` 时默认路由至前台焦点，宿主可经 `conversations.setForeground(cid)` 切换焦点，也可在任意调用中显式传入 `conversationId` 旁路直达任意对话。
+2. **`birthTools` 出生交集冻结**：子对话创建时（无论经宿主 `conversations.create()` 还是模型 `conversation_spawn`），其永久工具上限强制冻结为 **`parent.birthTools ∩ childProfile.tools`**（后续任何 `Directive` `{ type: 'tools' }` 或 `rebind` 均无法突破出生交集）。
+3. **活跃子槽位与深度守卫**：
+   - 未关闭的 `'persistent'` 与活跃的 `'ephemeral'` 子对话均占用父对话 `maxActiveChildren`（超限报 `409 max-active-children` / `delegation-capacity`）；仅当子对话进入 `'closed'` 才释放槽位。
+   - 每个对话持久记录 `depth` 与 `remainingDepth`（超限报 `409 conversation-depth-exceeded` / `delegation-depth-exceeded`）。
+4. **取消隔离**：模型调用 `conversation_cancel` 仅允许取消当前对话的**直接后代**，越权取消兄弟/祖先/自身立即返回结构化 **`403 not-descendant`**。
+5. **四不变量原子 `reparent(cid, newParentId)`**：迁移父子关系时单批原子校验：① 禁止将根对话移为子对话、禁止移至自身或自身后代形成环（`400 conversation-cycle` / `invalid-reparent`）；② 目标父对话未关闭且 `maxActiveChildren` 有余量；③ **`remainingDepth` 严格单调不增**（即使迁移到更浅的父节点，已耗尽的 `remainingDepth = 0` 绝不会凭空复活权限）；④ `birthTools` 保持原出生交集不膨胀。
+
+---
+
+## 3. 宿主权威 `Conversation.metadata` 与 `resolveSpawnMetadata`
+
+SDK 零内置 IAM，通过只读 `Conversation.metadata` 把业务隔离上下文（租户 ID、工作树路径、沙盒 ID、工单号等）无损透传到全部宿主扩展点：
+
+- **格式约束**：合法可持久化 JSON 对象，序列化后 **`<= 16 KiB`**（`MAX_CONVERSATION_METADATA_BYTES = 16384`），违规报 `400 invalid-metadata`。
+- **防 Confused Deputy 铁律**：模型内置工具 `conversation_spawn` **严禁接受 `metadata` 参数**，任何来自模型参数注入的 `metadata` 字段均被拒绝；模型无法伪造工作目录或租户身份。
+- **四回调一致只读透传**：三语言统一在以下四类宿主回调中提供只读 `conversationMetadata`（Python `conversation_metadata` / Rust `conversation_metadata`）：
+  1. `ToolDefinition.execute(args, ctx)` → `ctx.conversationMetadata`
+  2. `ApprovalPolicy(args, ctx)` → `ctx.conversationMetadata`
+  3. `CompletionPolicy.validate(candidate, ctx)` → `ctx.conversationMetadata`
+  4. `CompletionPolicy.onBeforeSettle(ctx)` / `settlePresets` → `ctx.conversationMetadata`
+- **动态子对话隔离钩子 `resolveSpawnMetadata`**：
+  - 宿主在 `createAgentServer({ resolveSpawnMetadata })` 注册可选异步钩子。
+  - 当模型调用 `conversation_spawn` 时，内核采用**两阶段并发预留防竞态协议**：阶段一在提交锁内先预占 `maxActiveChildren` 槽位 → 阶段二在锁外调用 `resolveSpawnMetadata({ sessionId, parentConversationId, parentProfileId, parentMetadata, childConversationId, profileId })`（宿主可为每个新子对话动态创建独立 Git worktree 或沙盒目录并返回专属 metadata；若钩子抛错或父对话被并发取消，内核自动回滚槽位并零残留）→ 阶段三原子落盘子对话。
+  - 省略该钩子时，子对话默认只读继承父对话 `metadata`。
+
+```ts
+// TypeScript：为每个模型派生的子对话动态分配独立隔离工作树
+const server = await createAgentServer({
+  dataDir,
+  profiles, providers, registeredTools, resolveCredential,
+  resolveSpawnMetadata: async ({ childConversationId, parentMetadata }) => {
+    const repoRoot = String(parentMetadata?.repoRoot ?? '');
+    const worktreeDir = await provisionWorktree(repoRoot, childConversationId);
+    return { ...parentMetadata, workspaceDir: worktreeDir };
+  },
+});
+```
+
+---
+
+## 4. 三维解耦配额（`Profile.limits`）
+
+SDK 将“自主步数限制”、“系统活性超时”与“全局成本防爆”彻底解耦为三层正交配额，互不误伤：
+
+| 层级 | 字段 | 作用范围与触发语义 |
+|---|---|---|
+| **Tier 1 · 单轮软自主预算** | `maxTurnSteps`、`maxTurnModelCalls`、`maxTurnToolCalls`、`turnDurationMs`、`maxQueuedInputs` | 绑定单次 `Turn`，**每次对话回到 `idle` 自动归零**；超限仅终止本轮（`429 turn-step-limit` / `turn-model-limit` / `turn-tool-limit` / `408 turn-duration-exceeded`），不破坏会话。注意：**等待 `ask_user` 人类回复期间自动暂停 `turnDurationMs` 计时**；`sideband` 旁路调用不消耗 Tier 1 预算 |
+| **Tier 2 · 单步活性看门狗** | `streamIdleTimeoutMs`、`toolExecutionTimeoutMs` | 防网络假死与僵死工具。长驻健康工具可通过调用 **`ctx.heartbeat()`** 不断重置单次 `toolExecutionTimeoutMs` 计时器而无需放大静态超时 |
+| **Tier 3 · 会话总 Token 水位** | `maxSessionTokens`（也可在 `createSession` 覆写，或运行期通过 `session.updateLimits` / `Directive` `sessionQuota` 调整） | 累计整会话全用途 Token（含主轮、子对话与旁路）达到水位时，**绝不销毁会话**，而是将对话安全停驻于 **`Paused(quota_paused)`** 并保留 Tier 1 计数；宿主经 `session.updateLimits({ maxSessionTokens: higherOrNull })` 放宽水位后调用 `session.resume()` 无损续跑 |

@@ -162,8 +162,9 @@ Solaris Agent 以**统一的 `Session` 与树形 `Conversation` 实体**替代�
 
 常用入口：
 
+- **逐层使用与内核参考手册（推荐首选）**：阅读 [Solaris Agent Kernel Reference Manual（v0.7.0）](docs/manual/README.md)（按存储/锁、服务装配/三协议、Layers 1–5、恢复/分叉、错误码与宿主范式逐层展开）。
 - **理解场景与范围**：阅读 [产品需求 PRD](docs/prd/README.md) 与 [交付记录](docs/prd/delivery-plan.md)。
-- **理解系统架构与机制**：阅读 [Solaris Agent 架构设计](docs/design/README.md) 与 [共同 OpenSpec 规格](openspec/README.md)。
+- **理解系统架构与共同合同**：阅读 [Solaris Agent 架构设计](docs/design/README.md) 与 [共同 OpenSpec 规格](openspec/README.md)。
 - **本地开发、测试与打包验证**：阅读 [开发与验收入口](docs/development.md)、[发布流程](docs/release.md) 与 [跨语言实施矩阵](docs/implementation-matrix.md)。
 
 ## 快速验证

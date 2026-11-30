@@ -1,6 +1,6 @@
 # 本地开发与验证指南
 
-TypeScript、Rust、Python 三套原生 SDK 各自独立构建，共同满足根 [OpenSpec](../openspec/README.md) 合同。业务应用在进程内装配 channel、模型目录、工具、授权回调与凭证解析器；对外 HTTP/SSE 路由、认证中间件与容器部署由宿主应用负责。
+TypeScript、Rust、Python 三套原生 SDK 各自独立构建，共同满足根 [OpenSpec](../openspec/README.md) 合同（完整逐层特性与用法见 [Kernel Reference Manual](manual/README.md)）。业务应用在进程内装配声明式 `Profile`、三协议模型目录（`providers`）、本机与 MCP 工具、可选 `storage` 布局/锁配置及凭证解析器（`resolveCredential`）；对外 HTTP/SSE 路由、业务 IAM 身份认证与容器部署由宿主应用负责。
 
 | 语言 | 原生实现规格 | 包文档与源码导航 |
 |---|---|---|
@@ -25,7 +25,7 @@ done
 
 - **TypeScript 运行时要求 Node.js >= 24**：`src/storage/lock.ts` 使用内置 `node:sqlite` 模块。若系统默认 `node` 为 Node 22，直接运行 `npm test` 会因 `ERR_UNKNOWN_BUILTIN_MODULE` 报错，需在命令前显式设置 `PATH=/opt/homebrew/bin:$PATH`。
 - **Rust 构建目录清理**：Rust 编译产物占用空间较大，完成本地验证或打包检查后应执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本项目 `target/`，保留 `Cargo.lock` 与全局 Cargo 缓存。
-- **数据卷单写者约束**：同一 `dataDir` 同时只能由一个 `AgentServer` 实例持有卷锁。读取、等待与观察流断开不会取消已接纳工作；进程重启后需由宿主显式调用 `recover` 推进未完结工作。
+- **数据卷与会话双粒度排他锁约束**：默认 `lockScope: 'volume'` 下同一 `dataDir` 同时只能由一个 `AgentServer` 实例持有卷锁（`.lock`）；若需多终端无守护进程共享 `dataDir` 并发操作不同会话，请配置 `storage.lockScope: 'session'`（详见 [存储与排他锁手册](manual/01-storage-and-locking.md)）。读取、等待与观察流断开不会取消已接纳工作；进程重启后需由宿主显式调用 `recover` 推进未完结工作。
 
 ## SDK 包消费与发布检查
 
@@ -41,7 +41,7 @@ python/.venv/bin/python rust/scripts/check-package.py
 
 各脚本验证范围：
 
-- [scripts/check-release.py](../scripts/check-release.py)：核对根 `README.md` 的整体版本、三语言包版本映射、11 项共同 schema 版本与各 `openspec/specs/*/spec.md` 声明一致，检查 `package-lock.json`、`uv.lock`、`Cargo.lock` 版本同步，并校验根与三语言目录的 `LICENSE` 及发布元数据。支持传入 `--tag vX.Y.Z` 校验拟发布标签。
+- [scripts/check-release.py](../scripts/check-release.py)：核对根 `README.md` 的整体版本、三语言包版本映射、12 项共同 schema 版本与各 `openspec/specs/*/spec.md` 声明一致，检查 `package-lock.json`、`uv.lock`、`Cargo.lock` 版本同步，并校验根与三语言目录的 `LICENSE` 及发布元数据。支持传入 `--tag vX.Y.Z` 校验拟发布标签。
 - [typescript/scripts/check-package.mjs](../typescript/scripts/check-package.mjs)：执行 `npm pack`（触发 `prepack` 构建 `dist/`），校验归档仅包含 `package.json`、`README.md`、`LICENSE` 与 `dist/src/**`，在临时目录安装 tarball 后运行 ESM 运行时消费与 `tsc --noEmit --strict` 类型声明解析检查。
 - [python/scripts/check-package.py](../python/scripts/check-package.py)：在临时目录构建 wheel 并安装到独立虚拟环境，验证默认安装不含可选 `mcp` 依赖、`--mcp` 模式正确安装并暴露 `define_mcp_tools`。
 - [rust/scripts/check-package.py](../rust/scripts/check-package.py)：在独立 `CARGO_TARGET_DIR` 中执行 `cargo package --locked`，校验 `.crate` 归档严格落在 `Cargo.toml` 的 `include` 白名单内，并在源码外构造独立 consumer crate 执行编译与运行验证。
@@ -74,7 +74,7 @@ cd .. && PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py pyt
 
 1. **共同语义变更**：修改公开接口、错误码、持久语义或执行边界时，先更新根 `openspec/` 规格与对应设计文档，再同步实现并验证 TypeScript、Rust、Python 三套 SDK。三语言全部通过后才可宣称跨语言完成。
 2. **单语言内部变更**：仅调整某一语言的内部结构、并发原语或性能优化且不改变公开行为时，在该语言的 `openspec/` 与模块 `README.md` 记录并运行该语言全量验证。
-3. **对抗性边界验证**：新增或修改核心流程时，测试需覆盖持久接纳幂等、三态授权（含 `unknown` 阻塞与撤权）、停止决定优先于迟到成功、冻结请求与原期限恢复、工具配对与 `result-unknown` 恢复、观察流只读隔离。
+3. **对抗性边界验证**：新增或修改核心流程时，测试需覆盖持久接纳幂等、POSIX 锁与过期 inode / 大小写别名隔离、停止决定优先于迟到成功、冻结请求与三维配额、工具配对与 `result-unknown` 恢复、HITL 超时默认降级、跨进程只读安全点分叉以及有界观察流 `503 slow-observer` 隔离。
 4. **证据边界说明**：本地受控模型协议、临时数据卷与子进程 `SIGKILL` 测试不得表述为外部真实大模型 provider、生产 IAM、远端业务 MCP 或物理主机断电验收。
 
 ## 历史共同对照脚本说明

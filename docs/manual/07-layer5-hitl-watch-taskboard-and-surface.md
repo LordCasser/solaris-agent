@@ -1,0 +1,117 @@
+# 07 · Layer 5：HITL 交互通道、TaskBoard、有界 Watch 与只读表面
+
+> 对应共同合同：[human-interaction@0.1.0](../../openspec/specs/human-interaction/spec.md) · [session-service@0.7.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@0.6.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@0.3.0](../../openspec/specs/usage-statistics/spec.md)
+
+Layer 5 是内核面向外部世界（人类审批、前端 UI、状态大盘与计费审计）的完整出站界面，严格遵循**非破坏性持久读取、有界背压保护与零副作用纯投影**三项原则。
+
+---
+
+## 1. 持久化非破坏性 HITL：`session.interactions`
+
+所有需要人类介入的挂起点（`ask_user` 提问与 `tool_approval` 工具审批）均由传输无关的持久化队列 **`session.interactions`**（`InteractionChannel`）统一托管。
+
+### 1.1 两类内置交互与槽位隔离
+
+| `kind` | 触发条件 | 调度车道与槽位语义 | 超时默认降级（必填有限 `expiresAt`） |
+|---|---|---|---|
+| **`ask_user`** | `Profile.humanInteraction.allowAskUser === true` 且模型调用内置 `ask_user` | **`SuspendWait` 零槽位挂起**：不占用 `maxConcurrentTools` 槽位，不阻塞同批其他工具，且**自动暂停 Tier 1 `turnDurationMs` 计时** | 默认 `300_000 ms`；`onAskTimeout: 'return_timeout_notice'`（默认，向模型返回非报错超时说明让其自行降级）或 `'fail_tool'` |
+| **`tool_approval`** | `approvalPolicy`（优先级 `Tool > Profile > 'never'`）返回 `'always'` 或动态返回 `true` / `{ status: 'require_approval' }` | 等待审批期间**立即释放 `ConcurrentPool` 槽位**供已获准的兄弟工具先行；动态返回 `false` / `{ status: 'deny' }` 直接拒执且不建待决单 | 默认 `300_000 ms`；固定 `onApprovalTimeout: 'deny_and_fail'`（**安全默认拒绝，绝不执行外部副作用**） |
+
+### 1.2 持久化非破坏性消费契约
+
+1. **先落盘后挂起**：每张交互单在挂起对话或通知宿主前，必先将 `interaction:<interactionId>`（`status: 'pending'`）经 `SessionJournal` `fsync` 落盘。
+2. **拉/推非阅后即焚**：
+   - `interactions.listPending({ conversationId?, kind? })` 与 `interactions.get(id)` 为纯同步无副作用读取，反复拉取绝不销毁消息；
+   - `interactions.subscribe({ conversationId?, kind?, replayPending?, signal? })` 支持连接建立时自动重放全部未决单，网络断连重连后仍可完整找回；
+   - `createAgentServer({ onInteraction })` 支持同步/异步钩子，甚至允许在 `onInteraction` 内**同步原地 `resolve()`** 自动审批而无需二次往返。
+3. **幂等与 409 冲突结算**：
+   - `interactions.resolve(id, resolution)` 先校验载荷结构（`ask_user`: `{ answer?, selectedOptionIds?, data? }`；`tool_approval`: `{ approved: boolean, reason? }`），再经 `Journal` 落盘后才唤醒挂起协程。
+   - 对已结算的同一 `id` 提交**规范 JSON 完全相同**的回复 → 幂等返回原 `InteractionRecord`；提交不同回复或在超时/取消后迟到回复 → 严格拒绝 **`409 interaction-already-settled`**。
+4. **32 位定时器安全与重启续跑**：长截止时间采用分段定时器防 Node 32 位溢出；进程 `SIGKILL` 重启后，未过期 `pending` 单在 `session.recover()` 按剩余窗口重新挂载定时器，已过期单在恢复阶段一按 `timeoutBehavior` 确定性结算。
+
+```ts
+// TypeScript：订阅并结算审批单与提问单
+for await (const req of session.interactions.subscribe({ replayPending: true, signal })) {
+  if (req.kind === 'tool_approval') {
+    const ok = await promptOperatorApprove(req.payload);
+    await session.interactions.resolve(req.interactionId, { kind: 'tool_approval', approved: ok });
+  } else if (req.kind === 'ask_user') {
+    const answer = await promptUserQuestion(req.payload);
+    await session.interactions.resolve(req.interactionId, { kind: 'ask_user', answer });
+  }
+}
+```
+
+---
+
+## 2. 可选每对话结构化任务黑板：`TaskBoard`
+
+`TaskBoard` 为业务宿主提供**“某对话当前正在执行什么事务（`activeHeadline`）+ 结构化多步进度清单”**的内核级原语，同时严格守护远端 Prefix KV Cache。
+
+### 2.1 三档渐进式配置（`Profile.taskBoard`）
+
+| 配置值 | 实际生效行为 |
+|---|---|
+| 省略或 `false`（默认） | **零开销关闭**：不装配 `task_board` 工具、不注入任何提示词、不写任何黑板存储记录 |
+| `true` | 开启默认配置：`{ visibility: 'tree', staleStepsReminder: 4, requireCleanOnSettle: true, maxItems: 24 }` |
+| `TaskBoardOptions` 对象 | 精细覆写：`visibility`（`'tree' \| 'ancestors' \| 'self'`）、`staleStepsReminder`（`0` 禁用过期提醒）、`requireCleanOnSettle`（结算前防悬空 `in_progress` 守卫）、`maxItems`（条目上限） |
+
+### 2.2 数据结构、工具车道与拓扑可见性
+
+- **持久化键**：`conv:<cid>:board`（随同文件分支 `rewind` 自动回滚继承），字段包含单调修订号 `rev`、五态计数汇总 `summary`（`pending | in_progress | done | blocked | skipped`）、有序 `items`（`id <= 64` 字符、`title <= 240` 字符、`note <= 1000` 字符）以及自动派生的当前语义标题 **`activeHeadline`**（首个 `in_progress` 项标题，上限 240 字符，无进行中项则为 `null`）。
+- **预置与读写**：
+  - 宿主可在 `createSession({ initialTasks })` 或 `conversations.create({ initialTasks })` 预置初始任务项；
+  - 模型经第 1 车道（`ImmediateControl` 零槽位）内置工具 `task_board({ action: 'update' | 'read', ... })` 维护自身黑板（允许与同批普通工具并发落盘）。
+- **跨对话拓扑可见性（`visibility`）**：
+  - `'tree'`（默认）：同一 `Session` 对话树内任意对话调用 `conversation_observe` 均可零模型采样读取目标对话的 `activeHeadline` 与 `taskBoard` 摘要；
+  - `'ancestors'`：仅目标自身及其祖先对话可读，兄弟或无关分支越权读取返回 **`403 board-access-denied`**；
+  - `'self'`：仅目标对话自身可读（宿主只读 API `session.taskBoard(cid)` / `conv.taskBoard()` / `WatchStream` 恒可读）。
+- **保 KV Cache 的第 7 层增量投影**：黑板变更**绝不写入 `system` 提示词**；仅在 `initial`（有预置任务未见）、`compacted`（压缩后需恢复当前清单）或 `stale`（存在 `in_progress` 项且超过 `staleStepsReminder` 步未更新）时，在 **Layer 7 末尾** 瞬态附带通知（Anthropic 协议下严格折叠于第 3 缓存断点之后，兼顾缓存命中与 Extended Thinking）。
+
+---
+
+## 3. 13 事件统一有界观察流：`session.watch()`
+
+`session.watch({ conversationId?, signal? })` 向宿主提供统一实时事件流，既可观察整会话也可精确过滤单个子对话：
+
+### 3.1 13 类标准事件全表
+
+| 事件 `type` | 持久化性质 | 核心字段与用途 |
+|---|---|---|
+| `snapshot` | 首帧必发 | 建立订阅立即推送当前 `commitSeq` 完整 `ActivityView`（含每个对话的 `activeHeadline` 与 `taskBoard` 摘要） |
+| `activity` | 边界快照 | 活动摘要变更推送 |
+| `delta` | 瞬态预览 | 模型流式增量（`kind: 'text' \| 'reasoning'`、`blockIndex`、`text`、`sequence`），不落盘 |
+| `turn_started` | 持久边界 | 轮次启动（`commitSeq`、`conversationId`、`turnId`、`requestId`、`branchId`） |
+| `turn_completed` | 持久边界 | 轮次完成（含 `output` 与 `outputKind: 'reply' \| 'contract'`） |
+| `turn_failed` | 持久边界 | 轮次失败（`code`、`details`） |
+| `turn_cancelled` | 持久边界 | 轮次取消 |
+| `conversation_state` | 持久边界 | `lifecycle` 与 11 相位 `phase` 跃迁，含 `pauseReason`、`pauseNote`、`activeTurnId` |
+| `tool` | 持久边界 | 工具调用状态摘要（`callRef`、`name`、`status` 等，**不含大体积参数与结果原文**） |
+| `tool_progress` | 瞬态进度 | 领域工具调用 `ctx.reportProgress(summary)` 触发（`summary` 512 字符截断，零日志落盘） |
+| `interaction` | 持久边界 | HITL 交互单创建/结算/超时/取消（完整 `InteractionRecord`） |
+| `task_board` | 持久边界 | 第 13 类事件：黑板修订变更（`rev`、`activeHeadline`、`summary`、`items`） |
+| `compaction_started` / `compaction_settled` | 成对通知 | 压缩起止（`trigger: 'background' \| 'blocking' \| 'manual'`、`status: 'committed' \| 'noop' \| 'cancelled' \| 'failed'`、`beforeTokens`/`afterTokens`；凡发 `started` 必成对发 `settled`） |
+
+### 3.2 有界背压与断流补差协议（`503 slow-observer`）
+
+- **硬队列上限**：每个订阅者独立持有有界缓冲——最多 **`128` 条事件**（`MAX_WATCH_QUEUE`）且总序列化字节不超过 **`1 MiB`**（`MAX_WATCH_QUEUE_BYTES`），持久通知与流式 `delta` 共用同一预算。
+- **绝不阻塞执行、绝不静默丢事件**：一旦慢消费端溢出，内核立即清空该订阅者未读缓冲并以结构化错误 **`503 slow-observer`**（`details: { constraint: 'observation', lastCommitSeq }`）显式结流；会话执行和其他订阅者完全不受影响。
+- **确定性重连补差**：宿主捕获 `slow-observer` 后，重新调用 `session.watch()` 立即取得最新 `snapshot`（带最新 `commitSeq`），若需补齐 `(lastCommitSeq, snapshot.commitSeq]` 期间的明细事实，直接调用下方只读查询入口即可。
+
+---
+
+## 4. 零副作用纯同步只读观察表面
+
+以下全部查询均从当前已提交内存快照纯同步投影，**零网络请求、零日志写入、零隐式恢复**：
+
+| 方法 | 返回结构与关键语义 |
+|---|---|
+| `session.view()` | 会话级元数据、根/前台对话 ID、绑定状态、安全点概览 |
+| `session.messages({ conversationId?, limit?, cursor? })` | 统一公开分页 `{ messages, nextCursor }`（无更多页恒为 `null`）；游标绑定 `(sessionId, branchId, head, untilCommit, nextIndex)` 固定快照，跨会话/冲突分支报 `400 invalid-cursor`；工具回执固定字段集 `{ index, role: 'tool', content, turnId, callRef, callId, name, isError }` |
+| `session.turns(conversationId?)` | 按物理接纳顺序的轮次与输入视图列表（含状态、输出或结构化错误摘要） |
+| `session.activity(conversationId?)` | 实时活动快照（各对话相位、在途请求与工具、`activeHeadline`、`taskBoard` 计数摘要） |
+| `session.taskBoard(conversationId?)` | 当前分支最新的 `TaskBoardRecord`（未启用返回 `null`） |
+| `session.context(conversationId?)` / `conv.contextBudget()` | 实时上下文窗口预算占用估算 |
+| `session.usage(query?)` | **五维总量语义**（`input` / `output` / `cacheRead` / `cacheWrite` / `reasoning`）逐字段确认计量；缺失字段保留未知绝不补零；支持按 `conversationId`、`turnId`、模型与用途（`turn \| sideband \| compaction \| recall`）分组聚合 |
+| `session.toolFacts(conversationId?)` / `session.toolFact(callRef)` | 已提交工具事实与错误详情（按分支路径投影） |
+| `session.response(requestRef)` | 冻结模型响应完整有序 `blocks`（含正文与 `reasoning` 块） |

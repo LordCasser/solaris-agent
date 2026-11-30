@@ -1,0 +1,96 @@
+# 06 · Layer 4：上下文装配、选择性压缩与零 LLM 召回
+
+> 对应共同合同：[context-compaction@0.2.0](../../openspec/specs/context-compaction/spec.md) · [tool-conversations@0.6.0](../../openspec/specs/tool-conversations/spec.md)
+
+Layer 4 管理有限模型上下文窗口内的全部信息流动，核心设计目标是：**在维持 100% 远端 Prefix KV Cache 稳定性的前提下，实现确定性的闭合单元选择性压缩与零模型调用原文召回**。
+
+---
+
+## 1. 上下文 7 层拼装结构与 KV Cache 保护铁律
+
+每次冻结模型请求时，运行时严格按固定顺序拼装上下文，确保前半段前缀跨步字节不变：
+
+```text
+[稳定前缀区 — 供远端 Prompt Caching 命中]
+  Layer 1  Foundation & Profile Instructions   基础护栏 + Profile.instructions（或预设）+ workspaceInstructions
+  Layer 2  Static Knowledge & Default Skills   Profile.knowledge.staticText + 默认加载的技能正文
+  Layer 3  Discoverable Skill Catalog          可发现技能摘要目录（受 catalogBudgetTokens 约束）
+  Layer 4a Runtime Tools Guidance              按能力开关同源生成的内置运行时工具说明（委派/黑板/交付/提问）
+  Layer 4b Active Domain Tool Usage Prompts    当前已激活业务工具的 usagePrompt（延迟工具准入后才出现）
+  Layer 5  Active Tool Declarations            冻结的 tools[] JSON Schema 列表
+  Layer 6  Conversation History                CompactionView（已折叠 c_<N> 摘要 + 保留 u_<N> 原文）+ RawTail 无锁拼接
+
+[瞬态尾区 — 绝不污染 Layer 1–5 稳定前缀]
+  Layer 7  Ephemeral Tail Projections          按需瞬态提醒（如 TaskBoard 跨压缩恢复 / 过期步数提醒）
+```
+
+### 关键缓存与协议保护规则
+1. **绝不在历史中间插入 `role: 'system'`**：`system` 角色仅出现在第 0 条稳定前缀中，历史压缩摘要锚点均以结构化用户/对话边界形式承载。
+2. **动态黑板永不写进 `system`**：`TaskBoard` 状态变更绝不修改 Layer 1–5；仅在初始注入、压缩后恢复或 `in_progress` 超过 `staleStepsReminder`（默认 4 步）未更新时，于 **Layer 7 末尾** 瞬态附带通知。
+3. **`anthropic-messages` 四断点与 Extended Thinking 兼容**：Anthropic 协议最多安放 4 个 `cache_control: { type: "ephemeral" }` 断点（依次覆盖 system、tools 末尾、倒数第二稳态历史边界等）；Layer 7 瞬态 `task_board_notice` 严格在安放第 3 缓存断点**之后**折叠进末尾 `user` 消息，既 100% 保护持久前缀缓存，又避免破坏 Extended Thinking 的 assistant 块边界。
+
+---
+
+## 2. 无副作用实时预算自省：`context()` 与 `contextBudget()`
+
+宿主可随时调用 `session.context(conversationId?)` 或 `conv.context()` / `conv.contextBudget()` 获取纯同步、零 I/O、零采样的实时窗口占用快照：
+
+- `contextTokens`：当前模型声明窗口上限；
+- `maxOutputTokens`：当前生效输出预留上限；
+- `headroomTokens`：安全余量（来自 `Profile.context.headroomTokens`）；
+- `availableInputTokens`：`contextTokens - maxOutputTokens - headroomTokens`；
+- `estimatedInputTokens`：当前已组装历史 + 系统前缀 + 工具声明 + 视觉图片瓦片的估算输入 Token；
+- `utilizationRatio`：`estimatedInputTokens / availableInputTokens`（用于判定是否接近 `0.75` 软水位或 `0.95` 硬水位）。
+
+---
+
+## 3. 闭合单元（`ContextUnit`）与选择性跨度压缩
+
+### 3.1 不可分割的闭合单元模型
+
+为杜绝传统“按消息条数硬切”破坏 `assistant(tool_calls) ↔ role: 'tool'` 配对或割裂思维链，内核将可见历史切分为严格不可分割的闭合单元序列（双命名空间避免多代压缩后 ID 碰撞）：
+
+- **`u_<N>`（原子原文单元）**：单调递增编号，例如一轮完整的 `[user]` 或 `[assistant(tool_calls), tool_1, ..., tool_k]` 或成对 `synthetic` 交换；**绝不从工具调用与回执中间切开**。
+- **`c_<N>`（已压缩摘要锚点）**：先前压缩产出的不可变摘要跨度；多代渐进压缩时保持单调递增编号不复用旧 ID。
+
+### 3.2 `CompactionPlan` 与 `sideband` 驱动
+
+压缩本身完全作为 `conversation.sideband({ kind: 'compact', ... })` 执行（100% 复用 Prefix KV Cache）：
+1. 模型仅接收闭合单元边界快照与分区提示词，在紧凑输出上限 **`maxOutputTokens <= 4096`** 下输出结构化 `CompactionPlan`（有序跨度列表，每段声明 `keep` 原文保留或 `compact` 结构化摘要 + `preservedRefs`）。
+2. 内核执行纯函数校验 `validateAndMaterializePlan`：核对跨度连续完整覆盖全部待压缩单元且无遗漏无重叠、确实产生净 Token 收益（若历史已被覆盖或无净收益则以 `status: 'noop'` 零提交返回，避免无意义写盘）。
+3. 摘要锚点显式标注 **`scope: "replaced_history_only"`**（防止模型误把局部摘要当成当前未压缩尾部状态），并经 `SidebandCommit.commitCompactionView()` 4-part CAS 提交至 `compaction-view:<cid>:<viewId>`。
+4. **无锁尾部拼接（`CompactionView + RawTail`）**：后台压缩覆盖截至 `coveredThroughSeq` 的前缀期间，前台对话可继续并发推进新步骤；视图提交后，后续采样直接拼接 `CompactionView(<= coveredThroughSeq) + RawTail(> coveredThroughSeq)`，**零阻塞、零丢失任何并发新消息**。
+
+---
+
+## 4. 双水位单飞协调与聚焦手动压缩 `compact()`
+
+`CompactionCoordinator` 为每个对话维护单飞协调器，保证同一时刻至多一个有效压缩运行并严格成对发出 `compaction_started` / `compaction_settled` 观察事件：
+
+| 触发类型 (`trigger`) | 触发条件 | 并发与容错行为 |
+|---|---|---|
+| **`background`（软水位）** | `utilizationRatio >= backgroundTriggerRatio`（默认 `0.75`） | 分离式后台异步运行，**完全不中断前台对话**；任何失败/异常内部吸收并报告 `status: 'failed'`，绝不导致前台轮次报错 |
+| **`blocking`（硬水位）** | `utilizationRatio >= blockingLimitRatio`（默认 `0.95`）或超出可用预算或上游返回 `context-overflow` | 进入 `BlockingCompact` 相位；**若已有在途 `background` 压缩则先单飞复用等待其结算**，再决定是否仍需补压；若压后仍不足则安全降级 |
+| **`manual`（手动聚焦）** | 宿主调用 `session.compact({ conversationId?, focus?, prompt?, model?, signal? })` 或 `conv.compact(...)` | 支持传 `focus` 指定保留重点（如 `"保留全部 SQLite 错误日志与行号"`）及可选覆写 `model`；**当传入非空 `focus` 时，若后台存在无焦点的软水位压缩，会显式抢占取消该后台任务（保证先发出 `status: 'cancelled'` 成对事件）再执行聚焦压缩** |
+
+```ts
+// TypeScript：对指定对话触发带保留重点的手动聚焦压缩
+const outcome = await conv.compact({
+  focus: 'Keep all database schema diffs and failing test assertions verbatim.',
+  model: 'anthropic/haiku', // 可选使用轻量模型（须在目录中声明）
+});
+// outcome: { compacted, commitSeq?, viewId?, coveredThroughSeq?, beforeTokens?, afterTokens?, reason? }
+```
+
+---
+
+## 5. 按需发现与大附件续读工具
+
+内核自动提供四组低 token 占用的按需拉取工具（均运行在 `ImmediateControl` 第 1 车道，不占并发槽位）：
+
+| 内置工具 | 启用条件 | 用途与核心约束 |
+|---|---|---|
+| **`recall_context`** | 存在已压缩历史（`CompactionView`） | 按闭合单元坐标 `[startUnitId, endUnitId]` 或词法检索**零 LLM 调用**精确回读被折叠的原始消息与工具证据；若 `Profile.context.recall.synthesis === true` 支持可选辅助合成（用量记入 `recall` 用途） |
+| **`read_artifact`** | 会话存在 `> 8 KiB` 截断证据、`> 64 KiB` 参数或同树交接附件 | 沿 `artifactRef` 按严格 UTF-8 字符边界分页续读全文直至 `done: true`；核验调用方归属（本对话生产或同树显式交接），越权或不存在报 `artifact-not-found` |
+| **`search_tools`** | `Profile.deferredTools` 非空 | 按关键词搜索延迟工具，准入后于下一冻结请求自动装入完整参数 Schema 与 `usagePrompt` |
+| **`search_skills` / `load_skill`** | `Profile.knowledge.discoverableSkills` 已配置 | 搜索技能目录并按 ID 从会话创建时冻结的 `skills.json` 快照加载正文（绝不动态读取已变更磁盘目录，杜绝路径穿越） |
