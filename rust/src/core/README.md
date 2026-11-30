@@ -6,10 +6,10 @@
 
 | 子模块 / 入口 | 职责说明 |
 |---|---|
-| [prompts.rs](prompts.rs) / [prompts/](prompts/README.md) | 7 份编译期内嵌提示词资产及分段加载器 |
-| [context.rs](context.rs) / [context/](context/README.md) | 系统消息拼装、逻辑单元切分（`u_<N>`/`c_<N>`）与 Layer 4 选择性压缩计划校验 |
+| [prompts.rs](prompts.rs) / [prompts/](prompts/README.md) | 8 份编译期内嵌提示词资产及分段加载器（含可选 `task-board.md`） |
+| [context.rs](context.rs) / [context/](context/README.md) | 系统消息拼装（按需挂载 `task_board` 指南）、逻辑单元切分（`u_<N>`/`c_<N>`）与 Layer 4 选择性压缩计划校验 |
 | [model.rs](model.rs) / [model/](model/README.md) | 模型目录解析、上下文预算、KV 一致载荷构建、流式采样执行、延迟调度投影与技能目录 |
-| [tool.rs](tool.rs) / [tool/](tool/README.md) | 工具注册与动态可见性、参数校验、内容寻址证据、5 泳道 `TurnScheduler`、自适应合并、`BackgroundTask`、`ApprovalGate`、`ask_user`、`submit_turn_output` 与可选 MCP |
+| [tool.rs](tool.rs) / [tool/](tool/README.md) | 工具注册与动态可见性、参数校验、内容寻址证据、5 泳道 `TurnScheduler`、自适应合并、`BackgroundTask`、`ApprovalGate`、`ask_user`、`submit_turn_output`、`task_board` 与可选 MCP |
 | [sideband.rs](sideband.rs) / [sideband/](sideband/README.md) | Layer 3 共享 KV 前缀只读旁路 `sideband()`/`probe()` 与四重 CAS `SidebandCommit` |
 | [conversation.rs](conversation.rs) / [conversation/](conversation/README.md) | 对话收件箱与多对话委派协作（`spawn`/`observe`/`ask`/`send`/`cancel` 及死锁图检测） |
 | [recall.rs](recall.rs) / [recall/](recall/README.md) | Layer 4 零 LLM 原文区间召回 `recall_context` |

@@ -11,11 +11,11 @@ flowchart TB
     L1["第 1 层：运行时核心安全护栏 (Core Guardrails)\n可信系统指令与外部输入隔离 · 严禁伪造未执行动作 · 合成协同记录解读准则"]
     L2["第 2 层：会话共享全局指令 (Workspace Instructions，可选)\n当前工作区通用的领域红线与全局背景约定"]
     L3["第 3 层：Profile 角色职责指令 (Role Instructions)\n当前对话的专项职责、分析方法论与产出质量要求"]
-    L4a["第 4a 层：内置运行时工具使用规范 (Runtime Tool Guidance)\n按当前开启的 allowAskUser / 委派协同 / CompletionPolicy / 异步并发与后台服务能力同源生成"]
+    L4a["第 4a 层：内置运行时工具使用规范 (Runtime Tool Guidance)\n按当前开启的 allowAskUser / taskBoard / 委派协同 / CompletionPolicy / 异步并发与后台服务能力同源生成"]
     L4b["第 4b 层：激活领域业务工具规范 (Domain Tool Prompts)\n仅提取当前 activeBinding.tools 中业务工具声明的 usagePrompt 确定性拼装"]
     L5["第 5 层：固定知识与已加载领域技能 (Knowledge & Skills)\nProfile 静态知识 + 默认或经 load_skill 动态加载的 SKILL.md 快照"]
     L6["第 6 层：有效历史流投影 (Projected Effective History)\n经 CompactionView 投影的闭合单元序列（含 keep 原文、compact 摘要与合成工具对）"]
-    L7["第 7 层：本步即时增量区 (Current Boundary Delta)\n新认领的外部输入 · 异步工具即时变动通知 · 本次新到达的 deferredResults"]
+    L7["第 7 层：本步即时增量区 (Current Boundary Delta)\n新认领的外部输入 · 异步工具即时变动通知 · 本次新到达的 deferredResults · 按需投递的瞬态 task_board_notice"]
 
     L1 --> L2 --> L3 --> L4a --> L4b --> L5 --> L6 --> L7
 ```

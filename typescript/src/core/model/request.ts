@@ -3,6 +3,7 @@ import type { ReasoningEffort } from '../../definitions/configOptions.js';
 import type { Provider, ProviderModel } from '../../definitions/provider.js';
 import { estimateInputTokens } from '../../llm/protocol.js';
 import type { ContentBlock, ModelMessage, ModelTool } from '../../llm/types.js';
+import type { TaskBoardNoticeProjection } from '../../records/taskBoard.js';
 import { clone } from '../../util/json.js';
 import { providerToolReceiptMessages, type LogicalModelMessage } from '../context/messages.js';
 import { projectSchedulingSchema } from '../tool/schedulingSchema.js';
@@ -49,6 +50,7 @@ export type FrozenRequest = {
   readonly compactionViewId?: string | null;
   readonly scheduling?: ScheduleProjection;
   schedulingHistory?: readonly ScheduleHistoryEntry[];
+  readonly taskBoardNotice?: TaskBoardNoticeProjection;
   result?: {
     readonly text: string;
     readonly blocks: ContentBlock[];
@@ -101,9 +103,35 @@ export function computeContextBudget(params: {
 export function providerRequest(request: FrozenRequest): FrozenRequest {
   const logical = clone(request.messages) as LogicalModelMessage[];
   const base = providerToolReceiptMessages(logical);
-  const messages = request.scheduling === undefined
+  const scheduled = request.scheduling === undefined
     ? base
     : schedulingMessages(base, request.scheduling, request.schedulingHistory ?? []);
+  const messages: ModelMessage[] = request.taskBoardNotice === undefined
+    ? scheduled
+    : [
+        ...scheduled,
+        {
+          role: 'assistant',
+          content: '',
+          synthetic: true,
+          toolCalls: [
+            {
+              id: request.taskBoardNotice.callId,
+              name: 'task_board_notice',
+              arguments: JSON.stringify({
+                reason: request.taskBoardNotice.reason,
+                rev: request.taskBoardNotice.rev,
+              }),
+            },
+          ],
+        },
+        {
+          role: 'tool',
+          callId: request.taskBoardNotice.callId,
+          content: request.taskBoardNotice.content,
+          synthetic: true,
+        },
+      ];
   const tools = request.tools === undefined
     ? undefined
     : request.scheduling === undefined

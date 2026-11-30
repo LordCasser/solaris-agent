@@ -24,6 +24,7 @@ export type DirectiveBehavior =
   | { readonly type: 'effort'; readonly effort: ReasoningEffort }
   | { readonly type: 'maxOutputTokens'; readonly maxOutputTokens: number }
   | { readonly type: 'instructions'; readonly preset?: string | null }
+  | { readonly type: 'settlePolicy'; readonly preset: string | null }
   | { readonly type: 'tools'; readonly tools: readonly string[] }
   | { readonly type: 'allowAskUser'; readonly allowAskUser: boolean }
   | { readonly type: 'skills'; readonly skills: readonly string[] }
@@ -53,6 +54,7 @@ export type ReducedBehaviorSet = {
   readonly effort?: ReasoningEffort;
   readonly maxOutputTokens?: number;
   readonly instructionsPreset?: string | null;
+  readonly settlePreset?: string | null;
   readonly tools?: readonly string[];
   readonly allowAskUser?: boolean;
   readonly skills?: readonly string[];
@@ -106,6 +108,7 @@ export function reduceBehaviorSet(behaviors: readonly DirectiveBehavior[] | unde
     effort?: ReasoningEffort;
     maxOutputTokens?: number;
     instructionsPreset?: string | null;
+    settlePreset?: string | null;
     tools?: readonly string[];
     allowAskUser?: boolean;
     skills?: readonly string[];
@@ -187,6 +190,14 @@ export function reduceBehaviorSet(behaviors: readonly DirectiveBehavior[] | unde
           throw new ServiceError('invalid-directive', 400, { slot });
         }
         out.instructionsPreset = item.preset === undefined ? null : (item.preset as string | null);
+        break;
+      }
+      case 'settlePolicy': {
+        onlyKeys(item, ['type', 'preset'], 'invalid-directive');
+        if (item.preset !== null && (typeof item.preset !== 'string' || item.preset.trim().length === 0)) {
+          throw new ServiceError('invalid-directive', 400, { slot });
+        }
+        out.settlePreset = item.preset === null ? null : item.preset.trim();
         break;
       }
       case 'tools': {
@@ -393,6 +404,23 @@ export function preflightDirectiveBinding(params: {
     }
   }
 
+  // 4b. `settlePolicy` preset validation against `profile.completion.settlePresets`
+  let nextSettlePreset = current.settlePreset;
+  if (reduced.settlePreset !== undefined) {
+    if (reduced.settlePreset === null) {
+      nextSettlePreset = null;
+    } else {
+      const presets = profile.completion.settlePresets;
+      if (presets === undefined || !Object.hasOwn(presets, reduced.settlePreset)) {
+        throw new ServiceError('invalid-directive', 400, {
+          slot: 'settlePolicy',
+          preset: reduced.settlePreset,
+        });
+      }
+      nextSettlePreset = reduced.settlePreset;
+    }
+  }
+
   // 5. Monotonic tool narrowing against `conversation.birthTools`
   let nextTools = current.tools;
   if (reduced.tools !== undefined) {
@@ -441,6 +469,7 @@ export function preflightDirectiveBinding(params: {
     ...(nextEffort === undefined ? {} : { effort: nextEffort }),
     ...(nextMaxOutputTokens === undefined ? {} : { maxOutputTokens: nextMaxOutputTokens }),
     ...(nextInstructionsPreset === undefined ? {} : { instructionsPreset: nextInstructionsPreset }),
+    ...(nextSettlePreset === undefined ? {} : { settlePreset: nextSettlePreset }),
     tools: [...nextTools],
     allowAskUser: nextAllowAskUser,
     ...(nextSkills === undefined ? {} : { skills: [...nextSkills] }),

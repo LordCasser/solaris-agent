@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::core::prompts::{
     ask_user_prompt, baseline_prompt, delegation_prompt, guard_prompt, scheduling_base_prompt,
-    submit_output_prompt,
+    submit_output_prompt, task_board_prompt,
 };
 use crate::core::tool::image_artifact::{load_stored_image_base64, omitted_image_placeholder};
 use crate::definitions::{ProfileDefinition, ToolDefinition};
@@ -85,6 +85,9 @@ pub(crate) fn assemble_system_prompt(
     }
     if has_ask_user {
         parts.push(ask_user_prompt().to_owned());
+    }
+    if profile.task_board.is_some() {
+        parts.push(task_board_prompt().to_owned());
     }
     if let Some(limit) = scheduling_limit
         && !active_tool_defs.is_empty()

@@ -21,6 +21,10 @@ DEFAULT_ASK_TIMEOUT_MS = 300_000
 DEFAULT_APPROVAL_TIMEOUT_MS = 300_000
 DEFAULT_BACKGROUND_TRIGGER_RATIO = 0.75
 DEFAULT_BLOCKING_LIMIT_RATIO = 0.95
+DEFAULT_MAX_SETTLE_BOUNCES = 5
+DEFAULT_TASK_BOARD_VISIBILITY = "tree"
+DEFAULT_TASK_BOARD_STALE_STEPS = 4
+DEFAULT_TASK_BOARD_MAX_ITEMS = 24
 
 
 def _invalid_profile(details: dict[str, Any] | None = None) -> ServiceError:
@@ -98,23 +102,140 @@ def _read_completion(value: Any) -> dict[str, Any]:
         return {"mode": "open"}
     if not is_json_object(value):
         raise _invalid_profile({"field": "completion"})
+    settle_keys = {
+        "onBeforeSettle",
+        "on_before_settle",
+        "settlePresets",
+        "settle_presets",
+        "maxSettleBounces",
+        "max_settle_bounces",
+    }
+    if "onBeforeSettle" in value and "on_before_settle" in value:
+        raise _invalid_profile({"field": "completion.onBeforeSettle"})
+    if "settlePresets" in value and "settle_presets" in value:
+        raise _invalid_profile({"field": "completion.settlePresets"})
+    if "maxSettleBounces" in value and "max_settle_bounces" in value:
+        raise _invalid_profile({"field": "completion.maxSettleBounces"})
+
+    on_before_settle = value.get("onBeforeSettle", value.get("on_before_settle"))
+    if on_before_settle is not None and not callable(on_before_settle):
+        raise _invalid_profile({"field": "completion.onBeforeSettle"})
+
+    raw_presets = value.get("settlePresets", value.get("settle_presets"))
+    parsed_presets: dict[str, Callable[..., Any]] | None = None
+    if raw_presets is not None:
+        if not is_json_object(raw_presets):
+            raise _invalid_profile({"field": "completion.settlePresets"})
+        parsed_presets = {}
+        for k, fn in raw_presets.items():
+            if not isinstance(k, str) or not k.strip() or not callable(fn):
+                raise _invalid_profile({"field": "completion.settlePresets"})
+            parsed_presets[k] = fn
+
+    max_bounces = optional_positive_int(
+        value.get("maxSettleBounces", value.get("max_settle_bounces")),
+        "invalid-profile",
+        minimum=1,
+        maximum=64,
+    )
+
+    settle_out: dict[str, Any] = {}
+    if on_before_settle is not None:
+        settle_out["onBeforeSettle"] = on_before_settle
+    if parsed_presets is not None:
+        settle_out["settlePresets"] = parsed_presets
+    if max_bounces is not None:
+        settle_out["maxSettleBounces"] = max_bounces
+
     mode = value.get("mode")
     if mode == "open":
-        only_keys(value, {"mode"}, "invalid-profile")
-        return {"mode": "open"}
+        only_keys(value, {"mode"} | settle_keys, "invalid-profile")
+        return {"mode": "open", **settle_out}
     if mode not in ("strict", "collaborative"):
         raise _invalid_profile({"field": "completion.mode"})
-    only_keys(value, {"mode", "outputSchema", "output_schema", "validate"}, "invalid-profile")
+    only_keys(value, {"mode", "outputSchema", "output_schema", "validate"} | settle_keys, "invalid-profile")
+    if "outputSchema" in value and "output_schema" in value:
+        raise _invalid_profile({"field": "completion.outputSchema"})
     schema = value.get("outputSchema", value.get("output_schema"))
     if not is_json_object(schema) or schema.get("type") != "object":
         raise _invalid_profile({"field": "completion.outputSchema"})
     validate = value.get("validate")
     if validate is not None and not callable(validate):
         raise _invalid_profile({"field": "completion.validate"})
-    out: dict[str, Any] = {"mode": mode, "outputSchema": clone(schema)}
+    out: dict[str, Any] = {"mode": mode, "outputSchema": clone(schema), **settle_out}
     if validate is not None:
         out["validate"] = validate
     return out
+
+
+def _read_task_board(value: Any) -> dict[str, Any] | None:
+    if value is None or value is False:
+        return None
+    if value is True:
+        return {
+            "visibility": DEFAULT_TASK_BOARD_VISIBILITY,
+            "staleStepsReminder": DEFAULT_TASK_BOARD_STALE_STEPS,
+            "requireCleanOnSettle": True,
+            "maxItems": DEFAULT_TASK_BOARD_MAX_ITEMS,
+        }
+    if not is_json_object(value):
+        raise _invalid_profile({"field": "taskBoard"})
+    only_keys(
+        value,
+        {
+            "visibility",
+            "staleStepsReminder",
+            "stale_steps_reminder",
+            "requireCleanOnSettle",
+            "require_clean_on_settle",
+            "maxItems",
+            "max_items",
+        },
+        "invalid-profile",
+    )
+    if "staleStepsReminder" in value and "stale_steps_reminder" in value:
+        raise _invalid_profile({"field": "taskBoard.staleStepsReminder"})
+    if "requireCleanOnSettle" in value and "require_clean_on_settle" in value:
+        raise _invalid_profile({"field": "taskBoard.requireCleanOnSettle"})
+    if "maxItems" in value and "max_items" in value:
+        raise _invalid_profile({"field": "taskBoard.maxItems"})
+
+    vis = value.get("visibility", DEFAULT_TASK_BOARD_VISIBILITY)
+    if vis is None:
+        vis = DEFAULT_TASK_BOARD_VISIBILITY
+    if vis not in ("self", "ancestors", "tree"):
+        raise _invalid_profile({"field": "taskBoard.visibility"})
+
+    raw_stale = value.get("staleStepsReminder", value.get("stale_steps_reminder"))
+    stale = (
+        DEFAULT_TASK_BOARD_STALE_STEPS
+        if raw_stale is None
+        else optional_non_negative_int(raw_stale, "invalid-profile", maximum=64)
+    )
+    assert stale is not None
+
+    raw_clean = value.get("requireCleanOnSettle", value.get("require_clean_on_settle"))
+    if raw_clean is None:
+        clean = True
+    elif type(raw_clean) is bool:
+        clean = raw_clean
+    else:
+        raise _invalid_profile({"field": "taskBoard.requireCleanOnSettle"})
+
+    raw_max = value.get("maxItems", value.get("max_items"))
+    max_items = (
+        DEFAULT_TASK_BOARD_MAX_ITEMS
+        if raw_max is None
+        else optional_positive_int(raw_max, "invalid-profile", minimum=1, maximum=100)
+    )
+    assert max_items is not None
+
+    return {
+        "visibility": vis,
+        "staleStepsReminder": stale,
+        "requireCleanOnSettle": clean,
+        "maxItems": max_items,
+    }
 
 
 def _read_delegation(value: Any) -> dict[str, Any] | None:
@@ -477,6 +598,11 @@ class ProfileDefinition:
     human_interaction: dict[str, Any] | None = None
     knowledge: dict[str, Any] | None = None
     context: dict[str, Any] | None = None
+    task_board: dict[str, Any] | None = None
+
+    @property
+    def taskBoard(self) -> dict[str, Any] | None:
+        return self.task_board
 
 
 def define_profile(
@@ -496,6 +622,7 @@ def define_profile(
     knowledge: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
     limits: dict[str, int] | None = None,
+    task_board: bool | dict[str, Any] | None = None,
 ) -> ProfileDefinition:
     """Validate and construct a frozen declarative ProfileDefinition."""
     if not isinstance(id, str) or PROFILE_ID.fullmatch(id) is None:
@@ -541,6 +668,7 @@ def define_profile(
     parsed_knowledge = _read_knowledge(knowledge)
     parsed_context = _read_context(context)
     parsed_limits = _read_limits(limits)
+    parsed_task_board = _read_task_board(task_board)
 
     return ProfileDefinition(
         id=id,
@@ -558,4 +686,5 @@ def define_profile(
         human_interaction=parsed_hitl,
         knowledge=parsed_knowledge,
         context=parsed_context,
+        task_board=parsed_task_board,
     )

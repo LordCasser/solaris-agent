@@ -1,6 +1,6 @@
 /** Evidence persistence: inline values under the byte bound, artifact files above it. */
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { ServiceError } from '../../errors/serviceError.js';
 import { clone, persistableReplacer } from '../../util/json.js';
@@ -166,13 +166,29 @@ export function artifactsDirOf(journalPath: string): string {
   return join(sessionDir, 'artifacts');
 }
 
-/** Persist one artifact file under its content address; idempotent. */
+/** Persist one artifact file atomically under its content address; idempotent. */
 export function writeArtifact(artifactsDir: string, artifactRef: string, text: string): void {
   const path = join(artifactsDir, `${artifactRef}.json`);
+  let tempPath: string | undefined;
   try {
     mkdirSync(artifactsDir, { recursive: true });
-    if (!existsSync(path)) writeFileSync(path, text, 'utf8');
+    if (existsSync(path)) return;
+    tempPath = join(artifactsDir, `.artifact-${randomUUID()}.tmp`);
+    const body = Buffer.from(text, 'utf8');
+    const fd = openSync(tempPath, 'wx');
+    try {
+      let offset = 0;
+      while (offset < body.length) offset += writeSync(fd, body, offset);
+      if (process.platform !== 'win32') fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tempPath, path);
+    tempPath = undefined;
   } catch {
+    if (tempPath !== undefined) {
+      try { unlinkSync(tempPath); } catch { /* ignore cleanup failure */ }
+    }
     throw new ServiceError('storage-failed', 503);
   }
 }

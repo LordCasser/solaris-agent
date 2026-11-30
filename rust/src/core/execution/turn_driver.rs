@@ -30,6 +30,7 @@ use crate::core::model::skill_catalog::{
     load_active_skills, load_skill_file, render_skill_catalog, search_discoverable_skills,
 };
 use crate::core::recall::{parse_recall_arguments, run_recall_context};
+use crate::core::sideband::{SidebandOptions, run_sideband};
 use crate::core::surface::usage::project_usage;
 use crate::core::tool::approval_gate::{
     ApprovalOutcome, approval_denied_receipt, approval_timeout_receipt, evaluate_tool_approval,
@@ -43,7 +44,7 @@ use crate::core::tool::ask_user::{
     parse_ask_user_arguments,
 };
 use crate::core::tool::background::ForegroundOutcome;
-use crate::core::tool::evidence::{read_artifact_slice, store_evidence};
+use crate::core::tool::evidence::{load_evidence_value, read_artifact_slice, store_evidence};
 use crate::core::tool::image_artifact::model_supports_image;
 use crate::core::tool::projection::projected_content;
 use crate::core::tool::records::{call_change, error_content, next_schedule_terminal_order};
@@ -51,12 +52,16 @@ use crate::core::tool::registry::assemble_conversation_tools;
 use crate::core::tool::schema::argument_violation;
 use crate::core::tool::scheduling_turn::SchedulingTurn;
 use crate::core::tool::submit_turn_output::{SUBMIT_TURN_OUTPUT_NAME, evaluate_turn_output};
+use crate::core::tool::task_board::{
+    TaskBoardToolArgs, can_read_conversation_task_board, parse_task_board_arguments,
+};
 use crate::core::tool::turn_scheduler::{LaneMode, ScheduledCall};
 use crate::definitions::{
     ApprovalEvaluationContext, ApprovalPolicy, BoxFuture, CompletionPolicy,
-    DEFAULT_APPROVAL_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS, DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS,
-    DEFAULT_TOOL_MAX_LIFETIME_MS, ProfileDefinition, ToolContext, ToolDefinition,
-    TurnValidationContext,
+    DEFAULT_APPROVAL_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS, DEFAULT_MAX_SETTLE_BOUNCES,
+    DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_MAX_LIFETIME_MS, ProfileDefinition,
+    SettleCandidate, SettleDecision, SettleProbeFn, SettleProbeOptions, SettleProbeResult,
+    ToolContext, ToolDefinition, TurnSettleContext, TurnValidationContext,
 };
 use crate::errors::{Error, Result};
 use crate::llm::chat_completions::estimate_input_tokens;
@@ -66,9 +71,16 @@ use crate::records::conversation::{
     message_change, pending_directive_change, turn_change,
 };
 use crate::records::synthetic::{
-    SYNTHETIC_COMPLETION_REMINDER_TOOL, build_synthetic_exchange, materialize_synthetic_pair,
+    SYNTHETIC_COMPLETION_REMINDER_TOOL, SYNTHETIC_TASK_BOARD_NOTICE_TOOL,
+    build_settle_feedback_exchange, build_synthetic_exchange,
+    build_task_board_clean_reminder_exchange, materialize_synthetic_pair,
+};
+use crate::records::task_board::{
+    apply_task_board_update, compute_task_board_notice, empty_task_board_summary, load_task_board,
+    task_board_change,
 };
 use crate::session::Session;
+use crate::session::registry::{children_of_in_records, is_descendant_in_records};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
 
@@ -101,6 +113,9 @@ pub(crate) fn apply_binding_behaviors(binding: &Value, behaviors: &[Value]) -> V
             }
             Some("allowAskUser") => {
                 next_b["allowAskUser"] = b["allowAskUser"].clone();
+            }
+            Some("settlePolicy") => {
+                next_b["settlePreset"] = b["preset"].clone();
             }
             _ => {}
         }
@@ -137,6 +152,12 @@ pub(crate) struct RecoveredPendingCall {
     pub settled_rx: watch::Receiver<Option<Value>>,
 }
 
+enum GateOutcome {
+    SettledOrPaused,
+    BoundaryPreempted(SettleCandidate),
+    ContinueSampling,
+}
+
 struct DriverMutable {
     phase: String,
     turn_task: Option<tokio::task::JoinHandle<()>>,
@@ -146,7 +167,10 @@ struct DriverMutable {
     steer_queue: Vec<SteerEntry>,
     interrupt_queue: Vec<InterruptEntry>,
     accepted_contract_output: Option<Value>,
+    pending_settle_candidate: Option<SettleCandidate>,
     seen_failed_call_refs: HashSet<String>,
+    settle_bounce_count: usize,
+    clean_board_reminded_rev: Option<u64>,
 }
 
 /// RAII guard guaranteeing `non_ack_refs` cleanup and `done_tx` resolution even on abort/panic (P0-2!).
@@ -254,7 +278,10 @@ impl ConversationTurnDriver {
                 steer_queue: Vec::new(),
                 interrupt_queue: Vec::new(),
                 accepted_contract_output: None,
+                pending_settle_candidate: None,
                 seen_failed_call_refs: HashSet::new(),
+                settle_bounce_count: 0,
+                clean_board_reminded_rev: None,
             }),
         })
     }
@@ -438,15 +465,68 @@ impl ConversationTurnDriver {
     ) {
         let _ = self.cancel_tx.send(false);
         let _ = self.interrupt_tx.send(false);
+        let rehydrated_candidate = if fresh_turn {
+            None
+        } else {
+            // [P2-1]: When resuming a Paused turn without appending a new user/inbox message, if the tail
+            // stored message of this turn is either a succeeded `submit_turn_output` receipt (`contract`)
+            // OR an already-committed plain `assistant` reply (`reply`), rehydrate the candidate so the
+            // turn re-enters `CompletionGate` directly without duplicate sampling!
+            self.session
+                .with_state(|st| {
+                    let msgs = load_conversation_messages(st.journal.records(), &self.cid);
+                    let Some(tail) = msgs.last() else {
+                        return Ok(None);
+                    };
+                    if tail["turnId"].as_str() != Some(turn_id.as_str()) {
+                        return Ok(None);
+                    }
+                    if tail["role"].as_str() == Some("tool")
+                        && tail["name"].as_str() == Some(SUBMIT_TURN_OUTPUT_NAME)
+                        && tail["isError"].as_bool() != Some(true)
+                        && let Some(cref) = tail["callRef"].as_str()
+                        && let Some(call_rec) = st
+                            .journal
+                            .records()
+                            .get(&format!("call:{cref}"))
+                            .filter(|v| v["status"].as_str() == Some("succeeded"))
+                        && let Some(ev) = call_rec.get("evidence")
+                    {
+                        return Ok(load_evidence_value(ev, self.session.artifacts_dir())?
+                            .map(|output| SettleCandidate::Contract { output }));
+                    }
+                    if tail["role"].as_str() == Some("assistant")
+                        && tail.get("toolCalls").is_none()
+                        && tail["synthetic"].as_bool() != Some(true)
+                    {
+                        return Ok(Some(SettleCandidate::Reply {
+                            text: tail["content"].as_str().unwrap_or_default().to_owned(),
+                            model: tail["model"].as_str().unwrap_or_default().to_owned(),
+                            response_ref: tail["responseRef"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        }));
+                    }
+                    Ok(None)
+                })
+                .ok()
+                .flatten()
+        };
         {
             let mut g = self.state.lock().unwrap();
             g.accepted_contract_output = None;
+            g.pending_settle_candidate = rehydrated_candidate;
             g.seen_failed_call_refs.clear();
+            if fresh_turn {
+                g.settle_bounce_count = 0;
+                g.clean_board_reminded_rev = None;
+            }
         }
         if fresh_turn {
             self.quota_tracker.reset_for_fresh_turn();
         } else {
-            // P1-4: Resuming from Paused MUST preserve Tier 1 counters!
+            // P1-4: Resuming from Paused MUST preserve Tier 1 counters & settle bounce count!
             self.quota_tracker.resume_clock();
         }
         self.running.store(true, Ordering::SeqCst);
@@ -562,6 +642,32 @@ impl ConversationTurnDriver {
                 .session
                 .get_profile(conv["profileKey"].as_str().unwrap_or_default())?
                 .clone();
+
+            // [P2-1]: If a candidate (`contract` or `reply`) was rehydrated on resume or preserved across
+            // a config-only boundary preemption (and not invalidated by new messages in `boundary_commit`),
+            // re-enter CompletionGate directly without duplicate sampling!
+            let pending_cand = self.state.lock().unwrap().pending_settle_candidate.take();
+            if let Some(cand) = pending_cand {
+                match self
+                    .execute_completion_gate(
+                        turn_id,
+                        request_id,
+                        scheduling_enabled,
+                        sched_turn,
+                        &profile,
+                        cand,
+                    )
+                    .await?
+                {
+                    GateOutcome::SettledOrPaused => return Ok(()),
+                    GateOutcome::BoundaryPreempted(preserved) => {
+                        self.state.lock().unwrap().pending_settle_candidate = Some(preserved);
+                        continue;
+                    }
+                    GateOutcome::ContinueSampling => continue,
+                }
+            }
+
             let active_binding = conv["activeBinding"].clone();
             let limits = self
                 .session
@@ -641,7 +747,7 @@ impl ConversationTurnDriver {
                         .as_array()
                         .cloned()
                         .unwrap_or_default();
-                    let wire_msgs = build_model_messages_for_model(
+                    let mut wire_msgs = build_model_messages_for_model(
                         &sys_prompt,
                         &raw_msgs,
                         live_comp.as_ref(),
@@ -651,6 +757,33 @@ impl ConversationTurnDriver {
                         model_supports_image(&model_entry),
                         Some(&model_key),
                     )?;
+                    if let Some(ref tb_cfg) = profile.task_board {
+                        let board = load_task_board(records, &self.cid);
+                        if let Some(notice) = compute_task_board_notice(
+                            board.as_ref(),
+                            &raw_msgs,
+                            live_comp.as_ref(),
+                            tb_cfg.stale_steps_reminder,
+                        ) {
+                            wire_msgs.push(json!({
+                                "role": "assistant",
+                                "content": "",
+                                "blocks": [],
+                                "synthetic": true,
+                                "toolCalls": [{
+                                    "id": notice.call_id,
+                                    "name": SYNTHETIC_TASK_BOARD_NOTICE_TOOL,
+                                    "arguments": json!({"reason": notice.reason, "rev": notice.rev}).to_string(),
+                                }],
+                            }));
+                            wire_msgs.push(json!({
+                                "role": "tool",
+                                "callId": notice.call_id,
+                                "content": notice.content,
+                                "synthetic": true,
+                            }));
+                        }
+                    }
                     let payload = build_wire_payload(
                         &model_entry,
                         wire_msgs,
@@ -1143,71 +1276,52 @@ impl ConversationTurnDriver {
                     return Ok(());
                 }
 
-                let accepted = self.state.lock().unwrap().accepted_contract_output.clone();
+                let accepted = self.state.lock().unwrap().accepted_contract_output.take();
                 if let Some(val) = accepted {
-                    let gate = self
-                        .run_completion_gate(turn_id, scheduling_enabled, sched_turn, &profile)
-                        .await?;
-                    if gate == "drained" {
-                        self.complete_turn(turn_id, request_id, val, None)?;
-                        return Ok(());
+                    match self
+                        .execute_completion_gate(
+                            turn_id,
+                            request_id,
+                            scheduling_enabled,
+                            sched_turn,
+                            &profile,
+                            SettleCandidate::Contract { output: val },
+                        )
+                        .await?
+                    {
+                        GateOutcome::SettledOrPaused => return Ok(()),
+                        GateOutcome::BoundaryPreempted(preserved) => {
+                            self.state.lock().unwrap().pending_settle_candidate = Some(preserved);
+                            continue;
+                        }
+                        GateOutcome::ContinueSampling => continue,
                     }
-                    if gate == "cancelled" {
-                        return Ok(());
-                    }
-                    self.state.lock().unwrap().accepted_contract_output = None;
-                    continue;
                 }
                 continue;
             }
 
             // ==================== PHASE 8: No Tool Calls -> CompletionGate ====================
-            if matches!(profile.completion, CompletionPolicy::Strict { .. }) {
-                // P0-3: Strict mode MUST inject a paired synthetic reminder exchange (ZERO fake role: user)!
-                self.session.with_state(|st| -> Result<()> {
-                    let Some(live_conv) = st.get_conversation(&self.cid) else {
-                        return Ok(());
-                    };
-                    let ex = build_synthetic_exchange(
-                        SYNTHETIC_COMPLETION_REMINDER_TOOL,
-                        json!({"mode": "strict", "requiredTool": SUBMIT_TURN_OUTPUT_NAME}),
-                        json!({
-                            "error": {
-                                "code": "completion-output-required",
-                                "message": format!(
-                                    "This conversation uses strict completion mode. \
-                                     Call `{SUBMIT_TURN_OUTPUT_NAME}` alone in its own tool batch \
-                                     with JSON matching the output schema to complete the turn."
-                                )
-                            }
-                        }),
-                        true,
-                    );
-                    let idx = live_conv["messageCount"].as_u64().unwrap_or(0);
-                    let (a_msg, t_msg) =
-                        materialize_synthetic_pair(&ex, idx, Some(turn_id), Some(request_id));
-                    let mut upd = live_conv;
-                    upd["messageCount"] = json!(idx + 2);
-                    upd["updatedAt"] = json!(now());
-                    st.commit_changes(&[
-                        message_change(&self.cid, a_msg),
-                        message_change(&self.cid, t_msg),
-                        conversation_change(upd),
-                    ])?;
-                    Ok(())
-                })?;
-                continue;
-            }
-
-            let gate = self
-                .run_completion_gate(turn_id, scheduling_enabled, sched_turn, &profile)
-                .await?;
-            if gate == "drained" {
-                self.complete_turn(turn_id, request_id, json!(outcome.text), Some(&req_ref))?;
-                return Ok(());
-            }
-            if gate == "cancelled" {
-                return Ok(());
+            match self
+                .execute_completion_gate(
+                    turn_id,
+                    request_id,
+                    scheduling_enabled,
+                    sched_turn,
+                    &profile,
+                    SettleCandidate::Reply {
+                        text: outcome.text,
+                        model: model_key,
+                        response_ref: req_ref,
+                    },
+                )
+                .await?
+            {
+                GateOutcome::SettledOrPaused => return Ok(()),
+                GateOutcome::BoundaryPreempted(preserved) => {
+                    self.state.lock().unwrap().pending_settle_candidate = Some(preserved);
+                    continue;
+                }
+                GateOutcome::ContinueSampling => {}
             }
         }
         Ok(())
@@ -1239,7 +1353,8 @@ impl ConversationTurnDriver {
             let limits = st.effective_limits(profile);
             let mut updated = conv;
             let mut changes: Vec<Value> = Vec::new();
-            let mut cursor = updated["messageCount"].as_u64().unwrap_or(0);
+            let initial_cursor = updated["messageCount"].as_u64().unwrap_or(0);
+            let mut cursor = initial_cursor;
             let stamp = now();
 
             // 1. Drain stagedBackfills
@@ -1399,11 +1514,20 @@ impl ConversationTurnDriver {
                 }
             }
 
+            if cursor > initial_cursor {
+                let mut g = self.state.lock().unwrap();
+                g.accepted_contract_output = None;
+                g.pending_settle_candidate = None;
+            }
+
             // 5. Check pause from empty interrupt([])
             if should_pause_interrupt {
                 updated["messageCount"] = json!(cursor);
                 updated["lifecycle"] = json!("paused");
                 updated["pauseReason"] = json!("user_interrupt");
+                if let Some(obj) = updated.as_object_mut() {
+                    obj.remove("pauseNote");
+                }
                 updated["updatedAt"] = json!(stamp);
                 changes.push(conversation_change(updated.clone()));
                 st.commit_changes(&changes)?;
@@ -1423,6 +1547,9 @@ impl ConversationTurnDriver {
                     updated["messageCount"] = json!(cursor);
                     updated["lifecycle"] = json!("paused");
                     updated["pauseReason"] = json!("quota_paused");
+                    if let Some(obj) = updated.as_object_mut() {
+                        obj.remove("pauseNote");
+                    }
                     updated["updatedAt"] = json!(stamp);
                     changes.push(conversation_change(updated.clone()));
                     st.commit_changes(&changes)?;
@@ -1772,6 +1899,9 @@ impl ConversationTurnDriver {
                                 .as_ref()
                                 .and_then(|c| c["profileKey"].as_str().map(str::to_owned))
                                 .unwrap_or_default(),
+                            conversation_metadata: conv_opt
+                                .as_ref()
+                                .and_then(|c| c.get("metadata").filter(|v| v.is_object()).cloned()),
                             turn_id: tid_s,
                             call_ref: e_start.call_ref.clone(),
                         };
@@ -2153,7 +2283,7 @@ impl ConversationTurnDriver {
                                     &drv_s.cid,
                                     &call_cancel,
                                     |req| drv_s.session.resolve_observe_targets(&drv_s.cid, req),
-                                    |tid| drv_s.session.snapshot_observe_item(tid),
+                                    |tid| drv_s.session.snapshot_observe_item(&drv_s.cid, tid),
                                     |i| {
                                         drv_s
                                             .session
@@ -2239,7 +2369,7 @@ impl ConversationTurnDriver {
                         .resolve_observe_targets(&self.cid, explicit_ids.as_deref());
                     let mut missing = None;
                     for tid in &target_ids {
-                        if self.session.snapshot_observe_item(tid).is_none() {
+                        if self.session.snapshot_observe_item(&self.cid, tid).is_none() {
                             missing = Some(tid.clone());
                             break;
                         }
@@ -2297,7 +2427,7 @@ impl ConversationTurnDriver {
                                 &drv_s.cid,
                                 &call_cancel,
                                 |_| tids_s.clone(),
-                                |tid| drv_s.session.snapshot_observe_item(tid),
+                                |tid| drv_s.session.snapshot_observe_item(&drv_s.cid, tid),
                                 |i| {
                                     drv_s
                                         .session
@@ -2430,6 +2560,7 @@ impl ConversationTurnDriver {
                 let cct_s = Arc::clone(&commit_call_terminal);
                 let drv_s = Arc::clone(self);
                 let babort_s = batch_abort_rx.clone();
+                let tid_s = turn_id.to_owned();
 
                 let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
                     Box::pin(async move {
@@ -2452,7 +2583,19 @@ impl ConversationTurnDriver {
                         }
                         let res: Result<Value> = match e_s.name.as_str() {
                             "conversation_spawn" => match parse_spawn_arguments(&rp_s) {
-                                Ok(pa) => drv_s.session.spawn_child(&drv_s.cid, &pa).await,
+                                Ok(pa) => {
+                                    drv_s
+                                        .session
+                                        .spawn_child(
+                                            &drv_s.cid,
+                                            &tid_s,
+                                            &e_s.call_ref,
+                                            &pa,
+                                            &call_cancel,
+                                            &babort_s,
+                                        )
+                                        .await
+                                }
                                 Err(e) => Err(e),
                             },
                             "conversation_send" => match parse_send_arguments(&rp_s) {
@@ -2809,6 +2952,9 @@ impl ConversationTurnDriver {
                             .as_ref()
                             .and_then(|c| c["profileKey"].as_str().map(str::to_owned))
                             .unwrap_or_default(),
+                        conversation_metadata: conv_snap
+                            .as_ref()
+                            .and_then(|c| c.get("metadata").filter(|v| v.is_object()).cloned()),
                         turn_id: tid_s.clone(),
                         call_id: e_s.call_id.clone(),
                         call_ref: e_s.call_ref.clone(),
@@ -4060,6 +4206,97 @@ impl ConversationTurnDriver {
                     .await?;
                 Ok((res.to_string(), json!({"value": res})))
             }
+            "task-board" => match parse_task_board_arguments(raw_parsed)? {
+                TaskBoardToolArgs::Update {
+                    items,
+                    conversation_id,
+                } => {
+                    if let Some(ref target_cid) = conversation_id
+                        && target_cid != &self.cid
+                    {
+                        return Err(Error::new("board-access-denied", 403)
+                            .with_details(json!({"conversationId": target_cid})));
+                    }
+                    let board_cfg = profile.task_board.as_ref().ok_or_else(|| {
+                        Error::new("invalid-arguments", 400)
+                            .with_details(json!({"reason": "task-board-disabled"}))
+                    })?;
+                    let cur_step = self.quota_tracker.steps();
+                    let updated = self.session.with_state(|st| -> Result<Value> {
+                        let conv = st.get_conversation(&self.cid).ok_or_else(|| {
+                            Error::new("conversation-not-found", 404)
+                                .with_details(json!({"conversationId": self.cid}))
+                        })?;
+                        let existing = load_task_board(st.journal.records(), &self.cid);
+                        let stamp = now();
+                        let msg_count = conv["messageCount"].as_i64().unwrap_or(0);
+                        let msg_index = (msg_count - 1).max(0);
+                        let predicted_seq = st.journal.seq() + 1;
+                        let next_board = apply_task_board_update(
+                            &self.cid,
+                            existing.as_ref(),
+                            &items,
+                            board_cfg.max_items,
+                            cur_step,
+                            predicted_seq,
+                            msg_index,
+                            &stamp,
+                        )?;
+                        st.commit_changes(&[task_board_change(next_board.clone())])?;
+                        Ok(next_board)
+                    })?;
+                    let val = json!({
+                        "conversationId": self.cid,
+                        "rev": updated["rev"],
+                        "activeHeadline": updated["activeHeadline"],
+                        "summary": updated["summary"],
+                        "items": updated["items"],
+                    });
+                    Ok((val.to_string(), json!({"value": val})))
+                }
+                TaskBoardToolArgs::Read { conversation_id } => {
+                    let target_id = conversation_id.unwrap_or_else(|| self.cid.clone());
+                    let val = self.session.with_state(|st| -> Result<Value> {
+                        let records = st.journal.records();
+                        let target_conv = st.get_conversation(&target_id).ok_or_else(|| {
+                            Error::new("conversation-not-found", 404)
+                                .with_details(json!({"conversationId": target_id}))
+                        })?;
+                        let target_prof = target_conv["profileKey"]
+                            .as_str()
+                            .and_then(|pk| self.session.get_profile(pk).ok());
+                        let allowed = can_read_conversation_task_board(
+                            &self.cid,
+                            &target_id,
+                            Some(profile),
+                            target_prof,
+                            |anc, tgt| is_descendant_in_records(records, anc, tgt),
+                        );
+                        if !allowed {
+                            return Err(Error::new("board-access-denied", 403)
+                                .with_details(json!({"conversationId": target_id})));
+                        }
+                        let out = match load_task_board(records, &target_id) {
+                            Some(board) => json!({
+                                "conversationId": target_id,
+                                "rev": board["rev"],
+                                "activeHeadline": board["activeHeadline"],
+                                "summary": board["summary"],
+                                "items": board["items"],
+                            }),
+                            None => json!({
+                                "conversationId": target_id,
+                                "rev": 0,
+                                "activeHeadline": Value::Null,
+                                "summary": empty_task_board_summary(0),
+                                "items": [],
+                            }),
+                        };
+                        Ok(out)
+                    })?;
+                    Ok((val.to_string(), json!({"value": val})))
+                }
+            },
             _ => Err(Error::new("unknown-tool", 400)),
         }
     }
@@ -4193,6 +4430,502 @@ impl ConversationTurnDriver {
             }
         }
         Ok(gate)
+    }
+
+    async fn drain_active_children_for_gate(
+        self: &Arc<Self>,
+        profile: &ProfileDefinition,
+    ) -> Result<&'static str> {
+        let state_notify = self.session.state_notifier();
+        let mut c_rx = self.cancel_rx.clone();
+        let mut i_rx = self.interrupt_rx.clone();
+        let mut _susp: Option<SuspendPhaseGuard> = None;
+
+        loop {
+            let notified = state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if *c_rx.borrow() {
+                return Ok("cancelled");
+            }
+            if *i_rx.borrow() {
+                return Ok("boundary-preempted");
+            }
+            {
+                let g = self.state.lock().unwrap();
+                if !g.steer_queue.is_empty() || !g.interrupt_queue.is_empty() {
+                    return Ok("boundary-preempted");
+                }
+            }
+
+            let (wakeable_inbox, has_active_children, eff_turn_dur_ms) =
+                self.session.with_state(|st| {
+                    let records = st.journal.records();
+                    let wakeable = has_wakeable_inbox(records, &self.cid);
+                    let active_child = children_of_in_records(records, &self.cid, false)
+                        .iter()
+                        .any(|c| c["lifecycle"].as_str() == Some("active"))
+                        || st
+                            .pending_spawn_counts_by_parent
+                            .get(&self.cid)
+                            .copied()
+                            .unwrap_or(0)
+                            > 0;
+                    let eff = st.effective_limits(profile);
+                    let dur = st
+                        .get_conversation(&self.cid)
+                        .and_then(|c| c["activeBinding"]["turnDurationMs"].as_u64())
+                        .or(eff.turn_duration_ms);
+                    Ok((wakeable, active_child, dur))
+                })?;
+
+            if wakeable_inbox {
+                return Ok("boundary-preempted");
+            }
+            if !has_active_children {
+                return Ok("drained");
+            }
+
+            if _susp.is_none() {
+                _susp = Some(self.enter_suspend_phase());
+            }
+
+            let rem_dur = self.quota_tracker.remaining_duration(eff_turn_dur_ms);
+            if matches!(rem_dur, Some(d) if d.is_zero()) {
+                return Err(Error::new("turn-duration-exceeded", 408));
+            }
+
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = wait_true(&mut c_rx) => return Ok("cancelled"),
+                _ = wait_true(&mut i_rx) => return Ok("boundary-preempted"),
+                _ = async {
+                    match rem_dur {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => return Err(Error::new("turn-duration-exceeded", 408)),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_completion_gate(
+        self: &Arc<Self>,
+        turn_id: &str,
+        request_id: &str,
+        scheduling_enabled: bool,
+        sched_turn: &Arc<SchedulingTurn>,
+        profile: &ProfileDefinition,
+        candidate: SettleCandidate,
+    ) -> Result<GateOutcome> {
+        // 1. Drain scheduled tools & late results
+        let gate = self
+            .run_completion_gate(turn_id, scheduling_enabled, sched_turn, profile)
+            .await?;
+        if gate == "cancelled" {
+            return Ok(GateOutcome::SettledOrPaused);
+        }
+        if gate == "boundary-preempted" {
+            return Ok(GateOutcome::BoundaryPreempted(candidate));
+        }
+        if gate != "drained" {
+            return Ok(GateOutcome::ContinueSampling);
+        }
+        if *self.cancel_rx.borrow() {
+            return Ok(GateOutcome::SettledOrPaused);
+        }
+        if self.has_external_boundary() {
+            return Ok(GateOutcome::BoundaryPreempted(candidate));
+        }
+
+        // 2. Drain direct active child conversations & in-flight spawn reservations (Step ②)
+        let child_gate = self.drain_active_children_for_gate(profile).await?;
+        if child_gate == "cancelled" {
+            return Ok(GateOutcome::SettledOrPaused);
+        }
+        if child_gate == "boundary-preempted" {
+            return Ok(GateOutcome::BoundaryPreempted(candidate));
+        }
+        self.set_phase("CompletionGate");
+        if scheduling_enabled {
+            let has_late = self
+                .session
+                .with_state(|st| {
+                    Ok(!collect_undelivered_late_settled(
+                        st.journal.records(),
+                        &self.cid,
+                        turn_id,
+                    )
+                    .is_empty())
+                })
+                .unwrap_or(false);
+            if has_late {
+                return Ok(GateOutcome::ContinueSampling);
+            }
+        }
+        if *self.cancel_rx.borrow() {
+            return Ok(GateOutcome::SettledOrPaused);
+        }
+        if self.has_external_boundary() {
+            return Ok(GateOutcome::BoundaryPreempted(candidate));
+        }
+
+        // 3. Enforce Strict completion mode (plain reply without submit_turn_output)
+        if matches!(&candidate, SettleCandidate::Reply { .. })
+            && matches!(profile.completion, CompletionPolicy::Strict { .. })
+        {
+            self.session.with_state(|st| -> Result<()> {
+                let Some(live_conv) = st.get_conversation(&self.cid) else {
+                    return Ok(());
+                };
+                let ex = build_synthetic_exchange(
+                    SYNTHETIC_COMPLETION_REMINDER_TOOL,
+                    json!({"mode": "strict", "requiredTool": SUBMIT_TURN_OUTPUT_NAME}),
+                    json!({
+                        "error": {
+                            "code": "completion-output-required",
+                            "message": format!(
+                                "This conversation uses strict completion mode. \
+                                 Call `{SUBMIT_TURN_OUTPUT_NAME}` alone in its own tool batch \
+                                 with JSON matching the output schema to complete the turn."
+                            )
+                        }
+                    }),
+                    true,
+                );
+                let idx = live_conv["messageCount"].as_u64().unwrap_or(0);
+                let (a_msg, t_msg) =
+                    materialize_synthetic_pair(&ex, idx, Some(turn_id), Some(request_id));
+                let mut upd = live_conv;
+                upd["messageCount"] = json!(idx + 2);
+                upd["updatedAt"] = json!(now());
+                st.commit_changes(&[
+                    message_change(&self.cid, a_msg),
+                    message_change(&self.cid, t_msg),
+                    conversation_change(upd),
+                ])?;
+                Ok(())
+            })?;
+            return Ok(GateOutcome::ContinueSampling);
+        }
+
+        // 3. Enforce optional TaskBoard clean-settle guard (`require_clean_on_settle`, max once per board `rev`)
+        if profile
+            .task_board
+            .as_ref()
+            .is_some_and(|tb| tb.require_clean_on_settle)
+        {
+            let reminded = self.session.with_state(|st| -> Result<bool> {
+                let Some(board) = load_task_board(st.journal.records(), &self.cid) else {
+                    return Ok(false);
+                };
+                let rev = board["rev"].as_u64().unwrap_or(0);
+                let in_progress_ids: Vec<String> = board["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["status"].as_str() == Some("in_progress"))
+                    .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                    .collect();
+                if in_progress_ids.is_empty() {
+                    return Ok(false);
+                }
+                {
+                    let mut g = self.state.lock().unwrap();
+                    if g.clean_board_reminded_rev == Some(rev) {
+                        return Ok(false);
+                    }
+                    g.clean_board_reminded_rev = Some(rev);
+                }
+                let Some(live_conv) = st.get_conversation(&self.cid) else {
+                    return Ok(false);
+                };
+                let msg = format!(
+                    "Task board still has in_progress item(s) ({}). Update task_board to mark completed/blocked/skipped items before finishing this turn, or finish the remaining work.",
+                    in_progress_ids.join(", ")
+                );
+                let ex = build_task_board_clean_reminder_exchange(rev, &in_progress_ids, &msg);
+                let idx = live_conv["messageCount"].as_u64().unwrap_or(0);
+                let (a_msg, t_msg) =
+                    materialize_synthetic_pair(&ex, idx, Some(turn_id), Some(request_id));
+                let mut upd = live_conv;
+                upd["messageCount"] = json!(idx + 2);
+                upd["updatedAt"] = json!(now());
+                st.commit_changes(&[
+                    message_change(&self.cid, a_msg),
+                    message_change(&self.cid, t_msg),
+                    conversation_change(upd),
+                ])?;
+                Ok(true)
+            })?;
+            if reminded {
+                return Ok(GateOutcome::ContinueSampling);
+            }
+        }
+
+        // 4. Evaluate optional host settle policy (`settle_presets[activeBinding.settlePreset]` or `on_before_settle`)
+        let (conv_snap, eff_turn_dur_ms, task_board_snap) =
+            self.session.with_state(|st| -> Result<(Option<Value>, Option<u64>, Option<Value>)> {
+                let conv = st.get_conversation(&self.cid);
+                let eff = st.effective_limits(profile);
+                let dur = conv
+                    .as_ref()
+                    .and_then(|c| c["activeBinding"]["turnDurationMs"].as_u64())
+                    .or(eff.turn_duration_ms);
+                let tb = load_task_board(st.journal.records(), &self.cid);
+                Ok((conv, dur, tb))
+            })?;
+        let Some(conv_snap) = conv_snap else {
+            return Ok(GateOutcome::SettledOrPaused);
+        };
+
+        let (policy_fn, effective_preset) = match conv_snap["activeBinding"].get("settlePreset") {
+            Some(Value::Null) => (None, None),
+            Some(Value::String(p)) => (profile.settle_presets.get(p).cloned(), Some(p.clone())),
+            _ => (profile.on_before_settle.clone(), None),
+        };
+
+        let mut resolved_output = match &candidate {
+            SettleCandidate::Contract { output } => output.clone(),
+            SettleCandidate::Reply { text, .. } => json!(text),
+        };
+
+        if let Some(pfn) = policy_fn {
+            let max_bounces = profile
+                .max_settle_bounces
+                .unwrap_or(DEFAULT_MAX_SETTLE_BOUNCES);
+            let cur_bounce = self.state.lock().unwrap().settle_bounce_count;
+            let (settle_cancel_tx, settle_cancel_rx) = watch::channel(false);
+            struct SettleCancelGuard(watch::Sender<bool>);
+            impl Drop for SettleCancelGuard {
+                fn drop(&mut self) {
+                    let _ = self.0.send(true);
+                }
+            }
+            let settle_cancel_guard = SettleCancelGuard(settle_cancel_tx);
+
+            let sess_p = Arc::clone(&self.session);
+            let cid_p = self.cid.clone();
+            let crx_p = settle_cancel_rx.clone();
+            let probe_fn: SettleProbeFn = Arc::new(move |p_opts: SettleProbeOptions| {
+                let sess_i = Arc::clone(&sess_p);
+                let cid_i = cid_p.clone();
+                let crx_i = crx_p.clone();
+                Box::pin(async move {
+                    let has_schema = p_opts.output_schema.is_some();
+                    let mut sb = SidebandOptions::new(p_opts.prompt);
+                    sb.purpose = "probe".to_owned();
+                    sb.model = p_opts.model;
+                    sb.effort = p_opts.effort;
+                    sb.max_output_tokens = p_opts.max_output_tokens;
+                    sb.output_schema = p_opts.output_schema;
+                    sb.on_complete = None;
+                    sb.cancel = Some(crx_i);
+                    let res = run_sideband(&sess_i, &cid_i, sb)
+                        .await?
+                        .ok_or_else(|| Error::new("invalid-sideband", 400))?;
+                    let raw_text = res["text"].as_str().unwrap_or_default().to_owned();
+                    let output = if has_schema {
+                        res.get("output").cloned().unwrap_or(Value::Null)
+                    } else {
+                        json!(raw_text)
+                    };
+                    Ok(SettleProbeResult {
+                        output,
+                        raw_text,
+                        snapshot_seq: res["snapshotSeq"].as_u64().unwrap_or(0),
+                        request_ref: res["requestRef"].as_str().unwrap_or_default().to_owned(),
+                        usage: res.get("usage").filter(|u| u.is_object()).cloned(),
+                    })
+                })
+            });
+
+            let settle_ctx = TurnSettleContext::new(
+                self.session.session_id().to_owned(),
+                self.cid.clone(),
+                conv_snap["parentId"].as_str().map(str::to_owned),
+                conv_snap["depth"].as_u64().unwrap_or(0) as u32,
+                conv_snap["profileKey"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                turn_id.to_owned(),
+                candidate.clone(),
+                cur_bounce,
+                max_bounces,
+                effective_preset.clone(),
+                conv_snap
+                    .get("metadata")
+                    .filter(|v| v.is_object())
+                    .cloned(),
+                task_board_snap,
+                settle_cancel_rx,
+                probe_fn,
+            );
+
+            let mut c_rx = self.cancel_rx.clone();
+            let mut i_rx = self.interrupt_rx.clone();
+            if *c_rx.borrow() {
+                drop(settle_cancel_guard);
+                return Ok(GateOutcome::SettledOrPaused);
+            }
+            if *i_rx.borrow() || self.has_external_boundary() {
+                drop(settle_cancel_guard);
+                return Ok(GateOutcome::BoundaryPreempted(candidate));
+            }
+            let rem_dur = self.quota_tracker.remaining_duration(eff_turn_dur_ms);
+            if matches!(rem_dur, Some(d) if d.is_zero()) {
+                drop(settle_cancel_guard);
+                return Err(Error::new("turn-duration-exceeded", 408));
+            }
+
+            let policy_outcome: std::result::Result<Result<SettleDecision>, &'static str> =
+                tokio::select! {
+                    res = pfn(settle_ctx) => Ok(res),
+                    _ = wait_true(&mut c_rx) => Err("cancelled"),
+                    _ = wait_true(&mut i_rx) => Err("interrupted"),
+                    _ = async {
+                        match rem_dur {
+                            Some(d) => tokio::time::sleep(d).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => Err("timeout"),
+                };
+            // [P1-3]: Immediately fire settle cancellation on return/timeout/interrupt/error so any in-flight `ctx.probe()` aborts!
+            drop(settle_cancel_guard);
+
+            let decision = match policy_outcome {
+                Ok(Ok(d)) => d,
+                Ok(Err(err)) => {
+                    if *self.cancel_rx.borrow() {
+                        return Ok(GateOutcome::SettledOrPaused);
+                    }
+                    if self.has_external_boundary() {
+                        return Ok(GateOutcome::BoundaryPreempted(candidate));
+                    }
+                    return Err(err);
+                }
+                Err("cancelled") => return Ok(GateOutcome::SettledOrPaused),
+                Err("interrupted") => return Ok(GateOutcome::BoundaryPreempted(candidate)),
+                Err(_) => return Err(Error::new("turn-duration-exceeded", 408)),
+            };
+
+            if *self.cancel_rx.borrow() {
+                return Ok(GateOutcome::SettledOrPaused);
+            }
+            if self.has_external_boundary() {
+                return Ok(GateOutcome::BoundaryPreempted(candidate));
+            }
+
+            match decision {
+                SettleDecision::Continue { feedback, source } => {
+                    let fb = feedback.trim();
+                    if fb.is_empty() {
+                        return Err(Error::new("invalid-settle-decision", 500)
+                            .with_details(json!({"reason": "missing-feedback"})));
+                    }
+                    if cur_bounce < max_bounces {
+                        let next_bounce = {
+                            let mut g = self.state.lock().unwrap();
+                            g.settle_bounce_count += 1;
+                            g.settle_bounce_count
+                        };
+                        let src = source
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        self.session.with_state(|st| -> Result<()> {
+                            let Some(live_conv) = st.get_conversation(&self.cid) else {
+                                return Ok(());
+                            };
+                            let ex = build_settle_feedback_exchange(
+                                fb,
+                                next_bounce,
+                                max_bounces,
+                                src,
+                                effective_preset.as_deref(),
+                            );
+                            let idx = live_conv["messageCount"].as_u64().unwrap_or(0);
+                            let (a_msg, t_msg) = materialize_synthetic_pair(
+                                &ex,
+                                idx,
+                                Some(turn_id),
+                                Some(request_id),
+                            );
+                            let mut upd = live_conv;
+                            upd["messageCount"] = json!(idx + 2);
+                            upd["updatedAt"] = json!(now());
+                            st.commit_changes(&[
+                                message_change(&self.cid, a_msg),
+                                message_change(&self.cid, t_msg),
+                                conversation_change(upd),
+                            ])?;
+                            Ok(())
+                        })?;
+                        return Ok(GateOutcome::ContinueSampling);
+                    }
+                }
+                SettleDecision::Pause { reason } => {
+                    let pause_note = reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    self.session.with_state(|st| -> Result<()> {
+                        let Some(live_conv) = st.get_conversation(&self.cid) else {
+                            return Ok(());
+                        };
+                        let mut upd = live_conv;
+                        upd["lifecycle"] = json!("paused");
+                        upd["pauseReason"] = json!("host_pause");
+                        if let Some(note) = pause_note {
+                            upd["pauseNote"] = json!(note);
+                        } else if let Some(obj) = upd.as_object_mut() {
+                            obj.remove("pauseNote");
+                        }
+                        upd["updatedAt"] = json!(now());
+                        st.commit_changes(&[conversation_change(upd)])?;
+                        Ok(())
+                    })?;
+                    self.set_phase("Paused");
+                    self.session.notify_state_change();
+                    return Ok(GateOutcome::SettledOrPaused);
+                }
+                SettleDecision::Settle { normalized_output } => {
+                    if let Some(norm) = normalized_output {
+                        resolved_output = norm;
+                    }
+                }
+            }
+        }
+
+        // 5. Commit terminal turn output + retention lifecycle transition atomically!
+        let output_kind = match &candidate {
+            SettleCandidate::Contract { .. } => "contract",
+            SettleCandidate::Reply { .. } => {
+                if resolved_output.is_string() {
+                    "reply"
+                } else {
+                    "contract"
+                }
+            }
+        };
+        let response_ref_opt = match &candidate {
+            SettleCandidate::Reply {
+                text, response_ref, ..
+            } if resolved_output.as_str() == Some(text.as_str()) => Some(response_ref.as_str()),
+            _ => None,
+        };
+        self.complete_turn(
+            turn_id,
+            request_id,
+            resolved_output,
+            output_kind,
+            response_ref_opt,
+        )?;
+        Ok(GateOutcome::SettledOrPaused)
     }
 
     async fn resume_recovered_interactions(
@@ -4761,6 +5494,7 @@ impl ConversationTurnDriver {
         turn_id: &str,
         request_id: &str,
         output: Value,
+        output_kind: &str,
         response_ref: Option<&str>,
     ) -> Result<()> {
         self.set_phase("Idle");
@@ -4783,14 +5517,18 @@ impl ConversationTurnDriver {
             });
             turn_rec["status"] = json!("completed");
             turn_rec["output"] = output.clone();
+            turn_rec["outputKind"] = json!(output_kind);
             turn_rec["finishedAt"] = json!(stamp);
             if let Some(rref) = response_ref {
                 turn_rec["responseRef"] = json!(rref);
+            } else if let Some(obj) = turn_rec.as_object_mut() {
+                obj.remove("responseRef");
             }
 
             let mut upd_conv = conv;
             if let Some(obj) = upd_conv.as_object_mut() {
                 obj.remove("pauseReason");
+                obj.remove("pauseNote");
             }
             if upd_conv["retention"].as_str() == Some("ephemeral") {
                 upd_conv["lifecycle"] = json!("closed");
@@ -4806,6 +5544,7 @@ impl ConversationTurnDriver {
             )?;
             Ok(())
         })?;
+        self.session.notify_state_change();
         Ok(())
     }
 
@@ -4936,6 +5675,7 @@ impl ConversationTurnDriver {
             upd_conv["messageCount"] = json!(cursor);
             if let Some(obj) = upd_conv.as_object_mut() {
                 obj.remove("pauseReason");
+                obj.remove("pauseNote");
             }
             if upd_conv["retention"].as_str() == Some("ephemeral") {
                 upd_conv["lifecycle"] = json!("closed");

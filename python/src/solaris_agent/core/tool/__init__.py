@@ -39,6 +39,12 @@ from .submit_turn_output import (
     build_submit_turn_output_tool,
     evaluate_turn_output,
 )
+from .task_board import (
+    TASK_BOARD_TOOL_NAME,
+    build_task_board_tool,
+    can_read_conversation_task_board,
+    parse_task_board_arguments,
+)
 from .turn_scheduler import ScheduledCall, TurnScheduler
 
 __all__ = [
@@ -50,6 +56,7 @@ __all__ = [
     "SUBMIT_TURN_OUTPUT_NAME",
     "ScheduledCall",
     "SchedulingTurn",
+    "TASK_BOARD_TOOL_NAME",
     "TurnScheduler",
     "approval_denied_receipt",
     "approval_timeout_receipt",
@@ -60,9 +67,11 @@ __all__ = [
     "build_ask_user_tool",
     "build_background_task_tool",
     "build_submit_turn_output_tool",
+    "build_task_board_tool",
     "call_change",
     "call_key",
     "can_conversation_access_artifact",
+    "can_read_conversation_task_board",
     "error_content",
     "evaluate_tool_approval",
     "evaluate_turn_output",
@@ -70,6 +79,7 @@ __all__ = [
     "is_oversized_raw_arguments",
     "load_evidence_value",
     "next_schedule_terminal_order",
+    "parse_task_board_arguments",
     "persist_raw_arguments",
     "project_scheduling_schema",
     "projected_content",

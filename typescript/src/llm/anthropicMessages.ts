@@ -210,10 +210,33 @@ export function wireAnthropicMessagesInput(
   const systemTexts: string[] = [];
   const wireMessages: AnthropicWireMessage[] = [];
 
+  // Extract trailing transient Layer 7 `task_board_notice` synthetic pair before building durable `wireMessages`
+  // so Extended Thinking (`thinking: { type: 'enabled' }`) and Breakpoint 3 (`cache_control`) stay 100% intact!
+  let sourceMessages = payload.messages;
+  let trailingBoardNotice: string | undefined;
+  if (sourceMessages.length >= 2) {
+    const prev = sourceMessages[sourceMessages.length - 2]!;
+    const tail = sourceMessages[sourceMessages.length - 1]!;
+    if (
+      prev.role === 'assistant'
+      && prev.synthetic === true
+      && prev.toolCalls?.length === 1
+      && prev.toolCalls[0]!.name === 'task_board_notice'
+      && tail.role === 'tool'
+      && tail.callId === prev.toolCalls[0]!.id
+    ) {
+      sourceMessages = sourceMessages.slice(0, -2);
+      if (tail.content.length > 0) {
+        trailingBoardNotice = tail.content;
+      }
+    }
+  }
+
   let lastPayloadUserIdx = -1;
-  for (let i = 0; i < payload.messages.length; i += 1) {
-    if (payload.messages[i]!.role === 'user') {
+  for (let i = sourceMessages.length - 1; i >= 0; i -= 1) {
+    if (sourceMessages[i]!.role === 'user') {
       lastPayloadUserIdx = i;
+      break;
     }
   }
   let hasUnsignedTailAssistant = false;
@@ -232,8 +255,8 @@ export function wireAnthropicMessagesInput(
     wireMessages.push({ role, content: [...blocks] });
   };
 
-  for (let i = 0; i < payload.messages.length; i += 1) {
-    const message = payload.messages[i]!;
+  for (let i = 0; i < sourceMessages.length; i += 1) {
+    const message = sourceMessages[i]!;
     if (message.role === 'system') {
       if (message.content.length > 0) systemTexts.push(message.content);
       continue;
@@ -263,7 +286,7 @@ export function wireAnthropicMessagesInput(
   }
 
   // Guard against Anthropic HTTP 400 when `thinking` is enabled:
-  // Every `assistant` message after the last real `user` message (containing at least one non-`tool_result` block)
+  // Every durable `assistant` message after the last real `user` message (containing at least one non-`tool_result` block)
   // MUST begin with a signed `thinking` or `redacted_thinking` block; otherwise automatically omit `thinking`.
   let lastRealUserIdx = -1;
   for (let i = 0; i < wireMessages.length; i += 1) {
@@ -310,7 +333,7 @@ export function wireAnthropicMessagesInput(
     });
   }
 
-  // Breakpoint 3: last cacheable block of the second-to-last message (`messages[messages.length - 2]`).
+  // Breakpoint 3: last cacheable block of the second-to-last durable message (`wireMessages[wireMessages.length - 2]`).
   // Total `cache_control` breakpoints <= 3 <= 4!
   if (wireMessages.length >= 2) {
     const boundaryMsg = wireMessages[wireMessages.length - 2]!;
@@ -321,6 +344,11 @@ export function wireAnthropicMessagesInput(
         break;
       }
     }
+  }
+
+  // Fold transient `task_board_notice` onto the tail `user` wire message AFTER Breakpoint 3 & thinking evaluation!
+  if (trailingBoardNotice !== undefined) {
+    pushMessage('user', [{ type: 'text', text: trailingBoardNotice }]);
   }
 
   let thinking: { type: 'enabled'; budget_tokens: number } | undefined;

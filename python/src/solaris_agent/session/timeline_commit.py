@@ -19,6 +19,7 @@ from ..records.conversation import (
     parse_turn_key,
 )
 from ..records.interaction import load_interactions
+from ..records.task_board import parse_task_board_key
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
@@ -186,6 +187,7 @@ def _is_branch_scoped_key(key: str) -> bool:
         or parse_message_key(key) is not None
         or parse_turn_key(key) is not None
         or parse_compaction_key(key) is not None
+        or parse_task_board_key(key) is not None
         or ":inbox:" in key
         or ":pending-directive:" in key
     )

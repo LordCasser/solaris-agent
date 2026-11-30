@@ -107,12 +107,35 @@ pub(crate) fn wire_body(payload: &Value, entry: &Value) -> Value {
     let mut sys_parts: Vec<&str> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
 
-    for msg in payload
+    // [P0-1]: Extract trailing transient Layer 7 `task_board_notice` synthetic pair BEFORE building
+    // durable `messages` so Extended Thinking (`thinking: { type: "enabled" }`) and Breakpoint 3
+    // (`cache_control`) stay 100% intact!
+    let raw_all = payload
         .get("messages")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+        .map_or(&[][..], Vec::as_slice);
+    let mut source_msgs = raw_all;
+    let mut trailing_board_notice: Option<&str> = None;
+    if raw_all.len() >= 2 {
+        let prev = &raw_all[raw_all.len() - 2];
+        let tail = &raw_all[raw_all.len() - 1];
+        if prev["role"].as_str() == Some("assistant")
+            && prev["synthetic"].as_bool() == Some(true)
+            && let Some(tcs) = prev["toolCalls"].as_array()
+            && tcs.len() == 1
+            && tcs[0]["name"].as_str() == Some("task_board_notice")
+            && tail["role"].as_str() == Some("tool")
+            && tail["callId"] == tcs[0]["id"]
+        {
+            source_msgs = &raw_all[..raw_all.len() - 2];
+            trailing_board_notice = tail
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+        }
+    }
+
+    for msg in source_msgs {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
         let content_str = msg.get("content").and_then(Value::as_str).unwrap_or_default();
         let parts = msg.get("parts").and_then(Value::as_array);
@@ -342,13 +365,12 @@ pub(crate) fn wire_body(payload: &Value, entry: &Value) -> Value {
             .and_then(|b| b["type"].as_str())
             .is_some_and(|t| matches!(t, "thinking" | "redacted_thinking"))
     });
-    let raw_msgs = payload.get("messages").and_then(Value::as_array);
-    let raw_tail_all_signed = raw_msgs.is_none_or(|arr| {
-        let last_u = arr
+    let raw_tail_all_signed = {
+        let last_u = source_msgs
             .iter()
             .rposition(|m| m["role"].as_str() == Some("user"));
         let start = last_u.map_or(0, |i| i + 1);
-        arr[start..].iter().all(|m| {
+        source_msgs[start..].iter().all(|m| {
             if m["role"].as_str() != Some("assistant") {
                 return true;
             }
@@ -366,8 +388,13 @@ pub(crate) fn wire_body(payload: &Value, entry: &Value) -> Value {
                     })
                 })
         })
-    });
+    };
     let can_enable_thinking = wire_tail_all_signed && raw_tail_all_signed;
+
+    // Fold transient `task_board_notice` onto the tail `user` wire message AFTER Breakpoint 3 & thinking evaluation!
+    if let Some(notice) = trailing_board_notice {
+        push_user_blocks(&mut messages, Vec::new(), vec![json!({"type": "text", "text": notice})]);
+    }
 
     // Effort -> thinking.budget_tokens mapping
     if can_enable_thinking

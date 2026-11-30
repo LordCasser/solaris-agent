@@ -20,6 +20,10 @@ pub(crate) fn ask_user_prompt() -> &'static str {
     include_str!("prompts/interaction/ask-user.md").trim()
 }
 
+pub(crate) fn task_board_prompt() -> &'static str {
+    include_str!("prompts/runtime/task-board.md").trim()
+}
+
 pub(crate) fn scheduling_base_prompt(limit: u64) -> String {
     include_str!("prompts/scheduling/base.md")
         .trim()

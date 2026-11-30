@@ -34,6 +34,10 @@ export function loadDelegationGuidance(): string {
   return cachedRead(join(RUNTIME_PROMPTS, 'delegation.md'));
 }
 
+export function loadTaskBoardGuidance(): string {
+  return cachedRead(join(RUNTIME_PROMPTS, 'task-board.md'));
+}
+
 export function loadAskUserGuidance(): string {
   return cachedRead(join(INTERACTION_PROMPTS, 'ask-user.md'));
 }

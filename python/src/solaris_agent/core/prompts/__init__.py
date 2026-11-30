@@ -40,6 +40,10 @@ def selective_compaction_prompt() -> str:
     return load_prompt("compaction/selective-plan.md")
 
 
+def task_board_prompt() -> str:
+    return load_prompt("runtime/task-board.md")
+
+
 __all__ = [
     "ask_user_prompt",
     "baseline_prompt",
@@ -49,4 +53,5 @@ __all__ = [
     "scheduling_base_prompt",
     "selective_compaction_prompt",
     "submit_output_prompt",
+    "task_board_prompt",
 ]

@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.5.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.6.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-11-30 通用结算裁决器、可选任务黑板、动态子对话隔离与原生跨会话分叉（v0.6.0 三语言齐平与独立 Carbon 审查归档）
+
+[v0-6-0-settle-gate-and-task-board](../openspec/changes/archive/2026-11-30-v0-6-0-settle-gate-and-task-board/tasks.md) 在 TypeScript、Python、Rust 三套原生 SDK 同步落地全模式 `CompletionGate` 结算裁决器（`onBeforeSettle`/`settlePresets`/`Directive` `settlePolicy`/`ctx.probe()`/`Paused(host_pause)`）、可选对话级 `TaskBoard`（默认 `visibility: 'tree'`、零槽位 `task_board` 工具、保 KV Cache 且兼容 Anthropic Extended Thinking 的第 7 层增量投影、`activeHeadline` 与第 13 类 `WatchStream` `task_board` 事件）、两阶段防竞态 `resolveSpawnMetadata` 与四回调 `conversationMetadata` 透传、公开 `DefaultProtocol` 以及原生存储层安全点分叉 `forkSession`，三语言均通过两轮独立 Carbon 审查（**`0 P0 / 0 P1 / 0 P2`**）：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立 Carbon 审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**329/329 通过**（含 `v0-6-0-settle-gate-task-board-and-fork.test.ts` 全套门控、Anthropic Extended Thinking 缓存保真、并发派生预占与回退分支分叉对抗回归） | `npm run test:package`：**PASS**（`0.6.0`, 201 entries, 8 prompts）；`examples/macro-observatory` 126/126 通过 | **PASS / GO**（`0 P0 / 0 P1 / 0 P2`） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**182 passed, 380 subtests passed**（含 `test_v0_6_0_settle_gate_task_board_and_fork.py` 13 项功能与 Carbon 回归验证） | `.venv/bin/python scripts/check-package.py`（及 `--mcp`）：**OK**（`solaris_agent-0.6.0-py3-none-any.whl`, 114 entries, 8 prompts） | **PASS / GO**（`0 P0 / 0 P1 / 0 P2`） |
+| **Rust** | `cargo test --offline --locked --all-features`：**231 passed, 0 failed**（含 `v0_6_0_settle_gate_task_board_and_fork.rs` 6 项综合与多代分叉回归） | `python/.venv/bin/python rust/scripts/check-package.py`：**OK**（`solaris-agent-0.6.0.crate`, 152 entries, 8 prompts；已清理 `rust/target`） | **PASS / GO**（`0 P0 / 0 P1 / 0 P2`） |
 
 ## 2026-11-30 多协议、多模态视觉块、有界 WatchStream 与宿主异步事件投递（v0.5.0 三语言齐平归档）
 

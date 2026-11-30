@@ -7,4 +7,4 @@
 | 文件 | 功能说明 |
 |---|---|
 | [commit.rs](commit.rs) | 定义 `SidebandCommit` 受控提交句柄，支持 `stage_backfill`、`set_compaction_view`、`set_conversation_meta` 及 `append_records`，所有写操作在校验分支/代次/消息上界未漂移后批量提交 |
-| [sideband.rs](sideband.rs) | 实现 `SidebandOptions`、`run_sideband_query` 与 RAII `SidebandCancelGuard`（任务中途取消时补写 `"cancelled"` 终态 attempt），支持结构化 `output_schema` 校验与 `on_complete` 原子提交 |
+| [sideband.rs](sideband.rs) | 实现 `SidebandOptions`（支持可选 `cancel` 监听以在 `TurnSettleContext::probe` 超时/打断时立即中止流）、`run_sideband` 与 RAII `SidebandCancelGuard`（任务中途取消时补写 `"cancelled"` 终态 attempt），支持结构化 `output_schema` 校验与 `on_complete` 原子提交 |

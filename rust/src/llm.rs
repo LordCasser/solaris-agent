@@ -29,6 +29,24 @@ pub trait Protocol: Send + Sync {
     async fn stream(&self, request: Value) -> Result<ModelStream>;
 }
 
+/// Built-in multi-provider wire protocol (`chat-completions`, `openai-responses`, `anthropic-messages`).
+///
+/// Host consumers may wrap [`DefaultProtocol`] inside a custom [`Protocol`] decorator (for tracing,
+/// payload recording, rate-limiting, or custom routing) and delegate live wire transport via
+/// `DefaultProtocol.stream(request).await`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultProtocol;
+
+#[async_trait]
+impl Protocol for DefaultProtocol {
+    async fn stream(&self, request: Value) -> Result<ModelStream> {
+        let entry = chat_completions::unique_wire_model(&request["provider"], &request["payload"])?
+            .cloned()
+            .unwrap_or(Value::Null);
+        stream_selected(request, &entry).await
+    }
+}
+
 /// 按 `provider.type` 将已选定目录项的冻结请求路由至内置 wire 适配器。
 pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<ModelStream> {
     let kind = request

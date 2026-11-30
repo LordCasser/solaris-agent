@@ -1,4 +1,4 @@
-//! Solaris Agent Rust SDK — Unified orthogonal cloud agent runtime (Layers 1–5, v0.5.0).
+//! Solaris Agent Rust SDK — Unified orthogonal cloud agent runtime (Layers 1–5).
 
 mod core;
 pub mod definitions;
@@ -18,18 +18,22 @@ pub use crate::definitions::{
     ApprovalDecision, ApprovalEvaluationContext, ApprovalPolicy, BackgroundOptions, BoxFuture,
     CompactionOptions, CompletionPolicy, ContentPart, ContextOptions, DEFAULT_APPROVAL_TIMEOUT_MS,
     DEFAULT_ASK_TIMEOUT_MS, DEFAULT_BACKGROUND_TRIGGER_RATIO, DEFAULT_BLOCKING_LIMIT_RATIO,
-    DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_MAX_LIFETIME_MS, DelegationOptions,
-    DiscoverableSkillsOptions, DynamicApprovalFn, HumanInteractionOptions, KnowledgeOptions,
-    McpToolSource, OutputValidateFn, ProfileDefinition, ProfileLimits, ProfileModelsOptions,
-    ProfileOptions, RESERVED_TOOL_NAMES, RetentionPolicy, SkillCatalogEntry, ToolBackground,
+    DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_TASK_BOARD_MAX_ITEMS, DEFAULT_TASK_BOARD_STALE_STEPS,
+    DEFAULT_TASK_BOARD_VISIBILITY, DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS,
+    DEFAULT_TOOL_MAX_LIFETIME_MS, DelegationOptions, DiscoverableSkillsOptions, DynamicApprovalFn,
+    HumanInteractionOptions, KnowledgeOptions, McpToolSource, OutputValidateFn, ProfileDefinition,
+    ProfileLimits, ProfileModelsOptions, ProfileOptions, RESERVED_TOOL_NAMES, RetentionPolicy,
+    SettleCandidate, SettleDecision, SettlePolicyFn, SettleProbeFn, SettleProbeOptions,
+    SettleProbeResult, SkillCatalogEntry, TaskBoardConfig, TaskBoardVisibility, ToolBackground,
     ToolContext, ToolDefinition, ToolExecuteFn, ToolOptions, ToolParseFn, ToolSchedulingOptions,
-    ToolToModelFn, ToolToModelPartsFn, TurnValidationContext, ValidationVerdict, define_mcp_tools,
-    define_profile, define_tool,
+    ToolToModelFn, ToolToModelPartsFn, TurnSettleContext, TurnValidationContext,
+    ValidationVerdict, define_mcp_tools, define_profile, define_tool,
 };
 pub use crate::errors::{Error, Result};
-pub use crate::llm::{ModelStream, Protocol};
+pub use crate::llm::{DefaultProtocol, ModelStream, Protocol};
 pub use crate::server::{
-    AgentServer, AgentServerOptions, CreateSessionOptions, create_agent_server,
+    AgentServer, AgentServerOptions, CreateSessionOptions, ForkSessionOptions,
+    ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, create_agent_server,
 };
 pub use crate::session::{
     ConversationHandle, ConversationRegistry, CreateConversationOptions, CredentialResolverFn,

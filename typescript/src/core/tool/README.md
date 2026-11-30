@@ -18,7 +18,8 @@
 | [turnScheduler.ts](turnScheduler.ts) | 实现五车道 `TurnScheduler`：支持 `parallel`/`serial`/`control`/`suspend`/`force` 模式、`suspendForApproval` 即时释放槽位、`resumeApproved` 高优恢复、`finishWithoutSlot` 与取消排空 |
 | [schedulingTurn.ts](schedulingTurn.ts) | 实现 `SchedulingTurn`：协调跨轮工具完成唤醒、EMA 模型时延自适应合并窗（`waitForRound`）、`readyToFinish` 完成门、v5 投影冻结与重复通知抑制 |
 | [schedulingSchema.ts](schedulingSchema.ts) | 零注入恒等透传工具 Schema 与原始参数字节，仅做 UTF-8 字节上限校验 |
-| [submitTurnOutput.ts](submitTurnOutput.ts) | Layer 1 独占完成工具 `submit_turn_output`：Schema 构造、`outputSchema` 与宿主 `validate(candidate, ctx)` 校验及原地 `isError: true` 纠偏回执 |
+| [submitTurnOutput.ts](submitTurnOutput.ts) | Layer 1 独占完成工具 `submit_turn_output`：Schema 构造、`outputSchema` 与宿主 `validate(candidate, ctx)`（含只读 `conversationMetadata`）校验及原地 `isError: true` 纠偏回执 |
+| [taskBoard.ts](taskBoard.ts) | 第 1 车道 `ImmediateControl` 内置 `task_board` 工具（`action: 'update' | 'read'`）Schema、参数解析与跨对话拓扑 `visibility`（`'self' | 'ancestors' | 'tree'`）访问守卫 |
 | [askUser.ts](askUser.ts) | Layer 5 内置 `ask_user` 工具定义、参数解析与有界超时降级回执（默认返回结构化非错误超时通知供模型继续收束） |
 | [approvalGate.ts](approvalGate.ts) | Layer 5 `evaluateToolApproval` 策略求值（`never | always | predicate`）与拒绝/超时失败回执构造 |
 | [records.ts](records.ts) | 定义与校验 `call:<callRef>` 持久记录（含 `conversationId`、`dispatchStarted`、`schedule`、`evidence`、`continuation`、`interactionId` 等） |

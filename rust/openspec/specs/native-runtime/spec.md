@@ -11,7 +11,7 @@
 ## Requirements
 
 ### Requirement: Crate 公开导出面与特性边界
-Rust SHALL 通过 `src/lib.rs` 仅公开声明定义（含 `ContentPart`、`ToolToModelPartsFn`、`CompactOptions`、`PostEventOptions`）、错误、服务句柄（`AgentServer`、`Session`、`ConversationHandle`、`InteractionChannel`、`WatchStream`）及协议 trait，将 `mod storage;` 保持 crate 私有而不向外部暴露 `Journal` 或 `VolumeLock`。可选 MCP 客户端实现（`src/core/tool/mcp.rs`）SHALL 仅在启用 `--features mcp` 时编译 `rmcp`，默认构建保持零 MCP 依赖。
+Rust SHALL 通过 `src/lib.rs` 仅公开声明定义（含 `ContentPart`、`ToolToModelPartsFn`、`ApprovalEvaluationContext`、`TurnValidationContext`、`TurnSettleContext`、`SettleCandidate`、`SettleDecision`、`SettlePolicyFn`、`SettleProbeOptions`、`SettleProbeResult`、`TaskBoardConfig`、`TaskBoardVisibility`、`CompactOptions`、`PostEventOptions`、`ResolveSpawnMetadataContext`、`ResolveSpawnMetadataFn`、`ForkSessionOptions`）、错误、服务句柄（`AgentServer`、`Session`、`ConversationHandle`、`InteractionChannel`、`WatchStream`）及协议（`Protocol` trait 与无状态 `DefaultProtocol`），将 `mod storage;` 保持 crate 私有而不向外部暴露 `Journal` 或 `VolumeLock`。可选 MCP 客户端实现（`src/core/tool/mcp.rs`）SHALL 仅在启用 `--features mcp` 时编译 `rmcp`，默认构建保持零 MCP 依赖。
 
 #### Scenario: 源码目录外以默认特性消费解包 crate
 - **WHEN** 外部 Rust 工程仅依赖解包后的 `solaris-agent` crate（未启用 `mcp` feature）
@@ -66,3 +66,14 @@ Rust SHALL 在 `src/llm/`、`src/core/tool/image_artifact.rs`、`src/session/wat
 #### Scenario: WatchStream 慢消费溢出返回带已交付序号的 slow-observer 错误
 - **WHEN** Rust 调用方订阅 `WatchStream` 读取首帧 `snapshot` 后暂停拉取，直至待消费事件超出 128 条上限
 - **THEN** `watch.next().await` 返回 `Some(Err(err))`（`err.code == "slow-observer"` 且 `details.lastCommitSeq` 等于首帧序号），再次拉取返回 `None`
+
+### Requirement: 公开默认协议装饰器、四回调元数据透传、通用完成门结算策略、可选任务板与存储层会话分叉
+Rust SHALL 在 `src/llm.rs`、`src/definitions/`、`src/records/task_board.rs`、`src/core/tool/task_board.rs`、`src/core/execution/turn_driver.rs`、`src/session/session.rs` 与 `src/server/agent_server.rs` 落地 `v0.6.0` 契约：
+1. `DefaultProtocol`（`#[derive(Debug, Default, Clone, Copy)]`）实现 `Protocol`，支持消费者通过自定义 `Protocol` 装饰器包装内置 `chat-completions`/`openai-responses`/`anthropic-messages` 流式路由；`ToolContext`、`ApprovalEvaluationContext`、`TurnValidationContext` 与 `TurnSettleContext` 全部携带只读克隆的 `conversation_metadata: Option<Value>`；`Session::spawn_child` 采用两阶段短锁预留（锁内预留 `pending_spawn_ids` 与 `pending_spawn_counts_by_parent`、锁外 `.await` 调用 `resolve_spawn_metadata` 并由 RAII `SpawnReservationGuard` 兜底释放、二次短锁重验父对话活跃轮次未取消）；
+2. `ConversationTurnDriver::execute_completion_gate` 先排空异步调度工具与直属活跃子对话/在途 `pending_spawn_counts_by_parent`（Step ②），再对全部三种完成模式统一执行宿主结算策略（`settle_presets` / `on_before_settle`），通过 `SettleCancelGuard` 在 `turnDurationMs` 超时或打断瞬间取消在途 `ctx.probe()`，支持 `Continue`（`completion_settle_feedback` 合成对打回，保持 `active`）、`Pause`（`Paused(host_pause)` + `pauseNote`）与 `Settle`（`normalized_output` 修改文本时省略 `TurnRecord.responseRef` 保障冷开完整性；`Session::close()` 仅对 `active` 对话结算挂起轮次以保护 `Paused` 态 `running` 轮次跨冷重开与配置态 `steer` 无新消息直连重评估）；
+3. 可选 `TaskBoard` 以分支作用域键 `conv:<cid>:board` 持久化，Lane 1 `Control` 泳道零槽位执行 `task_board`，尾部追加 `task_board_notice` 合成对（`initial`/`compacted`/`stale`）；`anthropic_messages.rs` 在构造持久消息与计算 `thinking` 签名及第 3 个 `cache_control` 断点前剥离尾部 `task_board_notice` 并折叠至末尾 `user` 消息，确保 Extended Thinking 与前缀缓存 100% 保持；
+4. `AgentServer::fork_session` 先校验源会话存在（`404 session-not-found`）再校验目标冲突（`409 session-already-exists`），统一对已打开与已关闭会话执行静默检查（无 `point_id` 时拒绝 `active`/`paused` 返回 `409 session-busy`；显式 `point_id` 支持跨死分支与运行中分叉），通过 `.tmp` + `write_all` + `sync_all` + `drop(file)` + `fs::rename` 原子重写单分支 `.jsonl`（在最后含 `timeline:node` 的提交批保留 `rebind` 绑定与回退后 `limitOverrides`，重映射 `request.owner.snapshotSeq` 而不污染尾部纯计费批），且仅硬链接/复制重写文本实际引用的 64 位十六进制附件。
+
+#### Scenario: Anthropic Extended Thinking 叠加 TaskBoard 通知时保持推理开启与缓存断点稳定
+- **WHEN** 启用 `reasoningEfforts` 的 `anthropic-messages` 对话配置 `task_board` 并在带签名 `thinking` 的工具步后触发尾部 `task_board_notice`
+- **THEN** 发往上游的请求仍保持 `thinking.type == "enabled"`，无未签名合成 `assistant` 消息，且第 3 个 `cache_control` 断点固定在倒数第二条持久消息上

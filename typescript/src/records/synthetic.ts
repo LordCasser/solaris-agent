@@ -7,12 +7,14 @@ import type { StoredMessage } from './conversation.js';
 export type SyntheticExchangeKind =
   | 'conversation_consulted'
   | 'conversation_inbox_delivery'
-  | 'completion_gate_reminder';
+  | 'completion_gate_reminder'
+  | 'completion_settle_feedback';
 
 const VALID_SYNTHETIC_KINDS: readonly SyntheticExchangeKind[] = [
   'conversation_consulted',
   'conversation_inbox_delivery',
   'completion_gate_reminder',
+  'completion_settle_feedback',
 ];
 
 export type SyntheticExchangeSpec = {
@@ -132,6 +134,64 @@ export function buildCompletionReminderExchange(params: {
     callRef,
     arguments: JSON.stringify({ mode: 'strict' }),
     result: JSON.stringify({ error: { code: 'completion-required', message: params.message } }),
+    createdAt: params.createdAt,
+  };
+}
+
+/** Construct a persistent `completion_gate_reminder` synthetic exchange for dangling `in_progress` TaskBoard items. */
+export function buildTaskBoardCleanReminderExchange(params: {
+  readonly rev: number;
+  readonly inProgressIds: readonly string[];
+  readonly message: string;
+  readonly createdAt: string;
+}): SyntheticExchangeRecord {
+  const id = newRef();
+  const callRef = newRef();
+  return {
+    id,
+    kind: 'completion_gate_reminder',
+    callId: `syn_board_${id.slice(0, 12)}`,
+    callRef,
+    arguments: JSON.stringify({ mode: 'task_board', rev: params.rev }),
+    result: JSON.stringify({
+      error: {
+        code: 'task-board-in-progress',
+        inProgressIds: params.inProgressIds,
+        message: params.message,
+      },
+    }),
+    createdAt: params.createdAt,
+  };
+}
+
+/** Construct a persistent `completion_settle_feedback` synthetic exchange when `onBeforeSettle` returns `continue`. */
+export function buildSettleFeedbackExchange(params: {
+  readonly feedback: string;
+  readonly bounce: number;
+  readonly maxBounces: number;
+  readonly source?: string;
+  readonly preset?: string | null;
+  readonly createdAt: string;
+}): SyntheticExchangeRecord {
+  const id = newRef();
+  const callRef = newRef();
+  return {
+    id,
+    kind: 'completion_settle_feedback',
+    callId: `syn_settle_${id.slice(0, 12)}`,
+    callRef,
+    arguments: JSON.stringify({
+      bounce: params.bounce,
+      ...(params.source === undefined ? {} : { source: params.source }),
+      ...(params.preset === undefined || params.preset === null ? {} : { preset: params.preset }),
+    }),
+    result: JSON.stringify({
+      action: 'continue',
+      feedback: params.feedback,
+      bounce: params.bounce,
+      maxBounces: params.maxBounces,
+      ...(params.source === undefined ? {} : { source: params.source }),
+    }),
     createdAt: params.createdAt,
   };
 }

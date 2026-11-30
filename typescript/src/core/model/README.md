@@ -6,7 +6,7 @@
 
 本模块位于 [core/execution/](../execution/README.md) 与 [core/sideband/](../sideband/README.md) 之下、[llm/](../../llm/README.md) 之上：
 
-- **冻结与出向投影分离**：`FrozenRequest` 记录冻结时刻的逻辑消息、工具声明、上下文预算快照、可选 `compactionViewId`、`toolChoice`、`responseFormat` 与 v5 `scheduling` 投影；`providerRequest` 生成不污染原始冻结历史的出向协议副本（合并 v5 `<tasks>` 差量通知与迟到结果块，并对工具 Schema 执行零拷贝透传）。
+- **冻结与出向投影分离**：`FrozenRequest` 记录冻结时刻的逻辑消息、工具声明、上下文预算快照、可选 `compactionViewId`、`toolChoice`、`responseFormat`、v5 `scheduling` 投影与可选第 7 层 `taskBoardNotice`；`providerRequest` 生成不污染原始冻结历史的出向协议副本（合并 v5 `<tasks>` 差量通知、迟到结果块及成对合成 `task_board_notice`，保持第 1–5 层 `system` 缓存逐字节不变，并对工具 Schema 执行零拷贝透传）。
 - **无业务 IAM 过滤**：移除旧版 `skillText` 来源权限复核，保留面向 `Profile.knowledge` 的技能目录披露与单向错误诊断脱敏闸门（`publicDiagnostics`）。
 
 ## 文件说明
@@ -18,5 +18,5 @@
 | [observation.ts](observation.ts) | 实现 `AttemptObservation`：实时累积流式 `delta` 预览草稿与五项 `usage` 折叠并驱动 `watch` 通知 |
 | [scheduleProjection.ts](scheduleProjection.ts) | 实现 v5 异步调度投影（`<tasks view="active"|"settled"/>`、迟到结果 `tool_scheduling_results` 64 KiB 裁剪、历史锚点重放与重复通知抑制） |
 | [schedulingPrompt.ts](schedulingPrompt.ts) | 从 [prompts/scheduling/base.md](../prompts/scheduling/base.md) 读取并缓存单一自动重叠调度静态前缀（按 `{{limit}}` 渲染并发上限） |
-| [selection.ts](selection.ts) | 实现模型目录查找与 `ModelBinding` 绑定换算（含 `modelBindingHash` 一致性核对） |
+| [selection.ts](selection.ts) | 实现模型目录查找、`ModelBinding` 绑定换算（含 `modelBindingHash` 一致性核对）与 `assembleConversationCapabilities`（同源挂载内置工具集与 Layer 4a/4b 能力提示词，含 `task_board` 与 `runtime/task-board.md`） |
 | [skillCatalog.ts](skillCatalog.ts) | 实现技能目录元数据检索与摘要披露（供 `search_skills` / `load_skill` 使用） |

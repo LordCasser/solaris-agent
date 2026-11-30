@@ -11,6 +11,7 @@ use super::ask_user::build_ask_user_tool;
 use super::background::build_background_task_tool;
 use super::scheduling_schema::project_scheduling_schema;
 use super::submit_turn_output::build_submit_turn_output_tool;
+use super::task_board::build_task_board_tool;
 
 fn builtin_stub(
     name: &str,
@@ -133,6 +134,9 @@ pub(crate) fn build_conversation_spawn_tool() -> ToolDefinition {
                 "conversationId": {"type": "string", "minLength": 1},
                 "retention": {"type": "string", "enum": ["persistent", "ephemeral"]},
                 "initialMessage": {"type": "string"},
+                "prompt": {"type": "string", "minLength": 1},
+                "remainingDepth": {"type": "integer", "minimum": 0},
+                "allowAskUser": {"type": "boolean"},
                 "tools": {"type": "array", "items": {"type": "string"}},
                 "model": {"type": "string"},
                 "instructions": {"type": "string"},
@@ -350,6 +354,11 @@ pub(crate) fn assemble_conversation_tools(
     let has_ask_user = active_binding["allowAskUser"].as_bool() == Some(true);
     if has_ask_user {
         builtin_defs.push(build_ask_user_tool());
+    }
+
+    // 9. task_board (strictly mounted ONLY when profile.task_board is enabled!)
+    if profile.task_board.is_some() {
+        builtin_defs.push(build_task_board_tool());
     }
 
     let mut all_defs = domain_defs;

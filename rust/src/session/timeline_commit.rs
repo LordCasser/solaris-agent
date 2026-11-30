@@ -12,6 +12,7 @@ use crate::records::conversation::{
     parse_compaction_key, parse_message_key, parse_turn_key,
 };
 use crate::records::interaction::load_interactions;
+use crate::records::task_board::parse_task_board_key;
 use crate::records::timeline::{
     BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, branch_record, chain, checked_timeline,
     current_record, freeze, new_branch, new_current, new_node, new_point, node_record,
@@ -206,6 +207,7 @@ fn is_branch_scoped_key(key: &str) -> bool {
         || parse_message_key(key).is_some()
         || parse_turn_key(key).is_some()
         || parse_compaction_key(key).is_some()
+        || parse_task_board_key(key).is_some()
         || key.contains(":inbox:")
         || key.contains(":pending-directive:")
 }

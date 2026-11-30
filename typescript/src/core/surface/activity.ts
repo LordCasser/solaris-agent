@@ -10,6 +10,7 @@ import {
   type ReActPhase,
 } from '../../records/conversation.js';
 import { ATTEMPT_PREFIX, parseAttemptKey, uniqueAttemptForms } from '../../records/attempt.js';
+import { loadTaskBoard, type TaskBoardSummary } from '../../records/taskBoard.js';
 import { clone, isJsonObject } from '../../util/json.js';
 
 export type RequestStage = 'pending' | 'running' | 'unknown' | 'completed' | 'failed' | 'cancelled';
@@ -28,11 +29,14 @@ export type ActivityConversation = {
   readonly depth: number;
   readonly lifecycle: ConversationLifecycle;
   readonly pauseReason?: PauseReason;
+  readonly pauseNote?: string;
   readonly phase: ReActPhase;
   readonly activeTurnId: string | null;
   readonly modelCalls: number;
   readonly toolCalls: number;
   readonly pendingInteractions: number;
+  readonly activeHeadline: string | null;
+  readonly taskBoard?: TaskBoardSummary;
   readonly metadata?: Record<string, unknown>;
 };
 
@@ -125,6 +129,7 @@ export function projectActivityView(
           : rec.lifecycle === 'active'
             ? 'Sampling'
             : 'Idle';
+    const board = loadTaskBoard(records, cid);
     conversations.push({
       conversationId: cid,
       parentId: rec.parentId,
@@ -132,11 +137,14 @@ export function projectActivityView(
       depth: rec.depth,
       lifecycle: rec.lifecycle,
       ...(rec.pauseReason === undefined ? {} : { pauseReason: rec.pauseReason }),
+      ...(rec.pauseNote === undefined ? {} : { pauseNote: rec.pauseNote }),
       phase: runtime?.phases?.get(cid) ?? defaultPhase,
       activeTurnId: rec.activeTurnId,
       modelCalls: modelCallsByConv.get(cid) ?? 0,
       toolCalls: toolCallsByConv.get(cid) ?? 0,
       pendingInteractions: runtime?.pendingInteractionsByConv?.get(cid) ?? 0,
+      activeHeadline: board?.activeHeadline ?? null,
+      ...(board === null ? {} : { taskBoard: clone(board.summary) }),
       ...(rec.metadata === undefined ? {} : { metadata: clone(rec.metadata) }),
     });
   }

@@ -12,6 +12,7 @@ import {
   loadFence,
   loadGuard,
   loadSubmitOutputGuidance,
+  loadTaskBoardGuidance,
 } from '../context/messages.js';
 import {
   ASK_USER_TOOL,
@@ -26,6 +27,7 @@ import {
   RECALL_CONTEXT_TOOL,
   SEARCH_SKILLS_TOOL,
   SEARCH_TOOLS_TOOL,
+  TASK_BOARD_TOOL,
 } from '../tool/registry.js';
 import type { SkillCatalogEntry } from '../tool/skillTools.js';
 import { buildSubmitTurnOutputTool } from '../tool/submitTurnOutput.js';
@@ -168,6 +170,12 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
   if (conversation.activeBinding.allowAskUser === true) {
     tools.set(ASK_USER_TOOL.name, ASK_USER_TOOL);
     layer4aSections.push(loadAskUserGuidance());
+  }
+
+  // 4b. Optional per-conversation `task_board` co-located with `runtime/task-board.md` (zero overhead when disabled).
+  if (profile.taskBoard !== undefined) {
+    tools.set(TASK_BOARD_TOOL.name, TASK_BOARD_TOOL);
+    layer4aSections.push(loadTaskBoardGuidance());
   }
 
   // 5. Delegation & cross-conversation collaboration co-located with `runtime/delegation.md`.

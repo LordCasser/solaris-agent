@@ -185,6 +185,7 @@ async def run_sideband(
             can_comm=assembled["flags"]["can_comm"],
             has_submit_output=assembled["flags"]["has_submit_output"],
             has_ask_user=assembled["flags"]["has_ask_user"],
+            has_task_board=assembled["flags"]["has_task_board"],
             scheduling_limit=assembled["flags"]["scheduling_limit"],
         )
 

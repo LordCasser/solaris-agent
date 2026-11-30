@@ -80,6 +80,10 @@ impl TurnQuotaTracker {
         }
     }
 
+    pub(crate) fn steps(&self) -> u64 {
+        self.inner.lock().unwrap().steps
+    }
+
     pub(crate) fn enter_hitl_wait(&self) -> HitlWaitGuard {
         let mut g = self.inner.lock().unwrap();
         if g.hitl_wait_depth == 0

@@ -1,10 +1,17 @@
 /** Unified 11-phase ReActLoop & 5-lane ToolScheduler driver for one Conversation (Layers 1–5). */
-import type { ProfileDefinition } from '../../definitions/profile.js';
+import type {
+  ProfileDefinition,
+  SettleCandidate,
+  SettleDecision,
+  SettlePolicyFn,
+  TurnSettleContext,
+} from '../../definitions/profile.js';
 import {
   DEFAULT_APPROVAL_TIMEOUT_MS,
   DEFAULT_ASK_TIMEOUT_MS,
   DEFAULT_BACKGROUND_TRIGGER_RATIO,
   DEFAULT_BLOCKING_LIMIT_RATIO,
+  DEFAULT_MAX_SETTLE_BOUNCES,
 } from '../../definitions/profile.js';
 import {
   DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS,
@@ -20,6 +27,7 @@ import {
   loadConversationMessages,
   loadQueuedPendingDirectives,
   messageChange,
+  messageKey,
   pendingDirectiveChange,
   pendingDirectiveKey,
   sessionMetaChange,
@@ -38,13 +46,23 @@ import {
 } from '../../records/conversation.js';
 import {
   buildCompletionReminderExchange,
+  buildSettleFeedbackExchange,
+  buildTaskBoardCleanReminderExchange,
   materializeSyntheticMessages,
 } from '../../records/synthetic.js';
+import {
+  applyTaskBoardUpdate,
+  computeTaskBoardNotice,
+  emptyTaskBoardSummary,
+  loadTaskBoard,
+  taskBoardChange,
+  type TaskBoardNoticeProjection,
+} from '../../records/taskBoard.js';
 import type { InteractionRecord } from '../../records/interaction.js';
 import { latestClosedMessageIndex } from '../../records/closure.js';
 import type { Change } from '../../storage/journal.js';
 import { newRef } from '../../util/ids.js';
-import { clone, isJsonObject } from '../../util/json.js';
+import { canPersist, clone, isJsonObject } from '../../util/json.js';
 import { deadlineAfter, epochMs, now } from '../../util/time.js';
 import { buildConversationMessages, providerToolReceiptMessages } from '../context/messages.js';
 import { deriveContextUnits, projectEffectiveMessages } from '../context/units.js';
@@ -140,12 +158,17 @@ import {
   evaluateTurnOutput,
   SUBMIT_TURN_OUTPUT_NAME,
 } from '../tool/submitTurnOutput.js';
+import {
+  canReadConversationTaskBoard,
+  parseTaskBoardArguments,
+} from '../tool/taskBoard.js';
 import type { ScheduledCall } from '../tool/turnScheduler.js';
 import type {
   DirectiveControl,
   ReducedBehaviorSet,
 } from '../../session/directive.js';
 import type { InteractionChannelImpl } from '../../session/interactions.js';
+import { runConversationProbe } from '../../session/probe.js';
 import {
   CompactionCoordinator,
   type CompactionLifecycleEvent,
@@ -189,6 +212,8 @@ export type TurnDriverHost = {
   readonly skillDisclosure: (searchHitIds: ReadonlySet<string>) => SkillDisclosureMode;
   readonly hasTreePeers: () => boolean;
   readonly getConversation: (cid?: string) => ConversationRecord | undefined;
+  readonly getProfile: (profileId: string) => ProfileDefinition | undefined;
+  readonly currentSeq: () => number;
   readonly getSessionMeta: () => SessionMetaRecord;
   readonly getActiveCompactionView: (cid: string) => CompactionViewRecord | null;
   readonly getAllCompactionViews: (cid: string) => readonly CompactionViewRecord[];
@@ -200,12 +225,18 @@ export type TurnDriverHost = {
   readonly adoptMeta: (meta: SessionMetaRecord) => void;
   readonly activeChildIds: (cid: string) => string[];
   readonly isDescendant: (ancestorId: string, targetId: string) => boolean;
-  readonly spawnChild: (parentId: string, turnId: string, callRef: string, args: SpawnArguments) => Promise<{ conversation: ConversationRecord; turnId: string }>;
+  readonly spawnChild: (
+    parentId: string,
+    turnId: string,
+    callRef: string,
+    args: SpawnArguments,
+    signal: AbortSignal,
+  ) => Promise<{ conversation: ConversationRecord; turnId: string }>;
   readonly runPeerSideband: (targetId: string, spec: SidebandSpec<string>) => Promise<SidebandOutcome<string>>;
   readonly wakePeer: (targetId: string, mode: 'auto-wake' | 'notify') => void;
   readonly cancelSubtree: (targetId: string) => Promise<{ cancelledIds: readonly string[]; cancelledInteractions: number }>;
   readonly resolveObserveTargets: (callerId: string, requested?: readonly string[]) => string[];
-  readonly snapshotObserveItem: (cid: string) => ObserveItem | undefined;
+  readonly snapshotObserveItem: (callerId: string, cid: string) => ObserveItem | undefined;
   readonly createSidebandPort: (cid: string) => SidebandPort;
   readonly onObservation?: (requestRef: string, attempt: number, observation: AttemptObservation, turnId: string) => void;
   readonly onToolProgress?: (turnId: string, callRef: string, name: string, summary: string) => void;
@@ -249,6 +280,16 @@ export class ConversationTurnDriver {
   private readonly searchSkillHitIds = new Set<string>();
   private readonly activeToolCallRefs = new Set<string>();
   private acceptedContractOutput: { hasOutput: boolean; value: unknown } = { hasOutput: false, value: undefined };
+  private pendingReplyCandidate: {
+    readonly kind: 'reply';
+    readonly model: string;
+    readonly text: string;
+    readonly blocks: ContentBlock[];
+    readonly responseRef: string;
+    readonly alreadyCommitted?: boolean;
+  } | null = null;
+  private settleBounceCount = 0;
+  private cleanBoardRemindedRev: number | null = null;
   private interruptedStreamRef: { requestRef: string; attempt: number } | null = null;
 
   constructor(private readonly host: TurnDriverHost) {
@@ -638,6 +679,7 @@ export class ConversationTurnDriver {
           ...conv,
           lifecycle: 'paused',
           pauseReason: 'user_interrupt',
+          pauseNote: undefined,
         };
         const applied = { lifecycle: 'paused' as const, pauseReason: 'user_interrupt' as const };
         const extra = buildExtraChanges?.(applied) ?? [];
@@ -811,12 +853,19 @@ export class ConversationTurnDriver {
             }
           }
           const shouldClose = closeConversation || latest.retention === 'ephemeral';
-          const needsLifecycleUpdate = shouldClose || latest.lifecycle !== 'idle' || latest.activeTurnId !== null || latest.pauseReason !== undefined || msgCursor !== latest.messageCount;
+          const needsLifecycleUpdate =
+            shouldClose
+            || latest.lifecycle !== 'idle'
+            || latest.activeTurnId !== null
+            || latest.pauseReason !== undefined
+            || latest.pauseNote !== undefined
+            || msgCursor !== latest.messageCount;
           if (needsLifecycleUpdate) {
             nextConv = {
               ...latest,
               lifecycle: shouldClose ? 'closed' : 'idle',
               pauseReason: undefined,
+              pauseNote: undefined,
               activeTurnId: null,
               messageCount: msgCursor,
               ...(shouldClose ? { closedAt: stamp } : {}),
@@ -913,6 +962,7 @@ export class ConversationTurnDriver {
     this.activeRequestId = requestId;
     this.turnAbort = new AbortController();
     this.acceptedContractOutput = { hasOutput: false, value: undefined };
+    this.pendingReplyCandidate = null;
     this.quotaTracker.resumeTurn();
 
     const signal = this.turnAbort.signal;
@@ -1275,11 +1325,14 @@ export class ConversationTurnDriver {
     this.activeRequestId = requestId;
     this.turnAbort = new AbortController();
     this.acceptedContractOutput = { hasOutput: false, value: undefined };
-    // Tier 1 soft quotas ONLY reset on fresh Turn start from 'idle', NEVER on resume from 'paused'!
+    this.pendingReplyCandidate = null;
+    // Tier 1 soft quotas & per-turn settle bounce counters ONLY reset on fresh Turn start from 'idle', NEVER on resume from 'paused'!
     if (isResuming) {
       this.quotaTracker.resumeTurn();
     } else {
       this.quotaTracker.startTurn();
+      this.settleBounceCount = 0;
+      this.cleanBoardRemindedRev = null;
     }
     this.phaseValue = 'BoundaryCommit';
 
@@ -1290,12 +1343,45 @@ export class ConversationTurnDriver {
       ...conv,
       lifecycle: 'active',
       pauseReason: undefined,
+      pauseNote: undefined,
       activeTurnId: turnId,
     };
     if (options?.openingDirective !== undefined) {
       activeConv = this.applyDirectiveToConv(activeConv, options.openingDirective, changes, activeConv.messageCount, stamp, turnId);
       const settled = this.settleDurableDirectiveChange(options.openingDirective.requestId, 'included', stamp);
       if (settled !== null) changes.push(settled);
+    }
+    // If resuming a Paused turn without appending a new user message, rehydrate `acceptedContractOutput`
+    // or an already-committed plain `reply` candidate (`Paused(host_pause)`) so `CompletionGate` re-evaluates directly.
+    if (isResuming && activeConv.messageCount === conv.messageCount && activeConv.messageCount > 0) {
+      const tailRaw = this.host.records.get(messageKey(conv.conversationId, activeConv.messageCount - 1));
+      if (isJsonObject(tailRaw) && tailRaw.turnId === turnId) {
+        if (
+          tailRaw.role === 'tool'
+          && tailRaw.name === 'submit_turn_output'
+          && tailRaw.isError !== true
+          && typeof tailRaw.callRef === 'string'
+        ) {
+          const callRec = this.host.records.get(`call:${tailRaw.callRef}`);
+          if (isJsonObject(callRec) && callRec.status === 'succeeded' && isJsonObject(callRec.evidence) && 'value' in callRec.evidence) {
+            this.acceptedContractOutput = { hasOutput: true, value: clone(callRec.evidence.value) };
+          }
+        } else if (
+          tailRaw.role === 'assistant'
+          && tailRaw.synthetic !== true
+          && (!Array.isArray(tailRaw.toolCalls) || tailRaw.toolCalls.length === 0)
+          && typeof tailRaw.responseRef === 'string'
+        ) {
+          this.pendingReplyCandidate = {
+            kind: 'reply',
+            model: typeof tailRaw.model === 'string' ? tailRaw.model : activeConv.activeBinding.model,
+            text: typeof tailRaw.content === 'string' ? tailRaw.content : '',
+            blocks: Array.isArray(tailRaw.blocks) ? clone(tailRaw.blocks as ContentBlock[]) : [],
+            responseRef: tailRaw.responseRef,
+            alreadyCommitted: true,
+          };
+        }
+      }
     }
     changes.push(conversationChange(activeConv));
     if (!isJsonObject(existingTurn) || existingTurn.status !== 'running') {
@@ -1387,9 +1473,9 @@ export class ConversationTurnDriver {
         }
         currentRequestId = boundary.requestId;
 
-        // If `submit_turn_output` was already accepted on the previous step, enter CompletionGate now.
+        // If `submit_turn_output` or a preempted/resumed `reply` candidate is awaiting CompletionGate, evaluate it now.
         if (this.acceptedContractOutput.hasOutput) {
-          const finished = await this.executeCompletionGate(
+          const gateRes = await this.executeCompletionGate(
             turnId,
             currentRequestId,
             schedulingTurn,
@@ -1397,9 +1483,32 @@ export class ConversationTurnDriver {
             { kind: 'contract', output: this.acceptedContractOutput.value },
             signal,
           );
-          if (finished) return;
-          // Preempted by late boundary / failure -> clear accepted output and continue loop!
-          this.acceptedContractOutput = { hasOutput: false, value: undefined };
+          if (gateRes === 'finished') {
+            this.acceptedContractOutput = { hasOutput: false, value: undefined };
+            return;
+          }
+          if (gateRes === 'clear-candidate') {
+            this.acceptedContractOutput = { hasOutput: false, value: undefined };
+          }
+          continue;
+        }
+        if (this.pendingReplyCandidate !== null) {
+          const replyCand = this.pendingReplyCandidate;
+          const gateRes = await this.executeCompletionGate(
+            turnId,
+            currentRequestId,
+            schedulingTurn,
+            schedulingEnabled,
+            replyCand,
+            signal,
+          );
+          if (gateRes === 'finished') {
+            this.pendingReplyCandidate = null;
+            return;
+          }
+          if (gateRes === 'clear-candidate') {
+            this.pendingReplyCandidate = null;
+          }
           continue;
         }
 
@@ -1621,21 +1730,29 @@ export class ConversationTurnDriver {
         }
 
         // Plain stop / length -> enter CompletionGate.
-        const finished = await this.executeCompletionGate(
+        const replyCandidate = {
+          kind: 'reply' as const,
+          model: completedRequest.model,
+          text: sampleResult.text,
+          blocks: completedBlocks,
+          responseRef: completedRequest.requestRef,
+        };
+        this.pendingReplyCandidate = replyCandidate;
+        const gateRes = await this.executeCompletionGate(
           turnId,
           currentRequestId,
           schedulingTurn,
           schedulingEnabled,
-          {
-            kind: 'reply',
-            model: completedRequest.model,
-            text: sampleResult.text,
-            blocks: completedBlocks,
-            responseRef: completedRequest.requestRef,
-          },
+          replyCandidate,
           signal,
         );
-        if (finished) return;
+        if (gateRes === 'finished') {
+          this.pendingReplyCandidate = null;
+          return;
+        }
+        if (gateRes === 'clear-candidate') {
+          this.pendingReplyCandidate = null;
+        }
       }
     } catch (error) {
       if (signal.aborted || this.pendingCancel !== null) {
@@ -1673,6 +1790,7 @@ export class ConversationTurnDriver {
       let conv = this.host.getConversation(cid)!;
       const changes: Change[] = [];
       let nextRequestId = currentRequestId;
+      const initialMsgCount = conv.messageCount;
       let msgCursor = conv.messageCount;
       const stamp = now();
 
@@ -1703,6 +1821,7 @@ export class ConversationTurnDriver {
             ...conv,
             lifecycle: 'paused',
             pauseReason: 'user_interrupt',
+            pauseNote: undefined,
             messageCount: msgCursor,
           };
           changes.push(conversationChange(pausedConv));
@@ -1723,6 +1842,15 @@ export class ConversationTurnDriver {
         msgCursor = conv.messageCount;
       }
 
+      if (msgCursor > initialMsgCount) {
+        if (this.acceptedContractOutput.hasOutput) {
+          this.acceptedContractOutput = { hasOutput: false, value: undefined };
+        }
+        this.pendingReplyCandidate = null;
+      } else if (interruptItem !== null && this.pendingReplyCandidate !== null && this.pendingReplyCandidate.alreadyCommitted !== true) {
+        this.pendingReplyCandidate = null;
+      }
+
       // Step 3: Tier 3 `maxSessionTokens` watermark check -> recoverable `Paused(quota_paused)`.
       const meta = this.host.getSessionMeta();
       const totalTokens = this.host.getSessionTotalTokens();
@@ -1731,6 +1859,7 @@ export class ConversationTurnDriver {
           ...conv,
           lifecycle: 'paused',
           pauseReason: 'quota_paused',
+          pauseNote: undefined,
           messageCount: msgCursor,
         };
         changes.push(conversationChange(pausedConv));
@@ -1784,6 +1913,7 @@ export class ConversationTurnDriver {
       ...conv,
       activeBinding: item.nextBinding,
       pauseReason: undefined,
+      pauseNote: undefined,
       messageCount: nextCursor,
     };
   }
@@ -1820,6 +1950,7 @@ export class ConversationTurnDriver {
       messages: ModelMessage[];
       budget: ContextBudgetSnapshot;
       activeView: CompactionViewRecord | null;
+      taskBoardNotice?: TaskBoardNoticeProjection;
     } => {
       const latestConv = this.host.getConversation(cid)!;
       const capabilities = this.assembleCapabilities(latestConv);
@@ -1831,16 +1962,53 @@ export class ConversationTurnDriver {
         { role: 'system', content: capabilities.systemPrefix },
         ...logical,
       ];
+      const taskBoardNotice = this.host.profile.taskBoard === undefined
+        ? undefined
+        : computeTaskBoardNotice({
+            board: loadTaskBoard(this.host.records, cid),
+            rawMessages,
+            activeCompactionView: activeView,
+            staleStepsReminder: this.host.profile.taskBoard.staleStepsReminder,
+          });
+      const budgetMessages: ModelMessage[] = taskBoardNotice === undefined
+        ? messages
+        : [
+            ...messages,
+            {
+              role: 'assistant',
+              content: '',
+              synthetic: true,
+              toolCalls: [
+                {
+                  id: taskBoardNotice.callId,
+                  name: 'task_board_notice',
+                  arguments: JSON.stringify({ reason: taskBoardNotice.reason, rev: taskBoardNotice.rev }),
+                },
+              ],
+            },
+            {
+              role: 'tool',
+              callId: taskBoardNotice.callId,
+              content: taskBoardNotice.content,
+              synthetic: true,
+            },
+          ];
       const tools = modelTools(capabilities.tools);
       const budget = computeContextBudget({
         entry: binding.entry,
         maxOutputTokens: maxOut,
         headroomOverride: this.host.profile.context?.headroomTokens,
-        messages,
+        messages: budgetMessages,
         ...(tools.length === 0 ? {} : { tools }),
         ...(latestConv.activeBinding.effort === undefined ? {} : { effort: latestConv.activeBinding.effort }),
       });
-      return { capabilities, messages, budget, activeView };
+      return {
+        capabilities,
+        messages,
+        budget,
+        activeView,
+        ...(taskBoardNotice === undefined ? {} : { taskBoardNotice }),
+      };
     };
 
     let candidate = buildCandidate();
@@ -1914,6 +2082,7 @@ export class ConversationTurnDriver {
       budget: candidate.budget,
       compactionViewId: candidate.activeView?.viewId ?? null,
       ...(scheduling === undefined ? {} : { scheduling }),
+      ...(candidate.taskBoardNotice === undefined ? {} : { taskBoardNotice: candidate.taskBoardNotice }),
       createdAt: now(),
     };
     if (activeScheduling) {
@@ -2204,6 +2373,7 @@ export class ConversationTurnDriver {
                 return;
               }
               const conv = this.host.getConversation(cid)!;
+              const validationMeta = this.frozenConversationMetadata(conv);
               const evaluation = await evaluateTurnOutput({
                 policy,
                 rawArguments: entry.rawArguments,
@@ -2215,6 +2385,7 @@ export class ConversationTurnDriver {
                   profileKey: conv.profileKey,
                   turnId,
                   callRef: entry.callRef,
+                  ...(validationMeta === undefined ? {} : { conversationMetadata: validationMeta }),
                 },
                 parentSignal: callSignal,
                 timeoutMs: this.host.profile.limits.toolExecutionTimeoutMs,
@@ -2394,7 +2565,7 @@ export class ConversationTurnDriver {
                     signal: callSignal,
                     waitGraph: this.host.waitGraph,
                     resolveTargetIds: req => this.host.resolveObserveTargets(cid, req),
-                    snapshotItem: id => this.host.snapshotObserveItem(id),
+                    snapshotItem: id => this.host.snapshotObserveItem(cid, id),
                     hasQueuedInbox: id => hasActiveWakeableInbox(this.host.records, id),
                     hasExternalBoundary: () => this.hasExternalBoundary(),
                     onExternalBoundary: wake => this.onBoundary(wake),
@@ -2433,7 +2604,7 @@ export class ConversationTurnDriver {
           try {
             targetIds = this.host.resolveObserveTargets(cid, obsArgs.conversationIds);
             for (const tid of targetIds) {
-              if (this.host.snapshotObserveItem(tid) === undefined) {
+              if (this.host.snapshotObserveItem(cid, tid) === undefined) {
                 throw new ServiceError('conversation-not-found', 404, { conversationId: tid });
               }
             }
@@ -2471,7 +2642,7 @@ export class ConversationTurnDriver {
                     signal: callSignal,
                     waitGraph: this.host.waitGraph,
                     resolveTargetIds: () => targetIds,
-                    snapshotItem: id => this.host.snapshotObserveItem(id),
+                    snapshotItem: id => this.host.snapshotObserveItem(cid, id),
                     hasQueuedInbox: id => hasActiveWakeableInbox(this.host.records, id),
                     hasExternalBoundary: () => this.hasInterruptiveBoundary(),
                     onExternalBoundary: wake => this.onBoundary(wake),
@@ -2550,7 +2721,14 @@ export class ConversationTurnDriver {
                   callerId: cid,
                   turnId,
                   callRef: entry.callRef,
-                  spawnChild: args => this.host.spawnChild(cid, turnId, entry.callRef, args),
+                  spawnChild: args =>
+                    this.host.spawnChild(
+                      cid,
+                      turnId,
+                      entry.callRef,
+                      args,
+                      AbortSignal.any([callSignal, batchAbort.signal]),
+                    ),
                 });
               } else if (entry.name === 'conversation_send') {
                 const parsed = parseSendArguments(rawParsed);
@@ -3443,6 +3621,79 @@ export class ConversationTurnDriver {
       };
     }
 
+    if (role === 'task-board') {
+      const args = parseTaskBoardArguments(rawParsed);
+      if (args.action === 'update') {
+        if (args.conversationId !== undefined && args.conversationId !== cid) {
+          throw new ServiceError('board-access-denied', 403, { conversationId: args.conversationId });
+        }
+        const boardCfg = this.host.profile.taskBoard;
+        if (boardCfg === undefined) {
+          throw new ServiceError('invalid-arguments', 400, { reason: 'task-board-disabled' });
+        }
+        const updated = await this.host.runWithCommitLock(async () => {
+          const conv = this.host.getConversation(cid)!;
+          const existing = loadTaskBoard(this.host.records, cid);
+          const stamp = now();
+          const msgIndex = Math.max(0, conv.messageCount - 1);
+          const predictedSeq = this.host.currentSeq() + 1;
+          const nextBoard = applyTaskBoardUpdate({
+            conversationId: cid,
+            existing,
+            rawItems: args.items,
+            maxItems: boardCfg.maxItems,
+            step: this.quotaTracker.snapshot().steps,
+            commitSeq: predictedSeq,
+            msgIndex,
+            updatedAt: stamp,
+          });
+          this.host.commitChanges([taskBoardChange(nextBoard)]);
+          return nextBoard;
+        });
+        const value = {
+          conversationId: cid,
+          rev: updated.rev,
+          activeHeadline: updated.activeHeadline,
+          summary: updated.summary,
+          items: updated.items,
+        };
+        return { content: JSON.stringify(value), evidence: { value } };
+      }
+
+      const targetId = args.conversationId ?? cid;
+      const targetConv = this.host.getConversation(targetId);
+      if (targetConv === undefined) {
+        throw new ServiceError('conversation-not-found', 404, { conversationId: targetId });
+      }
+      const allowed = canReadConversationTaskBoard({
+        callerId: cid,
+        targetId,
+        callerProfile: this.host.profile,
+        targetProfile: this.host.getProfile(targetConv.profileKey),
+        isDescendant: (anc, tgt) => this.host.isDescendant(anc, tgt),
+      });
+      if (!allowed) {
+        throw new ServiceError('board-access-denied', 403, { conversationId: targetId });
+      }
+      const board = loadTaskBoard(this.host.records, targetId);
+      const value = board === null
+        ? {
+            conversationId: targetId,
+            rev: 0,
+            activeHeadline: null,
+            summary: emptyTaskBoardSummary(0),
+            items: [],
+          }
+        : {
+            conversationId: targetId,
+            rev: board.rev,
+            activeHeadline: board.activeHeadline,
+            summary: board.summary,
+            items: board.items,
+          };
+      return { content: JSON.stringify(value), evidence: { value } };
+    }
+
     if (role === 'background-task') {
       const tasks = this.host.backgroundTasks;
       const args = parseBackgroundArguments(rawParsed, Math.max(1, tasks.maxTasks()));
@@ -3525,24 +3776,25 @@ export class ConversationTurnDriver {
           readonly text: string;
           readonly blocks: ContentBlock[];
           readonly responseRef: string;
+          readonly alreadyCommitted?: boolean;
         }
       | { readonly kind: 'contract'; readonly output: unknown },
     signal: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<'finished' | 'keep-candidate' | 'clear-candidate'> {
     const cid = this.host.conversationId;
     this.phaseValue = 'CompletionGate';
 
     // 1. Wait for any in-flight scheduled tool work / unseen late results.
     if (schedulingEnabled) {
       const ready = await schedulingTurn.readyToFinish(signal);
-      if (!ready) return false;
+      if (!ready) return 'clear-candidate';
     }
 
     // 2. Drain any active direct child conversations (implicit parent->child dependency).
     while (true) {
-      if (signal.aborted || this.pendingCancel !== null) return false;
+      if (signal.aborted || this.pendingCancel !== null) return 'clear-candidate';
       if (this.hasExternalBoundary() || hasActiveWakeableInbox(this.host.records, cid)) {
-        return false;
+        return 'keep-candidate';
       }
       const activeChildren = this.host.activeChildIds(cid);
       if (activeChildren.length === 0) break;
@@ -3562,7 +3814,7 @@ export class ConversationTurnDriver {
 
     // Re-check for late arrivals right before committing turn completion.
     if (this.hasExternalBoundary() || hasActiveWakeableInbox(this.host.records, cid)) {
-      return false;
+      return 'keep-candidate';
     }
 
     // 3. Enforce CompletionPolicy (`strict` rejects plain reply without `submit_turn_output`).
@@ -3571,34 +3823,303 @@ export class ConversationTurnDriver {
       await this.host.runWithCommitLock(async () => {
         const conv = this.host.getConversation(cid)!;
         const stamp = now();
-        const assistantMsg: StoredMessage = {
-          index: conv.messageCount,
-          role: 'assistant',
-          content: candidate.text,
-          model: candidate.model,
-          blocks: candidate.blocks,
-          responseRef: candidate.responseRef,
-          turnId,
-          requestId,
-          createdAt: stamp,
-        };
+        const changes: Change[] = [];
+        let cursor = conv.messageCount;
+        if (candidate.alreadyCommitted !== true) {
+          changes.push(
+            messageChange(cid, {
+              index: cursor,
+              role: 'assistant',
+              content: candidate.text,
+              model: candidate.model,
+              blocks: candidate.blocks,
+              responseRef: candidate.responseRef,
+              turnId,
+              requestId,
+              createdAt: stamp,
+            }),
+          );
+          cursor += 1;
+        }
         const reminderExchange = buildCompletionReminderExchange({ message: STRICT_REMINDER, createdAt: stamp });
-        const syntheticMsgs = materializeSyntheticMessages(
-          [reminderExchange],
-          conv.messageCount + 1,
-          stamp,
-          turnId,
-          requestId,
-        );
-        const nextConv: ConversationRecord = { ...conv, messageCount: conv.messageCount + 1 + syntheticMsgs.length };
-        this.host.commitChanges([
-          messageChange(cid, assistantMsg),
-          ...syntheticMsgs.map(m => messageChange(cid, m)),
-          conversationChange(nextConv),
-        ]);
+        const syntheticMsgs = materializeSyntheticMessages([reminderExchange], cursor, stamp, turnId, requestId);
+        for (const m of syntheticMsgs) changes.push(messageChange(cid, m));
+        cursor += syntheticMsgs.length;
+        const nextConv: ConversationRecord = { ...conv, messageCount: cursor };
+        changes.push(conversationChange(nextConv));
+        this.host.commitChanges(changes);
         this.host.adoptConversation(nextConv);
       });
-      return false;
+      return 'clear-candidate';
+    }
+
+    // 3b. Enforce optional TaskBoard clean-settle guard (`requireCleanOnSettle`, max once per board `rev`).
+    if (this.host.profile.taskBoard?.requireCleanOnSettle === true) {
+      const board = loadTaskBoard(this.host.records, cid);
+      const inProgressIds = board === null
+        ? []
+        : board.items.filter(item => item.status === 'in_progress').map(item => item.id);
+      if (board !== null && inProgressIds.length > 0 && this.cleanBoardRemindedRev !== board.rev) {
+        this.cleanBoardRemindedRev = board.rev;
+        await this.host.runWithCommitLock(async () => {
+          const conv = this.host.getConversation(cid)!;
+          const stamp = now();
+          const changes: Change[] = [];
+          let cursor = conv.messageCount;
+          if (candidate.kind === 'reply' && candidate.alreadyCommitted !== true) {
+            changes.push(
+              messageChange(cid, {
+                index: cursor,
+                role: 'assistant',
+                content: candidate.text,
+                model: candidate.model,
+                blocks: candidate.blocks,
+                responseRef: candidate.responseRef,
+                turnId,
+                requestId,
+                createdAt: stamp,
+              }),
+            );
+            cursor += 1;
+          }
+          const reminderExchange = buildTaskBoardCleanReminderExchange({
+            rev: board.rev,
+            inProgressIds,
+            message:
+              `Task board still has in_progress item(s) (${inProgressIds.join(', ')}). `
+              + 'Update task_board to mark completed/blocked/skipped items before finishing this turn, or finish the remaining work.',
+            createdAt: stamp,
+          });
+          const syntheticMsgs = materializeSyntheticMessages([reminderExchange], cursor, stamp, turnId, requestId);
+          for (const msg of syntheticMsgs) changes.push(messageChange(cid, msg));
+          cursor += syntheticMsgs.length;
+          const nextConv: ConversationRecord = { ...conv, messageCount: cursor };
+          changes.push(conversationChange(nextConv));
+          this.host.commitChanges(changes);
+          this.host.adoptConversation(nextConv);
+        });
+        return 'clear-candidate';
+      }
+    }
+
+    // 3c. Evaluate optional host settle policy (`settlePresets[activeBinding.settlePreset]` or `onBeforeSettle`).
+    let resolvedOutput = candidate.kind === 'contract' ? candidate.output : candidate.text;
+    const convSnapshot = this.host.getConversation(cid)!;
+    const completion = this.host.profile.completion;
+    const activePreset = convSnapshot.activeBinding.settlePreset;
+    let policyFn: SettlePolicyFn | undefined;
+    let effectivePreset: string | null = null;
+    if (activePreset === null) {
+      policyFn = undefined;
+      effectivePreset = null;
+    } else if (typeof activePreset === 'string') {
+      effectivePreset = activePreset;
+      policyFn = completion.settlePresets?.[activePreset];
+    } else {
+      policyFn = completion.onBeforeSettle;
+    }
+
+    if (policyFn !== undefined) {
+      const maxBounces = completion.maxSettleBounces ?? DEFAULT_MAX_SETTLE_BOUNCES;
+      const settleAbort = new AbortController();
+      this.streamAbort = settleAbort;
+      const onTurnAbort = (): void => {
+        if (!settleAbort.signal.aborted) settleAbort.abort(signal.reason);
+      };
+      signal.addEventListener('abort', onTurnAbort, { once: true });
+      const offBoundaryAbort = this.onBoundary(() => {
+        if (this.pendingInterrupt !== null || this.pendingCancel !== null) {
+          if (!settleAbort.signal.aborted) settleAbort.abort(new ServiceError('cancelled'));
+        }
+      });
+
+      const basePort = this.host.createSidebandPort(cid);
+      const settlePort: SidebandPort = candidate.kind !== 'reply' || candidate.alreadyCommitted === true
+        ? basePort
+        : {
+            ...basePort,
+            captureSnapshot: () => {
+              const snap = basePort.captureSnapshot();
+              return {
+                ...snap,
+                messages: [
+                  ...snap.messages,
+                  {
+                    role: 'assistant',
+                    content: candidate.text,
+                    model: candidate.model,
+                    blocks: clone(candidate.blocks),
+                  },
+                ],
+              };
+            },
+          };
+
+      const settleCandidate: SettleCandidate = candidate.kind === 'reply'
+        ? {
+            kind: 'reply',
+            text: candidate.text,
+            model: candidate.model,
+            responseRef: candidate.responseRef,
+          }
+        : {
+            kind: 'contract',
+            output: clone(candidate.output),
+          };
+      const convMeta = this.frozenConversationMetadata(convSnapshot);
+      const settleCtx: TurnSettleContext = {
+        sessionId: this.host.sessionId,
+        conversationId: cid,
+        parentConversationId: convSnapshot.parentId,
+        depth: convSnapshot.depth,
+        profileKey: convSnapshot.profileKey,
+        turnId,
+        candidate: settleCandidate,
+        bounceCount: this.settleBounceCount,
+        maxSettleBounces: maxBounces,
+        preset: effectivePreset,
+        ...(convMeta === undefined ? {} : { conversationMetadata: convMeta }),
+        taskBoard: loadTaskBoard(this.host.records, cid),
+        probe: options =>
+          runConversationProbe(settlePort, {
+            ...options,
+            signal: options.signal === undefined
+              ? settleAbort.signal
+              : AbortSignal.any([settleAbort.signal, options.signal]),
+          }),
+        signal: settleAbort.signal,
+      };
+
+      let decision: SettleDecision;
+      try {
+        decision = await this.quotaTracker.raceWithTurnDuration(
+          Promise.resolve(policyFn(settleCtx)),
+          () => this.host.getConversation(cid)?.activeBinding.turnDurationMs,
+          settleAbort.signal,
+        );
+      } catch (err) {
+        if (!settleAbort.signal.aborted) {
+          settleAbort.abort(err);
+        }
+        if (signal.aborted || this.pendingCancel !== null || this.pendingInterrupt !== null) {
+          return 'keep-candidate';
+        }
+        throw err;
+      } finally {
+        if (!settleAbort.signal.aborted) {
+          settleAbort.abort(new ServiceError('cancelled'));
+        }
+        signal.removeEventListener('abort', onTurnAbort);
+        offBoundaryAbort();
+        if (this.streamAbort === settleAbort) this.streamAbort = null;
+      }
+
+      if (signal.aborted || this.pendingCancel !== null || this.hasExternalBoundary() || hasActiveWakeableInbox(this.host.records, cid)) {
+        return 'keep-candidate';
+      }
+      if (!isJsonObject(decision) || (decision.action !== 'settle' && decision.action !== 'continue' && decision.action !== 'pause')) {
+        throw new ServiceError('invalid-settle-decision', 500);
+      }
+
+      if (decision.action === 'continue') {
+        if (typeof decision.feedback !== 'string' || decision.feedback.trim().length === 0) {
+          throw new ServiceError('invalid-settle-decision', 500, { reason: 'missing-feedback' });
+        }
+        if (decision.source !== undefined && typeof decision.source !== 'string') {
+          throw new ServiceError('invalid-settle-decision', 500, { reason: 'invalid-source' });
+        }
+        if (this.settleBounceCount < maxBounces) {
+          this.settleBounceCount += 1;
+          const feedback = decision.feedback.trim();
+          const source = typeof decision.source === 'string' && decision.source.trim().length > 0
+            ? decision.source.trim()
+            : undefined;
+          await this.host.runWithCommitLock(async () => {
+            const conv = this.host.getConversation(cid)!;
+            const stamp = now();
+            const changes: Change[] = [];
+            let cursor = conv.messageCount;
+            if (candidate.kind === 'reply' && candidate.alreadyCommitted !== true) {
+              changes.push(
+                messageChange(cid, {
+                  index: cursor,
+                  role: 'assistant',
+                  content: candidate.text,
+                  model: candidate.model,
+                  blocks: candidate.blocks,
+                  responseRef: candidate.responseRef,
+                  turnId,
+                  requestId,
+                  createdAt: stamp,
+                }),
+              );
+              cursor += 1;
+            }
+            const feedbackExchange = buildSettleFeedbackExchange({
+              feedback,
+              bounce: this.settleBounceCount,
+              maxBounces,
+              ...(source === undefined ? {} : { source }),
+              preset: effectivePreset,
+              createdAt: stamp,
+            });
+            const syntheticMsgs = materializeSyntheticMessages([feedbackExchange], cursor, stamp, turnId, requestId);
+            for (const msg of syntheticMsgs) changes.push(messageChange(cid, msg));
+            cursor += syntheticMsgs.length;
+            const nextConv: ConversationRecord = { ...conv, messageCount: cursor };
+            changes.push(conversationChange(nextConv));
+            this.host.commitChanges(changes);
+            this.host.adoptConversation(nextConv);
+          });
+          return 'clear-candidate';
+        }
+      } else if (decision.action === 'pause') {
+        if (decision.reason !== undefined && typeof decision.reason !== 'string') {
+          throw new ServiceError('invalid-settle-decision', 500, { reason: 'invalid-pause-reason' });
+        }
+        const pauseNote = typeof decision.reason === 'string' && decision.reason.trim().length > 0
+          ? decision.reason.trim()
+          : undefined;
+        await this.host.runWithCommitLock(async () => {
+          const conv = this.host.getConversation(cid)!;
+          const stamp = now();
+          const changes: Change[] = [];
+          let cursor = conv.messageCount;
+          if (candidate.kind === 'reply' && candidate.alreadyCommitted !== true) {
+            changes.push(
+              messageChange(cid, {
+                index: cursor,
+                role: 'assistant',
+                content: candidate.text,
+                model: candidate.model,
+                blocks: candidate.blocks,
+                responseRef: candidate.responseRef,
+                turnId,
+                requestId,
+                createdAt: stamp,
+              }),
+            );
+            cursor += 1;
+          }
+          const pausedConv: ConversationRecord = {
+            ...conv,
+            lifecycle: 'paused',
+            pauseReason: 'host_pause',
+            pauseNote,
+            messageCount: cursor,
+          };
+          changes.push(conversationChange(pausedConv));
+          this.host.commitChanges(changes);
+          this.host.adoptConversation(pausedConv);
+          this.phaseValue = 'Paused';
+        });
+        return 'finished';
+      } else if (decision.normalizedOutput !== undefined) {
+        if (!canPersist(decision.normalizedOutput)) {
+          throw new ServiceError('invalid-normalized-output', 500);
+        }
+        resolvedOutput = clone(decision.normalizedOutput);
+      }
     }
 
     // 4. Commit terminal turn output + retention lifecycle transition atomically!
@@ -3608,7 +4129,7 @@ export class ConversationTurnDriver {
       const changes: Change[] = [];
       let msgCount = conv.messageCount;
 
-      if (candidate.kind === 'reply') {
+      if (candidate.kind === 'reply' && candidate.alreadyCommitted !== true) {
         changes.push(
           messageChange(cid, {
             index: msgCount,
@@ -3625,15 +4146,21 @@ export class ConversationTurnDriver {
         msgCount += 1;
       }
 
+      const hasCustomNormalizedOutput = candidate.kind === 'reply' && resolvedOutput !== candidate.text;
+      const outputKind: 'reply' | 'contract' = candidate.kind === 'contract'
+        ? 'contract'
+        : typeof resolvedOutput === 'string'
+          ? 'reply'
+          : 'contract';
       const turnRecord: TurnRecord = {
         turnId,
         conversationId: cid,
         requestId,
         branchId: conv.activeBranchId,
         status: 'completed',
-        output: candidate.kind === 'contract' ? candidate.output : candidate.text,
-        outputKind: candidate.kind,
-        ...(candidate.kind === 'reply' ? { responseRef: candidate.responseRef } : {}),
+        output: resolvedOutput,
+        outputKind,
+        ...(candidate.kind === 'reply' && !hasCustomNormalizedOutput ? { responseRef: candidate.responseRef } : {}),
         startedAt: isJsonObject(this.host.records.get(`conv:${cid}:turn:${turnId}`))
           ? String((this.host.records.get(`conv:${cid}:turn:${turnId}`) as Record<string, unknown>).startedAt ?? stamp)
           : stamp,
@@ -3646,6 +4173,7 @@ export class ConversationTurnDriver {
         ...conv,
         lifecycle: isEphemeral ? 'closed' : 'idle',
         pauseReason: undefined,
+        pauseNote: undefined,
         activeTurnId: null,
         messageCount: msgCount,
         ...(isEphemeral ? { closedAt: stamp } : {}),
@@ -3662,7 +4190,7 @@ export class ConversationTurnDriver {
       }
     });
 
-    return true;
+    return 'finished';
   }
 
   private async finalizeCancelledTurn(turnId: string, requestId: string): Promise<void> {
@@ -3680,6 +4208,7 @@ export class ConversationTurnDriver {
         ...conv,
         lifecycle: shouldClose ? 'closed' : 'idle',
         pauseReason: undefined,
+        pauseNote: undefined,
         activeTurnId: null,
         ...(shouldClose ? { closedAt: stamp } : {}),
       };
@@ -3743,6 +4272,7 @@ export class ConversationTurnDriver {
         ...conv,
         lifecycle: shouldClose ? 'closed' : 'idle',
         pauseReason: undefined,
+        pauseNote: undefined,
         activeTurnId: null,
         ...(shouldClose ? { closedAt: stamp } : {}),
       };

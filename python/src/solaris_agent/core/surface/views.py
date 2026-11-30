@@ -15,6 +15,7 @@ from ...records.conversation import (
     load_conversation_turns,
 )
 from ...records.interaction import load_interactions
+from ...records.task_board import compute_task_board_notice, load_task_board
 from ...records.timeline import checked_timeline
 from ...util.json_copy import clone
 from ..context.messages import assemble_system_prompt, build_model_messages
@@ -86,6 +87,7 @@ def project_session_view(
     convs: list[dict[str, Any]] = []
     for key, val in records.items():
         if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict):
+            board = load_task_board(records, val["conversationId"])
             convs.append({
                 "conversationId": val["conversationId"],
                 "parentId": val.get("parentId"),
@@ -95,7 +97,10 @@ def project_session_view(
                 "retention": val["retention"],
                 "lifecycle": val["lifecycle"],
                 **({"pauseReason": val["pauseReason"]} if "pauseReason" in val else {}),
+                **({"pauseNote": val["pauseNote"]} if "pauseNote" in val else {}),
                 **({"metadata": clone(val["metadata"])} if "metadata" in val else {}),
+                "activeHeadline": board["activeHeadline"] if board is not None else None,
+                **({"taskBoard": clone(board["summary"])} if board is not None else {}),
                 "messageCount": val["messageCount"],
             })
     pending_interactions = load_interactions(records, status="pending")
@@ -103,6 +108,10 @@ def project_session_view(
         "sessionId": session_id,
         "rootProfileId": meta.get("rootProfileId"),
         "foregroundConversationId": meta.get("foregroundConversationId", "main"),
+        **({"metadata": clone(meta["metadata"])} if isinstance(meta.get("metadata"), dict) else {}),
+        "maxSessionTokens": (meta.get("limitOverrides") or {}).get("maxSessionTokens")
+        if isinstance(meta.get("limitOverrides"), dict)
+        else None,
         "branch": branch,
         "conversations": convs,
         "pendingInteractionCount": len(pending_interactions),
@@ -120,13 +129,24 @@ def project_conversation_activity(
     turns = load_conversation_turns(records, conversation_id)
     active_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
     pending = load_interactions(records, conversation_id=conversation_id, status="pending")
+    board = load_task_board(records, conversation_id)
+    lc = conv.get("lifecycle", "idle")
+    default_phase = (
+        "Closed" if lc == "closed"
+        else "Paused" if lc == "paused"
+        else "Sampling" if lc == "active"
+        else "Idle"
+    )
     return {
         "conversationId": conversation_id,
-        "lifecycle": conv.get("lifecycle", "idle"),
+        "lifecycle": lc,
         **({"pauseReason": conv["pauseReason"]} if "pauseReason" in conv else {}),
-        "phase": live_phase or ("Idle" if conv.get("lifecycle") == "idle" else "Paused"),
+        **({"pauseNote": conv["pauseNote"]} if "pauseNote" in conv else {}),
+        "phase": live_phase or default_phase,
         "activeTurnId": active_turn["turnId"] if active_turn else None,
         "pendingInteractions": [p["interactionId"] for p in pending],
+        "activeHeadline": board["activeHeadline"] if board is not None else None,
+        **({"taskBoard": clone(board["summary"])} if board is not None else {}),
     }
 
 
@@ -151,6 +171,7 @@ def project_watch_snapshot(
         active_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
         pending = load_interactions(records, conversation_id=cid, status="pending")
         total_pending += len(pending)
+        board = load_task_board(records, cid)
         drv = drivers.get(cid)
         lc = val.get("lifecycle", "idle")
         default_phase = (
@@ -167,9 +188,12 @@ def project_watch_snapshot(
             "depth": val["depth"],
             "lifecycle": lc,
             **({"pauseReason": val["pauseReason"]} if "pauseReason" in val else {}),
+            **({"pauseNote": val["pauseNote"]} if "pauseNote" in val else {}),
             "phase": phase,
             "activeTurnId": active_turn["turnId"] if active_turn else None,
             "pendingInteractions": len(pending),
+            "activeHeadline": board["activeHeadline"] if board is not None else None,
+            **({"taskBoard": clone(board["summary"])} if board is not None else {}),
         })
 
     if conversation_id is not None and not convs:
@@ -233,6 +257,7 @@ def project_live_conversation_budget_and_context(
         can_comm=assembled["flags"]["can_comm"],
         has_submit_output=assembled["flags"]["has_submit_output"],
         has_ask_user=assembled["flags"]["has_ask_user"],
+        has_task_board=assembled["flags"]["has_task_board"],
         scheduling_limit=assembled["flags"]["scheduling_limit"],
     )
     wire_msgs = build_model_messages(
@@ -245,6 +270,37 @@ def project_live_conversation_budget_and_context(
         hydrate_artifacts=False,
         target_model_key=model_key,
     )
+    if profile.task_board is not None:
+        import json
+
+        board = load_task_board(session.records, conversation_id)
+        board_notice = compute_task_board_notice(
+            board=board,
+            raw_messages=raw_msgs,
+            active_compaction_view=comp_view,
+            stale_steps_reminder=int(profile.task_board.get("staleStepsReminder", 4)),
+        )
+        if board_notice is not None:
+            wire_msgs.append({
+                "role": "assistant",
+                "content": "",
+                "blocks": [],
+                "synthetic": True,
+                "toolCalls": [{
+                    "id": board_notice["callId"],
+                    "name": "task_board_notice",
+                    "arguments": json.dumps(
+                        {"reason": board_notice["reason"], "rev": board_notice["rev"]},
+                        separators=(",", ":"),
+                    ),
+                }],
+            })
+            wire_msgs.append({
+                "role": "tool",
+                "callId": board_notice["callId"],
+                "content": board_notice["content"],
+                "synthetic": True,
+            })
     wire_tools = assembled["wire_tools"]
     payload = build_wire_payload(
         model_entry=model_entry,

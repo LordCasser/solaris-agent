@@ -1,5 +1,7 @@
-/** Declarative Profile contract: completion policy, retention, scheduling, HITL, compaction, and 3-tier quotas. */
+/** Declarative Profile contract: completion policy, retention, scheduling, HITL, compaction, TaskBoard, and 3-tier quotas. */
 import { ServiceError } from '../errors/serviceError.js';
+import type { Usage } from '../llm/types.js';
+import type { TaskBoardRecord } from '../records/taskBoard.js';
 import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 import {
   isReasoningEffort,
@@ -24,6 +26,7 @@ export type TurnValidationContext = {
   readonly profileKey: string;
   readonly turnId: string;
   readonly callRef: string;
+  readonly conversationMetadata?: Readonly<Record<string, unknown>>;
   readonly signal: AbortSignal;
 };
 
@@ -34,17 +37,101 @@ export type ValidationVerdict =
   | { readonly ok: true; readonly normalizedOutput?: unknown }
   | { readonly ok: false; readonly feedback: string; readonly code?: string };
 
-/** Three-mode turn completion contract. */
-export type CompletionPolicy<TOutput = unknown> =
-  | { readonly mode: 'open' }
+/** Candidate turn output inspected by `CompletionPolicy.onBeforeSettle` / `settlePresets`. */
+export type SettleCandidate<TOutput = unknown> =
   | {
+      readonly kind: 'reply';
+      readonly text: string;
+      readonly model: string;
+      readonly responseRef: string;
+    }
+  | {
+      readonly kind: 'contract';
+      readonly output: TOutput;
+    };
+
+/** Zero-mutation sideband probe options exposed inside `TurnSettleContext`. */
+export type SettleProbeOptions = {
+  readonly prompt: string;
+  readonly outputSchema?: Record<string, unknown>;
+  readonly model?: string;
+  readonly effort?: ReasoningEffort;
+  readonly maxOutputTokens?: number;
+  readonly signal?: AbortSignal;
+};
+
+/** Result of invoking `ctx.probe(...)` inside `TurnSettleContext`. */
+export type SettleProbeResult<TProbe = string> = {
+  readonly output: TProbe;
+  readonly rawText: string;
+  readonly snapshotSeq: number;
+  readonly requestRef: string;
+  readonly usage?: Usage;
+};
+
+/** Read-only context supplied to `CompletionPolicy.onBeforeSettle` and `settlePresets[preset]`. */
+export type TurnSettleContext<TOutput = unknown> = {
+  readonly sessionId: string;
+  readonly conversationId: string;
+  readonly parentConversationId: string | null;
+  readonly depth: number;
+  readonly profileKey: string;
+  readonly turnId: string;
+  readonly candidate: SettleCandidate<TOutput>;
+  readonly bounceCount: number;
+  readonly maxSettleBounces: number;
+  readonly preset: string | null;
+  readonly conversationMetadata?: Readonly<Record<string, unknown>>;
+  readonly taskBoard: TaskBoardRecord | null;
+  readonly probe: <TProbe = string>(options: SettleProbeOptions) => Promise<SettleProbeResult<TProbe>>;
+  readonly signal: AbortSignal;
+};
+
+/** Decision returned by `CompletionPolicy.onBeforeSettle` / `settlePresets[preset]`. */
+export type SettleDecision<TOutput = unknown> =
+  | { readonly action: 'settle'; readonly normalizedOutput?: TOutput }
+  | { readonly action: 'continue'; readonly feedback: string; readonly source?: string }
+  | { readonly action: 'pause'; readonly reason?: string };
+
+export type SettlePolicyFn<TOutput = unknown> = (
+  ctx: TurnSettleContext<TOutput>,
+) => SettleDecision<TOutput> | Promise<SettleDecision<TOutput>>;
+
+export type CompletionSettleOptions<TOutput = unknown> = {
+  readonly onBeforeSettle?: SettlePolicyFn<TOutput>;
+  readonly settlePresets?: Readonly<Record<string, SettlePolicyFn<TOutput>>>;
+  readonly maxSettleBounces?: number;
+};
+
+/** Three-mode turn completion contract with universal optional `CompletionGate` settle policies. */
+export type CompletionPolicy<TOutput = unknown> =
+  | ({ readonly mode: 'open' } & CompletionSettleOptions<TOutput>)
+  | ({
       readonly mode: 'strict' | 'collaborative';
       readonly outputSchema: Record<string, unknown>;
       readonly validate?: (
         candidate: TOutput,
         ctx: TurnValidationContext,
       ) => ValidationVerdict | Promise<ValidationVerdict>;
-    };
+    } & CompletionSettleOptions<TOutput>);
+
+/** Cross-conversation read visibility scope for a conversation's optional `TaskBoard`. */
+export type TaskBoardVisibility = 'self' | 'ancestors' | 'tree';
+
+/** Progressive configuration options for per-conversation `TaskBoard`. */
+export type TaskBoardOptions = {
+  readonly visibility?: TaskBoardVisibility;
+  readonly staleStepsReminder?: number;
+  readonly requireCleanOnSettle?: boolean;
+  readonly maxItems?: number;
+};
+
+export type NormalizedTaskBoardConfig = {
+  readonly visibility: TaskBoardVisibility;
+  readonly staleStepsReminder: number;
+  readonly requireCleanOnSettle: boolean;
+  readonly maxItems: number;
+};
 
 /** Conversation-level HITL interaction and bounded timeout options (Layer 5). */
 export type HumanInteractionOptions = {
@@ -162,6 +249,7 @@ export type ProfileDefinition<TOutput = unknown> = {
   readonly humanInteraction?: HumanInteractionOptions;
   readonly knowledge?: KnowledgeOptions;
   readonly context?: ContextOptions;
+  readonly taskBoard?: NormalizedTaskBoardConfig;
   readonly limits: ProfileLimits;
 };
 
@@ -180,6 +268,7 @@ export type ProfileInput<TOutput = unknown> = {
   readonly humanInteraction?: HumanInteractionOptions;
   readonly knowledge?: KnowledgeOptions;
   readonly context?: ContextOptions;
+  readonly taskBoard?: boolean | TaskBoardOptions;
   readonly limits?: ProfileLimits;
 };
 
@@ -187,6 +276,10 @@ export const DEFAULT_ASK_TIMEOUT_MS = 300_000;
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 300_000;
 export const DEFAULT_BACKGROUND_TRIGGER_RATIO = 0.75;
 export const DEFAULT_BLOCKING_LIMIT_RATIO = 0.95;
+export const DEFAULT_MAX_SETTLE_BOUNCES = 5;
+export const DEFAULT_TASK_BOARD_VISIBILITY: TaskBoardVisibility = 'tree';
+export const DEFAULT_TASK_BOARD_STALE_STEPS = 4;
+export const DEFAULT_TASK_BOARD_MAX_ITEMS = 24;
 
 const PROFILE_KEYS = [
   'id',
@@ -203,6 +296,7 @@ const PROFILE_KEYS = [
   'humanInteraction',
   'knowledge',
   'context',
+  'taskBoard',
   'limits',
 ];
 
@@ -264,18 +358,50 @@ function readModels(value: unknown): ProfileModelsOptions {
   });
 }
 
+function readSettleOptions<TOutput>(value: Record<string, unknown>): CompletionSettleOptions<TOutput> {
+  if (value.onBeforeSettle !== undefined && typeof value.onBeforeSettle !== 'function') {
+    throw invalidProfile({ field: 'completion.onBeforeSettle' });
+  }
+  let settlePresets: Record<string, SettlePolicyFn<TOutput>> | undefined;
+  if (value.settlePresets !== undefined) {
+    if (!isJsonObject(value.settlePresets)) {
+      throw invalidProfile({ field: 'completion.settlePresets' });
+    }
+    settlePresets = {};
+    for (const [key, fn] of Object.entries(value.settlePresets)) {
+      if (key.trim().length === 0 || typeof fn !== 'function') {
+        throw invalidProfile({ field: 'completion.settlePresets', preset: key });
+      }
+      settlePresets[key] = fn as SettlePolicyFn<TOutput>;
+    }
+  }
+  const maxSettleBounces = optionalPositiveInt(value.maxSettleBounces, 'invalid-profile', 1, 64);
+  return {
+    ...(value.onBeforeSettle === undefined ? {} : { onBeforeSettle: value.onBeforeSettle as SettlePolicyFn<TOutput> }),
+    ...(settlePresets === undefined ? {} : { settlePresets: Object.freeze(settlePresets) }),
+    ...(maxSettleBounces === undefined ? {} : { maxSettleBounces }),
+  };
+}
+
 function readCompletion<TOutput>(value: unknown): CompletionPolicy<TOutput> {
   if (value === undefined) return { mode: 'open' };
   if (!isJsonObject(value)) throw invalidProfile({ field: 'completion' });
   const mode = value.mode;
   if (mode === 'open') {
-    onlyKeys(value, ['mode'], 'invalid-profile');
-    return { mode: 'open' };
+    onlyKeys(value, ['mode', 'onBeforeSettle', 'settlePresets', 'maxSettleBounces'], 'invalid-profile');
+    return {
+      mode: 'open',
+      ...readSettleOptions<TOutput>(value),
+    };
   }
   if (mode !== 'strict' && mode !== 'collaborative') {
     throw invalidProfile({ field: 'completion.mode' });
   }
-  onlyKeys(value, ['mode', 'outputSchema', 'validate'], 'invalid-profile');
+  onlyKeys(
+    value,
+    ['mode', 'outputSchema', 'validate', 'onBeforeSettle', 'settlePresets', 'maxSettleBounces'],
+    'invalid-profile',
+  );
   if (!isJsonObject(value.outputSchema) || value.outputSchema.type !== 'object') {
     throw invalidProfile({ field: 'completion.outputSchema' });
   }
@@ -288,7 +414,47 @@ function readCompletion<TOutput>(value: unknown): CompletionPolicy<TOutput> {
     ...(value.validate === undefined
       ? {}
       : { validate: value.validate as Extract<CompletionPolicy<TOutput>, { mode: 'strict' | 'collaborative' }>['validate'] }),
+    ...readSettleOptions<TOutput>(value),
   };
+}
+
+function readTaskBoard(value: unknown): NormalizedTaskBoardConfig | undefined {
+  if (value === undefined || value === false) return undefined;
+  if (value === true) {
+    return clone({
+      visibility: DEFAULT_TASK_BOARD_VISIBILITY,
+      staleStepsReminder: DEFAULT_TASK_BOARD_STALE_STEPS,
+      requireCleanOnSettle: true,
+      maxItems: DEFAULT_TASK_BOARD_MAX_ITEMS,
+    });
+  }
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'taskBoard' });
+  onlyKeys(value, ['visibility', 'staleStepsReminder', 'requireCleanOnSettle', 'maxItems'], 'invalid-profile');
+  const visibility = value.visibility === undefined ? DEFAULT_TASK_BOARD_VISIBILITY : value.visibility;
+  if (visibility !== 'self' && visibility !== 'ancestors' && visibility !== 'tree') {
+    throw invalidProfile({ field: 'taskBoard.visibility' });
+  }
+  const staleStepsReminder = value.staleStepsReminder === undefined
+    ? DEFAULT_TASK_BOARD_STALE_STEPS
+    : optionalNonNegativeInt(value.staleStepsReminder, 'invalid-profile');
+  if (staleStepsReminder === undefined || staleStepsReminder > 64) {
+    throw invalidProfile({ field: 'taskBoard.staleStepsReminder' });
+  }
+  if (value.requireCleanOnSettle !== undefined && typeof value.requireCleanOnSettle !== 'boolean') {
+    throw invalidProfile({ field: 'taskBoard.requireCleanOnSettle' });
+  }
+  const maxItems = value.maxItems === undefined
+    ? DEFAULT_TASK_BOARD_MAX_ITEMS
+    : optionalPositiveInt(value.maxItems, 'invalid-profile', 1, 100);
+  if (maxItems === undefined) {
+    throw invalidProfile({ field: 'taskBoard.maxItems' });
+  }
+  return clone({
+    visibility,
+    staleStepsReminder,
+    requireCleanOnSettle: (value.requireCleanOnSettle as boolean | undefined) ?? true,
+    maxItems,
+  });
 }
 
 function readDelegation(value: unknown): DelegationOptions | undefined {
@@ -544,7 +710,7 @@ function readInstructionPresets(value: unknown): Readonly<Record<string, string>
 }
 
 /** Validate and freeze a declarative `ProfileDefinition`. */
-export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): ProfileDefinition<TOutput> {
+export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): ProfileDefinition {
   const raw = input as unknown;
   if (!isJsonObject(raw)) throw invalidProfile();
   onlyKeys(raw, PROFILE_KEYS, 'invalid-profile');
@@ -563,7 +729,7 @@ export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): 
       if (!allowed.has(name)) throw invalidProfile({ field: 'deferredTools', tool: name });
     }
   }
-  const completion = readCompletion<TOutput>(raw.completion);
+  const completion = readCompletion<unknown>(raw.completion);
   const retention = raw.retention === undefined ? 'persistent' : raw.retention;
   if (retention !== 'persistent' && retention !== 'ephemeral') throw invalidProfile({ field: 'retention' });
   const delegation = readDelegation(raw.delegation);
@@ -578,6 +744,7 @@ export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): 
   const humanInteraction = readHumanInteraction(raw.humanInteraction);
   const knowledge = readKnowledge(raw.knowledge);
   const context = readContext(raw.context);
+  const taskBoard = readTaskBoard(raw.taskBoard);
   const limits = readLimits(raw.limits);
 
   return {
@@ -595,6 +762,7 @@ export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): 
     ...(humanInteraction === undefined ? {} : { humanInteraction }),
     ...(knowledge === undefined ? {} : { knowledge }),
     ...(context === undefined ? {} : { context }),
+    ...(taskBoard === undefined ? {} : { taskBoard }),
     limits,
   };
 }

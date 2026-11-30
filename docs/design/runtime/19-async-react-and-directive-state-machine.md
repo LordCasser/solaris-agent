@@ -79,7 +79,7 @@ flowchart TB
 
 | 调度轨道名称 | 覆盖的工具集合 | 槽位占用与并发规则 | 允许写占位回执转后台？ | 核心执行不变量 |
 |---|---|---|---|---|
-| **`ImmediateControl`**（即时控制轨） | `conversation_spawn`、`conversation_send`、`conversation_cancel`、`conversation_observe(wait=false)`、`background_task(status/list/cancel/detach)`、`search_skills`、`load_skill` | **0 业务槽位旁路**：不被任何在途慢工具阻塞 | **严禁**（纯内存/日志级快速操作，当步必产出真实终态回执） | 准入后在同一事件循环周期内优先执行并落盘终态 |
+| **`ImmediateControl`**（即时控制轨） | `task_board`、`conversation_spawn`、`conversation_send`、`conversation_cancel`、`conversation_observe(wait=false)`、`background_task(status/list/cancel/detach)`、`search_skills`、`load_skill` | **0 业务槽位旁路**：不被任何在途慢工具阻塞 | **严禁**（纯内存/日志级快速操作，当步必产出真实终态回执） | 准入后在同一事件循环周期内优先执行并落盘终态 |
 | **`SuspendWait`**（挂起等待轨） | **`ask_user`**、`conversation_observe(wait=true)`、`background_task(wait)` | **0 业务槽位旁路**：永不因 `1..N` 业务槽满而排队，同批其他慢工具照常后台并行 | **严禁**（等待工具自身绝不可返回 `queued/running` 占位回执） | **准入同步块内即锁定 `activeWaits += 1`**；`ask_user` 直至宿主 `interactions.resolve` 或 `askTimeoutMs` 到期产出“用户超时未回复”回执后释放锁 |
 | **`ConcurrentPool`**（并发执行轨） | 普通领域业务工具、`conversation_ask` | 共享 `1..N`（`maxConcurrentTools`）并发槽位；自动迟绑定空闲槽并执行微任务级滚动补位 | **允许**（聚拢窗到期未结项则原位写极简 `running/queued` 占位回执转后台继续运行） | 命中 `tool_approval` 时释放 `1..N` 槽位在 `InteractionChannel` 等待；获批则派发执行，驳回或 `approvalTimeoutMs` 超时默认直接以错误回执失败结项 |
 | **`ExclusiveSerial`**（排他串行轨） | `Profile.toolScheduling.serialTools` 指定工具、`read_artifact`、`recall_context` | 等待前置已入队的 `ConcurrentPool / ExclusiveSerial` 任务排空后独占运行 | **允许**（有前轮遗留慢工具未完时可先回 `queued` 占位；无前置在途任务时 `0ms` 直通） | 不阻塞同批或后续步的 `ImmediateControl` 与 `SuspendWait` 操作 |
@@ -166,9 +166,9 @@ stateDiagram-v2
 2. **`CompletionGate`（排空、失败即时抢占与 `CompletionPolicy` 自愈门控）**：
    - **静默排空与后台失败/审批拒绝即时抢占**：当模型进入 `CompletionGate` 时，若本对话仍有后台工具（含正在 `InteractionChannel` 等待审批的 `tool_approval`）在途或仍有处于 `active` 态的直接子对话，保持零采样静默等待；等待期间一旦任意后台工具执行报错、审批被用户驳回或**因 `approvalTimeoutMs` 超时未批而自动判定失败**，**不再干等其余慢工具结束**，立即作废当前候选退回 `BoundaryCommit -> Sampling` 让模型及时知晓失败并调整方案。
    - **未读延迟结果整合**：全部在途任务排空后，若 `deferredResults` 中仍有模型尚未见过的终态结果，自动退回 `BoundaryCommit`（附带唯一一次 `allSettled: true` 标记）由模型整合最终答复。
-   - **`CompletionPolicy` 三态裁决与原位修复**：`strict` 纯文本自动触发纠正提示；`submit_turn_output` 依次执行 `outputSchema` 与宿主 `validate(candidate, ctx)`，校验未过原位回插错误工具回执自愈，通过则清零单轮软配额退回 `Idle`（或 `Closed`）。
+   - **`CompletionPolicy` 全模式门控与 `TaskBoard` 防悬空守卫**：`strict` 纯文本自动触发纠正提示；`submit_turn_output` 依次执行 `outputSchema` 与宿主 `validate(candidate, ctx)`；若开启了 `TaskBoard` 且 `requireCleanOnSettle !== false`，对仍存 `in_progress` 悬空事务的修订版至多注入一次 `synthetic: true` 收口提醒；随后在 `'open' | 'collaborative' | 'strict'` 全模式下评估可选宿主结算策略（`activeBinding.settlePreset` 选中的 `settlePresets` 或默认 `onBeforeSettle`，提供含候选回复且保 Prefix KV Cache 的 `ctx.probe()`）——返回 `continue` 时在 `maxSettleBounces` 上限内以成对 `synthetic: true` `completion_settle_feedback` 留在本轮续跑（绝不假进 `Idle` 或提前唤醒父对话 `observe(wait=true)`），返回 `pause` 时置入 `Paused(host_pause)`，返回 `settle` 时清零单轮软配额退回 `Idle`（或 `Closed`）。
 3. **`Paused`（受控驻留与上级协同联动）**：
-   - 承载空行为集人工暂停（`user_interrupt`）与可选会话成本水位挂起（`quota_paused`）；驻留期间后台已派发工具照常运行完结，子对话进入 `Paused` 时立即唤醒父对话的 `conversation_observe(wait=true)`。
+   - 承载空行为集人工暂停（`user_interrupt`）、可选会话成本水位挂起（`quota_paused`）以及结算门控宿主挂起（`host_pause`，附可选 `pauseNote`）；驻留期间后台已派发工具照常运行完结，子对话进入 `Paused` 时立即唤醒父对话的 `conversation_observe(wait=true)`。
 
 ## 19.6 关键阶段 × 外部与内部事件完备转移表
 
@@ -199,5 +199,5 @@ stateDiagram-v2
 
 宿主通过 `session.watch()` 订阅实时状态流，运行时为每个订阅者独立维护有界内存队列（上限 `128` 条事件或 `1 MiB` 序列化字节，并精确追踪已向该订阅者成功投递的 `lastDeliveredSeq`）：
 
-1. **12 类统一事件契约**：连接建立首帧立即投递全量静止/运行快照 `snapshot`，随后按序推送流式 `delta`、轮次生命周期（`turn_started` / `turn_completed` / `turn_failed` / `turn_cancelled`）、对话阶段跃迁 `conversation_state`、工具状态 `tool`、全领域工具开放的瞬态进度 `tool_progress`（`ToolContext.reportProgress` 截断至 `512` 字符，零日志落盘）、HITL 交互状态 `interaction` 以及上下文压缩事件（`compaction_started` / `compaction_settled`）。
+1. **13 类统一事件契约**：连接建立首帧立即投递全量静止/运行快照 `snapshot`（含各对话 `activeHeadline` 与可选 `taskBoard` 计数摘要），随后按序推送活动摘要 `activity`、流式 `delta`、轮次生命周期（`turn_started` / `turn_completed` / `turn_failed` / `turn_cancelled`）、对话阶段跃迁 `conversation_state`（含可选 `pauseReason`/`pauseNote`）、工具状态 `tool`、全领域工具开放的瞬态进度 `tool_progress`（`ToolContext.reportProgress` 截断至 `512` 字符，零日志落盘）、HITL 交互状态 `interaction`、任务黑板变更 `task_board` 以及上下文压缩事件（`compaction_started` / `compaction_settled`）。
 2. **非阻塞慢消费者隔离（`503 slow-observer`）**：慢速 UI 或网络阻塞消费者绝不反压 `SessionJournal` 提交或模型采样；一旦单订阅者积压超出 `128` 条或 `1 MiB` 预算，运行时立即清空该订阅者未读缓冲并以 `503 slow-observer`（`details: { constraint: 'observation', lastCommitSeq }`）闭合当前流，调用方只需重新调用 `session.watch()` 即可从首帧最新 `snapshot` 无缝恢复同步。

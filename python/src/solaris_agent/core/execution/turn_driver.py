@@ -5,7 +5,11 @@ import inspect
 import json
 from typing import Any, Callable
 
-from ...definitions.profile import DEFAULT_APPROVAL_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS
+from ...definitions.profile import (
+    DEFAULT_APPROVAL_TIMEOUT_MS,
+    DEFAULT_ASK_TIMEOUT_MS,
+    DEFAULT_MAX_SETTLE_BOUNCES,
+)
 from ...definitions.provider import model_supports_image
 from ...definitions.tool import DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_MAX_LIFETIME_MS
 from ...errors import ModelError, ServiceError
@@ -21,8 +25,17 @@ from ...records.conversation import (
 )
 from ...records.synthetic import (
     SYNTHETIC_COMPLETION_REMINDER_TOOL,
+    build_settle_feedback_exchange,
     build_synthetic_exchange,
+    build_task_board_clean_reminder_exchange,
     materialize_synthetic_pair,
+)
+from ...records.task_board import (
+    apply_task_board_update,
+    compute_task_board_notice,
+    empty_task_board_summary,
+    load_task_board,
+    task_board_change,
 )
 from ...util.ids import new_ref
 from ...util.json_copy import clone
@@ -49,6 +62,7 @@ from ..model.skill_catalog import (
     search_discoverable_skills,
 )
 from ..recall.recall import parse_recall_arguments, run_recall_context
+from ..sideband.sideband import run_sideband
 from ..surface.usage import project_usage
 from ..tool.approval_gate import (
     approval_denied_receipt,
@@ -68,15 +82,79 @@ from ..tool.ask_user import (
     parse_ask_user_arguments,
 )
 from ..tool.background import execute_background_task_tool
-from ..tool.evidence import has_delivered_inbox_artifacts, read_artifact_slice, store_evidence
+from ..tool.evidence import (
+    has_delivered_inbox_artifacts,
+    load_evidence_value,
+    read_artifact_slice,
+    store_evidence,
+)
 from ..tool.projection import projected_content
 from ..tool.records import call_change, error_content, next_schedule_terminal_order
 from ..tool.registry import assemble_conversation_tools
 from ..tool.schema import argument_violation
 from ..tool.scheduling_turn import SchedulingTurn
 from ..tool.submit_turn_output import SUBMIT_TURN_OUTPUT_NAME, evaluate_turn_output
+from ..tool.task_board import can_read_conversation_task_board, parse_task_board_arguments
 from ..tool.turn_scheduler import ScheduledCall
 from .quotas import ToolWatchdog, TurnQuotaTracker
+
+_UNSET = object()
+
+
+class CallbackContext(dict[str, Any]):
+    """Read-friendly dict supporting both ``ctx["key"]`` and ``ctx.key`` attribute access."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+class _SettleSignal(asyncio.Event):
+    """Cancellation signal for ``TurnSettleContext`` exposing both ``asyncio.Event`` and ``.aborted``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._listeners: list[Callable[[], None]] = []
+
+    @property
+    def aborted(self) -> bool:
+        return self.is_set()
+
+    def add_done_callback(self, fn: Callable[[], None]) -> Callable[[], None]:
+        if self.is_set():
+            try:
+                fn()
+            except Exception:
+                pass
+            return lambda: None
+        self._listeners.append(fn)
+
+        def _remove() -> None:
+            if fn in self._listeners:
+                self._listeners.remove(fn)
+
+        return _remove
+
+    def set(self) -> None:
+        was_set = self.is_set()
+        super().set()
+        if not was_set:
+            for fn in list(self._listeners):
+                try:
+                    fn()
+                except Exception:
+                    pass
+            self._listeners.clear()
+
+
+def _conv_meta_pair(conv: dict[str, Any] | None) -> dict[str, Any]:
+    has_meta = isinstance(conv, dict) and isinstance(conv.get("metadata"), dict)
+    return {
+        "conversation_metadata": clone(conv["metadata"]) if has_meta and conv is not None else None,
+        "conversationMetadata": clone(conv["metadata"]) if has_meta and conv is not None else None,
+    }
 
 
 def _apply_binding_behaviors(binding: dict[str, Any], behaviors: list[dict[str, Any]]) -> dict[str, Any]:
@@ -101,6 +179,8 @@ def _apply_binding_behaviors(binding: dict[str, Any], behaviors: list[dict[str, 
             next_binding["loadedSkills"] = list(b["skills"])
         elif btype == "timeout":
             next_binding["turnDurationMs"] = b["turnDurationMs"]
+        elif btype == "settlePolicy":
+            next_binding["settlePreset"] = b["preset"]
     return next_binding
 
 
@@ -124,6 +204,9 @@ class ConversationTurnDriver:
         self._boundary_listeners: list[Callable[[], None]] = []
         self._active_suspend_count = 0
         self._accepted_contract_output: dict[str, Any] | None = None
+        self._pending_reply_candidate: dict[str, Any] | None = None
+        self._settle_bounce_count = 0
+        self._clean_board_reminded_rev: int | None = None
         self._active_turn_id: str | None = None
         self._active_request_id: str | None = None
         self._seen_failed_call_refs: set[str] = set()
@@ -150,6 +233,8 @@ class ConversationTurnDriver:
             }
             if "pauseReason" in conv:
                 ev["pauseReason"] = conv["pauseReason"]
+            if "pauseNote" in conv:
+                ev["pauseNote"] = conv["pauseNote"]
             if self._active_turn_id is not None:
                 ev["turnId"] = self._active_turn_id
             self.host.emit_watch(ev)
@@ -255,14 +340,46 @@ class ConversationTurnDriver:
         self._cancel_event.clear()
         self._interrupt_event.clear()
         self._accepted_contract_output = None
+        self._pending_reply_candidate = None
         self._active_turn_id = turn_id
         self._active_request_id = request_id
         self._seen_failed_call_refs.clear()
         if fresh_turn:
             self.quota_tracker.reset_for_fresh_turn()
+            self._settle_bounce_count = 0
+            self._clean_board_reminded_rev = None
         else:
-            # P1-4: Resuming from Paused(quota_paused | user_interrupt) MUST preserve Tier 1 counters!
+            # P1-4: Resuming from Paused(quota_paused | user_interrupt | host_pause) MUST preserve Tier 1 & bounce counters!
             self.quota_tracker.resume_clock()
+            # [P2-1]: When resuming a Paused turn without appending a new user message, rehydrate
+            # any accepted submit_turn_output or plain-reply candidate so CompletionGate re-evaluates cleanly!
+            if not recovered_pending_calls:
+                msgs = load_conversation_messages(self.host.records, self.cid)
+                if msgs:
+                    tail = msgs[-1]
+                    if (
+                        tail.get("turnId") == turn_id
+                        and tail.get("role") == "tool"
+                        and tail.get("name") == SUBMIT_TURN_OUTPUT_NAME
+                        and tail.get("isError") is not True
+                        and isinstance(tail.get("callRef"), str)
+                    ):
+                        call_rec = self.host.records.get(f"call:{tail['callRef']}")
+                        if isinstance(call_rec, dict) and call_rec.get("status") == "succeeded":
+                            val = load_evidence_value(call_rec.get("evidence"), self.host.artifacts_dir)
+                            self._accepted_contract_output = {"hasOutput": True, "value": clone(val)}
+                    elif (
+                        tail.get("turnId") == turn_id
+                        and tail.get("role") == "assistant"
+                        and not tail.get("toolCalls")
+                        and tail.get("synthetic") is not True
+                    ):
+                        self._pending_reply_candidate = {
+                            "kind": "reply",
+                            "text": tail.get("content", ""),
+                            "model": tail.get("model", ""),
+                            "responseRef": tail.get("responseRef"),
+                        }
 
         async def _runner() -> None:
             try:
@@ -347,6 +464,34 @@ class ConversationTurnDriver:
                     return
 
                 conv = boundary["conv"]
+                if boundary.get("appended_messages"):
+                    self._accepted_contract_output = None
+                    self._pending_reply_candidate = None
+
+                # [P2-1] & [P1-2]: Enter CompletionGate directly when `submit_turn_output` or plain `reply`
+                # candidate is ready (including after config-only steer/interrupt preempted CompletionGate!).
+                if self._accepted_contract_output is not None:
+                    finished = await self._execute_completion_gate(
+                        turn_id=turn_id,
+                        request_id=request_id,
+                        scheduling_enabled=scheduling_enabled,
+                        candidate={"kind": "contract", "output": clone(self._accepted_contract_output["value"])},
+                    )
+                    if finished:
+                        return
+                    continue
+
+                if self._pending_reply_candidate is not None:
+                    finished = await self._execute_completion_gate(
+                        turn_id=turn_id,
+                        request_id=request_id,
+                        scheduling_enabled=scheduling_enabled,
+                        candidate=clone(self._pending_reply_candidate),
+                    )
+                    if finished:
+                        return
+                    continue
+
                 profile = self.host.get_profile(conv["profileKey"])
                 active_binding = conv["activeBinding"]
                 limits = self.host.effective_limits(profile)
@@ -395,6 +540,7 @@ class ConversationTurnDriver:
                         can_comm=assembled["flags"]["can_comm"],
                         has_submit_output=assembled["flags"]["has_submit_output"],
                         has_ask_user=assembled["flags"]["has_ask_user"],
+                        has_task_board=assembled["flags"]["has_task_board"],
                         scheduling_limit=assembled["flags"]["scheduling_limit"],
                     )
                     sched_msgs = (
@@ -415,6 +561,35 @@ class ConversationTurnDriver:
                         artifacts_dir=self.host.artifacts_dir,
                         target_model_key=model_key,
                     )
+                    if profile.task_board is not None:
+                        board = load_task_board(self.host.records, self.cid)
+                        board_notice = compute_task_board_notice(
+                            board=board,
+                            raw_messages=raw_msgs,
+                            active_compaction_view=live_comp,
+                            stale_steps_reminder=int(profile.task_board.get("staleStepsReminder", 4)),
+                        )
+                        if board_notice is not None:
+                            wire_msgs.append({
+                                "role": "assistant",
+                                "content": "",
+                                "blocks": [],
+                                "synthetic": True,
+                                "toolCalls": [{
+                                    "id": board_notice["callId"],
+                                    "name": "task_board_notice",
+                                    "arguments": json.dumps(
+                                        {"reason": board_notice["reason"], "rev": board_notice["rev"]},
+                                        separators=(",", ":"),
+                                    ),
+                                }],
+                            })
+                            wire_msgs.append({
+                                "role": "tool",
+                                "callId": board_notice["callId"],
+                                "content": board_notice["content"],
+                                "synthetic": True,
+                            })
                     wire_tools = assembled["wire_tools"]
                     payload = build_wire_payload(
                         model_entry=model_entry,
@@ -718,76 +893,24 @@ class ConversationTurnDriver:
                     if self._cancel_event.is_set():
                         return
 
-                    # Check if `submit_turn_output` was accepted!
-                    if self._accepted_contract_output is not None:
-                        gate = await self._run_completion_gate(turn_id=turn_id, scheduling_enabled=scheduling_enabled)
-                        if gate == "drained":
-                            await self._complete_turn(
-                                turn_id=turn_id,
-                                request_id=request_id,
-                                output=self._accepted_contract_output["value"],
-                                response_ref=None,
-                            )
-                            return
-                        if gate == "cancelled":
-                            return
-                        # Failure or interrupt preempted completion -> discard candidate and continue!
-                        self._accepted_contract_output = None
-                        continue
+                    # If `submit_turn_output` was accepted, loop back through BoundaryCommit -> CompletionGate!
                     continue
 
                 # ==================== PHASE 8: No Tool Calls -> CompletionGate ====================
-                comp_mode = profile.completion.get("mode", "open")
-                if comp_mode == "strict":
-                    # P0-3: Strict mode MUST inject a paired synthetic reminder exchange (ZERO fake role: user)!
-                    def _append_strict_reminder() -> None:
-                        live_conv = self.host.get_conversation(self.cid)
-                        if live_conv is None:
-                            return
-                        ex = build_synthetic_exchange(
-                            tool_name=SYNTHETIC_COMPLETION_REMINDER_TOOL,
-                            arguments={"mode": "strict", "requiredTool": SUBMIT_TURN_OUTPUT_NAME},
-                            result={
-                                "error": {
-                                    "code": "completion-output-required",
-                                    "message": (
-                                        f"This conversation uses strict completion mode. "
-                                        f"Call `{SUBMIT_TURN_OUTPUT_NAME}` alone in its own tool batch "
-                                        f"with JSON matching the output schema to complete the turn."
-                                    ),
-                                }
-                            },
-                            is_error=True,
-                        )
-                        idx = live_conv["messageCount"]
-                        a_msg, t_msg = materialize_synthetic_pair(
-                            ex, start_index=idx, turn_id=turn_id, request_id=request_id
-                        )
-                        upd = clone(live_conv)
-                        upd["messageCount"] = idx + 2
-                        upd["updatedAt"] = now()
-                        self.host.commit_changes([
-                            message_change(self.cid, a_msg),
-                            message_change(self.cid, t_msg),
-                            conversation_change(upd),
-                        ])
-
-                    await self.host.run_with_commit_lock(_append_strict_reminder)
-                    continue
-
-                # Open or Collaborative mode plain text completion -> run CompletionGate!
-                gate = await self._run_completion_gate(turn_id=turn_id, scheduling_enabled=scheduling_enabled)
-                if gate == "drained":
-                    await self._complete_turn(
-                        turn_id=turn_id,
-                        request_id=request_id,
-                        output=outcome["text"],
-                        response_ref=req_ref,
-                    )
+                self._pending_reply_candidate = {
+                    "kind": "reply",
+                    "text": outcome["text"],
+                    "model": model_key,
+                    "responseRef": req_ref,
+                }
+                finished = await self._execute_completion_gate(
+                    turn_id=turn_id,
+                    request_id=request_id,
+                    scheduling_enabled=scheduling_enabled,
+                    candidate=clone(self._pending_reply_candidate),
+                )
+                if finished:
                     return
-                if gate == "cancelled":
-                    return
-                # Failure or steer/interrupt preempted completion -> loop back to BoundaryCommit!
                 continue
 
         except ServiceError as exc:
@@ -923,6 +1046,7 @@ class ConversationTurnDriver:
                 updated["messageCount"] = cursor
                 updated["lifecycle"] = "paused"
                 updated["pauseReason"] = "user_interrupt"
+                updated.pop("pauseNote", None)
                 updated["updatedAt"] = stamp
                 changes.append(conversation_change(updated))
                 self.host.commit_changes(changes)
@@ -936,18 +1060,25 @@ class ConversationTurnDriver:
                     updated["messageCount"] = cursor
                     updated["lifecycle"] = "paused"
                     updated["pauseReason"] = "quota_paused"
+                    updated.pop("pauseNote", None)
                     updated["updatedAt"] = stamp
                     changes.append(conversation_change(updated))
                     self.host.commit_changes(changes)
                     return {"action": "pause", "conv": updated}
 
-            if changes:
+            appended_messages = cursor > conv["messageCount"]
+            cleared_pause = False
+            if "pauseReason" in updated or "pauseNote" in updated:
+                updated.pop("pauseReason", None)
+                updated.pop("pauseNote", None)
+                cleared_pause = True
+            if changes or cleared_pause:
                 updated["messageCount"] = cursor
                 updated["updatedAt"] = stamp
                 changes.append(conversation_change(updated))
                 self.host.commit_changes(changes)
 
-            return {"action": "continue", "conv": updated}
+            return {"action": "continue", "conv": updated, "appended_messages": appended_messages}
 
         return await self.host.run_with_commit_lock(_commit)
 
@@ -1167,15 +1298,22 @@ class ConversationTurnDriver:
                             ev = await evaluate_turn_output(
                                 policy=policy,
                                 raw_arguments=_e["rawArguments"],
-                                ctx={
+                                ctx=CallbackContext({
                                     "sessionId": self.host.session_id,
+                                    "session_id": self.host.session_id,
                                     "conversationId": self.cid,
+                                    "conversation_id": self.cid,
                                     "parentConversationId": conv.get("parentId") if conv else None,
+                                    "parent_conversation_id": conv.get("parentId") if conv else None,
                                     "depth": conv.get("depth", 0) if conv else 0,
                                     "profileKey": conv.get("profileKey", "") if conv else "",
+                                    "profile_key": conv.get("profileKey", "") if conv else "",
                                     "turnId": turn_id,
+                                    "turn_id": turn_id,
                                     "callRef": _e["callRef"],
-                                },
+                                    "call_ref": _e["callRef"],
+                                    **_conv_meta_pair(conv),
+                                }),
                                 timeout_ms=limits.get("toolExecutionTimeoutMs"),
                             )
                             if ev["accepted"]:
@@ -1401,7 +1539,7 @@ class ConversationTurnDriver:
                                         caller_id=self.cid,
                                         cancel_event=call_cancel,
                                         resolve_target_ids=lambda req: self.host.resolve_observe_targets(self.cid, req),
-                                        snapshot_item=self.host.snapshot_observe_item,
+                                        snapshot_item=lambda i: self.host.snapshot_observe_item(i, caller_id=self.cid),
                                         has_queued_inbox=lambda i: any(
                                             m.get("wake", "always") != "never"
                                             for m in load_queued_inbox(self.host.records, i)
@@ -1494,7 +1632,7 @@ class ConversationTurnDriver:
                                     caller_id=self.cid,
                                     cancel_event=call_cancel,
                                     resolve_target_ids=lambda _r: _tids,
-                                    snapshot_item=self.host.snapshot_observe_item,
+                                    snapshot_item=lambda i: self.host.snapshot_observe_item(i, caller_id=self.cid),
                                     has_queued_inbox=lambda i: any(
                                         m.get("wake", "always") != "never"
                                         for m in load_queued_inbox(self.host.records, i)
@@ -1603,7 +1741,9 @@ class ConversationTurnDriver:
                                 parsed = parse_spawn_arguments(_rp)
                                 val = await run_conversation_spawn(
                                     parsed,
-                                    spawn_child=lambda a: self.host.spawn_child(self.cid, turn_id, _e["callRef"], a),
+                                    spawn_child=lambda a: self.host.spawn_child(
+                                        self.cid, turn_id, _e["callRef"], a, call_cancel=call_cancel
+                                    ),
                                 )
                             elif _e["name"] == "conversation_send":
                                 parsed = parse_send_arguments(_rp)
@@ -1861,22 +2001,28 @@ class ConversationTurnDriver:
                         )
 
                         def _work(bg_ctx: dict[str, Any]) -> Any:
-                            conv_meta = clone(conv.get("metadata")) if conv and "metadata" in conv else None
-                            ctx = {
+                            ctx = CallbackContext({
                                 "sessionId": self.host.session_id,
+                                "session_id": self.host.session_id,
                                 "conversationId": self.cid,
+                                "conversation_id": self.cid,
                                 "parentConversationId": conv.get("parentId") if conv else None,
+                                "parent_conversation_id": conv.get("parentId") if conv else None,
                                 "depth": conv.get("depth", 0) if conv else 0,
                                 "profileKey": conv.get("profileKey", "") if conv else "",
-                                "conversation_metadata": conv_meta,
-                                "conversationMetadata": clone(conv_meta) if conv_meta is not None else None,
+                                "profile_key": conv.get("profileKey", "") if conv else "",
+                                **_conv_meta_pair(conv),
                                 "turnId": turn_id,
+                                "turn_id": turn_id,
                                 "callId": _e["callId"],
+                                "call_id": _e["callId"],
                                 "callRef": _e["callRef"],
+                                "call_ref": _e["callRef"],
                                 "name": _def.name,
                                 "cancelEvent": call_cancel,
+                                "cancel_event": call_cancel,
                                 **bg_ctx,
-                            }
+                            })
                             return _def.execute(clone(_pargs), ctx)
 
                         started_bg = self.host.background_tasks.start(
@@ -1992,24 +2138,30 @@ class ConversationTurnDriver:
                         _emit_tool_progress(summary)
 
                     try:
-                        conv_meta = clone(conv.get("metadata")) if conv and "metadata" in conv else None
-                        ctx = {
+                        ctx = CallbackContext({
                             "sessionId": self.host.session_id,
+                            "session_id": self.host.session_id,
                             "conversationId": self.cid,
+                            "conversation_id": self.cid,
                             "parentConversationId": conv.get("parentId") if conv else None,
+                            "parent_conversation_id": conv.get("parentId") if conv else None,
                             "depth": conv.get("depth", 0) if conv else 0,
                             "profileKey": conv.get("profileKey", "") if conv else "",
-                            "conversation_metadata": conv_meta,
-                            "conversationMetadata": clone(conv_meta) if conv_meta is not None else None,
+                            "profile_key": conv.get("profileKey", "") if conv else "",
+                            **_conv_meta_pair(conv),
                             "turnId": turn_id,
+                            "turn_id": turn_id,
                             "callId": _e["callId"],
+                            "call_id": _e["callId"],
                             "callRef": _e["callRef"],
+                            "call_ref": _e["callRef"],
                             "name": _def.name,
                             "cancelEvent": call_cancel,
+                            "cancel_event": call_cancel,
                             "heartbeat": watchdog.heartbeat,
                             "reportProgress": _std_report_progress,
                             "report_progress": _std_report_progress,
-                        }
+                        })
                         raw_res = _def.execute(clone(_pargs), ctx)
                         if inspect.isawaitable(raw_res):
                             exec_task = asyncio.create_task(raw_res)
@@ -2130,17 +2282,27 @@ class ConversationTurnDriver:
                             return
 
                         conv = self.host.get_conversation(self.cid)
-                        eval_ctx = {
+                        eval_ctx = CallbackContext({
                             "sessionId": self.host.session_id,
+                            "session_id": self.host.session_id,
                             "conversationId": self.cid,
+                            "conversation_id": self.cid,
                             "parentConversationId": conv.get("parentId") if conv else None,
+                            "parent_conversation_id": conv.get("parentId") if conv else None,
                             "depth": conv.get("depth", 0) if conv else 0,
                             "profileKey": conv.get("profileKey", "") if conv else "",
+                            "profile_key": conv.get("profileKey", "") if conv else "",
+                            **_conv_meta_pair(conv),
                             "turnId": turn_id,
+                            "turn_id": turn_id,
                             "callId": _e["callId"],
+                            "call_id": _e["callId"],
                             "callRef": _e["callRef"],
+                            "call_ref": _e["callRef"],
                             "name": _def.name,
-                        }
+                            "toolName": _def.name,
+                            "tool_name": _def.name,
+                        })
                         prof_pol = (profile.human_interaction or {}).get("approvalPolicy")
                         approval = await evaluate_tool_approval(_def, _pargs, eval_ctx, prof_pol)
 
@@ -2618,6 +2780,72 @@ class ConversationTurnDriver:
             out_str = await execute_background_task_tool(self.host.background_tasks, self.cid, raw_parsed)
             return out_str, {"value": json.loads(out_str)}
 
+        if system_role == "task-board":
+            tb_args = parse_task_board_arguments(raw_parsed)
+            if tb_args["action"] == "update":
+                if tb_args.get("conversationId") is not None and tb_args["conversationId"] != self.cid:
+                    raise ServiceError(
+                        "board-access-denied",
+                        403,
+                        {"conversationId": tb_args["conversationId"], "reason": "cross-conversation-update-forbidden"},
+                    )
+
+                def _commit_board() -> dict[str, Any]:
+                    live_conv = self.host.get_conversation(self.cid)
+                    tb_cfg = profile.task_board
+                    if live_conv is None or tb_cfg is None:
+                        raise ServiceError("unknown-tool", 400)
+                    existing = load_task_board(self.host.records, self.cid)
+                    next_board = apply_task_board_update(
+                        conversation_id=self.cid,
+                        existing=existing,
+                        raw_items=tb_args["items"],
+                        max_items=int(tb_cfg["maxItems"]),
+                        step=self.quota_tracker.steps,
+                        commit_seq=self.host.journal.seq + 1,
+                        msg_index=max(0, int(live_conv["messageCount"]) - 1),
+                        updated_at=now(),
+                    )
+                    self.host.commit_changes([task_board_change(next_board)])
+                    return next_board
+
+                updated_board = await self.host.run_with_commit_lock(_commit_board)
+                payload_out = {
+                    "conversationId": self.cid,
+                    "rev": updated_board["rev"],
+                    "activeHeadline": updated_board["activeHeadline"],
+                    "summary": updated_board["summary"],
+                    "items": updated_board["items"],
+                }
+                return json.dumps(payload_out, ensure_ascii=False, separators=(",", ":")), {"value": payload_out}
+
+            target_id = tb_args.get("conversationId") or self.cid
+            target_conv = self.host.get_conversation(target_id)
+            if target_conv is None:
+                raise ServiceError("conversation-not-found", 404, {"conversationId": target_id})
+            target_prof = (
+                self.host.get_profile(target_conv["profileKey"])
+                if target_conv["profileKey"] in self.host.profiles
+                else None
+            )
+            if not can_read_conversation_task_board(
+                caller_id=self.cid,
+                target_id=target_id,
+                caller_profile=profile,
+                target_profile=target_prof,
+                is_descendant=self.host.is_descendant,
+            ):
+                raise ServiceError("board-access-denied", 403, {"conversationId": target_id})
+            board = load_task_board(self.host.records, target_id)
+            payload_out = {
+                "conversationId": target_id,
+                "rev": board["rev"] if board is not None else 0,
+                "activeHeadline": board["activeHeadline"] if board is not None else None,
+                "summary": board["summary"] if board is not None else empty_task_board_summary(0),
+                "items": board["items"] if board is not None else [],
+            }
+            return json.dumps(payload_out, ensure_ascii=False, separators=(",", ":")), {"value": payload_out}
+
         raise ServiceError("unknown-tool", 400)
 
     async def _run_completion_gate(self, *, turn_id: str, scheduling_enabled: bool) -> str:
@@ -2666,6 +2894,464 @@ class ConversationTurnDriver:
         ):
             return "late-results"
         return gate
+
+    async def _drain_active_children_for_gate(self, *, limits: dict[str, int]) -> str:
+        """Suspend zero-slot while direct ``active`` child conversations finish."""
+        while True:
+            if self._cancel_event.is_set():
+                return "cancelled"
+            if self.has_external_boundary():
+                return "boundary-preempted"
+            active_children = [
+                c
+                for c in self.host.conversations.children_of(self.cid, include_closed=False)
+                if c.get("lifecycle") == "active"
+            ]
+            if not active_children:
+                return "drained"
+
+            wake_ev = asyncio.Event()
+            unsub_state = self.host.subscribe_state_events(wake_ev.set)
+            unsub_bound = self.on_boundary(wake_ev.set)
+            exit_susp = self._enter_suspend_phase()
+            try:
+                active_again = any(
+                    c.get("lifecycle") == "active"
+                    for c in self.host.conversations.children_of(self.cid, include_closed=False)
+                )
+                if not active_again or self.has_external_boundary() or self._cancel_event.is_set():
+                    continue
+                wait_task = asyncio.create_task(wake_ev.wait())
+                try:
+                    await self.quota_tracker.race_with_turn_duration(
+                        wait_task,
+                        lambda: self.host.get_conversation(self.cid)["activeBinding"].get(
+                            "turnDurationMs", limits.get("turnDurationMs")
+                        ) if self.host.get_conversation(self.cid) else None,
+                        self._cancel_event,
+                    )
+                finally:
+                    if not wait_task.done():
+                        wait_task.cancel()
+                        try:
+                            await wait_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+            finally:
+                exit_susp()
+                unsub_bound()
+                unsub_state()
+
+    async def _execute_completion_gate(
+        self,
+        *,
+        turn_id: str,
+        request_id: str,
+        scheduling_enabled: bool,
+        candidate: dict[str, Any],
+    ) -> bool:
+        """Full 5-step CompletionGate: drain tools & active children, strict/TaskBoard checks, and settle policy."""
+        self.phase = "CompletionGate"
+
+        def _clear_candidates() -> None:
+            self._accepted_contract_output = None
+            self._pending_reply_candidate = None
+
+        # 1. Drain scheduled tools
+        gate = await self._run_completion_gate(turn_id=turn_id, scheduling_enabled=scheduling_enabled)
+        if gate == "cancelled":
+            _clear_candidates()
+            return True
+        if gate in ("failure-preempted", "late-results"):
+            _clear_candidates()
+            return False
+        if gate != "drained":
+            # External boundary (e.g. steer/interrupt): preserve candidate so config-only directives re-enter CompletionGate!
+            return False
+
+        live_conv = self.host.get_conversation(self.cid)
+        if live_conv is None or live_conv["lifecycle"] == "closed":
+            _clear_candidates()
+            return True
+        profile = self.host.get_profile(live_conv["profileKey"])
+        limits = self.host.effective_limits(profile)
+
+        # 2. Drain direct active child conversations
+        child_gate = await self._drain_active_children_for_gate(limits=limits)
+        if child_gate == "cancelled":
+            _clear_candidates()
+            return True
+        if child_gate != "drained" or self.has_external_boundary():
+            return False
+
+        live_conv = self.host.get_conversation(self.cid)
+        if live_conv is None or live_conv["lifecycle"] == "closed":
+            _clear_candidates()
+            return True
+        profile = self.host.get_profile(live_conv["profileKey"])
+
+        # 3. Strict mode plain-reply rejection -> paired synthetic reminder
+        if candidate["kind"] == "reply" and profile.completion.get("mode") == "strict":
+            def _append_strict_reminder() -> None:
+                cur = self.host.get_conversation(self.cid)
+                if cur is None:
+                    return
+                ex = build_synthetic_exchange(
+                    tool_name=SYNTHETIC_COMPLETION_REMINDER_TOOL,
+                    arguments={"mode": "strict", "requiredTool": SUBMIT_TURN_OUTPUT_NAME},
+                    result={
+                        "error": {
+                            "code": "completion-output-required",
+                            "message": (
+                                f"This conversation uses strict completion mode. "
+                                f"Call `{SUBMIT_TURN_OUTPUT_NAME}` alone in its own tool batch "
+                                f"with JSON matching the output schema to complete the turn."
+                            ),
+                        }
+                    },
+                    is_error=True,
+                )
+                idx = cur["messageCount"]
+                a_msg, t_msg = materialize_synthetic_pair(
+                    ex, start_index=idx, turn_id=turn_id, request_id=request_id
+                )
+                upd = clone(cur)
+                upd["messageCount"] = idx + 2
+                upd["updatedAt"] = now()
+                self.host.commit_changes([
+                    message_change(self.cid, a_msg),
+                    message_change(self.cid, t_msg),
+                    conversation_change(upd),
+                ])
+
+            await self.host.run_with_commit_lock(_append_strict_reminder)
+            _clear_candidates()
+            return False
+
+        # 4. TaskBoard requireCleanOnSettle check (bounded once per board rev)
+        if profile.task_board is not None and profile.task_board.get("requireCleanOnSettle") is True:
+            board = load_task_board(self.host.records, self.cid)
+            if board is not None:
+                in_progress_ids = [
+                    item["id"]
+                    for item in board["items"]
+                    if item["status"] == "in_progress"
+                ]
+                if in_progress_ids and self._clean_board_reminded_rev != board["rev"]:
+                    self._clean_board_reminded_rev = board["rev"]
+
+                    def _append_board_reminder() -> None:
+                        cur = self.host.get_conversation(self.cid)
+                        if cur is None:
+                            return
+                        ex = build_task_board_clean_reminder_exchange(
+                            rev=board["rev"],
+                            in_progress_ids=in_progress_ids,
+                        )
+                        idx = cur["messageCount"]
+                        a_msg, t_msg = materialize_synthetic_pair(
+                            ex, start_index=idx, turn_id=turn_id, request_id=request_id
+                        )
+                        upd = clone(cur)
+                        upd["messageCount"] = idx + 2
+                        upd["updatedAt"] = now()
+                        self.host.commit_changes([
+                            message_change(self.cid, a_msg),
+                            message_change(self.cid, t_msg),
+                            conversation_change(upd),
+                        ])
+
+                    await self.host.run_with_commit_lock(_append_board_reminder)
+                    _clear_candidates()
+                    return False
+
+        # 5. Universal settle policy (onBeforeSettle / activeBinding.settlePreset)
+        active_binding = live_conv["activeBinding"]
+        has_explicit_preset = "settlePreset" in active_binding
+        raw_preset = active_binding.get("settlePreset")
+        if has_explicit_preset and raw_preset is None:
+            active_preset_name: str | None = None
+            policy_fn = None
+        elif isinstance(raw_preset, str):
+            active_preset_name = raw_preset
+            policy_fn = (profile.completion.get("settlePresets") or {}).get(raw_preset)
+        else:
+            active_preset_name = None
+            policy_fn = profile.completion.get("onBeforeSettle")
+
+        resolved_output: Any = (
+            clone(candidate["output"])
+            if candidate["kind"] == "contract"
+            else candidate["text"]
+        )
+        max_bounces = int(profile.completion.get("maxSettleBounces", DEFAULT_MAX_SETTLE_BOUNCES))
+
+        if policy_fn is not None:
+            settle_signal = _SettleSignal()
+            if self._cancel_event.is_set() or self._interrupt_event.is_set():
+                settle_signal.set()
+            unsub_bound = self.on_boundary(
+                lambda: settle_signal.set()
+                if (self._cancel_event.is_set() or self._interrupt_event.is_set())
+                else None
+            )
+
+            async def _probe(opts: dict[str, Any] | None = None, **kwargs: Any) -> CallbackContext:
+                merged = {**(opts or {}), **kwargs}
+                prompt = merged.get("prompt")
+                if not isinstance(prompt, str) or not prompt.strip():
+                    raise ServiceError("invalid-sideband", 400, {"field": "prompt"})
+                output_schema = merged.get("outputSchema", merged.get("output_schema"))
+                if output_schema is not None and (
+                    not isinstance(output_schema, dict) or output_schema.get("type") != "object"
+                ):
+                    raise ServiceError("invalid-sideband", 400, {"field": "outputSchema"})
+                if settle_signal.is_set():
+                    raise ServiceError("cancelled", 499)
+
+                sb_task = asyncio.create_task(
+                    run_sideband(
+                        host=self.host,
+                        conversation_id=self.cid,
+                        directive_prompt=prompt,
+                        purpose="probe",
+                        model=merged.get("model"),
+                        effort=merged.get("effort"),
+                        max_output_tokens=merged.get("maxOutputTokens", merged.get("max_output_tokens")),
+                        output_schema=output_schema,
+                    )
+                )
+                sig_task = asyncio.create_task(settle_signal.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {sb_task, sig_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+                    if sb_task in done:
+                        sb_res = sb_task.result()
+                    else:
+                        sb_task.cancel()
+                        try:
+                            await sb_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        raise ServiceError("cancelled", 499)
+                finally:
+                    if not sb_task.done():
+                        sb_task.cancel()
+                        try:
+                            await sb_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    sig_task.cancel()
+
+                assert sb_res is not None
+                out_val = sb_res["output"] if output_schema is not None else sb_res["text"]
+                return CallbackContext({
+                    "output": out_val,
+                    "rawText": sb_res["text"],
+                    "raw_text": sb_res["text"],
+                    "text": sb_res["text"],
+                    "snapshotSeq": sb_res["snapshotSeq"],
+                    "snapshot_seq": sb_res["snapshotSeq"],
+                    "requestRef": sb_res["requestRef"],
+                    "request_ref": sb_res["requestRef"],
+                    **({"usage": clone(sb_res["usage"])} if "usage" in sb_res and sb_res["usage"] is not None else {}),
+                })
+
+            board_snap = load_task_board(self.host.records, self.cid)
+            settle_ctx = CallbackContext({
+                "sessionId": self.host.session_id,
+                "session_id": self.host.session_id,
+                "conversationId": self.cid,
+                "conversation_id": self.cid,
+                "parentConversationId": live_conv.get("parentId"),
+                "parent_conversation_id": live_conv.get("parentId"),
+                "depth": live_conv.get("depth", 0),
+                "profileKey": live_conv["profileKey"],
+                "profile_key": live_conv["profileKey"],
+                "turnId": turn_id,
+                "turn_id": turn_id,
+                "candidate": CallbackContext(clone(candidate)),
+                "bounceCount": self._settle_bounce_count,
+                "bounce_count": self._settle_bounce_count,
+                "maxSettleBounces": max_bounces,
+                "max_settle_bounces": max_bounces,
+                "preset": active_preset_name,
+                **_conv_meta_pair(live_conv),
+                "taskBoard": board_snap,
+                "task_board": clone(board_snap) if board_snap is not None else None,
+                "signal": settle_signal,
+                "cancelEvent": settle_signal,
+                "cancel_event": settle_signal,
+                "probe": _probe,
+            })
+
+            async def _invoke_policy() -> Any:
+                raw_dec = policy_fn(settle_ctx)
+                if inspect.isawaitable(raw_dec):
+                    return await raw_dec
+                return raw_dec
+
+            pol_task = asyncio.create_task(_invoke_policy())
+            int_task = asyncio.create_task(self._interrupt_event.wait())
+
+            async def _pol_or_interrupt() -> Any:
+                done, pending = await asyncio.wait(
+                    {pol_task, int_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if pol_task in done:
+                    return pol_task.result()
+                settle_signal.set()
+                pol_task.cancel()
+                try:
+                    await pol_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                return None
+
+            raced_task = asyncio.create_task(_pol_or_interrupt())
+            try:
+                decision = await self.quota_tracker.race_with_turn_duration(
+                    raced_task,
+                    lambda: self.host.get_conversation(self.cid)["activeBinding"].get(
+                        "turnDurationMs", limits.get("turnDurationMs")
+                    ) if self.host.get_conversation(self.cid) else None,
+                    self._cancel_event,
+                )
+            finally:
+                # [P1-3]: Always set settle_signal so any in-flight ctx.probe() aborts immediately!
+                settle_signal.set()
+                unsub_bound()
+                for t in (raced_task, pol_task, int_task):
+                    if not t.done():
+                        t.cancel()
+                        try:
+                            await t
+                        except (asyncio.CancelledError, Exception):
+                            pass
+
+            if self._cancel_event.is_set():
+                _clear_candidates()
+                return True
+            if decision is None or self._interrupt_event.is_set() or self.has_external_boundary():
+                # Preserve candidate across boundary preemption so config-only steer/interrupt re-evaluates cleanly!
+                return False
+
+            if not isinstance(decision, dict) or decision.get("action") not in ("settle", "continue", "pause"):
+                _clear_candidates()
+                raise ServiceError(
+                    "invalid-settle-decision",
+                    500,
+                    {"reason": "Settle policy must return a dict with action in ('settle', 'continue', 'pause')."},
+                )
+
+            act = decision["action"]
+            if act == "continue":
+                feedback = decision.get("feedback")
+                if not isinstance(feedback, str) or not feedback.strip():
+                    _clear_candidates()
+                    raise ServiceError("invalid-settle-decision", 500, {"field": "feedback"})
+                source = decision.get("source")
+                if source is not None and not isinstance(source, str):
+                    _clear_candidates()
+                    raise ServiceError("invalid-settle-decision", 500, {"field": "source"})
+
+                if self._settle_bounce_count < max_bounces:
+                    self._settle_bounce_count += 1
+                    bounce_num = self._settle_bounce_count
+
+                    def _commit_bounce() -> None:
+                        cur = self.host.get_conversation(self.cid)
+                        if cur is None:
+                            return
+                        ex = build_settle_feedback_exchange(
+                            feedback=feedback,
+                            bounce_number=bounce_num,
+                            source=source,
+                        )
+                        idx = cur["messageCount"]
+                        a_msg, t_msg = materialize_synthetic_pair(
+                            ex, start_index=idx, turn_id=turn_id, request_id=request_id
+                        )
+                        upd = clone(cur)
+                        upd["messageCount"] = idx + 2
+                        upd["updatedAt"] = now()
+                        self.host.commit_changes([
+                            message_change(self.cid, a_msg),
+                            message_change(self.cid, t_msg),
+                            conversation_change(upd),
+                        ])
+
+                    await self.host.run_with_commit_lock(_commit_bounce)
+                    _clear_candidates()
+                    return False
+                # bounce_count >= max_bounces -> fall through and settle cleanly!
+
+            elif act == "pause":
+                reason = decision.get("reason")
+                if reason is not None and not isinstance(reason, str):
+                    _clear_candidates()
+                    raise ServiceError("invalid-settle-decision", 500, {"field": "reason"})
+                note = reason.strip() if isinstance(reason, str) and reason.strip() else None
+
+                def _commit_host_pause() -> None:
+                    cur = self.host.get_conversation(self.cid)
+                    if cur is None:
+                        return
+                    upd = clone(cur)
+                    upd["lifecycle"] = "paused"
+                    upd["pauseReason"] = "host_pause"
+                    if note is not None:
+                        upd["pauseNote"] = note
+                    else:
+                        upd.pop("pauseNote", None)
+                    upd["updatedAt"] = now()
+                    self.host.commit_changes([conversation_change(upd)])
+
+                await self.host.run_with_commit_lock(_commit_host_pause)
+                _clear_candidates()
+                self.phase = "Paused"
+                return True
+
+            else:
+                norm_val = decision.get("normalizedOutput", decision.get("normalized_output", _UNSET))
+                if norm_val is not _UNSET:
+                    try:
+                        json.dumps(norm_val, ensure_ascii=False, allow_nan=False)
+                    except (TypeError, ValueError):
+                        _clear_candidates()
+                        raise ServiceError("invalid-normalized-output", 500) from None
+                    resolved_output = clone(norm_val)
+
+        output_kind = (
+            "contract"
+            if candidate["kind"] == "contract"
+            else ("reply" if isinstance(resolved_output, str) else "contract")
+        )
+        keep_response_ref = (
+            candidate.get("responseRef")
+            if (
+                candidate["kind"] == "reply"
+                and isinstance(resolved_output, str)
+                and resolved_output == candidate["text"]
+            )
+            else None
+        )
+        _clear_candidates()
+        await self._complete_turn(
+            turn_id=turn_id,
+            request_id=request_id,
+            output=resolved_output,
+            response_ref=keep_response_ref,
+            output_kind=output_kind,
+        )
+        return True
 
     async def _resume_recovered_interactions(
         self,
@@ -2816,24 +3502,31 @@ class ConversationTurnDriver:
                                         "progress": truncated,
                                     })
 
-                                rec_meta = clone(live_c.get("metadata")) if live_c and "metadata" in live_c else None
-                                ctx = {
+                                rec_meta = _conv_meta_pair(live_c)
+                                ctx = CallbackContext({
                                     "sessionId": self.host.session_id,
+                                    "session_id": self.host.session_id,
                                     "conversationId": self.cid,
+                                    "conversation_id": self.cid,
                                     "parentConversationId": live_c.get("parentId") if live_c else None,
+                                    "parent_conversation_id": live_c.get("parentId") if live_c else None,
                                     "depth": live_c.get("depth", 0) if live_c else 0,
                                     "profileKey": live_c.get("profileKey", "") if live_c else "",
-                                    "conversation_metadata": rec_meta,
-                                    "conversationMetadata": clone(rec_meta) if rec_meta is not None else None,
+                                    "profile_key": live_c.get("profileKey", "") if live_c else "",
+                                    **rec_meta,
                                     "turnId": turn_id,
+                                    "turn_id": turn_id,
                                     "callId": rec_call_id,
+                                    "call_id": rec_call_id,
                                     "callRef": _call["callRef"],
+                                    "call_ref": _call["callRef"],
                                     "name": tdef.name,
                                     "cancelEvent": call_cancel,
+                                    "cancel_event": call_cancel,
                                     "heartbeat": watchdog.heartbeat,
                                     "reportProgress": _rec_report_progress,
                                     "report_progress": _rec_report_progress,
-                                }
+                                })
                                 raw_r = tdef.execute(clone(pargs), ctx)
                                 if inspect.isawaitable(raw_r):
                                     exec_task = asyncio.create_task(raw_r)
@@ -3032,6 +3725,7 @@ class ConversationTurnDriver:
         request_id: str,
         output: Any,
         response_ref: str | None,
+        output_kind: str | None = None,
     ) -> None:
         def _write() -> None:
             conv = self.host.get_conversation(self.cid)
@@ -3049,13 +3743,17 @@ class ConversationTurnDriver:
                 }),
                 "status": "completed",
                 "output": output,
+                **({"outputKind": output_kind} if output_kind is not None else {}),
                 "finishedAt": stamp,
             }
             if response_ref is not None and isinstance(output, str):
                 turn_rec["responseRef"] = response_ref
+            else:
+                turn_rec.pop("responseRef", None)
 
             upd_conv = clone(conv)
             upd_conv.pop("pauseReason", None)
+            upd_conv.pop("pauseNote", None)
             # Ephemeral child closes immediately upon turn completion to free maxActiveChildren!
             if upd_conv.get("retention") == "ephemeral":
                 upd_conv["lifecycle"] = "closed"
@@ -3092,6 +3790,7 @@ class ConversationTurnDriver:
             }
             upd_conv = clone(conv)
             upd_conv.pop("pauseReason", None)
+            upd_conv.pop("pauseNote", None)
             if upd_conv.get("retention") == "ephemeral":
                 upd_conv["lifecycle"] = "closed"
                 upd_conv["closedAt"] = stamp

@@ -86,8 +86,14 @@ fn profile_snapshot(
         );
     }
 
+    let settle_preset_names: Vec<&String> = profile.settle_presets.keys().collect();
     let completion = match &profile.completion {
-        CompletionPolicy::Open => json!({"mode": "open"}),
+        CompletionPolicy::Open => json!({
+            "mode": "open",
+            "hasSettlePolicy": profile.on_before_settle.is_some(),
+            "settlePresetNames": settle_preset_names,
+            "maxSettleBounces": profile.max_settle_bounces,
+        }),
         CompletionPolicy::Strict {
             output_schema,
             validate,
@@ -95,6 +101,9 @@ fn profile_snapshot(
             "mode": "strict",
             "outputSchema": output_schema,
             "hasValidate": validate.is_some(),
+            "hasSettlePolicy": profile.on_before_settle.is_some(),
+            "settlePresetNames": settle_preset_names,
+            "maxSettleBounces": profile.max_settle_bounces,
         }),
         CompletionPolicy::Collaborative {
             output_schema,
@@ -103,8 +112,20 @@ fn profile_snapshot(
             "mode": "collaborative",
             "outputSchema": output_schema,
             "hasValidate": validate.is_some(),
+            "hasSettlePolicy": profile.on_before_settle.is_some(),
+            "settlePresetNames": settle_preset_names,
+            "maxSettleBounces": profile.max_settle_bounces,
         }),
     };
+
+    let task_board = profile.task_board.as_ref().map(|tb| {
+        json!({
+            "visibility": tb.visibility.as_str(),
+            "staleStepsReminder": tb.stale_steps_reminder,
+            "requireCleanOnSettle": tb.require_clean_on_settle,
+            "maxItems": tb.max_items,
+        })
+    });
 
     let hitl = profile.human_interaction.as_ref().map(|h| {
         json!({
@@ -217,6 +238,7 @@ fn profile_snapshot(
         "humanInteraction": hitl,
         "knowledge": knowledge,
         "context": context,
+        "taskBoard": task_board,
         "limits": limits,
     })
 }

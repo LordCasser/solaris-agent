@@ -21,8 +21,12 @@ export const RESERVED_TOOL_NAMES: readonly string[] = [
   'conversation_cancel',
   'background_task',
   'ask_user',
+  'task_board',
+  'task_board_notice',
   'conversation_consulted',
   'conversation_inbox_delivery',
+  'completion_gate_reminder',
+  'completion_settle_feedback',
 ];
 
 /** Built-in cross-conversation collaboration tool names. */
@@ -127,7 +131,8 @@ export type SystemToolRole =
   | 'skill-load'
   | 'conversation'
   | 'background-task'
-  | 'ask-user';
+  | 'ask-user'
+  | 'task-board';
 
 /** Frozen tool declaration stored in the server registry. */
 export type ToolDefinition = {

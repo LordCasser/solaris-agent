@@ -62,6 +62,7 @@ pub struct SidebandOptions {
     pub output_schema: Option<Value>,
     pub on_complete: Option<SidebandCompleteFn>,
     pub(crate) directive_builder: Option<DirectiveBuilderFn>,
+    pub(crate) cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl SidebandOptions {
@@ -75,6 +76,7 @@ impl SidebandOptions {
             output_schema: None,
             on_complete: None,
             directive_builder: None,
+            cancel: None,
         }
     }
 }
@@ -331,12 +333,23 @@ pub(crate) async fn run_sideband(
         return Ok(None);
     };
 
+    if let Some(ref crx) = opts.cancel
+        && *crx.borrow()
+    {
+        return Err(Error::new("cancelled", 499));
+    }
+
     // 2. Execute model call OUTSIDE commit lock!
     let req_ref = new_ref();
     let cred_ref = snap.provider["auth"]["credentialRef"]
         .as_str()
         .unwrap_or_default();
     let secret = session.resolve_credential(cred_ref).await?;
+    if let Some(ref crx) = opts.cancel
+        && *crx.borrow()
+    {
+        return Err(Error::new("cancelled", 499));
+    }
     let started_at = now();
 
     session.with_state(|st| -> Result<()> {
@@ -402,7 +415,7 @@ pub(crate) async fn run_sideband(
         settled: false,
     };
 
-    let outcome = match run_model_attempt(
+    let attempt_fut = run_model_attempt(
         session.protocol(),
         &snap.provider,
         &snap.entry,
@@ -410,17 +423,40 @@ pub(crate) async fn run_sideband(
         &secret,
         snap.stream_idle_timeout_ms,
         None,
-    )
-    .await
-    {
+    );
+    let outcome_res = if let Some(mut crx) = opts.cancel {
+        if *crx.borrow() {
+            Err(Error::new("cancelled", 499))
+        } else {
+            tokio::select! {
+                res = attempt_fut => res,
+                _ = async {
+                    while !*crx.borrow_and_update() {
+                        if crx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => Err(Error::new("cancelled", 499)),
+            }
+        }
+    } else {
+        attempt_fut.await
+    };
+
+    let outcome = match outcome_res {
         Ok(o) => o,
         Err(err) => {
             cancel_guard.settled = true;
-            let _ = session.with_state(|st| {
+            let status = if err.code == "cancelled" {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            let _ = session.with_state_for_shutdown(|st| {
                 st.commit_accounting_changes(&[attempt_change(json!({
                     "requestRef": req_ref,
                     "number": 1,
-                    "status": "failed",
+                    "status": status,
                     "conversationId": conversation_id,
                     "purpose": purpose,
                     "model": snap.model_key,

@@ -16,6 +16,6 @@
 | [spawn.ts](spawn.ts) | `conversation_spawn` 参数解析与执行：委托宿主按 Profile 委派策略创建子对话（冻结 `birthTools` 交集、扣减 `remainingDepth`、占瞬时 `maxActiveChildren` 槽位、透传可选隔离 `metadata`）并启动首轮输入 |
 | [ask.ts](ask.ts) | `conversation_ask` 参数解析与执行：经由目标 `conversation.sideband` 非侵入问答，调用方得工具回执、目标侧经 `recordSyntheticExchange` 留痕 `conversation_consulted` |
 | [send.ts](send.ts) | `conversation_send` 参数解析与执行：实现四态零丢弃路由（`idle` + `persistent` 自动唤醒、`active`/`paused` 安全入箱、仅 `closed` 返回 `target-closed`）及可选制品交接 |
-| [observe.ts](observe.ts) | `conversation_observe` 参数解析与执行：支持即时快照及接入 `SuspendWait` 车道的四源唤醒等待（目标状态收敛、目标发来 `send`、观察者收到外部指令、`timeoutMs` 到期） |
+| [observe.ts](observe.ts) | `conversation_observe` 参数解析与执行：支持即时快照（按目标 `TaskBoard` 可见性自动携带 `activeHeadline` 与进度计数摘要）及接入 `SuspendWait` 车道的四源唤醒等待 |
 | [cancel.ts](cancel.ts) | `conversation_cancel` 参数解析与执行：执行严格后代校验（非后代报 `not-descendant`）并级联取消目标子树及关联待回复交互单 |
 | [waitGraph.ts](waitGraph.ts) | 实现 `DependencyWaitGraph`：维护 `waiterId → targetIds` 内存有向等待图、同步环路检测（`deadlock-detected`）与跨对话状态变更广播订阅 |

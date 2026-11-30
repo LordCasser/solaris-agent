@@ -20,6 +20,7 @@ from ..records.conversation import (
     session_meta_change,
     validate_conversation_metadata,
 )
+from ..records.task_board import build_initial_task_board, task_board_change
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
@@ -65,6 +66,36 @@ class ConversationHandle:
     def response(self) -> dict[str, Any] | None:
         self._session._ensure_open()
         return project_last_response(self._session.records, self.id)
+
+    def task_board(self) -> dict[str, Any] | None:
+        return self._session.task_board(self.id)
+
+    taskBoard = task_board
+
+    async def steer(self, behaviors_or_content: str | list[dict[str, Any]], *, request_id: str | None = None) -> dict[str, Any]:
+        behaviors = (
+            [{"type": "message", "content": behaviors_or_content}]
+            if isinstance(behaviors_or_content, str)
+            else behaviors_or_content
+        )
+        return await self.directive("steer", behaviors, request_id=request_id)
+
+    async def interrupt(
+        self,
+        behaviors: list[dict[str, Any]] | None = None,
+        *,
+        request_id: str | None = None,
+        cancel_running_tools: bool = False,
+    ) -> dict[str, Any]:
+        return await self.directive(
+            "interrupt",
+            [] if behaviors is None else behaviors,
+            request_id=request_id,
+            cancel_running_tools=cancel_running_tools,
+        )
+
+    async def when_idle(self, *, timeout_s: float | None = None) -> None:
+        await self._session.when_idle(timeout_s=timeout_s)
 
     async def submit(self, content: str | list[dict[str, Any]], *, request_id: str | None = None) -> dict[str, Any]:
         return await self._session.directive(
@@ -275,6 +306,7 @@ class ConversationRegistry:
         model: str | None = None,
         instructions: str | None = None,
         metadata: dict[str, Any] | None = None,
+        initial_tasks: list[dict[str, Any]] | None = None,
         from_delegation: bool = False,
     ) -> ConversationHandle:
         """Create a new Conversation enforcing birthTools intersection, remainingDepth, and maxActiveChildren."""
@@ -283,10 +315,17 @@ class ConversationRegistry:
 
         def _commit() -> str:
             profile = self._session.get_profile(profile_id)
+            if profile.task_board is None and initial_tasks is not None:
+                if not isinstance(initial_tasks, (list, tuple)) or len(initial_tasks) > 0:
+                    raise ServiceError(
+                        "invalid-input",
+                        400,
+                        {"field": "initialTasks", "reason": "task-board-disabled"},
+                    )
             cid = conversation_id or f"conv_{new_ref()[:12]}"
             if not isinstance(cid, str) or CONVERSATION_ID.fullmatch(cid) is None:
                 raise ServiceError("invalid-input", 400, {"conversationId": cid})
-            if self._session.get_conversation(cid) is not None:
+            if self._session.get_conversation(cid) is not None or cid in self._session._pending_spawn_ids:
                 raise ServiceError("conversation-already-exists", 409, {"conversationId": cid})
 
             eff_retention = retention if retention is not None else profile.retention
@@ -320,11 +359,12 @@ class ConversationRegistry:
                 if (from_delegation or parent_deleg is not None) and parent["remainingDepth"] <= 0:
                     raise ServiceError("delegation-depth-exceeded", 409, {"parentId": parent_id})
 
-                # P0-2: Enforce maxActiveChildren on BOTH delegation AND host create using non-closed child count!
+                # P0-2 & [P1-1]: Enforce maxActiveChildren counting BOTH persisted non-closed children AND pending spawns!
                 if parent_deleg is not None:
                     max_children = parent_deleg.get("maxActiveChildren", 0)
                     non_closed = len(self.children_of(parent_id, include_closed=False))
-                    if non_closed >= max_children:
+                    pending_spawns = self._session._pending_spawn_counts_by_parent.get(parent_id, 0)
+                    if non_closed + pending_spawns >= max_children:
                         raise ServiceError("max-active-children", 409, {"parentId": parent_id, "limit": max_children})
 
                 depth = parent["depth"] + 1
@@ -386,6 +426,16 @@ class ConversationRegistry:
             if validated_metadata is not None:
                 conv_rec["metadata"] = clone(validated_metadata)
             changes = [conversation_change(conv_rec)]
+            if profile.task_board is not None:
+                board_rec = build_initial_task_board(
+                    conversation_id=cid,
+                    initial_tasks=initial_tasks,
+                    max_items=int(profile.task_board["maxItems"]),
+                    commit_seq=self._session.journal.seq + 1,
+                    created_at=stamp,
+                )
+                if board_rec is not None:
+                    changes.append(task_board_change(board_rec))
             # Include newly created non-delegated child profile in session implementation binding atomically!
             from ..records import binding as binding_rec
             meta = self._session.records.get(SESSION_META_KEY) or {}
@@ -430,7 +480,8 @@ class ConversationRegistry:
                 np_deleg = np_profile.delegation
                 if np_deleg is not None:
                     non_closed = len(self.children_of(new_parent_id, include_closed=False))
-                    if non_closed >= np_deleg.get("maxActiveChildren", 0):
+                    pending_spawns = self._session._pending_spawn_counts_by_parent.get(new_parent_id, 0)
+                    if non_closed + pending_spawns >= np_deleg.get("maxActiveChildren", 0):
                         raise ServiceError("max-active-children", 409, {"parentId": new_parent_id})
 
             # Validate depth & monotonically tighten remainingDepth across entire moved subtree (P1-1)!
@@ -491,6 +542,7 @@ class ConversationRegistry:
             upd = clone(conv)
             upd["lifecycle"] = "closed"
             upd.pop("pauseReason", None)
+            upd.pop("pauseNote", None)
             upd["closedAt"] = stamp
             upd["updatedAt"] = stamp
             self._session.commit_changes([conversation_change(upd)])

@@ -13,6 +13,7 @@ export type MacroProfileHooks = {
   getFailedAttempts?: (ctx: RoundValidationContext) => number;
   onValidationStart?: (ctx: RoundValidationContext) => void;
   enablePursue?: boolean;
+  enableTaskBoard?: boolean;
   turnDurationMs?: number;
 };
 
@@ -190,6 +191,7 @@ export function macroProfiles(
         maxOutputTokens,
       },
       tools,
+      ...(hooks.enableTaskBoard ? { taskBoard: { requireCleanOnSettle: false } } : {}),
       toolScheduling: { maxConcurrentTools: 4 },
       limits: {
         maxTurnSteps: 1000,

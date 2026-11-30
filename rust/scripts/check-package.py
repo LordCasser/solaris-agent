@@ -2,7 +2,7 @@
 """Verify that the packaged ``solaris-agent`` Rust crate is self-contained and consumable out-of-tree.
 
 Runs ``cargo package --locked --allow-dirty`` into an isolated temporary ``CARGO_TARGET_DIR``,
-checks the ``Cargo.toml`` include whitelist (including all 7 embedded prompt markdown files),
+checks the ``Cargo.toml`` include whitelist (including all 8 embedded prompt markdown files),
 validates Cargo metadata and LICENSE byte equality, and builds + runs an out-of-tree consumer
 crate exercising Layers 1–5 strictly through the public ``solaris_agent`` crate root exports.
 """
@@ -35,9 +35,11 @@ REQUIRED_ENTRIES = (
     "src/core/prompts/interaction/ask-user.md",
     "src/core/prompts/runtime/delegation.md",
     "src/core/prompts/runtime/submit-output.md",
+    "src/core/prompts/runtime/task-board.md",
     "src/core/prompts/scheduling/base.md",
     "tests/layer_1_conversation_core.rs",
     "tests/crash_recovery_sigkill.rs",
+    "tests/v0_6_0_settle_gate_task_board_and_fork.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -86,9 +88,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServerOptions, CompletionPolicy, CreateSessionOptions, Error, HumanInteractionOptions,
-    ModelStream, ProfileOptions, Protocol, Session, ToolOptions, ToolSchedulingOptions,
-    create_agent_server, define_profile, define_tool,
+    AgentServerOptions, CompletionPolicy, CreateSessionOptions, DEFAULT_MAX_SETTLE_BOUNCES,
+    DefaultProtocol, Error, ForkSessionOptions, HumanInteractionOptions, ModelStream,
+    ProfileOptions, Protocol, ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, Session,
+    SettleCandidate, SettleDecision, SettleProbeOptions, TaskBoardConfig, TaskBoardVisibility,
+    ToolOptions, ToolSchedulingOptions, TurnSettleContext, create_agent_server, define_profile,
+    define_tool,
 };
 
 struct ScriptedProtocol {
@@ -151,6 +156,26 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         approval_timeout_ms: Some(5_000),
         approval_policy: None,
     });
+    let mut tb = TaskBoardConfig::enabled();
+    tb.visibility = TaskBoardVisibility::Tree;
+    tb.require_clean_on_settle = false;
+    prof.task_board = Some(tb);
+    prof.on_before_settle = Some(Arc::new(|ctx: TurnSettleContext| {
+        Box::pin(async move {
+            assert_eq!(ctx.max_settle_bounces, DEFAULT_MAX_SETTLE_BOUNCES);
+            let _ = SettleProbeOptions::new("unused");
+            match ctx.candidate {
+                SettleCandidate::Contract { .. } | SettleCandidate::Reply { .. } => {
+                    Ok(SettleDecision::Settle {
+                        normalized_output: None,
+                    })
+                }
+            }
+        })
+    }));
+    let _default_proto = DefaultProtocol;
+    let _spawn_hook: ResolveSpawnMetadataFn =
+        Arc::new(|_ctx: ResolveSpawnMetadataContext| Box::pin(async { Ok(None) }));
     let profile = define_profile(prof).unwrap();
 
     let proto = Arc::new(ScriptedProtocol {
@@ -196,7 +221,9 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     let srv = create_agent_server(s_opts).unwrap();
     let mut create_opts = CreateSessionOptions::new("main");
     create_opts.session_id = Some("pkg-s1".into());
+    create_opts.initial_tasks = Some(vec![json!({"id": "t1", "title": "Check package", "status": "done"})]);
     let sess = srv.create_session(create_opts).await.unwrap();
+    assert_eq!(sess.task_board(None).unwrap().unwrap()["rev"], json!(1));
     *sess_slot.lock().unwrap() = Some(Arc::clone(&sess));
 
     sess.submit("run end-to-end", None, Some("req-1")).await.unwrap();
@@ -234,6 +261,14 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     let replay = reopened.submit("run end-to-end", None, Some("req-1")).await.unwrap();
     assert_eq!(replay["replayed"], json!(true));
     assert_eq!(replay_proto.idx.load(Ordering::SeqCst), 0);
+    let mut fork_opts = ForkSessionOptions::default();
+    fork_opts.new_session_id = Some("pkg-s1-fork".into());
+    let forked = srv2.fork_session("pkg-s1", fork_opts).await.unwrap();
+    assert_eq!(
+        forked.turns(Some("main")).unwrap().last().unwrap()["output"],
+        json!({"result": "PASS"})
+    );
+    forked.close().await;
     reopened.close().await;
     srv2.close().await;
 

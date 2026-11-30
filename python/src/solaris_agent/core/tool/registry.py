@@ -7,6 +7,7 @@ from .ask_user import ASK_USER_TOOL_NAME, build_ask_user_tool
 from .background import BACKGROUND_TASK_TOOL_NAME, build_background_task_tool
 from .scheduling_schema import project_scheduling_schema
 from .submit_turn_output import SUBMIT_TURN_OUTPUT_NAME, build_submit_turn_output_tool
+from .task_board import TASK_BOARD_TOOL_NAME, build_task_board_tool
 
 
 def build_read_artifact_tool() -> ToolDefinition:
@@ -310,6 +311,11 @@ def assemble_conversation_tools(
     if has_ask_user:
         builtin_defs.append(build_ask_user_tool())
 
+    # 9. task_board (strictly gated on profile.task_board being enabled; zero overhead when disabled!)
+    has_task_board = profile.task_board is not None
+    if has_task_board:
+        builtin_defs.append(build_task_board_tool())
+
     all_defs = [*domain_defs, *builtin_defs]
     by_name = {t.name: t for t in all_defs}
     wire_tools = [
@@ -338,6 +344,7 @@ def assemble_conversation_tools(
             "can_comm": can_comm,
             "has_ask_user": has_ask_user,
             "has_background_task": has_bg_tool,
+            "has_task_board": has_task_board,
             "scheduling_limit": scheduling_limit,
         },
     }

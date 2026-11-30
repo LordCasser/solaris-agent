@@ -16,6 +16,7 @@ use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
     CONVERSATION_PREFIX, SESSION_META_KEY, conversation_change, session_meta_change,
 };
+use crate::records::task_board::{build_initial_task_board, task_board_change};
 use crate::session::directive::DirectiveOptions;
 use crate::session::{PostEventOptions, Session};
 use crate::util::ids::new_ref;
@@ -31,6 +32,7 @@ pub struct CreateConversationOptions {
     pub model: Option<String>,
     pub instructions: Option<String>,
     pub metadata: Option<Value>,
+    pub initial_tasks: Option<Vec<Value>>,
 }
 
 impl CreateConversationOptions {
@@ -105,6 +107,10 @@ impl ConversationHandle {
     pub fn response(&self) -> Result<Option<Value>> {
         self.session
             .with_state(|st| Ok(project_last_response(st.journal.records(), &self.id)))
+    }
+
+    pub fn task_board(&self) -> Result<Option<Value>> {
+        self.session.task_board(Some(&self.id))
     }
 
     pub async fn submit(&self, content: &str, request_id: Option<&str>) -> Result<Value> {
@@ -325,6 +331,249 @@ impl ConversationRegistry {
         self.create_internal(opts, false).await
     }
 
+    pub(crate) fn prepare_conversation_locked(
+        &self,
+        st: &crate::session::session::SessionState,
+        opts: &CreateConversationOptions,
+        from_delegation: bool,
+        remaining_depth_cap: Option<u64>,
+        allow_ask_user_override: Option<bool>,
+    ) -> Result<Value> {
+        if let Some(ref m) = opts.metadata
+            && (!m.is_object() || m.to_string().len() > 16_384)
+        {
+            return Err(Error::new("invalid-input", 400).with_details(json!({"field": "metadata"})));
+        }
+        let profile = self.session.get_profile(&opts.profile_id)?;
+        if profile.task_board.is_none()
+            && opts.initial_tasks.as_ref().is_some_and(|t| !t.is_empty())
+        {
+            return Err(Error::new("invalid-input", 400).with_details(json!({
+                "field": "initialTasks",
+                "reason": "task-board-disabled",
+            })));
+        }
+        let cid = opts
+            .conversation_id
+            .clone()
+            .unwrap_or_else(|| format!("conv_{}", &new_ref()[..12]));
+        if !valid_conversation_id(&cid) {
+            return Err(
+                Error::new("invalid-input", 400).with_details(json!({"conversationId": cid})),
+            );
+        }
+        if st.get_conversation(&cid).is_some() || st.pending_spawn_ids.contains(&cid) {
+            return Err(Error::new("conversation-already-exists", 409)
+                .with_details(json!({"conversationId": cid})));
+        }
+
+        let mut eff_retention = opts
+            .retention
+            .clone()
+            .unwrap_or_else(|| profile.retention.as_str().to_owned());
+        if !matches!(eff_retention.as_str(), "persistent" | "ephemeral") {
+            return Err(
+                Error::new("invalid-input", 400).with_details(json!({"retention": eff_retention}))
+            );
+        }
+
+        let mut depth: u64 = 0;
+        let own_max_depth: u64 = profile
+            .delegation
+            .as_ref()
+            .map(|d| d.max_depth as u64)
+            .unwrap_or(0);
+        let mut remaining_depth: u64 = own_max_depth;
+        let profile_tools = profile.tools.clone();
+
+        let intersected: Vec<String> = if let Some(ref parent_id) = opts.parent_id {
+            let parent = st.get_conversation(parent_id).ok_or_else(|| {
+                Error::new("conversation-not-found", 404)
+                    .with_details(json!({"conversationId": parent_id}))
+            })?;
+            if parent["lifecycle"].as_str() == Some("closed") {
+                return Err(Error::new("conversation-closed", 409)
+                    .with_details(json!({"conversationId": parent_id})));
+            }
+            let parent_pk = parent["profileKey"].as_str().unwrap_or_default();
+            let parent_profile = self.session.get_profile(parent_pk)?;
+            let parent_deleg = parent_profile.delegation.as_ref();
+
+            if from_delegation {
+                let deleg = parent_deleg.ok_or_else(|| Error::new("delegation-disabled", 403))?;
+                if !deleg.allowed_profiles.iter().any(|p| p == &opts.profile_id) {
+                    return Err(Error::new("delegation-profile-not-allowed", 400)
+                        .with_details(json!({"profileId": opts.profile_id})));
+                }
+                if opts.retention.is_none()
+                    && let Some(def_ret) = deleg.default_retention
+                {
+                    eff_retention = def_ret.as_str().to_owned();
+                }
+            }
+
+            let parent_rem = parent["remainingDepth"].as_u64().unwrap_or(0);
+            if (from_delegation || parent_deleg.is_some()) && parent_rem == 0 {
+                return Err(Error::new("delegation-depth-exceeded", 409)
+                    .with_details(json!({"parentId": parent_id})));
+            }
+
+            // P0-2 / P1-1: Enforce maxActiveChildren on BOTH delegation AND host create including pending spawn reservations!
+            if let Some(deleg) = parent_deleg {
+                let non_closed = children_of_in_records(st.journal.records(), parent_id, false)
+                    .len()
+                    + st.pending_spawn_counts_by_parent
+                        .get(parent_id)
+                        .copied()
+                        .unwrap_or(0);
+                if non_closed >= deleg.max_active_children as usize {
+                    return Err(Error::new("max-active-children", 409).with_details(json!({
+                        "parentId": parent_id,
+                        "limit": deleg.max_active_children,
+                    })));
+                }
+            }
+
+            depth = parent["depth"].as_u64().unwrap_or(0) + 1;
+            remaining_depth = parent_rem.saturating_sub(1).min(own_max_depth);
+            if let Some(cap) = remaining_depth_cap {
+                remaining_depth = remaining_depth.min(cap);
+            }
+
+            // P0-1: Child birthTools strictly intersects parent.birthTools ∩ childProfile.tools!
+            let parent_birth: HashSet<&str> = parent["birthTools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            profile_tools
+                .into_iter()
+                .filter(|t| parent_birth.contains(t.as_str()))
+                .collect()
+        } else {
+            if let Some(cap) = remaining_depth_cap {
+                remaining_depth = remaining_depth.min(cap);
+            }
+            profile_tools
+        };
+
+        let birth_tools: Vec<String> = if let Some(ref requested) = opts.tools {
+            let allowed_set: HashSet<&str> = intersected.iter().map(String::as_str).collect();
+            let mut seen = HashSet::new();
+            let mut dedup = Vec::new();
+            for t in requested {
+                if !allowed_set.contains(t.as_str()) {
+                    return Err(
+                        Error::new("tool-not-allowed", 400).with_details(json!({"tool": t})),
+                    );
+                }
+                if seen.insert(t.clone()) {
+                    dedup.push(t.clone());
+                }
+            }
+            dedup
+        } else {
+            intersected
+        };
+
+        let chosen_model = opts
+            .model
+            .clone()
+            .unwrap_or_else(|| profile.models.default.clone());
+        validate_model_for_profile(
+            profile,
+            self.session.providers(),
+            &chosen_model,
+            None,
+            None,
+        )?;
+
+        let profile_allow_ask = profile
+            .human_interaction
+            .as_ref()
+            .is_some_and(|h| h.allow_ask_user);
+        let allow_ask = match allow_ask_user_override {
+            Some(req) => profile_allow_ask && req,
+            None => profile_allow_ask,
+        };
+        let mut active_binding = json!({
+            "model": chosen_model,
+            "tools": birth_tools,
+            "instructions": opts.instructions.clone().unwrap_or_else(|| profile.instructions.clone()),
+            "allowAskUser": allow_ask,
+            "loadedSkills": [],
+        });
+        if let Some(ref eff) = profile.models.default_effort {
+            active_binding["effort"] = json!(eff);
+        }
+        if let Some(mo) = profile.models.max_output_tokens {
+            active_binding["maxOutputTokens"] = json!(mo);
+        }
+        if let Some(td) = profile.limits.turn_duration_ms {
+            active_binding["turnDurationMs"] = json!(td);
+        }
+
+        let branch_id = st
+            .journal
+            .records()
+            .get("current")
+            .and_then(|c| c["branchId"].as_str())
+            .unwrap_or("main")
+            .to_owned();
+        let stamp = now();
+        let mut conv_rec = json!({
+            "conversationId": cid,
+            "parentId": opts.parent_id,
+            "depth": depth,
+            "remainingDepth": remaining_depth,
+            "profileKey": opts.profile_id,
+            "retention": eff_retention,
+            "lifecycle": "idle",
+            "activeBranchId": branch_id,
+            "birthTools": birth_tools,
+            "discoveredTools": [],
+            "activeBinding": active_binding,
+            "stagedBackfills": [],
+            "messageCount": 0,
+            "createdAt": stamp,
+            "updatedAt": stamp,
+        });
+        if let Some(ref m) = opts.metadata {
+            conv_rec["metadata"] = m.clone();
+        }
+        Ok(conv_rec)
+    }
+
+    pub(crate) fn append_expanded_binding_if_needed(
+        &self,
+        st: &crate::session::session::SessionState,
+        new_profile_id: &str,
+        stamp: &str,
+        changes: &mut Vec<Value>,
+    ) {
+        let root_pid = st
+            .journal
+            .records()
+            .get(SESSION_META_KEY)
+            .and_then(|m| m["rootProfileId"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let mut existing_profiles: HashSet<String> = st
+            .journal
+            .records()
+            .iter()
+            .filter(|(k, v)| k.starts_with(CONVERSATION_PREFIX) && v.is_object())
+            .filter_map(|(_, v)| v["profileKey"].as_str().map(str::to_owned))
+            .collect();
+        if existing_profiles.insert(new_profile_id.to_owned()) {
+            let mut sorted: Vec<String> = existing_profiles.into_iter().collect();
+            sorted.sort();
+            let new_hash = self.session.compute_impl_hash(&root_pid, &sorted);
+            changes.push(json!({"id": BINDING_KEY, "value": binding_record(&new_hash, stamp)}));
+        }
+    }
+
     pub(crate) async fn create_internal(
         &self,
         opts: CreateConversationOptions,
@@ -333,211 +582,32 @@ impl ConversationRegistry {
         self.session.ensure_compatible()?;
 
         let cid = self.session.with_state(|st| -> Result<String> {
-            if let Some(ref m) = opts.metadata
-                && (!m.is_object() || m.to_string().len() > 16_384)
-            {
-                return Err(
-                    Error::new("invalid-input", 400).with_details(json!({"field": "metadata"}))
-                );
-            }
-            let profile = self.session.get_profile(&opts.profile_id)?;
-            let cid = opts
-                .conversation_id
-                .clone()
-                .unwrap_or_else(|| format!("conv_{}", &new_ref()[..12]));
-            if !valid_conversation_id(&cid) {
-                return Err(
-                    Error::new("invalid-input", 400).with_details(json!({"conversationId": cid})),
-                );
-            }
-            if st.get_conversation(&cid).is_some() {
-                return Err(Error::new("conversation-already-exists", 409)
-                    .with_details(json!({"conversationId": cid})));
-            }
-
-            let mut eff_retention = opts
-                .retention
-                .clone()
-                .unwrap_or_else(|| profile.retention.as_str().to_owned());
-            if !matches!(eff_retention.as_str(), "persistent" | "ephemeral") {
-                return Err(Error::new("invalid-input", 400)
-                    .with_details(json!({"retention": eff_retention})));
-            }
-
-            let mut depth: u64 = 0;
-            let own_max_depth: u64 = profile
-                .delegation
-                .as_ref()
-                .map(|d| d.max_depth as u64)
-                .unwrap_or(0);
-            let mut remaining_depth: u64 = own_max_depth;
-            let profile_tools = profile.tools.clone();
-
-            let intersected: Vec<String> = if let Some(ref parent_id) = opts.parent_id {
-                let parent = st.get_conversation(parent_id).ok_or_else(|| {
-                    Error::new("conversation-not-found", 404)
-                        .with_details(json!({"conversationId": parent_id}))
-                })?;
-                if parent["lifecycle"].as_str() == Some("closed") {
-                    return Err(Error::new("conversation-closed", 409)
-                        .with_details(json!({"conversationId": parent_id})));
-                }
-                let parent_pk = parent["profileKey"].as_str().unwrap_or_default();
-                let parent_profile = self.session.get_profile(parent_pk)?;
-                let parent_deleg = parent_profile.delegation.as_ref();
-
-                if from_delegation {
-                    let deleg = parent_deleg.ok_or_else(|| Error::new("delegation-disabled", 403))?;
-                    if !deleg.allowed_profiles.iter().any(|p| p == &opts.profile_id) {
-                        return Err(Error::new("delegation-profile-not-allowed", 400)
-                            .with_details(json!({"profileId": opts.profile_id})));
-                    }
-                    if opts.retention.is_none()
-                        && let Some(def_ret) = deleg.default_retention
-                    {
-                        eff_retention = def_ret.as_str().to_owned();
-                    }
-                }
-
-                let parent_rem = parent["remainingDepth"].as_u64().unwrap_or(0);
-                if (from_delegation || parent_deleg.is_some()) && parent_rem == 0 {
-                    return Err(Error::new("delegation-depth-exceeded", 409)
-                        .with_details(json!({"parentId": parent_id})));
-                }
-
-                // P0-2: Enforce maxActiveChildren on BOTH delegation AND host create using non-closed child count!
-                if let Some(deleg) = parent_deleg {
-                    let non_closed =
-                        children_of_in_records(st.journal.records(), parent_id, false).len();
-                    if non_closed >= deleg.max_active_children as usize {
-                        return Err(Error::new("max-active-children", 409).with_details(json!({
-                            "parentId": parent_id,
-                            "limit": deleg.max_active_children,
-                        })));
-                    }
-                }
-
-                depth = parent["depth"].as_u64().unwrap_or(0) + 1;
-                remaining_depth = parent_rem.saturating_sub(1).min(own_max_depth);
-
-                // P0-1: Child birthTools strictly intersects parent.birthTools ∩ childProfile.tools!
-                let parent_birth: HashSet<&str> = parent["birthTools"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                profile_tools
-                    .into_iter()
-                    .filter(|t| parent_birth.contains(t.as_str()))
-                    .collect()
-            } else {
-                profile_tools
-            };
-
-            let birth_tools: Vec<String> = if let Some(ref requested) = opts.tools {
-                let allowed_set: HashSet<&str> = intersected.iter().map(String::as_str).collect();
-                let mut seen = HashSet::new();
-                let mut dedup = Vec::new();
-                for t in requested {
-                    if !allowed_set.contains(t.as_str()) {
-                        return Err(
-                            Error::new("tool-not-allowed", 400).with_details(json!({"tool": t})),
-                        );
-                    }
-                    if seen.insert(t.clone()) {
-                        dedup.push(t.clone());
-                    }
-                }
-                dedup
-            } else {
-                intersected
-            };
-
-            let chosen_model = opts
-                .model
-                .clone()
-                .unwrap_or_else(|| profile.models.default.clone());
-            validate_model_for_profile(
-                profile,
-                self.session.providers(),
-                &chosen_model,
-                None,
-                None,
-            )?;
-
-            let allow_ask = profile
-                .human_interaction
-                .as_ref()
-                .is_some_and(|h| h.allow_ask_user);
-            let mut active_binding = json!({
-                "model": chosen_model,
-                "tools": birth_tools,
-                "instructions": opts.instructions.clone().unwrap_or_else(|| profile.instructions.clone()),
-                "allowAskUser": allow_ask,
-                "loadedSkills": [],
-            });
-            if let Some(ref eff) = profile.models.default_effort {
-                active_binding["effort"] = json!(eff);
-            }
-            if let Some(mo) = profile.models.max_output_tokens {
-                active_binding["maxOutputTokens"] = json!(mo);
-            }
-            if let Some(td) = profile.limits.turn_duration_ms {
-                active_binding["turnDurationMs"] = json!(td);
-            }
-
-            let branch_id = st
-                .journal
-                .records()
-                .get("current")
-                .and_then(|c| c["branchId"].as_str())
-                .unwrap_or("main")
-                .to_owned();
-            let stamp = now();
-            let mut conv_rec = json!({
-                "conversationId": cid,
-                "parentId": opts.parent_id,
-                "depth": depth,
-                "remainingDepth": remaining_depth,
-                "profileKey": opts.profile_id,
-                "retention": eff_retention,
-                "lifecycle": "idle",
-                "activeBranchId": branch_id,
-                "birthTools": birth_tools,
-                "discoveredTools": [],
-                "activeBinding": active_binding,
-                "stagedBackfills": [],
-                "messageCount": 0,
-                "createdAt": stamp,
-                "updatedAt": stamp,
-            });
-            if let Some(m) = opts.metadata {
-                conv_rec["metadata"] = m;
-            }
-            let mut changes = vec![conversation_change(conv_rec)];
-
-            // Include newly created non-delegated child profile in session implementation binding atomically!
-            let root_pid = st
-                .journal
-                .records()
-                .get(SESSION_META_KEY)
-                .and_then(|m| m["rootProfileId"].as_str())
+            let conv_rec =
+                self.prepare_conversation_locked(st, &opts, from_delegation, None, None)?;
+            let cid = conv_rec["conversationId"]
+                .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            let mut existing_profiles: HashSet<String> = st
-                .journal
-                .records()
-                .iter()
-                .filter(|(k, v)| k.starts_with(CONVERSATION_PREFIX) && v.is_object())
-                .filter_map(|(_, v)| v["profileKey"].as_str().map(str::to_owned))
-                .collect();
-            if existing_profiles.insert(opts.profile_id.clone()) {
-                let mut sorted: Vec<String> = existing_profiles.into_iter().collect();
-                sorted.sort();
-                let new_hash = self.session.compute_impl_hash(&root_pid, &sorted);
-                changes.push(json!({"id": BINDING_KEY, "value": binding_record(&new_hash, &stamp)}));
+            let stamp = conv_rec["createdAt"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let profile = self.session.get_profile(&opts.profile_id)?;
+            let initial_board = match profile.task_board.as_ref() {
+                Some(tb_cfg) => build_initial_task_board(
+                    &cid,
+                    opts.initial_tasks.as_deref(),
+                    tb_cfg.max_items,
+                    st.journal.seq() + 1,
+                    &stamp,
+                )?,
+                None => None,
+            };
+            let mut changes = vec![conversation_change(conv_rec)];
+            if let Some(board_rec) = initial_board {
+                changes.push(task_board_change(board_rec));
             }
+            self.append_expanded_binding_if_needed(st, &opts.profile_id, &stamp, &mut changes);
             st.commit_changes(&changes)?;
             Ok(cid)
         })?;
@@ -586,7 +656,11 @@ impl ConversationRegistry {
                     .session
                     .get_profile(new_parent["profileKey"].as_str().unwrap_or_default())?;
                 if let Some(ref np_deleg) = np_prof.delegation {
-                    let non_closed = children_of_in_records(records, new_parent_id, false).len();
+                    let non_closed = children_of_in_records(records, new_parent_id, false).len()
+                        + st.pending_spawn_counts_by_parent
+                            .get(new_parent_id)
+                            .copied()
+                            .unwrap_or(0);
                     if non_closed >= np_deleg.max_active_children as usize {
                         return Err(Error::new("max-active-children", 409)
                             .with_details(json!({"parentId": new_parent_id})));
@@ -701,6 +775,7 @@ impl ConversationRegistry {
             upd["lifecycle"] = json!("closed");
             if let Some(obj) = upd.as_object_mut() {
                 obj.remove("pauseReason");
+                obj.remove("pauseNote");
             }
             upd["closedAt"] = json!(stamp);
             upd["updatedAt"] = json!(stamp);

@@ -10,7 +10,7 @@ SDK 将会话执行事实按职责与体积拆分为多组结构化只读接口�
 |---|---|---|
 | `view` / `listConversations` / `listDirectives` | 会话状态、当前 `foregroundConversationId`、对话注册表拓扑与状态、指令投递状态及终态 `output` | 仅返回控制元数据与交付结果，不加载对话消息或附件正文 |
 | `messages(conversationId, branchId)` | 指定对话在指定分支路径上的公开对话消息列表 | 严格按所选对话与分支祖先链过滤，不混入旁支或其他对话消息 |
-| `activity` / `watch` | 对话实时阶段、在途与已闭合工具摘要（`callRef`、工具名、轨道、状态、`argsDigest`）、待批人工审批票据及流式增量预览 | 仅展示参数摘要，不内联大体积参数或原始证据全文 |
+| `activity` / `taskBoard` / `watch` | 对话实时阶段、语义级当前活跃标题 `activeHeadline` 与可选 `taskBoard` 进度摘要、任务黑板完整快照、在途与已闭合工具摘要（`callRef`、工具名、轨道、状态、`argsDigest`）、待批人工审批票据及流式增量预览 | 仅展示参数摘要，不内联大体积参数或原始证据全文 |
 | `response(requestRef)` / `contextBudget(requestRef)` | 指定已提交模型响应正文与有序 `blocks`，以及冻结请求窗口预算快照 | 未提交完整响应的在途或中断请求返回 `response-not-found` |
 | `toolFacts` / `readArtifact` | 指定对话内已闭合工具调用的记录摘要，以及按 UTF-8 安全字节范围分页读取不可变原始证据附件 | `readArtifact` 校验附件归属并按字符边界安全切片 |
 

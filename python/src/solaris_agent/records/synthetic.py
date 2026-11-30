@@ -17,6 +17,7 @@ SYNTHETIC_CONSULTED_TOOL = "conversation_consulted"
 SYNTHETIC_INBOX_TOOL = "conversation_inbox_delivery"
 SYNTHETIC_COMPACTION_ANCHOR_TOOL = "compacted_context_anchor"
 SYNTHETIC_COMPLETION_REMINDER_TOOL = "completion_output_required"
+SYNTHETIC_SETTLE_FEEDBACK_TOOL = "completion_settle_feedback"
 
 
 def build_synthetic_exchange(
@@ -144,3 +145,52 @@ def build_compaction_anchor_pair(
         "content": json.dumps(receipt_payload, ensure_ascii=False, separators=(",", ":")),
     }
     return assistant_msg, tool_msg
+
+
+def build_task_board_clean_reminder_exchange(
+    *,
+    rev: int,
+    in_progress_ids: list[str],
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """Build a synthetic ``completion_output_required`` exchange when ``requireCleanOnSettle`` fires."""
+    return build_synthetic_exchange(
+        tool_name=SYNTHETIC_COMPLETION_REMINDER_TOOL,
+        arguments={"reason": "task-board-in-progress", "rev": rev},
+        result={
+            "error": {
+                "code": "task-board-in-progress",
+                "inProgressIds": list(in_progress_ids),
+                "message": (
+                    f"Cannot settle turn while task_board still has in_progress item(s) "
+                    f"({', '.join(in_progress_ids)}). Call task_board({{ action: \"update\", items: [...] }}) "
+                    f"to mark completed tasks \"done\" (or \"blocked\" / \"skipped\") before concluding."
+                ),
+            }
+        },
+        is_error=False,
+        created_at=created_at,
+    )
+
+
+def build_settle_feedback_exchange(
+    *,
+    feedback: str,
+    bounce_number: int,
+    source: str | None = None,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """Build a synthetic ``completion_settle_feedback`` exchange (never fake ``role: 'user'``)."""
+    eff_source = source.strip() if isinstance(source, str) and source.strip() else "settle_policy"
+    return build_synthetic_exchange(
+        tool_name=SYNTHETIC_SETTLE_FEEDBACK_TOOL,
+        arguments={"source": eff_source, "bounce": bounce_number},
+        result={
+            "status": "continue_required",
+            "source": eff_source,
+            "bounce": bounce_number,
+            "feedback": feedback,
+        },
+        is_error=False,
+        created_at=created_at,
+    )

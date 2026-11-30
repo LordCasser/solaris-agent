@@ -2,7 +2,14 @@
 
 // Server & Session lifecycle
 export { createAgentServer } from './server/agentServer.js';
-export type { AgentServer, AgentServerOptions, CreateSessionOptions } from './server/agentServer.js';
+export type {
+  AgentServer,
+  AgentServerOptions,
+  CreateSessionOptions,
+  ForkSessionOptions,
+  ResolveSpawnMetadata,
+  ResolveSpawnMetadataContext,
+} from './server/agentServer.js';
 export { Session } from './session/session.js';
 export type {
   ConversationHandle,
@@ -26,16 +33,22 @@ export {
   DEFAULT_ASK_TIMEOUT_MS,
   DEFAULT_BACKGROUND_TRIGGER_RATIO,
   DEFAULT_BLOCKING_LIMIT_RATIO,
+  DEFAULT_MAX_SETTLE_BOUNCES,
+  DEFAULT_TASK_BOARD_MAX_ITEMS,
+  DEFAULT_TASK_BOARD_STALE_STEPS,
+  DEFAULT_TASK_BOARD_VISIBILITY,
 } from './definitions/profile.js';
 export type {
   BackgroundOptions,
   CompactionOptions,
   CompletionMode,
   CompletionPolicy,
+  CompletionSettleOptions,
   ContextOptions,
   DelegationOptions,
   HumanInteractionOptions,
   KnowledgeOptions,
+  NormalizedTaskBoardConfig,
   ProfileDefinition,
   ProfileInput,
   ProfileLimits,
@@ -43,9 +56,17 @@ export type {
   RecallOptions,
   RetentionPolicy,
   SessionLimitOptions,
+  SettleCandidate,
+  SettleDecision,
+  SettlePolicyFn,
+  SettleProbeOptions,
+  SettleProbeResult,
   SkillCatalogEntryDeclaration,
+  TaskBoardOptions,
+  TaskBoardVisibility,
   ToolSchedulingOptions,
   TurnQuotaOptions,
+  TurnSettleContext,
   TurnValidationContext,
   ValidationVerdict,
   WatchdogOptions,
@@ -175,6 +196,14 @@ export type {
   TurnRecord,
 } from './records/conversation.js';
 export type { SyntheticExchangeKind, SyntheticExchangeRecord, SyntheticExchangeSpec } from './records/synthetic.js';
+export type {
+  TaskBoardItem,
+  TaskBoardItemInput,
+  TaskBoardNoticeProjection,
+  TaskBoardRecord,
+  TaskBoardStatus,
+  TaskBoardSummary,
+} from './records/taskBoard.js';
 export type { PointKind, TimelineBranch, TimelineNode, TimelinePoint } from './records/timeline.js';
 export type { ContextBudgetSnapshot } from './core/model/request.js';
 export type { ActivityConversation, ActivityRequest, ActivityView, RequestStage } from './core/surface/activity.js';

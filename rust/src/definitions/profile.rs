@@ -13,6 +13,10 @@ pub const DEFAULT_ASK_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_BACKGROUND_TRIGGER_RATIO: f64 = 0.75;
 pub const DEFAULT_BLOCKING_LIMIT_RATIO: f64 = 0.95;
+pub const DEFAULT_MAX_SETTLE_BOUNCES: usize = 5;
+pub const DEFAULT_TASK_BOARD_VISIBILITY: TaskBoardVisibility = TaskBoardVisibility::Tree;
+pub const DEFAULT_TASK_BOARD_STALE_STEPS: usize = 4;
+pub const DEFAULT_TASK_BOARD_MAX_ITEMS: usize = 24;
 
 pub(crate) fn valid_profile_id(id: &str) -> bool {
     let bytes = id.as_bytes();
@@ -43,6 +47,7 @@ pub struct TurnValidationContext {
     pub parent_conversation_id: Option<String>,
     pub depth: u32,
     pub profile_key: String,
+    pub conversation_metadata: Option<Value>,
     pub turn_id: String,
     pub call_ref: String,
 }
@@ -60,6 +65,187 @@ pub enum ValidationVerdict {
 
 pub type OutputValidateFn =
     Arc<dyn Fn(Value, TurnValidationContext) -> BoxFuture<ValidationVerdict> + Send + Sync>;
+
+/// Candidate turn output inspected by `on_before_settle` / `settle_presets`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettleCandidate {
+    Reply {
+        text: String,
+        model: String,
+        response_ref: String,
+    },
+    Contract {
+        output: Value,
+    },
+}
+
+/// Zero-mutation sideband probe options exposed inside [`TurnSettleContext`].
+#[derive(Clone, Debug)]
+pub struct SettleProbeOptions {
+    pub prompt: String,
+    pub output_schema: Option<Value>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub max_output_tokens: Option<u64>,
+}
+
+impl SettleProbeOptions {
+    pub fn new(prompt: impl Into<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            output_schema: None,
+            model: None,
+            effort: None,
+            max_output_tokens: None,
+        }
+    }
+}
+
+/// Result of invoking [`TurnSettleContext::probe`].
+#[derive(Clone, Debug)]
+pub struct SettleProbeResult {
+    pub output: Value,
+    pub raw_text: String,
+    pub snapshot_seq: u64,
+    pub request_ref: String,
+    pub usage: Option<Value>,
+}
+
+pub type SettleProbeFn =
+    Arc<dyn Fn(SettleProbeOptions) -> BoxFuture<Result<SettleProbeResult>> + Send + Sync>;
+
+/// Read-only context supplied to `ProfileOptions::on_before_settle` and `settle_presets[preset]`.
+#[derive(Clone)]
+pub struct TurnSettleContext {
+    pub session_id: String,
+    pub conversation_id: String,
+    pub parent_conversation_id: Option<String>,
+    pub depth: u32,
+    pub profile_key: String,
+    pub turn_id: String,
+    pub candidate: SettleCandidate,
+    pub bounce_count: usize,
+    pub max_settle_bounces: usize,
+    pub preset: Option<String>,
+    pub conversation_metadata: Option<Value>,
+    pub task_board: Option<Value>,
+    pub cancel: tokio::sync::watch::Receiver<bool>,
+    probe_fn: SettleProbeFn,
+}
+
+impl TurnSettleContext {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        session_id: String,
+        conversation_id: String,
+        parent_conversation_id: Option<String>,
+        depth: u32,
+        profile_key: String,
+        turn_id: String,
+        candidate: SettleCandidate,
+        bounce_count: usize,
+        max_settle_bounces: usize,
+        preset: Option<String>,
+        conversation_metadata: Option<Value>,
+        task_board: Option<Value>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        probe_fn: SettleProbeFn,
+    ) -> Self {
+        Self {
+            session_id,
+            conversation_id,
+            parent_conversation_id,
+            depth,
+            profile_key,
+            turn_id,
+            candidate,
+            bounce_count,
+            max_settle_bounces,
+            preset,
+            conversation_metadata,
+            task_board,
+            cancel,
+            probe_fn,
+        }
+    }
+
+    /// Execute a read-only sideband probe against the current conversation's closed prefix
+    /// (including the uncommitted/current reply candidate for 100% prefix KV cache parity).
+    pub fn probe(&self, options: SettleProbeOptions) -> BoxFuture<Result<SettleProbeResult>> {
+        (self.probe_fn)(options)
+    }
+}
+
+/// Decision returned by `on_before_settle` / `settle_presets[preset]`.
+#[derive(Clone, Debug)]
+pub enum SettleDecision {
+    Settle {
+        normalized_output: Option<Value>,
+    },
+    Continue {
+        feedback: String,
+        source: Option<String>,
+    },
+    Pause {
+        reason: Option<String>,
+    },
+}
+
+pub type SettlePolicyFn =
+    Arc<dyn Fn(TurnSettleContext) -> BoxFuture<Result<SettleDecision>> + Send + Sync>;
+
+/// Cross-conversation read visibility scope for a conversation's optional `TaskBoard`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskBoardVisibility {
+    SelfOnly,
+    Ancestors,
+    Tree,
+}
+
+impl TaskBoardVisibility {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SelfOnly => "self",
+            Self::Ancestors => "ancestors",
+            Self::Tree => "tree",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "self" => Some(Self::SelfOnly),
+            "ancestors" => Some(Self::Ancestors),
+            "tree" => Some(Self::Tree),
+            _ => None,
+        }
+    }
+}
+
+/// Progressive configuration options for per-conversation `TaskBoard`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskBoardConfig {
+    pub visibility: TaskBoardVisibility,
+    pub stale_steps_reminder: usize,
+    pub require_clean_on_settle: bool,
+    pub max_items: usize,
+}
+
+impl Default for TaskBoardConfig {
+    fn default() -> Self {
+        Self::enabled()
+    }
+}
+
+impl TaskBoardConfig {
+    pub fn enabled() -> Self {
+        Self {
+            visibility: DEFAULT_TASK_BOARD_VISIBILITY,
+            stale_steps_reminder: DEFAULT_TASK_BOARD_STALE_STEPS,
+            require_clean_on_settle: true,
+            max_items: DEFAULT_TASK_BOARD_MAX_ITEMS,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub enum CompletionPolicy {
@@ -204,6 +390,9 @@ pub struct ProfileDefinition {
     pub tools: Vec<String>,
     pub deferred_tools: Vec<String>,
     pub completion: CompletionPolicy,
+    pub on_before_settle: Option<SettlePolicyFn>,
+    pub settle_presets: BTreeMap<String, SettlePolicyFn>,
+    pub max_settle_bounces: Option<usize>,
     pub retention: RetentionPolicy,
     pub delegation: Option<DelegationOptions>,
     pub tool_scheduling: Option<ToolSchedulingOptions>,
@@ -211,9 +400,11 @@ pub struct ProfileDefinition {
     pub human_interaction: Option<HumanInteractionOptions>,
     pub knowledge: Option<KnowledgeOptions>,
     pub context: Option<ContextOptions>,
+    pub task_board: Option<TaskBoardConfig>,
     pub limits: ProfileLimits,
 }
 
+#[derive(Clone)]
 pub struct ProfileOptions {
     pub id: String,
     pub instructions: String,
@@ -222,6 +413,9 @@ pub struct ProfileOptions {
     pub tools: Vec<String>,
     pub deferred_tools: Vec<String>,
     pub completion: CompletionPolicy,
+    pub on_before_settle: Option<SettlePolicyFn>,
+    pub settle_presets: BTreeMap<String, SettlePolicyFn>,
+    pub max_settle_bounces: Option<usize>,
     pub retention: RetentionPolicy,
     pub delegation: Option<DelegationOptions>,
     pub tool_scheduling: Option<ToolSchedulingOptions>,
@@ -229,6 +423,7 @@ pub struct ProfileOptions {
     pub human_interaction: Option<HumanInteractionOptions>,
     pub knowledge: Option<KnowledgeOptions>,
     pub context: Option<ContextOptions>,
+    pub task_board: Option<TaskBoardConfig>,
     pub limits: ProfileLimits,
 }
 
@@ -251,6 +446,9 @@ impl ProfileOptions {
             tools: Vec::new(),
             deferred_tools: Vec::new(),
             completion: CompletionPolicy::Open,
+            on_before_settle: None,
+            settle_presets: BTreeMap::new(),
+            max_settle_bounces: None,
             retention: RetentionPolicy::Persistent,
             delegation: None,
             tool_scheduling: None,
@@ -258,6 +456,7 @@ impl ProfileOptions {
             human_interaction: None,
             knowledge: None,
             context: None,
+            task_board: None,
             limits: ProfileLimits::default(),
         }
     }
@@ -313,6 +512,23 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
                 return Err(Error::new("invalid-profile", 400));
             }
         }
+    }
+
+    for k in opts.settle_presets.keys() {
+        if k.trim().is_empty() {
+            return Err(Error::new("invalid-profile", 400));
+        }
+    }
+    if let Some(max_bounces) = opts.max_settle_bounces
+        && !(1..=64).contains(&max_bounces)
+    {
+        return Err(Error::new("invalid-profile", 400));
+    }
+
+    if let Some(ref tb) = opts.task_board
+        && (tb.stale_steps_reminder > 64 || !(1..=100).contains(&tb.max_items))
+    {
+        return Err(Error::new("invalid-profile", 400));
     }
 
     if let Some(ref sched) = opts.tool_scheduling {
@@ -371,6 +587,9 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
         tools: opts.tools,
         deferred_tools: opts.deferred_tools,
         completion: opts.completion,
+        on_before_settle: opts.on_before_settle,
+        settle_presets: opts.settle_presets,
+        max_settle_bounces: opts.max_settle_bounces,
         retention: opts.retention,
         delegation: opts.delegation,
         tool_scheduling: opts.tool_scheduling,
@@ -378,6 +597,7 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
         human_interaction: opts.human_interaction,
         knowledge: opts.knowledge,
         context: opts.context,
+        task_board: opts.task_board,
         limits: opts.limits,
     })
 }

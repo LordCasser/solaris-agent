@@ -13,6 +13,6 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [turnDriver.ts](turnDriver.ts) | 实现 `ConversationTurnDriver`：统一 11 相位 ReActLoop、全领域工具 `reportProgress`（512 字符截断）与 `conversationMetadata` 透传、来源 `model` 落盘与出站多模态还原/降级、五车道工具分派及 `CompletionPolicy` 门控 |
+| [turnDriver.ts](turnDriver.ts) | 实现 `ConversationTurnDriver`：统一 11 相位 ReActLoop、全领域工具 `reportProgress`（512 字符截断）、四回调一致 `conversationMetadata` 透传、来源 `model` 落盘与出站多模态还原/降级、五车道工具分派（含内置 `task_board`）及通用 `CompletionGate`（`TaskBoard` 防悬空守卫 + 全模式 `onBeforeSettle` / `settlePresets` 同轮续跑与 `Paused(host_pause)`） |
 | [quotas.ts](quotas.ts) | 实现三维解耦配额：`TurnQuotaTracker`（回到 `idle` 自动归零、支持 `enterHitlWait()` 暂停 `turnDurationMs` 计时并豁免合成/旁路调用）、`createStreamIdleWatchdog`、`createToolWatchdog`（支持 `heartbeat()`）与 `isSessionTokenWatermarkReached` |
 | [compaction.ts](compaction.ts) | 实现 `CompactionCoordinator`：基于 `runConversationSideband` 的选择性跨度压缩配方、75% 软水位异步单飞触发、95% 硬水位 `runBlocking` 单飞等待复用、手动 `compactNow({ focus })` 抢占无焦点在途后台压缩及 `compaction_started`/`compaction_settled` 观察钩子 |

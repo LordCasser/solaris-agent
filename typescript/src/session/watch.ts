@@ -5,6 +5,7 @@ import { ServiceError } from '../errors/serviceError.js';
 import type { ContentBlock } from '../llm/types.js';
 import type { ConversationLifecycle, PauseReason, ReActPhase } from '../records/conversation.js';
 import type { InteractionRecord } from '../records/interaction.js';
+import type { TaskBoardItem, TaskBoardSummary } from '../records/taskBoard.js';
 import { clone } from '../util/json.js';
 
 export type WatchCompactionTrigger = 'background' | 'blocking' | 'manual';
@@ -67,6 +68,7 @@ export type WatchEvent =
       readonly lifecycle: ConversationLifecycle;
       readonly phase: ReActPhase;
       readonly pauseReason?: PauseReason;
+      readonly pauseNote?: string;
       readonly activeTurnId: string | null;
     }
   | ToolEvent
@@ -83,6 +85,15 @@ export type WatchEvent =
       readonly commitSeq: number;
       readonly conversationId: string;
       readonly interaction: InteractionRecord;
+    }
+  | {
+      readonly type: 'task_board';
+      readonly commitSeq: number;
+      readonly conversationId: string;
+      readonly rev: number;
+      readonly activeHeadline: string | null;
+      readonly summary: TaskBoardSummary;
+      readonly items: readonly TaskBoardItem[];
     }
   | {
       readonly type: 'compaction_started';

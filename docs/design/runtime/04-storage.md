@@ -23,6 +23,7 @@
 | `conversation:<cid>` | `ConversationRegistry` | **统一对话控制记录（`ConversationRecord`）**：`conversationId`、`parentId: string \| null`、`depth`、`profileId`、可选只读属性 `metadata`（`<= 16 KiB` JSON 对象）、`birthTools`、`activeBinding`、`retention`（`'persistent'` \| `'ephemeral'`）、当前状态 `lifecycle`（`'idle'` / `'active'` / `'paused'` / `'closed'`）、当前 `activeTurnId` |
 | `spawn-key:<parentTurnId>:<key>` | `ConversationRegistry` | 独立幂等派生索引 `-> conversationId`：确保同一父轮重试 `conversation_spawn` 时幂等找回原对话，同时保持 `conversation:<cid>` 主键与父轮次解耦 |
 | `turn:<cid>:<turnId>` | `ReActLoop` | 对话单轮执行周期记录：唤醒源（`directiveId` 或收件箱 `messageIds`）、本轮已耗步数/采样计数、终态状态及文本或结构化 `output` |
+| `conv:<cid>:board` | `TaskBoard` | 可选对话级结构化任务黑板记录：单调修订号 `rev`、当前活跃标题 `activeHeadline`、五状态汇总计数 `summary` 与有序事务项 `items`（随分支快照回滚继承） |
 | `message:<cid>:<seq>` | `Conversation` | 统一对话消息序列：`role`（`user` / `assistant` / `tool`）、生成该响应的源模型身份 `model`（`assistant` 消息必填，用于跨模型不透明签名隔离）、有序 `blocks`（`text` / `reasoning` / `image`）、`toolCalls`、`synthetic?: boolean` 与所属上下文单元标识 `unitId` |
 | `directive:<requestId>` | `Directive` | 外部幂等控制事务：`control`、目标 `conversationId`、无序归约后的 `normalizedBehaviors`、状态（`queued` / `pending` / `applied` / `discarded`） |
 | `interaction:<interactionId>` | `InteractionChannel` | **统一 HITL 待回复交互单（非阅后即焚持久记录）**：`conversationId`、`turnId`、`callRef`、`kind`（`'ask_user'` / `'tool_approval'` / 扩展类型）、`payload`、必填有限截止时间 `expiresAt`、默认超时策略 `timeoutBehavior` 及状态（`pending` / `resolved` / `timed_out` / `cancelled`；未成功 `resolve` 落盘且未超时前始终保持 `pending` 可重复读取） |
@@ -76,4 +77,4 @@
 ## 4.6 静止会话原子删除与备份边界
 
 - **全对话静止删除（`deleteSession`）**：仅当注册表内所有对话均处于 `Idle` 或 `Closed`、无排队 `Directive`、无 `pending` HITL 交互单、无未投递收件箱来信且无在途 `SidebandRun` 时，才允许在同文件系统内将会话目录原子重命名至隔离清理区并删除；否则以 `409 session-busy` 拒绝。
-- **冷备与宿主目录级写时复制克隆（CoW `/fork`）约束**：物理备份应在服务停机或确认无活跃写入后整体复制 `dataDir`（含各会话 `main.jsonl` 与 `artifacts/`）。若宿主采用“单外层目录一会话卷 + 卷内固定 `sessionId`（如 `'main'`）”模式，并通过文件系统写时复制（如 APFS CoW）克隆静止会话目录后再调用 `rewind` 实现外部分叉，克隆出的新卷在 SDK 内部仍携带原 `session:meta.sessionId`；宿主路由层须以外层目录标识作为外部会话主键（不得假设目录复制会自动改写卷内 `sessionId`），且严禁将两个同源克隆目录同时挂载进共享同一多会话 `dataDir` 的单个 `AgentServer` 实例。
+- **原生安全点跨会话分叉（`server.forkSession`）与冷备边界**：物理冷备应在服务停机或确认无活跃写入后整体复制 `dataDir`。需要在同一 `AgentServer` 的 `dataDir` 内从静止会话头或任意历史 `pointId`（即使源会话正在后续轮次活跃运行）派生独立新会话时，应直接调用存储层原语 `server.forkSession(sourceSessionId, { pointId?, newSessionId?, metadata? })`——该原语沿目标安全点分支路径提取可见提交、连续重排为单一未冻结分支、将 `session:meta.sessionId` 与 `interaction:*` 重写为 `newSessionId`（支持覆盖 `metadata`），并仅硬链接（跨设备回退原子复制）被引用的 64 位 `<sha256>` 附件，杜绝手工目录克隆导致的 `sessionId` 冲突与废弃分支残留。

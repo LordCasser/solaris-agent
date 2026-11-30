@@ -11,9 +11,11 @@ from typing import Any, AsyncIterator, Callable
 from ..core.conversation.delegation.wait_graph import DependencyWaitGraph
 from ..core.conversation.inbox import load_queued_inbox
 from ..core.execution.compaction import ConversationCompactor
-from ..core.execution.turn_driver import ConversationTurnDriver, _apply_binding_behaviors
+from ..core.execution.turn_driver import CallbackContext, ConversationTurnDriver, _apply_binding_behaviors
+from ..core.model.selection import validate_model_for_profile
 from ..core.sideband.sideband import run_sideband
 from ..core.surface.views import (
+    project_conversation_activity,
     project_live_conversation_budget_and_context,
     project_session_view,
     project_tool_facts,
@@ -25,6 +27,8 @@ from ..core.tool.approval_gate import approval_timeout_receipt
 from ..core.tool.ask_user import ask_user_fail_timeout_receipt, ask_user_timeout_receipt
 from ..core.tool.background import BackgroundTaskManager
 from ..core.tool.records import call_change, error_content
+from ..core.tool.task_board import can_read_conversation_task_board
+from ..definitions.config_options import CONVERSATION_ID
 from ..errors import ServiceError
 from ..records import binding as binding_rec
 from ..records.conversation import (
@@ -45,9 +49,11 @@ from ..records.conversation import (
     post_event_key,
     session_meta_change,
     turn_change,
+    validate_conversation_metadata,
 )
 from ..records.interaction import interaction_change, load_interactions
 from ..records.media import persist_content_parts
+from ..records.task_board import load_task_board, parse_task_board_key
 from ..storage.journal import Journal
 from ..util.ids import new_ref
 from ..util.json_copy import clone
@@ -120,6 +126,7 @@ class Session:
         protocol: Any,
         compute_impl_hash: Callable[[str, list[str]], str],
         on_interaction: Callable[[dict[str, Any]], Any] | None = None,
+        resolve_spawn_metadata: Callable[[dict[str, Any]], Any] | None = None,
         on_close: Callable[[str], None] | None = None,
     ) -> None:
         self.session_id = session_id
@@ -130,6 +137,7 @@ class Session:
         self._resolve_credential = resolve_credential
         self.protocol = protocol
         self._compute_impl_hash = compute_impl_hash
+        self._resolve_spawn_metadata = resolve_spawn_metadata
         self._on_close = on_close
         self._closed = False
         self._resources_closed = False
@@ -140,6 +148,8 @@ class Session:
         self._in_flight_directives: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = {}
         self._limit_overrides: dict[str, int] = {}
         self._pending_directive_seq = 0
+        self._pending_spawn_ids: set[str] = set()
+        self._pending_spawn_counts_by_parent: dict[str, int] = {}
 
         self.watch_hub = WatchHub()
         self.wait_graph = DependencyWaitGraph()
@@ -278,6 +288,7 @@ class Session:
                             "turnId": tid,
                             "requestId": rid,
                             "output": clone(val.get("output")),
+                            **({"outputKind": val["outputKind"]} if "outputKind" in val else {}),
                         })
                     elif new_st == "failed":
                         code = val.get("code") or (val.get("error") or {}).get("code") or "internal-error"
@@ -301,8 +312,12 @@ class Session:
                 continue
 
             if key.startswith(CONVERSATION_PREFIX):
-                prev_lc = (prev.get("lifecycle"), prev.get("pauseReason")) if isinstance(prev, dict) else None
-                new_lc = (val.get("lifecycle"), val.get("pauseReason"))
+                prev_lc = (
+                    (prev.get("lifecycle"), prev.get("pauseReason"), prev.get("pauseNote"))
+                    if isinstance(prev, dict)
+                    else None
+                )
+                new_lc = (val.get("lifecycle"), val.get("pauseReason"), val.get("pauseNote"))
                 if new_lc != prev_lc:
                     cid = val["conversationId"]
                     drv = self.drivers.get(cid)
@@ -321,7 +336,20 @@ class Session:
                         "lifecycle": lc,
                         "phase": phase,
                         **({"pauseReason": val["pauseReason"]} if "pauseReason" in val else {}),
+                        **({"pauseNote": val["pauseNote"]} if "pauseNote" in val else {}),
                     })
+                continue
+
+            if parse_task_board_key(key) is not None:
+                self.emit_watch({
+                    "type": "task_board",
+                    "commitSeq": seq,
+                    "conversationId": val["conversationId"],
+                    "rev": val["rev"],
+                    "activeHeadline": val["activeHeadline"],
+                    "summary": clone(val["summary"]),
+                    "items": clone(val["items"]),
+                })
                 continue
 
             if key.startswith("call:"):
@@ -425,6 +453,27 @@ class Session:
         self._ensure_open()
         cid = conversation_id or self.conversations.foreground().id
         return clone(load_conversation_messages(self.journal.records, cid))
+
+    def activity(self, conversation_id: str | None = None) -> dict[str, Any]:
+        self._ensure_open()
+        cid = conversation_id or self.conversations.foreground().id
+        if self.get_conversation(cid) is None:
+            raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
+        drv = self.drivers.get(cid)
+        return project_conversation_activity(
+            self.journal.records,
+            cid,
+            live_phase=drv.phase if drv else None,
+        )
+
+    def task_board(self, conversation_id: str | None = None) -> dict[str, Any] | None:
+        self._ensure_open()
+        cid = conversation_id or self.conversations.foreground().id
+        if self.get_conversation(cid) is None:
+            raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
+        return load_task_board(self.journal.records, cid)
+
+    taskBoard = task_board
 
     def tool_facts(
         self,
@@ -780,6 +829,7 @@ class Session:
                 if turn_id is not None:
                     upd_conv["lifecycle"] = "active"
                     upd_conv.pop("pauseReason", None)
+                    upd_conv.pop("pauseNote", None)
                     d_rec["turnId"] = turn_id
                     changes.append(
                         turn_change({
@@ -839,6 +889,7 @@ class Session:
                 if parsed["behaviors"]:
                     upd_conv["lifecycle"] = "active"
                     upd_conv.pop("pauseReason", None)
+                    upd_conv.pop("pauseNote", None)
                     if fresh:
                         changes.append(
                             turn_change({
@@ -975,6 +1026,7 @@ class Session:
             upd = clone(conv)
             upd["lifecycle"] = "active"
             upd.pop("pauseReason", None)
+            upd.pop("pauseNote", None)
             upd["updatedAt"] = stamp
             changes = [conversation_change(upd)]
             if fresh:
@@ -1126,6 +1178,7 @@ class Session:
 
                 upd["messageCount"] = cursor
                 upd.pop("pauseReason", None)
+                upd.pop("pauseNote", None)
                 if upd["lifecycle"] != "closed":
                     if upd.get("retention") == "ephemeral":
                         upd["lifecycle"] = "closed"
@@ -1203,6 +1256,7 @@ class Session:
                 upd_conv = clone(conv)
                 upd_conv["lifecycle"] = "active"
                 upd_conv.pop("pauseReason", None)
+                upd_conv.pop("pauseNote", None)
                 upd_conv["updatedAt"] = stamp
                 self.commit_changes([
                     turn_change({
@@ -1246,6 +1300,7 @@ class Session:
             upd_conv["messageCount"] = cursor
             upd_conv["lifecycle"] = "active"
             upd_conv.pop("pauseReason", None)
+            upd_conv.pop("pauseNote", None)
             upd_conv["updatedAt"] = stamp
             changes.append(
                 turn_change({
@@ -1464,6 +1519,7 @@ class Session:
                         upd = clone(val)
                         upd["lifecycle"] = "paused"
                         upd["pauseReason"] = "implementation-drift"
+                        upd.pop("pauseNote", None)
                         upd["updatedAt"] = stamp
                         changes.append(conversation_change(upd))
                     recovered_convs.append(cid)
@@ -1539,6 +1595,7 @@ class Session:
                     upd = clone(val)
                     upd["messageCount"] = cursor
                     upd.pop("pauseReason", None)
+                    upd.pop("pauseNote", None)
                     upd["lifecycle"] = "closed" if upd.get("retention") == "ephemeral" else "idle"
                     upd["updatedAt"] = stamp
                     changes.append(conversation_change(upd))
@@ -1645,6 +1702,7 @@ class Session:
         model: str | None = None,
         instructions: str | None = None,
         metadata: dict[str, Any] | None = None,
+        initial_tasks: list[dict[str, Any]] | None = None,
     ) -> ConversationHandle:
         return await self.conversations.create(
             profile_id=profile_id,
@@ -1655,6 +1713,7 @@ class Session:
             model=model,
             instructions=instructions,
             metadata=metadata,
+            initial_tasks=initial_tasks,
         )
 
     async def post_event(
@@ -1995,28 +2054,212 @@ class Session:
     async def spawn_child(
         self,
         parent_cid: str,
-        _turn_id: str,
+        turn_id: str,
         _call_ref: str,
         args: dict[str, Any],
+        *,
+        call_cancel: asyncio.Event | None = None,
     ) -> dict[str, Any]:
-        parent_rec = self.get_conversation(parent_cid)
-        inherited_metadata = (
-            clone(parent_rec["metadata"])
-            if isinstance(parent_rec, dict) and isinstance(parent_rec.get("metadata"), dict)
-            else None
-        )
-        handle = await self.conversations.create(
-            profile_id=args["profileId"],
-            parent_id=parent_cid,
-            conversation_id=args.get("conversationId"),
-            retention=args.get("retention"),
-            tools=args.get("tools"),
-            model=args.get("model"),
-            instructions=args.get("instructions"),
-            metadata=inherited_metadata,
-            from_delegation=True,
-        )
+        """[P1-1]: Pre-validate delegation & reserve ID + child slot BEFORE awaiting ``resolve_spawn_metadata``."""
+        self.ensure_compatible()
+
+        def _precheck_and_reserve() -> tuple[str, str, dict[str, Any] | None]:
+            parent = self.get_conversation(parent_cid)
+            if parent is None:
+                raise ServiceError("conversation-not-found", 404, {"conversationId": parent_cid})
+            if parent.get("lifecycle") == "closed":
+                raise ServiceError("conversation-closed", 409, {"conversationId": parent_cid})
+            parent_profile = self.get_profile(parent["profileKey"])
+            parent_deleg = parent_profile.delegation
+            if parent_deleg is None:
+                raise ServiceError("delegation-disabled", 403)
+
+            profile_id = args["profileId"]
+            profile = self.get_profile(profile_id)
+            allowed_profiles = parent_deleg.get("allowedProfiles") or []
+            if profile_id not in allowed_profiles:
+                raise ServiceError("delegation-profile-not-allowed", 400, {"profileId": profile_id})
+
+            cid = args.get("conversationId") or f"conv_{new_ref()[:12]}"
+            if not isinstance(cid, str) or CONVERSATION_ID.fullmatch(cid) is None:
+                raise ServiceError("invalid-input", 400, {"conversationId": cid})
+            if self.get_conversation(cid) is not None or cid in self._pending_spawn_ids:
+                raise ServiceError("conversation-already-exists", 409, {"conversationId": cid})
+
+            eff_retention = args.get("retention") or parent_deleg.get("defaultRetention") or profile.retention
+            if eff_retention not in ("persistent", "ephemeral"):
+                raise ServiceError("invalid-input", 400, {"retention": eff_retention})
+
+            if parent["remainingDepth"] <= 0:
+                raise ServiceError("delegation-depth-exceeded", 409, {"parentId": parent_cid})
+
+            max_children = parent_deleg.get("maxActiveChildren", 0)
+            non_closed = len(self.conversations.children_of(parent_cid, include_closed=False))
+            pending_count = self._pending_spawn_counts_by_parent.get(parent_cid, 0)
+            if non_closed + pending_count >= max_children:
+                raise ServiceError("max-active-children", 409, {"parentId": parent_cid, "limit": max_children})
+
+            parent_birth = set(parent.get("birthTools") or [])
+            intersected = [t for t in profile.tools if t in parent_birth]
+            if args.get("tools") is not None:
+                allowed_set = set(intersected)
+                for t in args["tools"]:
+                    if t not in allowed_set:
+                        raise ServiceError("tool-not-allowed", 400, {"tool": t})
+
+            chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
+            validate_model_for_profile(profile, self.providers, chosen_model)
+
+            self._pending_spawn_ids.add(cid)
+            self._pending_spawn_counts_by_parent[parent_cid] = pending_count + 1
+            parent_meta = clone(parent["metadata"]) if isinstance(parent.get("metadata"), dict) else None
+            return cid, parent["profileKey"], parent_meta
+
+        reserved_cid, parent_profile_id, parent_meta = await self.run_with_commit_lock(_precheck_and_reserve)
+
+        try:
+            if self._resolve_spawn_metadata is None:
+                resolved_metadata = parent_meta
+            else:
+                hook_ctx = CallbackContext({
+                    "sessionId": self.session_id,
+                    "session_id": self.session_id,
+                    "parentConversationId": parent_cid,
+                    "parent_conversation_id": parent_cid,
+                    "parentProfileId": parent_profile_id,
+                    "parent_profile_id": parent_profile_id,
+                    "parentMetadata": clone(parent_meta) if parent_meta is not None else None,
+                    "parent_metadata": clone(parent_meta) if parent_meta is not None else None,
+                    "childConversationId": reserved_cid,
+                    "child_conversation_id": reserved_cid,
+                    "profileId": args["profileId"],
+                    "profile_id": args["profileId"],
+                })
+                raw_meta = self._resolve_spawn_metadata(hook_ctx)
+                if inspect.isawaitable(raw_meta):
+                    raw_meta = await raw_meta
+                if raw_meta is None:
+                    resolved_metadata = None
+                else:
+                    resolved_metadata = validate_conversation_metadata(raw_meta)
+
+            def _commit_spawn() -> dict[str, Any]:
+                if self._closed or (call_cancel is not None and call_cancel.is_set()):
+                    raise ServiceError("cancelled", 499)
+                parent = self.get_conversation(parent_cid)
+                parent_turn = self.journal.records.get(f"conv:{parent_cid}:turn:{turn_id}")
+                parent_drv = self.drivers.get(parent_cid)
+                if (
+                    parent is None
+                    or parent.get("lifecycle") != "active"
+                    or not isinstance(parent_turn, dict)
+                    or parent_turn.get("status") != "running"
+                    or (parent_drv is not None and parent_drv.is_running and parent_drv._active_turn_id != turn_id)
+                ):
+                    raise ServiceError("cancelled", 499)
+
+                if self.get_conversation(reserved_cid) is not None:
+                    raise ServiceError("conversation-already-exists", 409, {"conversationId": reserved_cid})
+
+                parent_profile = self.get_profile(parent["profileKey"])
+                parent_deleg = parent_profile.delegation
+                if parent_deleg is None:
+                    raise ServiceError("delegation-disabled", 403)
+                profile_id = args["profileId"]
+                profile = self.get_profile(profile_id)
+                max_children = parent_deleg.get("maxActiveChildren", 0)
+                non_closed = len(self.conversations.children_of(parent_cid, include_closed=False))
+                if non_closed >= max_children:
+                    raise ServiceError("max-active-children", 409, {"parentId": parent_cid, "limit": max_children})
+
+                eff_retention = args.get("retention") or parent_deleg.get("defaultRetention") or profile.retention
+                depth = parent["depth"] + 1
+                own_max_depth = (profile.delegation or {}).get("maxDepth", 0)
+                remaining_depth = min(max(0, parent["remainingDepth"] - 1), own_max_depth)
+
+                parent_birth = set(parent.get("birthTools") or [])
+                intersected = [t for t in profile.tools if t in parent_birth]
+                if args.get("tools") is not None:
+                    allowed_set = set(intersected)
+                    for t in args["tools"]:
+                        if t not in allowed_set:
+                            raise ServiceError("tool-not-allowed", 400, {"tool": t})
+                    birth_tools = list(dict.fromkeys(args["tools"]))
+                else:
+                    birth_tools = intersected
+
+                chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
+                validate_model_for_profile(profile, self.providers, chosen_model)
+                instructions = args.get("instructions")
+
+                active_binding: dict[str, Any] = {
+                    "model": chosen_model,
+                    "tools": list(birth_tools),
+                    "instructions": instructions if instructions is not None else profile.instructions,
+                    "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
+                    "loadedSkills": [],
+                }
+                if profile.models.get("defaultEffort") is not None:
+                    active_binding["effort"] = profile.models["defaultEffort"]
+                if profile.models.get("maxOutputTokens") is not None:
+                    active_binding["maxOutputTokens"] = profile.models["maxOutputTokens"]
+                if profile.limits.get("turnDurationMs") is not None:
+                    active_binding["turnDurationMs"] = profile.limits["turnDurationMs"]
+
+                branch_id = (self.view().get("branch") or {}).get("branchId") or "main"
+                stamp = now()
+                conv_rec: dict[str, Any] = {
+                    "conversationId": reserved_cid,
+                    "parentId": parent_cid,
+                    "depth": depth,
+                    "remainingDepth": remaining_depth,
+                    "profileKey": profile_id,
+                    "retention": eff_retention,
+                    "lifecycle": "idle",
+                    "activeBranchId": branch_id,
+                    "birthTools": list(birth_tools),
+                    "discoveredTools": [],
+                    "activeBinding": active_binding,
+                    "stagedBackfills": [],
+                    "messageCount": 0,
+                    "createdAt": stamp,
+                    "updatedAt": stamp,
+                }
+                if resolved_metadata is not None:
+                    conv_rec["metadata"] = clone(resolved_metadata)
+
+                changes: list[dict[str, Any]] = [conversation_change(conv_rec)]
+                meta = self.journal.records.get(SESSION_META_KEY) or {}
+                root_pid = meta.get("rootProfileId", "")
+                existing_profiles = {
+                    val["profileKey"]
+                    for key, val in self.journal.records.items()
+                    if key.startswith(CONVERSATION_PREFIX)
+                    and isinstance(val, dict)
+                    and isinstance(val.get("profileKey"), str)
+                }
+                if profile_id not in existing_profiles:
+                    existing_profiles.add(profile_id)
+                    new_hash = self._compute_impl_hash(root_pid, sorted(existing_profiles))
+                    changes.append({"id": binding_rec.BINDING_KEY, "value": binding_rec.record(new_hash, stamp)})
+
+                self.commit_changes(changes)
+                return conv_rec
+
+            await self.run_with_commit_lock(_commit_spawn)
+        finally:
+            self._pending_spawn_ids.discard(reserved_cid)
+            rem_count = self._pending_spawn_counts_by_parent.get(parent_cid, 0) - 1
+            if rem_count <= 0:
+                self._pending_spawn_counts_by_parent.pop(parent_cid, None)
+            else:
+                self._pending_spawn_counts_by_parent[parent_cid] = rem_count
+
+        self.notify_state_change()
+        handle = ConversationHandle(self, reserved_cid)
         if args.get("initialMessage"):
+            if call_cancel is not None and call_cancel.is_set():
+                raise ServiceError("cancelled", 499)
             await handle.submit(args["initialMessage"])
         rec = handle.record()
         return {
@@ -2034,7 +2277,7 @@ class Session:
             return list(requested_ids)
         return [c["conversationId"] for c in self.conversations.children_of(caller_id, include_closed=True)]
 
-    def snapshot_observe_item(self, cid: str) -> dict[str, Any] | None:
+    def snapshot_observe_item(self, cid: str, *, caller_id: str | None = None) -> dict[str, Any] | None:
         conv = self.get_conversation(cid)
         if conv is None:
             return None
@@ -2050,12 +2293,35 @@ class Session:
         }
         if "pauseReason" in conv:
             out["pauseReason"] = conv["pauseReason"]
+        if "pauseNote" in conv:
+            out["pauseNote"] = conv["pauseNote"]
         if "metadata" in conv:
             out["metadata"] = clone(conv["metadata"])
         if last_turn is not None:
             out["lastTurnStatus"] = last_turn.get("status")
             if last_turn.get("status") == "completed":
                 out["lastOutput"] = last_turn.get("output")
+                out["lastTurnOutput"] = last_turn.get("output")
+
+        if caller_id is not None:
+            caller_conv = self.get_conversation(caller_id)
+            caller_prof = (
+                self.profiles.get(caller_conv["profileKey"])
+                if isinstance(caller_conv, dict)
+                else None
+            )
+            target_prof = self.profiles.get(conv["profileKey"])
+            if can_read_conversation_task_board(
+                caller_id=caller_id,
+                target_id=cid,
+                caller_profile=caller_prof,
+                target_profile=target_prof,
+                is_descendant=self.is_descendant,
+            ):
+                board = load_task_board(self.journal.records, cid)
+                out["activeHeadline"] = board["activeHeadline"] if board is not None else None
+                if board is not None:
+                    out["taskBoard"] = clone(board["summary"])
         return out
 
     def is_descendant(self, ancestor_id: str, target_id: str) -> bool:

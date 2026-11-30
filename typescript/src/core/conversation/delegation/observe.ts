@@ -1,6 +1,7 @@
 /** Built-in `conversation_observe` inspector and zero-slot `SuspendWait` observer (Layer 3). */
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { ConversationRecord, TurnRecord } from '../../../records/conversation.js';
+import type { TaskBoardSummary } from '../../../records/taskBoard.js';
 import { isJsonObject } from '../../../util/json.js';
 import { callLater, epochMs, expired, isoAt, millisecondsUntil, now, type Timer } from '../../../util/time.js';
 import type { DependencyWaitGraph } from './waitGraph.js';
@@ -48,11 +49,14 @@ export type ObserveItem = {
   readonly profileKey: string;
   readonly lifecycle: ConversationRecord['lifecycle'];
   readonly pauseReason?: ConversationRecord['pauseReason'];
+  readonly pauseNote?: string;
   readonly activeTurnId: string | null;
   readonly lastTurnStatus?: TurnRecord['status'];
   readonly lastTurnOutput?: unknown;
   readonly lastTurnError?: TurnRecord['error'];
   readonly lastAssistantPreview?: string;
+  readonly activeHeadline?: string | null;
+  readonly taskBoard?: TaskBoardSummary;
 };
 
 export type ObserveWakeReason =

@@ -16,7 +16,7 @@ use crate::definitions::provider::REASONING_EFFORTS;
 use crate::errors::{Error, Result};
 
 pub(crate) const VALID_CONTROLS: [&str; 4] = ["followUp", "steer", "interrupt", "cancel"];
-const SINGLETON_SLOTS: [&str; 8] = [
+const SINGLETON_SLOTS: [&str; 9] = [
     "model",
     "effort",
     "maxOutputTokens",
@@ -25,6 +25,7 @@ const SINGLETON_SLOTS: [&str; 8] = [
     "skills",
     "timeout",
     "allowAskUser",
+    "settlePolicy",
 ];
 
 fn valid_skill_id(id: &str) -> bool {
@@ -524,6 +525,36 @@ pub(crate) fn normalize_and_validate_directive(
                     })));
                 }
                 normalized.push(json!({"type": "allowAskUser", "allowAskUser": flag}));
+            }
+            "settlePolicy" => {
+                for k in obj.keys() {
+                    if !matches!(k.as_str(), "type" | "preset") {
+                        return Err(Error::new("invalid-directive", 400)
+                            .with_details(json!({"field": format!("settlePolicy.{k}")})));
+                    }
+                }
+                let Some(preset_val) = obj.get("preset") else {
+                    return Err(Error::new("invalid-directive", 400)
+                        .with_details(json!({"field": "settlePolicy.preset"})));
+                };
+                if preset_val.is_null() {
+                    normalized.push(json!({"type": "settlePolicy", "preset": Value::Null}));
+                } else {
+                    let preset = preset_val
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            Error::new("invalid-directive", 400)
+                                .with_details(json!({"field": "settlePolicy.preset"}))
+                        })?;
+                    if !profile.settle_presets.contains_key(preset) {
+                        return Err(Error::new("invalid-directive", 400).with_details(json!({
+                            "field": "settlePolicy.preset",
+                            "preset": preset,
+                        })));
+                    }
+                    normalized.push(json!({"type": "settlePolicy", "preset": preset}));
+                }
             }
             _ => return Err(Error::new("invalid-directive", 400)),
         }

@@ -13,14 +13,15 @@
 ## 核心能力
 
 1. **按会话可达集的实现指纹（`implementation.ts`）**：`sessionImplementationDescriptor` 与 `implementationHash` 仅汇总从根 Profile 出发通过 `delegation.allowedProfiles` 可达的 Profile、引用的 Provider/Model 及绑定工具的完整声明（包含工具 `parameters` JSON Schema、`usagePrompt`、`idempotent`、`approvalPolicy`、`background` 及 `humanInteraction.approvalPolicy`），生成规范化 JSON 的 SHA-256 指纹供冷恢复与 `session.rebind()` CAS 核对。
-2. **会话生命周期管理（`agentServer.ts`）**：
-   - `createSession({ profileId?, sessionId?, metadata?, maxSessionTokens? })`：初始化根对话 `'main'`、`session:meta` 与初始绑定指纹；若 `sessionId` 已存在抛出 `409 session-already-exists`。
+2. **会话生命周期与跨会话安全点分叉（`agentServer.ts`）**：
+   - `createSession({ profileId?, sessionId?, metadata?, initialTasks?, maxSessionTokens? })`：初始化根对话 `'main'`、`session:meta`、可选初始任务黑板与初始绑定指纹；若 `sessionId` 已存在抛出 `409 session-already-exists`。支持可选 `resolveSpawnMetadata` 钩子为 `conversation_spawn` 子对话动态分配专属隔离 `metadata`。
    - `openSession(sessionId)`：只读冷开已存在会话，绝不自动启动新轮次或提前过期离线交互单（交由显式 `session.recover()` 统一结算）。
+   - `forkSession(sourceSessionId, { pointId?, newSessionId?, metadata? })`：从静止源会话或任意历史安全点 `pointId` 原子截取时间线记录并硬链接/复制不可变 `.artifacts/` 附件生成独立新会话（`session:meta.sessionId = newSessionId`）。
    - `listSessions()` / `deleteSession(sessionId)`（校验 `hasActiveWork()`，活跃时返回 `409 session-busy`，静默时关闭句柄并清理 `.jsonl`/`.artifacts`/`.index`/`.skills.json`）/ `profiles()` / `close()`。
 
 ## 文件说明
 
 | 文件 | 功能说明 |
 |---|---|
-| [agentServer.ts](agentServer.ts) | 定义 `AgentServer`、`AgentServerOptions`、`CreateSessionOptions`，实现 `createAgentServer` 装配函数与会话生命周期管理 |
+| [agentServer.ts](agentServer.ts) | 定义 `AgentServer`、`AgentServerOptions`（含 `resolveSpawnMetadata`）、`CreateSessionOptions`、`ForkSessionOptions`，实现 `createAgentServer` 装配函数、跨会话 `forkSession` 与会话生命周期管理 |
 | [implementation.ts](implementation.ts) | 实现 `sessionImplementationDescriptor`、`implementationDescriptor` 与 `implementationHash`，计算按根 Profile 可达子图裁剪的确定性实现指纹 |

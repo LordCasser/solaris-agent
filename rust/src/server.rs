@@ -4,5 +4,6 @@ pub mod agent_server;
 pub(crate) mod implementation;
 
 pub use agent_server::{
-    AgentServer, AgentServerOptions, CreateSessionOptions, create_agent_server,
+    AgentServer, AgentServerOptions, CreateSessionOptions, ForkSessionOptions,
+    ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, create_agent_server,
 };

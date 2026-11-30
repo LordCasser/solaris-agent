@@ -2,7 +2,7 @@
 
 ## Purpose
 
-规定 Solaris Python SDK 的原生实现约束：包导出面、`asyncio` 单事件循环与无 `await` 同步提交段、内置三模型协议与多模态附件存储引擎、跨平台卷锁/派生索引、有界观察流、错误映射、可选依赖边界以及 Layers 1–5 与 `v0.5.0` 各能力在 `python/src/solaris_agent/` 内的模块落点。共同功能、公开语义、幂等、停止、冻结请求、旁路采样、选择性压缩、多模态图片、有界 `WatchStream`、HITL 交互与崩溃恢复语义由根 OpenSpec 规定；本规格仅说明 Python 如何兑现它们，链接[根共享规格](../../../../openspec/specs/)，不复制共同行为条款。
+规定 Solaris Python SDK 的原生实现约束：包导出面、`asyncio` 单事件循环与无 `await` 同步提交段、内置三模型协议与多模态附件存储引擎、跨平台卷锁/派生索引、有界观察流、通用结算门控（`SettleGate`）、每对话结构化任务板（`TaskBoard`）、存储层会话分叉（`fork_session`）、错误映射、可选依赖边界以及 Layers 1–5 与 `v0.5.0`/`v0.6.0` 各能力在 `python/src/solaris_agent/` 内的模块落点。共同功能、公开语义、幂等、停止、冻结请求、旁路采样、选择性压缩、多模态图片、有界 `WatchStream`、HITL 交互与崩溃恢复语义由根 OpenSpec 规定；本规格仅说明 Python 如何兑现它们，链接[根共享规格](../../../../openspec/specs/)，不复制共同行为条款。
 
 本规格按语言分层引用：[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)、[conversation-runtime](../../../../openspec/specs/conversation-runtime/spec.md)、[async-execution-engine](../../../../openspec/specs/async-execution-engine/spec.md)、[sideband-and-collaboration](../../../../openspec/specs/sideband-and-collaboration/spec.md)、[context-compaction](../../../../openspec/specs/context-compaction/spec.md)、[human-interaction](../../../../openspec/specs/human-interaction/spec.md)、[session-service](../../../../openspec/specs/session-service/spec.md)、[session-configuration](../../../../openspec/specs/session-configuration/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md)、[model-catalog](../../../../openspec/specs/model-catalog/spec.md)、[usage-statistics](../../../../openspec/specs/usage-statistics/spec.md) 与 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)。
 
@@ -11,7 +11,7 @@
 ## Requirements
 
 ### Requirement: 公开包入口与服务装配边界
-Python SHALL 通过 `src/solaris_agent/__init__.py` 统一导出声明工厂（`define_profile`、`define_tool`、`define_mcp_tools`）、服务入口（`create_agent_server`、`AgentServer`、`Session`、`ConversationHandle`、`ConversationRegistry`、`InteractionChannel`、`WatchStream`）及错误与时钟类型（`ServiceError`、`ModelError`、`SystemClock`、`clock`、`use_clock`），不暴露 `storage/` 内部实现类，且核心 `pyproject.toml` `dependencies` 保持零必选第三方依赖（`mcp` 与 `aiohttp` 仅作为 optional-dependencies 按需安装）。`create_agent_server` 默认挂载 `llm/default_protocol.py` 中的 `DefaultProtocol`，按 `provider.type` 路由至 `ChatCompletions`、`OpenAIResponses` 或 `AnthropicMessages`。
+Python SHALL 通过 `src/solaris_agent/__init__.py` 统一导出声明工厂与保留常量（`define_profile`、`define_tool`、`define_mcp_tools`、`RESERVED_TOOL_NAMES`、`DEFAULT_MAX_SETTLE_BOUNCES`、`DEFAULT_TASK_BOARD_VISIBILITY`、`DEFAULT_TASK_BOARD_STALE_STEPS`、`DEFAULT_TASK_BOARD_MAX_ITEMS`）、默认协议路由（`DefaultProtocol`）、服务入口（`create_agent_server`、`AgentServer`、`Session`、`ConversationHandle`、`ConversationRegistry`、`InteractionChannel`、`WatchStream`）及错误与时钟类型（`ServiceError`、`ModelError`、`SystemClock`、`clock`、`use_clock`），不暴露 `storage/` 内部实现类，且核心 `pyproject.toml` `dependencies` 保持零必选第三方依赖（`mcp` 与 `aiohttp` 仅作为 optional-dependencies 按需安装）。`create_agent_server` 默认挂载 `llm/default_protocol.py` 中的 `DefaultProtocol`（同时支持宿主从包根直接导入装饰），并支持可选 `resolve_spawn_metadata` 宿主钩子。
 
 #### Scenario: 无可选依赖环境下消费公开包入口
 - **WHEN** 宿主在源码目录外安装核心 wheel 且未安装 `mcp` 或 `aiohttp` extra
@@ -20,7 +20,7 @@ Python SHALL 通过 `src/solaris_agent/__init__.py` 统一导出声明工厂（`
 ### Requirement: 内置三模型协议适配与多模态内容寻址存储
 Python SHALL 在 `definitions/provider.py`、`llm/` 与 `records/media.py` 兑现多协议与多模态契约：
 1. `validate_provider` 校验 `chat-completions`、`openai-responses`、`anthropic-messages` 三种协议及各自专属 `outputLimitField`，校验模型 `inputModalities` 与含 `max` 在内的 `thinkingBudgets`，且 `model_binding_hash` 对未声明新字段的默认 `chat-completions` 条目保持与 `0.4.0` 逐字节一致；
-2. `llm/chat_completions.py` 对含图 `role: "tool"` 回执原位追加确定性图片占位说明而绝不伪造 `role: "user"`；`llm/openai_responses.py` 实现无状态 `store: False` 流式适配（含严格非空同源 `<providerId>/<modelId>` 绑定的 `encrypted_content` 推理透传、`sideband` 锁定 `tools` + `tool_choice: "none"` 与五维 `Usage`）；`llm/anthropic_messages.py` 保证 `messages[0].role == "user"`，实现自动不超过 4 个 `cache_control: {"type": "ephemeral"}` 断点、统一 `thinking.budget_tokens` 钳位（`max_tokens >= 2048` 保留 `1024` 输出裕度）、尾部存在无签名 `assistant` 步时自动省略 `thinking`、严格非空同源 `signature`/`redactedData` 保留及总量 `Usage.input` 归一化；
+2. `llm/chat_completions.py` 对含图 `role: "tool"` 回执原位追加确定性图片占位说明而绝不伪造 `role: "user"`；`llm/openai_responses.py` 实现无状态 `store: False` 流式适配（含严格非空同源 `<providerId>/<modelId>` 绑定的 `encrypted_content` 推理透传、`sideband` 锁定 `tools` + `tool_choice: "none"` 与五维 `Usage`）；`llm/anthropic_messages.py` 保证 `messages[0].role == "user"`，在构建消息前剥离尾部瞬态 Layer 7 `task_board_notice` 并在耐久性前缀锚定最多 4 个 `cache_control: {"type": "ephemeral"}` 断点与判定有签名 Extended Thinking 后再折叠回尾部 `user` 文本块（确保 `task_board_notice` 绝不禁用 Extended Thinking 或破坏 Breakpoint #3），实现统一 `thinking.budget_tokens` 钳位（`max_tokens >= 2048` 保留 `1024` 输出裕度）、尾部存在真实无签名 `assistant` 步时自动省略 `thinking`、严格非空同源 `signature`/`redactedData` 保留及总量 `Usage.input` 归一化；
 3. `records/media.py` 严格限定图片输入唯一规范形态 `{"type", "mediaType", "data"}` 并校验 PNG/JPEG/WebP/GIF 魔数与非零像素尺寸（`<= 20 MiB`，拒绝外链 URL、`data:` 前缀、别名键及 `0x0` 尺寸），将 `> 8192` 字节图片先经临时文件、`fsync` 与 `os.replace` 原子写入 `<session>.artifacts/<sha256>.bin` 后再提交日志引用，`core/tool/projection.py` 对 `to_model_parts` 文本块同样执行 `MAX_MODEL_TOOL_RECEIPT_CHARS` 有界截断，并在 `estimate_input_tokens` 中采用视觉瓦片公式估算 Token。
 
 #### Scenario: 大尺寸多模态图片原子落盘与切换纯文本模型降级
@@ -37,21 +37,24 @@ Python SHALL 在 `storage/lock.py`、`storage/journal.py`、`storage/response.py
 - **WHEN** 在缺少 `os.pread` 或 `os.name == "nt"` 替身环境下运行卷锁争用、派生索引读取与大响应正文落盘
 - **THEN** 卷锁通过 `msvcrt.locking` 映射争用为 `409 volume-already-open`，派生索引回退定位读取，大响应跳过目录与只读 `fsync` 并无错误落盘
 
-### Requirement: 单事件循环同步提交、多对话树守卫与有界观察流
-Python SHALL 在 `session/session.py`、`session/registry.py`、`session/directive.py`、`session/timeline_commit.py` 与 `session/watch.py` 中维持无 `await` 的同步状态提交临界区与有界事件扇出：
-1. 所有 `ConversationRegistry` 变更（`conversation_spawn` 只读继承父对话宿主 `metadata` 且阻断模型伪造、`set_foreground`、`reparent` 四项原子预检、`birthTools` 冻结、`maxActiveChildren`/`maxDepth`/`remainingDepth` 守卫与宿主 `<= 16 KiB` 自定义隔离 `metadata` 持久化）均在单批 `Journal.append` 中原子落盘；
-2. `directive()` 支持单调受限于 `profile.humanInteraction.allowAskUser` 的 `allowAskUser` 槽位与多模态 `message`，在联合预检阶段拦截纯文本模型当次图片提交（`400 modality-not-supported`）与越权开启 `allowAskUser`（`400 invalid-directive`），并通过交换指纹与并发单飞表去重 `requestId`；`post_event()` 校验 `artifact_refs` 格式与同会话可达性（支持目标对话经 `read_artifact` 读取），复用持久化 `Inbox` 支持 `coalesce_key` 原地合并与单调 `wake`（`wake="never"` 绝不误唤醒 `conversation_observe(wait=True)` 或活跃步边界，严格保护 `Paused` 与在途 `ask_user`）并在 `BoundaryCommit` 第 1 步物化为 `synthetic: True` `conversation_inbox_delivery`；
-3. `WatchStream` 为每个订阅者维护最多 128 条或 1 MiB 的独立有界队列与 `last_delivered_seq`，首帧立即推送 `snapshot`，覆盖 12 类全事件族，并在慢消费溢出时清空队列抛出 `503 slow-observer`（携带 `lastCommitSeq`）。
+### Requirement: 单事件循环同步提交、多对话树守卫、存储分叉与有界观察流
+Python SHALL 在 `server/agent_server.py`、`session/session.py`、`session/registry.py`、`session/directive.py`、`session/timeline_commit.py` 与 `session/watch.py` 中维持无 `await` 的同步状态提交临界区、会话分叉与有界事件扇出：
+1. 所有 `ConversationRegistry` 变更均在单批 `Journal.append` 中原子落盘：`conversation_spawn` 阻断模型伪造 `metadata`，并在 `await resolve_spawn_metadata` 前先在 `commit_lock` 内预校验拓扑/委派约束且预占 `_pending_spawn_ids` 与 `_pending_spawn_counts_by_parent`（阻断并发同名 `409 conversation-already-exists` 或 `maxActiveChildren` 超订），`await` 返回后重验会话打开、调用未取消且父对话仍处于发起该调用的活跃 Turn（否则抛 `cancelled` 绝不残留孤儿子对话），返回 `None` 显式剥离继承 `metadata`，未配置钩子默认只读继承父 `metadata`；`create_session` 与 `conversations.create` 在 `profile.task_board` 启用时原子提交 `conv:<cid>:board`（禁用时传入非空 `initial_tasks` 返回 `400 invalid-input`），且 `conv:<cid>:board` 纳入 `rewind_to_safe_point` 分支作用域；
+2. `directive()` 支持 `allowAskUser`、`settlePolicy(preset: str | None)` 槽位与多模态 `message`，在联合预检阶段校验预设名存在于 `profile.completion.settlePresets`（否则 `400 invalid-directive`；`preset=None` 显式停用预设与默认 `onBeforeSettle`）、拦截纯文本模型当次图片提交（`400 modality-not-supported`）与越权开启 `allowAskUser`，并通过交换指纹与并发单飞表去重 `requestId`；`post_event()` 复用持久化 `Inbox` 支持 `coalesce_key` 原地合并与单调 `wake`；`cancel_conversation` 与恢复/结算路径统一清理 `pauseReason` 与 `pauseNote`；
+3. `AgentServer.fork_session` 原生在存储层校验静默性（省略 `point_id` 时若会话打开忙碌或持久化状态含活跃/`Paused`/未结工作统一抛 `409 session-busy`；指定历史 `point_id` 允许在源会话并发运行后续轮次时切分），沿目标节点父链过滤废弃分支记录与未引用产物，将保留批次重编号为连续 `1..K` 单一未冻结分支，重写 `session:meta.sessionId`、`interaction:*` `sessionId` 及可选新 `metadata`，仅硬链接/复制被引用的 `<sha256>` `.artifacts/` 文件并经临时文件 + `os.fsync` + `os.replace` 原子落盘；
+4. `WatchStream` 为每个订阅者维护最多 128 条或 1 MiB 的独立有界队列与 `last_delivered_seq`，首帧立即推送 `snapshot`（含 `pauseNote`、`activeHeadline` 与可选 `taskBoard` 摘要），覆盖含 `task_board` 在内的 13 类全事件族（`conversation_state` 去重键与负载包含 `pauseNote`），并在慢消费溢出时清空队列抛出 `503 slow-observer`（携带 `lastCommitSeq`）。
 
 #### Scenario: 慢消费者超出有界观察缓冲收到带 lastCommitSeq 的 slow-observer
 - **WHEN** 订阅者读取首帧 `snapshot` 后暂停消费导致待交付事件超过 128 条上限
 - **THEN** 观察流清空未交付缓冲并抛出 `503 slow-observer` 且 `details.lastCommitSeq` 等于最后已交付事件的 `commitSeq`
 
-### Requirement: 11 相位异步驱动、五车道 TurnScheduler 与工具上下文隔离透传
-Python SHALL 在 `core/execution/turn_driver.py`、`core/execution/quotas.py`、`core/tool/turn_scheduler.py`、`core/tool/scheduling_turn.py` 与 `core/tool/background.py` 实现双平面异步执行：
-1. `TurnScheduler` 实现五车道分流（`ImmediateControl`、`SuspendWait`、`ConcurrentPool`、`ExclusiveSerial`、`ExclusiveTerminal`），`SuspendWait` 零并发槽位占用，`tool_approval` 挂起立即释放并发槽位；
-2. 向所有领域工具注入 `reportProgress`（截断至 512 字符并实时推送 `tool_progress`）与只读克隆的对话隔离元数据 `conversation_metadata` / `conversationMetadata`；
-3. 三维配额（单轮软预算按轮归零、单步流与工具看门狗含 `heartbeat()`、会话总 Token 水位触发 `paused(quota_paused)`）在暂停恢复后保留已累计计数。
+### Requirement: 11 相位异步驱动、五车道 TurnScheduler、通用 SettleGate、TaskBoard 与四回调隔离透传
+Python SHALL 在 `core/execution/turn_driver.py`、`core/execution/quotas.py`、`core/tool/task_board.py`、`records/task_board.py`、`core/tool/turn_scheduler.py`、`core/tool/scheduling_turn.py` 与 `core/tool/background.py` 实现双平面异步执行与结算治理：
+1. `TurnScheduler` 实现五车道分流（`ImmediateControl` 含零并发槽位占用的内置 `task_board`、`SuspendWait`、`ConcurrentPool`、`ExclusiveSerial`、`ExclusiveTerminal`），`tool_approval` 挂起立即释放并发槽位；
+2. 向 `ToolContext`、`ApprovalEvaluationContext`、`TurnValidationContext` 与 `TurnSettleContext` 四类宿主回调统一注入深拷贝的 `conversation_metadata` / `conversationMetadata`（支持字典与属性双访问），并向领域工具注入有界 `reportProgress`；
+3. `TaskBoard` 按 `Profile.task_board` 渐进式挂载：禁用时零 Schema、零系统提示词、零存储开销；启用时挂载 Layer 4a `runtime/task-board.md` 与 `task_board(action="update"|"read")`，将动态状态仅按条件（`initial`、`compacted`、`stale`，支持 `initial/compacted + stale` 合并）作为瞬态 Layer 7 `task_board_notice` 注入尾部以保持 Layers 1–5 100% KV Cache 稳定，执行拓扑可见性（`tree | ancestors | self` 及 `allowCommunication=False` 守卫）并在 `conversation_observe` 零采样暴露摘要；
+4. `CompletionGate` 在排空异步工具与活跃直接子对话、完成 `strict` 校验与单 `rev` 有界 `requireCleanOnSettle` 检查后，按 `activeBinding.settlePreset` / `onBeforeSettle` 执行通用结算门控：提供对候选回复可见且保持 KV 前缀一致的 `ctx.probe()`，将 `turnDurationMs` 超时与中断统一绑定 `ctx.signal` 立即中止在途 `probe()`，`continue` 在 `maxSettleBounces` 上限内注入成对 `synthetic: True` `completion_settle_feedback`（绝不伪造 `role: "user"`、绝不提前触发 `turn_completed` 或唤醒父 `observe(wait=True)`），`pause` 进入 `Paused(host_pause)`（保留已接受的 `submit_turn_output` 供 `resume()` 直接重入 `CompletionGate`），`settle` 支持 `normalizedOutput` 并在改写纯文本时安全省略 `TurnRecord.responseRef`；
+5. 三维配额与单轮结算弹回计数在暂停恢复后保留已累计值，仅在从 `idle` 开启新 Turn 时归零。
 
 #### Scenario: 非合作慢工具被有界取消并完整配对回执
 - **WHEN** 对话执行不响应取消的慢工具期间宿主触发 `cancel` 或 `Session.close()`

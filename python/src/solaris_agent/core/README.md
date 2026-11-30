@@ -12,7 +12,7 @@
 - [conversation/](conversation/README.md)：跨对话持久化收件箱与 [delegation/](conversation/delegation/README.md) 协作原语及防环等待图。
 - [execution/](execution/README.md)：11 相位 `ConversationTurnDriver`、三维配额与单飞选择性压缩编排。
 - [model/](model/README.md)：目录模型选择、请求冻结、流式单次尝试、调度历史投影与技能目录。
-- [prompts/](prompts/README.md)：随 wheel 打包分发的 7 份系统提示词 Markdown 资产。
+- [prompts/](prompts/README.md)：随 wheel 打包分发的 8 份系统提示词 Markdown 资产。
 - [recall/](recall/README.md)：物理序 `recall_context` 检索与按需旁路综合。
 - [sideband/](sideband/README.md)：100% KV Cache 前缀共享的非侵入旁路采样原语 `run_sideband` 与受控 `SidebandCommit`。
 - [surface/](surface/README.md)：基于已提交记录派生的纯只读会话、工具事实与 Token 用量视图。

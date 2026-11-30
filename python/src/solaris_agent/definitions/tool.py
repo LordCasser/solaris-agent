@@ -24,10 +24,13 @@ RESERVED_TOOL_NAMES: tuple[str, ...] = (
     "conversation_cancel",
     "background_task",
     "ask_user",
+    "task_board",
     "conversation_consulted",
     "conversation_inbox_delivery",
     "compacted_context_anchor",
     "completion_output_required",
+    "completion_settle_feedback",
+    "task_board_notice",
 )
 
 COLLABORATION_TOOL_NAMES: tuple[str, ...] = (

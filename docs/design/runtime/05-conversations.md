@@ -31,7 +31,7 @@ export interface ConversationRecord {
   parentId: string | null;                // 父对话 ID；顶层根对话（含 reparent 剥离后）为 null
   depth: number;                          // 委派拓扑层级：parentId === null 时为 0，否则为 parent.depth + 1
   readonly profileId: string;             // 绑定的 Profile 角色契约 ID
-  readonly metadata?: Readonly<Record<string, JsonValue>>; // 宿主权威只读隔离属性（<= 16 KiB，禁止模型工具写入，conversation_spawn 只读继承父对话值并透传 ToolContext）
+  readonly metadata?: Readonly<Record<string, JsonValue>>; // 宿主权威只读隔离属性（<= 16 KiB，禁止模型工具写入；conversation_spawn 可经宿主 resolveSpawnMetadata 动态分配独立值或默认继承父对话值，并在工具/审批/校验/结算四类回调一致只读透传）
   readonly createdBy:
     | { readonly kind: 'host' }
     | { readonly kind: 'delegation'; readonly callerId: string; readonly turnId: string; readonly callRef: string };

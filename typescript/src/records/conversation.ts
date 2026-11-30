@@ -18,7 +18,7 @@ export const SIDEBAND_PREFIX = 'sideband:';
 
 export type ConversationLifecycle = 'idle' | 'active' | 'paused' | 'closed';
 
-export type PauseReason = 'user_interrupt' | 'quota_paused';
+export type PauseReason = 'user_interrupt' | 'quota_paused' | 'host_pause';
 
 export type ReActPhase =
   | 'Idle'
@@ -49,6 +49,7 @@ export type ActiveBinding = {
   readonly effort?: ReasoningEffort;
   readonly maxOutputTokens?: number;
   readonly instructionsPreset?: string;
+  readonly settlePreset?: string | null;
   readonly tools: readonly string[];
   readonly allowAskUser: boolean;
   readonly skills?: readonly string[];
@@ -72,6 +73,7 @@ export type ConversationRecord = {
   readonly activeBinding: ActiveBinding;
   readonly lifecycle: ConversationLifecycle;
   readonly pauseReason?: PauseReason;
+  readonly pauseNote?: string;
   readonly activeTurnId: string | null;
   readonly activeBranchId: string;
   readonly messageCount: number;
@@ -345,6 +347,9 @@ export function parseActiveBinding(value: unknown): ActiveBinding {
   if (value.maxOutputTokens !== undefined && (typeof value.maxOutputTokens !== 'number' || !Number.isSafeInteger(value.maxOutputTokens) || value.maxOutputTokens < 1)) {
     throw corrupt();
   }
+  if (value.settlePreset !== undefined && value.settlePreset !== null && (typeof value.settlePreset !== 'string' || value.settlePreset === '')) {
+    throw corrupt();
+  }
   if (!Array.isArray(value.tools) || value.tools.some(item => typeof item !== 'string')) throw corrupt();
   if (typeof value.allowAskUser !== 'boolean') throw corrupt();
   if (value.skills !== undefined && (!Array.isArray(value.skills) || value.skills.some(item => typeof item !== 'string'))) throw corrupt();
@@ -379,6 +384,7 @@ export function parseConversationRecord(cid: string, value: unknown): Conversati
   if (!Array.isArray(value.birthTools) || value.birthTools.some(item => typeof item !== 'string')) throw corrupt();
   if (typeof value.retention !== 'string' || !(RETENTIONS as readonly string[]).includes(value.retention)) throw corrupt();
   if (typeof value.lifecycle !== 'string' || !(LIFECYCLES as readonly string[]).includes(value.lifecycle)) throw corrupt();
+  if (value.pauseNote !== undefined && typeof value.pauseNote !== 'string') throw corrupt();
   if (value.activeTurnId !== null && typeof value.activeTurnId !== 'string') throw corrupt();
   if (typeof value.activeBranchId !== 'string' || value.activeBranchId === '') throw corrupt();
   if (typeof value.messageCount !== 'number' || !Number.isSafeInteger(value.messageCount) || value.messageCount < 0) throw corrupt();

@@ -17,6 +17,9 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
                 | "conversationId"
                 | "retention"
                 | "initialMessage"
+                | "prompt"
+                | "remainingDepth"
+                | "allowAskUser"
                 | "tools"
                 | "model"
                 | "instructions"
@@ -49,6 +52,24 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
             .as_str()
             .ok_or_else(|| Error::new("invalid-arguments", 400))?;
         out["initialMessage"] = json!(s);
+    } else if let Some(prompt) = obj.get("prompt").filter(|v| !v.is_null()) {
+        let s = prompt
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| Error::new("invalid-arguments", 400))?;
+        out["initialMessage"] = json!(s);
+    }
+    if let Some(rem) = obj.get("remainingDepth").filter(|v| !v.is_null()) {
+        let n = rem
+            .as_u64()
+            .ok_or_else(|| Error::new("invalid-arguments", 400))?;
+        out["remainingDepth"] = json!(n);
+    }
+    if let Some(ask) = obj.get("allowAskUser").filter(|v| !v.is_null()) {
+        let b = ask
+            .as_bool()
+            .ok_or_else(|| Error::new("invalid-arguments", 400))?;
+        out["allowAskUser"] = json!(b);
     }
     if let Some(tools) = obj.get("tools").filter(|v| !v.is_null()) {
         let arr = tools

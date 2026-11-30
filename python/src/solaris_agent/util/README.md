@@ -5,7 +5,7 @@
 ## 文件说明
 
 - `__init__.py`：模块导出。
-- `codes.py`：全部 Layers 1–5 公开 `ServiceError` 错误码与 HTTP-neutral 状态提示注册表。
+- `codes.py`：全部公开 `ServiceError` 错误码（含 `v0.6.0` 结算门控、任务板可见性与安全点分叉错误码）与 HTTP-neutral 状态提示注册表。
 - `ids.py`：小写 UUID4 生成（`new_ref`）与格式校验（`is_uuid`）。
 - `json_copy.py`：隔离可变状态的 JSON 深拷贝辅助（`clone`）。
 - `time.py`：可注入 UTC 时钟（`SystemClock`、`use_clock`、`clock`）、ISO-8601 时间戳转换与定时器封装（`call_later`）。

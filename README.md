@@ -16,11 +16,12 @@ Solaris Agent 是面向云端 AI 服务的进程内 Agent SDK。业务应用负�
 
 ## 版本与兼容性
 
-当前整体版本为 **`0.5.0`**，TypeScript、Python、Rust 三个语言包版本均为 `0.5.0`。本版在 Layers 1–5 统一 `Conversation` 异步运行时底座之上，交付内置三模型线协议（`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 四断点前缀缓存与源模型绑定推理签名隔离）、受检多模态 `image` 内容块（`> 8 KiB` 内容寻址 `.bin` 附件与跨纯文本模型占位降级）、12 事件有界 `WatchStream`（含全领域工具 `reportProgress` 与 `503 slow-observer(lastCommitSeq)`）、`Conversation.metadata`、宿主非人类异步事件投递 `postEvent`（`coalesceKey` 原地合并与 `Paused`/`ask_user` 保护）、实时 `context()`/`contextBudget()`、聚焦手动压缩 `compact({ focus?, model? })` 以及 `VolumeLock` `CLOEXEC` 与 `close()` 排空加固。[变更与升级说明](CHANGELOG.md) · [发布记录](docs/release.md#发布记录)
+当前整体版本为 **`0.6.0`**，TypeScript、Python、Rust 三个语言包版本均为 `0.6.0`。本版在 Layers 1–5 统一 `Conversation` 异步运行时与 `0.5.0` 内置三协议/多模态底座之上，交付通用 `CompletionGate` 结算裁决器（`onBeforeSettle`、`settlePresets`、`Directive` `settlePolicy` 运行期热切、候选可见零污染 `ctx.probe()`、不假进 `Idle` 的同轮合成反馈续跑与 `Paused(host_pause)`）、可选每对话结构化任务黑板 `TaskBoard`（默认 `'tree'` 拓扑可见性、第 1 车道零槽位 `task_board` 工具、100% 保 Prefix KV Cache 且兼容 Anthropic Extended Thinking 的第 7 层增量投影、`activeHeadline` 语义进度面与第 13 类 `WatchStream` `task_board` 事件）、动态子对话隔离钩子 `resolveSpawnMetadata` 与四回调一致透传只读 `conversationMetadata`、三语言对齐公开导出 `DefaultProtocol` 装饰器基元，以及存储层原生跨会话安全点分叉 `forkSession`。[变更与升级说明](CHANGELOG.md) · [发布记录](docs/release.md#发布记录)
 
 | 整体版本 | TypeScript 包 | Python 包 | Rust crate | 状态 |
 |---|---|---|---|---|
-| `0.5.0` | `0.5.0` | `0.5.0` | `0.5.0` | 本地发布基线，内置三协议、多模态视觉块、统一有界 `WatchStream`、宿主 `postEvent` 与运行时加固归档 |
+| `0.6.0` | `0.6.0` | `0.6.0` | `0.6.0` | 本地发布基线，通用 `CompletionGate` 结算裁决器、可选 `TaskBoard`、`resolveSpawnMetadata`、公开 `DefaultProtocol` 与存储层 `forkSession` 归档 |
+| `0.5.0` | `0.5.0` | `0.5.0` | `0.5.0` | 历史基线，内置三协议、多模态视觉块、统一有界 `WatchStream`、宿主 `postEvent` 与运行时加固归档 |
 | `0.4.0` | `0.4.0` | `0.4.0` | `0.4.0` | 历史基线，Layers 1–5 统一 Conversation 运行时与三语言独立 Carbon 审查归档 |
 | `0.3.0` | `0.3.0` | `0.3.0` | `0.3.0` | 历史基线，七项按需能力与核心交互归档（末代四通道版本） |
 | `0.2.1` | `0.2.1` | `0.2.1` | `0.2.1` | 历史本地版本，Python 独立分发包 |
@@ -33,7 +34,24 @@ Solaris Agent 是面向云端 AI 服务的进程内 Agent SDK。业务应用负�
 - **`1.0.0` 及之后**：同一大版本内默认保持兼容，常规破坏性变更延期至下一个大版本边界。无法延期的例外必须记录原因、影响范围、升级路径与验证证据。
 - **统一发包与独立 schema**：正式发布时整体版本与三语言包版本同步递增，已发布版本及 tag 不得原地修改。跨语言共同数据契约使用独立的 schema 版本，仅在共同结构或语义变化时递增。
 
-下表列出 `0.5.0` 的全部 12 项共同 schema（历史四通道 `generation-channel`、`workflow-channel`、`interactive-channel`、`loop-channel` 已由 Layer 1 退役并归档）。此前各版的映射见下方历史表及[发布记录](docs/release.md)。
+下表列出 `0.6.0` 的全部 12 项共同 schema（历史四通道 `generation-channel`、`workflow-channel`、`interactive-channel`、`loop-channel` 已由 Layer 1 退役并归档）。此前各版的映射见下方历史表及[发布记录](docs/release.md)。
+
+| 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
+|---|---|---|---|
+| `0.6.0` | `conversation-runtime` | `0.3.0` | [统一 Session / ConversationRegistry、宿主权威四回调一致透传 `Conversation.metadata`、`resolveSpawnMetadata`、声明式 Profile、全模式 `onBeforeSettle`/`settlePresets`、双层工具装配与三维配额](openspec/specs/conversation-runtime/spec.md) |
+| `0.6.0` | `async-execution-engine` | `0.3.0` | [11 相位 ReActLoop、BoundaryCommit 单一漏斗、五车道 ToolScheduler、`CompletionGate` 结算裁决/防悬空守卫/`Paused(host_pause)`、宿主 `postEvent` 与含 `settlePolicy` 槽的正交 Directive](openspec/specs/async-execution-engine/spec.md) |
+| `0.6.0` | `sideband-and-collaboration` | `0.1.0` | [Conversation 级非侵入 sideband 旁路采样（KV 前缀一致）、SidebandCommit 受控写回、成对合成工具记录与只读 probe](openspec/specs/sideband-and-collaboration/spec.md) |
+| `0.6.0` | `context-compaction` | `0.2.0` | [闭合 ContextUnit 寻址、聚焦 `compact({ focus?, model? })` 抢占、紧凑 `maxOutputTokens <= 4096`、`replaced_history_only` 作用域锚点与无锁尾部拼接](openspec/specs/context-compaction/spec.md) |
+| `0.6.0` | `human-interaction` | `0.1.0` | [持久化非破坏性 InteractionChannel、`ask_user`、`tool_approval` 释放槽位审批门控与有界超时默认降级](openspec/specs/human-interaction/spec.md) |
+| `0.6.0` | `session-service` | `0.6.0` | [会话生命周期、存储层原生跨会话安全点分叉 `forkSession`、持久幂等接纳、实时 `context`/`contextBudget`、`taskBoard` 读取、显式 `recover` 与 13 事件有界 `watch`（含 `task_board` 与 `activeHeadline`）](openspec/specs/session-service/spec.md) |
+| `0.6.0` | `session-configuration` | `0.4.0` | [声明式 Profile 配置面、动态绑定切换、会话技能快照与可发现技能目录](openspec/specs/session-configuration/spec.md) |
+| `0.6.0` | `tool-conversations` | `0.6.0` | [本机与 MCP 工具、可选每对话 `TaskBoard`（第 1 车道 `task_board` 工具与保 KV Cache 的第 7 层增量投影）、多模态 `image` 块、全工具 `reportProgress`、附件分页与历史召回](openspec/specs/tool-conversations/spec.md) |
+| `0.6.0` | `timeline-branches` | `0.3.0` | [同文件多分支时间线、安全截点、空闲 rewind、CompactionView 分支继承与附件归属](openspec/specs/timeline-branches/spec.md) |
+| `0.6.0` | `model-catalog` | `0.4.0` | [providerId/modelId 身份、`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 三内置协议与 `DefaultProtocol` 公开装饰基元、源模型签名隔离](openspec/specs/model-catalog/spec.md) |
+| `0.6.0` | `usage-statistics` | `0.3.0` | [逐字段确认的五维总量语义 token 与缓存用量、按 Conversation/Turn/用途只读统计与旁路/压缩计量](openspec/specs/usage-statistics/spec.md) |
+| `0.6.0` | `conversation-delegation` | `0.5.0` | [五正交跨对话工具、`resolveSpawnMetadata` 动态子对话隔离（禁止模型伪造）、`TaskBoard` 拓扑可见性（`tree \| ancestors \| self`）与 `conversation_observe` 零采样黑板摘要、`reparent` 与无环等待图](openspec/specs/conversation-delegation/spec.md) |
+
+**历史映射（`0.5.0` 多协议、多模态与有界观察流本地发布基线）**
 
 | 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
 |---|---|---|---|

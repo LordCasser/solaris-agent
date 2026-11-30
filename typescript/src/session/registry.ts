@@ -1,5 +1,9 @@
 /** Session-owned ConversationRegistry: multi-conversation tree topology, foreground pointer, and reparent (Layer 1). */
-import type { ProfileDefinition, RetentionPolicy } from '../definitions/profile.js';
+import {
+  DEFAULT_TASK_BOARD_MAX_ITEMS,
+  type ProfileDefinition,
+  type RetentionPolicy,
+} from '../definitions/profile.js';
 import { ServiceError } from '../errors/serviceError.js';
 import {
   CONVERSATION_PREFIX,
@@ -16,6 +20,11 @@ import {
   type ConversationRecord,
   type SessionMetaRecord,
 } from '../records/conversation.js';
+import {
+  buildInitialTaskBoard,
+  taskBoardChange,
+  type TaskBoardItemInput,
+} from '../records/taskBoard.js';
 import type { Change } from '../storage/journal.js';
 import { newRef } from '../util/ids.js';
 import { clone } from '../util/json.js';
@@ -38,6 +47,10 @@ export type CreateConversationOptions = {
   readonly allowAskUser?: boolean;
   readonly remainingDepth?: number;
   readonly metadata?: Record<string, unknown>;
+  readonly initialTasks?: readonly TaskBoardItemInput[];
+  readonly reservedIds?: ReadonlySet<string>;
+  readonly reservedChildCount?: number;
+  readonly commitSeq?: number;
   readonly createdBy?: ConversationCreator;
   readonly branchId: string;
 };
@@ -214,6 +227,8 @@ export class ConversationRegistry {
     readonly profileId: string;
     readonly branchId: string;
     readonly metadata?: Record<string, unknown>;
+    readonly initialTasks?: readonly TaskBoardItemInput[];
+    readonly commitSeq?: number;
     readonly workspaceInstructions?: string;
     readonly maxSessionTokens?: number | null;
     readonly createdAt?: string;
@@ -265,10 +280,25 @@ export class ConversationRegistry {
       createdAt,
     };
 
+    if (profile.taskBoard === undefined && params.initialTasks !== undefined && params.initialTasks.length > 0) {
+      throw new ServiceError('invalid-input', 400, { field: 'initialTasks', reason: 'task-board-disabled' });
+    }
+    const initialBoard = buildInitialTaskBoard({
+      conversationId: ROOT_CONVERSATION_ID,
+      initialTasks: params.initialTasks,
+      maxItems: profile.taskBoard?.maxItems ?? DEFAULT_TASK_BOARD_MAX_ITEMS,
+      commitSeq: params.commitSeq ?? 1,
+      createdAt,
+    });
+
     return {
       meta,
       root,
-      changes: [sessionMetaChange(meta), conversationChange(root)],
+      changes: [
+        sessionMetaChange(meta),
+        conversationChange(root),
+        ...(initialBoard === null ? [] : [taskBoardChange(initialBoard)]),
+      ],
     };
   }
 
@@ -305,7 +335,8 @@ export class ConversationRegistry {
       if (parent.remainingDepth <= 0 || parent.depth + 1 > parent.maxDepthCeiling) {
         throw new ServiceError('max-depth-exceeded', 409, { depth: parent.depth + 1, ceiling: parent.maxDepthCeiling });
       }
-      if (delegation !== undefined && this.nonClosedChildCount(parentId) >= delegation.maxActiveChildren) {
+      const inFlightChildren = options.reservedChildCount ?? 0;
+      if (delegation !== undefined && this.nonClosedChildCount(parentId) + inFlightChildren >= delegation.maxActiveChildren) {
         throw new ServiceError('max-active-children', 409, {
           parentId,
           limit: delegation.maxActiveChildren,
@@ -317,7 +348,7 @@ export class ConversationRegistry {
     if (!CONVERSATION_ID_SHAPE.test(conversationId)) {
       throw new ServiceError('invalid-input', 400, { field: 'conversationId' });
     }
-    if (this.map.has(conversationId)) {
+    if (this.map.has(conversationId) || options.reservedIds?.has(conversationId) === true) {
       throw new ServiceError('conversation-already-exists', 409, { conversationId });
     }
 
@@ -359,6 +390,7 @@ export class ConversationRegistry {
       ?? childProfile.retention;
     const cleanMetadata = validateConversationMetadata(options.metadata);
 
+    const createdAt = now();
     const record: ConversationRecord = {
       conversationId,
       parentId,
@@ -376,10 +408,27 @@ export class ConversationRegistry {
       messageCount: 0,
       stagedBackfills: [],
       ...(cleanMetadata === undefined ? {} : { metadata: cleanMetadata }),
-      createdAt: now(),
+      createdAt,
     };
 
-    return { record, changes: [conversationChange(record)] };
+    if (childProfile.taskBoard === undefined && options.initialTasks !== undefined && options.initialTasks.length > 0) {
+      throw new ServiceError('invalid-input', 400, { field: 'initialTasks', reason: 'task-board-disabled' });
+    }
+    const initialBoard = buildInitialTaskBoard({
+      conversationId,
+      initialTasks: options.initialTasks,
+      maxItems: childProfile.taskBoard?.maxItems ?? DEFAULT_TASK_BOARD_MAX_ITEMS,
+      commitSeq: options.commitSeq ?? 1,
+      createdAt,
+    });
+
+    return {
+      record,
+      changes: [
+        conversationChange(record),
+        ...(initialBoard === null ? [] : [taskBoardChange(initialBoard)]),
+      ],
+    };
   }
 
   /** Prepare atomic foreground conversation switch (`session.setForeground`). */
@@ -409,6 +458,7 @@ export class ConversationRegistry {
   prepareReparent(
     conversationId: string,
     newParentId: string,
+    reservedChildCount = 0,
   ): {
     oldParentId: string | null;
     updatedRecords: ConversationRecord[];
@@ -467,7 +517,7 @@ export class ConversationRegistry {
     }
     const newParentProfile = this.profiles.get(newParent.profileKey);
     if (newParentProfile?.delegation !== undefined) {
-      if (this.nonClosedChildCount(newParentId) >= newParentProfile.delegation.maxActiveChildren) {
+      if (this.nonClosedChildCount(newParentId) + reservedChildCount >= newParentProfile.delegation.maxActiveChildren) {
         throw new ServiceError('max-active-children', 409, {
           parentId: newParentId,
           limit: newParentProfile.delegation.maxActiveChildren,

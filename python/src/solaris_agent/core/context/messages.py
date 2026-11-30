@@ -11,6 +11,7 @@ from ..prompts import (
     guard_prompt,
     scheduling_base_prompt,
     submit_output_prompt,
+    task_board_prompt,
 )
 from .units import project_effective_messages
 
@@ -34,6 +35,7 @@ def assemble_system_prompt(
     can_comm: bool | None = None,
     has_submit_output: bool = False,
     has_ask_user: bool = False,
+    has_task_board: bool = False,
     scheduling_limit: int | None = None,
 ) -> str:
     """Assemble deterministic system prompt with strict Layer 4a/4b capability gating."""
@@ -74,6 +76,8 @@ def assemble_system_prompt(
         parts.append(_COMMUNICATION_ONLY_PROMPT)
     if has_ask_user:
         parts.append(ask_user_prompt())
+    if has_task_board:
+        parts.append(task_board_prompt())
     # P0-5: Inject schedulingGuidance ONCE and ONLY when toolScheduling is active AND tools exist!
     if scheduling_limit is not None and active_tool_defs:
         parts.append(f"<tool_scheduling>\n{scheduling_base_prompt(scheduling_limit)}\n</tool_scheduling>")

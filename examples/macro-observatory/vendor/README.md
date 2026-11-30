@@ -1,13 +1,13 @@
 # 示例本地消费的 SDK 打包产物（`vendor/`）
 
-本目录存放 `macro-observatory` 示例应用作为生产依赖安装的 `solaris-agent` 标准 `npm pack` 打包产物（`solaris-agent-0.4.0.tgz`）。示例仅从 `solaris-agent` 包根入口导入公开 API，通过 `package-lock.json` 锁定 tarball 完整性，不对仓库 `../../typescript/src` 产生运行时相对路径依赖。
+本目录存放 `macro-observatory` 示例应用作为生产依赖安装的 `solaris-agent` 标准 `npm pack` 打包产物（`solaris-agent-0.6.0.tgz`）。示例仅从 `solaris-agent` 包根入口导入公开 API，通过 `package-lock.json` 锁定 tarball 完整性，不对仓库 `../../typescript/src` 产生运行时相对路径依赖。
 
 ## 当前固定基线
 
-- **包文件名**：`solaris-agent-0.4.0.tgz`
-- **源码基线**：`solaris-agent@0.4.0`（Layers 1–5 统一单概念 `Conversation` + `defineProfile` 运行时），由 `typescript/` 标准构建后执行 `npm pack` 生成（188 个打包文件）。
-- **SHA-256**：`a9146c562908df09ee84bb01214adc28f4931f1fb23fa7264486dd307e06a2eb`
-- **示例验收**：`npm run check` 通过。`npm test` 与 `npm run test:package` 各 125 项通过、1 项按环境门控跳过。隔离安装的 SDK 运行时变更也会改变 `macroImplementationHash`。
+- **包文件名**：`solaris-agent-0.6.0.tgz`
+- **源码基线**：`solaris-agent@0.6.0`（Layers 1–5 + 多协议/多模态 + 通用 `CompletionGate` 结算裁决器、对话级 `TaskBoard`、`resolveSpawnMetadata` 与原生 `forkSession`），由 `typescript/` 标准构建后执行 `npm pack` 生成（201 个打包文件）。
+- **SHA-256**：`da0b39e4d6c32638595e7fe7c7e1ce5ff3871f33ae6955458bde79bba9056ca5`
+- **示例验收**：`npm run check` 通过。`npm test` 与 `npm run test:package` 各 126 项通过、1 项按环境门控跳过。隔离安装的 SDK 运行时变更也会改变 `macroImplementationHash`。
 - **真实模型验收**：提供 `test/macro-real-smoke.test.ts`（环境变量 `SOLARIS_REAL_PROVIDER=1` 启用）验证真实模型在 `macro-hourly` Profile 下调用 `macro_snapshot`、按 `read_artifact` 续读至 `done=true` 并通过 `submit_turn_output` 提交校验报告。运行步骤见[示例 README](../README.md#真实模型单轮冒烟)。
 
 ## 刷新本地 SDK 包的步骤
@@ -19,7 +19,7 @@ npm --prefix typescript run build
 npm pack ./typescript --pack-destination examples/macro-observatory/vendor
 cd examples/macro-observatory
 npm uninstall solaris-agent --ignore-scripts
-npm install --save-exact ./vendor/solaris-agent-0.4.0.tgz --ignore-scripts
+npm install --save-exact ./vendor/solaris-agent-0.6.0.tgz --ignore-scripts
 npm run check
 npm test
 npm run test:package

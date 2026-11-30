@@ -10,6 +10,9 @@ pub(crate) const SYNTHETIC_CONSULTED_TOOL: &str = "conversation_consulted";
 pub(crate) const SYNTHETIC_INBOX_TOOL: &str = "conversation_inbox_delivery";
 pub(crate) const SYNTHETIC_COMPACTION_ANCHOR_TOOL: &str = "compacted_context_anchor";
 pub(crate) const SYNTHETIC_COMPLETION_REMINDER_TOOL: &str = "completion_output_required";
+pub(crate) const SYNTHETIC_GATE_REMINDER_TOOL: &str = "completion_gate_reminder";
+pub(crate) const SYNTHETIC_SETTLE_FEEDBACK_TOOL: &str = "completion_settle_feedback";
+pub(crate) const SYNTHETIC_TASK_BOARD_NOTICE_TOOL: &str = "task_board_notice";
 
 pub(crate) fn build_synthetic_exchange(
     tool_name: &str,
@@ -32,6 +35,64 @@ pub(crate) fn build_synthetic_exchange(
         "arguments": arg_str,
         "result": res_str,
         "isError": is_error,
+        "createdAt": now(),
+    })
+}
+
+pub(crate) fn build_task_board_clean_reminder_exchange(
+    rev: u64,
+    in_progress_ids: &[String],
+    message: &str,
+) -> Value {
+    let id = new_ref();
+    json!({
+        "callId": format!("syn_board_{}", &id[..12]),
+        "callRef": new_ref(),
+        "toolName": SYNTHETIC_GATE_REMINDER_TOOL,
+        "arguments": json!({"mode": "task_board", "rev": rev}).to_string(),
+        "result": json!({
+            "error": {
+                "code": "task-board-in-progress",
+                "inProgressIds": in_progress_ids,
+                "message": message,
+            }
+        }).to_string(),
+        "isError": false,
+        "createdAt": now(),
+    })
+}
+
+pub(crate) fn build_settle_feedback_exchange(
+    feedback: &str,
+    bounce: usize,
+    max_bounces: usize,
+    source: Option<&str>,
+    preset: Option<&str>,
+) -> Value {
+    let id = new_ref();
+    let mut args = json!({"bounce": bounce});
+    if let Some(src) = source {
+        args["source"] = json!(src);
+    }
+    if let Some(p) = preset {
+        args["preset"] = json!(p);
+    }
+    let mut res = json!({
+        "action": "continue",
+        "feedback": feedback,
+        "bounce": bounce,
+        "maxBounces": max_bounces,
+    });
+    if let Some(src) = source {
+        res["source"] = json!(src);
+    }
+    json!({
+        "callId": format!("syn_settle_{}", &id[..12]),
+        "callRef": new_ref(),
+        "toolName": SYNTHETIC_SETTLE_FEEDBACK_TOOL,
+        "arguments": args.to_string(),
+        "result": res.to_string(),
+        "isError": false,
         "createdAt": now(),
     })
 }

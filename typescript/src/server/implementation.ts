@@ -14,17 +14,27 @@ function profileDescriptor(profile: ProfileDefinition): Record<string, unknown> 
     models: profile.models,
     tools: [...profile.tools].sort(),
     ...(profile.deferredTools === undefined ? {} : { deferredTools: [...profile.deferredTools].sort() }),
-    completion: profile.completion.mode === 'open'
-      ? { mode: 'open' }
-      : {
-          mode: profile.completion.mode,
-          outputSchema: profile.completion.outputSchema,
-          hasValidator: profile.completion.validate !== undefined,
-        },
+    completion: {
+      ...(profile.completion.mode === 'open'
+        ? { mode: 'open' }
+        : {
+            mode: profile.completion.mode,
+            outputSchema: profile.completion.outputSchema,
+            hasValidator: profile.completion.validate !== undefined,
+          }),
+      ...(profile.completion.onBeforeSettle === undefined ? {} : { hasSettlePolicy: true }),
+      ...(profile.completion.settlePresets === undefined
+        ? {}
+        : { settlePresetNames: Object.keys(profile.completion.settlePresets).sort() }),
+      ...(profile.completion.maxSettleBounces === undefined
+        ? {}
+        : { maxSettleBounces: profile.completion.maxSettleBounces }),
+    },
     retention: profile.retention,
     ...(profile.delegation === undefined ? {} : { delegation: profile.delegation }),
     ...(profile.toolScheduling === undefined ? {} : { toolScheduling: profile.toolScheduling }),
     ...(profile.background === undefined ? {} : { background: profile.background }),
+    ...(profile.taskBoard === undefined ? {} : { taskBoard: profile.taskBoard }),
     ...(profile.humanInteraction === undefined
       ? {}
       : {

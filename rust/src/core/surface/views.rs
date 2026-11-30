@@ -21,6 +21,8 @@ use crate::records::conversation::{
     load_conversation_turns,
 };
 use crate::records::interaction::load_interactions;
+use crate::records::synthetic::SYNTHETIC_TASK_BOARD_NOTICE_TOOL;
+use crate::records::task_board::{compute_task_board_notice, load_task_board};
 use crate::records::timeline::checked_timeline;
 
 pub(crate) fn project_tool_facts(
@@ -130,6 +132,9 @@ pub(crate) fn project_session_view(
         if let Some(pr) = val.get("pauseReason").filter(|v| !v.is_null()) {
             item["pauseReason"] = pr.clone();
         }
+        if let Some(pn) = val.get("pauseNote").filter(|v| !v.is_null()) {
+            item["pauseNote"] = pn.clone();
+        }
         if let Some(meta) = val.get("metadata").filter(|v| v.is_object()) {
             item["metadata"] = meta.clone();
         }
@@ -171,15 +176,23 @@ pub(crate) fn project_conversation_activity(
             _ => "Paused",
         })
     };
+    let board = load_task_board(records, conversation_id);
     let mut out = json!({
         "conversationId": conversation_id,
         "lifecycle": lifecycle,
         "phase": phase,
         "activeTurnId": active_turn.and_then(|t| t["turnId"].as_str()),
+        "activeHeadline": board.as_ref().map(|b| b["activeHeadline"].clone()).unwrap_or(Value::Null),
         "pendingInteractions": pending.iter().filter_map(|p| p["interactionId"].as_str()).collect::<Vec<_>>(),
     });
+    if let Some(ref b) = board {
+        out["taskBoard"] = b["summary"].clone();
+    }
     if let Some(pr) = conv.get("pauseReason").filter(|v| !v.is_null()) {
         out["pauseReason"] = pr.clone();
+    }
+    if let Some(pn) = conv.get("pauseNote").filter(|v| !v.is_null()) {
+        out["pauseNote"] = pn.clone();
     }
     out
 }
@@ -206,11 +219,18 @@ pub(crate) fn project_watch_snapshot(
             "lifecycle": act["lifecycle"],
             "phase": act["phase"],
             "activeTurnId": act["activeTurnId"],
+            "activeHeadline": act["activeHeadline"],
             "pendingInteractions": act["pendingInteractions"],
             "conversations": [act],
         });
+        if let Some(tb) = out["conversations"][0].get("taskBoard").cloned() {
+            out["taskBoard"] = tb;
+        }
         if let Some(pr) = out["conversations"][0].get("pauseReason").cloned() {
             out["pauseReason"] = pr;
+        }
+        if let Some(pn) = out["conversations"][0].get("pauseNote").cloned() {
+            out["pauseNote"] = pn;
         }
         return out;
     }
@@ -306,7 +326,7 @@ pub(crate) fn project_context_budget(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let wire_msgs = build_model_messages_for_model(
+    let mut wire_msgs = build_model_messages_for_model(
         &sys_prompt,
         &raw_msgs,
         comp.as_ref(),
@@ -316,6 +336,33 @@ pub(crate) fn project_context_budget(
         model_supports_image(model_entry),
         Some(model_key),
     )?;
+    if let Some(ref tb_cfg) = profile.task_board {
+        let board = load_task_board(records, conversation_id);
+        if let Some(notice) = compute_task_board_notice(
+            board.as_ref(),
+            &raw_msgs,
+            comp.as_ref(),
+            tb_cfg.stale_steps_reminder,
+        ) {
+            wire_msgs.push(json!({
+                "role": "assistant",
+                "content": "",
+                "blocks": [],
+                "synthetic": true,
+                "toolCalls": [{
+                    "id": notice.call_id,
+                    "name": SYNTHETIC_TASK_BOARD_NOTICE_TOOL,
+                    "arguments": json!({"reason": notice.reason, "rev": notice.rev}).to_string(),
+                }],
+            }));
+            wire_msgs.push(json!({
+                "role": "tool",
+                "callId": notice.call_id,
+                "content": notice.content,
+                "synthetic": true,
+            }));
+        }
+    }
     let payload = build_wire_payload(
         model_entry,
         wire_msgs,

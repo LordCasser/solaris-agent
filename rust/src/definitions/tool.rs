@@ -58,10 +58,14 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "conversation_cancel",
     "background_task",
     "ask_user",
+    "task_board",
     "conversation_consulted",
     "conversation_inbox_delivery",
     "compacted_context_anchor",
     "completion_output_required",
+    "completion_gate_reminder",
+    "completion_settle_feedback",
+    "task_board_notice",
     "tool_scheduling_results",
 ];
 
@@ -107,6 +111,7 @@ pub struct ApprovalEvaluationContext {
     pub parent_conversation_id: Option<String>,
     pub depth: u32,
     pub profile_key: String,
+    pub conversation_metadata: Option<Value>,
     pub turn_id: String,
     pub call_id: String,
     pub call_ref: String,

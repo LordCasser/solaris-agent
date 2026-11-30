@@ -70,8 +70,10 @@ fn declared_int(value: &Value) -> Option<u64> {
 
 /// 直调按 wire 名取目录项。`wireModelId` 非空时用它,否则用 `id`。
 /// 恰好一条才返回;多条是歧义,不取第一条。没有 models 或没有命中时为 `None`。
-#[cfg(test)]
-fn unique_wire_model<'a>(provider: &'a Value, payload: &'a Value) -> Result<Option<&'a Value>> {
+pub(super) fn unique_wire_model<'a>(
+    provider: &'a Value,
+    payload: &'a Value,
+) -> Result<Option<&'a Value>> {
     let Some(wire) = payload.get("model").and_then(Value::as_str) else {
         return Ok(None);
     };

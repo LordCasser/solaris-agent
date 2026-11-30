@@ -6,5 +6,5 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [agent_server.rs](agent_server.rs) | 实现 `AgentServerOptions`、`CreateSessionOptions`、`AgentServer` 与 `create_agent_server`：管理已打开会话表、冷开重放与漂移检测、`reserve_for_deletion` 忙碌检查（忙碌会话返回 `409 session-busy`）以及级联释放卷锁 |
-| [implementation.rs](implementation.rs) | 基于规范化 JSON 计算 `implementationHash`（纳入 Profile 模型/工具/限制/完成策略/HITL 配置及每个注册工具的 `approval_policy`、`usage_prompt`、`background` 等），用于冷开时检测代码漂移 |
+| [agent_server.rs](agent_server.rs) | 实现 `AgentServerOptions`（含 `resolve_spawn_metadata`）、`CreateSessionOptions`（含 `initial_tasks`）、`ForkSessionOptions`、`AgentServer`（含存储层单分支重写与仅复制被引用附件的 `fork_session`）与 `create_agent_server`：管理已打开会话表、冷开重放与漂移检测、静默检查（`409 session-busy`）以及级联释放卷锁 |
+| [implementation.rs](implementation.rs) | 基于规范化 JSON 计算 `implementationHash`（纳入 Profile 模型/工具/限制/完成策略与 `hasSettlePolicy`/`settlePresetNames`/`maxSettleBounces`/`taskBoard`、HITL 配置及每个注册工具属性），用于冷开时检测代码漂移 |

@@ -2,7 +2,7 @@
 /** Out-of-tree package-boundary check for `solaris-agent` (Layers 1–5).
  *
  *  Runs `npm pack` (triggering `prepack -> npm run build`), validates archive contents
- *  (strict allowlist + all 7 packaged prompt assets), installs the real `.tgz` into a
+ *  (strict allowlist + all 8 packaged prompt assets), installs the real `.tgz` into a
  *  throwaway consumer outside the source tree, and verifies BOTH ESM runtime execution
  *  across all 5 layers AND `tsc --noEmit --strict` type checking via bare `solaris-agent`. */
 import assert from 'node:assert/strict';
@@ -25,6 +25,7 @@ const REQUIRED_PROMPT_ASSETS = [
   'package/dist/src/core/prompts/scheduling/base.md',
   'package/dist/src/core/prompts/runtime/submit-output.md',
   'package/dist/src/core/prompts/runtime/delegation.md',
+  'package/dist/src/core/prompts/runtime/task-board.md',
   'package/dist/src/core/prompts/compaction/selective-plan.md',
   'package/dist/src/core/prompts/interaction/ask-user.md',
 ];
@@ -79,6 +80,7 @@ const mainProfile = defineProfile({
   instructions: 'Coordinate tasks.',
   models: { default: 'prov/fast', allowed: ['prov/fast'], defaultEffort: 'low' },
   tools: ['deploy', 'status'],
+  taskBoard: true,
   completion: {
     mode: 'collaborative',
     outputSchema: {
@@ -86,6 +88,8 @@ const mainProfile = defineProfile({
       properties: { summary: { type: 'string' } },
       required: ['summary'],
     },
+    onBeforeSettle: () => ({ action: 'settle' }),
+    settlePresets: { strictGoal: () => ({ action: 'settle' }) },
   },
   retention: 'persistent',
   delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
@@ -126,11 +130,13 @@ const protocol = {
       assert.ok(request.payload.messages[0].content.includes('DEPLOY_GUIDANCE_PKG_CHECK'));
       assert.ok((request.payload.tools ?? []).some(t => t.name === 'ask_user'));
       assert.ok((request.payload.tools ?? []).some(t => t.name === 'submit_turn_output'));
+      assert.ok((request.payload.tools ?? []).some(t => t.name === 'task_board'));
       yield {
         type: 'result',
         text: '',
         stop: 'tools',
         toolCalls: [
+          { id: 'c0', name: 'task_board', arguments: '{"action":"update","items":[{"id":"t1","title":"Deploy staging","status":"done"}]}' },
           { id: 'c1', name: 'deploy', arguments: '{"env":"staging"}' },
           { id: 'c2', name: 'status', arguments: '{}' },
         ],
@@ -161,12 +167,18 @@ const server = await createAgentServer({
   providers,
   registeredTools: [riskyTool, safeTool],
   resolveCredential: () => 'secret',
+  resolveSpawnMetadata: ({ childConversationId }) => ({ sandbox: childConversationId }),
   protocol,
 });
 
-const session = await server.createSession({ sessionId: randomUUID(), profileId: 'coordinator' });
+const session = await server.createSession({
+  sessionId: randomUUID(),
+  profileId: 'coordinator',
+  initialTasks: [{ id: 't1', title: 'Deploy staging', status: 'in_progress' }],
+});
 const main = session.conversations.get('main');
 assert.ok(main);
+assert.equal(main.taskBoard()?.activeHeadline, 'Deploy staging');
 
 // Layer 1 + 2 + 5: start turn -> approve deploy (after slot release) -> answer ask_user -> contract output
 await main.followUp('run release ' + 'X'.repeat(600));
@@ -218,9 +230,12 @@ assert.ok(main.activeCompactionView() !== null);
 await session.rewind(spBefore);
 assert.equal(session.conversations.get('main').activeCompactionView(), null);
 
-// Layer 1: child conversation create + cold reopen
+// Layer 1: child conversation create + forkSession + cold reopen
 const child = await session.conversations.create({ conversationId: 'w1', parentId: 'main', profileId: 'worker' });
 assert.equal(child.record().depth, 1);
+const forked = await server.forkSession(session.sessionId, { metadata: { forkedFromPkg: true } });
+assert.notEqual(forked.sessionId, session.sessionId);
+assert.equal(forked.taskBoard('main')?.summary.done, 1);
 await server.close();
 
 assert.equal(new ServiceError('x').code, 'x');
@@ -241,16 +256,22 @@ const CONSUMER_TS = `import {
   type CompactionOutcome,
   type ConversationHandle,
   type DirectiveBehavior,
+  type ForkSessionOptions,
   type InputContentPart,
   type InteractionChannel,
   type PostEventOptions,
   type PostEventResult,
   type ProbeResult,
+  type ResolveSpawnMetadata,
   type SidebandSpec,
+  type TaskBoardRecord,
+  type TurnSettleContext,
   type WatchEvent,
 } from 'solaris-agent';
 
 export async function typeCheck(server: AgentServer): Promise<void> {
+  const spawnHook: ResolveSpawnMetadata = ({ childConversationId }) => ({ cid: childConversationId });
+  void spawnHook;
   const tool = defineTool({
     name: 'ping',
     description: 'Ping.',
@@ -268,7 +289,15 @@ export async function typeCheck(server: AgentServer): Promise<void> {
     instructions: 'hi',
     models: { default: 'prov/fast' },
     tools: [tool.name],
-    completion: { mode: 'open' },
+    taskBoard: true,
+    completion: {
+      mode: 'open',
+      onBeforeSettle: (ctx: TurnSettleContext) => {
+        void ctx.taskBoard;
+        void ctx.conversationMetadata;
+        return { action: 'settle' };
+      },
+    },
     humanInteraction: { allowAskUser: true },
   });
   void profile;
@@ -279,10 +308,21 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   void anthropicMessages;
   void ServiceError;
   void ModelError;
-  const session = await server.createSession({ metadata: { worktree: '/tmp/wt' } });
+  const session = await server.createSession({
+    metadata: { worktree: '/tmp/wt' },
+    initialTasks: [{ id: 'init', title: 'Setup', status: 'pending' }],
+  });
   const handle: ConversationHandle = session.conversations.foreground();
+  const board: TaskBoardRecord | null = handle.taskBoard();
+  void board;
+  const forkOpts: ForkSessionOptions = { metadata: { forked: true } };
+  const forked = await server.forkSession(session.sessionId, forkOpts);
+  void forked;
   const parts: InputContentPart[] = [{ type: 'text', text: 'hello' }];
-  const behaviors: DirectiveBehavior[] = [{ type: 'message', content: parts }];
+  const behaviors: DirectiveBehavior[] = [
+    { type: 'message', content: parts },
+    { type: 'settlePolicy', preset: null },
+  ];
   await handle.directive('followUp', behaviors);
   const postOpts: PostEventOptions = { source: 'monitor', content: 'ready', coalesceKey: 'k1', wake: 'if_active' };
   const postRes: PostEventResult = await handle.postEvent(postOpts);

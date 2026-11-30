@@ -2,9 +2,10 @@
 """Verify that the built ``solaris-agent`` wheel is self-contained and consumable out-of-tree.
 
 Builds a wheel from an isolated temporary copy of ``pyproject.toml``, ``README.md``,
-``LICENSE``, and ``src/``, verifies all 7 packaged prompt assets and zero runtime
+``LICENSE``, and ``src/``, verifies all 8 packaged prompt assets and zero runtime
 dependencies, installs the wheel into a fresh virtual environment, and exercises
-Layers 1–5 strictly through the public ``solaris_agent`` root exports.
+Layers 1–5 + v0.6.0 SettleGate, TaskBoard, and fork_session strictly through the
+public ``solaris_agent`` root exports.
 
 Run from ``python/``:
     .venv/bin/python scripts/check-package.py
@@ -36,6 +37,7 @@ EXPECTED_PROMPTS = {
     "solaris_agent/core/prompts/interaction/ask-user.md",
     "solaris_agent/core/prompts/runtime/delegation.md",
     "solaris_agent/core/prompts/runtime/submit-output.md",
+    "solaris_agent/core/prompts/runtime/task-board.md",
     "solaris_agent/core/prompts/scheduling/base.md",
 }
 EXTRA_MARKER = re.compile(r'extra\s*==\s*["\']([^"\']+)["\']')
@@ -50,6 +52,7 @@ from pathlib import Path
 
 import solaris_agent
 from solaris_agent import (
+    DefaultProtocol,
     ModelError,
     ServiceError,
     create_agent_server,
@@ -101,12 +104,13 @@ class OfflineProto:
 
 async def main():
     with tempfile.TemporaryDirectory() as td:
+        assert callable(getattr(DefaultProtocol(), "stream", None))
         echo = define_tool(
             name="echo",
             description="Echo",
             usage_prompt="Echo back text.",
             parameters={"type": "object", "required": ["v"], "properties": {"v": {"type": "string"}}},
-            execute=lambda args, _c: {"echoed": args["v"]},
+            execute=lambda args, ctx: {"echoed": args["v"], "meta": ctx.conversation_metadata},
         )
         prof = define_profile(
             id="main",
@@ -116,9 +120,11 @@ async def main():
             completion={
                 "mode": "strict",
                 "outputSchema": {"type": "object", "required": ["result"], "properties": {"result": {"type": "string"}}},
+                "onBeforeSettle": lambda ctx: {"action": "settle"},
             },
             tool_scheduling={"maxConcurrentTools": 2},
             human_interaction={"allowAskUser": True, "askTimeoutMs": 5000},
+            task_board={"requireCleanOnSettle": False},
         )
         session_box = []
         srv = create_agent_server(
@@ -135,15 +141,27 @@ async def main():
             on_interaction=lambda r: session_box and asyncio.create_task(
                 session_box[0].interactions.resolve(r["interactionId"], {"answer": "yes"})
             ),
+            resolve_spawn_metadata=lambda ctx: ctx.parent_metadata,
         )
         try:
-            sess = await srv.create_session(session_id="pkg-s1", profile_id="main")
+            sess = await srv.create_session(
+                session_id="pkg-s1",
+                profile_id="main",
+                metadata={"env": "wheel-test"},
+                initial_tasks=[{"id": "t1", "title": "Consumer task", "status": "done"}],
+            )
             session_box.append(sess)
             await sess.submit("run end-to-end")
             await sess.when_idle(timeout_s=5.0)
             assert sess.turns("main")[-1]["output"] == {"result": "PASS"}
+            assert sess.task_board()["rev"] == 1
             pr = await sess.conversations.foreground().probe(prompt="status?")
             assert pr["text"] == "probe-ok"
+
+            forked = await srv.fork_session("pkg-s1", new_session_id="pkg-fork-1")
+            assert forked.turns("main")[-1]["output"] == {"result": "PASS"}
+            assert forked.task_board()["rev"] == 1
+            await forked.close()
             await sess.close()
 
             reopened = await srv.open_session("pkg-s1")

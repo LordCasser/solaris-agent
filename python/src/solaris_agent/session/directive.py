@@ -13,7 +13,17 @@ from ..records.media import parts_plain_text, validate_content_parts
 from ..util.json_copy import clone
 
 VALID_CONTROLS = ("followUp", "steer", "interrupt", "cancel")
-SINGLETON_SLOTS = ("model", "effort", "maxOutputTokens", "instructions", "tools", "allowAskUser", "skills", "timeout")
+SINGLETON_SLOTS = (
+    "model",
+    "effort",
+    "maxOutputTokens",
+    "instructions",
+    "tools",
+    "allowAskUser",
+    "skills",
+    "timeout",
+    "settlePolicy",
+)
 SKILL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -207,6 +217,25 @@ def normalize_and_validate_directive(
             if type(dur) is not int or dur < 1:
                 raise ServiceError("invalid-limits", 400, {"field": "turnDurationMs"})
             normalized.append({"type": "timeout", "turnDurationMs": dur})
+        elif btype == "settlePolicy":
+            extra = set(item) - {"type", "preset"}
+            if extra or "preset" not in item:
+                raise ServiceError("invalid-directive", 400, {"field": "settlePolicy"})
+            raw_preset = item["preset"]
+            if raw_preset is None:
+                normalized.append({"type": "settlePolicy", "preset": None})
+            elif isinstance(raw_preset, str) and raw_preset.strip():
+                preset_name = raw_preset.strip()
+                presets = (profile.completion or {}).get("settlePresets")
+                if not isinstance(presets, dict) or preset_name not in presets:
+                    raise ServiceError(
+                        "invalid-directive",
+                        400,
+                        {"slot": "settlePolicy", "preset": preset_name},
+                    )
+                normalized.append({"type": "settlePolicy", "preset": preset_name})
+            else:
+                raise ServiceError("invalid-directive", 400, {"field": "settlePolicy.preset"})
 
     if control != "cancel":
         # Pre-flight validate merged target binding B_next BEFORE any state mutation or stream abort!

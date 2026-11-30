@@ -98,7 +98,7 @@
 
 | 唤醒事件源 | 触发条件 | 写入 `conversation_observe` 回执的 `wakeReason` 与状态 |
 |---|---|---|
-| **① 被观察目标状态收敛或挂起** | `conversationIds` 中任一目标从 `active` 转为 `idle`（本轮完成，附最新 `turnOutput`）、转为 `paused`（含 `approval_pending` 待审批通知）、转为 `closed`，或被 `reparent` 移出当前监督子树 | `reason: 'target_settled' \| 'target_paused' \| 'target_reparented'` + 各目标最新快照 |
+| **① 被观察目标状态收敛或挂起** | `conversationIds` 中任一目标从 `active` 转为 `idle`（本轮完成，附最新 `turnOutput`）、转为 `paused`（含 `approval_pending` 或 `host_pause` 通知）、转为 `closed`，或被 `reparent` 移出当前监督子树 | `reason: 'target_settled' \| 'target_paused' \| 'target_reparented'` + 各目标最新快照（对满足目标 `TaskBoard` 拓扑可见性 `'tree' \| 'ancestors' \| 'self'` 的对话，零采样自动附带 `activeHeadline` 与 `taskBoard` 进度计数摘要） |
 | **② 收到跨对话 `conversation_send` 来信** | 本对话收件箱 `inbox:<self>` 收到其他对话发来的新消息 | `reason: 'inbound_message'` + 各目标当前状态（紧接着在 `BoundaryCommit` 自动将新来信回插进上下文） |
 | **③ 收到宿主外部控制指令（消除主对话挂起盲区）** | 宿主向本对话提交了**含 `message` 或 `approval` 的 `steer`**、任意 **`interrupt`** 或 **`cancel`** 指令 | `steer` 以 `reason: 'external_steer'` 正常结项进入 `BoundaryCommit` 立即响应外部新指令；`interrupt` 以 `reason: 'interrupted'` 抢占结项；`cancel` 直接进入取消清场 |
 | **④ 显式超时到期** | 到达调用参数设定的 `timeoutMs`（被观察的目标对话继续正常运行） | `reason: 'timeout'` + 各目标当前进展摘要 |

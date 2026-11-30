@@ -52,6 +52,15 @@ def _profile_snapshot(
     if "validate" in completion:
         completion = {k: v for k, v in completion.items() if k != "validate"}
         completion["hasValidate"] = True
+    if "onBeforeSettle" in completion:
+        completion = {k: v for k, v in completion.items() if k != "onBeforeSettle"}
+        completion["hasSettlePolicy"] = True
+    if "settlePresets" in completion:
+        presets_raw = completion["settlePresets"]
+        completion = {k: v for k, v in completion.items() if k != "settlePresets"}
+        completion["settlePresetNames"] = (
+            sorted(presets_raw.keys()) if isinstance(presets_raw, dict) else []
+        )
 
     hitl = None
     if isinstance(profile.human_interaction, dict):
@@ -78,6 +87,7 @@ def _profile_snapshot(
         "knowledge": profile.knowledge,
         "context": profile.context,
         "limits": profile.limits,
+        "taskBoard": profile.task_board,
     }
 
 

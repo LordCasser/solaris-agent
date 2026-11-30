@@ -20,13 +20,14 @@ use crate::core::execution::turn_driver::{
 use crate::core::sideband::{SidebandOptions, run_sideband};
 use crate::core::surface::usage::project_usage;
 use crate::core::surface::views::{
-    project_context_budget, project_conversation_context_full, project_session_view,
-    project_tool_facts, project_tool_value, project_watch_snapshot,
+    project_context_budget, project_conversation_activity, project_conversation_context_full,
+    project_session_view, project_tool_facts, project_tool_value, project_watch_snapshot,
 };
 use crate::core::tool::approval_gate::approval_timeout_receipt;
 use crate::core::tool::ask_user::{ask_user_fail_timeout_receipt, ask_user_timeout_receipt};
 use crate::core::tool::background::{BackgroundTaskManager, DEFAULT_MAX_BACKGROUND_TASKS};
 use crate::core::tool::records::{call_change, error_content};
+use crate::core::tool::task_board::can_read_conversation_task_board;
 use crate::definitions::{BoxFuture, ContentPart, ProfileDefinition, ProfileLimits, ToolDefinition};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
@@ -39,7 +40,9 @@ use crate::records::conversation::{
     pending_directive_change, session_meta_change, turn_change,
 };
 use crate::records::interaction::{interaction_change, load_interactions};
+use crate::records::task_board::{load_task_board, parse_task_board_key};
 use crate::server::implementation::compute_session_implementation_hash;
+use crate::server::{ResolveSpawnMetadataContext, ResolveSpawnMetadataFn};
 use crate::session::directive::{
     DirectiveOptions, apply_persisted_images, canonical_directive_fingerprint,
     normalize_and_validate_directive, persist_directive_images,
@@ -47,6 +50,7 @@ use crate::session::directive::{
 use crate::session::interactions::{InteractionCallbackFn, InteractionChannel};
 use crate::session::registry::{
     ConversationHandle, ConversationRegistry, CreateConversationOptions, children_of_in_records,
+    is_descendant_in_records,
 };
 use crate::session::timeline_commit::{
     commit_with_timeline, list_safe_points as list_safe_points_impl, point_ready,
@@ -128,6 +132,9 @@ fn derive_commit_watch_events(
                             "output": val["output"],
                             "commitSeq": commit_seq,
                         });
+                        if let Some(ok) = val.get("outputKind").filter(|v| !v.is_null()) {
+                            ev["outputKind"] = ok.clone();
+                        }
                         if let Some(rref) = val.get("responseRef").filter(|v| !v.is_null()) {
                             ev["responseRef"] = rref.clone();
                         }
@@ -172,6 +179,7 @@ fn derive_commit_watch_events(
                 Some(p) => {
                     p.get("lifecycle") != val.get("lifecycle")
                         || p.get("pauseReason") != val.get("pauseReason")
+                        || p.get("pauseNote") != val.get("pauseNote")
                 }
             };
             if changed {
@@ -191,6 +199,9 @@ fn derive_commit_watch_events(
                 });
                 if let Some(pr) = val.get("pauseReason").filter(|v| !v.is_null()) {
                     ev["pauseReason"] = pr.clone();
+                }
+                if let Some(pn) = val.get("pauseNote").filter(|v| !v.is_null()) {
+                    ev["pauseNote"] = pn.clone();
                 }
                 conv_state_events.push(ev);
             }
@@ -231,6 +242,16 @@ fn derive_commit_watch_events(
                 ev["expiresAt"] = exp.clone();
             }
             early_events.push(ev);
+        } else if let Some(cid) = parse_task_board_key(id) {
+            early_events.push(json!({
+                "type": "task_board",
+                "conversationId": cid,
+                "commitSeq": commit_seq,
+                "rev": val["rev"],
+                "activeHeadline": val["activeHeadline"],
+                "summary": val["summary"],
+                "items": val["items"],
+            }));
         }
     }
 
@@ -246,6 +267,8 @@ pub(crate) struct SessionState {
     pub closed: bool,
     pub limit_overrides: BTreeMap<String, u64>,
     pub pending_directive_seq: u64,
+    pub pending_spawn_ids: HashSet<String>,
+    pub pending_spawn_counts_by_parent: HashMap<String, usize>,
 }
 
 impl SessionState {
@@ -431,6 +454,7 @@ pub struct Session {
     providers: BTreeMap<String, Value>,
     registered_tools: BTreeMap<String, ToolDefinition>,
     resolve_credential_fn: CredentialResolverFn,
+    resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
     protocol: Option<Arc<dyn Protocol>>,
     on_close: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     state: Mutex<SessionState>,
@@ -445,6 +469,14 @@ pub struct Session {
     interactions: InteractionChannel,
 }
 
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("session_id", &self.session_id)
+            .finish()
+    }
+}
+
 impl Session {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -454,6 +486,7 @@ impl Session {
         providers: BTreeMap<String, Value>,
         registered_tools: BTreeMap<String, ToolDefinition>,
         resolve_credential_fn: CredentialResolverFn,
+        resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
         protocol: Option<Arc<dyn Protocol>>,
         on_interaction: Option<InteractionCallbackFn>,
         on_close: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -488,6 +521,7 @@ impl Session {
             providers,
             registered_tools,
             resolve_credential_fn,
+            resolve_spawn_metadata,
             protocol,
             on_close,
             state: Mutex::new(SessionState {
@@ -496,6 +530,8 @@ impl Session {
                 closed: false,
                 limit_overrides: BTreeMap::new(),
                 pending_directive_seq: initial_pd_seq,
+                pending_spawn_ids: HashSet::new(),
+                pending_spawn_counts_by_parent: HashMap::new(),
             }),
             resources_closed: AtomicBool::new(false),
             in_flight_directives: Mutex::new(HashMap::new()),
@@ -756,6 +792,40 @@ impl Session {
                 .map(str::to_owned)
                 .unwrap_or_else(|| Self::foreground_id_locked(st));
             Ok(load_conversation_messages(st.journal.records(), &cid))
+        })
+    }
+
+    pub fn task_board(&self, conversation_id: Option<&str>) -> Result<Option<Value>> {
+        self.with_state(|st| {
+            let cid = conversation_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| Self::foreground_id_locked(st));
+            if st.get_conversation(&cid).is_none() {
+                return Err(Error::new("conversation-not-found", 404)
+                    .with_details(json!({"conversationId": cid})));
+            }
+            Ok(load_task_board(st.journal.records(), &cid))
+        })
+    }
+
+    pub fn activity(&self, conversation_id: Option<&str>) -> Result<Value> {
+        let cid = self.with_state(|st| {
+            let resolved = conversation_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| Self::foreground_id_locked(st));
+            if st.get_conversation(&resolved).is_none() {
+                return Err(Error::new("conversation-not-found", 404)
+                    .with_details(json!({"conversationId": resolved})));
+            }
+            Ok(resolved)
+        })?;
+        let phase = self.driver_phase(&cid);
+        self.with_state(|st| {
+            Ok(project_conversation_activity(
+                st.journal.records(),
+                &cid,
+                phase.as_deref(),
+            ))
         })
     }
 
@@ -1246,6 +1316,7 @@ impl Session {
                         upd_conv["lifecycle"] = json!("active");
                         if let Some(obj) = upd_conv.as_object_mut() {
                             obj.remove("pauseReason");
+                            obj.remove("pauseNote");
                         }
                         d_rec["turnId"] = json!(tid);
                         changes.push(turn_change(json!({
@@ -1322,6 +1393,7 @@ impl Session {
                         upd_conv["lifecycle"] = json!("active");
                         if let Some(obj) = upd_conv.as_object_mut() {
                             obj.remove("pauseReason");
+                            obj.remove("pauseNote");
                         }
                         if fresh {
                             changes.push(turn_change(json!({
@@ -1542,6 +1614,7 @@ impl Session {
             upd["lifecycle"] = json!("active");
             if let Some(obj) = upd.as_object_mut() {
                 obj.remove("pauseReason");
+                obj.remove("pauseNote");
             }
             upd["updatedAt"] = json!(stamp);
             let mut changes = vec![conversation_change(upd)];
@@ -1770,6 +1843,7 @@ impl Session {
                 upd["messageCount"] = json!(cursor);
                 if let Some(obj) = upd.as_object_mut() {
                     obj.remove("pauseReason");
+                    obj.remove("pauseNote");
                 }
                 if upd["lifecycle"].as_str() != Some("closed") {
                     if upd["retention"].as_str() == Some("ephemeral") {
@@ -1889,6 +1963,7 @@ impl Session {
                 upd_conv["lifecycle"] = json!("active");
                 if let Some(obj) = upd_conv.as_object_mut() {
                     obj.remove("pauseReason");
+                    obj.remove("pauseNote");
                 }
                 upd_conv["updatedAt"] = json!(stamp);
                 changes.push(turn_change(json!({
@@ -2214,6 +2289,9 @@ impl Session {
                         upd["messageCount"] = json!(drift_cursor);
                         upd["lifecycle"] = json!("paused");
                         upd["pauseReason"] = json!("implementation-drift");
+                        if let Some(obj) = upd.as_object_mut() {
+                            obj.remove("pauseNote");
+                        }
                         upd["updatedAt"] = json!(stamp);
                         changes.push(conversation_change(upd));
                     }
@@ -2329,6 +2407,7 @@ impl Session {
                     upd["messageCount"] = json!(cursor);
                     if let Some(obj) = upd.as_object_mut() {
                         obj.remove("pauseReason");
+                        obj.remove("pauseNote");
                     }
                     let next_lc = if upd["retention"].as_str() == Some("ephemeral") {
                         "closed"
@@ -2861,12 +2940,47 @@ impl Session {
     pub(crate) async fn spawn_child(
         self: &Arc<Self>,
         parent_cid: &str,
+        parent_turn_id: &str,
+        call_ref: &str,
         args: &Value,
+        call_cancel: &watch::Receiver<bool>,
+        batch_abort: &watch::Receiver<bool>,
     ) -> Result<Value> {
+        self.ensure_compatible()?;
+
+        struct SpawnReservationGuard<'a> {
+            session: &'a Session,
+            parent_cid: String,
+            child_cid: String,
+            active: bool,
+        }
+        impl Drop for SpawnReservationGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                {
+                    let mut st = self.session.state.lock().unwrap();
+                    st.pending_spawn_ids.remove(&self.child_cid);
+                    if let Some(cnt) = st.pending_spawn_counts_by_parent.get_mut(&self.parent_cid) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            st.pending_spawn_counts_by_parent.remove(&self.parent_cid);
+                        }
+                    }
+                }
+                self.session.notify_state_change();
+            }
+        }
+
+        let child_cid = args["conversationId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("conv_{}", &new_ref()[..12]));
         let mut opts =
             CreateConversationOptions::new(args["profileId"].as_str().unwrap_or_default());
         opts.parent_id = Some(parent_cid.to_owned());
-        opts.conversation_id = args["conversationId"].as_str().map(str::to_owned);
+        opts.conversation_id = Some(child_cid.clone());
         opts.retention = args["retention"].as_str().map(str::to_owned);
         opts.tools = args["tools"].as_array().map(|a| {
             a.iter()
@@ -2875,29 +2989,220 @@ impl Session {
         });
         opts.model = args["model"].as_str().map(str::to_owned);
         opts.instructions = args["instructions"].as_str().map(str::to_owned);
-        // P1-1: LLM `conversation_spawn` never accepts model-supplied `metadata`; inherit parent's host `metadata` read-only!
-        opts.metadata = self.with_state(|st| {
-            Ok(st
-                .get_conversation(parent_cid)
-                .and_then(|c| c.get("metadata").filter(|v| v.is_object()).cloned()))
-        })?;
+        let rem_cap = args["remainingDepth"].as_u64();
+        let allow_ask_override = args["allowAskUser"].as_bool();
 
-        let handle = self.conversations().create_internal(opts, true).await?;
-        if let Some(init_msg) = args["initialMessage"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-        {
-            handle.submit(init_msg, None).await?;
+        // Phase 1 (short commit lock, ZERO .await): dry-run validate topology & delegation + reserve ID & child slot!
+        let (parent_profile_id, parent_metadata) =
+            self.with_state(|st| -> Result<(String, Option<Value>)> {
+                if *call_cancel.borrow() || *batch_abort.borrow() {
+                    return Err(Error::new("cancelled", 499));
+                }
+                let parent = st.get_conversation(parent_cid).ok_or_else(|| {
+                    Error::new("conversation-not-found", 404)
+                        .with_details(json!({"conversationId": parent_cid}))
+                })?;
+                let active_tid = load_conversation_turns(st.journal.records(), parent_cid)
+                    .into_iter()
+                    .rev()
+                    .find(|t| t["status"].as_str() == Some("running"))
+                    .and_then(|t| t["turnId"].as_str().map(str::to_owned));
+                if parent["lifecycle"].as_str() != Some("active")
+                    || active_tid.as_deref() != Some(parent_turn_id)
+                {
+                    return Err(Error::new("cancelled", 499));
+                }
+                self.conversations().prepare_conversation_locked(
+                    st,
+                    &opts,
+                    true,
+                    rem_cap,
+                    allow_ask_override,
+                )?;
+                st.pending_spawn_ids.insert(child_cid.clone());
+                *st.pending_spawn_counts_by_parent
+                    .entry(parent_cid.to_owned())
+                    .or_insert(0) += 1;
+                let ppid = parent["profileKey"].as_str().unwrap_or_default().to_owned();
+                let pmeta = parent.get("metadata").filter(|v| v.is_object()).cloned();
+                Ok((ppid, pmeta))
+            })?;
+
+        let mut guard = SpawnReservationGuard {
+            session: self,
+            parent_cid: parent_cid.to_owned(),
+            child_cid: child_cid.clone(),
+            active: true,
+        };
+
+        // Outside commit lock: invoke optional host `resolve_spawn_metadata` hook racing with cancellation!
+        if let Some(ref hook) = self.resolve_spawn_metadata {
+            let mut cc_rx = call_cancel.clone();
+            let mut ba_rx = batch_abort.clone();
+            if *cc_rx.borrow() || *ba_rx.borrow() {
+                return Err(Error::new("cancelled", 499));
+            }
+            let ctx = ResolveSpawnMetadataContext {
+                session_id: self.session_id.clone(),
+                parent_conversation_id: parent_cid.to_owned(),
+                parent_profile_id,
+                parent_metadata,
+                child_conversation_id: child_cid.clone(),
+                profile_id: opts.profile_id.clone(),
+            };
+            let hook_res = tokio::select! {
+                res = hook(ctx) => res,
+                _ = async {
+                    while !*cc_rx.borrow_and_update() {
+                        if cc_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => return Err(Error::new("cancelled", 499)),
+                _ = async {
+                    while !*ba_rx.borrow_and_update() {
+                        if ba_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => return Err(Error::new("cancelled", 499)),
+            }?;
+            match hook_res {
+                Some(m) => {
+                    if !m.is_object() || m.to_string().len() > 16_384 {
+                        return Err(Error::new("invalid-input", 400)
+                            .with_details(json!({"field": "metadata"})));
+                    }
+                    opts.metadata = Some(m);
+                }
+                None => {
+                    opts.metadata = None;
+                }
+            }
+        } else {
+            opts.metadata = parent_metadata;
         }
-        let rec = handle.record()?;
-        Ok(json!({
-            "conversationId": handle.id(),
+
+        // Phase 2 (short commit lock, ZERO .await): re-verify parent still active on same turn, commit child + optional initial turn!
+        let (rec, launch_child) =
+            self.with_state(|st| -> Result<(Value, Option<(String, String)>)> {
+                if *call_cancel.borrow() || *batch_abort.borrow() {
+                    return Err(Error::new("cancelled", 499));
+                }
+                let parent = st
+                    .get_conversation(parent_cid)
+                    .ok_or_else(|| Error::new("cancelled", 499))?;
+                let active_tid = load_conversation_turns(st.journal.records(), parent_cid)
+                    .into_iter()
+                    .rev()
+                    .find(|t| t["status"].as_str() == Some("running"))
+                    .and_then(|t| t["turnId"].as_str().map(str::to_owned));
+                if parent["lifecycle"].as_str() != Some("active")
+                    || active_tid.as_deref() != Some(parent_turn_id)
+                {
+                    return Err(Error::new("cancelled", 499));
+                }
+
+                st.pending_spawn_ids.remove(&child_cid);
+                if let Some(cnt) = st.pending_spawn_counts_by_parent.get_mut(parent_cid) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        st.pending_spawn_counts_by_parent.remove(parent_cid);
+                    }
+                }
+                guard.active = false;
+
+                let mut conv_rec = self.conversations().prepare_conversation_locked(
+                    st,
+                    &opts,
+                    true,
+                    rem_cap,
+                    allow_ask_override,
+                )?;
+                let stamp = conv_rec["createdAt"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                conv_rec["createdBy"] = json!({
+                    "kind": "delegation",
+                    "callerId": parent_cid,
+                    "turnId": parent_turn_id,
+                    "callRef": call_ref,
+                });
+
+                let mut changes = Vec::new();
+                let mut child_launch = None;
+                if let Some(init_msg) = args["initialMessage"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    let child_tid = new_ref();
+                    let child_rid = new_ref();
+                    conv_rec["lifecycle"] = json!("active");
+                    conv_rec["activeTurnId"] = json!(child_tid);
+                    conv_rec["messageCount"] = json!(1);
+                    changes.push(message_change(
+                        &child_cid,
+                        json!({
+                            "index": 0,
+                            "role": "user",
+                            "content": init_msg,
+                            "turnId": child_tid,
+                            "requestId": child_rid,
+                            "createdAt": stamp,
+                        }),
+                    ));
+                    changes.push(turn_change(json!({
+                        "turnId": child_tid,
+                        "conversationId": child_cid,
+                        "requestId": child_rid,
+                        "status": "running",
+                        "createdAt": stamp,
+                    })));
+                    child_launch = Some((child_tid, child_rid));
+                }
+                changes.push(conversation_change(conv_rec.clone()));
+                self.conversations().append_expanded_binding_if_needed(
+                    st,
+                    &opts.profile_id,
+                    &stamp,
+                    &mut changes,
+                );
+                st.commit_changes(&changes)?;
+                Ok((conv_rec, child_launch))
+            })?;
+
+        let launched_turn_id = if let Some((ref child_tid, ref child_rid)) = launch_child {
+            if !self.resources_closed.load(Ordering::SeqCst) {
+                self.driver_for(&child_cid).start_turn(
+                    child_tid.clone(),
+                    child_rid.clone(),
+                    true,
+                    None,
+                );
+            }
+            Some(child_tid.clone())
+        } else {
+            None
+        };
+        self.notify_state_change();
+
+        let mut out = json!({
+            "conversationId": child_cid,
+            "parentId": rec["parentId"],
             "profileId": rec["profileKey"],
             "retention": rec["retention"],
             "lifecycle": rec["lifecycle"],
             "depth": rec["depth"],
             "remainingDepth": rec["remainingDepth"],
-        }))
+        });
+        if let Some(tid) = launched_turn_id {
+            out["turnId"] = json!(tid);
+        }
+        if let Some(m) = rec.get("metadata").filter(|v| v.is_object()) {
+            out["metadata"] = m.clone();
+        }
+        Ok(out)
     }
 
     pub(crate) fn resolve_observe_targets(
@@ -2917,12 +3222,13 @@ impl Session {
         .unwrap_or_default()
     }
 
-    pub(crate) fn snapshot_observe_item(&self, cid: &str) -> Option<Value> {
+    pub(crate) fn snapshot_observe_item(&self, caller_id: &str, cid: &str) -> Option<Value> {
         self.with_state(|st| {
+            let records = st.journal.records();
             let Some(conv) = st.get_conversation(cid) else {
                 return Ok(None);
             };
-            let turns = load_conversation_turns(st.journal.records(), cid);
+            let turns = load_conversation_turns(records, cid);
             let last_turn = turns.last();
             let mut out = json!({
                 "conversationId": cid,
@@ -2935,11 +3241,35 @@ impl Session {
             if let Some(pr) = conv.get("pauseReason").filter(|v| !v.is_null()) {
                 out["pauseReason"] = pr.clone();
             }
+            if let Some(pn) = conv.get("pauseNote").filter(|v| !v.is_null()) {
+                out["pauseNote"] = pn.clone();
+            }
             if let Some(lt) = last_turn {
                 out["lastTurnStatus"] = lt["status"].clone();
                 if lt["status"].as_str() == Some("completed") {
                     out["lastOutput"] = lt["output"].clone();
+                    out["lastTurnOutput"] = lt["output"].clone();
                 }
+            }
+            let caller_prof = st
+                .get_conversation(caller_id)
+                .and_then(|c| c["profileKey"].as_str().map(str::to_owned))
+                .and_then(|pk| self.profiles.get(&pk));
+            let target_prof = conv["profileKey"]
+                .as_str()
+                .and_then(|pk| self.profiles.get(pk));
+            let can_see_board = can_read_conversation_task_board(
+                caller_id,
+                cid,
+                caller_prof,
+                target_prof,
+                |anc, tgt| is_descendant_in_records(records, anc, tgt),
+            );
+            if can_see_board
+                && let Some(board) = load_task_board(records, cid)
+            {
+                out["activeHeadline"] = board["activeHeadline"].clone();
+                out["taskBoard"] = board["summary"].clone();
             }
             Ok(Some(out))
         })
@@ -3124,6 +3454,11 @@ impl Session {
                     } else if key.starts_with("call:")
                         && val.is_object()
                         && val["status"].as_str() == Some("running")
+                        && val["conversationId"]
+                            .as_str()
+                            .and_then(|ccid| records_snap.get(&conversation_key(ccid)))
+                            .and_then(|c| c["lifecycle"].as_str())
+                            == Some("active")
                     {
                         let dispatched = val["dispatchStarted"].as_bool().unwrap_or(false);
                         let tname = val["name"].as_str().unwrap_or_default();
@@ -3162,6 +3497,12 @@ impl Session {
 
                 for (key, val) in &records_snap {
                     if !key.starts_with(CONVERSATION_PREFIX) || !val.is_object() {
+                        continue;
+                    }
+                    // [P1-1]: Restrict close() fallback turn/tool/HITL cancellation strictly to `active`
+                    // conversations so `paused` (`host_pause` / `user_interrupt` / `quota_paused` / `implementation-drift`)
+                    // conversations preserve their parked `status == "running"` TurnRecord across cold reopen!
+                    if val["lifecycle"].as_str() != Some("active") {
                         continue;
                     }
                     let cid = val["conversationId"].as_str().unwrap_or_default();

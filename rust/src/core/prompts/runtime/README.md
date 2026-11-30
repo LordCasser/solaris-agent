@@ -8,3 +8,4 @@
 |---|---|
 | [delegation.md](delegation.md) | 多对话委派与协作工具（`conversation_spawn` / `observe` / `ask` / `send` / `cancel`）语义说明 |
 | [submit-output.md](submit-output.md) | `strict` 完成模式下独占调用 `submit_turn_output` 的约束说明 |
+| [task-board.md](task-board.md) | 仅在 `profile.task_board` 启用时挂载的结构化任务板（`task_board` `update`/`read`）使用指南 |

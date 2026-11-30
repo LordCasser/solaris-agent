@@ -560,3 +560,13 @@ TypeScript 实现 SHALL 在 `src/session/watch.ts`、`src/core/conversation/inbo
 #### Scenario: 慢观察者超出 128 条缓冲返回精确 lastCommitSeq 且重连首帧恢复 snapshot
 - **WHEN** 观察者读取首帧 `snapshot` 后暂停消费，对话连续产生超过 128 条增量与状态事件
 - **THEN** 下一次迭代抛出 `503 slow-observer` 且 `details.lastCommitSeq` 等于最后已交付提交序号，重新调用 `session.watch()` 首帧即收到最新 `snapshot`
+
+### Requirement: 通用结算门控、可选对话级 TaskBoard、动态子对话隔离与原生 forkSession 的模块落点
+TypeScript 实现 SHALL 在 `src/definitions/profile.ts`、`src/records/taskBoard.ts`、`src/core/tool/taskBoard.ts`、`src/core/execution/turnDriver.ts` 与 `src/server/agentServer.ts` 中兑现 [conversation-runtime](../../../../openspec/specs/conversation-runtime/spec.md)、[async-execution-engine](../../../../openspec/specs/async-execution-engine/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md) 与 [session-service](../../../../openspec/specs/session-service/spec.md) 的 `0.6.0` 契约：
+1. `CompletionGate` 在排空后台工具与活跃子对话后，依次检查 `strict` 契约、`TaskBoard` 防悬空守卫（`requireCleanOnSettle`，每个 `rev` 至多提醒一次）及宿主 `SettlePolicy`（由 `activeBinding.settlePreset` 选中的 `settlePresets` 或默认 `onBeforeSettle`，提供包含候选回复的零污染 `ctx.probe()`）；返回 `continue` 时在 `maxSettleBounces` 上限内单批落盘 `synthetic: true` `completion_settle_feedback` 留在本轮续跑，返回 `pause` 时置入 `Paused(host_pause)`；
+2. `Profile.taskBoard` 启用时同源装配第 1 车道 `ImmediateControl` 内置工具 `task_board` 与 `src/core/prompts/runtime/task-board.md`（纳入 `scripts/check-package.mjs` 打包校验），单写持久化 `conv:<cid>:board` 并在 `Session.publishWatchEvents` 同步推送第 13 类 `task_board` 事件；第 7 层增量提示通过 `providerRequest` 尾部的成对 `synthetic: true` `task_board_notice` 投递，保持第 1–5 层 `system` 前缀在全部三种协议下逐字节不变；
+3. `AgentServerOptions.resolveSpawnMetadata` 在通过委派与拓扑同步预检后于提交锁外异步求值并校验 `<= 16 KiB` 元数据，统一只读透传至 `ApprovalEvaluationContext`、`ToolContext`、`TurnValidationContext` 与 `TurnSettleContext`；`AgentServer.forkSession` 截取目标安全点前缀重写 `session:meta.sessionId` 并硬链接（跨设备回退复制）`<source>.artifacts/` 下全部不可变附件。
+
+#### Scenario: 跨压缩与多步执行期间 TaskBoard 保持 system 前缀逐字节不变且 forkSession 保留附件可读性
+- **WHEN** 启用 `taskBoard: true` 的会话在执行多步工具、压缩及 `forkSession` 分叉后于新会话内继续运行并调用 `read_artifact`
+- **THEN** 各步出站 `system` 前缀恒定不变，压缩后自动于第 7 层补投黑板快照，且分叉新会话独立拥有重写后的 `sessionId` 并正常分页读取分叉前产物

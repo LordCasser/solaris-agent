@@ -4,8 +4,9 @@ import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelTool } from '../../llm/types.js';
 import { ASK_USER_TOOL } from './askUser.js';
 import { BACKGROUND_TASK_TOOL } from './backgroundSpec.js';
+import { TASK_BOARD_TOOL } from './taskBoard.js';
 
-export { ASK_USER_TOOL, BACKGROUND_TASK_TOOL };
+export { ASK_USER_TOOL, BACKGROUND_TASK_TOOL, TASK_BOARD_TOOL };
 
 /** Built-in `read_artifact`: bounded UTF-8 byte paging over stored evidence / projection artifacts. */
 export const READ_ARTIFACT_TOOL: ToolDefinition = {

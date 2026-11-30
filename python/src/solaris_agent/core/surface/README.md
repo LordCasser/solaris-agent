@@ -5,5 +5,5 @@
 ## 文件说明
 
 - `__init__.py`：模块导出聚合。
-- `views.py`：会话总览（`project_session_view`）、观察流首帧活动快照（`project_watch_snapshot`）、对话活动（`project_conversation_activity`）、实时窗口预算与上下文视图（`project_live_conversation_budget_and_context`、`project_conversation_context`）、最近完成响应（`project_last_response`）、工具事实分页（`project_tool_facts`）与工具原值读取（`project_tool_value`）。
+- `views.py`：会话总览（`project_session_view`，含会话 `metadata`、`maxSessionTokens`、`pauseNote` 与 `activeHeadline`/`taskBoard` 摘要）、观察流首帧活动快照（`project_watch_snapshot`）、对话活动（`project_conversation_activity`）、实时窗口预算与上下文视图（`project_live_conversation_budget_and_context` 含瞬态 `task_board_notice` 核算、`project_conversation_context`）、最近完成响应（`project_last_response`）、工具事实分页（`project_tool_facts`）与工具原值读取（`project_tool_value`）。
 - `usage.py`：Token 与尝试次数聚合（`project_usage`），汇总所有含用量记录的尝试（含失败/中断/限额前尝试），提供 `totals`、`byConversation`、`byModel`、`byPurpose`、`snapshot` 以及按 `conversation_id` / `turn_id` 过滤。

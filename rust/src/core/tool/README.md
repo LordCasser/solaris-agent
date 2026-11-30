@@ -6,7 +6,7 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [registry.rs](registry.rs) | 按 Profile 能力、冻结 `birthTools`、已发现 `discoveredTools`、活跃 `CompactionView` 与 `humanInteraction` 动态计算可见工具集 |
+| [registry.rs](registry.rs) | 按 Profile 能力、冻结 `birthTools`、已发现 `discoveredTools`、活跃 `CompactionView`、`task_board` 与 `humanInteraction` 动态计算可见工具集 |
 | [schema.rs](schema.rs) | 轻量级 JSON Schema 校验器（类型、必填键、枚举、数组/对象递归校验） |
 | [arguments.rs](arguments.rs) | 解析工具 JSON 参数、强制 1 MiB 原始参数字节上界（超限拒绝落盘 JSONL）与预处理参数引用 |
 | [evidence.rs](evidence.rs) | 内容寻址工具证据落盘（> 16 KiB 写入 `<sessionId>.artifacts/<sha256>.json`）与严格限制生产对话或已投递收件箱接收者的 `read_artifact` 切片读取 |
@@ -20,4 +20,5 @@
 | [approval_gate.rs](approval_gate.rs) | `Tool > Profile > Never` 审批策略优先级求值与拒绝/超时失败闭合回执构造 |
 | [ask_user.rs](ask_user.rs) | `ask_user` 参数校验（`question`/`options`/`allowFreeform`）与响应/超时回执格式化 |
 | [submit_turn_output.rs](submit_turn_output.rs) | `strict` 完成模式下 `submit_turn_output` 的 Schema 校验与宿主自定义 `validate` 回调求值 |
+| [task_board.rs](task_board.rs) | 内置 Lane 1（`Control`）零槽位 `task_board` 工具（`update` / `read`）参数解析与跨对话拓扑可见性授权（`SelfOnly` / `Ancestors` / `Tree`） |
 | [mcp.rs](mcp.rs) | 在 `--features mcp` 下基于 `rmcp` 提供 stdio MCP 连接、工具清单发现与代理执行（默认构建不编译） |

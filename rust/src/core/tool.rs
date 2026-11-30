@@ -15,4 +15,5 @@ pub(crate) mod scheduling_schema;
 pub(crate) mod scheduling_turn;
 pub(crate) mod schema;
 pub(crate) mod submit_turn_output;
+pub(crate) mod task_board;
 pub(crate) mod turn_scheduler;

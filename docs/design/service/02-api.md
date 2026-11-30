@@ -10,8 +10,9 @@
 
 | 接口方法 | 核心语义与边界约束 |
 |---|---|
-| `createSession(options)` | 按指定 UUID 初始化 `Session` 工作区（绑定默认根 `profileId`、可选业务 `metadata`、可选 `onInteraction` 监听器与 `implementationHash`），在 `ConversationRegistry` 中初始化处于 `Idle` 状态的 `'main'` 对话并将 `foregroundConversationId` 指向 `'main'`；同一 UUID 重复调用幂等返回原会话视图 |
+| `createSession(options)` | 按指定 UUID 初始化 `Session` 工作区（绑定默认根 `profileId`、可选业务 `metadata`、可选预置任务黑板 `initialTasks`、可选 `onInteraction` 监听器与 `implementationHash`），在 `ConversationRegistry` 中初始化处于 `Idle` 状态的 `'main'` 对话并将 `foregroundConversationId` 指向 `'main'`；同一 UUID 重复调用幂等返回原会话视图 |
 | `openSession(sessionId)` | 打开已存在的 `Session` 句柄（只读加载持久状态，目录不存在则返回 `session-not-found`，不隐式新建空会话，也不自动触发 `recover`） |
+| `forkSession(sourceSessionId, options?)` | 从静止源会话当前头（有活跃或暂停工作时未指定 `pointId` 返 `409 session-busy`）或任意历史 `pointId` 安全点提取可见分支路径切片，连续重排为单一未冻结分支并重写全新 `session:meta.sessionId`（及可选覆盖 `metadata`），仅硬链接/复制被引用的 `<sha256>` 不可变附件后返回新 `Session` 句柄 |
 | `listSessions(query)` | 按 `limit`/`cursor` 分页列举数据卷下的会话摘要 |
 | `recover(sessionId)` | 显式执行进程重启后的两阶段恢复：第一阶段确定性收尾已取消、已超时轮次、已过期的待决 HITL 交互单及非幂等中断调用；第二阶段核对 `implementationHash` 兼容性后恢复未完结对话（见 [第 4.5 节](../runtime/04-storage.md#45-两阶段显式恢复过程recover)） |
 | `whenIdle(sessionId, options?)` | 零轮询等待整个会话（或指定 `conversationId` 子树）内所有活跃 `Turn`、在途异步工具与在飞 `SidebandRun` 全部归于静止（`Idle` / `Paused` / `Closed`） |
@@ -45,7 +46,7 @@ export interface DirectiveInput {
   readonly queue?: 'discard' | 'preserve';
   readonly closeConversation?: boolean;
   readonly metadata?: Record<string, JsonValue>;
-  /** 无序正交行为集（message / model / effort / maxOutputTokens / instructions / tools / allowAskUser / skills / timeout / sessionQuota） */
+  /** 无序正交行为集（message / model / effort / maxOutputTokens / instructions / settlePolicy / tools / allowAskUser / skills / timeout / sessionQuota） */
   readonly behaviors?: readonly BehaviorItem[];
 }
 ```
@@ -79,7 +80,7 @@ export interface DirectiveInput {
 | `findDirective` / `listDirectives` | 只读查询单条或分页 `DirectiveView`（含投递状态、关联 `(conversationId, turnId)`、结构化或文本终态 `output` 及错误码） |
 | `messages(query)` | 按 `conversationId`（缺省当前前台对话）与 `branchId` 读取公开对话消息列表 |
 | `safePoints` / `rewind` | 列举全会话所有对话均处于闭合静止边界的 `SafePoint`，并在静止态按 `operationId` 幂等执行原子分叉切换（详见 [第 16 章](../runtime/16-timeline-branches.md)） |
-| `activity` / `response` / `toolFacts` / `readArtifact` / `usage` | 只读读取实时对话活动（含待决 `pendingInteractions`）、已提交模型完整响应、已闭合工具事实、大体积证据分片及多维度五项 Token 统计 |
+| `activity` / `taskBoard` / `response` / `toolFacts` / `readArtifact` / `usage` | 只读读取实时对话活动（含待决 `pendingInteractions`、`activeHeadline` 与可选 `taskBoard` 计数摘要）、对话任务黑板完整快照、已提交模型完整响应、已闭合工具事实、大体积证据分片及多维度五项 Token 统计 |
 | `watch(scope)` | 订阅实时事件流，支持按单条 `directive`、指定 `conversationId`、前台自动跟随（`followForeground: true`）或全会话全局范围订阅 |
 
 ## 2.2 参考 HTTP/SSE 资源路由总表

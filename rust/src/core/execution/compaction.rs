@@ -58,6 +58,10 @@ impl ConversationCompactor {
         }
     }
 
+    pub(crate) fn has_in_flight(&self) -> bool {
+        !self.in_flight.lock().unwrap().is_empty()
+    }
+
     pub(crate) fn is_running(&self, conversation_id: &str) -> bool {
         self.in_flight.lock().unwrap().contains_key(conversation_id)
     }

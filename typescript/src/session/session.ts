@@ -40,6 +40,13 @@ import {
   type InteractionRecord,
 } from '../records/interaction.js';
 import {
+  loadTaskBoard,
+  parseTaskBoardKey,
+  parseTaskBoardRecord,
+  type TaskBoardItemInput,
+  type TaskBoardRecord,
+} from '../records/taskBoard.js';
+import {
   BRANCH_PREFIX,
   checkedTimeline,
   CURRENT_KEY,
@@ -93,6 +100,7 @@ import { BackgroundTasks } from '../core/tool/background.js';
 import { artifactsDirOf, evidenceValue } from '../core/tool/evidence.js';
 import { errorContent } from '../core/tool/projection.js';
 import { callChange, parseCall, type CallRecord } from '../core/tool/records.js';
+import { canReadConversationTaskBoard } from '../core/tool/taskBoard.js';
 import { AttemptObservations, pendingAttemptChanges } from './attempts.js';
 import {
   materializeDirectiveMessageParts,
@@ -120,6 +128,19 @@ import { SessionWatchObserver, type WatchOptions, type WatchStream } from './wat
 
 export type ResolveCredential = (credentialRef: string) => string | Promise<string>;
 
+export type ResolveSpawnMetadataContext = {
+  readonly sessionId: string;
+  readonly parentConversationId: string;
+  readonly parentProfileId: string;
+  readonly parentMetadata?: Readonly<Record<string, unknown>>;
+  readonly childConversationId: string;
+  readonly profileId: string;
+};
+
+export type ResolveSpawnMetadata = (
+  ctx: ResolveSpawnMetadataContext,
+) => Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>;
+
 export type CreateChildConversationInput = {
   readonly conversationId?: string;
   readonly parentId?: string;
@@ -129,6 +150,7 @@ export type CreateChildConversationInput = {
   readonly allowAskUser?: boolean;
   readonly remainingDepth?: number;
   readonly metadata?: Record<string, unknown>;
+  readonly initialTasks?: readonly TaskBoardItemInput[];
 };
 
 export type SessionDirectiveOptions = DirectiveOptions & {
@@ -190,6 +212,7 @@ export type ConversationHandle = {
   rawMessages(): StoredMessage[];
   turns(): TurnListEntry[];
   activity(): ActivityView;
+  taskBoard(): TaskBoardRecord | null;
   contextBudget(): ContextBudgetSnapshot;
   context(): ContextView;
   activeCompactionView(): CompactionViewRecord | null;
@@ -219,6 +242,7 @@ export type SessionRuntimeDeps = {
   readonly computeAvailableHash?: (profileIds: Iterable<string>) => string;
   readonly workspaceInstructions?: string;
   readonly onInteraction?: InteractionHook;
+  readonly resolveSpawnMetadata?: ResolveSpawnMetadata;
   readonly topologyPolicy?: TopologyPolicy;
   readonly onClose?: () => void;
 };
@@ -247,6 +271,8 @@ export class Session {
   private readonly watchers = new Set<SessionWatchObserver>();
   private readonly lastPublishedConvState = new Map<string, string>();
   private readonly inFlightSidebands = new Set<string>();
+  private readonly pendingSpawnIds = new Set<string>();
+  private readonly pendingSpawnCountsByParent = new Map<string, number>();
   private readonly inFlightDirectives = new Map<string, { fingerprint: string; promise: Promise<DirectiveResult> }>();
   private readonly inFlightPostEvents = new Map<string, { fingerprint: string; promise: Promise<PostEventResult> }>();
   private readonly commitMutex = new AsyncMutex();
@@ -284,6 +310,7 @@ export class Session {
     options: {
       readonly profileId: string;
       readonly metadata?: Record<string, unknown>;
+      readonly initialTasks?: readonly TaskBoardItemInput[];
       readonly maxSessionTokens?: number | null;
     },
   ): Session {
@@ -300,6 +327,8 @@ export class Session {
       profileId: options.profileId,
       branchId,
       metadata: options.metadata,
+      initialTasks: options.initialTasks,
+      commitSeq: deps.journal.seq + 1,
       workspaceInstructions: deps.workspaceInstructions,
       maxSessionTokens: options.maxSessionTokens,
       createdAt,
@@ -389,8 +418,12 @@ export class Session {
       this.requireOpen();
       this.requireCompatible();
       const branchId = this.currentBranchId();
+      const targetParentId = options.parentId ?? this.registry.meta.rootConversationId;
       const prepared = this.registry.prepareCreate({
         ...options,
+        reservedIds: this.pendingSpawnIds,
+        reservedChildCount: this.pendingSpawnCountsByParent.get(targetParentId) ?? 0,
+        commitSeq: this.journal.seq + 1,
         createdBy: { kind: 'host' },
         branchId,
       });
@@ -427,7 +460,11 @@ export class Session {
     this.requireOpen();
     await this.commitMutex.run(async () => {
       this.requireOpen();
-      const prepared = this.registry.prepareReparent(conversationId, newParentId);
+      const prepared = this.registry.prepareReparent(
+        conversationId,
+        newParentId,
+        this.pendingSpawnCountsByParent.get(newParentId) ?? 0,
+      );
       if (prepared.changes.length === 0) return;
       this.commitInternal(prepared.changes);
       for (const updated of prepared.updatedRecords) {
@@ -534,6 +571,16 @@ export class Session {
   toolFact(callRef: string): ToolFactView {
     this.requireOpen();
     return projectToolFact(this.branchRecords, this.artifactsDir, callRef);
+  }
+
+  /** Read-only synchronous snapshot of a conversation's durable `TaskBoard` (`null` if never initialized). */
+  taskBoard(conversationId?: string): TaskBoardRecord | null {
+    this.requireOpen();
+    const cid = conversationId ?? this.registry.foregroundConversationId;
+    if (this.registry.peek(cid) === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId: cid });
+    }
+    return loadTaskBoard(this.branchRecords, cid);
   }
 
   /** All stored tool call facts for the session or one conversation. */
@@ -1398,6 +1445,7 @@ export class Session {
       readonly lifecycle: ConversationRecord['lifecycle'];
       readonly phase: ReActPhase;
       readonly pauseReason?: PauseReason;
+      readonly pauseNote?: string;
       readonly activeTurnId: string | null;
     }> = [];
     for (const cid of touchedCids) {
@@ -1405,7 +1453,7 @@ export class Session {
       if (rawConv === undefined) continue;
       const rec = parseConversationRecord(cid, rawConv);
       const phase = this.effectivePhaseOf(cid, rec);
-      const stateKey = JSON.stringify([rec.lifecycle, phase, rec.pauseReason ?? null, rec.activeTurnId]);
+      const stateKey = JSON.stringify([rec.lifecycle, phase, rec.pauseReason ?? null, rec.pauseNote ?? null, rec.activeTurnId]);
       if (this.lastPublishedConvState.get(cid) !== stateKey) {
         this.lastPublishedConvState.set(cid, stateKey);
         stateEvents.push({
@@ -1415,6 +1463,7 @@ export class Session {
           lifecycle: rec.lifecycle,
           phase,
           ...(rec.pauseReason === undefined ? {} : { pauseReason: rec.pauseReason }),
+          ...(rec.pauseNote === undefined ? {} : { pauseNote: rec.pauseNote }),
           activeTurnId: rec.activeTurnId,
         });
       }
@@ -1498,6 +1547,23 @@ export class Session {
             });
           }
         }
+
+        for (const change of changes) {
+          const boardMeta = parseTaskBoardKey(change.id);
+          if (boardMeta === null) continue;
+          const board = parseTaskBoardRecord(boardMeta.conversationId, change.value);
+          if (matchesCid(board.conversationId)) {
+            watcher.push({
+              type: 'task_board',
+              commitSeq: seq,
+              conversationId: board.conversationId,
+              rev: board.rev,
+              activeHeadline: board.activeHeadline,
+              summary: board.summary,
+              items: board.items,
+            });
+          }
+        }
       } catch {
         // Never allow observer errors to break durable commits.
       }
@@ -1531,6 +1597,8 @@ export class Session {
       skillDisclosure: hits => chooseSkillDisclosure(this.skillSnapshot.entries, this.skillSnapshot.catalogBudgetTokens, hits),
       hasTreePeers: () => this.registry.hasTreePeers(conversationId),
       getConversation: cid => this.registry.get(cid ?? conversationId),
+      getProfile: profileId => this.deps.profiles.get(profileId),
+      currentSeq: () => this.journal.seq,
       getSessionMeta: () => this.registry.meta,
       getActiveCompactionView: cid => this.activeCompactionViewOf(cid),
       getAllCompactionViews: cid => this.allCompactionViewsOf(cid),
@@ -1542,13 +1610,13 @@ export class Session {
       adoptMeta: meta => this.registry.adoptMeta(meta),
       activeChildIds: cid => this.registry.activeChildIds(cid),
       isDescendant: (anc, tgt) => this.registry.isDescendant(anc, tgt),
-      spawnChild: (parentId, turnId, callRef, args) => this.spawnChildConversation(parentId, turnId, callRef, args),
+      spawnChild: (parentId, turnId, callRef, args, signal) => this.spawnChildConversation(parentId, turnId, callRef, args, signal),
       runPeerSideband: (targetId, spec) => this.runSidebandOn(targetId, spec),
       wakePeer: (targetId, mode) => this.wakePeerConversation(targetId, mode),
       cancelSubtree: targetId => this.cancelConversationSubtree(targetId, true),
       resolveObserveTargets: (callerId, requested) =>
         requested !== undefined && requested.length > 0 ? [...requested] : this.registry.childIds(callerId),
-      snapshotObserveItem: cid => this.buildObserveItem(cid),
+      snapshotObserveItem: (callerId, cid) => this.buildObserveItem(callerId, cid),
       createSidebandPort: cid => this.createSidebandPort(cid),
       onObservation: (reqRef, num, obs, turnId) => {
         this.observations.register(reqRef, num, obs);
@@ -1664,6 +1732,7 @@ export class Session {
       },
       turns: () => this.turns(conversationId),
       activity: () => this.activity(conversationId),
+      taskBoard: () => this.taskBoard(conversationId),
       contextBudget: () => {
         this.requireOpen();
         return this.ensureDriver(conversationId).currentContextBudget();
@@ -2073,42 +2142,128 @@ export class Session {
     turnId: string,
     callRef: string,
     args: SpawnArguments,
+    signal: AbortSignal,
   ): Promise<{ conversation: ConversationRecord; turnId: string }> {
-    const child = await this.commitMutex.run(async () => {
+    const childConversationId = args.conversationId ?? `conv_${newRef().slice(0, 12)}`;
+
+    let reservationReleased = false;
+    const releaseReservation = (): void => {
+      if (reservationReleased) return;
+      reservationReleased = true;
+      this.pendingSpawnIds.delete(childConversationId);
+      const cur = this.pendingSpawnCountsByParent.get(parentId) ?? 0;
+      if (cur <= 1) this.pendingSpawnCountsByParent.delete(parentId);
+      else this.pendingSpawnCountsByParent.set(parentId, cur - 1);
+    };
+
+    // Pre-validate topology & delegation invariants AND reserve ID/slot under lock BEFORE running external `resolveSpawnMetadata`!
+    const parentSnapshot = await this.commitMutex.run(async () => {
+      this.requireOpen();
+      if (signal.aborted) {
+        throw new ServiceError('cancelled');
+      }
       const parentConv = this.registry.peek(parentId);
-      const inheritedMetadata = parentConv?.metadata === undefined ? undefined : clone(parentConv.metadata);
-      const prepared = this.registry.prepareCreate({
-        conversationId: args.conversationId,
+      if (parentConv === undefined) {
+        throw new ServiceError('conversation-not-found', 404, { conversationId: parentId });
+      }
+      if (parentConv.lifecycle !== 'active' || parentConv.activeTurnId !== turnId) {
+        throw new ServiceError('cancelled');
+      }
+      // Dry-run validation via `prepareCreate` without committing so unauthorized/invalid spawns never invoke host hooks.
+      this.registry.prepareCreate({
+        conversationId: childConversationId,
         parentId,
         profileId: args.profileId,
         retention: args.retention,
         tools: args.tools,
         allowAskUser: args.allowAskUser,
         remainingDepth: args.remainingDepth,
-        ...(inheritedMetadata === undefined ? {} : { metadata: inheritedMetadata }),
+        reservedIds: this.pendingSpawnIds,
+        reservedChildCount: this.pendingSpawnCountsByParent.get(parentId) ?? 0,
         createdBy: { kind: 'delegation', callerId: parentId, turnId, callRef },
         branchId: this.currentBranchId(),
       });
-      this.commitInternal(prepared.changes);
-      this.registry.adoptConversation(prepared.record);
-      return prepared.record;
+      this.pendingSpawnIds.add(childConversationId);
+      this.pendingSpawnCountsByParent.set(parentId, (this.pendingSpawnCountsByParent.get(parentId) ?? 0) + 1);
+      return clone(parentConv);
     });
 
-    const childDriver = this.ensureDriver(child.conversationId);
-    const reqId = newRef();
-    const submitted = await this.commitMutex.run(async () =>
-      childDriver.submitFollowUp({
-        requestId: reqId,
-        control: 'followUp',
-        reduced: { message: args.prompt },
-        nextBinding: child.activeBinding,
-      }),
-    );
+    try {
+      let childMetadata: Record<string, unknown> | undefined =
+        parentSnapshot.metadata === undefined ? undefined : clone(parentSnapshot.metadata);
+      if (this.deps.resolveSpawnMetadata !== undefined) {
+        const resolved = await this.deps.resolveSpawnMetadata({
+          sessionId: this.sessionId,
+          parentConversationId: parentId,
+          parentProfileId: parentSnapshot.profileKey,
+          ...(parentSnapshot.metadata === undefined
+            ? {}
+            : { parentMetadata: Object.freeze(clone(parentSnapshot.metadata)) }),
+          childConversationId,
+          profileId: args.profileId,
+        });
+        if (resolved === null) {
+          childMetadata = undefined;
+        } else if (resolved !== undefined) {
+          childMetadata = resolved;
+        }
+      }
 
-    return {
-      conversation: this.registry.get(child.conversationId)!,
-      turnId: submitted.turnId ?? newRef(),
-    };
+      return await this.commitMutex.run(async () => {
+        this.requireOpen();
+        if (signal.aborted) {
+          throw new ServiceError('cancelled');
+        }
+        const liveParent = this.registry.peek(parentId);
+        if (liveParent === undefined || liveParent.lifecycle !== 'active' || liveParent.activeTurnId !== turnId) {
+          throw new ServiceError('cancelled');
+        }
+        releaseReservation();
+        const prepared = this.registry.prepareCreate({
+          conversationId: childConversationId,
+          parentId,
+          profileId: args.profileId,
+          retention: args.retention,
+          tools: args.tools,
+          allowAskUser: args.allowAskUser,
+          remainingDepth: args.remainingDepth,
+          reservedIds: this.pendingSpawnIds,
+          reservedChildCount: this.pendingSpawnCountsByParent.get(parentId) ?? 0,
+          commitSeq: this.journal.seq + 1,
+          ...(childMetadata === undefined ? {} : { metadata: childMetadata }),
+          createdBy: { kind: 'delegation', callerId: parentId, turnId, callRef },
+          branchId: this.currentBranchId(),
+        });
+        const changes: Change[] = [...prepared.changes];
+        if (this.deps.computeAvailableHash !== undefined) {
+          const profileIds = new Set(this.registry.all().map(c => c.profileKey));
+          profileIds.add(prepared.record.profileKey);
+          const expandedHash = this.deps.computeAvailableHash(profileIds);
+          if (expandedHash !== this.currentAvailableHash) {
+            this.currentAvailableHash = expandedHash;
+            changes.push({ id: BINDING_KEY, value: bindingRecord(expandedHash, now()) });
+          }
+        }
+        this.commitInternal(changes);
+        this.registry.adoptConversation(prepared.record);
+
+        const childDriver = this.ensureDriver(prepared.record.conversationId);
+        const reqId = newRef();
+        const submitted = childDriver.submitFollowUp({
+          requestId: reqId,
+          control: 'followUp',
+          reduced: { message: args.prompt },
+          nextBinding: prepared.record.activeBinding,
+        });
+
+        return {
+          conversation: this.registry.get(prepared.record.conversationId)!,
+          turnId: submitted.turnId ?? newRef(),
+        };
+      });
+    } finally {
+      releaseReservation();
+    }
   }
 
   private wakePeerConversation(targetId: string, mode: 'auto-wake' | 'notify'): void {
@@ -2138,19 +2293,29 @@ export class Session {
     return { cancelledIds: subtree, cancelledInteractions: totalInteractions };
   }
 
-  private buildObserveItem(cid: string): ObserveItem | undefined {
+  private buildObserveItem(callerId: string, cid: string): ObserveItem | undefined {
     const rec = this.registry.peek(cid);
     if (rec === undefined) return undefined;
     const convTurns = projectTurns(this.branchRecords, cid);
     const lastTurn = convTurns.at(-1);
     const msgs = loadConversationMessages(this.branchRecords, cid);
     const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant' && m.content.trim().length > 0);
+    const callerConv = this.registry.peek(callerId);
+    const canSeeBoard = canReadConversationTaskBoard({
+      callerId,
+      targetId: cid,
+      callerProfile: callerConv === undefined ? undefined : this.deps.profiles.get(callerConv.profileKey),
+      targetProfile: this.deps.profiles.get(rec.profileKey),
+      isDescendant: (anc, tgt) => this.registry.isDescendant(anc, tgt),
+    });
+    const board = canSeeBoard ? loadTaskBoard(this.branchRecords, cid) : null;
     return {
       conversationId: rec.conversationId,
       parentId: rec.parentId,
       profileKey: rec.profileKey,
       lifecycle: rec.lifecycle,
       ...(rec.pauseReason === undefined ? {} : { pauseReason: rec.pauseReason }),
+      ...(rec.pauseNote === undefined ? {} : { pauseNote: rec.pauseNote }),
       activeTurnId: rec.activeTurnId,
       ...(lastTurn === undefined ? {} : { lastTurnStatus: lastTurn.status }),
       ...(lastTurn !== undefined && lastTurn.status === 'completed' ? { lastTurnOutput: lastTurn.output } : {}),
@@ -2158,6 +2323,12 @@ export class Session {
         ? { lastTurnError: { code: lastTurn.code } }
         : {}),
       ...(lastAssistant === undefined ? {} : { lastAssistantPreview: lastAssistant.content.slice(0, 200) }),
+      ...(board === null
+        ? {}
+        : {
+            activeHeadline: board.activeHeadline,
+            taskBoard: clone(board.summary),
+          }),
     };
   }
 

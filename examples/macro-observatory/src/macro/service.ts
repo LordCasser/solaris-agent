@@ -993,6 +993,7 @@ export async function createMacroService(options: MacroOptions) {
         [...sessions].map(async ([kind, session]) => {
           const job = schedules.get(kind);
           const latest = session.turns().at(-1);
+          const convActivity = session.activity('main').conversations[0];
           const meta = latest ? roundMetaForTurn(session, latest.turnId) : undefined;
           const id = meta === undefined ? undefined : snapshotId(session.sessionId, meta.scheduledAt);
           if (id) visibleErrors.add(id);
@@ -1002,6 +1003,8 @@ export async function createMacroService(options: MacroOptions) {
             nextAt: job?.nextAt,
             lastStatus: latest?.status,
             reason: latest?.status === 'failed' ? latest.code : undefined,
+            activeHeadline: convActivity?.activeHeadline ?? null,
+            ...(convActivity?.taskBoard ? { taskBoard: convActivity.taskBoard } : {}),
             ...(id
               ? {
                   checkedAt: store.snapshot(id)?.collectedAt,

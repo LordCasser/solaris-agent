@@ -11,11 +11,12 @@
 - `projection.py`：模型工具回执有界文本与多模态 `to_model_parts` 投影（含 `> 8 KiB` 图片 `.bin` 落盘与 `read_artifact` 续读提示）。
 - `records.py`：`call:<ref>` 记录辅助、结构化错误回执 `error_content` 与调度终态序号分配。
 - `scheduling_schema.py`：零污染 Schema 原样透传（`project_scheduling_schema`、`split_scheduling_arguments`）。
-- `submit_turn_output.py`：`submit_turn_output` 动态内置工具定义与 Schema + 宿主 `validate()` 门控。
+- `submit_turn_output.py`：`submit_turn_output` 动态内置工具定义与 Schema + 宿主 `validate(candidate, ctx)`（含 `conversation_metadata`）门控。
+- `task_board.py`：零并发槽位 Lane 1 `ImmediateControl` 内置 `task_board` 工具定义、参数解析与 `tree | ancestors | self` 拓扑可见性判定 `can_read_conversation_task_board`。
 - `ask_user.py`：`ask_user` 内置工具定义、参数解析及超时回执（`return_timeout_notice` / `fail_tool`）。
-- `approval_gate.py`：`Tool > Profile > "never"` 审批策略求值与 Fail-Closed 拒绝/超时回执。
+- `approval_gate.py`：`Tool > Profile > "never"` 审批策略求值（向动态回调传入含 `conversation_metadata` 的 `ApprovalEvaluationContext`）与 Fail-Closed 拒绝/超时回执。
 - `background.py`：有界 `BackgroundTaskManager`（含实时 `reportProgress` 与多模态 `to_model_parts`）与按需挂载的 `background_task` 内置工具。
 - `turn_scheduler.py`：五车道异步 `TurnScheduler`（零槽位 `control`/`suspend`、并发池 `parallel`、独占 `serial`、HITL 槽位释放/高优重占与全取消）。
 - `scheduling_turn.py`：自适应微批聚拢窗口（`quietWin`/`maxWin`/`errorWin`）、`non_ack_refs` 守卫与 `CompletionGate` 失败即时抢占。
-- `registry.py`：内置工具工厂与按对话能力门控的工具装配 `assemble_conversation_tools`。
+- `registry.py`：内置工具工厂与按对话能力门控的工具装配 `assemble_conversation_tools`（含 `task_board` 渐进式挂载）。
 - `mcp.py`：可选 `mcp` 依赖边界与 stdio `McpConnection` 客户端运行时。

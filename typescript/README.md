@@ -16,18 +16,18 @@ PATH=/opt/homebrew/bin:$PATH npm test
 PATH=/opt/homebrew/bin:$PATH npm run test:package
 ```
 
-- `npm run build`：执行 `tsc -p tsconfig.json` 编译至 `dist/`，并将 `src/core/prompts/` 下的 7 份提示词 Markdown 资产复制到 `dist/src/core/prompts/`。
+- `npm run build`：执行 `tsc -p tsconfig.json` 编译至 `dist/`，并将 `src/core/prompts/` 下的 8 份提示词 Markdown 资产复制到 `dist/src/core/prompts/`。
 - `npm run check`：执行 `tsc --noEmit` 严格类型检查。
 - `npm test`：先执行构建，再通过 `node --test dist/test/*.test.js` 运行全量测试套件（含真实子进程 `SIGKILL` 崩溃恢复验证）。
-- `npm run test:package`：运行 [scripts/check-package.mjs](scripts/check-package.mjs)，在源码目录之外的临时工程中安装 `npm pack` 生成的实际 `.tgz` 产物，端到端验证 7 份提示词资产、Layers 1–5 ESM 运行时消费与严格 TypeScript 类型消费。
+- `npm run test:package`：运行 [scripts/check-package.mjs](scripts/check-package.mjs)，在源码目录之外的临时工程中安装 `npm pack` 生成的实际 `.tgz` 产物，端到端验证 8 份提示词资产、Layers 1–5 ESM 运行时消费与严格 TypeScript 类型消费。
 
 ## 五层统一架构概览
 
-1. **Layer 1 — 统一 Conversation 核心与声明式 Profile**：以 `defineProfile` 声明完成策略（`open | strict | collaborative`）、驻留语义（`persistent | ephemeral`）、跨对话结构守卫（`maxActiveChildren`、`maxDepth`/`remainingDepth`、`birthTools` 出生交集、`not-descendant` 取消隔离与四不变量 `reparent`）、对话隔离 `metadata`（`<= 16 KiB` 透传至 `ToolContext.conversationMetadata`）、Layer 4a/4b 双层提示词装配及三维解耦配额（单轮软预算归零、流静默/单工具看门狗、可选 `maxSessionTokens` 可恢复暂停）。
-2. **Layer 2 — 11 相位 ReActLoop、单一五车道 ToolScheduler 与正交 Directive**：单一自动重叠异步调度器（零业务 Schema 注入、`background_task` 按后台资格按需挂载、全领域工具 `reportProgress` 实时上报），通过五车道（`ImmediateControl`、`SuspendWait`、`ConcurrentPool`、`ExclusiveSerial`、`ExclusiveTerminal`）协同执行；正交 `Directive = Control × BehaviorSet`（`followUp | steer | interrupt | cancel` × 无序属性槽，支持多模态图文 `message` 块与 `400 modality-not-supported` 预检）支持针对任意 `conversationId` 的幂等控制与 `Paused` 受控驻留态。
-3. **Layer 3 — 非侵入 `sideband` 原语、成对合成跨对话协作与宿主 `postEvent`**：`conversation.sideband` 在闭合边界捕获快照，原样复用 `lockedTools` + `tool_choice: 'none'` 命中 100% Prefix KV Cache；`conversation_ask`（双端留痕）、`conversation_send`（四态零丢弃自动唤醒）与宿主异步事件 `postEvent`（`coalesceKey` 原地合并、三态 `wake`、严格保护 `Paused` 与在途 `ask_user`）统一以 `synthetic: true` 成对工具记录合入（严禁伪造 `role: 'user'`）；`conversation_observe(wait=true)` 在 `BatchAdmit` 同步检环（`deadlock-detected`）并支持四类唤醒源。
+1. **Layer 1 — 统一 Conversation 核心与声明式 Profile**：以 `defineProfile` 声明完成策略（`open | strict | collaborative`，统一支持 `CompletionGate` 结算裁决器 `onBeforeSettle`、命名预设 `settlePresets` 与 `maxSettleBounces`）、可选对话级任务黑板 `taskBoard`（默认 `'tree'` 拓扑可见性与第 7 层保 KV Cache 增量提醒）、驻留语义（`persistent | ephemeral`）、跨对话结构守卫（`maxActiveChildren`、`maxDepth`/`remainingDepth`、`birthTools` 出生交集、`not-descendant` 取消隔离与四不变量 `reparent`）、对话隔离 `metadata`（`<= 16 KiB` 统一只读透传至工具/审批/校验/结算四类回调，支持 `resolveSpawnMetadata` 动态派生隔离）、存储层跨会话安全点分叉 `server.forkSession`、Layer 4a/4b 双层提示词装配及三维解耦配额（单轮软预算归零、流静默/单工具看门狗、可选 `maxSessionTokens` 可恢复暂停）。
+2. **Layer 2 — 11 相位 ReActLoop、单一五车道 ToolScheduler 与正交 Directive**：单一自动重叠异步调度器（零业务 Schema 注入、`background_task` 按后台资格按需挂载、`task_board` 第 1 车道零槽位读写、全领域工具 `reportProgress` 实时上报），通过五车道（`ImmediateControl`、`SuspendWait`、`ConcurrentPool`、`ExclusiveSerial`、`ExclusiveTerminal`）协同执行；正交 `Directive = Control × BehaviorSet`（`followUp | steer | interrupt | cancel` × 无序属性槽，支持多模态图文 `message` 块、`settlePolicy` 运行期预设热切及 `400 modality-not-supported` / `400 invalid-directive` 预检）支持针对任意 `conversationId` 的幂等控制与 `Paused`（`user_interrupt | quota_paused | host_pause`）受控驻留态。
+3. **Layer 3 — 非侵入 `sideband` 原语、成对合成跨对话协作与宿主 `postEvent`**：`conversation.sideband` 在闭合边界捕获快照，原样复用 `lockedTools` + `tool_choice: 'none'` 命中 100% Prefix KV Cache；`conversation_ask`（双端留痕）、`conversation_send`（四态零丢弃自动唤醒）与宿主异步事件 `postEvent`（`coalesceKey` 原地合并、三态 `wake`、严格保护 `Paused` 与在途 `ask_user`）统一以 `synthetic: true` 成对工具记录合入（严禁伪造 `role: 'user'`）；`conversation_observe` 在 `BatchAdmit` 同步检环（`deadlock-detected`）并按拓扑可见性零采样附带目标 `activeHeadline` 与 `taskBoard` 进度摘要。
 4. **Layer 4 — 闭合单元寻址与 Schema 驱动选择性跨度压缩**：将分支历史切分为不可分割的 `ContextUnit`（`u_1..u_N`），通过紧凑输出预算（`<= 4096`）的 `sideband` 产出并校验连续完整分区 `CompactionPlan`（支持 `compact({ focus })` 重点保留提示与抢占在途无焦点后台软水位压缩，回执显式标注 `scope: "replaced_history_only"`）；采用 75% 异步单飞触发 / 95% 阻塞单飞复用 + `CompactionView + RawTail` 无锁尾拼接、`rewind` 视图继承以及 0 模型调用的 `[startUnitId, endUnitId]` 坐标精读 `recall_context`。
-5. **Layer 5 — 持久化 HITL 待回复通道 `session.interactions` 与有界全事件 `watch`**：基于 `interaction:<interactionId>` 持久记录的推/拉非破坏性待回复通道，统一承载零槽位 `ask_user` 与立即释放并发槽位的 `tool_approval`；`session.watch` 采用有界队列（`128` 条 / `1 MiB`）实时推送 `snapshot`/`delta`/`turn_*`/`conversation_state`/`tool`/`tool_progress`/`interaction`/`compaction_*` 全事件族，溢出时以 `503 slow-observer(lastCommitSeq)` 显式结流。
+5. **Layer 5 — 持久化 HITL 待回复通道 `session.interactions` 与 13 事件有界 `watch`**：基于 `interaction:<interactionId>` 持久记录的推/拉非破坏性待回复通道，统一承载零槽位 `ask_user` 与立即释放并发槽位的 `tool_approval`；`session.watch` 采用有界队列（`128` 条 / `1 MiB`）实时推送 `snapshot`/`activity`/`delta`/`turn_*`/`conversation_state`/`tool`/`tool_progress`/`interaction`/`task_board`/`compaction_*` 共 13 类标准事件（`activity` 与 `snapshot` 同步暴露 `activeHeadline` 与 `taskBoard` 摘要），溢出时以 `503 slow-observer(lastCommitSeq)` 显式结流。
 
 ## 公开导出入口（`src/index.ts`）
 
@@ -35,11 +35,11 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 
 | 类别 | 导出符号 | 说明 |
 |---|---|---|
-| 运行时入口 | `createAgentServer`、`Session` | 校验 Profiles、模型目录与工具定义，获取 `O_CLOEXEC` 数据卷独占锁并返回 `AgentServer`；会话实例类型为 `Session` |
-| 协议适配 | `defaultProtocol`、`chatCompletions`、`openaiResponses`、`anthropicMessages`、`estimateInputTokens` | 内置三模型流式协议（含来源 `<providerId>/<modelId>` 推理签名隔离与四断点缓存）及视觉瓦片感知的输入 Token 估算器 |
-| 声明工厂 | `defineProfile`、`defineTool`、`defineMcpTools`、`McpToolSource` | 声明统一 `ProfileDefinition`、本机工具（含 `usagePrompt`、`toModelParts`、`idempotent`、`approvalPolicy`、`background`）与 stdio MCP 工具源 |
+| 运行时入口 | `createAgentServer`、`Session` | 校验 Profiles、模型目录与工具定义，获取 `O_CLOEXEC` 数据卷独占锁并返回 `AgentServer`（支持 `createSession`、`openSession`、`forkSession`、`deleteSession`）；会话实例类型为 `Session` |
+| 协议适配 | `defaultProtocol`、`chatCompletions`、`openaiResponses`、`anthropicMessages`、`estimateInputTokens` | 内置三模型流式协议（支持薄层装饰器组合、来源 `<providerId>/<modelId>` 推理签名隔离与四断点缓存）及视觉瓦片感知的输入 Token 估算器 |
+| 声明工厂 | `defineProfile`、`defineTool`、`defineMcpTools`、`McpToolSource` | 声明统一 `ProfileDefinition`（含 `onBeforeSettle`/`settlePresets` 与 `taskBoard`）、本机工具（含 `usagePrompt`、`toModelParts`、`idempotent`、`approvalPolicy`、`background`）与 stdio MCP 工具源 |
 | 错误类型 | `ServiceError`、`ModelError` | 携带稳定 `code`、HTTP 状态提示与受限详情的结构化错误类 |
-| 公开句柄与核心类型 | `AgentServer`、`ConversationHandle`、`ConversationRegistryHandle`、`InteractionChannel`、`DirectiveControl`、`DirectiveBehavior`、`InputContentPart`、`PostEventOptions`、`PostEventResult`、`SidebandSpec`、`SidebandOutcome`、`ProbeResult`、`WatchEvent`、`ApprovalPolicy`、`RebindOptions`、`RewindOptions`、`SafePointsPage`、`RecoveryReport`、`InteractionRecord`、`ConversationRecord`、`UsageView`、`ActivityView`、`ToolFactView` 等 | 供宿主类型安全调用的只读接口、控制输入与投影视图类型 |
+| 公开句柄与核心类型 | `AgentServer`、`ForkSessionOptions`、`ResolveSpawnMetadata`、`ConversationHandle`、`ConversationRegistryHandle`、`InteractionChannel`、`DirectiveControl`、`DirectiveBehavior`、`SettlePolicyFn`、`TurnSettleContext`、`SettleDecision`、`TaskBoardOptions`、`TaskBoardRecord`、`TaskBoardSummary`、`InputContentPart`、`PostEventOptions`、`PostEventResult`、`SidebandSpec`、`SidebandOutcome`、`ProbeResult`、`WatchEvent`、`ApprovalPolicy`、`RebindOptions`、`RewindOptions`、`SafePointsPage`、`RecoveryReport`、`InteractionRecord`、`ConversationRecord`、`UsageView`、`ActivityView`、`ToolFactView` 等 | 供宿主类型安全调用的只读接口、控制输入与投影视图类型 |
 
 ## 源码模块分层与目录导航
 
@@ -60,8 +60,8 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 | [src/core/tool/](src/core/tool/README.md) | 工具注册表、五车道 `TurnScheduler`、`SchedulingTurn`、`submit_turn_output`、`ask_user`、`approvalGate`、证据/附件、延迟发现与 MCP 客户端 |
 | [src/core/recall/](src/core/recall/README.md) | 闭合单元坐标精读与词法检索（0 模型调用精确召回 + 可选辅助合成） |
 | [src/core/surface/](src/core/surface/README.md) | 无 IAM 过滤的纯同步只读视图投影（会话/对话摘要、输入、响应、预算、活动、工具事实/事件与 Token 用量） |
-| [src/core/prompts/](src/core/prompts/README.md) | 随包分发的 7 份系统提示词资产（`foundation/`、`scheduling/`、`runtime/`、`compaction/`、`interaction/`） |
-| [src/records/](src/records/README.md) | 正交键空间持久记录语义与重放校验（`conversation`、`synthetic`、`interaction`、`timeline`、`closure`、`attempt`、`binding`） |
+| [src/core/prompts/](src/core/prompts/README.md) | 随包分发的 8 份系统提示词资产（`foundation/`、`scheduling/`、`runtime/`、`compaction/`、`interaction/`） |
+| [src/records/](src/records/README.md) | 正交键空间持久记录语义与重放校验（`conversation`、`taskBoard`、`synthetic`、`interaction`、`timeline`、`closure`、`attempt`、`binding`） |
 | [src/storage/](src/storage/README.md) | 物理存储层：`node:sqlite` `VolumeLock`、JSONL `Journal`、`newresponse` 去重编码与 `journalIndex` 派生索引 |
 | [src/llm/](src/llm/README.md) | 内置三线协议适配（`chat-completions`、无状态 `openai-responses`、四断点缓存 `anthropic-messages`）、来源模型签名隔离、多模态编码与双上限 SSE 解码 |
 | [src/util/](src/util/README.md) | 零业务状态的横切基础函数：JSON 校验与规范序列化、UUID 生成与可注入时钟 |
