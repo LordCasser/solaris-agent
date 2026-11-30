@@ -76,7 +76,7 @@ test('P0-1: child birthTools is strictly intersected with parent.birthTools on b
     profileId: 'child',
     tools: ['tool_a'],
   });
-  assert.deepEqual(mid.record().birthTools, ['tool_a']);
+  assert.deepEqual(mid.record().toolPool, { mode: 'locked', tools: ['tool_a'] });
 
   // Host create under narrowed `mid` requesting wider profile `child` (`['tool_a', 'tool_b']`) MUST intersect to `['tool_a']`!
   const gcHost = await session.conversations.create({
@@ -84,14 +84,14 @@ test('P0-1: child birthTools is strictly intersected with parent.birthTools on b
     parentId: 'mid',
     profileId: 'child',
   });
-  assert.deepEqual(gcHost.record().birthTools, ['tool_a']);
+  assert.deepEqual(gcHost.record().toolPool, { mode: 'locked', tools: ['tool_a'] });
 
   // Delegation spawn from narrowed `mid` MUST ALSO intersect to `['tool_a']`!
   await mid.followUp('spawn-grandchild');
   await session.whenIdle();
-  assert.deepEqual(session.conversations.get('gc-spawn')?.record().birthTools, ['tool_a']);
+  assert.deepEqual(session.conversations.get('gc-spawn')?.record().toolPool, { mode: 'locked', tools: ['tool_a'] });
 
-  // Explicitly requesting a tool outside parent's birthTools MUST throw 400!
+  // Explicitly requesting a tool outside parent's toolPool MUST throw 400!
   await assert.rejects(
     session.conversations.create({ parentId: 'mid', profileId: 'child', tools: ['tool_b'] }),
     (e: unknown) => e instanceof ServiceError && e.status === 400,

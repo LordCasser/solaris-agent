@@ -6,7 +6,7 @@
 
 ## 1. SDK 包消费与版本更新
 
-本应用从包根 `solaris-agent` 导入 `createAgentServer`、`defineProfile`、`defineTool`、`ModelError` 及公开类型。生产依赖固定为 `vendor/solaris-agent-0.7.0.tgz`，由 `package-lock.json` 锁定完整性。打包基线、摘要与更新步骤见 [vendor/README.md](../vendor/README.md)。
+本应用从包根 `solaris-agent` 导入 `createAgentServer`、`defineProfile`、`defineTool`、`ModelError` 及公开类型。生产依赖固定为 `vendor/solaris-agent-0.8.0.tgz`，由 `package-lock.json` 锁定完整性。打包基线、摘要与更新步骤见 [vendor/README.md](../vendor/README.md)。
 
 - **历史会话交接**：服务启动时通过 `core.listSessions()` 全量枚举持久化会话，识别属于 `macro-hourly` 与 `macro-daily` 的历史会话，先将已完成的终端轮次幂等导入 SQLite 归档，再通过 `directive('cancel', undefined, { closeConversation: true, reclaimQueuedInputs: true })` 退役旧会话（若实现摘要变更则先显式 `recover` + `rebind` 后关闭）。
 - **实现摘要计算**：`macroImplementationHash` 综合计算金融应用编译产物、已安装 SDK 的运行时文件以及应用锁文件。当业务代码或 SDK 包字节发生变化时，摘要随之改变，宿主自动完成旧计划退役与新计划启动。

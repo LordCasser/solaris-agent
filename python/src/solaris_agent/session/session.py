@@ -13,6 +13,7 @@ from ..core.conversation.inbox import load_queued_inbox
 from ..core.execution.compaction import ConversationCompactor
 from ..core.execution.turn_driver import CallbackContext, ConversationTurnDriver, _apply_binding_behaviors
 from ..core.model.selection import validate_model_for_profile
+from ..core.model.skill_catalog import LoadedSkillSnapshot
 from ..core.sideband.sideband import run_sideband
 from ..core.surface.views import (
     project_conversation_activity,
@@ -27,33 +28,48 @@ from ..core.tool.approval_gate import approval_timeout_receipt
 from ..core.tool.ask_user import ask_user_fail_timeout_receipt, ask_user_timeout_receipt
 from ..core.tool.background import BackgroundTaskManager
 from ..core.tool.records import call_change, error_content
+from ..core.tool.registry import assemble_conversation_tools
 from ..core.tool.task_board import can_read_conversation_task_board
 from ..definitions.config_options import CONVERSATION_ID
+from ..definitions.tool import ToolDefinition, tool_fingerprint
 from ..errors import ServiceError
 from ..records import binding as binding_rec
 from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
+    check_conversation_record,
     conversation_change,
     conversation_key,
     directive_change,
     directive_key,
     inbox_change,
+    load_compaction_view,
     load_conversation_messages,
     load_conversation_turns,
     load_pending_directives,
+    load_session_overrides,
     message_change,
     parse_turn_key,
     pending_directive_change,
     post_event_change,
     post_event_key,
     session_meta_change,
+    session_overrides_change,
     turn_change,
     validate_conversation_metadata,
 )
 from ..records.interaction import interaction_change, load_interactions
 from ..records.media import persist_content_parts
 from ..records.task_board import load_task_board, parse_task_board_key
+from ..core.host_surface import (
+    IN_COMMIT_LOCK_SESSIONS,
+    HostSurfaceSnapshot,
+    compose_turn_surface,
+    derive_child_tool_pool,
+    diff_tools_changed_event,
+    resolve_conversation_tool_states,
+    validate_overrides_patch,
+)
 from ..storage.journal import Journal
 from ..util.ids import new_ref
 from ..util.json_copy import clone
@@ -119,22 +135,22 @@ class Session:
         *,
         session_id: str,
         journal: Journal,
-        profiles: dict[str, Any],
-        providers: dict[str, dict[str, Any]],
-        registered_tools: dict[str, Any],
+        get_surface: Callable[[], HostSurfaceSnapshot],
+        acquire_tool_lease: Callable[[ToolDefinition], Callable[[], None]],
         resolve_credential: Callable[[str], Any],
         protocol: Any,
         compute_impl_hash: Callable[[str, list[str]], str],
         on_interaction: Callable[[dict[str, Any]], Any] | None = None,
         resolve_spawn_metadata: Callable[[dict[str, Any]], Any] | None = None,
         artifacts_dir: str | Path | None = None,
+        skills_path: str | Path | None = None,
+        skill_snapshot: LoadedSkillSnapshot | None = None,
         on_close: Callable[[str], None] | None = None,
     ) -> None:
         self.session_id = session_id
         self.journal = journal
-        self.profiles = profiles
-        self.providers = providers
-        self.registered_tools = registered_tools
+        self._get_surface = get_surface
+        self._acquire_tool_lease = acquire_tool_lease
         self._resolve_credential = resolve_credential
         self.protocol = protocol
         self._compute_impl_hash = compute_impl_hash
@@ -144,18 +160,31 @@ class Session:
         self._resources_closed = False
         self._close_task: asyncio.Task[None] | None = None
 
+        # Validate persisted schema v5 conversation records up-front
+        for key, val in self.journal.records.items():
+            if key.startswith(CONVERSATION_PREFIX) and val is not None:
+                check_conversation_record(val)
+
         self.artifacts_dir = (
             Path(artifacts_dir)
             if artifacts_dir is not None
             else Path(journal.path).with_name(Path(journal.path).stem + ".artifacts")
         )
+        self.skills_path: Path | None = Path(skills_path) if skills_path is not None else None
+        self.skill_snapshot: LoadedSkillSnapshot = (
+            skill_snapshot if skill_snapshot is not None else LoadedSkillSnapshot()
+        )
         self._commit_lock = asyncio.Lock()
         self._state_listeners: list[Callable[[], None]] = []
         self._in_flight_directives: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = {}
         self._limit_overrides: dict[str, int] = {}
+        self._memory_overrides: dict[str, dict[str, str]] = {"toolGroups": {}, "tools": {}}
+        self._overrides_rev = 0
         self._pending_directive_seq = 0
         self._pending_spawn_ids: set[str] = set()
         self._pending_spawn_counts_by_parent: dict[str, int] = {}
+        self._pending_spawn_profiles: dict[str, str] = {}
+        self._pending_spawn_models: dict[str, tuple[str, str]] = {}
 
         self.watch_hub = WatchHub()
         self.wait_graph = DependencyWaitGraph()
@@ -163,13 +192,44 @@ class Session:
         max_bg = 8
         root_meta = self.journal.records.get(SESSION_META_KEY)
         if isinstance(root_meta, dict):
-            rp = profiles.get(root_meta.get("rootProfileId"))
+            rp = self.profiles.get(root_meta.get("rootProfileId"))
             if rp is not None and isinstance(rp.background, dict) and "maxTasks" in rp.background:
                 max_bg = int(rp.background["maxTasks"])
         self.background_tasks = BackgroundTaskManager(max_tasks=max_bg)
         self.interactions = InteractionChannel(host=self, on_interaction=on_interaction)
         self.conversations = ConversationRegistry(self)
         self.drivers: dict[str, ConversationTurnDriver] = {}
+
+    @property
+    def surface(self) -> HostSurfaceSnapshot:
+        return self._get_surface()
+
+    @property
+    def profiles(self) -> dict[str, Any]:
+        return self._get_surface().profiles
+
+    @property
+    def providers(self) -> dict[str, dict[str, Any]]:
+        return self._get_surface().providers
+
+    @property
+    def registered_tools(self) -> dict[str, ToolDefinition]:
+        return self._get_surface().all_tools
+
+    @property
+    def core_tools(self) -> dict[str, ToolDefinition]:
+        return self._get_surface().core_tools
+
+    @property
+    def workspace_instructions(self) -> str | None:
+        return self._get_surface().workspace_instructions
+
+    @property
+    def overrides_rev(self) -> int:
+        return self._overrides_rev
+
+    def acquire_tool_lease(self, tdef: ToolDefinition) -> Callable[[], None]:
+        return self._acquire_tool_lease(tdef)
 
     @property
     def records(self) -> dict[str, Any]:
@@ -206,8 +266,22 @@ class Session:
             for key, val in self.journal.records.items()
             if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict) and isinstance(val.get("profileKey"), str)
         })
-        available_hash = self._compute_impl_hash(root_pid, extra_profiles)
+        surf_profiles = self.profiles
+        missing = sorted({
+            pid
+            for pid in ([root_pid] if root_pid else []) + extra_profiles
+            if pid not in surf_profiles
+        })
         bind = self.journal.records.get(binding_rec.BINDING_KEY)
+        if missing:
+            bound_hash = bind["boundHash"] if isinstance(bind, dict) else ""
+            return {
+                "boundHash": bound_hash,
+                "availableHash": "",
+                "compatible": False,
+                "missingProfiles": missing,
+            }
+        available_hash = self._compute_impl_hash(root_pid, extra_profiles)
         bound_hash = bind["boundHash"] if isinstance(bind, dict) else available_hash
         return {
             "boundHash": bound_hash,
@@ -229,10 +303,14 @@ class Session:
         self._ensure_open()
         async with self._commit_lock:
             self._ensure_open()
-            res = fn()
-            if inspect.isawaitable(res):
-                return await res
-            return res
+            token = IN_COMMIT_LOCK_SESSIONS.set(IN_COMMIT_LOCK_SESSIONS.get() | {self.session_id})
+            try:
+                res = fn()
+                if inspect.isawaitable(res):
+                    return await res
+                return res
+            finally:
+                IN_COMMIT_LOCK_SESSIONS.reset(token)
 
     def is_busy(self) -> bool:
         """True if any TurnDriver is running or persisted journal state has open work (P1-1 / P2-3)."""
@@ -559,6 +637,237 @@ class Session:
         )
         return self.watch_hub.subscribe(snapshot, conversation_id=conversation_id)
 
+    # ==================== 3-Layer Session Overrides & Tool Enumeration ====================
+
+    def overrides(self) -> dict[str, Any]:
+        """Return current memory, session-journal, and merged effective overrides."""
+        self._ensure_open()
+        sess_ov = load_session_overrides(self.journal.records)
+        mem_ov = self._memory_overrides
+        eff_groups = {**(sess_ov.get("toolGroups") or {}), **(mem_ov.get("toolGroups") or {})}
+        eff_tools = {**(sess_ov.get("tools") or {}), **(mem_ov.get("tools") or {})}
+        return {
+            "overridesRev": self._overrides_rev,
+            "memory": {
+                "toolGroups": dict(mem_ov.get("toolGroups") or {}),
+                "tools": dict(mem_ov.get("tools") or {}),
+            },
+            "session": {
+                "toolGroups": dict(sess_ov.get("toolGroups") or {}),
+                "tools": dict(sess_ov.get("tools") or {}),
+            },
+            "effective": {
+                "toolGroups": eff_groups,
+                "tools": eff_tools,
+            },
+        }
+
+    async def set_overrides(
+        self,
+        patch: dict[str, Any],
+        options: dict[str, Any] | None = None,
+        *,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Update Layer 3 (`scope='memory'`, default) or Layer 2 (`scope='session'`) tool overrides."""
+        self._ensure_open()
+        eff_scope = scope
+        if options is not None:
+            if not isinstance(options, dict):
+                raise ServiceError("invalid-override", 400, {"field": "options"})
+            extra = set(options) - {"scope"}
+            if extra:
+                raise ServiceError("invalid-override", 400, {"unknownFields": sorted(extra)})
+            if eff_scope is None and "scope" in options:
+                eff_scope = options["scope"]
+        if eff_scope is None:
+            eff_scope = "memory"
+        if eff_scope not in ("memory", "session"):
+            raise ServiceError("invalid-override", 400, {"field": "scope", "scope": eff_scope})
+
+        group_patch, tool_patch = validate_overrides_patch(patch)
+
+        # Reentrancy guard: prevent self-deadlock AND cross-session lock-order inversion!
+        if IN_COMMIT_LOCK_SESSIONS.get():
+            raise ServiceError("reentrant-surface-update", 409)
+
+        def _apply() -> dict[str, Any]:
+            surf = self.surface
+            before_sess_ov = load_session_overrides(self.journal.records)
+            before_mem_ov = self._memory_overrides
+            before_states: dict[str, dict[str, Any]] = {}
+            for key, val in self.journal.records.items():
+                if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+                    continue
+                if val.get("lifecycle") == "closed":
+                    continue
+                prof = surf.profiles.get(val["profileKey"])
+                if prof is None:
+                    continue
+                cid = val["conversationId"]
+                before_states[cid] = resolve_conversation_tool_states(
+                    surface=surf,
+                    profile=prof,
+                    conv_record=val,
+                    memory_overrides=before_mem_ov,
+                    session_overrides=before_sess_ov,
+                    journal=None,
+                )
+
+            if eff_scope == "memory":
+                mg = dict(self._memory_overrides.get("toolGroups") or {})
+                mt = dict(self._memory_overrides.get("tools") or {})
+                for gid, st in group_patch.items():
+                    if st == "inherit":
+                        mg.pop(gid, None)
+                    else:
+                        mg[gid] = st
+                for tname, st in tool_patch.items():
+                    if st == "inherit":
+                        mt.pop(tname, None)
+                    else:
+                        mt[tname] = st
+                self._memory_overrides = {"toolGroups": mg, "tools": mt}
+                after_sess_ov = before_sess_ov
+            else:
+                sg = dict(before_sess_ov.get("toolGroups") or {})
+                st_map = dict(before_sess_ov.get("tools") or {})
+                for gid, st in group_patch.items():
+                    if st == "inherit":
+                        sg.pop(gid, None)
+                    else:
+                        sg[gid] = st
+                for tname, st in tool_patch.items():
+                    if st == "inherit":
+                        st_map.pop(tname, None)
+                    else:
+                        st_map[tname] = st
+                after_sess_ov = {"toolGroups": sg, "tools": st_map}
+                self.commit_changes([session_overrides_change(after_sess_ov)])
+
+            self._overrides_rev += 1
+            after_mem_ov = self._memory_overrides
+
+            for key, val in self.journal.records.items():
+                if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+                    continue
+                if val.get("lifecycle") == "closed":
+                    continue
+                cid = val["conversationId"]
+                before_st = before_states.get(cid)
+                prof = surf.profiles.get(val["profileKey"])
+                if before_st is None or prof is None:
+                    continue
+                after_st = resolve_conversation_tool_states(
+                    surface=surf,
+                    profile=prof,
+                    conv_record=val,
+                    memory_overrides=after_mem_ov,
+                    session_overrides=after_sess_ov,
+                    journal=None,
+                )
+                ev = diff_tools_changed_event(
+                    conversation_id=cid,
+                    generation=surf.generation,
+                    overrides_rev=self._overrides_rev,
+                    before=before_st,
+                    after=after_st,
+                )
+                if ev is not None:
+                    self.emit_watch(ev)
+
+            return self.overrides()
+
+        return await self.run_with_commit_lock(_apply)
+
+    setOverrides = set_overrides
+
+    def list_tools(
+        self,
+        conversation_id: str | None = None,
+        filter: dict[str, Any] | None = None,
+        *,
+        owner: str | None = None,
+        kind: str | None = None,
+        group: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Enumerate mounted system tools and all registered tools with 6-state resolution for ``conversation_id``."""
+        self._ensure_open()
+        if filter is not None:
+            if not isinstance(filter, dict):
+                raise ServiceError("invalid-input", 400, {"field": "filter"})
+            extra = set(filter) - {"owner", "kind", "group"}
+            if extra:
+                raise ServiceError("invalid-input", 400, {"unknownFields": sorted(extra)})
+            if owner is None:
+                owner = filter.get("owner")
+            if kind is None:
+                kind = filter.get("kind")
+            if group is None:
+                group = filter.get("group")
+
+        if owner is not None and owner not in ("system", "registered"):
+            raise ServiceError("invalid-input", 400, {"field": "owner", "owner": owner})
+
+        cid = conversation_id or self.conversations.foreground().id
+        conv = self.get_conversation(cid)
+        if conv is None:
+            raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
+        profile = self.get_profile(conv["profileKey"])
+        surf = self.surface
+        sess_ov = load_session_overrides(self.journal.records)
+        mem_ov = self._memory_overrides
+        has_compaction_view = load_compaction_view(self.journal.records, cid) is not None
+        has_inbox_artifacts = any(
+            bool(m.get("artifactRefs"))
+            for m in load_queued_inbox(self.journal.records, cid)
+        )
+        has_active_bg = self.background_tasks.has_active_for_conversation(cid)
+
+        assembled = assemble_conversation_tools(
+            profile=profile,
+            conv_record=conv,
+            surface=surf,
+            memory_overrides=mem_ov,
+            session_overrides=sess_ov,
+            journal=self.journal,
+            has_compaction_view=has_compaction_view,
+            has_inbox_artifacts=has_inbox_artifacts,
+            has_active_background_tasks=has_active_bg,
+        )
+
+        out: list[dict[str, Any]] = []
+        if owner in (None, "system"):
+            for sys_def in assembled["builtin_tools"]:
+                if kind is not None and kind != "system":
+                    continue
+                if group is not None and group != "system":
+                    continue
+                out.append({
+                    "name": sys_def.name,
+                    "owner": "system",
+                    "kind": "system",
+                    "group": "system",
+                    "delivery": "eager",
+                    "status": "active",
+                    "overrideScope": "none",
+                    "admitted": False,
+                    "description": sys_def.description,
+                    "fingerprint": tool_fingerprint(sys_def),
+                })
+
+        if owner in (None, "registered"):
+            for entry in assembled["registered_entries"]:
+                if kind is not None and entry["kind"] != kind:
+                    continue
+                if group is not None and entry["group"] != group:
+                    continue
+                out.append(entry)
+
+        return out
+
+    listTools = list_tools
+
     # ==================== Directives, Submit, Resume, Cancel ====================
 
     async def submit(
@@ -575,6 +884,14 @@ class Session:
             conversation_id=conversation_id,
             request_id=request_id,
         )
+
+    def _effective_directive_surface(self, cid: str, control: str) -> HostSurfaceSnapshot:
+        """Return turn-pinned composed surface for mid-turn steer/interrupt; live surface otherwise."""
+        if control in ("steer", "interrupt"):
+            drv = self.drivers.get(cid)
+            if drv is not None and drv.is_running and drv._pinned_core is not None:
+                return compose_turn_surface(drv._pinned_core, self.surface)
+        return self.surface
 
     async def directive(
         self,
@@ -605,6 +922,7 @@ class Session:
                 conv=conv_snap,
                 profile=prof_snap,
                 providers=self.providers,
+                surface=self.surface,
                 options={"cancelRunningTools": cancel_running_tools, "cascadeChildren": cascade_children},
             )
             sf_key = (cid, req_id)
@@ -672,13 +990,15 @@ class Session:
             conv_snap = self.get_conversation(cid)
             if conv_snap is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
-            prof_snap = self.get_profile(conv_snap["profileKey"])
+            dir_surf_snap = self._effective_directive_surface(cid, control)
+            prof_snap = dir_surf_snap.profiles.get(conv_snap["profileKey"]) or self.get_profile(conv_snap["profileKey"])
             check_parsed = normalize_and_validate_directive(
                 control=control,
                 behaviors=behaviors,
                 conv=conv_snap,
                 profile=prof_snap,
-                providers=self.providers,
+                providers=dir_surf_snap.providers,
+                surface=dir_surf_snap,
                 options={"cancelRunningTools": cancel_running_tools, "cascadeChildren": cascade_children},
             )
             first_res = await asyncio.shield(existing_flight)
@@ -736,13 +1056,15 @@ class Session:
             conv = self.get_conversation(cid)
             if conv is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
-            profile = self.get_profile(conv["profileKey"])
+            dir_surf = self._effective_directive_surface(cid, control)
+            profile = dir_surf.profiles.get(conv["profileKey"]) or self.get_profile(conv["profileKey"])
             parsed = normalize_and_validate_directive(
                 control=control,
                 behaviors=behaviors,
                 conv=conv,
                 profile=profile,
-                providers=self.providers,
+                providers=dir_surf.providers,
+                surface=dir_surf,
                 options={"cancelRunningTools": cancel_running_tools, "cascadeChildren": cascade_children},
             )
 
@@ -1686,16 +2008,19 @@ class Session:
         *,
         focus: str | None = None,
         model: str | None = None,
+        tools_mode: str | None = None,
     ) -> dict[str, Any] | None:
         self.ensure_compatible()
         if focus is not None and not isinstance(focus, str):
             raise ServiceError("invalid-input", 400, {"field": "focus"})
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ServiceError("invalid-model", 400)
+        if tools_mode is not None and tools_mode not in ("inherit", "disabled"):
+            raise ServiceError("invalid-sideband", 400, {"field": "toolsMode", "value": tools_mode})
         cid = conversation_id or self.conversations.foreground().id
         if self.get_conversation(cid) is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
-        return await self.compactor.run_manual(self, cid, focus=focus, model=model)
+        return await self.compactor.run_manual(self, cid, focus=focus, model=model, tools_mode=tools_mode)
 
     async def create_conversation(
         self,
@@ -1705,6 +2030,7 @@ class Session:
         conversation_id: str | None = None,
         retention: str | None = None,
         tools: list[str] | None = None,
+        tool_pool: dict[str, Any] | None = None,
         model: str | None = None,
         instructions: str | None = None,
         metadata: dict[str, Any] | None = None,
@@ -1716,6 +2042,7 @@ class Session:
             conversation_id=conversation_id,
             retention=retention,
             tools=tools,
+            tool_pool=tool_pool,
             model=model,
             instructions=instructions,
             metadata=metadata,
@@ -1976,6 +2303,9 @@ class Session:
             if expected_commit_seq is not None and self.journal.seq != expected_commit_seq:
                 raise ServiceError("stale-branch", 409, {"expectedCommitSeq": expected_commit_seq, "actual": self.journal.seq})
             info = self.implementation_info()
+            missing = info.get("missingProfiles")
+            if missing:
+                raise ServiceError("profile-not-found", 404, {"profileId": missing[0]})
             if expected_hash is not None and info["availableHash"] != expected_hash:
                 raise ServiceError("implementation-mismatch", 409, {"expectedHash": expected_hash, "availableHash": info["availableHash"]})
             rec = binding_rec.record(info["availableHash"], now())
@@ -2018,13 +2348,18 @@ class Session:
                     )
             if self.is_busy():
                 raise ServiceError("rewind-busy", 409)
-            return rewind_to_safe_point(
+            before_sess_ov = load_session_overrides(self.journal.records)
+            res = rewind_to_safe_point(
                 journal=self.journal,
                 point_id=point_id,
                 expected_head=expected_head,
                 operation_id=operation_id,
                 reconcile_binding=_reconcile_binding,
             )
+            after_sess_ov = load_session_overrides(self.journal.records)
+            if before_sess_ov != after_sess_ov:
+                self._overrides_rev += 1
+            return res
 
         res = await self.run_with_commit_lock(_commit)
         self.notify_state_change()
@@ -2040,6 +2375,7 @@ class Session:
         effort: str | None = None,
         max_output_tokens: int | None = None,
         output_schema: dict[str, Any] | None = None,
+        tools_mode: str = "inherit",
         on_complete: Any = None,
     ) -> dict[str, Any]:
         self.ensure_compatible()
@@ -2052,6 +2388,7 @@ class Session:
             effort=effort,
             max_output_tokens=max_output_tokens,
             output_schema=output_schema,
+            tools_mode=tools_mode,
             on_complete=on_complete,
         )
 
@@ -2105,19 +2442,20 @@ class Session:
             if non_closed + pending_count >= max_children:
                 raise ServiceError("max-active-children", 409, {"parentId": parent_cid, "limit": max_children})
 
-            parent_birth = set(parent.get("birthTools") or [])
-            intersected = [t for t in profile.tools if t in parent_birth]
-            if args.get("tools") is not None:
-                allowed_set = set(intersected)
-                for t in args["tools"]:
-                    if t not in allowed_set:
-                        raise ServiceError("tool-not-allowed", 400, {"tool": t})
+            derive_child_tool_pool(
+                parent_conv=parent,
+                child_profile=profile,
+                surface=self.surface,
+                requested_tools=args.get("tools"),
+            )
 
             chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
             validate_model_for_profile(profile, self.providers, chosen_model)
 
             self._pending_spawn_ids.add(cid)
             self._pending_spawn_counts_by_parent[parent_cid] = pending_count + 1
+            self._pending_spawn_profiles[cid] = profile_id
+            self._pending_spawn_models[cid] = (profile_id, chosen_model)
             parent_meta = clone(parent["metadata"]) if isinstance(parent.get("metadata"), dict) else None
             return cid, parent["profileKey"], parent_meta
 
@@ -2183,16 +2521,12 @@ class Session:
                 own_max_depth = (profile.delegation or {}).get("maxDepth", 0)
                 remaining_depth = min(max(0, parent["remainingDepth"] - 1), own_max_depth)
 
-                parent_birth = set(parent.get("birthTools") or [])
-                intersected = [t for t in profile.tools if t in parent_birth]
-                if args.get("tools") is not None:
-                    allowed_set = set(intersected)
-                    for t in args["tools"]:
-                        if t not in allowed_set:
-                            raise ServiceError("tool-not-allowed", 400, {"tool": t})
-                    birth_tools = list(dict.fromkeys(args["tools"]))
-                else:
-                    birth_tools = intersected
+                child_tool_pool = derive_child_tool_pool(
+                    parent_conv=parent,
+                    child_profile=profile,
+                    surface=self.surface,
+                    requested_tools=args.get("tools"),
+                )
 
                 chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
                 validate_model_for_profile(profile, self.providers, chosen_model)
@@ -2200,7 +2534,6 @@ class Session:
 
                 active_binding: dict[str, Any] = {
                     "model": chosen_model,
-                    "tools": list(birth_tools),
                     "instructions": instructions if instructions is not None else profile.instructions,
                     "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
                     "loadedSkills": [],
@@ -2223,8 +2556,7 @@ class Session:
                     "retention": eff_retention,
                     "lifecycle": "idle",
                     "activeBranchId": branch_id,
-                    "birthTools": list(birth_tools),
-                    "discoveredTools": [],
+                    "toolPool": child_tool_pool,
                     "activeBinding": active_binding,
                     "stagedBackfills": [],
                     "messageCount": 0,
@@ -2255,6 +2587,8 @@ class Session:
             await self.run_with_commit_lock(_commit_spawn)
         finally:
             self._pending_spawn_ids.discard(reserved_cid)
+            self._pending_spawn_profiles.pop(reserved_cid, None)
+            self._pending_spawn_models.pop(reserved_cid, None)
             rem_count = self._pending_spawn_counts_by_parent.get(parent_cid, 0) - 1
             if rem_count <= 0:
                 self._pending_spawn_counts_by_parent.pop(parent_cid, None)
@@ -2344,6 +2678,7 @@ class Session:
             purpose=spec.get("purpose", "sideband"),
             model=spec.get("model"),
             effort=spec.get("effort"),
+            tools_mode=spec.get("toolsMode", spec.get("tools_mode", "inherit")),
             on_complete=spec.get("onComplete"),
         )
 

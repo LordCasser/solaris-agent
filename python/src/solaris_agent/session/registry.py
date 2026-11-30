@@ -1,4 +1,4 @@
-"""ConversationHandle and ConversationRegistry enforcing topology, birthTools, and reparent invariants."""
+"""ConversationHandle and ConversationRegistry enforcing topology, ToolPool convergence, and reparent invariants."""
 
 from __future__ import annotations
 
@@ -19,11 +19,31 @@ from ..records.conversation import (
     load_conversation_turns,
     session_meta_change,
     validate_conversation_metadata,
+    validate_tool_pool_record,
 )
 from ..records.task_board import build_initial_task_board, task_board_change
+from ..core.host_surface import derive_child_tool_pool
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
+
+
+def _normalize_host_tool_pool(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ServiceError("invalid-profile", 400, {"field": "toolPool"})
+    if "allowedTools" in raw and "allowed_tools" in raw:
+        raise ServiceError("invalid-profile", 400, {"field": "toolPool.allowedTools"})
+    if "allowedGroups" in raw and "allowed_groups" in raw:
+        raise ServiceError("invalid-profile", 400, {"field": "toolPool.allowedGroups"})
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if k == "allowed_tools":
+            out["allowedTools"] = v
+        elif k == "allowed_groups":
+            out["allowedGroups"] = v
+        else:
+            out[k] = v
+    return validate_tool_pool_record(out, code="invalid-profile", status=400)
 
 
 class ConversationHandle:
@@ -71,6 +91,24 @@ class ConversationHandle:
         return self._session.task_board(self.id)
 
     taskBoard = task_board
+
+    def list_tools(
+        self,
+        filter: dict[str, Any] | None = None,
+        *,
+        owner: str | None = None,
+        kind: str | None = None,
+        group: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._session.list_tools(
+            self.id,
+            filter,
+            owner=owner,
+            kind=kind,
+            group=group,
+        )
+
+    listTools = list_tools
 
     async def steer(self, behaviors_or_content: str | list[dict[str, Any]], *, request_id: str | None = None) -> dict[str, Any]:
         behaviors = (
@@ -138,11 +176,13 @@ class ConversationHandle:
         *,
         focus: str | None = None,
         model: str | None = None,
+        tools_mode: str | None = None,
     ) -> dict[str, Any] | None:
         return await self._session.compact(
             conversation_id=self.id,
             focus=focus,
             model=model,
+            tools_mode=tools_mode,
         )
 
     async def post_event(
@@ -175,6 +215,7 @@ class ConversationHandle:
         effort: str | None = None,
         max_output_tokens: int | None = None,
         output_schema: dict[str, Any] | None = None,
+        tools_mode: str = "inherit",
         on_complete: Any = None,
     ) -> dict[str, Any]:
         return await self._session.run_sideband_for(
@@ -184,6 +225,7 @@ class ConversationHandle:
             effort=effort,
             max_output_tokens=max_output_tokens,
             output_schema=output_schema,
+            tools_mode=tools_mode,
             on_complete=on_complete,
         )
 
@@ -193,7 +235,9 @@ class ConversationHandle:
         prompt: str,
         model: str | None = None,
         effort: str | None = None,
+        max_output_tokens: int | None = None,
         output_schema: dict[str, Any] | None = None,
+        tools_mode: str = "inherit",
     ) -> dict[str, Any]:
         """Pure read-only sideband inspection (zero writeback)."""
         return await self._session.run_sideband_for(
@@ -202,7 +246,9 @@ class ConversationHandle:
             purpose="probe",
             model=model,
             effort=effort,
+            max_output_tokens=max_output_tokens,
             output_schema=output_schema,
+            tools_mode=tools_mode,
             on_complete=None,
         )
 
@@ -303,15 +349,21 @@ class ConversationRegistry:
         conversation_id: str | None = None,
         retention: str | None = None,
         tools: list[str] | None = None,
+        tool_pool: dict[str, Any] | None = None,
         model: str | None = None,
         instructions: str | None = None,
         metadata: dict[str, Any] | None = None,
         initial_tasks: list[dict[str, Any]] | None = None,
         from_delegation: bool = False,
     ) -> ConversationHandle:
-        """Create a new Conversation enforcing birthTools intersection, remainingDepth, and maxActiveChildren."""
+        """Create a new Conversation enforcing ToolPool monotonic convergence, remainingDepth, and maxActiveChildren."""
         self._session.ensure_compatible()
         validated_metadata = validate_conversation_metadata(metadata)
+        validated_custom_pool = (
+            _normalize_host_tool_pool(tool_pool)
+            if (not from_delegation and tool_pool is not None)
+            else None
+        )
 
         def _commit() -> str:
             profile = self._session.get_profile(profile_id)
@@ -335,7 +387,7 @@ class ConversationRegistry:
             depth = 0
             own_max_depth = (profile.delegation or {}).get("maxDepth", 0)
             remaining_depth = own_max_depth
-            profile_tools = list(profile.tools)
+            parent: dict[str, Any] | None = None
 
             if parent_id is not None:
                 parent = self._session.get_conversation(parent_id)
@@ -370,20 +422,15 @@ class ConversationRegistry:
                 depth = parent["depth"] + 1
                 remaining_depth = min(max(0, parent["remainingDepth"] - 1), own_max_depth)
 
-                # P0-1: Child birthTools strictly intersects parent.birthTools ∩ childProfile.tools!
-                parent_birth = set(parent.get("birthTools") or [])
-                intersected = [t for t in profile_tools if t in parent_birth]
+            if validated_custom_pool is not None:
+                child_tool_pool = clone(validated_custom_pool)
             else:
-                intersected = list(profile_tools)
-
-            if tools is not None:
-                allowed_birth = set(intersected)
-                for t in tools:
-                    if t not in allowed_birth:
-                        raise ServiceError("tool-not-allowed", 400, {"tool": t})
-                birth_tools = list(dict.fromkeys(tools))
-            else:
-                birth_tools = intersected
+                child_tool_pool = derive_child_tool_pool(
+                    parent_conv=parent,
+                    child_profile=profile,
+                    surface=self._session.surface,
+                    requested_tools=tools,
+                )
 
             chosen_model = model if model is not None else profile.models["default"]
             from ..core.model.selection import validate_model_for_profile
@@ -392,7 +439,6 @@ class ConversationRegistry:
 
             active_binding: dict[str, Any] = {
                 "model": chosen_model,
-                "tools": list(birth_tools),
                 "instructions": instructions if instructions is not None else profile.instructions,
                 "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
                 "loadedSkills": [],
@@ -415,8 +461,7 @@ class ConversationRegistry:
                 "retention": eff_retention,
                 "lifecycle": "idle",
                 "activeBranchId": branch_id,
-                "birthTools": list(birth_tools),
-                "discoveredTools": [],
+                "toolPool": child_tool_pool,
                 "activeBinding": active_binding,
                 "stagedBackfills": [],
                 "messageCount": 0,

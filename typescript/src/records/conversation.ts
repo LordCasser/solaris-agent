@@ -2,19 +2,66 @@
 import type { ReasoningEffort } from '../definitions/configOptions.js';
 import { isReasoningEffort } from '../definitions/configOptions.js';
 import type { RetentionPolicy } from '../definitions/profile.js';
+import {
+  DEFAULT_TOOL_GROUP,
+  isValidGroupPattern,
+  RESERVED_TOOL_NAMES,
+  TOOL_GROUP,
+  TOOL_NAME,
+} from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ContentBlock, StoredMessagePart } from '../llm/types.js';
 import type { Change } from '../storage/journal.js';
 import { canPersist, clone, isJsonObject } from '../util/json.js';
 import { parseSyntheticExchange, type SyntheticExchangeRecord } from './synthetic.js';
 
-export const SESSION_SCHEMA_VERSION = 4;
+export const SESSION_SCHEMA_VERSION = 5;
 export const MAX_CONVERSATION_METADATA_BYTES = 16 * 1024;
 export const SESSION_META_KEY = 'session:meta';
+export const SESSION_OVERRIDES_KEY = 'session:overrides';
 export const ROOT_CONVERSATION_ID = 'main';
 export const CONVERSATION_PREFIX = 'conversation:';
 export const CONV_PREFIX = 'conv:';
 export const SIDEBAND_PREFIX = 'sideband:';
+
+/** Neutral conversation-level tool pool persisted in `ConversationRecord.toolPool` (Schema v5). */
+export type ConversationToolPool =
+  | { readonly mode: 'locked'; readonly tools: readonly string[] }
+  | {
+      readonly mode: 'dynamic';
+      readonly allowedTools?: readonly string[];
+      readonly allowedGroups?: readonly string[];
+    };
+
+/** Three-state override entry for `session.setOverrides`. */
+export type ToolOverrideState = 'disabled' | 'enabled' | 'inherit';
+
+/** Patch passed to `session.setOverrides(patch, { scope })`. */
+export type SessionOverridesPatch = {
+  readonly toolGroups?: Readonly<Record<string, ToolOverrideState>>;
+  readonly tools?: Readonly<Record<string, ToolOverrideState>>;
+};
+
+/** Materialized override map for one layer (`memory` or `session`). */
+export type SessionOverridesLayer = {
+  readonly toolGroups: Readonly<Record<string, 'disabled' | 'enabled'>>;
+  readonly tools: Readonly<Record<string, 'disabled' | 'enabled'>>;
+};
+
+/** Durable `session:overrides` branch record persisted by `scope: 'session'`. */
+export type SessionOverridesRecord = {
+  readonly toolGroups: Readonly<Record<string, 'disabled' | 'enabled'>>;
+  readonly tools: Readonly<Record<string, 'disabled' | 'enabled'>>;
+  readonly updatedAt: string;
+};
+
+/** Public read-only view returned by `session.overrides()` and `session.setOverrides(...)`. */
+export type SessionOverridesView = {
+  readonly rev: number;
+  readonly memory: SessionOverridesLayer;
+  readonly session: SessionOverridesLayer;
+  readonly effective: SessionOverridesLayer;
+};
 
 export type ConversationLifecycle = 'idle' | 'active' | 'paused' | 'closed';
 
@@ -50,7 +97,7 @@ export type ActiveBinding = {
   readonly maxOutputTokens?: number;
   readonly instructionsPreset?: string;
   readonly settlePreset?: string | null;
-  readonly tools: readonly string[];
+  readonly tools?: readonly string[];
   readonly allowAskUser: boolean;
   readonly skills?: readonly string[];
   readonly turnDurationMs?: number;
@@ -68,7 +115,7 @@ export type ConversationRecord = {
   readonly maxDepthCeiling: number;
   readonly profileKey: string;
   readonly createdBy: ConversationCreator;
-  readonly birthTools: readonly string[];
+  readonly toolPool: ConversationToolPool;
   readonly retention: RetentionPolicy;
   readonly activeBinding: ActiveBinding;
   readonly lifecycle: ConversationLifecycle;
@@ -301,6 +348,52 @@ export function sessionMetaChange(record: SessionMetaRecord): Change {
   return { id: SESSION_META_KEY, value: record };
 }
 
+export function sessionOverridesChange(record: SessionOverridesRecord): Change {
+  return { id: SESSION_OVERRIDES_KEY, value: record };
+}
+
+export function emptyOverridesLayer(): SessionOverridesLayer {
+  return { toolGroups: {}, tools: {} };
+}
+
+export function parseSessionOverrides(value: unknown): SessionOverridesRecord {
+  if (!isJsonObject(value)) throw corrupt();
+  if (!isJsonObject(value.toolGroups) || !isJsonObject(value.tools)) throw corrupt();
+  if (typeof value.updatedAt !== 'string' || value.updatedAt === '') throw corrupt();
+  const toolGroups: Record<string, 'disabled' | 'enabled'> = {};
+  for (const [groupId, state] of Object.entries(value.toolGroups)) {
+    if (!TOOL_GROUP.test(groupId) || groupId === DEFAULT_TOOL_GROUP) throw corrupt();
+    if (state !== 'disabled' && state !== 'enabled') throw corrupt();
+    toolGroups[groupId] = state;
+  }
+  const tools: Record<string, 'disabled' | 'enabled'> = {};
+  for (const [toolName, state] of Object.entries(value.tools)) {
+    if (!TOOL_NAME.test(toolName) || RESERVED_TOOL_NAMES.includes(toolName)) throw corrupt();
+    if (state !== 'disabled' && state !== 'enabled') throw corrupt();
+    tools[toolName] = state;
+  }
+  return { toolGroups, tools, updatedAt: value.updatedAt };
+}
+
+export function loadSessionOverrides(records: ReadonlyMap<string, unknown>): SessionOverridesLayer {
+  const raw = records.get(SESSION_OVERRIDES_KEY);
+  if (raw === undefined) return emptyOverridesLayer();
+  const parsed = parseSessionOverrides(raw);
+  return { toolGroups: { ...parsed.toolGroups }, tools: { ...parsed.tools } };
+}
+
+/** Verify `session:meta.schemaVersion === SESSION_SCHEMA_VERSION` strictly BEFORE parsing any `conversation:*` record. */
+export function assertSupportedSessionSchema(records: ReadonlyMap<string, unknown>): SessionMetaRecord {
+  const meta = parseSessionMeta(records.get(SESSION_META_KEY));
+  if (meta.schemaVersion !== SESSION_SCHEMA_VERSION) {
+    throw new ServiceError('session-schema-unsupported', 409, {
+      found: meta.schemaVersion,
+      supported: SESSION_SCHEMA_VERSION,
+    });
+  }
+  return meta;
+}
+
 export function conversationChange(record: ConversationRecord): Change {
   return { id: conversationKey(record.conversationId), value: record };
 }
@@ -350,13 +443,47 @@ export function parseActiveBinding(value: unknown): ActiveBinding {
   if (value.settlePreset !== undefined && value.settlePreset !== null && (typeof value.settlePreset !== 'string' || value.settlePreset === '')) {
     throw corrupt();
   }
-  if (!Array.isArray(value.tools) || value.tools.some(item => typeof item !== 'string')) throw corrupt();
+  if (value.tools !== undefined && (!Array.isArray(value.tools) || value.tools.some(item => typeof item !== 'string'))) throw corrupt();
   if (typeof value.allowAskUser !== 'boolean') throw corrupt();
   if (value.skills !== undefined && (!Array.isArray(value.skills) || value.skills.some(item => typeof item !== 'string'))) throw corrupt();
   if (value.turnDurationMs !== undefined && (typeof value.turnDurationMs !== 'number' || !Number.isSafeInteger(value.turnDurationMs) || value.turnDurationMs < 1)) {
     throw corrupt();
   }
   return value as unknown as ActiveBinding;
+}
+
+export function parseConversationToolPool(value: unknown, errorFn: () => ServiceError = corrupt): ConversationToolPool {
+  if (!isJsonObject(value)) throw errorFn();
+  if (value.mode === 'locked') {
+    for (const key of Object.keys(value)) {
+      if (key !== 'mode' && key !== 'tools') throw errorFn();
+    }
+    if (!Array.isArray(value.tools) || value.tools.some(item => typeof item !== 'string' || item === '')) {
+      throw errorFn();
+    }
+    return { mode: 'locked', tools: [...(value.tools as string[])] };
+  }
+  if (value.mode === 'dynamic') {
+    for (const key of Object.keys(value)) {
+      if (key !== 'mode' && key !== 'allowedTools' && key !== 'allowedGroups') throw errorFn();
+    }
+    if (value.allowedTools !== undefined) {
+      if (!Array.isArray(value.allowedTools) || value.allowedTools.some(item => typeof item !== 'string' || item === '')) {
+        throw errorFn();
+      }
+    }
+    if (value.allowedGroups !== undefined) {
+      if (!Array.isArray(value.allowedGroups) || value.allowedGroups.some(item => !isValidGroupPattern(item))) {
+        throw errorFn();
+      }
+    }
+    return {
+      mode: 'dynamic',
+      ...(value.allowedTools === undefined ? {} : { allowedTools: [...(value.allowedTools as string[])] }),
+      ...(value.allowedGroups === undefined ? {} : { allowedGroups: [...(value.allowedGroups as string[])] }),
+    };
+  }
+  throw errorFn();
 }
 
 export function validateConversationMetadata(metadata: unknown): Record<string, unknown> | undefined {
@@ -381,7 +508,7 @@ export function parseConversationRecord(cid: string, value: unknown): Conversati
   if (typeof value.remainingDepth !== 'number' || !Number.isSafeInteger(value.remainingDepth) || value.remainingDepth < 0) throw corrupt();
   if (typeof value.maxDepthCeiling !== 'number' || !Number.isSafeInteger(value.maxDepthCeiling) || value.maxDepthCeiling < 0) throw corrupt();
   if (typeof value.profileKey !== 'string' || value.profileKey === '') throw corrupt();
-  if (!Array.isArray(value.birthTools) || value.birthTools.some(item => typeof item !== 'string')) throw corrupt();
+  parseConversationToolPool(value.toolPool, corrupt);
   if (typeof value.retention !== 'string' || !(RETENTIONS as readonly string[]).includes(value.retention)) throw corrupt();
   if (typeof value.lifecycle !== 'string' || !(LIFECYCLES as readonly string[]).includes(value.lifecycle)) throw corrupt();
   if (value.pauseNote !== undefined && typeof value.pauseNote !== 'string') throw corrupt();

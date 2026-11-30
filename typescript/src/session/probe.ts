@@ -1,5 +1,6 @@
 /** Read-only `conversation.probe` convenience wrapper over `conversation.sideband` (Layer 3). */
 import type { ReasoningEffort } from '../definitions/configOptions.js';
+import type { SidebandToolsMode } from '../definitions/profile.js';
 import { runConversationSideband, type SidebandOutcome, type SidebandPort } from '../core/sideband/sideband.js';
 
 export type ProbeOptions = {
@@ -8,6 +9,7 @@ export type ProbeOptions = {
   readonly model?: string;
   readonly effort?: ReasoningEffort;
   readonly maxOutputTokens?: number;
+  readonly toolsMode?: SidebandToolsMode;
   readonly signal?: AbortSignal;
 };
 
@@ -31,6 +33,7 @@ export async function runConversationProbe<TOutput = string>(
     ...(options.model === undefined ? {} : { model: options.model }),
     ...(options.effort === undefined ? {} : { effort: options.effort }),
     ...(options.maxOutputTokens === undefined ? {} : { maxOutputTokens: options.maxOutputTokens }),
+    ...(options.toolsMode === undefined ? {} : { toolsMode: options.toolsMode }),
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
   return {

@@ -28,11 +28,12 @@ from ...records.conversation import (
     conversation_change,
     load_compaction_view,
     load_conversation_messages,
+    load_session_overrides,
 )
 from ...util.ids import new_ref
 from ...util.json_copy import clone
 from ...util.time import now
-from ..context.messages import assemble_system_prompt, build_model_messages
+from ..context.messages import assemble_system_prompt, build_model_messages, fold_tool_history_to_text
 from ..model.attempt import run_model_attempt
 from ..model.request import build_request_record, build_wire_payload
 from ..model.selection import (
@@ -72,6 +73,7 @@ async def run_sideband(
     effort: str | None = None,
     max_output_tokens: int | None = None,
     output_schema: dict[str, Any] | None = None,
+    tools_mode: str = "inherit",
     on_complete: Callable[[dict[str, Any], SidebandCommit], Any] | None = None,
 ) -> dict[str, Any] | None:
     """Execute one sideband model call against ``conversation_id``'s latest closed snapshot.
@@ -84,6 +86,8 @@ async def run_sideband(
         raise ServiceError("invalid-sideband", 400, {"field": "directivePrompt"})
     if not isinstance(directive_prompt, str) and not callable(directive_prompt):
         raise ServiceError("invalid-sideband", 400, {"field": "directivePrompt"})
+    if tools_mode not in ("inherit", "disabled"):
+        raise ServiceError("invalid-sideband", 400, {"field": "toolsMode", "value": tools_mode})
 
     # 1. Capture consistent closed snapshot synchronously in ONE commit lock acquisition!
     def _capture() -> dict[str, Any] | None:
@@ -165,41 +169,77 @@ async def run_sideband(
         else:
             prompt_text = directive_prompt
 
-        assembled = assemble_conversation_tools(
-            profile=profile,
-            conv_record=conv,
-            registered_tools=host.registered_tools,
-            has_compaction_view=_has_compact_span(comp_view),
-            has_inbox_artifacts=has_delivered_inbox_artifacts(host.records, conversation_id),
+        loaded_skills = load_active_skills(
+            profile,
+            active_binding.get("loadedSkills") or [],
+            skill_snapshot=host.skill_snapshot,
         )
-        loaded_skills = load_active_skills(profile, active_binding.get("loadedSkills") or [])
         catalog_text = render_skill_catalog(profile)
-        system_prompt = assemble_system_prompt(
-            profile=profile,
-            active_binding=active_binding,
-            active_tool_defs=assembled["tools"],
-            loaded_skills=loaded_skills,
-            skill_catalog_text=catalog_text,
-            has_delegation=assembled["flags"]["has_delegation"],
-            can_spawn=assembled["flags"]["can_spawn"],
-            can_comm=assembled["flags"]["can_comm"],
-            has_submit_output=assembled["flags"]["has_submit_output"],
-            has_ask_user=assembled["flags"]["has_ask_user"],
-            has_task_board=assembled["flags"]["has_task_board"],
-            scheduling_limit=assembled["flags"]["scheduling_limit"],
-        )
 
-        # Build exact Prefix KV Cache message list, then append directivePrompt at the tail!
-        wire_messages = build_model_messages(
-            system_prompt=system_prompt,
-            raw_messages=closed_msgs,
-            compaction_view=comp_view,
-            staged_backfills=staged,
-            supports_image=model_supports_image(entry),
-            artifacts_dir=host.artifacts_dir,
-            target_model_key=chosen_model,
-        )
-        wire_messages.append({"role": "user", "content": prompt_text})
+        if tools_mode == "disabled":
+            system_prompt = assemble_system_prompt(
+                profile=profile,
+                active_binding=active_binding,
+                active_tool_defs=[],
+                workspace_instructions=host.workspace_instructions,
+                loaded_skills=loaded_skills,
+                skill_catalog_text=catalog_text,
+            )
+            wire_messages = build_model_messages(
+                system_prompt=system_prompt,
+                raw_messages=closed_msgs,
+                compaction_view=comp_view,
+                staged_backfills=staged,
+                supports_image=model_supports_image(entry),
+                artifacts_dir=host.artifacts_dir,
+                target_model_key=chosen_model,
+            )
+            wire_messages = fold_tool_history_to_text(wire_messages)
+            wire_messages.append({"role": "user", "content": prompt_text})
+            wire_tools: list[dict[str, Any]] | None = None
+            wire_tool_choice: str | None = None
+        else:
+            assembled = assemble_conversation_tools(
+                profile=profile,
+                conv_record=conv,
+                surface=host.surface,
+                memory_overrides=host._memory_overrides,
+                session_overrides=load_session_overrides(host.records),
+                journal=host.journal,
+                has_compaction_view=_has_compact_span(comp_view),
+                has_inbox_artifacts=has_delivered_inbox_artifacts(host.records, conversation_id),
+                has_active_background_tasks=host.background_tasks.has_active_for_conversation(conversation_id),
+            )
+            system_prompt = assemble_system_prompt(
+                profile=profile,
+                active_binding=active_binding,
+                active_tool_defs=assembled["tools"],
+                workspace_instructions=host.workspace_instructions,
+                loaded_skills=loaded_skills,
+                skill_catalog_text=catalog_text,
+                has_delegation=assembled["flags"]["has_delegation"],
+                can_spawn=assembled["flags"]["can_spawn"],
+                can_comm=assembled["flags"]["can_comm"],
+                has_submit_output=assembled["flags"]["has_submit_output"],
+                has_ask_user=assembled["flags"]["has_ask_user"],
+                has_task_board=assembled["flags"]["has_task_board"],
+                has_search_tools=assembled["flags"]["has_search_tools"],
+                scheduling_limit=assembled["flags"]["scheduling_limit"],
+            )
+            # Build exact Prefix KV Cache message list (ZERO Layer 7 notices), then append directivePrompt!
+            wire_messages = build_model_messages(
+                system_prompt=system_prompt,
+                raw_messages=closed_msgs,
+                compaction_view=comp_view,
+                staged_backfills=staged,
+                supports_image=model_supports_image(entry),
+                artifacts_dir=host.artifacts_dir,
+                target_model_key=chosen_model,
+            )
+            wire_messages.append({"role": "user", "content": prompt_text})
+            raw_wt = assembled["wire_tools"]
+            wire_tools = raw_wt if raw_wt else None
+            wire_tool_choice = "none" if raw_wt else None
 
         response_format = None
         if output_schema is not None:
@@ -212,14 +252,13 @@ async def run_sideband(
                 },
             }
 
-        wire_tools = assembled["wire_tools"]
         payload = build_wire_payload(
             model_entry=entry,
             messages=wire_messages,
-            tools=wire_tools if wire_tools else None,
+            tools=wire_tools,
             max_output_tokens=resolved_max_out,
             reasoning_effort=chosen_effort,
-            tool_choice="none" if wire_tools else None,
+            tool_choice=wire_tool_choice,
             response_format=response_format,
         )
         eff_limits = host.effective_limits(profile) if hasattr(host, "effective_limits") else profile.limits

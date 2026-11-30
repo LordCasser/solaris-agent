@@ -1,6 +1,6 @@
 # 03 · Layer 1：统一会话、对话树拓扑与三维配额
 
-> 对应共同合同：[conversation-runtime@0.3.0](../../openspec/specs/conversation-runtime/spec.md) · [session-configuration@0.4.0](../../openspec/specs/session-configuration/spec.md)
+> 对应共同合同：[conversation-runtime@0.4.0](../../openspec/specs/conversation-runtime/spec.md) · [session-configuration@0.5.0](../../openspec/specs/session-configuration/spec.md)
 
 Layer 1 是 Solaris Agent 的实体模型核心：以**统一 `Session` + 树形 `Conversation` 注册表 + 声明式 `Profile`** 彻底替代早期四通道（`generation` / `workflow` / `interactive` / `loop`）与内置 IAM。根对话 `'main'`、宿主直接创建的专职子对话与模型委派派生的子对话在内核中 **100% 同构**。
 
@@ -16,8 +16,9 @@ Layer 1 是 Solaris Agent 的实体模型核心：以**统一 `Session` + 树形
 | `instructions` | `string`（必填） | 角色核心系统指令（装入上下文 Layer 1） |
 | `instructionPresets` | `Record<string, string>` | 命名指令预设，可在运行期经 `Directive` `{ type: 'instructions', preset }` 切换 |
 | `models` | `{ default, allowed?, defaultEffort?, maxOutputTokens? }` | `default` 必须属于 `providers` 目录；若声明 `allowed`，`default` 必须在 `allowed` 中 |
-| `tools` | `string[]`（默认 `[]`） | 本角色允许装配的领域业务工具白名单（不含保留名，须全部已在 `registeredTools` 或 `mcpSources` 注册） |
-| `deferredTools` | `string[]` | 初始仅向模型暴露摘要、需经内置 `search_tools` 按需准入后才在下一请求装入完整 Schema 与 `usagePrompt` 的工具子集 |
+| `tools` | `string[]`（默认 `[]`） | 本角色允许装配的静态核心领域工具白名单（不含 20 个保留名，**仅允许引用 `'default'` 核心组已注册工具**） |
+| `deferredTools` | `string[]` | 初始仅向模型暴露摘要、需经内置 `search_tools` 按需准入后才在下一请求装入完整 Schema 与 `usagePrompt` 的静态核心工具子集（须属于 `tools` 且位于 `'default'` 核心组） |
+| **`toolPool`** | `{ mode?: 'locked' \| 'dynamic', groups?: string[], dynamicDelivery?: 'deferred' \| 'eager', discovery?: 'auto' \| 'always' }` | **中性工具池策略**：默认 `{ mode: 'locked', dynamicDelivery: 'deferred', discovery: 'auto' }`。`'locked'` 在对话创建时刻一次性冻结允许的工具白名单；`'dynamic'` 按 `groups`（支持精确键或单尾通配 `prefix:*` / `*`）实时跟随 `HostSurfaceSnapshot.toolGroups` 扩张与收缩；`discovery: 'always'` 在空延迟集时亦常驻 `search_tools` |
 | `completion` | `{ mode: 'open' \| 'strict' \| 'collaborative', outputSchema?, validate?, onBeforeSettle?, settlePresets?, maxSettleBounces? }` | 轮次闭合策略（默认 `{ mode: 'open' }`）；`strict`/`collaborative` 必填 `outputSchema` 并自动装配 `submit_turn_output`；三种模式均支持通用 `CompletionGate`（详见 [第 04 章](04-layer2-react-scheduler-directives-and-settle.md#4-通用-completiongate-结算裁决器)） |
 | `retention` | `'persistent' \| 'ephemeral'`（默认 `'persistent'`） | `'persistent'` 完轮回 `idle` 并持续保留上下文与槽位直至显式关闭；`'ephemeral'` 完轮自动归档为 `closed` 并立即释放父对话活跃子槽位 |
 | `delegation` | `{ allowedProfiles?, maxDepth, maxActiveChildren, defaultRetention?, allowCommunication? }` | 开启后同源装配五正交跨对话协作工具（详见 [第 05 章](05-layer3-sideband-collaboration-and-events.md#3-五正交跨对话内置工具)） |
@@ -69,12 +70,18 @@ Layer 1 是 Solaris Agent 的实体模型核心：以**统一 `Session` + 树形
 `Session.conversations`（`ConversationRegistry`）强制维护以下五条硬不变量：
 
 1. **单焦点路由（`foregroundConversationId`）**：会话初始化时指向根对话 `'main'`；`session.submit()` / `session.directive()` 省略 `conversationId` 时默认路由至前台焦点，宿主可经 `conversations.setForeground(cid)` 切换焦点，也可在任意调用中显式传入 `conversationId` 旁路直达任意对话。
-2. **`birthTools` 出生交集冻结**：子对话创建时（无论经宿主 `conversations.create()` 还是模型 `conversation_spawn`），其永久工具上限强制冻结为 **`parent.birthTools ∩ childProfile.tools`**（后续任何 `Directive` `{ type: 'tools' }` 或 `rebind` 均无法突破出生交集）。
+2. **中性 `toolPool` 边界与委派单调衰减（取代 `birthTools`）**：
+   - `ConversationRecord.toolPool` 持久化该对话的权威工具池边界（`SESSION_SCHEMA_VERSION = 5`）：
+     - **`mode: 'locked'`（默认）**：对话创建时刻一次性物化 `tools: string[]` 白名单快照，后续 `server.updateSurface` 注入新工具组**绝不会自动扩张**该对话工具池；仅允许通过 `session.setOverrides` 或 `Directive('tools')` 在冻结白名单内收窄/停用。
+     - **`mode: 'dynamic'`**：根对话省略 `allowedTools`/`allowedGroups`，每次 `BoundaryCommit` 跟随绑定 `Profile.tools` 与 `Profile.toolPool.groups` 匹配当前 `HostSurfaceSnapshot` 解析有效工具；动态工具默认以 `delivery: 'deferred'` 呈现并按需经 `search_tools` 发现。
+   - **子对话严格单调衰减**：经 `conversation_spawn` 或 `conversations.create` 派生子对话时，子对话 `toolPool` 必须基于父对话工具池边界（不含内存覆盖与临时收窄）严格单调求交：
+     - 父对话为 `'locked'`，或调用方显式指定了 `tools` 收窄列表 → 子对话**强制降级为 `'locked'`** 并冻结交集白名单；
+     - 父子均为 `'dynamic'` 且未指定显式 `tools` 收窄 → 子对话保留 `'dynamic'` 但**必须物化** `allowedTools = parentTools ∩ childProfile.tools` 与 `allowedGroups = intersectGroupPatterns(parentGroups, childGroups)`，绝不突破父权限边界。
 3. **活跃子槽位与深度守卫**：
    - 未关闭的 `'persistent'` 与活跃的 `'ephemeral'` 子对话均占用父对话 `maxActiveChildren`（超限报 `409 max-active-children` / `delegation-capacity`）；仅当子对话进入 `'closed'` 才释放槽位。
    - 每个对话持久记录 `depth` 与 `remainingDepth`（超限报 `409 conversation-depth-exceeded` / `delegation-depth-exceeded`）。
 4. **取消隔离**：模型调用 `conversation_cancel` 仅允许取消当前对话的**直接后代**，越权取消兄弟/祖先/自身立即返回结构化 **`403 not-descendant`**。
-5. **四不变量原子 `reparent(cid, newParentId)`**：迁移父子关系时单批原子校验：① 禁止将根对话移为子对话、禁止移至自身或自身后代形成环（`400 conversation-cycle` / `invalid-reparent`）；② 目标父对话未关闭且 `maxActiveChildren` 有余量；③ **`remainingDepth` 严格单调不增**（即使迁移到更浅的父节点，已耗尽的 `remainingDepth = 0` 绝不会凭空复活权限）；④ `birthTools` 保持原出生交集不膨胀。
+5. **四不变量原子 `reparent(cid, newParentId)`**：迁移父子关系时单批原子校验：① 禁止将根对话移为子对话、禁止移至自身或自身后代形成环（`400 conversation-cycle` / `invalid-reparent`）；② 目标父对话未关闭且 `maxActiveChildren` 有余量；③ **`remainingDepth` 严格单调不增**（即使迁移到更浅的父节点，已耗尽的 `remainingDepth = 0` 绝不会凭空复活权限）；④ `toolPool` 保持原边界不膨胀。
 
 ---
 

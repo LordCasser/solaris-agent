@@ -1,24 +1,33 @@
 # 05 · Layer 3：旁路原语、跨对话协作与宿主异步事件
 
-> 对应共同合同：[sideband-and-collaboration@0.1.0](../../openspec/specs/sideband-and-collaboration/spec.md) · [conversation-delegation@0.5.0](../../openspec/specs/conversation-delegation/spec.md)
+> 对应共同合同：[sideband-and-collaboration@0.2.0](../../openspec/specs/sideband-and-collaboration/spec.md) · [conversation-delegation@0.6.0](../../openspec/specs/conversation-delegation/spec.md)
 
-Layer 3 解决多智能体系统最棘手的三个工程难题：**不破坏前缀缓存的旁路分析**、**绝不伪造人类用户消息的跨对话注入**，以及**无死锁多对话协作与外部异步事件收敛**。
+Layer 3 解决多智能体系统最棘手的三个工程难题：**可配置双模式的非侵入旁路分析**、**绝不伪造人类用户消息的跨对话注入**，以及**无死锁多对话协作与外部异步事件收敛**。
 
 ---
 
-## 1. `conversation.sideband()` 三阶段引擎与 `probe()`
+## 1. `conversation.sideband()` 双模式三阶段引擎与 `probe()`
 
-`conversation.sideband(spec)` 是跨对话咨询（`conversation_ask`）、选择性上下文压缩（Layer 4）、结算裁判（`ctx.probe()`）与宿主自定义旁路任务的统一内核原语。
+`conversation.sideband(spec)` 是跨对话咨询（`conversation_ask`）、选择性上下文压缩（Layer 4）、结算裁判（`ctx.probe()`）与宿主自定义旁路任务的统一内核原语，**严格单次采样、零工具执行循环、永不携带 Layer 7 尾部通知、绝不推进主对话 `<tool_changes>` 基准**。
 
 ### 1.1 三阶段执行协议
 
 | 阶段 | 锁与并发边界 | 精确机制 |
 |---|---|---|
-| **Stage 1 · `captureSnapshot`** | 短锁同步捕获，**零阻塞前台推理** | 捕获目标对话当前最新闭合 `ContextUnit` 边界（`snapshotSeq`、`snapshotMsgIndex`）、当前 `activeCompactionView`、精确的 `systemPrefix`、`lockedTools` 与可见消息列表 |
-| **Stage 2 · `isolatedSample`** | **完全锁外**并发网络采样 | 发送 `[systemPrefix, ...closedHistory, directivePrompt]`；**原样携带 `tools: lockedTools` 且设置 `toolChoice: 'none'`**，保证远端模型网关 **100% 命中 Prefix KV Cache**；若指定 `outputSchema` 则严格校验 JSON Schema；计费记录（`sideband:<cid>:<runId>`、`request:<ref>`、`attempt:<ref>:1`）纳入 Session 总用量，**严禁消耗 Tier 1 单轮配额** |
-| **Stage 3 · `onComplete(output, commit)`** | 在对话提交锁内串行执行 | 传入单次有效且回调结束后立即封口（`sealed`）的 `SidebandCommit`（外泄句柄再调报 `409 sideband-commit-closed`）。若采样期间对话已关闭、分支已 `rewind` 切换或 `onComplete` 抛错，**所有暂存写入整体丢弃** |
+| **Stage 1 · `captureSnapshot`** | 短锁同步捕获，**零阻塞前台推理** | 捕获目标对话当前最新闭合 `ContextUnit` 边界（`snapshotSeq`、`snapshotMsgIndex`）、当前 `activeCompactionView`、精确的 `systemPrefix`、按当前 `HostSurfaceSnapshot` 与三层覆盖栈解析得到的有效 `tools` 与可见消息列表 |
+| **Stage 2 · `isolatedSample`** | **完全锁外**并发网络采样 | 按 `toolsMode: 'inherit' \| 'disabled'`（默认 `'inherit'`，见 §1.2）发送单次模型请求；若指定 `outputSchema` 则严格校验 JSON Schema；计费记录（`sideband:<cid>:<runId>`、`request:<ref>`、`attempt:<ref>:1`）纳入 Session 总用量，**严禁消耗 Tier 1 单轮配额** |
+| **Stage 3 · `onComplete(output, commit)`** | **在 `commitMutex` 之外执行回调**，返回后入锁单批提交 | 回调在 `commitMutex` **之外**接收单次有效且回调结束后封口（`sealed`）的 `SidebandCommit`（外泄句柄再调报 `409 sideband-commit-closed`），**防止宿主在回调内调用 `updateSurface` 或 `setOverrides` 触发死锁**；回调返回后在 `commitMutex` 下原子落盘所收集变更。若采样期间对话已关闭、分支已 `rewind` 切换或 `onComplete` 抛错，**所有暂存写入整体丢弃** |
 
-### 1.2 `SidebandCommit` 受控写回能力
+### 1.2 双模式 `toolsMode: 'inherit' | 'disabled'`
+
+`sideband`、`probe`、`SettleProbeOptions` 与 `Profile.context.compaction` 统一支持可选字段 **`toolsMode`**（默认 `'inherit'`；`conversation_ask` 缺省 `'inherit'`）：
+
+| 模式 | 出站请求与预算语义 | 典型场景 |
+|---|---|---|
+| **`'inherit'`（默认）** | 原样携带目标对话经三层覆盖栈解析后的完整有效 `tools` 定义数组并显式设置协议层 **`tool_choice: 'none'`**，零工具执行且保障远端 Prefix KV Cache（BP1/BP2/BP3）完整命中 | 与主对话同模型时的结算裁判 `ctx.probe()`、同模型压缩与跨对话问答 |
+| **`'disabled'`** | **彻底省略出站请求中的 `tools` 与 `tool_choice`**，上下文预算亦不计入工具 Schema 开销；若闭合历史包含 `tool_calls`/`tool_use` 或 `role: 'tool'`/`tool_result` 消息，在出站投影阶段将其**确定性折叠为带标记的纯文本块（完整保留原有 `assistant.content`）**，避免 Anthropic 或 OpenAI 网关因缺 `tools` 报 HTTP 400 | 切换廉价小模型旁路分类/压缩、工具池庞大需极限省 Token 或不兼容 `tool_choice: 'none'` 的第三方网关 |
+
+### 1.3 `SidebandCommit` 受控写回能力
 
 `SidebandCommit` 仅开放三项严格受限的原子操作：
 1. `recordSyntheticExchange(spec)`：
@@ -27,16 +36,18 @@ Layer 3 解决多智能体系统最棘手的三个工程难题：**不破坏前�
 2. `commitCompactionView(view)`：执行分支与单调序号 CAS（要求 `branchId` 一致且 `view.coveredThroughSeq > current.coveredThroughSeq`），成功返回 `true`，并发落后返回 `false`。
 3. `setConversationMeta(namespace, value)`：写入命名空间隔离的结构化对话私有元数据（`conversation.meta[namespace]`）。
 
-### 1.3 零污染只读探针 `conversation.probe()`
+### 1.4 零污染只读探针 `conversation.probe()`
 
-`conv.probe({ prompt, outputSchema?, model?, effort?, maxOutputTokens?, signal? })` 是省略 `onComplete` 的 `sideband` 便捷封装：
+`conv.probe({ prompt, outputSchema?, model?, effort?, maxOutputTokens?, toolsMode?, signal? })` 是省略 `onComplete` 的 `sideband` 便捷封装：
 - **零历史写入、不推进分支头**，仅记录纯计费 `request:*`/`attempt:*`；
-- 适用于后台进度摘要、状态分类、合规巡检与情绪/意图识别，**绝不打断或污染对话正在进行的主轮**。
+- 默认 `toolsMode: 'inherit'` 复用前缀缓存，也可显式传 `toolsMode: 'disabled'` 切换到轻量小模型执行零工具 Schema 旁路分类，**绝不打断或污染对话正在进行的主轮**。
 
 ```ts
-// TypeScript：在主对话活跃运行时发起 100% KV 缓存复用的只读探针
+// TypeScript：在主对话活跃运行时发起零工具 Schema 的小模型只读探针
 const status = await conv.probe<{ stage: string; blocked: boolean }>({
   prompt: 'Summarize the current investigation stage as JSON.',
+  model: 'anthropic/haiku',
+  toolsMode: 'disabled',
   outputSchema: {
     type: 'object',
     properties: { stage: { type: 'string' }, blocked: { type: 'boolean' } },
@@ -70,7 +81,7 @@ Solaris Agent 强制执行一条铁律：**`role: 'user'` 专属于真实外部�
 
 | 工具名 | 调度车道 | 核心语义、权限与边界 |
 |---|---|---|
-| **`conversation_spawn`** | `ConcurrentPool` | 派生指定 `profileId`（须在 `allowedProfiles` 内）的子对话；**严禁模型传入 `metadata`**（自动由 `resolveSpawnMetadata` 或继承父对话生成）；冻结 `birthTools = parent.birthTools ∩ childProfile.tools`；受 `maxActiveChildren`、`maxDepth`/`remainingDepth` 守卫约束；支持同父轮幂等 `key`（`spawn-key:<parentTurnId>:<key>`）防止重试重复创建 |
+| **`conversation_spawn`** | `ConcurrentPool` | 派生指定 `profileId`（须在 `allowedProfiles` 内）的子对话；**严禁模型传入 `metadata`**（自动由 `resolveSpawnMetadata` 或继承父对话生成）；子对话 `toolPool` 基于父边界严格单调求交（`'locked'` 父对话或显式 `tools` 强制 `'locked'`；`'dynamic'` 子对话物化 `allowedTools` 与 `allowedGroups`）；受 `maxActiveChildren`、`maxDepth`/`remainingDepth` 守卫约束；支持同父轮幂等 `key`（`spawn-key:<parentTurnId>:<key>`）防止重试重复创建 |
 | **`conversation_observe`** | `ImmediateControl`（`wait=false`）或 **`SuspendWait`**（`wait=true`） | 零模型采样读取同树目标对话状态（`lifecycle`、`phase`、最近输出、`activeHeadline` 及按 `TaskBoard.visibility` 过滤的黑板摘要，越权读黑板返 `403 board-access-denied`）。`wait: true` 挂起零槽位等待，**由全部四源唤醒**（目标终态、目标新收件、外部宿主 `steer`/`interrupt`/`cancel`、超时）；挂起前经 `DependencyWaitGraph` 同步检测环路，成环（含自等、双边环、多跳祖先环）立即返回 **`400 deadlock-detected`** 普通工具回执 |
 | **`conversation_ask`** | `ConcurrentPool` | 向同树目标对话（禁止自问 `400 self-target-forbidden`；允许只读咨询已关闭的 `'ephemeral'` 子对话）发起基于 `sideband` 的闭合快照问答，双端通过 `conversation_consulted` 留痕；占用发送方调用配额并经过 `DependencyWaitGraph` 检环 |
 | **`conversation_send`** | `ConcurrentPool` | 向同树目标对话异步投递线索（支持可选 `artifactRef` 同树附件交接）：写入目标持久化 `Inbox`（四态零丢弃），若目标处于 `idle` 自动唤醒其开启新轮次，若目标 `active` 则在下一步 `BoundaryCommit` 消费 |

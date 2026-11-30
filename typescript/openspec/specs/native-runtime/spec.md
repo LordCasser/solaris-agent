@@ -82,11 +82,11 @@ TypeScript SHALL 在 `storage/newresponse.ts` 中复用原 message 校验，并�
 - **THEN** 运行时均捕获并持久化结构化工具失败记录而不导致未处理异常崩溃进程
 
 ### Requirement: 工具注册与各层工具上限
-`src/core/tool/registry.ts` 与 `src/core/model/selection.ts` SHALL 统一校验全局 `registeredTools`、`Profile.tools` 以及子对话持久冻结的 `birthTools` 单调交集上限，并在装配期拒绝任何与内置保留工具名（含 `submit_turn_output`、`ask_user`、`conversation_*` 等）重名的注册项。
+`src/server/surface.ts`、`src/core/tool/registry.ts` 与 `src/core/model/selection.ts` SHALL 统一校验核心工具（启动 `mcpSources` ∪ `registeredTools`，严格 `group: 'default'`）、动态 `toolGroups`、`Profile.tools`（仅允许核心工具）以及子对话持久冻结的中性 `ConversationToolPool` 单调收窄边界，并在装配期拒绝任何与内置保留工具名（含 `submit_turn_output`、`ask_user`、`task_board`、`tool_changes_notice`、`conversation_*` 等）重名的注册项及跨组/重名冲突（`409 tool-name-conflict`）。
 
-#### Scenario: 子对话装配期自动按父 birthTools 收紧可用业务工具集
-- **WHEN** 父对话 `birthTools` 含 3 个工具，子 `Profile.tools` 声明 5 个工具
-- **THEN** `selection.ts` 计算并持久冻结子对话 `birthTools` 为二者的精确交集
+#### Scenario: 子对话装配期自动按父 toolPool 收紧可用业务工具边界
+- **WHEN** 父对话 `toolPool` 为 `locked`（含 3 个工具）且子 `Profile.tools` 声明 5 个工具，或双 `dynamic` 对话按组通配符委派且未显式指定 `tools`
+- **THEN** `registry.ts` / `selection.ts` 计算并持久冻结子对话 `toolPool` 为严格的父子边界交集（`locked` 为精确工具名交集，双 `dynamic` 同时物化 `allowedTools` 与规范化 `intersectGroupPatterns` 交集）
 
 ### Requirement: 延迟工具按冻结请求准入并按原名派发
 `src/core/tool/discovery.ts` 与 `src/core/model/request.ts` SHALL 在每次 `search_tools` 准入延迟工具后，于下一冻结请求中同时装入该工具的原始参数 Schema 与非空 `usagePrompt`，并在派发期按原注册名校验该工具属于当前冻结准入集。
@@ -485,7 +485,7 @@ TypeScript 实现 SHALL 移除多档位 `ToolSchedulingMode`（`'overlap' | 'con
 ### Requirement: 正交 Directive 三阶段事务与 Paused 驻留的模块落点
 TypeScript 实现 SHALL 在 `src/session/directive.ts`、`src/session/interactive.ts` 与 `src/core/conversation/delegation/child.ts` 中承载面向 `'main'` 及任意子 `conversationId` 的正交 `Directive` 事务：
 1. 阶段 1 在无 `await` 的同步帧完成 `requestId` 幂等检查与无序 `BehaviorItem[]` 属性槽归约（同槽冲突抛 `conflicting-behaviors`）；
-2. 阶段 2 在中断任何在途流或写入 `Journal` 前完成权限校验与目标态 `preflightTargetBinding` 联合预检（校验模型目录、`reasoning` 模型与 `effort` 兼容性、`birthTools` 范围及输出限额）；
+2. 阶段 2 在中断任何在途流或写入 `Journal` 前完成权限校验与目标态 `preflightTargetBinding` 联合预检（校验模型目录、`reasoning` 模型与 `effort` 兼容性、`toolPool` 池边界（越界抛 `403 tool-outside-pool`，`tools: null` 清除收窄）及输出限额）；
 3. 阶段 3 按 `control` 边界执行单批 `Journal` 提交：`interrupt` 仅掐断目标对话在途采样/摘要流（空行为集置 `paused: true` 进入零采样 `Paused` 驻留），`steer` 在下一 `BoundaryCommit` 原子合并 `liveBinding` 与消息，`cancel` 级联关闭目标对话子树。
 
 #### Scenario: 子对话定向 interrupt 掐流暂停不影响主对话与兄弟子对话
@@ -575,3 +575,15 @@ TypeScript 实现 SHALL 在 `src/definitions/profile.ts`、`src/records/taskBoar
 #### Scenario: 跨压缩与多步执行期间 TaskBoard 保持 system 前缀逐字节不变且 forkSession 保留附件可读性
 - **WHEN** 启用 `taskBoard: true` 的会话在执行多步工具、压缩及 `forkSession` 分叉后于新会话内继续运行并调用 `read_artifact`
 - **THEN** 各步出站 `system` 前缀恒定不变，压缩后自动于第 7 层补投黑板快照，且分叉新会话独立拥有重写后的 `sessionId` 并正常分页读取分叉前产物
+
+### Requirement: 动态宿主表面、中性 ToolPool、Schema v5、三层覆盖与 sideband 折叠的模块落点
+TypeScript 实现 SHALL 在 `src/server/surface.ts`、`src/server/agentServer.ts`、`src/server/implementation.ts`、`src/records/conversation.ts`、`src/core/model/selection.ts`、`src/core/model/request.ts`、`src/core/model/skillCatalog.ts`、`src/core/execution/turnDriver.ts`、`src/core/sideband/sideband.ts`、`src/llm/anthropicMessages.ts` 与 `src/session/session.ts` 中兑现 `0.8.0` 动态宿主表面与中性工具池契约：
+1. **不可变 `HostSurfaceSnapshot`、单入口 `updateSurface` 与加锁/重入防线**：`src/server/surface.ts` 封装不可变表面快照、基于 `AsyncLocalStorage` 的 `CommitMutex` 重入检测（重入 `updateSurface` 或 `setOverrides({ scope: 'session' })` 同步抛 `409 reentrant-surface-update`，后台循环与定时器经 `runDetachedFromCommitLock` 脱离提交锁上下文）与按 `ToolDefinition` 对象身份跟踪在途及已批待派发调用的 `ToolRetirementTracker`；`AgentServer.updateSurface(patch)` 严格按 `updateMutex` -> 升序 `sessionId` 全部打开/打开中会话 `commitMutex` 顺序加锁，执行全分支引用校验（`409 surface-in-use` / `409 model-in-use`）、仅替换非启动 `mcpSources` 静态核心工具、区分结构无变化且函数引用恒等的真 no-op 与仅闭包变更的静默快照交换（`changed: false`、同 `generation`、零 `tools_changed`/`<tool_changes>` 但返回真实 `retired` Promise）、两阶段 `.skills-<ref>.tmp` + `fsync` / `rename` 技能热刷新，且交换后仅对更新前原本 `compatible === true` 的会话同步推进 `BINDING_KEY`（绝不自动 rebind 冷打开的不兼容会话）；
+2. **Schema v5 显式拦截与中性 `ToolPool`**：`SESSION_SCHEMA_VERSION = 5` 且实现描述符 `version = 5`（纳入 `profile.toolPool` 与核心工具 `kind`/`group`/`delivery`，排除动态 `toolGroups`）；`openSession`、`forkSession` 与未打开会话的 `deleteSession` 在解析任意 `conversation:*` 记录之前先校验 `session:meta.schemaVersion === 5`（不符一律抛 `409 session-schema-unsupported`，绝不报 `503 corrupt-session`）；`ConversationRecord.toolPool` 取代 `birthTools` 并在委派与 `reparent` 中保持严格单调边界收敛；
+3. **三层覆盖栈、6 态 `listTools` 与 4 段出站序**：`session.setOverrides(patch, { scope?: 'memory' | 'session' })` 维护内存与分支持久（`session:overrides`，随 `rewind` 回退、随 `forkSession` 继承）覆盖层并推送第 14 类 `WatchEvent` `tools_changed`；`selection.ts` 按统一三层解析 6 态（`active | deferred | narrowed_by_binding | disabled_by_session | disabled_by_server | outside_pool`）与单一 `effectiveDelivery` 优先级，以纯 Journal 物理 `commitSeq` 序派生 `admittedDeferredTools`，并按 `[非延迟核心工具(Profile.tools 序)] -> [内置系统工具(固定序)] -> [即时动态工具((group, name) ASCII 序)] -> [已准入延迟工具(Journal commitSeq 序)]` 组装出站 `tools`（存在活跃后台任务时保持 `background_task` 挂载）；
+4. **轮次核心固定、统一 Layer 7 `<tool_changes>` 与三点原子派发前重检**：`ConversationTurnDriver` 在轮次开始时固定核心 surface 并在每个 `BoundaryCommit` 读取实时动态 `toolGroups` 与三层覆盖；`FrozenRequest` 保存 `layer7Notices`（固定序 `[task_board_notice, tool_changes_notice]`，`<= 2048` UTF-8 字节条目级截断与 XML 转义）、`announcedToolPool` 与 `toolFingerprints`；`anthropicMessages.ts` 以 `while` 循环先剥离全部尾部属于 `LAYER7_NOTICE_NAMES` 的成对瞬态通知再执行 BP3 与 `hasUnsignedTailAssistant` 判定，安放 BP3 后按原序折叠回尾 `user` 消息；`CallRecord.toolFingerprint` 配合三点原子重检（审批策略前、写 `dispatchStarted: true` 前、`resumeRecoveredPendingInteractions` 重启恢复）拦截热禁用或热修改工具（`not-executed` + `tool-disabled` / `tool-changed`）；
+5. **`sideband.toolsMode: 'inherit' | 'disabled'` 折叠**：`sideband.ts` 在 `toolsMode: 'disabled'` 下省略 `tools` 与 `toolChoice`、排除工具预算，并经 `foldToolHistoryToPlainText` 将历史 `toolCalls` / `role: 'tool'` 消息确定性折叠为纯文本块以保证三协议零 400 兼容。
+
+#### Scenario: 热更新动态工具组触发三点重检拦截已批待派发调用并推送 tools_changed
+- **WHEN** 动态工具调用进入 `tool_approval` 后宿主通过 `updateSurface` 禁用或修改该工具并重启/批准该交互单
+- **THEN** 会话收到 `tools_changed` 事件，派发前原子重检在写入 `dispatchStarted: true` 前拦截并记录 `not-executed`（`tool-disabled` 或 `tool-changed`），且后续轮次在第 7 层收到 `<tool_changes>` 而不破坏第 1–5 层 `system` 与 Anthropic BP3 缓存

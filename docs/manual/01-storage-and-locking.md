@@ -1,6 +1,6 @@
 # 01 · 物理存储、声明式布局与双粒度排他锁
 
-> 对应共同合同：[session-service@0.7.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md)
+> 对应共同合同：[session-service@0.8.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md) · [2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool](../../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/design.md)
 
 本层定义 Solaris Agent 在本地持久化文件系统上的物理数据边界、并发所有权模型、日志提交原子性以及启动期防护机制。
 
@@ -134,6 +134,12 @@
    storage: { layout: 'flat', lockFile: '.solaris-agent.lock' }
    ```
 3. **切换至新默认内聚布局**：先归档/清空旧 `sessions/*.jsonl`（或逐个迁移），再以默认 `storage` 启动（若未迁移，启动期将触发 `409 storage-layout-mismatch` 安全拦截，不会静默孤立历史）。
+
+### 4.4 `SESSION_SCHEMA_VERSION = 5` 零副作用版本预检与 `0.7 → 0.8` 升级
+
+- **`v0.8.0` 存储格式升级**：持久日志将 `ConversationRecord.birthTools` 替换为中性 `ConversationRecord.toolPool` 并新增 `session:overrides` 记录，当前 `SESSION_SCHEMA_VERSION` 递增为 **`5`**。
+- **零副作用首行预检**：`openSession`、`recover` 与 `forkSession` 在打开可写 `Journal`、修尾、写入派生索引或解析任何 `conversation:*` 记录**之前**，先以只读方式预检日志首行 `session:meta.schemaVersion`；凡 `schemaVersion !== 5`（如 `v0.7.0` 的 `schemaVersion = 4` 或更高未来版本），立即释放会话锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 5 }`）零副作用拒绝，**绝不误报为 `503 corrupt-session`**。
+- **升级规程**：`0.8.0` 不自动迁移 `0.7.0` 旧卷；升级前须先停机并归档/清理历史 `v4` 会话数据。
 
 ---
 

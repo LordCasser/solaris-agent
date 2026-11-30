@@ -1,4 +1,4 @@
-//! ConversationHandle and ConversationRegistry enforcing topology, birthTools, and reparent invariants.
+//! ConversationHandle and ConversationRegistry enforcing topology, toolPool, and reparent invariants.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -9,18 +9,68 @@ use crate::core::execution::compaction::CompactOptions;
 use crate::core::model::selection::validate_model_for_profile;
 use crate::core::sideband::SidebandOptions;
 use crate::core::surface::views::{project_conversation_activity, project_last_response};
-use crate::definitions::ContentPart;
+use crate::core::tool::registry::{
+    child_cap_tools, conversation_pool_boundary_tools, parent_group_patterns,
+    parent_static_boundary, parse_conversation_tool_pool,
+};
 use crate::definitions::profile::valid_conversation_id;
+use crate::definitions::{
+    ContentPart, RESERVED_TOOL_NAMES, SidebandToolsMode, ToolPoolMode, valid_tool_group_pattern,
+    valid_tool_name,
+};
 use crate::errors::{Error, Result};
 use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, conversation_change, session_meta_change,
+    CONVERSATION_PREFIX, ConversationToolPool, SESSION_META_KEY, conversation_change,
+    session_meta_change,
 };
 use crate::records::task_board::{build_initial_task_board, task_board_change};
+use crate::server::surface::{
+    EffectiveSurface, SessionToolEntry, ToolListFilter, intersect_group_patterns,
+};
 use crate::session::directive::DirectiveOptions;
 use crate::session::{PostEventOptions, Session};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
+
+/// Options for read-only [`ConversationHandle::probe_with`] inspection.
+#[derive(Clone, Debug, Default)]
+pub struct ProbeOptions {
+    pub prompt: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub output_schema: Option<Value>,
+    pub tools_mode: Option<SidebandToolsMode>,
+}
+
+impl ProbeOptions {
+    pub fn new(prompt: impl Into<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
+        self.effort = Some(effort.into());
+        self
+    }
+
+    pub fn with_output_schema(mut self, schema: Value) -> Self {
+        self.output_schema = Some(schema);
+        self
+    }
+
+    pub fn with_tools_mode(mut self, tools_mode: SidebandToolsMode) -> Self {
+        self.tools_mode = Some(tools_mode);
+        self
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct CreateConversationOptions {
@@ -29,6 +79,9 @@ pub struct CreateConversationOptions {
     pub conversation_id: Option<String>,
     pub retention: Option<String>,
     pub tools: Option<Vec<String>>,
+    /// Optional explicit host-defined tool pool (ignored on `conversation_spawn` delegation,
+    /// which always enforces strict monotonic convergence from parent's toolPool boundary).
+    pub tool_pool: Option<ConversationToolPool>,
     pub model: Option<String>,
     pub instructions: Option<String>,
     pub metadata: Option<Value>,
@@ -113,6 +166,10 @@ impl ConversationHandle {
         self.session.task_board(Some(&self.id))
     }
 
+    pub fn list_tools(&self, filter: Option<ToolListFilter>) -> Result<Vec<SessionToolEntry>> {
+        self.session.list_tools(Some(&self.id), filter)
+    }
+
     pub async fn submit(&self, content: &str, request_id: Option<&str>) -> Result<Value> {
         self.session
             .submit(content, Some(&self.id), request_id)
@@ -174,11 +231,26 @@ impl ConversationHandle {
         effort: Option<String>,
         output_schema: Option<Value>,
     ) -> Result<Option<Value>> {
-        let mut opts = SidebandOptions::new(prompt);
+        self.probe_with(ProbeOptions {
+            prompt: prompt.to_owned(),
+            model,
+            effort,
+            output_schema,
+            tools_mode: None,
+        })
+        .await
+    }
+
+    /// Pure read-only sideband inspection supporting configurable `tools_mode` (`Inherit | Disabled`).
+    pub async fn probe_with(&self, probe: ProbeOptions) -> Result<Option<Value>> {
+        let mut opts = SidebandOptions::new(probe.prompt);
         opts.purpose = "probe".to_owned();
-        opts.model = model;
-        opts.effort = effort;
-        opts.output_schema = output_schema;
+        opts.model = probe.model;
+        opts.effort = probe.effort;
+        opts.output_schema = probe.output_schema;
+        if let Some(tm) = probe.tools_mode {
+            opts.tools_mode = tm;
+        }
         opts.on_complete = None;
         self.session.run_sideband_for(&self.id, opts).await
     }
@@ -326,7 +398,7 @@ impl ConversationRegistry {
         Ok(())
     }
 
-    /// Create a new Conversation enforcing birthTools intersection, remainingDepth, and maxActiveChildren.
+    /// Create a new Conversation enforcing toolPool intersection, remainingDepth, and maxActiveChildren.
     pub async fn create(&self, opts: CreateConversationOptions) -> Result<ConversationHandle> {
         self.create_internal(opts, false).await
     }
@@ -344,7 +416,11 @@ impl ConversationRegistry {
         {
             return Err(Error::new("invalid-input", 400).with_details(json!({"field": "metadata"})));
         }
-        let profile = self.session.get_profile(&opts.profile_id)?;
+        let surface_snap = self.session.surface_snapshot();
+        let surface = EffectiveSurface::from_single(Arc::clone(&surface_snap));
+        let profile = surface_snap.profiles.get(&opts.profile_id).ok_or_else(|| {
+            Error::new("unknown-profile", 404).with_details(json!({"profileId": opts.profile_id}))
+        })?;
         if profile.task_board.is_none()
             && opts.initial_tasks.as_ref().is_some_and(|t| !t.is_empty())
         {
@@ -384,9 +460,8 @@ impl ConversationRegistry {
             .map(|d| d.max_depth as u64)
             .unwrap_or(0);
         let mut remaining_depth: u64 = own_max_depth;
-        let profile_tools = profile.tools.clone();
 
-        let intersected: Vec<String> = if let Some(ref parent_id) = opts.parent_id {
+        let conv_tool_pool: ConversationToolPool = if let Some(ref parent_id) = opts.parent_id {
             let parent = st.get_conversation(parent_id).ok_or_else(|| {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": parent_id}))
@@ -396,7 +471,9 @@ impl ConversationRegistry {
                     .with_details(json!({"conversationId": parent_id})));
             }
             let parent_pk = parent["profileKey"].as_str().unwrap_or_default();
-            let parent_profile = self.session.get_profile(parent_pk)?;
+            let parent_profile = surface_snap.profiles.get(parent_pk).ok_or_else(|| {
+                Error::new("unknown-profile", 404).with_details(json!({"profileId": parent_pk}))
+            })?;
             let parent_deleg = parent_profile.delegation.as_ref();
 
             if from_delegation {
@@ -440,41 +517,100 @@ impl ConversationRegistry {
                 remaining_depth = remaining_depth.min(cap);
             }
 
-            // P0-1: Child birthTools strictly intersects parent.birthTools ∩ childProfile.tools!
-            let parent_birth: HashSet<&str> = parent["birthTools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            profile_tools
-                .into_iter()
-                .filter(|t| parent_birth.contains(t.as_str()))
-                .collect()
+            if !from_delegation
+                && let Some(ref custom_tp) = opts.tool_pool
+            {
+                validate_host_custom_tool_pool(custom_tp)?;
+                custom_tp.clone()
+            } else {
+                // Monotonic delegation derivation strictly from pure parentBoundary (design.md §3.3):
+                let parent_tp = parse_conversation_tool_pool(&parent);
+                let child_pool_cfg = profile.effective_tool_pool();
+                if matches!(parent_tp, ConversationToolPool::Locked { .. })
+                    || child_pool_cfg.mode == ToolPoolMode::Locked
+                    || opts.tools.is_some()
+                {
+                    let parent_boundary =
+                        conversation_pool_boundary_tools(&parent, parent_profile, &surface);
+                    let child_cap = child_cap_tools(profile, &surface);
+                    let intersected: Vec<String> = child_cap
+                        .into_iter()
+                        .filter(|t| parent_boundary.contains(t))
+                        .collect();
+                    let final_tools = if let Some(ref requested) = opts.tools {
+                        let allowed_set: HashSet<&str> =
+                            intersected.iter().map(String::as_str).collect();
+                        let mut seen = HashSet::new();
+                        let mut dedup = Vec::new();
+                        for t in requested {
+                            if !allowed_set.contains(t.as_str()) {
+                                return Err(Error::new("tool-not-allowed", 400)
+                                    .with_details(json!({"tool": t})));
+                            }
+                            if seen.insert(t.clone()) {
+                                dedup.push(t.clone());
+                            }
+                        }
+                        dedup
+                    } else {
+                        intersected
+                    };
+                    ConversationToolPool::Locked { tools: final_tools }
+                } else {
+                    // dynamic parent + dynamic child without explicit `tools` narrowing:
+                    // MUST materialize BOTH `allowedTools` and canonical `allowedGroups`!
+                    let p_static = parent_static_boundary(&parent, parent_profile, &surface);
+                    let p_static_set: HashSet<&str> = p_static.iter().map(String::as_str).collect();
+                    let allowed_tools: Vec<String> = profile
+                        .tools
+                        .iter()
+                        .filter(|t| p_static_set.contains(t.as_str()))
+                        .cloned()
+                        .collect();
+                    let p_groups = parent_group_patterns(&parent, parent_profile);
+                    let allowed_groups =
+                        intersect_group_patterns(&p_groups, &child_pool_cfg.groups);
+                    ConversationToolPool::Dynamic {
+                        allowed_tools: Some(allowed_tools),
+                        allowed_groups: Some(allowed_groups),
+                    }
+                }
+            }
         } else {
             if let Some(cap) = remaining_depth_cap {
                 remaining_depth = remaining_depth.min(cap);
             }
-            profile_tools
-        };
-
-        let birth_tools: Vec<String> = if let Some(ref requested) = opts.tools {
-            let allowed_set: HashSet<&str> = intersected.iter().map(String::as_str).collect();
-            let mut seen = HashSet::new();
-            let mut dedup = Vec::new();
-            for t in requested {
-                if !allowed_set.contains(t.as_str()) {
-                    return Err(
-                        Error::new("tool-not-allowed", 400).with_details(json!({"tool": t})),
-                    );
+            if !from_delegation
+                && let Some(ref custom_tp) = opts.tool_pool
+            {
+                validate_host_custom_tool_pool(custom_tp)?;
+                custom_tp.clone()
+            } else if let Some(ref requested) = opts.tools {
+                let cap = child_cap_tools(profile, &surface);
+                let allowed_set: HashSet<&str> = cap.iter().map(String::as_str).collect();
+                let mut seen = HashSet::new();
+                let mut dedup = Vec::new();
+                for t in requested {
+                    if !allowed_set.contains(t.as_str()) {
+                        return Err(
+                            Error::new("tool-not-allowed", 400).with_details(json!({"tool": t})),
+                        );
+                    }
+                    if seen.insert(t.clone()) {
+                        dedup.push(t.clone());
+                    }
                 }
-                if seen.insert(t.clone()) {
-                    dedup.push(t.clone());
+                ConversationToolPool::Locked { tools: dedup }
+            } else if profile.effective_tool_pool().mode == ToolPoolMode::Dynamic {
+                ConversationToolPool::Dynamic {
+                    allowed_tools: None,
+                    allowed_groups: None,
+                }
+            } else {
+                ConversationToolPool::Locked {
+                    tools: child_cap_tools(profile, &surface),
                 }
             }
-            dedup
-        } else {
-            intersected
         };
 
         let chosen_model = opts
@@ -483,7 +619,7 @@ impl ConversationRegistry {
             .unwrap_or_else(|| profile.models.default.clone());
         validate_model_for_profile(
             profile,
-            self.session.providers(),
+            &surface_snap.providers,
             &chosen_model,
             None,
             None,
@@ -497,9 +633,9 @@ impl ConversationRegistry {
             Some(req) => profile_allow_ask && req,
             None => profile_allow_ask,
         };
+        // `activeBinding.tools` is omitted by default (follows `toolPool`).
         let mut active_binding = json!({
             "model": chosen_model,
-            "tools": birth_tools,
             "instructions": opts.instructions.clone().unwrap_or_else(|| profile.instructions.clone()),
             "allowAskUser": allow_ask,
             "loadedSkills": [],
@@ -531,8 +667,7 @@ impl ConversationRegistry {
             "retention": eff_retention,
             "lifecycle": "idle",
             "activeBranchId": branch_id,
-            "birthTools": birth_tools,
-            "discoveredTools": [],
+            "toolPool": conv_tool_pool.to_json(),
             "activeBinding": active_binding,
             "stagedBackfills": [],
             "messageCount": 0,
@@ -786,4 +921,45 @@ impl ConversationRegistry {
         self.session.notify_state_change();
         Ok(updated)
     }
+}
+
+fn validate_host_custom_tool_pool(custom_tp: &ConversationToolPool) -> Result<()> {
+    match custom_tp {
+        ConversationToolPool::Locked { tools } => {
+            for t in tools {
+                if !valid_tool_name(t) || RESERVED_TOOL_NAMES.contains(&t.as_str()) {
+                    return Err(Error::new("invalid-profile", 400).with_details(json!({
+                        "field": "toolPool.tools",
+                        "tool": t,
+                    })));
+                }
+            }
+        }
+        ConversationToolPool::Dynamic {
+            allowed_tools,
+            allowed_groups,
+        } => {
+            if let Some(tools) = allowed_tools {
+                for t in tools {
+                    if !valid_tool_name(t) || RESERVED_TOOL_NAMES.contains(&t.as_str()) {
+                        return Err(Error::new("invalid-profile", 400).with_details(json!({
+                            "field": "toolPool.allowedTools",
+                            "tool": t,
+                        })));
+                    }
+                }
+            }
+            if let Some(groups) = allowed_groups {
+                for pat in groups {
+                    if !valid_tool_group_pattern(pat) {
+                        return Err(Error::new("invalid-profile", 400).with_details(json!({
+                            "field": "toolPool.allowedGroups",
+                            "pattern": pat,
+                        })));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

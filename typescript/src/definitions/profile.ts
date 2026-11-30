@@ -11,11 +11,32 @@ import {
   type ReasoningEffort,
 } from './configOptions.js';
 import { splitModel } from './provider.js';
-import { readDeferredNames, RESERVED_TOOL_NAMES, TOOL_NAME, type ApprovalPolicy } from './tool.js';
+import {
+  isValidGroupPattern,
+  readDeferredNames,
+  RESERVED_TOOL_NAMES,
+  TOOL_NAME,
+  type ApprovalPolicy,
+  type ToolDelivery,
+} from './tool.js';
 
 export type CompletionMode = 'open' | 'strict' | 'collaborative';
 
 export type RetentionPolicy = 'persistent' | 'ephemeral';
+
+export type ToolPoolMode = 'locked' | 'dynamic';
+
+export type ToolDiscoveryMode = 'auto' | 'always';
+
+export type SidebandToolsMode = 'inherit' | 'disabled';
+
+/** Profile-level neutral tool pool policy (defaults to `mode: 'locked'`). */
+export type ToolPoolOptions = {
+  readonly mode?: ToolPoolMode;
+  readonly groups?: readonly string[];
+  readonly dynamicDelivery?: ToolDelivery;
+  readonly discovery?: ToolDiscoveryMode;
+};
 
 /** Context passed to host `CompletionPolicy.validate(candidate, ctx)`. */
 export type TurnValidationContext = {
@@ -57,6 +78,7 @@ export type SettleProbeOptions = {
   readonly model?: string;
   readonly effort?: ReasoningEffort;
   readonly maxOutputTokens?: number;
+  readonly toolsMode?: SidebandToolsMode;
   readonly signal?: AbortSignal;
 };
 
@@ -189,6 +211,7 @@ export type CompactionOptions = {
   readonly backgroundTriggerRatio?: number;
   readonly blockingLimitRatio?: number;
   readonly model?: string;
+  readonly toolsMode?: SidebandToolsMode;
 };
 
 /** Recall synthesis options. */
@@ -241,6 +264,7 @@ export type ProfileDefinition<TOutput = unknown> = {
   readonly models: ProfileModelsOptions;
   readonly tools: readonly string[];
   readonly deferredTools?: readonly string[];
+  readonly toolPool?: ToolPoolOptions;
   readonly completion: CompletionPolicy<TOutput>;
   readonly retention: RetentionPolicy;
   readonly delegation?: DelegationOptions;
@@ -260,6 +284,7 @@ export type ProfileInput<TOutput = unknown> = {
   readonly models: ProfileModelsOptions;
   readonly tools?: readonly string[];
   readonly deferredTools?: readonly string[];
+  readonly toolPool?: ToolPoolOptions;
   readonly completion?: CompletionPolicy<TOutput>;
   readonly retention?: RetentionPolicy;
   readonly delegation?: DelegationOptions;
@@ -288,6 +313,7 @@ const PROFILE_KEYS = [
   'models',
   'tools',
   'deferredTools',
+  'toolPool',
   'completion',
   'retention',
   'delegation',
@@ -617,7 +643,7 @@ function readContext(value: unknown): ContextOptions | undefined {
   if (value.compaction !== undefined) {
     const raw = value.compaction;
     if (!isJsonObject(raw)) throw invalidProfile({ field: 'context.compaction' });
-    onlyKeys(raw, ['prompt', 'backgroundTriggerRatio', 'blockingLimitRatio', 'model'], 'invalid-profile');
+    onlyKeys(raw, ['prompt', 'backgroundTriggerRatio', 'blockingLimitRatio', 'model', 'toolsMode'], 'invalid-profile');
     if (raw.prompt !== undefined && (typeof raw.prompt !== 'string' || raw.prompt.trim().length === 0)) {
       throw invalidProfile({ field: 'context.compaction.prompt' });
     }
@@ -639,11 +665,15 @@ function readContext(value: unknown): ContextOptions | undefined {
         throw invalidProfile({ field: 'context.compaction.model' });
       }
     }
+    if (raw.toolsMode !== undefined && raw.toolsMode !== 'inherit' && raw.toolsMode !== 'disabled') {
+      throw invalidProfile({ field: 'context.compaction.toolsMode' });
+    }
     compaction = {
       ...(raw.prompt === undefined ? {} : { prompt: (raw.prompt as string).trim() }),
       ...(bg === undefined ? {} : { backgroundTriggerRatio: bg as number }),
       ...(bl === undefined ? {} : { blockingLimitRatio: bl as number }),
       ...(raw.model === undefined ? {} : { model: raw.model as string }),
+      ...(raw.toolsMode === undefined ? {} : { toolsMode: raw.toolsMode as SidebandToolsMode }),
     };
   }
   let recall: RecallOptions | undefined;
@@ -709,6 +739,44 @@ function readInstructionPresets(value: unknown): Readonly<Record<string, string>
   return clone(out);
 }
 
+/** Validate and clone optional `Profile.toolPool` policy (defaults to `'locked'`). */
+export function validateProfileToolPool(value: unknown): ToolPoolOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'toolPool' });
+  onlyKeys(value, ['mode', 'groups', 'dynamicDelivery', 'discovery'], 'invalid-profile');
+  if (value.mode !== undefined && value.mode !== 'locked' && value.mode !== 'dynamic') {
+    throw invalidProfile({ field: 'toolPool.mode' });
+  }
+  let groups: readonly string[] | undefined;
+  if (value.groups !== undefined) {
+    if (!Array.isArray(value.groups)) throw invalidProfile({ field: 'toolPool.groups' });
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const pattern of value.groups) {
+      if (!isValidGroupPattern(pattern)) {
+        throw invalidProfile({ field: 'toolPool.groups', pattern });
+      }
+      if (!seen.has(pattern)) {
+        seen.add(pattern);
+        list.push(pattern);
+      }
+    }
+    groups = list;
+  }
+  if (value.dynamicDelivery !== undefined && value.dynamicDelivery !== 'deferred' && value.dynamicDelivery !== 'eager') {
+    throw invalidProfile({ field: 'toolPool.dynamicDelivery' });
+  }
+  if (value.discovery !== undefined && value.discovery !== 'auto' && value.discovery !== 'always') {
+    throw invalidProfile({ field: 'toolPool.discovery' });
+  }
+  return clone({
+    ...(value.mode === undefined ? {} : { mode: value.mode as ToolPoolMode }),
+    ...(groups === undefined ? {} : { groups }),
+    ...(value.dynamicDelivery === undefined ? {} : { dynamicDelivery: value.dynamicDelivery as ToolDelivery }),
+    ...(value.discovery === undefined ? {} : { discovery: value.discovery as ToolDiscoveryMode }),
+  });
+}
+
 /** Validate and freeze a declarative `ProfileDefinition`. */
 export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): ProfileDefinition {
   const raw = input as unknown;
@@ -729,6 +797,7 @@ export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): 
       if (!allowed.has(name)) throw invalidProfile({ field: 'deferredTools', tool: name });
     }
   }
+  const toolPool = validateProfileToolPool(raw.toolPool);
   const completion = readCompletion<unknown>(raw.completion);
   const retention = raw.retention === undefined ? 'persistent' : raw.retention;
   if (retention !== 'persistent' && retention !== 'ephemeral') throw invalidProfile({ field: 'retention' });
@@ -754,6 +823,7 @@ export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): 
     models,
     tools: [...tools],
     ...(deferredTools === undefined ? {} : { deferredTools }),
+    ...(toolPool === undefined ? {} : { toolPool }),
     completion,
     retention,
     ...(delegation === undefined ? {} : { delegation }),

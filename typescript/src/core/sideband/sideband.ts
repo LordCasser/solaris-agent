@@ -6,9 +6,11 @@
  *  directivePrompt]`, keeps `tools: lockedTools` with `toolChoice: 'none'` (100% Prefix KV Cache hit),
  *  records `sideband:<cid>:<runId>`, `request:<ref>`, `attempt:<ref>:1` for Session token accounting
  *  while remaining strictly exempt from Tier 1 `TurnQuotaTracker` budgets.
- *  Stage 3 (`onComplete`): runs under the per-conversation commit lock with a single-use sealed
- *  `SidebandCommit`; discards all changes if conversation closed, branch moved, or `onComplete` throws. */
+ *  Stage 3 (`onComplete`): runs OUTSIDE `commitMutex` with a single-use `SidebandCommit` that seals
+ *  immediately after `onComplete` returns; only the final CAS commit of staged changes executes under
+ *  `commitMutex` (discarding all changes if conversation closed, branch moved, or `onComplete` throws). */
 import type { ReasoningEffort } from '../../definitions/configOptions.js';
+import type { SidebandToolsMode } from '../../definitions/profile.js';
 import type { Provider, ProviderModel } from '../../definitions/provider.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
@@ -42,6 +44,7 @@ export type SidebandSpec<TOutput = string> = {
   readonly model?: string;
   readonly effort?: ReasoningEffort;
   readonly maxOutputTokens?: number;
+  readonly toolsMode?: SidebandToolsMode;
   readonly signal?: AbortSignal;
   readonly onComplete?: (output: TOutput, commit: SidebandCommit) => void | Promise<void>;
 };
@@ -144,11 +147,63 @@ function parseStructuredOutput(rawText: string, schema: Record<string, unknown>)
   return clone(parsed);
 }
 
+/** Deterministically fold historical `toolCalls` and `role: 'tool'` receipts into plain text messages
+ *  when `toolsMode === 'disabled'` so Anthropic & OpenAI wire protocols never reject tool blocks without `tools`.
+ *  Always strips `responseRef`/`index`/`blocks`/`synthetic` from rewritten assistant messages so Journal response encoding remains sound. */
+export function foldToolHistoryToPlainText(messages: readonly ModelMessage[]): ModelMessage[] {
+  const callNameById = new Map<string, string>();
+  const folded: ModelMessage[] = [];
+  for (const message of messages) {
+    if (message.role === 'assistant' && message.toolCalls !== undefined && message.toolCalls.length > 0) {
+      const segments: string[] = [];
+      if (message.content.trim().length > 0) {
+        segments.push(message.content);
+      }
+      for (const tc of message.toolCalls) {
+        callNameById.set(tc.id, tc.name);
+        segments.push(`[tool_call ${tc.name} id=${tc.id}] ${tc.arguments}`);
+      }
+      folded.push({
+        role: 'assistant',
+        content: segments.join('\n'),
+      });
+      continue;
+    }
+    if (message.role === 'tool') {
+      const toolName = callNameById.get(message.callId);
+      const header = toolName !== undefined
+        ? `[tool_result ${toolName} id=${message.callId}${message.isError ? ' error=true' : ''}]`
+        : `[tool_result id=${message.callId}${message.isError ? ' error=true' : ''}]`;
+      const foldedText = message.content.length > 0 ? `${header}\n${message.content}` : header;
+      const imageParts = (message.parts ?? []).filter(p => p.type === 'image');
+      if (imageParts.length > 0) {
+        folded.push({
+          role: 'user',
+          content: foldedText,
+          parts: [{ type: 'text', text: foldedText }, ...imageParts],
+        });
+      } else {
+        folded.push({
+          role: 'user',
+          content: foldedText,
+        });
+      }
+      continue;
+    }
+    folded.push(message);
+  }
+  return folded;
+}
+
 /** Execute the 3-stage non-intrusive sideband sampling pipeline against one conversation. */
 export async function runConversationSideband<TOutput = string>(
   port: SidebandPort,
   spec: SidebandSpec<TOutput>,
 ): Promise<SidebandOutcome<TOutput>> {
+  const toolsMode: SidebandToolsMode = spec.toolsMode ?? 'inherit';
+  if (toolsMode !== 'inherit' && toolsMode !== 'disabled') {
+    throw new ServiceError('invalid-input', 400, { field: 'toolsMode' });
+  }
   const { signal, cleanup } = combineSignals(port.sessionSignal, spec.signal);
   const runId = newRef();
   const requestRef = newRef();
@@ -176,11 +231,14 @@ export async function runConversationSideband<TOutput = string>(
     }
 
     const modelChoice = port.resolveModel(spec.model, spec.maxOutputTokens, spec.effort, spec.kind);
+    const historyMessages = toolsMode === 'disabled'
+      ? foldToolHistoryToPlainText(snapshot.messages)
+      : snapshot.messages;
     const messages: ModelMessage[] = [
-      ...snapshot.messages,
+      ...historyMessages,
       { role: 'user', content: promptText },
     ];
-    const hasTools = snapshot.lockedTools.length > 0;
+    const hasTools = toolsMode === 'inherit' && snapshot.lockedTools.length > 0;
     const purpose: RequestPurpose = spec.kind === 'compaction' ? 'compaction' : 'sideband';
     const budget = computeContextBudget({
       entry: modelChoice.entry,

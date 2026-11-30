@@ -1,6 +1,6 @@
 //! Eleven-phase ConversationTurnDriver uniting ReActLoop, 5-lane TurnScheduler, Directives, Compaction, and HITL.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -20,14 +20,18 @@ use crate::core::conversation::delegation::spawn::parse_spawn_arguments;
 use crate::core::conversation::inbox::{drain_inbox_to_synthetic_changes, has_wakeable_inbox};
 use crate::core::execution::quotas::{ToolWatchdog, TurnQuotaTracker};
 use crate::core::model::attempt::run_model_attempt;
-use crate::core::model::request::{build_request_record, build_wire_payload};
+use crate::core::model::request::{
+    Layer7Notice, append_layer7_notices, build_layer7_notices, build_request_record,
+    build_wire_payload,
+};
 use crate::core::model::schedule_projection::{
     build_scheduling_delivery_messages, collect_undelivered_late_settled,
     materialize_late_scheduling_results,
 };
 use crate::core::model::selection::{resolve_context_budget, validate_model_for_profile};
 use crate::core::model::skill_catalog::{
-    load_active_skills, load_skill_file, render_skill_catalog, search_discoverable_skills,
+    load_active_skills, load_skill_body_from_snapshot, render_skill_catalog,
+    search_discoverable_skills,
 };
 use crate::core::recall::{parse_recall_arguments, run_recall_context};
 use crate::core::sideband::{SidebandOptions, run_sideband};
@@ -48,7 +52,7 @@ use crate::core::tool::evidence::{load_evidence_value, read_artifact_slice, stor
 use crate::core::tool::image_artifact::model_supports_image;
 use crate::core::tool::projection::projected_content;
 use crate::core::tool::records::{call_change, error_content, next_schedule_terminal_order};
-use crate::core::tool::registry::assemble_conversation_tools;
+use crate::core::tool::registry::{AnnouncedToolPool, evaluate_conversation_tools};
 use crate::core::tool::schema::argument_violation;
 use crate::core::tool::scheduling_turn::SchedulingTurn;
 use crate::core::tool::submit_turn_output::{SUBMIT_TURN_OUTPUT_NAME, evaluate_turn_output};
@@ -59,9 +63,10 @@ use crate::core::tool::turn_scheduler::{LaneMode, ScheduledCall};
 use crate::definitions::{
     ApprovalEvaluationContext, ApprovalPolicy, BoxFuture, CompletionPolicy,
     DEFAULT_APPROVAL_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS, DEFAULT_MAX_SETTLE_BOUNCES,
-    DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_MAX_LIFETIME_MS, ProfileDefinition,
-    SettleCandidate, SettleDecision, SettleProbeFn, SettleProbeOptions, SettleProbeResult,
-    ToolContext, ToolDefinition, TurnSettleContext, TurnValidationContext,
+    DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_MAX_LIFETIME_MS,
+    ProfileDefinition, SettleCandidate, SettleDecision, SettleProbeFn, SettleProbeOptions,
+    SettleProbeResult, ToolContext, ToolDefinition, TurnSettleContext, TurnValidationContext,
+    tool_fingerprint,
 };
 use crate::errors::{Error, Result};
 use crate::llm::chat_completions::estimate_input_tokens;
@@ -71,14 +76,13 @@ use crate::records::conversation::{
     message_change, pending_directive_change, turn_change,
 };
 use crate::records::synthetic::{
-    SYNTHETIC_COMPLETION_REMINDER_TOOL, SYNTHETIC_TASK_BOARD_NOTICE_TOOL,
-    build_settle_feedback_exchange, build_synthetic_exchange,
+    SYNTHETIC_COMPLETION_REMINDER_TOOL, build_settle_feedback_exchange, build_synthetic_exchange,
     build_task_board_clean_reminder_exchange, materialize_synthetic_pair,
 };
 use crate::records::task_board::{
-    apply_task_board_update, compute_task_board_notice, empty_task_board_summary, load_task_board,
-    task_board_change,
+    apply_task_board_update, empty_task_board_summary, load_task_board, task_board_change,
 };
+use crate::server::surface::{EffectiveSurface, HostSurfaceSnapshot, tool_exec_addr};
 use crate::session::Session;
 use crate::session::registry::{children_of_in_records, is_descendant_in_records};
 use crate::util::ids::new_ref;
@@ -103,7 +107,13 @@ pub(crate) fn apply_binding_behaviors(binding: &Value, behaviors: &[Value]) -> V
                 next_b["instructions"] = b["instructions"].clone();
             }
             Some("tools") => {
-                next_b["tools"] = b["tools"].clone();
+                if b["tools"].is_null() {
+                    if let Some(obj) = next_b.as_object_mut() {
+                        obj.remove("tools");
+                    }
+                } else {
+                    next_b["tools"] = b["tools"].clone();
+                }
             }
             Some("skills") => {
                 next_b["loadedSkills"] = b["skills"].clone();
@@ -161,6 +171,7 @@ enum GateOutcome {
 struct DriverMutable {
     phase: String,
     turn_task: Option<tokio::task::JoinHandle<()>>,
+    active_pinned_core: Option<Arc<HostSurfaceSnapshot>>,
     active_model_abort: Option<tokio::task::AbortHandle>,
     scheduling_turn: Option<Arc<SchedulingTurn>>,
     batch_abort_tx: Option<watch::Sender<bool>>,
@@ -221,6 +232,12 @@ impl Drop for SuspendPhaseGuard {
     }
 }
 
+enum DispatchCheckResult {
+    Allowed(ToolDefinition),
+    Disabled,
+    Changed,
+}
+
 #[derive(Clone)]
 struct BatchEntry {
     call_ref: String,
@@ -230,6 +247,8 @@ struct BatchEntry {
     persisted_raw_arguments: Option<Value>,
     is_oversized: bool,
     def: Option<ToolDefinition>,
+    /// Copied strictly from `FrozenRequest.toolFingerprints[call.name]` at `BatchAdmit`.
+    tool_fingerprint: Option<String>,
 }
 
 #[derive(Clone)]
@@ -272,6 +291,7 @@ impl ConversationTurnDriver {
             state: Mutex::new(DriverMutable {
                 phase: "Idle".to_owned(),
                 turn_task: None,
+                active_pinned_core: None,
                 active_model_abort: None,
                 scheduling_turn: None,
                 batch_abort_tx: None,
@@ -284,6 +304,69 @@ impl ConversationTurnDriver {
                 clean_board_reminded_rev: None,
             }),
         })
+    }
+
+    /// Single atomic pre-dispatch re-check guarding all 3 dispatch points (design.md §6.3):
+    /// 1) before approval evaluation, 2) inside commit lock before `dispatchStarted = true`,
+    /// 3) inside commit lock on recovered pending approval resumption.
+    fn check_tool_dispatch_allowed_locked(
+        &self,
+        st: &crate::session::session::SessionState,
+        pinned_core: &Arc<HostSurfaceSnapshot>,
+        tool_name: &str,
+        expected_fingerprint: Option<&str>,
+    ) -> DispatchCheckResult {
+        let Some(conv) = st.get_conversation(&self.cid) else {
+            return DispatchCheckResult::Disabled;
+        };
+        let live_surface = self.session.surface_snapshot();
+        let eff = EffectiveSurface::pinned(Arc::clone(pinned_core), live_surface);
+        let pk = conv["profileKey"].as_str().unwrap_or_default();
+        let Some(profile) = eff.profiles().get(pk) else {
+            return DispatchCheckResult::Disabled;
+        };
+        let sess_ov = st.session_overrides();
+        let has_comp = load_compaction_view(st.journal.records(), &self.cid).is_some();
+        let has_bg = self
+            .session
+            .background_tasks()
+            .has_active_for_conversation(&self.cid);
+        let assembled = evaluate_conversation_tools(
+            &eff,
+            profile,
+            &conv,
+            &sess_ov,
+            &st.memory_overrides,
+            &st.journal,
+            has_comp,
+            has_bg,
+        );
+        let Some(curr_def) = assembled.active_domain_by_name.get(tool_name) else {
+            return DispatchCheckResult::Disabled;
+        };
+        let curr_fp = tool_fingerprint(curr_def);
+        if let Some(exp_fp) = expected_fingerprint
+            && !exp_fp.is_empty()
+            && curr_fp != exp_fp
+        {
+            return DispatchCheckResult::Changed;
+        }
+        // For core tools (`group == "default"`), if `live_surface` holds a refreshed closure with
+        // an IDENTICAL `tool_fingerprint`, adopt the live closure so `retired` drains cleanly while
+        // preserving the turn's pinned core schema/policy!
+        let chosen_def = if curr_def.effective_group() == DEFAULT_TOOL_GROUP
+            && let Some(live_core_def) = eff.dynamic.core_tools.get(tool_name)
+            && tool_fingerprint(live_core_def) == curr_fp
+        {
+            live_core_def.clone()
+        } else {
+            curr_def.clone()
+        };
+        DispatchCheckResult::Allowed(chosen_def)
+    }
+
+    pub(crate) fn active_pinned_core(&self) -> Option<Arc<HostSurfaceSnapshot>> {
+        self.state.lock().unwrap().active_pinned_core.clone()
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -513,8 +596,13 @@ impl ConversationTurnDriver {
                 .ok()
                 .flatten()
         };
+        // Pin core HostSurfaceSnapshot synchronously at Turn Start (two-tier granularity, design.md §4.2 #4)
+        // BEFORE spawning the turn task so concurrent mid-turn `steer`/`interrupt` directives immediately
+        // observe the exact pinned core snapshot with zero startup race window!
+        let pinned_core = self.session.surface_snapshot();
         {
             let mut g = self.state.lock().unwrap();
+            g.active_pinned_core = Some(Arc::clone(&pinned_core));
             g.accepted_contract_output = None;
             g.pending_settle_candidate = rehydrated_candidate;
             g.seen_failed_call_refs.clear();
@@ -535,10 +623,19 @@ impl ConversationTurnDriver {
         let tid_run = turn_id.clone();
         let req_run = request_id.clone();
         let handle = tokio::spawn(async move {
-            drv.run_turn_loop(tid_run.clone(), req_run, recovered_pending_calls)
-                .await;
+            drv.run_turn_loop(
+                tid_run.clone(),
+                req_run,
+                recovered_pending_calls,
+                pinned_core,
+            )
+            .await;
             drv.quota_tracker.pause_clock();
-            let sched = drv.state.lock().unwrap().scheduling_turn.take();
+            let sched = {
+                let mut g = drv.state.lock().unwrap();
+                g.active_pinned_core = None;
+                g.scheduling_turn.take()
+            };
             if let Some(st) = sched {
                 st.close().await;
             }
@@ -560,15 +657,18 @@ impl ConversationTurnDriver {
         turn_id: String,
         request_id: String,
         recovered_pending_calls: Option<Vec<RecoveredPendingCall>>,
+        pinned_core: Arc<HostSurfaceSnapshot>,
     ) {
         let init = self.session.with_state(|st| -> Result<_> {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(None);
             };
-            let profile = self
-                .session
-                .get_profile(conv["profileKey"].as_str().unwrap_or_default())?
-                .clone();
+            let pk = conv["profileKey"].as_str().unwrap_or_default();
+            let profile = pinned_core
+                .profiles
+                .get(pk)
+                .cloned()
+                .ok_or_else(|| Error::new("unknown-profile", 404).with_details(json!({"profileId": pk})))?;
             Ok(Some(profile))
         });
         let Ok(Some(init_profile)) = init else {
@@ -595,6 +695,7 @@ impl ConversationTurnDriver {
                 recovered_pending_calls,
                 scheduling_enabled,
                 &sched_turn,
+                &pinned_core,
             )
             .await;
 
@@ -614,18 +715,25 @@ impl ConversationTurnDriver {
         recovered_pending_calls: Option<Vec<RecoveredPendingCall>>,
         scheduling_enabled: bool,
         sched_turn: &Arc<SchedulingTurn>,
+        pinned_core: &Arc<HostSurfaceSnapshot>,
     ) -> Result<()> {
         if let Some(pending_calls) = recovered_pending_calls
             && !pending_calls.is_empty()
         {
-            self.resume_recovered_interactions(turn_id, request_id, pending_calls, sched_turn)
-                .await?;
+            self.resume_recovered_interactions(
+                turn_id,
+                request_id,
+                pending_calls,
+                sched_turn,
+                pinned_core,
+            )
+            .await?;
         }
 
         while !*self.cancel_rx.borrow() {
             // ==================== PHASE 1: BoundaryCommit ====================
             self.set_phase("BoundaryCommit");
-            let boundary = self.boundary_commit(turn_id, request_id)?;
+            let boundary = self.boundary_commit(turn_id, request_id, pinned_core)?;
             match boundary.action {
                 BoundaryAction::Pause => {
                     self.set_phase("Paused");
@@ -638,10 +746,12 @@ impl ConversationTurnDriver {
                 BoundaryAction::Continue => {}
             }
             let conv = boundary.conv;
-            let profile = self
-                .session
-                .get_profile(conv["profileKey"].as_str().unwrap_or_default())?
-                .clone();
+            let pk = conv["profileKey"].as_str().unwrap_or_default();
+            let profile = pinned_core
+                .profiles
+                .get(pk)
+                .cloned()
+                .ok_or_else(|| Error::new("unknown-profile", 404).with_details(json!({"profileId": pk})))?;
 
             // [P2-1]: If a candidate (`contract` or `reply`) was rehydrated on resume or preserved across
             // a config-only boundary preemption (and not invalidated by new messages in `boundary_commit`),
@@ -693,7 +803,7 @@ impl ConversationTurnDriver {
             let (provider, model_entry, resolved_max_out) = {
                 let (p, e, rm) = validate_model_for_profile(
                     &profile,
-                    self.session.providers(),
+                    &pinned_core.providers,
                     &model_key,
                     effort.as_deref(),
                     max_out_opt,
@@ -702,7 +812,16 @@ impl ConversationTurnDriver {
             };
             let budget = resolve_context_budget(&profile, &model_entry, resolved_max_out);
 
-            let build_step_payload = || -> Result<(Value, u64, HashMap<String, ToolDefinition>)> {
+            struct StepPayloadBuilt {
+                payload: Value,
+                est_tokens: u64,
+                by_name: HashMap<String, ToolDefinition>,
+                announced_tool_pool: AnnouncedToolPool,
+                tool_fingerprints: BTreeMap<String, String>,
+                layer7_notices: Vec<Layer7Notice>,
+            }
+
+            let build_step_payload = || -> Result<StepPayloadBuilt> {
                 self.session.with_state(|st| {
                     let records = st.journal.records();
                     let live_conv = st.get_conversation(&self.cid).unwrap_or_else(|| conv.clone());
@@ -711,11 +830,24 @@ impl ConversationTurnDriver {
                         .as_ref()
                         .and_then(|v| v["entries"].as_array())
                         .is_some_and(|arr| arr.iter().any(|e| e["kind"].as_str() == Some("compact")));
-                    let assembled = assemble_conversation_tools(
+                    let eff_surface = EffectiveSurface::pinned(
+                        Arc::clone(pinned_core),
+                        self.session.surface_snapshot(),
+                    );
+                    let sess_ov = st.session_overrides();
+                    let has_bg = self
+                        .session
+                        .background_tasks()
+                        .has_active_for_conversation(&self.cid);
+                    let assembled = evaluate_conversation_tools(
+                        &eff_surface,
                         &profile,
                         &live_conv,
-                        self.session.registered_tools(),
+                        &sess_ov,
+                        &st.memory_overrides,
+                        &st.journal,
                         has_compact,
+                        has_bg,
                     );
                     let raw_msgs = load_conversation_messages(records, &self.cid);
                     let loaded_ids: Vec<String> = active_binding["loadedSkills"]
@@ -724,10 +856,12 @@ impl ConversationTurnDriver {
                         .flatten()
                         .filter_map(|v| v.as_str().map(str::to_owned))
                         .collect();
-                    let loaded_skills = load_active_skills(&profile, &loaded_ids);
-                    let catalog_text = render_skill_catalog(&profile);
+                    let loaded_skills =
+                        load_active_skills(&profile, &loaded_ids, &st.skill_snapshot);
+                    let catalog_text = render_skill_catalog(&profile, &st.skill_snapshot);
                     let sys_prompt = assemble_system_prompt(
                         &profile,
+                        eff_surface.workspace_instructions(),
                         &active_binding,
                         &assembled.tools,
                         &loaded_skills,
@@ -736,6 +870,7 @@ impl ConversationTurnDriver {
                         assembled.can_comm,
                         assembled.has_submit_output,
                         assembled.has_ask_user,
+                        assembled.has_search_tools,
                         assembled.scheduling_limit,
                     );
                     let sched_msgs = if scheduling_enabled {
@@ -757,33 +892,16 @@ impl ConversationTurnDriver {
                         model_supports_image(&model_entry),
                         Some(&model_key),
                     )?;
-                    if let Some(ref tb_cfg) = profile.task_board {
-                        let board = load_task_board(records, &self.cid);
-                        if let Some(notice) = compute_task_board_notice(
-                            board.as_ref(),
-                            &raw_msgs,
-                            live_comp.as_ref(),
-                            tb_cfg.stale_steps_reminder,
-                        ) {
-                            wire_msgs.push(json!({
-                                "role": "assistant",
-                                "content": "",
-                                "blocks": [],
-                                "synthetic": true,
-                                "toolCalls": [{
-                                    "id": notice.call_id,
-                                    "name": SYNTHETIC_TASK_BOARD_NOTICE_TOOL,
-                                    "arguments": json!({"reason": notice.reason, "rev": notice.rev}).to_string(),
-                                }],
-                            }));
-                            wire_msgs.push(json!({
-                                "role": "tool",
-                                "callId": notice.call_id,
-                                "content": notice.content,
-                                "synthetic": true,
-                            }));
-                        }
-                    }
+                    let layer7_notices = build_layer7_notices(
+                        records,
+                        &self.cid,
+                        &profile,
+                        &raw_msgs,
+                        live_comp.as_ref(),
+                        &assembled.announced_tool_pool,
+                        assembled.has_search_tools,
+                    );
+                    append_layer7_notices(&mut wire_msgs, &layer7_notices);
                     let payload = build_wire_payload(
                         &model_entry,
                         wire_msgs,
@@ -797,14 +915,21 @@ impl ConversationTurnDriver {
                         None,
                         None,
                     );
-                    let est = estimate_input_tokens(&payload) as u64;
+                    let est_tokens = estimate_input_tokens(&payload) as u64;
                     let by_name: HashMap<String, ToolDefinition> =
                         assembled.by_name.into_iter().collect();
-                    Ok((payload, est, by_name))
+                    Ok(StepPayloadBuilt {
+                        payload,
+                        est_tokens,
+                        by_name,
+                        announced_tool_pool: assembled.announced_tool_pool,
+                        tool_fingerprints: assembled.tool_fingerprints,
+                        layer7_notices,
+                    })
                 })
             };
 
-            let (mut payload, mut est_tokens, mut by_name) = build_step_payload()?;
+            let mut step_built = build_step_payload()?;
 
             // ==================== PHASE 2: Compaction Watermarks ====================
             if profile
@@ -813,7 +938,7 @@ impl ConversationTurnDriver {
                 .and_then(|c| c.compaction.as_ref())
                 .is_some()
             {
-                if est_tokens >= budget.blocking_trigger_tokens {
+                if step_built.est_tokens >= budget.blocking_trigger_tokens {
                     self.set_phase("BlockingCompact");
                     let was_already_running = self.session.compactor().is_running(&self.cid);
                     let _ = self
@@ -827,12 +952,9 @@ impl ConversationTurnDriver {
                     if *self.interrupt_rx.borrow() {
                         continue;
                     }
-                    let rebuilt = build_step_payload()?;
-                    payload = rebuilt.0;
-                    est_tokens = rebuilt.1;
-                    by_name = rebuilt.2;
+                    step_built = build_step_payload()?;
                     // P1-6: If joined an older background compaction and STILL >= 0.95, run one fresh pass!
-                    if was_already_running && est_tokens >= budget.blocking_trigger_tokens {
+                    if was_already_running && step_built.est_tokens >= budget.blocking_trigger_tokens {
                         let _ = self
                             .session
                             .compactor()
@@ -849,24 +971,30 @@ impl ConversationTurnDriver {
                         if *self.interrupt_rx.borrow() {
                             continue;
                         }
-                        let rebuilt2 = build_step_payload()?;
-                        payload = rebuilt2.0;
-                        est_tokens = rebuilt2.1;
-                        by_name = rebuilt2.2;
+                        step_built = build_step_payload()?;
                     }
                     // P1-4: After BlockingCompact, refuse to blindly send an oversized request!
-                    if est_tokens > budget.available_input_tokens {
+                    if step_built.est_tokens > budget.available_input_tokens {
                         return Err(Error::new("context-overflow", 400).with_details(json!({
-                            "estimatedInputTokens": est_tokens,
+                            "estimatedInputTokens": step_built.est_tokens,
                             "availableInputTokens": budget.available_input_tokens,
                         })));
                     }
-                } else if est_tokens >= budget.soft_trigger_tokens {
+                } else if step_built.est_tokens >= budget.soft_trigger_tokens {
                     self.session
                         .compactor()
                         .trigger_background(&self.session, &self.cid);
                 }
             }
+
+            let StepPayloadBuilt {
+                payload,
+                est_tokens: _,
+                by_name,
+                announced_tool_pool,
+                tool_fingerprints,
+                layer7_notices,
+            } = step_built;
 
             // ==================== PHASE 3: Sampling ====================
             if *self.cancel_rx.borrow() {
@@ -905,9 +1033,9 @@ impl ConversationTurnDriver {
             }
 
             self.session.with_state(|st| -> Result<()> {
-                let req_rec = build_request_record(
+                let mut req_rec = build_request_record(
                     &req_ref,
-                    "answer",
+                    "turn",
                     json!({
                         "conversationId": self.cid,
                         "turnId": turn_id,
@@ -919,13 +1047,23 @@ impl ConversationTurnDriver {
                     &budget,
                     &started_at,
                 );
+                req_rec["announcedToolPool"] = announced_tool_pool.to_json();
+                req_rec["toolFingerprints"] = json!(tool_fingerprints);
+                if !layer7_notices.is_empty() {
+                    req_rec["layer7Notices"] = Value::Array(
+                        layer7_notices
+                            .iter()
+                            .map(Layer7Notice::to_record_json)
+                            .collect(),
+                    );
+                }
                 let att_rec = json!({
                     "requestRef": req_ref,
                     "number": 1,
                     "status": "pending",
                     "conversationId": self.cid,
                     "turnId": turn_id,
-                    "purpose": "answer",
+                    "purpose": "turn",
                     "model": model_key,
                     "createdAt": started_at,
                 });
@@ -1100,10 +1238,12 @@ impl ConversationTurnDriver {
                     Some(persist_raw_arguments(&raw_args, self.session.artifacts_dir())?)
                 };
                 let name = tc["name"].as_str().unwrap_or_default().to_owned();
+                let fp = tool_fingerprints.get(&name).cloned();
                 batch_entries.push(BatchEntry {
                     call_ref: cref,
                     call_id: tc["id"].as_str().unwrap_or_default().to_owned(),
                     def: by_name.get(&name).cloned(),
+                    tool_fingerprint: fp,
                     name,
                     raw_arguments: raw_args,
                     persisted_raw_arguments: persisted_raw,
@@ -1139,7 +1279,7 @@ impl ConversationTurnDriver {
                                 "responseRef": req_ref,
                                 "conversationId": self.cid,
                                 "turnId": turn_id,
-                                "purpose": "answer",
+                                "purpose": "turn",
                                 "model": model_key,
                                 "text": outcome.text,
                                 "blocks": outcome.blocks,
@@ -1221,7 +1361,7 @@ impl ConversationTurnDriver {
                         "responseRef": req_ref,
                         "conversationId": self.cid,
                         "turnId": turn_id,
-                        "purpose": "answer",
+                        "purpose": "turn",
                         "model": model_key,
                         "text": outcome.text,
                         "blocks": outcome.blocks,
@@ -1248,6 +1388,9 @@ impl ConversationTurnDriver {
                         "requestId": request_id,
                         "createdAt": stamp,
                     });
+                    if let Some(ref fp) = e.tool_fingerprint {
+                        call_rec["toolFingerprint"] = json!(fp);
+                    }
                     if e.is_oversized {
                         call_rec["argumentsOversized"] = json!(true);
                     }
@@ -1270,6 +1413,7 @@ impl ConversationTurnDriver {
                     scheduling_enabled,
                     &profile,
                     sched_turn,
+                    pinned_core,
                 )
                 .await?;
                 if *self.cancel_rx.borrow() {
@@ -1327,7 +1471,12 @@ impl ConversationTurnDriver {
         Ok(())
     }
 
-    fn boundary_commit(&self, turn_id: &str, request_id: &str) -> Result<BoundaryResult> {
+    fn boundary_commit(
+        &self,
+        turn_id: &str,
+        request_id: &str,
+        pinned_core: &Arc<HostSurfaceSnapshot>,
+    ) -> Result<BoundaryResult> {
         self.session.with_state(|st| -> Result<BoundaryResult> {
             if *self.cancel_rx.borrow() {
                 return Ok(BoundaryResult {
@@ -1347,9 +1496,11 @@ impl ConversationTurnDriver {
                     conv: Value::Null,
                 });
             }
-            let profile = self
-                .session
-                .get_profile(conv["profileKey"].as_str().unwrap_or_default())?;
+            let pk = conv["profileKey"].as_str().unwrap_or_default();
+            let profile = pinned_core
+                .profiles
+                .get(pk)
+                .ok_or_else(|| Error::new("unknown-profile", 404).with_details(json!({"profileId": pk})))?;
             let limits = st.effective_limits(profile);
             let mut updated = conv;
             let mut changes: Vec<Value> = Vec::new();
@@ -1584,6 +1735,7 @@ impl ConversationTurnDriver {
         scheduling_enabled: bool,
         profile: &ProfileDefinition,
         sched_turn: &Arc<SchedulingTurn>,
+        pinned_core: &Arc<HostSurfaceSnapshot>,
     ) -> Result<()> {
         self.set_phase("BatchAdmit");
         let (batch_abort_tx, batch_abort_rx) = watch::channel(false);
@@ -1669,6 +1821,13 @@ impl ConversationTurnDriver {
                             "createdAt": created,
                             "finishedAt": now(),
                         });
+                        if let Some(fp) = entry.tool_fingerprint.as_deref().or_else(|| {
+                            existing
+                                .as_ref()
+                                .and_then(|e| e["toolFingerprint"].as_str())
+                        }) {
+                            next_rec["toolFingerprint"] = json!(fp);
+                        }
                         if let Some(ref rp) = receipt_parts
                             && !is_error
                         {
@@ -2743,6 +2902,7 @@ impl ConversationTurnDriver {
                 let cct_s = Arc::clone(&commit_call_terminal);
                 let drv_s = Arc::clone(self);
                 let babort_s = batch_abort_rx.clone();
+                let pinned_core_b = Arc::clone(pinned_core);
 
                 let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
                     Box::pin(async move {
@@ -2772,6 +2932,7 @@ impl ConversationTurnDriver {
                                 &sys_role,
                                 &rp_s,
                                 &prof_s,
+                                &pinned_core_b,
                                 &call_cancel,
                                 &babort_s,
                             )
@@ -2901,6 +3062,7 @@ impl ConversationTurnDriver {
             let rref_s = response_ref.to_owned();
             let babort_s = batch_abort_rx.clone();
             let tool_timeout_ms = limits.tool_execution_timeout_ms;
+            let pinned_core_s = Arc::clone(pinned_core);
 
             let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
                 Box::pin(async move {
@@ -2933,11 +3095,66 @@ impl ConversationTurnDriver {
                         return;
                     }
 
-                    let conv_snap = drv_s
-                        .session
-                        .with_state(|st| Ok(st.get_conversation(&drv_s.cid)))
-                        .ok()
-                        .flatten();
+                    // Point 1 atomic pre-dispatch re-check BEFORE approval evaluation (design.md §6.3)!
+                    let pre_check = drv_s.session.with_state(|st| {
+                        let conv_snap = st.get_conversation(&drv_s.cid);
+                        let chk = drv_s.check_tool_dispatch_allowed_locked(
+                            st,
+                            &pinned_core_s,
+                            &e_s.name,
+                            e_s.tool_fingerprint.as_deref(),
+                        );
+                        Ok((conv_snap, chk))
+                    });
+                    let (conv_snap, live_def_for_approval) = match pre_check {
+                        Ok((conv_snap, DispatchCheckResult::Allowed(live_def))) => {
+                            (conv_snap, live_def)
+                        }
+                        Ok((_, DispatchCheckResult::Disabled)) => {
+                            cct_s(
+                                &e_s,
+                                "not-executed",
+                                error_content(
+                                    "tool-disabled",
+                                    Some(&format!(
+                                        "Tool '{}' was disabled or removed before dispatch.",
+                                        e_s.name
+                                    )),
+                                ),
+                                true,
+                                Some(&pargs_s),
+                                None,
+                                None,
+                                Some(json!({"code": "tool-disabled"})),
+                                None,
+                                Some(false),
+                            );
+                            return;
+                        }
+                        Ok((_, DispatchCheckResult::Changed)) => {
+                            cct_s(
+                                &e_s,
+                                "not-executed",
+                                error_content(
+                                    "tool-changed",
+                                    Some(&format!(
+                                        "Tool '{}' definition changed before dispatch.",
+                                        e_s.name
+                                    )),
+                                ),
+                                true,
+                                Some(&pargs_s),
+                                None,
+                                None,
+                                Some(json!({"code": "tool-changed"})),
+                                None,
+                                Some(false),
+                            );
+                            return;
+                        }
+                        Err(_) => return,
+                    };
+
                     let eval_ctx = ApprovalEvaluationContext {
                         session_id: drv_s.session.session_id().to_owned(),
                         conversation_id: drv_s.cid.clone(),
@@ -2958,14 +3175,19 @@ impl ConversationTurnDriver {
                         turn_id: tid_s.clone(),
                         call_id: e_s.call_id.clone(),
                         call_ref: e_s.call_ref.clone(),
-                        name: def_s.name.clone(),
+                        name: live_def_for_approval.name.clone(),
                     };
                     let prof_pol = prof_s
                         .human_interaction
                         .as_ref()
                         .and_then(|h| h.approval_policy.as_ref());
-                    let approval =
-                        evaluate_tool_approval(&def_s, &pargs_s, eval_ctx, prof_pol).await;
+                    let approval = evaluate_tool_approval(
+                        &live_def_for_approval,
+                        &pargs_s,
+                        eval_ctx,
+                        prof_pol,
+                    )
+                    .await;
 
                     if *call_cancel.borrow()
                         || *babort_s.borrow()
@@ -3047,6 +3269,9 @@ impl ConversationTurnDriver {
                                         "turnId": tid_s,
                                         "requestId": rid_s,
                                     });
+                                    if let Some(ref fp) = e_s.tool_fingerprint {
+                                        c["toolFingerprint"] = json!(fp);
+                                    }
                                     if scheduling_enabled {
                                         c["schedule"] =
                                             json!({"batchRef": rref_s, "callId": e_s.call_id});
@@ -3203,6 +3428,7 @@ impl ConversationTurnDriver {
                                 let tid_app = tid_s.clone();
                                 let rid_app = rid_s.clone();
                                 let babort_app = babort_s.clone();
+                                let pinned_core_app = Arc::clone(&pinned_core_s);
 
                                 let run_approved = Box::new(move |app_cancel: watch::Receiver<bool>| {
                                     Box::pin(async move {
@@ -3218,6 +3444,7 @@ impl ConversationTurnDriver {
                                                 &pargs_app,
                                                 &pprep_app,
                                                 &prof_app,
+                                                &pinned_core_app,
                                                 &tid_app,
                                                 &rid_app,
                                                 tool_timeout_ms,
@@ -3294,6 +3521,7 @@ impl ConversationTurnDriver {
                                     &pargs_s,
                                     &pprep_s,
                                     &prof_s,
+                                    &pinned_core_s,
                                     &tid_s,
                                     &rid_s,
                                     tool_timeout_ms,
@@ -3435,10 +3663,11 @@ impl ConversationTurnDriver {
     async fn run_domain_body<F>(
         &self,
         entry: &BatchEntry,
-        tdef: &ToolDefinition,
+        _initial_tdef: &ToolDefinition,
         prepared_args: &Value,
         persisted_prepared: &Value,
         profile: &ProfileDefinition,
+        pinned_core: &Arc<HostSurfaceSnapshot>,
         turn_id: &str,
         request_id: &str,
         tool_timeout_ms: Option<u64>,
@@ -3479,37 +3708,80 @@ impl ConversationTurnDriver {
             return;
         }
 
-        // Commit dispatchStarted=True BEFORE invoking host execute()!
-        let _ = self.session.with_state(|st| -> Result<()> {
-            let mut base = st
-                .journal
-                .records()
-                .get(&format!("call:{}", entry.call_ref))
-                .filter(|v| v.is_object())
-                .cloned()
-                .unwrap_or_else(|| {
-                    json!({
-                        "callRef": entry.call_ref,
-                        "callId": entry.call_id,
-                        "conversationId": self.cid,
-                        "name": entry.name,
-                        "rawArguments": entry.persisted_raw_arguments,
-                        "status": "running",
-                        "turnId": turn_id,
-                        "requestId": request_id,
-                    })
-                });
-            base["prepared"] = persisted_prepared.clone();
-            base["dispatchStarted"] = json!(true);
-            st.commit_changes(&[call_change(base)])?;
-            Ok(())
+        // Point 2 atomic pre-dispatch re-check + `dispatchStarted = true` + `InFlightCallGuard`
+        // ALL inside ONE commit-lock critical section (design.md §4.1 & §6.3)!
+        let dispatch_res = self.session.with_state(|st| {
+            match self.check_tool_dispatch_allowed_locked(
+                st,
+                pinned_core,
+                &entry.name,
+                entry.tool_fingerprint.as_deref(),
+            ) {
+                DispatchCheckResult::Disabled => {
+                    return Ok(Err((
+                        "tool-disabled",
+                        format!("Tool '{}' was disabled or removed before dispatch.", entry.name),
+                    )));
+                }
+                DispatchCheckResult::Changed => {
+                    return Ok(Err((
+                        "tool-changed",
+                        format!("Tool '{}' definition changed before dispatch.", entry.name),
+                    )));
+                }
+                DispatchCheckResult::Allowed(live_tdef) => {
+                    let mut base = st
+                        .journal
+                        .records()
+                        .get(&format!("call:{}", entry.call_ref))
+                        .filter(|v| v.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            json!({
+                                "callRef": entry.call_ref,
+                                "callId": entry.call_id,
+                                "conversationId": self.cid,
+                                "name": entry.name,
+                                "rawArguments": entry.persisted_raw_arguments,
+                                "status": "running",
+                                "turnId": turn_id,
+                                "requestId": request_id,
+                            })
+                        });
+                    base["prepared"] = persisted_prepared.clone();
+                    base["dispatchStarted"] = json!(true);
+                    st.commit_changes(&[call_change(base)])?;
+                    let inflight_guard = self
+                        .session
+                        .in_flight_tools()
+                        .register(&live_tdef.name, tool_exec_addr(&live_tdef));
+                    let conv = st.get_conversation(&self.cid);
+                    Ok(Ok((live_tdef, inflight_guard, conv)))
+                }
+            }
         });
 
-        let conv = self
-            .session
-            .with_state(|st| Ok(st.get_conversation(&self.cid)))
-            .ok()
-            .flatten();
+        let (live_tdef, in_flight_guard, conv) = match dispatch_res {
+            Ok(Ok(triple)) => triple,
+            Ok(Err((code, msg))) => {
+                commit_call_terminal(
+                    entry,
+                    "not-executed",
+                    error_content(code, Some(&msg)),
+                    None,
+                    true,
+                    Some(prepared_args),
+                    None,
+                    None,
+                    Some(json!({"code": code, "message": msg})),
+                    None,
+                    Some(false),
+                );
+                return;
+            }
+            Err(_) => return,
+        };
+        let tdef = &live_tdef;
 
         let make_progress_watch = || -> Arc<dyn Fn(&str) + Send + Sync> {
             let sess_p = Arc::clone(&self.session);
@@ -3596,7 +3868,12 @@ impl ConversationTurnDriver {
                         report_progress: Some(report_progress),
                         ready: ready_cb,
                     };
-                    exec_fn(args_bg, ctx)
+                    // Hold `in_flight_guard` across the ENTIRE background task lifetime so
+                    // `update_surface().retired` never resolves prematurely on foreground handoff!
+                    Box::pin(async move {
+                        let _guard = in_flight_guard;
+                        exec_fn(args_bg, ctx).await
+                    })
                 }),
             );
             let Some(started_bg) = started else {
@@ -3795,6 +4072,7 @@ impl ConversationTurnDriver {
         }
 
         // Standard domain tool with Tier 2 isolated watchdog + heartbeat() + universal report_progress()
+        let _in_flight_guard = in_flight_guard;
         let mut watchdog = ToolWatchdog::new(tool_timeout_ms, call_cancel);
         let wd_cancel = watchdog.cancel_rx();
         let progress_watch = make_progress_watch();
@@ -4032,6 +4310,7 @@ impl ConversationTurnDriver {
         system_role: &str,
         raw_parsed: &Value,
         profile: &ProfileDefinition,
+        pinned_core: &Arc<HostSurfaceSnapshot>,
         call_cancel: &watch::Receiver<bool>,
         batch_abort: &watch::Receiver<bool>,
     ) -> Result<(String, Value)> {
@@ -4082,49 +4361,52 @@ impl ConversationTurnDriver {
                 let tokens: Vec<&str> = query.split_whitespace().collect();
                 let limit = raw_parsed["limit"].as_u64().unwrap_or(10) as usize;
                 let res = self.session.with_state(|st| -> Result<Value> {
-                    let conv = st.get_conversation(&self.cid);
-                    let birth_set: HashSet<String> = conv
-                        .as_ref()
-                        .and_then(|c| c["birthTools"].as_array())
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect();
+                    let Some(conv) = st.get_conversation(&self.cid) else {
+                        return Ok(json!({"tools": [], "admitted": []}));
+                    };
+                    let eff_surface = EffectiveSurface::pinned(
+                        Arc::clone(pinned_core),
+                        self.session.surface_snapshot(),
+                    );
+                    let sess_ov = st.session_overrides();
+                    let has_comp = load_compaction_view(st.journal.records(), &self.cid).is_some();
+                    let has_bg = self
+                        .session
+                        .background_tasks()
+                        .has_active_for_conversation(&self.cid);
+                    let assembled = evaluate_conversation_tools(
+                        &eff_surface,
+                        profile,
+                        &conv,
+                        &sess_ov,
+                        &st.memory_overrides,
+                        &st.journal,
+                        has_comp,
+                        has_bg,
+                    );
                     let mut matches = Vec::new();
                     let mut admitted = Vec::new();
-                    for name in &profile.deferred_tools {
-                        if !birth_set.contains(name) {
-                            continue;
-                        }
-                        let Some(tdef) = self.session.registered_tools().get(name) else {
-                            continue;
-                        };
-                        let hay = format!("{} {}", tdef.name, tdef.description).to_ascii_lowercase();
+                    for tdef in &assembled.effective_deferred_pool {
+                        let hay = format!(
+                            "{} {} {} {}",
+                            tdef.name,
+                            tdef.description,
+                            tdef.effective_group(),
+                            tdef.effective_kind()
+                        )
+                        .to_ascii_lowercase();
                         if tokens.is_empty() || tokens.iter().any(|tok| hay.contains(tok)) {
-                            matches.push(json!({"name": tdef.name, "description": tdef.description}));
+                            matches.push(json!({
+                                "name": tdef.name,
+                                "description": tdef.description,
+                                "group": tdef.effective_group(),
+                                "kind": tdef.effective_kind(),
+                            }));
                             admitted.push(tdef.name.clone());
                         }
                         if matches.len() >= limit {
                             break;
                         }
-                    }
-                    if !admitted.is_empty()
-                        && let Some(mut upd) = conv
-                    {
-                        let mut disc: Vec<String> = upd["discoveredTools"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect();
-                        for n in &admitted {
-                            if !disc.contains(n) {
-                                disc.push(n.clone());
-                            }
-                        }
-                        upd["discoveredTools"] = json!(disc);
-                        upd["updatedAt"] = json!(now());
-                        st.commit_changes(&[conversation_change(upd)])?;
                     }
                     Ok(json!({"tools": matches, "admitted": admitted}))
                 })?;
@@ -4135,7 +4417,14 @@ impl ConversationTurnDriver {
                     .as_str()
                     .ok_or_else(|| Error::new("invalid-arguments", 400))?;
                 let limit = raw_parsed["limit"].as_u64().unwrap_or(8) as usize;
-                let hits = search_discoverable_skills(profile, query, limit);
+                let hits = self.session.with_state(|st| {
+                    Ok(search_discoverable_skills(
+                        profile,
+                        &st.skill_snapshot,
+                        query,
+                        limit,
+                    ))
+                })?;
                 let res = json!({"skills": hits});
                 Ok((res.to_string(), json!({"value": res})))
             }
@@ -4160,25 +4449,12 @@ impl ConversationTurnDriver {
                         Error::new("invalid-arguments", 404).with_details(json!({"skillId": sid})),
                     );
                 }
-                let mut content: Option<String> = None;
-                for base in [
-                    k.skills_directory.as_deref(),
-                    k.discoverable_skills
-                        .as_ref()
-                        .map(|d| d.directory.as_str()),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if let Ok(text) = load_skill_file(base, sid) {
-                        content = Some(text);
-                        break;
-                    }
-                }
-                let text = content.ok_or_else(|| {
-                    Error::new("invalid-arguments", 404).with_details(json!({"skillId": sid}))
-                })?;
-                self.session.with_state(|st| -> Result<()> {
+                let text = self.session.with_state(|st| -> Result<String> {
+                    let body = load_skill_body_from_snapshot(profile, sid, &st.skill_snapshot)
+                        .ok_or_else(|| {
+                            Error::new("invalid-arguments", 404)
+                                .with_details(json!({"skillId": sid}))
+                        })?;
                     if let Some(mut upd) = st.get_conversation(&self.cid) {
                         let mut loaded: Vec<String> = upd["activeBinding"]["loadedSkills"]
                             .as_array()
@@ -4193,7 +4469,7 @@ impl ConversationTurnDriver {
                             st.commit_changes(&[conversation_change(upd)])?;
                         }
                     }
-                    Ok(())
+                    Ok(body)
                 })?;
                 let res = json!({"skillId": sid, "loaded": true, "length": text.chars().count()});
                 Ok((res.to_string(), json!({"value": res})))
@@ -4264,7 +4540,7 @@ impl ConversationTurnDriver {
                         })?;
                         let target_prof = target_conv["profileKey"]
                             .as_str()
-                            .and_then(|pk| self.session.get_profile(pk).ok());
+                            .and_then(|pk| pinned_core.profiles.get(pk));
                         let allowed = can_read_conversation_task_board(
                             &self.cid,
                             &target_id,
@@ -4721,6 +4997,7 @@ impl ConversationTurnDriver {
                     sb.effort = p_opts.effort;
                     sb.max_output_tokens = p_opts.max_output_tokens;
                     sb.output_schema = p_opts.output_schema;
+                    sb.tools_mode = p_opts.tools_mode;
                     sb.on_complete = None;
                     sb.cancel = Some(crx_i);
                     let res = run_sideband(&sess_i, &cid_i, sb)
@@ -4934,15 +5211,19 @@ impl ConversationTurnDriver {
         request_id: &str,
         pending_calls: Vec<RecoveredPendingCall>,
         sched_turn: &Arc<SchedulingTurn>,
+        pinned_core: &Arc<HostSurfaceSnapshot>,
     ) -> Result<()> {
         let profile = self.session.with_state(|st| -> Result<Option<ProfileDefinition>> {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(None);
             };
+            let pk = conv["profileKey"].as_str().unwrap_or_default();
             Ok(Some(
-                self.session
-                    .get_profile(conv["profileKey"].as_str().unwrap_or_default())?
-                    .clone(),
+                pinned_core
+                    .profiles
+                    .get(pk)
+                    .cloned()
+                    .ok_or_else(|| Error::new("unknown-profile", 404).with_details(json!({"profileId": pk})))?,
             ))
         })?;
         let Some(profile) = profile else {
@@ -4968,6 +5249,7 @@ impl ConversationTurnDriver {
             let st_ref = Arc::clone(sched_turn);
             let tid = turn_id.to_owned();
             let tool_timeout_ms = limits.tool_execution_timeout_ms;
+            let pinned_core_r = Arc::clone(pinned_core);
 
             handles.push(tokio::spawn(async move {
                 let (_, dummy_abort_rx) = watch::channel(false);
@@ -5138,20 +5420,9 @@ impl ConversationTurnDriver {
                     Some(_) => {}
                 }
 
-                // Approved after SIGKILL recovery! Run through TurnScheduler with ToolWatchdog + heartbeat (P1-10)!
+                // Approved after recovery! Run through TurnScheduler with Point 3 atomic pre-dispatch
+                // re-check (`tool-disabled` / `tool-changed`) inside commit lock before `dispatchStarted = true`!
                 let tname = item.call["name"].as_str().unwrap_or_default().to_owned();
-                let Some(tdef) = drv.session.registered_tools().get(&tname).cloned() else {
-                    drv.commit_recovered_call_terminal(
-                        &item.call,
-                        "failed",
-                        error_content("unknown-tool", Some(&format!("Tool '{tname}' unavailable."))),
-                        true,
-                        Some(json!({"code": "unknown-tool"})),
-                        None,
-                        None,
-                    );
-                    return;
-                };
                 let pargs = resolve_prepared_reference(
                     &item.call["prepared"],
                     drv.session.artifacts_dir(),
@@ -5161,9 +5432,10 @@ impl ConversationTurnDriver {
                 let (exec_tx, mut exec_rx) = watch::channel(false);
                 let call_run = item.call.clone();
                 let drv_run = Arc::clone(&drv);
-                let tdef_run = tdef.clone();
                 let tid_run = tid.clone();
                 let exec_tx_run = exec_tx.clone();
+                let pinned_core_run = Arc::clone(&pinned_core_r);
+                let tname_run = tname.clone();
 
                 let start_rec = Box::new(move |call_cancel: watch::Receiver<bool>| {
                     Box::pin(async move {
@@ -5186,17 +5458,59 @@ impl ConversationTurnDriver {
                             }
                             return;
                         }
-                        let _ = drv_run.session.with_state(|st| -> Result<()> {
-                            let mut upd = call_run.clone();
-                            upd["dispatchStarted"] = json!(true);
-                            st.commit_changes(&[call_change(upd)])?;
-                            Ok(())
+                        // Point 3 atomic pre-dispatch re-check + `dispatchStarted = true` + `InFlightCallGuard`!
+                        let expected_fp = call_run
+                            .get("toolFingerprint")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let rec_dispatch = drv_run.session.with_state(|st| {
+                            match drv_run.check_tool_dispatch_allowed_locked(
+                                st,
+                                &pinned_core_run,
+                                &tname_run,
+                                expected_fp.as_deref(),
+                            ) {
+                                DispatchCheckResult::Disabled => Ok(Err((
+                                    "tool-disabled",
+                                    format!(
+                                        "Tool '{tname_run}' was disabled or removed before recovered dispatch."
+                                    ),
+                                ))),
+                                DispatchCheckResult::Changed => Ok(Err((
+                                    "tool-changed",
+                                    format!(
+                                        "Tool '{tname_run}' definition changed before recovered dispatch."
+                                    ),
+                                ))),
+                                DispatchCheckResult::Allowed(live_tdef) => {
+                                    let mut upd = call_run.clone();
+                                    upd["dispatchStarted"] = json!(true);
+                                    st.commit_changes(&[call_change(upd)])?;
+                                    let inflight = drv_run
+                                        .session
+                                        .in_flight_tools()
+                                        .register(&live_tdef.name, tool_exec_addr(&live_tdef));
+                                    let live_c = st.get_conversation(&drv_run.cid);
+                                    Ok(Ok((live_tdef, inflight, live_c)))
+                                }
+                            }
                         });
-                        let live_c = drv_run
-                            .session
-                            .with_state(|st| Ok(st.get_conversation(&drv_run.cid)))
-                            .ok()
-                            .flatten();
+                        let (tdef_run, _in_flight_guard, live_c) = match rec_dispatch {
+                            Ok(Ok(triple)) => triple,
+                            Ok(Err((code, msg))) => {
+                                drv_run.commit_recovered_call_terminal(
+                                    &call_run,
+                                    "not-executed",
+                                    error_content(code, Some(&msg)),
+                                    true,
+                                    Some(json!({"code": code, "message": msg})),
+                                    None,
+                                    Some(false),
+                                );
+                                return;
+                            }
+                            Err(_) => return,
+                        };
                         let rec_call_id = call_run["callId"]
                             .as_str()
                             .or_else(|| call_run["schedule"]["callId"].as_str())
@@ -5356,7 +5670,7 @@ impl ConversationTurnDriver {
                     let _ = exec_tx.send(true);
                 });
 
-                let mode = if sset.contains(&tdef.name) {
+                let mode = if sset.contains(&tname) {
                     LaneMode::Serial
                 } else {
                     LaneMode::Parallel
@@ -5473,7 +5787,7 @@ impl ConversationTurnDriver {
                 "status": status,
                 "conversationId": self.cid,
                 "turnId": turn_id,
-                "purpose": "answer",
+                "purpose": "turn",
                 "model": model_key,
                 "error": {"code": code},
                 "createdAt": started_at,

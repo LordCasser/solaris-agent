@@ -1,9 +1,9 @@
-/** Deterministic per-session implementation descriptor & SHA-256 hash over reachable Profiles, Providers, and Tools. */
+/** Deterministic per-session implementation descriptor & SHA-256 hash over reachable Profiles, Providers, and Core Tools (v5). */
 import { createHash } from 'node:crypto';
 import { declaredToolBackground } from '../core/tool/discovery.js';
 import type { ProfileDefinition } from '../definitions/profile.js';
 import { splitModel, type Provider } from '../definitions/provider.js';
-import type { ToolDefinition } from '../definitions/tool.js';
+import { DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND, type ToolDefinition } from '../definitions/tool.js';
 import { canonicalJson } from '../util/json.js';
 
 function profileDescriptor(profile: ProfileDefinition): Record<string, unknown> {
@@ -14,6 +14,12 @@ function profileDescriptor(profile: ProfileDefinition): Record<string, unknown> 
     models: profile.models,
     tools: [...profile.tools].sort(),
     ...(profile.deferredTools === undefined ? {} : { deferredTools: [...profile.deferredTools].sort() }),
+    toolPool: {
+      mode: profile.toolPool?.mode ?? 'locked',
+      groups: [...(profile.toolPool?.groups ?? [])],
+      dynamicDelivery: profile.toolPool?.dynamicDelivery ?? 'deferred',
+      discovery: profile.toolPool?.discovery ?? 'auto',
+    },
     completion: {
       ...(profile.completion.mode === 'open'
         ? { mode: 'open' }
@@ -62,25 +68,34 @@ function providerDescriptor(provider: Provider, referencedModels?: ReadonlySet<s
   const models = referencedModels === undefined
     ? provider.models
     : provider.models.filter(m => referencedModels.has(`${provider.id}/${m.id}`));
+  const effectiveType = provider.type ?? 'chat-completions';
+  const defaultOutputLimitField = effectiveType === 'openai-responses'
+    ? 'max_output_tokens'
+    : effectiveType === 'anthropic-messages'
+      ? 'max_tokens'
+      : 'max_completion_tokens';
+  const normalizedEndpoint = provider.endpoint === undefined
+    ? undefined
+    : {
+        ...(provider.endpoint.url === undefined ? {} : { url: provider.endpoint.url }),
+        ...(provider.endpoint.query === undefined ? {} : { query: provider.endpoint.query }),
+        ...(provider.endpoint.headers === undefined
+          ? {}
+          : {
+              headers: Object.fromEntries(
+                Object.entries(provider.endpoint.headers)
+                  .map(([k, v]) => [k.toLowerCase(), v])
+                  .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+              ),
+            }),
+      };
   return {
     id: provider.id,
-    type: provider.type ?? 'chat-completions',
+    type: effectiveType,
     models,
-    ...(provider.baseUrl === undefined
-      ? {
-          endpoint: {
-            url: provider.endpoint.url,
-            ...(provider.endpoint.query === undefined ? {} : { query: provider.endpoint.query }),
-            ...(provider.endpoint.headers === undefined
-              ? {}
-              : {
-                  headers: Object.fromEntries(
-                    Object.entries(provider.endpoint.headers).map(([k, v]) => [k.toLowerCase(), v]).sort(([a], [b]) => a.localeCompare(b)),
-                  ),
-                }),
-          },
-        }
-      : { baseUrl: provider.baseUrl }),
+    ...(provider.baseUrl === undefined ? {} : { baseUrl: provider.baseUrl }),
+    ...(normalizedEndpoint === undefined ? {} : { endpoint: normalizedEndpoint }),
+    outputLimitField: provider.outputLimitField ?? defaultOutputLimitField,
     auth: {
       scheme: provider.auth.scheme,
       header: provider.auth.header?.toLowerCase() ?? (provider.auth.scheme === 'bearer' ? 'authorization' : 'x-api-key'),
@@ -95,6 +110,9 @@ function toolDescriptor(tool: ToolDefinition): Record<string, unknown> {
     name: tool.name,
     description: tool.description,
     parameters: tool.parameters,
+    kind: tool.kind ?? DEFAULT_TOOL_KIND,
+    group: tool.group ?? DEFAULT_TOOL_GROUP,
+    ...(tool.delivery === undefined ? {} : { delivery: tool.delivery }),
     ...(tool.usagePrompt === undefined ? {} : { usagePrompt: tool.usagePrompt }),
     ...(tool.toModelParts === undefined ? {} : { multimodal: true }),
     ...(tool.idempotent === true ? { idempotent: true } : {}),
@@ -105,27 +123,31 @@ function toolDescriptor(tool: ToolDefinition): Record<string, unknown> {
   };
 }
 
-/** Compute the implementation descriptor scoped strictly to `seedProfileIds` and their reachable delegation graph.
- *  Adding an unrelated global Profile/Provider/Tool on `AgentServer` will NOT invalidate sessions on `seedProfileIds`. */
+/** Compute the implementation descriptor (`version: 5`) scoped strictly to `seedProfileIds` and their reachable delegation graph.
+ *  Includes core tools (`group === 'default'`) only; dynamic `toolGroups` are strictly excluded! */
 export function sessionImplementationDescriptor(
   seedProfileIds: string | Iterable<string>,
   profiles: ReadonlyMap<string, ProfileDefinition>,
   providers: readonly Provider[],
-  tools: ReadonlyMap<string, ToolDefinition>,
+  coreTools: ReadonlyMap<string, ToolDefinition>,
   workspaceInstructions?: string,
 ): Record<string, unknown> {
   const reachableProfiles = new Map<string, ProfileDefinition>();
+  const missingProfiles = new Set<string>();
   const queue: string[] = typeof seedProfileIds === 'string' ? [seedProfileIds] : [...seedProfileIds];
   while (queue.length > 0) {
     const pid = queue.shift()!;
-    if (reachableProfiles.has(pid)) continue;
+    if (reachableProfiles.has(pid) || missingProfiles.has(pid)) continue;
     const p = profiles.get(pid);
-    if (p === undefined) continue;
+    if (p === undefined) {
+      missingProfiles.add(pid);
+      continue;
+    }
     reachableProfiles.set(pid, p);
     if (p.delegation !== undefined) {
       const nextIds = p.delegation.allowedProfiles ?? [...profiles.keys()];
       for (const targetId of nextIds) {
-        if (!reachableProfiles.has(targetId)) queue.push(targetId);
+        if (!reachableProfiles.has(targetId) && !missingProfiles.has(targetId)) queue.push(targetId);
       }
     }
   }
@@ -150,45 +172,48 @@ export function sessionImplementationDescriptor(
   }
 
   const sortedProfiles = [...reachableProfiles.values()]
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     .map(profileDescriptor);
   const sortedProviders = providers
     .filter(p => referencedProviderIds.has(p.id))
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     .map(p => providerDescriptor(p, referencedModels));
   const sortedTools = [...referencedToolNames]
-    .sort((a, b) => a.localeCompare(b))
-    .map(name => tools.get(name))
-    .filter((t): t is ToolDefinition => t !== undefined)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(name => coreTools.get(name))
+    .filter((t): t is ToolDefinition => t !== undefined && (t.group ?? DEFAULT_TOOL_GROUP) === DEFAULT_TOOL_GROUP)
     .map(toolDescriptor);
+  const sortedMissing = [...missingProfiles].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   return {
-    version: 4,
+    version: 5,
     profiles: sortedProfiles,
     providers: sortedProviders,
     tools: sortedTools,
+    ...(sortedMissing.length === 0 ? {} : { missingProfiles: sortedMissing }),
     ...(workspaceInstructions === undefined ? {} : { workspaceInstructions }),
   };
 }
 
-/** Global server-wide implementation descriptor (used when no root profile is specified). */
+/** Global server-wide implementation descriptor (`version: 5`, core tools only). */
 export function implementationDescriptor(
   profiles: readonly ProfileDefinition[],
   providers: readonly Provider[],
-  tools: readonly ToolDefinition[],
+  coreTools: readonly ToolDefinition[],
   workspaceInstructions?: string,
 ): Record<string, unknown> {
   const sortedProfiles = [...profiles]
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     .map(profileDescriptor);
   const sortedProviders = [...providers]
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     .map(p => providerDescriptor(p));
-  const sortedTools = [...tools]
-    .sort((a, b) => a.name.localeCompare(b.name))
+  const sortedTools = [...coreTools]
+    .filter(t => (t.group ?? DEFAULT_TOOL_GROUP) === DEFAULT_TOOL_GROUP)
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     .map(toolDescriptor);
   return {
-    version: 4,
+    version: 5,
     profiles: sortedProfiles,
     providers: sortedProviders,
     tools: sortedTools,

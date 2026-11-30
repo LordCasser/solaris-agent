@@ -159,6 +159,7 @@ export function convertFace(connection: McpConnection, source: McpToolSource): T
     face.push(defineTool({
       name,
       description,
+      kind: 'mcp',
       parameters: parametersOf(tool, name),
       ...(usagePrompt === undefined ? {} : { usagePrompt }),
       ...(approvalPolicy === undefined ? {} : { approvalPolicy }),

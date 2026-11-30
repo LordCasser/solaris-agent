@@ -19,12 +19,13 @@ import {
 import { dirname, join } from 'node:path';
 import { convertFace, type McpToolSource } from '../definitions/mcpTool.js';
 import type { ProfileDefinition } from '../definitions/profile.js';
-import { validateProvider, type Provider } from '../definitions/provider.js';
-import type { ToolDefinition } from '../definitions/tool.js';
+import { type Provider } from '../definitions/provider.js';
+import { type ToolDefinition } from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { defaultProtocol } from '../llm/defaultProtocol.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import {
+  assertSupportedSessionSchema,
   CONVERSATION_PREFIX,
   CONV_PREFIX,
   parseConversationRecord,
@@ -32,6 +33,7 @@ import {
   parseTurnKey,
   ROOT_CONVERSATION_ID,
   SESSION_META_KEY,
+  SESSION_SCHEMA_VERSION,
   SIDEBAND_PREFIX,
   validateConversationMetadata,
 } from '../records/conversation.js';
@@ -62,21 +64,53 @@ import {
 import { cleanupLockArtifacts, VolumeLock } from '../storage/lock.js';
 import { newRef } from '../util/ids.js';
 import { clone, isJsonObject, onlyKeys, persistableReplacer } from '../util/json.js';
-import { buildModelCatalog, type ModelBinding } from '../core/model/selection.js';
-import { removeSkillSnapshot } from '../core/model/skillCatalog.js';
-import { buildRegistry } from '../core/tool/registry.js';
+import {
+  cleanupStagedSkillFiles,
+  commitStagedSkillSnapshot,
+  removeSkillSnapshot,
+  scanSkillSnapshotStrict,
+  stageSkillSnapshotFile,
+  type LoadedSkillSnapshot,
+} from '../core/model/skillCatalog.js';
 import type { InteractionHook } from '../session/interactions.js';
 import type { TopologyPolicy } from '../session/registry.js';
 import {
+  getSessionServerControl,
   Session,
+  type ConversationToolWatchSnapshot,
   type ResolveCredential,
   type ResolveSpawnMetadata,
   type ResolveSpawnMetadataContext,
 } from '../session/session.js';
 import { pointReady } from '../session/timelineCommit.js';
 import { implementationHash, sessionImplementationDescriptor } from './implementation.js';
+import {
+  assertNotReentrantForServer,
+  buildHostSurfaceSnapshot,
+  CommitMutex,
+  diffHostSurfaceSnapshots,
+  listServerTools,
+  ToolRetirementTracker,
+  type HostSurfaceSnapshot,
+  type ListToolsFilter,
+  type ServerToolView,
+  type ToolGroupUpdate,
+  type UpdateSurfacePatch,
+  type UpdateSurfaceResult,
+} from './surface.js';
 
-export type { ResolveSpawnMetadata, ResolveSpawnMetadataContext, StorageLayoutMode, StorageLockScope, StorageOptions };
+export type {
+  ListToolsFilter,
+  ResolveSpawnMetadata,
+  ResolveSpawnMetadataContext,
+  ServerToolView,
+  StorageLayoutMode,
+  StorageLockScope,
+  StorageOptions,
+  ToolGroupUpdate,
+  UpdateSurfacePatch,
+  UpdateSurfaceResult,
+};
 
 export type AgentServerOptions = {
   readonly dataDir: string;
@@ -84,6 +118,7 @@ export type AgentServerOptions = {
   readonly profiles: readonly ProfileDefinition[];
   readonly providers: readonly Provider[];
   readonly registeredTools?: readonly ToolDefinition[];
+  readonly toolGroups?: Readonly<Record<string, ToolGroupUpdate>>;
   readonly mcpSources?: readonly McpToolSource[];
   readonly resolveCredential: ResolveCredential;
   readonly protocol?: ProviderProtocol;
@@ -115,8 +150,78 @@ export type AgentServer = {
   deleteSession(sessionId: string): Promise<void>;
   listSessions(): string[];
   profiles(): readonly ProfileDefinition[];
+  listTools(filter?: ListToolsFilter): ServerToolView[];
+  updateSurface(patch: UpdateSurfacePatch): Promise<UpdateSurfaceResult>;
   close(): Promise<void>;
 };
+
+const UPDATE_SURFACE_KEYS = [
+  'providers',
+  'profiles',
+  'defaultProfileId',
+  'registeredTools',
+  'toolGroups',
+  'workspaceInstructions',
+  'refreshOpenSessionSkills',
+] as const;
+
+function asciiCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Reader-writer gate coordinating concurrent session opens (readers) with atomic `updateSurface` (writer). */
+class SurfaceReadWriteGate {
+  private activeReaders = 0;
+  private writerActive = false;
+  private waitingWriters = 0;
+  private readonly readerQueue: Array<() => void> = [];
+  private readonly writerQueue: Array<() => void> = [];
+
+  async acquireRead(): Promise<() => void> {
+    if (this.writerActive || this.waitingWriters > 0) {
+      await new Promise<void>(resolve => this.readerQueue.push(resolve));
+      // `activeReaders` was already incremented synchronously when `releaseWrite()` woke us.
+    } else {
+      this.activeReaders += 1;
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeReaders -= 1;
+      if (this.activeReaders === 0 && this.writerQueue.length > 0) {
+        this.writerActive = true;
+        const wake = this.writerQueue.shift()!;
+        wake();
+      }
+    };
+  }
+
+  async acquireWrite(): Promise<() => void> {
+    this.waitingWriters += 1;
+    if (this.writerActive || this.activeReaders > 0) {
+      await new Promise<void>(resolve => this.writerQueue.push(resolve));
+    } else {
+      this.writerActive = true;
+    }
+    this.waitingWriters -= 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.writerActive = false;
+      if (this.writerQueue.length > 0) {
+        this.writerActive = true;
+        const wake = this.writerQueue.shift()!;
+        wake();
+      } else {
+        const readers = this.readerQueue.splice(0);
+        this.activeReaders += readers.length;
+        for (const wake of readers) wake();
+      }
+    };
+  }
+}
 
 const SESSION_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -139,26 +244,45 @@ function persistedSessionIdOf(records: ReadonlyMap<string, unknown>): string | n
   return isJsonObject(meta) && typeof meta.sessionId === 'string' ? meta.sessionId : null;
 }
 
-/** Zero-side-effect first-line pre-check so case-alias opens on APFS/NTFS never repair tail or overwrite index manifest. */
-function verifyFirstLineSessionId(journalPath: string, expectedSessionId: string): void {
+/** Zero-side-effect first-line pre-check: rejects case-alias mismatches (`404 session-not-found`)
+ *  AND unsupported `schemaVersion !== SESSION_SCHEMA_VERSION` (`409 session-schema-unsupported`)
+ *  strictly BEFORE `new Journal(...)` can touch `index/manifest.json`, truncate a tail, or reject
+ *  future v6 record shapes as `503 corrupt-session`. */
+function verifyFirstLineSessionMeta(journalPathOrBuf: string | Buffer, expectedSessionId: string): void {
   let raw: Buffer;
-  try {
-    raw = readFileSync(journalPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new ServiceError('session-not-found', 404, { sessionId: expectedSessionId });
+  if (typeof journalPathOrBuf === 'string') {
+    try {
+      raw = readFileSync(journalPathOrBuf);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new ServiceError('session-not-found', 404, { sessionId: expectedSessionId });
+      }
+      return;
     }
-    return;
+  } else {
+    raw = journalPathOrBuf;
   }
   const nl = raw.indexOf(0x0a);
-  if (nl <= 0) return;
+  const firstLine = nl >= 0 ? raw.subarray(0, nl) : raw;
+  if (firstLine.length === 0) return;
   try {
-    const row = JSON.parse(raw.subarray(0, nl).toString('utf8')) as { changes?: Array<{ id?: unknown; value?: unknown }> };
+    const row = JSON.parse(firstLine.toString('utf8')) as { changes?: Array<{ id?: unknown; value?: unknown }> };
     if (!Array.isArray(row?.changes)) return;
     for (const ch of row.changes) {
-      if (ch?.id === SESSION_META_KEY && isJsonObject(ch.value) && typeof ch.value.sessionId === 'string') {
-        if (ch.value.sessionId !== expectedSessionId) {
+      if (ch?.id === SESSION_META_KEY && isJsonObject(ch.value)) {
+        if (typeof ch.value.sessionId === 'string' && ch.value.sessionId !== expectedSessionId) {
           throw new ServiceError('session-not-found', 404, { sessionId: expectedSessionId });
+        }
+        if (
+          typeof ch.value.schemaVersion === 'number'
+          && Number.isSafeInteger(ch.value.schemaVersion)
+          && ch.value.schemaVersion >= 1
+          && ch.value.schemaVersion !== SESSION_SCHEMA_VERSION
+        ) {
+          throw new ServiceError('session-schema-unsupported', 409, {
+            found: ch.value.schemaVersion,
+            supported: SESSION_SCHEMA_VERSION,
+          });
         }
         return;
       }
@@ -305,48 +429,40 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
   if (options.resolveSpawnMetadata !== undefined && typeof options.resolveSpawnMetadata !== 'function') {
     throw new ServiceError('invalid-server-config', 400, { field: 'resolveSpawnMetadata' });
   }
+  if (options.toolGroups !== undefined && !isJsonObject(options.toolGroups)) {
+    throw new ServiceError('invalid-tool', 400, { field: 'toolGroups' });
+  }
   const storage = resolveStorageOptions(options.storage);
+  const mcpSources = [...(options.mcpSources ?? [])];
+  const initialDefaultProfileId = options.defaultProfileId ?? options.profiles[0]!.id;
 
-  // Validate providers & build model catalog
-  const validatedProviders: Provider[] = [];
-  const providerIds = new Set<string>();
-  for (const provider of options.providers) {
-    const clean = validateProvider(provider);
-    if (providerIds.has(clean.id)) throw new ServiceError('duplicate-provider', 400, { id: clean.id });
-    providerIds.add(clean.id);
-    validatedProviders.push(clean);
-  }
-  const modelCatalog: Map<string, ModelBinding> = buildModelCatalog(validatedProviders);
-
-  // Validate profile uniqueness, model references, and delegation targets BEFORE acquiring locks or spawning MCP.
-  const profileMap = new Map<string, ProfileDefinition>();
-  for (const profile of options.profiles) {
-    if (profileMap.has(profile.id)) {
-      throw new ServiceError('duplicate-profile', 400, { profileId: profile.id });
-    }
-    if (!modelCatalog.has(profile.models.default)) {
-      throw new ServiceError('invalid-model', 400, { profileId: profile.id, model: profile.models.default });
-    }
-    for (const allowedModel of profile.models.allowed ?? []) {
-      if (!modelCatalog.has(allowedModel)) {
-        throw new ServiceError('invalid-model', 400, { profileId: profile.id, model: allowedModel });
-      }
-    }
-    if (profile.context?.compaction?.model !== undefined && !modelCatalog.has(profile.context.compaction.model)) {
-      throw new ServiceError('invalid-model', 400, { profileId: profile.id, model: profile.context.compaction.model });
-    }
-    profileMap.set(profile.id, profile);
-  }
-  for (const profile of profileMap.values()) {
-    for (const targetId of profile.delegation?.allowedProfiles ?? []) {
-      if (!profileMap.has(targetId)) {
-        throw new ServiceError('profile-not-found', 400, { profileId: targetId });
-      }
-    }
-  }
-  const defaultProfileId = options.defaultProfileId ?? options.profiles[0]!.id;
-  if (!profileMap.has(defaultProfileId)) {
-    throw new ServiceError('profile-not-found', 400, { profileId: defaultProfileId });
+  // Validate config upfront BEFORE acquiring volume lock or creating directories.
+  // When no `mcpSources` are present, validate the entire HostSurfaceSnapshot immediately.
+  let initialSurface: HostSurfaceSnapshot | null = null;
+  if (mcpSources.length === 0) {
+    initialSurface = buildHostSurfaceSnapshot({
+      generation: 1,
+      providers: options.providers,
+      profiles: options.profiles,
+      defaultProfileId: initialDefaultProfileId,
+      startupMcpTools: [],
+      staticRegisteredTools: options.registeredTools ?? [],
+      ...(options.toolGroups === undefined ? {} : { toolGroupPatch: options.toolGroups }),
+      workspaceInstructions: options.workspaceInstructions,
+    });
+  } else {
+    // Pre-validate providers, profiles, delegation targets, defaultProfileId, and toolGroups syntax before touching disk.
+    // Core `Profile.tools` membership is validated again after `mcpSources` connect.
+    buildHostSurfaceSnapshot({
+      generation: 1,
+      providers: options.providers,
+      profiles: options.profiles.map(p => ({ ...p, tools: [], deferredTools: undefined, toolScheduling: p.toolScheduling === undefined ? undefined : { ...p.toolScheduling, serialTools: undefined } })),
+      defaultProfileId: initialDefaultProfileId,
+      startupMcpTools: [],
+      staticRegisteredTools: options.registeredTools ?? [],
+      ...(options.toolGroups === undefined ? {} : { toolGroupPatch: options.toolGroups }),
+      workspaceInstructions: options.workspaceInstructions,
+    });
   }
 
   const volumeLock = storage.lockScope === 'volume'
@@ -384,23 +500,28 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
 
   // Connect optional MCP tool sources ONLY AFTER config, lock ownership, and layout checks succeed;
   // close any connected MCP sources and release volumeLock if assembly fails.
-  const allTools: ToolDefinition[] = [...(options.registeredTools ?? [])];
-  const mcpSources = [...(options.mcpSources ?? [])];
   const connectedMcp: McpToolSource[] = [];
-  let registry: ReturnType<typeof buildRegistry>;
+  let currentSurface: HostSurfaceSnapshot;
   try {
-    for (const source of mcpSources) {
-      const conn = await source.connect();
-      connectedMcp.push(source);
-      allTools.push(...convertFace(conn, source));
-    }
-    registry = buildRegistry(allTools);
-    for (const profile of profileMap.values()) {
-      for (const toolName of profile.tools) {
-        if (!registry.has(toolName)) {
-          throw new ServiceError('tool-not-registered', 400, { profileId: profile.id, tool: toolName });
-        }
+    if (initialSurface !== null) {
+      currentSurface = initialSurface;
+    } else {
+      const startupMcpTools: ToolDefinition[] = [];
+      for (const source of mcpSources) {
+        const conn = await source.connect();
+        connectedMcp.push(source);
+        startupMcpTools.push(...convertFace(conn, source));
       }
+      currentSurface = buildHostSurfaceSnapshot({
+        generation: 1,
+        providers: options.providers,
+        profiles: options.profiles,
+        defaultProfileId: initialDefaultProfileId,
+        startupMcpTools,
+        staticRegisteredTools: options.registeredTools ?? [],
+        ...(options.toolGroups === undefined ? {} : { toolGroupPatch: options.toolGroups }),
+        workspaceInstructions: options.workspaceInstructions,
+      });
     }
   } catch (error) {
     for (const source of connectedMcp) {
@@ -414,16 +535,24 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     throw error;
   }
 
-  const availableHashFor = (seedProfileIds: string | Iterable<string>): string => {
+  const serverToken = {};
+  const retirementTracker = new ToolRetirementTracker();
+  const updateMutex = new CommitMutex();
+  const surfaceGate = new SurfaceReadWriteGate();
+
+  const availableHashForSurface = (surface: HostSurfaceSnapshot, seedProfileIds: string | Iterable<string>): string => {
     const descriptor = sessionImplementationDescriptor(
       seedProfileIds,
-      profileMap,
-      validatedProviders,
-      registry,
-      options.workspaceInstructions,
+      surface.profiles,
+      surface.providers,
+      surface.coreTools,
+      surface.workspaceInstructions,
     );
     return implementationHash(descriptor);
   };
+
+  const availableHashFor = (seedProfileIds: string | Iterable<string>): string =>
+    availableHashForSurface(currentSurface, seedProfileIds);
 
   const openSessions = new Map<string, Session>();
   const openByIdentity = new Map<string, string>();
@@ -433,6 +562,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
   const deletingSessions = new Set<string>();
   const deletingByIdentity = new Set<string>();
   const inFlightDeletes = new Set<Promise<void>>();
+  const inFlightUpdates = new Set<Promise<unknown>>();
   let serverClosed = false;
   let serverClosePromise: Promise<void> | null = null;
 
@@ -646,7 +776,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
   ): Session => {
     let journal: Journal | null = null;
     try {
-      verifyFirstLineSessionId(paths.journalPath, sessionId);
+      verifyFirstLineSessionMeta(paths.journalPath, sessionId);
       journal = new Journal(paths.journalPath, {
         sessionId,
         responseArtifactsDir: paths.responseArtifactsDir,
@@ -656,26 +786,26 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       if (persistedSid !== null && persistedSid !== sessionId) {
         throw new ServiceError('session-not-found', 404, { sessionId });
       }
+      // Strictly check `session:meta.schemaVersion === 5` BEFORE parsing ANY `conversation:*` record!
+      assertSupportedSessionSchema(journal.records);
       const persistedProfileIds = new Set<string>();
       for (const [key, val] of journal.records) {
         if (!key.startsWith(CONVERSATION_PREFIX) || !isJsonObject(val)) continue;
         const cid = key.slice(CONVERSATION_PREFIX.length);
         persistedProfileIds.add(parseConversationRecord(cid, val).profileKey);
       }
-      if (persistedProfileIds.size === 0) persistedProfileIds.add(defaultProfileId);
+      if (persistedProfileIds.size === 0) persistedProfileIds.add(currentSurface.defaultProfileId);
       const availableHash = availableHashFor(persistedProfileIds);
       const session = new Session({
         sessionId,
         journal,
-        profiles: profileMap,
-        providers: validatedProviders,
-        modelCatalog,
-        registry,
+        getSurface: () => currentSurface,
+        serverToken,
+        retirementTracker,
         protocol: options.protocol ?? defaultProtocol,
         resolveCredential: options.resolveCredential,
         availableHash,
         computeAvailableHash: profileIds => availableHashFor(profileIds),
-        workspaceInstructions: options.workspaceInstructions,
         onInteraction: options.onInteraction,
         resolveSpawnMetadata: options.resolveSpawnMetadata,
         topologyPolicy: options.topologyPolicy,
@@ -717,124 +847,137 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
   const server: AgentServer = {
     async createSession(createOpts: CreateSessionOptions = {}): Promise<Session> {
       assertOpen();
-      const sessionId = createOpts.sessionId ?? newRef();
-      if (!SESSION_ID_SHAPE.test(sessionId)) {
-        throw new ServiceError('invalid-session-id', 400, { sessionId });
-      }
-      if (deletingSessions.has(sessionId)) {
-        throw new ServiceError('session-busy', 409, { sessionId });
-      }
-      const profileId = createOpts.profileId ?? defaultProfileId;
-      if (!profileMap.has(profileId)) {
-        throw new ServiceError('profile-not-found', 404, { profileId });
-      }
-      const paths = pathsFor(sessionId);
-      if (openSessions.has(sessionId) || existsSync(paths.journalPath)) {
-        throw new ServiceError('session-already-exists', 409, { sessionId });
-      }
-      let acquiredLock: VolumeLock | null = null;
-      let dirCreated = false;
-      if (storage.lockScope === 'session') {
-        const res = acquireNewSessionLock(paths);
-        acquiredLock = res.lock;
-        dirCreated = res.dirCreated;
-      } else {
-        dirCreated = paths.sessionDir !== null && !existsSync(paths.sessionDir);
-      }
-      const availableHash = availableHashFor(profileId);
-      let journal: Journal | null = null;
+      const releaseRead = await surfaceGate.acquireRead();
       try {
-        journal = new Journal(paths.journalPath, {
-          sessionId,
-          responseArtifactsDir: paths.responseArtifactsDir,
-          indexDir: paths.indexDir,
-        });
-        const session = Session.create(
-          {
+        assertOpen();
+        const sessionId = createOpts.sessionId ?? newRef();
+        if (!SESSION_ID_SHAPE.test(sessionId)) {
+          throw new ServiceError('invalid-session-id', 400, { sessionId });
+        }
+        if (deletingSessions.has(sessionId)) {
+          throw new ServiceError('session-busy', 409, { sessionId });
+        }
+        const profileId = createOpts.profileId ?? currentSurface.defaultProfileId;
+        if (!currentSurface.profiles.has(profileId)) {
+          throw new ServiceError('profile-not-found', 404, { profileId });
+        }
+        const paths = pathsFor(sessionId);
+        if (openSessions.has(sessionId) || existsSync(paths.journalPath)) {
+          throw new ServiceError('session-already-exists', 409, { sessionId });
+        }
+        let acquiredLock: VolumeLock | null = null;
+        let dirCreated = false;
+        if (storage.lockScope === 'session') {
+          const res = acquireNewSessionLock(paths);
+          acquiredLock = res.lock;
+          dirCreated = res.dirCreated;
+        } else {
+          dirCreated = paths.sessionDir !== null && !existsSync(paths.sessionDir);
+        }
+        const availableHash = availableHashFor(profileId);
+        let journal: Journal | null = null;
+        try {
+          journal = new Journal(paths.journalPath, {
             sessionId,
-            journal,
-            profiles: profileMap,
-            providers: validatedProviders,
-            modelCatalog,
-            registry,
-            protocol: options.protocol ?? defaultProtocol,
-            resolveCredential: options.resolveCredential,
-            availableHash,
-            computeAvailableHash: profileIds => availableHashFor(profileIds),
-            workspaceInstructions: options.workspaceInstructions,
-            onInteraction: options.onInteraction,
-            resolveSpawnMetadata: options.resolveSpawnMetadata,
-            topologyPolicy: options.topologyPolicy,
-            artifactsDir: paths.artifactsDir,
-            skillsPath: paths.skillsPath,
-            onClose: () => {
-              openSessions.delete(sessionId);
-              untrackOpenIdentity(sessionId);
-              if (!suppressUnlockOnClose.has(sessionId)) {
-                releaseSessionLock(sessionId);
-              }
+            responseArtifactsDir: paths.responseArtifactsDir,
+            indexDir: paths.indexDir,
+          });
+          const session = Session.create(
+            {
+              sessionId,
+              journal,
+              getSurface: () => currentSurface,
+              serverToken,
+              retirementTracker,
+              protocol: options.protocol ?? defaultProtocol,
+              resolveCredential: options.resolveCredential,
+              availableHash,
+              computeAvailableHash: profileIds => availableHashFor(profileIds),
+              onInteraction: options.onInteraction,
+              resolveSpawnMetadata: options.resolveSpawnMetadata,
+              topologyPolicy: options.topologyPolicy,
+              artifactsDir: paths.artifactsDir,
+              skillsPath: paths.skillsPath,
+              onClose: () => {
+                openSessions.delete(sessionId);
+                untrackOpenIdentity(sessionId);
+                if (!suppressUnlockOnClose.has(sessionId)) {
+                  releaseSessionLock(sessionId);
+                }
+              },
             },
-          },
-          {
-            profileId,
-            metadata: createOpts.metadata,
-            initialTasks: createOpts.initialTasks,
-            maxSessionTokens: createOpts.maxSessionTokens,
-          },
-        );
-        openSessions.set(sessionId, session);
-        trackOpenIdentity(sessionId, paths.journalPath);
-        if (acquiredLock !== null) {
-          sessionLocks.set(sessionId, acquiredLock);
-        }
-        return session;
-      } catch (error) {
-        if (journal !== null) {
-          try {
-            journal.close();
-          } catch {
-            // Preserve original error and never block locked rollback.
+            {
+              profileId,
+              metadata: createOpts.metadata,
+              initialTasks: createOpts.initialTasks,
+              maxSessionTokens: createOpts.maxSessionTokens,
+            },
+          );
+          openSessions.set(sessionId, session);
+          trackOpenIdentity(sessionId, paths.journalPath);
+          if (acquiredLock !== null) {
+            sessionLocks.set(sessionId, acquiredLock);
           }
+          return session;
+        } catch (error) {
+          if (journal !== null) {
+            try {
+              journal.close();
+            } catch {
+              // Preserve original error and never block locked rollback.
+            }
+          }
+          cleanupSessionLocked(paths, acquiredLock, { removeWholeSessionDir: dirCreated });
+          throw error;
         }
-        cleanupSessionLocked(paths, acquiredLock, { removeWholeSessionDir: dirCreated });
-        throw error;
+      } finally {
+        releaseRead();
       }
     },
 
     async openSession(sessionId: string): Promise<Session> {
       assertOpen();
-      if (!SESSION_ID_SHAPE.test(sessionId)) {
-        throw new ServiceError('invalid-session-id', 400, { sessionId });
-      }
-      if (deletingSessions.has(sessionId)) {
-        throw new ServiceError('session-busy', 409, { sessionId });
-      }
-      const existing = openSessions.get(sessionId);
-      if (existing !== undefined) {
-        if (existing.isClosed) {
+      const releaseRead = await surfaceGate.acquireRead();
+      try {
+        assertOpen();
+        if (!SESSION_ID_SHAPE.test(sessionId)) {
+          throw new ServiceError('invalid-session-id', 400, { sessionId });
+        }
+        if (deletingSessions.has(sessionId)) {
           throw new ServiceError('session-busy', 409, { sessionId });
         }
-        return existing;
-      }
-      const paths = pathsFor(sessionId);
-      if (!existsSync(paths.journalPath)) {
-        throw new ServiceError('session-not-found', 404, { sessionId });
-      }
-      const existingIdent = fileIdentityOf(paths.journalPath);
-      if (existingIdent !== null) {
-        if (deletingByIdentity.has(existingIdent)) {
-          throw new ServiceError('session-busy', 409, { sessionId });
+        const existing = openSessions.get(sessionId);
+        if (existing !== undefined) {
+          if (existing.isClosed) {
+            throw new ServiceError('session-busy', 409, { sessionId });
+          }
+          return existing;
         }
-        const ownerSid = openByIdentity.get(existingIdent);
-        if (ownerSid !== undefined && ownerSid !== sessionId) {
-          throw new ServiceError('session-already-open', 409, { constraint: 'storage-owner', sessionId });
+        const paths = pathsFor(sessionId);
+        if (!existsSync(paths.journalPath)) {
+          throw new ServiceError('session-not-found', 404, { sessionId });
         }
+        const existingIdent = fileIdentityOf(paths.journalPath);
+        if (existingIdent !== null) {
+          if (deletingByIdentity.has(existingIdent)) {
+            throw new ServiceError('session-busy', 409, { sessionId });
+          }
+          const ownerSid = openByIdentity.get(existingIdent);
+          if (ownerSid !== undefined && ownerSid !== sessionId) {
+            throw new ServiceError('session-already-open', 409, { constraint: 'storage-owner', sessionId });
+          }
+        }
+        const acquiredLock = storage.lockScope === 'session' ? acquireExistingSessionLock(paths) : null;
+        return attachOpenedSession(sessionId, paths, acquiredLock);
+      } finally {
+        releaseRead();
       }
-      const acquiredLock = storage.lockScope === 'session' ? acquireExistingSessionLock(paths) : null;
-      return attachOpenedSession(sessionId, paths, acquiredLock);
     },
 
     async forkSession(sourceSessionId: string, forkOpts: ForkSessionOptions = {}): Promise<Session> {
+      assertOpen();
+      const releaseRead = await surfaceGate.acquireRead();
+      try {
       assertOpen();
       if (!SESSION_ID_SHAPE.test(sourceSessionId)) {
         throw new ServiceError('invalid-session-id', 400, { sessionId: sourceSessionId });
@@ -939,6 +1082,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
               }
               throw new ServiceError('storage-failed', 503);
             }
+            verifyFirstLineSessionMeta(rawBuf, sourceSessionId);
             tempJournal = new Journal(sourcePaths.journalPath, {
               sessionId: sourceSessionId,
               responseArtifactsDir: sourcePaths.responseArtifactsDir,
@@ -950,6 +1094,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
             if (persistedSourceSid !== null && persistedSourceSid !== sourceSessionId) {
               throw new ServiceError('session-not-found', 404, { sessionId: sourceSessionId });
             }
+            assertSupportedSessionSchema(tempJournal.records);
             const timeline = checkedTimeline(tempJournal.records);
             if (forkOpts.pointId === undefined) {
               const range = visible(timeline);
@@ -1366,6 +1511,9 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
           }
         }
       }
+      } finally {
+        releaseRead();
+      }
     },
 
     async deleteSession(sessionId: string): Promise<void> {
@@ -1427,6 +1575,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
             // Verify canonical sessionId identity and persisted quiescence (`pointReady`) strictly read-only.
             let tempJournal: Journal | null = null;
             try {
+              verifyFirstLineSessionMeta(paths.journalPath, sessionId);
               tempJournal = new Journal(paths.journalPath, {
                 sessionId,
                 responseArtifactsDir: paths.responseArtifactsDir,
@@ -1437,6 +1586,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
               if (persistedSid !== null && persistedSid !== sessionId) {
                 throw new ServiceError('session-not-found', 404, { sessionId });
               }
+              assertSupportedSessionSchema(tempJournal.records);
               const timeline = checkedTimeline(tempJournal.records);
               const range = visible(timeline);
               const snap = range?.seqs === null || range === null
@@ -1481,13 +1631,268 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     },
 
     profiles(): readonly ProfileDefinition[] {
-      return [...profileMap.values()];
+      return [...currentSurface.profiles.values()];
+    },
+
+    listTools(filter?: ListToolsFilter): ServerToolView[] {
+      assertOpen();
+      return listServerTools(currentSurface, filter);
+    },
+
+    async updateSurface(patch: UpdateSurfacePatch): Promise<UpdateSurfaceResult> {
+      assertOpen();
+      assertNotReentrantForServer(serverToken);
+      if (!isJsonObject(patch)) {
+        throw new ServiceError('invalid-server-config', 400);
+      }
+      onlyKeys(patch, UPDATE_SURFACE_KEYS, 'invalid-server-config');
+      if (patch.refreshOpenSessionSkills !== undefined && typeof patch.refreshOpenSessionSkills !== 'boolean') {
+        throw new ServiceError('invalid-server-config', 400, { field: 'refreshOpenSessionSkills' });
+      }
+      if (
+        patch.workspaceInstructions !== undefined
+        && patch.workspaceInstructions !== null
+        && typeof patch.workspaceInstructions !== 'string'
+      ) {
+        throw new ServiceError('invalid-server-config', 400, { field: 'workspaceInstructions' });
+      }
+      if (patch.toolGroups !== undefined && !isJsonObject(patch.toolGroups)) {
+        throw new ServiceError('invalid-tool', 400, { field: 'toolGroups' });
+      }
+
+      const work = updateMutex.run(async (): Promise<UpdateSurfaceResult> => {
+        const releaseWrite = await surfaceGate.acquireWrite();
+        const heldReleases: Array<() => void> = [];
+        try {
+          assertOpen();
+          // Lock order: `updateMutex` -> all open sessions' `commitMutex` in ascending `sessionId` order -> swap snapshot.
+          const openEntries = [...openSessions.entries()]
+            .filter(([, session]) => !session.isClosed)
+            .sort((a, b) => asciiCompare(a[0], b[0]));
+
+          const acquiredSessions: Array<{
+            readonly sid: string;
+            readonly session: Session;
+            readonly ctrl: ReturnType<typeof getSessionServerControl>;
+          }> = [];
+          const heldMutexes: CommitMutex[] = [];
+
+          for (const [sid, session] of openEntries) {
+            const ctrl = getSessionServerControl(session);
+            const rel = await ctrl.commitMutex.acquire();
+            heldReleases.push(rel);
+            if (!session.isClosed) {
+              heldMutexes.push(ctrl.commitMutex);
+              acquiredSessions.push({ sid, session, ctrl });
+            }
+          }
+
+          // Re-filter after acquiring ALL session commit mutexes so a session that began closing
+          // while awaiting later locks is skipped cleanly (no spurious `bindingFailures` or skill writes).
+          const lockedSessions = acquiredSessions.filter(entry => !entry.session.isClosed);
+
+          return await CommitMutex.runInContext(heldMutexes, serverToken, async () => {
+            const prevSurface = currentSurface;
+            const nextProviders = patch.providers ?? prevSurface.providers;
+            const nextProfiles = patch.profiles ?? [...prevSurface.profiles.values()];
+            const nextDefaultProfileId = patch.defaultProfileId ?? prevSurface.defaultProfileId;
+            const nextStaticRegisteredTools = patch.registeredTools ?? prevSurface.staticRegisteredTools;
+            const nextWorkspaceInstructions = patch.workspaceInstructions === undefined
+              ? prevSurface.workspaceInstructions
+              : patch.workspaceInstructions === null
+                ? undefined
+                : patch.workspaceInstructions;
+
+            const candidate = buildHostSurfaceSnapshot({
+              generation: prevSurface.generation,
+              providers: nextProviders,
+              profiles: nextProfiles,
+              defaultProfileId: nextDefaultProfileId,
+              startupMcpTools: prevSurface.startupMcpTools,
+              staticRegisteredTools: nextStaticRegisteredTools,
+              existingToolGroups: prevSurface.toolGroups,
+              ...(patch.toolGroups === undefined ? {} : { toolGroupPatch: patch.toolGroups }),
+              workspaceInstructions: nextWorkspaceInstructions,
+              replacedCoreTools: patch.registeredTools !== undefined,
+            });
+
+            // Full-branch referential integrity checks across ALL open sessions BEFORE any mutation!
+            // Only reject removals/narrowings introduced by *this* update so a cold-opened read-only
+            // incompatible session (whose profile/model was deleted offline) never deadlocks unrelated updates.
+            for (const { sid, ctrl } of lockedSessions) {
+              const usedProfiles = ctrl.persistedProfileIdsAllBranches();
+              for (const pendingPid of ctrl.pendingSpawnProfileIds()) {
+                usedProfiles.add(pendingPid);
+              }
+              for (const pid of usedProfiles) {
+                if (prevSurface.profiles.has(pid) && !candidate.profiles.has(pid)) {
+                  throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: pid });
+                }
+              }
+              for (const ref of ctrl.referencedModelsAllBranches()) {
+                if (prevSurface.modelCatalog.has(ref.model) && !candidate.modelCatalog.has(ref.model)) {
+                  throw new ServiceError('model-in-use', 409, {
+                    sessionId: sid,
+                    conversationId: ref.conversationId,
+                    model: ref.model,
+                  });
+                }
+                const prevProfile = prevSurface.profiles.get(ref.profileKey);
+                const nextProfile = candidate.profiles.get(ref.profileKey);
+                if (prevProfile !== undefined && nextProfile === undefined) {
+                  throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: ref.profileKey });
+                }
+                if (prevProfile !== undefined && nextProfile !== undefined) {
+                  const prevAllowed = new Set(prevProfile.models.allowed ?? [prevProfile.models.default]);
+                  const nextAllowed = new Set(nextProfile.models.allowed ?? [nextProfile.models.default]);
+                  if (prevAllowed.has(ref.model) && !nextAllowed.has(ref.model)) {
+                    throw new ServiceError('model-in-use', 409, {
+                      sessionId: sid,
+                      conversationId: ref.conversationId,
+                      profileId: ref.profileKey,
+                      model: ref.model,
+                    });
+                  }
+                }
+              }
+            }
+
+            const diff = diffHostSurfaceSnapshots(prevSurface, candidate);
+            const wantSkillRefresh = patch.refreshOpenSessionSkills === true;
+            if (!diff.declarationsChanged && !diff.callbacksChanged && !wantSkillRefresh) {
+              return {
+                generation: prevSurface.generation,
+                changed: false,
+                retired: Promise.resolve(),
+              };
+            }
+
+            // Phase 1 skill refresh: strict disk scan + stage `.skills-<ref>.tmp` + `fsync` for ALL open sessions BEFORE swap!
+            let stagedSkillSnapshot: LoadedSkillSnapshot | null = null;
+            const stagedSkillFiles: Array<{
+              readonly sid: string;
+              readonly session: Session;
+              readonly ctrl: ReturnType<typeof getSessionServerControl>;
+              readonly tempPath: string;
+              readonly targetPath: string;
+            }> = [];
+            if (wantSkillRefresh) {
+              try {
+                const scanned = scanSkillSnapshotStrict(candidate.profiles.values());
+                stagedSkillSnapshot = scanned;
+                for (const { sid, session, ctrl } of lockedSessions) {
+                  if (session.isClosed) continue;
+                  const targetPath = ctrl.skillsSnapshotPath();
+                  const tempPath = stageSkillSnapshotFile(targetPath, scanned);
+                  stagedSkillFiles.push({ sid, session, ctrl, tempPath, targetPath });
+                }
+              } catch (err) {
+                cleanupStagedSkillFiles(stagedSkillFiles.map(s => s.tempPath));
+                throw err;
+              }
+            }
+
+            // Capture compatibility & tool watch snapshots BEFORE swapping `currentSurface`.
+            const wasCompatible = new Map<string, boolean>();
+            const beforeWatch = new Map<string, Map<string, ConversationToolWatchSnapshot>>();
+            for (const { sid, session, ctrl } of lockedSessions) {
+              if (session.isClosed) continue;
+              wasCompatible.set(sid, ctrl.isCompatible());
+              if (diff.declarationsChanged) {
+                beforeWatch.set(sid, ctrl.captureToolWatchStates());
+              }
+            }
+
+            // Atomically swap snapshot (even on callback-only refresh where `declarationsChanged === false`!).
+            const nextGeneration = diff.declarationsChanged
+              ? prevSurface.generation + 1
+              : prevSurface.generation;
+            if (diff.declarationsChanged || diff.callbacksChanged) {
+              currentSurface = { ...candidate, generation: nextGeneration };
+            }
+            const retired = retirementTracker.waitForDrain(diff.retiredTools);
+
+            // Synchronously advance `BINDING_KEY` ONLY for sessions that were ALREADY `compatible === true` before update!
+            const bindingFailures: Record<string, string> = {};
+            for (const { sid, session, ctrl } of lockedSessions) {
+              if (session.isClosed) continue;
+              const profileIds = ctrl.persistedProfileIdsAllBranches();
+              const seeds = profileIds.size > 0 ? profileIds : [currentSurface.defaultProfileId];
+              const prevHash = availableHashForSurface(prevSurface, seeds);
+              const nextHash = availableHashForSurface(currentSurface, seeds);
+              if (wasCompatible.get(sid) === true && nextHash !== prevHash) {
+                try {
+                  ctrl.advanceBindingRecordLocked(nextHash);
+                } catch (err) {
+                  ctrl.updateAvailableHash(nextHash);
+                  bindingFailures[sid] = err instanceof Error ? err.message : 'binding-write-failed';
+                }
+              } else {
+                ctrl.updateAvailableHash(nextHash);
+              }
+            }
+
+            // Phase 2 skill refresh: atomic `rename` + adopt in-memory snapshot under held `commitMutex`.
+            const skillRefreshFailures: Record<string, string> = {};
+            if (wantSkillRefresh && stagedSkillSnapshot !== null) {
+              for (const staged of stagedSkillFiles) {
+                if (staged.session.isClosed) {
+                  cleanupStagedSkillFiles([staged.tempPath]);
+                  continue;
+                }
+                try {
+                  commitStagedSkillSnapshot(staged.tempPath, staged.targetPath);
+                  staged.ctrl.adoptSkillSnapshot(stagedSkillSnapshot);
+                } catch (err) {
+                  cleanupStagedSkillFiles([staged.tempPath]);
+                  skillRefreshFailures[staged.sid] = err instanceof Error ? err.message : 'skill-refresh-failed';
+                }
+              }
+            }
+
+            // Emit per-conversation transient `tools_changed` watch events ONLY on declaration changes!
+            if (diff.declarationsChanged) {
+              for (const { sid, session, ctrl } of lockedSessions) {
+                if (session.isClosed) continue;
+                const before = beforeWatch.get(sid);
+                if (before !== undefined) {
+                  ctrl.emitToolsChangedDiff(before, nextGeneration);
+                }
+              }
+            }
+
+            return {
+              generation: nextGeneration,
+              changed: diff.declarationsChanged,
+              retired,
+              ...(wantSkillRefresh ? { skillsRefreshed: Object.keys(skillRefreshFailures).length === 0 } : {}),
+              ...(Object.keys(bindingFailures).length === 0 ? {} : { bindingFailures }),
+              ...(Object.keys(skillRefreshFailures).length === 0 ? {} : { skillRefreshFailures }),
+            };
+          });
+        } finally {
+          for (let i = heldReleases.length - 1; i >= 0; i -= 1) {
+            heldReleases[i]!();
+          }
+          releaseWrite();
+        }
+      });
+
+      inFlightUpdates.add(work);
+      try {
+        return await work;
+      } finally {
+        inFlightUpdates.delete(work);
+      }
     },
 
     close(): Promise<void> {
       if (serverClosePromise !== null) return serverClosePromise;
       serverClosed = true;
       serverClosePromise = (async () => {
+        for (const pendingUpdate of [...inFlightUpdates]) {
+          await pendingUpdate.catch(() => undefined);
+        }
         for (const pendingDelete of [...inFlightDeletes]) {
           await pendingDelete.catch(() => undefined);
         }

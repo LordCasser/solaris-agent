@@ -29,6 +29,7 @@ REQUIRED_ENTRIES = (
     "README.md",
     "LICENSE",
     "src/lib.rs",
+    "src/server/surface.rs",
     "src/storage/layout.rs",
     "src/core/prompts/compaction/selective-plan.md",
     "src/core/prompts/foundation/baseline.md",
@@ -42,6 +43,7 @@ REQUIRED_ENTRIES = (
     "tests/crash_recovery_sigkill.rs",
     "tests/v0_6_0_settle_gate_task_board_and_fork.rs",
     "tests/v0_7_0_storage_layout_and_session_locks.rs",
+    "tests/v0_8_0_dynamic_host_surface_and_tool_pool.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -91,12 +93,15 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, CompletionPolicy, CreateSessionOptions, DEFAULT_JOURNAL_FILE,
-    DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DefaultProtocol, Error,
-    ForkSessionOptions, HumanInteractionOptions, ModelStream, ProfileOptions, Protocol,
-    ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, Session, SettleCandidate, SettleDecision,
-    SettleProbeOptions, StorageLayout, StorageLockScope, StorageOptions, TaskBoardConfig,
-    TaskBoardVisibility, ToolOptions, ToolSchedulingOptions, TurnSettleContext,
-    create_agent_server, define_profile, define_tool,
+    DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DefaultProtocol,
+    DirectiveBehavior, EffectiveOverrideScope, Error, ForkSessionOptions, HumanInteractionOptions,
+    ModelStream, OverrideScope, ProbeOptions, ProfileOptions, Protocol,
+    ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, SESSION_SCHEMA_VERSION, Session,
+    SessionOverridesPatch, SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode,
+    StorageLayout, StorageLockScope, StorageOptions, TaskBoardConfig, TaskBoardVisibility,
+    ToolDelivery, ToolDiscoveryMode, ToolGroupUpdate, ToolListFilter, ToolOptions,
+    ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
+    TurnSettleContext, UpdateSurfacePatch, create_agent_server, define_profile, define_tool,
 };
 
 struct ScriptedProtocol {
@@ -314,6 +319,71 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     sb.close().await;
     srv_a.close().await;
     srv_b.close().await;
+
+    // v0.8.0 dynamic host surface, ToolPool, 3-layer overrides, list_tools, and sideband toolsMode
+    assert_eq!(SESSION_SCHEMA_VERSION, 5);
+    let dyn_dir = tempfile::tempdir().unwrap();
+    let mut p_dyn = ProfileOptions::new("dyn", "Dynamic consumer", "prov/fast");
+    p_dyn.tool_pool = Some(ToolPoolConfig {
+        mode: ToolPoolMode::Dynamic,
+        groups: vec!["mcp:*".into()],
+        dynamic_delivery: ToolDelivery::Deferred,
+        discovery: ToolDiscoveryMode::Always,
+    });
+    let dyn_srv = create_agent_server(AgentServerOptions::new(
+        dyn_dir.path(),
+        vec![define_profile(p_dyn).unwrap()],
+        vec![provider()],
+    ))
+    .unwrap();
+    let dyn_sess = dyn_srv
+        .create_session(CreateSessionOptions::new("dyn"))
+        .await
+        .unwrap();
+    let mcp_tool = define_tool(
+        ToolOptions::new(
+            "gh_ping",
+            "Ping GitHub",
+            json!({"type": "object", "properties": {}}),
+            Arc::new(|_, _| Box::pin(async { Ok(json!({"pong": true})) })),
+        )
+        .with_kind("mcp"),
+    )
+    .unwrap();
+    let upd = dyn_srv
+        .update_surface(UpdateSurfacePatch::new().with_tool_group(
+            "mcp:github",
+            ToolGroupUpdate::new(vec![mcp_tool]),
+        ))
+        .await
+        .unwrap();
+    assert!(upd.changed);
+    upd.retired.await;
+    assert_eq!(
+        dyn_srv
+            .list_tools(Some(ToolListFilter {
+                owner: Some(ToolOwner::System),
+                ..Default::default()
+            }))
+            .unwrap()
+            .len(),
+        0
+    );
+    let _ = DirectiveBehavior::Tools(None).to_json();
+    let _ = ProbeOptions::new("check").with_tools_mode(SidebandToolsMode::Disabled);
+    dyn_sess
+        .set_overrides(
+            SessionOverridesPatch::new().with_group("mcp:github", ToolOverrideState::Disabled),
+            OverrideScope::Memory,
+        )
+        .await
+        .unwrap();
+    let entries = dyn_sess.list_tools(None, None).unwrap();
+    let gh = entries.iter().find(|e| e.name == "gh_ping").unwrap();
+    assert_eq!(gh.status, ToolStatus::DisabledBySession);
+    assert_eq!(gh.override_scope, EffectiveOverrideScope::Memory);
+    dyn_sess.close().await;
+    dyn_srv.close().await;
 
     println!("CONSUMER_OK calls={calls_before_reopen} replay_calls=0");
 }

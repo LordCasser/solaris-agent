@@ -1,6 +1,6 @@
-# `server/` — 进程内服务宿主与跨会话管理
+# `server/` — 进程内服务宿主、不可变 HostSurface 与跨会话管理
 
-`server/` 是应用接入 SDK 的顶层入口（`createAgentServer`）：在进程内装配 `profiles`、`providers`、`registeredTools` 与 `mcpSources`，获取数据卷独占锁，维护已打开会话的内存注册表，并提供会话创建、打开、列举、静止删除与优雅关闭（单会话重绑定通过 `session.rebind(options?)` 完成）。
+`server/` 是应用接入 SDK 的顶层入口（`createAgentServer`）：在进程内装配不可变版本化资源目录 `HostSurfaceSnapshot`（`providers`、`profiles`、核心 `registeredTools`、`mcpSources`、动态 `toolGroups` 与 `workspaceInstructions`），获取排他锁，维护已打开会话的内存注册表，并提供会话生命周期管理、只读注册工具枚举 `listTools(filter?)` 与单一原子热更新 `updateSurface(patch)`。
 
 ## 架构位置与职责边界
 
@@ -8,21 +8,21 @@
 
 - **零业务 IAM 耦合**：移除全部 `authorize` / `Principal` 回调与主体过滤；`createSession`、`openSession`、`listSessions` 与 `deleteSession` 直接按 `sessionId` 和 `profileId` 运行。
 - **声明式存储布局与双粒度排他锁保护**：支持通过 `storage` 配置中性锁名（默认 `.lock`）、目录布局（默认内聚 `'per-session-dir'`，可选 `'flat'`）、`sessionsDir`（支持 `''`）与 `journalFile`；默认 `lockScope: 'volume'` 持有 `dataDir` 独占锁至 `close()`，可选 `lockScope: 'session'` 按打开会话持锁以支持同 `dataDir` 下无 daemon 多进程并发操作不同会话。
-- **装配校验与按会话可达集实现指纹**：一次性核验全部 `profiles`、模型目录、`registeredTools`、已连接的 `mcpSources` 及子对话委派目标工具边界，并按每个 Session 的根 Profile 及其可达委派子图计算确定性的 `implementationHash`（不因无关全局 Profile 漂移）。
+- **核心/动态严格分区与版本化热更新**：`registeredTools` 与装配期 `mcpSources` 固定归属保留组 `'default'` 并纳入核心实现指纹（`version: 5`）；动态 `toolGroups` 独立按组键热增删改且不破坏冷重启兼容性；`updateSurface(patch)` 按唯一锁序 `updateMutex -> 全已打开会话 commitMutex(sessionId 升序) -> 快照原子切换` 执行，配合 `AsyncLocalStorage` 任务级重入守卫（`409 reentrant-surface-update`）与 `ToolRetirementTracker` 排空 Promise。
 
 ## 核心能力
 
-1. **按会话可达集的实现指纹（`implementation.ts`）**：`sessionImplementationDescriptor` 与 `implementationHash` 仅汇总从根 Profile 出发通过 `delegation.allowedProfiles` 可达的 Profile、引用的 Provider/Model 及绑定工具的完整声明（包含工具 `parameters` JSON Schema、`usagePrompt`、`idempotent`、`approvalPolicy`、`background` 及 `humanInteraction.approvalPolicy`），生成规范化 JSON 的 SHA-256 指纹供冷恢复与 `session.rebind()` CAS 核对。
-2. **会话生命周期与跨会话安全点分叉（`agentServer.ts`）**：
-   - `createSession({ profileId?, sessionId?, metadata?, initialTasks?, maxSessionTokens? })`：初始化根对话 `'main'`、`session:meta`、可选初始任务黑板与初始绑定指纹；若 `sessionId` 已存在抛出 `409 session-already-exists`（`session` 锁模式下先原子获取会话锁，冲突报 `409 session-already-open`）。支持可选 `resolveSpawnMetadata` 钩子为 `conversation_spawn` 子对话动态分配专属隔离 `metadata`。
-   - `openSession(sessionId)`：只读冷开已存在会话，绝不自动启动新轮次或提前过期离线交互单（交由显式 `session.recover()` 统一结算）；`session` 锁模式下先验存在性再获取会话锁，避免为不存在的 `sessionId` 污染空目录，被他进程持有时以 `409 session-already-open` 拒绝。
-   - `forkSession(sourceSessionId, { pointId?, newSessionId?, metadata? })`：从静止源会话或任意历史安全点 `pointId` 原子截取时间线记录并硬链接/复制被引用的内容寻址附件生成独立新会话（`session:meta.sessionId = newSessionId`）；在 `session` 锁模式下，指定 `pointId` 对外部源会话走严格只读零副作用快照（允许源会话被他进程活跃持有时无锁并发分叉），省略 `pointId` 时先获取源会话锁确认静止后释放，目标会话锁原子移交至返回的 `Session` 句柄。
-   - `listSessions()` / `deleteSession(sessionId)`（校验 `hasActiveWork()`，未打开会话以只读 `Journal` 核验 `session:meta.sessionId` 与 `pointReady` 静止态，非静止返回 `409 session-busy`，跨进程持锁返回 `409 session-already-open`，`'per-session-dir'` 下持锁原子移出目录后释放锁并彻底清理，POSIX 下绝不在解锁后删除原锁文件）/ `profiles()` / `close()`。
-   - **启动布局错配探测、MCP 防泄漏与大小写别名防线**：`createAgentServer` 在取得卷锁后、连接 `mcpSources` 前执行 `detectStorageLayoutMismatch`（错配时关锁并返 `409 storage-layout-mismatch`，且 MCP 建连失败时自动回滚释放全部连接与锁）；内存中维护基于日志 `(dev, ino)` 的文件身份反向表，防止大小写不敏感文件系统（macOS/Windows）下对已打开会话的大小写别名双写或误删。
+1. **不可变版本化宿主表面与重入/排空控制（`surface.ts`）**：定义 `HostSurfaceSnapshot`、`ToolGroupUpdate`、`ToolGroupSnapshot`、`UpdateSurfacePatch`、`UpdateSurfaceResult`、`ListToolsFilter`、`ServerToolView`、`SessionToolView`、`CommitMutex`（含 `AsyncLocalStorage` 重入检测与 `runDetachedFromCommitLock`）及 `ToolRetirementTracker`（跟踪在途与已批准待派发工具租约生成 `retired` Promise）；提供 `buildHostSurfaceSnapshot`（核心/动态分区、保留名 `400 reserved-tool-name`、同/跨组 `409 tool-name-conflict`、组 `kind` 自动推导与 `Profile.tools`/`deferredTools`/`serialTools` 仅引用核心工具校验）、`diffHostSurfaceSnapshots`（解耦纯声明规范等价与函数引用 `===` 闭包刷新）及 `listServerTools`（`owner: 'system'` 返回 `[]`）。
+2. **按会话可达集的实现指纹（`implementation.ts`）**：`sessionImplementationDescriptor`（`version: 5`）与 `implementationHash` 仅汇总从根 Profile 出发通过 `delegation.allowedProfiles` 可达的 Profile（含 `toolPool`）、引用的 Provider/Model 及核心静态工具（含 `kind`/`group`/`delivery`、`parameters`、`usagePrompt`、`idempotent`、`approvalPolicy`、`background`），严格排除动态 `toolGroups`，并在引用已删除 Profile 时记录 `missingProfiles` 以确保冷开保持 `compatible: false`。
+3. **会话生命周期、Schema v5 门禁、安全点分叉与单一原子热更新（`agentServer.ts`）**：
+   - `createSession` / `openSession` / `forkSession` / `deleteSession`：全部冷加载路径均在构造 `new Journal(...)` 之前先通过零副作用首行预检 `verifyFirstLineSessionMeta`（校验 `sessionId` 一致性与 `schemaVersion === 5`，不符一律返回 `409 session-schema-unsupported` 且零触碰 `index/manifest.json`、不截断尾行、不把未来 v6 扩展记录误报为 `503 corrupt-session`），加载后再执行 `assertSupportedSessionSchema` 纵深防御；支持 `SurfaceReadWriteGate` 与 `updateSurface` 协同防并发打开读到陈旧快照。
+   - `updateSurface(patch)`：支持原子更新 `providers`（含 `baseUrl`、`endpoint.headers`/`query` 与 `outputLimitField` 独立规范比较）、`profiles`、`defaultProfileId`、`registeredTools`（保留装配期 `mcpSources`）、局部 `toolGroups` upsert/`null` 删除、`workspaceInstructions` 与 `refreshOpenSessionSkills`；仅拒绝本次更新引入的引用移除/收窄（`409 surface-in-use` / `409 model-in-use`，冷打开的不兼容旧会话不会阻塞无关热更新）、两阶段原子技能刷新（Phase 1 严格扫描写 `.skills-<ref>.tmp` + `fsync`，失败中止不换快照；Phase 2 原子 `rename` + 内存切换）、拿全锁后再次过滤并发关闭会话、仅对原本已 `compatible === true` 的打开会话同步推进 `BINDING_KEY`（绝不洗白冷开漂移会话），并在声明实质变化时按对话推送 `tools_changed` 事件。
+   - `listSessions()` / `profiles()` / `listTools(filter?)` / `close()`（排空在途 `updateSurface`、`deleteSession` 与已打开会话后关闭 MCP 与锁）。
 
 ## 文件说明
 
 | 文件 | 功能说明 |
 |---|---|
-| [agentServer.ts](agentServer.ts) | 定义 `AgentServer`、`AgentServerOptions`（含 `storage` 与 `resolveSpawnMetadata`）、`CreateSessionOptions`、`ForkSessionOptions`，实现 `createAgentServer` 装配函数、双粒度排他锁调度、跨会话 `forkSession` 与会话生命周期管理 |
-| [implementation.ts](implementation.ts) | 实现 `sessionImplementationDescriptor`、`implementationDescriptor` 与 `implementationHash`，计算按根 Profile 可达子图裁剪的确定性实现指纹 |
+| [agentServer.ts](agentServer.ts) | 定义 `AgentServer`、`AgentServerOptions`（含 `storage`、`toolGroups` 与 `resolveSpawnMetadata`）、`CreateSessionOptions`、`ForkSessionOptions`，实现 `createAgentServer`、`updateSurface`、`listTools`、Schema v5 门禁、双粒度排他锁、跨会话 `forkSession` 与生命周期管理 |
+| [surface.ts](surface.ts) | 定义不可变 `HostSurfaceSnapshot`、`CommitMutex`（含 `AsyncLocalStorage` 重入守卫）、`ToolRetirementTracker`，实现表面构造校验、规范/闭包双层差异比较与 `listServerTools` |
+| [implementation.ts](implementation.ts) | 实现 `version: 5` 的 `sessionImplementationDescriptor`、`implementationDescriptor` 与 `implementationHash`，仅覆盖可达核心 Profile 与核心静态工具并排除动态 `toolGroups` |

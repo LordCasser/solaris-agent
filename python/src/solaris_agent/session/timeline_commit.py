@@ -8,6 +8,7 @@ from ..records import timeline
 from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
+    SESSION_OVERRIDES_KEY,
     compaction_change,
     compaction_key,
     conversation_change,
@@ -181,6 +182,7 @@ def _is_branch_scoped_key(key: str) -> bool:
     """Return True for keys whose state belongs to the active timeline branch (R2-P0-1)."""
     return (
         key == SESSION_META_KEY
+        or key == SESSION_OVERRIDES_KEY
         or key.startswith(CONVERSATION_PREFIX)
         or key.startswith("call:")
         or key.startswith("interaction:")

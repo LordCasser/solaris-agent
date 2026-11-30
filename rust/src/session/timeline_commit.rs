@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 use crate::core::context::units::trim_compaction_view_to_messages;
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, compaction_change, compaction_key, conversation_change,
-    load_compaction_view, load_conversation_messages, load_pending_directives,
-    parse_compaction_key, parse_message_key, parse_turn_key,
+    CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_OVERRIDES_KEY, compaction_change,
+    compaction_key, conversation_change, load_compaction_view, load_conversation_messages,
+    load_pending_directives, parse_compaction_key, parse_message_key, parse_turn_key,
 };
 use crate::records::interaction::load_interactions;
 use crate::records::task_board::parse_task_board_key;
@@ -201,6 +201,7 @@ pub(crate) fn list_safe_points(
 
 fn is_branch_scoped_key(key: &str) -> bool {
     key == SESSION_META_KEY
+        || key == SESSION_OVERRIDES_KEY
         || key.starts_with(CONVERSATION_PREFIX)
         || key.starts_with("call:")
         || key.starts_with("interaction:")

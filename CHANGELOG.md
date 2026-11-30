@@ -2,6 +2,35 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 0.8.0 — 动态 Host Surface、中性工具池、统一工具分类、三层会话覆盖栈与双模式 Sideband（2026-11-30）
+
+- **BREAKING · 存储格式升至 `SESSION_SCHEMA_VERSION = 5` 与零副作用预检（`session-service@0.8.0`）**：
+  - `ConversationRecord.birthTools` 正式替换为中性 **`ConversationRecord.toolPool`**（`{ mode: 'locked', tools }` 或 `{ mode: 'dynamic', allowedTools?, allowedGroups? }`），并新增持久化覆盖记录 `session:overrides`；
+  - `openSession` / `recover` / `forkSession` 在打开可写 `Journal`、修尾或解析任何 `conversation:*` 记录之前先只读预检日志首行，发现非 v5 卷（含 v0.7.0 `schemaVersion = 4` 或未来版本）时零副作用返回 **`409 session-schema-unsupported`**（`details: { found, supported: 5 }`），绝不误报 `503 corrupt-session`。[v0.8.0 归档](openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/proposal.md)
+- **BREAKING · 中性 `toolPool` 取代 `birthTools` 与错误码/保留名演进（`conversation-runtime@0.4.0`、`session-configuration@0.5.0`、`conversation-delegation@0.6.0`、`tool-conversations@0.7.0`）**：
+  - `Profile.toolPool` 缺省 **`{ mode: 'locked', dynamicDelivery: 'deferred', discovery: 'auto' }`**（锁止模式在对话创建时刻冻结工具白名单，不随服务热更新扩张；宿主按 Profile 显式开启 `mode: 'dynamic'` + `groups: ['mcp:*', ...]` 动态接收后台注入的工具组）；
+  - `ConversationRecord.activeBinding.tools` 改为可选显式收窄清单：`Directive({ type: 'tools', tools: [...] })` 越界错误码由 `tool-outside-birth-scope` 变更为 **`403 tool-outside-pool`**，传入 `tools: null` 解除收窄恢复跟随 `toolPool`；
+  - `conversation_spawn` 委派子对话严格按父 `toolPool` 边界单调求交（`'locked'` 父对话或显式 `tools` 收窄强制为 `'locked'`；`'dynamic'` 子对话物化 `allowedTools` 与 `allowedGroups`）；
+  - 新增保留内置工具名 **`tool_changes_notice`**（Layer 7 合成通知标识），原协议层 `taskBoardNotice` 推广为有序 **`layer7Notices`** 管线（`anthropic-messages` 经 `while` 循环安全剥离末尾全部 Layer 7 通知后再安放 BP3 缓存断点，保护 Extended Thinking）。
+- **单一原子热更新入口 `server.updateSurface(patch)` 与不可变版本化 `HostSurfaceSnapshot`（`session-configuration@0.5.0`）**：
+  - `AgentServer` 暴露唯一热更新入口 `updateSurface(patch)`（Python/Rust `update_surface`），按严格锁序 `update_mutex -> 全部已打开及正在打开会话的 commitMutex(按 sessionId 升序) -> 短暂快照写锁` 串行化，并内置任务级重入守卫拦截回调重入返回 `409 reentrant-surface-update`；
+  - 支持原子更新 `providers`、`profiles`、`defaultProfileId`、`registeredTools`（保留装配期已连接 `mcpSources`，禁止非 `'default'` 组）、`toolGroups`（按组键局部 upsert 或 `null` 删除，支持 `kind`/`delivery`/`enabled`）、`workspaceInstructions` 与两阶段原子 `refreshOpenSessionSkills: true`；
+  - 预检覆盖全分支引用完整性（被引用 Profile 返 `409 surface-in-use`、被全分支 `activeBinding.model` 或已排队 `PendingDirective` 引用模型返 `409 model-in-use`、跨组重名返 `409 tool-name-conflict`）；解耦规范等价与闭包引用同一性（同 Schema MCP 断线重连刷新新 `execute` 闭包并返回 `retired` 排空 Promise，但不递增 `generation`、不产生噪音事件/通知）。
+- **统一工具分类、三层会话覆盖栈与 6 态实时视图（`conversation-runtime@0.4.0`、`session-service@0.8.0`）**：
+  - 全部工具纳入统一 `Tool` 模型，具备正交元数据 `owner: 'system' | 'registered'`、`kind: 'system' | 'builtin' | 'mcp' | 'custom'`、`group`（核心工具固定 `'default'`，MCP 服务按 `'mcp:<server>'` 分组）、`delivery: 'eager' | 'deferred'`、`fingerprint`；新增 `server.listTools(filter?)`；
+  - 新增 `session.setOverrides(patch)` 支持两级作用域叠加于服务器默认状态之上：**`scope: 'memory'`（仅当前进程内存） > `scope: 'session'`（持久化 `session:overrides` 随分支/分叉/恢复继承） > `HostSurface` 默认值**，支持针对工具组或单工具开关 `enabled` 与设置 `delivery`（单工具优先于组；`'locked'` 对话允许 L2/L3 覆盖但不能突破出生锁止边界；`'dynamic'` 对话可启用服务待命 `enabled: false` 组）；
+  - 新增 `session.listTools({ conversationId?, owner?, kind?, group?, status? })` 返回 6 态精确归因（`active`、`deferred`、`disabled_by_session`、`disabled_by_server`、`outside_pool`、`system`）与来源 `overrideScope`；`WatchStream` 新增第 14 类 **`tools_changed`** 观察事件。
+- **保 KV Cache 的 Layer 7 `<tool_changes>` 差量通知与 3 点原子执行前复检（`tool-conversations@0.7.0`）**：
+  - 按 `BoundaryCommit` 对比各对话 `announcedToolPool` 基准，仅在可用工具集合发生实质增减时于 Layer 7 尾部追加极简 `<tool_changes>` 差量标签（仅列工具名或工具组级增减，绝不倾倒描述/Schema，仅在 `search_tools` 已挂载时提示按需调用 `search_tools`）；4 段确定性出站 `tools` 顺序保护静态前缀零漂移；
+  - 在 `BatchAdmit` 准入、审批恢复派发与宿主 `execute` 调用前 3 个检查点原子复核工具可用性与 `FrozenRequest` 冻结的 Schema 指纹：中途被禁用返回结构化 `isError: true` 回执 **`tool-disabled`**，Schema 变更返回 **`tool-changed`**；已进入运行态的 `background_task` 保持挂载直至全部后台任务排空。
+- **双模式 `sideband.toolsMode: 'inherit' | 'disabled'`（`sideband-and-collaboration@0.2.0`）**：
+  - `sideband`、`probe`、`SettleProbeOptions` 与压缩配置新增可选 `toolsMode`（默认 `'inherit'`，零工具执行）：`'inherit'` 原样继承目标对话有效 `tools` 与 `tool_choice: 'none'` 以复用远端 Prefix KV Cache；`'disabled'` 彻底省略 `tools`/`tool_choice`（预算不计入工具 Schema），并在出站投影阶段将历史 `tool_calls`/`tool_result` 确定性折叠为带标记纯文本（保留已有 `assistant.content`），防止 Anthropic / OpenAI 网关返回 HTTP 400；`sideband.onComplete` 移至 `commitMutex` 之外执行以消除回调内调用 `updateSurface`/`setOverrides` 死锁风险。
+- **从 `0.7.0` 升级至 `0.8.0` 须知**：
+  - **数据卷格式不向下兼容**：`0.8.0` 仅支持 `SESSION_SCHEMA_VERSION = 5`，尝试打开 `0.7.0`（`schemaVersion = 4`）会话卷将以 `409 session-schema-unsupported` 零副作用拒绝；升级前须归档或清理历史 `0.7.0` 会话数据；
+  - 检查并迁移对 `ConversationRecord.birthTools` 的读取至 `ConversationRecord.toolPool`，以及对错误码 `tool-outside-birth-scope` 的匹配至 `tool-outside-pool`；若宿主工具使用了 `tool_changes_notice` 作为工具名请重命名；
+  - 若业务希望在运行时接收 `updateSurface({ toolGroups })` 注入的动态工具（如后台异步 MCP），请为目标 Profile 显式配置 `toolPool: { mode: 'dynamic', groups: ['mcp:*'] }`（默认保持 `mode: 'locked'`）。
+- **版本与共同 Schema**：整体与三语言包统一升至 `0.8.0`；升版 `conversation-runtime@0.4.0`、`session-configuration@0.5.0`、`tool-conversations@0.7.0`、`conversation-delegation@0.6.0`、`sideband-and-collaboration@0.2.0`、`session-service@0.8.0`，其余 6 项共同 Schema 维持原版。设计规格经 Claude Opus 5.5 与 Gemini 4 Carbon 独立双审 `APPROVED`，三语言全量测试（TS `351/351`、Python `208 passed + 380 subtests`、Rust `264/264`）、三语言独立代码审查（均 `APPROVED / 0 P0 / 0 P1 / 0 P2`）、源码外 `.tgz` / `.whl` / `.crate` 包消费与 `examples/macro-observatory` 示例升级（`128 passed`）全部闭环。
+
 ## 0.7.0 — 声明式存储布局、中性无品牌锁文件名、会话级排他锁与跨语言架构加固（2026-11-30）
 
 - **BREAKING（默认值切换）· 声明式 `storage` 配置与默认中性无品牌布局（`session-service@0.7.0`）**：`AgentServerOptions` 新增可选声明式 `storage` 配置（`lockScope`、`lockFile`、`layout`、`sessionsDir`、`journalFile`）：

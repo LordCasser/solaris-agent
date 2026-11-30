@@ -4,9 +4,136 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use crate::errors::{Error, Result};
+
+/// Current persisted session schema version (`v0.8.0`).
+pub const SESSION_SCHEMA_VERSION: u64 = 5;
+
 pub(crate) const SESSION_META_KEY: &str = "session:meta";
+pub(crate) const SESSION_OVERRIDES_KEY: &str = "session:overrides";
 pub(crate) const CONVERSATION_PREFIX: &str = "conversation:";
 pub(crate) const DIRECTIVE_PREFIX: &str = "directive:";
+
+/// Per-conversation neutral tool pool boundary persisted on `ConversationRecord.toolPool`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConversationToolPool {
+    /// Fixed tool set: never auto-expands with dynamic `tool_groups` and cannot be widened by overrides.
+    Locked { tools: Vec<String> },
+    /// Dynamic tool pool: may subscribe to matching dynamic `tool_groups` and enable standby groups via overrides.
+    /// On root conversations, `allowed_tools` and `allowed_groups` are `None` (follow live Profile).
+    /// On delegated child conversations, both are materialized at spawn time to enforce monotonic convergence.
+    Dynamic {
+        allowed_tools: Option<Vec<String>>,
+        allowed_groups: Option<Vec<String>>,
+    },
+}
+
+impl ConversationToolPool {
+    pub fn to_json(&self) -> Value {
+        match self {
+            ConversationToolPool::Locked { tools } => json!({
+                "mode": "locked",
+                "tools": tools,
+            }),
+            ConversationToolPool::Dynamic {
+                allowed_tools,
+                allowed_groups,
+            } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("mode".to_owned(), json!("dynamic"));
+                if let Some(tools) = allowed_tools {
+                    obj.insert("allowedTools".to_owned(), json!(tools));
+                }
+                if let Some(groups) = allowed_groups {
+                    obj.insert("allowedGroups".to_owned(), json!(groups));
+                }
+                Value::Object(obj)
+            }
+        }
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        match obj.get("mode").and_then(Value::as_str) {
+            Some("locked") => {
+                let arr = obj
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                let mut tools = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                    tools.push(s.to_owned());
+                }
+                Ok(ConversationToolPool::Locked { tools })
+            }
+            Some("dynamic") => {
+                let allowed_tools = match obj.get("allowedTools") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let arr = v
+                            .as_array()
+                            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item
+                                .as_str()
+                                .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                            out.push(s.to_owned());
+                        }
+                        Some(out)
+                    }
+                };
+                let allowed_groups = match obj.get("allowedGroups") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let arr = v
+                            .as_array()
+                            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item
+                                .as_str()
+                                .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                            out.push(s.to_owned());
+                        }
+                        Some(out)
+                    }
+                };
+                Ok(ConversationToolPool::Dynamic {
+                    allowed_tools,
+                    allowed_groups,
+                })
+            }
+            _ => Err(Error::new("corrupt-session", 503)),
+        }
+    }
+}
+
+/// Validate `session:meta.schemaVersion == SESSION_SCHEMA_VERSION` BEFORE parsing any `conversation:*` record.
+pub(crate) fn validate_session_schema_version(records: &BTreeMap<String, Value>) -> Result<()> {
+    let Some(meta) = records.get(SESSION_META_KEY).filter(|v| v.is_object()) else {
+        return Err(Error::new("corrupt-session", 503));
+    };
+    let found = meta.get("schemaVersion").cloned().unwrap_or(Value::Null);
+    if found.as_u64() != Some(SESSION_SCHEMA_VERSION) {
+        return Err(
+            Error::new("session-schema-unsupported", 409).with_details(json!({
+                "found": found,
+                "supported": SESSION_SCHEMA_VERSION,
+            })),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn session_overrides_change(value: Value) -> Value {
+    json!({"id": SESSION_OVERRIDES_KEY, "value": value})
+}
 
 pub(crate) fn conversation_key(cid: &str) -> String {
     format!("{CONVERSATION_PREFIX}{cid}")

@@ -57,7 +57,7 @@ test('ConversationRegistry initializes main root, creates/lists children, switch
     profileId: 'worker',
   });
   assert.equal(childA.record().depth, 1);
-  assert.deepEqual(childA.record().birthTools, ['echo']);
+  assert.deepEqual(childA.record().toolPool, { mode: 'locked', tools: ['echo'] });
   assert.equal(session.conversations.list({ parentId: 'main' }).length, 2);
 
   await session.conversations.setForeground('child-a');
@@ -132,16 +132,16 @@ test('reparent enforces acyclicity, depth ceiling, non-root, non-closed, and nev
     (e: unknown) => e instanceof ServiceError && e.code === 'max-depth-exceeded',
   );
 
-  // 4. Moving leaf a1 directly under b (depth 1 -> a1 becomes depth 2 <= ceiling 2) succeeds & keeps birthTools untouched
-  assert.deepEqual(a1.record().birthTools, ['echo']);
+  // 4. Moving leaf a1 directly under b (depth 1 -> a1 becomes depth 2 <= ceiling 2) succeeds & keeps toolPool untouched
+  assert.deepEqual(a1.record().toolPool, { mode: 'locked', tools: ['echo'] });
   await session.conversations.reparent('a1', 'b');
   assert.equal(a1.record().parentId, 'b');
   assert.equal(a1.record().depth, 2);
-  assert.deepEqual(a1.record().birthTools, ['echo']);
+  assert.deepEqual(a1.record().toolPool, { mode: 'locked', tools: ['echo'] });
   // Even though b has ['echo', 'ping'], a1 still cannot widen tools to 'ping'
   await assert.rejects(
     a1.directive('followUp', [{ type: 'tools', tools: ['ping'] }, { type: 'message', content: 'try' }]),
-    (e: unknown) => e instanceof ServiceError && e.code === 'tool-outside-birth-scope',
+    (e: unknown) => e instanceof ServiceError && e.code === 'tool-outside-pool',
   );
 
   // 5. Closed conversation cannot be reparented or setForeground

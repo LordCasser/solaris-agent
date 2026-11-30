@@ -158,6 +158,7 @@ def convert_face(connection: Any, source: McpToolSource) -> list[Any]:
                 execute=_execute,
                 replay="unsafe",
                 idempotent=False,
+                kind="mcp",
             )
         )
     return face

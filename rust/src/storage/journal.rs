@@ -513,6 +513,45 @@ impl Journal {
         (first_seq <= until).then_some(first_seq)
     }
 
+    /// Iterate every committed `(seq, id, value)` across all historical and active branches.
+    pub(crate) fn for_each_batch_change(&self, mut f: impl FnMut(u64, &str, &Value)) {
+        if !self.in_materialization.get()
+            && let Err(error) = self.ensure_logical()
+        {
+            panic!("{}", error.code);
+        }
+        for (index, changes) in self.batches().iter().enumerate() {
+            let seq = index as u64 + 1;
+            for (id, value) in changes {
+                f(seq, id, value);
+            }
+        }
+    }
+
+    /// Return the `(commit_seq, change_index)` of the first committed version of `identifier`
+    /// satisfying `pred`. Used to derive admitted deferred tools strictly in Journal physical
+    /// commit order rather than alphabetical `call:<ref>` order.
+    pub(crate) fn first_matching_commit_order(
+        &self,
+        identifier: &str,
+        pred: impl Fn(&Value) -> bool,
+    ) -> Option<(u64, usize)> {
+        if !self.in_materialization.get()
+            && let Err(error) = self.ensure_logical()
+        {
+            panic!("{}", error.code);
+        }
+        let slots = self.versions_by_id.get(identifier)?;
+        let batches = self.batches();
+        for slot in slots {
+            let value = &batches[slot.batch][slot.change].1;
+            if pred(value) {
+                return Some((slot.seq, slot.change));
+            }
+        }
+        None
+    }
+
     /// session 先前为这个上界记下的序号列表。Journal 不解释内容。
     ///
     /// 命中把该上界标成最近使用,并交回同一份 `Arc`。调用方拿到的是共享

@@ -105,7 +105,9 @@ pub(crate) fn convert_face(source: &McpToolSource) -> Result<Vec<ToolDefinition>
                 Ok(json!(text))
             }) as crate::definitions::BoxFuture<Result<Value>>
         });
-        out.push(define_tool(ToolOptions::new(full_name, desc, schema, exec))?);
+        let mut opts = ToolOptions::new(full_name, desc, schema, exec);
+        opts.kind = Some("mcp".to_owned());
+        out.push(define_tool(opts)?);
     }
     Ok(out)
 }

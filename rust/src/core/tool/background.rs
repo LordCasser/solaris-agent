@@ -30,6 +30,9 @@ pub(crate) fn build_background_task_tool() -> ToolDefinition {
         }),
         execute: Arc::new(|_, _| Box::pin(async { Ok(Value::Null) })),
         system: Some("background-task".to_owned()),
+        kind: None,
+        group: None,
+        delivery: None,
         usage_prompt: None,
         parse: None,
         to_model: None,
@@ -492,6 +495,12 @@ impl BackgroundTaskManager {
             }
             _ => Err(Error::new("invalid-arguments", 400)),
         }
+    }
+
+    pub(crate) fn has_active_for_conversation(&self, conversation_id: &str) -> bool {
+        let g = self.tasks.lock().unwrap();
+        g.values()
+            .any(|t| t.conversation_id == conversation_id && t.status == "running")
     }
 
     pub(crate) async fn stop_turn(&self, conversation_id: &str, turn_id: &str) {

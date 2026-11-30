@@ -1,8 +1,12 @@
 /** Unified Session & ConversationHandle runtime integrating Layers 1–5 (zero business IAM). */
 import { isDeepStrictEqual } from 'node:util';
-import type { ProfileDefinition, RetentionPolicy } from '../definitions/profile.js';
-import type { Provider } from '../definitions/provider.js';
-import type { ToolDefinition } from '../definitions/tool.js';
+import type { RetentionPolicy } from '../definitions/profile.js';
+import {
+  DEFAULT_TOOL_GROUP,
+  RESERVED_TOOL_NAMES,
+  TOOL_GROUP,
+  TOOL_NAME,
+} from '../definitions/tool.js';
 import { isReasoningEffort } from '../definitions/configOptions.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, ProviderProtocol, StoredMessagePart } from '../llm/types.js';
@@ -15,23 +19,32 @@ import {
   inboxChange,
   loadConversationMessages,
   loadQueuedPendingDirectives,
+  loadSessionOverrides,
   messageChange,
   parseConversationRecord,
   parseTurnKey,
   pendingDirectiveKey,
   SESSION_META_KEY,
+  SESSION_OVERRIDES_KEY,
   SESSION_SCHEMA_VERSION,
   sessionMetaChange,
+  sessionOverridesChange,
   SIDEBAND_PREFIX,
   sidebandChange,
   turnChange,
   type CompactionViewRecord,
   type ConversationRecord,
+  type ConversationToolPool,
   type PauseReason,
+  type PendingDirectiveRecord,
   type ReActPhase,
   type SessionMetaRecord,
+  type SessionOverridesLayer,
+  type SessionOverridesPatch,
+  type SessionOverridesView,
   type SidebandRunRecord,
   type StoredMessage,
+  type ToolOverrideState,
   type TurnRecord,
 } from '../records/conversation.js';
 import {
@@ -66,7 +79,7 @@ import {
 } from '../records/timeline.js';
 import { Journal, type Change } from '../storage/journal.js';
 import { newRef } from '../util/ids.js';
-import { canonicalJson, clone, isJsonObject } from '../util/json.js';
+import { canonicalJson, clone, isJsonObject, onlyKeys } from '../util/json.js';
 import { now } from '../util/time.js';
 import type { CompactionOutcome, CompactionRunOptions } from '../core/execution/compaction.js';
 import { ConversationTurnDriver } from '../core/execution/turnDriver.js';
@@ -83,8 +96,27 @@ import {
 import type { ObserveItem } from '../core/conversation/delegation/observe.js';
 import type { SpawnArguments } from '../core/conversation/delegation/spawn.js';
 import { effectiveMaxOutputTokens, type ContextBudgetSnapshot } from '../core/model/request.js';
-import { type ModelBinding } from '../core/model/selection.js';
-import { captureSkillSnapshot, chooseSkillDisclosure, loadSkillSnapshot, type LoadedSkillSnapshot } from '../core/model/skillCatalog.js';
+import {
+  assembleConversationCapabilities,
+  deriveAdmittedDeferredTools,
+  listSessionToolsFromCapabilities,
+  resolveConversationToolStates,
+  type SessionOverridesPair,
+} from '../core/model/selection.js';
+import {
+  captureSkillSnapshot,
+  chooseSkillDisclosure,
+  loadSkillSnapshot,
+  snapshotFilePath,
+  type LoadedSkillSnapshot,
+} from '../core/model/skillCatalog.js';
+import {
+  CommitMutex,
+  type HostSurfaceSnapshot,
+  type ListToolsFilter,
+  type SessionToolView,
+  type ToolRetirementTracker,
+} from '../server/surface.js';
 import { runConversationSideband, type SidebandOutcome, type SidebandPort, type SidebandSpec } from '../core/sideband/sideband.js';
 import { projectActivityView, type ActivityView } from '../core/surface/activity.js';
 import { projectContextView, type ContextView } from '../core/surface/context.js';
@@ -147,10 +179,15 @@ export type CreateChildConversationInput = {
   readonly profileId: string;
   readonly retention?: RetentionPolicy;
   readonly tools?: readonly string[];
+  readonly toolPool?: ConversationToolPool;
   readonly allowAskUser?: boolean;
   readonly remainingDepth?: number;
   readonly metadata?: Record<string, unknown>;
   readonly initialTasks?: readonly TaskBoardItemInput[];
+};
+
+export type SetOverridesOptions = {
+  readonly scope?: 'memory' | 'session';
 };
 
 export type SessionDirectiveOptions = DirectiveOptions & {
@@ -215,6 +252,7 @@ export type ConversationHandle = {
   taskBoard(): TaskBoardRecord | null;
   contextBudget(): ContextBudgetSnapshot;
   context(): ContextView;
+  listTools(filter?: ListToolsFilter): SessionToolView[];
   activeCompactionView(): CompactionViewRecord | null;
   whenIdle(): Promise<void>;
   resume(): Promise<void>;
@@ -232,15 +270,13 @@ export type ConversationRegistryHandle = {
 export type SessionRuntimeDeps = {
   readonly sessionId: string;
   readonly journal: Journal;
-  readonly profiles: ReadonlyMap<string, ProfileDefinition>;
-  readonly providers: readonly Provider[];
-  readonly modelCatalog: ReadonlyMap<string, ModelBinding>;
-  readonly registry: ReadonlyMap<string, ToolDefinition>;
+  readonly getSurface: () => HostSurfaceSnapshot;
+  readonly serverToken: object;
+  readonly retirementTracker: ToolRetirementTracker;
   readonly protocol: ProviderProtocol;
   readonly resolveCredential: ResolveCredential;
   readonly availableHash: string;
   readonly computeAvailableHash?: (profileIds: Iterable<string>) => string;
-  readonly workspaceInstructions?: string;
   readonly onInteraction?: InteractionHook;
   readonly resolveSpawnMetadata?: ResolveSpawnMetadata;
   readonly topologyPolicy?: TopologyPolicy;
@@ -249,15 +285,108 @@ export type SessionRuntimeDeps = {
   readonly onClose?: () => void;
 };
 
-/** Simple FIFO async mutex for serializing journal commits & state transitions. */
-class AsyncMutex {
-  private chain: Promise<void> = Promise.resolve();
+export type ConversationToolWatchSnapshot = {
+  readonly poolGroups: ReadonlyMap<string, boolean>;
+  readonly availableTools: ReadonlySet<string>;
+};
 
-  run<T>(fn: () => Promise<T> | T): Promise<T> {
-    const next = this.chain.then(() => fn());
-    this.chain = next.then(() => undefined, () => undefined);
-    return next;
+/** Internal control bridge exposed ONLY to `AgentServer` (not exported from package index). */
+export type SessionServerControl = {
+  readonly commitMutex: CommitMutex;
+  isCompatible(): boolean;
+  updateAvailableHash(hash: string): void;
+  advanceBindingRecordLocked(newHash: string): void;
+  persistedProfileIdsAllBranches(): Set<string>;
+  referencedModelsAllBranches(): Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }>;
+  pendingSpawnProfileIds(): Set<string>;
+  skillsSnapshotPath(): string;
+  adoptSkillSnapshot(snapshot: LoadedSkillSnapshot): void;
+  captureToolWatchStates(): Map<string, ConversationToolWatchSnapshot>;
+  emitToolsChangedDiff(before: ReadonlyMap<string, ConversationToolWatchSnapshot>, generation: number): void;
+};
+
+const sessionServerControls = new WeakMap<Session, SessionServerControl>();
+
+/** Obtain the internal `AgentServer` control bridge for a `Session` instance. */
+export function getSessionServerControl(session: Session): SessionServerControl {
+  const ctrl = sessionServerControls.get(session);
+  if (ctrl === undefined) {
+    throw new ServiceError('internal-error', 500, { reason: 'missing-session-control' });
   }
+  return ctrl;
+}
+
+const VALID_OVERRIDE_STATES = new Set<ToolOverrideState>(['disabled', 'enabled', 'inherit']);
+
+function asciiCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function validateOverridesPatch(raw: unknown): SessionOverridesPatch {
+  if (!isJsonObject(raw)) {
+    throw new ServiceError('invalid-override', 400, { reason: 'patch-not-object' });
+  }
+  onlyKeys(raw, ['toolGroups', 'tools'], 'invalid-override');
+
+  let toolGroups: Record<string, ToolOverrideState> | undefined;
+  if (raw.toolGroups !== undefined) {
+    if (!isJsonObject(raw.toolGroups)) {
+      throw new ServiceError('invalid-override', 400, { field: 'toolGroups' });
+    }
+    toolGroups = {};
+    for (const [gid, state] of Object.entries(raw.toolGroups)) {
+      if (gid === DEFAULT_TOOL_GROUP || !TOOL_GROUP.test(gid)) {
+        throw new ServiceError('invalid-override', 400, { field: 'toolGroups', group: gid });
+      }
+      if (typeof state !== 'string' || !VALID_OVERRIDE_STATES.has(state as ToolOverrideState)) {
+        throw new ServiceError('invalid-override', 400, { field: 'toolGroups', group: gid });
+      }
+      toolGroups[gid] = state as ToolOverrideState;
+    }
+  }
+
+  let tools: Record<string, ToolOverrideState> | undefined;
+  if (raw.tools !== undefined) {
+    if (!isJsonObject(raw.tools)) {
+      throw new ServiceError('invalid-override', 400, { field: 'tools' });
+    }
+    tools = {};
+    for (const [name, state] of Object.entries(raw.tools)) {
+      if (!TOOL_NAME.test(name) || RESERVED_TOOL_NAMES.includes(name)) {
+        throw new ServiceError('invalid-override', 400, { field: 'tools', tool: name });
+      }
+      if (typeof state !== 'string' || !VALID_OVERRIDE_STATES.has(state as ToolOverrideState)) {
+        throw new ServiceError('invalid-override', 400, { field: 'tools', tool: name });
+      }
+      tools[name] = state as ToolOverrideState;
+    }
+  }
+
+  return {
+    ...(toolGroups === undefined ? {} : { toolGroups }),
+    ...(tools === undefined ? {} : { tools }),
+  };
+}
+
+function applyOverridesToLayer(
+  base: SessionOverridesLayer,
+  patch: SessionOverridesPatch,
+): { toolGroups: Record<string, 'disabled' | 'enabled'>; tools: Record<string, 'disabled' | 'enabled'> } {
+  const toolGroups: Record<string, 'disabled' | 'enabled'> = { ...base.toolGroups };
+  if (patch.toolGroups !== undefined) {
+    for (const [gid, state] of Object.entries(patch.toolGroups)) {
+      if (state === 'inherit') delete toolGroups[gid];
+      else toolGroups[gid] = state;
+    }
+  }
+  const tools: Record<string, 'disabled' | 'enabled'> = { ...base.tools };
+  if (patch.tools !== undefined) {
+    for (const [name, state] of Object.entries(patch.tools)) {
+      if (state === 'inherit') delete tools[name];
+      else tools[name] = state;
+    }
+  }
+  return { toolGroups, tools };
 }
 
 export class Session {
@@ -274,11 +403,21 @@ export class Session {
   private readonly lastPublishedConvState = new Map<string, string>();
   private readonly inFlightSidebands = new Set<string>();
   private readonly pendingSpawnIds = new Set<string>();
+  private readonly pendingSpawnProfiles = new Map<string, string>();
   private readonly pendingSpawnCountsByParent = new Map<string, number>();
   private readonly inFlightDirectives = new Map<string, { fingerprint: string; promise: Promise<DirectiveResult> }>();
   private readonly inFlightPostEvents = new Map<string, { fingerprint: string; promise: Promise<PostEventResult> }>();
-  private readonly commitMutex = new AsyncMutex();
+  private readonly commitMutex: CommitMutex;
   private readonly sessionAbort = new AbortController();
+  private memoryOverrides: { toolGroups: Record<string, 'disabled' | 'enabled'>; tools: Record<string, 'disabled' | 'enabled'> } = {
+    toolGroups: {},
+    tools: {},
+  };
+  private sessionOverrides: { toolGroups: Record<string, 'disabled' | 'enabled'>; tools: Record<string, 'disabled' | 'enabled'> } = {
+    toolGroups: {},
+    tools: {},
+  };
+  private overridesRev = 0;
   private skillSnapshot: LoadedSkillSnapshot = { bodies: {}, entries: [], catalogBudgetTokens: 1024 };
   private branchRecords = new Map<string, unknown>();
   private currentAvailableHash: string;
@@ -290,18 +429,43 @@ export class Session {
     this.journal = deps.journal;
     this.artifactsDir = deps.artifactsDir ?? artifactsDirOf(deps.journal.path);
     this.currentAvailableHash = deps.availableHash;
+    this.commitMutex = new CommitMutex(deps.serverToken);
 
-    const maxBgTasks = [...deps.profiles.values()].reduce(
+    const surface = deps.getSurface();
+    const maxBgTasks = [...surface.profiles.values()].reduce(
       (max, p) => Math.max(max, p.background?.maxTasks ?? 8),
       8,
     );
     this.backgroundTasks = new BackgroundTasks(maxBgTasks);
-    this.registry = new ConversationRegistry(deps.profiles, deps.modelCatalog, deps.topologyPolicy);
+    this.registry = new ConversationRegistry(deps.getSurface, deps.topologyPolicy);
     this.interactionChannel = new InteractionChannelImpl({
       sessionId: this.sessionId,
       onInteraction: deps.onInteraction,
       commitChanges: changes => this.commitInternal(changes),
       runWithLock: fn => this.commitMutex.run(fn),
+    });
+
+    sessionServerControls.set(this, {
+      commitMutex: this.commitMutex,
+      isCompatible: () => this.implementationStatus()?.compatible ?? true,
+      updateAvailableHash: hash => {
+        this.currentAvailableHash = hash;
+      },
+      advanceBindingRecordLocked: newHash => {
+        this.currentAvailableHash = newHash;
+        this.commitInternal([{ id: BINDING_KEY, value: bindingRecord(newHash, now()) }]);
+      },
+      persistedProfileIdsAllBranches: () => this.collectPersistedProfileIdsAllBranches(),
+      referencedModelsAllBranches: () => this.collectReferencedModelsAllBranches(),
+      pendingSpawnProfileIds: () => new Set(this.pendingSpawnProfiles.values()),
+      skillsSnapshotPath: () => snapshotFilePath(this.journal.path, this.deps.skillsPath),
+      adoptSkillSnapshot: snapshot => {
+        this.skillSnapshot = snapshot;
+      },
+      captureToolWatchStates: () => this.captureConversationToolWatchStates(),
+      emitToolsChangedDiff: (before, generation) => {
+        this.emitToolsChangedDiff(before, generation);
+      },
     });
 
     this.hydrateCurrentBranch();
@@ -317,13 +481,14 @@ export class Session {
       readonly maxSessionTokens?: number | null;
     },
   ): Session {
-    const profile = deps.profiles.get(options.profileId);
+    const surface = deps.getSurface();
+    const profile = surface.profiles.get(options.profileId);
     if (profile === undefined) {
       throw new ServiceError('profile-not-found', 404, { profileId: options.profileId });
     }
     const branchId = newRef();
     const createdAt = now();
-    const tempReg = new ConversationRegistry(deps.profiles, deps.modelCatalog, deps.topologyPolicy);
+    const tempReg = new ConversationRegistry(deps.getSurface, deps.topologyPolicy);
     const { changes } = tempReg.buildRootRecords({
       sessionId: deps.sessionId,
       schemaVersion: SESSION_SCHEMA_VERSION,
@@ -332,13 +497,13 @@ export class Session {
       metadata: options.metadata,
       initialTasks: options.initialTasks,
       commitSeq: deps.journal.seq + 1,
-      workspaceInstructions: deps.workspaceInstructions,
+      workspaceInstructions: surface.workspaceInstructions,
       maxSessionTokens: options.maxSessionTokens,
       createdAt,
     });
 
     // Capture frozen skill snapshot across all configured profiles.
-    captureSkillSnapshot(deps.journal.path, deps.profiles.values(), deps.skillsPath);
+    captureSkillSnapshot(deps.journal.path, surface.profiles.values(), deps.skillsPath);
 
     const initChanges: Change[] = [
       ...changes,
@@ -603,6 +768,117 @@ export class Session {
       budget: driver.currentContextBudget(),
       rawMessages: loadConversationMessages(this.branchRecords, cid),
       activeCompactionView: this.activeCompactionViewOf(cid),
+    });
+  }
+
+  /** Read-only 3-layer tool enumeration (`system` mounted tools + `registered` tools with 6-state resolution).
+   *  Defaults to `foregroundConversationId` when `conversationId` is omitted. */
+  listTools(conversationId?: string, filter?: ListToolsFilter): SessionToolView[] {
+    this.requireOpen();
+    const cid = conversationId ?? this.registry.foregroundConversationId;
+    const conv = this.registry.peek(cid);
+    if (conv === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId: cid });
+    }
+    const surface = this.deps.getSurface();
+    const profile = surface.profiles.get(conv.profileKey);
+    if (profile === undefined) {
+      throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
+    }
+    const driver = this.drivers.get(cid);
+    const skillHitIds = new Set<string>();
+    if (driver === undefined) {
+      for (const [key, value] of this.branchRecords) {
+        if (!key.startsWith('call:') || !isJsonObject(value)) continue;
+        if (value.conversationId !== cid || value.status !== 'succeeded') continue;
+        if (value.name === 'search_skills' && Array.isArray(value.skillHits)) {
+          for (const item of value.skillHits) {
+            if (isJsonObject(item) && typeof item.id === 'string') skillHitIds.add(item.id);
+          }
+        }
+      }
+    }
+    const caps = driver !== undefined
+      ? driver.assembleCapabilities(conv, surface)
+      : assembleConversationCapabilities({
+          conversation: conv,
+          profile,
+          surface,
+          overrides: this.currentOverridesPair(),
+          workspaceInstructions: surface.workspaceInstructions,
+          admittedDeferredTools: deriveAdmittedDeferredTools(
+            this.branchRecords,
+            cid,
+            id => this.journal.firstCommitSeq(id),
+          ),
+          hasCompactedHistory: this.activeCompactionViewOf(cid) !== null,
+          hasTreePeers: this.registry.hasTreePeers(cid),
+          hasActiveBackgroundTasks: this.backgroundTasks.hasActiveForConversation(cid),
+          skillSnapshot: this.skillSnapshot.bodies,
+          skillDisclosure: chooseSkillDisclosure(this.skillSnapshot.entries, this.skillSnapshot.catalogBudgetTokens, skillHitIds),
+          defaultSkillIds: conv.activeBinding.skills ?? profile.knowledge?.defaultSkills,
+          effort: conv.activeBinding.effort,
+        });
+    return listSessionToolsFromCapabilities(caps, filter);
+  }
+
+  /** Read-only snapshot of the Session's memory (`Layer 3`), persisted journal (`Layer 2`), and effective merged override layers. */
+  overrides(): SessionOverridesView {
+    this.requireOpen();
+    return {
+      rev: this.overridesRev,
+      memory: {
+        toolGroups: { ...this.memoryOverrides.toolGroups },
+        tools: { ...this.memoryOverrides.tools },
+      },
+      session: {
+        toolGroups: { ...this.sessionOverrides.toolGroups },
+        tools: { ...this.sessionOverrides.tools },
+      },
+      effective: {
+        toolGroups: { ...this.sessionOverrides.toolGroups, ...this.memoryOverrides.toolGroups },
+        tools: { ...this.sessionOverrides.tools, ...this.memoryOverrides.tools },
+      },
+    };
+  }
+
+  /** Apply tristate (`'disabled' | 'enabled' | 'inherit'`) overrides to this Session (`scope: 'memory'` default, or `'session'` persisted on branch). */
+  async setOverrides(
+    patch: SessionOverridesPatch,
+    options?: SetOverridesOptions,
+  ): Promise<SessionOverridesView> {
+    this.requireOpen();
+    if (options !== undefined && !isJsonObject(options)) {
+      throw new ServiceError('invalid-override', 400, { field: 'options' });
+    }
+    if (options !== undefined) {
+      onlyKeys(options, ['scope'], 'invalid-override');
+    }
+    const scope = options?.scope ?? 'memory';
+    if (scope !== 'memory' && scope !== 'session') {
+      throw new ServiceError('invalid-override', 400, { field: 'scope' });
+    }
+    const validated = validateOverridesPatch(patch);
+
+    return await this.commitMutex.run(async () => {
+      this.requireOpen();
+      const before = this.captureConversationToolWatchStates();
+      if (scope === 'session') {
+        const nextLayer = applyOverridesToLayer(this.sessionOverrides, validated);
+        this.commitInternal([
+          sessionOverridesChange({
+            toolGroups: { ...nextLayer.toolGroups },
+            tools: { ...nextLayer.tools },
+            updatedAt: now(),
+          }),
+        ]);
+        this.sessionOverrides = nextLayer;
+      } else {
+        this.memoryOverrides = applyOverridesToLayer(this.memoryOverrides, validated);
+      }
+      this.overridesRev += 1;
+      this.emitToolsChangedDiff(before, this.deps.getSurface().generation);
+      return this.overrides();
     });
   }
 
@@ -1048,7 +1324,7 @@ export class Session {
         }
 
         // Ordinary interrupted running call (never auto-re-executes!)
-        const def = this.deps.registry.get(call.name);
+        const def = this.deps.getSurface().allTools.get(call.name);
         const notStarted = call.dispatchStarted !== true;
         const code = notStarted
           ? 'not-executed'
@@ -1182,6 +1458,12 @@ export class Session {
       if (hasOpenWork(work)) {
         throw new ServiceError('session-busy', 409, { openWork: work });
       }
+      const surface = this.deps.getSurface();
+      for (const profileId of this.collectPersistedProfileIdsAllBranches()) {
+        if (!surface.profiles.has(profileId)) {
+          throw new ServiceError('profile-not-found', 404, { profileId });
+        }
+      }
       if (options.expectedCommitSeq !== undefined && options.expectedCommitSeq !== this.journal.seq) {
         throw new ServiceError('stale-branch', 409, {
           expectedCommitSeq: options.expectedCommitSeq,
@@ -1239,6 +1521,7 @@ export class Session {
       await this.backgroundTasks.close(2_000);
       await this.whenIdle().catch(() => undefined);
       await this.commitMutex.run(() => undefined).catch(() => undefined);
+      this.memoryOverrides = { toolGroups: {}, tools: {} };
       try {
         this.journal.close();
       } finally {
@@ -1287,8 +1570,201 @@ export class Session {
     this.interactionChannel.hydrate(this.branchRecords);
     this.lastPublishedConvState.clear();
 
+    const loadedOverrides = loadSessionOverrides(this.branchRecords);
+    this.sessionOverrides = {
+      toolGroups: { ...loadedOverrides.toolGroups },
+      tools: { ...loadedOverrides.tools },
+    };
+
     // Load frozen skill snapshot if present.
     this.skillSnapshot = loadSkillSnapshot(this.journal.path, this.deps.skillsPath);
+  }
+
+  private currentOverridesPair(): SessionOverridesPair {
+    return {
+      memory: this.memoryOverrides,
+      session: this.sessionOverrides,
+    };
+  }
+
+  private collectPersistedProfileIdsAllBranches(): Set<string> {
+    const profileIds = new Set<string>();
+    for (const conv of this.registry.all()) {
+      profileIds.add(conv.profileKey);
+    }
+    for (const key of this.journal.records.keys()) {
+      if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+      const cid = key.slice(CONVERSATION_PREFIX.length);
+      for (const ver of this.journal.versions(key)) {
+        if (!isJsonObject(ver.value)) continue;
+        profileIds.add(parseConversationRecord(cid, ver.value).profileKey);
+      }
+    }
+    return profileIds;
+  }
+
+  private collectReferencedModelsAllBranches(): Array<{
+    readonly conversationId: string;
+    readonly profileKey: string;
+    readonly model: string;
+  }> {
+    const seen = new Set<string>();
+    const out: Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }> = [];
+    const add = (conversationId: string, profileKey: string, model: string): void => {
+      const k = `${conversationId}\0${profileKey}\0${model}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push({ conversationId, profileKey, model });
+      }
+    };
+
+    // 1. Every historical & live version of every `conversation:*` record across ALL branches.
+    for (const key of this.journal.records.keys()) {
+      if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+      const cid = key.slice(CONVERSATION_PREFIX.length);
+      for (const ver of this.journal.versions(key)) {
+        if (!isJsonObject(ver.value)) continue;
+        const rec = parseConversationRecord(cid, ver.value);
+        add(cid, rec.profileKey, rec.activeBinding.model);
+      }
+    }
+
+    // 2. Every `queued` `PendingDirectiveRecord` across current branch and every timeline branch head.
+    const scanQueuedDirectives = (snap: ReadonlyMap<string, unknown>): void => {
+      for (const [key, raw] of snap) {
+        if (!key.includes(':pending-directive:') || !isJsonObject(raw) || raw.status !== 'queued') continue;
+        const rec = raw as unknown as PendingDirectiveRecord;
+        const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
+        const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
+          ? convRaw.profileKey
+          : this.registry.peek(rec.conversationId)?.profileKey;
+        if (profileKey !== undefined && typeof rec.nextBinding?.model === 'string') {
+          add(rec.conversationId, profileKey, rec.nextBinding.model);
+        }
+      }
+    };
+
+    scanQueuedDirectives(this.branchRecords);
+    const timeline = checkedTimeline(this.journal.records);
+    for (const branch of timeline.branches.values()) {
+      const range = visible(timeline, branch.branchId);
+      if (range === null) continue;
+      const snap = range.seqs === null
+        ? this.journal.records
+        : this.journal.snapshot({ seqs: range.seqs });
+      scanQueuedDirectives(snap);
+    }
+
+    return out;
+  }
+
+  private captureConversationToolWatchStates(): Map<string, ConversationToolWatchSnapshot> {
+    const surface = this.deps.getSurface();
+    const overrides = this.currentOverridesPair();
+    const out = new Map<string, ConversationToolWatchSnapshot>();
+    for (const conv of this.registry.all()) {
+      const profile = surface.profiles.get(conv.profileKey);
+      if (profile === undefined) continue;
+      const admitted = deriveAdmittedDeferredTools(
+        this.branchRecords,
+        conv.conversationId,
+        id => this.journal.firstCommitSeq(id),
+      );
+      const resolved = resolveConversationToolStates({
+        conversation: conv,
+        profile,
+        surface,
+        overrides,
+        admittedOrdered: admitted,
+      });
+      out.set(conv.conversationId, {
+        poolGroups: resolved.poolGroupStates,
+        availableTools: resolved.effectiveAvailableTools,
+      });
+    }
+    return out;
+  }
+
+  private emitToolsChangedDiff(
+    before: ReadonlyMap<string, ConversationToolWatchSnapshot>,
+    generation: number,
+  ): void {
+    if (this.watchers.size === 0) return;
+    const after = this.captureConversationToolWatchStates();
+    const cids = new Set<string>([...before.keys(), ...after.keys()]);
+    const sortedCids = [...cids].sort(asciiCompare);
+
+    for (const cid of sortedCids) {
+      const prev = before.get(cid) ?? { poolGroups: new Map<string, boolean>(), availableTools: new Set<string>() };
+      const curr = after.get(cid) ?? { poolGroups: new Map<string, boolean>(), availableTools: new Set<string>() };
+
+      const addedGroups: string[] = [];
+      const removedGroups: string[] = [];
+      const disabledGroups: string[] = [];
+      const enabledGroups: string[] = [];
+      for (const [gid, enabled] of curr.poolGroups) {
+        if (!prev.poolGroups.has(gid)) {
+          addedGroups.push(gid);
+        } else {
+          const prevEnabled = prev.poolGroups.get(gid)!;
+          if (prevEnabled && !enabled) disabledGroups.push(gid);
+          else if (!prevEnabled && enabled) enabledGroups.push(gid);
+        }
+      }
+      for (const gid of prev.poolGroups.keys()) {
+        if (!curr.poolGroups.has(gid)) {
+          removedGroups.push(gid);
+        }
+      }
+
+      const addedTools: string[] = [];
+      const removedTools: string[] = [];
+      for (const name of curr.availableTools) {
+        if (!prev.availableTools.has(name)) addedTools.push(name);
+      }
+      for (const name of prev.availableTools) {
+        if (!curr.availableTools.has(name)) removedTools.push(name);
+      }
+
+      addedGroups.sort(asciiCompare);
+      removedGroups.sort(asciiCompare);
+      disabledGroups.sort(asciiCompare);
+      enabledGroups.sort(asciiCompare);
+      addedTools.sort(asciiCompare);
+      removedTools.sort(asciiCompare);
+
+      if (
+        addedGroups.length === 0
+        && removedGroups.length === 0
+        && disabledGroups.length === 0
+        && enabledGroups.length === 0
+        && addedTools.length === 0
+        && removedTools.length === 0
+      ) {
+        continue;
+      }
+
+      for (const watcher of [...this.watchers]) {
+        if (watcher.conversationId === undefined || watcher.conversationId === cid) {
+          try {
+            watcher.push({
+              type: 'tools_changed',
+              conversationId: cid,
+              generation,
+              overridesRev: this.overridesRev,
+              addedGroups,
+              removedGroups,
+              disabledGroups,
+              enabledGroups,
+              addedTools,
+              removedTools,
+            });
+          } catch {
+            // Isolate observer errors.
+          }
+        }
+      }
+    }
   }
 
   private implementationStatus(): ImplementationView | null {
@@ -1383,7 +1859,7 @@ export class Session {
     let touchedSessionWide = false;
     for (const change of changes) {
       const id = change.id;
-      if (id === SESSION_META_KEY || id === BINDING_KEY) {
+      if (id === SESSION_META_KEY || id === BINDING_KEY || id === SESSION_OVERRIDES_KEY) {
         touchedSessionWide = true;
         continue;
       }
@@ -1589,29 +2065,29 @@ export class Session {
     if (driver !== undefined) return driver;
     const conv = this.registry.peek(conversationId);
     if (conv === undefined) throw new ServiceError('conversation-not-found', 404, { conversationId });
-    const profile = this.deps.profiles.get(conv.profileKey);
-    if (profile === undefined) throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
+    const surface = this.deps.getSurface();
+    if (!surface.profiles.has(conv.profileKey)) {
+      throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
+    }
 
     driver = new ConversationTurnDriver({
       sessionId: this.sessionId,
       conversationId,
-      profile,
       protocol: this.deps.protocol,
-      registry: this.deps.registry,
-      modelCatalog: this.deps.modelCatalog,
       artifactsDir: this.artifactsDir,
-      workspaceInstructions: this.deps.workspaceInstructions,
       sessionSignal: this.sessionAbort.signal,
       waitGraph: this.registry.waitGraph,
       interactions: this.interactionChannel,
       backgroundTasks: this.backgroundTasks,
       records: this.branchRecords,
       firstCommitSeq: id => this.journal.firstCommitSeq(id),
-      skillSnapshot: this.skillSnapshot.bodies,
+      getSurface: () => this.deps.getSurface(),
+      getSkillSnapshot: () => this.skillSnapshot.bodies,
+      getOverrides: () => this.currentOverridesPair(),
+      acquireToolLease: def => this.deps.retirementTracker.acquire(def),
       skillDisclosure: hits => chooseSkillDisclosure(this.skillSnapshot.entries, this.skillSnapshot.catalogBudgetTokens, hits),
       hasTreePeers: () => this.registry.hasTreePeers(conversationId),
       getConversation: cid => this.registry.get(cid ?? conversationId),
-      getProfile: profileId => this.deps.profiles.get(profileId),
       currentSeq: () => this.journal.seq,
       getSessionMeta: () => this.registry.meta,
       getActiveCompactionView: cid => this.activeCompactionViewOf(cid),
@@ -1752,6 +2228,7 @@ export class Session {
         return this.ensureDriver(conversationId).currentContextBudget();
       },
       context: () => this.context(conversationId),
+      listTools: filter => this.listTools(conversationId, filter),
       activeCompactionView: () => {
         this.requireOpen();
         return this.activeCompactionViewOf(conversationId);
@@ -1907,7 +2384,11 @@ export class Session {
           });
         }
 
-        const profile = this.deps.profiles.get(conv.profileKey);
+        const existingDriver = this.drivers.get(conversationId);
+        const surface = (control === 'steer' || control === 'interrupt') && existingDriver !== undefined
+          ? existingDriver.effectiveTurnSurface()
+          : this.deps.getSurface();
+        const profile = surface.profiles.get(conv.profileKey);
         if (profile === undefined) throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
 
         const availableSkills = Object.keys(this.skillSnapshot.bodies).length === 0
@@ -1917,7 +2398,8 @@ export class Session {
           conversation: conv,
           profile,
           reduced,
-          catalog: this.deps.modelCatalog,
+          catalog: surface.modelCatalog,
+          surface,
           availableSkillIds: availableSkills,
         });
 
@@ -2165,6 +2647,7 @@ export class Session {
       if (reservationReleased) return;
       reservationReleased = true;
       this.pendingSpawnIds.delete(childConversationId);
+      this.pendingSpawnProfiles.delete(childConversationId);
       const cur = this.pendingSpawnCountsByParent.get(parentId) ?? 0;
       if (cur <= 1) this.pendingSpawnCountsByParent.delete(parentId);
       else this.pendingSpawnCountsByParent.set(parentId, cur - 1);
@@ -2198,6 +2681,7 @@ export class Session {
         branchId: this.currentBranchId(),
       });
       this.pendingSpawnIds.add(childConversationId);
+      this.pendingSpawnProfiles.set(childConversationId, args.profileId);
       this.pendingSpawnCountsByParent.set(parentId, (this.pendingSpawnCountsByParent.get(parentId) ?? 0) + 1);
       return clone(parentConv);
     });
@@ -2315,11 +2799,12 @@ export class Session {
     const msgs = loadConversationMessages(this.branchRecords, cid);
     const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant' && m.content.trim().length > 0);
     const callerConv = this.registry.peek(callerId);
+    const surface = this.deps.getSurface();
     const canSeeBoard = canReadConversationTaskBoard({
       callerId,
       targetId: cid,
-      callerProfile: callerConv === undefined ? undefined : this.deps.profiles.get(callerConv.profileKey),
-      targetProfile: this.deps.profiles.get(rec.profileKey),
+      callerProfile: callerConv === undefined ? undefined : surface.profiles.get(callerConv.profileKey),
+      targetProfile: surface.profiles.get(rec.profileKey),
       isDescendant: (anc, tgt) => this.registry.isDescendant(anc, tgt),
     });
     const board = canSeeBoard ? loadTaskBoard(this.branchRecords, cid) : null;
@@ -2349,19 +2834,22 @@ export class Session {
   private createSidebandPort(conversationId: string): SidebandPort {
     const conv = this.registry.peek(conversationId);
     if (conv === undefined) throw new ServiceError('conversation-not-found', 404, { conversationId });
-    const profile = this.deps.profiles.get(conv.profileKey);
-    if (profile === undefined) throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
+    const initialSurface = this.deps.getSurface();
+    const initialProfile = initialSurface.profiles.get(conv.profileKey);
+    if (initialProfile === undefined) throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
 
     return {
       conversationId,
       protocol: this.deps.protocol,
       sessionSignal: this.sessionAbort.signal,
       artifactsDir: this.artifactsDir,
-      streamIdleTimeoutMs: profile.limits.streamIdleTimeoutMs,
-      headroomTokens: profile.context?.headroomTokens,
+      streamIdleTimeoutMs: initialProfile.limits.streamIdleTimeoutMs,
+      headroomTokens: initialProfile.context?.headroomTokens,
       captureSnapshot: () => this.ensureDriver(conversationId).captureSidebandSnapshot(),
       resolveModel: (overrideModel, overrideMaxOut, overrideEffort, kind) => {
         const liveConv = this.registry.peek(conversationId) ?? conv;
+        const liveSurface = this.deps.getSurface();
+        const profile = liveSurface.profiles.get(liveConv.profileKey) ?? initialProfile;
         const allowed = new Set<string>(profile.models.allowed ?? [profile.models.default]);
         if (kind === 'compaction' && profile.context?.compaction?.model !== undefined) {
           allowed.add(profile.context.compaction.model);
@@ -2373,7 +2861,7 @@ export class Session {
           });
         }
         const modelKey = overrideModel ?? liveConv.activeBinding.model;
-        const binding = this.deps.modelCatalog.get(modelKey);
+        const binding = liveSurface.modelCatalog.get(modelKey);
         if (binding === undefined) throw new ServiceError('invalid-model', 400, { model: modelKey });
         const requestedMaxOut = overrideMaxOut !== undefined
           ? overrideMaxOut

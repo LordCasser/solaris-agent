@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -17,6 +17,7 @@ use crate::core::execution::turn_driver::{
     ConversationTurnDriver, InterruptEntry, RecoveredPendingCall, StagedInterrupt, SteerEntry,
     apply_binding_behaviors,
 };
+use crate::core::model::skill_catalog::LoadedSkillSnapshot;
 use crate::core::sideband::{SidebandOptions, run_sideband};
 use crate::core::surface::usage::project_usage;
 use crate::core::surface::views::{
@@ -27,21 +28,31 @@ use crate::core::tool::approval_gate::approval_timeout_receipt;
 use crate::core::tool::ask_user::{ask_user_fail_timeout_receipt, ask_user_timeout_receipt};
 use crate::core::tool::background::{BackgroundTaskManager, DEFAULT_MAX_BACKGROUND_TASKS};
 use crate::core::tool::records::{call_change, error_content};
+use crate::core::tool::registry::{
+    ConversationToolsSnapshot, compute_tools_changed_event, evaluate_conversation_tools,
+    filter_session_tool_entries,
+};
 use crate::core::tool::task_board::can_read_conversation_task_board;
-use crate::definitions::{BoxFuture, ContentPart, ProfileDefinition, ProfileLimits, ToolDefinition};
+use crate::definitions::{BoxFuture, ContentPart, ProfileDefinition, ProfileLimits};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::records::attempt::attempt_change;
 use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, conversation_change, conversation_key,
-    directive_change, directive_key, inbox_change, load_conversation_messages,
-    load_conversation_turns, load_pending_directives, message_change, parse_turn_key,
-    pending_directive_change, session_meta_change, turn_change,
+    CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_OVERRIDES_KEY, conversation_change,
+    conversation_key, directive_change, directive_key, inbox_change, load_compaction_view,
+    load_conversation_messages, load_conversation_turns, load_pending_directives, message_change,
+    parse_turn_key, pending_directive_change, session_meta_change, session_overrides_change,
+    turn_change,
 };
 use crate::records::interaction::{interaction_change, load_interactions};
 use crate::records::task_board::{load_task_board, parse_task_board_key};
 use crate::server::implementation::compute_session_implementation_hash;
+use crate::server::surface::{
+    CommitReentrancyGuard, EffectiveSurface, HostSurfaceSnapshot, InFlightToolTracker,
+    OverrideScope, OverridesLayer, SessionOverridesPatch, SessionOverridesView, SessionToolEntry,
+    ToolListFilter, check_not_reentrant, validate_overrides_patch,
+};
 use crate::server::{ResolveSpawnMetadataContext, ResolveSpawnMetadataFn};
 use crate::session::directive::{
     DirectiveOptions, apply_persisted_images, canonical_directive_fingerprint,
@@ -269,9 +280,26 @@ pub(crate) struct SessionState {
     pub pending_directive_seq: u64,
     pub pending_spawn_ids: HashSet<String>,
     pub pending_spawn_counts_by_parent: HashMap<String, usize>,
+    /// In-flight `conversation_spawn` target profile reservations (`child_cid -> profile_id`)
+    /// checked by `update_surface` to prevent deleting an in-flight spawn target profile.
+    pub pending_spawn_profiles: HashMap<String, String>,
+    /// Layer 3 (highest) ephemeral process-memory override layer (never persisted, cleared on close).
+    pub memory_overrides: OverridesLayer,
+    /// Monotonically incremented on every `Session::set_overrides` call.
+    pub overrides_rev: u64,
+    /// Frozen per-session skill snapshot (`skills.json`) updated only on create, open, or `refresh_open_session_skills`.
+    pub skill_snapshot: LoadedSkillSnapshot,
 }
 
 impl SessionState {
+    pub(crate) fn session_overrides(&self) -> OverridesLayer {
+        self.journal
+            .records()
+            .get(SESSION_OVERRIDES_KEY)
+            .and_then(|v| OverridesLayer::from_json(v).ok())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn get_conversation(&self, cid: &str) -> Option<Value> {
         self.journal
             .records()
@@ -450,9 +478,9 @@ type InFlightSlot = watch::Receiver<Option<std::result::Result<(Value, String), 
 pub struct Session {
     session_id: String,
     artifacts_dir: PathBuf,
-    profiles: BTreeMap<String, ProfileDefinition>,
-    providers: BTreeMap<String, Value>,
-    registered_tools: BTreeMap<String, ToolDefinition>,
+    skills_path: PathBuf,
+    surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
+    in_flight_tools: Arc<InFlightToolTracker>,
     resolve_credential_fn: CredentialResolverFn,
     resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
     protocol: Option<Arc<dyn Protocol>>,
@@ -486,9 +514,10 @@ impl Session {
         session_id: String,
         journal: Journal,
         artifacts_dir: PathBuf,
-        profiles: BTreeMap<String, ProfileDefinition>,
-        providers: BTreeMap<String, Value>,
-        registered_tools: BTreeMap<String, ToolDefinition>,
+        skills_path: PathBuf,
+        skill_snapshot: LoadedSkillSnapshot,
+        surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
+        in_flight_tools: Arc<InFlightToolTracker>,
         resolve_credential_fn: CredentialResolverFn,
         resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
         protocol: Option<Arc<dyn Protocol>>,
@@ -496,11 +525,12 @@ impl Session {
         on_closing: Option<Arc<dyn Fn(&str) + Send + Sync>>,
         on_close: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     ) -> Arc<Self> {
+        let initial_surface = Arc::clone(&surface.read().unwrap_or_else(|e| e.into_inner()));
         let max_bg = journal
             .records()
             .get(SESSION_META_KEY)
             .and_then(|m| m["rootProfileId"].as_str())
-            .and_then(|pid| profiles.get(pid))
+            .and_then(|pid| initial_surface.profiles.get(pid))
             .and_then(|p| p.background.as_ref())
             .and_then(|b| b.max_tasks)
             .unwrap_or(DEFAULT_MAX_BACKGROUND_TASKS);
@@ -519,9 +549,9 @@ impl Session {
         let session = Arc::new(Self {
             session_id,
             artifacts_dir,
-            profiles,
-            providers,
-            registered_tools,
+            skills_path,
+            surface,
+            in_flight_tools,
             resolve_credential_fn,
             resolve_spawn_metadata,
             protocol,
@@ -537,6 +567,10 @@ impl Session {
                 pending_directive_seq: initial_pd_seq,
                 pending_spawn_ids: HashSet::new(),
                 pending_spawn_counts_by_parent: HashMap::new(),
+                pending_spawn_profiles: HashMap::new(),
+                memory_overrides: OverridesLayer::default(),
+                overrides_rev: 0,
+                skill_snapshot,
             }),
             resources_closed: AtomicBool::new(false),
             in_flight_directives: Mutex::new(HashMap::new()),
@@ -564,12 +598,22 @@ impl Session {
         &self.artifacts_dir
     }
 
-    pub(crate) fn providers(&self) -> &BTreeMap<String, Value> {
-        &self.providers
+    pub(crate) fn skills_path(&self) -> &Path {
+        &self.skills_path
     }
 
-    pub(crate) fn registered_tools(&self) -> &BTreeMap<String, ToolDefinition> {
-        &self.registered_tools
+    pub(crate) fn surface_snapshot(&self) -> Arc<HostSurfaceSnapshot> {
+        Arc::clone(&self.surface.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn in_flight_tools(&self) -> &Arc<InFlightToolTracker> {
+        &self.in_flight_tools
+    }
+
+    /// Acquire the raw session commit mutex (used exclusively by `AgentServer::update_surface`
+    /// in strict ascending `session_id` lock order).
+    pub(crate) fn lock_state_raw(&self) -> std::sync::MutexGuard<'_, SessionState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn protocol(&self) -> Option<&Arc<dyn Protocol>> {
@@ -615,8 +659,9 @@ impl Session {
         self.watch_hub.emit(event);
     }
 
-    pub(crate) fn get_profile(&self, profile_id: &str) -> Result<&ProfileDefinition> {
-        self.profiles.get(profile_id).ok_or_else(|| {
+    pub(crate) fn get_profile(&self, profile_id: &str) -> Result<ProfileDefinition> {
+        let snap = self.surface_snapshot();
+        snap.profiles.get(profile_id).cloned().ok_or_else(|| {
             Error::new("unknown-profile", 404).with_details(json!({"profileId": profile_id}))
         })
     }
@@ -631,10 +676,11 @@ impl Session {
     }
 
     /// Execute `f` synchronously under the single-writer commit lock, enforcing `_ensure_open()`.
-    /// Rejects immediately with `503 session-closed` once `Session::close()` begins (`resources_closed`)
-    /// so no external mutator or reader can slip into the async drain window (R2-P1-3).
+    /// Installs [`CommitReentrancyGuard`] so any reentrant `update_surface` / `set_overrides`
+    /// fails fast with `409 reentrant-surface-update` instead of deadlocking.
     pub(crate) fn with_state<R>(&self, f: impl FnOnce(&mut SessionState) -> Result<R>) -> Result<R> {
         let mut st = self.state.lock().unwrap();
+        let _reentry = CommitReentrancyGuard::enter();
         if st.closed || self.resources_closed.load(Ordering::SeqCst) {
             return Err(Error::new("session-closed", 503));
         }
@@ -649,6 +695,7 @@ impl Session {
         f: impl FnOnce(&mut SessionState) -> Result<R>,
     ) -> Result<R> {
         let mut st = self.state.lock().unwrap();
+        let _reentry = CommitReentrancyGuard::enter();
         if st.closed {
             return Err(Error::new("session-closed", 503));
         }
@@ -660,16 +707,22 @@ impl Session {
         root_profile_id: &str,
         extra_profile_ids: &[String],
     ) -> String {
+        let snap = self.surface_snapshot();
         compute_session_implementation_hash(
             root_profile_id,
-            &self.profiles,
-            &self.providers,
-            &self.registered_tools,
+            &snap.profiles,
+            &snap.providers,
+            &snap.core_tools,
+            snap.workspace_instructions.as_deref(),
             extra_profile_ids,
         )
     }
 
-    fn implementation_info_locked(&self, st: &SessionState) -> Value {
+    pub(crate) fn implementation_info_for_surface_locked(
+        &self,
+        st: &SessionState,
+        snap: &HostSurfaceSnapshot,
+    ) -> Value {
         let records = st.journal.records();
         let root_pid = records
             .get(SESSION_META_KEY)
@@ -683,7 +736,14 @@ impl Session {
             .into_iter()
             .collect();
         extra.sort();
-        let available_hash = self.compute_impl_hash(root_pid, &extra);
+        let available_hash = compute_session_implementation_hash(
+            root_pid,
+            &snap.profiles,
+            &snap.providers,
+            &snap.core_tools,
+            snap.workspace_instructions.as_deref(),
+            &extra,
+        );
         let bound_hash = records
             .get(BINDING_KEY)
             .and_then(|b| b["boundHash"].as_str())
@@ -696,12 +756,17 @@ impl Session {
         })
     }
 
+    fn implementation_info_locked(&self, st: &SessionState) -> Value {
+        let snap = self.surface_snapshot();
+        self.implementation_info_for_surface_locked(st, &snap)
+    }
+
     pub fn implementation_info(&self) -> Result<Value> {
         self.with_state(|st| Ok(self.implementation_info_locked(st)))
     }
 
-    pub(crate) fn ensure_compatible(&self) -> Result<()> {
-        let info = self.implementation_info()?;
+    pub(crate) fn ensure_compatible_locked(&self, st: &SessionState) -> Result<()> {
+        let info = self.implementation_info_locked(st);
         if info["compatible"].as_bool() != Some(true) {
             return Err(Error::new("implementation-incompatible", 409).with_details(json!({
                 "boundHash": info["boundHash"],
@@ -709,6 +774,37 @@ impl Session {
             })));
         }
         Ok(())
+    }
+
+    pub(crate) fn ensure_compatible(&self) -> Result<()> {
+        self.with_state(|st| self.ensure_compatible_locked(st))
+    }
+
+    /// Resolve the effective surface for directive preflight validation:
+    /// mid-turn `steer` and `interrupt` against an active conversation MUST validate against the
+    /// turn's pinned core snapshot + live dynamic `tool_groups` (so a hot-added model or preset
+    /// cannot pass preflight and asynchronously fail the active turn), while `followUp` / idle /
+    /// paused directives validate against the live surface for the next turn.
+    fn effective_surface_for_directive_locked(
+        &self,
+        cid: &str,
+        conv: &Value,
+        control: &str,
+    ) -> EffectiveSurface {
+        let live = self.surface_snapshot();
+        if matches!(control, "steer" | "interrupt") && conv["lifecycle"].as_str() == Some("active")
+        {
+            let pinned = self
+                .drivers
+                .lock()
+                .unwrap()
+                .get(cid)
+                .and_then(|d| d.active_pinned_core());
+            if let Some(core) = pinned {
+                return EffectiveSurface::pinned(core, live);
+            }
+        }
+        EffectiveSurface::from_single(live)
     }
 
     pub(crate) fn is_driver_running(&self, cid: &str) -> bool {
@@ -893,13 +989,17 @@ impl Session {
             let cid = conversation_id
                 .map(str::to_owned)
                 .unwrap_or_else(|| Self::foreground_id_locked(st));
+            let surface = EffectiveSurface::from_single(self.surface_snapshot());
+            let sess_ov = st.session_overrides();
+            let has_bg = self.background_tasks.has_active_for_conversation(&cid);
             project_conversation_context_full(
-                st.journal.records(),
-                st.journal.seq(),
+                &st.journal,
                 &cid,
-                &self.profiles,
-                &self.providers,
-                &self.registered_tools,
+                &surface,
+                &sess_ov,
+                &st.memory_overrides,
+                &st.skill_snapshot,
+                has_bg,
                 &self.artifacts_dir,
             )
         })
@@ -910,15 +1010,185 @@ impl Session {
             let cid = conversation_id
                 .map(str::to_owned)
                 .unwrap_or_else(|| Self::foreground_id_locked(st));
+            let surface = EffectiveSurface::from_single(self.surface_snapshot());
+            let sess_ov = st.session_overrides();
+            let has_bg = self.background_tasks.has_active_for_conversation(&cid);
             project_context_budget(
-                st.journal.records(),
+                &st.journal,
                 &cid,
-                &self.profiles,
-                &self.providers,
-                &self.registered_tools,
+                &surface,
+                &sess_ov,
+                &st.memory_overrides,
+                &st.skill_snapshot,
+                has_bg,
                 &self.artifacts_dir,
             )
         })
+    }
+
+    /// Read-only enumeration of mounted system tools and all 3-layer evaluated registered tools
+    /// for `conversation_id` (defaults to current `foregroundConversationId`).
+    pub fn list_tools(
+        &self,
+        conversation_id: Option<&str>,
+        filter: Option<ToolListFilter>,
+    ) -> Result<Vec<SessionToolEntry>> {
+        self.with_state(|st| {
+            let cid = conversation_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| Self::foreground_id_locked(st));
+            let conv = st.get_conversation(&cid).ok_or_else(|| {
+                Error::new("conversation-not-found", 404)
+                    .with_details(json!({"conversationId": cid}))
+            })?;
+            let snap = self.surface_snapshot();
+            let pk = conv["profileKey"].as_str().unwrap_or_default();
+            let profile = snap.profiles.get(pk).ok_or_else(|| {
+                Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
+            })?;
+            let eff_surface = EffectiveSurface::from_single(Arc::clone(&snap));
+            let sess_ov = st.session_overrides();
+            let has_comp = load_compaction_view(st.journal.records(), &cid).is_some();
+            let has_bg = self.background_tasks.has_active_for_conversation(&cid);
+            let eval = evaluate_conversation_tools(
+                &eff_surface,
+                profile,
+                &conv,
+                &sess_ov,
+                &st.memory_overrides,
+                &st.journal,
+                has_comp,
+                has_bg,
+            );
+            Ok(filter_session_tool_entries(eval.session_entries, filter.as_ref()))
+        })
+    }
+
+    /// Read the current 3-layer override state (`session`, `memory`, merged `effective`, and `rev`).
+    pub fn overrides(&self) -> Result<SessionOverridesView> {
+        self.with_state(|st| {
+            let sess_ov = st.session_overrides();
+            let mem_ov = st.memory_overrides.clone();
+            let effective = OverridesLayer::merge_with_higher(&sess_ov, &mem_ov);
+            Ok(SessionOverridesView {
+                rev: st.overrides_rev,
+                session: sess_ov,
+                memory: mem_ov,
+                effective,
+            })
+        })
+    }
+
+    /// Apply a session-level 3-state override patch (`Disabled | Enabled | Inherit`) to either
+    /// Layer 3 ephemeral process memory (`OverrideScope::Memory`, default) or Layer 2 branch-scoped
+    /// Journal persistence (`OverrideScope::Session`). Emits per-conversation `tools_changed` events.
+    pub async fn set_overrides(
+        &self,
+        patch: SessionOverridesPatch,
+        scope: OverrideScope,
+    ) -> Result<SessionOverridesView> {
+        check_not_reentrant()?;
+        validate_overrides_patch(&patch)?;
+        let view = self.with_state(|st| -> Result<SessionOverridesView> {
+            if scope == OverrideScope::Session {
+                self.ensure_compatible_locked(st)?;
+            }
+            let snap = self.surface_snapshot();
+            let eff_surface = EffectiveSurface::from_single(Arc::clone(&snap));
+            let before_sess_ov = st.session_overrides();
+            let before_mem_ov = st.memory_overrides.clone();
+
+            let mut before_snaps: BTreeMap<String, ConversationToolsSnapshot> = BTreeMap::new();
+            for (k, v) in st.journal.records() {
+                if k.starts_with(CONVERSATION_PREFIX)
+                    && v.is_object()
+                    && v["lifecycle"].as_str() != Some("closed")
+                    && let Some(cid) = v["conversationId"].as_str()
+                    && let Some(pk) = v["profileKey"].as_str()
+                    && let Some(prof) = snap.profiles.get(pk)
+                {
+                    let has_comp = load_compaction_view(st.journal.records(), cid).is_some();
+                    let has_bg = self.background_tasks.has_active_for_conversation(cid);
+                    let eval = evaluate_conversation_tools(
+                        &eff_surface,
+                        prof,
+                        v,
+                        &before_sess_ov,
+                        &before_mem_ov,
+                        &st.journal,
+                        has_comp,
+                        has_bg,
+                    );
+                    before_snaps.insert(
+                        cid.to_owned(),
+                        ConversationToolsSnapshot::from_assembled(&eval),
+                    );
+                }
+            }
+
+            let (after_sess_ov, after_mem_ov) = match scope {
+                OverrideScope::Memory => {
+                    st.memory_overrides.apply_patch(&patch);
+                    (before_sess_ov, st.memory_overrides.clone())
+                }
+                OverrideScope::Session => {
+                    let mut next_sess = before_sess_ov;
+                    next_sess.apply_patch(&patch);
+                    st.commit_changes(&[session_overrides_change(next_sess.to_json())])?;
+                    (next_sess, before_mem_ov)
+                }
+            };
+            st.overrides_rev += 1;
+
+            let mut events = Vec::new();
+            for (k, v) in st.journal.records() {
+                if k.starts_with(CONVERSATION_PREFIX)
+                    && v.is_object()
+                    && v["lifecycle"].as_str() != Some("closed")
+                    && let Some(cid) = v["conversationId"].as_str()
+                    && let Some(pk) = v["profileKey"].as_str()
+                    && let Some(prof) = snap.profiles.get(pk)
+                {
+                    let has_comp = load_compaction_view(st.journal.records(), cid).is_some();
+                    let has_bg = self.background_tasks.has_active_for_conversation(cid);
+                    let eval = evaluate_conversation_tools(
+                        &eff_surface,
+                        prof,
+                        v,
+                        &after_sess_ov,
+                        &after_mem_ov,
+                        &st.journal,
+                        has_comp,
+                        has_bg,
+                    );
+                    let after = ConversationToolsSnapshot::from_assembled(&eval);
+                    if let Some(before) = before_snaps.get(cid)
+                        && let Some(ev) = compute_tools_changed_event(
+                            cid,
+                            snap.generation,
+                            st.overrides_rev,
+                            before,
+                            &after,
+                        )
+                    {
+                        events.push(ev);
+                    }
+                }
+            }
+            if !events.is_empty() {
+                st.watch_hub.emit_many(events);
+            }
+
+            let effective = OverridesLayer::merge_with_higher(&after_sess_ov, &after_mem_ov);
+            Ok(SessionOverridesView {
+                rev: st.overrides_rev,
+                session: after_sess_ov,
+                memory: after_mem_ov,
+                effective,
+            })
+        })?;
+        self.notify_state_change();
+        Ok(view)
     }
 
     pub fn watch(&self, conversation_id: Option<&str>) -> Result<WatchStream> {
@@ -1008,13 +1278,17 @@ impl Session {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": cid}))
             })?;
-            let prof = self.get_profile(conv["profileKey"].as_str().unwrap_or_default())?;
+            let eff_surface = self.effective_surface_for_directive_locked(&cid, &conv, control);
+            let pk = conv["profileKey"].as_str().unwrap_or_default();
+            let prof = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
+                Error::new("unknown-profile", 404).with_details(json!({"profileId": pk}))
+            })?;
             normalize_and_validate_directive(
                 control,
                 &behaviors,
                 &conv,
-                prof,
-                &self.providers,
+                &prof,
+                &eff_surface,
                 options.cancel_running_tools,
                 options.cascade_children,
                 reclaim,
@@ -1182,13 +1456,17 @@ impl Session {
                     Error::new("conversation-not-found", 404)
                         .with_details(json!({"conversationId": cid}))
                 })?;
-                let profile = self.get_profile(conv["profileKey"].as_str().unwrap_or_default())?;
+                let eff_surface = self.effective_surface_for_directive_locked(cid, &conv, control);
+                let pk = conv["profileKey"].as_str().unwrap_or_default();
+                let profile = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
+                    Error::new("unknown-profile", 404).with_details(json!({"profileId": pk}))
+                })?;
                 let mut parsed = normalize_and_validate_directive(
                     control,
                     behaviors,
                     &conv,
-                    profile,
-                    &self.providers,
+                    &profile,
+                    &eff_surface,
                     cancel_running_tools,
                     cascade_children,
                     reclaim_queued_inputs,
@@ -1452,7 +1730,7 @@ impl Session {
                 }
 
                 // Case 3: ACTIVE -> durably commit PendingDirective + Directive in ONE atomic batch!
-                let eff_lim = st.effective_limits(profile);
+                let eff_lim = st.effective_limits(&profile);
                 if let Some(max_q) = eff_lim.max_queued_inputs
                     && control == "followUp"
                 {
@@ -1761,7 +2039,8 @@ impl Session {
                         let dispatched = val["dispatchStarted"].as_bool().unwrap_or(false);
                         let tname = val["name"].as_str().unwrap_or_default();
                         let replay_safe = self
-                            .registered_tools
+                            .surface_snapshot()
+                            .all_tools
                             .get(tname)
                             .is_some_and(|t| t.replay == "safe");
                         let uncertain = dispatched && !replay_safe;
@@ -2103,7 +2382,8 @@ impl Session {
                     let dispatched = val["dispatchStarted"].as_bool().unwrap_or(false);
                     let tname = val["name"].as_str().unwrap_or_default();
                     let replay_safe = self
-                        .registered_tools
+                        .surface_snapshot()
+                        .all_tools
                         .get(tname)
                         .is_some_and(|t| t.replay == "safe");
                     let uncertain = dispatched && !replay_safe;
@@ -2859,7 +3139,29 @@ impl Session {
                     "actual": st.journal.seq(),
                 })));
             }
-            let info = self.implementation_info_locked(st);
+            let snap = self.surface_snapshot();
+            let records = st.journal.records();
+            if let Some(root_pid) = records
+                .get(SESSION_META_KEY)
+                .and_then(|m| m["rootProfileId"].as_str())
+                && !root_pid.is_empty()
+                && !snap.profiles.contains_key(root_pid)
+            {
+                return Err(Error::new("profile-not-found", 404)
+                    .with_details(json!({"profileId": root_pid})));
+            }
+            for (k, v) in records {
+                if k.starts_with(CONVERSATION_PREFIX)
+                    && v.is_object()
+                    && let Some(pk) = v["profileKey"].as_str()
+                    && !pk.is_empty()
+                    && !snap.profiles.contains_key(pk)
+                {
+                    return Err(Error::new("profile-not-found", 404)
+                        .with_details(json!({"profileId": pk})));
+                }
+            }
+            let info = self.implementation_info_for_surface_locked(st, &snap);
             let avail = info["availableHash"].as_str().unwrap_or_default().to_owned();
             if let Some(eh) = expected_hash
                 && avail != eh
@@ -2910,14 +3212,22 @@ impl Session {
                 .get(BINDING_KEY)
                 .and_then(|b| b["boundHash"].as_str())
                 .map(str::to_owned);
+            let snap = self.surface_snapshot();
             let reconcile = |root_pid: &str, post_profiles: &[String]| -> Option<Value> {
-                if !root_pid.is_empty() && !self.profiles.contains_key(root_pid) {
+                if !root_pid.is_empty() && !snap.profiles.contains_key(root_pid) {
                     return None;
                 }
-                if post_profiles.iter().any(|p| !self.profiles.contains_key(p)) {
+                if post_profiles.iter().any(|p| !snap.profiles.contains_key(p)) {
                     return None;
                 }
-                let new_hash = self.compute_impl_hash(root_pid, post_profiles);
+                let new_hash = compute_session_implementation_hash(
+                    root_pid,
+                    &snap.profiles,
+                    &snap.providers,
+                    &snap.core_tools,
+                    snap.workspace_instructions.as_deref(),
+                    post_profiles,
+                );
                 if cur_bound.as_deref() == Some(new_hash.as_str()) {
                     return None;
                 }
@@ -2971,6 +3281,7 @@ impl Session {
                 {
                     let mut st = self.session.state.lock().unwrap();
                     st.pending_spawn_ids.remove(&self.child_cid);
+                    st.pending_spawn_profiles.remove(&self.child_cid);
                     if let Some(cnt) = st.pending_spawn_counts_by_parent.get_mut(&self.parent_cid) {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {
@@ -3029,6 +3340,8 @@ impl Session {
                     allow_ask_override,
                 )?;
                 st.pending_spawn_ids.insert(child_cid.clone());
+                st.pending_spawn_profiles
+                    .insert(child_cid.clone(), opts.profile_id.clone());
                 *st.pending_spawn_counts_by_parent
                     .entry(parent_cid.to_owned())
                     .or_insert(0) += 1;
@@ -3113,6 +3426,7 @@ impl Session {
                 }
 
                 st.pending_spawn_ids.remove(&child_cid);
+                st.pending_spawn_profiles.remove(&child_cid);
                 if let Some(cnt) = st.pending_spawn_counts_by_parent.get_mut(parent_cid) {
                     *cnt = cnt.saturating_sub(1);
                     if *cnt == 0 {
@@ -3260,13 +3574,14 @@ impl Session {
                     out["lastTurnOutput"] = lt["output"].clone();
                 }
             }
+            let snap = self.surface_snapshot();
             let caller_prof = st
                 .get_conversation(caller_id)
                 .and_then(|c| c["profileKey"].as_str().map(str::to_owned))
-                .and_then(|pk| self.profiles.get(&pk));
+                .and_then(|pk| snap.profiles.get(&pk));
             let target_prof = conv["profileKey"]
                 .as_str()
-                .and_then(|pk| self.profiles.get(pk));
+                .and_then(|pk| snap.profiles.get(pk));
             let can_see_board = can_read_conversation_task_board(
                 caller_id,
                 cid,
@@ -3512,7 +3827,8 @@ impl Session {
                         let dispatched = val["dispatchStarted"].as_bool().unwrap_or(false);
                         let tname = val["name"].as_str().unwrap_or_default();
                         let replay_safe = self
-                            .registered_tools
+                            .surface_snapshot()
+                            .all_tools
                             .get(tname)
                             .is_some_and(|t| t.replay == "safe");
                         // R2-P2-2: Classify dispatched non-idempotent tools as result-unknown + effectUncertain!

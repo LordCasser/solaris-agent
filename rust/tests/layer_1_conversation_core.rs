@@ -70,15 +70,20 @@ async fn layer_1_conversation_tree_birth_tools_reparent_and_retention() {
         .await
         .unwrap();
 
-    // P0-1: Child birthTools strictly intersects parent.birthTools ∩ childProfile.tools!
+    // P0-1: Child locked toolPool strictly intersects parent boundary ∩ childProfile.tools!
     let mut c1_opts = CreateConversationOptions::new("worker");
     c1_opts.parent_id = Some("main".into());
     c1_opts.conversation_id = Some("c1".into());
     c1_opts.retention = Some("persistent".into());
     let c1 = sess.conversations().create(c1_opts).await.unwrap();
-    assert_eq!(c1.record().unwrap()["birthTools"], json!(["read_data"]));
-    assert_eq!(c1.record().unwrap()["depth"], json!(1));
-    assert_eq!(c1.record().unwrap()["remainingDepth"], json!(1));
+    let c1_rec = c1.record().unwrap();
+    assert!(c1_rec.get("birthTools").is_none());
+    assert_eq!(
+        c1_rec["toolPool"],
+        json!({"mode": "locked", "tools": ["read_data"]})
+    );
+    assert_eq!(c1_rec["depth"], json!(1));
+    assert_eq!(c1_rec["remainingDepth"], json!(1));
 
     // P0-2: maxActiveChildren enforced on host create too!
     let mut c2_opts = CreateConversationOptions::new("worker");

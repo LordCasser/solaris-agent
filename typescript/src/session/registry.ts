@@ -4,20 +4,27 @@ import {
   type ProfileDefinition,
   type RetentionPolicy,
 } from '../definitions/profile.js';
+import {
+  canonicalizeGroupPatterns,
+  intersectGroupPatterns,
+  RESERVED_TOOL_NAMES,
+  TOOL_NAME,
+} from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
 import {
+  assertSupportedSessionSchema,
   CONVERSATION_PREFIX,
   conversationChange,
   parseConversationRecord,
-  parseSessionMeta,
+  parseConversationToolPool,
   ROOT_CONVERSATION_ID,
-  SESSION_META_KEY,
   sessionMetaChange,
   validateConversationMetadata,
   type ActiveBinding,
   type ConversationCreator,
   type ConversationLifecycle,
   type ConversationRecord,
+  type ConversationToolPool,
   type SessionMetaRecord,
 } from '../records/conversation.js';
 import {
@@ -25,12 +32,19 @@ import {
   taskBoardChange,
   type TaskBoardItemInput,
 } from '../records/taskBoard.js';
+import type { HostSurfaceSnapshot } from '../server/surface.js';
 import type { Change } from '../storage/journal.js';
 import { newRef } from '../util/ids.js';
 import { clone } from '../util/json.js';
 import { now } from '../util/time.js';
 import { DependencyWaitGraph } from '../core/conversation/delegation/waitGraph.js';
-import { intersectTools, type ModelBinding } from '../core/model/selection.js';
+import {
+  conversationGroupPatterns,
+  conversationPoolBoundaryTools,
+  conversationStaticBoundary,
+  intersectTools,
+  profileCapTools,
+} from '../core/model/selection.js';
 
 export type ConversationListFilter = {
   readonly parentId?: string | null;
@@ -44,6 +58,7 @@ export type CreateConversationOptions = {
   readonly profileId: string;
   readonly retention?: RetentionPolicy;
   readonly tools?: readonly string[];
+  readonly toolPool?: ConversationToolPool;
   readonly allowAskUser?: boolean;
   readonly remainingDepth?: number;
   readonly metadata?: Record<string, unknown>;
@@ -61,6 +76,43 @@ export type TopologyPolicy = {
 
 const CONVERSATION_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
+function validateHostCustomToolPool(raw: unknown): ConversationToolPool {
+  const invalid = (): ServiceError => new ServiceError('invalid-profile', 400, { field: 'toolPool' });
+  const parsed = parseConversationToolPool(raw, invalid);
+  if (parsed.mode === 'locked') {
+    const seen = new Set<string>();
+    const tools: string[] = [];
+    for (const name of parsed.tools) {
+      if (!TOOL_NAME.test(name) || RESERVED_TOOL_NAMES.includes(name)) throw invalid();
+      if (!seen.has(name)) {
+        seen.add(name);
+        tools.push(name);
+      }
+    }
+    return { mode: 'locked', tools };
+  }
+  let allowedTools: string[] | undefined;
+  if (parsed.allowedTools !== undefined) {
+    const seen = new Set<string>();
+    allowedTools = [];
+    for (const name of parsed.allowedTools) {
+      if (!TOOL_NAME.test(name) || RESERVED_TOOL_NAMES.includes(name)) throw invalid();
+      if (!seen.has(name)) {
+        seen.add(name);
+        allowedTools.push(name);
+      }
+    }
+  }
+  const allowedGroups = parsed.allowedGroups === undefined
+    ? undefined
+    : canonicalizeGroupPatterns(parsed.allowedGroups);
+  return {
+    mode: 'dynamic',
+    ...(allowedTools === undefined ? {} : { allowedTools }),
+    ...(allowedGroups === undefined ? {} : { allowedGroups }),
+  };
+}
+
 export class ConversationRegistry {
   private readonly map = new Map<string, ConversationRecord>();
   private readonly children = new Map<string | null, Set<string>>();
@@ -68,19 +120,17 @@ export class ConversationRegistry {
   readonly waitGraph: DependencyWaitGraph;
 
   constructor(
-    private readonly profiles: ReadonlyMap<string, ProfileDefinition>,
-    private readonly modelCatalog: ReadonlyMap<string, ModelBinding>,
+    private readonly getSurface: () => HostSurfaceSnapshot,
     private readonly topologyPolicy: TopologyPolicy = {},
   ) {
     this.waitGraph = new DependencyWaitGraph(cid => this.activeChildIds(cid));
   }
 
-  /** Rebuild the entire in-memory topology synchronously from journal records. */
+  /** Rebuild the entire in-memory topology synchronously from journal records (checks schemaVersion === 5 FIRST). */
   hydrate(records: ReadonlyMap<string, unknown>): void {
     this.map.clear();
     this.children.clear();
-    const rawMeta = records.get(SESSION_META_KEY);
-    this.metaRecord = parseSessionMeta(rawMeta);
+    this.metaRecord = assertSupportedSessionSchema(records);
     for (const [key, value] of records) {
       if (!key.startsWith(CONVERSATION_PREFIX)) continue;
       const cid = key.slice(CONVERSATION_PREFIX.length);
@@ -233,17 +283,23 @@ export class ConversationRegistry {
     readonly maxSessionTokens?: number | null;
     readonly createdAt?: string;
   }): { meta: SessionMetaRecord; root: ConversationRecord; changes: Change[] } {
-    const profile = this.profiles.get(params.profileId);
+    const surface = this.getSurface();
+    const profile = surface.profiles.get(params.profileId);
     if (profile === undefined) {
       throw new ServiceError('profile-not-found', 404, { profileId: params.profileId });
     }
-    if (!this.modelCatalog.has(profile.models.default)) {
+    if (!surface.modelCatalog.has(profile.models.default)) {
       throw new ServiceError('invalid-model', 400, { model: profile.models.default });
     }
     const createdAt = params.createdAt ?? now();
     const cleanMetadata = validateConversationMetadata(params.metadata);
     const maxDepth = profile.delegation?.maxDepth ?? 0;
-    const binding = this.defaultBindingFor(profile, profile.tools, profile.humanInteraction?.allowAskUser ?? false);
+    const binding = this.defaultBindingFor(profile, profile.humanInteraction?.allowAskUser ?? false);
+
+    const poolMode = profile.toolPool?.mode ?? 'locked';
+    const toolPool: ConversationToolPool = poolMode === 'dynamic'
+      ? { mode: 'dynamic' }
+      : { mode: 'locked', tools: profileCapTools(profile, surface) };
 
     const root: ConversationRecord = {
       conversationId: ROOT_CONVERSATION_ID,
@@ -253,7 +309,7 @@ export class ConversationRegistry {
       maxDepthCeiling: maxDepth,
       profileKey: profile.id,
       createdBy: { kind: 'host' },
-      birthTools: [...profile.tools],
+      toolPool,
       retention: profile.retention,
       activeBinding: binding,
       lifecycle: 'idle',
@@ -304,6 +360,7 @@ export class ConversationRegistry {
 
   /** Validate and build changes to create a new child conversation (host API or `conversation_spawn`). */
   prepareCreate(options: CreateConversationOptions): { record: ConversationRecord; changes: Change[] } {
+    const surface = this.getSurface();
     const parentId = options.parentId ?? this.metaRecord.rootConversationId;
     const parent = this.map.get(parentId);
     if (parent === undefined) {
@@ -312,12 +369,12 @@ export class ConversationRegistry {
     if (parent.lifecycle === 'closed') {
       throw new ServiceError('conversation-closed', 409, { conversationId: parentId });
     }
-    const parentProfile = this.profiles.get(parent.profileKey);
-    const childProfile = this.profiles.get(options.profileId);
+    const parentProfile = surface.profiles.get(parent.profileKey);
+    const childProfile = surface.profiles.get(options.profileId);
     if (childProfile === undefined) {
       throw new ServiceError('profile-not-found', 404, { profileId: options.profileId });
     }
-    if (!this.modelCatalog.has(childProfile.models.default)) {
+    if (!surface.modelCatalog.has(childProfile.models.default)) {
       throw new ServiceError('invalid-model', 400, { model: childProfile.models.default });
     }
 
@@ -367,19 +424,48 @@ export class ConversationRegistry {
       ? Math.min(parent.maxDepthCeiling, childDepth + remainingDepth)
       : childDepth + remainingDepth;
 
-    // Monotonic birthTools intersection:
-    // Child birthTools MUST be a subset of (parent.birthTools ∩ childProfile.tools) and optional requested narrowing.
-    const parentBoundTools = intersectTools(parent.birthTools, childProfile.tools);
-    if (options.tools !== undefined) {
-      const allowedSet = new Set(parentBoundTools);
-      const unauthorized = options.tools.filter(t => !allowedSet.has(t));
-      if (unauthorized.length > 0) {
-        throw new ServiceError('tool-not-allowed', 400, { tools: unauthorized, allowed: parentBoundTools });
+    // Neutral ToolPool derivation (`design.md` §3.3):
+    // - Host `conversations.create` may pass an explicit custom `toolPool` (validated via `400 invalid-profile`).
+    // - Delegation (`conversation_spawn`) and host create without custom `toolPool` strictly converge from
+    //   `parentBoundary` ONLY (NEVER overrides, activeBinding narrowing, or admitted state):
+    //   1) locked parent OR locked child profile OR explicit `tools` narrowing -> forced `locked`
+    //   2) dynamic parent AND dynamic child profile without explicit `tools` -> `dynamic` with materialized
+    //      `allowedTools` AND canonical `intersectGroupPatterns(parentGroups, childProfile.toolPool.groups)`.
+    let toolPool: ConversationToolPool;
+    if (!isDelegation && options.toolPool !== undefined) {
+      if (options.tools !== undefined) {
+        throw new ServiceError('invalid-input', 400, { field: 'toolPool' });
+      }
+      toolPool = validateHostCustomToolPool(options.toolPool);
+    } else {
+      const childProfileMode = childProfile.toolPool?.mode ?? 'locked';
+      if (parent.toolPool.mode === 'locked' || childProfileMode === 'locked' || options.tools !== undefined) {
+        const parentBoundary = conversationPoolBoundaryTools(parent, surface);
+        const childCap = profileCapTools(childProfile, surface);
+        const parentBoundTools = intersectTools(parentBoundary, childCap);
+        if (options.tools !== undefined) {
+          const allowedSet = new Set(parentBoundTools);
+          const unauthorized = options.tools.filter(t => !allowedSet.has(t));
+          if (unauthorized.length > 0) {
+            throw new ServiceError('tool-not-allowed', 400, { tools: unauthorized, allowed: parentBoundTools });
+          }
+        }
+        const lockedTools = options.tools === undefined
+          ? parentBoundTools
+          : intersectTools(parentBoundTools, options.tools);
+        toolPool = { mode: 'locked', tools: lockedTools };
+      } else {
+        const parentStatic = conversationStaticBoundary(parent, surface);
+        const parentGroups = conversationGroupPatterns(parent, surface);
+        const allowedTools = intersectTools(parentStatic, childProfile.tools);
+        const allowedGroups = intersectGroupPatterns(parentGroups, childProfile.toolPool?.groups ?? []);
+        toolPool = {
+          mode: 'dynamic',
+          allowedTools,
+          allowedGroups,
+        };
       }
     }
-    const birthTools = options.tools === undefined
-      ? parentBoundTools
-      : intersectTools(parentBoundTools, options.tools);
 
     const allowAskUser = options.allowAskUser !== undefined
       ? (options.allowAskUser && (childProfile.humanInteraction?.allowAskUser ?? false))
@@ -399,9 +485,9 @@ export class ConversationRegistry {
       maxDepthCeiling,
       profileKey: childProfile.id,
       createdBy: options.createdBy ?? { kind: 'host' },
-      birthTools,
+      toolPool,
       retention,
-      activeBinding: this.defaultBindingFor(childProfile, birthTools, allowAskUser),
+      activeBinding: this.defaultBindingFor(childProfile, allowAskUser),
       lifecycle: 'idle',
       activeTurnId: null,
       activeBranchId: options.branchId,
@@ -454,7 +540,7 @@ export class ConversationRegistry {
    *  2. Acyclicity (`newParentId` is neither `cid` nor in `cid`'s subtree -> `reparent-cycle`);
    *  3. DependencyWaitGraph acyclicity (`deadlock-detected`);
    *  4. Subtree depth bound (`max-depth-exceeded`) and `newParent` `maxActiveChildren`;
-   *  5. `birthTools` NEVER widened or mutated. */
+   *  5. `toolPool` NEVER widened or mutated (nor changed from `locked` to `dynamic`). */
   prepareReparent(
     conversationId: string,
     newParentId: string,
@@ -515,7 +601,8 @@ export class ConversationRegistry {
         remainingDepth: newParent.remainingDepth,
       });
     }
-    const newParentProfile = this.profiles.get(newParent.profileKey);
+    const surface = this.getSurface();
+    const newParentProfile = surface.profiles.get(newParent.profileKey);
     if (newParentProfile?.delegation !== undefined) {
       if (this.nonClosedChildCount(newParentId) + reservedChildCount >= newParentProfile.delegation.maxActiveChildren) {
         throw new ServiceError('max-active-children', 409, {
@@ -525,7 +612,7 @@ export class ConversationRegistry {
       }
     }
 
-    // Recompute depths & monotonically tighten ceilings/remainingDepth across target's subtree (birthTools strictly untouched).
+    // Recompute depths & monotonically tighten ceilings/remainingDepth across target's subtree (`toolPool` strictly untouched!).
     const oldParentId = target.parentId;
     const updatedRecords: ConversationRecord[] = [];
     const changes: Change[] = [];
@@ -535,7 +622,7 @@ export class ConversationRegistry {
     for (const id of subtree) {
       const node = this.map.get(id)!;
       const nextDepth = node.depth + depthDelta;
-      const nodeProfile = this.profiles.get(node.profileKey);
+      const nodeProfile = surface.profiles.get(node.profileKey);
       const ownMax = nodeProfile?.delegation?.maxDepth ?? 0;
       const parentRem = id === conversationId ? newParent.remainingDepth : nextRemainingMap.get(node.parentId!)!;
       const parentCeil = id === conversationId ? newParent.maxDepthCeiling : nextCeilingMap.get(node.parentId!)!;
@@ -560,14 +647,12 @@ export class ConversationRegistry {
 
   private defaultBindingFor(
     profile: ProfileDefinition,
-    birthTools: readonly string[],
     allowAskUser: boolean,
   ): ActiveBinding {
     return {
       model: profile.models.default,
       ...(profile.models.defaultEffort === undefined ? {} : { effort: profile.models.defaultEffort }),
       ...(profile.models.maxOutputTokens === undefined ? {} : { maxOutputTokens: profile.models.maxOutputTokens }),
-      tools: [...birthTools],
       allowAskUser,
       ...(profile.limits.turnDurationMs === undefined ? {} : { turnDurationMs: profile.limits.turnDurationMs }),
     };

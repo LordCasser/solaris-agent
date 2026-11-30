@@ -33,11 +33,18 @@ const REQUIRED_PROMPT_ASSETS = [
 const CONSUMER_ESM = `import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import {
+  LAYER7_NOTICE_NAMES,
+  SESSION_SCHEMA_VERSION,
   ServiceError,
   createAgentServer,
   defineProfile,
   defineTool,
+  intersectGroupPatterns,
 } from 'solaris-agent';
+
+assert.equal(SESSION_SCHEMA_VERSION, 5);
+assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
+assert.deepEqual(intersectGroupPatterns(['mcp:*'], ['mcp:gh*']), ['mcp:gh*']);
 
 const installed = new URL('./node_modules/solaris-agent/', import.meta.url).href;
 assert.ok(import.meta.resolve('solaris-agent').startsWith(installed), 'must resolve from installed tarball');
@@ -80,6 +87,7 @@ const mainProfile = defineProfile({
   instructions: 'Coordinate tasks.',
   models: { default: 'prov/fast', allowed: ['prov/fast'], defaultEffort: 'low' },
   tools: ['deploy', 'status'],
+  toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'deferred', discovery: 'auto' },
   taskBoard: true,
   completion: {
     mode: 'collaborative',
@@ -120,7 +128,7 @@ const protocol = {
       };
       return;
     }
-    if (request.payload.toolChoice === 'none') {
+    if (request.payload.toolChoice === 'none' || request.payload.tools === undefined) {
       sidebandSeen = true;
       yield { type: 'result', text: JSON.stringify({ ok: true }), stop: 'stop' };
       return;
@@ -214,13 +222,40 @@ const turns = main.turns();
 assert.equal(turns[0].status, 'completed');
 assert.deepEqual(turns[0].output, { summary: 'shipped-staging' });
 
-// Layer 3: probe via sideband (Prefix KV Cache toolChoice='none')
+// Layer 3: probe via sideband (both 'inherit' KV-cache mode and 'disabled' folded mode)
 const probed = await main.probe({
   prompt: 'Return {"ok":true}',
   outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
 });
 assert.equal(sidebandSeen, true);
 assert.deepEqual(probed.output, { ok: true });
+const probedDisabled = await main.probe({
+  prompt: 'Return {"ok":true}',
+  toolsMode: 'disabled',
+  outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+});
+assert.deepEqual(probedDisabled.output, { ok: true });
+
+// v0.8.0: updateSurface dynamic tool group + server/session listTools + setOverrides
+const dynMcpTool = defineTool({
+  name: 'gh_pkg_check',
+  kind: 'mcp',
+  description: 'Dynamic MCP tool.',
+  parameters: { type: 'object', properties: {} },
+  execute: () => ({ ok: true }),
+});
+const upRes = await server.updateSurface({
+  toolGroups: { 'mcp:pkg': { tools: [dynMcpTool] } },
+});
+assert.equal(upRes.changed, true);
+assert.equal(upRes.generation, 2);
+await upRes.retired;
+assert.deepEqual(server.listTools({ owner: 'system' }), []);
+assert.equal(server.listTools({ kind: 'mcp' })[0].name, 'gh_pkg_check');
+await session.setOverrides({ toolGroups: { 'mcp:pkg': 'disabled' } }, { scope: 'memory' });
+assert.equal(session.listTools(undefined, { kind: 'mcp' })[0].status, 'disabled_by_session');
+assert.equal(session.listTools(undefined, { kind: 'mcp' })[0].overrideScope, 'memory');
+assert.equal(session.overrides().rev, 1);
 
 // Layer 4: manual selective compaction + rewind inheritance check
 const spBefore = session.safePoints().at(-1).pointId;
@@ -272,7 +307,9 @@ console.log('CONSUMER_ESM_OK');
 `;
 
 const CONSUMER_TS = `import {
+  LAYER7_NOTICE_NAMES,
   ModelError,
+  SESSION_SCHEMA_VERSION,
   ServiceError,
   anthropicMessages,
   chatCompletions,
@@ -280,24 +317,41 @@ const CONSUMER_TS = `import {
   defaultProtocol,
   defineProfile,
   defineTool,
+  intersectGroupPatterns,
+  isValidGroupPattern,
   openaiResponses,
   type AgentServer,
   type CompactionOutcome,
   type ConversationHandle,
+  type ConversationToolPool,
   type DirectiveBehavior,
   type ForkSessionOptions,
   type InputContentPart,
   type InteractionChannel,
+  type ListToolsFilter,
+  type OverrideScope,
   type PostEventOptions,
   type PostEventResult,
   type ProbeResult,
   type ResolveSpawnMetadata,
+  type ServerToolView,
+  type SessionOverridesPatch,
+  type SessionOverridesView,
+  type SessionToolStatus,
+  type SessionToolView,
   type SidebandSpec,
+  type SidebandToolsMode,
   type StorageLayoutMode,
   type StorageLockScope,
   type StorageOptions,
   type TaskBoardRecord,
+  type ToolDelivery,
+  type ToolGroupUpdate,
+  type ToolOwner,
+  type ToolPoolOptions,
   type TurnSettleContext,
+  type UpdateSurfacePatch,
+  type UpdateSurfaceResult,
   type WatchEvent,
 } from 'solaris-agent';
 
@@ -364,8 +418,40 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const postRes: PostEventResult = await handle.postEvent(postOpts);
   const spec: SidebandSpec<string> = { kind: 'inspect', directivePrompt: 'check' };
   await handle.sideband(spec);
-  const probe: ProbeResult<string> = await handle.probe({ prompt: 'status' });
-  const compact: CompactionOutcome = await handle.compact({ focus: 'keep errors' });
+  const probe: ProbeResult<string> = await handle.probe({ prompt: 'status', toolsMode: 'disabled' });
+  const compact: CompactionOutcome = await handle.compact({ focus: 'keep errors', toolsMode: 'disabled' });
+  const poolOpts: ToolPoolOptions = { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'deferred', discovery: 'always' };
+  const convPool: ConversationToolPool = { mode: 'locked', tools: ['ping'] };
+  const filter: ListToolsFilter = { owner: 'registered', kind: 'mcp', group: 'mcp:gh' };
+  const srvTools: ServerToolView[] = server.listTools(filter);
+  const sesTools: SessionToolView[] = session.listTools(undefined, filter);
+  const handleTools: SessionToolView[] = handle.listTools(filter);
+  const ovPatch: SessionOverridesPatch = { toolGroups: { 'mcp:gh': 'disabled' }, tools: { ping: 'inherit' } };
+  const ovView: SessionOverridesView = await session.setOverrides(ovPatch, { scope: 'session' });
+  const groupUp: ToolGroupUpdate = { tools: [tool], kind: 'mcp', delivery: 'deferred', enabled: true };
+  const upPatch: UpdateSurfacePatch = { toolGroups: { 'mcp:gh': groupUp }, refreshOpenSessionSkills: false };
+  const upResult: UpdateSurfaceResult = await server.updateSurface(upPatch);
+  const toolsMode: SidebandToolsMode = 'disabled';
+  const deliv: ToolDelivery = 'deferred';
+  const owner: ToolOwner = 'registered';
+  const status: SessionToolStatus = 'active';
+  const scope: OverrideScope = 'memory';
+  void LAYER7_NOTICE_NAMES;
+  void SESSION_SCHEMA_VERSION;
+  void intersectGroupPatterns;
+  void isValidGroupPattern;
+  void poolOpts;
+  void convPool;
+  void srvTools;
+  void sesTools;
+  void handleTools;
+  void ovView;
+  void upResult;
+  void toolsMode;
+  void deliv;
+  void owner;
+  void status;
+  void scope;
   const interactions: InteractionChannel = session.interactions;
   for await (const ev of session.watch()) {
     const typed: WatchEvent = ev;

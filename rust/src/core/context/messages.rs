@@ -21,9 +21,15 @@ use `conversation_observe` to inspect or wait on peer conversations, `conversati
 read-only consultation against another conversation's closed context, and `conversation_send` to \
 deliver durable inbox messages.";
 
+const DEFERRED_TOOLS_PROMPT: &str = "<deferred_tools>\n\
+Additional domain tools may be available on demand. Call `search_tools` with a concise query to \
+discover and load matching deferred tools into your active toolset.\n\
+</deferred_tools>";
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_system_prompt(
     profile: &ProfileDefinition,
+    workspace_instructions: Option<&str>,
     active_binding: &Value,
     active_tool_defs: &[ToolDefinition],
     loaded_skills: &[(String, String)],
@@ -32,6 +38,7 @@ pub(crate) fn assemble_system_prompt(
     can_comm: bool,
     has_submit_output: bool,
     has_ask_user: bool,
+    has_search_tools: bool,
     scheduling_limit: Option<u64>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -45,6 +52,13 @@ pub(crate) fn assemble_system_prompt(
         }
         .to_owned(),
     );
+
+    // Global workspace instructions (placed after Layer 1 and before Layer 2).
+    if let Some(ws) = workspace_instructions
+        && !ws.trim().is_empty()
+    {
+        parts.push(ws.trim().to_owned());
+    }
 
     // Layer 2: Profile instructions
     let inst = active_binding["instructions"]
@@ -88,6 +102,9 @@ pub(crate) fn assemble_system_prompt(
     }
     if profile.task_board.is_some() {
         parts.push(task_board_prompt().to_owned());
+    }
+    if has_search_tools {
+        parts.push(DEFERRED_TOOLS_PROMPT.to_owned());
     }
     if let Some(limit) = scheduling_limit
         && !active_tool_defs.is_empty()
@@ -338,4 +355,101 @@ pub(crate) fn build_model_messages_for_model(
         )?);
     }
     Ok(wire)
+}
+
+/// Deterministically fold all historical `toolCalls` (`tool_use`) and `role: "tool"` (`tool_result`)
+/// entries into tagged plain-text blocks for `sideband` requests running under
+/// `SidebandToolsMode::Disabled` (design.md §7).
+///
+/// Guarantees ZERO bare `tool_use` / `tool_result` / `tool_calls` blocks when `tools` is omitted,
+/// ensuring 100% HTTP 200 wire legality across `anthropic-messages`, `openai-responses`, and
+/// `chat-completions`.
+pub(crate) fn fold_tool_history_to_text(wire_messages: Vec<Value>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(wire_messages.len());
+    for msg in wire_messages {
+        match msg["role"].as_str() {
+            Some("assistant") => {
+                let Some(tcs) = msg.get("toolCalls").and_then(Value::as_array) else {
+                    out.push(msg);
+                    continue;
+                };
+                if tcs.is_empty() {
+                    let mut cleaned = msg;
+                    if let Some(obj) = cleaned.as_object_mut() {
+                        obj.remove("toolCalls");
+                    }
+                    out.push(cleaned);
+                    continue;
+                }
+                let mut call_lines = Vec::with_capacity(tcs.len());
+                for tc in tcs {
+                    let name = tc["name"].as_str().unwrap_or("tool");
+                    let id = tc["id"].as_str().unwrap_or("");
+                    let args = tc["arguments"].as_str().unwrap_or("{}");
+                    call_lines.push(format!("[tool_call name={name} id={id}] {args}"));
+                }
+                let folded_text = call_lines.join("\n");
+                let existing_content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+                let combined_content = if existing_content.is_empty() {
+                    folded_text.clone()
+                } else {
+                    format!("{existing_content}\n{folded_text}")
+                };
+                let mut blocks = msg
+                    .get("blocks")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if !existing_content.is_empty()
+                    && !blocks.iter().any(|b| b["type"].as_str() == Some("text"))
+                {
+                    blocks.push(json!({"type": "text", "text": existing_content}));
+                }
+                blocks.push(json!({"type": "text", "text": folded_text}));
+                let mut entry = json!({
+                    "role": "assistant",
+                    "content": combined_content,
+                    "blocks": blocks,
+                });
+                if let Some(mk) = msg.get("model") {
+                    entry["model"] = mk.clone();
+                }
+                if msg["synthetic"].as_bool() == Some(true) {
+                    entry["synthetic"] = json!(true);
+                }
+                out.push(entry);
+            }
+            Some("tool") => {
+                let cid = msg["callId"].as_str().unwrap_or("");
+                let is_err = msg["isError"].as_bool() == Some(true);
+                let body = msg["content"].as_str().unwrap_or("");
+                let header = if is_err {
+                    format!("[tool_result id={cid} error=true]")
+                } else {
+                    format!("[tool_result id={cid}]")
+                };
+                let folded = if body.is_empty() {
+                    header
+                } else {
+                    format!("{header}\n{body}")
+                };
+                let mut entry = json!({
+                    "role": "user",
+                    "content": folded,
+                });
+                if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
+                    let mut new_parts = vec![json!({"type": "text", "text": folded})];
+                    for p in parts {
+                        if p["type"].as_str() == Some("image") {
+                            new_parts.push(p.clone());
+                        }
+                    }
+                    entry["parts"] = Value::Array(new_parts);
+                }
+                out.push(entry);
+            }
+            _ => out.push(msg),
+        }
+    }
+    out
 }

@@ -7,13 +7,16 @@ use serde_json::{Value, json};
 
 use crate::core::context::messages::{assemble_system_prompt, build_model_messages_for_model};
 use crate::core::context::units::build_logical_units;
-use crate::core::model::request::build_wire_payload;
+use crate::core::model::request::{
+    append_layer7_notices, build_layer7_notices, build_wire_payload,
+};
 use crate::core::model::selection::{lookup_catalog_model, resolve_context_budget};
-use crate::core::model::skill_catalog::{load_active_skills, render_skill_catalog};
+use crate::core::model::skill_catalog::{
+    LoadedSkillSnapshot, load_active_skills, render_skill_catalog,
+};
 use crate::core::tool::evidence::load_evidence_value;
 use crate::core::tool::image_artifact::model_supports_image;
-use crate::core::tool::registry::assemble_conversation_tools;
-use crate::definitions::{ProfileDefinition, ToolDefinition};
+use crate::core::tool::registry::evaluate_conversation_tools;
 use crate::errors::{Error, Result};
 use crate::llm::chat_completions::estimate_input_tokens;
 use crate::records::conversation::{
@@ -21,9 +24,10 @@ use crate::records::conversation::{
     load_conversation_turns,
 };
 use crate::records::interaction::load_interactions;
-use crate::records::synthetic::SYNTHETIC_TASK_BOARD_NOTICE_TOOL;
-use crate::records::task_board::{compute_task_board_notice, load_task_board};
+use crate::records::task_board::load_task_board;
 use crate::records::timeline::checked_timeline;
+use crate::server::surface::{EffectiveSurface, OverridesLayer};
+use crate::storage::Journal;
 
 pub(crate) fn project_tool_facts(
     records: &BTreeMap<String, Value>,
@@ -257,13 +261,16 @@ pub(crate) fn project_watch_snapshot(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_context_budget(
-    records: &BTreeMap<String, Value>,
+    journal: &Journal,
     conversation_id: &str,
-    profiles: &BTreeMap<String, ProfileDefinition>,
-    providers: &BTreeMap<String, Value>,
-    registered_tools: &BTreeMap<String, ToolDefinition>,
+    surface: &EffectiveSurface,
+    session_overrides: &OverridesLayer,
+    memory_overrides: &OverridesLayer,
+    skill_snapshot: &LoadedSkillSnapshot,
+    has_active_bg_task: bool,
     artifacts_dir: &Path,
 ) -> Result<Value> {
+    let records = journal.records();
     let conv = records
         .get(&format!("{CONVERSATION_PREFIX}{conversation_id}"))
         .filter(|v| v.is_object())
@@ -272,14 +279,14 @@ pub(crate) fn project_context_budget(
                 .with_details(json!({"conversationId": conversation_id}))
         })?;
     let profile_key = conv["profileKey"].as_str().unwrap_or_default();
-    let profile = profiles.get(profile_key).ok_or_else(|| {
+    let profile = surface.profiles().get(profile_key).ok_or_else(|| {
         Error::new("unknown-profile", 404).with_details(json!({"profileId": profile_key}))
     })?;
     let active_binding = &conv["activeBinding"];
     let model_key = active_binding["model"]
         .as_str()
         .unwrap_or(&profile.models.default);
-    let (_provider, model_entry) = lookup_catalog_model(providers, model_key)?;
+    let (_provider, model_entry) = lookup_catalog_model(surface.providers(), model_key)?;
     let entry_max = model_entry["maxOutputTokens"].as_u64().unwrap_or(4096);
     let resolved_max_out = active_binding["maxOutputTokens"]
         .as_u64()
@@ -300,7 +307,16 @@ pub(crate) fn project_context_budget(
         .as_ref()
         .and_then(|v| v["entries"].as_array())
         .is_some_and(|arr| arr.iter().any(|e| e["kind"].as_str() == Some("compact")));
-    let assembled = assemble_conversation_tools(profile, conv, registered_tools, has_compact);
+    let assembled = evaluate_conversation_tools(
+        surface,
+        profile,
+        conv,
+        session_overrides,
+        memory_overrides,
+        journal,
+        has_compact,
+        has_active_bg_task,
+    );
     let raw_msgs = load_conversation_messages(records, conversation_id);
     let loaded_ids: Vec<String> = active_binding["loadedSkills"]
         .as_array()
@@ -308,10 +324,11 @@ pub(crate) fn project_context_budget(
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
-    let loaded_skills = load_active_skills(profile, &loaded_ids);
-    let catalog_text = render_skill_catalog(profile);
+    let loaded_skills = load_active_skills(profile, &loaded_ids, skill_snapshot);
+    let catalog_text = render_skill_catalog(profile, skill_snapshot);
     let sys_prompt = assemble_system_prompt(
         profile,
+        surface.workspace_instructions(),
         active_binding,
         &assembled.tools,
         &loaded_skills,
@@ -320,6 +337,7 @@ pub(crate) fn project_context_budget(
         assembled.can_comm,
         assembled.has_submit_output,
         assembled.has_ask_user,
+        assembled.has_search_tools,
         assembled.scheduling_limit,
     );
     let staged_backfills = conv["stagedBackfills"]
@@ -336,33 +354,17 @@ pub(crate) fn project_context_budget(
         model_supports_image(model_entry),
         Some(model_key),
     )?;
-    if let Some(ref tb_cfg) = profile.task_board {
-        let board = load_task_board(records, conversation_id);
-        if let Some(notice) = compute_task_board_notice(
-            board.as_ref(),
-            &raw_msgs,
-            comp.as_ref(),
-            tb_cfg.stale_steps_reminder,
-        ) {
-            wire_msgs.push(json!({
-                "role": "assistant",
-                "content": "",
-                "blocks": [],
-                "synthetic": true,
-                "toolCalls": [{
-                    "id": notice.call_id,
-                    "name": SYNTHETIC_TASK_BOARD_NOTICE_TOOL,
-                    "arguments": json!({"reason": notice.reason, "rev": notice.rev}).to_string(),
-                }],
-            }));
-            wire_msgs.push(json!({
-                "role": "tool",
-                "callId": notice.call_id,
-                "content": notice.content,
-                "synthetic": true,
-            }));
-        }
-    }
+    // Single shared Layer 7 notice projection (`[task_board_notice, tool_changes_notice]`).
+    let layer7_notices = build_layer7_notices(
+        records,
+        conversation_id,
+        profile,
+        &raw_msgs,
+        comp.as_ref(),
+        &assembled.announced_tool_pool,
+        assembled.has_search_tools,
+    );
+    append_layer7_notices(&mut wire_msgs, &layer7_notices);
     let payload = build_wire_payload(
         model_entry,
         wire_msgs,
@@ -398,22 +400,27 @@ pub(crate) fn project_context_budget(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_conversation_context_full(
-    records: &BTreeMap<String, Value>,
-    commit_seq: u64,
+    journal: &Journal,
     conversation_id: &str,
-    profiles: &BTreeMap<String, ProfileDefinition>,
-    providers: &BTreeMap<String, Value>,
-    registered_tools: &BTreeMap<String, ToolDefinition>,
+    surface: &EffectiveSurface,
+    session_overrides: &OverridesLayer,
+    memory_overrides: &OverridesLayer,
+    skill_snapshot: &LoadedSkillSnapshot,
+    has_active_bg_task: bool,
     artifacts_dir: &Path,
 ) -> Result<Value> {
     let budget = project_context_budget(
-        records,
+        journal,
         conversation_id,
-        profiles,
-        providers,
-        registered_tools,
+        surface,
+        session_overrides,
+        memory_overrides,
+        skill_snapshot,
+        has_active_bg_task,
         artifacts_dir,
     )?;
+    let records = journal.records();
+    let commit_seq = journal.seq();
     let msgs = load_conversation_messages(records, conversation_id);
     let comp = load_compaction_view(records, conversation_id);
     let (units, _, _) = build_logical_units(&msgs, comp.as_ref());

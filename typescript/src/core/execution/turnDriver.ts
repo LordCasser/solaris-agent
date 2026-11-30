@@ -56,7 +56,6 @@ import {
   emptyTaskBoardSummary,
   loadTaskBoard,
   taskBoardChange,
-  type TaskBoardNoticeProjection,
 } from '../../records/taskBoard.js';
 import type { InteractionRecord } from '../../records/interaction.js';
 import { latestClosedMessageIndex } from '../../records/closure.js';
@@ -88,18 +87,33 @@ import {
 } from '../model/attempt.js';
 import { AttemptObservation } from '../model/observation.js';
 import {
+  buildAnnouncedToolPool,
+  buildToolChangesNotice,
+  buildToolFingerprints,
   computeContextBudget,
   effectiveMaxOutputTokens,
+  findLastCommittedTurnAnnouncedPool,
+  projectLayer7NoticeMessages,
+  type AnnouncedToolPool,
   type ContextBudgetSnapshot,
   type FrozenRequest,
+  type Layer7Notice,
 } from '../model/request.js';
 import { attachSchedulingHistory } from '../model/scheduleProjection.js';
 import {
   assembleConversationCapabilities,
+  deriveAdmittedDeferredTools,
+  resolveConversationToolStates,
   type AssembledCapabilities,
   type ModelBinding,
+  type SessionOverridesPair,
   type SkillDisclosureMode,
 } from '../model/selection.js';
+import {
+  runDetachedFromCommitLock,
+  type HostSurfaceSnapshot,
+  type ToolGroupSnapshot,
+} from '../../server/surface.js';
 import {
   collectCompactedRecallItems,
   formatRecallEvidence,
@@ -118,6 +132,7 @@ import {
 } from '../tool/approvalGate.js';
 import {
   originalPrepared,
+  oversizedPrepared,
   oversizedRaw,
   referenceArguments,
   referencePrepared,
@@ -131,7 +146,7 @@ import {
 import type { BackgroundTasks } from '../tool/background.js';
 import { runBackgroundWait } from '../tool/backgroundControl.js';
 import { parseBackgroundArguments } from '../tool/backgroundSpec.js';
-import { parseSearchToolsArguments, searchDeferredTools } from '../tool/discovery.js';
+import { parseSearchToolsArguments, searchDeferredTools, toolFingerprint } from '../tool/discovery.js';
 import {
   CONTINUATION_REF,
   readArtifactPage,
@@ -196,23 +211,21 @@ export type PendingDirectiveItem = {
 export type TurnDriverHost = {
   readonly sessionId: string;
   readonly conversationId: string;
-  readonly profile: ProfileDefinition;
   readonly protocol: ProviderProtocol;
-  readonly registry: ReadonlyMap<string, ToolDefinition>;
-  readonly modelCatalog: ReadonlyMap<string, ModelBinding>;
   readonly artifactsDir: string;
-  readonly workspaceInstructions?: string;
   readonly sessionSignal: AbortSignal;
   readonly waitGraph: DependencyWaitGraph;
   readonly interactions: InteractionChannelImpl;
   readonly backgroundTasks: BackgroundTasks;
   readonly records: ReadonlyMap<string, unknown>;
   readonly firstCommitSeq: (recordId: string) => number | undefined;
-  readonly skillSnapshot: Readonly<Record<string, string>>;
+  readonly getSurface: () => HostSurfaceSnapshot;
+  readonly getSkillSnapshot: () => Readonly<Record<string, string>>;
+  readonly getOverrides: () => SessionOverridesPair;
+  readonly acquireToolLease: (def: ToolDefinition) => () => void;
   readonly skillDisclosure: (searchHitIds: ReadonlySet<string>) => SkillDisclosureMode;
   readonly hasTreePeers: () => boolean;
   readonly getConversation: (cid?: string) => ConversationRecord | undefined;
-  readonly getProfile: (profileId: string) => ProfileDefinition | undefined;
   readonly currentSeq: () => number;
   readonly getSessionMeta: () => SessionMetaRecord;
   readonly getActiveCompactionView: (cid: string) => CompactionViewRecord | null;
@@ -276,9 +289,9 @@ export class ConversationTurnDriver {
   private lastCancelledInteractions = 0;
   private readonly boundaryListeners = new Set<() => void>();
   private readonly idleWaiters = new Set<() => void>();
-  private readonly admittedDeferredTools = new Set<string>();
   private readonly searchSkillHitIds = new Set<string>();
   private readonly activeToolCallRefs = new Set<string>();
+  private pinnedCoreSurface: HostSurfaceSnapshot | null = null;
   private acceptedContractOutput: { hasOutput: boolean; value: unknown } = { hasOutput: false, value: undefined };
   private pendingReplyCandidate: {
     readonly kind: 'reply';
@@ -316,7 +329,139 @@ export class ConversationTurnDriver {
     return conv.metadata === undefined ? undefined : Object.freeze(clone(conv.metadata));
   }
 
-  /** Re-synchronize driver phase and discovered deferred tools from current journal records. */
+  /** Effective HostSurface for this conversation: pins core surface for the active turn while applying live `toolGroups` at every BoundaryCommit.
+   *  - Seamlessly adopts refreshed core tool closures from `live.coreTools` when `toolFingerprint` is identical.
+   *  - Filters any `live.toolGroups` tool sharing a name with a pinned core tool out of the composed `toolGroups` map (zero-copy reuse when no conflict) so `byName` never overwrites a pinned core tool. */
+  effectiveTurnSurface(): HostSurfaceSnapshot {
+    const live = this.host.getSurface();
+    if (this.pinnedCoreSurface === null || this.pinnedCoreSurface === live) {
+      return live;
+    }
+
+    let coreTools = this.pinnedCoreSurface.coreTools;
+    let coreCopied = false;
+    for (const [name, pinnedTool] of this.pinnedCoreSurface.coreTools) {
+      const liveTool = live.coreTools.get(name);
+      if (
+        liveTool !== undefined
+        && liveTool !== pinnedTool
+        && toolFingerprint(liveTool) === toolFingerprint(pinnedTool)
+      ) {
+        if (!coreCopied) {
+          coreTools = new Map(this.pinnedCoreSurface.coreTools);
+          coreCopied = true;
+        }
+        (coreTools as Map<string, ToolDefinition>).set(name, liveTool);
+      }
+    }
+
+    let toolGroups = live.toolGroups;
+    let groupsCopied = false;
+    for (const [gid, gSnap] of live.toolGroups) {
+      let hasConflict = false;
+      for (const name of gSnap.tools.keys()) {
+        if (coreTools.has(name)) {
+          hasConflict = true;
+          break;
+        }
+      }
+      if (hasConflict) {
+        if (!groupsCopied) {
+          toolGroups = new Map(live.toolGroups);
+          groupsCopied = true;
+        }
+        const filteredTools = new Map<string, ToolDefinition>();
+        for (const [name, tool] of gSnap.tools) {
+          if (!coreTools.has(name)) {
+            filteredTools.set(name, tool);
+          }
+        }
+        (toolGroups as Map<string, ToolGroupSnapshot>).set(gid, {
+          ...gSnap,
+          tools: filteredTools,
+        });
+      }
+    }
+
+    const allTools = new Map<string, ToolDefinition>(coreTools);
+    for (const groupSnap of toolGroups.values()) {
+      for (const [name, tool] of groupSnap.tools) {
+        if (!allTools.has(name)) {
+          allTools.set(name, tool);
+        }
+      }
+    }
+    return {
+      ...this.pinnedCoreSurface,
+      generation: live.generation,
+      coreTools,
+      toolGroups,
+      allTools,
+    };
+  }
+
+  /** Active Profile definition from `surface` (defaults to `effectiveTurnSurface()`). */
+  private activeProfile(surface?: HostSurfaceSnapshot): ProfileDefinition {
+    const effective = surface ?? this.effectiveTurnSurface();
+    const conv = this.host.getConversation(this.host.conversationId);
+    const profileKey = conv?.profileKey;
+    const profile = profileKey !== undefined ? effective.profiles.get(profileKey) : undefined;
+    if (profile === undefined) {
+      throw new ServiceError('profile-not-found', 404, { profileId: profileKey ?? 'unknown' });
+    }
+    return profile;
+  }
+
+  /** Single shared atomic pre-dispatch re-check against `effectiveTurnSurface()` (pinned core + live dynamic `toolGroups`)
+   *  + 3-layer overrides + `toolFingerprint`.
+   *  Guards (1) before `evaluateToolApproval`, (2) inside `commitMutex` right before writing `dispatchStarted: true`,
+   *  and (3) inside `commitMutex` in `resumeRecoveredPendingInteractions` (where `pinnedCoreSurface === null`, so live surface applies). */
+  private recheckDomainToolBeforeDispatch(
+    conv: ConversationRecord,
+    callName: string,
+    expectedFingerprint?: string,
+  ):
+    | { readonly ok: true; readonly def: ToolDefinition }
+    | { readonly ok: false; readonly code: 'tool-disabled' | 'tool-changed'; readonly message: string } {
+    const surface = this.effectiveTurnSurface();
+    const profile = surface.profiles.get(conv.profileKey);
+    if (profile === undefined) {
+      return {
+        ok: false,
+        code: 'tool-disabled',
+        message: `Profile "${conv.profileKey}" is no longer available for tool "${callName}".`,
+      };
+    }
+    const admitted = deriveAdmittedDeferredTools(this.host.records, conv.conversationId, this.host.firstCommitSeq);
+    const resolved = resolveConversationToolStates({
+      conversation: conv,
+      profile,
+      surface,
+      overrides: this.host.getOverrides(),
+      admittedOrdered: admitted,
+    });
+    const state = resolved.byName.get(callName);
+    if (state === undefined || state.status !== 'active') {
+      return {
+        ok: false,
+        code: 'tool-disabled',
+        message: `Tool "${callName}" is disabled or no longer available before dispatch.`,
+      };
+    }
+    if (expectedFingerprint !== undefined) {
+      const liveFingerprint = toolFingerprint(state.tool);
+      if (liveFingerprint !== expectedFingerprint) {
+        return {
+          ok: false,
+          code: 'tool-changed',
+          message: `Tool "${callName}" declaration changed before dispatch.`,
+        };
+      }
+    }
+    return { ok: true, def: state.tool };
+  }
+
+  /** Re-synchronize driver phase and discovered skills from current journal records. */
   syncFromRecord(): void {
     const conv = this.host.getConversation(this.host.conversationId);
     if (conv === undefined) {
@@ -328,16 +473,10 @@ export class ConversationTurnDriver {
     else if (conv.lifecycle === 'active') this.phaseValue = this.loopPromise !== null ? this.phaseValue : 'Idle';
     else this.phaseValue = 'Idle';
 
-    this.admittedDeferredTools.clear();
     this.searchSkillHitIds.clear();
     for (const [key, value] of this.host.records) {
       if (!key.startsWith('call:') || !isJsonObject(value)) continue;
       if (value.conversationId !== this.host.conversationId || value.status !== 'succeeded') continue;
-      if (value.name === 'search_tools' && isJsonObject(value.discovery) && Array.isArray(value.discovery.candidates)) {
-        for (const item of value.discovery.candidates) {
-          if (isJsonObject(item) && typeof item.name === 'string') this.admittedDeferredTools.add(item.name);
-        }
-      }
       if (value.name === 'search_skills' && Array.isArray(value.skillHits)) {
         for (const item of value.skillHits) {
           if (isJsonObject(item) && typeof item.id === 'string') this.searchSkillHitIds.add(item.id);
@@ -435,23 +574,32 @@ export class ConversationTurnDriver {
   }
 
   /** Assemble deterministic capabilities & KV-cacheable prefix for this conversation. */
-  assembleCapabilities(conv?: ConversationRecord): AssembledCapabilities {
+  assembleCapabilities(conv?: ConversationRecord, surfaceOverride?: HostSurfaceSnapshot): AssembledCapabilities {
     const record = conv ?? this.host.getConversation(this.host.conversationId);
     if (record === undefined) {
       throw new ServiceError('conversation-not-found', 404, { conversationId: this.host.conversationId });
     }
+    const surface = surfaceOverride ?? this.effectiveTurnSurface();
+    const profile = this.activeProfile(surface);
     const activeView = this.host.getActiveCompactionView(this.host.conversationId);
+    const admittedOrdered = deriveAdmittedDeferredTools(
+      this.host.records,
+      this.host.conversationId,
+      this.host.firstCommitSeq,
+    );
     return assembleConversationCapabilities({
       conversation: record,
-      profile: this.host.profile,
-      registry: this.host.registry,
-      workspaceInstructions: this.host.workspaceInstructions,
-      admittedDeferredTools: this.admittedDeferredTools,
+      profile,
+      surface,
+      overrides: this.host.getOverrides(),
+      workspaceInstructions: surface.workspaceInstructions,
+      admittedDeferredTools: admittedOrdered,
       hasCompactedHistory: activeView !== null,
       hasTreePeers: this.host.hasTreePeers(),
-      skillSnapshot: this.host.skillSnapshot,
+      hasActiveBackgroundTasks: this.host.backgroundTasks.hasActiveForConversation(this.host.conversationId),
+      skillSnapshot: this.host.getSkillSnapshot(),
       skillDisclosure: this.host.skillDisclosure(this.searchSkillHitIds),
-      defaultSkillIds: record.activeBinding.skills ?? this.host.profile.knowledge?.defaultSkills,
+      defaultSkillIds: record.activeBinding.skills ?? profile.knowledge?.defaultSkills,
       effort: record.activeBinding.effort,
     });
   }
@@ -512,7 +660,9 @@ export class ConversationTurnDriver {
     if (conv === undefined) {
       throw new ServiceError('conversation-not-found', 404, { conversationId: this.host.conversationId });
     }
-    const caps = this.assembleCapabilities(conv);
+    const surface = this.effectiveTurnSurface();
+    const profile = this.activeProfile(surface);
+    const caps = this.assembleCapabilities(conv, surface);
     const activeView = this.host.getActiveCompactionView(conv.conversationId);
     const rawMessages = loadConversationMessages(this.host.records, conv.conversationId);
     const projected = projectEffectiveMessages(rawMessages, activeView);
@@ -521,13 +671,13 @@ export class ConversationTurnDriver {
       { role: 'system', content: caps.systemPrefix },
       ...logical,
     ];
-    const binding = this.host.modelCatalog.get(conv.activeBinding.model)!;
+    const binding = surface.modelCatalog.get(conv.activeBinding.model)!;
     const maxOut = effectiveMaxOutputTokens(binding.entry, conv.activeBinding.maxOutputTokens, binding.provider);
     const tools = modelTools(caps.tools);
     return computeContextBudget({
       entry: binding.entry,
       maxOutputTokens: maxOut,
-      headroomOverride: this.host.profile.context?.headroomTokens,
+      headroomOverride: profile.context?.headroomTokens,
       messages,
       ...(tools.length === 0 ? {} : { tools }),
       ...(conv.activeBinding.effort === undefined ? {} : { effort: conv.activeBinding.effort }),
@@ -588,7 +738,7 @@ export class ConversationTurnDriver {
     if (conv === undefined) throw new ServiceError('conversation-not-found', 404);
     if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409);
 
-    const maxQueued = this.host.profile.limits.maxQueuedInputs;
+    const maxQueued = this.activeProfile().limits.maxQueuedInputs;
     if (this.loopPromise !== null && maxQueued !== undefined && this.followUpQueue.length >= maxQueued) {
       throw new ServiceError('queue-full', 429, { limit: maxQueued });
     }
@@ -718,23 +868,25 @@ export class ConversationTurnDriver {
     if (preparedHitl.cancelled.length > 0) this.host.interactions.adoptCancelled(preparedHitl.cancelled);
 
     this.pendingInterrupt = item;
-    // Abort the active model/compaction stream.
-    this.streamAbort?.abort(new ServiceError('directive-interrupted'));
-    if (item.cancelRunningTools === true) {
-      // Cancel ALL running & queued calls of the current batch WITHOUT stopping SchedulingTurn (P1-A / P1-R3-2)!
-      // Skip 'awaiting-approval' entries because preparedHitl + batchToolsAbort settles them cleanly without double-commit.
-      const toCancel = new Set<string>(this.activeToolCallRefs);
-      for (const snap of this.schedulingTurn?.scheduler.snapshot() ?? []) {
-        if (snap.state === 'running' || snap.state === 'queued') {
-          toCancel.add(snap.callRef);
+    // Abort the active model/compaction stream & optional running tools detached from caller's commitMutex ALS context.
+    runDetachedFromCommitLock(() => {
+      this.streamAbort?.abort(new ServiceError('directive-interrupted'));
+      if (item.cancelRunningTools === true) {
+        // Cancel ALL running & queued calls of the current batch WITHOUT stopping SchedulingTurn (P1-A / P1-R3-2)!
+        // Skip 'awaiting-approval' entries because preparedHitl + batchToolsAbort settles them cleanly without double-commit.
+        const toCancel = new Set<string>(this.activeToolCallRefs);
+        for (const snap of this.schedulingTurn?.scheduler.snapshot() ?? []) {
+          if (snap.state === 'running' || snap.state === 'queued') {
+            toCancel.add(snap.callRef);
+          }
         }
+        for (const ref of toCancel) {
+          this.schedulingTurn?.scheduler.cancel(ref);
+        }
+        this.batchToolsAbort?.abort(new ServiceError('directive-interrupted'));
       }
-      for (const ref of toCancel) {
-        this.schedulingTurn?.scheduler.cancel(ref);
-      }
-      this.batchToolsAbort?.abort(new ServiceError('directive-interrupted'));
-    }
-    this.notifyBoundary();
+      this.notifyBoundary();
+    });
     return applied;
   }
 
@@ -958,6 +1110,9 @@ export class ConversationTurnDriver {
     const firstCall = items[0]!.call;
     const turnId = conv.activeTurnId ?? firstCall.turnId;
     const requestId = firstCall.requestId;
+    // Leave `pinnedCoreSurface` null while waiting on crash-recovered pending interactions so Point 3
+    // validates against the live surface; pin right before resuming `driveTurn()` below.
+    this.pinnedCoreSurface = null;
     this.activeTurnId = turnId;
     this.activeRequestId = requestId;
     this.turnAbort = new AbortController();
@@ -966,7 +1121,7 @@ export class ConversationTurnDriver {
     this.quotaTracker.resumeTurn();
 
     const signal = this.turnAbort.signal;
-    const loop = (async () => {
+    const loop = runDetachedFromCommitLock(() => (async () => {
       const exitSuspend = this.enterSuspendPhase();
       const exitHitl = this.quotaTracker.enterHitlWait();
       const onSessionAbort = (): void => {
@@ -983,8 +1138,9 @@ export class ConversationTurnDriver {
 
       try {
         // Respect maxConcurrentTools & serialTools when executing multiple recovered approved tools (P2-3).
-        const maxConc = this.host.profile.toolScheduling?.maxConcurrentTools ?? 1;
-        const serialSet = new Set(this.host.profile.toolScheduling?.serialTools ?? []);
+        const pinnedProfile = this.activeProfile();
+        const maxConc = pinnedProfile.toolScheduling?.maxConcurrentTools ?? 1;
+        const serialSet = new Set(pinnedProfile.toolScheduling?.serialTools ?? []);
         let activeApproved = 0;
         let serialActive = false;
         const slotWaiters: Array<() => void> = [];
@@ -1114,81 +1270,135 @@ export class ConversationTurnDriver {
               return;
             }
 
-            // Approved! Execute the domain tool now with `dispatchStarted: true`.
-            const def = this.host.registry.get(call.name);
-            if (def === undefined) {
-              await commitSettled('failed', errorContent('unknown-tool', `Tool "${call.name}" is no longer registered.`), true, {
-                error: { code: 'unknown-tool' },
-                dispatchStarted: false,
-              });
-              return;
-            }
-            const releaseSlot = await acquireExecSlot(serialSet.has(def.name));
-            const liveConv = this.host.getConversation(cid)!;
-            const preparedArgs = originalPrepared(call.prepared, this.host.artifactsDir);
-            await this.host.runWithCommitLock(async () => {
-              this.host.commitChanges([callChange({ ...call, dispatchStarted: true })]);
-            });
-            const watchdog = createToolWatchdog(this.host.profile.limits.toolExecutionTimeoutMs, signal);
+            // Approved! Hold approved-pending lease until atomic Point-3 pre-dispatch re-check inside commitMutex!
+            const pendingDef = this.effectiveTurnSurface().allTools.get(call.name);
+            let releasePendingLease: (() => void) | null = pendingDef !== undefined
+              ? this.host.acquireToolLease(pendingDef)
+              : null;
+            const releasePending = (): void => {
+              releasePendingLease?.();
+              releasePendingLease = null;
+            };
+            let releaseSlot: (() => void) | null = null;
+            const execLeaseBox: { release: (() => void) | null } = { release: null };
             try {
-              const convMeta = this.frozenConversationMetadata(liveConv);
-              const ctx: ToolContext = {
-                sessionId: this.host.sessionId,
-                conversationId: cid,
-                parentConversationId: liveConv.parentId,
-                depth: liveConv.depth,
-                profileKey: liveConv.profileKey,
-                turnId,
-                callId,
-                callRef: call.callRef,
-                name: def.name,
-                signal: watchdog.signal,
-                ...(convMeta === undefined ? {} : { conversationMetadata: convMeta }),
-                heartbeat: () => watchdog.heartbeat(),
-                reportProgress: this.makeProgressReporter(turnId, call.callRef, def.name),
-              };
-              const execPromise = Promise.resolve(def.execute(clone(preparedArgs), ctx));
-              const abortedPromise = new Promise<never>((_, reject) => {
-                if (watchdog.signal.aborted) {
-                  reject(watchdog.signal.reason ?? new ServiceError('cancelled'));
+              releaseSlot = await acquireExecSlot(serialSet.has(call.name));
+              let liveConv: ConversationRecord | undefined;
+              let liveDef: ToolDefinition | undefined;
+              let blocked = false;
+              await this.host.runWithCommitLock(async () => {
+                liveConv = this.host.getConversation(cid);
+                if (liveConv === undefined) {
+                  blocked = true;
                   return;
                 }
-                watchdog.signal.addEventListener('abort', () => {
-                  reject(watchdog.signal.reason ?? new ServiceError('cancelled'));
-                }, { once: true });
+                const checked = this.recheckDomainToolBeforeDispatch(liveConv, call.name, call.toolFingerprint);
+                if (!checked.ok) {
+                  blocked = true;
+                  const stamp = now();
+                  const content = errorContent(checked.code, checked.message);
+                  const updatedCall: CallRecord = {
+                    ...call,
+                    status: 'not-executed',
+                    receiptContent: content,
+                    receiptIsError: true,
+                    dispatchStarted: false,
+                    error: { code: checked.code, message: checked.message },
+                  };
+                  const receiptMsg: StoredMessage = {
+                    index: liveConv.messageCount,
+                    role: 'tool',
+                    content,
+                    callRef: call.callRef,
+                    callId,
+                    name: call.name,
+                    isError: true,
+                    turnId,
+                    requestId,
+                    createdAt: stamp,
+                  };
+                  const nextConv: ConversationRecord = { ...liveConv, messageCount: liveConv.messageCount + 1 };
+                  this.host.commitChanges([
+                    callChange(updatedCall),
+                    messageChange(cid, receiptMsg),
+                    conversationChange(nextConv),
+                  ]);
+                  this.host.adoptConversation(nextConv);
+                  return;
+                }
+                liveDef = checked.def;
+                execLeaseBox.release = this.host.acquireToolLease(liveDef);
+                this.host.commitChanges([callChange({ ...call, dispatchStarted: true })]);
               });
-              const rawValue = await Promise.race([execPromise, abortedPromise]);
-              const evidence = storeEvidence(rawValue, this.host.artifactsDir);
-              const projected = projectedToolReceipt(def, evidence, rawValue, this.host.artifactsDir, {
-                callRef: call.callRef,
-                sessionId: () => this.host.sessionId,
-              });
-              await commitSettled('succeeded', projected.content, false, {
-                evidence,
-                continuation: projected.continuation,
-                parts: projected.parts,
-                dispatchStarted: true,
-              });
-            } catch (err) {
-              const code = watchdog.timedOut()
-                ? 'tool-timeout'
-                : signal.aborted
-                  ? 'cancelled'
-                  : err instanceof ServiceError
-                    ? err.code
-                    : 'tool-error';
-              const msg = watchdog.timedOut()
-                ? `Tool "${def.name}" exceeded toolExecutionTimeoutMs.`
-                : err instanceof Error && err.message
-                  ? err.message
-                  : `Tool "${def.name}" failed.`;
-              await commitSettled('failed', errorContent(code, msg), true, {
-                error: { code, message: msg },
-                dispatchStarted: true,
-              });
+              releasePending();
+              if (blocked || liveDef === undefined || liveConv === undefined) {
+                return;
+              }
+              const preparedArgs = originalPrepared(call.prepared, this.host.artifactsDir);
+              const watchdog = createToolWatchdog(this.activeProfile().limits.toolExecutionTimeoutMs, signal);
+              try {
+                const convMeta = this.frozenConversationMetadata(liveConv);
+                const ctx: ToolContext = {
+                  sessionId: this.host.sessionId,
+                  conversationId: cid,
+                  parentConversationId: liveConv.parentId,
+                  depth: liveConv.depth,
+                  profileKey: liveConv.profileKey,
+                  turnId,
+                  callId,
+                  callRef: call.callRef,
+                  name: liveDef.name,
+                  signal: watchdog.signal,
+                  ...(convMeta === undefined ? {} : { conversationMetadata: convMeta }),
+                  heartbeat: () => watchdog.heartbeat(),
+                  reportProgress: this.makeProgressReporter(turnId, call.callRef, liveDef.name),
+                };
+                const execPromise = Promise.resolve(liveDef.execute(clone(preparedArgs), ctx));
+                const abortedPromise = new Promise<never>((_, reject) => {
+                  if (watchdog.signal.aborted) {
+                    reject(watchdog.signal.reason ?? new ServiceError('cancelled'));
+                    return;
+                  }
+                  watchdog.signal.addEventListener('abort', () => {
+                    reject(watchdog.signal.reason ?? new ServiceError('cancelled'));
+                  }, { once: true });
+                });
+                const rawValue = await Promise.race([execPromise, abortedPromise]);
+                const evidence = storeEvidence(rawValue, this.host.artifactsDir);
+                const projected = projectedToolReceipt(liveDef, evidence, rawValue, this.host.artifactsDir, {
+                  callRef: call.callRef,
+                  sessionId: () => this.host.sessionId,
+                });
+                await commitSettled('succeeded', projected.content, false, {
+                  evidence,
+                  continuation: projected.continuation,
+                  parts: projected.parts,
+                  dispatchStarted: true,
+                });
+              } catch (err) {
+                const code = watchdog.timedOut()
+                  ? 'tool-timeout'
+                  : signal.aborted
+                    ? 'cancelled'
+                    : err instanceof ServiceError
+                      ? err.code
+                      : 'tool-error';
+                const msg = watchdog.timedOut()
+                  ? `Tool "${liveDef.name}" exceeded toolExecutionTimeoutMs.`
+                  : err instanceof Error && err.message
+                    ? err.message
+                    : `Tool "${liveDef.name}" failed.`;
+                await commitSettled('failed', errorContent(code, msg), true, {
+                  error: { code, message: msg },
+                  dispatchStarted: true,
+                });
+              } finally {
+                watchdog.dispose();
+              }
             } finally {
-              watchdog.dispose();
-              releaseSlot();
+              releasePending();
+              execLeaseBox.release?.();
+              releaseSlot?.();
             }
           }),
         );
@@ -1205,9 +1415,10 @@ export class ConversationTurnDriver {
         await this.finalizeCancelledTurn(turnId, requestId);
         return;
       }
-      // Continue the Turn's normal ReActLoop with the newly paired receipts!
+      // Pin core surface for the remainder of the resumed ReActLoop, then continue with newly paired receipts!
+      this.pinnedCoreSurface = this.host.getSurface();
       await this.driveTurn(turnId, requestId);
-    })()
+    })())
       .catch(() => undefined)
       .finally(() => {
         this.finishLoopCleanup(loop);
@@ -1219,13 +1430,17 @@ export class ConversationTurnDriver {
   /** Explicit manual compaction on this conversation. */
   async compactNow(options: CompactionRunOptions = {}): Promise<CompactionOutcome> {
     const port = this.host.createSidebandPort(this.host.conversationId);
+    const cfg = this.activeProfile().context?.compaction;
     return await this.compaction.compactNow(port, {
       ...options,
-      ...(options.prompt === undefined && this.host.profile.context?.compaction?.prompt !== undefined
-        ? { prompt: this.host.profile.context.compaction.prompt }
+      ...(options.prompt === undefined && cfg?.prompt !== undefined
+        ? { prompt: cfg.prompt }
         : {}),
-      ...(options.model === undefined && this.host.profile.context?.compaction?.model !== undefined
-        ? { model: this.host.profile.context.compaction.model }
+      ...(options.model === undefined && cfg?.model !== undefined
+        ? { model: cfg.model }
+        : {}),
+      ...(options.toolsMode === undefined && cfg?.toolsMode !== undefined
+        ? { toolsMode: cfg.toolsMode }
         : {}),
     });
   }
@@ -1266,6 +1481,7 @@ export class ConversationTurnDriver {
       this.loopPromise = null;
       this.turnAbort = null;
       this.streamAbort = null;
+      this.pinnedCoreSurface = null;
       this.schedulingTurn?.stop();
       this.schedulingTurn = null;
     }
@@ -1283,7 +1499,7 @@ export class ConversationTurnDriver {
         || (latest.retention === 'persistent' && hasIdleWakeableInbox(this.host.records, latest.conversationId))
       );
     if (shouldRestart) {
-      void this.host.runWithCommitLock(async () => {
+      void runDetachedFromCommitLock(() => this.host.runWithCommitLock(async () => {
         if (this.loopPromise !== null || this.host.sessionSignal.aborted || this.pendingCancel !== null) return;
         const fresh = this.host.getConversation(this.host.conversationId);
         if (fresh === undefined || fresh.lifecycle !== 'idle') return;
@@ -1300,7 +1516,7 @@ export class ConversationTurnDriver {
         if (fresh.retention === 'persistent' && hasIdleWakeableInbox(this.host.records, fresh.conversationId)) {
           this.startLoop(newRef());
         }
-      }).catch(() => undefined);
+      })).catch(() => undefined);
       return;
     }
     this.wakeIdleWaiters();
@@ -1321,6 +1537,7 @@ export class ConversationTurnDriver {
     const conv = this.host.getConversation(this.host.conversationId)!;
     const isResuming = options?.resumeExistingTurn === true || conv.lifecycle === 'paused';
     const turnId = (isResuming && conv.activeTurnId !== null) ? conv.activeTurnId : newRef();
+    this.pinnedCoreSurface = this.host.getSurface();
     this.activeTurnId = turnId;
     this.activeRequestId = requestId;
     this.turnAbort = new AbortController();
@@ -1401,7 +1618,7 @@ export class ConversationTurnDriver {
     this.host.adoptConversation(activeConv);
     this.host.onStateChanged?.();
 
-    const loop = this.driveTurn(turnId, requestId)
+    const loop = runDetachedFromCommitLock(() => this.driveTurn(turnId, requestId))
       .catch(() => undefined)
       .finally(() => {
         this.finishLoopCleanup(loop);
@@ -1426,11 +1643,12 @@ export class ConversationTurnDriver {
       this.host.sessionSignal.addEventListener('abort', onSessionAbort, { once: true });
     }
 
-    const schedulingEnabled = this.host.profile.toolScheduling !== undefined;
-    const concurrencyLimit = this.host.profile.toolScheduling !== undefined
-      ? (this.host.profile.toolScheduling.maxConcurrentTools ?? 4)
+    const turnProfile = this.activeProfile();
+    const schedulingEnabled = turnProfile.toolScheduling !== undefined;
+    const concurrencyLimit = turnProfile.toolScheduling !== undefined
+      ? (turnProfile.toolScheduling.maxConcurrentTools ?? 4)
       : 1;
-    const serialTools = this.host.profile.toolScheduling?.serialTools ?? [];
+    const serialTools = turnProfile.toolScheduling?.serialTools ?? [];
 
     const self = this;
     const schedulingTurn = new SchedulingTurn(concurrencyLimit, serialTools, {
@@ -1529,8 +1747,9 @@ export class ConversationTurnDriver {
 
         // ==================== PHASE: Sampling ====================
         this.phaseValue = 'Sampling';
-        this.quotaTracker.recordStep(this.host.profile.limits);
-        this.quotaTracker.checkAndRecordModelCall(this.host.profile.limits);
+        const samplingProfile = this.activeProfile();
+        this.quotaTracker.recordStep(samplingProfile.limits);
+        this.quotaTracker.checkAndRecordModelCall(samplingProfile.limits);
 
         const releaseAnswer = schedulingEnabled ? await schedulingTurn.acquireAnswer(signal) : () => undefined;
         let sampleResult;
@@ -1567,7 +1786,7 @@ export class ConversationTurnDriver {
             {
               signal: streamController.signal,
               ...(turnDeadlineAt === undefined ? {} : { deadlineAt: turnDeadlineAt }),
-              streamIdleTimeoutMs: this.host.profile.limits.streamIdleTimeoutMs,
+              streamIdleTimeoutMs: samplingProfile.limits.streamIdleTimeoutMs,
               outbound: visible => ({
                 ...visible,
                 messages: resolveModelMessagesModalities(visible.messages, supportsImage, this.host.artifactsDir),
@@ -1722,6 +1941,7 @@ export class ConversationTurnDriver {
             assistantBlocks: completedBlocks,
             toolCalls: sampleResult.toolCalls,
             capabilities: prepared.capabilities,
+            ...(completedRequest.toolFingerprints === undefined ? {} : { toolFingerprints: completedRequest.toolFingerprints }),
             schedulingTurn,
             schedulingEnabled,
             signal,
@@ -1919,10 +2139,11 @@ export class ConversationTurnDriver {
   }
 
   private compactionOptions(signal?: AbortSignal): CompactionRunOptions {
-    const cfg = this.host.profile.context?.compaction;
+    const cfg = this.activeProfile().context?.compaction;
     return {
       ...(cfg?.prompt === undefined ? {} : { prompt: cfg.prompt }),
       ...(cfg?.model === undefined ? {} : { model: cfg.model }),
+      ...(cfg?.toolsMode === undefined ? {} : { toolsMode: cfg.toolsMode }),
       ...(signal === undefined ? {} : { signal }),
     };
   }
@@ -1937,23 +2158,29 @@ export class ConversationTurnDriver {
     signal: AbortSignal,
   ): Promise<{ request: FrozenRequest; binding: ModelBinding; capabilities: AssembledCapabilities }> {
     const cid = conv.conversationId;
-    const binding = this.host.modelCatalog.get(conv.activeBinding.model);
+    const initialSurface = this.effectiveTurnSurface();
+    const profile = this.activeProfile(initialSurface);
+    const binding = initialSurface.modelCatalog.get(conv.activeBinding.model);
     if (binding === undefined) {
       throw new ServiceError('invalid-model', 400, { model: conv.activeBinding.model });
     }
     const maxOut = effectiveMaxOutputTokens(binding.entry, conv.activeBinding.maxOutputTokens, binding.provider);
-    const bgRatio = this.host.profile.context?.compaction?.backgroundTriggerRatio ?? DEFAULT_BACKGROUND_TRIGGER_RATIO;
-    const blockRatio = this.host.profile.context?.compaction?.blockingLimitRatio ?? DEFAULT_BLOCKING_LIMIT_RATIO;
+    const bgRatio = profile.context?.compaction?.backgroundTriggerRatio ?? DEFAULT_BACKGROUND_TRIGGER_RATIO;
+    const blockRatio = profile.context?.compaction?.blockingLimitRatio ?? DEFAULT_BLOCKING_LIMIT_RATIO;
 
     const buildCandidate = (): {
       capabilities: AssembledCapabilities;
       messages: ModelMessage[];
       budget: ContextBudgetSnapshot;
       activeView: CompactionViewRecord | null;
-      taskBoardNotice?: TaskBoardNoticeProjection;
+      layer7Notices: readonly Layer7Notice[];
+      announcedToolPool: AnnouncedToolPool;
+      toolFingerprints: Readonly<Record<string, string>>;
     } => {
       const latestConv = this.host.getConversation(cid)!;
-      const capabilities = this.assembleCapabilities(latestConv);
+      const surface = this.effectiveTurnSurface();
+      const latestProfile = this.activeProfile(surface);
+      const capabilities = this.assembleCapabilities(latestConv, surface);
       const activeView = this.host.getActiveCompactionView(cid);
       const rawMessages = loadConversationMessages(this.host.records, cid);
       const projected = projectEffectiveMessages(rawMessages, activeView);
@@ -1962,42 +2189,50 @@ export class ConversationTurnDriver {
         { role: 'system', content: capabilities.systemPrefix },
         ...logical,
       ];
-      const taskBoardNotice = this.host.profile.taskBoard === undefined
+
+      const layer7Notices: Layer7Notice[] = [];
+      const taskBoardProj = latestProfile.taskBoard === undefined
         ? undefined
         : computeTaskBoardNotice({
             board: loadTaskBoard(this.host.records, cid),
             rawMessages,
             activeCompactionView: activeView,
-            staleStepsReminder: this.host.profile.taskBoard.staleStepsReminder,
+            staleStepsReminder: latestProfile.taskBoard.staleStepsReminder,
           });
-      const budgetMessages: ModelMessage[] = taskBoardNotice === undefined
+      if (taskBoardProj !== undefined) {
+        layer7Notices.push({
+          name: 'task_board_notice',
+          callId: taskBoardProj.callId,
+          arguments: JSON.stringify({ reason: taskBoardProj.reason, rev: taskBoardProj.rev }),
+          content: taskBoardProj.content,
+        });
+      }
+
+      const announcedToolPool = buildAnnouncedToolPool(capabilities.activeDomainTools, capabilities.deferredPool);
+      const toolFingerprints = buildToolFingerprints(capabilities.activeDomainTools);
+      const prevAnnouncedPool = findLastCommittedTurnAnnouncedPool(
+        this.host.records,
+        cid,
+        this.host.firstCommitSeq,
+      );
+      const toolChangesNotice = buildToolChangesNotice({
+        prev: prevAnnouncedPool,
+        curr: announcedToolPool,
+        searchToolsMounted: capabilities.tools.has('search_tools'),
+      });
+      if (toolChangesNotice !== undefined) {
+        layer7Notices.push(toolChangesNotice);
+      }
+
+      const noticeMessages = projectLayer7NoticeMessages(layer7Notices);
+      const budgetMessages: ModelMessage[] = noticeMessages.length === 0
         ? messages
-        : [
-            ...messages,
-            {
-              role: 'assistant',
-              content: '',
-              synthetic: true,
-              toolCalls: [
-                {
-                  id: taskBoardNotice.callId,
-                  name: 'task_board_notice',
-                  arguments: JSON.stringify({ reason: taskBoardNotice.reason, rev: taskBoardNotice.rev }),
-                },
-              ],
-            },
-            {
-              role: 'tool',
-              callId: taskBoardNotice.callId,
-              content: taskBoardNotice.content,
-              synthetic: true,
-            },
-          ];
+        : [...messages, ...noticeMessages];
       const tools = modelTools(capabilities.tools);
       const budget = computeContextBudget({
         entry: binding.entry,
         maxOutputTokens: maxOut,
-        headroomOverride: this.host.profile.context?.headroomTokens,
+        headroomOverride: latestProfile.context?.headroomTokens,
         messages: budgetMessages,
         ...(tools.length === 0 ? {} : { tools }),
         ...(latestConv.activeBinding.effort === undefined ? {} : { effort: latestConv.activeBinding.effort }),
@@ -2007,7 +2242,9 @@ export class ConversationTurnDriver {
         messages,
         budget,
         activeView,
-        ...(taskBoardNotice === undefined ? {} : { taskBoardNotice }),
+        layer7Notices,
+        announcedToolPool,
+        toolFingerprints,
       };
     };
 
@@ -2082,7 +2319,9 @@ export class ConversationTurnDriver {
       budget: candidate.budget,
       compactionViewId: candidate.activeView?.viewId ?? null,
       ...(scheduling === undefined ? {} : { scheduling }),
-      ...(candidate.taskBoardNotice === undefined ? {} : { taskBoardNotice: candidate.taskBoardNotice }),
+      ...(candidate.layer7Notices.length === 0 ? {} : { layer7Notices: candidate.layer7Notices }),
+      announcedToolPool: candidate.announcedToolPool,
+      toolFingerprints: candidate.toolFingerprints,
       createdAt: now(),
     };
     if (activeScheduling) {
@@ -2102,6 +2341,7 @@ export class ConversationTurnDriver {
     readonly assistantBlocks: ContentBlock[];
     readonly toolCalls: readonly { id: string; name: string; arguments: string }[];
     readonly capabilities: AssembledCapabilities;
+    readonly toolFingerprints?: Readonly<Record<string, string>>;
     readonly schedulingTurn: SchedulingTurn;
     readonly schedulingEnabled: boolean;
     readonly signal: AbortSignal;
@@ -2115,11 +2355,13 @@ export class ConversationTurnDriver {
       assistantBlocks,
       toolCalls,
       capabilities,
+      toolFingerprints,
       schedulingTurn,
       schedulingEnabled,
       signal,
     } = params;
     const cid = this.host.conversationId;
+    const batchProfile = this.activeProfile();
 
     this.phaseValue = 'BatchAdmit';
     const batchAbort = new AbortController();
@@ -2127,7 +2369,7 @@ export class ConversationTurnDriver {
     const effectiveBatchSignal = AbortSignal.any([signal, batchAbort.signal]);
     try {
       // Tier 1 tool call budget check before admitting batch (avoids leaving unpaired assistant tool calls).
-      this.quotaTracker.recordToolCalls(toolCalls.length, this.host.profile.limits);
+      this.quotaTracker.recordToolCalls(toolCalls.length, batchProfile.limits);
 
     // Allocate callRefs, offload >64 KiB arguments to `.artifacts/` (or replace >1 MiB oversized args with safe placeholder
     // so the assistant+calls Journal batch NEVER breaches the 1 MiB record limit!).
@@ -2139,11 +2381,13 @@ export class ConversationTurnDriver {
       persistedRawArguments: string;
       isOversized: boolean;
       def: ToolDefinition | undefined;
+      expectedFingerprint?: string;
     }[] = toolCalls.map(tc => {
       const isOversized = oversizedRaw(tc.arguments);
       const persistedRawArguments = isOversized
         ? JSON.stringify({ _oversizedBytes: Buffer.byteLength(tc.arguments, 'utf8') })
         : referenceArguments(tc.arguments, this.host.artifactsDir);
+      const expectedFingerprint = toolFingerprints?.[tc.name];
       return {
         callRef: newCallRef(),
         callId: tc.id,
@@ -2152,6 +2396,7 @@ export class ConversationTurnDriver {
         persistedRawArguments,
         isOversized,
         def: capabilities.tools.get(tc.name),
+        ...(expectedFingerprint === undefined ? {} : { expectedFingerprint }),
       };
     });
 
@@ -2189,6 +2434,7 @@ export class ConversationTurnDriver {
           prepared: null,
           status: 'running',
           dispatchStarted: false,
+          ...(entry.expectedFingerprint === undefined ? {} : { toolFingerprint: entry.expectedFingerprint }),
           turnId,
           requestId,
           ...(schedulingEnabled
@@ -2236,6 +2482,7 @@ export class ConversationTurnDriver {
         const existingRaw = this.host.records.get(`call:${entry.callRef}`);
         const existing = isJsonObject(existingRaw) ? parseCall(entry.callRef, existingRaw) : undefined;
         const order = schedulingEnabled ? nextScheduleTerminalOrder(this.host.records, turnId) : undefined;
+        const fp = existing?.toolFingerprint ?? entry.expectedFingerprint;
         const nextRecord: CallRecord = {
           callRef: entry.callRef,
           conversationId: cid,
@@ -2246,6 +2493,7 @@ export class ConversationTurnDriver {
             : (existing?.prepared ?? null),
           status: update.status,
           dispatchStarted: update.dispatchStarted !== undefined ? update.dispatchStarted : existing?.dispatchStarted,
+          ...(fp === undefined ? {} : { toolFingerprint: fp }),
           turnId,
           requestId,
           ...(update.evidence === undefined ? {} : { evidence: update.evidence }),
@@ -2303,14 +2551,16 @@ export class ConversationTurnDriver {
       cleanup?: () => void,
     ): (() => void) => () => {
       cleanup?.();
-      void commitCallTerminal(entry, {
-        status: 'not-executed',
-        content: errorContent('cancelled', 'Queued tool call was cancelled.'),
-        isError: true,
-        error: { code: 'cancelled' },
-        prepared,
-        dispatchStarted: false,
-      }).finally(() => {
+      void runDetachedFromCommitLock(() =>
+        commitCallTerminal(entry, {
+          status: 'not-executed',
+          content: errorContent('cancelled', 'Queued tool call was cancelled.'),
+          isError: true,
+          error: { code: 'cancelled' },
+          prepared,
+          dispatchStarted: false,
+        }),
+      ).finally(() => {
         nonAckRefs.delete(entry.callRef);
         resolve();
       });
@@ -2362,7 +2612,7 @@ export class ConversationTurnDriver {
           mode: 'serial',
           start: async (_queueId, callSignal) => {
             try {
-              const policy = this.host.profile.completion;
+              const policy = batchProfile.completion;
               if (policy.mode !== 'strict' && policy.mode !== 'collaborative') {
                 await commitCallTerminal(entry, {
                   status: 'failed',
@@ -2388,7 +2638,7 @@ export class ConversationTurnDriver {
                   ...(validationMeta === undefined ? {} : { conversationMetadata: validationMeta }),
                 },
                 parentSignal: callSignal,
-                timeoutMs: this.host.profile.limits.toolExecutionTimeoutMs,
+                timeoutMs: batchProfile.limits.toolExecutionTimeoutMs,
               });
               if (evaluation.accepted) {
                 this.acceptedContractOutput = { hasOutput: true, value: evaluation.output };
@@ -2451,7 +2701,7 @@ export class ConversationTurnDriver {
             const exitSuspend = this.enterSuspendPhase();
             const exitHitl = this.quotaTracker.enterHitlWait();
             try {
-              const cfg = this.host.profile.humanInteraction;
+              const cfg = batchProfile.humanInteraction;
               const timeoutMs = askArgs.timeoutMs ?? cfg?.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS;
               const timeoutBehavior = cfg?.onAskTimeout ?? 'return_timeout_notice';
               // Single atomic journal batch commits BOTH `call:<ref>` (with `interactionId`) AND `interaction:<id>` BEFORE broadcasting!
@@ -2848,19 +3098,9 @@ export class ConversationTurnDriver {
         failCallImmediately(entry, 'invalid-arguments', `${violation.field}: ${violation.message}`);
         continue;
       }
-      let preparedArgs: unknown = rawParsed;
-      if (def.parse !== undefined) {
-        try {
-          preparedArgs = def.parse(clone(rawParsed));
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Argument parse failed';
-          failCallImmediately(entry, 'invalid-arguments', msg);
-          continue;
-        }
-      }
 
       const mode: ScheduledCall['mode'] = serialSet.has(def.name) ? 'serial' : 'parallel';
-      const effectiveApprovalPolicy = def.approvalPolicy ?? this.host.profile.humanInteraction?.approvalPolicy;
+      const effectiveApprovalPolicy = def.approvalPolicy ?? batchProfile.humanInteraction?.approvalPolicy;
       if (effectiveApprovalPolicy !== undefined && effectiveApprovalPolicy !== 'never') {
         // Hold out of premature queued ACK while approval policy is evaluated / awaiting human reply!
         nonAckRefs.add(entry.callRef);
@@ -2868,11 +3108,15 @@ export class ConversationTurnDriver {
       const { promise, resolve } = Promise.withResolvers<void>();
       allCallPromises.push(promise);
 
-      const persistedPrepared = referencePrepared(preparedArgs, this.host.artifactsDir);
-
-      const runDomainBody = async (callSignal: AbortSignal): Promise<void> => {
+      const runDomainBody = async (
+        callSignal: AbortSignal,
+        preparedArgs: unknown,
+        persistedPrepared: unknown,
+        releasePendingLease?: () => void,
+      ): Promise<void> => {
         // P1-R3-2: Never dispatch or mark `dispatchStarted: true` if already cancelled before start!
         if (callSignal.aborted) {
+          releasePendingLease?.();
           await commitCallTerminal(entry, {
             status: 'not-executed',
             content: errorContent('cancelled', 'Tool call cancelled before execution started.'),
@@ -2883,12 +3127,71 @@ export class ConversationTurnDriver {
           });
           return;
         }
-        this.activeToolCallRefs.add(entry.callRef);
-        const conv = this.host.getConversation(cid)!;
-        // Write `dispatchStarted: true` BEFORE invoking host `execute()`.
+
+        // Point 2 atomic pre-dispatch re-check + lease acquisition INSIDE commitMutex right before writing `dispatchStarted: true`!
+        let liveDef: ToolDefinition | undefined;
+        let conv: ConversationRecord | undefined;
+        const execLeaseBox: { release: (() => void) | null } = { release: null };
+        let blockedResult: { code: 'tool-disabled' | 'tool-changed' | 'cancelled'; message: string } | null = null;
+
         await this.host.runWithCommitLock(async () => {
+          if (callSignal.aborted) {
+            blockedResult = { code: 'cancelled', message: 'Tool call cancelled before execution started.' };
+          } else {
+            conv = this.host.getConversation(cid);
+            if (conv === undefined) {
+              blockedResult = { code: 'tool-disabled', message: `Conversation "${cid}" no longer exists.` };
+            } else {
+              const checked = this.recheckDomainToolBeforeDispatch(conv, entry.name, entry.expectedFingerprint);
+              if (!checked.ok) {
+                blockedResult = { code: checked.code, message: checked.message };
+              } else {
+                liveDef = checked.def;
+                execLeaseBox.release = this.host.acquireToolLease(liveDef);
+              }
+            }
+          }
+
           const existingRaw = this.host.records.get(`call:${entry.callRef}`);
           const existing = isJsonObject(existingRaw) ? parseCall(entry.callRef, existingRaw) : undefined;
+          const fp = existing?.toolFingerprint ?? entry.expectedFingerprint;
+
+          if (blockedResult !== null) {
+            const content = errorContent(blockedResult.code, blockedResult.message);
+            const order = schedulingEnabled ? nextScheduleTerminalOrder(this.host.records, turnId) : undefined;
+            const blockedRecord: CallRecord = {
+              ...(existing ?? {
+                callRef: entry.callRef,
+                conversationId: cid,
+                name: entry.name,
+                rawArguments: entry.persistedRawArguments,
+                prepared: persistedPrepared,
+                status: 'running' as const,
+                turnId,
+                requestId,
+              }),
+              prepared: persistedPrepared,
+              status: 'not-executed',
+              dispatchStarted: false,
+              ...(fp === undefined ? {} : { toolFingerprint: fp }),
+              error: { code: blockedResult.code, message: blockedResult.message },
+              receiptContent: content,
+              receiptIsError: true,
+              ...(schedulingEnabled
+                ? {
+                    schedule: {
+                      ...(existing?.schedule ?? { batchRef: responseRef, callId: entry.callId }),
+                      content,
+                      ...(order === undefined ? {} : { terminalOrder: order }),
+                    },
+                  }
+                : {}),
+            };
+            this.host.commitChanges([callChange(blockedRecord)]);
+            batchTerminal.set(entry.callRef, { content, isError: true });
+            return;
+          }
+
           const started: CallRecord = {
             ...(existing ?? {
               callRef: entry.callRef,
@@ -2902,53 +3205,67 @@ export class ConversationTurnDriver {
             }),
             prepared: persistedPrepared,
             dispatchStarted: true,
+            ...(fp === undefined ? {} : { toolFingerprint: fp }),
           };
           this.host.commitChanges([callChange(started)]);
         });
 
+        releasePendingLease?.();
+
+        if (blockedResult !== null || liveDef === undefined || conv === undefined) {
+          this.activeToolCallRefs.delete(entry.callRef);
+          schedulingTurn.notify();
+          return;
+        }
+
+        const execDef = liveDef;
+        const execConv = conv;
+        this.activeToolCallRefs.add(entry.callRef);
+
         // Background-eligible domain tool vs standard domain tool with Tier 2 watchdog.
-        const convMeta = this.frozenConversationMetadata(conv);
-        if (def.background !== undefined) {
-          const fgMs = def.background.foregroundTimeoutMs ?? DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS;
-          const lifeMs = def.background.maxLifetimeMs ?? DEFAULT_TOOL_MAX_LIFETIME_MS;
+        const convMeta = this.frozenConversationMetadata(execConv);
+        if (execDef.background !== undefined) {
+          const fgMs = execDef.background.foregroundTimeoutMs ?? DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS;
+          const lifeMs = execDef.background.maxLifetimeMs ?? DEFAULT_TOOL_MAX_LIFETIME_MS;
           const startedBg = this.host.backgroundTasks.start(
             {
               taskId: entry.callRef,
-              branchId: conv.activeBranchId,
+              branchId: execConv.activeBranchId,
               conversationKey: cid,
               turnId,
               requestId,
-              toolName: def.name,
-              allowDetach: def.background.allowDetach === true && this.host.profile.background?.allowDetach !== false,
+              toolName: execDef.name,
+              allowDetach: execDef.background.allowDetach === true && batchProfile.background?.allowDetach !== false,
             },
             {
               foregroundTimeoutMs: fgMs,
               maxLifetimeMs: lifeMs,
-              toModel: def.toModel,
-              ...(def.background.kind === undefined ? {} : { kind: def.background.kind }),
+              toModel: execDef.toModel,
+              ...(execDef.background.kind === undefined ? {} : { kind: execDef.background.kind }),
             },
             callSignal,
             bgCtx => {
               const ctx: ToolContext = {
                 sessionId: this.host.sessionId,
                 conversationId: cid,
-                parentConversationId: conv.parentId,
-                depth: conv.depth,
-                profileKey: conv.profileKey,
+                parentConversationId: execConv.parentId,
+                depth: execConv.depth,
+                profileKey: execConv.profileKey,
                 turnId,
                 callId: entry.callId,
                 callRef: entry.callRef,
-                name: def.name,
+                name: execDef.name,
                 signal: bgCtx.signal,
                 ...(convMeta === undefined ? {} : { conversationMetadata: convMeta }),
                 expiresAt: bgCtx.expiresAt,
-                reportProgress: this.makeProgressReporter(turnId, entry.callRef, def.name, bgCtx.reportProgress),
+                reportProgress: this.makeProgressReporter(turnId, entry.callRef, execDef.name, bgCtx.reportProgress),
                 ...(bgCtx.ready === undefined ? {} : { ready: bgCtx.ready }),
               };
-              return def.execute(clone(preparedArgs), ctx);
+              return execDef.execute(clone(preparedArgs), ctx);
             },
           );
           if (startedBg === null) {
+            execLeaseBox.release?.();
             await commitCallTerminal(entry, {
               status: 'failed',
               content: errorContent('background-capacity', 'Background task capacity reached.'),
@@ -2959,6 +3276,10 @@ export class ConversationTurnDriver {
             });
             return;
           }
+          const releaseBgLease = execLeaseBox.release;
+          void startedBg.exited.finally(() => {
+            releaseBgLease?.();
+          });
           const fg = await startedBg.foreground;
           if (fg.kind === 'finished') {
             if ('failure' in fg.outcome) {
@@ -2975,7 +3296,7 @@ export class ConversationTurnDriver {
               });
             } else {
               const evidence = storeEvidence(fg.outcome.value, this.host.artifactsDir);
-              const projected = projectedToolReceipt(def, evidence, fg.outcome.value, this.host.artifactsDir, {
+              const projected = projectedToolReceipt(execDef, evidence, fg.outcome.value, this.host.artifactsDir, {
                 callRef: entry.callRef,
                 sessionId: () => this.host.sessionId,
               });
@@ -3007,7 +3328,7 @@ export class ConversationTurnDriver {
           if (fg.kind === 'ready') {
             startedBg.publish();
             const evidence = storeEvidence(fg.value, this.host.artifactsDir);
-            const projected = projectedToolReceipt(def, evidence, fg.value, this.host.artifactsDir, {
+            const projected = projectedToolReceipt(execDef, evidence, fg.value, this.host.artifactsDir, {
               callRef: entry.callRef,
               sessionId: () => this.host.sessionId,
             });
@@ -3035,24 +3356,24 @@ export class ConversationTurnDriver {
         }
 
         // Standard domain tool with Tier 2 isolated single-tool watchdog + `heartbeat()`.
-        const watchdog = createToolWatchdog(this.host.profile.limits.toolExecutionTimeoutMs, callSignal);
+        const watchdog = createToolWatchdog(batchProfile.limits.toolExecutionTimeoutMs, callSignal);
         try {
           const ctx: ToolContext = {
             sessionId: this.host.sessionId,
             conversationId: cid,
-            parentConversationId: conv.parentId,
-            depth: conv.depth,
-            profileKey: conv.profileKey,
+            parentConversationId: execConv.parentId,
+            depth: execConv.depth,
+            profileKey: execConv.profileKey,
             turnId,
             callId: entry.callId,
             callRef: entry.callRef,
-            name: def.name,
+            name: execDef.name,
             signal: watchdog.signal,
             ...(convMeta === undefined ? {} : { conversationMetadata: convMeta }),
             heartbeat: () => watchdog.heartbeat(),
-            reportProgress: this.makeProgressReporter(turnId, entry.callRef, def.name),
+            reportProgress: this.makeProgressReporter(turnId, entry.callRef, execDef.name),
           };
-          const execPromise = Promise.resolve(def.execute(clone(preparedArgs), ctx));
+          const execPromise = Promise.resolve(execDef.execute(clone(preparedArgs), ctx));
           const abortedPromise = new Promise<never>((_, reject) => {
             if (watchdog.signal.aborted) {
               reject(watchdog.signal.reason ?? new ServiceError('cancelled'));
@@ -3064,7 +3385,7 @@ export class ConversationTurnDriver {
           });
           const rawValue = await Promise.race([execPromise, abortedPromise]);
           const evidence = storeEvidence(rawValue, this.host.artifactsDir);
-          const projected = projectedToolReceipt(def, evidence, rawValue, this.host.artifactsDir, {
+          const projected = projectedToolReceipt(execDef, evidence, rawValue, this.host.artifactsDir, {
             callRef: entry.callRef,
             sessionId: () => this.host.sessionId,
           });
@@ -3087,10 +3408,10 @@ export class ConversationTurnDriver {
                 ? err.code
                 : 'tool-error';
           const msg = watchdog.timedOut()
-            ? `Tool "${def.name}" exceeded toolExecutionTimeoutMs.`
+            ? `Tool "${execDef.name}" exceeded toolExecutionTimeoutMs.`
             : err instanceof Error && err.message
               ? err.message
-              : `Tool "${def.name}" failed.`;
+              : `Tool "${execDef.name}" failed.`;
           await commitCallTerminal(entry, {
             status: 'failed',
             content: errorContent(code, msg),
@@ -3101,6 +3422,7 @@ export class ConversationTurnDriver {
           });
         } finally {
           watchdog.dispose();
+          execLeaseBox.release?.();
         }
       };
 
@@ -3109,10 +3431,66 @@ export class ConversationTurnDriver {
         mode,
         start: async (_queueId, callSignal) => {
           const conv = this.host.getConversation(cid)!;
+          // Point 1 atomic pre-dispatch re-check BEFORE `parse` / `referencePrepared` / `evaluateToolApproval`
+          // (blocks disabled/changed tools before running `parse` or creating HITL, and uses fresh hot-swapped closures!).
+          const preApprovalCheck = this.recheckDomainToolBeforeDispatch(conv, entry.name, entry.expectedFingerprint);
+          if (!preApprovalCheck.ok) {
+            nonAckRefs.delete(entry.callRef);
+            try {
+              await commitCallTerminal(entry, {
+                status: 'not-executed',
+                content: errorContent(preApprovalCheck.code, preApprovalCheck.message),
+                isError: true,
+                error: { code: preApprovalCheck.code, message: preApprovalCheck.message },
+                dispatchStarted: false,
+              });
+            } finally {
+              resolve();
+            }
+            return;
+          }
+          const approvalDef = preApprovalCheck.def;
+          let preparedArgs: unknown = rawParsed;
+          if (approvalDef.parse !== undefined) {
+            try {
+              preparedArgs = approvalDef.parse(clone(rawParsed));
+            } catch (err) {
+              nonAckRefs.delete(entry.callRef);
+              const msg = err instanceof Error ? err.message : 'Argument parse failed';
+              try {
+                await commitCallTerminal(entry, {
+                  status: 'failed',
+                  content: errorContent('invalid-arguments', msg),
+                  isError: true,
+                  error: { code: 'invalid-arguments', message: msg },
+                  dispatchStarted: false,
+                });
+              } finally {
+                resolve();
+              }
+              return;
+            }
+          }
+          if (oversizedPrepared(preparedArgs)) {
+            nonAckRefs.delete(entry.callRef);
+            try {
+              await commitCallTerminal(entry, {
+                status: 'not-executed',
+                content: errorContent('tool-arguments-too-large', 'Prepared tool arguments exceed the 1 MiB byte bound.'),
+                isError: true,
+                error: { code: 'tool-arguments-too-large' },
+                dispatchStarted: false,
+              });
+            } finally {
+              resolve();
+            }
+            return;
+          }
+          const persistedPrepared = referencePrepared(preparedArgs, this.host.artifactsDir);
           const approvalMeta = this.frozenConversationMetadata(conv);
           // Layer 5 ApprovalGate (Tool > Profile > 'never'): evaluated BEFORE writing `dispatchStarted: true`.
           const approval = await evaluateToolApproval(
-            def,
+            approvalDef,
             preparedArgs,
             {
               sessionId: this.host.sessionId,
@@ -3123,10 +3501,10 @@ export class ConversationTurnDriver {
               turnId,
               callId: entry.callId,
               callRef: entry.callRef,
-              name: def.name,
+              name: approvalDef.name,
               ...(approvalMeta === undefined ? {} : { conversationMetadata: approvalMeta }),
             },
-            this.host.profile.humanInteraction?.approvalPolicy,
+            batchProfile.humanInteraction?.approvalPolicy,
           );
 
           if (approval.action === 'deny') {
@@ -3147,7 +3525,7 @@ export class ConversationTurnDriver {
           }
 
           if (approval.action === 'require_approval') {
-            const timeoutMs = this.host.profile.humanInteraction?.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
+            const timeoutMs = batchProfile.humanInteraction?.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
             const exitSuspend = this.enterSuspendPhase();
             const exitHitl = this.quotaTracker.enterHitlWait();
             let pendingCreated: Awaited<ReturnType<InteractionChannelImpl['createPending']>>;
@@ -3159,7 +3537,7 @@ export class ConversationTurnDriver {
                 callRef: entry.callRef,
                 kind: 'tool_approval',
                 payload: {
-                  toolName: def.name,
+                  toolName: approvalDef.name,
                   arguments: clone(preparedArgs),
                   summary: approval.summary,
                   ...(approval.metadata === undefined ? {} : { metadata: approval.metadata }),
@@ -3177,6 +3555,7 @@ export class ConversationTurnDriver {
                         rawArguments: entry.persistedRawArguments,
                         prepared: persistedPrepared,
                         status: 'running' as const,
+                        ...(entry.expectedFingerprint === undefined ? {} : { toolFingerprint: entry.expectedFingerprint }),
                         turnId,
                         requestId,
                         ...(schedulingEnabled ? { schedule: { batchRef: responseRef, callId: entry.callId } } : {}),
@@ -3214,10 +3593,22 @@ export class ConversationTurnDriver {
 
             // Monitor resolution asynchronously without blocking this slot-released start() promise!
             void (async () => {
+              let releasePendingLease: (() => void) | null = null;
+              const releasePending = (): void => {
+                releasePendingLease?.();
+                releasePendingLease = null;
+              };
               try {
                 const outcome = await raceWithAbort(settled, effectiveBatchSignal);
                 exitHitl();
                 exitSuspend();
+                // Clean session shutdown (`session.close()`) leaves unexpired pending HITL untouched on disk!
+                if (this.host.sessionSignal.aborted && this.pendingCancel === null) {
+                  nonAckRefs.delete(entry.callRef);
+                  schedulingTurn.scheduler.finishWithoutSlot(entry.callRef);
+                  resolve();
+                  return;
+                }
                 if (outcome === 'aborted' || outcome.status === 'cancelled') {
                   nonAckRefs.delete(entry.callRef);
                   await commitCallTerminal(entry, {
@@ -3266,17 +3657,23 @@ export class ConversationTurnDriver {
                   return;
                 }
 
-                // Approved! High-priority slot reclaim in TurnScheduler, then execute!
+                // Approved! Hold approved-pending lease until `runDomainBody` re-checks inside `commitMutex`, then reclaim slot!
+                const currentLiveDef = this.effectiveTurnSurface().allTools.get(entry.name);
+                if (currentLiveDef !== undefined) {
+                  releasePendingLease = this.host.acquireToolLease(currentLiveDef);
+                }
                 nonAckRefs.delete(entry.callRef);
                 schedulingTurn.notify();
                 const resumed = schedulingTurn.scheduler.resumeApproved(entry.callRef, async (_q, approvedSignal) => {
                   try {
-                    await runDomainBody(approvedSignal);
+                    await runDomainBody(approvedSignal, preparedArgs, persistedPrepared, releasePending);
                   } finally {
+                    releasePending();
                     resolve();
                   }
                 });
                 if (!resumed) {
+                  releasePending();
                   await commitCallTerminal(entry, {
                     status: 'failed',
                     content: errorContent('cancelled', 'Scheduler closed before approved tool could run.'),
@@ -3289,6 +3686,7 @@ export class ConversationTurnDriver {
                   resolve();
                 }
               } catch (err) {
+                releasePending();
                 exitHitl();
                 exitSuspend();
                 nonAckRefs.delete(entry.callRef);
@@ -3301,7 +3699,7 @@ export class ConversationTurnDriver {
                   interactionId: interaction.interactionId,
                   prepared: preparedArgs,
                   dispatchStarted: false,
-                });
+                }).catch(() => undefined);
                 schedulingTurn.scheduler.finishWithoutSlot(entry.callRef);
                 resolve();
               }
@@ -3314,12 +3712,12 @@ export class ConversationTurnDriver {
             schedulingTurn.notify();
           }
           try {
-            await runDomainBody(AbortSignal.any([callSignal, batchAbort.signal]));
+            await runDomainBody(AbortSignal.any([callSignal, batchAbort.signal]), preparedArgs, persistedPrepared);
           } finally {
             resolve();
           }
         },
-        cancelQueued: makeCancelQueued(entry, preparedArgs, resolve),
+        cancelQueued: makeCancelQueued(entry, rawParsed, resolve),
       });
     }
 
@@ -3448,11 +3846,12 @@ export class ConversationTurnDriver {
     recallRequestRef?: string;
   }> {
     const cid = this.host.conversationId;
+    const surface = this.effectiveTurnSurface();
+    const profile = this.activeProfile(surface);
 
     if (role === 'search-tools') {
       const { query } = parseSearchToolsArguments(rawParsed);
       const matches = searchDeferredTools(query, capabilities.deferredPool);
-      for (const match of matches) this.admittedDeferredTools.add(match.name);
       const value = { query, matches: matches.map(m => ({ name: m.name, description: m.description })) };
       return {
         content: JSON.stringify(value),
@@ -3466,7 +3865,7 @@ export class ConversationTurnDriver {
 
     if (role === 'skill-search') {
       const { query } = parseSearchSkillsArguments(rawParsed);
-      const entries = this.host.profile.knowledge?.discoverableSkills?.entries ?? [];
+      const entries = profile.knowledge?.discoverableSkills?.entries ?? [];
       const hits = searchSkillCatalog(query, entries);
       for (const h of hits) this.searchSkillHitIds.add(h.id);
       const value = { query, matches: hits };
@@ -3480,12 +3879,12 @@ export class ConversationTurnDriver {
     if (role === 'skill-load') {
       const { id } = parseLoadSkillArguments(rawParsed);
       const allowedIds = new Set<string>([
-        ...(this.host.profile.knowledge?.defaultSkills ?? []),
-        ...(this.host.profile.knowledge?.onDemandSkills ?? []),
-        ...(this.host.profile.knowledge?.discoverableSkills?.entries.map(e => e.id) ?? []),
+        ...(profile.knowledge?.defaultSkills ?? []),
+        ...(profile.knowledge?.onDemandSkills ?? []),
+        ...(profile.knowledge?.discoverableSkills?.entries.map(e => e.id) ?? []),
         ...this.searchSkillHitIds,
       ]);
-      const body = loadSkillBody(id, allowedIds, this.host.skillSnapshot);
+      const body = loadSkillBody(id, allowedIds, this.host.getSkillSnapshot());
       const value = { id, content: body };
       return { content: JSON.stringify(value), evidence: { value } };
     }
@@ -3544,15 +3943,15 @@ export class ConversationTurnDriver {
       const scope = `${cid}:${activeView?.viewId ?? 'none'}`;
       const found = searchCompactedRecall(items, args.query, scope, args.cursor);
       let synthesisStatus: 'off' | 'skipped' | 'answered' | 'ambiguous' | 'unavailable' =
-        this.host.profile.context?.recall?.synthesis === true ? 'skipped' : 'off';
+        profile.context?.recall?.synthesis === true ? 'skipped' : 'off';
       let answer: string | null = null;
       let citations: string[] = [];
       let recallRequestRef: string | undefined;
 
-      if (this.host.profile.context?.recall?.synthesis === true && found.selected.length > 0) {
+      if (profile.context?.recall?.synthesis === true && found.selected.length > 0) {
         const baseFormatted = formatRecallEvidence(found.selected, found.phrase, undefined, found.next);
         const conv = this.host.getConversation(cid)!;
-        const binding = this.host.modelCatalog.get(conv.activeBinding.model)!;
+        const binding = surface.modelCatalog.get(conv.activeBinding.model)!;
         const maxOut = Math.min(512, effectiveMaxOutputTokens(binding.entry, 512, binding.provider));
         const synthMessages = buildRecallSynthesisMessages(args.query, found.selected, found.phrase, {
           model: binding.model,
@@ -3627,7 +4026,7 @@ export class ConversationTurnDriver {
         if (args.conversationId !== undefined && args.conversationId !== cid) {
           throw new ServiceError('board-access-denied', 403, { conversationId: args.conversationId });
         }
-        const boardCfg = this.host.profile.taskBoard;
+        const boardCfg = profile.taskBoard;
         if (boardCfg === undefined) {
           throw new ServiceError('invalid-arguments', 400, { reason: 'task-board-disabled' });
         }
@@ -3668,8 +4067,8 @@ export class ConversationTurnDriver {
       const allowed = canReadConversationTaskBoard({
         callerId: cid,
         targetId,
-        callerProfile: this.host.profile,
-        targetProfile: this.host.getProfile(targetConv.profileKey),
+        callerProfile: profile,
+        targetProfile: surface.profiles.get(targetConv.profileKey),
         isDescendant: (anc, tgt) => this.host.isDescendant(anc, tgt),
       });
       if (!allowed) {
@@ -3819,7 +4218,8 @@ export class ConversationTurnDriver {
 
     // 3. Enforce CompletionPolicy (`strict` rejects plain reply without `submit_turn_output`).
     //    Persist correction as a paired `synthetic: true` exchange (NEVER forge a `role: 'user'` message!).
-    if (candidate.kind === 'reply' && this.host.profile.completion.mode === 'strict') {
+    const gateProfile = this.activeProfile();
+    if (candidate.kind === 'reply' && gateProfile.completion.mode === 'strict') {
       await this.host.runWithCommitLock(async () => {
         const conv = this.host.getConversation(cid)!;
         const stamp = now();
@@ -3854,7 +4254,7 @@ export class ConversationTurnDriver {
     }
 
     // 3b. Enforce optional TaskBoard clean-settle guard (`requireCleanOnSettle`, max once per board `rev`).
-    if (this.host.profile.taskBoard?.requireCleanOnSettle === true) {
+    if (gateProfile.taskBoard?.requireCleanOnSettle === true) {
       const board = loadTaskBoard(this.host.records, cid);
       const inProgressIds = board === null
         ? []
@@ -3905,7 +4305,7 @@ export class ConversationTurnDriver {
     // 3c. Evaluate optional host settle policy (`settlePresets[activeBinding.settlePreset]` or `onBeforeSettle`).
     let resolvedOutput = candidate.kind === 'contract' ? candidate.output : candidate.text;
     const convSnapshot = this.host.getConversation(cid)!;
-    const completion = this.host.profile.completion;
+    const completion = gateProfile.completion;
     const activePreset = convSnapshot.activeBinding.settlePreset;
     let policyFn: SettlePolicyFn | undefined;
     let effectivePreset: string | null = null;

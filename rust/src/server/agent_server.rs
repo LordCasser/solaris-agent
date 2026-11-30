@@ -7,20 +7,31 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
 use crate::core::model::selection::lookup_catalog_model;
-use crate::definitions::provider::validate_provider;
-use crate::definitions::{BoxFuture, McpToolSource, ProfileDefinition, ToolDefinition};
+use crate::core::model::skill_catalog::{
+    collect_skill_snapshot_strict, commit_staged_skill_snapshot, load_skill_snapshot,
+    stage_skill_snapshot_tmp, write_skill_snapshot_atomic,
+};
+use crate::core::tool::registry::{
+    ConversationToolsSnapshot, child_cap_tools, compute_tools_changed_event,
+    evaluate_conversation_tools,
+};
+use crate::definitions::{
+    BoxFuture, DEFAULT_TOOL_GROUP, McpToolSource, ProfileDefinition, ToolDefinition, ToolPoolMode,
+    valid_tool_group,
+};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, conversation_change, parse_compaction_key,
-    parse_turn_key, session_meta_change,
+    CONVERSATION_PREFIX, ConversationToolPool, SESSION_META_KEY, SESSION_SCHEMA_VERSION,
+    conversation_change, load_compaction_view, parse_compaction_key, parse_pending_directive_key,
+    parse_turn_key, session_meta_change, validate_session_schema_version,
 };
 use crate::records::task_board::{
     build_initial_task_board, parse_task_board_key, task_board_change,
@@ -29,6 +40,12 @@ use crate::records::timeline::{
     BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, chain, checked_timeline,
 };
 use crate::server::implementation::compute_session_implementation_hash;
+use crate::server::surface::{
+    EffectiveSurface, HostSurfaceSnapshot, InFlightToolTracker, ServerToolEntry, ToolGroupUpdate,
+    ToolListFilter, UpdateSurfacePatch, UpdateSurfaceResult, build_surface_snapshot,
+    canonical_surface_descriptor, check_not_reentrant, collect_retired_tool_targets,
+    server_list_tools, surface_handlers_equal,
+};
 use crate::session::timeline_commit::{commit_with_timeline, point_ready};
 use crate::session::{CredentialResolverFn, InteractionCallbackFn, Session};
 use crate::storage::{
@@ -352,6 +369,7 @@ fn locked_cleanup_session_paths(
                 Err(_) => {
                     // Fallback (e.g. Windows lock preventing directory rename): delete data while locked.
                     let _ = fs::remove_file(&paths.journal_path);
+                    let _ = fs::remove_file(&paths.skills_path);
                     let _ = fs::remove_dir_all(&paths.artifacts_dir);
                     if paths.response_artifacts_dir != paths.artifacts_dir {
                         let _ = fs::remove_dir_all(&paths.response_artifacts_dir);
@@ -376,6 +394,7 @@ fn locked_cleanup_session_paths(
         // Rollback on a pre-existing session directory we did NOT create: remove only our data
         // and stage-rename our lock file while still holding the lock.
         let _ = fs::remove_file(&paths.journal_path);
+        let _ = fs::remove_file(&paths.skills_path);
         let _ = fs::remove_dir_all(&paths.artifacts_dir);
         if paths.response_artifacts_dir != paths.artifacts_dir {
             let _ = fs::remove_dir_all(&paths.response_artifacts_dir);
@@ -396,8 +415,9 @@ fn locked_cleanup_session_paths(
         return;
     }
 
-    // Flat layout: remove ONLY `<sid>.jsonl`, `<sid>.artifacts`, `<sid>.index` (NEVER `sessions_root.join(sid)`!).
+    // Flat layout: remove ONLY `<sid>.jsonl`, `<sid>.skills.json`, `<sid>.artifacts`, `<sid>.index` (NEVER `sessions_root.join(sid)`!).
     let _ = fs::remove_file(&paths.journal_path);
+    let _ = fs::remove_file(&paths.skills_path);
     let _ = fs::remove_dir_all(&paths.artifacts_dir);
     if paths.response_artifacts_dir != paths.artifacts_dir {
         let _ = fs::remove_dir_all(&paths.response_artifacts_dir);
@@ -444,9 +464,12 @@ pub struct AgentServerOptions {
     pub data_dir: PathBuf,
     pub storage: StorageOptions,
     pub profiles: Vec<ProfileDefinition>,
+    pub default_profile_id: Option<String>,
     pub providers: Vec<Value>,
     pub registered_tools: Vec<ToolDefinition>,
+    pub tool_groups: BTreeMap<String, ToolGroupUpdate>,
     pub mcp_sources: Vec<McpToolSource>,
+    pub workspace_instructions: Option<String>,
     pub resolve_credential: Option<CredentialResolverFn>,
     pub resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
     pub protocol: Option<Arc<dyn Protocol>>,
@@ -463,14 +486,41 @@ impl AgentServerOptions {
             data_dir: data_dir.into(),
             storage: StorageOptions::default(),
             profiles,
+            default_profile_id: None,
             providers,
             registered_tools: Vec::new(),
+            tool_groups: BTreeMap::new(),
             mcp_sources: Vec::new(),
+            workspace_instructions: None,
             resolve_credential: None,
             resolve_spawn_metadata: None,
             protocol: None,
             on_interaction: None,
         }
+    }
+
+    pub fn with_default_profile_id(mut self, id: impl Into<String>) -> Self {
+        self.default_profile_id = Some(id.into());
+        self
+    }
+
+    pub fn with_tool_groups(mut self, tool_groups: BTreeMap<String, ToolGroupUpdate>) -> Self {
+        self.tool_groups = tool_groups;
+        self
+    }
+
+    pub fn with_tool_group(
+        mut self,
+        group_id: impl Into<String>,
+        update: ToolGroupUpdate,
+    ) -> Self {
+        self.tool_groups.insert(group_id.into(), update);
+        self
+    }
+
+    pub fn with_workspace_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.workspace_instructions = Some(instructions.into());
+        self
     }
 
     pub fn with_storage(mut self, storage: StorageOptions) -> Self {
@@ -552,37 +602,36 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
     }
 }
 
-/// Fast zero-side-effect check of line 1's `session:meta.sessionId` before opening a writable
-/// `Journal` (prevents tail repair or derived index mutation when a case-insensitive alias path
-/// resolves to another session's file). Returns `404 session-not-found` only when line 1 parses
-/// cleanly with an authoritative `session:meta.sessionId != expected_session_id`; otherwise defers
-/// full validation to `Journal::open_with`.
-fn verify_readonly_meta_session_id(journal_path: &Path, expected_session_id: &str) -> Result<()> {
-    let Ok(file) = File::open(journal_path) else {
-        return Ok(());
-    };
-    let mut reader = io::BufReader::new(file);
-    let mut first_line = String::new();
-    let Ok(n) = io::BufRead::read_line(&mut reader, &mut first_line) else {
-        return Ok(());
-    };
-    if n == 0 || !first_line.ends_with('\n') {
+/// Fast zero-side-effect check of line 1's `session:meta.sessionId` and `schemaVersion` before
+/// opening a writable or read-only `Journal` (prevents tail repair or derived index mutation on
+/// case-insensitive aliases or unsupported v4 journals, and guarantees v6+ journals with extended
+/// line 2+ shapes return `409 session-schema-unsupported` instead of `503 corrupt-session`).
+fn verify_readonly_first_line_meta(first_line: &str, expected_session_id: &str) -> Result<()> {
+    if !first_line.ends_with('\n') {
         return Ok(());
     }
-    let Ok(parsed) = serde_json::from_str::<Value>(&first_line) else {
+    let Ok(parsed) = serde_json::from_str::<Value>(first_line) else {
         return Ok(());
     };
     if let Some(changes) = parsed.get("changes").and_then(Value::as_array) {
         for ch in changes {
             if ch.get("id").and_then(Value::as_str) == Some(SESSION_META_KEY)
-                && let Some(meta_sid) = ch
-                    .get("value")
-                    .and_then(|v| v.get("sessionId"))
-                    .and_then(Value::as_str)
+                && let Some(meta) = ch.get("value").filter(|v| v.is_object())
             {
-                if meta_sid != expected_session_id {
+                if let Some(meta_sid) = meta.get("sessionId").and_then(Value::as_str)
+                    && meta_sid != expected_session_id
+                {
                     return Err(Error::new("session-not-found", 404)
                         .with_details(json!({"sessionId": expected_session_id})));
+                }
+                let found = meta.get("schemaVersion").cloned().unwrap_or(Value::Null);
+                if found.as_u64() != Some(SESSION_SCHEMA_VERSION) {
+                    return Err(
+                        Error::new("session-schema-unsupported", 409).with_details(json!({
+                            "found": found,
+                            "supported": SESSION_SCHEMA_VERSION,
+                        })),
+                    );
                 }
                 return Ok(());
             }
@@ -591,10 +640,41 @@ fn verify_readonly_meta_session_id(journal_path: &Path, expected_session_id: &st
     Ok(())
 }
 
+fn verify_readonly_meta_from_path(journal_path: &Path, expected_session_id: &str) -> Result<()> {
+    let Ok(file) = File::open(journal_path) else {
+        return Ok(());
+    };
+    let mut reader = io::BufReader::new(file);
+    let mut first_line = String::new();
+    let Ok(n) = io::BufRead::read_line(&mut reader, &mut first_line) else {
+        return Ok(());
+    };
+    if n == 0 {
+        return Ok(());
+    }
+    verify_readonly_first_line_meta(&first_line, expected_session_id)
+}
+
+fn verify_readonly_meta_from_bytes(bytes: &[u8], expected_session_id: &str) -> Result<()> {
+    let Some(nl_pos) = bytes.iter().position(|&b| b == b'\n') else {
+        return Ok(());
+    };
+    let Ok(first_line) = std::str::from_utf8(&bytes[..=nl_pos]) else {
+        return Ok(());
+    };
+    verify_readonly_first_line_meta(first_line, expected_session_id)
+}
+
 struct ServerLifecycle {
     closed: bool,
-    /// In-flight server lifecycle operations (`create_session`, `open_session`, `delete_session`, `fork_session`).
+    /// In-flight server lifecycle operations (`create_session`, `open_session`, `delete_session`, `fork_session`, `update_surface`).
     active_ops: usize,
+    /// In-flight session opening operations (`create_session`, `open_session`, `fork_session`).
+    /// `update_surface` waits for `opening_sessions == 0` under `surface_updating = true` so no
+    /// concurrently opening session can miss a snapshot swap or skill refresh.
+    opening_sessions: usize,
+    /// True while `update_surface` is draining openings & executing the atomic surface swap.
+    surface_updating: bool,
     /// Sessions actively draining inside `Session::close()` (inserted by `on_closing`, cleared ONLY by `on_close`).
     closing: HashSet<String>,
     /// Sessions currently owned exclusively by an in-flight server operation (cleared ONLY by `ServerOpGuard::drop`).
@@ -605,6 +685,22 @@ struct ServerLifecycle {
     identity_by_session: HashMap<String, FileIdentity>,
     /// Journal `FileIdentity` entries currently undergoing `delete_session` cleanup (cleared by RAII guard).
     deleting_by_identity: HashSet<FileIdentity>,
+}
+
+/// RAII guard for `surface_updating` flag & `active_ops` during `AgentServer::update_surface`.
+struct SurfaceUpdateGuard<'a> {
+    lifecycle: &'a Mutex<ServerLifecycle>,
+    notify: &'a Notify,
+}
+
+impl Drop for SurfaceUpdateGuard<'_> {
+    fn drop(&mut self) {
+        let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        lc.surface_updating = false;
+        lc.active_ops = lc.active_ops.saturating_sub(1);
+        drop(lc);
+        self.notify.notify_waiters();
+    }
 }
 
 /// RAII tracker for an in-flight `delete_session` journal `FileIdentity`.
@@ -630,12 +726,16 @@ struct ServerOpGuard<'a> {
     lifecycle: &'a Mutex<ServerLifecycle>,
     notify: &'a Notify,
     exclusive_session_id: Option<String>,
+    counts_as_opening: bool,
 }
 
 impl Drop for ServerOpGuard<'_> {
     fn drop(&mut self) {
         let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         lc.active_ops = lc.active_ops.saturating_sub(1);
+        if self.counts_as_opening {
+            lc.opening_sessions = lc.opening_sessions.saturating_sub(1);
+        }
         if let Some(ref sid) = self.exclusive_session_id {
             lc.exclusive_ops.remove(sid);
         }
@@ -671,16 +771,17 @@ impl Drop for HeldSessionLockGuard {
     }
 }
 
-/// In-process Solaris Agent host holding volume/session exclusive ownership locks and Session registry.
+/// In-process Solaris Agent host holding volume/session exclusive ownership locks,
+/// versioned `HostSurfaceSnapshot`, and Session registry.
 pub struct AgentServer {
     data_dir: PathBuf,
     storage: StorageOptions,
     sessions_root: PathBuf,
     lock: Mutex<Option<VolumeLock>>,
     session_locks: Arc<Mutex<HashMap<String, VolumeLock>>>,
-    profiles: BTreeMap<String, ProfileDefinition>,
-    providers: BTreeMap<String, Value>,
-    registered_tools: BTreeMap<String, ToolDefinition>,
+    surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
+    update_mutex: tokio::sync::Mutex<()>,
+    in_flight_tools: Arc<InFlightToolTracker>,
     resolve_credential: CredentialResolverFn,
     resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
     protocol: Option<Arc<dyn Protocol>>,
@@ -694,6 +795,22 @@ pub struct AgentServer {
 }
 
 impl AgentServer {
+    fn surface_snapshot(&self) -> Arc<HostSurfaceSnapshot> {
+        Arc::clone(&self.surface.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.surface_snapshot().generation
+    }
+
+    /// Read-only enumeration of currently registered tools on this server.
+    /// Passing `filter.owner == Some(ToolOwner::System)` returns an empty vector because
+    /// built-in system tools are capability-mounted per conversation.
+    pub fn list_tools(&self, filter: Option<ToolListFilter>) -> Result<Vec<ServerToolEntry>> {
+        self.ensure_open()?;
+        let snap = self.surface_snapshot();
+        Ok(server_list_tools(&snap, filter.as_ref()))
+    }
     fn ensure_open(&self) -> Result<()> {
         if self
             .lifecycle
@@ -882,14 +999,21 @@ impl AgentServer {
             return Err(Error::new("session-not-found", 404)
                 .with_details(json!({"sessionId": session_id})));
         }
+        // Strictly check `session:meta.schemaVersion == 5` BEFORE parsing any `conversation:*` record!
+        if let Err(err) = validate_session_schema_version(journal.records()) {
+            drop(journal);
+            return Err(err);
+        }
+        let skill_snapshot = load_skill_snapshot(&paths.skills_path)?;
         let (registered, on_closing, on_close) = self.make_session_hooks();
         let session = Session::new(
             session_id.to_owned(),
             journal,
             paths.artifacts_dir.clone(),
-            self.profiles.clone(),
-            self.providers.clone(),
-            self.registered_tools.clone(),
+            paths.skills_path.clone(),
+            skill_snapshot,
+            Arc::clone(&self.surface),
+            Arc::clone(&self.in_flight_tools),
             Arc::clone(&self.resolve_credential),
             self.resolve_spawn_metadata.clone(),
             self.protocol.clone(),
@@ -984,9 +1108,6 @@ impl AgentServer {
     /// Create a new durable Session initialized with root `main` Conversation and start safePoint (P2-4 atomic batch!).
     pub async fn create_session(&self, opts: CreateSessionOptions) -> Result<Arc<Session>> {
         self.ensure_open()?;
-        let profile = self.profiles.get(&opts.profile_id).ok_or_else(|| {
-            Error::new("unknown-profile", 404).with_details(json!({"profileId": opts.profile_id}))
-        })?;
         let sid = opts.session_id.unwrap_or_else(new_ref);
         let paths = self.paths_for(&sid)?;
         if let Some(ref m) = opts.metadata
@@ -994,6 +1115,65 @@ impl AgentServer {
         {
             return Err(Error::new("invalid-input", 400).with_details(json!({"field": "metadata"})));
         }
+
+        // Atomically acquire per-session exclusivity, `active_ops`, and `opening_sessions` under
+        // `lifecycle` (waiting while any `update_surface` is in progress).
+        let _op_guard = loop {
+            let mut notified = pin!(self.lifecycle_notify.notified());
+            notified.as_mut().enable();
+            let acquired = {
+                let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.closed {
+                    return Err(Error::new("server-closed", 503));
+                }
+                if lc.closing.contains(&sid) {
+                    return Err(self.transitioning_error(&sid));
+                }
+                if lc.surface_updating || lc.exclusive_ops.contains(&sid) {
+                    None
+                } else {
+                    if self
+                        .open_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&sid)
+                        || paths.journal_path.exists()
+                    {
+                        return Err(Error::new("session-already-exists", 409)
+                            .with_details(json!({"sessionId": sid})));
+                    }
+                    lc.active_ops += 1;
+                    lc.opening_sessions += 1;
+                    lc.exclusive_ops.insert(sid.clone());
+                    Some(ServerOpGuard {
+                        lifecycle: &self.lifecycle,
+                        notify: &self.lifecycle_notify,
+                        exclusive_session_id: Some(sid.clone()),
+                        counts_as_opening: true,
+                    })
+                }
+            };
+            if let Some(guard) = acquired {
+                break guard;
+            }
+            notified.await;
+        };
+
+        let surface = self.surface_snapshot();
+        let resolved_profile_id = if opts.profile_id.is_empty() {
+            surface
+                .default_profile_id
+                .clone()
+                .ok_or_else(|| {
+                    Error::new("unknown-profile", 404).with_details(json!({"profileId": ""}))
+                })?
+        } else {
+            opts.profile_id.clone()
+        };
+        let profile = surface.profiles.get(&resolved_profile_id).ok_or_else(|| {
+            Error::new("unknown-profile", 404)
+                .with_details(json!({"profileId": resolved_profile_id}))
+        })?;
         if profile.task_board.is_none()
             && opts.initial_tasks.as_ref().is_some_and(|t| !t.is_empty())
         {
@@ -1013,47 +1193,10 @@ impl AgentServer {
             )?,
             None => None,
         };
-
-        // Atomically acquire per-session exclusivity & `active_ops` under `lifecycle` (serializes
-        // concurrent `create_session`/`open_session`/`delete_session` on `sid` even in `Volume` scope).
-        let _op_guard = loop {
-            let mut notified = pin!(self.lifecycle_notify.notified());
-            notified.as_mut().enable();
-            let acquired = {
-                let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                if lc.closed {
-                    return Err(Error::new("server-closed", 503));
-                }
-                if lc.closing.contains(&sid) {
-                    return Err(self.transitioning_error(&sid));
-                }
-                if lc.exclusive_ops.contains(&sid) {
-                    None
-                } else {
-                    if self
-                        .open_sessions
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains_key(&sid)
-                        || paths.journal_path.exists()
-                    {
-                        return Err(Error::new("session-already-exists", 409)
-                            .with_details(json!({"sessionId": sid})));
-                    }
-                    lc.active_ops += 1;
-                    lc.exclusive_ops.insert(sid.clone());
-                    Some(ServerOpGuard {
-                        lifecycle: &self.lifecycle,
-                        notify: &self.lifecycle_notify,
-                        exclusive_session_id: Some(sid.clone()),
-                    })
-                }
-            };
-            if let Some(guard) = acquired {
-                break guard;
-            }
-            notified.await;
-        };
+        let skill_snapshot = collect_skill_snapshot_strict(
+            &surface.profiles,
+            std::slice::from_ref(&resolved_profile_id),
+        )?;
 
         let (acquired_lock, dir_created) =
             if self.storage.lock_scope == StorageLockScope::Session {
@@ -1081,16 +1224,26 @@ impl AgentServer {
             }
         };
 
+        if !skill_snapshot.is_empty()
+            && let Err(err) = write_skill_snapshot_atomic(&paths.skills_path, &skill_snapshot)
+        {
+            journal.close();
+            locked_cleanup_session_paths(&self.sessions_root, &paths, acquired_lock, dir_created);
+            return Err(err);
+        }
+
         let impl_hash = compute_session_implementation_hash(
-            &opts.profile_id,
-            &self.profiles,
-            &self.providers,
-            &self.registered_tools,
-            std::slice::from_ref(&opts.profile_id),
+            &resolved_profile_id,
+            &surface.profiles,
+            &surface.providers,
+            &surface.core_tools,
+            surface.workspace_instructions.as_deref(),
+            std::slice::from_ref(&resolved_profile_id),
         );
         let mut meta_rec = json!({
+            "schemaVersion": SESSION_SCHEMA_VERSION,
             "sessionId": sid,
-            "rootProfileId": opts.profile_id,
+            "rootProfileId": resolved_profile_id,
             "foregroundConversationId": "main",
             "createdAt": stamp,
             "updatedAt": stamp,
@@ -1104,9 +1257,9 @@ impl AgentServer {
             .human_interaction
             .as_ref()
             .is_some_and(|h| h.allow_ask_user);
+        // `activeBinding.tools` is omitted by default (follow `toolPool`).
         let mut active_binding = json!({
             "model": profile.models.default,
-            "tools": profile.tools,
             "instructions": profile.instructions,
             "allowAskUser": allow_ask,
             "loadedSkills": [],
@@ -1121,6 +1274,17 @@ impl AgentServer {
             active_binding["turnDurationMs"] = json!(td);
         }
 
+        let eff_surface = EffectiveSurface::from_single(Arc::clone(&surface));
+        let root_pool = match profile.effective_tool_pool().mode {
+            ToolPoolMode::Dynamic => ConversationToolPool::Dynamic {
+                allowed_tools: None,
+                allowed_groups: None,
+            },
+            ToolPoolMode::Locked => ConversationToolPool::Locked {
+                tools: child_cap_tools(profile, &eff_surface),
+            },
+        };
+
         let own_max_depth = profile
             .delegation
             .as_ref()
@@ -1132,12 +1296,11 @@ impl AgentServer {
             "parentId": Value::Null,
             "depth": 0,
             "remainingDepth": own_max_depth,
-            "profileKey": opts.profile_id,
+            "profileKey": resolved_profile_id,
             "retention": profile.retention.as_str(),
             "lifecycle": "idle",
             "activeBranchId": initial_branch_id,
-            "birthTools": profile.tools,
-            "discoveredTools": [],
+            "toolPool": root_pool.to_json(),
             "activeBinding": active_binding,
             "stagedBackfills": [],
             "messageCount": 0,
@@ -1174,9 +1337,10 @@ impl AgentServer {
             sid.clone(),
             journal,
             paths.artifacts_dir.clone(),
-            self.profiles.clone(),
-            self.providers.clone(),
-            self.registered_tools.clone(),
+            paths.skills_path.clone(),
+            skill_snapshot,
+            Arc::clone(&self.surface),
+            Arc::clone(&self.in_flight_tools),
             Arc::clone(&self.resolve_credential),
             self.resolve_spawn_metadata.clone(),
             self.protocol.clone(),
@@ -1246,15 +1410,17 @@ impl AgentServer {
                             .with_details(json!({"sessionId": session_id})));
                     }
                 }
-                if lc.exclusive_ops.contains(session_id) {
+                if lc.surface_updating || lc.exclusive_ops.contains(session_id) {
                     None
                 } else {
                     lc.active_ops += 1;
+                    lc.opening_sessions += 1;
                     lc.exclusive_ops.insert(session_id.to_owned());
                     Some(ServerOpGuard {
                         lifecycle: &self.lifecycle,
                         notify: &self.lifecycle_notify,
                         exclusive_session_id: Some(session_id.to_owned()),
+                        counts_as_opening: true,
                     })
                 }
             };
@@ -1273,7 +1439,7 @@ impl AgentServer {
         } else {
             None
         };
-        verify_readonly_meta_session_id(&paths.journal_path, session_id)?;
+        verify_readonly_meta_from_path(&paths.journal_path, session_id)?;
         let (session, registered) = self.open_journal_and_build_session(session_id, &paths)?;
         let journal_ident = file_identity(&paths.journal_path);
         if let Err((err, mut returned_lock)) = self.register_opened_session(
@@ -1391,6 +1557,7 @@ impl AgentServer {
                         lifecycle: &self.lifecycle,
                         notify: &self.lifecycle_notify,
                         exclusive_session_id: Some(session_id.to_owned()),
+                        counts_as_opening: false,
                     };
                     Some((guard, existing, taken_lock, del_ident))
                 }
@@ -1427,6 +1594,7 @@ impl AgentServer {
                     self.acquire_existing_session_lock(&paths)?,
                 ));
             }
+            verify_readonly_meta_from_path(&paths.journal_path, session_id)?;
             let journal = Journal::open_with(
                 &paths.journal_path,
                 JournalOpenOptions {
@@ -1444,6 +1612,7 @@ impl AgentServer {
                 return Err(Error::new("session-not-found", 404)
                     .with_details(json!({"sessionId": session_id})));
             }
+            validate_session_schema_version(journal.records())?;
             let ready = point_ready(journal.records());
             if !ready {
                 return Err(Error::new("session-busy", 409)
@@ -1526,7 +1695,7 @@ impl AgentServer {
                         return Err(Error::new("session-not-found", 404)
                             .with_details(json!({"sessionId": source_session_id})));
                     }
-                    verify_readonly_meta_session_id(&source_paths.journal_path, source_session_id)?;
+                    verify_readonly_meta_from_path(&source_paths.journal_path, source_session_id)?;
                 }
                 if new_sid == source_session_id
                     || open.contains_key(&new_sid)
@@ -1538,15 +1707,17 @@ impl AgentServer {
                 if lc.closing.contains(&new_sid) {
                     return Err(self.transitioning_error(&new_sid));
                 }
-                if lc.exclusive_ops.contains(&new_sid) {
+                if lc.surface_updating || lc.exclusive_ops.contains(&new_sid) {
                     None
                 } else {
                     lc.active_ops += 1;
+                    lc.opening_sessions += 1;
                     lc.exclusive_ops.insert(new_sid.clone());
                     let guard = ServerOpGuard {
                         lifecycle: &self.lifecycle,
                         notify: &self.lifecycle_notify,
                         exclusive_session_id: Some(new_sid.clone()),
+                        counts_as_opening: true,
                     };
                     Some((guard, src_sess))
                 }
@@ -1581,6 +1752,7 @@ impl AgentServer {
             src_is_compatible: bool,
         }
 
+        let surface_for_fork = self.surface_snapshot();
         let resolve_cut = |records: &BTreeMap<String, Value>,
                            latest_seq: u64,
                            live_busy: bool|
@@ -1599,9 +1771,10 @@ impl AgentServer {
             src_extra.sort();
             let src_avail_hash = compute_session_implementation_hash(
                 src_root_pid,
-                &self.profiles,
-                &self.providers,
-                &self.registered_tools,
+                &surface_for_fork.profiles,
+                &surface_for_fork.providers,
+                &surface_for_fork.core_tools,
+                surface_for_fork.workspace_instructions.as_deref(),
                 &src_extra,
             );
             let src_bound_hash = records
@@ -1695,6 +1868,7 @@ impl AgentServer {
                 }
                 Err(_) => return Err(Error::new("storage-failed", 503)),
             };
+            verify_readonly_meta_from_bytes(&bytes, source_session_id)?;
             let tmp_journal = Journal::open_with(
                 &source_paths.journal_path,
                 JournalOpenOptions {
@@ -1712,6 +1886,7 @@ impl AgentServer {
                 return Err(Error::new("session-not-found", 404)
                     .with_details(json!({"sessionId": source_session_id})));
             }
+            validate_session_schema_version(tmp_journal.records())?;
             let cut = resolve_cut(tmp_journal.records(), tmp_journal.seq(), false)?;
             (cut, bytes)
         };
@@ -2115,9 +2290,10 @@ impl AgentServer {
                 f_extra.sort();
                 let f_hash = compute_session_implementation_hash(
                     f_root_pid,
-                    &self.profiles,
-                    &self.providers,
-                    &self.registered_tools,
+                    &surface_for_fork.profiles,
+                    &surface_for_fork.providers,
+                    &surface_for_fork.core_tools,
+                    surface_for_fork.workspace_instructions.as_deref(),
                     &f_extra,
                 );
                 Some(binding_record(&f_hash, &now()))
@@ -2199,7 +2375,22 @@ impl AgentServer {
                 &required_artifact_files,
                 &referenced_digests,
             )?;
-            // Release source lock immediately after artifacts are linked/copied.
+            if source_paths.skills_path.is_file() {
+                let skill_bytes = fs::read(&source_paths.skills_path)?;
+                let tmp_skills = dest_journal_dir.join(format!(".fork-skills-{}.tmp", new_ref()));
+                let mut sf = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_skills)?;
+                sf.write_all(&skill_bytes)?;
+                sf.sync_all()?;
+                drop(sf);
+                if let Err(err) = fs::rename(&tmp_skills, &dest_paths.skills_path) {
+                    let _ = fs::remove_file(&tmp_skills);
+                    return Err(err);
+                }
+            }
+            // Release source lock immediately after artifacts & skills snapshot are linked/copied.
             if let Some(mut slk) = source_lock.take() {
                 slk.close();
             }
@@ -2267,6 +2458,493 @@ impl AgentServer {
         Ok(session)
     }
 
+    /// Single atomic hot-update entry point for providers, profiles, default_profile_id,
+    /// core `registered_tools`, dynamic `tool_groups`, `workspace_instructions`, and optional
+    /// two-phase `refresh_open_session_skills`.
+    ///
+    /// Strict deadlock-free lock order:
+    /// `update_mutex` -> `lifecycle` (`surface_updating = true`, wait `opening_sessions == 0`)
+    /// -> snapshot open sessions & drop `lifecycle` -> acquire all open sessions' `Session.state`
+    /// in ascending `session_id` order -> validate & stage skills -> brief `surface.write()` swap
+    /// (never acquiring any session lock inside write lock!) -> sync `BINDING_KEY` for compatible
+    /// sessions & commit staged skills -> release locks & emit `tools_changed`.
+    pub async fn update_surface(&self, patch: UpdateSurfacePatch) -> Result<UpdateSurfaceResult> {
+        check_not_reentrant()?;
+        self.ensure_open()?;
+
+        let _upd_mutex = self.update_mutex.lock().await;
+
+        // Acquire `surface_updating = true` and drain all concurrently opening sessions.
+        let _upd_guard = {
+            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if lc.closed {
+                return Err(Error::new("server-closed", 503));
+            }
+            lc.surface_updating = true;
+            lc.active_ops += 1;
+            SurfaceUpdateGuard {
+                lifecycle: &self.lifecycle,
+                notify: &self.lifecycle_notify,
+            }
+        };
+        loop {
+            let mut notified = pin!(self.lifecycle_notify.notified());
+            notified.as_mut().enable();
+            let ready = {
+                let lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.closed {
+                    return Err(Error::new("server-closed", 503));
+                }
+                lc.opening_sessions == 0
+            };
+            if ready {
+                break;
+            }
+            notified.await;
+        }
+
+        // Snapshot open sessions sorted strictly in ascending ASCII `session_id` order,
+        // then drop `open_sessions` lock BEFORE acquiring any `Session.state` lock!
+        let mut sessions_sorted: Vec<(String, Arc<Session>)> = {
+            let open = self
+                .open_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            open.iter()
+                .filter(|(_, s)| !s.is_closing())
+                .map(|(id, s)| (id.clone(), Arc::clone(s)))
+                .collect()
+        };
+        sessions_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Lock all open sessions' commit mutexes in ascending `session_id` order.
+        let mut locked_sessions: Vec<(&str, &Arc<Session>, std::sync::MutexGuard<'_, crate::session::session::SessionState>)> =
+            Vec::with_capacity(sessions_sorted.len());
+        for (sid, sess) in &sessions_sorted {
+            let guard = sess.lock_state_raw();
+            if guard.closed || sess.is_closing() {
+                drop(guard);
+                continue;
+            }
+            locked_sessions.push((sid.as_str(), sess, guard));
+        }
+
+        let old_snap = self.surface_snapshot();
+
+        // Validate & assemble candidate snapshot on a copy without mutating `self.surface`.
+        let next_providers: Vec<Value> = match patch.providers {
+            Some(p) => p,
+            None => old_snap.providers.values().cloned().collect(),
+        };
+        let next_profiles: Vec<ProfileDefinition> = match patch.profiles {
+            Some(p) => p,
+            None => old_snap.profiles.values().cloned().collect(),
+        };
+        let next_default_profile_id: Option<String> = match patch.default_profile_id {
+            Some(opt) => opt,
+            None => old_snap.default_profile_id.clone(),
+        };
+        let next_static_reg_tools: Vec<ToolDefinition> = match patch.registered_tools {
+            Some(t) => t,
+            None => old_snap.static_registered_tools.values().cloned().collect(),
+        };
+        let mut next_raw_groups: BTreeMap<String, ToolGroupUpdate> = old_snap
+            .tool_groups
+            .iter()
+            .map(|(gid, grp)| {
+                (
+                    gid.clone(),
+                    ToolGroupUpdate {
+                        tools: grp.tools.values().cloned().collect(),
+                        kind: Some(grp.kind.clone()),
+                        delivery: grp.delivery,
+                        enabled: Some(grp.enabled),
+                    },
+                )
+            })
+            .collect();
+        if let Some(delta_groups) = patch.tool_groups {
+            for (gid, opt_upd) in delta_groups {
+                if gid == DEFAULT_TOOL_GROUP || !valid_tool_group(&gid) {
+                    return Err(Error::new("invalid-tool", 400).with_details(json!({
+                        "field": "toolGroups",
+                        "group": gid,
+                        "reason": "invalid-group-id",
+                    })));
+                }
+                match opt_upd {
+                    None => {
+                        next_raw_groups.remove(&gid);
+                    }
+                    Some(upd) => {
+                        next_raw_groups.insert(gid, upd);
+                    }
+                }
+            }
+        }
+        let next_workspace_instructions: Option<String> = match patch.workspace_instructions {
+            Some(opt) => opt,
+            None => old_snap.workspace_instructions.clone(),
+        };
+
+        let mut candidate = build_surface_snapshot(
+            old_snap.generation,
+            &next_providers,
+            next_profiles,
+            next_default_profile_id,
+            old_snap.startup_mcp_tools.clone(),
+            next_static_reg_tools,
+            next_raw_groups,
+            next_workspace_instructions,
+        )?;
+
+        // Full-branch referential integrity checks across EVERY open session (no orphan_model_policy; always reject).
+        for (sid, _, st) in &locked_sessions {
+            let mut ref_profiles: BTreeSet<String> = BTreeSet::new();
+            let mut ref_models: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut conv_profile_by_id: HashMap<String, String> = HashMap::new();
+
+            st.journal.for_each_batch_change(|_seq, id, val| {
+                if !val.is_object() {
+                    return;
+                }
+                if id == SESSION_META_KEY {
+                    if let Some(rpid) = val["rootProfileId"].as_str()
+                        && !rpid.is_empty()
+                    {
+                        ref_profiles.insert(rpid.to_owned());
+                    }
+                } else if id.starts_with(CONVERSATION_PREFIX) {
+                    let pk = val["profileKey"].as_str().unwrap_or_default();
+                    if !pk.is_empty() {
+                        ref_profiles.insert(pk.to_owned());
+                        if let Some(cid) = val["conversationId"].as_str() {
+                            conv_profile_by_id.insert(cid.to_owned(), pk.to_owned());
+                        }
+                    }
+                    if let Some(m) = val.pointer("/activeBinding/model").and_then(Value::as_str)
+                        && !m.is_empty()
+                    {
+                        ref_models.insert((pk.to_owned(), m.to_owned()));
+                    }
+                }
+            });
+
+            // Also include live in-flight `conversation_spawn` target profile reservations!
+            for pid in st.pending_spawn_profiles.values() {
+                if !pid.is_empty() {
+                    ref_profiles.insert(pid.clone());
+                }
+            }
+
+            // Include all queued `PendingDirective` target models on the live branch!
+            for (id, val) in st.journal.records() {
+                if let Some((cid, _)) = parse_pending_directive_key(id)
+                    && val.is_object()
+                    && val["status"].as_str() == Some("queued")
+                {
+                    let pk = st
+                        .get_conversation(cid)
+                        .and_then(|c| c["profileKey"].as_str().map(str::to_owned))
+                        .or_else(|| conv_profile_by_id.get(cid).cloned())
+                        .unwrap_or_default();
+                    if let Some(m) = val.pointer("/nextBinding/model").and_then(Value::as_str)
+                        && !m.is_empty()
+                    {
+                        ref_models.insert((pk.clone(), m.to_owned()));
+                    }
+                    if let Some(behaviors) = val["behaviors"].as_array() {
+                        for b in behaviors {
+                            if b["type"].as_str() == Some("model")
+                                && let Some(m) = b["model"].as_str()
+                                && !m.is_empty()
+                            {
+                                ref_models.insert((pk.clone(), m.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for pid in &ref_profiles {
+                if old_snap.profiles.contains_key(pid) && !candidate.profiles.contains_key(pid) {
+                    return Err(Error::new("surface-in-use", 409).with_details(json!({
+                        "sessionId": sid,
+                        "profileId": pid,
+                    })));
+                }
+            }
+
+            for (pk, mkey) in &ref_models {
+                if lookup_catalog_model(&old_snap.providers, mkey).is_ok()
+                    && lookup_catalog_model(&candidate.providers, mkey).is_err()
+                {
+                    return Err(Error::new("model-in-use", 409).with_details(json!({
+                        "sessionId": sid,
+                        "model": mkey,
+                    })));
+                }
+                if let (Some(old_prof), Some(new_prof)) =
+                    (old_snap.profiles.get(pk), candidate.profiles.get(pk))
+                {
+                    let old_allowed = match &old_prof.models.allowed {
+                        Some(list) => list.iter().any(|m| m == mkey),
+                        None => mkey == &old_prof.models.default,
+                    };
+                    let new_allowed = match &new_prof.models.allowed {
+                        Some(list) => list.iter().any(|m| m == mkey),
+                        None => mkey == &new_prof.models.default,
+                    };
+                    if old_allowed && !new_allowed {
+                        return Err(Error::new("model-in-use", 409).with_details(json!({
+                            "sessionId": sid,
+                            "profileId": pk,
+                            "model": mkey,
+                            "reason": "outside-profile-allowed-models",
+                        })));
+                    }
+                }
+            }
+        }
+
+        // Canonical descriptor equality vs handler closure identity decoupling (design.md §4.2 #2).
+        let desc_equal =
+            canonical_surface_descriptor(&old_snap) == canonical_surface_descriptor(&candidate);
+        let handlers_equal = desc_equal && surface_handlers_equal(&old_snap, &candidate);
+
+        if desc_equal && handlers_equal && !patch.refresh_open_session_skills {
+            return Ok(UpdateSurfaceResult {
+                generation: old_snap.generation,
+                changed: false,
+                retired: Box::pin(async {}),
+                skills_refreshed: false,
+                binding_failures: BTreeMap::new(),
+                skill_refresh_failures: BTreeMap::new(),
+            });
+        }
+
+        let changed = !desc_equal;
+        let next_generation = if changed {
+            old_snap.generation + 1
+        } else {
+            old_snap.generation
+        };
+        candidate.generation = next_generation;
+        let new_snap = Arc::new(candidate);
+
+        // Phase 1 of `refresh_open_session_skills` BEFORE swapping snapshot:
+        // Unconditionally validate ALL profiles in `new_snap.profiles` strictly, then stage
+        // `.skills-<ref>.tmp` + `fsync` for every non-orphan open session (skipping read-only
+        // orphan sessions whose referenced profile is absent from `new_snap.profiles` so their
+        // historical `skills.json` is preserved!).
+        let mut staged_skills: Vec<
+            Option<(PathBuf, crate::core::model::skill_catalog::LoadedSkillSnapshot)>,
+        > = vec![None; locked_sessions.len()];
+        let mut staged_count = 0usize;
+        if patch.refresh_open_session_skills {
+            let all_pids: Vec<String> = new_snap.profiles.keys().cloned().collect();
+            collect_skill_snapshot_strict(&new_snap.profiles, &all_pids)?;
+
+            let mut created_tmps: Vec<PathBuf> = Vec::new();
+            for (idx, (_, sess, st)) in locked_sessions.iter().enumerate() {
+                let records = st.journal.records();
+                let mut seeds: Vec<String> = Vec::new();
+                if let Some(rpid) = records
+                    .get(SESSION_META_KEY)
+                    .and_then(|m| m["rootProfileId"].as_str())
+                    && !rpid.is_empty()
+                {
+                    seeds.push(rpid.to_owned());
+                }
+                for (k, v) in records {
+                    if k.starts_with(CONVERSATION_PREFIX)
+                        && v.is_object()
+                        && let Some(pk) = v["profileKey"].as_str()
+                        && !seeds.iter().any(|s| s == pk)
+                    {
+                        seeds.push(pk.to_owned());
+                    }
+                }
+                if seeds.iter().any(|p| !new_snap.profiles.contains_key(p)) {
+                    // Orphan read-only session whose profile was deleted offline: preserve its
+                    // historical `skills.json` and in-memory skill snapshot untouched!
+                    continue;
+                }
+                let collected = match collect_skill_snapshot_strict(&new_snap.profiles, &seeds) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        for p in created_tmps {
+                            let _ = fs::remove_file(p);
+                        }
+                        return Err(err);
+                    }
+                };
+                let tmp_path = match stage_skill_snapshot_tmp(sess.skills_path(), &collected) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        for p in created_tmps {
+                            let _ = fs::remove_file(p);
+                        }
+                        return Err(err);
+                    }
+                };
+                created_tmps.push(tmp_path.clone());
+                staged_skills[idx] = Some((tmp_path, collected));
+                staged_count += 1;
+            }
+        }
+
+        // Capture pre-update compatibility & per-conversation tool snapshots BEFORE swapping surface.
+        let old_eff = EffectiveSurface::from_single(Arc::clone(&old_snap));
+        let new_eff = EffectiveSurface::from_single(Arc::clone(&new_snap));
+        let mut pre_compatible: Vec<bool> = Vec::with_capacity(locked_sessions.len());
+        let mut pre_tool_snaps: Vec<BTreeMap<String, ConversationToolsSnapshot>> =
+            Vec::with_capacity(locked_sessions.len());
+
+        for (_, sess, st) in &locked_sessions {
+            let info = sess.implementation_info_for_surface_locked(st, &old_snap);
+            pre_compatible.push(info["compatible"].as_bool() == Some(true));
+            if changed {
+                let sess_ov = st.session_overrides();
+                let mut cmap = BTreeMap::new();
+                for (k, v) in st.journal.records() {
+                    if k.starts_with(CONVERSATION_PREFIX)
+                        && v.is_object()
+                        && v["lifecycle"].as_str() != Some("closed")
+                        && let Some(cid) = v["conversationId"].as_str()
+                        && let Some(pk) = v["profileKey"].as_str()
+                        && let Some(prof) = old_snap.profiles.get(pk)
+                    {
+                        let has_comp = load_compaction_view(st.journal.records(), cid).is_some();
+                        let has_bg = sess.background_tasks().has_active_for_conversation(cid);
+                        let eval = evaluate_conversation_tools(
+                            &old_eff,
+                            prof,
+                            v,
+                            &sess_ov,
+                            &st.memory_overrides,
+                            &st.journal,
+                            has_comp,
+                            has_bg,
+                        );
+                        cmap.insert(cid.to_owned(), ConversationToolsSnapshot::from_assembled(&eval));
+                    }
+                }
+                pre_tool_snaps.push(cmap);
+            } else {
+                pre_tool_snaps.push(BTreeMap::new());
+            }
+        }
+
+        let retired_targets = collect_retired_tool_targets(&old_snap, &new_snap);
+
+        // Brief leaf write lock ONLY to swap the immutable `Arc<HostSurfaceSnapshot>`.
+        // NEVER acquire any session lock inside this critical section!
+        {
+            let mut w = self.surface.write().unwrap_or_else(|e| e.into_inner());
+            *w = Arc::clone(&new_snap);
+        }
+
+        // Capture linearizable `retired` future while STILL holding all open sessions' commit locks.
+        let retired = self.in_flight_tools.retire_matching(&retired_targets);
+
+        // Post-swap per-session actions: sync BINDING_KEY advance (ONLY for previously-compatible
+        // sessions!), Phase 2 atomic skill rename, and `tools_changed` watch events.
+        let stamp = now();
+        let mut binding_failures: BTreeMap<String, String> = BTreeMap::new();
+        let mut skill_refresh_failures: BTreeMap<String, String> = BTreeMap::new();
+        let mut any_skill_committed = false;
+
+        for (idx, (sid, sess, st)) in locked_sessions.iter_mut().enumerate() {
+            if pre_compatible[idx] {
+                let info_after = sess.implementation_info_for_surface_locked(st, &new_snap);
+                if info_after["compatible"].as_bool() != Some(true)
+                    && let Some(new_hash) = info_after["availableHash"].as_str()
+                {
+                    if let Err(err) = st.journal.append(&[json!({
+                        "id": BINDING_KEY,
+                        "value": binding_record(new_hash, &stamp),
+                    })]) {
+                        binding_failures.insert((*sid).to_owned(), err.code);
+                    }
+                }
+            }
+
+            if let Some((tmp_path, new_skill_snap)) = staged_skills[idx].take() {
+                match commit_staged_skill_snapshot(&tmp_path, sess.skills_path()) {
+                    Ok(()) => {
+                        st.skill_snapshot = new_skill_snap;
+                        any_skill_committed = true;
+                    }
+                    Err(err) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        skill_refresh_failures.insert((*sid).to_owned(), err.code);
+                    }
+                }
+            }
+
+            if changed {
+                let sess_ov = st.session_overrides();
+                let before_map = &pre_tool_snaps[idx];
+                let mut events = Vec::new();
+                for (k, v) in st.journal.records() {
+                    if k.starts_with(CONVERSATION_PREFIX)
+                        && v.is_object()
+                        && v["lifecycle"].as_str() != Some("closed")
+                        && let Some(cid) = v["conversationId"].as_str()
+                        && let Some(pk) = v["profileKey"].as_str()
+                        && let Some(prof) = new_snap.profiles.get(pk)
+                    {
+                        let has_comp = load_compaction_view(st.journal.records(), cid).is_some();
+                        let has_bg = sess.background_tasks().has_active_for_conversation(cid);
+                        let eval = evaluate_conversation_tools(
+                            &new_eff,
+                            prof,
+                            v,
+                            &sess_ov,
+                            &st.memory_overrides,
+                            &st.journal,
+                            has_comp,
+                            has_bg,
+                        );
+                        let after = ConversationToolsSnapshot::from_assembled(&eval);
+                        if let Some(before) = before_map.get(cid)
+                            && let Some(ev) = compute_tools_changed_event(
+                                cid,
+                                next_generation,
+                                st.overrides_rev,
+                                before,
+                                &after,
+                            )
+                        {
+                            events.push(ev);
+                        }
+                    }
+                }
+                if !events.is_empty() {
+                    st.watch_hub.emit_many(events);
+                }
+            }
+        }
+
+        drop(locked_sessions);
+        for (_, sess) in &sessions_sorted {
+            sess.notify_state_change();
+        }
+
+        let skills_refreshed = patch.refresh_open_session_skills
+            && (staged_count == 0 || any_skill_committed);
+
+        Ok(UpdateSurfaceResult {
+            generation: next_generation,
+            changed,
+            retired,
+            skills_refreshed,
+            binding_failures,
+            skill_refresh_failures,
+        })
+    }
+
     pub async fn close(&self) {
         let already_closed = {
             let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -2326,6 +3004,8 @@ impl AgentServer {
                     .unwrap_or_else(|e| e.into_inner())
                     .is_empty();
                 lc.active_ops == 0
+                    && !lc.surface_updating
+                    && lc.opening_sessions == 0
                     && lc.closing.is_empty()
                     && lc.exclusive_ops.is_empty()
                     && lc.deleting_by_identity.is_empty()
@@ -2406,40 +3086,10 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
     // Validate declarative storage configuration strictly BEFORE creating any directory or lock.
     validate_storage_options(&opts.storage)?;
 
-    if opts.profiles.is_empty() {
-        return Err(Error::new("invalid-profile", 400)
-            .with_details(json!({"reason": "profiles-required"})));
-    }
-    if opts.providers.is_empty() {
-        return Err(Error::new("invalid-provider", 400)
-            .with_details(json!({"reason": "providers-required"})));
-    }
-
-    // Validate providers
-    let mut provider_map: BTreeMap<String, Value> = BTreeMap::new();
-    for raw_prov in &opts.providers {
-        let prov = validate_provider(raw_prov)?;
-        let pid = prov["id"].as_str().unwrap_or_default().to_owned();
-        if provider_map.contains_key(&pid) {
-            return Err(
-                Error::new("invalid-provider", 400).with_details(json!({"duplicate": pid})),
-            );
-        }
-        provider_map.insert(pid, prov);
-    }
-
-    // Index registered domain tools + connected MCP sources
-    let mut tool_map: BTreeMap<String, ToolDefinition> = BTreeMap::new();
-    for tdef in opts.registered_tools {
-        if tool_map.contains_key(&tdef.name) {
-            return Err(
-                Error::new("invalid-tool", 400).with_details(json!({"duplicate": tdef.name})),
-            );
-        }
-        tool_map.insert(tdef.name.clone(), tdef);
-    }
+    // Convert startup MCP sources (if any) and retain their connections for `AgentServer::close`.
     #[cfg(feature = "mcp")]
     let mut mcp_connections: Vec<Arc<crate::core::tool::mcp::McpConnection>> = Vec::new();
+    let mut startup_mcp_tools: BTreeMap<String, ToolDefinition> = BTreeMap::new();
     for source in opts.mcp_sources {
         let converted = crate::definitions::mcp_tool::convert_face(&source)?;
         #[cfg(feature = "mcp")]
@@ -2447,77 +3097,28 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
             mcp_connections.push(conn);
         }
         for tdef in converted {
-            if tool_map.contains_key(&tdef.name) {
-                return Err(
-                    Error::new("invalid-tool", 400).with_details(json!({"duplicate": tdef.name})),
-                );
+            if startup_mcp_tools.contains_key(&tdef.name) {
+                return Err(Error::new("tool-name-conflict", 409).with_details(json!({
+                    "tool": tdef.name,
+                    "existingGroup": DEFAULT_TOOL_GROUP,
+                    "incomingGroup": DEFAULT_TOOL_GROUP,
+                })));
             }
-            tool_map.insert(tdef.name.clone(), tdef);
+            startup_mcp_tools.insert(tdef.name.clone(), tdef);
         }
     }
 
-    // Index & cross-validate profiles
-    let mut profile_map: BTreeMap<String, ProfileDefinition> = BTreeMap::new();
-    for prof in opts.profiles {
-        if profile_map.contains_key(&prof.id) {
-            return Err(
-                Error::new("invalid-profile", 400).with_details(json!({"duplicate": prof.id})),
-            );
-        }
-        profile_map.insert(prof.id.clone(), prof);
-    }
-
-    for prof in profile_map.values() {
-        // Validate default model against profile.models.maxOutputTokens.
-        let (_, def_entry) = lookup_catalog_model(&provider_map, &prof.models.default)?;
-        if let Some(max_out) = prof.models.max_output_tokens
-            && max_out > def_entry["maxOutputTokens"].as_u64().unwrap_or(0)
-        {
-            return Err(Error::new("invalid-profile", 400)
-                .with_details(json!({"field": "models.maxOutputTokens"})));
-        }
-        // P1-12: Verify secondary allowed models & compaction.model exist in catalog without rejecting
-        // smaller compaction/fallback models whose own ceiling is clamped at dispatch time!
-        if let Some(ref allowed) = prof.models.allowed {
-            for mkey in allowed {
-                let _ = lookup_catalog_model(&provider_map, mkey)?;
-            }
-        }
-        if let Some(cm) = prof
-            .context
-            .as_ref()
-            .and_then(|c| c.compaction.as_ref())
-            .and_then(|c| c.model.as_deref())
-        {
-            let _ = lookup_catalog_model(&provider_map, cm)?;
-        }
-        if let Some(ref def_eff) = prof.models.default_effort {
-            let (_, def_entry) = lookup_catalog_model(&provider_map, &prof.models.default)?;
-            let supported = def_entry
-                .get("reasoningEfforts")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(def_eff.as_str())));
-            if !supported {
-                return Err(
-                    Error::new("effort-not-allowed", 400).with_details(json!({"effort": def_eff})),
-                );
-            }
-        }
-        for tname in &prof.tools {
-            if !tool_map.contains_key(tname) {
-                return Err(Error::new("unknown-tool", 400)
-                    .with_details(json!({"profile": prof.id, "tool": tname})));
-            }
-        }
-        if let Some(ref deleg) = prof.delegation {
-            for target_pid in &deleg.allowed_profiles {
-                if !profile_map.contains_key(target_pid) {
-                    return Err(Error::new("unknown-profile", 400)
-                        .with_details(json!({"profile": prof.id, "target": target_pid})));
-                }
-            }
-        }
-    }
+    // Build and cross-validate the initial immutable `HostSurfaceSnapshot` (generation = 1).
+    let initial_surface = build_surface_snapshot(
+        1,
+        &opts.providers,
+        opts.profiles,
+        opts.default_profile_id,
+        startup_mcp_tools,
+        opts.registered_tools,
+        opts.tool_groups,
+        opts.workspace_instructions,
+    )?;
 
     let sessions_root = sessions_root_of(&opts.data_dir, &opts.storage);
     let mut volume_lock = match opts.storage.lock_scope {
@@ -2562,9 +3163,9 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         sessions_root,
         lock: Mutex::new(volume_lock),
         session_locks: Arc::new(Mutex::new(HashMap::new())),
-        profiles: profile_map,
-        providers: provider_map,
-        registered_tools: tool_map,
+        surface: Arc::new(RwLock::new(Arc::new(initial_surface))),
+        update_mutex: tokio::sync::Mutex::new(()),
+        in_flight_tools: Arc::new(InFlightToolTracker::new()),
         resolve_credential,
         resolve_spawn_metadata: opts.resolve_spawn_metadata,
         protocol: opts.protocol,
@@ -2575,6 +3176,8 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         lifecycle: Arc::new(Mutex::new(ServerLifecycle {
             closed: false,
             active_ops: 0,
+            opening_sessions: 0,
+            surface_updating: false,
             closing: HashSet::new(),
             exclusive_ops: HashSet::new(),
             open_by_identity: HashMap::new(),
@@ -2702,7 +3305,8 @@ mod mcp_tests {
         let srv = create_agent_server(opts).unwrap();
 
         // Exercise fail_op directly to verify is_error preserves upstream message in Error.details (P2-3)!
-        let fail_tool = srv.registered_tools.get("ext_fail_op").unwrap();
+        let surf = srv.surface_snapshot();
+        let fail_tool = surf.core_tools.get("ext_fail_op").unwrap();
         let (_, cancel_rx) = tokio::sync::watch::channel(false);
         let ctx = crate::definitions::ToolContext {
             session_id: "s".into(),

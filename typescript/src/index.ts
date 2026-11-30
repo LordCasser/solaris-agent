@@ -7,12 +7,23 @@ export type {
   AgentServerOptions,
   CreateSessionOptions,
   ForkSessionOptions,
+  ListToolsFilter,
   ResolveSpawnMetadata,
   ResolveSpawnMetadataContext,
+  ServerToolView,
   StorageLayoutMode,
   StorageLockScope,
   StorageOptions,
+  ToolGroupUpdate,
+  UpdateSurfacePatch,
+  UpdateSurfaceResult,
 } from './server/agentServer.js';
+export type {
+  OverrideScope,
+  SessionToolStatus,
+  SessionToolView,
+  ToolGroupSnapshot,
+} from './server/surface.js';
 export { Session } from './session/session.js';
 export type {
   ConversationHandle,
@@ -26,6 +37,7 @@ export type {
   SafePointsPage,
   SessionDirectiveOptions,
   SessionPostEventOptions,
+  SetOverridesOptions,
 } from './session/session.js';
 export type { PostEventDelivery, PostEventOptions, PostEventResult } from './core/conversation/inbox.js';
 
@@ -64,9 +76,13 @@ export type {
   SettlePolicyFn,
   SettleProbeOptions,
   SettleProbeResult,
+  SidebandToolsMode,
   SkillCatalogEntryDeclaration,
   TaskBoardOptions,
   TaskBoardVisibility,
+  ToolDiscoveryMode,
+  ToolPoolMode,
+  ToolPoolOptions,
   ToolSchedulingOptions,
   TurnQuotaOptions,
   TurnSettleContext,
@@ -79,8 +95,15 @@ export {
   defineTool,
   COLLABORATION_TOOL_NAMES,
   DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS,
+  DEFAULT_TOOL_GROUP,
+  DEFAULT_TOOL_KIND,
   DEFAULT_TOOL_MAX_LIFETIME_MS,
+  LAYER7_NOTICE_NAMES,
   RESERVED_TOOL_NAMES,
+  TOOL_GROUP,
+  TOOL_KIND,
+  intersectGroupPatterns,
+  isValidGroupPattern,
 } from './definitions/tool.js';
 export type {
   ApprovalDecision,
@@ -90,7 +113,9 @@ export type {
   ToolBackground,
   ToolContext,
   ToolDefinition,
+  ToolDelivery,
   ToolInput,
+  ToolOwner,
 } from './definitions/tool.js';
 
 export { defineMcpTools, McpToolSource } from './definitions/mcpTool.js';
@@ -180,6 +205,7 @@ export type {
 
 // Topology, Records, Timeline & Surface Projections
 export type { ConversationListFilter, CreateConversationOptions, TopologyPolicy } from './session/registry.js';
+export { SESSION_SCHEMA_VERSION } from './records/conversation.js';
 export type {
   ActiveBinding,
   CompactionUnitRange,
@@ -188,14 +214,20 @@ export type {
   ConversationCreator,
   ConversationLifecycle,
   ConversationRecord,
+  ConversationToolPool,
   InboxMessageRecord,
   PauseReason,
   PostEventWakeMode,
   ReActPhase,
   SessionMetaRecord,
+  SessionOverridesLayer,
+  SessionOverridesPatch,
+  SessionOverridesRecord,
+  SessionOverridesView,
   SidebandRunRecord,
   StoredMessage,
   StoredToolCallEntry,
+  ToolOverrideState,
   TurnRecord,
 } from './records/conversation.js';
 export type { SyntheticExchangeKind, SyntheticExchangeRecord, SyntheticExchangeSpec } from './records/synthetic.js';
@@ -208,7 +240,13 @@ export type {
   TaskBoardSummary,
 } from './records/taskBoard.js';
 export type { PointKind, TimelineBranch, TimelineNode, TimelinePoint } from './records/timeline.js';
-export type { ContextBudgetSnapshot } from './core/model/request.js';
+export type {
+  AnnouncedToolGroup,
+  AnnouncedToolPool,
+  ContextBudgetSnapshot,
+  Layer7Notice,
+  Layer7NoticeName,
+} from './core/model/request.js';
 export type { ActivityConversation, ActivityRequest, ActivityView, RequestStage } from './core/surface/activity.js';
 export type { ContextView } from './core/surface/context.js';
 export type { ToolFactView } from './core/surface/facts.js';

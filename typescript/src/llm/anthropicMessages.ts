@@ -1,6 +1,7 @@
 /** Built-in Anthropic Messages API (`POST /messages`) streaming adapter with <=4 `cache_control` breakpoints and total Usage normalization. */
 import type { ReasoningEffort } from '../definitions/configOptions.js';
 import type { Provider, ProviderModel } from '../definitions/provider.js';
+import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
 import { ModelError } from '../errors/modelError.js';
 import {
   boundedBody,
@@ -210,25 +211,28 @@ export function wireAnthropicMessagesInput(
   const systemTexts: string[] = [];
   const wireMessages: AnthropicWireMessage[] = [];
 
-  // Extract trailing transient Layer 7 `task_board_notice` synthetic pair before building durable `wireMessages`
-  // so Extended Thinking (`thinking: { type: 'enabled' }`) and Breakpoint 3 (`cache_control`) stay 100% intact!
+  // Extract ALL trailing transient Layer 7 synthetic pairs (`task_board_notice`, `tool_changes_notice`)
+  // BEFORE building durable `wireMessages` so Extended Thinking (`thinking: { type: 'enabled' }`) and
+  // Breakpoint 3 (`cache_control`) stay 100% intact!
   let sourceMessages = payload.messages;
-  let trailingBoardNotice: string | undefined;
-  if (sourceMessages.length >= 2) {
+  const trailingNotices: string[] = [];
+  while (sourceMessages.length >= 2) {
     const prev = sourceMessages[sourceMessages.length - 2]!;
     const tail = sourceMessages[sourceMessages.length - 1]!;
     if (
       prev.role === 'assistant'
       && prev.synthetic === true
       && prev.toolCalls?.length === 1
-      && prev.toolCalls[0]!.name === 'task_board_notice'
+      && LAYER7_NOTICE_NAMES.has(prev.toolCalls[0]!.name)
       && tail.role === 'tool'
       && tail.callId === prev.toolCalls[0]!.id
     ) {
       sourceMessages = sourceMessages.slice(0, -2);
       if (tail.content.length > 0) {
-        trailingBoardNotice = tail.content;
+        trailingNotices.unshift(tail.content);
       }
+    } else {
+      break;
     }
   }
 
@@ -346,9 +350,9 @@ export function wireAnthropicMessagesInput(
     }
   }
 
-  // Fold transient `task_board_notice` onto the tail `user` wire message AFTER Breakpoint 3 & thinking evaluation!
-  if (trailingBoardNotice !== undefined) {
-    pushMessage('user', [{ type: 'text', text: trailingBoardNotice }]);
+  // Fold all transient Layer 7 notices in original order onto the tail `user` wire message AFTER Breakpoint 3 & thinking evaluation!
+  for (const notice of trailingNotices) {
+    pushMessage('user', [{ type: 'text', text: notice }]);
   }
 
   let thinking: { type: 'enabled'; budget_tokens: number } | undefined;

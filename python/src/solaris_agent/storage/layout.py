@@ -68,6 +68,7 @@ class SessionPaths:
     artifacts_dir: Path
     response_artifacts_dir: Path
     index_dir: Path
+    skills_path: Path
     lock_dir: Path
     lock_file: str
     lock_path: Path
@@ -267,6 +268,7 @@ def session_paths_of(
             artifacts_dir=artifacts_dir,
             response_artifacts_dir=artifacts_dir,
             index_dir=session_dir / "index",
+            skills_path=session_dir / "skills.json",
             lock_dir=session_dir,
             lock_file=storage.lock_file,
             lock_path=session_dir / storage.lock_file,
@@ -286,6 +288,7 @@ def session_paths_of(
         artifacts_dir=artifacts_dir,
         response_artifacts_dir=artifacts_dir,
         index_dir=root / f"{session_id}.index",
+        skills_path=root / f"{session_id}.skills.json",
         lock_dir=root,
         lock_file=flat_lock_file,
         lock_path=root / flat_lock_file,

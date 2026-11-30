@@ -13,6 +13,7 @@ pub(crate) const SYNTHETIC_COMPLETION_REMINDER_TOOL: &str = "completion_output_r
 pub(crate) const SYNTHETIC_GATE_REMINDER_TOOL: &str = "completion_gate_reminder";
 pub(crate) const SYNTHETIC_SETTLE_FEEDBACK_TOOL: &str = "completion_settle_feedback";
 pub(crate) const SYNTHETIC_TASK_BOARD_NOTICE_TOOL: &str = "task_board_notice";
+pub(crate) const SYNTHETIC_TOOL_CHANGES_NOTICE_TOOL: &str = "tool_changes_notice";
 
 pub(crate) fn build_synthetic_exchange(
     tool_name: &str,

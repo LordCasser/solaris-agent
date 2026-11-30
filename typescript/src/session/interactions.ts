@@ -12,6 +12,7 @@
  *  - Managed segmented `expiresAt` timers never overflow Node's 32-bit timeout ceiling and are 100%
  *    cleared on `resolve`, `cancel`, and `session.close()`. */
 import { ServiceError } from '../errors/serviceError.js';
+import { runDetachedFromCommitLock } from '../server/surface.js';
 import {
   interactionChange,
   isTerminalInteraction,
@@ -570,22 +571,24 @@ export class InteractionChannelImpl implements InteractionChannel {
     this.clearTimer(record.interactionId);
     const remaining = millisecondsUntil(record.expiresAt);
     if (remaining <= 0) {
-      void this.expireInteraction(record.interactionId);
+      void runDetachedFromCommitLock(() => this.expireInteraction(record.interactionId));
       return;
     }
     // Segmented timer avoids Node 32-bit setTimeout overflow (> ~24.8 days).
     const step = Math.min(remaining, MAX_TIMER_MS);
-    const timer = callLater(step, () => {
-      this.timers.delete(record.interactionId);
-      if (this.closed) return;
-      const latest = this.records.get(record.interactionId);
-      if (latest === undefined || latest.status !== 'pending') return;
-      if (expired(latest.expiresAt)) {
-        void this.expireInteraction(record.interactionId);
-      } else {
-        this.armTimer(latest);
-      }
-    });
+    const timer = runDetachedFromCommitLock(() =>
+      callLater(step, () => {
+        this.timers.delete(record.interactionId);
+        if (this.closed) return;
+        const latest = this.records.get(record.interactionId);
+        if (latest === undefined || latest.status !== 'pending') return;
+        if (expired(latest.expiresAt)) {
+          void this.expireInteraction(record.interactionId);
+        } else {
+          this.armTimer(latest);
+        }
+      }),
+    );
     this.timers.set(record.interactionId, timer);
   }
 

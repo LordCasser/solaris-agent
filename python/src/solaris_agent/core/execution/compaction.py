@@ -20,6 +20,7 @@ class _InFlightCompaction:
     trigger: str
     focus: str | None
     model: str | None
+    tools_mode: str | None = None
 
 
 class ConversationCompactor:
@@ -40,19 +41,24 @@ class ConversationCompactor:
         trigger: str,
         focus: str | None = None,
         model: str | None = None,
+        tools_mode: str | None = None,
     ) -> dict[str, Any] | None:
         # P1-6: Capture units and build compaction directive atomically inside run_sideband's SINGLE commit lock!
-        def _peek_model() -> str | None:
-            if model is not None:
-                return model
+        def _peek_config() -> tuple[str | None, str]:
             conv = host.get_conversation(conversation_id)
             if conv is None or conv["lifecycle"] == "closed":
-                return None
+                return model, (tools_mode if tools_mode is not None else "inherit")
             profile = host.get_profile(conv["profileKey"])
             comp_cfg = (profile.context or {}).get("compaction") or {}
-            return comp_cfg.get("model")
+            eff_model = model if model is not None else comp_cfg.get("model")
+            eff_tools_mode = (
+                tools_mode
+                if tools_mode is not None
+                else comp_cfg.get("toolsMode", "inherit")
+            )
+            return eff_model, eff_tools_mode
 
-        captured_model = await host.run_with_commit_lock(_peek_model)
+        captured_model, captured_tools_mode = await host.run_with_commit_lock(_peek_config)
         started_emitted = False
 
         def _build_directive(snap_ctx: dict[str, Any]) -> str | None:
@@ -108,6 +114,7 @@ class ConversationCompactor:
                 purpose="compaction",
                 model=captured_model,
                 output_schema=COMPACTION_PLAN_SCHEMA,
+                tools_mode=captured_tools_mode,
                 on_complete=_on_complete,
             )
         except asyncio.CancelledError:
@@ -179,6 +186,7 @@ class ConversationCompactor:
         trigger: str,
         focus: str | None = None,
         model: str | None = None,
+        tools_mode: str | None = None,
     ) -> _InFlightCompaction:
         async def _guarded() -> dict[str, Any] | None:
             try:
@@ -188,6 +196,7 @@ class ConversationCompactor:
                     trigger=trigger,
                     focus=focus,
                     model=model,
+                    tools_mode=tools_mode,
                 )
             finally:
                 cur = self._in_flight.get(conversation_id)
@@ -195,7 +204,13 @@ class ConversationCompactor:
                     self._in_flight.pop(conversation_id, None)
 
         task: asyncio.Task[dict[str, Any] | None] = asyncio.create_task(_guarded())
-        entry = _InFlightCompaction(task=task, trigger=trigger, focus=focus, model=model)
+        entry = _InFlightCompaction(
+            task=task,
+            trigger=trigger,
+            focus=focus,
+            model=model,
+            tools_mode=tools_mode,
+        )
         self._in_flight[conversation_id] = entry
         return entry
 
@@ -262,6 +277,7 @@ class ConversationCompactor:
         *,
         focus: str | None = None,
         model: str | None = None,
+        tools_mode: str | None = None,
     ) -> dict[str, Any] | None:
         """Explicit host-triggered compaction; preempts unfocused background soft-watermark runs when focus/model is given."""
         clean_focus = focus.strip() if isinstance(focus, str) and focus.strip() else None
@@ -272,6 +288,7 @@ class ConversationCompactor:
                 and (
                     (clean_focus is not None and existing.focus is None)
                     or (model is not None and existing.model != model)
+                    or (tools_mode is not None and existing.tools_mode != tools_mode)
                 )
             )
             if should_preempt:
@@ -287,6 +304,7 @@ class ConversationCompactor:
             trigger="manual",
             focus=clean_focus,
             model=model,
+            tools_mode=tools_mode,
         )
         return await entry.task
 

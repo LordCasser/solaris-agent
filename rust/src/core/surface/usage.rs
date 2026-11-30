@@ -89,7 +89,7 @@ pub(crate) fn project_usage(
         let purpose = val["purpose"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .unwrap_or("answer");
+            .unwrap_or("turn");
         by_purpose.entry(purpose.to_owned()).or_default().add(usage);
     }
 

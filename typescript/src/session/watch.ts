@@ -114,6 +114,18 @@ export type WatchEvent =
       readonly beforeTokens?: number;
       readonly afterTokens?: number;
       readonly reason?: string;
+    }
+  | {
+      readonly type: 'tools_changed';
+      readonly conversationId: string;
+      readonly generation: number;
+      readonly overridesRev: number;
+      readonly addedGroups: readonly string[];
+      readonly removedGroups: readonly string[];
+      readonly disabledGroups: readonly string[];
+      readonly enabledGroups: readonly string[];
+      readonly addedTools: readonly string[];
+      readonly removedTools: readonly string[];
     };
 
 export type WatchOptions = {

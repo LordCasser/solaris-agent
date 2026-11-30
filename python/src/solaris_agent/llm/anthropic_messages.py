@@ -10,6 +10,7 @@ import time
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
+from ..definitions.tool import LAYER7_NOTICE_NAMES
 from ..errors import ModelError
 from .chat_completions import (
     _FRAME_LIMIT,
@@ -232,25 +233,32 @@ def _wire_input(
 
     # 3. Conversation messages (coalescing contiguous tool_results into user start & skipping unsigned reasoning)
     raw_non_sys = [m for m in payload["messages"] if m["role"] != "system"]
-    # [P0-1]: Extract transient Layer 7 `task_board_notice` BEFORE building `anth_messages` so:
+    # [P0-1] & v0.8.0: Strip ALL consecutive trailing Layer 7 synthetic notice pairs (in LAYER7_NOTICE_NAMES)
+    # BEFORE building `anth_messages` so:
     # (1) unsigned synthetic `assistant` never disables Extended Thinking, and
     # (2) Breakpoint #3 stays anchored on the durable message prefix!
-    trailing_board_notice: str | None = None
-    non_sys = raw_non_sys
-    if not is_sideband and len(raw_non_sys) >= 2:
-        penultimate = raw_non_sys[-2]
-        tail = raw_non_sys[-1]
-        tcs = penultimate.get("toolCalls") or ()
-        if (
-            penultimate.get("role") == "assistant"
-            and penultimate.get("synthetic") is True
-            and len(tcs) == 1
-            and tcs[0].get("name") == "task_board_notice"
-            and tail.get("role") == "tool"
-            and tail.get("callId") == tcs[0].get("id")
-        ):
-            trailing_board_notice = tail.get("content", "")
-            non_sys = raw_non_sys[:-2]
+    trailing_notices_rev: list[str] = []
+    non_sys = list(raw_non_sys)
+    if not is_sideband:
+        while len(non_sys) >= 2:
+            penultimate = non_sys[-2]
+            tail = non_sys[-1]
+            tcs = penultimate.get("toolCalls") or ()
+            if (
+                penultimate.get("role") == "assistant"
+                and penultimate.get("synthetic") is True
+                and len(tcs) == 1
+                and tcs[0].get("name") in LAYER7_NOTICE_NAMES
+                and tail.get("role") == "tool"
+                and tail.get("callId") == tcs[0].get("id")
+            ):
+                notice_text = tail.get("content", "")
+                if notice_text:
+                    trailing_notices_rev.append(notice_text)
+                non_sys = non_sys[:-2]
+            else:
+                break
+    trailing_notices = list(reversed(trailing_notices_rev))
 
     anth_messages: list[dict[str, Any]] = []
     # Track where the closed history ends when sideband appends a trailing ephemeral user prompt
@@ -398,13 +406,14 @@ def _wire_input(
         for m in anth_messages[last_real_user_idx + 1 :]
     )
 
-    if trailing_board_notice:
+    if trailing_notices:
         if anth_messages and anth_messages[-1]["role"] == "user":
-            anth_messages[-1]["content"].append({"type": "text", "text": trailing_board_notice})
+            for notice_text in trailing_notices:
+                anth_messages[-1]["content"].append({"type": "text", "text": notice_text})
         else:
             anth_messages.append({
                 "role": "user",
-                "content": [{"type": "text", "text": trailing_board_notice}],
+                "content": [{"type": "text", "text": notice_text} for notice_text in trailing_notices],
             })
 
     effort = payload.get("reasoningEffort")

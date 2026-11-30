@@ -963,6 +963,7 @@ async fn compaction_focus_preemption_compact_budget_anchor_allow_ask_user_and_cl
             background_trigger_ratio: Some(0.75),
             blocking_limit_ratio: Some(0.95),
             model: None,
+            tools_mode: None,
         }),
         recall_synthesis: None,
     });
@@ -1260,6 +1261,7 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
             background_trigger_ratio: Some(0.90),
             blocking_limit_ratio: Some(0.98),
             model: None,
+            tools_mode: None,
         }),
         recall_synthesis: None,
     });
@@ -1554,6 +1556,7 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
             background_trigger_ratio: Some(0.75),
             blocking_limit_ratio: Some(0.95),
             model: None,
+            tools_mode: None,
         }),
         recall_synthesis: None,
     });

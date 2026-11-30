@@ -1,6 +1,6 @@
 """Declarative Profile definition: completion policy, retention, scheduling, HITL, compaction, and 3-tier quotas."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..errors import ServiceError
@@ -15,7 +15,12 @@ from .config_options import (
     optional_positive_int,
 )
 from .provider import split_model
-from .tool import RESERVED_TOOL_NAMES, TOOL_NAME, read_deferred_names
+from .tool import (
+    RESERVED_TOOL_NAMES,
+    TOOL_NAME,
+    is_valid_group_pattern,
+    read_deferred_names,
+)
 
 DEFAULT_ASK_TIMEOUT_MS = 300_000
 DEFAULT_APPROVAL_TIMEOUT_MS = 300_000
@@ -486,6 +491,67 @@ def _read_ratio(value: Any, field: str) -> float | None:
     return fval
 
 
+def _default_tool_pool() -> dict[str, Any]:
+    return {
+        "mode": "locked",
+        "groups": [],
+        "dynamicDelivery": "deferred",
+        "discovery": "auto",
+    }
+
+
+def _read_tool_pool(value: Any) -> dict[str, Any]:
+    if value is None:
+        return _default_tool_pool()
+    if not is_json_object(value):
+        raise _invalid_profile({"field": "toolPool"})
+    only_keys(
+        value,
+        {"mode", "groups", "dynamicDelivery", "dynamic_delivery", "discovery"},
+        "invalid-profile",
+    )
+    if "dynamicDelivery" in value and "dynamic_delivery" in value:
+        raise _invalid_profile({"field": "toolPool.dynamicDelivery"})
+
+    mode = value.get("mode", "locked")
+    if mode is None:
+        mode = "locked"
+    if mode not in ("locked", "dynamic"):
+        raise _invalid_profile({"field": "toolPool.mode", "mode": mode})
+
+    raw_groups = value.get("groups")
+    groups: list[str] = []
+    if raw_groups is not None:
+        if not isinstance(raw_groups, (list, tuple)):
+            raise _invalid_profile({"field": "toolPool.groups"})
+        seen: set[str] = set()
+        for pat in raw_groups:
+            if not is_valid_group_pattern(pat):
+                raise _invalid_profile({"field": "toolPool.groups", "pattern": pat})
+            if pat not in seen:
+                seen.add(pat)
+                groups.append(pat)
+
+    dyn_delivery = value.get("dynamicDelivery", value.get("dynamic_delivery"))
+    if dyn_delivery is None:
+        dyn_delivery = "deferred"
+    if dyn_delivery not in ("deferred", "eager"):
+        raise _invalid_profile({"field": "toolPool.dynamicDelivery", "dynamicDelivery": dyn_delivery})
+
+    discovery = value.get("discovery", "auto")
+    if discovery is None:
+        discovery = "auto"
+    if discovery not in ("auto", "always"):
+        raise _invalid_profile({"field": "toolPool.discovery", "discovery": discovery})
+
+    return {
+        "mode": mode,
+        "groups": groups,
+        "dynamicDelivery": dyn_delivery,
+        "discovery": discovery,
+    }
+
+
 def _read_context(value: Any) -> dict[str, Any] | None:
     if value is None:
         return None
@@ -509,9 +575,12 @@ def _read_context(value: Any) -> dict[str, Any] | None:
                 "backgroundTriggerRatio", "background_trigger_ratio",
                 "blockingLimitRatio", "blocking_limit_ratio",
                 "model",
+                "toolsMode", "tools_mode",
             },
             "invalid-profile",
         )
+        if "toolsMode" in comp and "tools_mode" in comp:
+            raise _invalid_profile({"field": "context.compaction.toolsMode"})
         c_out: dict[str, Any] = {}
         if "prompt" in comp and comp["prompt"] is not None:
             if not isinstance(comp["prompt"], str) or not comp["prompt"].strip():
@@ -539,6 +608,11 @@ def _read_context(value: Any) -> dict[str, Any] | None:
             except ServiceError:
                 raise _invalid_profile({"field": "context.compaction.model"}) from None
             c_out["model"] = comp["model"]
+        raw_tm = comp.get("toolsMode", comp.get("tools_mode"))
+        if raw_tm is not None:
+            if raw_tm not in ("inherit", "disabled"):
+                raise _invalid_profile({"field": "context.compaction.toolsMode"})
+            c_out["toolsMode"] = raw_tm
         out["compaction"] = c_out
     recall = value.get("recall")
     if recall is not None:
@@ -599,10 +673,15 @@ class ProfileDefinition:
     knowledge: dict[str, Any] | None = None
     context: dict[str, Any] | None = None
     task_board: dict[str, Any] | None = None
+    tool_pool: dict[str, Any] = field(default_factory=_default_tool_pool)
 
     @property
     def taskBoard(self) -> dict[str, Any] | None:
         return self.task_board
+
+    @property
+    def toolPool(self) -> dict[str, Any]:
+        return self.tool_pool
 
 
 def define_profile(
@@ -613,6 +692,7 @@ def define_profile(
     instruction_presets: dict[str, str] | None = None,
     tools: list[str] | tuple[str, ...] | None = None,
     deferred_tools: list[str] | tuple[str, ...] | None = None,
+    tool_pool: dict[str, Any] | None = None,
     completion: dict[str, Any] | None = None,
     retention: str = "persistent",
     delegation: dict[str, Any] | None = None,
@@ -649,26 +729,17 @@ def define_profile(
             raise _invalid_profile({"field": "tools", "tool": name})
 
     parsed_deferred = read_deferred_names(deferred_tools, "invalid-profile")
-    if parsed_deferred is not None:
-        tool_set = set(parsed_tools)
-        for name in parsed_deferred:
-            if name not in tool_set:
-                raise _invalid_profile({"field": "deferredTools", "tool": name})
 
     parsed_completion = _read_completion(completion)
     parsed_delegation = _read_delegation(delegation)
     parsed_scheduling = _read_tool_scheduling(tool_scheduling)
-    if parsed_scheduling is not None and "serialTools" in parsed_scheduling:
-        tool_set = set(parsed_tools)
-        for name in parsed_scheduling["serialTools"]:
-            if name not in tool_set:
-                raise _invalid_profile({"field": "toolScheduling.serialTools", "tool": name})
     parsed_background = _read_background(background)
     parsed_hitl = _read_human_interaction(human_interaction)
     parsed_knowledge = _read_knowledge(knowledge)
     parsed_context = _read_context(context)
     parsed_limits = _read_limits(limits)
     parsed_task_board = _read_task_board(task_board)
+    parsed_tool_pool = _read_tool_pool(tool_pool)
 
     return ProfileDefinition(
         id=id,
@@ -687,4 +758,5 @@ def define_profile(
         knowledge=parsed_knowledge,
         context=parsed_context,
         task_board=parsed_task_board,
+        tool_pool=parsed_tool_pool,
     )

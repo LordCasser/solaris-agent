@@ -70,13 +70,17 @@ fn profile_snapshot(
                 "allowDetach": b.allow_detach,
             })
         });
-        // P1-2 / P1-8: Hash full tool parameters JSON Schema, description, usagePrompt, replay, background, approvalPolicy!
+        // Hash full core tool parameters JSON Schema, metadata (kind/group/delivery), description,
+        // usagePrompt, replay, background, and approvalPolicy.
         tool_descs.insert(
             tname,
             json!({
                 "name": tdef.name,
                 "description": tdef.description,
                 "parameters": tdef.parameters,
+                "kind": tdef.effective_kind(),
+                "group": tdef.effective_group(),
+                "delivery": tdef.delivery.map(|d| d.as_str()),
                 "usagePrompt": tdef.usage_prompt,
                 "replay": tdef.replay,
                 "idempotent": tdef.idempotent,
@@ -196,6 +200,7 @@ fn profile_snapshot(
                 "backgroundTriggerRatio": co.background_trigger_ratio,
                 "blockingLimitRatio": co.blocking_limit_ratio,
                 "model": co.model,
+                "toolsMode": co.tools_mode.map(|m| m.as_str()),
             })
         });
         json!({
@@ -203,6 +208,14 @@ fn profile_snapshot(
             "compaction": comp,
             "recallSynthesis": c.recall_synthesis,
         })
+    });
+
+    let effective_pool = profile.effective_tool_pool();
+    let tool_pool = json!({
+        "mode": effective_pool.mode.as_str(),
+        "groups": effective_pool.groups,
+        "dynamicDelivery": effective_pool.dynamic_delivery.as_str(),
+        "discovery": effective_pool.discovery.as_str(),
     });
 
     let limits = json!({
@@ -229,6 +242,7 @@ fn profile_snapshot(
         "modelHashes": model_hashes,
         "tools": profile.tools,
         "toolDefinitions": tool_descs,
+        "toolPool": tool_pool,
         "deferredTools": if profile.deferred_tools.is_empty() { Value::Null } else { json!(profile.deferred_tools) },
         "completion": completion,
         "retention": profile.retention.as_str(),
@@ -243,12 +257,15 @@ fn profile_snapshot(
     })
 }
 
-/// Compute per-session fingerprint over reachable delegation profiles + persisted child profiles (P1-2 & P2-2).
+/// Compute per-session fingerprint over reachable delegation profiles, core static tools,
+/// models, and workspace instructions (v0.8.0 descriptor version 5).
+/// Dynamic `tool_groups` are explicitly excluded so async tool group changes never trigger drift.
 pub(crate) fn compute_session_implementation_hash(
     root_profile_id: &str,
     profiles: &BTreeMap<String, ProfileDefinition>,
     providers: &BTreeMap<String, Value>,
-    registered_tools: &BTreeMap<String, ToolDefinition>,
+    core_tools: &BTreeMap<String, ToolDefinition>,
+    workspace_instructions: Option<&str>,
     extra_profile_ids: &[String],
 ) -> String {
     let mut visited: HashSet<String> = HashSet::new();
@@ -271,7 +288,7 @@ pub(crate) fn compute_session_implementation_hash(
             descriptors.insert(pid, json!({"missing": true}));
             continue;
         };
-        descriptors.insert(pid, profile_snapshot(prof, providers, registered_tools));
+        descriptors.insert(pid, profile_snapshot(prof, providers, core_tools));
         if let Some(ref deleg) = prof.delegation {
             for allowed in &deleg.allowed_profiles {
                 if !visited.contains(allowed) {
@@ -282,8 +299,9 @@ pub(crate) fn compute_session_implementation_hash(
     }
 
     let mut canonical = json!({
-        "version": 2,
+        "version": 5,
         "rootProfileId": root_profile_id,
+        "workspaceInstructions": workspace_instructions,
         "profiles": descriptors,
     });
     canonical.sort_all_objects();

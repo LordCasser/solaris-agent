@@ -29,9 +29,9 @@
 | 文件 | 功能说明 |
 |---|---|
 | [../storage.rs](../storage.rs) | 父模块声明，导出 `StorageOptions`/`StorageLockScope`/`StorageLayout`、`Journal`/`JournalOpenOptions`、`VolumeLock` 及内部布局/索引清理辅助 |
-| [layout.rs](layout.rs) | 实现声明式 `StorageOptions`/`StorageLockScope`/`StorageLayout`、`SessionPaths`、`is_valid_session_id` 单一校验、严格同步配置校验（含 `reserved-device-name` 与 UTF-8 字节上限）、零写入启动期错配探测 `detect_storage_layout_mismatch`、路径解析与容忍并发 `NotFound` 的会话枚举 |
+| [layout.rs](layout.rs) | 实现声明式 `StorageOptions`/`StorageLockScope`/`StorageLayout`、`SessionPaths`（含每会话 `skills_path`：`PerSessionDir` 下 `skills.json`，`Flat` 下 `<sid>.skills.json`）、`is_valid_session_id` 单一校验、严格同步配置校验（含 `reserved-device-name` 与 UTF-8 字节上限）、零写入启动期错配探测 `detect_storage_layout_mismatch`、路径解析与容忍并发 `NotFound` 的会话枚举 |
 | [lock.rs](lock.rs) | 实现 `VolumeLock`：基于 `std::fs::File::try_lock`、进程内规范路径集合 `OWNERS`、POSIX `(dev, ino)` 防脑裂校验与 `create_dir` 并发 `NotFound` 重试的卷/会话双粒度排他锁 |
-| [journal.rs](journal.rs) | 实现 `Journal` 与 `JournalOpenOptions`：管理 `.jsonl` 冷重放、严格只读快照模式、尾修、单行 1 MiB 校验、`write_all` + `sync_all` 追加、内存版本槽与派生发布 |
+| [journal.rs](journal.rs) | 实现 `Journal` 与 `JournalOpenOptions`：管理 `.jsonl` 冷重放、严格只读快照模式、尾修、单行 1 MiB 校验、`write_all` + `sync_all` 追加、内存版本槽、全分支引用扫描 `for_each_batch_change`、物理 `(commit_seq, change_idx)` 提交序查询 `first_matching_commit_order` 与派生发布 |
 | [journal_index.rs](journal_index.rs) | 实现显式目录与显式 `sessionId` 的派生读索引与 `manifest.json` 生成、分类校验、状态摘要核对与原子发布/删除 |
 | [response.rs](response.rs) | 实现模型响应权威 `blocks` 的内联/显式 `artifacts` 目录落盘、`responseRef` 物理去重编码与冷重放四阶段还原校验 |
 | [response_message_tests.rs](response_message_tests.rs)、[response_payload_tests.rs](response_payload_tests.rs)、[response_terminal_tests.rs](response_terminal_tests.rs)、[response_cache_tests.rs](response_cache_tests.rs) | 挂接在 `response.rs` 下的模块内单元测试：验证助手消息、冻结请求历史、主 `Turn` 终态与直接请求引用缓存的去重编解码与损坏检测 |

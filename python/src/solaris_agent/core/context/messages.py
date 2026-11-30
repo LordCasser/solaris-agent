@@ -1,5 +1,6 @@
 """System prompt assembly (Layer 1–4b) and KV-cache-preserving message projection."""
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -22,12 +23,20 @@ _COMMUNICATION_ONLY_PROMPT = (
     "conversation's closed context, and `conversation_send` to deliver durable inbox messages."
 )
 
+_DEFERRED_TOOLS_PROMPT = (
+    "<deferred_tools>\n"
+    "Additional domain tools are available via `search_tools({ query })`. "
+    "Call `search_tools` first to inspect and admit them before calling them by name.\n"
+    "</deferred_tools>"
+)
+
 
 def assemble_system_prompt(
     *,
     profile: Any,
     active_binding: dict[str, Any],
     active_tool_defs: list[Any],
+    workspace_instructions: str | None = None,
     loaded_skills: list[dict[str, str]] | None = None,
     skill_catalog_text: str | None = None,
     has_delegation: bool = False,
@@ -36,6 +45,7 @@ def assemble_system_prompt(
     has_submit_output: bool = False,
     has_ask_user: bool = False,
     has_task_board: bool = False,
+    has_search_tools: bool = False,
     scheduling_limit: int | None = None,
 ) -> str:
     """Assemble deterministic system prompt with strict Layer 4a/4b capability gating."""
@@ -44,12 +54,14 @@ def assemble_system_prompt(
     # Layer 1: Foundation conduct
     parts.append(guard_prompt() if active_tool_defs else baseline_prompt())
 
-    # Layer 2: Profile instructions (+ optional active preset / custom override)
+    # Layer 2: Profile instructions (+ optional active preset / custom override + workspaceInstructions)
     inst = active_binding.get("instructions")
     if not isinstance(inst, str):
         inst = profile.instructions
     if inst.strip():
         parts.append(inst.strip())
+    if isinstance(workspace_instructions, str) and workspace_instructions.strip():
+        parts.append(workspace_instructions.strip())
 
     # Layer 3: Knowledge (staticText + loaded skills + discoverable catalog)
     knowledge = profile.knowledge
@@ -78,6 +90,8 @@ def assemble_system_prompt(
         parts.append(ask_user_prompt())
     if has_task_board:
         parts.append(task_board_prompt())
+    if has_search_tools:
+        parts.append(_DEFERRED_TOOLS_PROMPT)
     # P0-5: Inject schedulingGuidance ONCE and ONLY when toolScheduling is active AND tools exist!
     if scheduling_limit is not None and active_tool_defs:
         parts.append(f"<tool_scheduling>\n{scheduling_base_prompt(scheduling_limit)}\n</tool_scheduling>")
@@ -240,3 +254,83 @@ def build_model_messages(
             )
         )
     return wire
+
+
+def fold_tool_history_to_text(wire_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fold ``assistant.toolCalls`` and ``role: 'tool'`` receipts into plain text for ``sideband(tools_mode='disabled')``.
+
+    Guarantees ZERO ``toolCalls`` and ZERO ``role == 'tool'`` messages remain across all 3 wire adapters
+    (``chat-completions``, ``openai-responses``, ``anthropic-messages``).
+    """
+    folded: list[dict[str, Any]] = []
+    call_id_to_name: dict[str, str] = {}
+
+    for m in wire_messages:
+        role = m.get("role")
+        if role == "system":
+            folded.append(dict(m))
+            continue
+
+        if role == "assistant":
+            tcs = m.get("toolCalls") or ()
+            if not tcs:
+                entry = {k: v for k, v in m.items() if k != "toolCalls"}
+                folded.append(entry)
+                continue
+
+            call_lines: list[str] = []
+            for tc in tcs:
+                cid_tc = tc.get("id", "")
+                tname = tc.get("name", "tool")
+                if isinstance(cid_tc, str) and cid_tc:
+                    call_id_to_name[cid_tc] = tname
+                raw_args = tc.get("arguments", "")
+                if not isinstance(raw_args, str):
+                    raw_args = json.dumps(raw_args, ensure_ascii=False, separators=(",", ":"))
+                call_lines.append(f"[tool_call name={tname} id={cid_tc}] {raw_args}")
+            call_text = "\n".join(call_lines)
+
+            base_content = m.get("content", "")
+            new_content = f"{base_content}\n{call_text}" if base_content else call_text
+            new_blocks = [dict(b) for b in (m.get("blocks") or ())]
+            has_non_empty_text = any(
+                isinstance(b, dict)
+                and b.get("type") == "text"
+                and isinstance(b.get("text"), str)
+                and bool(b.get("text"))
+                for b in new_blocks
+            )
+            if base_content and not has_non_empty_text:
+                new_blocks.append({"type": "text", "text": base_content})
+            new_blocks.append({"type": "text", "text": call_text})
+
+            entry = {k: v for k, v in m.items() if k != "toolCalls"}
+            entry["content"] = new_content
+            entry["blocks"] = new_blocks
+            folded.append(entry)
+            continue
+
+        if role == "tool":
+            cid_tc = m.get("callId", "")
+            tname = call_id_to_name.get(cid_tc, "tool")
+            err_tag = " error=true" if m.get("isError") is True else ""
+            prefix = f"[tool_result name={tname} id={cid_tc}{err_tag}] "
+            if m.get("parts"):
+                new_parts: list[dict[str, Any]] = [{"type": "text", "text": prefix}]
+                for p in m["parts"]:
+                    new_parts.append(dict(p))
+                folded.append({
+                    "role": "user",
+                    "content": prefix + str(m.get("content", "")),
+                    "parts": new_parts,
+                })
+            else:
+                folded.append({
+                    "role": "user",
+                    "content": prefix + str(m.get("content", "")),
+                })
+            continue
+
+        folded.append(dict(m))
+
+    return folded

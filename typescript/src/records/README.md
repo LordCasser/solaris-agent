@@ -7,11 +7,11 @@
 本模块处于物理字节存储（[storage/](../storage/README.md)）与上层协调/执行模块（[session/](../session/README.md)、[core/](../core/README.md)）之间：
 
 - **纯语义与零 I/O**：本模块只解释已提交记录字典（`ReadonlyMap<string, unknown>`）的语义并在冷重放和提交边界执行严格结构校验（结构违规抛出 `503 corrupt-session`）。
-- **正交键空间（Layer 1–5）**：所有记录按统一键前缀分域落盘：`session:meta`、`conversation:<cid>`、`conv:<cid>:msg:<seq>`、`conv:<cid>:turn:<turnId>`、`conv:<cid>:board`、`conv:<cid>:inbox:<messageId>`、`conv:<cid>:pending-directive:<requestId>`、`conv:<cid>:compaction:<viewId>`、`sideband:<cid>:<runId>`、`interaction:<interactionId>`、`node:<seq>` / `branch:<id>` / `point:<id>` / `current`。
+- **正交键空间（Layer 1–5，`SESSION_SCHEMA_VERSION = 5`）**：所有记录按统一键前缀分域落盘：`session:meta`、`session:overrides`、`conversation:<cid>`、`conv:<cid>:msg:<seq>`、`conv:<cid>:turn:<turnId>`、`conv:<cid>:board`、`conv:<cid>:inbox:<messageId>`、`conv:<cid>:pending-directive:<requestId>`、`conv:<cid>:compaction:<viewId>`、`sideband:<cid>:<runId>`、`interaction:<interactionId>`、`node:<seq>` / `branch:<id>` / `point:<id>` / `current`。
 
 ## 核心能力
 
-1. **正交会话与对话记录（`conversation.ts`）**：定义 `SessionMetaRecord`、`ConversationRecord`（含四态 `lifecycle`、`pauseReason: 'user_interrupt' | 'quota_paused' | 'host_pause'`、`retention`、`parentId`、`depth`/`maxDepthCeiling`/`remainingDepth`、`birthTools`、`activeBinding`［含可选 `settlePreset`］、`stagedBackfills`、可选自定义隔离 `metadata`、`messageCount`）、`StoredMessage`（含来源 `model`、多模态 `parts` 与可选 `synthetic: true`）、`TurnRecord`、`InboxMessageRecord`（含宿主 `postEvent` `source`/`data`/`coalesceKey`/`coalesceCount`/`wake`）、`PendingDirectiveRecord`、`CompactionViewRecord`、`SidebandRunRecord` 及校验函数。
+1. **正交会话与对话记录（`conversation.ts`）**：定义 `SESSION_SCHEMA_VERSION = 5`、`assertSupportedSessionSchema`（严格早于 `conversation:*` 解析校验 `schemaVersion === 5`，不匹配报 `409 session-schema-unsupported`）、`SessionMetaRecord`、`SessionOverridesRecord`（`session:overrides`，分支持久化三态覆盖层）、`ConversationToolPool`（`locked` / `dynamic` 判别联合）、`ConversationRecord`（含四态 `lifecycle`、`pauseReason: 'user_interrupt' | 'quota_paused' | 'host_pause'`、`retention`、`parentId`、`depth`/`maxDepthCeiling`/`remainingDepth`、`toolPool`、`activeBinding`［含可选显式收窄 `tools` 与 `settlePreset`］、`stagedBackfills`、可选自定义隔离 `metadata`、`messageCount`）、`StoredMessage`（含来源 `model`、多模态 `parts` 与可选 `synthetic: true`）、`TurnRecord`、`InboxMessageRecord`、`PendingDirectiveRecord`、`CompactionViewRecord`、`SidebandRunRecord` 及校验函数。
 2. **对话级结构化任务黑板记录（`taskBoard.ts`）**：定义 `TaskBoardRecord`（`conv:<cid>:board`、`rev`、`activeHeadline`、`summary`、`items`）、初始化与增量校验及保护远端 Prefix KV Cache 的第 7 层 `computeTaskBoardNotice`（跨压缩快照恢复与过期步数轻推）。
 3. **成对合成工具记录（`synthetic.ts`）**：定义 `SyntheticExchangeRecord`、`SyntheticExchangeKind` 与 `buildCompletionReminderExchange` / `buildTaskBoardCleanReminderExchange` / `buildSettleFeedbackExchange` / `materializeSyntheticMessages`，构造严格成对的 `assistant(toolCalls, synthetic: true)` + `tool(synthetic: true)` 消息，用于 `conversation_consulted`（Layer 3 `ask` 留痕）、`conversation_inbox_delivery`（Layer 3 `send` 收件排空）、`completion_gate_reminder`（`strict` 与 `TaskBoard` 防悬空收口提醒）以及 `completion_settle_feedback`（`onBeforeSettle` 同轮续跑反馈），确保永不向历史注入伪造的 `role: 'user'`。
 4. **持久化 HITL 交互记录（`interaction.ts`）**：定义 `InteractionRecord`（`interaction:<interactionId>`、`kind: 'ask_user' | 'tool_approval'`、四态 `status: 'pending' | 'resolved' | 'expired' | 'cancelled'`、`expiresAt`、`timeoutBehavior`、`resolution`），提供严格重放校验与按条件过滤。
@@ -22,7 +22,7 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [conversation.ts](conversation.ts) | 定义正交键构造/解析器与 `SessionMetaRecord`、`ConversationRecord`、`StoredMessage`、`TurnRecord`、`InboxMessageRecord`、`PendingDirectiveRecord`、`CompactionViewRecord`、`SidebandRunRecord` 及其加载校验函数 |
+| [conversation.ts](conversation.ts) | 定义 `SESSION_SCHEMA_VERSION = 5`、`assertSupportedSessionSchema`、正交键构造/解析器与 `SessionMetaRecord`、`SessionOverridesRecord`、`ConversationToolPool`、`ConversationRecord`、`StoredMessage`、`TurnRecord`、`InboxMessageRecord`、`PendingDirectiveRecord`、`CompactionViewRecord`、`SidebandRunRecord` 及其加载校验函数 |
 | [taskBoard.ts](taskBoard.ts) | 定义 `TaskBoardRecord`（`conv:<cid>:board`）、`TaskBoardItem`、`TaskBoardSummary`、`TaskBoardNoticeProjection`，提供初始化/更新校验、重放解析与第 7 层增量提示计算 |
 | [synthetic.ts](synthetic.ts) | 定义 `SyntheticExchangeRecord` 与 `SyntheticExchangeKind`，实现成对合成工具交换构造与物化为连续 `StoredMessage` 序列 |
 | [interaction.ts](interaction.ts) | 定义 `InteractionRecord`、`InteractionKind`、`InteractionStatus`、`InteractionTimeoutBehavior`，实现键解析、构造器与冷重放校验 |

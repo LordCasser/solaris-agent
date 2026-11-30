@@ -54,14 +54,14 @@ def test_p0_1_child_birth_tools_intersection_and_non_escalation(tmp_path: Path):
             await sess.submit("spawn child")
             await sess.when_idle()
 
-            # Delegation spawn strictly intersects parent.birthTools ∩ childProfile.tools -> ["tool_a"]!
+            # Delegation spawn strictly intersects parent.toolPool ∩ childProfile.tools -> ["tool_a"]!
             spawned = sess.conversations.get("c-spawn")
             assert spawned is not None
-            assert spawned.record()["birthTools"] == ["tool_a"]
+            assert spawned.record()["toolPool"] == {"mode": "locked", "tools": ["tool_a"]}
 
             # Host create ALSO intersects!
             host_child = await sess.conversations.create(profile_id="child", parent_id="main", conversation_id="c-host")
-            assert host_child.record()["birthTools"] == ["tool_a"]
+            assert host_child.record()["toolPool"] == {"mode": "locked", "tools": ["tool_a"]}
 
             # Explicit escalation request rejected with 400 tool-not-allowed!
             with pytest.raises(ServiceError) as exc:
@@ -71,10 +71,11 @@ def test_p0_1_child_birth_tools_intersection_and_non_escalation(tmp_path: Path):
             assert exc.value.code == "tool-not-allowed"
             assert exc.value.status == 400
 
-            # Directive cannot escalate child tools beyond birthTools!
+            # Directive cannot escalate child tools beyond toolPool boundary (403 tool-outside-pool)!
             with pytest.raises(ServiceError) as exc2:
                 await host_child.directive("followUp", [{"type": "tools", "tools": ["tool_a", "tool_c"]}])
-            assert exc2.value.code == "tool-not-allowed"
+            assert exc2.value.code == "tool-outside-pool"
+            assert exc2.value.status == 403
             await sess.close()
         finally:
             await srv.close()

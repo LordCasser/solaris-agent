@@ -1,8 +1,8 @@
-# 02 · 服务装配、工具体系与三协议模型目录
+# 02 · 服务装配、动态 Host Surface 与三协议模型目录
 
-> 对应共同合同：[model-catalog@0.4.0](../../openspec/specs/model-catalog/spec.md) · [tool-conversations@0.6.0](../../openspec/specs/tool-conversations/spec.md) · [session-configuration@0.4.0](../../openspec/specs/session-configuration/spec.md)
+> 对应共同合同：[model-catalog@0.4.0](../../openspec/specs/model-catalog/spec.md) · [tool-conversations@0.7.0](../../openspec/specs/tool-conversations/spec.md) · [session-configuration@0.5.0](../../openspec/specs/session-configuration/spec.md)
 
-本层规范 `AgentServer` 的启动装配流水线、三套内置模型线协议、多模态图片管线、本机与 MCP 工具注册，以及基于会话可达子图的实现兼容性指纹（`implementationHash`）与显式重绑定（`rebind`）。
+本层规范 `AgentServer` 的启动装配流水线、不可变版本化 `HostSurfaceSnapshot` 与单一原子热更新入口 `updateSurface(patch)`、统一工具分类体系、三套内置模型线协议、多模态图片管线，以及实现兼容性指纹（`implementationHash`）与显式重绑定（`rebind`）。
 
 ---
 
@@ -13,25 +13,27 @@
 ```text
 1. 同步校验基础参数（dataDir 非空、profiles/providers 非空、resolveCredential 等回调类型）
 2. 同步校验 StorageOptions（UTF-8 字节上限、安全路径、设备名、保留名与 sidecar 碰撞）→ 失败报 400
-3. 同步校验 Provider 目录、Profile 唯一性、模型引用存在性、delegation.allowedProfiles 与 defaultProfileId → 失败报 400
+3. 同步校验 Provider 目录、Profile 唯一性、模型引用存在性、toolPool.groups 合法性、delegation.allowedProfiles 与 defaultProfileId → 失败报 400
 4. 若 lockScope === 'volume'，获取 VolumeLock → 冲突报 409 volume-already-open
 5. 零写入扫描 detectStorageLayoutMismatch → 错配时先关锁再报 409 storage-layout-mismatch
 6. 创建 dataDir / sessionsRoot（失败时先关锁再报 503 storage-failed）
-7. 连接可选 mcpSources、构建领域工具注册表并校验所有 Profile.tools 存在 → 任一步失败关闭全部已连接 MCP 并释放锁
-8. 返回 AgentServer 句柄
+7. 连接可选 mcpSources、合并 registeredTools（固定归属 'default' 核心组）与可选初始 toolGroups（键禁止 'default'），校验跨组无重名（409 tool-name-conflict）且 Profile.tools/deferredTools/serialTools 仅引用已注册的核心组工具（400 tool-not-registered）→ 任一步失败关闭全部已连接 MCP 并释放锁
+8. 发布 generation = 1 的不可变 HostSurfaceSnapshot 并返回 AgentServer 句柄
 ```
 
 ### `AgentServer` 公开操作全集
 
 | 方法（TS / Py / Rust） | 语义与关键约束 |
 |---|---|
-| `createSession` / `create_session` | 原子创建 `session:meta`、根对话 `'main'` 与可选初始 `TaskBoard`；同名存在返 `409 session-already-exists` |
-| `openSession` / `open_session` | 冷加载已存在会话，**绝不隐式启动恢复、模型采样或工具重跑**；不存在返 `404`；跨进程持锁返 `409 session-already-open` |
+| `createSession` / `create_session` | 原子创建 `session:meta`（`schemaVersion: 5`）、根对话 `'main'`（按 `Profile.toolPool` 初始化）与可选初始 `TaskBoard`；同名存在返 `409 session-already-exists` |
+| `openSession` / `open_session` | 先只读预检 `schemaVersion === 5`（不符零副作用返 `409 session-schema-unsupported`），再冷加载已存在会话，**绝不隐式启动恢复、模型采样或工具重跑**；不存在返 `404`；跨进程持锁返 `409 session-already-open` |
 | `forkSession` / `fork_session` | 存储层原生跨会话安全点分叉（详见 [第 08 章](08-recovery-timeline-and-fork.md#3-跨会话安全点分叉-forksession)） |
 | `deleteSession` / `delete_session` | 仅删除静止会话（未打开会话只读验证 `pointReady`，非静止返 `409 session-busy`）；持锁原子 `rename` 清理 |
 | `listSessions` / `list_sessions` | 零写入按字典序枚举 `sessionsRoot` 内有效 `sessionId` |
-| `profiles` | 返回已冻结的 `ProfileDefinition` 只读列表 |
-| `close` | 单飞异步关闭：同步标记关闭 → 等待在途操作/删除排空 → 关闭全部会话与会话锁 → 关闭 MCP 连接 → 释放卷锁 |
+| `updateSurface` / `update_surface` | **唯一原子热更新入口**（详见本文 §5），支持运行期热替换 Providers、Profiles、核心工具、动态 `toolGroups`、工作区指令与两阶段技能快照，返回 `{ generation, changed, retired, skillRefreshFailures? }` |
+| `listTools` / `list_tools` | 纯只读枚举当前 `HostSurfaceSnapshot` 的全量工具（含系统内置工具与宿主注册工具），支持按 `owner`、`kind`、`group` 过滤并返回 `delivery`、`enabled`、`fingerprint` |
+| `profiles` | 返回当前 `HostSurfaceSnapshot` 的 `ProfileDefinition` 只读列表 |
+| `close` | 单飞异步关闭：同步标记关闭 → 等待在途操作/热更新/删除排空 → 关闭全部会话与会话锁 → 关闭 MCP 连接 → 释放卷锁 |
 
 ---
 
@@ -108,11 +110,22 @@ const auditedProtocol: ProviderProtocol = {
 
 ---
 
-## 4. 工具体系：`defineTool`、`defineMcpTools` 与保留工具名
+## 4. 统一工具分类：`Tool` 模型、`defineTool`、`defineMcpTools` 与 20 个保留工具名
 
-### 4.1 19 个内置保留工具名（禁止宿主注册重名）
+自 `v0.8.0` 起，内核建立**统一工具本体**：无论系统内置工具、宿主本地业务工具还是远端 MCP 工具，全部归属统一的 `Tool` 实体，并通过四个正交元数据维度精确分类，便于宿主（如 Grow）无歧义枚举与按组管理：
 
-以下名称由内核按 `Profile` 能力开关自动装配或用于合成历史，宿主传入 `defineTool` 或 MCP 前缀撞名即报 `400 reserved-tool-name`：
+| 维度 | 取值与默认规则 | 说明 |
+|---|---|---|
+| **`owner`** | `'system' \| 'registered'` | `'system'` 专指 SDK 内置运行时工具；宿主通过 `registeredTools`、`toolGroups` 与 `mcpSources` 注册的全部工具（含 MCP）均归属 `'registered'` |
+| **`kind`** | `'system' \| 'builtin' \| 'mcp' \| 'custom'` | 内置运行时工具恒为 `'system'`；`defineMcpTools` 自动标注 `'mcp'`；`toolGroups` 中省略组 `kind` 时按组内工具一致 `kind` 自动推导（无显式声明取 `'custom'`，混杂报 `400 invalid-tool`） |
+| **`group`** | 字符串键 | 系统工具恒为 `'system'`；`registeredTools` 核心工具固定为 `'default'`；`toolGroups` 动态组键匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$` 且禁止 `'default'`（如 `'mcp:github'`、`'plugin:billing'`） |
+| **`delivery`** | `'eager' \| 'deferred'` | 出站呈现模式：`'eager'` 直接注入完整 Schema；`'deferred'` 仅通过 `search_tools` 按需发现（优先级：`session override > toolGroup.delivery > Profile.toolPool.dynamicDelivery`） |
+
+每个注册工具与系统工具均具备确定性 SHA-256 描述符指纹 **`fingerprint`**（覆盖名称、描述、参数 Schema、`usagePrompt`、`kind`、`idempotent`、`background` 等），用于热更新变更检测与执行前防漂移校验。
+
+### 4.1 20 个内置保留工具名（禁止宿主注册重名）
+
+以下名称由内核按 `Profile` 能力开关自动装配或用于合成历史/尾部通知，宿主传入 `defineTool`、`toolGroups` 或 MCP 前缀撞名即报 `400 reserved-tool-name`：
 
 | 分类 | 保留工具名 |
 |---|---|
@@ -120,15 +133,16 @@ const auditedProtocol: ProviderProtocol = {
 | 附件与按需召回 | `read_artifact`、`recall_context`、`search_tools`、`search_skills`、`load_skill` |
 | 跨对话协作（5 正交） | `conversation_spawn`、`conversation_observe`、`conversation_ask`、`conversation_send`、`conversation_cancel` |
 | 调度与人机交互 | `background_task`、`ask_user` |
-| 合成记录保留符 | `task_board_notice`、`conversation_consulted`、`conversation_inbox_delivery`、`completion_gate_reminder`、`completion_settle_feedback` |
+| 合成记录与 Layer 7 保留符 | `task_board_notice`、`tool_changes_notice`、`conversation_consulted`、`conversation_inbox_delivery`、`completion_gate_reminder`、`completion_settle_feedback` |
 
 ### 4.2 `defineTool` 完整字段与执行契约
 
 | 字段 | 必填 | 说明与边界 |
 |---|---|---|
-| `name` | 是 | 匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`，不得与保留名冲突 |
+| `name` | 是 | 匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`，不得与 20 个保留名冲突，跨组/同组全局唯一 |
 | `description` | 是 | 非空字符串，发送给模型的工具说明 |
 | `parameters` | 是 | `type: 'object'` 的 JSON Schema |
+| `kind` | 否 | `'builtin' \| 'mcp' \| 'custom'`（默认 `'custom'`；禁止用户声明 `'system'`） |
 | `usagePrompt` | 否 | 工具激活时自动注入 Layer 4b 系统提示词的专项操作手册（延迟工具仅在被 `search_tools` 准入后注入） |
 | `parse(raw)` | 否 | 参数结构化与归一化回调；准备后序列化值上限 `1 MiB`（超限报 `tool-arguments-too-large` 且零外部执行）；大于 `64 KiB` 自动卸载为附件引用，冷恢复不重调 `parse` |
 | `execute(args, ctx)` | 是 | 业务执行逻辑（同步或异步）；`ctx` 携带 `sessionId`、`conversationId`、`parentConversationId`、`depth`、`profileKey`、`turnId`、`callId`、`callRef`、`signal`、只读 `conversationMetadata`、`heartbeat()`、`reportProgress(summary)`（512 字符截断实时推送至 `WatchStream` `tool_progress`，零日志落盘）、`expiresAt` 与服务工具 `ready(val)` |
@@ -140,13 +154,65 @@ const auditedProtocol: ProviderProtocol = {
 ### 4.3 MCP 工具源 (`defineMcpTools`)
 
 - 可选依赖按需安装（TS 动态 `import()`；Python `solaris-agent[mcp]`；Rust `--features mcp`）。
-- 通过唯一 `name_prefix` 命名空间隔离远端工具，装配或握手失败时公开错误 `details` **仅回显 `name_prefix` 与稳定分类码，绝不回显启动命令、环境变量或子进程 stderr 原文**。
+- 通过唯一 `name_prefix` 命名空间隔离远端工具，自动标注 `owner: 'registered'`、`kind: 'mcp'`；装配或握手失败时公开错误 `details` **仅回显 `name_prefix` 与稳定分类码，绝不回显启动命令、环境变量或子进程 stderr 原文**。
+- 对于需要后台异步加载、故障重连或按服务独立启停的 MCP 场景（如 Grow），推荐在宿主侧异步建连后以 `toolGroups: { 'mcp:<server>': { kind: 'mcp', tools, delivery: 'deferred', enabled: true } }` 经 `server.updateSurface(patch)` 动态注入，启动零阻塞。
 
 ---
 
-## 5. `implementationHash` 与显式 `session.rebind()`
+## 5. 单一原子热更新：`server.updateSurface(patch)` 与版本化 `HostSurfaceSnapshot`
+
+`AgentServer` **有且仅有唯一的热更新原语 `updateSurface(patch)`**（不提供碎片化的 `addTool`/`removeProvider` 多方法接口），以单次原子快照切换更新整个服务器面：
+
+### 5.1 `SurfacePatch` 可更新字段与合并语义
+
+| 字段 | 合并语义与约束 |
+|---|---|
+| `providers` | 全量替换 Provider 目录；严格校验全分支引用完整性（见下） |
+| `profiles` | 全量替换 Profile 集合；严格校验所有 `Profile.tools`/`deferredTools`/`serialTools` 仅引用 `'default'` 核心组工具 |
+| `defaultProfileId` | 替换默认 Profile ID（须存在于更新后的 `profiles` 中） |
+| `registeredTools` | 全量替换非 `mcpSources` 的宿主核心工具（固定归属 `'default'` 组，保留装配期已连接 `mcpSources` 工具） |
+| `toolGroups` | **按组键局部合并**：`{ [groupKey]: ToolGroupUpdate \| null }`；传 `ToolGroupUpdate`（`{ tools, kind?, delivery?, enabled? }`）原子 upsert 该组，传 `null` 删除整组，未提及的既有组保持不变（支持多个后台 MCP 协程并发增量注入零丢更新） |
+| `workspaceInstructions` | 替换工作区级共享系统指令（传 `null` 清除） |
+| `refreshOpenSessionSkills` | 布尔开关（默认 `false`）：显式刷新全部已打开且绑定兼容会话的磁盘 `skills.json` 快照（两阶段原子预写） |
+
+### 5.2 锁序、防重入与引用完整性预检
+
+1. **严格全局锁序**：`update_mutex → 全部已打开及正在打开会话的 commitMutex（按 sessionId 字典序升序）→ 短暂快照写锁`，彻底杜绝死锁与 TOCTOU；由任务级重入守卫（TS `AsyncLocalStorage` / Python `ContextVar` / Rust `task_local!`）拦截回调内重入 `updateSurface` 并直接抛出 **`409 reentrant-surface-update`**。
+2. **副本全量预检（失败零副作用）**：
+   - 保留名冲突 → `400 reserved-tool-name`；跨组或同组重名 → `409 tool-name-conflict`；
+   - 删除被任意已打开会话全分支 `conversation:*` 或在途 `pendingSpawn` 引用的 Profile → **`409 surface-in-use`**；
+   - 删除被任意已打开会话全分支 `activeBinding.model` 或已排队 `PendingDirective.nextBinding.model` 引用的模型，或使 `activeBinding.model` 脱离新 `models.allowed` → **`409 model-in-use`**。
+3. **规范等价与闭包同一性解耦**：
+   - 若候选快照规范描述符完全等价**且**所有可执行函数引用同一（TS `===` / Python `is` / Rust `Arc::ptr_eq`）且未请求技能刷新 → 真正 no-op，返回 `{ generation, changed: false, retired: resolved }`；
+   - 若规范描述符等价但执行闭包已更新（如 MCP 断线后以相同 Schema 重连新客户端）→ **仍原子安装新快照并返回 `retired` 排空 Promise**，使后续调用立即走新连接，同时返回 `changed: false`、**不递增 `generation`、不发 `tools_changed` 事件、不注入 `<tool_changes>` 噪音通知**。
+4. **两档生效粒度与 `retired` 排空**：
+   - **Turn Start 锁定核心面**：`providers`、`profiles`、`registeredTools`、`workspaceInstructions` 在轮次接纳时锁定贯穿全轮（避免在途轮次中途突变）；
+   - **步级 `BoundaryCommit` 生效动态面**：`toolGroups` 增删启停与会话覆盖层在下一步 `BoundaryCommit` 生效；
+   - 返回值 **`retired: Promise<void>`**（Python `Awaitable[None]` / Rust `oneshot` future）在所有被替换/删除旧组工具无在途执行且无已批准待派发调用时 resolve，宿主可据此安全关闭旧 MCP 进程或连接池。
+5. **两阶段原子 `refreshOpenSessionSkills: true`**：先严格校验全部声明技能文件存在可读并为所有已打开会话预写 `.skills-<ref>.tmp` + `fsync`（空技能集亦写空 JSON 覆盖旧文件），任一失败中止并清理全部临时文件且不发布新快照；全部预写成功后再发布快照并在各会话 `commitMutex` 下原子 `rename` 切换内存快照（发布后单会话 `rename` 异常记入 `skillRefreshFailures`）。冷打开 `openSession` 与 `recover` 严禁隐式重读原技能目录。
+
+```ts
+// TypeScript：后台 MCP 协程异步连接后增量热注入工具组，并在断线重连后等待旧连接排空
+const update = await server.updateSurface({
+  toolGroups: {
+    'mcp:github': {
+      kind: 'mcp',
+      delivery: 'deferred',
+      enabled: true,
+      tools: githubMcpTools,
+    },
+  },
+});
+// 等待旧版本 githubMcpTools 在途调用全部排空后再安全关闭旧 MCP 传输连接：
+await update.retired;
+```
+
+---
+
+## 6. `implementationHash` 与显式 `session.rebind()`
 
 每个 `Session` 持久化其**按根 Profile 及委派可达子图裁剪**的确定性 SHA-256 指纹 `implementationHash`（覆盖可达 `Profile` 声明、引用 Provider/Model 绑定、工具参数 Schema / `usagePrompt` / `idempotent` / `approvalPolicy` / `background`、`workspaceInstructions`；**新增无关全局 Profile 不引起漂移**）：
 
 1. **指纹漂移保护**：重启部署后若指纹变化，`openSession()` 仍允许全部只读查询与 `cancel` 收尾，但拒绝直接继续新轮次或未绑定恢复（报 `409 implementation-incompatible`）。
-2. **显式静止重绑定**：宿主确认全会话静止（无活跃对话/未决回调）后调用 `session.rebind({ expectedCommitSeq?, expectedHash? })`，以 CAS 原子追加新绑定记录；**历史已冻结模型请求保留原绑定，新绑定仅作用于其后新轮次**。
+2. **`updateSurface` 协同推进与冷漂移隔离**：运行期调用 `server.updateSurface(patch)` 时，对**已打开且原本绑定兼容的会话**同步更新其绑定记录（不误杀运行中会话）；但对**冷打开时本身已漂移的只读旧会话**绝不静默“洗白”，仍严格要求宿主显式 `rebind()`。
+3. **显式静止重绑定**：宿主确认全会话静止（无活跃对话/未决回调）后调用 `session.rebind({ expectedCommitSeq?, expectedHash? })`，以 CAS 原子追加新绑定记录；**历史已冻结模型请求保留原绑定，新绑定仅作用于其后新轮次**。

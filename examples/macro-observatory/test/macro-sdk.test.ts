@@ -221,3 +221,89 @@ test('installed SDK v0.7.0 supports lockScope=session concurrent servers and dec
       err.status === 409 && err.code === 'session-already-open',
   );
 });
+
+test('installed SDK v0.8.0 supports dynamic toolPool, updateSurface, session overrides, listTools, and sideband toolsMode', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'macro-sdk-080-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+
+  const seenRequests: Array<{ tools?: readonly { name: string }[]; toolChoice?: string }> = [];
+  const profile = defineProfile({
+    id: 'macro-dynamic',
+    instructions: 'Dynamic macro analyst.',
+    models: { default: 'primary/glm-5.3-flash' },
+    tools: ['core_ping'],
+    toolPool: {
+      mode: 'dynamic',
+      groups: ['mcp:*'],
+      dynamicDelivery: 'deferred',
+      discovery: 'always',
+    },
+  });
+  const providers = [
+    {
+      id: 'primary',
+      type: 'chat-completions' as const,
+      baseUrl: 'https://example.invalid/v1',
+      auth: { scheme: 'bearer' as const, credentialRef: 'test' },
+      models: [{ id: 'glm-5.3-flash', contextTokens: 64000, maxOutputTokens: 4096 }],
+    },
+  ];
+  const corePing = defineTool({
+    name: 'core_ping',
+    description: 'Core ping tool',
+    parameters: { type: 'object', properties: {} },
+    execute: () => ({ ok: true }),
+  });
+  const protocol: ProviderProtocol = {
+    async *stream(req) {
+      seenRequests.push({ tools: req.payload.tools, toolChoice: req.payload.toolChoice });
+      yield { type: 'result', text: 'ok', stop: 'stop' };
+    },
+  };
+
+  const server = await createAgentServer({
+    dataDir,
+    profiles: [profile],
+    providers,
+    registeredTools: [corePing],
+    resolveCredential: () => 'test',
+    protocol,
+  });
+  t.after(async () => {
+    await server.close();
+  });
+
+  const session = await server.createSession({ sessionId: 'dyn-1', profileId: 'macro-dynamic' });
+  await session.submit('turn 1');
+  await session.whenIdle();
+
+  const mcpFetch = defineTool({
+    name: 'mcp_feed_quote',
+    kind: 'mcp',
+    description: 'Fetch live macro quote',
+    parameters: { type: 'object', properties: {} },
+    execute: () => ({ yield10y: 4.12 }),
+  });
+  const upd = await server.updateSurface({
+    toolGroups: {
+      'mcp:feed': { tools: [mcpFetch], delivery: 'deferred', enabled: true },
+    },
+  });
+  assert.equal(upd.changed, true);
+  assert.equal(server.listTools({ kind: 'mcp' }).length, 1);
+
+  await session.setOverrides({ toolGroups: { 'mcp:feed': 'disabled' } }, { scope: 'memory' });
+  const mcpView = session.listTools(undefined, { kind: 'mcp' });
+  assert.equal(mcpView.length, 1);
+  assert.equal(mcpView[0]?.status, 'disabled_by_session');
+  assert.equal(mcpView[0]?.overrideScope, 'memory');
+
+  const disabledProbe = await session.conversations.foreground().probe({
+    prompt: 'Quick status?',
+    toolsMode: 'disabled',
+  });
+  assert.equal(disabledProbe.rawText, 'ok');
+  const lastProbeReq = seenRequests.at(-1);
+  assert.equal(lastProbeReq?.tools, undefined);
+  assert.equal(lastProbeReq?.toolChoice, undefined);
+});

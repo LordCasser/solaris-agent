@@ -5,6 +5,7 @@
 ## 文件说明
 
 - `__init__.py`：聚合导入全部 `core` 子包。
+- `host_surface.py`：不可变宿主表面快照 `HostSurfaceSnapshot` 与 `ToolGroupState`、核心/动态工具分区与分组校验、`intersect_group_patterns` 通配交集代数、委托 `toolPool` 推导、三层覆写与 `effective_delivery` 求值、纯 Journal 序 `derive_admitted_deferred_tools`、3 点派发前原子重检 `recheck_domain_tool_dispatch`、Layer 7 `<tool_changes>` 差分通知（含 XML 转义与 2048 字节截断）、`tools_changed` 事件差分及任务级可重入防护 `IN_COMMIT_LOCK_SESSIONS`（零反向依赖 `session/` 或 `server/`，保持包图严格无环）。
 
 ## 子模块
 

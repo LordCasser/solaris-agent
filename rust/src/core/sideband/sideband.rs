@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::core::context::messages::{assemble_system_prompt, build_model_messages_for_model};
+use crate::core::context::messages::{
+    assemble_system_prompt, build_model_messages_for_model, fold_tool_history_to_text,
+};
 use crate::core::model::attempt::run_model_attempt;
 use crate::core::model::request::{build_request_record, build_wire_payload};
 use crate::core::model::selection::{
@@ -23,15 +25,16 @@ use crate::core::model::selection::{
 };
 use crate::core::model::skill_catalog::{load_active_skills, render_skill_catalog};
 use crate::core::tool::image_artifact::model_supports_image;
-use crate::core::tool::registry::assemble_conversation_tools;
+use crate::core::tool::registry::evaluate_conversation_tools;
 use crate::core::tool::schema::argument_violation;
-use crate::definitions::{BoxFuture, ProfileDefinition};
+use crate::definitions::{BoxFuture, ProfileDefinition, SidebandToolsMode};
 use crate::errors::{Error, Result};
 use crate::records::attempt::{attempt_change, request_change};
 use crate::records::closure::closed_boundary_index;
 use crate::records::conversation::{
     compaction_change, conversation_change, load_compaction_view, load_conversation_messages,
 };
+use crate::server::surface::EffectiveSurface;
 use crate::session::Session;
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -60,6 +63,9 @@ pub struct SidebandOptions {
     pub effort: Option<String>,
     pub max_output_tokens: Option<u64>,
     pub output_schema: Option<Value>,
+    /// Controls whether sideband inherits main conversation tools + `tool_choice: "none"`
+    /// (`Inherit`, default) or omits `tools`/`tool_choice` and folds tool history to text (`Disabled`).
+    pub tools_mode: SidebandToolsMode,
     pub on_complete: Option<SidebandCompleteFn>,
     pub(crate) directive_builder: Option<DirectiveBuilderFn>,
     pub(crate) cancel: Option<tokio::sync::watch::Receiver<bool>>,
@@ -74,10 +80,16 @@ impl SidebandOptions {
             effort: None,
             max_output_tokens: None,
             output_schema: None,
+            tools_mode: SidebandToolsMode::Inherit,
             on_complete: None,
             directive_builder: None,
             cancel: None,
         }
+    }
+
+    pub fn with_tools_mode(mut self, tools_mode: SidebandToolsMode) -> Self {
+        self.tools_mode = tools_mode;
+        self
     }
 }
 
@@ -137,8 +149,12 @@ pub(crate) async fn run_sideband(
             Error::new("conversation-not-found", 404)
                 .with_details(json!({"conversationId": conversation_id}))
         })?;
+        let surface_snap = session.surface_snapshot();
+        let eff_surface = EffectiveSurface::from_single(Arc::clone(&surface_snap));
         let profile_key = conv["profileKey"].as_str().unwrap_or_default();
-        let profile = session.get_profile(profile_key)?;
+        let profile = surface_snap.profiles.get(profile_key).ok_or_else(|| {
+            Error::new("unknown-profile", 404).with_details(json!({"profileId": profile_key}))
+        })?;
         let active_binding = &conv["activeBinding"];
         let comp_override_model = profile
             .context
@@ -171,7 +187,7 @@ pub(crate) async fn run_sideband(
         };
 
         let (provider, entry, resolved_max_out) = if is_compaction_override {
-            let (p, e) = lookup_catalog_model(session.providers(), &chosen_model)?;
+            let (p, e) = lookup_catalog_model(&surface_snap.providers, &chosen_model)?;
             let emax = e["maxOutputTokens"].as_u64().unwrap_or(4096);
             let rm = chosen_max_out.unwrap_or_else(|| 4_096.min(emax)).min(emax);
             if let Some(ref eff) = chosen_effort {
@@ -188,7 +204,7 @@ pub(crate) async fn run_sideband(
         } else {
             let (p, e, rm) = validate_model_for_profile(
                 profile,
-                session.providers(),
+                &surface_snap.providers,
                 &chosen_model,
                 chosen_effort.as_deref(),
                 chosen_max_out,
@@ -236,11 +252,17 @@ pub(crate) async fn run_sideband(
             opts.directive_prompt.clone()
         };
 
-        let assembled = assemble_conversation_tools(
+        let sess_ov = st.session_overrides();
+        let has_bg = session.background_tasks().has_active_for_conversation(conversation_id);
+        let assembled = evaluate_conversation_tools(
+            &eff_surface,
             profile,
             &conv,
-            session.registered_tools(),
+            &sess_ov,
+            &st.memory_overrides,
+            &st.journal,
             has_compact_span(comp_view.as_ref()),
+            has_bg,
         );
         let loaded_skill_ids: Vec<String> = active_binding["loadedSkills"]
             .as_array()
@@ -248,10 +270,11 @@ pub(crate) async fn run_sideband(
             .flatten()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
-        let loaded_skills = load_active_skills(profile, &loaded_skill_ids);
-        let catalog_text = render_skill_catalog(profile);
+        let loaded_skills = load_active_skills(profile, &loaded_skill_ids, &st.skill_snapshot);
+        let catalog_text = render_skill_catalog(profile, &st.skill_snapshot);
         let system_prompt = assemble_system_prompt(
             profile,
+            eff_surface.workspace_instructions(),
             active_binding,
             &assembled.tools,
             &loaded_skills,
@@ -260,6 +283,7 @@ pub(crate) async fn run_sideband(
             assembled.can_comm,
             assembled.has_submit_output,
             assembled.has_ask_user,
+            assembled.has_search_tools,
             assembled.scheduling_limit,
         );
 
@@ -273,6 +297,9 @@ pub(crate) async fn run_sideband(
             model_supports_image(&entry),
             Some(&chosen_model),
         )?;
+        if opts.tools_mode == SidebandToolsMode::Disabled {
+            wire_messages = fold_tool_history_to_text(wire_messages);
+        }
         wire_messages.push(json!({"role": "user", "content": prompt_text}));
 
         let response_format = opts.output_schema.as_ref().map(|schema| {
@@ -286,18 +313,27 @@ pub(crate) async fn run_sideband(
             })
         });
 
-        let has_tools = !assembled.wire_tools.is_empty();
+        let (payload_tools, payload_tool_choice) = match opts.tools_mode {
+            SidebandToolsMode::Disabled => (None, None),
+            SidebandToolsMode::Inherit => {
+                let has_tools = !assembled.wire_tools.is_empty();
+                (
+                    if has_tools {
+                        Some(assembled.wire_tools)
+                    } else {
+                        None
+                    },
+                    if has_tools { Some("none") } else { None },
+                )
+            }
+        };
         let payload = build_wire_payload(
             &entry,
             wire_messages,
-            if has_tools {
-                Some(assembled.wire_tools)
-            } else {
-                None
-            },
+            payload_tools,
             resolved_max_out,
             chosen_effort.as_deref(),
-            if has_tools { Some("none") } else { None },
+            payload_tool_choice,
             response_format,
         );
 

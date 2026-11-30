@@ -1,12 +1,12 @@
 # 06 · Layer 4：上下文装配、选择性压缩与零 LLM 召回
 
-> 对应共同合同：[context-compaction@0.2.0](../../openspec/specs/context-compaction/spec.md) · [tool-conversations@0.6.0](../../openspec/specs/tool-conversations/spec.md)
+> 对应共同合同：[context-compaction@0.2.0](../../openspec/specs/context-compaction/spec.md) · [tool-conversations@0.7.0](../../openspec/specs/tool-conversations/spec.md)
 
-Layer 4 管理有限模型上下文窗口内的全部信息流动，核心设计目标是：**在维持 100% 远端 Prefix KV Cache 稳定性的前提下，实现确定性的闭合单元选择性压缩与零模型调用原文召回**。
+Layer 4 管理有限模型上下文窗口内的全部信息流动，核心设计目标是：**在维持 100% 远端 Prefix KV Cache 稳定性的前提下，实现动态工具零噪音增量通知、确定性的闭合单元选择性压缩与零模型调用原文召回**。
 
 ---
 
-## 1. 上下文 7 层拼装结构与 KV Cache 保护铁律
+## 1. 上下文 7 层拼装结构、4 段出站工具序与 Layer 7 `<tool_changes>`
 
 每次冻结模型请求时，运行时严格按固定顺序拼装上下文，确保前半段前缀跨步字节不变：
 
@@ -17,17 +17,20 @@ Layer 4 管理有限模型上下文窗口内的全部信息流动，核心设计
   Layer 3  Discoverable Skill Catalog          可发现技能摘要目录（受 catalogBudgetTokens 约束）
   Layer 4a Runtime Tools Guidance              按能力开关同源生成的内置运行时工具说明（委派/黑板/交付/提问）
   Layer 4b Active Domain Tool Usage Prompts    当前已激活业务工具的 usagePrompt（延迟工具准入后才出现）
-  Layer 5  Active Tool Declarations            冻结的 tools[] JSON Schema 列表
+  Layer 5  Active Tool Declarations            冻结的 tools[] JSON Schema 列表（4 段确定性出站顺序）
   Layer 6  Conversation History                CompactionView（已折叠 c_<N> 摘要 + 保留 u_<N> 原文）+ RawTail 无锁拼接
 
 [瞬态尾区 — 绝不污染 Layer 1–5 稳定前缀]
-  Layer 7  Ephemeral Tail Projections          按需瞬态提醒（如 TaskBoard 跨压缩恢复 / 过期步数提醒）
+  Layer 7  Ephemeral Tail Projections          有序 layer7Notices 瞬态尾部通知（task_board_notice / tool_changes_notice）
 ```
 
-### 关键缓存与协议保护规则
+### 关键缓存、出站序与 `<tool_changes>` 规则
 1. **绝不在历史中间插入 `role: 'system'`**：`system` 角色仅出现在第 0 条稳定前缀中，历史压缩摘要锚点均以结构化用户/对话边界形式承载。
-2. **动态黑板永不写进 `system`**：`TaskBoard` 状态变更绝不修改 Layer 1–5；仅在初始注入、压缩后恢复或 `in_progress` 超过 `staleStepsReminder`（默认 4 步）未更新时，于 **Layer 7 末尾** 瞬态附带通知。
-3. **`anthropic-messages` 四断点与 Extended Thinking 兼容**：Anthropic 协议最多安放 4 个 `cache_control: { type: "ephemeral" }` 断点（依次覆盖 system、tools 末尾、倒数第二稳态历史边界等）；Layer 7 瞬态 `task_board_notice` 严格在安放第 3 缓存断点**之后**折叠进末尾 `user` 消息，既 100% 保护持久前缀缓存，又避免破坏 Extended Thinking 的 assistant 块边界。
+2. **Layer 5 四段确定性出站 `tools[]` 顺序**：为避免后台热注入动态工具重排静态工具声明导致远端前缀缓存失效，出站 `tools` 严格按四段稳定拼接：① 系统内置工具 → ② 静态核心组（`'default'`）eager 工具 → ③ 动态组 eager 工具 → ④ 经 `search_tools` 发现的 deferred 工具（按发现先后追加）。
+3. **动态黑板与工具变动永不写进 `system`**：
+   - `TaskBoard` 仅在初始注入、压缩后恢复或 `in_progress` 超过 `staleStepsReminder`（默认 4 步）未更新时，在 **Layer 7 末尾** 附带 `task_board_notice`；
+   - **`<tool_changes>` 差量尾部通知（`tool_changes_notice`）**：每次 `BoundaryCommit` 将当前有效工具视图与该对话持久基准 `announcedToolPool`（按单工具及 `groups: { [group]: { kind, tools } }` 追踪）做差，**仅当实际可用工具或组内工具清单发生实质新增/移除时**，才于 Layer 7 末尾附带极简 `<tool_changes>` 标签——**只列出工具名或工具组级别的增减，绝不倾倒描述或参数 Schema**，且仅当 `search_tools` 已挂载时提示模型按需调用 `search_tools` 发现细节；常规步骤与同 Schema 闭包重连零注入。
+4. **`anthropic-messages` 四断点与多 Layer 7 通知 Extended Thinking 兼容**：Anthropic 协议最多安放 4 个 `cache_control: { type: "ephemeral" }` 断点；协议层通过 `while` 循环安全剥离末尾全部 `LAYER7_NOTICE_NAMES`（`task_board_notice`、`tool_changes_notice`），待第 3 缓存断点落位后再统一折叠进末尾 `user` 消息，既 100% 保护持久前缀缓存，又避免破坏 Extended Thinking 的 assistant 块边界。
 
 ---
 
@@ -92,5 +95,5 @@ const outcome = await conv.compact({
 |---|---|---|
 | **`recall_context`** | 存在已压缩历史（`CompactionView`） | 按闭合单元坐标 `[startUnitId, endUnitId]` 或词法检索**零 LLM 调用**精确回读被折叠的原始消息与工具证据；若 `Profile.context.recall.synthesis === true` 支持可选辅助合成（用量记入 `recall` 用途） |
 | **`read_artifact`** | 会话存在 `> 8 KiB` 截断证据、`> 64 KiB` 参数或同树交接附件 | 沿 `artifactRef` 按严格 UTF-8 字符边界分页续读全文直至 `done: true`；核验调用方归属（本对话生产或同树显式交接），越权或不存在报 `artifact-not-found` |
-| **`search_tools`** | `Profile.deferredTools` 非空 | 按关键词搜索延迟工具，准入后于下一冻结请求自动装入完整参数 Schema 与 `usagePrompt` |
+| **`search_tools`** | 有效延迟工具集非空，或 `Profile.toolPool.mode === 'dynamic'` 且 `discovery === 'always'` | 按关键词搜索当前对话工具池内有效的延迟工具（受三层覆盖栈实时过滤），准入后于下一冻结请求自动装入完整参数 Schema 与 Layer 4b `usagePrompt` |
 | **`search_skills` / `load_skill`** | `Profile.knowledge.discoverableSkills` 已配置 | 搜索技能目录并按 ID 从会话创建时冻结的 `skills.json` 快照加载正文（绝不动态读取已变更磁盘目录，杜绝路径穿越） |

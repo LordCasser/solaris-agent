@@ -11,7 +11,12 @@ from ...definitions.profile import (
     DEFAULT_MAX_SETTLE_BOUNCES,
 )
 from ...definitions.provider import model_supports_image
-from ...definitions.tool import DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_MAX_LIFETIME_MS
+from ...definitions.tool import (
+    DEFAULT_TOOL_GROUP,
+    DEFAULT_TOOL_KIND,
+    DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS,
+    DEFAULT_TOOL_MAX_LIFETIME_MS,
+)
 from ...errors import ModelError, ServiceError
 from ...records.attempt import attempt_change, request_change
 from ...records.conversation import (
@@ -19,6 +24,7 @@ from ...records.conversation import (
     load_compaction_view,
     load_conversation_messages,
     load_conversation_turns,
+    load_session_overrides,
     message_change,
     pending_directive_change,
     turn_change,
@@ -32,10 +38,15 @@ from ...records.synthetic import (
 )
 from ...records.task_board import (
     apply_task_board_update,
-    compute_task_board_notice,
     empty_task_board_summary,
     load_task_board,
     task_board_change,
+)
+from ..host_surface import (
+    HostSurfaceSnapshot,
+    compose_turn_surface,
+    recheck_domain_tool_dispatch,
+    resolve_conversation_tool_states,
 )
 from ...util.ids import new_ref
 from ...util.json_copy import clone
@@ -48,7 +59,12 @@ from ..conversation.delegation.send import parse_send_arguments, run_conversatio
 from ..conversation.delegation.spawn import parse_spawn_arguments, run_conversation_spawn
 from ..conversation.inbox import claim_inbox_changes_and_exchanges, load_queued_inbox
 from ..model.attempt import run_model_attempt
-from ..model.request import build_request_record, build_wire_payload
+from ..model.request import (
+    append_layer7_notices,
+    build_request_record,
+    build_wire_payload,
+    collect_layer7_notices,
+)
 from ..model.schedule_projection import (
     build_scheduling_delivery_messages,
     collect_undelivered_late_settled,
@@ -57,7 +73,7 @@ from ..model.schedule_projection import (
 from ..model.selection import resolve_context_budget, validate_model_for_profile
 from ..model.skill_catalog import (
     load_active_skills,
-    load_skill_file,
+    load_skill_body,
     render_skill_catalog,
     search_discoverable_skills,
 )
@@ -172,7 +188,10 @@ def _apply_binding_behaviors(binding: dict[str, Any], behaviors: list[dict[str, 
         elif btype == "instructions":
             next_binding["instructions"] = b["instructions"]
         elif btype == "tools":
-            next_binding["tools"] = list(b["tools"])
+            if b.get("tools") is None:
+                next_binding.pop("tools", None)
+            else:
+                next_binding["tools"] = list(b["tools"])
         elif btype == "allowAskUser":
             next_binding["allowAskUser"] = bool(b["allowAskUser"])
         elif btype == "skills":
@@ -209,6 +228,7 @@ class ConversationTurnDriver:
         self._clean_board_reminded_rev: int | None = None
         self._active_turn_id: str | None = None
         self._active_request_id: str | None = None
+        self._pinned_core: HostSurfaceSnapshot | None = None
         self._seen_failed_call_refs: set[str] = set()
         self._inbox_wake_pending = False
 
@@ -343,6 +363,7 @@ class ConversationTurnDriver:
         self._pending_reply_candidate = None
         self._active_turn_id = turn_id
         self._active_request_id = request_id
+        self._pinned_core = self.host.surface
         self._seen_failed_call_refs.clear()
         if fresh_turn:
             self.quota_tracker.reset_for_fresh_turn()
@@ -397,6 +418,7 @@ class ConversationTurnDriver:
                         pass
                     self._scheduling_turn = None
                 await self.host.background_tasks.stop_turn(self.cid, turn_id)
+                self._pinned_core = None
                 self._active_turn_id = None
                 self._active_request_id = None
                 self.host.notify_state_change()
@@ -423,8 +445,12 @@ class ConversationTurnDriver:
         conv = self.host.get_conversation(self.cid)
         if conv is None:
             return
-        profile = self.host.get_profile(conv["profileKey"])
-        sched_cfg = profile.tool_scheduling
+        # Pin core HostSurfaceSnapshot at Turn Start (core config stays pinned for the entire turn;
+        # dynamic toolGroups & overrides take effect at every BoundaryCommit).
+        pinned_core = self._pinned_core if self._pinned_core is not None else self.host.surface
+        self._pinned_core = pinned_core
+        pinned_profile = pinned_core.profiles.get(conv["profileKey"]) or self.host.get_profile(conv["profileKey"])
+        sched_cfg = pinned_profile.tool_scheduling
         scheduling_enabled = isinstance(sched_cfg, dict)
         max_conc = int(sched_cfg.get("maxConcurrentTools", 8)) if scheduling_enabled else 1
 
@@ -432,7 +458,7 @@ class ConversationTurnDriver:
             live = self.host.get_conversation(self.cid)
             if live is None:
                 return None
-            eff_lim = self.host.effective_limits(profile)
+            eff_lim = self.host.effective_limits(pinned_profile)
             dur = live["activeBinding"].get("turnDurationMs", eff_lim.get("turnDurationMs"))
             return self.quota_tracker.remaining_duration_s(dur)
 
@@ -450,12 +476,17 @@ class ConversationTurnDriver:
                     request_id=request_id,
                     pending_calls=recovered_pending_calls,
                     scheduling_enabled=scheduling_enabled,
+                    pinned_profile=pinned_profile,
                 )
 
             while not self._cancel_event.is_set():
                 # ==================== PHASE 1: BoundaryCommit ====================
                 self.phase = "BoundaryCommit"
-                boundary = await self._boundary_commit(turn_id=turn_id, request_id=request_id)
+                boundary = await self._boundary_commit(
+                    turn_id=turn_id,
+                    request_id=request_id,
+                    pinned_profile=pinned_profile,
+                )
                 if boundary["action"] == "pause":
                     self.phase = "Paused"
                     return
@@ -476,6 +507,7 @@ class ConversationTurnDriver:
                         request_id=request_id,
                         scheduling_enabled=scheduling_enabled,
                         candidate={"kind": "contract", "output": clone(self._accepted_contract_output["value"])},
+                        pinned_profile=pinned_profile,
                     )
                     if finished:
                         return
@@ -487,61 +519,72 @@ class ConversationTurnDriver:
                         request_id=request_id,
                         scheduling_enabled=scheduling_enabled,
                         candidate=clone(self._pending_reply_candidate),
+                        pinned_profile=pinned_profile,
                     )
                     if finished:
                         return
                     continue
 
-                profile = self.host.get_profile(conv["profileKey"])
+                profile = pinned_profile
                 active_binding = conv["activeBinding"]
                 limits = self.host.effective_limits(profile)
 
                 # Enforce Tier 1 turn quotas BEFORE starting step!
                 self.quota_tracker.check_before_step(limits, active_binding)
 
-                # Assemble tools & context budget for this step.
-                comp_view = load_compaction_view(self.host.records, self.cid)
-                has_compacted_span = bool(
-                    isinstance(comp_view, dict)
-                    and any(e.get("kind") == "compact" for e in comp_view.get("entries") or ())
-                )
-                assembled = assemble_conversation_tools(
-                    profile=profile,
-                    conv_record=conv,
-                    registered_tools=self.host.registered_tools,
-                    has_compaction_view=has_compacted_span,
-                    has_inbox_artifacts=has_delivered_inbox_artifacts(self.host.records, self.cid),
-                )
                 model_key = active_binding.get("model", profile.models["default"])
                 effort = active_binding["effort"] if "effort" in active_binding else profile.models.get("defaultEffort")
                 max_out_opt = active_binding.get("maxOutputTokens")
                 provider, model_entry, resolved_max_out = validate_model_for_profile(
                     profile,
-                    self.host.providers,
+                    pinned_core.providers,
                     model_key,
                     effort=effort,
                     max_output_tokens=max_out_opt,
                 )
                 budget = resolve_context_budget(profile, model_entry, resolved_max_out)
 
-                def _build_step_payload() -> tuple[dict[str, Any], int]:
+                def _build_step_payload() -> tuple[dict[str, Any], int, dict[str, Any], list[dict[str, Any]]]:
+                    live_conv = self.host.get_conversation(self.cid) or conv
                     live_comp = load_compaction_view(self.host.records, self.cid)
+                    has_compacted_span = bool(
+                        isinstance(live_comp, dict)
+                        and any(e.get("kind") == "compact" for e in live_comp.get("entries") or ())
+                    )
+                    step_surface = compose_turn_surface(pinned_core, self.host.surface)
+                    step_assembled = assemble_conversation_tools(
+                        profile=profile,
+                        conv_record=live_conv,
+                        surface=step_surface,
+                        memory_overrides=self.host._memory_overrides,
+                        session_overrides=load_session_overrides(self.host.records),
+                        journal=self.host.journal,
+                        has_compaction_view=has_compacted_span,
+                        has_inbox_artifacts=has_delivered_inbox_artifacts(self.host.records, self.cid),
+                        has_active_background_tasks=self.host.background_tasks.has_active_for_conversation(self.cid),
+                    )
                     raw_msgs = load_conversation_messages(self.host.records, self.cid)
-                    loaded_skills = load_active_skills(profile, active_binding.get("loadedSkills") or [])
+                    loaded_skills = load_active_skills(
+                        profile,
+                        active_binding.get("loadedSkills") or [],
+                        skill_snapshot=self.host.skill_snapshot,
+                    )
                     catalog_text = render_skill_catalog(profile)
                     sys_prompt = assemble_system_prompt(
                         profile=profile,
                         active_binding=active_binding,
-                        active_tool_defs=assembled["tools"],
+                        active_tool_defs=step_assembled["tools"],
+                        workspace_instructions=pinned_core.workspace_instructions,
                         loaded_skills=loaded_skills,
                         skill_catalog_text=catalog_text,
-                        has_delegation=assembled["flags"]["has_delegation"],
-                        can_spawn=assembled["flags"]["can_spawn"],
-                        can_comm=assembled["flags"]["can_comm"],
-                        has_submit_output=assembled["flags"]["has_submit_output"],
-                        has_ask_user=assembled["flags"]["has_ask_user"],
-                        has_task_board=assembled["flags"]["has_task_board"],
-                        scheduling_limit=assembled["flags"]["scheduling_limit"],
+                        has_delegation=step_assembled["flags"]["has_delegation"],
+                        can_spawn=step_assembled["flags"]["can_spawn"],
+                        can_comm=step_assembled["flags"]["can_comm"],
+                        has_submit_output=step_assembled["flags"]["has_submit_output"],
+                        has_ask_user=step_assembled["flags"]["has_ask_user"],
+                        has_task_board=step_assembled["flags"]["has_task_board"],
+                        has_search_tools=step_assembled["flags"]["has_search_tools"],
+                        scheduling_limit=step_assembled["flags"]["scheduling_limit"],
                     )
                     sched_msgs = (
                         build_scheduling_delivery_messages(
@@ -561,37 +604,18 @@ class ConversationTurnDriver:
                         artifacts_dir=self.host.artifacts_dir,
                         target_model_key=model_key,
                     )
-                    if profile.task_board is not None:
-                        board = load_task_board(self.host.records, self.cid)
-                        board_notice = compute_task_board_notice(
-                            board=board,
-                            raw_messages=raw_msgs,
-                            active_compaction_view=live_comp,
-                            stale_steps_reminder=int(profile.task_board.get("staleStepsReminder", 4)),
-                        )
-                        if board_notice is not None:
-                            wire_msgs.append({
-                                "role": "assistant",
-                                "content": "",
-                                "blocks": [],
-                                "synthetic": True,
-                                "toolCalls": [{
-                                    "id": board_notice["callId"],
-                                    "name": "task_board_notice",
-                                    "arguments": json.dumps(
-                                        {"reason": board_notice["reason"], "rev": board_notice["rev"]},
-                                        separators=(",", ":"),
-                                    ),
-                                }],
-                            })
-                            wire_msgs.append({
-                                "role": "tool",
-                                "callId": board_notice["callId"],
-                                "content": board_notice["content"],
-                                "synthetic": True,
-                            })
-                    wire_tools = assembled["wire_tools"]
-                    payload = build_wire_payload(
+                    l7_notices = collect_layer7_notices(
+                        records=self.host.records,
+                        conversation_id=self.cid,
+                        profile=profile,
+                        raw_messages=raw_msgs,
+                        active_compaction_view=live_comp,
+                        announced_tool_pool=step_assembled["announced_tool_pool"],
+                        has_search_tools=step_assembled["flags"]["has_search_tools"],
+                    )
+                    append_layer7_notices(wire_msgs, l7_notices)
+                    wire_tools = step_assembled["wire_tools"]
+                    step_payload = build_wire_payload(
                         model_entry=model_entry,
                         messages=wire_msgs,
                         tools=wire_tools if wire_tools else None,
@@ -599,9 +623,9 @@ class ConversationTurnDriver:
                         reasoning_effort=effort,
                     )
                     from ...llm.chat_completions import estimate_input_tokens
-                    return payload, estimate_input_tokens(payload)
+                    return step_payload, estimate_input_tokens(step_payload), step_assembled, l7_notices
 
-                payload, est_tokens = _build_step_payload()
+                payload, est_tokens, assembled, layer7_notices = _build_step_payload()
 
                 # ==================== PHASE 2: Compaction Watermarks ====================
                 comp_cfg = (profile.context or {}).get("compaction")
@@ -620,7 +644,7 @@ class ConversationTurnDriver:
                         if self._interrupt_event.is_set():
                             # Re-enter BoundaryCommit immediately to absorb the interrupt!
                             continue
-                        payload, est_tokens = _build_step_payload()
+                        payload, est_tokens, assembled, layer7_notices = _build_step_payload()
                         # P1-6: If we joined an older background compaction and are STILL >= 0.95, run one fresh pass!
                         if was_already_running and est_tokens >= budget["blockingTriggerTokens"]:
                             await self.host.compactor.run_blocking(
@@ -633,7 +657,7 @@ class ConversationTurnDriver:
                                 return
                             if self._interrupt_event.is_set():
                                 continue
-                            payload, est_tokens = _build_step_payload()
+                            payload, est_tokens, assembled, layer7_notices = _build_step_payload()
                     elif est_tokens >= budget["softTriggerTokens"]:
                         self.host.compactor.trigger_background(self.host, self.cid)
 
@@ -646,11 +670,13 @@ class ConversationTurnDriver:
                 started_at = now()
                 cred_ref = provider["auth"]["credentialRef"]
                 secret = await self.host.resolve_credential_value(cred_ref)
+                frozen_tool_fingerprints = dict(assembled["tool_fingerprints"])
+                frozen_announced_pool = clone(assembled["announced_tool_pool"])
 
                 def _commit_req_pending() -> None:
                     req_rec = build_request_record(
                         request_ref=req_ref,
-                        purpose="answer",
+                        purpose="turn",
                         owner={
                             "conversationId": self.cid,
                             "turnId": turn_id,
@@ -661,6 +687,9 @@ class ConversationTurnDriver:
                         payload=payload,
                         budget=budget,
                         created_at=started_at,
+                        layer7_notices=layer7_notices,
+                        announced_tool_pool=frozen_announced_pool,
+                        tool_fingerprints=frozen_tool_fingerprints,
                     )
                     att_rec = {
                         "requestRef": req_ref,
@@ -668,7 +697,7 @@ class ConversationTurnDriver:
                         "status": "pending",
                         "conversationId": self.cid,
                         "turnId": turn_id,
-                        "purpose": "answer",
+                        "purpose": "turn",
                         "model": model_key,
                         "createdAt": started_at,
                     }
@@ -752,6 +781,8 @@ class ConversationTurnDriver:
                         "persistedRawArguments": persisted_raw,
                         "isOversized": oversized,
                         "def": assembled["by_name"].get(tc["name"]),
+                        # Frozen fingerprint from FrozenRequest.toolFingerprints (never recomputed after stream!)
+                        "toolFingerprint": frozen_tool_fingerprints.get(tc["name"]),
                     })
 
                 if batch_entries:
@@ -777,7 +808,7 @@ class ConversationTurnDriver:
                                     "responseRef": req_ref,
                                     "conversationId": self.cid,
                                     "turnId": turn_id,
-                                    "purpose": "answer",
+                                    "purpose": "turn",
                                     "model": model_key,
                                     "text": outcome["text"],
                                     "blocks": outcome["blocks"],
@@ -846,7 +877,7 @@ class ConversationTurnDriver:
                             "responseRef": req_ref,
                             "conversationId": self.cid,
                             "turnId": turn_id,
-                            "purpose": "answer",
+                            "purpose": "turn",
                             "model": model_key,
                             "text": outcome["text"],
                             "blocks": outcome["blocks"],
@@ -866,6 +897,7 @@ class ConversationTurnDriver:
                             "name": e["name"],
                             "rawArguments": e["persistedRawArguments"],
                             **({"argumentsOversized": True} if e["isOversized"] else {}),
+                            **({"toolFingerprint": e["toolFingerprint"]} if e.get("toolFingerprint") is not None else {}),
                             "prepared": None,
                             "status": "running",
                             "dispatchStarted": False,
@@ -889,6 +921,7 @@ class ConversationTurnDriver:
                         batch_entries=batch_entries,
                         scheduling_enabled=scheduling_enabled,
                         profile=profile,
+                        pinned_core=pinned_core,
                     )
                     if self._cancel_event.is_set():
                         return
@@ -908,6 +941,7 @@ class ConversationTurnDriver:
                     request_id=request_id,
                     scheduling_enabled=scheduling_enabled,
                     candidate=clone(self._pending_reply_candidate),
+                    pinned_profile=pinned_profile,
                 )
                 if finished:
                     return
@@ -921,8 +955,16 @@ class ConversationTurnDriver:
         except Exception as exc:
             if not self._cancel_event.is_set():
                 await self._fail_turn(turn_id, request_id, "internal-error", str(exc))
+        finally:
+            self._pinned_core = None
 
-    async def _boundary_commit(self, *, turn_id: str, request_id: str) -> dict[str, Any]:
+    async def _boundary_commit(
+        self,
+        *,
+        turn_id: str,
+        request_id: str,
+        pinned_profile: Any = None,
+    ) -> dict[str, Any]:
         """Single-writer funnel: absorb stagedBackfills, inbox, steer, interrupt, and Tier 3 token check."""
         def _commit() -> dict[str, Any]:
             if self._cancel_event.is_set():
@@ -931,7 +973,7 @@ class ConversationTurnDriver:
             if conv is None or conv["lifecycle"] == "closed":
                 return {"action": "cancelled"}
 
-            profile = self.host.get_profile(conv["profileKey"])
+            profile = pinned_profile if pinned_profile is not None else self.host.get_profile(conv["profileKey"])
             limits = self.host.effective_limits(profile)
             updated = clone(conv)
             changes: list[dict[str, Any]] = []
@@ -1091,6 +1133,7 @@ class ConversationTurnDriver:
         batch_entries: list[dict[str, Any]],
         scheduling_enabled: bool,
         profile: Any,
+        pinned_core: HostSurfaceSnapshot | None = None,
     ) -> None:
         self.phase = "BatchAdmit"
         scheduling_turn = self._scheduling_turn
@@ -1106,6 +1149,76 @@ class ConversationTurnDriver:
         limits = self.host.effective_limits(profile)
         loop = asyncio.get_running_loop()
 
+        def _write_call_terminal_locked(
+            entry: dict[str, Any],
+            *,
+            status: str,
+            content: str,
+            is_error: bool,
+            parts: list[dict[str, Any]] | None = None,
+            prepared: Any = None,
+            evidence: dict[str, Any] | None = None,
+            continuation: dict[str, Any] | None = None,
+            discovery: dict[str, Any] | None = None,
+            error: dict[str, Any] | None = None,
+            interaction_id: str | None = None,
+            dispatch_started: bool | None = None,
+        ) -> None:
+            existing = self.host.records.get(f"call:{entry['callRef']}")
+            existing_dict = dict(existing) if isinstance(existing, dict) else {}
+            order = next_schedule_terminal_order(self.host.records, turn_id) if scheduling_enabled else None
+            next_rec: dict[str, Any] = {
+                "callRef": entry["callRef"],
+                "callId": entry["callId"],
+                "conversationId": self.cid,
+                "name": entry["name"],
+                "rawArguments": entry["persistedRawArguments"],
+                "prepared": (
+                    reference_prepared(prepared, self.host.artifacts_dir)
+                    if prepared is not None
+                    else existing_dict.get("prepared")
+                ),
+                "status": status,
+                "dispatchStarted": (
+                    dispatch_started
+                    if dispatch_started is not None
+                    else bool(existing_dict.get("dispatchStarted", False))
+                ),
+                "turnId": turn_id,
+                "requestId": request_id,
+                "receiptContent": content,
+                "receiptIsError": is_error,
+                "createdAt": existing_dict.get("createdAt", now()),
+                "finishedAt": now(),
+            }
+            eff_fp = existing_dict.get("toolFingerprint") or entry.get("toolFingerprint")
+            if eff_fp is not None:
+                next_rec["toolFingerprint"] = eff_fp
+            if parts:
+                next_rec["receiptParts"] = parts
+            if existing_dict.get("argumentsOversized") or entry.get("isOversized"):
+                next_rec["argumentsOversized"] = True
+            if evidence is not None:
+                next_rec["evidence"] = evidence
+            if continuation is not None:
+                next_rec["continuation"] = continuation
+            if discovery is not None:
+                next_rec["discovery"] = discovery
+            if error is not None:
+                next_rec["error"] = error
+            eff_inter = interaction_id if interaction_id is not None else existing_dict.get("interactionId")
+            if eff_inter is not None:
+                next_rec["interactionId"] = eff_inter
+            if scheduling_enabled:
+                prev_sched = dict(existing_dict.get("schedule") or {"batchRef": response_ref, "callId": entry["callId"]})
+                prev_sched["content"] = content
+                if parts:
+                    prev_sched["parts"] = parts
+                if order is not None:
+                    prev_sched["terminalOrder"] = order
+                next_rec["schedule"] = prev_sched
+            self.host.commit_changes([call_change(next_rec)])
+
         async def commit_call_terminal(
             entry: dict[str, Any],
             *,
@@ -1116,62 +1229,27 @@ class ConversationTurnDriver:
             prepared: Any = None,
             evidence: dict[str, Any] | None = None,
             continuation: dict[str, Any] | None = None,
+            discovery: dict[str, Any] | None = None,
             error: dict[str, Any] | None = None,
             interaction_id: str | None = None,
             dispatch_started: bool | None = None,
         ) -> None:
-            def _write() -> None:
-                existing = self.host.records.get(f"call:{entry['callRef']}")
-                existing_dict = dict(existing) if isinstance(existing, dict) else {}
-                order = next_schedule_terminal_order(self.host.records, turn_id) if scheduling_enabled else None
-                next_rec: dict[str, Any] = {
-                    "callRef": entry["callRef"],
-                    "callId": entry["callId"],
-                    "conversationId": self.cid,
-                    "name": entry["name"],
-                    "rawArguments": entry["persistedRawArguments"],
-                    "prepared": (
-                        reference_prepared(prepared, self.host.artifacts_dir)
-                        if prepared is not None
-                        else existing_dict.get("prepared")
-                    ),
-                    "status": status,
-                    "dispatchStarted": (
-                        dispatch_started
-                        if dispatch_started is not None
-                        else bool(existing_dict.get("dispatchStarted", False))
-                    ),
-                    "turnId": turn_id,
-                    "requestId": request_id,
-                    "receiptContent": content,
-                    "receiptIsError": is_error,
-                    "createdAt": existing_dict.get("createdAt", now()),
-                    "finishedAt": now(),
-                }
-                if parts:
-                    next_rec["receiptParts"] = parts
-                if existing_dict.get("argumentsOversized") or entry.get("isOversized"):
-                    next_rec["argumentsOversized"] = True
-                if evidence is not None:
-                    next_rec["evidence"] = evidence
-                if continuation is not None:
-                    next_rec["continuation"] = continuation
-                if error is not None:
-                    next_rec["error"] = error
-                eff_inter = interaction_id if interaction_id is not None else existing_dict.get("interactionId")
-                if eff_inter is not None:
-                    next_rec["interactionId"] = eff_inter
-                if scheduling_enabled:
-                    prev_sched = dict(existing_dict.get("schedule") or {"batchRef": response_ref, "callId": entry["callId"]})
-                    prev_sched["content"] = content
-                    if parts:
-                        prev_sched["parts"] = parts
-                    if order is not None:
-                        prev_sched["terminalOrder"] = order
-                    next_rec["schedule"] = prev_sched
-                self.host.commit_changes([call_change(next_rec)])
-
-            await self.host.run_with_commit_lock(_write)
+            await self.host.run_with_commit_lock(
+                lambda: _write_call_terminal_locked(
+                    entry,
+                    status=status,
+                    content=content,
+                    is_error=is_error,
+                    parts=parts,
+                    prepared=prepared,
+                    evidence=evidence,
+                    continuation=continuation,
+                    discovery=discovery,
+                    error=error,
+                    interaction_id=interaction_id,
+                    dispatch_started=dispatch_started,
+                )
+            )
             batch_terminal[entry["callRef"]] = {
                 "content": content,
                 "isError": is_error,
@@ -1859,13 +1937,19 @@ class ConversationTurnDriver:
                                     dispatch_started=False,
                                 )
                                 return
-                            out_content, out_ev = await self._execute_builtin(_sys, _rp, profile)
+                            out_content, out_ev, out_disc = await self._execute_builtin(
+                                _sys,
+                                _rp,
+                                profile,
+                                pinned_core=pinned_core,
+                            )
                             await commit_call_terminal(
                                 _e,
                                 status="succeeded",
                                 content=out_content,
                                 is_error=False,
                                 evidence=out_ev,
+                                discovery=out_disc,
                                 prepared=_rp,
                                 dispatch_started=True,
                             )
@@ -1957,8 +2041,47 @@ class ConversationTurnDriver:
                         )
                         return
 
-                    # Commit dispatchStarted=True BEFORE invoking host execute()!
-                    def _mark_dispatched() -> None:
+                    # Point 2 Atomic Pre-Dispatch Re-Check + dispatchStarted=True + lease inside ONE commit_lock!
+                    def _recheck_and_mark_dispatched() -> tuple[Any | None, Callable[[], None] | None, str | None, str | None]:
+                        live_c = self.host.get_conversation(self.cid)
+                        if live_c is None:
+                            bcode, bmsg = "tool-disabled", f"Tool '{_e['name']}' is no longer available."
+                            _write_call_terminal_locked(
+                                _e,
+                                status="not-executed",
+                                content=error_content(bcode, bmsg),
+                                is_error=True,
+                                error={"code": bcode, "message": bmsg},
+                                prepared=_pargs,
+                                dispatch_started=False,
+                            )
+                            return None, None, bcode, bmsg
+                        recheck_surface = (
+                            compose_turn_surface(pinned_core, self.host.surface)
+                            if pinned_core is not None
+                            else self.host.surface
+                        )
+                        live_def, bcode, bmsg = recheck_domain_tool_dispatch(
+                            surface=recheck_surface,
+                            conv_record=live_c,
+                            memory_overrides=self.host._memory_overrides,
+                            session_overrides=load_session_overrides(self.host.records),
+                            tool_name=_e["name"],
+                            expected_fingerprint=_e.get("toolFingerprint"),
+                        )
+                        if live_def is None:
+                            assert bcode is not None
+                            msg = bmsg or f"Tool '{_e['name']}' blocked before dispatch."
+                            _write_call_terminal_locked(
+                                _e,
+                                status="not-executed",
+                                content=error_content(bcode, msg),
+                                is_error=True,
+                                error={"code": bcode, "message": msg},
+                                prepared=_pargs,
+                                dispatch_started=False,
+                            )
+                            return None, None, bcode, msg
                         existing = self.host.records.get(f"call:{_e['callRef']}")
                         base = dict(existing) if isinstance(existing, dict) else {
                             "callRef": _e["callRef"],
@@ -1969,11 +2092,27 @@ class ConversationTurnDriver:
                             "turnId": turn_id,
                             "requestId": request_id,
                         }
+                        if _e.get("toolFingerprint") is not None:
+                            base["toolFingerprint"] = _e["toolFingerprint"]
                         base["prepared"] = _pprep
                         base["dispatchStarted"] = True
                         self.host.commit_changes([call_change(base)])
+                        lease_rel = self.host.acquire_tool_lease(live_def)
+                        return live_def, lease_rel, None, None
 
-                    await self.host.run_with_commit_lock(_mark_dispatched)
+                    live_def, tool_lease, block_code, block_msg = await self.host.run_with_commit_lock(
+                        _recheck_and_mark_dispatched
+                    )
+                    if live_def is None:
+                        assert block_code is not None
+                        batch_terminal[_e["callRef"]] = {
+                            "content": error_content(block_code, block_msg or f"Tool '{_e['name']}' blocked."),
+                            "isError": True,
+                        }
+                        scheduling_turn.notify()
+                        return
+                    assert tool_lease is not None
+                    _def = live_def
                     conv = self.host.get_conversation(self.cid)
 
                     def _emit_tool_progress(summary: str) -> None:
@@ -2037,9 +2176,11 @@ class ConversationTurnDriver:
                             to_model=_def.to_model,
                             to_model_parts=_def.to_model_parts,
                             on_progress=_emit_tool_progress,
+                            on_release=tool_lease,
                             work=_work,
                         )
                         if started_bg is None:
+                            tool_lease()
                             await commit_call_terminal(
                                 _e,
                                 status="failed",
@@ -2255,6 +2396,7 @@ class ConversationTurnDriver:
                         )
                     finally:
                         watchdog.dispose()
+                        tool_lease()
 
                 async def _start_domain(
                     call_cancel: asyncio.Event,
@@ -2281,6 +2423,62 @@ class ConversationTurnDriver:
                                 )
                             return
 
+                        # Point 1 Atomic Pre-Dispatch Re-Check BEFORE evaluate_tool_approval!
+                        def _recheck_before_approval() -> tuple[Any | None, str | None, str | None]:
+                            live_c = self.host.get_conversation(self.cid)
+                            if live_c is None:
+                                bcode, bmsg = "tool-disabled", f"Tool '{_e['name']}' is no longer available."
+                                _write_call_terminal_locked(
+                                    _e,
+                                    status="not-executed",
+                                    content=error_content(bcode, bmsg),
+                                    is_error=True,
+                                    error={"code": bcode, "message": bmsg},
+                                    prepared=_pargs,
+                                    dispatch_started=False,
+                                )
+                                return None, bcode, bmsg
+                            recheck_surface = (
+                                compose_turn_surface(pinned_core, self.host.surface)
+                                if pinned_core is not None
+                                else self.host.surface
+                            )
+                            live_def_1, bcode, bmsg = recheck_domain_tool_dispatch(
+                                surface=recheck_surface,
+                                conv_record=live_c,
+                                memory_overrides=self.host._memory_overrides,
+                                session_overrides=load_session_overrides(self.host.records),
+                                tool_name=_e["name"],
+                                expected_fingerprint=_e.get("toolFingerprint"),
+                            )
+                            if live_def_1 is None:
+                                assert bcode is not None
+                                msg = bmsg or f"Tool '{_e['name']}' blocked before approval."
+                                _write_call_terminal_locked(
+                                    _e,
+                                    status="not-executed",
+                                    content=error_content(bcode, msg),
+                                    is_error=True,
+                                    error={"code": bcode, "message": msg},
+                                    prepared=_pargs,
+                                    dispatch_started=False,
+                                )
+                                return None, bcode, msg
+                            return live_def_1, None, None
+
+                        checked_def, blk_code, blk_msg = await self.host.run_with_commit_lock(
+                            _recheck_before_approval
+                        )
+                        if checked_def is None:
+                            assert blk_code is not None
+                            non_ack_refs.discard(_e["callRef"])
+                            batch_terminal[_e["callRef"]] = {
+                                "content": error_content(blk_code, blk_msg or f"Tool '{_e['name']}' blocked."),
+                                "isError": True,
+                            }
+                            scheduling_turn.notify()
+                            return
+
                         conv = self.host.get_conversation(self.cid)
                         eval_ctx = CallbackContext({
                             "sessionId": self.host.session_id,
@@ -2299,12 +2497,12 @@ class ConversationTurnDriver:
                             "call_id": _e["callId"],
                             "callRef": _e["callRef"],
                             "call_ref": _e["callRef"],
-                            "name": _def.name,
-                            "toolName": _def.name,
-                            "tool_name": _def.name,
+                            "name": checked_def.name,
+                            "toolName": checked_def.name,
+                            "tool_name": checked_def.name,
                         })
                         prof_pol = (profile.human_interaction or {}).get("approvalPolicy")
-                        approval = await evaluate_tool_approval(_def, _pargs, eval_ctx, prof_pol)
+                        approval = await evaluate_tool_approval(checked_def, _pargs, eval_ctx, prof_pol)
 
                         if call_cancel.is_set() or batch_abort.is_set() or self._cancel_event.is_set():
                             if not self._cancel_event.is_set():
@@ -2359,6 +2557,7 @@ class ConversationTurnDriver:
                                             "conversationId": self.cid,
                                             "name": _e["name"],
                                             "rawArguments": _e["persistedRawArguments"],
+                                            **({"toolFingerprint": _e["toolFingerprint"]} if _e.get("toolFingerprint") is not None else {}),
                                             "prepared": _pprep,
                                             "status": "running",
                                             "dispatchStarted": False,
@@ -2665,7 +2864,14 @@ class ConversationTurnDriver:
 
         await self.host.run_with_commit_lock(_write)
 
-    async def _execute_builtin(self, system_role: str, raw_parsed: Any, profile: Any) -> tuple[str, dict[str, Any]]:
+    async def _execute_builtin(
+        self,
+        system_role: str,
+        raw_parsed: Any,
+        profile: Any,
+        *,
+        pinned_core: HostSurfaceSnapshot | None = None,
+    ) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
         if system_role == "read-artifact":
             if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("callRef"), str):
                 raise ServiceError("invalid-arguments")
@@ -2681,12 +2887,12 @@ class ConversationTurnDriver:
                 offset=offset,
                 limit=limit,
             )
-            return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}
+            return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None
 
         if system_role == "recall":
             parsed = parse_recall_arguments(raw_parsed)
             res = await run_recall_context(parsed, host=self.host, conversation_id=self.cid)
-            return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}
+            return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None
 
         if system_role == "search-tools":
             if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("query"), str):
@@ -2695,39 +2901,43 @@ class ConversationTurnDriver:
             tokens = [t for t in query.split() if t]
             limit = int(raw_parsed.get("limit", 10))
             conv = self.host.get_conversation(self.cid)
-            deferred = list(profile.deferred_tools or ())
-            birth_set = set(conv.get("birthTools") or []) if conv else set()
+            eff_surface = (
+                compose_turn_surface(pinned_core, self.host.surface)
+                if pinned_core is not None
+                else self.host.surface
+            )
             matches: list[dict[str, Any]] = []
             admitted_names: list[str] = []
-            for name in deferred:
-                if name not in birth_set:
-                    continue
-                tdef = self.host.registered_tools.get(name)
-                if tdef is None:
-                    continue
-                hay = f"{tdef.name} {tdef.description}".lower()
-                if not tokens or any(tok in hay for tok in tokens):
-                    matches.append({"name": tdef.name, "description": tdef.description})
-                    admitted_names.append(tdef.name)
-                if len(matches) >= limit:
-                    break
-            if admitted_names:
-                def _admit() -> None:
-                    live = self.host.get_conversation(self.cid)
-                    if live is None:
-                        return
-                    upd = clone(live)
-                    disc = list(upd.get("discoveredTools") or [])
-                    for n in admitted_names:
-                        if n not in disc:
-                            disc.append(n)
-                    upd["discoveredTools"] = disc
-                    upd["updatedAt"] = now()
-                    self.host.commit_changes([conversation_change(upd)])
-
-                await self.host.run_with_commit_lock(_admit)
+            if conv is not None:
+                resolved = resolve_conversation_tool_states(
+                    surface=eff_surface,
+                    profile=profile,
+                    conv_record=conv,
+                    memory_overrides=self.host._memory_overrides,
+                    session_overrides=load_session_overrides(self.host.records),
+                    journal=self.host.journal,
+                )
+                for tdef in resolved["deferred_pool"]:
+                    t_grp = tdef.group or DEFAULT_TOOL_GROUP
+                    t_kind = tdef.kind or DEFAULT_TOOL_KIND
+                    hay = f"{tdef.name} {tdef.description} {t_grp} {t_kind}".lower()
+                    if not tokens or any(tok in hay for tok in tokens):
+                        matches.append({
+                            "name": tdef.name,
+                            "description": tdef.description,
+                            "group": t_grp,
+                            "kind": t_kind,
+                        })
+                        admitted_names.append(tdef.name)
+                    if len(matches) >= limit:
+                        break
             res = {"tools": matches, "admitted": admitted_names}
-            return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}
+            # Pure admission: persisted directly on CallRecord.discovery so admitted order is derived from physical commitSeq!
+            return (
+                json.dumps(res, ensure_ascii=False, separators=(",", ":")),
+                {"value": res},
+                {"admitted": admitted_names},
+            )
 
         if system_role == "skill-search":
             if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("query"), str):
@@ -2735,7 +2945,7 @@ class ConversationTurnDriver:
             limit = int(raw_parsed.get("limit", 8))
             hits = search_discoverable_skills(profile, raw_parsed["query"], limit=limit)
             res = {"skills": hits}
-            return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}
+            return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None
 
         if system_role == "skill-load":
             if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("skillId"), str):
@@ -2748,15 +2958,7 @@ class ConversationTurnDriver:
                 allowed_ids.add(e["id"])
             if sid not in allowed_ids:
                 raise ServiceError("invalid-arguments", 404, {"skillId": sid})
-            content: str | None = None
-            for base in (knowledge.get("skillsDirectory"), disc.get("directory")):
-                if not base:
-                    continue
-                try:
-                    content = load_skill_file(base, sid)
-                    break
-                except ServiceError:
-                    continue
+            content = load_skill_body(profile, sid, self.host.skill_snapshot)
             if content is None:
                 raise ServiceError("invalid-arguments", 404, {"skillId": sid})
 
@@ -2774,11 +2976,11 @@ class ConversationTurnDriver:
 
             await self.host.run_with_commit_lock(_record_skill)
             res = {"skillId": sid, "loaded": True, "length": len(content)}
-            return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}
+            return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None
 
         if system_role == "background-task":
             out_str = await execute_background_task_tool(self.host.background_tasks, self.cid, raw_parsed)
-            return out_str, {"value": json.loads(out_str)}
+            return out_str, {"value": json.loads(out_str)}, None
 
         if system_role == "task-board":
             tb_args = parse_task_board_arguments(raw_parsed)
@@ -2817,7 +3019,7 @@ class ConversationTurnDriver:
                     "summary": updated_board["summary"],
                     "items": updated_board["items"],
                 }
-                return json.dumps(payload_out, ensure_ascii=False, separators=(",", ":")), {"value": payload_out}
+                return json.dumps(payload_out, ensure_ascii=False, separators=(",", ":")), {"value": payload_out}, None
 
             target_id = tb_args.get("conversationId") or self.cid
             target_conv = self.host.get_conversation(target_id)
@@ -2844,7 +3046,7 @@ class ConversationTurnDriver:
                 "summary": board["summary"] if board is not None else empty_task_board_summary(0),
                 "items": board["items"] if board is not None else [],
             }
-            return json.dumps(payload_out, ensure_ascii=False, separators=(",", ":")), {"value": payload_out}
+            return json.dumps(payload_out, ensure_ascii=False, separators=(",", ":")), {"value": payload_out}, None
 
         raise ServiceError("unknown-tool", 400)
 
@@ -2949,6 +3151,7 @@ class ConversationTurnDriver:
         request_id: str,
         scheduling_enabled: bool,
         candidate: dict[str, Any],
+        pinned_profile: Any = None,
     ) -> bool:
         """Full 5-step CompletionGate: drain tools & active children, strict/TaskBoard checks, and settle policy."""
         self.phase = "CompletionGate"
@@ -2973,7 +3176,7 @@ class ConversationTurnDriver:
         if live_conv is None or live_conv["lifecycle"] == "closed":
             _clear_candidates()
             return True
-        profile = self.host.get_profile(live_conv["profileKey"])
+        profile = pinned_profile if pinned_profile is not None else self.host.get_profile(live_conv["profileKey"])
         limits = self.host.effective_limits(profile)
 
         # 2. Drain direct active child conversations
@@ -2988,7 +3191,7 @@ class ConversationTurnDriver:
         if live_conv is None or live_conv["lifecycle"] == "closed":
             _clear_candidates()
             return True
-        profile = self.host.get_profile(live_conv["profileKey"])
+        profile = pinned_profile if pinned_profile is not None else self.host.get_profile(live_conv["profileKey"])
 
         # 3. Strict mode plain-reply rejection -> paired synthetic reminder
         if candidate["kind"] == "reply" and profile.completion.get("mode") == "strict":
@@ -3101,6 +3304,11 @@ class ConversationTurnDriver:
                 prompt = merged.get("prompt")
                 if not isinstance(prompt, str) or not prompt.strip():
                     raise ServiceError("invalid-sideband", 400, {"field": "prompt"})
+                if "toolsMode" in merged and "tools_mode" in merged and merged["toolsMode"] != merged["tools_mode"]:
+                    raise ServiceError("invalid-sideband", 400, {"field": "toolsMode"})
+                tools_mode = merged.get("toolsMode", merged.get("tools_mode", "inherit"))
+                if tools_mode not in ("inherit", "disabled"):
+                    raise ServiceError("invalid-sideband", 400, {"field": "toolsMode", "value": tools_mode})
                 output_schema = merged.get("outputSchema", merged.get("output_schema"))
                 if output_schema is not None and (
                     not isinstance(output_schema, dict) or output_schema.get("type") != "object"
@@ -3119,6 +3327,7 @@ class ConversationTurnDriver:
                         effort=merged.get("effort"),
                         max_output_tokens=merged.get("maxOutputTokens", merged.get("max_output_tokens")),
                         output_schema=output_schema,
+                        tools_mode=tools_mode,
                     )
                 )
                 sig_task = asyncio.create_task(settle_signal.wait())
@@ -3360,12 +3569,13 @@ class ConversationTurnDriver:
         request_id: str,
         pending_calls: list[dict[str, Any]],
         scheduling_enabled: bool,
+        pinned_profile: Any = None,
     ) -> None:
         """Resume unexpired pending ask_user / tool_approval interactions after SIGKILL recovery (P0-C!)."""
         conv = self.host.get_conversation(self.cid)
         if conv is None:
             return
-        profile = self.host.get_profile(conv["profileKey"])
+        profile = pinned_profile if pinned_profile is not None else self.host.get_profile(conv["profileKey"])
         limits = self.host.effective_limits(profile)
         serial_set = set((profile.tool_scheduling or {}).get("serialTools") or [])
         assert self._scheduling_turn is not None
@@ -3450,23 +3660,14 @@ class ConversationTurnDriver:
                             )
                             return
 
-                        # Approved after SIGKILL recovery! Run domain tool through TurnScheduler respecting concurrency/serial!
-                        tdef = self.host.registered_tools.get(_call["name"])
-                        if tdef is None:
-                            await self._commit_recovered_call_terminal(
-                                _call,
-                                status="failed",
-                                content=error_content("unknown-tool", f"Tool '{_call['name']}' unavailable."),
-                                is_error=True,
-                                error={"code": "unknown-tool"},
-                            )
-                            return
+                        # Approved after SIGKILL recovery! Point 3 atomic pre-dispatch re-check inside commit_lock!
                         pargs = resolve_prepared_reference(_call.get("prepared"), self.host.artifacts_dir)
                         exec_done: asyncio.Future[None] = loop.create_future()
 
                         async def _exec_recovered(call_cancel: asyncio.Event) -> None:
-                            # P1-10: Full Tier 2 ToolWatchdog + heartbeat() + CancelledError handling after SIGKILL recovery!
+                            # P1-10: Full Tier 2 ToolWatchdog + heartbeat() + CancelledError + Point 3 re-check!
                             watchdog = ToolWatchdog(limits.get("toolExecutionTimeoutMs"))
+                            tool_lease: Callable[[], None] | None = None
                             try:
                                 if call_cancel.is_set() or self._cancel_event.is_set():
                                     if not self._cancel_event.is_set():
@@ -3476,14 +3677,58 @@ class ConversationTurnDriver:
                                             content=error_content("cancelled", "Cancelled before execution."),
                                             is_error=True,
                                             error={"code": "cancelled"},
+                                            dispatch_started=False,
                                         )
                                     return
-                                # Mark dispatchStarted=True BEFORE invoking execute()!
-                                await self.host.run_with_commit_lock(
-                                    lambda: self.host.commit_changes([
-                                        call_change({**_call, "dispatchStarted": True})
-                                    ])
+
+                                # Point 3 Atomic Pre-Dispatch Re-Check + dispatchStarted=True + lease inside ONE commit_lock!
+                                def _recheck_and_mark_recovered() -> tuple[Any | None, Callable[[], None] | None]:
+                                    live_c = self.host.get_conversation(self.cid)
+                                    if live_c is None:
+                                        bcode, bmsg = "tool-disabled", f"Tool '{_call['name']}' is no longer available."
+                                        latest = self.host.records.get(f"call:{_call['callRef']}")
+                                        upd = dict(latest) if isinstance(latest, dict) else dict(_call)
+                                        upd["status"] = "not-executed"
+                                        upd["dispatchStarted"] = False
+                                        upd["error"] = {"code": bcode, "message": bmsg}
+                                        upd["receiptContent"] = error_content(bcode, bmsg)
+                                        upd["receiptIsError"] = True
+                                        upd["finishedAt"] = now()
+                                        self.host.commit_changes([call_change(upd)])
+                                        return None, None
+                                    live_def, bcode, bmsg = recheck_domain_tool_dispatch(
+                                        surface=self.host.surface,
+                                        conv_record=live_c,
+                                        memory_overrides=self.host._memory_overrides,
+                                        session_overrides=load_session_overrides(self.host.records),
+                                        tool_name=_call["name"],
+                                        expected_fingerprint=_call.get("toolFingerprint"),
+                                    )
+                                    if live_def is None:
+                                        assert bcode is not None
+                                        msg = bmsg or f"Tool '{_call['name']}' blocked before dispatch."
+                                        latest = self.host.records.get(f"call:{_call['callRef']}")
+                                        upd = dict(latest) if isinstance(latest, dict) else dict(_call)
+                                        upd["status"] = "not-executed"
+                                        upd["dispatchStarted"] = False
+                                        upd["error"] = {"code": bcode, "message": msg}
+                                        upd["receiptContent"] = error_content(bcode, msg)
+                                        upd["receiptIsError"] = True
+                                        upd["finishedAt"] = now()
+                                        self.host.commit_changes([call_change(upd)])
+                                        return None, None
+                                    latest = self.host.records.get(f"call:{_call['callRef']}")
+                                    upd = dict(latest) if isinstance(latest, dict) else dict(_call)
+                                    upd["dispatchStarted"] = True
+                                    self.host.commit_changes([call_change(upd)])
+                                    return live_def, self.host.acquire_tool_lease(live_def)
+
+                                live_tdef, tool_lease = await self.host.run_with_commit_lock(
+                                    _recheck_and_mark_recovered
                                 )
+                                if live_tdef is None:
+                                    return
+
                                 live_c = self.host.get_conversation(self.cid)
                                 rec_call_id = _call.get("callId") or (_call.get("schedule") or {}).get("callId") or ""
 
@@ -3497,7 +3742,7 @@ class ConversationTurnDriver:
                                         "turnId": turn_id,
                                         "callRef": _call["callRef"],
                                         "callId": rec_call_id,
-                                        "name": tdef.name,
+                                        "name": live_tdef.name,
                                         "summary": truncated,
                                         "progress": truncated,
                                     })
@@ -3520,14 +3765,14 @@ class ConversationTurnDriver:
                                     "call_id": rec_call_id,
                                     "callRef": _call["callRef"],
                                     "call_ref": _call["callRef"],
-                                    "name": tdef.name,
+                                    "name": live_tdef.name,
                                     "cancelEvent": call_cancel,
                                     "cancel_event": call_cancel,
                                     "heartbeat": watchdog.heartbeat,
                                     "reportProgress": _rec_report_progress,
                                     "report_progress": _rec_report_progress,
                                 })
-                                raw_r = tdef.execute(clone(pargs), ctx)
+                                raw_r = live_tdef.execute(clone(pargs), ctx)
                                 if inspect.isawaitable(raw_r):
                                     exec_task = asyncio.create_task(raw_r)
                                     w_task = asyncio.create_task(watchdog.cancel_event.wait())
@@ -3565,7 +3810,7 @@ class ConversationTurnDriver:
                                     val = raw_r
                                 ev = store_evidence(val, self.host.artifacts_dir)
                                 proj = projected_content(
-                                    tdef,
+                                    live_tdef,
                                     ev,
                                     val,
                                     call_ref=_call["callRef"],
@@ -3585,7 +3830,7 @@ class ConversationTurnDriver:
                                     await self._commit_recovered_call_terminal(
                                         _call,
                                         status="failed",
-                                        content=error_content("cancelled", f"Tool '{tdef.name}' was cancelled."),
+                                        content=error_content("cancelled", f"Tool '{_call['name']}' was cancelled."),
                                         is_error=True,
                                         error={"code": "cancelled"},
                                         dispatch_started=True,
@@ -3606,6 +3851,8 @@ class ConversationTurnDriver:
                                 )
                             finally:
                                 watchdog.dispose()
+                                if tool_lease is not None:
+                                    tool_lease()
                                 if not exec_done.done():
                                     exec_done.set_result(None)
 
@@ -3630,7 +3877,7 @@ class ConversationTurnDriver:
 
                             asyncio.create_task(_settle())
 
-                        mode = "serial" if tdef.name in serial_set else "parallel"
+                        mode = "serial" if _call["name"] in serial_set else "parallel"
                         self._scheduling_turn.scheduler.admit([
                             ScheduledCall(
                                 call_ref=_call["callRef"],
@@ -3706,7 +3953,7 @@ class ConversationTurnDriver:
                 "status": status,
                 "conversationId": self.cid,
                 "turnId": turn_id,
-                "purpose": "answer",
+                "purpose": "turn",
                 "model": model_key,
                 "error": {"code": code},
                 "createdAt": started_at,

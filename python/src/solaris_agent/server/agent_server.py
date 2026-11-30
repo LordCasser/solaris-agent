@@ -1,6 +1,8 @@
 """In-process AgentServer: Profile/Provider/Tool assembly, declarative storage layout, ownership locks, and Session lifecycle."""
 
 import asyncio
+from contextlib import AsyncExitStack
+from dataclasses import replace
 import json
 import os
 import re
@@ -8,19 +10,34 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable
 
-from ..core.model.selection import lookup_catalog_model
+from ..core.model.skill_catalog import (
+    LoadedSkillSnapshot,
+    capture_skill_snapshot,
+    commit_staged_skill_snapshot,
+    load_skill_snapshot,
+    scan_skill_snapshot,
+    stage_skill_snapshot,
+)
 from ..core.tool.arguments import INLINE_ARGUMENT_BYTES
 from ..definitions.mcp_tool import McpToolSource, convert_face
 from ..definitions.profile import ProfileDefinition
-from ..definitions.provider import validate_provider
-from ..definitions.tool import ToolDefinition
+from ..definitions.tool import (
+    DEFAULT_TOOL_GROUP,
+    DEFAULT_TOOL_KIND,
+    ToolDefinition,
+    ToolGroupUpdate,
+    tool_fingerprint,
+)
 from ..errors import ServiceError
 from ..llm.default_protocol import DefaultProtocol
 from ..records import binding as binding_rec, timeline
 from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
+    SESSION_SCHEMA_VERSION,
+    check_session_schema_version,
     conversation_change,
+    load_session_overrides,
     parse_compaction_key,
     parse_inbox_key,
     parse_message_key,
@@ -52,7 +69,19 @@ from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
 from .implementation import compute_session_implementation_hash
+from .surface import (
+    IN_COMMIT_LOCK_SESSIONS,
+    HostSurfaceSnapshot,
+    build_surface_snapshot,
+    diff_tools_changed_event,
+    initial_root_tool_pool,
+    resolve_conversation_tool_states,
+    retired_tool_definitions,
+    surface_callables_equal,
+    surface_descriptors_equal,
+)
 
+_UNSET = object()
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TERMINAL_CALL_STATUSES = frozenset({"succeeded", "failed", "not-executed", "backgrounded"})
@@ -77,27 +106,54 @@ def _meta_session_id(records: dict[str, Any]) -> str | None:
     return None
 
 
-def _first_line_meta_session_id(journal_path: Path) -> str | None:
-    """Peek at line 1's authoritative ``session:meta.sessionId`` without opening a writer."""
+def _first_line_meta_info_from_line(first: bytes) -> tuple[str | None, Any, bool]:
+    """Parse line 1's authoritative ``session:meta`` ``(sessionId, schemaVersion, found)``."""
+    if not first.endswith(b"\n"):
+        return (None, None, False)
+    try:
+        row = json.loads(first.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return (None, None, False)
+    if not isinstance(row, dict) or not isinstance(row.get("changes"), list):
+        return (None, None, False)
+    for ch in row["changes"]:
+        if isinstance(ch, dict) and ch.get("id") == SESSION_META_KEY:
+            val = ch.get("value")
+            if isinstance(val, dict):
+                sid = val.get("sessionId") if isinstance(val.get("sessionId"), str) else None
+                return (sid, val.get("schemaVersion"), True)
+    return (None, None, False)
+
+
+def _first_line_meta_info(journal_path: Path) -> tuple[str | None, Any, bool]:
+    """Peek at line 1's authoritative ``session:meta`` without opening a writer or mutating disk."""
     try:
         with journal_path.open("rb") as fh:
             first = fh.readline(MAX_RECORD_BYTES + 1)
     except OSError:
-        return None
-    if not first.endswith(b"\n"):
-        return None
-    try:
-        row = json.loads(first.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return None
-    if not isinstance(row, dict) or not isinstance(row.get("changes"), list):
-        return None
-    for ch in row["changes"]:
-        if isinstance(ch, dict) and ch.get("id") == SESSION_META_KEY:
-            val = ch.get("value")
-            if isinstance(val, dict) and isinstance(val.get("sessionId"), str):
-                return val["sessionId"]
-    return None
+        return (None, None, False)
+    return _first_line_meta_info_from_line(first)
+
+
+def _first_line_meta_info_from_bytes(raw_bytes: bytes) -> tuple[str | None, Any, bool]:
+    """Peek at line 1's authoritative ``session:meta`` from an already-read snapshot buffer."""
+    nl = raw_bytes.find(b"\n")
+    if nl < 0 or nl + 1 > MAX_RECORD_BYTES + 1:
+        return (None, None, False)
+    return _first_line_meta_info_from_line(raw_bytes[: nl + 1])
+
+
+def _validate_first_line_meta(meta_info: tuple[str | None, Any, bool], expected_session_id: str) -> None:
+    """Zero-side-effect pre-check for case-alias mismatch and unsupported schemaVersion."""
+    first_meta_sid, first_schema_ver, has_first_meta = meta_info
+    if first_meta_sid is not None and first_meta_sid != expected_session_id:
+        raise ServiceError("session-not-found", 404, {"sessionId": expected_session_id})
+    if has_first_meta and (type(first_schema_ver) is not int or first_schema_ver != SESSION_SCHEMA_VERSION):
+        raise ServiceError(
+            "session-schema-unsupported",
+            409,
+            {"found": first_schema_ver, "supported": SESSION_SCHEMA_VERSION},
+        )
 
 
 def _parse_raw_rows(raw_bytes: bytes, read_until_seq: int) -> list[dict[str, Any]]:
@@ -283,7 +339,7 @@ def _release_and_remove_lock(
 
 
 class AgentServer:
-    """In-process Solaris Agent host managing storage layout, ownership locks, and Sessions."""
+    """In-process Solaris Agent host managing versioned HostSurface, storage layout, locks, and Sessions."""
 
     def __init__(
         self,
@@ -291,9 +347,7 @@ class AgentServer:
         data_dir: Path,
         storage: StorageOptions,
         lock: VolumeLock | None,
-        profiles: dict[str, ProfileDefinition],
-        providers: dict[str, dict[str, Any]],
-        registered_tools: dict[str, ToolDefinition],
+        surface: HostSurfaceSnapshot,
         mcp_sources: list[McpToolSource],
         resolve_credential: Callable[[str], Any],
         protocol: Any,
@@ -306,9 +360,8 @@ class AgentServer:
         self.sessions_dir = sessions_root_of(data_dir, storage)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self._lock = lock
-        self.profiles = profiles
-        self.providers = providers
-        self.registered_tools = registered_tools
+        self._surface = surface
+        self._update_lock = asyncio.Lock()
         self._mcp_sources = mcp_sources
         self._resolve_credential = resolve_credential
         self.protocol = protocol
@@ -322,8 +375,560 @@ class AgentServer:
         self._suppress_unlock_on_close: set[str] = set()
         self._deleting_sessions: dict[str, asyncio.Future[None]] = {}
         self._deleting_by_identity: set[_FileIdentity] = set()
+        self._active_tool_leases: dict[Any, int] = {}
+        self._retire_waiters: list[tuple[set[Any], asyncio.Future[None]]] = []
         self._close_task: asyncio.Task[None] | None = None
         self._closed = False
+
+    @property
+    def surface(self) -> HostSurfaceSnapshot:
+        return self._surface
+
+    @property
+    def generation(self) -> int:
+        return self._surface.generation
+
+    @property
+    def profiles(self) -> dict[str, ProfileDefinition]:
+        return self._surface.profiles
+
+    @property
+    def providers(self) -> dict[str, dict[str, Any]]:
+        return self._surface.providers
+
+    @property
+    def registered_tools(self) -> dict[str, ToolDefinition]:
+        return self._surface.core_tools
+
+    @property
+    def workspace_instructions(self) -> str | None:
+        return self._surface.workspace_instructions
+
+    @staticmethod
+    def _tool_lease_key(tdef: ToolDefinition) -> tuple[Any, ...]:
+        return (
+            tdef.name,
+            tdef.group or DEFAULT_TOOL_GROUP,
+            id(tdef.execute),
+            id(tdef.parse),
+            id(tdef.to_model),
+            id(tdef.to_model_parts),
+            tdef.approval_policy if isinstance(tdef.approval_policy, str) else id(tdef.approval_policy),
+            tool_fingerprint(tdef),
+        )
+
+    def acquire_tool_lease(self, tdef: ToolDefinition) -> Callable[[], None]:
+        """Track one in-flight execution of ``tdef`` so ``update_surface().retired`` drains cleanly."""
+        tid = self._tool_lease_key(tdef)
+        self._active_tool_leases[tid] = self._active_tool_leases.get(tid, 0) + 1
+        released = False
+
+        def _release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            cur = self._active_tool_leases.get(tid, 0) - 1
+            if cur <= 0:
+                self._active_tool_leases.pop(tid, None)
+            else:
+                self._active_tool_leases[tid] = cur
+            self._check_retire_waiters()
+
+        return _release
+
+    def _check_retire_waiters(self) -> None:
+        if not self._retire_waiters:
+            return
+        remaining: list[tuple[set[Any], asyncio.Future[None]]] = []
+        for ids, fut in self._retire_waiters:
+            if fut.done():
+                continue
+            if all(self._active_tool_leases.get(tid, 0) == 0 for tid in ids):
+                fut.set_result(None)
+            else:
+                remaining.append((ids, fut))
+        self._retire_waiters = remaining
+
+    def _create_retired_future(self, retired_defs: list[ToolDefinition]) -> asyncio.Future[None]:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        ids = {self._tool_lease_key(t) for t in retired_defs}
+        if not ids or all(self._active_tool_leases.get(tid, 0) == 0 for tid in ids):
+            fut.set_result(None)
+        else:
+            self._retire_waiters.append((ids, fut))
+        return fut
+
+    def list_tools(
+        self,
+        filter: dict[str, Any] | None = None,
+        *,
+        owner: str | None = None,
+        kind: str | None = None,
+        group: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read-only enumeration of registered tools in the current ``HostSurfaceSnapshot``."""
+        self._ensure_open()
+        if filter is not None:
+            if not isinstance(filter, dict):
+                raise ServiceError("invalid-input", 400, {"field": "filter"})
+            extra = set(filter) - {"owner", "kind", "group"}
+            if extra:
+                raise ServiceError("invalid-input", 400, {"unknownFields": sorted(extra)})
+            if owner is None:
+                owner = filter.get("owner")
+            if kind is None:
+                kind = filter.get("kind")
+            if group is None:
+                group = filter.get("group")
+
+        if owner == "system":
+            return []
+        if owner is not None and owner != "registered":
+            raise ServiceError("invalid-input", 400, {"field": "owner", "owner": owner})
+
+        surf = self._surface
+        out: list[dict[str, Any]] = []
+        for tdef in sorted(
+            surf.all_tools.values(),
+            key=lambda t: (
+                0 if (t.group or DEFAULT_TOOL_GROUP) == DEFAULT_TOOL_GROUP else 1,
+                t.group or DEFAULT_TOOL_GROUP,
+                t.name,
+            ),
+        ):
+            t_kind = tdef.kind if tdef.kind is not None else DEFAULT_TOOL_KIND
+            t_group = tdef.group if tdef.group is not None else DEFAULT_TOOL_GROUP
+            if kind is not None and t_kind != kind:
+                continue
+            if group is not None and t_group != group:
+                continue
+            if t_group == DEFAULT_TOOL_GROUP:
+                enabled = True
+                delivery = tdef.delivery if tdef.delivery is not None else "eager"
+            else:
+                grp_state = surf.tool_groups[t_group]
+                enabled = grp_state.enabled
+                delivery = (
+                    tdef.delivery
+                    if tdef.delivery is not None
+                    else (grp_state.delivery if grp_state.delivery is not None else "deferred")
+                )
+            out.append({
+                "name": tdef.name,
+                "owner": "registered",
+                "kind": t_kind,
+                "group": t_group,
+                "delivery": delivery,
+                "enabled": enabled,
+                "description": tdef.description,
+                "fingerprint": surf.tool_fingerprints[tdef.name],
+            })
+        return out
+
+    listTools = list_tools
+
+    def _validate_open_sessions_referential_integrity(
+        self,
+        old: HostSurfaceSnapshot,
+        candidate: HostSurfaceSnapshot,
+        open_sessions: list[tuple[str, Session]],
+    ) -> None:
+        """Full-branch referential check across ALL open sessions' branches, pending spawns, and queued directives."""
+        old_models = {
+            f"{pid}/{m['id']}"
+            for pid, prov in old.providers.items()
+            for m in prov["models"]
+        }
+        candidate_models = {
+            f"{pid}/{m['id']}"
+            for pid, prov in candidate.providers.items()
+            for m in prov["models"]
+        }
+
+        def _model_allowed_in_profile(prof: ProfileDefinition, mkey: str) -> bool:
+            allowed = prof.models.get("allowed")
+            if allowed is not None:
+                return mkey in allowed
+            return mkey == prof.models["default"]
+
+        for sid, sess in open_sessions:
+            used_profiles: set[str] = set()
+            # (profile_id, model_key) pairs to validate both existence and models.allowed membership
+            used_profile_models: set[tuple[str, str]] = set()
+            # Track profile per conversationId across all branches so queued directives resolve their profile
+            conv_profiles: dict[str, set[str]] = {}
+
+            journal = sess.journal
+            all_keys = set(journal.records.keys())
+            if hasattr(journal, "_versions") and isinstance(journal._versions, dict):
+                all_keys.update(journal._versions.keys())
+
+            # First pass: session:meta & all conversation:* versions across all branches
+            for key in all_keys:
+                if key == SESSION_META_KEY:
+                    for _seq, val in journal.versions(key):
+                        if isinstance(val, dict) and isinstance(val.get("rootProfileId"), str) and val["rootProfileId"]:
+                            used_profiles.add(val["rootProfileId"])
+                elif key.startswith(CONVERSATION_PREFIX):
+                    for _seq, val in journal.versions(key):
+                        if not isinstance(val, dict):
+                            continue
+                        cid = val.get("conversationId")
+                        pid = val.get("profileKey")
+                        if isinstance(pid, str) and pid:
+                            used_profiles.add(pid)
+                            if isinstance(cid, str) and cid:
+                                conv_profiles.setdefault(cid, set()).add(pid)
+                        binding = val.get("activeBinding")
+                        if isinstance(binding, dict):
+                            mkey = binding.get("model")
+                            if isinstance(mkey, str) and mkey and isinstance(pid, str) and pid:
+                                used_profile_models.add((pid, mkey))
+
+            # Include in-flight pending spawns
+            for _cid, target_pid in getattr(sess, "_pending_spawn_profiles", {}).items():
+                if isinstance(target_pid, str) and target_pid:
+                    used_profiles.add(target_pid)
+            for _cid, (target_pid, target_model) in getattr(sess, "_pending_spawn_models", {}).items():
+                if isinstance(target_pid, str) and target_pid and isinstance(target_model, str) and target_model:
+                    used_profile_models.add((target_pid, target_model))
+
+            # Second pass: queued PendingDirective records (live and historical queued state)
+            for key in all_keys:
+                parsed_pd = parse_pending_directive_key(key)
+                if parsed_pd is None:
+                    continue
+                cid, _req_id = parsed_pd
+                live_pd = journal.records.get(key)
+                if not isinstance(live_pd, dict) or live_pd.get("status") != "queued":
+                    continue
+                pd_models: list[str] = []
+                next_b = live_pd.get("nextBinding")
+                if isinstance(next_b, dict) and isinstance(next_b.get("model"), str):
+                    pd_models.append(next_b["model"])
+                for beh in live_pd.get("behaviors") or ():
+                    if isinstance(beh, dict) and beh.get("type") == "model" and isinstance(beh.get("model"), str):
+                        pd_models.append(beh["model"])
+                if pd_models:
+                    live_conv = journal.records.get(f"{CONVERSATION_PREFIX}{cid}")
+                    pids = set(conv_profiles.get(cid, ()))
+                    if isinstance(live_conv, dict) and isinstance(live_conv.get("profileKey"), str):
+                        pids.add(live_conv["profileKey"])
+                    for mkey in pd_models:
+                        if not pids:
+                            if mkey in old_models and mkey not in candidate_models:
+                                raise ServiceError("model-in-use", 409, {"sessionId": sid, "model": mkey})
+                        else:
+                            for pid in pids:
+                                used_profile_models.add((pid, mkey))
+
+            # Reject profiles deleted by this update (never wedge on profiles already absent before cold open!)
+            for pid in sorted(used_profiles):
+                if pid in old.profiles and pid not in candidate.profiles:
+                    raise ServiceError("surface-in-use", 409, {"sessionId": sid, "profileId": pid})
+
+            # Reject models deleted or removed from profile.models.allowed by this update
+            for pid, mkey in sorted(used_profile_models):
+                if mkey in old_models and mkey not in candidate_models:
+                    raise ServiceError("model-in-use", 409, {"sessionId": sid, "profileId": pid, "model": mkey})
+                old_prof = old.profiles.get(pid)
+                new_prof = candidate.profiles.get(pid)
+                if old_prof is not None and new_prof is None:
+                    raise ServiceError("surface-in-use", 409, {"sessionId": sid, "profileId": pid})
+                if old_prof is not None and new_prof is not None:
+                    if _model_allowed_in_profile(old_prof, mkey) and not _model_allowed_in_profile(new_prof, mkey):
+                        raise ServiceError("model-in-use", 409, {"sessionId": sid, "profileId": pid, "model": mkey})
+
+    async def update_surface(
+        self,
+        patch: dict[str, Any] | None = None,
+        *,
+        providers: Any = _UNSET,
+        profiles: Any = _UNSET,
+        default_profile_id: Any = _UNSET,
+        registered_tools: Any = _UNSET,
+        tool_groups: Any = _UNSET,
+        workspace_instructions: Any = _UNSET,
+        refresh_open_session_skills: bool | None = None,
+    ) -> dict[str, Any]:
+        """Single atomic hot-update entry with deterministic lock order, reentrancy guard, and two-phase skill refresh."""
+        # Task-local reentrancy guard: fail fast with 409 instead of deadlocking on commit_lock!
+        if IN_COMMIT_LOCK_SESSIONS.get():
+            raise ServiceError("reentrant-surface-update", 409)
+        self._ensure_open()
+
+        if patch is not None:
+            if not isinstance(patch, dict):
+                raise ServiceError("invalid-configuration", 400, {"field": "patch"})
+            allowed_keys = {
+                "providers",
+                "profiles",
+                "defaultProfileId", "default_profile_id",
+                "registeredTools", "registered_tools",
+                "toolGroups", "tool_groups",
+                "workspaceInstructions", "workspace_instructions",
+                "refreshOpenSessionSkills", "refresh_open_session_skills",
+            }
+            extra = set(patch) - allowed_keys
+            if extra:
+                raise ServiceError("invalid-configuration", 400, {"unknownFields": sorted(extra)})
+            for camel, snake in (
+                ("defaultProfileId", "default_profile_id"),
+                ("registeredTools", "registered_tools"),
+                ("toolGroups", "tool_groups"),
+                ("workspaceInstructions", "workspace_instructions"),
+                ("refreshOpenSessionSkills", "refresh_open_session_skills"),
+            ):
+                if camel in patch and snake in patch:
+                    raise ServiceError("invalid-configuration", 400, {"field": camel})
+
+            if providers is _UNSET and "providers" in patch:
+                providers = patch["providers"]
+            if profiles is _UNSET and "profiles" in patch:
+                profiles = patch["profiles"]
+            if default_profile_id is _UNSET:
+                if "defaultProfileId" in patch:
+                    default_profile_id = patch["defaultProfileId"]
+                elif "default_profile_id" in patch:
+                    default_profile_id = patch["default_profile_id"]
+            if registered_tools is _UNSET:
+                if "registeredTools" in patch:
+                    registered_tools = patch["registeredTools"]
+                elif "registered_tools" in patch:
+                    registered_tools = patch["registered_tools"]
+            if tool_groups is _UNSET:
+                if "toolGroups" in patch:
+                    tool_groups = patch["toolGroups"]
+                elif "tool_groups" in patch:
+                    tool_groups = patch["tool_groups"]
+            if workspace_instructions is _UNSET:
+                if "workspaceInstructions" in patch:
+                    workspace_instructions = patch["workspaceInstructions"]
+                elif "workspace_instructions" in patch:
+                    workspace_instructions = patch["workspace_instructions"]
+            if refresh_open_session_skills is None:
+                if "refreshOpenSessionSkills" in patch:
+                    refresh_open_session_skills = patch["refreshOpenSessionSkills"]
+                elif "refresh_open_session_skills" in patch:
+                    refresh_open_session_skills = patch["refresh_open_session_skills"]
+
+        do_refresh_skills = False if refresh_open_session_skills is None else refresh_open_session_skills
+        if type(do_refresh_skills) is not bool:
+            raise ServiceError("invalid-configuration", 400, {"field": "refreshOpenSessionSkills"})
+
+        # Lock order: update_lock -> all open sessions' commit_lock in ascending session_id order -> swap snapshot!
+        async with self._update_lock:
+            self._ensure_open()
+            open_list = sorted(
+                ((sid, sess) for sid, sess in self._open_sessions.items() if not sess._closed),
+                key=lambda item: item[0],
+            )
+            async with AsyncExitStack() as stack:
+                for _sid, sess in open_list:
+                    await stack.enter_async_context(sess._commit_lock)
+                # Re-filter in case a session closed while waiting for its commit lock
+                active_sessions = [(sid, sess) for sid, sess in open_list if not sess._closed]
+
+                old = self._surface
+                next_providers = list(old.providers.values()) if providers is _UNSET else providers
+                next_profiles = list(old.profiles.values()) if profiles is _UNSET else profiles
+                if default_profile_id is _UNSET:
+                    # Keep old default_profile_id if still in next_profiles, else fail unless explicitly set
+                    next_default_pid = old.default_profile_id
+                else:
+                    next_default_pid = default_profile_id
+                next_static_tools = (
+                    list(old.static_core_tools.values())
+                    if registered_tools is _UNSET
+                    else registered_tools
+                )
+                next_ws_inst = (
+                    old.workspace_instructions
+                    if workspace_instructions is _UNSET
+                    else workspace_instructions
+                )
+
+                candidate = build_surface_snapshot(
+                    generation=old.generation + 1,
+                    providers=next_providers,
+                    profiles=next_profiles,
+                    default_profile_id=next_default_pid,
+                    startup_mcp_tools=old.startup_mcp_tools,
+                    registered_tools=next_static_tools,
+                    existing_tool_groups=old.tool_groups,
+                    tool_groups_patch=None if tool_groups is _UNSET else tool_groups,
+                    workspace_instructions=next_ws_inst,
+                    allow_group_deletion=True,
+                )
+
+                # Full-branch referential integrity validation
+                self._validate_open_sessions_referential_integrity(old, candidate, active_sessions)
+
+                descriptors_eq = surface_descriptors_equal(old, candidate)
+                callables_eq = surface_callables_equal(old, candidate) if descriptors_eq else False
+
+                # Phase 1 of two-phase atomic skill refresh (strict disk scan + stage temp files BEFORE swap!)
+                staged_skills: list[tuple[str, Session, Path]] = []
+                new_skill_snap: LoadedSkillSnapshot | None = None
+                if do_refresh_skills:
+                    try:
+                        new_skill_snap = scan_skill_snapshot(candidate.profiles.values(), strict=True)
+                        for sid, sess in active_sessions:
+                            if sess.skills_path is not None:
+                                tmp_path = stage_skill_snapshot(sess.skills_path, new_skill_snap)
+                                staged_skills.append((sid, sess, tmp_path))
+                    except Exception:
+                        for _sid, _sess, tmp_path in staged_skills:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        raise
+
+                def _commit_staged_skills() -> dict[str, str]:
+                    failures: dict[str, str] = {}
+                    assert new_skill_snap is not None
+                    for sid, sess, tmp_path in staged_skills:
+                        try:
+                            assert sess.skills_path is not None
+                            commit_staged_skill_snapshot(tmp_path, sess.skills_path)
+                            sess.skill_snapshot = new_skill_snap
+                        except OSError as exc:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            failures[sid] = str(exc)
+                    return failures
+
+                # Case A: True no-op (descriptors equal AND all callables identical)
+                if descriptors_eq and callables_eq:
+                    resolved_fut = self._create_retired_future([])
+                    result: dict[str, Any] = {
+                        "generation": old.generation,
+                        "changed": False,
+                        "retired": resolved_fut,
+                    }
+                    if do_refresh_skills:
+                        skill_failures = _commit_staged_skills()
+                        result["skillsRefreshed"] = True
+                        if skill_failures:
+                            result["skillRefreshFailures"] = skill_failures
+                    return result
+
+                # Case B: Closure-refresh ONLY (descriptors equal, callable identity changed e.g. MCP reconnect)
+                if descriptors_eq and not callables_eq:
+                    final_snap = replace(candidate, generation=old.generation)
+                    retired_fut = self._create_retired_future(retired_tool_definitions(old, final_snap))
+                    self._surface = final_snap
+                    result = {
+                        "generation": old.generation,
+                        "changed": False,
+                        "retired": retired_fut,
+                    }
+                    if do_refresh_skills:
+                        skill_failures = _commit_staged_skills()
+                        result["skillsRefreshed"] = True
+                        if skill_failures:
+                            result["skillRefreshFailures"] = skill_failures
+                    return result
+
+                # Case C: Substantive semantic change -> publish generation + 1
+                pre_session_info: dict[str, tuple[bool, str]] = {}
+                pre_conv_states: dict[tuple[str, str], dict[str, Any]] = {}
+                for sid, sess in active_sessions:
+                    impl = sess.implementation_info()
+                    pre_session_info[sid] = (bool(impl["compatible"]), str(impl["availableHash"]))
+                    sess_ov = load_session_overrides(sess.journal.records)
+                    mem_ov = sess._memory_overrides
+                    for key, val in sess.journal.records.items():
+                        if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+                            continue
+                        if val.get("lifecycle") == "closed":
+                            continue
+                        prof = old.profiles.get(val["profileKey"])
+                        if prof is None:
+                            continue
+                        cid = val["conversationId"]
+                        pre_conv_states[(sid, cid)] = resolve_conversation_tool_states(
+                            surface=old,
+                            profile=prof,
+                            conv_record=val,
+                            memory_overrides=mem_ov,
+                            session_overrides=sess_ov,
+                            journal=None,
+                        )
+
+                retired_fut = self._create_retired_future(retired_tool_definitions(old, candidate))
+                self._surface = candidate
+
+                skill_failures_c: dict[str, str] = {}
+                if do_refresh_skills:
+                    skill_failures_c = _commit_staged_skills()
+
+                # Sync-advance BINDING_KEY ONLY for sessions already compatible BEFORE update!
+                binding_failures: dict[str, str] = {}
+                stamp = now()
+                for sid, sess in active_sessions:
+                    was_compat, old_hash = pre_session_info[sid]
+                    if was_compat:
+                        new_impl = sess.implementation_info()
+                        new_hash = str(new_impl["availableHash"])
+                        if new_hash != old_hash:
+                            try:
+                                sess.journal.append([
+                                    {"id": binding_rec.BINDING_KEY, "value": binding_rec.record(new_hash, stamp)}
+                                ])
+                            except Exception as exc:
+                                binding_failures[sid] = str(exc)
+
+                    # Emit per-conversation transient `tools_changed` events
+                    sess_ov = load_session_overrides(sess.journal.records)
+                    mem_ov = sess._memory_overrides
+                    for key, val in sess.journal.records.items():
+                        if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+                            continue
+                        if val.get("lifecycle") == "closed":
+                            continue
+                        cid = val["conversationId"]
+                        before_st = pre_conv_states.get((sid, cid))
+                        prof = candidate.profiles.get(val["profileKey"])
+                        if before_st is None or prof is None:
+                            continue
+                        after_st = resolve_conversation_tool_states(
+                            surface=candidate,
+                            profile=prof,
+                            conv_record=val,
+                            memory_overrides=mem_ov,
+                            session_overrides=sess_ov,
+                            journal=None,
+                        )
+                        ev = diff_tools_changed_event(
+                            conversation_id=cid,
+                            generation=candidate.generation,
+                            overrides_rev=sess.overrides_rev,
+                            before=before_st,
+                            after=after_st,
+                        )
+                        if ev is not None:
+                            sess.emit_watch(ev)
+
+                result = {
+                    "generation": candidate.generation,
+                    "changed": True,
+                    "retired": retired_fut,
+                }
+                if do_refresh_skills:
+                    result["skillsRefreshed"] = True
+                    if skill_failures_c:
+                        result["skillRefreshFailures"] = skill_failures_c
+                if binding_failures:
+                    result["bindingFailures"] = binding_failures
+                return result
+
+    updateSurface = update_surface
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -385,6 +990,7 @@ class AgentServer:
                 # Fallback (e.g. Windows lock preventing directory rename): remove committed journal & data while locked.
                 for action in (
                     lambda: paths.journal_path.unlink(missing_ok=True),
+                    lambda: paths.skills_path.unlink(missing_ok=True),
                     lambda: shutil.rmtree(paths.artifacts_dir) if paths.artifacts_dir.exists() else None,
                     lambda: shutil.rmtree(paths.index_dir) if paths.index_dir.exists() else None,
                 ):
@@ -438,6 +1044,7 @@ class AgentServer:
         try:
             for action in (
                 lambda: paths.journal_path.unlink(missing_ok=True),
+                lambda: paths.skills_path.unlink(missing_ok=True),
                 lambda: shutil.rmtree(paths.artifacts_dir) if paths.artifacts_dir.exists() else None,
                 lambda: (
                     shutil.rmtree(paths.response_artifacts_dir)
@@ -505,10 +1112,9 @@ class AgentServer:
     ) -> Session:
         journal: Journal | None = None
         try:
-            # Zero-side-effect pre-check: reject case-alias mismatches before opening a writable Journal.
-            first_meta_sid = _first_line_meta_session_id(paths.journal_path)
-            if first_meta_sid is not None and first_meta_sid != paths.session_id:
-                raise ServiceError("session-not-found", 404, {"sessionId": paths.session_id})
+            # Zero-side-effect pre-check: reject case-alias mismatches and unsupported schemaVersion
+            # BEFORE opening a writable Journal (zero tail truncation or index writes on rejected journals).
+            _validate_first_line_meta(_first_line_meta_info(paths.journal_path), paths.session_id)
             journal = Journal(
                 paths.journal_path,
                 session_id=paths.session_id,
@@ -522,18 +1128,26 @@ class AgentServer:
                 journal._derived["pending_batches"] = 0
                 journal._derived["force_publish"] = False
                 raise ServiceError("session-not-found", 404, {"sessionId": paths.session_id})
+            try:
+                check_session_schema_version(journal.records)
+            except ServiceError:
+                journal._derived["pending_batches"] = 0
+                journal._derived["force_publish"] = False
+                raise
+            skill_snap = load_skill_snapshot(paths.skills_path)
             session = Session(
                 session_id=paths.session_id,
                 journal=journal,
-                profiles=self.profiles,
-                providers=self.providers,
-                registered_tools=self.registered_tools,
+                get_surface=lambda: self._surface,
+                acquire_tool_lease=self.acquire_tool_lease,
                 resolve_credential=self._resolve_credential,
                 protocol=self.protocol,
                 compute_impl_hash=self._compute_hash,
                 on_interaction=self._on_interaction,
                 resolve_spawn_metadata=self._resolve_spawn_metadata,
                 artifacts_dir=paths.artifacts_dir,
+                skills_path=paths.skills_path,
+                skill_snapshot=skill_snap,
                 on_close=self._on_session_close,
             )
             self._register_open_session(paths.session_id, session, paths.journal_path)
@@ -554,12 +1168,14 @@ class AgentServer:
             raise
 
     def _compute_hash(self, root_profile_id: str, extra_profile_ids: list[str]) -> str:
+        surf = self._surface
         return compute_session_implementation_hash(
             root_profile_id=root_profile_id,
-            profiles=self.profiles,
-            providers=self.providers,
-            registered_tools=self.registered_tools,
+            profiles=surf.profiles,
+            providers=surf.providers,
+            registered_tools=surf.core_tools,
             extra_profile_ids=extra_profile_ids,
+            workspace_instructions=surf.workspace_instructions,
         )
 
     def list_sessions(self) -> list[str]:
@@ -569,154 +1185,158 @@ class AgentServer:
     async def create_session(
         self,
         *,
-        profile_id: str,
+        profile_id: str | None = None,
         session_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         initial_tasks: list[dict[str, Any]] | None = None,
     ) -> Session:
-        """Create a new durable Session initialized with root ``main`` Conversation and start safePoint."""
+        """Create a new durable Session initialized with root ``main`` Conversation, schema v5, and start safePoint."""
         self._ensure_open()
-        profile = self.profiles.get(profile_id)
-        if profile is None:
-            raise ServiceError("unknown-profile", 404, {"profileId": profile_id})
-        if profile.task_board is None and initial_tasks is not None:
-            if not isinstance(initial_tasks, (list, tuple)) or len(initial_tasks) > 0:
-                raise ServiceError(
-                    "invalid-input",
-                    400,
-                    {"field": "initialTasks", "reason": "task-board-disabled"},
+        async with self._update_lock:
+            self._ensure_open()
+            surf = self._surface
+            eff_profile_id = profile_id if profile_id is not None else surf.default_profile_id
+            profile = surf.profiles.get(eff_profile_id)
+            if profile is None:
+                raise ServiceError("unknown-profile", 404, {"profileId": eff_profile_id})
+            if profile.task_board is None and initial_tasks is not None:
+                if not isinstance(initial_tasks, (list, tuple)) or len(initial_tasks) > 0:
+                    raise ServiceError(
+                        "invalid-input",
+                        400,
+                        {"field": "initialTasks", "reason": "task-board-disabled"},
+                    )
+            sid = session_id if session_id is not None else new_ref()
+            paths = self._paths_for(sid)
+            if sid in self._deleting_sessions:
+                raise ServiceError("session-busy", 409, {"sessionId": sid})
+            if sid in self._open_sessions or paths.journal_path.exists():
+                raise ServiceError("session-already-exists", 409, {"sessionId": sid})
+            validated_metadata = validate_conversation_metadata(metadata)
+            stamp = now()
+            initial_board = (
+                build_initial_task_board(
+                    conversation_id="main",
+                    initial_tasks=initial_tasks,
+                    max_items=int(profile.task_board["maxItems"]),
+                    commit_seq=1,
+                    created_at=stamp,
                 )
-        sid = session_id if session_id is not None else new_ref()
-        paths = self._paths_for(sid)
-        if sid in self._deleting_sessions:
-            raise ServiceError("session-busy", 409, {"sessionId": sid})
-        if sid in self._open_sessions or paths.journal_path.exists():
-            raise ServiceError("session-already-exists", 409, {"sessionId": sid})
-        validated_metadata = validate_conversation_metadata(metadata)
-        stamp = now()
-        initial_board = (
-            build_initial_task_board(
-                conversation_id="main",
-                initial_tasks=initial_tasks,
-                max_items=int(profile.task_board["maxItems"]),
-                commit_seq=1,
-                created_at=stamp,
+                if profile.task_board is not None
+                else None
             )
-            if profile.task_board is not None
-            else None
-        )
 
-        acquired_lock: VolumeLock | None = None
-        dir_created = False
-        if self.storage.lock_scope == "session":
-            acquired_lock, dir_created = self._acquire_new_session_lock(paths)
-        else:
-            dir_created = paths.session_dir is not None and not paths.session_dir.exists()
+            acquired_lock: VolumeLock | None = None
+            dir_created = False
+            if self.storage.lock_scope == "session":
+                acquired_lock, dir_created = self._acquire_new_session_lock(paths)
+            else:
+                dir_created = paths.session_dir is not None and not paths.session_dir.exists()
 
-        impl_hash = self._compute_hash(profile_id, [profile_id])
-        meta_rec: dict[str, Any] = {
-            "sessionId": sid,
-            "rootProfileId": profile_id,
-            "foregroundConversationId": "main",
-            "createdAt": stamp,
-            "updatedAt": stamp,
-        }
-        if validated_metadata is not None:
-            meta_rec["metadata"] = clone(validated_metadata)
+            impl_hash = self._compute_hash(eff_profile_id, [eff_profile_id])
+            meta_rec: dict[str, Any] = {
+                "schemaVersion": SESSION_SCHEMA_VERSION,
+                "sessionId": sid,
+                "rootProfileId": eff_profile_id,
+                "foregroundConversationId": "main",
+                "createdAt": stamp,
+                "updatedAt": stamp,
+            }
+            if validated_metadata is not None:
+                meta_rec["metadata"] = clone(validated_metadata)
 
-        active_binding: dict[str, Any] = {
-            "model": profile.models["default"],
-            "tools": list(profile.tools),
-            "instructions": profile.instructions,
-            "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
-            "loadedSkills": [],
-        }
-        if profile.models.get("defaultEffort") is not None:
-            active_binding["effort"] = profile.models["defaultEffort"]
-        if profile.models.get("maxOutputTokens") is not None:
-            active_binding["maxOutputTokens"] = profile.models["maxOutputTokens"]
-        if profile.limits.get("turnDurationMs") is not None:
-            active_binding["turnDurationMs"] = profile.limits["turnDurationMs"]
+            active_binding: dict[str, Any] = {
+                "model": profile.models["default"],
+                "instructions": profile.instructions,
+                "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
+                "loadedSkills": [],
+            }
+            if profile.models.get("defaultEffort") is not None:
+                active_binding["effort"] = profile.models["defaultEffort"]
+            if profile.models.get("maxOutputTokens") is not None:
+                active_binding["maxOutputTokens"] = profile.models["maxOutputTokens"]
+            if profile.limits.get("turnDurationMs") is not None:
+                active_binding["turnDurationMs"] = profile.limits["turnDurationMs"]
 
-        own_max_depth = (profile.delegation or {}).get("maxDepth", 0)
-        initial_branch_id = new_ref()
-        root_conv: dict[str, Any] = {
-            "conversationId": "main",
-            "parentId": None,
-            "depth": 0,
-            "remainingDepth": own_max_depth,
-            "profileKey": profile_id,
-            "retention": profile.retention,
-            "lifecycle": "idle",
-            "activeBranchId": initial_branch_id,
-            "birthTools": list(profile.tools),
-            "discoveredTools": [],
-            "activeBinding": active_binding,
-            "stagedBackfills": [],
-            "messageCount": 0,
-            "createdAt": stamp,
-            "updatedAt": stamp,
-        }
-        if validated_metadata is not None:
-            root_conv["metadata"] = clone(validated_metadata)
+            own_max_depth = (profile.delegation or {}).get("maxDepth", 0)
+            initial_branch_id = new_ref()
+            root_conv: dict[str, Any] = {
+                "conversationId": "main",
+                "parentId": None,
+                "depth": 0,
+                "remainingDepth": own_max_depth,
+                "profileKey": eff_profile_id,
+                "retention": profile.retention,
+                "lifecycle": "idle",
+                "activeBranchId": initial_branch_id,
+                "toolPool": initial_root_tool_pool(profile, surf),
+                "activeBinding": active_binding,
+                "stagedBackfills": [],
+                "messageCount": 0,
+                "createdAt": stamp,
+                "updatedAt": stamp,
+            }
+            if validated_metadata is not None:
+                root_conv["metadata"] = clone(validated_metadata)
 
-        journal: Journal | None = None
-        try:
-            journal = Journal(
-                paths.journal_path,
-                session_id=sid,
-                response_artifacts_dir=paths.response_artifacts_dir,
-                index_dir=paths.index_dir,
-            )
-            # P2-4: Single atomic initial batch including root conversation, binding, optional TaskBoard, and initial timeline branch!
-            init_changes: list[dict[str, Any]] = [
-                session_meta_change(meta_rec),
-                {"id": binding_rec.BINDING_KEY, "value": binding_rec.record(impl_hash, stamp)},
-                conversation_change(root_conv),
-            ]
-            if initial_board is not None:
-                init_changes.append(task_board_change(initial_board))
-            commit_with_timeline(
-                journal,
-                init_changes,
-                kind="conversation-start",
-                emit_safe_point=True,
-                initial_branch_id=initial_branch_id,
-            )
-            session = Session(
-                session_id=sid,
-                journal=journal,
-                profiles=self.profiles,
-                providers=self.providers,
-                registered_tools=self.registered_tools,
-                resolve_credential=self._resolve_credential,
-                protocol=self.protocol,
-                compute_impl_hash=self._compute_hash,
-                on_interaction=self._on_interaction,
-                resolve_spawn_metadata=self._resolve_spawn_metadata,
-                artifacts_dir=paths.artifacts_dir,
-                on_close=self._on_session_close,
-            )
-            self._register_open_session(sid, session, paths.journal_path)
-            if acquired_lock is not None:
-                self._session_locks[sid] = acquired_lock
-            return session
-        except Exception:
-            if journal is not None:
-                try:
-                    journal.close()
-                except Exception:
-                    pass
-            self._atomic_cleanup_session_files(
-                paths,
-                acquired_lock,
-                remove_session_dir=dir_created,
-                rollback=True,
-            )
-            raise
+            journal: Journal | None = None
+            try:
+                journal = Journal(
+                    paths.journal_path,
+                    session_id=sid,
+                    response_artifacts_dir=paths.response_artifacts_dir,
+                    index_dir=paths.index_dir,
+                )
+                skill_snap = capture_skill_snapshot(paths.skills_path, surf.profiles.values())
+                init_changes: list[dict[str, Any]] = [
+                    session_meta_change(meta_rec),
+                    {"id": binding_rec.BINDING_KEY, "value": binding_rec.record(impl_hash, stamp)},
+                    conversation_change(root_conv),
+                ]
+                if initial_board is not None:
+                    init_changes.append(task_board_change(initial_board))
+                commit_with_timeline(
+                    journal,
+                    init_changes,
+                    kind="conversation-start",
+                    emit_safe_point=True,
+                    initial_branch_id=initial_branch_id,
+                )
+                session = Session(
+                    session_id=sid,
+                    journal=journal,
+                    get_surface=lambda: self._surface,
+                    acquire_tool_lease=self.acquire_tool_lease,
+                    resolve_credential=self._resolve_credential,
+                    protocol=self.protocol,
+                    compute_impl_hash=self._compute_hash,
+                    on_interaction=self._on_interaction,
+                    resolve_spawn_metadata=self._resolve_spawn_metadata,
+                    artifacts_dir=paths.artifacts_dir,
+                    skills_path=paths.skills_path,
+                    skill_snapshot=skill_snap,
+                    on_close=self._on_session_close,
+                )
+                self._register_open_session(sid, session, paths.journal_path)
+                if acquired_lock is not None:
+                    self._session_locks[sid] = acquired_lock
+                return session
+            except Exception:
+                if journal is not None:
+                    try:
+                        journal.close()
+                    except Exception:
+                        pass
+                self._atomic_cleanup_session_files(
+                    paths,
+                    acquired_lock,
+                    remove_session_dir=dir_created,
+                    rollback=True,
+                )
+                raise
 
     async def open_session(self, session_id: str) -> Session:
-        """Open an existing session from disk (cold replay via Journal)."""
+        """Open an existing session from disk (cold replay via Journal, schema v5 check first)."""
         self._ensure_open()
         paths = self._paths_for(session_id)
         if session_id in self._deleting_sessions:
@@ -727,31 +1347,32 @@ class AgentServer:
                 return existing
             # Wait for in-flight close() to finish draining & releasing lock before reopening cleanly.
             await existing.close()
+        async with self._update_lock:
             self._ensure_open()
             if session_id in self._deleting_sessions:
                 raise ServiceError("session-busy", 409, {"sessionId": session_id})
             rechecked = self._open_sessions.get(session_id)
             if rechecked is not None and not rechecked._closed:
                 return rechecked
-        if not paths.journal_path.is_file():
-            raise ServiceError("session-not-found", 404, {"sessionId": session_id})
-        ident = _file_identity(paths.journal_path)
-        if ident is not None:
-            other_sid = self._open_by_identity.get(ident)
-            if other_sid is not None and other_sid != session_id:
-                raise ServiceError(
-                    "session-already-open",
-                    409,
-                    {"constraint": "storage-owner", "sessionId": session_id},
-                )
-            if ident in self._deleting_by_identity:
-                raise ServiceError("session-busy", 409, {"sessionId": session_id})
-        acquired_lock = (
-            self._acquire_existing_session_lock(paths)
-            if self.storage.lock_scope == "session"
-            else None
-        )
-        return self._attach_opened_session(paths, acquired_lock)
+            if not paths.journal_path.is_file():
+                raise ServiceError("session-not-found", 404, {"sessionId": session_id})
+            ident = _file_identity(paths.journal_path)
+            if ident is not None:
+                other_sid = self._open_by_identity.get(ident)
+                if other_sid is not None and other_sid != session_id:
+                    raise ServiceError(
+                        "session-already-open",
+                        409,
+                        {"constraint": "storage-owner", "sessionId": session_id},
+                    )
+                if ident in self._deleting_by_identity:
+                    raise ServiceError("session-busy", 409, {"sessionId": session_id})
+            acquired_lock = (
+                self._acquire_existing_session_lock(paths)
+                if self.storage.lock_scope == "session"
+                else None
+            )
+            return self._attach_opened_session(paths, acquired_lock)
 
     async def fork_session(
         self,
@@ -831,6 +1452,7 @@ class AgentServer:
             dict[str, int] | None,
             dict[str, Any] | None,
         ]:
+            check_session_schema_version(src_journal.records)
             idx = timeline.checked_timeline(src_journal.records)
             live_limit_overrides: dict[str, int] | None = None
             if eff_point_id is None:
@@ -984,6 +1606,7 @@ class AgentServer:
                         raise ServiceError("session-not-found", 404, {"sessionId": source_session_id}) from None
                     except OSError:
                         raise ServiceError("storage-failed", 503) from None
+                    _validate_first_line_meta(_first_line_meta_info_from_bytes(raw_bytes), source_session_id)
                     temp_journal = Journal(
                         source_paths.journal_path,
                         session_id=source_session_id,
@@ -1333,6 +1956,18 @@ class AgentServer:
                         set(),
                     )
 
+                # Copy frozen skills snapshot if present (before releasing source_lock).
+                try:
+                    src_has_skills = source_paths.skills_path.is_file()
+                except OSError:
+                    raise ServiceError("storage-failed", 503) from None
+                if src_has_skills:
+                    try:
+                        dest_paths.skills_path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(source_paths.skills_path, dest_paths.skills_path)
+                    except OSError:
+                        raise ServiceError("storage-failed", 503) from None
+
                 # Source artifacts are copied; release source_lock before writing/opening dest.
                 if source_lock is not None:
                     sl, source_lock = source_lock, None
@@ -1352,11 +1987,13 @@ class AgentServer:
                     raise ServiceError("storage-failed", 503) from None
 
                 # Hand off `dest_lock` directly into the opened Session inside the rollback boundary.
-                return self._attach_opened_session(
-                    dest_paths,
-                    dest_lock,
-                    release_lock_on_error=False,
-                )
+                async with self._update_lock:
+                    self._ensure_open()
+                    return self._attach_opened_session(
+                        dest_paths,
+                        dest_lock,
+                        release_lock_on_error=False,
+                    )
             except Exception:
                 try:
                     tmp_path.unlink(missing_ok=True)
@@ -1435,6 +2072,7 @@ class AgentServer:
                 if self.storage.lock_scope == "session":
                     held_lock = self._acquire_existing_session_lock(paths)
                 try:
+                    _validate_first_line_meta(_first_line_meta_info(paths.journal_path), session_id)
                     journal = Journal(
                         paths.journal_path,
                         session_id=session_id,
@@ -1446,6 +2084,7 @@ class AgentServer:
                         meta_sid = _meta_session_id(journal.records)
                         if SESSION_META_KEY in journal.records and meta_sid != session_id:
                             raise ServiceError("session-not-found", 404, {"sessionId": session_id})
+                        check_session_schema_version(journal.records)
                         if not point_ready(journal.records):
                             raise ServiceError("session-busy", 409, {"sessionId": session_id})
                     finally:
@@ -1512,14 +2151,17 @@ def create_agent_server(
     storage: StorageOptions | dict[str, Any] | None = None,
     profiles: list[ProfileDefinition] | tuple[ProfileDefinition, ...],
     providers: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    default_profile_id: str | None = None,
     registered_tools: list[ToolDefinition] | tuple[ToolDefinition, ...] = (),
     mcp_sources: list[McpToolSource] | tuple[McpToolSource, ...] = (),
+    tool_groups: dict[str, Any] | None = None,
+    workspace_instructions: str | None = None,
     resolve_credential: Callable[[str], Any] | None = None,
     protocol: Any = None,
     on_interaction: Callable[[dict[str, Any]], Any] | None = None,
     resolve_spawn_metadata: Callable[[dict[str, Any]], Any] | None = None,
 ) -> AgentServer:
-    """Validate storage, Profiles, Providers, Tools, and optional MCP sources, acquire ownership lock, and return AgentServer."""
+    """Validate storage, Profiles, Providers, Tools, ToolGroups, and optional MCP sources, acquire ownership lock, and return AgentServer."""
     if not isinstance(data_dir, (str, os.PathLike)):
         raise ServiceError("invalid-server-config", 400, {"field": "dataDir"})
     try:
@@ -1530,75 +2172,39 @@ def create_agent_server(
         raise ServiceError("invalid-server-config", 400, {"field": "dataDir"})
     resolved_storage = resolve_storage_options(storage)
 
-    if not isinstance(profiles, (list, tuple)) or not profiles:
-        raise ServiceError("invalid-profile", 400, {"reason": "profiles-required"})
-    if not isinstance(providers, (list, tuple)) or not providers:
-        raise ServiceError("invalid-provider", 400, {"reason": "providers-required"})
     if resolve_spawn_metadata is not None and not callable(resolve_spawn_metadata):
         raise ServiceError("invalid-configuration", 400, {"field": "resolveSpawnMetadata"})
 
-    # Validate providers
-    provider_map: dict[str, dict[str, Any]] = {}
-    for raw_prov in providers:
-        prov = validate_provider(raw_prov)
-        pid = prov["id"]
-        if pid in provider_map:
-            raise ServiceError("invalid-provider", 400, {"duplicate": pid})
-        provider_map[pid] = prov
-
-    # Validate & index domain tools + connected MCP sources
-    tool_map: dict[str, ToolDefinition] = {}
-    for tdef in registered_tools:
-        if not isinstance(tdef, ToolDefinition):
-            raise ServiceError("invalid-tool", 400)
-        if tdef.name in tool_map:
-            raise ServiceError("invalid-tool", 400, {"duplicate": tdef.name})
-        tool_map[tdef.name] = tdef
-
+    # Convert startup connected MCP sources into startup core tools
+    startup_mcp_tools: dict[str, ToolDefinition] = {}
     for source in mcp_sources:
         if not isinstance(source, McpToolSource) or source.connection is None:
             raise ServiceError("invalid-tool", 400, {"reason": "mcp-source-not-connected"})
         for mcp_tdef in convert_face(source.connection, source):
-            if mcp_tdef.name in tool_map:
-                raise ServiceError("invalid-tool", 400, {"duplicate": mcp_tdef.name})
-            tool_map[mcp_tdef.name] = mcp_tdef
+            if mcp_tdef.name in startup_mcp_tools:
+                raise ServiceError(
+                    "tool-name-conflict",
+                    409,
+                    {
+                        "tool": mcp_tdef.name,
+                        "existingGroup": DEFAULT_TOOL_GROUP,
+                        "incomingGroup": DEFAULT_TOOL_GROUP,
+                    },
+                )
+            startup_mcp_tools[mcp_tdef.name] = mcp_tdef
 
-    # Validate profiles & cross-references (models, tools, allowedProfiles)
-    profile_map: dict[str, ProfileDefinition] = {}
-    for prof in profiles:
-        if not isinstance(prof, ProfileDefinition):
-            raise ServiceError("invalid-profile", 400)
-        if prof.id in profile_map:
-            raise ServiceError("invalid-profile", 400, {"duplicate": prof.id})
-        profile_map[prof.id] = prof
-
-    for prof in profile_map.values():
-        # Validate default + allowed + compaction models exist in provider catalog
-        check_models = [prof.models["default"], *(prof.models.get("allowed") or ())]
-        comp_model = ((prof.context or {}).get("compaction") or {}).get("model")
-        if comp_model:
-            check_models.append(comp_model)
-        for mkey in check_models:
-            _, entry = lookup_catalog_model(provider_map, mkey)
-            max_out = prof.models.get("maxOutputTokens")
-            if max_out is not None and max_out > entry["maxOutputTokens"]:
-                raise ServiceError("invalid-profile", 400, {"field": "models.maxOutputTokens"})
-        # Validate defaultEffort against default model's reasoningEfforts
-        def_effort = prof.models.get("defaultEffort")
-        if def_effort is not None:
-            _, def_entry = lookup_catalog_model(provider_map, prof.models["default"])
-            supported = def_entry.get("reasoningEfforts")
-            if not supported or def_effort not in supported:
-                raise ServiceError("effort-not-allowed", 400, {"effort": def_effort})
-        # Validate every declared tool is registered
-        for tname in prof.tools:
-            if tname not in tool_map:
-                raise ServiceError("unknown-tool", 400, {"profile": prof.id, "tool": tname})
-        # Validate delegation allowedProfiles exist
-        if isinstance(prof.delegation, dict):
-            for target_pid in prof.delegation.get("allowedProfiles") or ():
-                if target_pid not in profile_map:
-                    raise ServiceError("unknown-profile", 400, {"profile": prof.id, "target": target_pid})
+    initial_surface = build_surface_snapshot(
+        generation=1,
+        providers=providers,
+        profiles=profiles,
+        default_profile_id=default_profile_id,
+        startup_mcp_tools=startup_mcp_tools,
+        registered_tools=registered_tools,
+        existing_tool_groups=None,
+        tool_groups_patch=tool_groups,
+        workspace_instructions=workspace_instructions,
+        allow_group_deletion=False,
+    )
 
     dir_path = Path(data_dir)
     volume_lock: VolumeLock | None = None
@@ -1636,9 +2242,7 @@ def create_agent_server(
             data_dir=dir_path,
             storage=resolved_storage,
             lock=volume_lock,
-            profiles=profile_map,
-            providers=provider_map,
-            registered_tools=tool_map,
+            surface=initial_surface,
             mcp_sources=list(mcp_sources),
             resolve_credential=eff_cred,
             protocol=eff_protocol,

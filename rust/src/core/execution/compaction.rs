@@ -13,6 +13,7 @@ use crate::core::context::compaction_plan::{
 use crate::core::context::units::build_logical_units;
 use crate::core::sideband::sideband::SidebandCaptureContext;
 use crate::core::sideband::{SidebandCommit, SidebandOptions, run_sideband};
+use crate::definitions::SidebandToolsMode;
 use crate::errors::{Error, Result};
 use crate::session::Session;
 use crate::util::time::now;
@@ -22,6 +23,7 @@ use crate::util::time::now;
 pub struct CompactOptions {
     pub focus: Option<String>,
     pub model: Option<String>,
+    pub tools_mode: Option<SidebandToolsMode>,
 }
 
 impl CompactOptions {
@@ -33,7 +35,13 @@ impl CompactOptions {
         Self {
             focus: Some(focus.into()),
             model: None,
+            tools_mode: None,
         }
+    }
+
+    pub fn with_tools_mode(mut self, tools_mode: SidebandToolsMode) -> Self {
+        self.tools_mode = Some(tools_mode);
+        self
     }
 }
 
@@ -77,28 +85,29 @@ impl ConversationCompactor {
             .and_then(|o| o.model.as_deref())
             .filter(|m| !m.trim().is_empty())
             .map(str::to_owned);
+        let manual_tools_mode = manual_opts.as_ref().and_then(|o| o.tools_mode);
         let manual_focus = manual_opts
             .and_then(|o| o.focus)
             .filter(|f| !f.trim().is_empty());
 
-        let model_opt = session.with_state(|st| -> Result<Option<String>> {
-            let Some(conv) = st.get_conversation(conversation_id) else {
-                return Ok(None);
-            };
-            if conv["lifecycle"].as_str() == Some("closed") {
-                return Ok(None);
-            }
-            if let Some(m) = manual_model {
-                return Ok(Some(m));
-            }
-            let profile_key = conv["profileKey"].as_str().unwrap_or_default();
-            let profile = session.get_profile(profile_key)?;
-            Ok(profile
-                .context
-                .as_ref()
-                .and_then(|c| c.compaction.as_ref())
-                .and_then(|c| c.model.clone()))
-        })?;
+        let (model_opt, resolved_tools_mode) =
+            session.with_state(|st| -> Result<(Option<String>, SidebandToolsMode)> {
+                let Some(conv) = st.get_conversation(conversation_id) else {
+                    return Ok((None, SidebandToolsMode::Inherit));
+                };
+                if conv["lifecycle"].as_str() == Some("closed") {
+                    return Ok((None, SidebandToolsMode::Inherit));
+                }
+                let profile_key = conv["profileKey"].as_str().unwrap_or_default();
+                let profile = session.get_profile(profile_key)?;
+                let comp_cfg = profile.context.as_ref().and_then(|c| c.compaction.as_ref());
+                let chosen_model =
+                    manual_model.or_else(|| comp_cfg.and_then(|c| c.model.clone()));
+                let tm = manual_tools_mode
+                    .or_else(|| comp_cfg.and_then(|c| c.tools_mode))
+                    .unwrap_or(SidebandToolsMode::Inherit);
+                Ok((chosen_model, tm))
+            })?;
 
         let started_snap_seq: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
         let snap_seq_cb = Arc::clone(&started_snap_seq);
@@ -201,6 +210,7 @@ impl ConversationCompactor {
         let mut opts = SidebandOptions::new("");
         opts.purpose = "compaction".to_owned();
         opts.model = model_opt;
+        opts.tools_mode = resolved_tools_mode;
         opts.output_schema = Some(compaction_plan_schema());
         opts.on_complete = Some(on_complete);
         opts.directive_builder = Some(directive_builder);

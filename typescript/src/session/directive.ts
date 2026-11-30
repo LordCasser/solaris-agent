@@ -7,8 +7,9 @@ import type { ProfileDefinition } from '../definitions/profile.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, StoredMessagePart } from '../llm/types.js';
 import type { ActiveBinding, ConversationRecord } from '../records/conversation.js';
+import type { HostSurfaceSnapshot } from '../server/surface.js';
 import { canPersist, clone, isJsonObject, onlyKeys } from '../util/json.js';
-import { type ModelBinding } from '../core/model/selection.js';
+import { conversationPoolBoundaryTools, type ModelBinding } from '../core/model/selection.js';
 import { effectiveMaxOutputTokens } from '../core/model/request.js';
 import {
   persistValidatedParts,
@@ -25,7 +26,7 @@ export type DirectiveBehavior =
   | { readonly type: 'maxOutputTokens'; readonly maxOutputTokens: number }
   | { readonly type: 'instructions'; readonly preset?: string | null }
   | { readonly type: 'settlePolicy'; readonly preset: string | null }
-  | { readonly type: 'tools'; readonly tools: readonly string[] }
+  | { readonly type: 'tools'; readonly tools: readonly string[] | null }
   | { readonly type: 'allowAskUser'; readonly allowAskUser: boolean }
   | { readonly type: 'skills'; readonly skills: readonly string[] }
   | { readonly type: 'timeout'; readonly turnDurationMs: number | null }
@@ -55,7 +56,7 @@ export type ReducedBehaviorSet = {
   readonly maxOutputTokens?: number;
   readonly instructionsPreset?: string | null;
   readonly settlePreset?: string | null;
-  readonly tools?: readonly string[];
+  readonly tools?: readonly string[] | null;
   readonly allowAskUser?: boolean;
   readonly skills?: readonly string[];
   readonly turnDurationMs?: number | null;
@@ -109,7 +110,7 @@ export function reduceBehaviorSet(behaviors: readonly DirectiveBehavior[] | unde
     maxOutputTokens?: number;
     instructionsPreset?: string | null;
     settlePreset?: string | null;
-    tools?: readonly string[];
+    tools?: readonly string[] | null;
     allowAskUser?: boolean;
     skills?: readonly string[];
     turnDurationMs?: number | null;
@@ -202,10 +203,13 @@ export function reduceBehaviorSet(behaviors: readonly DirectiveBehavior[] | unde
       }
       case 'tools': {
         onlyKeys(item, ['type', 'tools'], 'invalid-directive');
-        if (!Array.isArray(item.tools) || item.tools.some(t => typeof t !== 'string' || t === '')) {
+        if (item.tools === null) {
+          out.tools = null;
+        } else if (Array.isArray(item.tools) && !item.tools.some(t => typeof t !== 'string' || t === '')) {
+          out.tools = [...new Set(item.tools as string[])];
+        } else {
           throw new ServiceError('invalid-directive', 400, { slot });
         }
-        out.tools = [...new Set(item.tools as string[])];
         break;
       }
       case 'allowAskUser': {
@@ -308,23 +312,24 @@ export type PreflightResult = {
   readonly nextMaxSessionTokens?: number | null;
 };
 
-/** Stage 2: Zero-side-effect joint preflight against Profile, ModelCatalog, and Conversation `birthTools`.
+/** Stage 2: Zero-side-effect joint preflight against Profile, ModelCatalog, and Conversation `toolPool`.
  *
  *  Fails atomically before ANY state mutation or journal write if:
  *  - Model is not in catalog or not in `profile.models.allowed`
  *  - Target model's `reasoningEfforts` does not support the resolved `effort`
  *  - `maxOutputTokens` exceeds target model/provider output ceiling
  *  - `instructions.preset` does not exist in `profile.instructionPresets`
- *  - `tools` attempts to exceed `conversation.birthTools`
+ *  - `tools` attempts to exceed `conversation.toolPool` boundary (`403 tool-outside-pool`)
  *  - `allowAskUser: true` is requested when `profile.humanInteraction?.allowAskUser !== true` */
 export function preflightDirectiveBinding(params: {
   readonly conversation: ConversationRecord;
   readonly profile: ProfileDefinition;
   readonly reduced: ReducedBehaviorSet;
   readonly catalog: ReadonlyMap<string, ModelBinding>;
+  readonly surface: HostSurfaceSnapshot;
   readonly availableSkillIds?: ReadonlySet<string>;
 }): PreflightResult {
-  const { conversation, profile, reduced, catalog, availableSkillIds } = params;
+  const { conversation, profile, reduced, catalog, surface, availableSkillIds } = params;
   const current = conversation.activeBinding;
 
   // 1. Model validation
@@ -421,19 +426,24 @@ export function preflightDirectiveBinding(params: {
     }
   }
 
-  // 5. Monotonic tool narrowing against `conversation.birthTools`
-  let nextTools = current.tools;
+  // 5. Monotonic tool narrowing against `conversation.toolPool` boundary (without memory overrides); `null` clears narrowing.
+  let nextTools: readonly string[] | undefined = current.tools;
   if (reduced.tools !== undefined) {
-    const birthSet = new Set(conversation.birthTools);
-    for (const name of reduced.tools) {
-      if (!birthSet.has(name)) {
-        throw new ServiceError('tool-outside-birth-scope', 403, {
-          tool: name,
-          birthTools: conversation.birthTools,
-        });
+    if (reduced.tools === null) {
+      nextTools = undefined;
+    } else {
+      const boundary = conversationPoolBoundaryTools(conversation, surface);
+      const boundarySet = new Set(boundary);
+      for (const name of reduced.tools) {
+        if (!boundarySet.has(name)) {
+          throw new ServiceError('tool-outside-pool', 403, {
+            tool: name,
+            poolMode: conversation.toolPool.mode,
+          });
+        }
       }
+      nextTools = [...reduced.tools];
     }
-    nextTools = [...reduced.tools];
   }
 
   // 6. `allowAskUser` monotonicity against profile declaration
@@ -470,7 +480,7 @@ export function preflightDirectiveBinding(params: {
     ...(nextMaxOutputTokens === undefined ? {} : { maxOutputTokens: nextMaxOutputTokens }),
     ...(nextInstructionsPreset === undefined ? {} : { instructionsPreset: nextInstructionsPreset }),
     ...(nextSettlePreset === undefined ? {} : { settlePreset: nextSettlePreset }),
-    tools: [...nextTools],
+    ...(nextTools === undefined ? {} : { tools: [...nextTools] }),
     allowAskUser: nextAllowAskUser,
     ...(nextSkills === undefined ? {} : { skills: [...nextSkills] }),
     ...(nextTurnDurationMs === undefined ? {} : { turnDurationMs: nextTurnDurationMs }),

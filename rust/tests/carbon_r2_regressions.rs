@@ -628,6 +628,7 @@ async fn r2_p1_5_blocking_compaction_second_pass_never_joins_stale_completed_ent
             background_trigger_ratio: Some(0.30),
             blocking_limit_ratio: Some(0.60),
             prompt: None,
+            tools_mode: None,
         }),
     });
 

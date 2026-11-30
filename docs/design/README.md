@@ -1,6 +1,6 @@
 # Solaris Agent 运行时架构总纲
 
-> **架构状态与基线说明**：本文档集定义 Solaris Agent **分层对话中心型运行时架构（Layered Conversation-Centric Agent Runtime）**规范，作为 TypeScript、Rust、Python 三套原生 SDK 的统一架构权威。当前仓库代码树已全面交付至 `v0.7.0` 基线（含 Layers 1–5 统一运行时、三模型协议/多模态/WatchStream、通用 `CompletionGate`/`TaskBoard`/`forkSession` 及声明式 `storage` 布局与 `lockScope: 'session'` 双粒度排他锁），跨语言共同合同登记于根 [OpenSpec](../../openspec/README.md)，各阶段验收证据登记于 [实现矩阵](../implementation-matrix.md)。
+> **架构状态与基线说明**：本文档集定义 Solaris Agent **分层对话中心型运行时架构（Layered Conversation-Centric Agent Runtime）**规范，作为 TypeScript、Rust、Python 三套原生 SDK 的统一架构权威。当前仓库代码树已全面交付至 `v0.8.0` 基线（含 Layers 1–5 统一运行时、三模型协议/多模态/WatchStream、通用 `CompletionGate`/`TaskBoard`/`forkSession`、声明式 `storage` 布局与 `lockScope: 'session'` 双粒度排他锁，以及动态 `HostSurface` 热更新 `updateSurface`、中性 `toolPool`、统一工具分类、三层会话覆盖栈、保 KV Cache 的 Layer 7 `<tool_changes>` 与双模式 `sideband.toolsMode`），跨语言共同合同登记于根 [OpenSpec](../../openspec/README.md)，各阶段验收证据登记于 [实现矩阵](../implementation-matrix.md)。
 
 Solaris Agent 是嵌入在自有服务进程内的多智能体运行时 SDK，提供 TypeScript、Rust、Python 三语言原生实现。架构遵循**“运行时原语与业务策略解耦”**的核心原则：
 - **不固化业务流程通道**：取消旧版 `generation`、`workflow`、`interactive`、`loop` 四类预置通道封装，围绕统一的**对话实体（`Conversation`）**构建自顶向下自洽的分层体系；多阶段确定性编排、外部业务时钟触发与具体通知媒介交由宿主编排层自由组合。
@@ -76,7 +76,7 @@ flowchart TB
 
 | 核心模块 | 对应专题章节 | 独占维护的状态与结构 | 输入接口 / 触发信号 | 输出效应与下游协作 |
 |---|---|---|---|---|
-| **工具双层目录与执行门** | [第 1 章](runtime/01-system.md) | 内置运行时工具与领域业务工具双层目录 | 来自 `ToolScheduler` 的调用准入与参数准备 | 核验参数 Schema 与对话 `birthTools` 边界；需人工审批时交由 `InteractionChannel` 挂起等待；拆分原始证据附件与 8 KiB 模型投影 |
+| **工具双层目录与执行门** | [第 1 章](runtime/01-system.md) | 统一工具分类目录（`owner: 'system' \| 'registered'`、`kind`、`group`、`delivery`）与版本化 `HostSurfaceSnapshot` | 来自 `ToolScheduler` 的调用准入与 3 点执行前复检 | 核验参数 Schema、对话 `toolPool`（`locked`/`dynamic`）与三层覆盖栈边界（中途禁用/变更拦截为 `tool-disabled`/`tool-changed`）；需人工审批时交由 `InteractionChannel` 挂起等待；拆分原始证据附件与 8 KiB 模型投影 |
 | **`SessionAPI` & `Profile` 目录** | [第 2 章](service/02-api.md)、[第 3 章](service/03-channels.md) | 已注册 `Profile` 定义、`CompletionPolicy`、`humanInteraction` 配置 | 宿主管理会话与对话、提交 `Directive`、消费回填 `interactions`、调用 `sideband`、订阅 `watch` | 路由 `conversationId` 至 `ConversationRegistry`；按 `allowAskUser` 控制 `ask_user` 工具与提示词装配；在 `CompletionGate` 执行宿主 `validate` |
 | **`SessionJournal` & `Timeline`** | [第 4 章](runtime/04-storage.md)、[第 16 章](runtime/16-timeline-branches.md) | `journal.jsonl` 物理提交链、统一正交记录键空间、`artifacts/` 附件、分支头与静止安全点 | 各模块暂存的 `Change[]` 变更集、静止态 `rewind` 与显式 `recover()` | 单行原子写入磁盘；落盘后刷新内存视图并推送 `watch` / `InteractionChannel` 事件；按分支前驱链隔离历史与压缩视图 |
 | **`ConversationRegistry`（对话注册表）** | [第 5 章](runtime/05-conversations.md) | `conversation:<cid>` 控制记录、父子拓扑关系、`foregroundConversationId`、活跃子对话槽位计数 | 宿主 `createConversation` / `setForeground` / `reparent`，或内置工具 `conversation_spawn` / `cancel` | 维护 `persistent` 对话跨轮 `Idle` 待命状态；校验父子拓扑无环、`maxActiveChildren` 即时槽位、`maxDepth` 层级与后代取消合理性 |

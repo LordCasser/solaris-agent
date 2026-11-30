@@ -1,18 +1,21 @@
-"""Per-session reachable-profile implementationHash computation (P1-2 & P2-2)."""
+"""Per-session reachable-profile implementationHash computation (descriptor version 5)."""
 
 import hashlib
 import json
 from typing import Any
 
 from ..definitions.provider import model_binding_hash, split_model
+from ..definitions.tool import tool_descriptor
+
+IMPLEMENTATION_DESCRIPTOR_VERSION = 5
 
 
 def _profile_snapshot(
     profile: Any,
     providers: dict[str, dict[str, Any]],
-    registered_tools: dict[str, Any],
+    core_tools: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build deterministic pure-data fingerprint descriptor for one Profile + its tools + models."""
+    """Build deterministic pure-data fingerprint descriptor for one Profile + its core tools + models."""
     models_to_hash = set(profile.models.get("allowed") or ())
     models_to_hash.add(profile.models["default"])
     comp_model = ((profile.context or {}).get("compaction") or {}).get("model")
@@ -31,22 +34,10 @@ def _profile_snapshot(
 
     tool_descs: dict[str, Any] = {}
     for tname in sorted(profile.tools):
-        tdef = registered_tools.get(tname)
+        tdef = core_tools.get(tname)
         if tdef is None:
             continue
-        # P1-2 / P1-8: Include full tool parameters JSON Schema, description, usagePrompt, replay, background, approvalPolicy!
-        t_pol = tdef.approval_policy
-        tool_descs[tname] = {
-            "name": tdef.name,
-            "description": tdef.description,
-            "parameters": tdef.parameters,
-            "usagePrompt": tdef.usage_prompt,
-            "replay": tdef.replay,
-            "idempotent": tdef.idempotent,
-            "background": tdef.background,
-            "approvalPolicy": (t_pol if isinstance(t_pol, str) else ("dynamic" if t_pol is not None else "never")),
-            **({"hasToModelParts": True} if getattr(tdef, "to_model_parts", None) is not None else {}),
-        }
+        tool_descs[tname] = tool_descriptor(tdef)
 
     completion = dict(profile.completion)
     if "validate" in completion:
@@ -78,6 +69,7 @@ def _profile_snapshot(
         "tools": list(profile.tools),
         "toolDefinitions": tool_descs,
         "deferredTools": list(profile.deferred_tools) if profile.deferred_tools else None,
+        "toolPool": profile.tool_pool,
         "completion": completion,
         "retention": profile.retention,
         "delegation": profile.delegation,
@@ -98,11 +90,12 @@ def compute_session_implementation_hash(
     providers: dict[str, dict[str, Any]],
     registered_tools: dict[str, Any],
     extra_profile_ids: list[str] | tuple[str, ...] = (),
+    workspace_instructions: str | None = None,
 ) -> str:
-    """Compute per-session fingerprint over reachable delegation profiles + persisted child profiles.
+    """Compute per-session core fingerprint (descriptor version 5) over reachable profiles & core tools.
 
-    Unrelated profiles registered on the server are deliberately excluded (P1-2), while
-    host-created non-delegated child profiles persisted in the session ARE included (P2-2).
+    Excludes unrelated server profiles and ALL dynamic ``tool_groups`` (group load/unload/reconnect
+    NEVER triggers ``409 implementation-incompatible``).
     """
     visited: set[str] = set()
     queue: list[str] = []
@@ -129,8 +122,16 @@ def compute_session_implementation_hash(
                 if allowed_pid not in visited:
                     queue.append(allowed_pid)
 
+    doc: dict[str, Any] = {
+        "version": IMPLEMENTATION_DESCRIPTOR_VERSION,
+        "rootProfileId": root_profile_id,
+        "profiles": descriptors,
+    }
+    if workspace_instructions is not None:
+        doc["workspaceInstructions"] = workspace_instructions
+
     canonical = json.dumps(
-        {"version": 2, "rootProfileId": root_profile_id, "profiles": descriptors},
+        doc,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),

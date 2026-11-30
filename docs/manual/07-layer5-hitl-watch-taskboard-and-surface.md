@@ -1,8 +1,8 @@
-# 07 · Layer 5：HITL 交互通道、TaskBoard、有界 Watch 与只读表面
+# 07 · Layer 5：HITL 交互通道、TaskBoard、会话覆盖、有界 Watch 与只读表面
 
-> 对应共同合同：[human-interaction@0.1.0](../../openspec/specs/human-interaction/spec.md) · [session-service@0.7.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@0.6.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@0.3.0](../../openspec/specs/usage-statistics/spec.md)
+> 对应共同合同：[human-interaction@0.1.0](../../openspec/specs/human-interaction/spec.md) · [session-service@0.8.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@0.7.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@0.3.0](../../openspec/specs/usage-statistics/spec.md)
 
-Layer 5 是内核面向外部世界（人类审批、前端 UI、状态大盘与计费审计）的完整出站界面，严格遵循**非破坏性持久读取、有界背压保护与零副作用纯投影**三项原则。
+Layer 5 是内核面向外部世界（人类审批、前端 UI、运行时工具开关、状态大盘与计费审计）的完整出站与控制界面，严格遵循**非破坏性持久读取、三层覆盖隔离、有界背压保护与零副作用纯投影**四项原则。
 
 ---
 
@@ -70,11 +70,66 @@ for await (const req of session.interactions.subscribe({ replayPending: true, si
 
 ---
 
-## 3. 13 事件统一有界观察流：`session.watch()`
+## 3. 三层会话工具覆盖栈（`session.setOverrides`）与 6 态视图（`session.listTools`）
+
+面向“当前会话临时禁用某个 MCP（仅停留内存或仅随本会话落盘）”与“全局配置禁用（宿主写盘并调用 `server.updateSurface`）”的解耦需求，SDK 提供**三层优先级覆盖栈**：
+
+```text
+Layer 3（最高）：scope: 'memory'   → 仅驻留当前进程内存；冷重开/重启后自动清空（零日志写入）
+Layer 2（中间）：scope: 'session'  → 持久化为 Journal 记录 session:overrides；随 recover / rewind / forkSession 继承
+Layer 1（基底）：HostSurface       → server.updateSurface(...) 设置的全局 toolGroups / registeredTools 默认状态
+```
+
+### 3.1 `session.setOverrides(patch)` 规则与边界
+
+`patch` 结构为 `{ scope: 'memory' | 'session', toolGroups?: Record<string, { enabled?: boolean, delivery?: 'eager' | 'deferred' } | null>, tools?: Record<string, { enabled?: boolean, delivery?: 'eager' | 'deferred' } | null> }`（对键传 `null` 清除该层覆盖，合法性不合规报 `400 invalid-override`）：
+
+1. **细粒度优先**：同一工具同时命中单工具覆盖与工具组覆盖时，**单工具规则优先于工具组规则**；同一层级内按字段局部合并，禁止对 `'default'` 组名设置 `toolGroups` 覆盖或对系统保留工具名设置 `tools` 覆盖。
+2. **恪守 `toolPool` 边界**：
+   - **`'locked'` 对话**：允许在出生冻结白名单内禁用或重新启用，但**绝不能通过覆盖层启用池外工具**；
+   - **`'dynamic'` 对话**：对匹配 `allowedGroups` 的工具组，即使服务器侧处于待命状态（`toolGroup.enabled === false`），会话层仍可通过覆盖显式开启 `enabled: true`（仅作用于本会话）。
+3. **立即可见与生效时机**：更新完成即发射第 14 类 `WatchStream` 事件 `tools_changed(source: 'override')`，并在下一步 `BoundaryCommit` 与 3 点执行前复检中立即生效（正在队列中或等待审批的被禁用工具将被拦截为 `tool-disabled`）。
+
+```ts
+// TypeScript：在当前会话仅内存中临时禁用 mcp:github，不改动全局配置或磁盘日志
+await session.setOverrides({
+  scope: 'memory',
+  toolGroups: { 'mcp:github': { enabled: false } },
+});
+
+// 或者持久化在本会话日志中（进程重启、rewind 或 fork 后保持禁用）：
+await session.setOverrides({
+  scope: 'session',
+  toolGroups: { 'mcp:github': { enabled: false } },
+});
+
+// 清除覆盖、恢复跟随 HostSurface 全局状态：
+await session.setOverrides({
+  scope: 'session',
+  toolGroups: { 'mcp:github': null },
+});
+```
+
+### 3.2 `session.listTools(filter?)` 六态实时枚举视图
+
+宿主可随时以纯同步零副作用方式调用 `session.listTools({ conversationId?, owner?, kind?, group?, status? })`（省略 `conversationId` 默认前台焦点对话），每条 `SessionToolView` 均携带 `name`、`owner`、`kind`、`group`、`delivery`、`fingerprint`、精确的 6 态 **`status`** 与覆盖来源 **`overrideScope: 'memory' | 'session' | null`**：
+
+| `status` | 精确语义 |
+|---|---|
+| **`'active'`** | 当前对话可直接调用且以完整 Schema 注入模型（eager 或已由 `search_tools` 准入） |
+| **`'deferred'`** | 属于当前对话有效工具池，等待模型经 `search_tools` 按需发现 |
+| **`'disabled_by_session'`** | 因 `scope: 'memory'` 或 `scope: 'session'` 会话覆盖被禁用（可查看 `overrideScope` 定位具体来源层） |
+| **`'disabled_by_server'`** | 因 `HostSurface` 侧工具组 `enabled: false` 处于全局禁用/待命状态 |
+| **`'outside_pool'`** | 超出当前对话 `toolPool` 边界（如 `'locked'` 池外新增组、未命中 `allowedGroups` 或被 `Directive('tools')` 显式收窄排除） |
+| **`'system'`** | 当前对话按能力开关已挂载的 SDK 内置系统工具（如 `search_tools`、`task_board`、`ask_user`） |
+
+---
+
+## 4. 14 事件统一有界观察流：`session.watch()`
 
 `session.watch({ conversationId?, signal? })` 向宿主提供统一实时事件流，既可观察整会话也可精确过滤单个子对话：
 
-### 3.1 13 类标准事件全表
+### 4.1 14 类标准事件全表
 
 | 事件 `type` | 持久化性质 | 核心字段与用途 |
 |---|---|---|
@@ -90,9 +145,10 @@ for await (const req of session.interactions.subscribe({ replayPending: true, si
 | `tool_progress` | 瞬态进度 | 领域工具调用 `ctx.reportProgress(summary)` 触发（`summary` 512 字符截断，零日志落盘） |
 | `interaction` | 持久边界 | HITL 交互单创建/结算/超时/取消（完整 `InteractionRecord`） |
 | `task_board` | 持久边界 | 第 13 类事件：黑板修订变更（`rev`、`activeHeadline`、`summary`、`items`） |
+| **`tools_changed`** | **运行时变更通知** | **第 14 类事件**：`server.updateSurface`（规范变化）或 `session.setOverrides` 触发，携带 `{ source: 'surface' \| 'override', generation, changedGroups, changedTools, affectedConversations }`（同 Schema 闭包刷新不发此事件） |
 | `compaction_started` / `compaction_settled` | 成对通知 | 压缩起止（`trigger: 'background' \| 'blocking' \| 'manual'`、`status: 'committed' \| 'noop' \| 'cancelled' \| 'failed'`、`beforeTokens`/`afterTokens`；凡发 `started` 必成对发 `settled`） |
 
-### 3.2 有界背压与断流补差协议（`503 slow-observer`）
+### 4.2 有界背压与断流补差协议（`503 slow-observer`）
 
 - **硬队列上限**：每个订阅者独立持有有界缓冲——最多 **`128` 条事件**（`MAX_WATCH_QUEUE`）且总序列化字节不超过 **`1 MiB`**（`MAX_WATCH_QUEUE_BYTES`），持久通知与流式 `delta` 共用同一预算。
 - **绝不阻塞执行、绝不静默丢事件**：一旦慢消费端溢出，内核立即清空该订阅者未读缓冲并以结构化错误 **`503 slow-observer`**（`details: { constraint: 'observation', lastCommitSeq }`）显式结流；会话执行和其他订阅者完全不受影响。
@@ -100,13 +156,14 @@ for await (const req of session.interactions.subscribe({ replayPending: true, si
 
 ---
 
-## 4. 零副作用纯同步只读观察表面
+## 5. 零副作用纯同步只读观察表面
 
 以下全部查询均从当前已提交内存快照纯同步投影，**零网络请求、零日志写入、零隐式恢复**：
 
 | 方法 | 返回结构与关键语义 |
 |---|---|
 | `session.view()` | 会话级元数据、根/前台对话 ID、绑定状态、安全点概览 |
+| `session.listTools(filter?)` / `server.listTools(filter?)` | 分别返回当前对话 6 态实时工具视图（含 `overrideScope`）或服务器级全量工具目录（含 `owner`/`kind`/`group`/`delivery`/`fingerprint`） |
 | `session.messages({ conversationId?, limit?, cursor? })` | 统一公开分页 `{ messages, nextCursor }`（无更多页恒为 `null`）；游标绑定 `(sessionId, branchId, head, untilCommit, nextIndex)` 固定快照，跨会话/冲突分支报 `400 invalid-cursor`；工具回执固定字段集 `{ index, role: 'tool', content, turnId, callRef, callId, name, isError }` |
 | `session.turns(conversationId?)` | 按物理接纳顺序的轮次与输入视图列表（含状态、输出或结构化错误摘要） |
 | `session.activity(conversationId?)` | 实时活动快照（各对话相位、在途请求与工具、`activeHeadline`、`taskBoard` 计数摘要） |

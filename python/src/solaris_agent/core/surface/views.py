@@ -13,14 +13,15 @@ from ...records.conversation import (
     load_compaction_view,
     load_conversation_messages,
     load_conversation_turns,
+    load_session_overrides,
 )
 from ...records.interaction import load_interactions
-from ...records.task_board import compute_task_board_notice, load_task_board
+from ...records.task_board import load_task_board
 from ...records.timeline import checked_timeline
 from ...util.json_copy import clone
 from ..context.messages import assemble_system_prompt, build_model_messages
 from ..context.units import build_logical_units
-from ..model.request import build_wire_payload
+from ..model.request import append_layer7_notices, build_wire_payload, collect_layer7_notices
 from ..model.selection import lookup_catalog_model, resolve_context_budget
 from ..model.skill_catalog import load_active_skills, render_skill_catalog
 from ..tool.evidence import has_delivered_inbox_artifacts, load_evidence_value
@@ -240,16 +241,25 @@ def project_live_conversation_budget_and_context(
     assembled = assemble_conversation_tools(
         profile=profile,
         conv_record=conv,
-        registered_tools=session.registered_tools,
+        surface=session.surface,
+        memory_overrides=session._memory_overrides,
+        session_overrides=load_session_overrides(session.records),
+        journal=session.journal,
         has_compaction_view=has_compacted_span,
         has_inbox_artifacts=has_delivered_inbox_artifacts(session.records, conversation_id),
+        has_active_background_tasks=session.background_tasks.has_active_for_conversation(conversation_id),
     )
-    loaded_skills = load_active_skills(profile, active_binding.get("loadedSkills") or [])
+    loaded_skills = load_active_skills(
+        profile,
+        active_binding.get("loadedSkills") or [],
+        skill_snapshot=session.skill_snapshot,
+    )
     catalog_text = render_skill_catalog(profile)
     sys_prompt = assemble_system_prompt(
         profile=profile,
         active_binding=active_binding,
         active_tool_defs=assembled["tools"],
+        workspace_instructions=session.workspace_instructions,
         loaded_skills=loaded_skills,
         skill_catalog_text=catalog_text,
         has_delegation=assembled["flags"]["has_delegation"],
@@ -258,6 +268,7 @@ def project_live_conversation_budget_and_context(
         has_submit_output=assembled["flags"]["has_submit_output"],
         has_ask_user=assembled["flags"]["has_ask_user"],
         has_task_board=assembled["flags"]["has_task_board"],
+        has_search_tools=assembled["flags"]["has_search_tools"],
         scheduling_limit=assembled["flags"]["scheduling_limit"],
     )
     wire_msgs = build_model_messages(
@@ -270,37 +281,16 @@ def project_live_conversation_budget_and_context(
         hydrate_artifacts=False,
         target_model_key=model_key,
     )
-    if profile.task_board is not None:
-        import json
-
-        board = load_task_board(session.records, conversation_id)
-        board_notice = compute_task_board_notice(
-            board=board,
-            raw_messages=raw_msgs,
-            active_compaction_view=comp_view,
-            stale_steps_reminder=int(profile.task_board.get("staleStepsReminder", 4)),
-        )
-        if board_notice is not None:
-            wire_msgs.append({
-                "role": "assistant",
-                "content": "",
-                "blocks": [],
-                "synthetic": True,
-                "toolCalls": [{
-                    "id": board_notice["callId"],
-                    "name": "task_board_notice",
-                    "arguments": json.dumps(
-                        {"reason": board_notice["reason"], "rev": board_notice["rev"]},
-                        separators=(",", ":"),
-                    ),
-                }],
-            })
-            wire_msgs.append({
-                "role": "tool",
-                "callId": board_notice["callId"],
-                "content": board_notice["content"],
-                "synthetic": True,
-            })
+    layer7_notices = collect_layer7_notices(
+        records=session.records,
+        conversation_id=conversation_id,
+        profile=profile,
+        raw_messages=raw_msgs,
+        active_compaction_view=comp_view,
+        announced_tool_pool=assembled["announced_tool_pool"],
+        has_search_tools=assembled["flags"]["has_search_tools"],
+    )
+    append_layer7_notices(wire_msgs, layer7_notices)
     wire_tools = assembled["wire_tools"]
     payload = build_wire_payload(
         model_entry=model_entry,

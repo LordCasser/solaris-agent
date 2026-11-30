@@ -1,14 +1,23 @@
-"""Public domain tool declaration with optional usagePrompt, background, and HITL approvalPolicy."""
+"""Public domain tool declaration with neutral taxonomy metadata, background, and HITL approvalPolicy."""
 
 from dataclasses import dataclass
+import hashlib
+import json
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from ..errors import ServiceError
 from ..util.json_copy import clone
 from .config_options import is_json_object, only_keys, optional_positive_int
 
 TOOL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+TOOL_KIND = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+TOOL_GROUP = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+DEFAULT_TOOL_GROUP = "default"
+DEFAULT_TOOL_KIND = "custom"
+VALID_TOOL_DELIVERIES: tuple[str, ...] = ("eager", "deferred")
+
+ToolDelivery = Literal["eager", "deferred"]
 
 RESERVED_TOOL_NAMES: tuple[str, ...] = (
     "submit_turn_output",
@@ -31,7 +40,13 @@ RESERVED_TOOL_NAMES: tuple[str, ...] = (
     "completion_output_required",
     "completion_settle_feedback",
     "task_board_notice",
+    "tool_changes_notice",
 )
+
+LAYER7_NOTICE_NAMES: frozenset[str] = frozenset({
+    "task_board_notice",
+    "tool_changes_notice",
+})
 
 COLLABORATION_TOOL_NAMES: tuple[str, ...] = (
     "conversation_spawn",
@@ -43,6 +58,20 @@ COLLABORATION_TOOL_NAMES: tuple[str, ...] = (
 
 DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS = 15_000
 DEFAULT_TOOL_MAX_LIFETIME_MS = 1_800_000
+
+
+def is_valid_group_pattern(pattern: Any) -> bool:
+    """Validate a ``Profile.toolPool.groups`` pattern: ``'*'``, exact groupId, or ``'<prefix>*'``."""
+    if not isinstance(pattern, str) or not pattern:
+        return False
+    if pattern == "*":
+        return True
+    if "*" in pattern:
+        if not pattern.endswith("*") or pattern.count("*") != 1:
+            return False
+        prefix = pattern[:-1]
+        return bool(prefix) and TOOL_GROUP.fullmatch(prefix) is not None
+    return TOOL_GROUP.fullmatch(pattern) is not None
 
 
 @dataclass(frozen=True)
@@ -62,6 +91,52 @@ class ToolDefinition:
     to_model_parts: Callable[[Any], list[dict[str, Any]]] | None = None
     background: dict[str, Any] | None = None
     approval_policy: Any = None
+    kind: str | None = None
+    group: str | None = None
+    delivery: ToolDelivery | None = None
+
+
+@dataclass(frozen=True)
+class ToolGroupUpdate:
+    """Declarative dynamic tool group payload accepted by ``create_agent_server`` and ``update_surface``."""
+
+    tools: tuple[ToolDefinition, ...] | list[ToolDefinition]
+    kind: str | None = None
+    delivery: ToolDelivery | None = None
+    enabled: bool = True
+
+
+def tool_descriptor(tdef: ToolDefinition) -> dict[str, Any]:
+    """Build deterministic pure-data descriptor for hashing and surface equality."""
+    t_pol = tdef.approval_policy
+    return {
+        "name": tdef.name,
+        "description": tdef.description,
+        "parameters": tdef.parameters,
+        "usagePrompt": tdef.usage_prompt,
+        "replay": tdef.replay,
+        "idempotent": tdef.idempotent,
+        "background": tdef.background,
+        "approvalPolicy": (
+            t_pol if isinstance(t_pol, str) else ("dynamic" if t_pol is not None else "never")
+        ),
+        "kind": tdef.kind if tdef.kind is not None else DEFAULT_TOOL_KIND,
+        "group": tdef.group if tdef.group is not None else DEFAULT_TOOL_GROUP,
+        "delivery": tdef.delivery,
+        **({"hasToModelParts": True} if getattr(tdef, "to_model_parts", None) is not None else {}),
+    }
+
+
+def tool_fingerprint(tdef: ToolDefinition) -> str:
+    """Compute canonical SHA-256 fingerprint of a tool's observable contract (excluding closure identity)."""
+    raw = json.dumps(
+        tool_descriptor(tdef),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def read_deferred_names(value: Any, code: str = "invalid-profile") -> tuple[str, ...] | None:
@@ -136,6 +211,9 @@ def define_tool(
     idempotent: bool | None = None,
     background: dict[str, Any] | None = None,
     approval_policy: Any = None,
+    kind: str | None = None,
+    group: str | None = None,
+    delivery: ToolDelivery | None = None,
 ) -> ToolDefinition:
     """Validate and freeze one domain tool declaration."""
     if not isinstance(name, str) or TOOL_NAME.fullmatch(name) is None:
@@ -166,6 +244,15 @@ def define_tool(
         and not callable(approval_policy)
     ):
         raise ServiceError("invalid-tool")
+    if kind is not None:
+        if not isinstance(kind, str) or TOOL_KIND.fullmatch(kind) is None:
+            raise ServiceError("invalid-tool", 400, {"field": "kind", "kind": kind})
+    if group is not None:
+        if not isinstance(group, str) or TOOL_GROUP.fullmatch(group) is None:
+            raise ServiceError("invalid-tool", 400, {"field": "group", "group": group})
+    if delivery is not None:
+        if not isinstance(delivery, str) or delivery not in VALID_TOOL_DELIVERIES:
+            raise ServiceError("invalid-tool", 400, {"field": "delivery", "delivery": delivery})
 
     is_idempotent = (idempotent is True) or (replay == "safe")
     effective_replay = "safe" if is_idempotent else "unsafe"
@@ -184,4 +271,7 @@ def define_tool(
         to_model_parts=to_model_parts,
         background=parsed_bg,
         approval_policy=approval_policy,
+        kind=kind,
+        group=group,
+        delivery=delivery,
     )

@@ -4,7 +4,7 @@
 
 ## 当前发布概览
 
-- **当前本地发布基线（`0.7.0`）**　三语言包与锁文件统一升至 `0.7.0`，交付声明式 `storage` 存储布局（默认内聚 `'per-session-dir'` 与中性无品牌 `.lock`，保留 `'flat'` 兼容布局）、可选 `lockScope: 'session'` 多进程并发排他锁与跨进程活跃源只读安全点 `forkSession(pointId)`，并完成三语言 POSIX `(dev, ino)` 过期 inode 防脑裂、未打开会话 `deleteSession` 只读 `pointReady` 对齐、大小写不敏感文件系统文件身份别名防线与启动期 `409 storage-layout-mismatch` 升级防护，涉及 `session-service@0.7.0` 升版。[变更与升级说明](../CHANGELOG.md)
+- **当前本地发布基线（`0.8.0`）**　三语言包与锁文件统一升至 `0.8.0`，交付单一原子热更新 `server.updateSurface(patch)`、中性 `toolPool`（默认 `'locked'` / 可选 `'dynamic'`，取代 `birthTools`）、统一工具分类（`owner`/`kind`/`group`/`delivery`）、三层会话覆盖栈 `session.setOverrides`（`memory > session > HostSurface`）与 6 态 `session.listTools`、保 KV Cache 的 Layer 7 `<tool_changes>` 差量通知与按需 `search_tools`、3 点执行前复检（`tool-disabled`/`tool-changed`）、第 14 类 `tools_changed` 事件、双模式 `sideband.toolsMode: 'inherit' | 'disabled'` 以及 `SESSION_SCHEMA_VERSION = 5` 零副作用 `409 session-schema-unsupported` 预检，涉及 6 项共同 Schema 升版（`conversation-runtime@0.4.0`、`session-configuration@0.5.0`、`tool-conversations@0.7.0`、`conversation-delegation@0.6.0`、`sideband-and-collaboration@0.2.0`、`session-service@0.8.0`）。[变更与升级说明](../CHANGELOG.md)
 - **最近带附注 tag 的发布基线**：`0.2.0`（附注 tag `v0.2.0` 指向提交 `ffc4342`）。在该基线中，三语言包版本统一为 `0.2.0`，`workflow-channel` 与 `session-configuration` schema 为 `0.2.0`，其余 9 项为 `0.1.0`。
 - **首个发布基线**：`0.1.0`（附注 tag `v0.1.0` 指向提交 `4a8f68f`）。
 - **许可证与分发范围**：本项目采用 **Proprietary / All rights reserved** 许可（见 [LICENSE](../LICENSE)）。三个语言包仅允许上传至私有 registry 或在书面许可下交付，不得发布到公共 npm、PyPI 或 crates.io。
@@ -74,6 +74,23 @@ shasum -a 256 dist/sdk/*
 构建核验结束后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本地编译产物。
 
 ## 发布记录
+
+### v0.8.0 本地发布基线（2026-11-30）
+
+| 项目 | 记录 |
+|---|---|
+| 整体与语言包版本 | 整体、TypeScript、Python、Rust 均为 `0.8.0` |
+| 升版的 6 项共同 schema | `conversation-runtime@0.4.0`、`session-configuration@0.5.0`、`tool-conversations@0.7.0`、`conversation-delegation@0.6.0`、`sideband-and-collaboration@0.2.0`、`session-service@0.8.0` |
+| 维持原版的 6 项共同 schema | `async-execution-engine@0.3.0`、`context-compaction@0.2.0`、`human-interaction@0.1.0`、`timeline-branches@0.3.0`、`model-catalog@0.4.0`、`usage-statistics@0.3.0` |
+| 规格与代码独立审查 | 设计规格经 Claude Opus 5.5 与 Gemini 4 Carbon 独立双审 2 轮 `APPROVED (0 P0 / 0 P1)`；TS / Python / Rust 三语言实现分别经独立架构审查 2 轮 `APPROVED (0 P0 / 0 P1 / 0 P2)` |
+| 示例消费产物校验 | `examples/macro-observatory/vendor/solaris-agent-0.8.0.tgz`（205 files，SHA-256 `c622d0f829af350b0a3f21957078ee84d6e41d0c90b61a042839b85dac9dd77a`），`npm run check && npm test && npm run test:package` 128 passed / 1 skipped / 0 failed |
+| 交付状态 | 本地源码版本基线（归档 [v0-8-0-dynamic-host-surface-and-tool-pool](../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/proposal.md)）；附注 tag 与私有 registry 上传待执行 |
+
+| 语言验证 | 单元测试 / 集成测试 | 源码外分发产物消费验证 |
+|---|---|---|
+| TypeScript（Node >= 24） | `npm run check` + `npm test`：351 / 351 通过（含 16 项 v0.8.0 对抗测试） | `npm run test:package`：PASS（`0.8.0`, 205 entries, 8 prompts） |
+| Python | `.venv/bin/python -m pytest -q tests`：208 passed, 380 subtests passed（含 18 项 v0.8.0 对抗测试） | `.venv/bin/python scripts/check-package.py`：OK（`solaris_agent-0.8.0-py3-none-any.whl`, 117 entries, 8 prompts） |
+| Rust | `cargo test --offline --locked --all-features`：264 passed, 0 failed（190 unit + 74 integration，含 11 项 v0.8.0 对抗测试）；`--lib`：188 passed | `python3 scripts/check-package.py`：OK（`solaris-agent-0.8.0.crate`, 156 entries, 8 prompts；已清理 `rust/target`） |
 
 ### v0.3.0 发布记录（2026-11-22）
 

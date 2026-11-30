@@ -82,7 +82,7 @@ def _answer_owners(
         if not isinstance(value, dict):
             continue
         if key.startswith("request:"):
-            if value.get("purpose") != "answer":
+            if value.get("purpose") not in ("turn", "answer"):
                 continue
             owner = value.get("owner")
             if not isinstance(owner, dict) or owner.get("conversationId") != conversation_id:

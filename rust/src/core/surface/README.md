@@ -6,5 +6,5 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [views.rs](views.rs) | 实现 `project_session_view`、`project_conversation_context_full`、`project_context_budget`（含 `task_board_notice` 核算）、`project_conversation_activity`、`project_watch_snapshot`（均含 `pauseNote`、`activeHeadline` 与 `taskBoard` 摘要）、`project_last_response`、`project_tool_facts` 与 `project_tool_value` |
-| [usage.rs](usage.rs) | 实现 `project_usage`：按总计、目的（`answer`/`sideband`/`compaction`）及模型聚合已持久化 `attempt:*` 的五项 Token 与尝试次数 |
+| [views.rs](views.rs) | 实现 `project_session_view`、`project_conversation_context_full`、`project_context_budget`（基于统一 `evaluate_conversation_tools`、`LoadedSkillSnapshot` 与共享 `build_layer7_notices`［`task_board_notice` + `tool_changes_notice`］核算）、`project_conversation_activity`、`project_watch_snapshot`（均含 `pauseNote`、`activeHeadline` 与 `taskBoard` 摘要）、`project_last_response`、`project_tool_facts` 与 `project_tool_value` |
+| [usage.rs](usage.rs) | 实现 `project_usage`：按总计、目的（`turn`/`sideband`/`compaction`）及模型聚合已持久化 `attempt:*` 的五项 Token 与尝试次数 |

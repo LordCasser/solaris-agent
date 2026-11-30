@@ -9,6 +9,7 @@
  *    - Manual `compactNow({ focus })`: preempts an in-flight focus-less background soft-watermark
  *      compaction when a non-empty `focus` is supplied so explicit retention hints are never dropped.
  *  - Deterministic pure partition validation via `validateAndMaterializePlan` before CAS commit. */
+import type { SidebandToolsMode } from '../../definitions/profile.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { CompactionViewRecord } from '../../records/conversation.js';
 import {
@@ -37,6 +38,7 @@ export type CompactionRunOptions = {
   readonly focus?: string;
   readonly prompt?: string;
   readonly model?: string;
+  readonly toolsMode?: SidebandToolsMode;
   readonly signal?: AbortSignal;
 };
 
@@ -251,6 +253,7 @@ export class CompactionCoordinator {
           directivePrompt: snapshot => buildCompactionDirectivePrompt(snapshot.units, options.prompt, options.focus),
           outputSchema: COMPACTION_PLAN_SCHEMA,
           ...(options.model === undefined ? {} : { model: options.model }),
+          ...(options.toolsMode === undefined ? {} : { toolsMode: options.toolsMode }),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
           onComplete: (plan, commit) => {
             const validated = validateAndMaterializePlan({

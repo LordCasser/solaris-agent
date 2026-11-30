@@ -124,7 +124,7 @@ pub(crate) async fn run_recall_context(
                 .get_conversation(conversation_id)
                 .and_then(|c| c["profileKey"].as_str().map(str::to_owned))
                 .and_then(|pk| session.get_profile(&pk).ok())
-                .and_then(|p| p.context.as_ref())
+                .and_then(|p| p.context)
                 .and_then(|ctx| ctx.recall_synthesis)
                 .unwrap_or(false);
 

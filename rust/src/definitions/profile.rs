@@ -3,10 +3,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::definitions::provider::{REASONING_EFFORTS, split_model};
-use crate::definitions::tool::{ApprovalPolicy, BoxFuture, RESERVED_TOOL_NAMES, valid_tool_name};
+use crate::definitions::tool::{
+    ApprovalPolicy, BoxFuture, RESERVED_TOOL_NAMES, ToolDelivery, valid_tool_group_pattern,
+    valid_tool_name,
+};
 use crate::errors::{Error, Result};
 
 pub const DEFAULT_ASK_TIMEOUT_MS: u64 = 300_000;
@@ -79,6 +82,137 @@ pub enum SettleCandidate {
     },
 }
 
+/// Tool propagation strategy for sideband / probe / compaction sampling requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SidebandToolsMode {
+    /// Inherit the conversation's effective `tools` array with `tool_choice: "none"` (preserves KV cache).
+    #[default]
+    Inherit,
+    /// Omit `tools` and `tool_choice` completely and fold historical tool blocks into plain text.
+    Disabled,
+}
+
+impl SidebandToolsMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "inherit" => Some(Self::Inherit),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+
+/// Conversation tool pool lifecycle mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ToolPoolMode {
+    /// Freeze allowed tools at conversation creation (default).
+    #[default]
+    Locked,
+    /// Dynamically follow host `tool_groups` and `Profile.tools` at each `BoundaryCommit`.
+    Dynamic,
+}
+
+impl ToolPoolMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Locked => "locked",
+            Self::Dynamic => "dynamic",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "locked" => Some(Self::Locked),
+            "dynamic" => Some(Self::Dynamic),
+            _ => None,
+        }
+    }
+}
+
+/// Mounting policy for built-in `search_tools` discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ToolDiscoveryMode {
+    /// Mount `search_tools` only when the effective deferred pool is non-empty (default).
+    #[default]
+    Auto,
+    /// Always mount `search_tools` and constant `<deferred_tools>` guidance for stable KV prefixes.
+    Always,
+}
+
+impl ToolDiscoveryMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
+}
+
+/// Declarative neutral tool pool policy attached to a `Profile`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolPoolConfig {
+    pub mode: ToolPoolMode,
+    pub groups: Vec<String>,
+    pub dynamic_delivery: ToolDelivery,
+    pub discovery: ToolDiscoveryMode,
+}
+
+impl Default for ToolPoolConfig {
+    fn default() -> Self {
+        Self {
+            mode: ToolPoolMode::Locked,
+            groups: Vec::new(),
+            dynamic_delivery: ToolDelivery::Deferred,
+            discovery: ToolDiscoveryMode::Auto,
+        }
+    }
+}
+
+impl ToolPoolConfig {
+    pub fn locked() -> Self {
+        Self::default()
+    }
+
+    pub fn dynamic(groups: Vec<String>) -> Self {
+        Self {
+            mode: ToolPoolMode::Dynamic,
+            groups,
+            dynamic_delivery: ToolDelivery::Deferred,
+            discovery: ToolDiscoveryMode::Auto,
+        }
+    }
+
+    pub fn with_groups(mut self, groups: Vec<String>) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    pub fn with_dynamic_delivery(mut self, delivery: ToolDelivery) -> Self {
+        self.dynamic_delivery = delivery;
+        self
+    }
+
+    pub fn with_discovery(mut self, discovery: ToolDiscoveryMode) -> Self {
+        self.discovery = discovery;
+        self
+    }
+}
+
 /// Zero-mutation sideband probe options exposed inside [`TurnSettleContext`].
 #[derive(Clone, Debug)]
 pub struct SettleProbeOptions {
@@ -87,6 +221,7 @@ pub struct SettleProbeOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub max_output_tokens: Option<u64>,
+    pub tools_mode: SidebandToolsMode,
 }
 
 impl SettleProbeOptions {
@@ -97,6 +232,7 @@ impl SettleProbeOptions {
             model: None,
             effort: None,
             max_output_tokens: None,
+            tools_mode: SidebandToolsMode::Inherit,
         }
     }
 }
@@ -331,7 +467,7 @@ pub struct HumanInteractionOptions {
     pub approval_policy: Option<ApprovalPolicy>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillCatalogEntry {
     pub id: String,
     pub description: String,
@@ -360,6 +496,7 @@ pub struct CompactionOptions {
     pub background_trigger_ratio: Option<f64>,
     pub blocking_limit_ratio: Option<f64>,
     pub model: Option<String>,
+    pub tools_mode: Option<SidebandToolsMode>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -389,6 +526,7 @@ pub struct ProfileDefinition {
     pub models: ProfileModelsOptions,
     pub tools: Vec<String>,
     pub deferred_tools: Vec<String>,
+    pub tool_pool: Option<ToolPoolConfig>,
     pub completion: CompletionPolicy,
     pub on_before_settle: Option<SettlePolicyFn>,
     pub settle_presets: BTreeMap<String, SettlePolicyFn>,
@@ -404,6 +542,12 @@ pub struct ProfileDefinition {
     pub limits: ProfileLimits,
 }
 
+impl ProfileDefinition {
+    pub fn effective_tool_pool(&self) -> ToolPoolConfig {
+        self.tool_pool.clone().unwrap_or_default()
+    }
+}
+
 #[derive(Clone)]
 pub struct ProfileOptions {
     pub id: String,
@@ -412,6 +556,7 @@ pub struct ProfileOptions {
     pub models: ProfileModelsOptions,
     pub tools: Vec<String>,
     pub deferred_tools: Vec<String>,
+    pub tool_pool: Option<ToolPoolConfig>,
     pub completion: CompletionPolicy,
     pub on_before_settle: Option<SettlePolicyFn>,
     pub settle_presets: BTreeMap<String, SettlePolicyFn>,
@@ -445,6 +590,7 @@ impl ProfileOptions {
             },
             tools: Vec::new(),
             deferred_tools: Vec::new(),
+            tool_pool: None,
             completion: CompletionPolicy::Open,
             on_before_settle: None,
             settle_presets: BTreeMap::new(),
@@ -579,6 +725,30 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
         }
     }
 
+    let normalized_tool_pool = if let Some(tp) = opts.tool_pool {
+        let mut seen_pat = HashSet::new();
+        let mut norm_groups = Vec::with_capacity(tp.groups.len());
+        for pat in tp.groups {
+            if !valid_tool_group_pattern(&pat) {
+                return Err(Error::new("invalid-profile", 400).with_details(json!({
+                    "field": "toolPool.groups",
+                    "pattern": pat,
+                })));
+            }
+            if seen_pat.insert(pat.clone()) {
+                norm_groups.push(pat);
+            }
+        }
+        Some(ToolPoolConfig {
+            mode: tp.mode,
+            groups: norm_groups,
+            dynamic_delivery: tp.dynamic_delivery,
+            discovery: tp.discovery,
+        })
+    } else {
+        None
+    };
+
     Ok(ProfileDefinition {
         id: opts.id,
         instructions: opts.instructions,
@@ -586,6 +756,7 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
         models: opts.models,
         tools: opts.tools,
         deferred_tools: opts.deferred_tools,
+        tool_pool: normalized_tool_pool,
         completion: opts.completion,
         on_before_settle: opts.on_before_settle,
         settle_presets: opts.settle_presets,

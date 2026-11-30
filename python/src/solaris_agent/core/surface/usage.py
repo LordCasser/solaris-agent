@@ -74,7 +74,7 @@ def project_usage(
         if isinstance(model_key, str) and model_key:
             mb = by_model.setdefault(model_key, _empty_bucket())
             _add_usage(mb, usage)
-        purpose = val.get("purpose") or "answer"
+        purpose = val.get("purpose") or "turn"
         if isinstance(purpose, str) and purpose:
             pb = by_purpose.setdefault(purpose, _empty_bucket())
             _add_usage(pb, usage)

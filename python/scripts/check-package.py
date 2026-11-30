@@ -5,7 +5,9 @@ Builds a wheel from an isolated temporary copy of ``pyproject.toml``, ``README.m
 ``LICENSE``, and ``src/``, verifies all 8 packaged prompt assets and zero runtime
 dependencies, installs the wheel into a fresh virtual environment, and exercises
 Layers 1–5 + v0.6.0 SettleGate, TaskBoard, fork_session + v0.7.0 StorageOptions
-and session-scoped locking strictly through the public ``solaris_agent`` root exports.
+and session-scoped locking + v0.8.0 dynamic HostSurface, ToolPool, 3-layer
+overrides, list_tools, and sideband tools_mode strictly through the public
+``solaris_agent`` root exports.
 
 Run from ``python/``:
     .venv/bin/python scripts/check-package.py
@@ -54,11 +56,14 @@ import solaris_agent
 from solaris_agent import (
     DefaultProtocol,
     ModelError,
+    SESSION_SCHEMA_VERSION,
     ServiceError,
     StorageOptions,
+    ToolGroupUpdate,
     create_agent_server,
     define_profile,
     define_tool,
+    intersect_group_patterns,
 )
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "default"
@@ -216,6 +221,52 @@ async def main():
         finally:
             await srv_b.close()
             await srv_a.close()
+
+        # v0.8.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools, and sideband tools_mode="disabled" check
+        assert SESSION_SCHEMA_VERSION == 5
+        assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
+        dyn_dir = Path(td) / "v080_surface"
+        dyn_prof = define_profile(
+            id="dyn",
+            instructions="Dynamic consumer",
+            models={"default": "prov/fast"},
+            tool_pool={"mode": "dynamic", "groups": ["mcp:*"], "dynamicDelivery": "eager"},
+        )
+        dyn_tool = define_tool(
+            name="gh_ping",
+            kind="mcp",
+            description="Ping GH",
+            parameters={"type": "object", "properties": {}},
+            execute=lambda _a, _c: {"pong": True},
+        )
+        srv_dyn = create_agent_server(
+            data_dir=dyn_dir,
+            profiles=[dyn_prof],
+            providers=[PROV],
+            protocol=OfflineProto([
+                {"text": "probe-disabled-ok", "stop": "stop"},
+            ]),
+        )
+        try:
+            sd = await srv_dyn.create_session(session_id="S_DYN", profile_id="dyn")
+            upd = await srv_dyn.update_surface(
+                tool_groups={"mcp:github": ToolGroupUpdate(tools=[dyn_tool], delivery="eager")},
+                workspace_instructions="Wheel WS",
+            )
+            assert upd["changed"] is True
+            await upd["retired"]
+            assert [t["name"] for t in srv_dyn.list_tools(kind="mcp")] == ["gh_ping"]
+            assert srv_dyn.list_tools(owner="system") == []
+
+            await sd.set_overrides({"toolGroups": {"mcp:github": "disabled"}}, scope="session")
+            gh_item = next(t for t in sd.list_tools(kind="mcp") if t["name"] == "gh_ping")
+            assert gh_item["status"] == "disabled_by_session" and gh_item["overrideScope"] == "session"
+
+            pr_dis = await sd.conversations.foreground().probe(prompt="status", tools_mode="disabled")
+            assert pr_dis["text"] == "probe-disabled-ok"
+            await sd.close()
+        finally:
+            await srv_dyn.close()
 
 asyncio.run(main())
 print("CONSUMER_OK")

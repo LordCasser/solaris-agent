@@ -3,6 +3,7 @@
 from typing import Any
 
 from ...definitions.tool import ToolDefinition
+from ..host_surface import HostSurfaceSnapshot, resolve_conversation_tool_states
 from .ask_user import ASK_USER_TOOL_NAME, build_ask_user_tool
 from .background import BACKGROUND_TASK_TOOL_NAME, build_background_task_tool
 from .scheduling_schema import project_scheduling_schema
@@ -218,38 +219,40 @@ def assemble_conversation_tools(
     *,
     profile: Any,
     conv_record: dict[str, Any],
-    registered_tools: dict[str, ToolDefinition],
+    surface: HostSurfaceSnapshot,
+    memory_overrides: dict[str, dict[str, str]] | None = None,
+    session_overrides: dict[str, dict[str, str]] | None = None,
+    journal: Any = None,
     has_compaction_view: bool = False,
     has_inbox_artifacts: bool = False,
+    has_active_background_tasks: bool = False,
 ) -> dict[str, Any]:
-    """Assemble exact capability-gated active ToolDefinitions and wire declarations.
+    """Assemble exact 4-segment capability-gated active ToolDefinitions and wire declarations.
 
-    Returns dict with:
-      - ``tools``: ordered ``list[ToolDefinition]``
-      - ``by_name``: ``dict[str, ToolDefinition]``
-      - ``wire_tools``: ``list[dict]`` ready for model payload
-      - ``flags``: dict of capability booleans for Layer 4a system prompt parity!
+    Outbound 4-segment deterministic order:
+      1. Non-deferred static core tools (Profile.tools declaration order)
+      2. Built-in system tools (fixed constant order)
+      3. Eager dynamic group tools ((group, name) ASCII order)
+      4. Admitted deferred tools (Journal physical commitSeq order)
     """
     active_binding = conv_record["activeBinding"]
-    birth_set = set(conv_record.get("birthTools") or [])
-    deferred_set = set(profile.deferred_tools or ())
-    discovered_set = set(conv_record.get("discoveredTools") or ())
+    resolved = resolve_conversation_tool_states(
+        surface=surface,
+        profile=profile,
+        conv_record=conv_record,
+        memory_overrides=memory_overrides or {"toolGroups": {}, "tools": {}},
+        session_overrides=session_overrides or {"toolGroups": {}, "tools": {}},
+        journal=journal,
+    )
 
-    # Active domain tools: subset of birthTools, excluding undiscovered deferredTools!
-    requested_domain = list(active_binding.get("tools", conv_record.get("birthTools") or []))
-    domain_defs: list[ToolDefinition] = []
-    hidden_deferred: list[str] = []
-    for name in requested_domain:
-        if name not in birth_set:
-            continue
-        tdef = registered_tools.get(name)
-        if tdef is None:
-            continue
-        if name in deferred_set and name not in discovered_set:
-            hidden_deferred.append(name)
-            continue
-        domain_defs.append(tdef)
+    eager_core: list[ToolDefinition] = resolved["eager_core"]
+    eager_dynamic: list[ToolDefinition] = resolved["eager_dynamic"]
+    admitted_deferred: list[ToolDefinition] = resolved["admitted_deferred"]
+    deferred_pool: list[ToolDefinition] = resolved["deferred_pool"]
+    hidden_deferred: list[ToolDefinition] = resolved["hidden_deferred"]
+    active_domain_defs: list[ToolDefinition] = [*eager_core, *eager_dynamic, *admitted_deferred]
 
+    # Segment 2: Built-in system tools in exact fixed constant order
     builtin_defs: list[ToolDefinition] = []
 
     # 1. submit_turn_output (strict / collaborative)
@@ -258,7 +261,7 @@ def assemble_conversation_tools(
     if has_submit_output:
         builtin_defs.append(build_submit_turn_output_tool(comp_policy["outputSchema"]))
 
-    # Delegation / collaboration capability flags computed early so read_artifact can inspect can_comm!
+    # Delegation / collaboration capability flags computed early so read_artifact can inspect can_comm
     deleg = profile.delegation
     can_spawn = (
         deleg is not None
@@ -269,17 +272,20 @@ def assemble_conversation_tools(
     can_comm = bool(deleg is not None and (deleg.get("allowCommunication") is True or can_spawn))
     has_delegation = can_spawn or can_comm
 
-    # 2. read_artifact (whenever domain tools, deferred tools, cross-conversation communication, or inbox artifacts exist)
-    if domain_defs or hidden_deferred or can_comm or has_inbox_artifacts:
+    # search_tools gate: discovery='always' keeps tools & system[0] prefix constant across async MCP arrival!
+    discovery_mode = (profile.tool_pool or {}).get("discovery", "auto")
+    has_search_tools = (discovery_mode == "always") or (len(deferred_pool) > 0)
+
+    # 2. read_artifact (whenever domain tools, deferred tools, discovery='always', comm, or inbox artifacts exist)
+    if active_domain_defs or deferred_pool or has_search_tools or can_comm or has_inbox_artifacts:
         builtin_defs.append(build_read_artifact_tool())
 
-    # 3. recall_context (strictly mounted ONLY after at least one compacted span exists on this branch!)
+    # 3. recall_context (strictly mounted ONLY after at least one compacted span exists on this branch)
     if has_compaction_view:
         builtin_defs.append(build_recall_context_tool())
 
-    # 4. search_tools (strictly gated on birthTools ∩ deferredTools being non-empty!)
-    eligible_deferred = [n for n in requested_domain if n in birth_set and n in deferred_set and n in registered_tools]
-    if eligible_deferred:
+    # 4. search_tools
+    if has_search_tools:
         builtin_defs.append(build_search_tools_tool())
 
     # 5. skills tools
@@ -289,7 +295,7 @@ def assemble_conversation_tools(
     if knowledge.get("onDemandSkills") or knowledge.get("discoverableSkills"):
         builtin_defs.append(build_load_skill_tool())
 
-    # 6. Delegation / collaboration tools (only when enabled!)
+    # 6. Delegation / collaboration tools (only when enabled)
     if can_spawn:
         builtin_defs.append(build_conversation_spawn_tool())
         builtin_defs.append(build_conversation_cancel_tool())
@@ -298,25 +304,27 @@ def assemble_conversation_tools(
         builtin_defs.append(build_conversation_ask_tool())
         builtin_defs.append(build_conversation_send_tool())
 
-    # 7. background_task (mounted when profile.background is enabled or any background-eligible tool is active!)
-    has_bg_tool = bool(profile.background) or any(
-        isinstance(t.background, dict)
-        for t in domain_defs
+    # 7. background_task (kept mounted while active background tasks exist even if originating group is disabled!)
+    has_bg_tool = (
+        (profile.background is not None)
+        or any(isinstance(t.background, dict) for t in active_domain_defs)
+        or has_active_background_tasks
     )
     if has_bg_tool:
         builtin_defs.append(build_background_task_tool())
 
-    # 8. ask_user (strictly gated by activeBinding.allowAskUser!)
+    # 8. ask_user (strictly gated by activeBinding.allowAskUser)
     has_ask_user = active_binding.get("allowAskUser") is True
     if has_ask_user:
         builtin_defs.append(build_ask_user_tool())
 
-    # 9. task_board (strictly gated on profile.task_board being enabled; zero overhead when disabled!)
+    # 9. task_board (strictly gated on profile.task_board being enabled)
     has_task_board = profile.task_board is not None
     if has_task_board:
         builtin_defs.append(build_task_board_tool())
 
-    all_defs = [*domain_defs, *builtin_defs]
+    # Exact 4-segment outbound order: [Segment 1] -> [Segment 2] -> [Segment 3] -> [Segment 4]
+    all_defs = [*eager_core, *builtin_defs, *eager_dynamic, *admitted_deferred]
     by_name = {t.name: t for t in all_defs}
     wire_tools = [
         {
@@ -326,6 +334,11 @@ def assemble_conversation_tools(
         }
         for t in all_defs
     ]
+    tool_fingerprints = {
+        t.name: surface.tool_fingerprints[t.name]
+        for t in active_domain_defs
+        if t.name in surface.tool_fingerprints
+    }
 
     sched_cfg = profile.tool_scheduling
     scheduling_limit = (
@@ -334,9 +347,15 @@ def assemble_conversation_tools(
 
     return {
         "tools": all_defs,
+        "domain_tools": active_domain_defs,
+        "builtin_tools": builtin_defs,
         "by_name": by_name,
         "wire_tools": wire_tools,
-        "hidden_deferred": hidden_deferred,
+        "deferred_pool": deferred_pool,
+        "hidden_deferred": [t.name for t in hidden_deferred],
+        "announced_tool_pool": resolved["announced_tool_pool"],
+        "registered_entries": resolved["entries"],
+        "tool_fingerprints": tool_fingerprints,
         "flags": {
             "has_submit_output": has_submit_output,
             "has_delegation": has_delegation,
@@ -345,6 +364,7 @@ def assemble_conversation_tools(
             "has_ask_user": has_ask_user,
             "has_background_task": has_bg_tool,
             "has_task_board": has_task_board,
+            "has_search_tools": has_search_tools,
             "scheduling_limit": scheduling_limit,
         },
     }

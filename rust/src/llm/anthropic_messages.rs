@@ -16,6 +16,7 @@ use super::chat_completions::{
     parse_event_frame, stream_error, stream_limits,
 };
 use crate::{
+    definitions::LAYER7_NOTICE_NAMES,
     definitions::provider::safe_integer,
     errors::{Error, Result},
     llm::ModelStream,
@@ -107,33 +108,40 @@ pub(crate) fn wire_body(payload: &Value, entry: &Value) -> Value {
     let mut sys_parts: Vec<&str> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
 
-    // [P0-1]: Extract trailing transient Layer 7 `task_board_notice` synthetic pair BEFORE building
-    // durable `messages` so Extended Thinking (`thinking: { type: "enabled" }`) and Breakpoint 3
-    // (`cache_control`) stay 100% intact!
+    // Strip ALL trailing transient Layer 7 synthetic notice pairs (`task_board_notice`,
+    // `tool_changes_notice`) in a `while` loop BEFORE building durable `messages`, placing
+    // Breakpoint 3, and evaluating Extended Thinking (`can_enable_thinking`).
     let raw_all = payload
         .get("messages")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let mut source_msgs = raw_all;
-    let mut trailing_board_notice: Option<&str> = None;
-    if raw_all.len() >= 2 {
-        let prev = &raw_all[raw_all.len() - 2];
-        let tail = &raw_all[raw_all.len() - 1];
+    let mut trailing_layer7_notices: Vec<&str> = Vec::new();
+    while source_msgs.len() >= 2 {
+        let prev = &source_msgs[source_msgs.len() - 2];
+        let tail = &source_msgs[source_msgs.len() - 1];
         if prev["role"].as_str() == Some("assistant")
             && prev["synthetic"].as_bool() == Some(true)
             && let Some(tcs) = prev["toolCalls"].as_array()
             && tcs.len() == 1
-            && tcs[0]["name"].as_str() == Some("task_board_notice")
+            && let Some(tname) = tcs[0]["name"].as_str()
+            && LAYER7_NOTICE_NAMES.contains(&tname)
             && tail["role"].as_str() == Some("tool")
             && tail["callId"] == tcs[0]["id"]
         {
-            source_msgs = &raw_all[..raw_all.len() - 2];
-            trailing_board_notice = tail
+            source_msgs = &source_msgs[..source_msgs.len() - 2];
+            if let Some(txt) = tail
                 .get("content")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+            {
+                trailing_layer7_notices.push(txt);
+            }
+        } else {
+            break;
         }
     }
+    trailing_layer7_notices.reverse();
 
     for msg in source_msgs {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -391,9 +399,14 @@ pub(crate) fn wire_body(payload: &Value, entry: &Value) -> Value {
     };
     let can_enable_thinking = wire_tail_all_signed && raw_tail_all_signed;
 
-    // Fold transient `task_board_notice` onto the tail `user` wire message AFTER Breakpoint 3 & thinking evaluation!
-    if let Some(notice) = trailing_board_notice {
-        push_user_blocks(&mut messages, Vec::new(), vec![json!({"type": "text", "text": notice})]);
+    // Fold all transient Layer 7 notices back in original order onto the tail `user` wire message
+    // AFTER Breakpoint 3 & Extended Thinking evaluation!
+    if !trailing_layer7_notices.is_empty() {
+        let notice_blocks: Vec<Value> = trailing_layer7_notices
+            .into_iter()
+            .map(|notice| json!({"type": "text", "text": notice}))
+            .collect();
+        push_user_blocks(&mut messages, Vec::new(), notice_blocks);
     }
 
     // Effort -> thinking.budget_tokens mapping
@@ -830,4 +843,158 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
     };
 
     Ok(Box::pin(stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::context::messages::fold_tool_history_to_text;
+
+    #[test]
+    fn double_layer7_notices_preserve_bp3_and_extended_thinking() {
+        let entry = json!({
+            "id": "claude-sonnet-4-5",
+            "contextWindow": 200_000,
+            "maxOutputTokens": 64_000,
+            "reasoningEfforts": ["low", "medium", "high"],
+        });
+        let payload = json!({
+            "model": "anth/claude-sonnet-4-5",
+            "reasoningEffort": "high",
+            "maxOutputTokens": 16_000,
+            "tools": [
+                {
+                    "name": "ping",
+                    "description": "Ping",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+            "messages": [
+                {"role": "system", "content": "Base instructions"},
+                {"role": "user", "content": "Hello"},
+                {
+                    "role": "assistant",
+                    "content": "Let me check",
+                    "blocks": [
+                        {"type": "reasoning", "text": "thinking...", "signature": "sig_valid_1"},
+                        {"type": "text", "text": "Let me check"},
+                    ],
+                },
+                {"role": "user", "content": "Continue please"},
+                {
+                    "role": "assistant",
+                    "synthetic": true,
+                    "toolCalls": [{"id": "syn_tb", "callRef": "syn_tb", "name": "task_board_notice", "arguments": {}}],
+                },
+                {
+                    "role": "tool",
+                    "synthetic": true,
+                    "callId": "syn_tb",
+                    "callRef": "syn_tb",
+                    "name": "task_board_notice",
+                    "content": "<task_board>\n[in_progress] #1 Build\n</task_board>",
+                },
+                {
+                    "role": "assistant",
+                    "synthetic": true,
+                    "toolCalls": [{"id": "syn_tc", "callRef": "syn_tc", "name": "tool_changes_notice", "arguments": {}}],
+                },
+                {
+                    "role": "tool",
+                    "synthetic": true,
+                    "callId": "syn_tc",
+                    "callRef": "syn_tc",
+                    "name": "tool_changes_notice",
+                    "content": "<tool_changes>\nAdded groups: mcp:github [mcp]\n</tool_changes>",
+                },
+            ],
+        });
+
+        let body = wire_body(&payload, &entry);
+        // Extended Thinking MUST remain enabled (unsigned synthetic assistant pairs were stripped first!).
+        assert_eq!(body["thinking"]["type"], json!("enabled"));
+
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "only durable user/assistant/user messages remain");
+        // BP3 cache_control sits on the durable second-to-last message (`msgs[1]`), NOT polluted by synthetic notices!
+        assert_eq!(
+            msgs[1]["content"][1]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        let last_user = &msgs[2];
+        assert_eq!(last_user["role"], json!("user"));
+        let blocks = last_user["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3, "durable user block + 2 folded Layer 7 notices");
+        assert_eq!(blocks[0]["text"], json!("Continue please"));
+        assert!(blocks[0].get("cache_control").is_none());
+        assert_eq!(
+            blocks[1]["text"],
+            json!("<task_board>\n[in_progress] #1 Build\n</task_board>")
+        );
+        assert!(blocks[1].get("cache_control").is_none());
+        assert_eq!(
+            blocks[2]["text"],
+            json!("<tool_changes>\nAdded groups: mcp:github [mcp]\n</tool_changes>")
+        );
+        assert!(blocks[2].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn disabled_tools_mode_folds_tool_history_and_omits_tools_across_all_3_protocols() {
+        let entry = json!({
+            "id": "claude-sonnet-4-5",
+            "contextWindow": 200_000,
+            "maxOutputTokens": 64_000,
+        });
+        let raw_msgs = vec![
+            json!({"role": "system", "content": "Sys"}),
+            json!({"role": "user", "content": "Run tool"}),
+            json!({
+                "role": "assistant",
+                "content": "Calling ping",
+                "toolCalls": [{"id": "c1", "callRef": "c1", "name": "ping", "arguments": "{\"x\":1}"}],
+            }),
+            json!({"role": "tool", "callId": "c1", "callRef": "c1", "name": "ping", "content": "{\"ok\":true}"}),
+            json!({"role": "user", "content": "Summarize"}),
+        ];
+        let folded = fold_tool_history_to_text(raw_msgs);
+        let payload = json!({
+            "model": "claude-sonnet-4-5",
+            "maxOutputTokens": 1024,
+            "messages": folded,
+        });
+
+        // 1. Anthropic Messages
+        let anth = wire_body(&payload, &entry);
+        assert!(anth.get("tools").is_none());
+        assert!(anth.get("tool_choice").is_none());
+        let anth_s = anth["messages"].to_string();
+        assert!(!anth_s.contains("\"tool_use\""));
+        assert!(!anth_s.contains("\"tool_result\""));
+        assert!(anth_s.contains("Calling ping"));
+        assert!(anth_s.contains("[tool_call name=ping"));
+        assert!(anth_s.contains("[tool_result id=c1]"));
+
+        // 2. OpenAI Responses
+        let oai = crate::llm::openai_responses::wire_body(&payload);
+        assert!(oai.get("tools").is_none());
+        assert!(oai.get("tool_choice").is_none());
+        let oai_s = oai["input"].to_string();
+        assert!(!oai_s.contains("\"function_call\""));
+        assert!(!oai_s.contains("\"function_call_output\""));
+        assert!(oai_s.contains("Calling ping"));
+        assert!(oai_s.contains("[tool_call name=ping"));
+        assert!(oai_s.contains("[tool_result id=c1]"));
+
+        // 3. Chat Completions
+        let cc = crate::llm::chat_completions::wire_input(&payload);
+        assert!(cc.get("tools").is_none());
+        assert!(cc.get("tool_choice").is_none());
+        let cc_s = cc["messages"].to_string();
+        assert!(!cc_s.contains("\"tool_calls\""));
+        assert!(!cc_s.contains("\"role\":\"tool\""));
+        assert!(cc_s.contains("Calling ping"));
+        assert!(cc_s.contains("[tool_call name=ping"));
+        assert!(cc_s.contains("[tool_result id=c1]"));
+    }
 }

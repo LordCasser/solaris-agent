@@ -1,7 +1,21 @@
-/** Frozen session skill snapshot loader and budget-aware catalog disclosure (zero business IAM). */
-import { existsSync, lstatSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+/** Frozen session skill snapshot loader, two-phase strict refresh staging, and budget-aware catalog disclosure (zero business IAM). */
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { KnowledgeOptions, ProfileDefinition } from '../../definitions/profile.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import { newRef } from '../../util/ids.js';
 import type { SkillCatalogEntry } from '../tool/skillTools.js';
 import type { SkillDisclosureMode } from './selection.js';
 
@@ -13,7 +27,7 @@ export type LoadedSkillSnapshot = {
 
 const DEFAULT_CATALOG_BUDGET_TOKENS = 1024;
 
-function snapshotFilePath(journalPath: string, explicitPath?: string): string {
+export function snapshotFilePath(journalPath: string, explicitPath?: string): string {
   return explicitPath ?? `${journalPath.slice(0, -'.jsonl'.length)}.skills.json`;
 }
 
@@ -28,6 +42,113 @@ function readSkillFile(rootDir: string, id: string): string | null {
     return readFileSync(candidate, 'utf8');
   } catch {
     return null;
+  }
+}
+
+function readSkillFileStrict(rootDir: string, id: string): string {
+  if (id.includes('..') || id.startsWith('/') || id.includes('\\')) {
+    throw new ServiceError('skill-not-found', 404, { id, reason: 'invalid-skill-path' });
+  }
+  const resolvedRoot = resolve(rootDir);
+  const candidate = resolve(resolvedRoot, ...id.split('/'), 'SKILL.md');
+  if (!candidate.startsWith(resolvedRoot)) {
+    throw new ServiceError('skill-not-found', 404, { id, reason: 'skill-path-escape' });
+  }
+  let stat;
+  try {
+    stat = lstatSync(candidate);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new ServiceError('skill-not-found', 404, { id });
+    }
+    throw new ServiceError('storage-failed', 503, { id, reason: 'skill-unreadable' });
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new ServiceError('storage-failed', 503, { id, reason: 'skill-not-regular-file' });
+  }
+  try {
+    return readFileSync(candidate, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      throw new ServiceError('skill-not-found', 404, { id });
+    }
+    throw new ServiceError('storage-failed', 503, { id, reason: 'skill-unreadable' });
+  }
+}
+
+/** Strictly scan all declared disk skill files across `profiles` for `updateSurface({ refreshOpenSessionSkills: true })`.
+ *  Missing or unreadable declared skill files immediately throw instead of silently returning `null`. */
+export function scanSkillSnapshotStrict(profiles: Iterable<ProfileDefinition>): LoadedSkillSnapshot {
+  const bodies: Record<string, string> = {};
+  const entriesById = new Map<string, SkillCatalogEntry>();
+  let catalogBudgetTokens = DEFAULT_CATALOG_BUDGET_TOKENS;
+
+  const ingest = (knowledge: KnowledgeOptions | undefined): void => {
+    if (knowledge === undefined) return;
+    if (knowledge.skillsDirectory) {
+      for (const id of [...(knowledge.defaultSkills ?? []), ...(knowledge.onDemandSkills ?? [])]) {
+        if (!(id in bodies)) {
+          bodies[id] = readSkillFileStrict(knowledge.skillsDirectory, id);
+        }
+        if (!entriesById.has(id) && (knowledge.onDemandSkills?.includes(id) ?? false)) {
+          entriesById.set(id, { id, description: id, whenToUse: 'on-demand skill' });
+        }
+      }
+    }
+    if (knowledge.discoverableSkills) {
+      if (knowledge.discoverableSkills.catalogBudgetTokens !== undefined) {
+        catalogBudgetTokens = Math.min(catalogBudgetTokens, knowledge.discoverableSkills.catalogBudgetTokens);
+      }
+      for (const entry of knowledge.discoverableSkills.entries) {
+        bodies[entry.id] = readSkillFileStrict(knowledge.discoverableSkills.directory, entry.id);
+        entriesById.set(entry.id, entry);
+      }
+    }
+  };
+
+  for (const profile of profiles) ingest(profile.knowledge);
+  return { bodies, entries: [...entriesById.values()], catalogBudgetTokens };
+}
+
+/** Phase 1 staging: write & fsync `.skills-<ref>.tmp` beside `targetPath` (including empty JSON to overwrite stale files). */
+export function stageSkillSnapshotFile(targetPath: string, payload: LoadedSkillSnapshot): string {
+  const dir = dirname(targetPath);
+  const tmpPath = join(dir, `.skills-${newRef()}.tmp`);
+  try {
+    mkdirSync(dir, { recursive: true });
+    const data = Buffer.from(JSON.stringify(payload), 'utf8');
+    const fd = openSync(tmpPath, 'wx');
+    try {
+      let offset = 0;
+      while (offset < data.length) {
+        offset += writeSync(fd, data, offset);
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    return tmpPath;
+  } catch {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch { /* best-effort cleanup */ }
+    throw new ServiceError('storage-failed', 503, { reason: 'skill-stage-failed' });
+  }
+}
+
+/** Phase 2 atomic swap: rename staged temp file onto `targetPath`. */
+export function commitStagedSkillSnapshot(tmpPath: string, targetPath: string): void {
+  renameSync(tmpPath, targetPath);
+}
+
+/** Best-effort cleanup of Phase 1 staged temp files on abort. */
+export function cleanupStagedSkillFiles(paths: readonly string[]): void {
+  for (const p of paths) {
+    try {
+      rmSync(p, { force: true });
+    } catch { /* ignore */ }
   }
 }
 

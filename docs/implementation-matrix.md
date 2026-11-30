@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.7.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.8.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-11-30 动态 Host Surface、中性工具池、三层会话覆盖栈与双模式 Sideband（v0.8.0 三语言齐平归档）
+
+[v0-8-0-dynamic-host-surface-and-tool-pool](../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/tasks.md) 在正式编码前经 **Claude Opus 5.5（`claude-opus-5-5-high`）** 与 **Gemini 4 Carbon（`gemini-4-carbon-high`）** 独立双审 2 轮（均 **`APPROVED / 0 P0 / 0 P1`**），随后在 TypeScript、Python、Rust 三套原生 SDK 同步落地单一原子热更新 `server.updateSurface(patch)`、中性 `toolPool`（默认 `'locked'` / 可选 `'dynamic'`，取代 `birthTools`）、统一工具分类（`owner`/`kind`/`group`/`delivery`、`server.listTools`）、三层会话覆盖栈 `session.setOverrides`（`memory > session > HostSurface`）与 6 态 `session.listTools`、KV Cache 零污染 Layer 7 `<tool_changes>` 差量通知与按需 `search_tools`、3 点原子执行前复检（`tool-disabled`/`tool-changed`）、第 14 类 `tools_changed` 事件、双模式 `sideband.toolsMode: 'inherit' | 'disabled'`（含确定性历史工具纯文本折叠与锁外 `onComplete`）以及 `SESSION_SCHEMA_VERSION = 5` 零副作用 `409 session-schema-unsupported` 预检。三语言实现均经独立代码架构审查 2 轮闭环（全部 **`APPROVED / 0 P0 / 0 P1 / 0 P2`**）：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**351/351 通过**（含 `v0-8-0-dynamic-surface-and-tool-pool.test.ts` 16 项对抗测试，覆盖并发 `updateSurface`、同 Schema 重连、`locked/dynamic`、三层覆盖、Layer 7 `<tool_changes>`、`toolsMode: 'disabled'` 与 v4 `409` 预检） | `npm run test:package`：**PASS**（`0.8.0`, 205 entries, 8 prompts）；`examples/macro-observatory` **128/128 通过**（+ 1 环境跳过） | **APPROVED**（2 轮独立审查，`0 P0 / 0 P1 / 0 P2`） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**208 passed, 380 subtests passed**（含 `test_v0_8_0_dynamic_host_surface_and_tool_pool.py` 18 项对抗测试） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.8.0-py3-none-any.whl`, 117 entries, 8 prompts） | **APPROVED**（2 轮独立审查，`0 P0 / 0 P1 / 0 P2`） |
+| **Rust** | `cargo test --offline --locked --all-features`：**264 passed, 0 failed**（190 unit + 74 integration，含 `v0_8_0_dynamic_host_surface_and_tool_pool.rs` 11 项对抗测试）；`--lib`：**188 passed** | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.8.0.crate`, 156 entries, 8 prompts；已清理 `rust/target`） | **APPROVED**（2 轮独立审查，`0 P0 / 0 P1 / 0 P2`） |
 
 ## 2026-11-30 声明式存储布局、中性锁文件名、会话级排他锁与跨语言独立审计（v0.7.0 三语言齐平归档）
 

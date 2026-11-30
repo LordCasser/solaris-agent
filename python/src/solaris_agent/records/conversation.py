@@ -1,8 +1,9 @@
-"""Orthogonal Conversation, Turn, Message, PendingDirective, Inbox, and SessionMeta records.
+"""Orthogonal Conversation, Turn, Message, PendingDirective, Inbox, Overrides, and SessionMeta records.
 
 All keys follow the cross-language orthogonal namespace:
-  - ``session:meta``
-  - ``conversation:<cid>``
+  - ``session:meta`` (``schemaVersion = 5``)
+  - ``session:overrides`` (Layer 2 branch-scoped durable session overrides)
+  - ``conversation:<cid>`` (with neutral ``toolPool``)
   - ``conv:<cid>:msg:<index>``
   - ``conv:<cid>:turn:<turnId>``
   - ``conv:<cid>:compaction``
@@ -15,10 +16,13 @@ import json
 import re
 from typing import Any
 
+from ..definitions.tool import RESERVED_TOOL_NAMES, TOOL_NAME, is_valid_group_pattern
 from ..errors import ServiceError
 from ..util.json_copy import clone
 
+SESSION_SCHEMA_VERSION = 5
 SESSION_META_KEY = "session:meta"
+SESSION_OVERRIDES_KEY = "session:overrides"
 CONVERSATION_PREFIX = "conversation:"
 DIRECTIVE_PREFIX = "directive:"
 POST_EVENT_PREFIX = "post-event:"
@@ -113,6 +117,44 @@ def parse_pending_directive_key(key: str) -> tuple[str, str] | None:
 
 def session_meta_change(record: dict[str, Any]) -> dict[str, Any]:
     return {"id": SESSION_META_KEY, "value": record}
+
+
+def session_overrides_change(record: dict[str, Any]) -> dict[str, Any]:
+    return {"id": SESSION_OVERRIDES_KEY, "value": record}
+
+
+def load_session_overrides(records: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """Return durable Layer 2 session overrides on the active branch."""
+    raw = records.get(SESSION_OVERRIDES_KEY)
+    if not isinstance(raw, dict):
+        return {"toolGroups": {}, "tools": {}}
+    raw_groups = raw.get("toolGroups")
+    raw_tools = raw.get("tools")
+    groups = (
+        {k: v for k, v in raw_groups.items() if isinstance(k, str) and v in ("disabled", "enabled")}
+        if isinstance(raw_groups, dict)
+        else {}
+    )
+    tools = (
+        {k: v for k, v in raw_tools.items() if isinstance(k, str) and v in ("disabled", "enabled")}
+        if isinstance(raw_tools, dict)
+        else {}
+    )
+    return {"toolGroups": groups, "tools": tools}
+
+
+def check_session_schema_version(records: dict[str, Any]) -> None:
+    """Validate ``session:meta.schemaVersion == 5`` strictly BEFORE parsing any ``conversation:*`` record."""
+    meta = records.get(SESSION_META_KEY)
+    if not isinstance(meta, dict):
+        raise ServiceError("corrupt-session", 503)
+    found = meta.get("schemaVersion")
+    if type(found) is not int or found != SESSION_SCHEMA_VERSION:
+        raise ServiceError(
+            "session-schema-unsupported",
+            409,
+            {"found": found, "supported": SESSION_SCHEMA_VERSION},
+        )
 
 
 def conversation_change(record: dict[str, Any]) -> dict[str, Any]:
@@ -211,6 +253,43 @@ def load_compaction_view(records: dict[str, Any], cid: str) -> dict[str, Any] | 
     return value if isinstance(value, dict) else None
 
 
+def validate_tool_pool_record(value: Any, *, code: str = "corrupt-session", status: int = 503) -> dict[str, Any]:
+    """Validate a persisted or host-supplied ``ConversationToolPool`` discriminated union."""
+    if not isinstance(value, dict):
+        raise ServiceError(code, status, {"field": "toolPool"})
+    mode = value.get("mode")
+    if mode == "locked":
+        if set(value) != {"mode", "tools"}:
+            raise ServiceError(code, status, {"field": "toolPool"})
+        tools = value.get("tools")
+        if not isinstance(tools, list) or any(
+            not isinstance(t, str) or TOOL_NAME.fullmatch(t) is None or t in RESERVED_TOOL_NAMES
+            for t in tools
+        ):
+            raise ServiceError(code, status, {"field": "toolPool.tools"})
+        return {"mode": "locked", "tools": list(dict.fromkeys(tools))}
+    if mode == "dynamic":
+        extra = set(value) - {"mode", "allowedTools", "allowedGroups"}
+        if extra:
+            raise ServiceError(code, status, {"field": "toolPool", "unknownFields": sorted(extra)})
+        out: dict[str, Any] = {"mode": "dynamic"}
+        if "allowedTools" in value and value["allowedTools"] is not None:
+            allowed_tools = value["allowedTools"]
+            if not isinstance(allowed_tools, list) or any(
+                not isinstance(t, str) or TOOL_NAME.fullmatch(t) is None or t in RESERVED_TOOL_NAMES
+                for t in allowed_tools
+            ):
+                raise ServiceError(code, status, {"field": "toolPool.allowedTools"})
+            out["allowedTools"] = list(dict.fromkeys(allowed_tools))
+        if "allowedGroups" in value and value["allowedGroups"] is not None:
+            allowed_groups = value["allowedGroups"]
+            if not isinstance(allowed_groups, list) or any(not is_valid_group_pattern(g) for g in allowed_groups):
+                raise ServiceError(code, status, {"field": "toolPool.allowedGroups"})
+            out["allowedGroups"] = list(dict.fromkeys(allowed_groups))
+        return out
+    raise ServiceError(code, status, {"field": "toolPool.mode"})
+
+
 def check_conversation_record(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ServiceError("corrupt-session", 503)
@@ -227,6 +306,9 @@ def check_conversation_record(value: Any) -> dict[str, Any]:
         raise ServiceError("corrupt-session", 503)
     if type(value.get("messageCount")) is not int or value["messageCount"] < 0:
         raise ServiceError("corrupt-session", 503)
-    if not isinstance(value.get("birthTools"), list) or not isinstance(value.get("activeBinding"), dict):
+    if "birthTools" in value:
+        raise ServiceError("corrupt-session", 503)
+    validate_tool_pool_record(value.get("toolPool"), code="corrupt-session", status=503)
+    if not isinstance(value.get("activeBinding"), dict):
         raise ServiceError("corrupt-session", 503)
     return value

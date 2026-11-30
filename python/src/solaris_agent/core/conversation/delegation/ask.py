@@ -64,6 +64,7 @@ async def run_conversation_ask(
     spec: dict[str, Any] = {
         "directivePrompt": directive_prompt,
         "purpose": "sideband",
+        "toolsMode": "inherit",
         "onComplete": _on_complete,
     }
     if "model" in args:

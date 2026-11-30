@@ -10,6 +10,7 @@ from ..definitions.config_options import is_reasoning_effort
 from ..definitions.provider import model_supports_image
 from ..errors import ServiceError
 from ..records.media import parts_plain_text, validate_content_parts
+from ..core.host_surface import HostSurfaceSnapshot, pool_boundary_tool_names
 from ..util.json_copy import clone
 
 VALID_CONTROLS = ("followUp", "steer", "interrupt", "cancel")
@@ -57,7 +58,7 @@ def canonical_directive_fingerprint(
             else:
                 messages.append(b["content"])
         elif btype == "tools":
-            slots["tools"] = sorted(set(b["tools"]))
+            slots["tools"] = None if b["tools"] is None else sorted(set(b["tools"]))
         elif btype == "skills":
             slots["skills"] = sorted(set(b["skills"]))
         else:
@@ -98,6 +99,7 @@ def normalize_and_validate_directive(
     conv: dict[str, Any],
     profile: Any,
     providers: dict[str, dict[str, Any]],
+    surface: HostSurfaceSnapshot | None = None,
     options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate Control, BehaviorSet slot uniqueness, and pre-flight B_next feasibility (Layer 2)."""
@@ -118,7 +120,7 @@ def normalize_and_validate_directive(
     normalized: list[dict[str, Any]] = []
     has_message = False
     has_image_input = False
-    birth_tools = set(conv.get("birthTools") or [])
+    pool_boundary: set[str] | None = None
     declared_skills = _allowed_skill_ids(profile)
 
     for item in behaviors:
@@ -184,13 +186,28 @@ def normalize_and_validate_directive(
             else:
                 raise ServiceError("invalid-instructions", 400)
         elif btype == "tools":
-            tools = item.get("tools")
-            if not isinstance(tools, list) or any(not isinstance(t, str) for t in tools):
+            if "tools" not in item:
                 raise ServiceError("invalid-directive", 400, {"field": "tools"})
-            for t in tools:
-                if t not in birth_tools:
-                    raise ServiceError("tool-not-allowed", 400, {"tool": t})
-            normalized.append({"type": "tools", "tools": list(dict.fromkeys(tools))})
+            tools = item["tools"]
+            if tools is None:
+                normalized.append({"type": "tools", "tools": None})
+            elif isinstance(tools, list) and all(isinstance(t, str) for t in tools):
+                if pool_boundary is None:
+                    if surface is not None:
+                        pool_boundary = pool_boundary_tool_names(conv, profile, surface)
+                    else:
+                        tp = conv.get("toolPool") or {}
+                        if tp.get("mode") == "locked":
+                            pool_boundary = set(tp.get("tools") or ())
+                        else:
+                            at = tp.get("allowedTools")
+                            pool_boundary = set(profile.tools if at is None else at)
+                for t in tools:
+                    if t not in pool_boundary:
+                        raise ServiceError("tool-outside-pool", 403, {"tool": t})
+                normalized.append({"type": "tools", "tools": list(dict.fromkeys(tools))})
+            else:
+                raise ServiceError("invalid-directive", 400, {"field": "tools"})
         elif btype == "allowAskUser":
             if "allowAskUser" in item and "allow_ask_user" in item:
                 raise ServiceError("invalid-directive", 400, {"field": "allowAskUser"})

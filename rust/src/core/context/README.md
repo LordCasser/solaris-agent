@@ -6,6 +6,6 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [messages.rs](messages.rs) | 按既定层次组装系统消息（基础护栏、Profile 指令、动态工具说明、技能内容与按需能力段落如 `task-board.md`）并结合活跃 `CompactionView` 投影模型输入消息序列 |
+| [messages.rs](messages.rs) | 按既定层次组装系统消息（基础护栏、全局 `workspace_instructions`、Profile 指令、Layer 4b 工具 `usagePrompt`、常驻 `<deferred_tools>` 引导、技能内容与按需能力段落如 `task-board.md`），结合活跃 `CompactionView` 投影模型输入消息序列，并提供 `fold_tool_history_to_text` 为 `SidebandToolsMode::Disabled` 确定性折叠历史工具调用与回执 |
 | [units.rs](units.rs) | 将历史消息切分为闭区间 `LogicalUnit`（配对 `assistant(toolCalls)` + 全部 `tool` 回执归为同一原子单元，不拆散未闭合工具步），并维护单元物理索引映射 |
 | [compaction_plan.rs](compaction_plan.rs) | 定义 `compaction_plan_schema()`，校验旁路规划模型返回的 `spans` 严格覆盖、无重叠/无空洞、且净 Token 严格下降，生成新代次 `CompactionView` 锚点 |

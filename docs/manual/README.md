@@ -1,6 +1,6 @@
-# Solaris Agent Kernel Reference Manual（v0.7.0）
+# Solaris Agent Kernel Reference Manual（v0.8.0）
 
-本手册是 **Solaris Agent v0.7.0**（TypeScript / Python / Rust 三语言原生 SDK）的逐层权威技术参考与使用指南。文档风格参照操作系统内核文档（Linux `Documentation/`）：**只描述当前已交付代码树的精确机制、数据结构、锁规则、不变量、配置边界、错误码与实际用法**；设计愿景归 [架构设计](../design/README.md)，规范性 SHALL/MUST 条款归根 [OpenSpec](../../openspec/README.md)。
+本手册是 **Solaris Agent v0.8.0**（TypeScript / Python / Rust 三语言原生 SDK）的逐层权威技术参考与使用指南。文档风格参照操作系统内核文档（Linux `Documentation/`）：**只描述当前已交付代码树的精确机制、数据结构、锁规则、不变量、配置边界、错误码与实际用法**；设计愿景归 [架构设计](../design/README.md)，规范性 SHALL/MUST 条款归根 [OpenSpec](../../openspec/README.md)。
 
 ---
 
@@ -11,29 +11,29 @@ Solaris Agent 是进程内运行的**多对话异步执行内核**。业务宿�
 ```text
 +------------------------------------------------------------------------------+
 | 宿主应用层 (Host Application)                                                 |
-| 业务鉴权/IAM · HTTP/SSE/CLI/IM 传输 · 业务校验与结算裁决 · 周期/事件触发器       |
+| 业务鉴权/IAM · HTTP/SSE/CLI/IM 传输 · 业务校验与结算裁决 · 后台 MCP/配置热重载    |
 +==============================================================================+
-| Layer 5 · 人机交互与可观察性 (07-layer5-hitl-watch-taskboard-and-surface.md)   |
-| session.interactions (ask_user / tool_approval) · TaskBoard · 13事件 Watch   |
+| Layer 5 · 人机交互、会话覆盖与可观察性 (07-layer5-hitl-watch-taskboard-and-surface.md)|
+| session.interactions · TaskBoard · setOverrides/listTools(6态) · 14事件 Watch |
 | 纯同步零副作用只读视图 (view / messages / turns / activity / usage / facts)     |
 +------------------------------------------------------------------------------+
 | Layer 4 · 上下文预算、选择性压缩与召回 (06-layer4-context-compaction-and-recall.md)|
-| 7 层拼装与 KV Cache 保护 · 闭合 ContextUnit · 0.75/0.95 单飞压缩 · recall_context|
+| 7 层拼装与 KV Cache 保护 (Layer 7 <tool_changes>) · 闭合 ContextUnit · 召回     |
 +------------------------------------------------------------------------------+
 | Layer 3 · 旁路原语、跨对话协作与事件 (05-layer3-sideband-collaboration-and-events.md)|
-| sideband/probe (100% KV 复用) · 五正交协作工具 · DependencyWaitGraph · postEvent|
+| 双模式 sideband/probe (inherit/disabled) · 五正交协作工具 · 等待图 · postEvent  |
 +------------------------------------------------------------------------------+
 | Layer 2 · 执行循环、五车道调度、指令与结算 (04-layer2-react-scheduler-directives-and-settle.md)|
-| 11 相位 ReActLoop · BoundaryCommit · 5 车道 ToolScheduler · Directive · CompletionGate|
+| 11 相位 ReActLoop · BoundaryCommit · 5 车道+3点复检 · Directive · CompletionGate|
 +------------------------------------------------------------------------------+
 | Layer 1 · 统一会话、对话树拓扑与三维配额 (03-layer1-conversations-and-topology.md)|
-| Session · ConversationRegistry · birthTools/深度守卫 · metadata隔离 · 3层配额  |
+| Session · ConversationRegistry · 中性 toolPool(locked/dynamic) · 3层配额       |
 +------------------------------------------------------------------------------+
-| 服务装配与模型/工具适配层 (02-server-assembly-and-models.md)                    |
-| createAgentServer · 三内置协议 · DefaultProtocol · 多模态图片 · MCP · hash/rebind|
+| 服务装配、动态 Host Surface 与三协议层 (02-server-assembly-and-models.md)       |
+| createAgentServer · updateSurface(patch) · 统一工具分类 · 三协议 · hash/rebind |
 +------------------------------------------------------------------------------+
 | 物理存储、布局、锁与恢复层 (01-storage-and-locking.md / 08-recovery-timeline-and-fork.md)|
-| StorageOptions · 双粒度排他锁(volume/session) · SessionJournal(fsync) · forkSession|
+| StorageOptions · 双粒度排他锁 · SessionJournal(v5预检/fsync) · forkSession     |
 +------------------------------------------------------------------------------+
 ```
 
@@ -54,26 +54,26 @@ Solaris Agent 是进程内运行的**多对话异步执行内核**。业务宿�
 
 | 章节 | 涵盖子系统与核心特性 | 典型阅读场景 |
 |---|---|---|
-| [01 · 物理存储、声明式布局与双粒度排他锁](01-storage-and-locking.md) | `StorageOptions`、`per-session-dir` vs `flat`、中性 `.lock`、`lockScope: 'volume' \| 'session'`、POSIX `(dev, ino)` 校验、大小写别名防线、`409 storage-layout-mismatch`、`SessionJournal` `fsync` 协议 | 配置存储目录、多终端 CLI 无守护进程并发、从 `0.6.0` 升级至 `0.7.0`、排查 `409`/`503` 锁与存储错误 |
-| [02 · 服务装配、工具体系与三协议模型目录](02-server-assembly-and-models.md) | `createAgentServer` 装配顺序、`Provider`（`chat-completions` / `openai-responses` / `anthropic-messages`）、`DefaultProtocol` 装饰器、多模态 `image` 块、`defineTool` / `defineMcpTools`、19 个保留工具名、`implementationHash` & `rebind()` | 接入大模型与自定义网关、注册本机与 MCP 工具、处理图片输入与视觉工具、发版升级代码重绑定 |
-| [03 · Layer 1：统一会话、对话树拓扑与三维配额](03-layer1-conversations-and-topology.md) | `Session` / `ConversationRegistry`、`Profile` 全字段参考、4 态生命周期、`foregroundConversationId`、`reparent`、`birthTools` 交集、`Conversation.metadata` + `resolveSpawnMetadata`、Tier 1/2/3 三维配额 | 设计多智能体角色 `Profile`、给子对话分配独立沙盒/工作树、控制步数/看门狗/总 Token 水位 |
-| [04 · Layer 2：ReAct 循环、五车道调度、正交指令与结算裁决](04-layer2-react-scheduler-directives-and-settle.md) | 11 相位 `ReActLoop`、`BoundaryCommit`、五车道 `ToolScheduler`、`serialTools`、`background_task`、正交 `Directive = Control × BehaviorSet`、取消三参数、`CompletionGate`（`onBeforeSettle` / `settlePresets` / `ctx.probe()` / `host_pause`） | 并行工具与后台长任务、同轮 `steer`/`interrupt`/暂停、构建自定义 Goal 或审查收敛闭环 |
-| [05 · Layer 3：旁路原语、跨对话协作与宿主异步事件](05-layer3-sideband-collaboration-and-events.md) | `conversation.sideband()` 三阶段与 `SidebandCommit`、`probe()`、四类 `synthetic: true` 成对记录、五正交协作工具、`DependencyWaitGraph` 死锁检测、同树附件交接、宿主 `postEvent`（`coalesceKey` + 三态 `wake`） | 零污染旁路分析、多对话委派与并发等待、向活跃或空闲对话投递监控告警/定时事件 |
-| [06 · Layer 4：上下文装配、选择性压缩与零 LLM 召回](06-layer4-context-compaction-and-recall.md) | 上下文 7 层结构与 KV Cache 保护、`context()` / `contextBudget()`、闭合 `ContextUnit`、`CompactionPlan`、0.75/0.95 双水位单飞压缩、`compact({ focus, model })`、`recall_context`、`search_tools`、技能披露、`read_artifact` | 调优长对话成本与前缀缓存命中率、手动聚焦压缩、分页读取超大工具附件与压缩历史 |
-| [07 · Layer 5：HITL 交互通道、TaskBoard、有界 Watch 与只读表面](07-layer5-hitl-watch-taskboard-and-surface.md) | `session.interactions`（`ask_user` / `tool_approval` / 超时降级 / 幂等结算）、`TaskBoard`（三档配置 / `visibility` / `activeHeadline` / 第 7 层投影）、13 事件 `WatchStream`（`128` 条 / `1 MiB` / `503 slow-observer`）、全量只读查询 API | 接入审批与用户提问 UI、展示“某对话正在做某事”实时进度、对接 SSE 推送与慢消费者重连、统计五维 Token 用量 |
-| [08 · 崩溃恢复、时间线分支与跨会话安全点分叉](08-recovery-timeline-and-fork.md) | 两阶段显式 `recover()` 逐态收敛表、同文件分支与安全点 `listSafePoints()` / `rewind()` CAS、`server.forkSession()`（头部静态分叉 vs 跨进程无锁历史安全点分叉）、附件硬链接与失败回滚 | 实现进程重启恢复、构建回滚与多方案分叉（`/rewind`、`/fork`）、排查 `corrupt-session` |
-| [09 · 错误码权威目录、三语言 API 对照与宿主架构范式](09-error-codes-and-recipes.md) | 全量 `ServiceError` 与 `ModelError`（含 `retryable` 确定性表）、TS / Python / Rust 公开入口与命名映射、4 套生产级宿主装配范式 | 精确处理各类 4xx/5xx 异常、跨语言移植宿主代码、选型云端服务或本地多终端 CLI 架构 |
+| [01 · 物理存储、声明式布局与双粒度排他锁](01-storage-and-locking.md) | `StorageOptions`、`per-session-dir` vs `flat`、中性 `.lock`、`lockScope: 'volume' \| 'session'`、POSIX `(dev, ino)` 校验、大小写别名防线、`409 storage-layout-mismatch`、`SESSION_SCHEMA_VERSION = 5` 预检、`SessionJournal` `fsync` 协议 | 配置存储目录、多终端 CLI 无守护进程并发、从 `0.7.0` 升级至 `0.8.0`、排查 `409`/`503` 锁与存储错误 |
+| [02 · 服务装配、动态 Host Surface 与三协议模型目录](02-server-assembly-and-models.md) | `createAgentServer` 装配顺序、单一原子热更新 `server.updateSurface(patch)`（含全分支校验、`retired` 排空与两阶段技能刷新）、统一工具分类（`owner`/`kind`/`group`/`delivery`）、`server.listTools`、`Provider` 三内置协议、`DefaultProtocol`、多模态 `image`、20 个保留工具名、`implementationHash` & `rebind()` | 接入大模型、异步后台热加载 MCP/工具组/配置/技能、热换 MCP 断线连接、发版升级代码重绑定 |
+| [03 · Layer 1：统一会话、对话树拓扑与三维配额](03-layer1-conversations-and-topology.md) | `Session` / `ConversationRegistry`、`Profile` 全字段参考、中性 `toolPool`（默认 `locked` / 可选 `dynamic`、`groups` 通配与子对话单调求交衰减）、4 态生命周期、`foregroundConversationId`、`reparent`、`Conversation.metadata` + `resolveSpawnMetadata`、Tier 1/2/3 三维配额 | 设计锁止/动态两类角色 `Profile`、给子对话分配独立沙盒/工作树、控制步数/看门狗/总 Token 水位 |
+| [04 · Layer 2：ReAct 循环、五车道调度、正交指令与结算裁决](04-layer2-react-scheduler-directives-and-settle.md) | 11 相位 `ReActLoop`、`BoundaryCommit`、轮次锁定核心面 vs 步级动态工具、五车道 `ToolScheduler`、3 点原子执行前复检（`tool-disabled`/`tool-changed`）、`background_task` 活跃保持、正交 `Directive`（含 `tools: null` 与 `403 tool-outside-pool`）、`CompletionGate` | 并行工具与后台长任务、动态工具中途禁用防误执、同轮 `steer`/`interrupt`/暂停、构建自定义 Goal 收敛闭环 |
+| [05 · Layer 3：旁路原语、跨对话协作与宿主异步事件](05-layer3-sideband-collaboration-and-events.md) | `conversation.sideband()` 双模式 `toolsMode: 'inherit' \| 'disabled'`（含确定性历史工具纯文本折叠与锁外 `onComplete`）、`SidebandCommit`、`probe()`、四类持久化 `synthetic: true` 成对记录、五正交协作工具、`DependencyWaitGraph`、宿主 `postEvent` | KV Cache 复用旁路分析或零工具省 Token 旁路采样、多对话委派与并发等待、向活跃或空闲对话投递告警/事件 |
+| [06 · Layer 4：上下文装配、选择性压缩与零 LLM 召回](06-layer4-context-compaction-and-recall.md) | 上下文 7 层结构、4 段确定性出站工具顺序、保 KV Cache 的 Layer 7 `<tool_changes>` 差量通知与 Anthropic 多通知 `while` 剥离、`context()` / `contextBudget()`、闭合 `ContextUnit`、0.75/0.95 单飞压缩、`compact()`、`recall_context`、`search_tools`、`read_artifact` | 调优长对话成本与前缀缓存命中率、动态工具按需 `search_tools` 发现、手动聚焦压缩、分页读取大附件 |
+| [07 · Layer 5：HITL 交互通道、TaskBoard、会话覆盖、有界 Watch 与只读表面](07-layer5-hitl-watch-taskboard-and-surface.md) | `session.interactions`、`TaskBoard`、**三层会话覆盖栈 `session.setOverrides`（`memory > session > HostSurface`）与 6 态 `session.listTools`**、14 事件 `WatchStream`（含 `tools_changed` 与 `503 slow-observer`）、全量只读查询 API | 实现单会话内存禁用 vs 全局落盘禁用 MCP、实时枚举工具状态、接入审批与提问 UI、对接 SSE 推送与用量统计 |
+| [08 · 崩溃恢复、时间线分支与跨会话安全点分叉](08-recovery-timeline-and-fork.md) | `SESSION_SCHEMA_VERSION = 5` 零副作用 `409` 预检、两阶段显式 `recover()` 逐态收敛表、`session:overrides` 跨恢复/回退/分叉继承、同文件分支与安全点 `listSafePoints()` / `rewind()` CAS、`server.forkSession()`、附件硬链接与失败回滚 | 实现进程重启恢复、构建回滚与多方案分叉（`/rewind`、`/fork`）、区分旧卷 `409` 与损坏 `503` |
+| [09 · 错误码权威目录、三语言 API 对照与宿主架构范式](09-error-codes-and-recipes.md) | 全量 `ServiceError`（含 v0.8.0 热更新/覆盖/预检错误码）与 `ModelError`、TS / Python / Rust 公开入口与命名映射、5 套生产级宿主装配范式（含 Grow 异步 MCP 热加载与会话/全局禁用范式） | 精确处理各类 4xx/5xx 异常、跨语言移植宿主代码、选型云端服务或动态工具池 CLI 架构 |
 
 ---
 
 ## 3. 三语言公开入口与运行时前提
 
-三种原生实现严格遵守同一套根 [OpenSpec](../../openspec/README.md) 语义与 12 项共同 Schema（`v0.7.0` 仅 `session-service@0.7.0` 递增），API 风格遵循各自语言惯例：
+三种原生实现严格遵守同一套根 [OpenSpec](../../openspec/README.md) 语义与 12 项共同 Schema（`v0.8.0` 递增 `conversation-runtime@0.4.0`、`session-configuration@0.5.0`、`tool-conversations@0.7.0`、`conversation-delegation@0.6.0`、`sideband-and-collaboration@0.2.0`、`session-service@0.8.0`），API 风格遵循各自语言惯例：
 
 | 语言 | 包名 / 版本 | 运行时最低要求 | 公开入口 | 并发与 I/O 模型 |
 |---|---|---|---|---|
-| **TypeScript** | `solaris-agent@0.7.0` | Node.js `>= 24.0.0`（需内置 `node:sqlite`），ESM | `import { createAgentServer, ... } from 'solaris-agent'` | 单事件循环 + `Promise`；`Journal` 同步 `writeSync`/`fsyncSync` |
-| **Python** | `solaris-agent@0.7.0` | Python `>= 3.12`，核心零必选第三方依赖 | `from solaris_agent import create_agent_server, ...` | `asyncio` 事件循环；可选 `[aiohttp]`、`[mcp]` extra |
-| **Rust** | `solaris-agent@0.7.0` | Rust Edition 2024，MSRV `1.89`（`File::try_lock`） | `use solaris_agent::{create_agent_server, ...};` | `tokio` 多线程异步运行时；短 `std::sync::Mutex` 状态转换 + 锁外异步 I/O；可选 `mcp` feature |
+| **TypeScript** | `solaris-agent@0.8.0` | Node.js `>= 24.0.0`（需内置 `node:sqlite`），ESM | `import { createAgentServer, ... } from 'solaris-agent'` | 单事件循环 + `Promise`；`Journal` 同步 `writeSync`/`fsyncSync` |
+| **Python** | `solaris-agent@0.8.0` | Python `>= 3.12`，核心零必选第三方依赖 | `from solaris_agent import create_agent_server, ...` | `asyncio` 事件循环；可选 `[aiohttp]`、`[mcp]` extra |
+| **Rust** | `solaris-agent@0.8.0` | Rust Edition 2024，MSRV `1.89`（`File::try_lock`） | `use solaris_agent::{create_agent_server, ...};` | `tokio` 多线程异步运行时；短 `std::sync::Mutex` 状态转换 + 锁外异步 I/O；可选 `mcp` feature |
 
 > **包消费硬约束**：业务项目只能从上述公开包入口导入符号，严禁依赖 `src/storage/*`、`src/records/*` 等内部路径或直接解析/修改内部 JSONL 文件与派生索引格式。

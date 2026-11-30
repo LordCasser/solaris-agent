@@ -14,13 +14,17 @@ pub use profile::{
     DiscoverableSkillsOptions, HumanInteractionOptions, KnowledgeOptions, OutputValidateFn,
     ProfileDefinition, ProfileLimits, ProfileModelsOptions, ProfileOptions, RetentionPolicy,
     SettleCandidate, SettleDecision, SettlePolicyFn, SettleProbeFn, SettleProbeOptions,
-    SettleProbeResult, SkillCatalogEntry, TaskBoardConfig, TaskBoardVisibility,
-    ToolSchedulingOptions, TurnSettleContext, TurnValidationContext, ValidationVerdict,
-    define_profile,
+    SettleProbeResult, SidebandToolsMode, SkillCatalogEntry, TaskBoardConfig, TaskBoardVisibility,
+    ToolDiscoveryMode, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, TurnSettleContext,
+    TurnValidationContext, ValidationVerdict, define_profile,
 };
 pub use tool::{
     ApprovalDecision, ApprovalEvaluationContext, ApprovalPolicy, BoxFuture, ContentPart,
-    DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_MAX_LIFETIME_MS, DynamicApprovalFn,
-    RESERVED_TOOL_NAMES, ToolBackground, ToolContext, ToolDefinition, ToolExecuteFn, ToolOptions,
-    ToolParseFn, ToolToModelFn, ToolToModelPartsFn, define_tool,
+    DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND,
+    DEFAULT_TOOL_MAX_LIFETIME_MS, DynamicApprovalFn, LAYER7_NOTICE_NAMES, RESERVED_TOOL_NAMES,
+    ToolBackground, ToolContext, ToolDefinition, ToolDelivery, ToolExecuteFn, ToolOptions,
+    ToolOwner, ToolParseFn, ToolStatus, ToolToModelFn, ToolToModelPartsFn, define_tool,
+};
+pub(crate) use tool::{
+    tool_fingerprint, valid_tool_group, valid_tool_group_pattern, valid_tool_kind, valid_tool_name,
 };

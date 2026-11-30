@@ -13,7 +13,7 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [spawn.ts](spawn.ts) | `conversation_spawn` 参数解析与执行：委托宿主按 Profile 委派策略创建子对话（冻结 `birthTools` 交集、扣减 `remainingDepth`、占瞬时 `maxActiveChildren` 槽位、透传可选隔离 `metadata`）并启动首轮输入 |
+| [spawn.ts](spawn.ts) | `conversation_spawn` 参数解析与执行：委托宿主按 Profile 委派策略创建子对话（仅基于父 `toolPool` 池边界收窄——任一侧 `locked` 或显式 `tools` 收敛为 `locked`，双 `dynamic` 无显式 `tools` 物化 `allowedTools` 与规范 `intersectGroupPatterns` 交集、扣减 `remainingDepth`、占瞬时 `maxActiveChildren` 槽位、透传可选隔离 `metadata`）并启动首轮输入 |
 | [ask.ts](ask.ts) | `conversation_ask` 参数解析与执行：经由目标 `conversation.sideband` 非侵入问答，调用方得工具回执、目标侧经 `recordSyntheticExchange` 留痕 `conversation_consulted` |
 | [send.ts](send.ts) | `conversation_send` 参数解析与执行：实现四态零丢弃路由（`idle` + `persistent` 自动唤醒、`active`/`paused` 安全入箱、仅 `closed` 返回 `target-closed`）及可选制品交接 |
 | [observe.ts](observe.ts) | `conversation_observe` 参数解析与执行：支持即时快照（按目标 `TaskBoard` 可见性自动携带 `activeHeadline` 与进度计数摘要）及接入 `SuspendWait` 车道的四源唤醒等待 |

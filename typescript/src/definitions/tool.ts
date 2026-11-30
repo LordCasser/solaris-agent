@@ -6,6 +6,101 @@ import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 /** Declared tool name shape; shared across local and MCP domain tools. */
 export const TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
+/** Neutral domain tool kind shape (default `'custom'`, MCP `'mcp'`). */
+export const TOOL_KIND = /^[a-z][a-z0-9_.-]{0,63}$/;
+
+/** Strict ASCII tool group identifier shape (`'default'` reserved for static core tools). */
+export const TOOL_GROUP = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+
+export const DEFAULT_TOOL_GROUP = 'default';
+export const DEFAULT_TOOL_KIND = 'custom';
+
+export type ToolOwner = 'system' | 'registered';
+export type ToolDelivery = 'eager' | 'deferred';
+
+/** Validate one `Profile.toolPool.groups` pattern (`'*'`, exact `groupId`, or `<prefix>*`). */
+export function isValidGroupPattern(pattern: unknown): pattern is string {
+  if (typeof pattern !== 'string' || pattern.length === 0) return false;
+  if (pattern === '*') return true;
+  if (pattern.endsWith('*')) {
+    const prefix = pattern.slice(0, -1);
+    return TOOL_GROUP.test(prefix);
+  }
+  return TOOL_GROUP.test(pattern);
+}
+
+/** Match a single dynamic `groupId` against one validated pattern (never matches `'default'`). */
+export function matchGroupPattern(pattern: string, groupId: string): boolean {
+  if (groupId === DEFAULT_TOOL_GROUP) return false;
+  if (pattern === '*') return true;
+  if (pattern.endsWith('*')) return groupId.startsWith(pattern.slice(0, -1));
+  return pattern === groupId;
+}
+
+/** Match a dynamic `groupId` against any pattern in `patterns`. */
+export function matchAnyGroupPattern(patterns: readonly string[], groupId: string): boolean {
+  if (groupId === DEFAULT_TOOL_GROUP) return false;
+  return patterns.some(pattern => matchGroupPattern(pattern, groupId));
+}
+
+function patternCovers(wider: string, narrower: string): boolean {
+  if (wider === narrower || wider === '*') return true;
+  if (narrower === '*') return false;
+  if (wider.endsWith('*')) {
+    const wp = wider.slice(0, -1);
+    if (narrower.endsWith('*')) return narrower.slice(0, -1).startsWith(wp);
+    return narrower.startsWith(wp);
+  }
+  return false;
+}
+
+function intersectPatternPair(a: string, b: string): string | null {
+  if (a === '*') return b;
+  if (b === '*') return a;
+  const aWild = a.endsWith('*');
+  const bWild = b.endsWith('*');
+  if (aWild && bWild) {
+    const p = a.slice(0, -1);
+    const q = b.slice(0, -1);
+    if (p.startsWith(q)) return a;
+    if (q.startsWith(p)) return b;
+    return null;
+  }
+  if (aWild && !bWild) {
+    return b.startsWith(a.slice(0, -1)) ? b : null;
+  }
+  if (!aWild && bWild) {
+    return a.startsWith(b.slice(0, -1)) ? a : null;
+  }
+  return a === b ? a : null;
+}
+
+/** Deduplicate, eliminate subsumed patterns, and sort by ASCII code point ascending. */
+export function canonicalizeGroupPatterns(patterns: readonly string[]): string[] {
+  const unique = [...new Set(patterns)];
+  const minimal = unique.filter(p => !unique.some(other => other !== p && patternCovers(other, p)));
+  minimal.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return minimal;
+}
+
+/** Exact deterministic prefix-algebra intersection of two group pattern lists. */
+export function intersectGroupPatterns(left: readonly string[], right: readonly string[]): string[] {
+  const raw: string[] = [];
+  for (const a of left) {
+    for (const b of right) {
+      const hit = intersectPatternPair(a, b);
+      if (hit !== null) raw.push(hit);
+    }
+  }
+  return canonicalizeGroupPatterns(raw);
+}
+
+/** Synthetic Layer 7 notice tool names stripped & folded by protocol adapters. */
+export const LAYER7_NOTICE_NAMES: ReadonlySet<string> = new Set([
+  'task_board_notice',
+  'tool_changes_notice',
+]);
+
 /** Names reserved for SDK built-in runtime tools and synthetic history symbols. */
 export const RESERVED_TOOL_NAMES: readonly string[] = [
   'submit_turn_output',
@@ -23,6 +118,7 @@ export const RESERVED_TOOL_NAMES: readonly string[] = [
   'ask_user',
   'task_board',
   'task_board_notice',
+  'tool_changes_notice',
   'conversation_consulted',
   'conversation_inbox_delivery',
   'completion_gate_reminder',
@@ -43,6 +139,9 @@ const TOOL_KEYS = [
   'description',
   'parameters',
   'usagePrompt',
+  'kind',
+  'group',
+  'delivery',
   'parse',
   'execute',
   'toModel',
@@ -142,6 +241,12 @@ export type ToolDefinition = {
   readonly system?: SystemToolRole;
   /** Optional domain-specific prompt guidance injected into Layer 4b when active. */
   readonly usagePrompt?: string;
+  /** Optional neutral tool kind (defaults to `'custom'` on surface; MCP sets `'mcp'`). */
+  readonly kind?: string;
+  /** Optional tool group (`'default'` for static core tools; dynamic group key otherwise). */
+  readonly group?: string;
+  /** Optional tool-level delivery hint (`'eager' | 'deferred'`). */
+  readonly delivery?: ToolDelivery;
   readonly parse?: (value: unknown) => unknown;
   readonly execute: (args: unknown, context: ToolContext) => unknown | Promise<unknown>;
   readonly toModel?: (evidence: unknown) => string;
@@ -158,6 +263,9 @@ export type ToolInput<Args = unknown, Result = unknown> = {
   readonly description: string;
   readonly parameters: Record<string, unknown>;
   readonly usagePrompt?: string;
+  readonly kind?: string;
+  readonly group?: string;
+  readonly delivery?: ToolDelivery;
   readonly parse?: (value: unknown) => Args;
   readonly execute: (args: Args, context: ToolContext) => Result | Promise<Result>;
   readonly toModel?: (evidence: Result) => string;
@@ -194,6 +302,15 @@ export function defineTool<Args = unknown, Result = unknown>(input: ToolInput<Ar
   if (raw.usagePrompt !== undefined && (typeof raw.usagePrompt !== 'string' || raw.usagePrompt.trim().length === 0)) {
     throw new ServiceError('invalid-tool');
   }
+  if (raw.kind !== undefined && (typeof raw.kind !== 'string' || !TOOL_KIND.test(raw.kind))) {
+    throw new ServiceError('invalid-tool', 400, { field: 'kind' });
+  }
+  if (raw.group !== undefined && (typeof raw.group !== 'string' || !TOOL_GROUP.test(raw.group))) {
+    throw new ServiceError('invalid-tool', 400, { field: 'group' });
+  }
+  if (raw.delivery !== undefined && raw.delivery !== 'eager' && raw.delivery !== 'deferred') {
+    throw new ServiceError('invalid-tool', 400, { field: 'delivery' });
+  }
   if (raw.parse !== undefined && typeof raw.parse !== 'function') throw new ServiceError('invalid-tool');
   if (typeof raw.execute !== 'function') throw new ServiceError('invalid-tool');
   if (raw.toModel !== undefined && typeof raw.toModel !== 'function') throw new ServiceError('invalid-tool');
@@ -217,6 +334,9 @@ export function defineTool<Args = unknown, Result = unknown>(input: ToolInput<Ar
     replay,
     idempotent,
     ...(raw.usagePrompt === undefined ? {} : { usagePrompt: raw.usagePrompt.trim() }),
+    ...(raw.kind === undefined ? {} : { kind: raw.kind }),
+    ...(raw.group === undefined ? {} : { group: raw.group }),
+    ...(raw.delivery === undefined ? {} : { delivery: raw.delivery }),
     ...(raw.parse === undefined ? {} : { parse: raw.parse as ToolDefinition['parse'] }),
     ...(raw.toModel === undefined ? {} : { toModel: raw.toModel as ToolDefinition['toModel'] }),
     ...(raw.toModelParts === undefined ? {} : { toModelParts: raw.toModelParts as ToolDefinition['toModelParts'] }),

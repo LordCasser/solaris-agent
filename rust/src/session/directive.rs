@@ -11,9 +11,58 @@ use crate::core::model::selection::validate_model_for_profile;
 use crate::core::tool::image_artifact::{
     model_supports_image, store_validated_image, validate_image_part_json,
 };
+use crate::core::tool::registry::conversation_pool_boundary_tools;
 use crate::definitions::ProfileDefinition;
 use crate::definitions::provider::REASONING_EFFORTS;
 use crate::errors::{Error, Result};
+use crate::server::surface::EffectiveSurface;
+
+/// Strongly-typed helper enum for constructing Directive behaviors (e.g. `Tools(None)` -> `{"type":"tools","tools":null}`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DirectiveBehavior {
+    Message(String),
+    Model(String),
+    Effort(Option<String>),
+    MaxOutputTokens(u64),
+    Instructions(String),
+    InstructionsPreset(String),
+    /// `Some(list)` narrows `activeBinding.tools` within the pool boundary;
+    /// `None` (JSON `null`) clears narrowing and follows `toolPool`.
+    Tools(Option<Vec<String>>),
+    Skills(Vec<String>),
+    Timeout(u64),
+    AllowAskUser(bool),
+    SettlePolicy(Option<String>),
+}
+
+impl DirectiveBehavior {
+    pub fn to_json(&self) -> Value {
+        match self {
+            DirectiveBehavior::Message(content) => json!({"type": "message", "content": content}),
+            DirectiveBehavior::Model(model) => json!({"type": "model", "model": model}),
+            DirectiveBehavior::Effort(effort) => json!({"type": "effort", "effort": effort}),
+            DirectiveBehavior::MaxOutputTokens(n) => {
+                json!({"type": "maxOutputTokens", "maxOutputTokens": n})
+            }
+            DirectiveBehavior::Instructions(inst) => {
+                json!({"type": "instructions", "instructions": inst})
+            }
+            DirectiveBehavior::InstructionsPreset(preset) => {
+                json!({"type": "instructions", "preset": preset})
+            }
+            DirectiveBehavior::Tools(Some(list)) => json!({"type": "tools", "tools": list}),
+            DirectiveBehavior::Tools(None) => json!({"type": "tools", "tools": Value::Null}),
+            DirectiveBehavior::Skills(list) => json!({"type": "skills", "skills": list}),
+            DirectiveBehavior::Timeout(ms) => json!({"type": "timeout", "turnDurationMs": ms}),
+            DirectiveBehavior::AllowAskUser(flag) => {
+                json!({"type": "allowAskUser", "allowAskUser": flag})
+            }
+            DirectiveBehavior::SettlePolicy(preset) => {
+                json!({"type": "settlePolicy", "preset": preset})
+            }
+        }
+    }
+}
 
 pub(crate) const VALID_CONTROLS: [&str; 4] = ["followUp", "steer", "interrupt", "cancel"];
 const SINGLETON_SLOTS: [&str; 9] = [
@@ -116,18 +165,22 @@ pub(crate) fn canonical_directive_fingerprint(
                 }
             }
             "tools" => {
-                let mut set = BTreeSet::new();
-                if let Some(arr) = b["tools"].as_array() {
-                    for v in arr {
-                        if let Some(s) = v.as_str() {
-                            set.insert(s.to_owned());
+                if b["tools"].is_null() {
+                    slots.insert("tools".to_owned(), Value::Null);
+                } else {
+                    let mut set = BTreeSet::new();
+                    if let Some(arr) = b["tools"].as_array() {
+                        for v in arr {
+                            if let Some(s) = v.as_str() {
+                                set.insert(s.to_owned());
+                            }
                         }
                     }
+                    slots.insert(
+                        "tools".to_owned(),
+                        Value::Array(set.into_iter().map(Value::String).collect()),
+                    );
                 }
-                slots.insert(
-                    "tools".to_owned(),
-                    Value::Array(set.into_iter().map(Value::String).collect()),
-                );
             }
             "skills" => {
                 let mut set = BTreeSet::new();
@@ -251,7 +304,7 @@ pub(crate) fn normalize_and_validate_directive(
     behaviors: &[Value],
     conv: &Value,
     profile: &ProfileDefinition,
-    providers: &BTreeMap<String, Value>,
+    surface: &EffectiveSurface,
     cancel_running_tools: bool,
     cascade_children: bool,
     reclaim_queued_inputs: bool,
@@ -280,12 +333,7 @@ pub(crate) fn normalize_and_validate_directive(
     let mut normalized: Vec<Value> = Vec::with_capacity(behaviors.len());
     let mut has_message = false;
     let mut has_image = false;
-    let birth_tools: HashSet<&str> = conv["birthTools"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
+    let pool_boundary = conversation_pool_boundary_tools(conv, profile, surface);
     let declared_skills = allowed_skill_ids(profile);
 
     for item in behaviors {
@@ -443,28 +491,34 @@ pub(crate) fn normalize_and_validate_directive(
                 }
             }
             "tools" => {
-                let arr = obj
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        Error::new("invalid-directive", 400).with_details(json!({"field": "tools"}))
+                let Some(tools_val) = obj.get("tools") else {
+                    return Err(Error::new("invalid-directive", 400)
+                        .with_details(json!({"field": "tools"})));
+                };
+                if tools_val.is_null() {
+                    normalized.push(json!({"type": "tools", "tools": Value::Null}));
+                } else {
+                    let arr = tools_val.as_array().ok_or_else(|| {
+                        Error::new("invalid-directive", 400)
+                            .with_details(json!({"field": "tools"}))
                     })?;
-                let mut seen_t = HashSet::new();
-                let mut dedup = Vec::new();
-                for v in arr {
-                    let t = v.as_str().ok_or_else(|| {
-                        Error::new("invalid-directive", 400).with_details(json!({"field": "tools"}))
-                    })?;
-                    if !birth_tools.contains(t) {
-                        return Err(
-                            Error::new("tool-not-allowed", 400).with_details(json!({"tool": t})),
-                        );
+                    let mut seen_t = HashSet::new();
+                    let mut dedup = Vec::new();
+                    for v in arr {
+                        let t = v.as_str().ok_or_else(|| {
+                            Error::new("invalid-directive", 400)
+                                .with_details(json!({"field": "tools"}))
+                        })?;
+                        if !pool_boundary.contains(t) {
+                            return Err(Error::new("tool-outside-pool", 403)
+                                .with_details(json!({"tool": t})));
+                        }
+                        if seen_t.insert(t.to_owned()) {
+                            dedup.push(json!(t));
+                        }
                     }
-                    if seen_t.insert(t.to_owned()) {
-                        dedup.push(json!(t));
-                    }
+                    normalized.push(json!({"type": "tools", "tools": dedup}));
                 }
-                normalized.push(json!({"type": "tools", "tools": dedup}));
             }
             "skills" => {
                 let arr = obj
@@ -591,7 +645,7 @@ pub(crate) fn normalize_and_validate_directive(
         };
         let eff_max_out = cur_binding["maxOutputTokens"].as_u64();
         let (_provider, entry, _resolved_max) =
-            validate_model_for_profile(profile, providers, eff_model, eff_effort, eff_max_out)?;
+            validate_model_for_profile(profile, surface.providers(), eff_model, eff_effort, eff_max_out)?;
         if has_image && !model_supports_image(entry) {
             return Err(Error::new("modality-not-supported", 400).with_details(json!({
                 "model": eff_model,

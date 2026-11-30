@@ -82,6 +82,12 @@ class BackgroundTaskManager:
     def active_count(self) -> int:
         return sum(1 for t in self._tasks.values() if t.status == "running")
 
+    def has_active_for_conversation(self, conversation_id: str) -> bool:
+        return any(
+            t.conversation_id == conversation_id and t.status == "running"
+            for t in self._tasks.values()
+        )
+
     def start(
         self,
         *,
@@ -96,6 +102,7 @@ class BackgroundTaskManager:
         to_model: Callable[[Any], str] | None = None,
         to_model_parts: Callable[[Any], list[dict[str, Any]]] | None = None,
         on_progress: Callable[[str], None] | None = None,
+        on_release: Callable[[], None] | None = None,
         work: Callable[[dict[str, Any]], Any],
     ) -> dict[str, Any] | None:
         if task_id in self._tasks or self.active_count() >= self._max_tasks:
@@ -166,6 +173,11 @@ class BackgroundTaskManager:
             finally:
                 entry.done_event.set()
                 self._notify()
+                if on_release is not None:
+                    try:
+                        on_release()
+                    except Exception:
+                        pass
 
         entry.runner_task = asyncio.create_task(_run())
 

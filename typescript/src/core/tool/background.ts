@@ -386,6 +386,17 @@ export class BackgroundTasks {
     return false;
   }
 
+  /** True while any live or published-unconsumed background task is visible to `conversationKey`. */
+  hasActiveForConversation(conversationKey: string): boolean {
+    for (const task of this.tasks.values()) {
+      const visible = task.origin.conversationKey === conversationKey || task.retention === 'session';
+      if (!visible) continue;
+      if (!task.settled) return true;
+      if (task.published && (task.result?.state === 'available' || !task.notified)) return true;
+    }
+    return false;
+  }
+
   /** Refuse new work, then wait one shared grace for every unsettled task to settle. */
   close(graceMs = BACKGROUND_STOP_CONFIRM_MS): Promise<boolean> {
     if (!this.closed) {

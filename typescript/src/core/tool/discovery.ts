@@ -1,6 +1,11 @@
 /** Deferred domain tool discovery and pure tool definition fingerprinting (zero business IAM). */
 import { createHash } from 'node:crypto';
-import type { ToolBackground, ToolDefinition } from '../../definitions/tool.js';
+import {
+  DEFAULT_TOOL_GROUP,
+  DEFAULT_TOOL_KIND,
+  type ToolBackground,
+  type ToolDefinition,
+} from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { canonicalJson, isJsonObject } from '../../util/json.js';
 
@@ -34,6 +39,9 @@ export function toolFingerprint(tool: ToolDefinition): string {
     description: tool.description,
     parameters: tool.parameters,
     replay: tool.replay,
+    kind: tool.kind ?? DEFAULT_TOOL_KIND,
+    group: tool.group ?? DEFAULT_TOOL_GROUP,
+    ...(tool.delivery === undefined ? {} : { delivery: tool.delivery }),
     ...(tool.usagePrompt === undefined ? {} : { usagePrompt: tool.usagePrompt }),
     ...(background === undefined ? {} : { background }),
   };
