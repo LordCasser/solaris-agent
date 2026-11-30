@@ -742,7 +742,15 @@ pub(crate) fn remove_index_directory(journal_path: &Path) -> Result<()> {
 }
 
 fn fsync_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

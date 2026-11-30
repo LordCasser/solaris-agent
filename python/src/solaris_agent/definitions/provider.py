@@ -7,8 +7,13 @@ from urllib.parse import urlsplit
 
 from ..errors import ServiceError
 from ..util.json_copy import clone
+from .config_options import is_reasoning_effort
 
 _SCHEMES = ("bearer", "x-api-key")
+_PROVIDER_TYPES = ("chat-completions", "openai-responses", "anthropic-messages")
+_INPUT_MODALITIES = ("text", "image")
+_THINKING_BUDGET_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+_MIN_THINKING_BUDGET = 1024
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _PRINTABLE_ASCII = re.compile(r"[ -~]+")
 _MANAGED_HEADERS = frozenset({
@@ -148,6 +153,12 @@ def _endpoint_headers(headers, auth_header: str | None) -> None:
         used.add(name)
 
 
+def model_supports_image(entry: dict) -> bool:
+    """True when catalog model entry declares ``'image'`` in ``inputModalities``."""
+    mods = entry.get("inputModalities")
+    return isinstance(mods, (list, tuple)) and "image" in mods
+
+
 def _models(models) -> None:
     if not isinstance(models, list) or not models:
         raise ServiceError("invalid-models")
@@ -157,7 +168,20 @@ def _models(models) -> None:
     if len(set(ids)) != len(ids):
         raise ServiceError("invalid-models")
     for model in models:
-        _keys(model, {"id", "wireModelId", "contextTokens", "maxOutputTokens", "streamByteLimit"}, "invalid-model")
+        _keys(
+            model,
+            {
+                "id",
+                "wireModelId",
+                "contextTokens",
+                "maxOutputTokens",
+                "streamByteLimit",
+                "reasoningEfforts",
+                "inputModalities",
+                "thinkingBudgets",
+            },
+            "invalid-model",
+        )
         if "wireModelId" in model and (not isinstance(model["wireModelId"], str) or not model["wireModelId"]):
             raise ServiceError("invalid-model")
         _positive(model.get("contextTokens"), "invalid-model")
@@ -166,6 +190,47 @@ def _models(models) -> None:
             _positive(model["streamByteLimit"], "invalid-model")
             if model["streamByteLimit"] > _MAX_STREAM_BYTES:
                 raise ServiceError("invalid-model")
+        if "reasoningEfforts" in model:
+            efforts = model["reasoningEfforts"]
+            if (
+                not isinstance(efforts, list)
+                or not efforts
+                or any(not is_reasoning_effort(item) for item in efforts)
+                or len(set(efforts)) != len(efforts)
+            ):
+                raise ServiceError("invalid-model")
+        if "inputModalities" in model:
+            modalities = model["inputModalities"]
+            if (
+                not isinstance(modalities, list)
+                or not modalities
+                or any(type(item) is not str or item not in _INPUT_MODALITIES for item in modalities)
+                or len(set(modalities)) != len(modalities)
+                or "text" not in modalities
+            ):
+                raise ServiceError("invalid-model")
+        if "thinkingBudgets" in model:
+            budgets = model["thinkingBudgets"]
+            if not isinstance(budgets, dict):
+                raise ServiceError("invalid-model")
+            limit = 2**53 - 1
+            for effort_key, budget_val in budgets.items():
+                if (
+                    type(effort_key) is not str
+                    or effort_key not in _THINKING_BUDGET_EFFORTS
+                    or type(budget_val) is not int
+                    or budget_val < _MIN_THINKING_BUDGET
+                    or budget_val > limit
+                ):
+                    raise ServiceError("invalid-model")
+
+
+def _default_output_limit_field(provider_type: str) -> str:
+    if provider_type == "openai-responses":
+        return "max_output_tokens"
+    if provider_type == "anthropic-messages":
+        return "max_tokens"
+    return "max_completion_tokens"
 
 
 def validate_provider(provider: dict) -> dict:
@@ -177,7 +242,8 @@ def validate_provider(provider: dict) -> dict:
     )
     if not isinstance(provider.get("id"), str) or not provider["id"] or "/" in provider["id"]:
         raise ServiceError("invalid-provider-id")
-    if provider.get("type", "chat-completions") != "chat-completions":
+    ptype = provider["type"] if "type" in provider else "chat-completions"
+    if type(ptype) is not str or ptype not in _PROVIDER_TYPES:
         raise ServiceError("unsupported-provider")
     endpoint = provider.get("endpoint", {})
     if not isinstance(endpoint, dict) or any(
@@ -192,9 +258,16 @@ def validate_provider(provider: dict) -> dict:
     auth_header = _auth_header(provider.get("auth"))
     _endpoint_query(endpoint.get("query", {}))
     _endpoint_headers(endpoint.get("headers", {}), auth_header)
-    fields = ("max_tokens", "max_completion_tokens")
-    if provider.get("outputLimitField", "max_completion_tokens") not in fields:
-        raise ServiceError("invalid-output-limit-field")
+    if "outputLimitField" in provider:
+        olf = provider["outputLimitField"]
+        if ptype == "chat-completions":
+            allowed_olf: tuple[str, ...] = ("max_tokens", "max_completion_tokens")
+        elif ptype == "openai-responses":
+            allowed_olf = ("max_output_tokens",)
+        else:
+            allowed_olf = ("max_tokens",)
+        if type(olf) is not str or olf not in allowed_olf:
+            raise ServiceError("invalid-output-limit-field")
     _models(provider.get("models"))
     return clone(provider)
 
@@ -212,18 +285,27 @@ def model_binding_hash(model: str, provider: dict, entry: dict) -> str:
         "authorization" if scheme == "bearer"
         else auth.get("header", "x-api-key").lower()
     )
+    ptype = provider.get("type", "chat-completions")
+    entry_desc = {
+        "wireModelId": entry["id"],
+        **{k: v for k, v in entry.items() if k not in ("inputModalities", "thinkingBudgets")},
+    }
+    if "inputModalities" in entry and set(entry["inputModalities"]) != {"text"}:
+        entry_desc["inputModalities"] = sorted(entry["inputModalities"])
+    if "thinkingBudgets" in entry and entry["thinkingBudgets"]:
+        entry_desc["thinkingBudgets"] = dict(entry["thinkingBudgets"])
     descriptor = {
         "model": model,
-        "entry": {"wireModelId": entry["id"], **entry},
+        "entry": entry_desc,
         **address,
         "query": endpoint.get("query", {}),
         "headers": {
             name.lower(): value
             for name, value in endpoint.get("headers", {}).items()
         },
-        "type": provider.get("type", "chat-completions"),
+        "type": ptype,
         "outputLimitField": provider.get(
-            "outputLimitField", "max_completion_tokens"
+            "outputLimitField", _default_output_limit_field(ptype)
         ),
         "auth": {
             "scheme": scheme,

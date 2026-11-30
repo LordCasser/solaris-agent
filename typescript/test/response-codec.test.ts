@@ -96,14 +96,14 @@ test('later references, legacy keys, absent/null results and unrelated responseR
     { id: 'request:absent', value: { model: 'prov/text' } },
     { id: 'request:null', value: { result: null } },
     { id: 'attempt:old:1', value: { number: 1, status: 'succeeded', text: 'old', stop: 'stop' } },
-    { id: 'message:1', value: { content: 'same', blocks: [{ type: 'text', text: 'same' }] } },
+    { id: 'conv:main:msg:1', value: { index: 1, role: 'assistant', content: 'same', blocks: [{ type: 'text', text: 'same' }] } },
     { id: 'business:opaque', value: { nested: { responseRef: 'no-codec', content: 'same' } } },
   ];
   journal.append(old);
   const before = readFileSync(path); const snapshot = journal.snapshot(); const seq = journal.seq;
   assert.throws(() => journal.append([
     { id: 'business:rejected', value: { accepted: false } },
-    { id: 'message:1', value: { content: 'same', blocks: [{ type: 'text', text: 'same' }], responseRef: 'no-codec' } },
+    { id: 'conv:main:msg:1', value: { index: 1, role: 'assistant', content: 'same', blocks: [{ type: 'text', text: 'same' }], responseRef: 'no-codec' } },
   ]), error => {
     assert.ok(error instanceof ServiceError); assert.equal(error.code, 'corrupt-session');
     assert.equal(error.status, 503); return true;

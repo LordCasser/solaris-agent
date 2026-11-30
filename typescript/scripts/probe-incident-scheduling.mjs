@@ -650,14 +650,31 @@ async function runLive(plan, records) {
     const [sdk, { chatCompletions }] = await Promise.all([import('../dist/src/index.js'), import('../dist/src/llm/protocol.js')]);
     dataDir = await mkdtemp(join(tmpdir(), 'solaris-incident-'));
     const knownRefs = CHAIN.map(({ source, field }) => records[source][field]);
-    server = sdk.createAgentServer({ dataDir, protocol: observedProtocol(chatCompletions, plan.arm, knownRefs, trace), authorize: () => true,
+    const ch = channelInput(plan.arm);
+    const profile = sdk.defineProfile({
+      id: ch.name,
+      models: { default: ch.model, maxOutputTokens: ch.sampling.maxOutputTokens },
+      instructions: ch.instructions,
+      tools: ch.tools,
+      limits: {
+        maxTurnModelCalls: ch.limits.maxModelCalls,
+        maxTurnToolCalls: ch.limits.maxToolCalls,
+        turnDurationMs: ch.limits.timeoutMs,
+      },
+      ...(ch.toolScheduling !== undefined
+        ? { toolScheduling: { maxConcurrentTools: ch.limits.maxConcurrentTools } }
+        : {}),
+    });
+    server = await sdk.createAgentServer({ dataDir, protocol: observedProtocol(chatCompletions, plan.arm, knownRefs, trace),
       providers: [{ id: 'magpie', type: 'chat-completions', baseUrl: endpoint, auth: { scheme: 'bearer', credentialRef: 'live-test' },
         outputLimitField: 'max_tokens', models: [{ id: 'glm-5.3-flash', wireModelId: WIRE_MODEL, contextTokens: CONTEXT_TOKENS, maxOutputTokens: MAX_OUTPUT_TOKENS }] }],
       resolveCredential: () => secret,
-      registeredTools: [businessTool(records, sdk, events, trace)], channels: [sdk.defineInteractiveChannel(channelInput(plan.arm))],
+      registeredTools: [businessTool(records, sdk, events, trace)], profiles: [profile],
     });
-    const session = server.createSession({ channel: 'incident', sessionId: randomUUID(), principal: { namespace: 'test', id: 'incident' } });
-    sdkResult = await (await session.submit('incident', plan.prompt)).wait();
+    const session = await server.createSession({ profileId: 'incident', sessionId: randomUUID() });
+    await session.submit(plan.prompt);
+    await session.whenIdle();
+    sdkResult = session.turns().at(-1) ?? { status: 'failed', code: 'missing-turn' };
     row.result = { status: sdkResult.status,
       ...(sdkResult.status === 'completed' ? { output: sdkResult.output } : { code: sdkResult.code ?? null }) };
   } catch (error) {

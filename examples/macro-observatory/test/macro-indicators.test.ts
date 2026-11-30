@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { zipSync, strToU8 } from 'fflate';
-import { collectIndicators, parseGldArchive } from '../src/macro/indicators.js';
+import { collectIndicators, FRED_SERIES, parseFredCsv, parseGldArchive } from '../src/macro/indicators.js';
 
 const now=Date.UTC(2026,9,25,12);
 const signal=new AbortController().signal;
@@ -66,8 +66,9 @@ test('Tencent index indicators use closed local-market rows and the real 30-day 
     const symbol=Object.keys(indexRows).find(key=>url.includes(`param=${key},day`));
     return symbol?Response.json(indexPayload(symbol,indexRows[symbol as keyof typeof indexRows])):new Response('missing',{status:404});
   }});
-  assert.equal(urls.length,4);
+  assert.equal(urls.length,4+FRED_SERIES.length);
   assert.ok(urls.some(url=>url.includes('param=us.INX,day,,,45,qfq')));
+  assert.ok(urls.some(url=>url.includes('fredgraph.csv?id=DFII10')));
   assert.deepEqual(result.indicators.map(value=>value.id),['GLD_NAV','GLD_TONNES','HSI','NASDAQ','SP500'],JSON.stringify(result.gaps));
   const sp=result.indicators.find(value=>value.id==='SP500')!;
   const hsi=result.indicators.find(value=>value.id==='HSI')!;
@@ -76,6 +77,32 @@ test('Tencent index indicators use closed local-market rows and the real 30-day 
   assert.equal(hsi.value,23093.37);assert.equal(hsi.asOf,Date.UTC(2026,9,23,8));
   assert.equal(result.gaps.length,1);
   assert.match(result.gaps[0],/实际利率.*VIX/);
+});
+
+test('FRED macro rates, real yields, credit spreads, and VIX parse cleanly and clear synthetic gap',async()=>{
+  const fredPayloads:Record<string,string>={
+    DGS10:'observation_date,DGS10\n2026-10-21,5.01\n2026-10-22,.\n2026-10-23,5.04\n2026-10-26,5.20\n',
+    DGS2:'DATE,DGS2\n2026-10-22,4.78\n2026-10-23,4.76\n',
+    DFII10:'observation_date,DFII10\n2026-10-22,2.85\n2026-10-23,2.88\n',
+    T10YIE:'observation_date,T10YIE\n2026-10-22,2.16\n2026-10-23,2.15\n',
+    BAMLH0A0HYM2:'observation_date,BAMLH0A0HYM2\n2026-10-22,3.47\n2026-10-23,3.52\n',
+    VIXCLS:'observation_date,VIXCLS\n2026-10-22,28.44\n2026-10-23,35.89\n',
+  };
+  const realMeta=FRED_SERIES.find(item=>item.id==='US10Y_REAL')!;
+  assert.throws(()=>parseFredCsv('bad,header\n2026-10-23,2.88',realMeta,now),/invalid-fred-csv/);
+  const result=await collectIndicators({now,signal,fetcher:async input=>{
+    const url=String(input);
+    if(url===archiveUrl)return new Response(archiveFixture());
+    const fredId=Object.keys(fredPayloads).find(id=>url.includes(`id=${id}`));
+    if(fredId)return new Response(fredPayloads[fredId]);
+    return Response.json(indexPayload(url.match(/param=([^,]+)/)![1],[['2026-10-23','100','105','106','99','10']]));
+  }});
+  assert.deepEqual(result.gaps,[]);
+  assert.equal(result.indicators.find(item=>item.id==='US10Y')!.value,5.04);
+  assert.equal(result.indicators.find(item=>item.id==='US10Y')!.series.length,2);
+  assert.equal(result.indicators.find(item=>item.id==='US10Y_REAL')!.value,2.88);
+  assert.equal(result.indicators.find(item=>item.id==='US_HY_OAS')!.value,3.52);
+  assert.equal(result.indicators.find(item=>item.id==='VIX')!.value,35.89);
 });
 
 test('one unavailable market series is reported without discarding other indicators',async()=>{

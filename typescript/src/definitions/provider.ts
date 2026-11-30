@@ -2,10 +2,17 @@
 import { createHash } from 'node:crypto';
 import { ServiceError } from '../errors/serviceError.js';
 import { canonicalJson, clone, isJsonObject, onlyKeys } from '../util/json.js';
+import { isReasoningEffort, type ReasoningEffort } from './configOptions.js';
 
 export type AuthScheme = 'bearer' | 'x-api-key';
 
-export type OutputLimitField = 'max_tokens' | 'max_completion_tokens';
+export type ProviderType = 'chat-completions' | 'openai-responses' | 'anthropic-messages';
+
+export type OutputLimitField = 'max_tokens' | 'max_completion_tokens' | 'max_output_tokens';
+
+export type InputModality = 'text' | 'image';
+
+export type ThinkingEffortKey = Exclude<ReasoningEffort, 'none'>;
 
 export type ProviderModel = {
   id: string;
@@ -14,6 +21,12 @@ export type ProviderModel = {
   maxOutputTokens: number;
   /** Declared transport ceiling for this model; replaces only the stream formula. */
   streamByteLimit?: number;
+  /** Supported reasoning effort tiers; absent means any standard ReasoningEffort is accepted. */
+  reasoningEfforts?: readonly ReasoningEffort[];
+  /** Supported input modalities; absent defaults to `['text']`. */
+  inputModalities?: readonly InputModality[];
+  /** Explicit per-effort token budgets (>= 1024) for thinking-capable models. */
+  thinkingBudgets?: Partial<Record<ThinkingEffortKey, number>>;
 };
 
 type EndpointOptions = {
@@ -23,7 +36,7 @@ type EndpointOptions = {
 
 export type Provider = {
   id: string;
-  type?: 'chat-completions';
+  type?: ProviderType;
   auth: { scheme: AuthScheme; credentialRef: string; header?: string };
   models: ProviderModel[];
   outputLimitField?: OutputLimitField;
@@ -35,7 +48,18 @@ export type Provider = {
 const PROVIDER_KEYS = ['id', 'type', 'baseUrl', 'endpoint', 'auth', 'models', 'outputLimitField'];
 const AUTH_KEYS = ['scheme', 'credentialRef', 'header'];
 const ENDPOINT_KEYS = ['url', 'query', 'headers'];
-const MODEL_KEYS = ['id', 'wireModelId', 'contextTokens', 'maxOutputTokens', 'streamByteLimit'];
+const MODEL_KEYS = [
+  'id',
+  'wireModelId',
+  'contextTokens',
+  'maxOutputTokens',
+  'streamByteLimit',
+  'reasoningEfforts',
+  'inputModalities',
+  'thinkingBudgets',
+];
+const THINKING_BUDGET_KEYS: readonly ThinkingEffortKey[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const INPUT_MODALITIES: readonly InputModality[] = ['text', 'image'];
 
 const RESERVED_HEADERS = new Set([
   'authorization', 'content-type', 'accept', 'host', 'content-length', 'transfer-encoding',
@@ -56,11 +80,27 @@ export function splitModel(model: unknown): [string, string] {
 /** Fingerprint a selected, validated catalog binding for a frozen request. */
 export function modelBindingHash(model: string, provider: Provider, entry: ProviderModel): string {
   const { auth, baseUrl, endpoint } = provider;
-  const { id, wireModelId, contextTokens, maxOutputTokens, streamByteLimit } = entry;
+  const { id, wireModelId, contextTokens, maxOutputTokens, streamByteLimit, reasoningEfforts, inputModalities, thinkingBudgets } = entry;
+  const effectiveType: ProviderType = provider.type ?? 'chat-completions';
+  const defaultOutputLimitField: OutputLimitField = effectiveType === 'openai-responses'
+    ? 'max_output_tokens'
+    : effectiveType === 'anthropic-messages'
+      ? 'max_tokens'
+      : 'max_completion_tokens';
   const authHeader = auth.scheme === 'bearer' ? 'authorization' : (auth.header ?? 'x-api-key').toLowerCase();
   const headers = Object.fromEntries(
     Object.entries(endpoint?.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]),
   );
+  const hasNonDefaultModalities = inputModalities !== undefined
+    && !(inputModalities.length === 1 && inputModalities[0] === 'text');
+  const normalizedBudgets = thinkingBudgets !== undefined
+    ? Object.fromEntries(
+        Object.entries(thinkingBudgets)
+          .filter(([, val]) => val !== undefined)
+          .sort(([a], [b]) => a.localeCompare(b)),
+      )
+    : undefined;
+  const hasThinkingBudgets = normalizedBudgets !== undefined && Object.keys(normalizedBudgets).length > 0;
   const descriptor = {
     model,
     entry: {
@@ -69,12 +109,15 @@ export function modelBindingHash(model: string, provider: Provider, entry: Provi
       contextTokens,
       maxOutputTokens,
       ...(streamByteLimit === undefined ? {} : { streamByteLimit }),
+      ...(reasoningEfforts === undefined ? {} : { reasoningEfforts: [...reasoningEfforts] }),
+      ...(hasNonDefaultModalities ? { inputModalities: [...inputModalities!] } : {}),
+      ...(hasThinkingBudgets ? { thinkingBudgets: normalizedBudgets } : {}),
     },
     address: baseUrl === undefined ? { url: provider.endpoint.url } : { baseUrl },
     query: endpoint?.query ?? {},
     headers,
-    type: provider.type ?? 'chat-completions',
-    outputLimitField: provider.outputLimitField ?? 'max_completion_tokens',
+    type: effectiveType,
+    outputLimitField: provider.outputLimitField ?? defaultOutputLimitField,
     auth: { scheme: auth.scheme, header: authHeader, credentialRef: auth.credentialRef },
   };
   return createHash('sha256').update(canonicalJson(descriptor), 'utf8').digest('hex');
@@ -212,6 +255,43 @@ function validateModel(model: unknown): void {
   positive(model.contextTokens, 'invalid-model');
   positive(model.maxOutputTokens, 'invalid-model');
   streamLimit(model.streamByteLimit);
+  if (model.reasoningEfforts !== undefined) {
+    const efforts = model.reasoningEfforts;
+    if (!Array.isArray(efforts) || efforts.length === 0 || new Set(efforts).size !== efforts.length || efforts.some(item => !isReasoningEffort(item))) {
+      throw new ServiceError('invalid-model');
+    }
+  }
+  if (model.inputModalities !== undefined) {
+    const modalities = model.inputModalities;
+    if (
+      !Array.isArray(modalities)
+      || modalities.length === 0
+      || new Set(modalities).size !== modalities.length
+      || modalities.some(item => typeof item !== 'string' || !(INPUT_MODALITIES as readonly string[]).includes(item))
+      || !modalities.includes('text')
+    ) {
+      throw new ServiceError('invalid-model');
+    }
+  }
+  if (model.thinkingBudgets !== undefined) {
+    const budgets = model.thinkingBudgets;
+    if (!isJsonObject(budgets) || ![Object.prototype, null].includes(Object.getPrototypeOf(budgets))) {
+      throw new ServiceError('invalid-model');
+    }
+    for (const key of Reflect.ownKeys(budgets)) {
+      const desc = Object.getOwnPropertyDescriptor(budgets, key);
+      if (typeof key !== 'string' || !desc?.enumerable || !('value' in desc)) {
+        throw new ServiceError('invalid-model');
+      }
+      if (!(THINKING_BUDGET_KEYS as readonly string[]).includes(key)) {
+        throw new ServiceError('invalid-model');
+      }
+      const val = desc.value;
+      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 1024) {
+        throw new ServiceError('invalid-model');
+      }
+    }
+  }
 }
 
 function validateModels(models: unknown): asserts models is ProviderModel[] {
@@ -232,7 +312,15 @@ export function validateProvider(provider: unknown): Provider {
   onlyKeys(provider, PROVIDER_KEYS, 'invalid-provider');
   const { id, type, baseUrl, endpoint: endpointDeclaration, models, outputLimitField } = provider;
   if (typeof id !== 'string' || !id || id.includes('/')) throw new ServiceError('invalid-provider-id');
-  if (type !== undefined && type !== 'chat-completions') throw new ServiceError('unsupported-provider');
+  if (
+    type !== undefined
+    && type !== 'chat-completions'
+    && type !== 'openai-responses'
+    && type !== 'anthropic-messages'
+  ) {
+    throw new ServiceError('unsupported-provider');
+  }
+  const effectiveType: ProviderType = type ?? 'chat-completions';
 
   const endpoint = endpointDeclaration === undefined ? undefined : readEndpointObject(endpointDeclaration);
   if (endpoint !== undefined) onlyKeys(endpoint, ENDPOINT_KEYS, 'invalid-endpoint');
@@ -245,12 +333,25 @@ export function validateProvider(provider: unknown): Provider {
     query: validateQuery(endpoint.query),
     headers: validateHeaders(endpoint.headers, auth.header),
   };
-  if (outputLimitField !== undefined && outputLimitField !== 'max_tokens' && outputLimitField !== 'max_completion_tokens') {
-    throw new ServiceError('invalid-output-limit-field');
+  if (outputLimitField !== undefined) {
+    if (effectiveType === 'chat-completions') {
+      if (outputLimitField !== 'max_tokens' && outputLimitField !== 'max_completion_tokens') {
+        throw new ServiceError('invalid-output-limit-field');
+      }
+    } else if (effectiveType === 'openai-responses') {
+      if (outputLimitField !== 'max_output_tokens') {
+        throw new ServiceError('invalid-output-limit-field');
+      }
+    } else if (effectiveType === 'anthropic-messages') {
+      if (outputLimitField !== 'max_tokens') {
+        throw new ServiceError('invalid-output-limit-field');
+      }
+    }
   }
+  const typedOutputLimitField = outputLimitField as OutputLimitField | undefined;
   validateModels(models);
 
-  const common = { id, type, auth, models, outputLimitField } as const;
+  const common = { id, type, auth, models, outputLimitField: typedOutputLimitField } as const;
   return exactUrl === undefined
     ? clone({ ...common, baseUrl: url, endpoint: options })
     : clone({ ...common, endpoint: { url, ...options } });

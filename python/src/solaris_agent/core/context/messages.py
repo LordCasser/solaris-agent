@@ -1,208 +1,238 @@
-"""Model input assembly: generation fence and interactive conversation history."""
+"""System prompt assembly (Layer 1–4b) and KV-cache-preserving message projection."""
 
-import re
 from pathlib import Path
+from typing import Any
 
-from ...util.json_copy import clone
-
-_FOUNDATION = Path(__file__).resolve().parent.parent / "prompts" / "foundation"
-STOP_NOTE = "停止说明 turnId={turn_id} code={code} stopReceipts={count}"
-_STOP_NOTE_ROLE = "system"
-_STOP_NOTE_FIELDS = (("{turn_id}", r"\S+"), ("{code}", r".+"),
-                     ("{count}", r"\d+"))
-
-
-def _stop_note_shape() -> re.Pattern:
-    """The note's candidate shape, derived from the template it must render."""
-    pattern = re.escape(STOP_NOTE)
-    for field, capture in _STOP_NOTE_FIELDS:
-        pattern = pattern.replace(re.escape(field), f"({capture})", 1)
-    return re.compile("^" + pattern + "$")
+from ...records.media import project_parts_for_model
+from ..prompts import (
+    ask_user_prompt,
+    baseline_prompt,
+    delegation_prompt,
+    guard_prompt,
+    scheduling_base_prompt,
+    submit_output_prompt,
+)
+from .units import project_effective_messages
 
 
-_STOP_NOTE = _stop_note_shape()
+_COMMUNICATION_ONLY_PROMPT = (
+    "You have cross-conversation communication capabilities: use `conversation_observe` to inspect "
+    "or wait on peer conversations, `conversation_ask` for read-only consultation against another "
+    "conversation's closed context, and `conversation_send` to deliver durable inbox messages."
+)
 
 
-def load_fence() -> str:
-    """Return the no-tool L0 fence text read from the packaged prompt asset."""
-    return (_FOUNDATION / "baseline.md").read_text(encoding="utf-8").strip()
+def assemble_system_prompt(
+    *,
+    profile: Any,
+    active_binding: dict[str, Any],
+    active_tool_defs: list[Any],
+    loaded_skills: list[dict[str, str]] | None = None,
+    skill_catalog_text: str | None = None,
+    has_delegation: bool = False,
+    can_spawn: bool | None = None,
+    can_comm: bool | None = None,
+    has_submit_output: bool = False,
+    has_ask_user: bool = False,
+    scheduling_limit: int | None = None,
+) -> str:
+    """Assemble deterministic system prompt with strict Layer 4a/4b capability gating."""
+    parts: list[str] = []
+
+    # Layer 1: Foundation conduct
+    parts.append(guard_prompt() if active_tool_defs else baseline_prompt())
+
+    # Layer 2: Profile instructions (+ optional active preset / custom override)
+    inst = active_binding.get("instructions")
+    if not isinstance(inst, str):
+        inst = profile.instructions
+    if inst.strip():
+        parts.append(inst.strip())
+
+    # Layer 3: Knowledge (staticText + loaded skills + discoverable catalog)
+    knowledge = profile.knowledge
+    if isinstance(knowledge, dict):
+        static_text = knowledge.get("staticText")
+        if isinstance(static_text, str) and static_text.strip():
+            parts.append(static_text.strip())
+    if loaded_skills:
+        skill_blocks = []
+        for sk in loaded_skills:
+            skill_blocks.append(f'<skill id="{sk["id"]}">\n{sk["content"].strip()}\n</skill>')
+        parts.append("\n".join(skill_blocks))
+    if skill_catalog_text:
+        parts.append(skill_catalog_text.strip())
+
+    # Layer 4a: Built-in runtime guidance — strictly mounted ONLY when enabled!
+    if has_submit_output:
+        parts.append(submit_output_prompt())
+    eff_spawn = can_spawn if can_spawn is not None else has_delegation
+    eff_comm = can_comm if can_comm is not None else has_delegation
+    if eff_spawn:
+        parts.append(delegation_prompt())
+    elif eff_comm:
+        parts.append(_COMMUNICATION_ONLY_PROMPT)
+    if has_ask_user:
+        parts.append(ask_user_prompt())
+    # P0-5: Inject schedulingGuidance ONCE and ONLY when toolScheduling is active AND tools exist!
+    if scheduling_limit is not None and active_tool_defs:
+        parts.append(f"<tool_scheduling>\n{scheduling_base_prompt(scheduling_limit)}\n</tool_scheduling>")
+
+    # Layer 4b: Domain tool usagePrompt — ONLY for currently active admitted tools!
+    usage_lines: list[str] = []
+    for tdef in active_tool_defs:
+        up = getattr(tdef, "usage_prompt", None)
+        if isinstance(up, str) and up.strip():
+            usage_lines.append(f'<tool_usage name="{tdef.name}">\n{up.strip()}\n</tool_usage>')
+    if usage_lines:
+        parts.append("\n".join(usage_lines))
+
+    return "\n\n".join(parts)
 
 
-def init_message(instructions: str) -> str:
-    """Assemble the persistent prefix text: guard fence plus declared instructions."""
-    system = load_fence()
-    if instructions:
-        system = system + "\n\n" + instructions
-    return system
+def provider_tool_receipt_messages(
+    messages: list[dict[str, Any]],
+    *,
+    supports_image: bool = True,
+    artifacts_dir: Path | None = None,
+    hydrate_artifacts: bool = True,
+    target_model_key: str | None = None,
+) -> list[dict[str, Any]]:
+    """Project internal logical messages into clean protocol-neutral wire messages.
 
-
-def build_generation_messages(instructions: str, content: str) -> list[dict]:
-    """Assemble the frozen message list for one generation request."""
-    return [
-        {"role": "system", "content": init_message(instructions)},
-        {"role": "user", "content": content},
-    ]
-
-
-def is_interrupt_note(message) -> bool:
-    """A persisted in-turn interrupt note.
-
-    It occupies a dense physical slot and is not model input. Recognition is
-    the ``kind`` only: the public page checks the fixed sentence, and dropping
-    the slot here must not renumber the survivors.
+    Shared identically by both main ``TurnDriver`` and ``conversation.sideband``
+    to guarantee 100% Prefix KV Cache parity. Opaque reasoning signatures/encrypted
+    payloads are preserved ONLY when the message's origin ``model`` strictly matches
+    ``target_model_key`` (``<providerId>/<modelId>``).
     """
-    return isinstance(message, dict) and message.get("kind") == "interrupt"
+    wire: list[dict[str, Any]] = []
+    for m in messages:
+        role = m["role"]
+        if role == "tool":
+            content = m["content"]
+            projected_parts: list[dict[str, Any]] | None = None
+            if m.get("parts"):
+                proj_text, proj_parts = project_parts_for_model(
+                    m["parts"],
+                    supports_image=supports_image,
+                    artifacts_dir=artifacts_dir,
+                    hydrate_artifacts=hydrate_artifacts,
+                )
+                if not supports_image:
+                    content = proj_text
+                else:
+                    projected_parts = proj_parts
+            t_entry: dict[str, Any] = {
+                "role": "tool",
+                "callId": m["callId"],
+                "content": content,
+            }
+            if projected_parts is not None:
+                t_entry["parts"] = projected_parts
+            if m.get("isError") is True:
+                t_entry["isError"] = True
+            if m.get("synthetic") is True:
+                t_entry["synthetic"] = True
+            wire.append(t_entry)
+        elif role == "assistant":
+            is_synthetic = m.get("synthetic") is True
+            origin_model = m.get("model")
+            if is_synthetic:
+                same_origin = False
+            elif target_model_key is not None:
+                same_origin = (
+                    isinstance(origin_model, str)
+                    and origin_model != ""
+                    and origin_model == target_model_key
+                )
+            else:
+                same_origin = isinstance(origin_model, str) and origin_model != ""
+            projected_blocks: list[dict[str, Any]] = []
+            for b in m.get("blocks") or ():
+                if same_origin:
+                    projected_blocks.append(dict(b))
+                elif b.get("type") == "reasoning":
+                    # Strip opaque cross-model / cross-gateway signatures & encrypted payloads
+                    text = b.get("text", "")
+                    if isinstance(text, str) and text:
+                        projected_blocks.append({"type": "reasoning", "text": text})
+                else:
+                    projected_blocks.append(dict(b))
+            entry: dict[str, Any] = {
+                "role": "assistant",
+                "content": m.get("content", ""),
+                "blocks": projected_blocks,
+            }
+            if isinstance(origin_model, str) and origin_model:
+                entry["model"] = origin_model
+            if m.get("toolCalls"):
+                entry["toolCalls"] = [
+                    {
+                        "id": tc["id"],
+                        "name": tc["name"],
+                        "arguments": tc["arguments"],
+                    }
+                    for tc in m["toolCalls"]
+                ]
+            if m.get("synthetic") is True:
+                entry["synthetic"] = True
+            wire.append(entry)
+        else:
+            content = m.get("content", "")
+            projected_parts = None
+            if m.get("parts"):
+                proj_text, proj_parts = project_parts_for_model(
+                    m["parts"],
+                    supports_image=supports_image,
+                    artifacts_dir=artifacts_dir,
+                    hydrate_artifacts=hydrate_artifacts,
+                )
+                if not supports_image:
+                    content = proj_text
+                else:
+                    projected_parts = proj_parts
+            u_entry: dict[str, Any] = {
+                "role": role,
+                "content": content,
+            }
+            if projected_parts is not None:
+                u_entry["parts"] = projected_parts
+            wire.append(u_entry)
+    return wire
 
 
-def without_interrupt_notes(messages):
-    """Drop interrupt notes without renumbering survivors.
-
-    Callers that pair by array index must use this same list. The physical
-    ``index`` on each survivor stays the journal slot.
-    """
-    return [message for message in messages if not is_interrupt_note(message)]
-
-
-def build_interactive_messages(history: list[dict],
-                               turns: dict | None = None,
-                               calls: dict | None = None) -> list[dict]:
-    """Project committed history and, when due, one adjacent stop note.
-
-    `history` physically starts with the prefix system message; the payload
-    keeps that prefix exactly once and appends the committed turn messages in
-    order, so no caller re-prepends the prefix. Committed bodies are never
-    rewritten. Interrupt notes are stored slots, removed before provider
-    pairing and before the stop-note splice, so a later one-to-one cursor
-    that also drops them stays aligned. When `turns` says the turn immediately
-    before the latest one is cancelled and its tool calls are already paired,
-    one system note is inserted in that gap. The note is not stored and is
-    not an assistant answer: its text is only that turn id, the stop code,
-    and how many paired calls carry that code on their committed error with
-    an isError receipt. The receipt body is not read, so a JSON details
-    receipt counts the same as the plain sentence.
-    """
-    messages = clone(without_interrupt_notes(history))
-    note = _adjacent_stop_note(messages, turns, calls)
-    if note is None:
-        return messages
-    current = _turn_ids(messages)[-1]
-    index = next(position for position, message in enumerate(messages)
-                 if message.get("turnId") == current)
-    messages.insert(index, note)
-    return messages
-
-
-def stop_note(turn_id: str, code: str, count: int) -> dict:
-    """The projection-only note injected into one frozen payload.
-
-    It is not a stored message: its text is exactly `STOP_NOTE` rendered from
-    the persisted turn facts, so no committed input can read as one.
-    """
-    return {"role": _STOP_NOTE_ROLE,
-            "content": STOP_NOTE.format(turn_id=turn_id, code=code,
-                                        count=count)}
-
-
-def is_stop_explanation(message) -> bool:
-    """True for this projection's stop note, never for a stored message.
-
-    Recognition re-renders the note from its captured fields, so only the exact
-    text `stop_note` emits matches, and only in the role that projection uses.
-    Source binding uses this to ignore the injection instead of counting it as
-    another original.
-    """
-    if not isinstance(message, dict) or message.get("role") != _STOP_NOTE_ROLE:
-        return False
-    content = message.get("content")
-    if not isinstance(content, str):
-        return False
-    matched = _STOP_NOTE.fullmatch(content)
-    if matched is None:
-        return False
-    return content == stop_note(matched[1], matched[2],
-                                int(matched[3]))["content"]
-
-
-def _turn_ids(messages) -> list[str]:
-    """Turn ids in first-seen order, ignoring the unscoped prefix."""
-    found = []
-    for message in messages:
-        turn_id = message.get("turnId") if isinstance(message, dict) else None
-        if isinstance(turn_id, str) and turn_id and (
-                not found or found[-1] != turn_id):
-            found.append(turn_id)
-    return found
-
-
-def _adjacent_stop_note(messages, turns, calls) -> dict | None:
-    """The stop note for the cancelled turn directly before the latest one."""
-    if not isinstance(turns, dict):
-        return None
-    turn_ids = _turn_ids(messages)
-    if len(turn_ids) < 2:
-        return None
-    previous = turn_ids[-2]
-    record = turns.get(previous)
-    if (not isinstance(record, dict) or record.get("status") != "cancelled"
-            or record.get("turnId") != previous
-            or not _calls_paired(messages, previous)):
-        return None
-    code = record.get("code")
-    if not isinstance(code, str) or code == "":
-        code = record["status"]
-    return stop_note(previous, code,
-                     _stop_receipts(messages, previous, code, calls))
-
-
-def _calls_paired(messages, turn_id) -> bool:
-    """Whether every assistant call of this turn already has a tool message."""
-    receipts = set()
-    calls = []
-    for message in messages:
-        if not isinstance(message, dict) or message.get("turnId") != turn_id:
-            continue
-        if message.get("role") == "tool":
-            receipts.update(_identifiers(message, ("callRef", "callId")))
-        elif message.get("role") == "assistant":
-            declared = message.get("toolCalls")
-            if not isinstance(declared, list):
-                continue
-            for call in declared:
-                if isinstance(call, dict):
-                    calls.extend(_identifiers(call, ("callRef", "id")))
-    return all(ref in receipts for ref in calls)
-
-
-def _identifiers(record, keys) -> list[str]:
-    """The first present string identity of one call or receipt."""
-    for key in keys:
-        value = record.get(key)
-        if isinstance(value, str) and value:
-            return [value]
-    return []
-
-
-def _stop_receipts(messages, turn_id, code, calls) -> int:
-    """Paired calls whose committed error code is this stop, not the body text.
-
-    `calls` is the persisted call table keyed by callRef. A receipt counts
-    only when its tool message is `isError` and that call's `error.code`
-    equals the turn's stop code. JSON details and the plain sentence are the
-    same fact; a body that merely mentions the code is not.
-    """
-    if not isinstance(calls, dict):
-        return 0
-    counted = set()
-    for message in messages:
-        if (not isinstance(message, dict)
-                or message.get("turnId") != turn_id
-                or message.get("role") != "tool"
-                or message.get("isError") is not True):
-            continue
-        ref = message.get("callRef")
-        record = calls.get(ref) if isinstance(ref, str) else None
-        error = record.get("error") if isinstance(record, dict) else None
-        if (isinstance(error, dict) and error.get("code") == code
-                and ref not in counted):
-            counted.add(ref)
-    return len(counted)
+def build_model_messages(
+    *,
+    system_prompt: str,
+    raw_messages: list[dict[str, Any]],
+    compaction_view: dict[str, Any] | None = None,
+    staged_backfills: list[dict[str, Any]] | None = None,
+    scheduling_messages: list[dict[str, Any]] | None = None,
+    supports_image: bool = True,
+    artifacts_dir: Path | None = None,
+    hydrate_artifacts: bool = True,
+    target_model_key: str | None = None,
+) -> list[dict[str, Any]]:
+    """Assemble full wire message list ``[system, ...effective_history, ...scheduling_deliveries]``."""
+    projected = project_effective_messages(raw_messages, compaction_view, staged_backfills)
+    wire = [{"role": "system", "content": system_prompt}]
+    wire.extend(
+        provider_tool_receipt_messages(
+            projected,
+            supports_image=supports_image,
+            artifacts_dir=artifacts_dir,
+            hydrate_artifacts=hydrate_artifacts,
+            target_model_key=target_model_key,
+        )
+    )
+    if scheduling_messages:
+        wire.extend(
+            provider_tool_receipt_messages(
+                scheduling_messages,
+                supports_image=supports_image,
+                artifacts_dir=artifacts_dir,
+                hydrate_artifacts=hydrate_artifacts,
+                target_model_key=target_model_key,
+            )
+        )
+    return wire

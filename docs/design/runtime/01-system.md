@@ -1,133 +1,117 @@
-# 1. 服务边界
+# 1. 系统边界、工具双层隔离与对话合理性护栏
 
-本章定义 Solaris Agent 的部署前提、核心领域对象、模块依赖方向、会话配置装配、主体与数据来源追踪，以及工具权限控制与执行门机制。
+> **架构状态说明**：本章定义 Solaris Agent 分层运行时架构的部署前提、核心领域实体、单向模块依赖、**内置运行时工具与领域业务工具的双层隔离机制**、**业务鉴权外置与对话间合理性护栏原则**，以及对接统一 HITL 交互通道的工具执行门。
 
-- **当前已实现范围（v0.2.0）**：四类 channel、三态授权与来源追踪、`channel.configuration` 有限配置选项与 `skills` 目录预选固定知识、输入树共享调用预算、本机与 Streamable HTTP MCP 工具、按 `limits.maxConcurrentTools` 并发的普通工具批次、工具原始证据与有界模型投影分离、`read_artifact`（读取当前对话已终结工具的证据附件）均已在三语言交付。
-- **后续阶段目标设计**：按需 `load_skill` 工具、通用准备 hook、基于小模型的工具权限自动分类（`permissionClassification`，§1.7）以及跨对话附件交付仍属后续设计，在对应小节中明确标注。
+## 1.1 部署范围与单卷独占前提
 
-## 1.1 部署范围
+Solaris Agent 作为进程内原生 SDK 运行在业务自有服务器或容器进程中，数据目录（`dataDir`）挂载持久化存储卷：
 
-SDK 运行在自有服务器或容器内的单服务进程中，数据目录挂载持久卷（避免写入容器临时层）。同一数据卷在同一时刻只允许一个服务进程持有操作系统级独占写锁；在单个服务进程内部，多个不同 `Session` 可以并发执行。
+1. **单数据卷独占写锁**：同一 `dataDir` 在任意时刻只允许一个 `Server` 实例持有操作系统文件级独占写锁。服务异常退出时锁句柄自动释放，绝不采用基于超时或 PID 文件的猜测式抢锁。
+2. **多会话并发与单写日志串行**：同一服务进程内可并发打开并运行任意多个独立的 `Session`；单个 `Session` 内部可同时活跃多个 `Conversation`，它们的模型流式请求与外部工具调用在锁外并发执行，而状态变更统一经由会话级单写日志队列（`SessionJournal`）串行落盘。
+3. **多副本扩展边界**：单卷独占省去了跨节点分布式事务与外部消息总线。若生产环境需水平扩展多个服务容器，应在接入网关层按 `sessionId` 实施一致性路由，确保同一会话在单时刻仅由一个节点挂载读写。
+4. **默认零隐式高危能力**：SDK 核心不内置本地 Shell、代码解释器或任意外部网络工具；一切外部业务查询或变更工具均须由宿主显式注册并装配到指定 `Profile`。
 
-单进程独占数据卷的设计省去了分布式租约、外部消息队列和跨节点两阶段提交。若未来需要将水平副本扩展到多个容器，必须先在宿主层引入会话路由与单写归属协调，不能让多个容器直接挂载同一可写目录同时打开同一个 `Session`。
+## 1.2 核心领域实体体系
 
-SDK 默认不内置 shell、本地代码执行或任意数据库连接工具。业务场景所需的外部查询或操作工具由对应 channel 显式注册并声明权限上限。进程内注册的本机工具函数属于可信部署代码；运行时的工具权限检查用于约束模型调用与主体数据访问范围，不替代操作系统或容器沙箱对不可信二进制代码的隔离。
+运行时由一组职责正交、语义自洽的 Agent 领域实体构成：
 
-## 1.2 对象及其范围
-
-运行时围绕实际持久化和恢复所需的最小领域对象构建，不引入跨通道混用的通用 Task、Run、Step 持久实体或脱离会话生命周期的独立 Subagent：
-
-| 对象 | 职责与持久范围 |
+| 领域实体 | 核心职责与持久化边界 |
 |---|---|
-| `Channel` | 一类业务场景（`generation`、`workflow`、`interactive`、`loop`）的服务入口、指令、工具上限与校验规则定义 |
-| `Session` | 持久存储、主体归属与锁定配置的边界，维护有序 JSONL 提交日志与不可变附件目录 |
-| `Submission` | 一次经持久接纳的业务输入，记录幂等 `requestId`、输入来源、解析结果、截止时间与投递状态 |
-| `Conversation` | 独立的消息历史与有效模型上下文容器，供多轮交互或单轮专项调查使用 |
-| `Turn` | `Conversation` 内的一轮处理周期，可纳入一条起始输入及若干中途 `steer` 补充输入，记录模型请求、工具批次与最终结果 |
-| `ConversationConfig` | 模型标识、角色指令、采样参数、上下文预算与可用工具列表的纯配置数据，创建会话或对话时锁定 |
+| `Server` | 运行时装配根实例：持有数据卷独占锁，管理模型提供商目录（`providers`）、领域业务工具注册池（`registeredTools`）、角色画像目录（`profiles`）、全局交互默认配置与已打开会话句柄表 |
+| `Profile` | 声明式角色画像与契约模板：定义一类对话的角色指令、候选模型范围、允许挂载的领域业务工具白名单、是否允许询问用户（`allowAskUser`）、委派上限、异步工具并发与互斥配置、上下文压缩配置与轮次交付策略（`CompletionPolicy`） |
+| `Session` | 持久工作区与协作容器：维护单写事件日志 `main.jsonl`、不可变附件库 `artifacts/`、对话注册表（`ConversationRegistry`）、统一 HITL 交互通道（`InteractionChannel`）与当前前台焦点标识 `foregroundConversationId` |
+| `Conversation` | 有状态推理与执行载体：拥有唯一 `conversationId`、父子拓扑关系（`parentId`、`depth`）、存续策略（`retention: 'persistent' \| 'ephemeral'`）、当前生效绑定（`activeBinding`）、异步推理循环（`ReActLoop`）、多轨工具调度器（`ToolScheduler`）与上下文管理器（`ContextManager`） |
+| `Turn` | 单轮活跃执行周期：一个 `Conversation` 从 `Idle` 待命态被外部指令或跨对话来信唤醒，直至满足 `CompletionPolicy` 闭合回 `Idle`（或归档为 `Closed`）的一次完整自治闭环；持有每轮独立重置的软配额计数器 |
+| `Directive` | 幂等控制与配置变更事务：由控制切入时机 `Control`（`followUp` \| `steer` \| `interrupt` \| `cancel`）与无序正交行为集 `BehaviorSet`（追加消息、热切模型/推理强度、收放工具/技能等）组成 |
+| `InteractionRequest` | 统一 HITL 交互通道上的持久化待决请求单：承载任意对话发起的 `ask_user` 提问或 `tool_approval` 权限审批，绑定有限截止时间 `expiresAt` 与默认超时回退策略 |
+| `SidebandRun` | 对话级旁路采样实例：基于目标 `Conversation` 最新闭合上下文单元快照发起的无侵入单次采样任务，通过可配置的 `onComplete(output, commit)` 安全回写合成工具记录或上下文压缩视图 |
+| `CompactionView` | 选择性区间压缩视图：由 `ContextManager` 维护的不可变上下文投影记录，描述闭合单元区间 `[u_1 .. u_N]` 中哪些片段原样保留（`keep`）、哪些片段替换为结构化摘要（`compact`） |
 
-四类通道按各自的推进方式组合上述对象：
-
-- `generation`：在 `Session` 内直接处理唯一 `Submission` 并记录模型请求与输出校验结果，不创建 `Conversation` 或 `Turn`。
-- `workflow`：在 `Session` 内保存与业务 `Submission` 关联的流程检查点（`checkpoint`），由程序按阶段发起直接模型请求或创建受监督的调查 `Conversation`。
-- `interactive`：初始化唯一主 `Conversation`，持续接纳外部输入并按轮次（`Turn`）推进：`followUp` 依次从队首启动新 `Turn`，`steer` 在主步（step）边界并入当前活动 `Turn` 并共享该轮结果，`interruptAndSend` 先停止当前活动 `Turn` 再以新输入开启下一轮。
-- `loop`：在同一 `Session` 内保存固定间隔调度，每次触发生成一条独立 `Submission` 与对应的 `workflow` 检查点，各轮之间不自动复用历史上下文。
-
-通过委派（`delegation`）或 workflow `investigate` 创建的调查对话在结构上仍是普通 `Conversation`，“父子关系”仅表达本次创建的监督归属与结果交付方向：workflow 调查归属于当前流程 `Submission` 与稳定配置键 `key`，模型委派子对话归属于发起方 `Turn` 的工具调用 `callRef`。父级负责生命周期监督与取消收尾，子对话产出的候选结论须经父级核验后采用，材料读取权限仍按数据来源独立复核。
-
-## 1.3 依赖方向
+## 1.3 五层单向依赖架构
 
 ```mermaid
 flowchart TB
-    Client["上游调用方 / 参考 HTTP 适配层"] --> Server["Server：卷锁、模型目录、工具注册与通道装配"]
-    Server --> Channel["Channel：generation / workflow / interactive / loop 入口"]
-    Channel --> Core["Core：对话调度、上下文组装、三态授权、工具执行门与委派"]
-    Core --> Storage["Storage：单会话串行提交队列、JSONL 日志与不可变附件"]
-    Core --> LLM["LLM：Provider 协议适配与 BYOK 凭证解析"]
-    Core --> Tools["Tools：本机工具与 Streamable HTTP MCP 客户端"]
+    Host["1. 宿主编排与外部接入层：业务鉴权与流程编排 · 外部时钟/事件触发器 · HITL 消费对接 (HTTP/IM/工单/MQ)"]
+    Interface["2. 会话服务接口层：Session 生命周期 · 对话注册操控 · Directive 事务 · InteractionChannel 接口 · Sideband · Watch"]
+    Topology["3. 对话拓扑与交互通道层：ConversationRegistry · InteractionChannel · 跨对话协同 · DependencyWaitGraph"]
+    Execution["4. 对话执行与上下文层：ReActLoop · ToolScheduler · ContextManager · SidebandRunner"]
+    Foundation["5. 日志、配额看门狗与外部适配层：工具执行门 · 分层配额看门狗 · SessionJournal · 模型与工具适配器"]
+
+    Host --> Interface --> Topology --> Execution --> Foundation
 ```
 
-各层遵循单向依赖：
+各层严格保持自上而下的单向依赖：
 
-- `Server` 与 `Channel` 负责装配期校验与会话入口路由，将业务定义转化为 `Core` 可执行的锁定配置。
-- `Core` 驱动状态机流转、权限复核与预算控制，所有持久状态变更均通过 `Storage` 的单会话串行提交接口落盘。
-- `LLM` 与 `Tools` 作为受控外部 I/O 适配层被 `Core` 调用，不直接读写 `Storage` 日志，也不绕过 `Core` 自行决定重试或提交业务终态。
+- **宿主编排层**负责业务身份认证、业务状态权限判定、多阶段流程控制以及选择何种通知渠道对接 `InteractionChannel`，不直接读写内部日志或调度队列；
+- **拓扑与执行层**保障对话之间的拓扑合法性、HITL 挂起与超时兜底、状态机流转及并发协调，一切持久状态修改统一提交至 `SessionJournal`；
+- **模型与工具适配器**作为受控外部 I/O 通道被调用，不在底层私自做隐式重试或越过 `SessionJournal` 提交状态。
 
-## 1.4 组装与配置
+## 1.4 内置运行时工具与领域业务工具的双层隔离
 
-服务启动时通过 `createServer`（或对应语言的构建入口）一次性登记模型服务商目录（`providers`）、全局可用工具（`registeredTools`）与业务通道（`channels`）：
+SDK 将工具体系严格划分为**内置运行时工具（Runtime Tools）**与**领域业务工具（Domain Tools）**两个独立层次：
 
-1. **工具注册与三级过滤**：
-   - `server.registeredTools` 登记工具的公开名称、描述、参数 JSON Schema、幂等/恢复属性及执行实现。注册仅代表进程内存在该实现，不自动向任何通道开放。
-   - `channel.tools` 声明该通道允许使用的用户工具上限；省略时默认无用户工具。
-   - `conversation.tools` 声明具体对话选用的工具列表：省略时继承所属 `channel.tools` 上限；显式传入空列表 `[]` 时禁用全部用户工具；显式传入工具名列表时与 `channel.tools` 求交集。
-   - 最终生效的用户工具集合在对话创建时固定并写入日志，同时用于生成模型可见的工具 Schema 与执行派发校验。系统内置工具（调查和委派子对话的 `end`、委派生命周期工具 `conversation_create`/`observe`/`cancel` 与通信工具 `conversation_message`）由运行时按通道类型与代数规则单独注入，禁止用户手工同名覆盖；`read_artifact` 需在 `channel.tools` 中显式声明方可启用。
-2. **MCP 工具接入与 Schema 锁定**：
-   - 远端 MCP 工具采用官方客户端通过 Streamable HTTP 协议接入，由宿主配置服务地址与显式凭证引用。
-   - 会话创建或首次锁定工具定义时，运行时保存远端工具的名称、描述与输入 Schema 快照。后续恢复或派发前若发现远端 MCP Server 声明的同名工具 Schema 与会话锁定快照不一致，拒绝隐式按新 Schema 派发，防止工具语义漂移改变进行中的调查行为。
-3. **会话级有限配置选项（`channel.configuration`）**：
-   - 通道可声明允许调用方在会话内调整的有限配置项：默认模型候选集（`models`）、采样温度范围、知识目录选择（`knowledge`）以及整棵输入树共享的模型/工具调用次数上限（`limits.maxModelCalls`、`limits.maxToolCalls`）。
-   - `configuration.knowledge` 指定本地技能目录（`directory`）与允许选择的技能 ID 列表。会话创建时从该目录读取允许 ID 对应的 `SKILL.md` 正文并固定快照；每次业务输入被持久接纳时，冻结该输入选用的配置、技能 ID（记为 `skill:<id>` 来源）与调用预算。输入接纳后，其主对话及派生的全部子调查共享该冻结配置与调用预算；后续通过 `configure` 修改会话默认配置仅影响未来的新输入。
+### 1.4.1 内置运行时工具（Runtime Tools）
 
-## 1.5 主体、数据范围和来源追踪
+内置运行时工具由 SDK 核心定义与实现，按当前对话 `Profile` 开启的能力开关同源自动装配（同时同源注入第 4a 层提示词），**禁止宿主在 `registeredTools` 中注册同名工具覆盖**：
 
-每个会话在创建时绑定来自可信调用入口的主体身份 `Principal`（包含 `namespace`、`id` 与可选 `scope`）。主体身份写入会话初始化记录后不可更改；后续读取、提交、执行、取消、分叉、配置与删除操作均以调用方当前传入的 `Principal` 对比会话归属并调用宿主 `authorize` 回调。
+| 内置工具名 | 所属调度轨 | 自动装配条件 | 核心意图与职责 |
+|---|---|---|---|
+| `ask_user` | `SuspendWait` | `humanInteraction.allowAskUser === true` | 通过统一 `InteractionChannel` 向外部用户发起提问/选项确认并等待回复；超时未回默认返回超时提示给 LLM（详见 [第 20 章](20-human-interaction-channel.md)） |
+| `submit_turn_output` | `ExclusiveTerminal` | `Profile.completion.mode` 为 `'strict'` 或 `'collaborative'` | 提交符合 `outputSchema` 的本轮结构化产出，并触发宿主 `validate` 确定性校验门 |
+| `conversation_spawn` | `ImmediateControl` | 开启 `delegation` 且当前 `depth < maxDepthCeiling` | 按允许的子 `Profile` 派生受监督子对话并立即启动其首轮 `Turn` |
+| `conversation_observe` | `ImmediateControl` / `SuspendWait` | 开启 `delegation` 或同树存在协同对话 | 即时查询目标对话状态（`wait=false`），或零采样挂起等待目标进展与外部信号唤醒（`wait=true`） |
+| `conversation_ask` | `ConcurrentPool` | 开启跨对话协同能力 | 基于目标对话 `sideband` 发起只读快照问答，并在提问端与被问端双向留痕 |
+| `conversation_send` | `ImmediateControl` | 开启跨对话协同能力 | 向目标对话收件箱可靠投递补充线索，并在目标处于 `Idle` 时按策略自动唤醒新轮次 |
+| `conversation_cancel` | `ImmediateControl` | 开启 `delegation` | 级联取消并关闭调用方名下指定的后代子对话子树 |
+| `background_task` | `ImmediateControl` / `SuspendWait` | 开启长驻后台任务或装配 `kind: 'service'` 常驻工具时按需挂载 | 查询、取消、解绑（`detach`）或显式挂起等待（`wait`）长驻后台任务与服务 |
+| `read_artifact` | `ExclusiveSerial` | 启用大结果附件续读（默认开启） | 按 UTF-8 安全字节范围分页精读本对话已落盘的大体积工具原始证据 |
+| `recall_context` | `ExclusiveSerial` | 启用压缩历史精读召回 | 检索并精读当前对话分支路径上已被压缩折叠的历史闭合单元内容 |
+| `search_skills` / `load_skill` | `ImmediateControl` | `Profile.knowledge` 配置了按需技能集 | 在会话锁定的技能快照中检索并按需加载 `SKILL.md` 领域方法正文 |
 
-宿主 `authorize` 回调接收当前主体、会话归属、动作类型（`create`、`submit`、`read`、`execute`、`cancel`、`rewind`、`delete`、`configure`）、通道标识以及本次操作涉及的模型身份（`model`）和数据来源集合（`sources`），返回三态结果：
+此外，运行时内部用于将跨对话问答与收件箱来信写回历史上下文的配对工具名 **`conversation_consulted`** 与 **`conversation_inbox_delivery`** 属于**只写历史留痕标识（Synthetic History Symbols）**：它们仅出现在已提交历史消息的 `synthetic: true` 配对结构中，**不挂载到出站请求的 `tools` 可调声明表内**。
 
-| 授权返回 | 读取与控制入口行为 | 后台执行与恢复行为 |
-|---|---|---|
-| `allow`（允许） | 正常返回视图或执行控制动作 | 继续派发模型请求、执行工具或推进阶段 |
-| `deny`（明确拒绝） | 立即以 `forbidden`（HTTP 403）拒绝，不暴露受保护正文 | 运行中撤权使当前输入或工具以权限错误失败收尾；恢复检查被拒时阻止执行 |
-| `unknown`（暂不可确认） | 立即以 `authorization-unavailable`（HTTP 503）拒绝，不修改状态 | 写入 `blocked` 检查点并暂停派发，保留已有进度与截止计时，待宿主显式 `recover` |
+### 1.4.2 领域业务工具（Domain Tools）装配与边界锁定
 
-为确保模型上下文与对外输出不发生越权材料泄漏，运行时对进入会话的每一份材料维护单调累加的来源标识（`sources`）：
+1. **全局注册池（`server.registeredTools`）**：宿主在服务启动时统一登记领域工具的 `name`、`description`、`inputSchema`、执行函数 `execute`、幂等标识 `idempotent`、可选人工审批规则 `approvalPolicy`，以及**工具专属提示词说明 `usagePrompt`**（仅在装配该工具的对话中注入上下文第 4b 层，详见 [第 15.1 节](15-context.md#151-八层确定性请求组装管线)）。
+2. **角色白名单（`profile.tools`）**：声明该 `Profile` 允许访问的领域工具上限（省略时默认为空列表 `[]`）。
+3. **出生锁定与运行期动态收放（`birthTools` & `activeBinding.tools`）**：
+   - 对话创建时计算 `birthTools = intersect(profile.tools, requestedTools)` 并写入 `ConversationRecord`，作为该对话不可突破的领域工具范围（后续执行 `reparent` 变更父对话亦不会串改或扩大 `birthTools`）。
+   - 运行期宿主可通过 `Directive` 的 `BehaviorSet.tools` 在 `birthTools` 子集内动态收放当前轮可见工具面（保存于 `activeBinding.tools`）。
+4. **远端 MCP 工具 Schema 快照锁定**：通过 Streamable HTTP 接入的远端 MCP 工具在会话初始化绑定时持久化名称、描述与参数 Schema 快照；恢复或后续派发前一旦发现远端同名工具 Schema 发生变更，立即以 `implementation-incompatible` 拒绝隐式派发。
 
-- **初始与配置来源**：业务输入携带 `inputSources`（缺省为 `input:<requestId>`），选中的技能携带 `skill:<id>`，通道固定知识携带声明的来源标识。
-- **工具来源**：每次工具调用根据工具定义声明的静态 `sources` 与动态 `resolveSources(args)` 计算本次调用的数据来源，并在保存工具证据时写入记录。
-- **保守传播与复核**：模型请求冻结时汇总其固定指令、有效历史、摘要覆盖区间及新增材料涉及的全部 `sources`。派发模型请求前、恢复在途工作前、通过 `ask` 跨对话问答前以及向调用方返回消息、进度、响应或结果前，均按完整 `sources` 集合重新核对当前主体的 `read`/`execute` 权限。任何一项必需来源被撤权时，直接拒绝派发或拒绝读取，绝不通过静默删减历史消息或裁剪摘要来绕过权限检查。
+## 1.5 职责边界：业务鉴权外置与对话间合理性护栏
 
-## 1.6 角色、模型选择与工具权限
+Solaris Agent 不在 SDK 内部内置业务身份鉴权系统：当前请求者身份、租户归属与外部业务数据库访问权限完全由业务方在宿主网关、业务编排层或领域工具 `execute` 内部根据实时业务状态自行判定。SDK 内部仅专注保障 **`Conversation` 之间的结构与交互合理性**：
 
-通道内的每个对话（`interactive` 主对话、`workflow` 阶段调查对话、受监督委派的目标子对话）均由一份 `ConversationConfig` 描述。配置直接绑定具体的 `providerId/modelId`、角色指令与工具列表，不设运行期动态切换角色的抽象层：
+1. **父子拓扑与配额合理性**：校验父子归属关系有效、`reparent` 不产生自指或子树环路、委派层级不超过 `maxDepth` / `remainingDepth`、即时并发活跃子对话不超过 `maxActiveChildren`；
+2. **跨对话控制边界合理性**：`conversation_cancel` 严格限制只能取消调用方自身后代子树 `Subtree(caller)` 内的子对话（禁止子撤父、兄弟互撤）；`conversation_ask` / `conversation_send` / `conversation_observe` 校验目标存在于同一 `Session`、非自指且存续状态合法；
+3. **依赖等待无死锁合理性**：通过内存实时有向图 `DependencyWaitGraph` 拦截一切自等待、子等祖先、多对话循环互等以及会引发等待环路的 `reparent` 迁移；
+4. **单对话能力与消息结构合理性**：确保对话仅能执行其 `birthTools` 与内置开关允许的工具（未开启 `allowAskUser` 则不可调用 `ask_user`），并严格维护工具调用配对闭合与闭合单元完整性。
 
-- **模型选择**：配置中的 `model` 必须匹配 `server.providers` 目录中已登记的完整 `providerId/modelId`（若启用 `channel.configuration.models` 则在候选集内选择）。派发前将所选 `model` 传入宿主 `authorize` 回调校验模型使用权。
-- **工具集合独立求交**：无论是主对话、workflow 调查还是多层委派子对话，其可用用户工具始终由各自 `ConversationConfig.tools` 与 `channel.tools` 上限求交得出，不与父对话自身选用的工具集合做二次求交（例如父对话可仅配置规划与委派工具，而将具体日志查询工具授予子调查对话）。
-- **工具上下文（`ToolContext`）**：工具执行时接收该调用及所属对话的身份快照。停止和期限由运行时负责。在开发中的 SDK 里，冻结的 interactive 主请求恰含一条带可信提交者的外部输入时，普通工具的 execute 授权及上下文各有一份 `submitter`。宿主可为指定 MCP 工具启用签发与结果投影，断言通过请求元数据传递。 [提交者和 MCP 断言](../../../openspec/changes/2026-11-19-tool-submitter/design.md)
+## 1.6 工具执行门与对接统一通道的审批挂起门
 
-## 1.7 工具权限分类（后续阶段目标设计）
+模型输出的每一个领域工具调用在触发宿主 `execute()` 函数前，依次经过四步确定性执行门校验：
 
-> **状态说明**：本节描述基于安全分类模型对工具调用参数做细粒度动态判定的目标架构，**当前 v0.2.0 尚未实现**。当前 SDK 完全通过宿主 `authorize` 回调与工具静态/动态 `sources` 执行确定性权限检查。
+```mermaid
+flowchart LR
+    Step1["1. 参数解析、工具范围与大参数附件化\n(prepared / preparedArtifact)"] --> Step2["2. 轮次状态与单轮配额核验"]
+    Step2 --> Step3{"3. 人工审批策略判定\n(allow / deny / require_approval)"}
+    Step3 -- "require_approval" --> Hold["向 InteractionChannel 投递 tool_approval 单\n释放业务并发槽位并 await 结果\n(绑定有限 approvalTimeoutMs)"]
+    Hold -- "resolve({approved:true})" --> Step4["4. 落盘 dispatchStarted: true\n调用宿主 execute()"]
+    Step3 -- "allow" --> Step4
+    Hold -- "驳回 或 超时未审批" --> Fail["默认跳过 execute() 使该次工具调用失败\n生成 isError:true 回执返回 LLM"]
+    Step3 -- "deny" --> Fail
+```
 
-在未来的扩展设计中，针对参数空间复杂、难以仅靠静态规则穷举风险的查询或操作工具，通道可选配独立的权限分类步骤（`permissionClassification`）：
+1. **工具范围校验与大参数不可变转存**：核验该工具属于当前对话激活的 `activeBinding.tools` 并校验 JSON Schema；超过 `8192` 字节的大参数先原子写入 `artifacts/<sha256>` 保存 `preparedArtifact` 引用。
+2. **轮次资格与单轮配额核验**：核对所属对话未处于取消清场路径、未超出单轮工具调用上限 `maxTurnToolCalls`。
+3. **对接统一 `InteractionChannel` 的权限审批门（详见 [第 20.3.3 节](20-human-interaction-channel.md#2033-内置机制二tool_approval-工具权限审批门)）**：
+   - 领域工具声明 `approvalPolicy: 'always'` 或 `evaluateApproval` 返回 `require_approval` 时，执行门向 `session.interactions` 写入 `kind: 'tool_approval'` 待决单（尚未写 `dispatchStarted`，崩溃完全安全），立即释放 `ConcurrentPool` 槽位并异步等待通道结算；
+   - 宿主通过通道回填批准则推进至第 4 步派发；回填驳回或**到达 `approvalTimeoutMs` 超时未审批**时，默认一律跳过宿主 `execute()`，将该工具调用标记为失败并返回配对错误回执给 LLM，绝不永久阻塞或超时盲目放行。
+4. **派发前持久留痕与崩溃重入保护**：调用外部 `execute()` 前必须先持久化 `dispatchStarted: true`。崩溃恢复时，声明 `idempotent: true` 的工具可安全重执行；非幂等已派发工具一律收敛为 `result-unknown` 错误回执。
 
-- 在工具参数通过 JSON Schema 校验且宿主基础 `authorize` 允许后，若工具声明需要分类审查，运行时通过无工具的 `explicit` 辅助采样调用指定的小模型，仅传入工具定义、已校验参数与通道声明的安全判据，输出确定性的允许、拒绝或需人工确认分类。
-- 分类结果及依据随该工具 `callRef` 持久化保存，进程恢复时直接读取已保存的分类结论，不重复发起分类采样。模型对话历史中的自由文本不进入分类器输入，防止提示词注入干扰权限判定。
+## 1.7 工具原始证据与 8 KiB 有界模型投影分离
 
-## 1.8 工具执行门与恢复重入规则
-
-当模型响应包含工具调用（`toolCalls`）时，运行时在单个会话内按确定顺序将其转化为持久化的工具调用记录（`callRef`），并在每次实际调用外部工具前经过统一的执行门（Execution Gate）：
-
-1. **参数解析与大参数落盘**：先解析模型输出的原始 JSON 参数字符串并按工具 Schema 校验。解析后的结构化参数保存在工具记录的 `prepared` 字段中；若序列化字节数较大（受 `maxArtifactBytes` 约束），则写入不可变附件并保存 `preparedArtifact` 引用。冷恢复时直接读取已保存的准备快照，不重新解析原始字符串。
-2. **执行前权限与资格核验**：检查所属 `Turn` 和 `Session` 是否已有停止决定、是否已过截止时间、是否超出输入树共享的 `maxToolCalls` 额度，并调用宿主 `authorize` 复核当前主体的 `execute` 权限及本次调用涉及的 `sources`。任一条件不满足时，直接生成对应的配对错误/停止回执，不触发外部工具函数。
-3. **派发标记与崩溃重入判定**：外部工具一旦开始执行，在收到返回结果前可能发生进程崩溃。为避免重启后盲目重放非幂等外部动作，运行时在调用外部函数前先持久化派发标记（`dispatched`），并在恢复已派发但尚无证据结果的调用时按工具声明的重入策略处理：
-   - **纯只读或幂等工具（`idempotent: true`）**：在剩余期限和当前权限允许时，可沿用原 `callRef` 与已保存参数重新执行。
-   - **非幂等且无外部状态核验手段的工具（默认保守策略）**：一旦已写入派发标记但在证据落盘前崩溃，恢复时严禁自动再次执行，直接将该调用收敛为 `result-unknown`（外部执行结果未知）并生成配对错误回执，由上层流程或用户决定后续动作。
-
-同一个 `Conversation` 内同一模型响应产生的工具批次默认串行执行；当宿主配置 `limits.maxConcurrentTools > 1` 时，连续的普通外部工具调用按该上限有界分组并发执行，而系统协调工具（`end`、`conversation_create`/`observe`/`cancel`/`message`）始终作为独立串行栅栏执行。无论串行还是分组并发，必须等当前批次全部工具调用均产生配对回执后，才允许准备下一次模型请求。
-
-## 1.9 工具输出、证据保存与有界投影
-
-外部数据源（如 SIEM 日志检索、威胁情报查询或沙箱报告）返回的单次原始结果可能达到数兆字节，既不能丢失原始取证依据，也不能原样塞入模型上下文导致窗口溢出。运行时将工具输出拆分为**原始证据（Evidence）**与**模型有界投影（Model Projection）**两层：
-
-为指定 MCP 工具配置提交者断言时，工具适配器先让宿主投影 MCP 成功文本，证据管道只接收投影后的值。 [受保护 MCP 的结果边界](../../../openspec/changes/2026-11-19-tool-submitter/design.md)
-
-1. **工具证据**按序列化后的 UTF-8 字节计量。超过 8192 字节的结果保存为会话附件，调用记录用 `{artifactRef, bytes}` 指向它。附件标识为内容的 SHA-256。
-2. **模型回执**使用工具的格式化文本或语言实现的默认投影，正文上限为 8192 字节。当前普通截断路径保留 UTF-8 前缀及标记，引用对应原始证据。读页再次经过普通投影时也可能超限，导致模型收不到完整游标。[已复核的分页行为](../../comparisons/on-demand-tools-skills-and-recall.md)
-3. **原子配对提交**：格式化后的模型投影、候选终态与关联的 `Conversation` 工具回执消息在同一提交批次中落盘。若格式化函数抛出异常，保留已落盘的原始证据，将该次工具调用记为失败并生成有界错误回执，不会重新执行外部 `execute`。
-
-### 受控附件分页读取（`read_artifact`）
-
-SDK 在启用了工具的对话请求中提供系统工具 `read_artifact({artifactRef,offset,limit})`。`offset` 使用 UTF-8 字节偏移，`limit` 为 1–8192 的切片字节上限。成功页有 `artifactRef`、`text`、`nextOffset`、`done` 四个字段。当前实现把字符内部的起点向后对齐到下一字符边界。
-
-读取先核对所选分支及本对话的原产出，再先后复核读取工具操作与原产出工具具体资源的当前 `read` 权限，来源取自原产出。完整页编码、展示文本的首个续读偏移及恢复边界见[附件续读设计](../../../openspec/changes/archive/2026-11-22-make-artifact-references-readable/design.md)。
+1. **全量证据附件化**：工具原始输出超过 `8192` UTF-8 字节时，完整保存至 `artifacts/<sha256>`，调用记录仅保留 `{ artifactRef, bytes }`。
+2. **有界模型可见回执**：进入模型上下文的回执正文限制在 `8192` UTF-8 字节以内，超限部分附带 `artifactRef` 供模型按需调用 `read_artifact({ artifactRef, offset, limit })` 分页读取。
+3. **单批原子闭合**：原始证据引用、格式化投影与工具状态更新在同一 JSONL 提交行原子落盘。

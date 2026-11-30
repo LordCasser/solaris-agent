@@ -1,11 +1,11 @@
 # Solaris Macro Observatory
 
-`examples/macro-observatory/` 是基于 `solaris-agent` TypeScript SDK 0.3.0 公开包入口构建的自包含宏观金融研究与监测示例应用。
+`examples/macro-observatory/` 是基于 `solaris-agent` TypeScript SDK 0.4.0 公开包入口构建的自包含宏观金融研究与监测示例应用。
 
 ## 职责边界
 
-- **应用层职责（本目录）**：维护宏观与市场监测频道声明、外部行情与新闻采集、MCP 金融知识库接入、SQLite 报告与证据归档、只读 HTTP API 以及 React/Vite 前端工作台。
-- **SDK 职责（`solaris-agent` 包）**：提供进程内 `AgentServer`、Loop 周期调度、模型与工具调用执行、持久化恢复以及运行时治理。
+- **应用层职责（本目录）**：维护宏观与市场监测 Profile 声明（`macro-hourly` / `macro-daily`）、宿主侧周期节拍调度与崩溃显式续跑、外部行情与新闻采集、MCP 金融知识库接入、SQLite 报告与证据归档、只读 HTTP API 以及 React/Vite 前端工作台。
+- **SDK 职责（`solaris-agent` 包）**：提供进程内 `AgentServer`、统一 `Conversation` 会话与 `defineProfile` / `strict` 原位校验闭环、模型与有界并发工具执行、超限附件分页续读、持久化恢复以及运行时治理。
 - **包消费约束**：本目录拥有独立的 `package.json`、锁文件、构建脚本与 Docker 配置，仅从安装的 `solaris-agent` 包根入口导入公开 API，不通过相对路径引用仓库 `../../typescript/src` 源码。
 
 ## 目录与构建布局

@@ -1,103 +1,63 @@
-# 17. 模型身份、token usage 与缓存统计
+# 17. 模型身份、五维 Token 统计与缓存覆盖率
 
-本章定义 `providerId/modelId` 唯一模型身份、五项 Token 用量计数与 `finalFields` 逐字段确认机制、重发/压缩/问答/委派场景下的入账规则、缓存命中率与覆盖率计算公式，以及会话内多范围只读统计接口。该能力已在三语言完整交付（规格见 [model-catalog](../../../openspec/specs/model-catalog/spec.md) 与 [usage-statistics](../../../openspec/specs/usage-statistics/spec.md)）。
+> **架构状态说明**：本章定义 `<providerId>/<modelId>` 唯一模型身份、五项无重叠 Token 用量计数与 `finalFields` 逐字段流式确认机制、主轮推理与 `sideband` 旁路采样的分账规则、缓存命中率与覆盖率计算公式，以及会话内多维度只读统计契约。
 
-## 17.1 当前已有的事实
+## 17.1 计量事实来源
 
-运行时在每次模型采样尝试（`attempt`）记录中持久化五项可选 Token 计数（`input`、`output`、`cacheRead`、`cacheWrite`、`reasoning`）以及已由流终态确认的字段集合 `finalFields`：
+运行时在每次实际网络采样尝试（`attempt:<requestRef>:<n>`）记录中持久化五项可选 Token 计数（`input`、`output`、`cacheRead`、`cacheWrite`、`reasoning`）及已由流终态确认的字段集合 `finalFields`：
 
-- 同一 `attempt` 流式过程中的多次累计用量事件原地更新该 `attempt` 记录；因网络瞬态错误发起的重试则创建新的 `attempt` 记录。
-- 每个冻结请求（`requestRef`）在顶层 `model` 字段固定所选目录身份 `providerId/modelId`，在协议载荷 `payload.model` 中固定实际发送给远端的 `wireModelId`。
-- 会话统计接口直接从当前会话的 JSONL `attempt` 事实只读聚合得出，不维护需要双写对账的第二份累计账本；跨会话时间窗报表（[第 13.3 节](../service/13-reports.md#133-延期的跨-session-report)）则留作后续扩展。
+- 同一 `attempt` 流式传输期间多次上报的累计 `usage` 原地更新该记录；因瞬态故障触发的重试新建独立 `attempt` 记录。
+- 每个冻结请求 `request:<requestRef>` 固定记录所选目录身份 `<providerId>/<modelId>` 及发往远端网关的 `wireModelId`。
+- 统计查询直接从当前会话 `main.jsonl` 的已提交 `attempt` 事实只读聚合，不维护需要双写对账的冗余累加器。
 
-## 17.2 唯一模型身份
+## 17.2 唯一模型身份规范
 
-```text
-providerId/modelId  ──►  唯一模型目录项  ──►  锁定的协议类型、baseUrl、credentialRef、窗口能力与 wireModelId
-        │
-        └── 授权复核（authorize）、冻结请求归属、usage 按模型分组均使用同一完整 key
-```
+1. **精确 `<providerId>/<modelId>` 格式**：`providerId` 不含 `/`，首个 `/` 之后的完整字符串为 `modelId`（允许内部继续含 `/`）。严格区分大小写，不做空白裁剪或模糊匹配。
+2. **目录身份与远端 `wireModelId` 解耦**：不同目录项可映射到同一远端 `wireModelId`（例如区分不同区域网关或不同业务配额池），在冻结请求归属与 `byModel` 统计中始终按各自的 `<providerId>/<modelId>` 独立核算。
+3. **历史统计与当前目录解耦**：即使服务升级后从目录移除了某个旧模型，只读统计仍直接按日志锁定的模型身份正常聚合返回。
 
-模型身份在整个 SDK 中遵循以下精确匹配规则：
+## 17.3 五项归一化计数与三种确认状态
 
-1. **格式规范**：所有模型引用统一采用精确字符串 `<providerId>/<modelId>`。其中 `providerId` 不含斜杠 `/`，第一个 `/` 之后的全部字符构成 `modelId`（允许 `modelId` 内部继续包含 `/`，如自托管路由 `openrouter/deepseek/deepseek-r1`）。两部分均不能为空，严格区分大小写，不做空白裁剪（trim）、大小写折叠或 URL 解码匹配。
-2. **目录身份与 Wire 名称解耦**：模型目录项可显式指定发送给远端 API 的 `wireModelId`（省略时默认等于 `modelId`）。例如 `gateway-cn/auditor` 与 `gateway-us/auditor` 可以配置相同的 `wireModelId: "gpt-4.1"`，但它们在权限核验、冻结请求记录与 `byModel` 用量统计中始终作为两个独立的模型身份分别核算，绝不根据响应体中的 `model` 字段反向猜测或合并。
-3. **恢复一致性校验**：会话创建时锁定其所引用的完整 `providerId/modelId` 及其关联的协议、`baseUrl`、`wireModelId` 和窗口参数。恢复检查时若发现同名目录项的协议、地址或 `wireModelId` 已变更，会将未完结执行置为 `blocked`；而只读查询历史统计则直接读取请求记录中锁定的 `providerId/modelId`，即使当前部署目录已移除该模型也能正常返回历史用量。
-
-## 17.3 五个计数与最终确认
-
-协议适配层将服务商返回的原始 Token 字段统一归一为以下五个非负整数（未报告时为 `null`）：
+协议适配层将不同服务商的原始计数字段统一映射为以下五个非负整数（未报告时严格保持 `null`，绝不凭空填 `0`）：
 
 | 字段 | 归一化定义与包含关系 |
 |---|---|
-| `input` | 本次请求的**完整输入 Token 总数**，已包含缓存读取（`cacheRead`）与缓存写入（`cacheWrite`）所涉及的输入部分 |
-| `output` | 本次请求的**完整输出 Token 总数**，已包含计入输出的内部推理（`reasoning`）部分 |
-| `cacheRead` | `input` 中命中远端缓存读取的分项（子集，汇总总输入时不再加到 `input` 上） |
-| `cacheWrite` | `input` 中新写入远端缓存的分项（子集，汇总总输入时不再加到 `input` 上） |
-| `reasoning` | `output` 中用于内部推理的分项（子集，汇总总输出时不再加到 `output` 上） |
+| `input` | 本次请求的**完整输入 Token 总数**（已包含 `cacheRead` 与 `cacheWrite` 涉及的输入部分） |
+| `output` | 本次请求的**完整输出 Token 总数**（已包含计入输出的内部推理 `reasoning` 部分） |
+| `cacheRead` | `input` 中命中远端前缀缓存读取的分项（汇总总输入时不再与 `input` 重复相加） |
+| `cacheWrite` | `input` 中新写入远端前缀缓存的分项（汇总总输入时不再与 `input` 重复相加） |
+| `reasoning` | `output` 中用于内部思考推理的分项（汇总总输出时不再与 `output` 重复相加） |
 
-展示总 Token 时按 `total = input + output` 派生（仅当两者均已知时计算）。以内置的 Chat Completions 协议为例：`prompt_tokens` 直接映射为 `input`，`completion_tokens` 直接映射为 `output`，`prompt_tokens_details.cached_tokens` 映射为 `cacheRead`，`completion_tokens_details.reasoning_tokens` 映射为 `reasoning`。若服务商响应中未出现某个子字段（如未返回 `cached_tokens`），该字段保持 `null`（未知），严禁根据模型名称猜测填 `0`。
+每个字段在单次 `attempt` 中依据数值存在性与是否进入 `finalFields` 区分三种状态：**未知（Unknown，`null`）**、**流中途已报告但未终态确认（Reported）**与**流正常结束最终确认（Final）**。
 
-每个字段在单次 `attempt` 中具有三种观测状态，由数值是否存在及字段名是否出现在 `finalFields` 集合中共同决定：
+## 17.4 主轮采样、旁路采样与多对话拓扑的分账规则
 
-1. **未知（Unknown）**：字段值为 `null`，表示本次 `attempt` 未收到该字段的有效报告（记入 `unknownAttempts`）。
-2. **已报告但未最终确认（Reported / Partial）**：字段具有非负整数值，但流在正常终态确认前中断，该字段未进入 `finalFields`（数值计入已观测总和并记入 `reportedAttempts`，但不计入 `finalAttempts`）。
-3. **最终确认（Final）**：字段具有非负整数值且已由流结束前的终态用量块确认进入 `finalFields`（同时计入 `reportedAttempts` 与 `finalAttempts`）。
+会话内发生的每一次 `attempt` 均按采样用途（`purpose`）准确归类并在 `byPurpose` 中分别汇总：
 
-## 17.4 重发、压缩、ask 与委派怎样入账
-
-会话内的所有模型采样均按实际发生的 `(requestRef, attempt)` 忠实入账，按请求用途（`purpose`）分为三类，并在统计视图的 `byPurpose` 中分别汇总：
-
-| 用途（`purpose`） | 涵盖的采样场景 | 入账与归属规则 |
+| 用途分类 | 涵盖的采样场景 | 归属与入账规则 |
 |---|---|---|
-| `answer` | `generation` 生成、`workflow` 直接请求、`interactive` 主轮回答、阶段调查与委派子对话的主轮回答 | 归属于发起该请求的外部 `Submission`（及所属调查 `investigationRef`）；因瞬态错误重试产生的多次 `attempt` 全部入账 |
-| `summary` | 阻塞上下文压缩（§8.5）发起的摘要采样 | 归属于触发本次压缩的对话及当前外部 `Submission`；即使压缩后因仍超预算而未被采用，已发生的采样消耗依然入账 |
-| `ask` | 跨对话 `conversation_message(mode="ask")`（§12.3）发起的无工具快照问答 | 归属于**发起询问的发送方对话**及其所属外部 `Submission`，不计入被询问目标对话的账下 |
+| `turn` | 各 `Conversation` 在 `Sampling` 阶段发起的主轮推理与工具规划采样 | 归属于当前 `conversationId` 及其活跃 `turnId`（以及触发或并入该轮的 `Directive`）；瞬态重试或被 `interrupt` 中断前已观测到的消耗如实入账 |
+| `sideband`（细分子类：`ask` / `compact` / `probe` / 自定义 `kind`） | 通过 `conversation.sideband`（[第 10 章](10-convenience.md)）发起的一切旁路派生采样 | 压缩（`compact`）与探针（`probe`）归入目标 `conversationId` 自身；跨对话咨询（`conversation_ask`）归入**发起咨询的调用方对话**账下，同时保留 `sidebandKind` 供精细审计 |
 
-此外遵循两项不变量：
+两项跨对话与跨分支统计不变量：
+- **父子拓扑零重复累加**：按整个 `Session` 聚合时直接遍历会话内全部底层 `attempt` 求和，绝不将子对话小计与父对话消耗重复叠加。
+- **树状分支 `rewind` 保留真实历史消耗**：执行 `rewind` 切换至新分支后，原冻结分支上已真实发生过的网络采样消耗继续保留在会话总账（`scope = session`）中，确保统计数据与外部供应商真实计费一致。
 
-- **父子委派不重复累加**：当按整個 `Session` 或按外部输入 `requestId` 聚合时，直接遍历归属于该范围的所有底层 `attempt` 求和，绝不先算子对话小计再把父对话汇总叠加一遍。
-- **Rewind 分支保留真实消耗**：执行 `rewind` 切换到新分支后，原冻结分支上已经发生过的模型 `attempt` 仍保留在会话总账（`scope = session`）以及对应旧 `requestId` 的统计中，不会因为逻辑上下文分叉而抹除历史真实消耗。
+## 17.5 缓存命中率与有效样本覆盖率
 
-## 17.5 缓存指标与缺失覆盖
+为防止未返回缓存字段的网关样本稀释真实 Prefix KV Cache 命中率，统计视图同时输出有效分母覆盖率：
 
-在统计汇总视图中，除了五个字段各自的累加值与计数覆盖外，运行时还针对输入缓存读取提供独立的覆盖率与命中率指标，防止未报告缓存字段的样本稀释真实命中率：
+- **`finalCacheReadInput`**：在同时具备最终确认 `input` 与最终确认 `cacheRead` 的有效 `attempt` 子集中，`input` 的总和；
+- **`finalCacheRead`**：同一有效子集中 `cacheRead` 的总和；
+- **`hitRate`**：当 $\text{finalCacheReadInput} > 0$ 时为 $\text{finalCacheRead} / \text{finalCacheReadInput}$，否则为 `null`；
+- **`attemptCoverage` / `inputCoverage`**：有效缓存样本占总尝试数及已确认总输入的比例，使调用方能一眼区分“缓存未命中（`hitRate = 0`）”与“网关未上报缓存指标（`attemptCoverage = 0`）”。
 
-设汇总范围内的总 `attempt` 数为 $N_{\text{total}}$：
+## 17.6 多维度只读查询接口
 
-- **`finalCacheReadInput`**：在同时拥有**最终确认（Final）**的 `input` 与**最终确认（Final）**的 `cacheRead` 的 `attempt` 子集中，`input` 的总和（作为缓存命中率的有效分母）。
-- **`finalCacheRead`**：在同一有效子集中，`cacheRead` 的总和（作为缓存命中率的有效分子）。
-- **`hitRate`（缓存命中率）**：当 $\text{finalCacheReadInput} > 0$ 时，定义为：
-  $$\text{hitRate} = \frac{\text{finalCacheRead}}{\text{finalCacheReadInput}}$$
-  当 $\text{finalCacheReadInput} = 0$ 时，`hitRate` 为 `null`。
-- **`attemptCoverage`（尝试覆盖率）**：同时具备最终确认 `input` 和最终确认 `cacheRead` 的 `attempt` 数量占 $N_{\text{total}}$ 的比例。
-- **`inputCoverage`（输入 Token 覆盖率）**：`finalCacheReadInput` 占全部已最终确认 `input` 总和的比例。
+原生 SDK（`session.usage(query?)`）与参考 HTTP 层（`GET /sessions/{sessionId}/usage`）支持按以下范围只读查询：
 
-通过将 `hitRate` 与 `inputCoverage`、`attemptCoverage` 并列返回，调用方可以立即区分“缓存命中率确实为 0%”与“上游网关根本没有返回 `cached_tokens` 字段（覆盖率为 0%）”。
+- **全会话范围**（默认）：汇总会话内所有对话、所有轮次与旁路采样的完整消耗；
+- **单对话范围**（`?conversationId=<cid>&includeSubtree=true|false`）：汇总指定对话（或含其后代子树）的消耗；
+- **单指令 / 单轮范围**（`?requestId=<directiveId>` 或 `?turnId=<turnId>`）：汇总特定交互轮次的消耗。
 
-## 17.6 读取接口与恢复边界
-
-原生 SDK（`session.usage(query?)`）与参考 HTTP 交付层提供三个粒度的只读统计查询：
-
-```text
-GET /channels/{channel}/sessions/{sessionId}/usage
-GET /channels/{channel}/sessions/{sessionId}/usage?requestId=<外部输入ID>
-GET /channels/{channel}/sessions/{sessionId}/usage?requestId=<外部输入ID>&investigationRef=<调查引用>
-```
-
-查询行为遵循以下边界：
-
-1. **原子快照与结构**：先固定会话当前的已提交快照（记录 `commitSeq`），再按指定范围（整个 `session`、单条外部输入 `requestId`，或该输入下的特定调查子树 `investigationRef`）计算 `totals`、`byModel`（按锁定 `providerId/modelId` 分组）与 `byPurpose`（`answer`/`summary`/`ask`）。
-2. **基础读取授权与零附件加载**：统计查询仅返回数字聚合与配置标识，不暴露任何提示词、消息正文、工具参数或证据内容。因此查询只需通过会话基础 `read` 授权（传入空 `sources`），无需加载任何 `artifacts/` 附件文件，也不依赖旧业务代码或 BYOK 密钥可用。
-3. **错误语义**：会话不存在返回 `404 session-not-found`；指定的 `requestId` 或 `investigationRef` 不存在或不属于该输入时返回 `404`；传入 `investigationRef` 但未传 `requestId` 时返回 `400`；基础读取权被拒返回 `403 forbidden`，授权未知或日志损坏返回 `503`。
-
-## 17.7 三语言的落点
-
-TypeScript、Python、Rust 三套原生实现共享相同的 `UsageSnapshot` 数据结构、五项字段定义、`finalFields` 确认规则与缓存覆盖率公式，并在各自存储与表面投影层（`core/surface/`、`core/model/`）以纯函数从已提交 `attempt` 集合派生统计视图，由跨语言契约脚本 `scripts/check-model-usage-contract.py` 对拍验证。
-
-## 17.8 参考依据与采用范围
-
-本设计参考了以下外部实现与官方协议规范：
-
-- **Grow（`87e71b4dbef78ffceeabce807c15b02882806e2c`）**：参考其使用 `<provider>/<model>` 作为唯一目录键、将同一 `wireModelId` 的不同目录项分开统计，以及单独追踪已知缓存样本输入分母（`cacheReadKnownInputTokens`）以避免未知样本稀释命中率的做法。
-- **OpenAI Chat Completions 规范**：依据官方 Streaming Events 与 Token Counting 说明，将 `prompt_tokens` 作为完整输入、`completion_tokens` 作为完整输出，并将 `cached_tokens` 和 `reasoning_tokens` 作为对应总量的细分项处理。
+统计接口仅输出聚合数值与模型标识，不加载任何 `artifacts/` 附件正文。

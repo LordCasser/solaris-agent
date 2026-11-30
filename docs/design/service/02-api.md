@@ -1,81 +1,110 @@
-# 2. 服务接口
+# 2. 会话服务接口（SDK API）与参考 HTTP 契约
 
-本章定义 Solaris Agent 的进程内原生 SDK 接口语义，以及供上层宿主包装 HTTP/SSE 服务时对齐的参考资源与状态码规范。
+> **职责边界说明**：Solaris Agent 核心包只导出进程内原生编程接口；HTTP 路由、SSE 流编码、消息队列/IM 通知对接以及业务身份认证均由宿主应用负责（参考映射见 [参考交付层](../delivery-reference.md)）。本章定义最终架构下 TypeScript、Rust、Python 三语言对齐的公开接口契约。
 
-- **职责边界**：SDK 核心包只交付进程内编程 API；HTTP 路由、SSE 推送、请求大小限制与身份认证由宿主应用负责。各语言 `examples/` 中的 HTTP 服务提供与本章对齐的[参考交付层](../delivery-reference.md)。公开行为以 [session-service](../../../openspec/specs/session-service/spec.md)、[timeline-branches](../../../openspec/specs/timeline-branches/spec.md) 与 [session-configuration](../../../openspec/specs/session-configuration/spec.md) 规格为准。
+## 2.1 原生 SDK 接口体系
 
-## 2.1 SDK
+三语言 SDK 遵循各自语言的命名与异步惯例（TypeScript `camelCase` Promise/AsyncIterable、Python `snake_case` `async def`、Rust `snake_case` `Future`/`Stream`），公开能力按职责划分为六组：
 
-三语言 SDK 提供一致的会话管理与通道交互能力（方法命名按各语言惯例采用 `camelCase` 或 `snake_case`）：
+### 2.1.1 会话工作区生命周期（Session Workspace API）
 
-| 原生操作 | 核心语义与边界约束 |
+| 接口方法 | 核心语义与边界约束 |
 |---|---|
-| `createSession` | 按指定 UUID 初始化会话归属（`principal`）、通道配置、可选 `metadata` 与 `implementationHash`；同一 UUID 重复调用幂等返回原会话视图，不覆盖既有配置或元数据 |
-| `openSession` | 打开已初始化的会话；若会话不存在则直接返回 `session-not-found`，不隐式创建空会话，也不自动触发恢复 |
-| `listSessions` | 按 `limit`/`cursor` 分页列举当前主体具备基础读取权的会话摘要 |
-| `recover` | 宿主显式恢复会话中的未完结工作：第一阶段无条件收尾已停止、已到期或崩溃未知状态；第二阶段核对实现指纹与当前 `execute` 权限后从持久检查点续行 |
-| `submit` / `steer` / `interruptAndSend` / `continueWorkflow` | 按 `requestId` 幂等去重并持久接纳输入；重复 `requestId` 检查 `read` 权限后直接返回首次接纳的 `Submission` 句柄，新 `requestId` 统一先检查 `submit` 权限 |
-| `findInput` / `listInputs` | 只读查询单条或分页输入视图（含 `status`、`progress`、`commitSeq`、终态 `output` 或 `error`），不重新执行业务校验回调 |
-| `wait` / `watch` | 等待输入进入终态，或订阅输入范围 / 会话范围的实时事件流；客户端退出等待或关闭流不取消后台业务 |
-| `whenIdle` | 只读等待会话内所有在途 `Turn`、排队输入、外部调用与子对话彻底停稳，供发起 `rewind` 或 `rebind` 前同步 |
-| `messages` / `safePoints` / `rewind` | 读取指定分支的公开对话消息、列举完整提交安全点、在空闲时从安全点原子分叉切换到新分支 |
-| `configuration` / `configure` | 读取当前会话配置快照，或在通道声明的候选集与上限内更新后续新输入的默认配置（需 `configure` 权限） |
-| `rebind` | 在 `interactive` 空闲边界校验 `{expectedHead, implementationHash}` 并更新后续新输入的实现绑定（需 `configure` 权限） |
-| `activity` / `response` / `context` / `usage` / `toolFacts` / `readToolValue` | 只读查询当前活动快照、已提交模型响应、冻结请求预算、五项 Token 与缓存统计、workflow 已闭合工具事实及大值分片 |
-| `cancel` / `abort` | 持久化停止决定并等待在途调用在有限时间内收尾；`loop` 支持 `scope` 选择仅停当前轮（`current-turn`）或停止整个长期调度（`session`） |
-| `deleteSession` | 在当前 `delete` 权限下原子移出并删除**静止状态**的会话；忙碌会话以 `session-busy` 拒绝 |
-| `close` | 关闭当前进程内的会话句柄或整个 `Server`，中止本地在途流并保留持久检查点；`server.close` 在排空受控 I/O 后释放 OS 卷锁 |
+| `createSession(options)` | 按指定 UUID 初始化 `Session` 工作区（绑定默认根 `profileId`、可选业务 `metadata`、可选 `onInteraction` 监听器与 `implementationHash`），在 `ConversationRegistry` 中初始化处于 `Idle` 状态的 `'main'` 对话并将 `foregroundConversationId` 指向 `'main'`；同一 UUID 重复调用幂等返回原会话视图 |
+| `openSession(sessionId)` | 打开已存在的 `Session` 句柄（只读加载持久状态，目录不存在则返回 `session-not-found`，不隐式新建空会话，也不自动触发 `recover`） |
+| `listSessions(query)` | 按 `limit`/`cursor` 分页列举数据卷下的会话摘要 |
+| `recover(sessionId)` | 显式执行进程重启后的两阶段恢复：第一阶段确定性收尾已取消、已超时轮次、已过期的待决 HITL 交互单及非幂等中断调用；第二阶段核对 `implementationHash` 兼容性后恢复未完结对话（见 [第 4.5 节](../runtime/04-storage.md#45-两阶段显式恢复过程recover)） |
+| `whenIdle(sessionId, options?)` | 零轮询等待整个会话（或指定 `conversationId` 子树）内所有活跃 `Turn`、在途异步工具与在飞 `SidebandRun` 全部归于静止（`Idle` / `Paused` / `Closed`） |
+| `rebind(sessionId, params)` | 在全会话静止边界校验 `{ expectedHead, implementationHash }` 并追加新实现指纹绑定，仅作用于后续新启动的 `Turn` |
+| `deleteSession(sessionId)` | 原子重命名并清理**完全静止**的会话；存在在途工作时以 `409 session-busy` 拒绝 |
+| `close()` | 关闭当前进程内的 `Session` 句柄或整个 `Server`（中止本地流并保留持久状态；`server.close()` 排空受控写入后释放数据卷独占锁） |
 
-调用方应严格区分 `createSession` 与 `openSession`：首次发起业务时调用 `createSession`，后续围绕同一历史会话续聊或查询时调用 `openSession`，以便在底层目录被误删时及时发现异常而非静默新建空会话。
+### 2.1.2 对话注册表与拓扑控制（Conversation Registry API）
 
-## 2.2 HTTP 资源和状态
+SDK 将会话内多对话的创建、枚举、前台焦点切换与父子关系迁移直接作为一等公民能力向宿主开放（完整规则见 [第 5 章](../runtime/05-conversations.md)）：
 
-在参考 HTTP 交付层中，所有会话级路由均挂载在 `/channels/:channel/sessions/:sessionId` 下。调用方主体身份（`principal`）由宿主认证中间件从请求凭据提取，禁止从请求 JSON 正文中采信自报身份。
-
-| 方法与路径 | 请求与响应语义 |
+| 接口方法 | 核心语义与拓扑合理性预检 |
 |---|---|
-| `GET /channels/:channel/sessions` | 按 `limit`/`cursor` 分页列举当前主体可读的会话列表 |
-| `PUT` 会话根路径 | 请求体 `{metadata?}`；首次创建返回 `201 Created`，同 UUID 幂等返回 `200 OK` 与会话视图 |
-| `GET` 会话根路径 | 返回会话视图（含 `status`、`implementation`、`metadata`、`capabilities`、当前分支及 `loop` 状态） |
-| `DELETE` 会话根路径 | 删除静止会话，成功返回 `204 No Content`；忙碌时返回 `409 session-busy` |
-| `GET /configuration`、`POST /configuration` | 读取或更新会话后续输入的默认配置选项 |
-| `POST /rebind` | 请求体 `{expectedHead:{branchId,head},implementationHash}`；在空闲边界更新 `interactive` 实现绑定 |
-| `POST /inputs` | 提交业务输入 `{requestId,content,branchId?,mode?}`；首次接纳返回 `202 Accepted`，同 `requestId` 幂等返回 `200 OK` |
-| `GET /inputs`、`GET /inputs/:requestId` | 分页列举输入或查询单条 `InputView`（业务执行失败仍返回 HTTP `200`，由 `status: "failed"` 与 `error` 表达） |
-| `GET /inputs/:requestId/events` | 订阅该输入的 SSE 观察流（`snapshot`、`progress`、`message`、`delta`、终态 `result`） |
-| `GET /activity`、`GET /events` | 读取会话（或指定 `conversationId`）的活动快照，或订阅会话范围的 `snapshot`/`activity`/`tool`/`delta` SSE 流 |
-| `GET /responses/:requestRef` | 读取已提交模型响应 `{sessionId,requestRef,commitSeq,model,text,stop,blocks}`；未提交完整响应时返回 `404` |
-| `GET /context?requestRef=...` | 读取指定冻结请求的窗口预算快照 |
-| `GET /messages`、`GET /safe-points`、`POST /rewinds` | 读取分支公开消息、列举安全点、执行空闲原子 `rewind` |
-| `POST /cancellations` | 请求取消并等待有限收尾；无可取消目标时返回 `409 nothing-to-cancel` |
-| `GET /usage` | 读取会话、`requestId` 或 `investigationRef` 范围的 Token 与缓存统计 |
+| `createConversation(params)` | 由宿主在会话内显式创建新 `Conversation`（指定可选稳定 `conversationId`、`profileId`、`parentId: string \| null`、`retention: 'persistent' \| 'ephemeral'`、可选 `allowAskUser` 覆盖与初始工具子集），经层级深度与并发槽位校验后单行落盘，初始处于 `Idle` |
+| `listConversations(filter?)` | 返回会话内全部对话的注册快照（含 `conversationId`、`parentId`、`depth`、`profileId`、`retention`、当前状态 `Idle`/`Active`/`Paused`/`Closed`、活跃子槽位计数、待决 HITL 交互数及是否为当前前台） |
+| `getConversation(conversationId)` | 获取指定 `Conversation` 操作句柄，供直接调用对话级 `directive`、`sideband`、`compact` 或状态读取 |
+| `setForeground(conversationId)` | 动态切换会话的前台焦点标识 `foregroundConversationId`（目标对话须存在且未处于 `Closed` 终态）；单行提交 `session:foreground` 并向观察流发出 `foreground_changed` 通知 |
+| `reparent(conversationId, newParentId)` | 原子迁移目标对话的父对话归属（传入另一有效对话 ID，或传 `null` 提升为独立顶层对话）；强制执行拓扑无环、`DependencyWaitGraph` 无死锁环与旧父唤醒、子树深度守恒、`birthTools` 隔离四项合理性预检 |
 
-所有只读 `GET` 接口均设置 `Cache-Control: no-store`，且严格保持无副作用（不触发恢复、不调用模型、不修剪日志）。结构化错误响应统一采用 `{"error": {"code": "...", "details?": {...}}}`，状态码映射规则见 [参考交付层](../delivery-reference.md#3-sse-观察流与错误载荷约定)。
+### 2.1.3 统一控制与正交配置事务（Directive API）
 
-## 2.3 输入接纳、排队和明确中断
+向当前前台对话或任意指定 `conversationId` 投递业务输入、热更新运行配置、抢占生成流或取消子树，统一通过幂等接口 `session.directive(input)` 完成：
 
-- **标识符约束**：`sessionId` 必须为标准格式 UUID；外部 `requestId` 为 1 至 128 个 ASCII 字母、数字、连字符（`-`）、下划线（`_`）或点（`.`），且不能为 `.` 或 `..`（`loop` 自动生成的轮次 ID 具有保留前缀）。
-- **幂等与授权顺序**：收到输入请求时，先校验 `requestId` 格式并在当前会话内查找是否已存在同名记录。若已存在，检查当前主体的 `read` 权限与原始输入来源后直接返回原记录，不重新解析新正文；若为新 `requestId`，先统一执行 `submit` 三态授权检查，通过后再校验 `execute` 权限、通道输入名额、目标分支、队列容量与实现绑定，写入 JSONL 后确认接纳。
-- **可信提交者**：开发中的原生 SDK 允许宿主先认证发件人，再为 interactive `followUp` 显式传入 `submitter`。身份随首次接纳冻结；带身份的同 ID 重试先复核当前 `read`，再核对首次绑定。参考 HTTP 路由继续使用上表的正文结构。 [接纳合同](../../../openspec/changes/2026-11-19-tool-submitter/specs/session-service/spec.md)
-- **四类通道的接纳规则**：
-  - `generation`：每个会话仅接纳唯一一条业务输入；若需重新生成应创建新会话。
-  - `workflow`：初始仅接纳一条外部业务输入；仅在从安全点完成 `rewind` 后，允许使用新 `requestId` 提交显式续行输入（`continueWorkflow`）。
-  - `interactive`：空闲时提交直接启动新 `Turn`。忙碌时默认按 `followUp` 进入有界 FIFO 队列等待下一轮；调用方也可显式调用 `steer`（在当前轮主步边界并入当前轮）或 `interruptAndSend`（原子停止当前轮并在收尾后以新输入启动下一轮）。当某轮失败或被取消时，队列中尚未处理的 `followUp` 按取消策略（`discard` 或 `preserve`）处置。
-  - `loop`：仅接纳首次外部启动输入，后续各轮由内部调度器按固定节拍自动接纳。
+```ts
+export interface DirectiveInput {
+  readonly requestId: string;
+  readonly control: 'followUp' | 'steer' | 'interrupt' | 'cancel';
+  /** 省略时自动路由至当前会话 foregroundConversationId；支持显式指定注册表内任意 conversationId */
+  readonly conversationId?: string;
+  readonly branchId?: string;
+  readonly queue?: 'discard' | 'preserve';
+  readonly closeConversation?: boolean;
+  readonly metadata?: Record<string, JsonValue>;
+  /** 无序正交行为集（message / model / effort / maxOutputTokens / instructions / tools / allowAskUser / skills / timeout / sessionQuota） */
+  readonly behaviors?: readonly BehaviorItem[];
+}
+```
 
-## 2.4 SSE、刷新和历史
+- **幂等与三段式正交预检**：已存在的 `requestId` 直接幂等返回原 `DirectiveView`；新 `requestId` 执行无序属性槽归约与中断前联合合理性预检，失败保持零副作用（详见 [第 19.4 节](../runtime/19-async-react-and-directive-state-machine.md#194-控制与事务平面四边界-control--无序正交-behaviorset)）。
+- **跨轮唤醒任意待命对话**：`followUp` 可投递给任何处于 `Idle` 状态的 `persistent` 对话以开启其新一轮 `Turn`。
 
-运行时提供两个观察流作用域（Scope），二者事件结构各有分工：
+### 2.1.4 统一 HITL 交互通道接口（`session.interactions` API）
 
-1. **输入范围观察流（`/inputs/:requestId/events`）**：围绕单条外部输入推送 `snapshot`、`progress`、终态 `result`；在 `interactive` 通道中同时推送主对话的已提交 `message` 与当前流式正文 `delta`。
-2. **会话/对话范围观察流（`/events?conversationId=...`）**：围绕整个会话或指定对话推送 `snapshot`、模型/对话 `activity`、工具调用生命周期事件 `tool`（含 `callRef`、工具名、状态、起止时间与参数摘要 `argsDigest`）以及带 `blockIndex` 和类型的 `text`/`reasoning` 增量 `delta`。
+宿主通过与具体传输协议解耦的 `session.interactions`（以及 `ServerOptions.onInteraction` 全局推送钩子）消费并回填任意对话产生的 `ask_user` 提问与 `tool_approval` 工具权限审批单（完整协议与默认超时回退见 [第 20 章](../runtime/20-human-interaction-channel.md)）：
 
-流式预览（`partial` / `delta`）仅代表当前进程内存中的实时生成进度：
+| 接口方法 | 核心语义与防丢单、防阻塞保证 |
+|---|---|
+| `interactions.listPending(filter?)` | **非破坏性待回复列表读取**：按可选 `conversationId` 或 `kind`（`'ask_user' \| 'tool_approval'`）查询当前所有 `status === 'pending'` 的待回复记录；**读取不消费、不销毁消息**，只要未成功回复且未超时，网络重试或重启后可无限次重拉 |
+| `interactions.get(interactionId)` | 按唯一 ID 查询任意待回复或已结项交互单的当前状态与结算回执 |
+| `interactions.subscribe(options?)` | 实时事件流订阅（默认 `replayPending: true` 建流首帧重放全部当前未决待回复单，断线重连零遗漏；通知发出本身不改变 `pending` 状态） |
+| `interactions.resolve(interactionId, payload)` | **唯一幂等回复确认入口**：提交用户的回答或审批结果并单行落盘为 `resolved`（落盘后才移出待回复集合并唤醒对应挂起工具；相同载荷重试幂等返回成功，已超时或已取消单返回 `409 interaction-already-closed`） |
 
-- 当发生瞬态重试、取消、失败或进程重启时，旧 `attempt` 的未完成预览立即作废，客户端重连后首先应用最新 `snapshot`，绝不会把上一次失败尝试的半截文本拼入新回答。
-- 每次推送事件或发送 15 秒注释心跳前，均重新验证当前主体的读取权限；一旦失权或观察者积压超过有界上限（32 条通知或 1 MiB 正文），立即关闭该观察流，后台业务执行不受影响。
+### 2.1.5 对话级旁路采样与显式压缩（Sideband & Compaction API）
 
-## 2.5 关闭、恢复与实现更新
+| 接口方法 | 核心语义与隔离保证 |
+|---|---|
+| `conversation.sideband(options)` | 在目标 `Conversation` 最新闭合上下文单元边界无锁捕获快照，保留原对话锁定的工具列表并设 `tool_choice: 'none'` 发起隔离采样，完成可选 `outputSchema` 校验后在串行锁下执行可选 `onComplete(output, commit)`（详见 [第 10 章](../runtime/10-convenience.md)） |
+| `conversation.compact(options?)` | 显式触发目标对话的选择性区间压缩（底层复用 `conversation.sideband` 内置压缩配方），支持 `mode: 'async' \| 'blocking'` 及单次压缩提示词覆盖 |
+| `contextBudget(requestRef)` | 只读查询指定冻结请求 `requestRef` 的窗口预算快照 |
 
-- **本地关闭（`close`）**：`session.close()` 使当前会话的内存执行令牌（`invocation`）与活跃观察流立即失效，但完整保留磁盘上的持久检查点；`server.close()` 关闭所有已打开会话、等待受控 I/O 排空后释放数据卷独占锁。
-- **实现指纹与显式重绑定（`rebind`）**：宿主在装配通道时提供 `implementationHash`。当服务升级导致某通道的 `implementationHash` 改变时，引用旧哈希的未完结工作在 `recover` 时会进入 `blocked` 状态，而历史只读查询与显式取消依然可用。对于处于空闲安全边界的 `interactive` 会话，具备 `configure` 权限的调用方可通过 `rebind` 传入 `{expectedHead, implementationHash}` 显式绑定新实现，使后续新输入按新实现执行，而历史请求与证据继续保留原绑定记录。
+### 2.1.6 时间线、状态查询与实时观察流（Timeline & Watch API）
+
+| 接口方法 | 核心语义与只读边界 |
+|---|---|
+| `findDirective` / `listDirectives` | 只读查询单条或分页 `DirectiveView`（含投递状态、关联 `(conversationId, turnId)`、结构化或文本终态 `output` 及错误码） |
+| `messages(query)` | 按 `conversationId`（缺省当前前台对话）与 `branchId` 读取公开对话消息列表 |
+| `safePoints` / `rewind` | 列举全会话所有对话均处于闭合静止边界的 `SafePoint`，并在静止态按 `operationId` 幂等执行原子分叉切换（详见 [第 16 章](../runtime/16-timeline-branches.md)） |
+| `activity` / `response` / `toolFacts` / `readArtifact` / `usage` | 只读读取实时对话活动（含待决 `pendingInteractions`）、已提交模型完整响应、已闭合工具事实、大体积证据分片及多维度五项 Token 统计 |
+| `watch(scope)` | 订阅实时事件流，支持按单条 `directive`、指定 `conversationId`、前台自动跟随（`followForeground: true`）或全会话全局范围订阅 |
+
+## 2.2 参考 HTTP/SSE 资源路由总表
+
+当宿主选择以 HTTP/SSE 作为接入层时（亦可对接自有 MQ 或 IM 回调网关），参考路由映射如下：
+
+| 方法与路径 | 对应的原生 SDK 语义 |
+|---|---|
+| `GET /profiles` / `GET /sessions` | 列举已登记 `Profile` 目录或分页列举会话摘要 |
+| `PUT /sessions/:sessionId` / `GET` / `DELETE` | 创建会话工作区、读取会话视图、删除完全静止的会话 |
+| `POST /sessions/:sessionId/recover` / `POST .../rebind` | 显式执行两阶段恢复，或在静止边界更新 `implementationHash` |
+| `GET /sessions/:sessionId/conversations` / `POST` | 列举对话注册表拓扑，或由宿主显式创建新对话 |
+| `POST /sessions/:sessionId/foreground` | 动态切换前台焦点对话 |
+| `POST /sessions/:sessionId/conversations/:cid/reparent` | 原子迁移目标对话的父对话归属 |
+| `POST /sessions/:sessionId/directives`、`GET .../directives` | 提交统一 `Directive` 或查询指令状态与轮次产出 |
+| `GET /sessions/:sessionId/interactions` | 对应 `interactions.listPending`：拉取当前未决的 HITL 提问与审批单列表 |
+| `POST /sessions/:sessionId/interactions/:id/resolve` | 对应 `interactions.resolve`：回填用户回答或工具审批决定 |
+| `POST /sessions/:sessionId/conversations/:cid/compact` / `.../sidebands` | 触发区间压缩或受控只读旁路采样 |
+| `GET /sessions/:sessionId/conversations/:cid/messages` | 读取指定对话在目标分支上的公开消息历史 |
+| `GET /sessions/:sessionId/activity`、`GET /sessions/:sessionId/events` | 读取实时活动快照或订阅 SSE 实时事件流 |
+| `GET /sessions/:sessionId/responses/:requestRef`、`GET .../context`、`GET .../usage` | 读取已提交模型响应、冻结请求窗口预算或五项 Token 统计 |
+| `GET /sessions/:sessionId/safe-points`、`POST .../rewinds` | 列举安全点或在全会话静止时执行原子 `rewind` |
+
+## 2.3 观察流一致性与慢消费者背压保护
+
+1. **首帧完整快照对齐**：建立 SSE 流后首条事件固定为带物理 `commitSeq` 的 `snapshot`；前台跟随模式下每当 `setForeground` 提交成功，立即推送 `foreground_changed` 与新前台对话基线快照。
+2. **内存增量预览与已提交记录严格区分**：`delta` 事件仅反映当前在途网络 `attempt` 的内存实时输出；遭遇 `interrupt` 抢占、瞬态网络重试或进程重启时未提交预览立即作废，重连后以最新已落盘快照为准。
+3. **有界缓冲与慢观察者断流**：每个连接维护 15 秒注释心跳，单观察者待发送缓冲上限为 32 条事件或 1 MiB；超出上限时以 `slow-observer` 关闭该流，绝不反压阻塞内核日志提交或中断后台对话推进。

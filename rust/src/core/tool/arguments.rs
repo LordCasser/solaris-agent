@@ -1,192 +1,67 @@
-//! 工具参数准备:模型原始字符串到校验后的独立快照。
+//! Tool argument byte bounds (1 MiB raw limit, 64 KiB artifact offloading).
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::definitions::Parse;
 use crate::errors::{Error, Result};
-use crate::util::clone;
+use crate::util::ids::new_ref;
 
-/// 0.1.0 校验子集:type/required/properties/items/enum;其余关键字接受但不生效。
-fn invalid(field: &str, expected: &str) -> Error {
-    Error::new("invalid-arguments", 400).with_details(json!({
-        "constraint": "arguments",
-        "field": field,
-        "expected": expected,
-    }))
+pub(crate) const MAX_RAW_ARGUMENTS_BYTES: usize = 1024 * 1024;
+pub(crate) const INLINE_ARGUMENT_BYTES: usize = 64 * 1024;
+
+pub(crate) fn is_oversized_raw_arguments(raw: &str) -> bool {
+    raw.len() > MAX_RAW_ARGUMENTS_BYTES
 }
 
-/// 标识符用 `$.word`;其余键只写入 JSON 字符串,不回显被拒绝的值。
-pub(crate) fn argument_field(field: &str, key: &str) -> String {
-    let mut chars = key.chars();
-    let ident = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if ident {
-        format!("{field}.{key}")
-    } else {
-        format!(
-            "{field}[{}]",
-            serde_json::to_string(&json!(key)).unwrap_or_default()
-        )
+fn write_artifact_bytes(artifacts_dir: &Path, bytes: &[u8]) -> Result<Value> {
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    fs::create_dir_all(artifacts_dir).map_err(|_| Error::new("storage-failed", 503))?;
+    let target = artifacts_dir.join(format!("{digest}.json"));
+    if !target.exists() {
+        let tmp = artifacts_dir.join(format!(".arg-{}", new_ref()));
+        let mut f = File::create(&tmp).map_err(|_| Error::new("storage-failed", 503))?;
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|_| Error::new("storage-failed", 503))?;
+        drop(f);
+        fs::rename(&tmp, &target).map_err(|_| {
+            let _ = fs::remove_file(&tmp);
+            Error::new("storage-failed", 503)
+        })?;
     }
+    Ok(json!({"artifactRef": digest, "bytes": bytes.len()}))
 }
 
-/// 检查一个值是否符合 schema(支持子集;未知关键字忽略)。
-pub(crate) fn validate(value: &Value, schema: &Value) -> Result<()> {
-    validate_at(value, schema, "$")
+pub(crate) fn persist_raw_arguments(raw: &str, artifacts_dir: &Path) -> Result<Value> {
+    if raw.len() <= INLINE_ARGUMENT_BYTES {
+        return Ok(Value::String(raw.to_owned()));
+    }
+    let bytes = serde_json::to_vec(&json!({"raw": raw})).map_err(|_| Error::new("invalid-json", 400))?;
+    write_artifact_bytes(artifacts_dir, &bytes)
 }
 
-fn validate_at(value: &Value, schema: &Value, field: &str) -> Result<()> {
-    if let Some(expected) = schema["type"].as_str() {
-        if !type_ok(value, expected) {
-            return Err(invalid(field, expected));
-        }
-    }
-    if let Some(enum_values) = schema["enum"].as_array() {
-        if !enum_values.contains(value) {
-            return Err(invalid(field, "enum"));
-        }
-    }
-    match value {
-        Value::Object(fields) => {
-            if let Some(required) = schema["required"].as_array() {
-                let properties = schema["properties"].as_object();
-                for key in required {
-                    let Some(name) = key.as_str() else {
-                        continue;
-                    };
-                    if fields.contains_key(name) {
-                        continue;
-                    }
-                    let expected = properties
-                        .and_then(|properties| properties.get(name))
-                        .and_then(|property| property["type"].as_str())
-                        .unwrap_or("required");
-                    return Err(invalid(&argument_field(field, name), expected));
-                }
-            }
-            if let Some(properties) = schema["properties"].as_object() {
-                for (key, property) in properties {
-                    if let Some(item) = fields.get(key) {
-                        validate_at(item, property, &argument_field(field, key))?;
-                    }
-                }
-            }
-        }
-        Value::Array(items) => {
-            if schema["items"].is_object() {
-                for (index, item) in items.iter().enumerate() {
-                    validate_at(item, &schema["items"], &format!("{field}[{index}]"))?;
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// 一个值是否符合 schema 类型名(Rust 的数字与 bool 是不同变体,无需特判)。
-fn type_ok(value: &Value, name: &str) -> bool {
-    match name {
-        // 整数不接受小数形状(`5.0` 是 f64 变体)。
-        "integer" => value.is_u64() || value.is_i64(),
-        "number" => value.is_number(),
-        "boolean" => value.is_boolean(),
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "null" => value.is_null(),
-        _ => true,
-    }
-}
-
-/// 解析并校验一次调用的原始参数字符串,得到独立快照。
-///
-/// 原始字符串按 JSON 解析 → schema 校验 → 可选宿主 `parse` 转换 → 再次
-/// schema 校验:执行只见过符合 schema 的独立快照。SDK 自己判定失败时是
-/// `invalid-arguments`(不派发),诊断是 `{constraint,field,expected}`,
-/// 不回显提交值。宿主 `parse` 自己拒绝时原样返回它给出的 code 与诊断,
-/// 不改写成 `invalid-arguments`。
-pub(crate) fn prepare(
-    raw_arguments: &str,
-    parameters: &Value,
-    parse: Option<&Parse>,
-) -> Result<Value> {
-    let value: Value = serde_json::from_str(raw_arguments).map_err(|_| invalid("$", "json"))?;
-    validate(&value, parameters)?;
-    let prepared = match parse {
-        None => value,
-        Some(parse) => parse(&value)?,
+pub(crate) fn reference_prepared(prepared: &Value, artifacts_dir: &Path) -> Value {
+    let Ok(bytes) = serde_json::to_vec(prepared) else {
+        return Value::Null;
     };
-    validate(&prepared, parameters)?;
-    Ok(clone(&prepared))
+    if bytes.len() <= INLINE_ARGUMENT_BYTES {
+        return prepared.clone();
+    }
+    write_artifact_bytes(artifacts_dir, &bytes).unwrap_or(Value::Null)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{prepare, validate};
-    use crate::definitions::Parse;
-    use serde_json::json;
-    use std::sync::Arc;
-
-    fn schema() -> serde_json::Value {
-        json!({"type": "object", "properties": {"word": {"type": "string"}}, "required": ["word"]})
+pub(crate) fn resolve_prepared_reference(value: &Value, artifacts_dir: &Path) -> Result<Value> {
+    if let Some(obj) = value.as_object()
+        && obj.len() == 2
+        && let (Some(aref), Some(_)) = (obj.get("artifactRef").and_then(Value::as_str), obj.get("bytes"))
+    {
+        let target = artifacts_dir.join(format!("{aref}.json"));
+        let text = fs::read_to_string(target).map_err(|_| Error::new("artifact-unavailable", 503))?;
+        return serde_json::from_str(&text).map_err(|_| Error::new("corrupt-session", 503));
     }
-
-    #[test]
-    fn snapshots_validate_against_the_schema_subset() {
-        let prepared = prepare(r#"{"word": "hi"}"#, &schema(), None).unwrap();
-        assert_eq!(prepared, json!({"word": "hi"}));
-        for bad in [r#"{"word": 5}"#, r#"{}"#, "not json", "5"] {
-            assert_eq!(
-                prepare(bad, &schema(), None).unwrap_err().code,
-                "invalid-arguments"
-            );
-        }
-        let schema = json!({"type": "array", "items": {"type": "integer"}});
-        assert!(validate(&json!([1, 2]), &schema).is_ok());
-        assert!(validate(&json!([1, "x"]), &schema).is_err());
-        let schema = json!({"type": "string", "enum": ["a", "b"]});
-        assert!(validate(&json!("a"), &schema).is_ok());
-        assert!(validate(&json!("c"), &schema).is_err());
-        assert!(validate(&json!(true), &json!({"type": "boolean"})).is_ok());
-        assert!(
-            validate(&json!(5.0), &json!({"type": "integer"})).is_err(),
-            "小数形状不是整数"
-        );
-        assert!(validate(&json!(5.0), &json!({"type": "number"})).is_ok());
-    }
-
-    #[test]
-    fn parse_converts_between_two_validations() {
-        let parse: Parse = Arc::new(|value| {
-            Ok(json!({"word": value["word"].as_str().unwrap_or_default().to_uppercase()}))
-        });
-        let prepared = prepare(r#"{"word": "hi"}"#, &schema(), Some(&parse)).unwrap();
-        assert_eq!(prepared, json!({"word": "HI"}));
-        let broken: Parse = Arc::new(|_value| {
-            Err(
-                crate::errors::Error::new("forbidden", 403).with_details(json!({
-                    "constraint": "host",
-                    "reason": "not-allowed",
-                })),
-            )
-        });
-        let error = prepare(r#"{"word": "hi"}"#, &schema(), Some(&broken)).unwrap_err();
-        assert_eq!(error.code, "forbidden");
-        assert_eq!(
-            error.details,
-            Some(json!({"constraint": "host", "reason": "not-allowed"}))
-        );
-        assert_eq!(
-            prepare("not json", &schema(), None).unwrap_err().details,
-            Some(json!({"constraint": "arguments", "field": "$", "expected": "json"}))
-        );
-        let invalid: Parse = Arc::new(|_value| Ok(json!({"word": 5})));
-        assert_eq!(
-            prepare(r#"{"word": "hi"}"#, &schema(), Some(&invalid))
-                .unwrap_err()
-                .code,
-            "invalid-arguments"
-        );
-    }
+    Ok(value.clone())
 }

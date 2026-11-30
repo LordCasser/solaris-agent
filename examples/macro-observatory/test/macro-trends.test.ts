@@ -68,7 +68,12 @@ test('themes stay present and insufficient when members have no shared base or t
   ]))[1]!;
   assert.equal(oneSided.status,'ready');assert.equal(oneSided.rows[1]!.s0,110);
   assert.equal('s1' in oneSided.rows[1]!,false);assert.match(oneSided.caveat,/仅有基日观测/);
-  const allThemes=prepareMarketTrends(snapshot([]));assert.equal(allThemes.length,3);assert.ok(allThemes.every(chart=>chart.status==='insufficient'));
+  const allThemes=prepareMarketTrends(snapshot([]));assert.equal(allThemes.length,4);assert.ok(allThemes.every(chart=>chart.status==='insufficient'));
+  const techCredit=prepareMarketTrends(snapshot([
+    quote('SOXX',[point(1,200),point(2,180)],'equity','USD/share'),
+    quote('TLT',[point(1,90),point(2,92)],'equity','USD/share'),
+  ]))[3]!;
+  assert.equal(techCredit.status,'ready');assert.equal(techCredit.rows[1]!.s0,90);assert.ok(Number(techCredit.rows[1]!.s1)>100);
 });
 
 test('trend preparation filters future and nonpositive values and uses the actual latest valid timestamp',()=>{

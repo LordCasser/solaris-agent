@@ -1087,7 +1087,7 @@ input {
 }
 .market-trend-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: start;
   gap: 20px;
   margin-bottom: 22px;
@@ -1280,5 +1280,206 @@ input {
   .held-review-quote-top {
     justify-content: flex-start;
     gap: 4px 9px;
+  }
+}
+
+.domain-section {
+  margin: 8px 0 24px;
+}
+.threads-grid,
+.structural-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  align-items: stretch;
+}
+.thread-card,
+.structural-card {
+  margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.thread-card-top,
+.structural-top,
+.transmission-header,
+.ledger-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.thread-title,
+.ledger-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.55;
+}
+.thread-hypothesis,
+.thread-evidence,
+.thread-trigger,
+.structural-issue,
+.structural-interaction,
+.transmission-body {
+  font-size: 12px;
+  line-height: 1.85;
+}
+.structural-interaction,
+.thread-evidence,
+.transmission-body {
+  color: var(--muted-foreground);
+}
+.field-tag {
+  display: inline-block;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--muted);
+  color: var(--foreground);
+  margin-right: 7px;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 10px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.pill.subtle {
+  background: var(--muted);
+  color: var(--muted-foreground);
+}
+.pill.status-escalating,
+.pill.pressure-escalating {
+  border-color: var(--negative);
+  color: var(--negative);
+}
+.pill.status-monitoring,
+.pill.pressure-elevated,
+.pill.conf-high {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.pill.status-cooling,
+.pill.pressure-easing,
+.pill.pressure-stable,
+.pill.conf-medium {
+  color: var(--positive);
+  border-color: var(--positive);
+}
+.pill.status-resolved,
+.pill.conf-low {
+  color: var(--muted-foreground);
+}
+.watch-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+  font-size: 10px;
+}
+.ticker-chip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--foreground);
+}
+.query-chip {
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px dashed var(--border);
+  color: var(--muted-foreground);
+}
+.watch-inline-badge {
+  display: inline-block;
+  margin-left: 7px;
+  padding: 1px 6px;
+  font-size: 9px;
+  font-weight: 400;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  vertical-align: middle;
+}
+.transmission-list,
+.ledger-list {
+  display: grid;
+  gap: 0;
+}
+.transmission-row,
+.ledger-item {
+  padding: 16px 0;
+  border-top: 1px solid var(--border);
+}
+.transmission-row:first-child,
+.ledger-item:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.transmission-row:last-child,
+.ledger-item:last-child {
+  padding-bottom: 0;
+}
+.transmission-route,
+.transmission-badges,
+.ledger-badges,
+.development-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.route-arrow {
+  color: var(--muted-foreground);
+  font-family: var(--font-mono);
+}
+.transmission-body {
+  margin-top: 8px;
+}
+.ledger-item {
+  display: grid;
+  gap: 8px;
+}
+.pulse-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 12px;
+}
+.pulse-item {
+  padding: 12px 13px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pulse-label {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+.pulse-value {
+  font-size: 18px;
+  font-weight: 600;
+}
+.development-head h4 {
+  font-size: 13px;
+  font-weight: 600;
+}
+@media (max-width: 900px) {
+  .threads-grid,
+  .structural-grid {
+    grid-template-columns: 1fr;
   }
 }

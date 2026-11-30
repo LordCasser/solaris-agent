@@ -1,93 +1,74 @@
 # Solaris Agent for TypeScript
 
-`solaris-agent`（TypeScript，当前版本 **`0.3.0`**）是 Solaris Agent 的 Node.js 原生进程内 SDK。业务应用通过包根入口装配模型服务商（`providers`）、本机与 MCP 工具（`registeredTools`/`mcpSources`）、四类业务通道（`generation`、`workflow`、`interactive`、`loop`）以及三态授权与凭证解析回调；SDK 在单数据卷独占锁保护下管理会话生命周期、JSONL 原子提交、上下文构建与阻塞压缩、工具取证、受监督父子对话委派、分支时间线 `rewind`、显式恢复（`recover`）与有界观察流（`watch`）。
+`solaris-agent`（TypeScript）是 Solaris Agent 的 Node.js 原生进程内统一 Conversation 运行时 SDK。宿主应用通过包根入口声明模型服务商（`providers`）、本机与 MCP 工具（`registeredTools`/`mcpSources`）以及声明式对话画像（`defineProfile`）；SDK 在单数据卷独占锁（`node:sqlite`）保护下管理多对话注册表（`ConversationRegistry`）、11 相位 ReActLoop、单一自动重叠五车道 `ToolScheduler`、正交 `Directive` 事务、非侵入式 `conversation.sideband` 与成对合成跨对话协作、闭合单元选择性压缩（`CompactionView + RawTail`）以及传输无关的持久化 HITL 待回复通道（`session.interactions`）。
 
-对外 HTTP 路由、SSE 帧传输、身份认证与进程监听由宿主应用负责；可复制裁剪的参考交付层见 [examples/http-server.ts](examples/http-server.ts)。跨语言共同行为规格由根 [OpenSpec](../openspec/README.md) 定义，TypeScript 运行时特有的实现约束见 [typescript/openspec/](openspec/README.md)。
+SDK 内核彻底剥离了业务 IAM 鉴权（无 `Principal`/`Authorizer`/`Submitter`/`sources`）和四通道枚举（`generation`/`workflow`/`interactive`/`loop`），将控制面收口到 `Session`、`ConversationHandle` 与 `InteractionChannel`。对外 HTTP 路由、SSE 帧传输、身份认证与进程监听由宿主应用负责；参考交付层见 [examples/http-server.ts](examples/http-server.ts)。跨语言共同行为规格与五层演进提案见根 [OpenSpec](../openspec/README.md)，TypeScript 实现约束与五层变更记录见 [typescript/openspec/](openspec/README.md)。
 
 ## 运行环境与快速验证
 
-本包采用原生 ESM 构建，`package.json` 的 `engines` 要求 **Node.js >= 24.0.0**（[src/storage/lock.ts](src/storage/lock.ts) 使用 Node 24 内置的 `node:sqlite` 实现跨进程数据卷独占锁）。若开发机默认 `PATH` 指向旧版 Node，执行命令前需显式注入 Node 24+ 路径：
+本包采用原生 ESM 构建，`package.json` 的 `engines` 要求 **Node.js >= 24.0.0**（[src/storage/lock.ts](src/storage/lock.ts) 依赖 Node 24 内置 `node:sqlite` 实现跨进程数据卷独占锁）。若本机默认 `PATH` 指向旧版 Node，命令前需显式注入 Node 24+ 路径：
 
 ```sh
 cd typescript
 PATH=/opt/homebrew/bin:$PATH npm ci
-PATH=/opt/homebrew/bin:$PATH npm test
 PATH=/opt/homebrew/bin:$PATH npm run check
+PATH=/opt/homebrew/bin:$PATH npm test
 PATH=/opt/homebrew/bin:$PATH npm run test:package
 ```
 
-- `npm run build`：执行 `tsc -p tsconfig.json` 编译至 `dist/`，并将运行时提示词资产 `src/core/prompts/` 复制到 `dist/src/core/prompts/`。
-- `npm test`：先执行构建，再通过 `node --test dist/test/*.test.js` 运行完整测试套件。
+- `npm run build`：执行 `tsc -p tsconfig.json` 编译至 `dist/`，并将 `src/core/prompts/` 下的 7 份提示词 Markdown 资产复制到 `dist/src/core/prompts/`。
 - `npm run check`：执行 `tsc --noEmit` 严格类型检查。
-- `npm run test:package`：运行 [scripts/check-package.mjs](scripts/check-package.mjs)，在源码目录之外的临时工程中安装 `npm pack` 生成的实际 `.tgz` 产物，验证 ESM 运行时导入与 TypeScript 类型消费。
+- `npm test`：先执行构建，再通过 `node --test dist/test/*.test.js` 运行全量测试套件（含真实子进程 `SIGKILL` 崩溃恢复验证）。
+- `npm run test:package`：运行 [scripts/check-package.mjs](scripts/check-package.mjs)，在源码目录之外的临时工程中安装 `npm pack` 生成的实际 `.tgz` 产物，端到端验证 7 份提示词资产、Layers 1–5 ESM 运行时消费与严格 TypeScript 类型消费。
 
-## 后台工具实验
+## 五层统一架构概览
 
-通过 `defineInteractiveChannel({ ..., background: { maxTasks: 8, allowDetach: true } })` 启用实验，再对允许转后台的本机工具设置 `defineTool({ ..., background: { foregroundTimeoutMs: 15000, maxLifetimeMs: 1800000, allowDetach: true } })`。`allowDetach` 默认关闭。达到前台等待上限时，模型收到交接回执，可继续独立工作，随后通过 `background_task` 进行有界等待。已获准 `detach` 的任务由 Session 收尾，当前 Turn 完成后可继续运行。
-
-宿主管理进程类工具创建的进程树。启用后台的执行上下文提供任务的 `signal` 和 `expiresAt`，进程类工具应在响应停止并确认退出后结束 `execute`。宿主也可用 Session 句柄查询和取消后台任务。详细的范围、围栏、授权和恢复语义见 [TypeScript 实验设计](../docs/design/validation/typescript-background-tools-experiment.md)。
-
-## 异步工具调度实验
-
-在 `defineInteractiveChannel` 中设置 `toolScheduling: {}` 即启用完整编排档（`control`）。`toolScheduling.mode` 在装配时静态选择能力档位：`'control'`（省略时的默认值，与 `{}` 是同一份声明）保留显式队列、发送屏障与 `background_task` 控制工具；`'overlap'` 只启用并发重叠、微批合并、迟到结果交付与完成门，不向业务工具追加 `queue_id`/`force_serial`，也不挂载控制工具。档位进入通道实现指纹与会话绑定，委派子对话继承同一档位。`limits.maxConcurrentTools` 决定同一对话、同一 Turn 的队列数，省略时为 1。下面的通道有八条队列，其中 `bash` 需要独占执行。
-
-```ts
-const chat = defineInteractiveChannel({
-  name: 'chat', version: '1', model: 'prov/text', instructions: 'Use the tools.',
-  tools: ['generate_client', 'check_client', 'fetch_issue', 'bash'],
-  toolScheduling: { serialTools: ['bash'] },
-  limits: { maxConcurrentTools: 8 },
-});
-```
-
-模型可以把 `generate_client` 和 `check_client` 都投递到 `queue_id: 3`，让 `fetch_issue` 省略队列号。生成与查询可同时启动，检查在 3 号队依次执行。队列全忙时，查询保留原调用 ID，首个合格队列释放时立即启动。若检查需要生成工具返回的参数，模型可调用 `background_task` 的 `wait` 等待原调用，等待期间该对话暂停采样。固定的调度说明来自随包发布的提示词资产，同一会话每轮字节一致；每轮动态注入只在模型必须感知时才出现：存在在途/排队/屏障任务时给出紧凑通知，迟到结果经 `tool_scheduling_results` 交付，上一轮在途任务刚排空时给出终结提示。首轮、纯串行链与已合并回原序回执的干净轮次不注入任何状态快照，也不写空调度历史锚点。
-
-单次调用的 `force_serial: true` 会排空此前的工作。其结果随下一次普通模型请求发送并获得传输确认后，队列即可继续推进。交互通道的委派子对话使用自己的队列，共享原输入树额度。启动长期服务时，工具声明 `background.kind: 'service'`，在服务可用后调用 `context.ready?.(value)`，并让 `execute` 的 Promise 持续至实际退出。服务的就绪结果持久化后，其他工作即可使用该启动槽。[调度规则与执行时序](../docs/design/validation/typescript-async-tool-scheduling-experiment.md)
+1. **Layer 1 — 统一 Conversation 核心与声明式 Profile**：以 `defineProfile` 声明完成策略（`open | strict | collaborative`）、驻留语义（`persistent | ephemeral`）、跨对话结构守卫（`maxActiveChildren`、`maxDepth`/`remainingDepth`、`birthTools` 出生交集、`not-descendant` 取消隔离与四不变量 `reparent`）、对话隔离 `metadata`（`<= 16 KiB` 透传至 `ToolContext.conversationMetadata`）、Layer 4a/4b 双层提示词装配及三维解耦配额（单轮软预算归零、流静默/单工具看门狗、可选 `maxSessionTokens` 可恢复暂停）。
+2. **Layer 2 — 11 相位 ReActLoop、单一五车道 ToolScheduler 与正交 Directive**：单一自动重叠异步调度器（零业务 Schema 注入、`background_task` 按后台资格按需挂载、全领域工具 `reportProgress` 实时上报），通过五车道（`ImmediateControl`、`SuspendWait`、`ConcurrentPool`、`ExclusiveSerial`、`ExclusiveTerminal`）协同执行；正交 `Directive = Control × BehaviorSet`（`followUp | steer | interrupt | cancel` × 无序属性槽，支持多模态图文 `message` 块与 `400 modality-not-supported` 预检）支持针对任意 `conversationId` 的幂等控制与 `Paused` 受控驻留态。
+3. **Layer 3 — 非侵入 `sideband` 原语、成对合成跨对话协作与宿主 `postEvent`**：`conversation.sideband` 在闭合边界捕获快照，原样复用 `lockedTools` + `tool_choice: 'none'` 命中 100% Prefix KV Cache；`conversation_ask`（双端留痕）、`conversation_send`（四态零丢弃自动唤醒）与宿主异步事件 `postEvent`（`coalesceKey` 原地合并、三态 `wake`、严格保护 `Paused` 与在途 `ask_user`）统一以 `synthetic: true` 成对工具记录合入（严禁伪造 `role: 'user'`）；`conversation_observe(wait=true)` 在 `BatchAdmit` 同步检环（`deadlock-detected`）并支持四类唤醒源。
+4. **Layer 4 — 闭合单元寻址与 Schema 驱动选择性跨度压缩**：将分支历史切分为不可分割的 `ContextUnit`（`u_1..u_N`），通过紧凑输出预算（`<= 4096`）的 `sideband` 产出并校验连续完整分区 `CompactionPlan`（支持 `compact({ focus })` 重点保留提示与抢占在途无焦点后台软水位压缩，回执显式标注 `scope: "replaced_history_only"`）；采用 75% 异步单飞触发 / 95% 阻塞单飞复用 + `CompactionView + RawTail` 无锁尾拼接、`rewind` 视图继承以及 0 模型调用的 `[startUnitId, endUnitId]` 坐标精读 `recall_context`。
+5. **Layer 5 — 持久化 HITL 待回复通道 `session.interactions` 与有界全事件 `watch`**：基于 `interaction:<interactionId>` 持久记录的推/拉非破坏性待回复通道，统一承载零槽位 `ask_user` 与立即释放并发槽位的 `tool_approval`；`session.watch` 采用有界队列（`128` 条 / `1 MiB`）实时推送 `snapshot`/`delta`/`turn_*`/`conversation_state`/`tool`/`tool_progress`/`interaction`/`compaction_*` 全事件族，溢出时以 `503 slow-observer(lastCommitSeq)` 显式结流。
 
 ## 公开导出入口（`src/index.ts`）
 
-包根 `solaris-agent`（对应 `dist/src/index.js` 与 `dist/src/index.d.ts`）仅暴露应用装配与会话操作所需的最小稳定表面，内部 `Journal`、状态表与模块实现类不对外导出：
+包根 `solaris-agent`（对应 `dist/src/index.js` 与 `dist/src/index.d.ts`）仅暴露装配、会话与交互控制所需的稳定表面，不暴露内部 `Journal` 或实现类：
 
 | 类别 | 导出符号 | 说明 |
 |---|---|---|
-| 运行时入口 | `createAgentServer` | 校验通道、模型目录与工具定义，获取数据卷独占锁并返回 `AgentServerHandle`。`providers` 支持 Chat 网关地址、query、header 与单凭证配置，模型派发按选中的完整目录 key 使用其 Provider 和当前执行权。[模型目录合同](../openspec/specs/model-catalog/spec.md) |
-| 通道声明工厂 | `defineGenerationChannel`、`defineWorkflowChannel`、`defineInteractiveChannel`、`defineLoopChannel` | 声明四类通道的模型配置、系统指令、采样限额、工具上限、委派拓扑与输出校验回调；交互通道可用 `background` 声明后台任务名额和 `allowDetach`，用 `toolScheduling` 启用普通工具跨轮调度及 `serialTools` 独占名单 |
-| 工具声明工厂 | `defineTool`、`defineMcpTools`、`McpToolSource`、`McpSubmitterAttestation`、`McpSubmitterClaims` | 定义本机工具（含参数 Schema、幂等重放属性、来源解析、模型有界投影与可选后台执行资格 `background`：前台窗口 100..60000ms、任务寿命 1000..7200000ms、默认 15000/1800000，`allowDetach` 声明归属切换资格）及 stdio MCP 工具源；可选按远端原名冻结提交者断言的签发与结果投影 |
-| 错误类型 | `ServiceError`、`ModelError` | 携带稳定 `code`、状态提示值与受限脱敏 `details` 的结构化错误类 |
-| 公开句柄与查询类型 | `AgentServerHandle`、`SessionHandle`、`SubmissionHandle`、`WorkflowContext`、`SubmitMode`、`SubmitOptions`、`Submitter`、`UsageQuery`、`UsageView`、`ActivityQuery`、`ActivityView` | 供宿主进行类型安全调用的只读接口与参数类型 |
+| 运行时入口 | `createAgentServer`、`Session` | 校验 Profiles、模型目录与工具定义，获取 `O_CLOEXEC` 数据卷独占锁并返回 `AgentServer`；会话实例类型为 `Session` |
+| 协议适配 | `defaultProtocol`、`chatCompletions`、`openaiResponses`、`anthropicMessages`、`estimateInputTokens` | 内置三模型流式协议（含来源 `<providerId>/<modelId>` 推理签名隔离与四断点缓存）及视觉瓦片感知的输入 Token 估算器 |
+| 声明工厂 | `defineProfile`、`defineTool`、`defineMcpTools`、`McpToolSource` | 声明统一 `ProfileDefinition`、本机工具（含 `usagePrompt`、`toModelParts`、`idempotent`、`approvalPolicy`、`background`）与 stdio MCP 工具源 |
+| 错误类型 | `ServiceError`、`ModelError` | 携带稳定 `code`、HTTP 状态提示与受限详情的结构化错误类 |
+| 公开句柄与核心类型 | `AgentServer`、`ConversationHandle`、`ConversationRegistryHandle`、`InteractionChannel`、`DirectiveControl`、`DirectiveBehavior`、`InputContentPart`、`PostEventOptions`、`PostEventResult`、`SidebandSpec`、`SidebandOutcome`、`ProbeResult`、`WatchEvent`、`ApprovalPolicy`、`RebindOptions`、`RewindOptions`、`SafePointsPage`、`RecoveryReport`、`InteractionRecord`、`ConversationRecord`、`UsageView`、`ActivityView`、`ToolFactView` 等 | 供宿主类型安全调用的只读接口、控制输入与投影视图类型 |
 
 ## 源码模块分层与目录导航
 
-源码位于 [src/](src/README.md)，按单向依赖分层组织，每个子目录均维护对应的 `README.md`：
+源码位于 [src/](src/README.md)，按单向依赖分层组织，每个代码目录均维护对应的 `README.md`：
 
 | 模块目录 | 架构位置与核心职责 |
 |---|---|
-| [src/definitions/](src/definitions/README.md) | 公开装配声明与静态校验：四类通道定义、配置选项（`configuration`）、委派声明、Provider/Model 目录与本机/MCP 工具定义 |
-| [src/errors/](src/errors/README.md) | 错误契约：`ServiceError` 与 `ModelError` 类型定义、稳定错误码与受限诊断详情边界 |
-| [src/server/](src/server/README.md) | 进程内服务宿主：`createAgentServer` 装配校验、每通道 `implementationHash` 计算、会话内存注册表、MCP 工具刷新与卷锁生命周期管理 |
-| [src/session/](src/session/README.md) | 单会话协调核心：输入幂等接纳、三态授权门、取消与停止优先级、两阶段显式 `recover`、分支 `rewind`、显式 `rebind`、有界 `watch` 与只读查询入口 |
-| [src/core/](src/core/README.md) | 执行组合层总入口，协调上下文构建、模型采样、工具批次、对话轮次与表面视图投影 |
-| [src/core/execution/](src/core/execution/README.md) | 模型请求派发（`dispatchAttempt`）、闭合步阻塞压缩编排、输入树共享配额（`treeQuota`）及 [interactive](src/core/execution/interactive/README.md)、[workflow](src/core/execution/workflow/README.md)、[loop](src/core/execution/loop/README.md) 执行器 |
-| [src/core/conversation/](src/core/conversation/README.md) | 对话消息与 `Turn` 记录管理、工具回执配对校验、同步收件箱投递（`inbox`）及 [delegation](src/core/conversation/delegation/README.md) 受监督父子对话与有向等待图防环 |
-| [src/core/context/](src/core/context/README.md) | 模型上下文组装（固定围栏前缀、有效历史投影、紧邻取消轮停止说明）与阻塞压缩纯规则层（闭合区间选择、摘要校验、历史替换与来源还原） |
-| [src/core/model/](src/core/model/README.md) | 逻辑模型请求冻结（`requestRef`、预算快照、`origin`/`purpose`/`owner` 归属）、`selection` 换算、单次 `attempt` 发送、流式预览观察与失败诊断过滤 |
-| [src/core/tool/](src/core/tool/README.md) | 工具注册表、JSON Schema 校验、参数持久化、串行与按 `maxConcurrentTools` 有界并发批次执行、原始证据与不可变附件、有界模型投影、`read_artifact`、`end` 与 stdio MCP 客户端 |
-| [src/core/surface/](src/core/surface/README.md) | 从已提交记录派生的纯只读视图：会话摘要、输入进度与终态、已提交响应、冻结上下文预算、活动快照、工具事实分页、工具事件游标与五项 Token/缓存统计 |
-| [src/core/prompts/](src/core/prompts/README.md) | 随包分发的系统提示词文本资产（无工具围栏 `baseline.md`、材料隔离围栏 `guard.md`、阻塞压缩模板 `summary.md`） |
-| [src/records/](src/records/README.md) | 持久化记录的语义解释与重放校验：实现绑定、工具来源快照、`attempt` 键裁决、闭合步边界、`workflow` 检查点、`loop` 调度与 `timeline` 分支索引 |
-| [src/storage/](src/storage/README.md) | 物理存储层：`node:sqlite` 独占卷锁（`VolumeLock`）、JSONL `Journal` 追加与 `fsync`、尾行修复、内存读索引、响应正文去重编码（`newresponse`）与按需派生发布索引（`journalIndex`） |
-| [src/llm/](src/llm/README.md) | 出向模型协议适配：Chat Completions 流式请求编码、SSE 帧解析、语义与传输字节双上限控制、五项 Token 用量归一及错误分类 |
-| [src/util/](src/util/README.md) | 零业务状态的横切基础函数：JSON 可持久化校验与深拷贝、规范化序列化、UUID 生成与可注入时钟（`Clock`） |
+| [src/definitions/](src/definitions/README.md) | 公开装配声明与静态校验：`defineProfile`、`defineTool`、`defineMcpTools`、`Provider` 目录与共享配置标量 |
+| [src/errors/](src/errors/README.md) | 错误契约：`ServiceError` 与 `ModelError` 类型定义与稳定错误码边界 |
+| [src/server/](src/server/README.md) | 进程内服务宿主：`createAgentServer` 装配校验、按会话可达集计算 `implementationHash`、会话内存表与卷锁生命周期 |
+| [src/session/](src/session/README.md) | 单会话协调核心：`Session`、`ConversationHandle`、`ConversationRegistry`、正交 `Directive` 归约、`InteractionChannel`、`probe`、显式 `recover`、`rewind` 与 `watch` |
+| [src/core/](src/core/README.md) | 核心执行组合层总入口 |
+| [src/core/execution/](src/core/execution/README.md) | 统一 11 相位 `ConversationTurnDriver`、三维配额与看门狗（`quotas`）及双水位单飞压缩协调器（`compaction`） |
+| [src/core/sideband/](src/core/sideband/README.md) | 非侵入三阶段 `conversation.sideband` 原语与单次有效封口的 `SidebandCommit` |
+| [src/core/conversation/](src/core/conversation/README.md) | 合成收件箱排空（`inbox`）与 [delegation/](src/core/conversation/delegation/README.md) 跨对话协作工具及有向等待图 |
+| [src/core/context/](src/core/context/README.md) | 不可分割 `ContextUnit` 切分、`CompactionPlan` 分区与净收益校验及 `CompactionView + RawTail` 消息组装 |
+| [src/core/model/](src/core/model/README.md) | 冻结模型请求与上下文预算、单次 `attempt` 流式执行、流式预览观察、v5 调度投影与技能目录披露 |
+| [src/core/tool/](src/core/tool/README.md) | 工具注册表、五车道 `TurnScheduler`、`SchedulingTurn`、`submit_turn_output`、`ask_user`、`approvalGate`、证据/附件、延迟发现与 MCP 客户端 |
+| [src/core/recall/](src/core/recall/README.md) | 闭合单元坐标精读与词法检索（0 模型调用精确召回 + 可选辅助合成） |
+| [src/core/surface/](src/core/surface/README.md) | 无 IAM 过滤的纯同步只读视图投影（会话/对话摘要、输入、响应、预算、活动、工具事实/事件与 Token 用量） |
+| [src/core/prompts/](src/core/prompts/README.md) | 随包分发的 7 份系统提示词资产（`foundation/`、`scheduling/`、`runtime/`、`compaction/`、`interaction/`） |
+| [src/records/](src/records/README.md) | 正交键空间持久记录语义与重放校验（`conversation`、`synthetic`、`interaction`、`timeline`、`closure`、`attempt`、`binding`） |
+| [src/storage/](src/storage/README.md) | 物理存储层：`node:sqlite` `VolumeLock`、JSONL `Journal`、`newresponse` 去重编码与 `journalIndex` 派生索引 |
+| [src/llm/](src/llm/README.md) | 内置三线协议适配（`chat-completions`、无状态 `openai-responses`、四断点缓存 `anthropic-messages`）、来源模型签名隔离、多模态编码与双上限 SSE 解码 |
+| [src/util/](src/util/README.md) | 零业务状态的横切基础函数：JSON 校验与规范序列化、UUID 生成与可注入时钟 |
 
 辅助目录：
 
-- [openspec/](openspec/README.md)：TypeScript 原生运行时规格（`native-runtime`）与语言内部变更记录。
-- [examples/](examples/README.md)：基于 `node:http` 的 HTTP/SSE 参考交付层实现。
-- [scripts/](scripts/README.md)：源码外 tarball 打包与消费验证脚本。
-- [test/](test/README.md) 与 [test/fixtures/](test/fixtures/README.md)：基于 `node:test` 的单元、契约、对抗与真实子进程 `SIGKILL` 故障恢复测试套件。
-
-## 并发、存储与资源管理要点
-
-1. **单事件循环与同步提交边界**：Node.js 在单线程事件循环上运行。`Journal` 的批次校验与落盘（`write` + `fsyncSync`）在同步临界区内完成，内存 `records` 镜像与批次读索引仅在 `fsyncSync` 成功后更新；所有异步宿主回调（`authorize`、`resolveCredential`、工具 `execute`、`workflow` 的 `advance`）和网络流均在提交临界区外执行，返回后重新核对会话生命周期、分支头与停止决定。
-2. **响应与工具参数去重存储**：为防止多轮长对话或大体积工具参数触发单行 1 MiB JSONL 批次上限，`storage/newresponse.ts` 将超过 8 KiB 的模型响应块写入 `<stem>.artifacts/<sha256>.json` 并在派生记录中通过 `responseRef` 引用；大体积工具参数与原始证据同样落盘为不可变附件并校验摘要。
-3. **派生读索引与按需前缀发布**：`storage/journalIndex.ts` 在追加或尾修满阈值（1 MiB 或 128 批）以及 `rewind` 提交时生成 `<stem>.index/` 不可变索引与清单。`loop` 与 `generation` 冷打开时若校验清单完整匹配，直接按需物化已发布前缀并仅重放尾部；一旦发现任何摘要或偏移失配，立即无感回退到从 `main.jsonl` 首行全量顺序重放。
+- [openspec/](openspec/README.md)：TypeScript 原生运行时规格与 Layer 1–5 语言实施变更记录。
+- [examples/](examples/README.md)：基于 `node:http` 的 HTTP/SSE 与 HITL 参考交付层。
+- [scripts/](scripts/README.md)：源码外 tarball 消费校验与异步调度基准脚本。
+- [test/](test/README.md) 与 [test/fixtures/](test/fixtures/README.md)：全量单元、集成与真实子进程 `SIGKILL` 崩溃恢复测试套件。

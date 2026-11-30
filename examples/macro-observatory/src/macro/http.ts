@@ -58,7 +58,7 @@ function isDate(value:string) {
 }
 
 const bodyLimit=64*1024;
-const getRoutes=new Set(['/healthz','/api/status','/api/latest','/api/activity','/api/reports']);
+const getRoutes=new Set(['/healthz','/api/status','/api/latest','/api/threads','/api/activity','/api/reports']);
 const postRoutes=new Set(['/api/reports/queries','/api/reports/lookups','/api/market-history/queries']);
 
 function errorBody(code:string,message:string,details?:string[]) {
@@ -151,7 +151,8 @@ export async function createMacroHttpServer(options:{store:MacroStore;status:()=
       if(method==='GET') {
         if(url.pathname==='/healthz'){send(200,{status:'ok',mode:options.demo?'demo':'live'});return;}
         if(url.pathname==='/api/status'){send(200,await options.status());return;}
-        if(url.pathname==='/api/latest'){send(200,{hourly:options.store.latest('hourly')??null,daily:options.store.latest('daily')??null,market:options.store.latestMarket()??null,heldInformation:options.store.heldInformation()});return;}
+        if(url.pathname==='/api/latest'){send(200,{hourly:options.store.latest('hourly')??null,daily:options.store.latest('daily')??null,market:options.store.latestMarket()??null,heldInformation:options.store.heldInformation(),activeThreads:options.store.activeThreads(12)});return;}
+        if(url.pathname==='/api/threads'){send(200,{items:options.store.listThreads(24)});return;}
         if(url.pathname==='/api/activity'){send(200,options.store.activity({now:Date.now(),timezone:await projectionTimezone(),days:365}));return;}
         send(200,options.store.list({limit:30}));return;
       }

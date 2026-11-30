@@ -6,9 +6,9 @@
 
 ## 1. SDK 包消费与版本更新
 
-本应用从包根 `solaris-agent` 导入 `createAgentServer`、`defineLoopChannel`、`defineTool` 及公开类型。生产依赖固定为 `vendor/solaris-agent-0.3.0.tgz`，由 `package-lock.json` 锁定完整性。打包基线、摘要与更新步骤见 [vendor/README.md](../vendor/README.md)。
+本应用从包根 `solaris-agent` 导入 `createAgentServer`、`defineProfile`、`defineTool`、`ModelError` 及公开类型。生产依赖固定为 `vendor/solaris-agent-0.4.0.tgz`，由 `package-lock.json` 锁定完整性。打包基线、摘要与更新步骤见 [vendor/README.md](../vendor/README.md)。
 
-- **历史会话交接**：服务启动时通过携带当前 `principal` 的 `listSessions` 分页扫描 `macro-hourly` 与 `macro-daily` 两个频道的历史会话，先将已完成的终端结果幂等导入 SQLite 归档，再调用 `stopSession` 停止旧计划。
+- **历史会话交接**：服务启动时通过 `core.listSessions()` 全量枚举持久化会话，识别属于 `macro-hourly` 与 `macro-daily` 的历史会话，先将已完成的终端轮次幂等导入 SQLite 归档，再通过 `directive('cancel', undefined, { closeConversation: true, reclaimQueuedInputs: true })` 退役旧会话（若实现摘要变更则先显式 `recover` + `rebind` 后关闭）。
 - **实现摘要计算**：`macroImplementationHash` 综合计算金融应用编译产物、已安装 SDK 的运行时文件以及应用锁文件。当业务代码或 SDK 包字节发生变化时，摘要随之改变，宿主自动完成旧计划退役与新计划启动。
 - **独立包消费验证**：`npm run test:package` 在编译应用后，于系统临时目录执行 `npm ci --omit=dev` 仅安装生产依赖，复制编译产物与测试文件运行完整回归，验证无仓库源码树条件下的包消费行为与实现摘要敏感性。
 
@@ -45,7 +45,7 @@ npm run demo
 | `SOLARIS_HTTP_PORT` / `SOLARIS_MCP_HOST_PORT` | Compose 宿主机映射的 HTTP 与 MCP 端口，默认 `3000` / `3001` |
 | `SOLARIS_MARKET_CLOSURES` | 额外验证的全局休市或停发窗口 JSON 数组（含时区 ISO 时间戳），默认 `[]` |
 
-服务启动后自动接纳小时与每日两个 Loop 频道的首轮执行，无需保持浏览器打开。容器化运行命令如下：
+服务启动后自动开启小时与每日两个研究 Profile 的首轮执行与宿主侧非重叠周期调度，无需保持浏览器打开。容器化运行命令如下：
 
 ```sh
 docker compose up -d --build
@@ -64,8 +64,9 @@ API 仅使用 `GET`（及 `HEAD`）与 `POST`：不携带任何参数的读取�
 | 方法 | 路径 | 请求体 | 成功响应 |
 | --- | --- | --- | --- |
 | `GET` | `/healthz` | 无 | `{ status, mode }` |
-| `GET` | `/api/status` | 无 | 服务运行状态与调度投影 |
-| `GET` | `/api/latest` | 无 | 最新有效简报、最新非休市行情趋势与待复核信息投影 |
+| `GET` | `/api/status` | 无 | 服务运行状态、活跃追踪主线计数与调度投影 |
+| `GET` | `/api/latest` | 无 | 最新有效简报、最新非休市行情趋势、待复核信息与活跃追踪主线投影 |
+| `GET` | `/api/threads` | 无 | 跨周期持续追踪主线全账本（含活跃盯盘与已结项议题） |
 | `GET` | `/api/activity` | 无 | 会话活动与计数投影 |
 | `GET` | `/api/reports` | 无 | 默认报告列表（`limit = 30`） |
 | `POST` | `/api/reports/queries` | `{ kind?, before?, limit?, day? }` | `{ items, next }` |
@@ -89,7 +90,7 @@ API 仅使用 `GET`（及 `HEAD`）与 `POST`：不携带任何参数的读取�
 
 ## 4. 前端工作台与图表渲染规范
 
-前端工作台基于 React、Vite、shadcn/ui 基础组件与 Recharts 构建，保持“当期简报 → 本篇聚焦分析图 → 跨资产整体趋势 → 报价与折叠政策证据”的阅读动线。
+前端工作台（v2）基于 React、Vite、shadcn/ui 基础组件与 Recharts 构建，提供三大视图（**简报与研判**、**持续追踪主线账本**、**历史简报归档**），形成“当期简报与七天预测 → 持续追踪主线速览 → 各国固有经济结构症结矩阵 → 跨领域相互作用传导链 → 本篇聚焦图表 → 多领域关键进展与证据库 → 宏观利率信用脉冲条与四大跨资产趋势”的机构级研究阅读动线。
 
 ### 简报聚焦图（Report Charts）
 
@@ -112,18 +113,21 @@ API 仅使用 `GET`（及 `HEAD`）与 `POST`：不携带任何参数的读取�
 
 ## 5. 数据源与内置金融知识库 MCP
 
-### 政策与市场检索（DeepSeek Search）
+### 政策、结构性问题与产业链检索（DeepSeek Search）
 
-每轮采集通过 DeepSeek Search（`POST /v1/tools/search`）执行五组检索：美国官方、中国官方、欧盟官方、全球国际机构以及全球市场反应。前四组通过 `site:` 语法限制在对应政府、央行与国际组织域名（受 128 Unicode 字符查询长度限制时自动按域名分批），优先检索最近 24 小时增量；当官方站点无当期结果且处于交易时段时，自动补查最近一周背景并记录当期检索缺口。所有来源保留原始 URL 与发布时间（缺失记为 `null`，排除未来时间戳），并在归档中严格区分采集时间与原发布时间。
+每轮基准采集通过 DeepSeek Search（`POST /v1/tools/search`）执行九组跨领域检索，覆盖美、中、欧及全球官方机构（央行、财政、统计与国际组织域名按 128 Unicode 字符上限自动分批，并对 `.gov.cn` 过滤地方市县级转载噪音）、各经济体内生结构矛盾（财政赤字与债供、地产化债与内需、欧洲工业能源成本、日银正常化与日元套息平仓）、资本市场流动性事件（IPO 融资、内部人减持套现、信用利差）以及全球 AI/半导体等战略产业链周期。优先检索最近 24 小时增量；无当期结果且处于交易时段时自动回退检索最近一周背景并记录缺口。
+
+此外，在交易时段的初稿调查中，分析员可根据基准快照发现的异动或资本/产业线索按需调用 `macro_pursue` 工具（每轮最多 3 次），发起专题新闻追索、探测关联龙头股票或行业 ETF 实时报价与 30 日 K 线（如 `NVDA`、`TSM`、`ASML`、`AMD`、`AVGO`、`MSFT`、`META` 等），并检索知识库理论机制；核验通过的新增证据在初稿提交前并入当轮快照，进入纠偏重试或正式归档后即永久锁定。
 
 ### 行情与辅助历史指标
 
-- **FMP 主行情**：通过官方 `stable/quote` 接口（使用请求头 `apikey` 认证，密钥不进入归档 URL）采集主要汇率（EUR、CNY、JPY、GBP）、主要股指（标普 500、纳斯达克、沪深 300、恒生、Euro STOXX 50）及大宗商品（黄金、WTI、布伦特、铜）参考报价。
-- **免费公开参考序列与回退**：
-  - **沪深 300**：腾讯行情接口及公开日 K 线（上海时间 15:00 收盘）；
+- **FMP 主行情与全球基准**：通过官方 `stable/quote` 接口（使用请求头 `apikey` 认证，密钥不进入归档 URL）采集主要汇率（EUR、CNY、JPY、GBP）、主要股指（标普 500、纳斯达克、沪深 300、恒生、Euro STOXX 50、日经 225）、行业与债券/信用 ETF（费城半导体 `SOXX`、20年期美债 `TLT`、高收益企业债 `HYG`）及大宗商品（黄金、WTI、布伦特、铜）参考报价。
+- **免费公开参考序列与宏观利率/波动率指标**：
+  - **沪深 300 及美股行业/龙头日线**：腾讯行情接口及公开前复权日 K 线（分别按上海 15:00 与纽约 16:00 收盘解析并自动处理夏令时）；
   - **WTI 原油与 COMEX 铜**：新浪财经连续 CFD 参考报价与公开日 K 线（铜价由美分/磅转换为美元/磅，明确标注为连续 CFD 参考而非特定交割月期货）；
-  - **标普 500、纳斯达克、恒生指数历史日线**：腾讯公开日 K 线（按纽约/香港收盘时刻解析并自动处理夏令时）；
-  - **SPDR Gold Shares (GLD)**：SPDR 官方历史存档 CSV，分别解析持金吨数（仅含观测日期）与纽约时间 10:30 的每股净值（USD/share）。
+  - **标普 500、纳斯达克、恒生指数历史日线**：腾讯公开日 K 线；
+  - **SPDR Gold Shares (GLD)**：SPDR 官方历史存档，分别解析持金吨数（仅含观测日期）与纽约时间 10:30 的每股净值（USD/share）；
+  - **FRED 官方美债利率、通胀预期、信用利差与恐慌指数**：美联储 FRED 日频序列，包含 10 年期与 2 年期美债名义收益率（`US10Y`、`US2Y`）、10 年期 TIPS 实际利率（`US10Y_REAL`）、10 年期盈亏平衡通胀预期（`US10Y_BEI`）、美国高收益企业债期权调整利差（`US_HY_OAS`）及 CBOE VIX 指数（`VIX`）。
 
 ### 内置金融知识库 MCP
 
@@ -141,15 +145,15 @@ API 仅使用 `GET`（及 `HEAD`）与 `POST`：不携带任何参数的读取�
 
 `macro-hourly`（每小时）与 `macro-daily`（每 24 小时）以首次接纳时刻为调度锚点，长任务不重叠执行，错过的调度点自动跳过。
 
-1. **不可变证据快照**：模型在每轮调查中调用 `macro_snapshot` 工具完成新闻、行情与知识采集，生成绑定 `(sessionId, scheduledAt)` 的不可变快照；同一轮次内的重试或纠偏直接复用该快照，不重复请求外部接口。模型可见的快照正文超限时，SDK 0.3.0 在截断处给出 `read_artifact` 参数。分析员用同一 `artifactRef` 读取快照，按每页的 `nextOffset` 继续，收到 `done=true` 后调用 `end` 提交结构化结果。
-2. **归档前自动纠偏**：初稿提交后，业务层使用 Ajv 校验 JSON Schema，并核对来源引用 ID、预测基线报价、图表计划与开市复核绑定。若校验未通过，任务将具体错误诊断与可用来源对照表反馈给模型修正（含初稿最多尝试 3 次），纠偏状态通过 Runtime checkpoint 持久化。三次尝试仍不合格则本轮标记失败，保留上一份有效简报。
+1. **高信噪比证据快照与跨周期自动接力追索**：模型在每轮调查中先调用 `macro_snapshot` 采集十大跨区域多领域检索通道、18 项基准跨资产行情、11 项 FRED/官方宏观指标与知识库参考，并自动提取数据库中活跃持续追踪主线（`tracking_threads`）登记的 `watchSymbols` 与 `watchQueries` 执行跨周期自动盯盘探针。模型投影层自动预计算 `stats30d`、`macroPulse` 跨市场利差与 `chartGuide` 选型清单，在完整保留 SQLite 原始序列的同时大幅提升推理信噪比；初稿阶段若发现突发异动（如 AI 独角兽上市套现、半导体排产变化、主权债标售冲击），模型可调用 `macro_pursue`（最多 3 次，支持有界并发）深入追索上下游标的与专题证据，纠偏阶段自动锁定当轮快照。超限投影按 SDK 0.4.0 `read_artifact` 参数连续续读至 `done=true` 后调用 `submit_turn_output` 提交最终结果。
+2. **严格 v2 契约与归档前自动纠偏**：初稿提交后，业务层使用 Ajv 校验纯净 v2 JSON Schema（含各国固有结构诊断 `structuralBackdrop`、五维领域进展 `developments`、六类跨界传导通道 `transmission`、持续追踪主线账本 `threads` 及必填 `charts`/`heldReviews`），核对来源引用边界、主权区域与主线 ID 唯一性、预测基线报价与图表规则。未通过校验时向模型返回精准诊断（最多 3 次尝试），发布成功时在同一 SQLite 事务中更新 `tracking_threads` 账本。升级旧版数据库时自动将旧表无损备份为 `*_v1_backup`。
 3. **安静时段跳过（Quiet Rounds）**：在交易时段内，若本轮既无带发布时间的新增重要事件、无超过阈值的行情异动，也无待复核的休市线索，模型可提交 `skipped: true` 结果；宿主保存证据快照与审计记录，但不生成重复简报或新预测。
 4. **小时简报去重（Report Deduplication）**：`report_duplicates` 表支持在单事务中将无实质增量事实的历史重复小时简报归并至保留报告。列表查询、日期过滤、最新简报与后续上下文摘要自动排除已标记重复的简报；按 ID 精确查询与预测校准结算仍可读取原始记录。
 5. **全球周末休市留档与开市复核**：
    - 默认在纽约时间周五 17:00 至周日 17:05（根据 `America/New_York` 自动处理夏令时）以及 `SOLARIS_MARKET_CLOSURES` 配置的全局休市窗口内暂停发布简报与预测；
    - 休市期间轮次仅检索最近 24 小时重要事件（不请求行情与知识库），模型返回 `held: true`，通过来源校验的新增重要线索存入 `held_information` 表并在工作台展示为“待核实”；
    - 市场重新开市后的小时轮次将待复核线索（每轮最多带入 12 条）与留档前后的同品种有效报价对比（`reopeningObservations`）一并注入快照；仅当小时简报实际引用该线索、绑定有效开市行情并完成结构化复核（`consistent` / `not_observed` / `insufficient`）且成功发布时，才在同一事务中将该线索标记为已处理。
-6. **失败轮告警与不补提交原则**：若某轮会话因外部传输超时或配额耗尽进入 `failed` 终态，宿主在归档同步时向 `stderr` 输出单行结构化告警（含 `sessionId`、`requestId`、`code`、`scheduledAt` 与 `retryable`），不在原 Loop 会话上追加新外部输入，由下一固定周期自然推进。
+6. **失败轮告警与不补提交原则**：若某轮会话因外部传输超时或配额耗尽进入 `failed` 终态（非进程重启导致的 `recovered-interrupted`），宿主在归档同步时向 `stderr` 输出单行结构化告警（含 `sessionId`、`requestId`、`code`、`scheduledAt` 与 `retryable`），不在该调度点补投重复外部输入，由下一固定周期自然推进；若进程重启中断执行，则显式恢复并沿用已保留上下文续跑完成本轮。
 
 ## 7. 七天预测与每日校准计分
 

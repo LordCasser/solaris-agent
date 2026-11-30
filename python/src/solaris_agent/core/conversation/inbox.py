@@ -1,68 +1,113 @@
-"""Unified delivery: the five segments both input paths share (design-f85).
+"""Durable cross-conversation inbox storage and paired synthetic delivery helpers (Layer 3)."""
 
-The two record shapes stay separate on purpose: an admitted `input:<requestId>`
-is a public business fact claimed when its turn starts, an `inbox:<messageId>`
-is an internal coordination fact claimed when a model or tool batch closes.
-What they share is the mechanism, and it lives here:
+from typing import Any
 
-1. 定位   `deliver` runs the caller's locator; a missing or finished target
-          keeps the structured error that locator raises.
-2. 授权   `deliver` runs the caller's own current-authorization check for this
-          target kind. A next-step delivery checks read of the material here; a
-          next-turn delivery keeps create at `create_session` and execute at
-          each model round, so admission adds no checkpoint of its own.
-3. 接纳   the caller's `accept` stages the durable facts of its record shape.
-4. 唤醒   `wakes(target)`: a next-turn delivery asks for advancement, a
-          next-step one only registers and its receiver claims at a boundary.
-5. claim  `claim` appends one definite pending set to the history and marks it
-          claimed in the same batch.
-
-Nothing here commits. The caller owns the commit boundary, because each record
-shape must land in the batch that already carries its own facts — a send's
-receipt, an input's turn record. `deliver` is an internal mechanism, not a
-public API: the host surface stays `submit`/`cancel`.
-"""
-
-from .main import append_messages
-
-NEXT_TURN = "next-turn"
-NEXT_STEP = "next-step"
+from ...records.conversation import inbox_change, parse_inbox_key
+from ...records.synthetic import SYNTHETIC_INBOX_TOOL, build_synthetic_exchange
+from ...util.ids import new_ref
+from ...util.time import now
 
 
-def deliver(target, *, locate, accept, authorize=None) -> dict:
-    """Run one delivery's first four segments and report what to commit.
-
-    `locate()` resolves the target conversation and turn, `authorize()` is the
-    caller's existing action check (omitted when that check already ran at its
-    own position), and `accept(location)` stages the durable facts. The result
-    carries the batch, the accepted record, and the wakeup decision; the caller
-    commits first and only then acts on the wakeup, because a wakeup asks for
-    advancement and is not part of the admission.
-    """
-    location = locate()
-    if authorize is not None:
-        authorize()
-    batch, record = accept(location)
-    return {"batch": batch, "record": record, "wakeup": wakes(target)}
-
-
-def wakes(target) -> bool:
-    """Segment 4: whether one target kind asks its receiver to advance now."""
-    return target == NEXT_TURN
+def load_queued_inbox(records: dict[str, Any], cid: str) -> list[dict[str, Any]]:
+    """Return undelivered inbox messages for ``cid`` in FIFO arrival order."""
+    prefix = f"conv:{cid}:inbox:"
+    items: list[dict[str, Any]] = []
+    for key, val in records.items():
+        if not key.startswith(prefix) or not isinstance(val, dict):
+            continue
+        parsed = parse_inbox_key(key)
+        if parsed is None or parsed[0] != cid:
+            continue
+        if val.get("status") == "queued":
+            items.append(val)
+    items.sort(key=lambda m: (m.get("createdAt", ""), m.get("messageId", "")))
+    return items
 
 
-def claim(batch, conversation, marks, entries) -> bool:
-    """Segment 5: append one definite pending set and mark it claimed.
+def build_inbox_record(
+    *,
+    sender_id: str,
+    target_id: str,
+    content: str,
+    artifact_refs: list[str] | None = None,
+    call_ref: str | None = None,
+) -> dict[str, Any]:
+    msg_id = new_ref()
+    rec: dict[str, Any] = {
+        "messageId": msg_id,
+        "senderId": sender_id,
+        "targetId": target_id,
+        "content": content,
+        "status": "queued",
+        "createdAt": now(),
+    }
+    if artifact_refs:
+        rec["artifactRefs"] = list(artifact_refs)
+    if call_ref:
+        rec["callRef"] = call_ref
+    return rec
 
-    `marks` are the durable revisions recording that set as claimed, `entries`
-    the history messages it adds. Both land in `batch` as one commit: a crash
-    before it leaves the set pending, so a restart claims it again, and a crash
-    after it never re-appends, because the marks are already durable. Only the
-    marks handed in are claimed, so an item accepted while the set was being
-    resolved waits for the next claim. Returns whether anything was claimed.
-    """
-    if not marks:
-        return False
-    batch.extend(marks)
-    append_messages(batch, conversation, entries)
-    return True
+
+def claim_inbox_changes_and_exchanges(
+    records: dict[str, Any],
+    cid: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Mark all queued inbox messages as ``delivered`` and produce paired synthetic exchanges."""
+    queued = load_queued_inbox(records, cid)
+    if not queued:
+        return [], []
+    changes: list[dict[str, Any]] = []
+    exchanges: list[dict[str, Any]] = []
+    stamp = now()
+    for item in queued:
+        delivered = {**item, "status": "delivered", "deliveredAt": stamp}
+        changes.append(inbox_change(cid, delivered))
+        coalesce_count = int(item.get("coalesceCount", 1))
+        if item.get("kind") == "event" or ("source" in item and "senderId" not in item):
+            args: dict[str, Any] = {
+                "messageId": item["messageId"],
+                "source": item["source"],
+                "coalesceCount": coalesce_count,
+            }
+            if "coalesceKey" in item:
+                args["coalesceKey"] = item["coalesceKey"]
+            if item.get("artifactRefs"):
+                args["artifactRefs"] = list(item["artifactRefs"])
+            res_payload: dict[str, Any] = {
+                "messageId": item["messageId"],
+                "source": item["source"],
+                "content": item["content"],
+                "coalesceCount": coalesce_count,
+            }
+            if "data" in item:
+                res_payload["data"] = item["data"]
+            if "coalesceKey" in item:
+                res_payload["coalesceKey"] = item["coalesceKey"]
+            if item.get("artifactRefs"):
+                res_payload["artifactRefs"] = list(item["artifactRefs"])
+        else:
+            args = {
+                "messageId": item["messageId"],
+                "source": item.get("source", "conversation"),
+                "fromConversationId": item["senderId"],
+                "coalesceCount": coalesce_count,
+            }
+            if item.get("artifactRefs"):
+                args["artifactRefs"] = list(item["artifactRefs"])
+            res_payload = {
+                "fromConversationId": item["senderId"],
+                "source": item.get("source", "conversation"),
+                "messageId": item["messageId"],
+                "content": item["content"],
+                "coalesceCount": coalesce_count,
+                **({"artifactRefs": list(item["artifactRefs"])} if item.get("artifactRefs") else {}),
+            }
+        exchanges.append(
+            build_synthetic_exchange(
+                tool_name=SYNTHETIC_INBOX_TOOL,
+                arguments=args,
+                result=res_payload,
+                created_at=stamp,
+            )
+        )
+    return changes, exchanges

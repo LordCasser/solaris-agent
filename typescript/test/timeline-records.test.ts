@@ -20,11 +20,10 @@ import {
   newCurrent,
   newNode,
   newPoint,
-  pointKind,
   visible,
   withHead,
 } from '../src/records/timeline.js';
-import type { TimelineIndex, TimelineNode } from '../src/records/timeline.js';
+import type { PointKind, TimelineIndex, TimelineNode } from '../src/records/timeline.js';
 
 type Records = Map<string, unknown>;
 type Recorder = Record<string, unknown>;
@@ -51,8 +50,8 @@ function timelineRecords(): Records {
     [`${NODE_PREFIX}n5`, { nodeId: 'n5', parent: 'n3', seq: 6, depth: 4 }],
     [`${BRANCH_PREFIX}b1`, { branchId: 'b1', head: 'n4', baseHead: 'n1', createdSeq: 1, frozen: true }],
     [`${BRANCH_PREFIX}b2`, { branchId: 'b2', head: 'n5', baseHead: 'n3', createdSeq: 5 }],
-    [`${POINT_PREFIX}p1`, { pointId: 'p1', nodeId: 'n1', kind: 'interactive-start' }],
-    [`${POINT_PREFIX}p2`, { pointId: 'p2', nodeId: 'n3', kind: 'interactive-turn' }],
+    [`${POINT_PREFIX}p1`, { pointId: 'p1', nodeId: 'n1', kind: 'session-start' }],
+    [`${POINT_PREFIX}p2`, { pointId: 'p2', nodeId: 'n3', kind: 'quiescent-turn' }],
     [CURRENT_KEY, { branchId: 'b2', head: 'n5' }],
     ['conversation:main', { conversationId: 'c1', messageCount: 1, key: 'conversation:main' }],
     ['message:c1:0', { index: 0, role: 'system', content: 'prefix' }],
@@ -145,18 +144,10 @@ test('a frozen branch takes no revision and keeps its head', () => {
   assert.equal(withHead(branch, 'n2').head, 'n2');
 });
 
-test('point kinds are derived from the channel and the position', () => {
-  assert.equal(pointKind('interactive', true), 'interactive-start');
-  assert.equal(pointKind('interactive', false), 'interactive-turn');
-  assert.equal(pointKind('workflow', true), 'workflow-start');
-  assert.equal(pointKind('workflow', false), 'workflow-checkpoint');
-  assert.throws(() => pointKind('loop', true), (error: unknown) => isCode(error, 'invalid-change'));
-  assert.throws(() => pointKind('generation', false), (error: unknown) => isCode(error, 'invalid-change'));
-});
-
-test('a point record rejects an unknown kind', () => {
-  assert.deepEqual(newPoint('p1', 'n1', 'workflow-start'), { pointId: 'p1', nodeId: 'n1', kind: 'workflow-start' });
-  assert.throws(() => newPoint('p1', 'n1', 'generation-start'), (error: unknown) => isCode(error, 'invalid-change'));
+test('a point record accepts session-start and quiescent-turn and rejects unknown kinds', () => {
+  assert.deepEqual(newPoint('p1', 'n1', 'session-start'), { pointId: 'p1', nodeId: 'n1', kind: 'session-start' });
+  assert.deepEqual(newPoint('p2', 'n2', 'quiescent-turn'), { pointId: 'p2', nodeId: 'n2', kind: 'quiescent-turn' });
+  assert.throws(() => newPoint('p1', 'n1', 'generation-start' as PointKind), (error: unknown) => isCode(error, 'invalid-change'));
 });
 
 test('the ancestor chain runs root first and ends at the head', () => {

@@ -18,14 +18,24 @@ import { chatCompletions } from '../src/llm/protocol.js';
 import type { ModelEvent, ModelRequest, ModelResult } from '../src/llm/types.js';
 
 const FROZEN: FrozenRequest = {
+  requestRef: 'req-ref-1',
   model: 'prov/text',
   wireModel: 'text',
+  providerId: 'prov',
   maxOutputTokens: 128,
-  origin: 'generation',
-  purpose: 'answer',
-  owner: { submissionId: 'req-1' },
+  purpose: 'turn',
+  owner: { conversationId: 'main', branchId: 'b1', submissionId: 'req-1' },
   messages: [{ role: 'user', content: 'hello' }],
-  frozenAt: '2026-01-01T00:00:00Z',
+  budget: {
+    contextTokens: 8192,
+    estimatedInputTokens: 20,
+    reservedOutputTokens: 128,
+    headroomTokens: 1024,
+    availableInputBudget: 7040,
+    remainingInputTokens: 7020,
+    ratio: 20 / 7040,
+  },
+  createdAt: '2026-01-01T00:00:00Z',
 };
 
 function sse(payload: unknown): string {

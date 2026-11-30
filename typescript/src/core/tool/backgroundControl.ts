@@ -25,8 +25,6 @@ export type BackgroundTarget = {
   readonly view: BackgroundTaskView;
   /** The handoff callRef, persisted on the receipt as its material origin. */
   readonly originRef: string;
-  /** The original call's frozen material sources. */
-  readonly sources: readonly string[];
 };
 
 /** The prepared `wait` arguments; `parseBackgroundArguments` has applied every default and bound. */
@@ -47,10 +45,12 @@ export type BackgroundControlPort = {
       `result-unknown`, `forbidden`, `authorization-unavailable`, `cancelled`
       or `deadline`. Called at admission and again after every wake. */
   resolveTargets(): readonly { readonly taskId: string; readonly target: BackgroundTarget }[];
-  /** Register one broad wake; only `hasBoundary()` decides whether a message is deliverable. */
+  /** Register one broad wake; only `hasBoundary()` / `boundaryReason()` decides whether a boundary applies. */
   readonly onBoundary?: (wake: () => void) => () => void;
   /** Whether a steer or internal message this caller may claim is already pending. */
   readonly hasBoundary?: () => boolean;
+  /** Optional specific boundary reason when an external interrupt preempts the wait. */
+  readonly boundaryReason?: () => 'message' | 'interrupted' | undefined;
 };
 
 /** What one control action hands back: the raw receipt value, its provenance
@@ -60,17 +60,12 @@ export type BackgroundControlOutcome = {
   readonly value: unknown;
   /** The handoff callRefs the receipt names as its material origins. */
   readonly originRefs: readonly string[];
-  readonly sources: readonly string[];
-  /** Display text of the receipt value, keeping the envelope and replacing a
-      claimed raw result with the original tool's own text. */
   readonly format?: (value: unknown) => string;
-  /** Run synchronously after the receipt committed, with no await between;
-      a failed receipt never runs it. */
   readonly commit?: () => void;
 };
 
 /** Why a wait returned. */
-export type BackgroundWaitReason = 'terminal' | 'progress' | 'timeout' | 'message';
+export type BackgroundWaitReason = 'terminal' | 'progress' | 'timeout' | 'message' | 'interrupted';
 
 /** One target as the wait left it: its visible state, without any result. */
 export type BackgroundWaitItem = {
@@ -123,7 +118,7 @@ function release(port: BackgroundControlPort, targets: readonly Resolved[], mode
     const done = mode === 'all' ? targets.every(target => terminal(target.target.view.status)) : targets.some(target => terminal(target.target.view.status));
     return done ? 'terminal' : 'progress';
   }
-  return port.hasBoundary?.() === true ? 'message' : null;
+  return port.boundaryReason?.() ?? (port.hasBoundary?.() === true ? 'message' : null);
 }
 
 /** Suspend until a task event, a boundary wake, the stop signal or the clock.
@@ -196,7 +191,6 @@ function outcome(port: BackgroundControlPort, targets: readonly Resolved[], reas
   return {
     value,
     originRefs: targets.map(({ target }) => target.originRef),
-    sources: [...new Set(targets.flatMap(({ target }) => [...target.sources]))],
     ...(claim?.toModel === undefined ? {} : { format: formatter(claim.toModel, claim.value) }),
     ...(commit === undefined ? {} : { commit }),
   };

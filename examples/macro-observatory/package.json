@@ -42,7 +42,7 @@
     "@modelcontextprotocol/server": "^2.3.1",
     "ajv": "8.20.0",
     "fflate": "0.8.3",
-    "solaris-agent": "file:vendor/solaris-agent-0.3.0.tgz",
+    "solaris-agent": "file:vendor/solaris-agent-0.4.0.tgz",
     "zod": "4.6.7"
   }
 }

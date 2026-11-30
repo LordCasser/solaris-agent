@@ -1,0 +1,1 @@
+Parallel calls are capped at {{limit}}. Declare independent calls together in one tool_calls. A queued/running ACK means it is still running: never repeat it. Its result arrives automatically as tool output in a later tool_scheduling_results message. Keep intermediate replies brief; synthesize fully only in the final answer.

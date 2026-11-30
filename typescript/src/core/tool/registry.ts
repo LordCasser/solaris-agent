@@ -1,55 +1,20 @@
-/** Server-level tool registry and the per-conversation effective tool set. */
+/** Server-level domain tool registry and built-in runtime tool definitions (Layers 1–5). */
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelTool } from '../../llm/types.js';
+import { ASK_USER_TOOL } from './askUser.js';
+import { BACKGROUND_TASK_TOOL } from './backgroundSpec.js';
 
-/** The system end tool: closes the current turn; its arguments become the output. */
-export const END_TOOL: ToolDefinition = {
-  name: 'end',
-  description: 'End the current turn. The arguments must be a JSON object; it becomes the turn output. Call end alone, without other tool calls.',
-  parameters: { type: 'object' },
-  system: 'end',
-  execute: (): unknown => {
-    throw new ServiceError('internal-error', 500);
-  },
-  sources: [],
-  replay: 'unsafe',
-};
+export { ASK_USER_TOOL, BACKGROUND_TASK_TOOL };
 
-/** The same end tool with a scenario-locked completion schema (a workflow investigation). */
-export function lockedEndTool(parameters: Record<string, unknown>): ToolDefinition {
-  return { ...END_TOOL, parameters };
-}
-
-/** The system recall tool: lexical evidence from one adopted compaction range.
-
-    Execution is the tool batch, not `execute`. The schema is the frozen
-    identity: a historical business tool with the same name does not match it. */
-export const RECALL_TOOL: ToolDefinition = {
-  name: 'recall',
-  description: '查询已压缩掉的事实，按返回坐标读原文，附件走 read_artifact。参数只接受 {query,cursor?} 或 {ref,offset?,limit?}。查询返回证据坐标；精读返回该坐标的一页原文。',
-  parameters: {
-    type: 'object',
-    properties: {
-      query: { type: 'string' },
-      cursor: { type: 'string' },
-      ref: { type: 'string' },
-      offset: { type: 'integer' },
-      limit: { type: 'integer' },
-    },
-  },
-  system: 'recall',
-  execute: (): unknown => {
-    throw new ServiceError('internal-error', 500);
-  },
-  sources: [],
-  replay: 'unsafe',
-};
-
-/** The system read_artifact tool: one bounded read of a stored evidence artifact. */
+/** Built-in `read_artifact`: bounded UTF-8 byte paging over stored evidence / projection artifacts. */
 export const READ_ARTIFACT_TOOL: ToolDefinition = {
   name: 'read_artifact',
-  description: 'Read one bounded UTF-8 byte slice of a saved tool result by artifactRef. When a tool receipt shows the two lines "[truncated model text; source=...]" and "read_artifact({...})", call this tool with exactly those arguments. Always continue with the returned nextOffset until done is true. Do not call the original tool again to recover omitted bytes. offset is a byte offset into the saved text; JSON string escaping does not change that offset. Parameters: {artifactRef, offset, limit} (limit 1..8192). Returns text, nextOffset and done.',
+  description:
+    'Read one bounded UTF-8 byte slice of a saved tool result by artifactRef. '
+    + 'When a tool receipt shows "[truncated model text; source=...]" and "read_artifact({...})", '
+    + 'call this tool with those arguments and continue with nextOffset until done is true. '
+    + 'Parameters: {artifactRef, offset, limit} (limit 1..8192).',
   parameters: {
     type: 'object',
     properties: {
@@ -60,14 +25,216 @@ export const READ_ARTIFACT_TOOL: ToolDefinition = {
     required: ['artifactRef', 'offset', 'limit'],
   },
   system: 'read-artifact',
-  execute: (): unknown => {
+  execute: () => {
     throw new ServiceError('internal-error', 500);
   },
-  sources: [],
-  replay: 'unsafe',
+  replay: 'safe',
+  idempotent: true,
 };
 
-/** Build the server-level registry from the declared tools; duplicates are rejected. */
+/** Built-in `recall_context`: search or coordinate-read compacted ContextUnits from underlying journal history. */
+export const RECALL_CONTEXT_TOOL: ToolDefinition = {
+  name: 'recall_context',
+  description:
+    'Inspect compacted historical context without losing fidelity. '
+    + 'Use {query, cursor?} for lexical search, {startUnitId, endUnitId} (or {unitIds}) for exact compacted unit reading, '
+    + 'or {ref, offset?, limit?} for byte-paged reading of a specific returned reference.',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: { type: 'string' },
+      cursor: { type: 'string' },
+      startUnitId: { type: 'string' },
+      endUnitId: { type: 'string' },
+      unitIds: { type: 'array', items: { type: 'string' } },
+      ref: { type: 'string' },
+      offset: { type: 'integer' },
+      limit: { type: 'integer' },
+    },
+  },
+  system: 'recall',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `search_tools`: discover deferred domain tools allowed on this conversation. */
+export const SEARCH_TOOLS_TOOL: ToolDefinition = {
+  name: 'search_tools',
+  description:
+    'Search deferred domain tools available to this conversation by query string. '
+    + 'Matched tools become admitted with full parameter schemas and usage prompts on the next model turn.',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: { type: 'string' },
+    },
+    required: ['query'],
+  },
+  system: 'search-tools',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `search_skills`: search discoverable skills in the frozen session skill catalog. */
+export const SEARCH_SKILLS_TOOL: ToolDefinition = {
+  name: 'search_skills',
+  description: 'Search the session skill catalog by query to find relevant SKILL.md identifiers.',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: { type: 'string' },
+    },
+    required: ['query'],
+  },
+  system: 'skill-search',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `load_skill`: load the full SKILL.md body of an allowed skill identifier. */
+export const LOAD_SKILL_TOOL: ToolDefinition = {
+  name: 'load_skill',
+  description: 'Load the full SKILL.md content of a disclosed skill by its id.',
+  parameters: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+    },
+    required: ['id'],
+  },
+  system: 'skill-load',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `conversation_spawn`: spawn a supervised child conversation under an allowed profile. */
+export const CONVERSATION_SPAWN_TOOL: ToolDefinition = {
+  name: 'conversation_spawn',
+  description:
+    'Spawn a supervised child conversation bound to an allowed profile and immediately start its first turn. '
+    + 'Retention defaults to the profile setting ("persistent" or "ephemeral").',
+  parameters: {
+    type: 'object',
+    properties: {
+      conversationId: { type: 'string', description: 'Optional stable identifier for the child conversation.' },
+      profileId: { type: 'string', description: 'Profile id allowed by the parent delegation policy.' },
+      prompt: { type: 'string', description: 'Initial task prompt for the child conversation.' },
+      retention: { type: 'string', enum: ['persistent', 'ephemeral'] },
+      remainingDepth: { type: 'integer', description: 'Optional remaining subtree depth cap (>= 0).' },
+      tools: { type: 'array', items: { type: 'string' }, description: 'Optional subset of allowed business tools.' },
+      allowAskUser: { type: 'boolean', description: 'Optional override for ask_user permission.' },
+    },
+    required: ['profileId', 'prompt'],
+    additionalProperties: false,
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'unsafe',
+  idempotent: false,
+};
+
+/** Built-in `conversation_observe`: inspect or zero-slot wait on target conversations. */
+export const CONVERSATION_OBSERVE_TOOL: ToolDefinition = {
+  name: 'conversation_observe',
+  description:
+    'Inspect target conversation states (`wait: false`) or suspend zero-slot waiting (`wait: true`) until any target settles/pauses/reparents, '
+    + 'an inbound cross-conversation message arrives, external steer/interrupt arrives, or timeoutMs expires.',
+  parameters: {
+    type: 'object',
+    properties: {
+      conversationIds: { type: 'array', items: { type: 'string' } },
+      wait: { type: 'boolean' },
+      timeoutMs: { type: 'integer' },
+    },
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `conversation_ask`: non-intrusive read-only sideband consultation with double-ended trace. */
+export const CONVERSATION_ASK_TOOL: ToolDefinition = {
+  name: 'conversation_ask',
+  description:
+    'Ask another conversation in the same tree a read-only question using its non-intrusive sideband snapshot without interrupting its work. '
+    + 'Leaves a synthetic conversation_consulted trace on the target.',
+  parameters: {
+    type: 'object',
+    properties: {
+      targetId: { type: 'string' },
+      question: { type: 'string' },
+    },
+    required: ['targetId', 'question'],
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'safe',
+  idempotent: true,
+};
+
+/** Built-in `conversation_send`: reliable 4-state inbox message delivery with auto-wake for idle persistent targets. */
+export const CONVERSATION_SEND_TOOL: ToolDefinition = {
+  name: 'conversation_send',
+  description:
+    'Send a message to another conversation inbox in the same tree. '
+    + 'Wakes idle persistent targets by default (`autoWake !== false`), queues for active/paused targets, and rejects closed targets.',
+  parameters: {
+    type: 'object',
+    properties: {
+      targetId: { type: 'string' },
+      content: { type: 'string' },
+      autoWake: { type: 'boolean' },
+      artifactRef: { type: 'string' },
+    },
+    required: ['targetId', 'content'],
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'unsafe',
+  idempotent: false,
+};
+
+/** Built-in `conversation_cancel`: cascade-cancel a strict descendant conversation subtree. */
+export const CONVERSATION_CANCEL_TOOL: ToolDefinition = {
+  name: 'conversation_cancel',
+  description: 'Cancel and close a strict descendant conversation subtree. Fails with not-descendant for non-descendants.',
+  parameters: {
+    type: 'object',
+    properties: {
+      targetId: { type: 'string' },
+    },
+    required: ['targetId'],
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'unsafe',
+  idempotent: false,
+};
+
+/** Build the server-level domain tool registry; duplicate names are rejected. */
 export function buildRegistry(tools: readonly ToolDefinition[]): Map<string, ToolDefinition> {
   const registry = new Map<string, ToolDefinition>();
   for (const tool of tools) {
@@ -77,66 +244,7 @@ export function buildRegistry(tools: readonly ToolDefinition[]): Map<string, Too
   return registry;
 }
 
-/** Reject an interactive channel that names a tool the registry does not hold. */
-export function requireKnownTools(names: readonly string[], registry: ReadonlyMap<string, ToolDefinition>): void {
-  for (const name of names) {
-    if (!registry.has(name)) throw new ServiceError('invalid-channel');
-  }
-}
-
-/** Resolve one conversation tool declaration onto its inheritable face.
-
-    `declared === undefined` inherits the ceiling — every registered user tool
-    when the channel has no ceiling (workflow and loop), the channel's
-    resolved tools for an interactive channel's delegation targets. `[]`
-    selects no user tools. An explicit list keeps declaration order and drops
-    names outside the ceiling. Assembly rejects an unregistered name with
-    `invalid-channel`; a refresh passes `rejectUnknown: false` to drop a name
-    the registry no longer lists instead of refusing. System tools are not
-    resolved here. */
-export function resolveConversationTools(
-  declared: readonly string[] | undefined,
-  registry: ReadonlyMap<string, ToolDefinition>,
-  ceiling?: readonly string[],
-  options: { rejectUnknown?: boolean } = {},
-): ToolDefinition[] {
-  const inheritable = ceiling === undefined
-    ? [...registry.values()]
-    : ceiling.flatMap(name => {
-      const tool = registry.get(name);
-      return tool === undefined ? [] : [tool];
-    });
-  if (declared === undefined) return inheritable;
-  const allowed = new Set(inheritable.map(tool => tool.name));
-  const resolved: ToolDefinition[] = [];
-  for (const name of declared) {
-    const tool = registry.get(name);
-    if (tool === undefined) {
-      if (options.rejectUnknown !== false) throw new ServiceError('invalid-channel');
-      continue;
-    }
-    if (allowed.has(name)) resolved.push(tool);
-  }
-  return resolved;
-}
-
-/** Resolve the effective tools of one tool-enabled conversation: its declared user tools plus the system tools.
-
-    `end` is added only when the caller passes a locked completion tool
-    (a workflow investigation or a delegation child). An interactive main
-    face omits it. `read_artifact` stays on every tool-enabled face. */
-export function effectiveTools(names: readonly string[], registry: ReadonlyMap<string, ToolDefinition>, end?: ToolDefinition): Map<string, ToolDefinition> {
-  const effective = new Map<string, ToolDefinition>();
-  for (const name of names) {
-    const tool = registry.get(name);
-    if (tool !== undefined) effective.set(name, tool);
-  }
-  if (end !== undefined) effective.set(end.name, end);
-  effective.set(READ_ARTIFACT_TOOL.name, READ_ARTIFACT_TOOL);
-  return effective;
-}
-
-/** Project the effective tool set into the model-visible schema list. */
+/** Project a tool definition map into the outbound model tool schema list. */
 export function modelTools(definitions: ReadonlyMap<string, ToolDefinition>): ModelTool[] {
   return [...definitions.values()].map(tool => ({
     name: tool.name,

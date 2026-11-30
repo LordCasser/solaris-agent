@@ -60,19 +60,21 @@ test('Sina CFD futures proxies disclose semantics and normalize COMEX copper cen
 });
 
 test('public market parsers reject malformed symbols, timestamps, numeric fields, and challenge responses',async()=>{
+  const clInst=instruments.find(item=>item[0]==='CL=F')!;
   assert.throws(()=>parseTencentIndexQuote(tencentQuote.replace('000300~','000001~'),instruments[6],now),/invalid-market-symbol/);
   assert.throws(()=>parseTencentIndexQuote(tencentQuote.replace('20261023161412','20261340161412'),instruments[6],now),/invalid-market-quote/);
   assert.throws(()=>parseTencentIndexQuote(tencentQuote.replace('20261023161412','20261026000000'),instruments[6],now),/invalid-market-quote-time/);
-  await assert.rejects(fetchPublicMarketQuote(instruments[10],now,signal,async()=>response('var hq_str_hf_CL="";')),/invalid-market-response/);
-  await assert.rejects(fetchPublicMarketQuote(instruments[10],now,signal,async()=>response('location.href="//sina.com";')),/invalid-market-response/);
-  const challenge=await fetchPublicMarketQuote(instruments[10],now,signal,async input=>String(input).includes('hq.sinajs.cn')
+  await assert.rejects(fetchPublicMarketQuote(clInst,now,signal,async()=>response('var hq_str_hf_CL="";')),/invalid-market-response/);
+  await assert.rejects(fetchPublicMarketQuote(clInst,now,signal,async()=>response('location.href="//sina.com";')),/invalid-market-response/);
+  const challenge=await fetchPublicMarketQuote(clInst,now,signal,async input=>String(input).includes('hq.sinajs.cn')
     ?response(sinaClQuote):response('location.href="//sina.com";'));
   assert.equal(challenge.historyError,'invalid-market-history');
   assert.deepEqual(challenge.quote.series,[]);
 });
 
 test('series rejects empty and non-finite prices and never includes a future close',async()=>{
-  const result=await fetchPublicMarketQuote(instruments[10],now,signal,async input=>String(input).includes('hq.sinajs.cn')
+  const clInst=instruments.find(item=>item[0]==='CL=F')!;
+  const result=await fetchPublicMarketQuote(clInst,now,signal,async input=>String(input).includes('hq.sinajs.cn')
     ?response(sinaClQuote):response(`var=(${JSON.stringify([
       {date:'2026-10-20',close:''},
       {date:'2026-10-21',close:'NaN'},

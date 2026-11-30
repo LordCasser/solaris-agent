@@ -13,16 +13,23 @@ const source = (overrides: Partial<Source> = {}): Source => ({
   excerpt: 'A new policy fact.', publishedAt: new Date(now - 30 * 60_000).toISOString(), retrievedAt: now, ...overrides,
 });
 const information = (sourceId = 'source-1', overrides: Partial<Information> = {}): Information => ({
-  region: 'US', headline: 'Policy change', detail: 'A policy development may affect the outlook.', sourceIds: [sourceId], ...overrides,
+  region: 'US', domain: 'monetary_fiscal', headline: 'Policy change', detail: 'A policy development may affect the outlook.', sourceIds: [sourceId], ...overrides,
 });
 const snapshot = (overrides: Partial<Snapshot> = {}): Snapshot => ({
   id: 'snapshot-1', kind: 'hourly', scheduledAt: now, collectedAt: now, day: '2026-10-26', timezone: 'UTC',
-  sources: [source()], quotes: [], gaps: [], history: { total: 0, previousId: null, memory: '', recent: [], calibration: null }, evaluations: [],
+  sources: [source()], quotes: [], indicators: [], knowledge: [], activeThreads: [], gaps: [],
+  history: { total: 0, previousId: null, memory: '', briefMemory: '', recent: [], calibration: null }, evaluations: [],
+  changes: { baselineId: null, since: null, newsSourceIds: ['source-1'], unverifiedSourceIds: [], marketMoves: [] },
+  market: { closed: false, reason: 'open', nextOpenAt: null },
+  heldInformation: [], reopeningObservations: [],
   ...overrides,
 });
 const draft = (id: string, overrides: Partial<Draft> = {}): Draft => ({
-  snapshotId: id, title: 'Macro update', summary: 'Summary', regime: 'steady', developments: [], transmission: [],
-  outlook: 'Outlook', forecasts: [], risks: [], memory: '', calibrationNotes: [], ...overrides,
+  snapshotId: id, title: 'Macro update', summary: 'Summary', regime: 'steady',
+  structuralBackdrop: [{ region: 'US', issue: 'Fiscal constraint', interaction: 'Policy watch', pressure: 'elevated', sourceIds: ['source-1'] }],
+  developments: [information()], transmission: [],
+  threads: [{ id: 'us-policy-watch', title: 'US Policy Watch', domain: 'monetary_fiscal', status: 'monitoring', hypothesis: 'Track reopening', latestEvidence: 'Held item', falsificationTriggers: 'Reversal', watchSymbols: [], watchQueries: [], sourceIds: ['source-1'] }],
+  charts: [], outlook: 'Outlook', forecasts: [], risks: ['Risk'], memory: '', calibrationNotes: [], heldReviews: [], ...overrides,
 });
 const heldRound = (id: string, development: Information) => ({ snapshotId: id, held: true as const, developments: [development] });
 
@@ -69,6 +76,7 @@ test('untimed information can be held for review without inventing a publication
       id: 'snapshot-2',
       collectedAt: now + 60 * 60_000,
       sources: [source({ id: 'source-2', publishedAt: null, retrievedAt: now + 60 * 60_000 })],
+      changes: { baselineId: null, since: null, newsSourceIds: [], unverifiedSourceIds: ['source-2'], marketMoves: [] },
     });
     assert.equal(store.holdInformation([information('source-2', { detail: '再次检索；发布时间待核实。' })], recollected), 0);
     assert.deepEqual(store.heldInformation(), [saved]);
@@ -82,7 +90,7 @@ test('untimed information can be held for review without inventing a publication
       ...withBaseline,
       id: 'snapshot-4',
       sources: [source({ id: 'source-3', url: 'https://example.invalid/unverified', publishedAt: null })],
-      changes: { ...withBaseline.changes!, unverifiedSourceIds: ['source-3'] },
+      changes: { ...withBaseline.changes, unverifiedSourceIds: ['source-3'] },
     });
     assert.equal(store.holdInformation([information('source-3')], verifiedCandidate), 1);
   });
@@ -117,19 +125,26 @@ test('held sources are attached to an open snapshot and failed, daily, or uncite
     assert.equal(store.heldInformation().length, 1);
 
     const daily = openSnapshot('daily', 'daily');
-    store.publish(draft(daily.id, { developments: [information(held[0].sourceIds[0])] }), daily);
+    store.publish(draft(daily.id, { developments: [information(held[0]!.sourceIds[0])] }), daily);
     assert.equal(store.heldInformation().length, 1);
 
     const uncited = openSnapshot('uncited');
-    store.publish(draft(uncited.id), uncited);
+    assert.throws(() => store.publish(draft(uncited.id), uncited), /missing-held-review/);
     assert.equal(store.heldInformation().length, 1);
 
     const cited = openSnapshot('cited');
-    store.publish(draft(cited.id, { developments: [information(held[0].sourceIds[0])] }), cited);
-    assert.equal(store.heldInformation().length,1); // Mentioning the story is insufficient to complete a review.
-    const pending=openSnapshot('pending');pending.reopeningObservations=[];
-    store.publish(draft(pending.id,{developments:[information(held[0].sourceIds[0])],heldReviews:[{informationId:held[0].id,reaction:'insufficient',symbols:[],analysis:'相关市场尚无新报价。'}]}),pending);
-    assert.equal(store.heldInformation().length,1);
+    assert.throws(() => store.publish(draft(cited.id, { developments: [information(held[0]!.sourceIds[0])] }), cited), /missing-held-review/);
+    assert.equal(store.heldInformation().length, 1);
+    const pending = openSnapshot('pending');
+    pending.reopeningObservations = [];
+    store.publish(
+      draft(pending.id, {
+        developments: [information(held[0]!.sourceIds[0])],
+        heldReviews: [{ informationId: held[0]!.id, reaction: 'insufficient', symbols: [], analysis: '相关市场尚无新报价。' }],
+      }),
+      pending,
+    );
+    assert.equal(store.heldInformation().length, 1);
     const observed=openSnapshot('observed');observed.collectedAt=now+3_600_000;
     observed.quotes=[{symbol:'GOLD',name:'Gold',group:'commodity',currency:'USD',unit:'USD/oz',instrument:'gold',price:102,previousClose:100,changePct:2,asOf:now+60_000,status:'reference',series:[],sourceUrl:'https://market.example/gold'}];
     observed.reopeningObservations=[{informationId:held[0].id,symbol:'GOLD',baselinePrice:100,baselineAt:now-60_000,changePct:2}];

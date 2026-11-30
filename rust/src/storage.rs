@@ -10,5 +10,5 @@ mod lock;
 mod response;
 
 pub use journal::Journal;
-pub(crate) use journal_index::{remove_index_directory, value_digest};
+pub(crate) use journal_index::remove_index_directory;
 pub use lock::VolumeLock;

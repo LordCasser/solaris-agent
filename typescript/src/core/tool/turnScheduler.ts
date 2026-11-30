@@ -1,7 +1,7 @@
 export interface ScheduledCall {
   callRef: string;
   queueId?: number;
-  mode: 'parallel' | 'serial' | 'force' | 'control';
+  mode: 'parallel' | 'serial' | 'force' | 'control' | 'suspend';
   /** Resolve only after committing the outcome and confirming exit or service readiness. */
   start: (queueId: number | undefined, signal: AbortSignal) => Promise<void>;
   /** Commit the cancellation synchronously before dispatch can resume. */
@@ -11,7 +11,7 @@ export interface ScheduledCall {
 export interface ScheduledCallSnapshot {
   callRef: string;
   queueId?: number;
-  state: 'queued' | 'running' | 'awaiting-send';
+  state: 'queued' | 'running' | 'awaiting-send' | 'awaiting-approval';
 }
 
 export type TurnSchedulerError =
@@ -19,11 +19,12 @@ export type TurnSchedulerError =
   | { phase: 'subscribe'; error: unknown };
 
 type CallStatus =
-  | { state: 'queued' | 'awaiting-send' }
+  | { state: 'queued' | 'awaiting-send' | 'awaiting-approval' }
   | { state: 'running'; controller: AbortController };
 
 interface CallEntry extends ScheduledCall {
   status: CallStatus;
+  priority?: boolean;
 }
 
 type Dispatch = { entry: CallEntry; queueId: number | undefined };
@@ -110,6 +111,42 @@ export class TurnScheduler {
     return true;
   }
 
+  /** Release a running call's concurrency slot while it awaits HITL tool approval (Layer 5).
+   *  Immediately pumps queued sibling calls into the freed slot. */
+  suspendForApproval(callRef: string): boolean {
+    if (this.stopped) return false;
+    const entry = this.calls.get(callRef);
+    if (entry === undefined || entry.status.state !== 'running') return false;
+    this.advance(() => {
+      entry.queueId = undefined;
+      entry.status = { state: 'awaiting-approval' };
+      this.changed = true;
+    });
+    return true;
+  }
+
+  /** Re-enqueue an approved call at high priority so it acquires the next free slot and executes. */
+  resumeApproved(callRef: string, runApproved: (queueId: number | undefined, signal: AbortSignal) => Promise<void>): boolean {
+    if (this.stopped) return false;
+    const entry = this.calls.get(callRef);
+    if (entry === undefined || entry.status.state !== 'awaiting-approval') return false;
+    this.advance(() => {
+      entry.start = runApproved;
+      entry.priority = true;
+      entry.status = { state: 'queued' };
+      this.changed = true;
+    });
+    return true;
+  }
+
+  /** Complete an approval-denied or approval-expired call without acquiring a slot. */
+  finishWithoutSlot(callRef: string): boolean {
+    const entry = this.calls.get(callRef);
+    if (entry === undefined || entry.status.state !== 'awaiting-approval') return false;
+    this.advance(() => this.remove(entry));
+    return true;
+  }
+
   /** Release the completed force call after the owner commits its transport confirmation. */
   release(callRef: string): boolean {
     if (this.stopped) return false;
@@ -167,13 +204,35 @@ export class TurnScheduler {
     for (const { queueId, mode, status } of this.calls.values()) {
       if (queueId === undefined) continue;
       namedQueues.add(queueId);
-      if (mode !== 'control' && status.state === 'running') unavailableQueues.add(queueId);
+      if (mode !== 'control' && mode !== 'suspend' && status.state === 'running') unavailableQueues.add(queueId);
     }
     const emptyQueue = this.firstAvailableQueue(namedQueues);
+    // High-priority approved calls reclaim the first free slot ahead of normal queued calls.
+    for (const entry of this.calls.values()) {
+      if (entry.priority === true && entry.status.state === 'queued' && entry.mode === 'parallel') {
+        const availableQueue = emptyQueue ?? this.firstAvailableQueue(unavailableQueues);
+        if (availableQueue !== undefined) {
+          entry.priority = false;
+          return { entry, queueId: availableQueue };
+        }
+      }
+    }
+    // Zero-slot SuspendWait (L2) can enter immediately alongside running control/serial/full pool!
+    for (const entry of this.calls.values()) {
+      if (entry.mode === 'suspend' && entry.status.state === 'queued') {
+        return { entry, queueId: undefined };
+      }
+    }
     let hasEarlierWork = false;
+    let hasEarlierSerial = false;
     for (const entry of this.calls.values()) {
       const { queueId, mode, status } = entry;
-      if (status.state === 'queued' && (mode === 'parallel' || mode === 'control' || !hasEarlierWork)) {
+      if (status.state === 'awaiting-approval') continue;
+      if (mode === 'suspend') continue;
+      const canEnter = mode === 'parallel' || mode === 'control'
+        ? !hasEarlierSerial
+        : !hasEarlierWork && !hasEarlierSerial;
+      if (status.state === 'queued' && canEnter) {
         if (queueId !== undefined) {
           if (!unavailableQueues.has(queueId)) return { entry, queueId };
         } else if (mode === 'control') {
@@ -185,9 +244,15 @@ export class TurnScheduler {
           if (availableQueue !== undefined) return { entry, queueId: availableQueue };
         }
       }
-      // A control can enter alongside older parallel work, then holds its tail
-      // just like an exclusive call, even while it is waiting to enter.
-      if (mode !== 'parallel') break;
+      // Force and control hold their tail until completion (or release).
+      // Serial (L4) drains earlier work and holds later ordinary/control calls.
+      if (mode === 'force' || mode === 'control') break;
+      if (mode === 'serial') {
+        hasEarlierSerial = true;
+        hasEarlierWork = true;
+        if (queueId !== undefined) unavailableQueues.add(queueId);
+        continue;
+      }
       if (queueId !== undefined) unavailableQueues.add(queueId);
       hasEarlierWork = true;
     }
@@ -209,6 +274,7 @@ export class TurnScheduler {
     try {
       Promise.resolve(entry.start(queueId, controller.signal)).then(
         () => this.advance(() => {
+          if (entry.status.state === 'awaiting-approval') return;
           if (entry.mode === 'force' && !this.stopped) {
             entry.status = { state: 'awaiting-send' };
             this.changed = true;

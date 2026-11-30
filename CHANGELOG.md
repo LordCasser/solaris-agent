@@ -2,6 +2,25 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 0.5.0 — 多协议原生适配、多模态视觉块、统一有界 WatchStream 与宿主异步事件投递（2026-11-30）
+
+- **内置三模型线协议与跨模型推理签名隔离（`model-catalog@0.4.0`）**：`provider.type` 新增内置无状态 `"openai-responses"`（强制 `"store": false`、禁用 `previous_response_id`、限定 `max_output_tokens`）与 `"anthropic-messages"`（注入 `anthropic-version: 2023-06-01`、`effort -> thinking.budget_tokens` 映射并预留 `>= 1024` 输出余量、最多 4 个 `cache_control: { type: "ephemeral" }` 断点、五维总量语义 `Usage` 归一）；持久化 `assistant` 消息记录源 `model: "<providerId>/<modelId>"`，仅在目标模型与历史源模型一致时回放不透明推理签名（`signature`/`redactedData`/`encryptedContent`），热切模型或网关时自动剥离以防 HTTP 400。[v0.5.0 归档](openspec/changes/archive/2026-11-30-v0-5-0-multimodal-protocols-and-watch/proposal.md)
+- **受检多模态 `image` 内容块与内容寻址 `.bin` 落盘（`tool-conversations@0.5.0`）**：`ProviderModel` 新增 `inputModalities?: ("text" | "image")[]`（默认 `["text"]`）；支持 `Directive` 图文消息（Rust `submit_parts`）与领域工具 `to_model_parts` / `toModelParts` 视觉回执，严格校验 `image/png`、`image/jpeg`、`image/webp`、`image/gif` 魔数与 `<= 20 MiB` 上限（拒绝外链 URL），`> 8192` 字节在锁外原子落盘 `<session>.artifacts/<sha256>.bin`；当次向纯文本模型提交图片以 `400 modality-not-supported` 拒绝，历史含图对话热切至纯文本模型时无损降级为 `[Image omitted: ...]` 文本说明。
+- **12 事件有界 `WatchStream` 与全工具瞬态进度（`session-service@0.5.0`）**：统一三语言每订阅者有界队列（`128` 条或 `1 MiB`），发出 `snapshot`、`delta`、`turn_started`/`turn_completed`/`turn_failed`/`turn_cancelled`、`conversation_state`、`tool`、`tool_progress`（向全部领域工具开放 512 字符截断 `reportProgress` / `report_progress`）、`interaction`、`compaction_started`/`compaction_settled`；慢消费者溢出时清空未读缓冲并以 `503 slow-observer`（`details: { constraint: "observation", lastCommitSeq }`）结流（Rust `WatchStream::next` 变更为 `Option<Result<Value>>`）。
+- **`Conversation.metadata` 与宿主 `postEvent` 异步外部事件入口（`conversation-runtime@0.2.0`、`async-execution-engine@0.2.0`、`conversation-delegation@0.4.0`）**：宿主会话与子对话创建接口支持可选只读 `metadata`（`<= 16 KiB` JSON 对象；模型 `conversation_spawn` 禁止写入 `metadata` 并自动只读继承父对话宿主 `metadata`），在 `ToolContext` 只读透传；新增 `postEvent` / `post_event` 复用持久化 `Inbox` 将监控告警、周期调度与空闲续跑事件物化为 `synthetic: true` 成对 `conversation_inbox_delivery` 记录（零伪造 `role: "user"`），校验同会话 `artifactRefs` 可达性，支持同 `coalesceKey` 未交付记录原地合并（`coalesceCount += 1`、`wake` 单调升级）与三态 `wake`（`wake: "never"` 不误唤醒 `observe(wait=true)`，且严格保护 `Paused` 与未决 `ask_user`）。
+- **实时预算自省、聚焦压缩抢占与 `VolumeLock` `CLOEXEC` 加固（`async-execution-engine@0.2.0`、`context-compaction@0.2.0`）**：对齐三语言无副作用实时 `context()`/`contextBudget()` 与受 `Profile` 上限约束的单调 `Directive` `allowAskUser` 槽；`compact({ focus?, model? })` 支持聚焦提示词并抢占在途无焦点后台压缩（保证 `compaction_started`/`compaction_settled` 严格成对），压缩采样默认夹取 `maxOutputTokens <= 4096` 且锚点标注 `scope: "replaced_history_only"`；`VolumeLock` 强制设置 `CLOEXEC` 防止工具子进程继承卷锁句柄，`server.close()` 完整排空调度器、后台任务与压缩器后释放锁。
+- **版本与共同 Schema**：整体与三语言包统一升至 `0.5.0`；升版 `conversation-runtime@0.2.0`、`async-execution-engine@0.2.0`、`context-compaction@0.2.0`、`session-service@0.5.0`、`tool-conversations@0.5.0`、`model-catalog@0.4.0`、`conversation-delegation@0.4.0`，其余 5 项维持原版。三语言全量测试与源码外 `.tgz` / `.whl` / `.crate` 包消费验证全部通过。
+
+## 0.4.0 — 统一 Conversation 运行时与五层异步架构（2026-11-29）
+
+- **Layer 1 · BREAKING**：移除历史四类独立 channel（`generation`/`workflow`/`interactive`/`loop`）与 SDK 内置 `Principal`/`submitter`/三态 `authorize` 鉴权，统一为 `Session` + `ConversationRegistry` + 声明式 `Profile`（`open | strict | collaborative` 完成策略、`persistent | ephemeral` 驻留）、`foregroundConversationId`、`reparent`、`birthTools` 冻结、拓扑结构守卫与三维解耦配额。[Layer 1 归档](openspec/changes/archive/2026-11-28-layer-1-conversation-core/proposal.md)
+- **Layer 2 · BREAKING**：落地 11 相位异步 `ReActLoop`、`BoundaryCommit` 单一漏斗、唯一五车道自动重叠 `ToolScheduler`（`ImmediateControl`/`SuspendWait`/`ConcurrentPool`/`ExclusiveSerial`/`ExclusiveTerminal`）与正交 `Directive = Control × BehaviorSet` 事务引擎，按需挂载 `background_task`，并清理三个旧实验提案目录。[Layer 2 归档](openspec/changes/archive/2026-11-28-layer-2-scheduler-and-directives/proposal.md)
+- **Layer 3 · BREAKING**：新增 `conversation.sideband()` 非侵入旁路采样原语（KV Prefix 一致保证）、`SidebandCommit`、`stagedBackfills` 与 `probe()`；跨对话工具拆分为五正交工具，投递内容封装为成对 `synthetic: true` 合成工具记录并严禁注入 `role: "user"`。[Layer 3 归档](openspec/changes/archive/2026-11-28-layer-3-sideband-and-collaboration/proposal.md)
+- **Layer 4 · BREAKING**：引入不可分割闭合单元 `ContextUnit` 寻址、基于 `sideband` 与 `CompactionPlanSchema` 的选择性跨度压缩、后台 0.75 + 阻塞 0.95 双水位单飞协同与无锁尾部拼接，对齐分支 `rewind` 视图继承与 `recall_context` 原文精读。[Layer 4 归档](openspec/changes/archive/2026-11-28-layer-4-selective-unit-compaction/proposal.md)
+- **Layer 5 · ADDED**：新增传输无关的持久化非破坏性 HITL 通道 `session.interactions`，支持同源装配的 `ask_user`（零槽位挂起）、释放并发槽位的 `tool_approval`、幂等/409 冲突结算、必填有界 `expiresAt` 默认降级与 `SIGKILL` 崩溃恢复。[Layer 5 归档](openspec/changes/archive/2026-11-28-layer-5-hitl-interaction-channel/proposal.md)
+- **Windows 存储架构兼容**：补齐 Python、Rust、TypeScript 三语言在 Windows 下的目录/只读 `fsync` 跳过与 Rust 临时文件重命名前显式关闭句柄（`drop(file)`），Python 补齐 `msvcrt.locking` 与 `os.name == "nt"` 大响应替身单测（原生 Windows 实机验收暂缓）。
+- **版本与共同 Schema**：整体与三语言包统一升至 `0.4.0`；新增 `conversation-runtime@0.1.0`、`async-execution-engine@0.1.0`、`sideband-and-collaboration@0.1.0`、`context-compaction@0.1.0`、`human-interaction@0.1.0`，升版 `session-service@0.4.0`、`session-configuration@0.4.0`、`tool-conversations@0.4.0`、`timeline-branches@0.3.0`、`model-catalog@0.3.0`、`usage-statistics@0.3.0`、`conversation-delegation@0.3.0`，退役旧四通道 schema。三语言均通过多轮独立 Carbon 审查 `PASS / GO` 与源码外包消费验收。
+
 ## 0.3.0 — 按需能力与核心交互（2026-11-22）
 
 - **A · COMPATIBLE**　截断的工具结果给出首个未展示字节的偏移，模型可沿同一附件引用分页读完展示文本。[附件分页](openspec/changes/archive/2026-11-22-make-artifact-references-readable/proposal.md)
@@ -14,13 +33,13 @@
 
 三语言包统一升至 `0.3.0`。七项共同 schema 的新版本及其余四项的映射见[根 README](README.md#版本与兼容性)。本版还包含以下模型接入变更。
 
-- 选中模型的完整目录 key 贯穿授权、凭证和派发。请求级绑定漂移时拒绝恢复发送。同 wire 名目录项各自使用其流上限，技能正文计入冻结请求的上下文预算。 [执行绑定与预算变更](openspec/changes/bind-model-execution/design.md)
-- TypeScript、Python 和 Rust 的内置 Chat Completions 支持精确 POST 地址、query、普通 header 与单凭证自定义认证头。自定义网关的有效配置进入已有恢复绑定检查，凭证值仍可轮换。本版采用工作树中已有的 `model-catalog@0.2.0`。 [配置与恢复变更](openspec/changes/configure-chat-gateway/proposal.md)
+- 选中模型的完整目录 key 贯穿授权、凭证和派发。请求级绑定漂移时拒绝恢复发送。同 wire 名目录项各自使用其流上限，技能正文计入冻结请求的上下文预算。 [执行绑定与预算变更](openspec/changes/archive/2026-11-22-bind-model-execution/design.md)
+- TypeScript、Python 和 Rust 的内置 Chat Completions 支持精确 POST 地址、query、普通 header 与单凭证自定义认证头。自定义网关的有效配置进入已有恢复绑定检查，凭证值仍可轮换。本版采用工作树中已有的 `model-catalog@0.2.0`。 [配置与恢复变更](openspec/changes/archive/2026-11-22-configure-chat-gateway/proposal.md)
 
 ## 0.2.1 — 本地交付
 
-- Interactive 主对话以最终助手正文完成。未启用的 `end` 保留拒绝回执，workflow/loop 调查和显式结束 schema 的委派子对话继续使用 `end`。升级时删除 TypeScript interactive 的 `readOutput` 或 Python interactive 的 `read_output`，并让主对话提示词要求模型直接输出最终回复。已保存的历史结果仍可读取。 [Interactive 变更](openspec/changes/interactive-main-reply/proposal.md)
-- 宿主可给 interactive `followUp` 绑定可信 `submitter`，并为指定 MCP 工具配置按实际调用签发的提交者断言。 [提交者变更](openspec/changes/2026-11-19-tool-submitter/proposal.md)
+- Interactive 主对话以最终助手正文完成。未启用的 `end` 保留拒绝回执，workflow/loop 调查和显式结束 schema 的委派子对话继续使用 `end`。升级时删除 TypeScript interactive 的 `readOutput` 或 Python interactive 的 `read_output`，并让主对话提示词要求模型直接输出最终回复。已保存的历史结果仍可读取。 [Interactive 变更](openspec/changes/archive/2026-11-21-interactive-main-reply/proposal.md)
+- 宿主可给 interactive `followUp` 绑定可信 `submitter`，并为指定 MCP 工具配置按实际调用签发的提交者断言。 [提交者变更](openspec/changes/archive/2026-11-19-tool-submitter/proposal.md)
 - Python 在 Windows 延迟加载原生卷锁，派生索引使用二进制定位 I/O。原生 Windows 验收与权威大响应附件的目录同步仍待完成。 [Python Windows 变更](python/openspec/changes/windows-volume-storage/proposal.md)
 - 三语言包统一为 `0.2.1`。`session-service`、`interactive-channel` 和 `tool-conversations` schema 升至 `0.2.0`。 [版本映射](README.md#版本与兼容性)
 

@@ -13,6 +13,33 @@ use crate::errors::{Error, Result};
 const INLINE_BODY_BYTES: usize = 8192;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
+fn parse_ortho_message_key(id: &str) -> Option<(&str, u64)> {
+    let rest = id.strip_prefix("conv:")?;
+    let (cid, idx_str) = rest.split_once(":msg:")?;
+    if cid.is_empty() || cid.contains(':') {
+        return None;
+    }
+    let idx = idx_str.parse::<u64>().ok()?;
+    Some((cid, idx))
+}
+
+fn parse_ortho_turn_key(id: &str) -> Option<(&str, &str)> {
+    let rest = id.strip_prefix("conv:")?;
+    let (cid, tid) = rest.split_once(":turn:")?;
+    if cid.is_empty() || tid.is_empty() || cid.contains(':') || tid.contains(':') {
+        return None;
+    }
+    Some((cid, tid))
+}
+
+fn is_message_id(id: &str) -> bool {
+    id.starts_with("message:") || parse_ortho_message_key(id).is_some()
+}
+
+fn is_turn_id(id: &str) -> bool {
+    id.starts_with("turn:") || parse_ortho_turn_key(id).is_some()
+}
+
 /// Validate the entire logical batch before persisting any body files.
 pub(super) fn encode(
     changes: &[Value],
@@ -42,13 +69,13 @@ pub(super) fn encode(
                 validate_cache_entry(key, entry, value, &candidate, &snapshot)?;
             }
         }
-        if id.starts_with("turn:") && value.get("responseRef").is_some() {
+        if is_turn_id(id) && value.get("responseRef").is_some() {
             let result = turn_result(id, value, &candidate)?;
             if value.get("output") != result.get("text") {
                 return Err(corrupt());
             }
         }
-        if id.starts_with("message:") && value.get("responseRef").is_some() {
+        if is_message_id(id) && value.get("responseRef").is_some() {
             let result = message_result(id, value, &candidate)?;
             validate_message_body(value, result)?;
         }
@@ -78,13 +105,13 @@ pub(super) fn encode(
                 value["resultBody"] = write_body(path, &body)?;
             }
             value["result"] = encoded;
-        } else if id.starts_with("turn:") && value.get("responseRef").is_some() {
+        } else if is_turn_id(&id) && value.get("responseRef").is_some() {
             value.as_object_mut().ok_or_else(corrupt)?.remove("output");
         } else if id.starts_with("attempt:") && value.get("responseRef").is_some() {
             let object = value.as_object_mut().ok_or_else(corrupt)?;
             object.remove("text");
             object.remove("blocks");
-        } else if id.starts_with("message:") && value.get("responseRef").is_some() {
+        } else if is_message_id(&id) && value.get("responseRef").is_some() {
             let object = value.as_object_mut().ok_or_else(corrupt)?;
             object.remove("content");
             object.remove("blocks");
@@ -164,14 +191,14 @@ pub(super) fn decode(
     for (index, change) in logical.iter().enumerate() {
         let id = change["id"].as_str().ok_or_else(corrupt)?;
         let value = &change["value"];
-        if id.starts_with("turn:") && value.get("responseRef").is_some() {
+        if is_turn_id(id) && value.get("responseRef").is_some() {
             let result = turn_result(id, value, &canonical)?;
             if value.get("output").is_some() {
                 return Err(corrupt());
             }
             hydrated_turns.push((index, result["text"].clone()));
         }
-        if id.starts_with("message:") && value.get("responseRef").is_some() {
+        if is_message_id(id) && value.get("responseRef").is_some() {
             let result = message_result(id, value, &canonical)?;
             if value.get("content").is_some() || value.get("blocks").is_some() {
                 return Err(corrupt());
@@ -281,11 +308,26 @@ fn blocks_text(blocks: &Value) -> Result<String> {
     let blocks = blocks.as_array().ok_or_else(corrupt)?;
     let mut text = String::new();
     for block in blocks {
-        exact_fields(block, &["type", "text"])?;
+        let obj = block.as_object().ok_or_else(corrupt)?;
         let content = block["text"].as_str().ok_or_else(corrupt)?;
         match block["type"].as_str() {
-            Some("text") => text.push_str(content),
-            Some("reasoning") => (),
+            Some("text") => {
+                exact_fields(block, &["type", "text"])?;
+                text.push_str(content);
+            }
+            Some("reasoning") => {
+                for (k, v) in obj {
+                    match k.as_str() {
+                        "type" | "text" => {}
+                        "signature" | "redactedData" | "encryptedContent" | "reasoningId" => {
+                            if !v.is_string() {
+                                return Err(corrupt());
+                            }
+                        }
+                        _ => return Err(corrupt()),
+                    }
+                }
+            }
             _ => return Err(corrupt()),
         }
     }
@@ -356,6 +398,29 @@ fn turn_result<'a>(
     value: &Value,
     candidate: &BTreeMap<&str, &'a Value>,
 ) -> Result<&'a Value> {
+    if let Some((cid, tid)) = parse_ortho_turn_key(id) {
+        let reference = nonempty_string(&value["responseRef"])?;
+        if value["turnId"].as_str() != Some(tid)
+            || value["conversationId"].as_str() != Some(cid)
+            || value["status"] != "completed"
+        {
+            return Err(corrupt());
+        }
+        let request_key = format!("request:{reference}");
+        let request = candidate.get(request_key.as_str()).ok_or_else(corrupt)?;
+        request_ref(&request_key, request)?;
+        let owner = &request["owner"];
+        if owner["conversationId"].as_str() != Some(cid) || owner["turnId"].as_str() != Some(tid) {
+            return Err(corrupt());
+        }
+        let result = &request["result"];
+        validate_result(result)?;
+        if !matches!(result["stop"].as_str(), Some("stop" | "length")) {
+            return Err(corrupt());
+        }
+        return Ok(result);
+    }
+
     let turn = nonempty_string(&value["turnId"])?;
     let submission = nonempty_string(&value["requestId"])?;
     let reference = nonempty_string(&value["responseRef"])?;
@@ -389,6 +454,27 @@ fn message_result<'a>(
     value: &Value,
     candidate: &BTreeMap<&str, &'a Value>,
 ) -> Result<&'a Value> {
+    if let Some((cid, parsed_idx)) = parse_ortho_message_key(id) {
+        let index = value["index"]
+            .as_u64()
+            .filter(|index| *index == parsed_idx)
+            .ok_or_else(corrupt)?;
+        let reference = nonempty_string(&value["responseRef"])?;
+        if value["role"] != "assistant" || index != parsed_idx {
+            return Err(corrupt());
+        }
+        let request_key = format!("request:{reference}");
+        let request = candidate.get(request_key.as_str()).ok_or_else(corrupt)?;
+        request_ref(&request_key, request)?;
+        let owner = &request["owner"];
+        if owner["conversationId"].as_str() != Some(cid) {
+            return Err(corrupt());
+        }
+        let result = &request["result"];
+        validate_result(result)?;
+        return Ok(result);
+    }
+
     let key = id.strip_prefix("message:").ok_or_else(corrupt)?;
     let (cid, ordinal) = key.rsplit_once(':').ok_or_else(corrupt)?;
     let index = value["index"]
@@ -609,7 +695,15 @@ fn digest(body: &[u8]) -> String {
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 fn write_body(path: &Path, body: &[u8]) -> Result<Value> {
@@ -631,13 +725,18 @@ fn write_body(path: &Path, body: &[u8]) -> Result<Value> {
                 if existing.len() != body.len() || digest(&existing) != hash {
                     return Err(io::Error::other("response body address mismatch"));
                 }
+                #[cfg(unix)]
                 file.sync_all()?;
+                #[cfg(not(unix))]
+                drop(file);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let (temp, mut file) = create_temporary(directory, &hash)?;
                 temporary = Some(temp.clone());
                 body_write(&mut file, body)?;
                 body_sync(&file)?;
+                // Close writable handle before rename so Windows never fails with ERROR_SHARING_VIOLATION.
+                drop(file);
                 fs::rename(&temp, &target)?;
                 temporary = None;
             }

@@ -1,24 +1,14 @@
-/** Static async-scheduling system text, assembled from the packaged prompt assets.
+/** Static async-scheduling system text, rendered from the packaged prompt asset.
 
     This guidance is a session-wide static prefix: every round of one
     conversation repeats it byte for byte, so the provider's prompt-prefix
     cache keeps hitting and a frozen request replays exactly the bytes the
-    model first saw. Keeping the text in packaged assets instead of TypeScript
-    literals makes that prefix reviewable as prose, lets a wording change ship
-    without touching scheduler code, and keeps the control tool's schema the
-    single source for its own parameter names, types and argument example: the
-    control supplement only says when to use an action, never how to spell it.
-
-    The two capability tiers of the experiment each read their own asset, with
-    `{{limit}}` standing for the conversation's concurrency limit:
-
-    - `base.md` — the lightweight tier: concurrent overlap, one declaration
-      batch, the meaning of an unfinished ACK and late-result delivery.
-    - `control.md` — appended after `base.md` for the full tier: queue order,
-      the transport barrier and when a single explicit wait is allowed. */
+    model first saw. Keeping the text in a packaged asset (`base.md`) makes
+    that prefix reviewable as prose and lets wording ship without touching
+    scheduler code, with `{{limit}}` standing for the conversation's
+    concurrency limit. */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ToolSchedulingMode } from '../../definitions/interactiveChannel.js';
 
 const SCHEDULING = join(import.meta.dirname, '..', 'prompts', 'scheduling');
 
@@ -39,9 +29,7 @@ function rendered(name: string, limit: number): string {
   return asset(name).replaceAll('{{limit}}', String(limit));
 }
 
-/** The static scheduling prefix of one capability tier: `overlap` renders the base asset,
-    `control` appends the orchestration supplement after the same base text. */
-export function schedulingGuidance(limit: number, mode: ToolSchedulingMode): string {
-  const base = rendered('base.md', limit);
-  return mode === 'overlap' ? base : `${base}\n\n${rendered('control.md', limit)}`;
+/** The unified static scheduling prefix rendered for `limit`. */
+export function schedulingGuidance(limit: number): string {
+  return rendered('base.md', limit);
 }

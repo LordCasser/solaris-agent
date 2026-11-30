@@ -160,8 +160,8 @@ mod tests {
             ("node:n5", json!({"nodeId": "n5", "parent": "n3", "seq": 6, "depth": 4})),
             ("branch:b1", json!({"branchId": "b1", "head": "n4", "baseHead": "n1", "createdSeq": 1, "frozen": true})),
             ("branch:b2", json!({"branchId": "b2", "head": "n5", "baseHead": "n3", "createdSeq": 5})),
-            ("point:p1", json!({"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"})),
-            ("point:p2", json!({"pointId": "p2", "nodeId": "n3", "kind": "interactive-turn"})),
+            ("point:p1", json!({"pointId": "p1", "nodeId": "n1", "kind": "conversation-start"})),
+            ("point:p2", json!({"pointId": "p2", "nodeId": "n3", "kind": "conversation-turn"})),
             ("current", json!({"branchId": "b2", "head": "n5"})),
         ]
         .into_iter()

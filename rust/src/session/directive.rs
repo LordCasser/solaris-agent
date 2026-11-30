@@ -1,0 +1,588 @@
+//! Orthogonal Directive = Control x BehaviorSet validation, slot deduplication,
+//! multimodal image preflight/persistence, and commutative fingerprinting.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::core::model::selection::validate_model_for_profile;
+use crate::core::tool::image_artifact::{
+    model_supports_image, store_validated_image, validate_image_part_json,
+};
+use crate::definitions::ProfileDefinition;
+use crate::definitions::provider::REASONING_EFFORTS;
+use crate::errors::{Error, Result};
+
+pub(crate) const VALID_CONTROLS: [&str; 4] = ["followUp", "steer", "interrupt", "cancel"];
+const SINGLETON_SLOTS: [&str; 8] = [
+    "model",
+    "effort",
+    "maxOutputTokens",
+    "instructions",
+    "tools",
+    "skills",
+    "timeout",
+    "allowAskUser",
+];
+
+fn valid_skill_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
+}
+
+#[derive(Clone, Debug)]
+pub struct DirectiveOptions {
+    pub conversation_id: Option<String>,
+    pub request_id: Option<String>,
+    pub cancel_running_tools: bool,
+    pub cascade_children: bool,
+    /// Optional override for whether queued followUp directives are cancelled (`None` defaults to `true` on `cancel`, `false` on `interrupt`).
+    pub reclaim_queued_inputs: Option<bool>,
+}
+
+impl Default for DirectiveOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirectiveOptions {
+    pub fn new() -> Self {
+        Self {
+            conversation_id: None,
+            request_id: None,
+            cancel_running_tools: false,
+            cascade_children: true,
+            reclaim_queued_inputs: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NormalizedDirective {
+    pub control: String,
+    pub behaviors: Vec<Value>,
+    pub cancel_running_tools: bool,
+    pub cascade_children: bool,
+    pub has_message: bool,
+    pub fingerprint: String,
+}
+
+/// Stable commutative SHA-256 fingerprint for idempotent requestId replay vs 409 request-id-conflict (P1-4).
+pub(crate) fn canonical_directive_fingerprint(
+    control: &str,
+    behaviors: &[Value],
+    cancel_running_tools: bool,
+    cascade_children: bool,
+    reclaim_queued_inputs: bool,
+) -> String {
+    let mut messages: Vec<Value> = Vec::new();
+    let mut slots: BTreeMap<String, Value> = BTreeMap::new();
+
+    for b in behaviors {
+        let Some(btype) = b["type"].as_str() else {
+            continue;
+        };
+        match btype {
+            "message" => {
+                if let Some(parts) = b.get("parts").and_then(Value::as_array) {
+                    let canon_parts: Vec<Value> = parts
+                        .iter()
+                        .map(|p| match p["type"].as_str() {
+                            Some("image") => json!({
+                                "type": "image",
+                                "mediaType": p["mediaType"],
+                                "bytes": p["bytes"],
+                                "sha256": p.get("sha256").or_else(|| p.get("artifactRef")),
+                            }),
+                            _ => json!({
+                                "type": "text",
+                                "text": p["text"],
+                            }),
+                        })
+                        .collect();
+                    messages.push(Value::Array(canon_parts));
+                } else {
+                    messages.push(b["content"].clone());
+                }
+            }
+            "tools" => {
+                let mut set = BTreeSet::new();
+                if let Some(arr) = b["tools"].as_array() {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            set.insert(s.to_owned());
+                        }
+                    }
+                }
+                slots.insert(
+                    "tools".to_owned(),
+                    Value::Array(set.into_iter().map(Value::String).collect()),
+                );
+            }
+            "skills" => {
+                let mut set = BTreeSet::new();
+                if let Some(arr) = b["skills"].as_array() {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            set.insert(s.to_owned());
+                        }
+                    }
+                }
+                slots.insert(
+                    "skills".to_owned(),
+                    Value::Array(set.into_iter().map(Value::String).collect()),
+                );
+            }
+            other => {
+                let mut obj = Map::new();
+                if let Some(map) = b.as_object() {
+                    for (k, v) in map {
+                        if k != "type" {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                slots.insert(other.to_owned(), Value::Object(obj));
+            }
+        }
+    }
+
+    let mut doc = json!({
+        "control": control,
+        "messages": messages,
+        "slots": slots,
+        "cancelRunningTools": cancel_running_tools,
+        "cascadeChildren": cascade_children,
+        "reclaimQueuedInputs": reclaim_queued_inputs,
+    });
+    doc.sort_all_objects();
+    format!("{:x}", Sha256::digest(doc.to_string().as_bytes()))
+}
+
+fn allowed_skill_ids(profile: &ProfileDefinition) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Some(ref k) = profile.knowledge {
+        for s in &k.default_skills {
+            out.insert(s.clone());
+        }
+        for s in &k.on_demand_skills {
+            out.insert(s.clone());
+        }
+        if let Some(ref d) = k.discoverable_skills {
+            for e in &d.entries {
+                out.insert(e.id.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Persist `> 8 KiB` validated images in normalized behaviors to `<session>.artifacts/<sha256>.bin`
+/// OUTSIDE the commit lock, returning a `sha256 -> stored_part_json` map.
+pub(crate) fn persist_directive_images(
+    behaviors: &[Value],
+    artifacts_dir: &Path,
+) -> Result<HashMap<String, Value>> {
+    let mut out = HashMap::new();
+    for b in behaviors {
+        if b["type"].as_str() != Some("message") {
+            continue;
+        }
+        let Some(parts) = b.get("parts").and_then(Value::as_array) else {
+            continue;
+        };
+        for p in parts {
+            if p["type"].as_str() == Some("image") {
+                let sha = p["sha256"].as_str().unwrap_or_default().to_owned();
+                if sha.is_empty() || out.contains_key(&sha) {
+                    continue;
+                }
+                let raw_part = json!({
+                    "type": "image",
+                    "mediaType": p["mediaType"],
+                    "data": p["data"],
+                });
+                let vi = validate_image_part_json(
+                    raw_part.as_object().expect("raw image part object"),
+                )?;
+                let stored = store_validated_image(&vi, artifacts_dir)?;
+                out.insert(sha, stored);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Replace inline image parts in normalized behaviors with pre-persisted `stored` entries (`artifactRef` for `> 8 KiB`).
+pub(crate) fn apply_persisted_images(behaviors: &mut [Value], stored: &HashMap<String, Value>) {
+    if stored.is_empty() {
+        return;
+    }
+    for b in behaviors {
+        if b["type"].as_str() != Some("message") {
+            continue;
+        }
+        if let Some(parts) = b.get_mut("parts").and_then(Value::as_array_mut) {
+            for p in parts {
+                if p["type"].as_str() == Some("image")
+                    && let Some(sha) = p["sha256"].as_str()
+                    && let Some(repl) = stored.get(sha)
+                {
+                    *p = repl.clone();
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn normalize_and_validate_directive(
+    control: &str,
+    behaviors: &[Value],
+    conv: &Value,
+    profile: &ProfileDefinition,
+    providers: &BTreeMap<String, Value>,
+    cancel_running_tools: bool,
+    cascade_children: bool,
+    reclaim_queued_inputs: bool,
+) -> Result<NormalizedDirective> {
+    if !VALID_CONTROLS.contains(&control) {
+        return Err(
+            Error::new("invalid-directive", 400).with_details(json!({"control": control})),
+        );
+    }
+    if control == "steer" && behaviors.is_empty() {
+        return Err(
+            Error::new("invalid-directive", 400).with_details(json!({"reason": "empty-steer"})),
+        );
+    }
+    if control == "followUp" && behaviors.is_empty() {
+        return Err(
+            Error::new("invalid-directive", 400).with_details(json!({"reason": "empty-followup"})),
+        );
+    }
+    if control == "cancel" && !behaviors.is_empty() {
+        return Err(Error::new("invalid-directive", 400)
+            .with_details(json!({"reason": "cancel-forbids-behaviors"})));
+    }
+
+    let mut seen_slots: HashSet<String> = HashSet::new();
+    let mut normalized: Vec<Value> = Vec::with_capacity(behaviors.len());
+    let mut has_message = false;
+    let mut has_image = false;
+    let birth_tools: HashSet<&str> = conv["birthTools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let declared_skills = allowed_skill_ids(profile);
+
+    for item in behaviors {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| Error::new("invalid-directive", 400))?;
+        let btype = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::new("invalid-directive", 400))?;
+
+        if btype == "message" {
+            if let Some(parts_arr) = obj
+                .get("content")
+                .and_then(Value::as_array)
+                .or_else(|| obj.get("parts").and_then(Value::as_array))
+            {
+                if parts_arr.is_empty() {
+                    return Err(Error::new("invalid-directive", 400)
+                        .with_details(json!({"field": "message.content"})));
+                }
+                let mut norm_parts = Vec::with_capacity(parts_arr.len());
+                let mut text_segments = Vec::new();
+                let mut msg_has_image = false;
+                for p in parts_arr {
+                    let pobj = p.as_object().ok_or_else(|| {
+                        Error::new("invalid-directive", 400)
+                            .with_details(json!({"field": "message.content"}))
+                    })?;
+                    match pobj.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            let t = pobj.get("text").and_then(Value::as_str).ok_or_else(|| {
+                                Error::new("invalid-directive", 400)
+                                    .with_details(json!({"field": "message.content.text"}))
+                            })?;
+                            if !t.is_empty() {
+                                text_segments.push(t.to_owned());
+                            }
+                            norm_parts.push(json!({"type": "text", "text": t}));
+                        }
+                        Some("image") => {
+                            let vi = validate_image_part_json(pobj)?;
+                            msg_has_image = true;
+                            has_image = true;
+                            let mut img = json!({
+                                "type": "image",
+                                "mediaType": vi.media_type,
+                                "bytes": vi.raw_bytes.len(),
+                                "sha256": vi.sha256,
+                                "data": vi.canonical_base64,
+                            });
+                            if let (Some(w), Some(h)) = (vi.width, vi.height) {
+                                img["width"] = json!(w);
+                                img["height"] = json!(h);
+                            }
+                            norm_parts.push(img);
+                        }
+                        _ => {
+                            return Err(Error::new("invalid-directive", 400)
+                                .with_details(json!({"field": "message.content"})));
+                        }
+                    }
+                }
+                let joined_text = text_segments.join("\n");
+                if !msg_has_image && joined_text.trim().is_empty() {
+                    return Err(Error::new("invalid-directive", 400)
+                        .with_details(json!({"field": "message.content"})));
+                }
+                has_message = true;
+                normalized.push(json!({
+                    "type": "message",
+                    "content": joined_text,
+                    "parts": norm_parts,
+                }));
+                continue;
+            }
+
+            let content = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    Error::new("invalid-directive", 400)
+                        .with_details(json!({"field": "message.content"}))
+                })?;
+            has_message = true;
+            normalized.push(json!({"type": "message", "content": content}));
+            continue;
+        }
+
+        if !SINGLETON_SLOTS.contains(&btype) {
+            return Err(Error::new("invalid-directive", 400)
+                .with_details(json!({"behaviorType": btype})));
+        }
+        if !seen_slots.insert(btype.to_owned()) {
+            return Err(
+                Error::new("conflicting-behaviors", 400).with_details(json!({"slot": btype})),
+            );
+        }
+
+        match btype {
+            "model" => {
+                let model = obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::new("invalid-directive", 400).with_details(json!({"field": "model"}))
+                    })?;
+                normalized.push(json!({"type": "model", "model": model}));
+            }
+            "effort" => {
+                let effort_val = obj.get("effort").cloned().unwrap_or(Value::Null);
+                if !effort_val.is_null() {
+                    let s = effort_val
+                        .as_str()
+                        .filter(|s| REASONING_EFFORTS.contains(s))
+                        .ok_or_else(|| {
+                            Error::new("effort-not-allowed", 400)
+                                .with_details(json!({"effort": effort_val}))
+                        })?;
+                    normalized.push(json!({"type": "effort", "effort": s}));
+                } else {
+                    // P1-4: Preserve explicit null so cleared effort never falls back to defaultEffort!
+                    normalized.push(json!({"type": "effort", "effort": Value::Null}));
+                }
+            }
+            "maxOutputTokens" => {
+                let val = obj
+                    .get("maxOutputTokens")
+                    .or_else(|| obj.get("max_output_tokens"))
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| {
+                        Error::new("invalid-sampling", 400)
+                            .with_details(json!({"field": "maxOutputTokens"}))
+                    })?;
+                normalized.push(json!({"type": "maxOutputTokens", "maxOutputTokens": val}));
+            }
+            "instructions" => {
+                if let Some(preset_val) = obj.get("preset").filter(|v| !v.is_null()) {
+                    let preset = preset_val.as_str().ok_or_else(|| {
+                        Error::new("invalid-instructions", 400)
+                            .with_details(json!({"preset": preset_val}))
+                    })?;
+                    let text = profile.instruction_presets.get(preset).ok_or_else(|| {
+                        Error::new("invalid-instructions", 400)
+                            .with_details(json!({"preset": preset}))
+                    })?;
+                    normalized.push(json!({"type": "instructions", "instructions": text}));
+                } else if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
+                    normalized.push(json!({"type": "instructions", "instructions": inst}));
+                } else {
+                    return Err(Error::new("invalid-instructions", 400));
+                }
+            }
+            "tools" => {
+                let arr = obj
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        Error::new("invalid-directive", 400).with_details(json!({"field": "tools"}))
+                    })?;
+                let mut seen_t = HashSet::new();
+                let mut dedup = Vec::new();
+                for v in arr {
+                    let t = v.as_str().ok_or_else(|| {
+                        Error::new("invalid-directive", 400).with_details(json!({"field": "tools"}))
+                    })?;
+                    if !birth_tools.contains(t) {
+                        return Err(
+                            Error::new("tool-not-allowed", 400).with_details(json!({"tool": t})),
+                        );
+                    }
+                    if seen_t.insert(t.to_owned()) {
+                        dedup.push(json!(t));
+                    }
+                }
+                normalized.push(json!({"type": "tools", "tools": dedup}));
+            }
+            "skills" => {
+                let arr = obj
+                    .get("skills")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        Error::new("invalid-directive", 400)
+                            .with_details(json!({"field": "skills"}))
+                    })?;
+                let mut seen_s = HashSet::new();
+                let mut dedup = Vec::new();
+                for v in arr {
+                    let s = v.as_str().ok_or_else(|| {
+                        Error::new("invalid-directive", 400)
+                            .with_details(json!({"field": "skills"}))
+                    })?;
+                    if !valid_skill_id(s) || !declared_skills.contains(s) {
+                        return Err(Error::new("invalid-directive", 400)
+                            .with_details(json!({"field": "skills", "skillId": s})));
+                    }
+                    if seen_s.insert(s.to_owned()) {
+                        dedup.push(json!(s));
+                    }
+                }
+                normalized.push(json!({"type": "skills", "skills": dedup}));
+            }
+            "timeout" => {
+                let dur = obj
+                    .get("turnDurationMs")
+                    .or_else(|| obj.get("turn_duration_ms"))
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| {
+                        Error::new("invalid-limits", 400)
+                            .with_details(json!({"field": "turnDurationMs"}))
+                    })?;
+                normalized.push(json!({"type": "timeout", "turnDurationMs": dur}));
+            }
+            "allowAskUser" => {
+                let flag = obj
+                    .get("allowAskUser")
+                    .or_else(|| obj.get("allow_ask_user"))
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        Error::new("invalid-directive", 400)
+                            .with_details(json!({"field": "allowAskUser"}))
+                    })?;
+                // P0-3: Monotonicity guard — cannot enable `allowAskUser: true` via Directive when
+                // `Profile.humanInteraction.allowAskUser` did not authorize it!
+                let profile_allows_ask = profile
+                    .human_interaction
+                    .as_ref()
+                    .is_some_and(|h| h.allow_ask_user);
+                if flag && !profile_allows_ask {
+                    return Err(Error::new("invalid-directive", 400).with_details(json!({
+                        "field": "allowAskUser",
+                        "reason": "profile-disallows-ask-user",
+                    })));
+                }
+                normalized.push(json!({"type": "allowAskUser", "allowAskUser": flag}));
+            }
+            _ => return Err(Error::new("invalid-directive", 400)),
+        }
+    }
+
+    if control != "cancel" {
+        // Pre-flight validate merged target binding B_next BEFORE any state mutation or stream abort!
+        let mut cur_binding = conv["activeBinding"].clone();
+        for b in &normalized {
+            match b["type"].as_str() {
+                Some("model") => {
+                    cur_binding["model"] = b["model"].clone();
+                }
+                Some("effort") => {
+                    // P1-4: Explicit null is kept as key "effort": null!
+                    cur_binding["effort"] = b["effort"].clone();
+                }
+                Some("maxOutputTokens") => {
+                    cur_binding["maxOutputTokens"] = b["maxOutputTokens"].clone();
+                }
+                _ => {}
+            }
+        }
+        let eff_model = cur_binding["model"]
+            .as_str()
+            .unwrap_or(&profile.models.default);
+        let eff_effort = if cur_binding
+            .as_object()
+            .is_some_and(|m| m.contains_key("effort"))
+        {
+            cur_binding["effort"].as_str()
+        } else {
+            profile.models.default_effort.as_deref()
+        };
+        let eff_max_out = cur_binding["maxOutputTokens"].as_u64();
+        let (_provider, entry, _resolved_max) =
+            validate_model_for_profile(profile, providers, eff_model, eff_effort, eff_max_out)?;
+        if has_image && !model_supports_image(entry) {
+            return Err(Error::new("modality-not-supported", 400).with_details(json!({
+                "model": eff_model,
+                "modality": "image",
+            })));
+        }
+    }
+
+    let fingerprint = canonical_directive_fingerprint(
+        control,
+        &normalized,
+        cancel_running_tools,
+        cascade_children,
+        reclaim_queued_inputs,
+    );
+
+    Ok(NormalizedDirective {
+        control: control.to_owned(),
+        behaviors: normalized,
+        cancel_running_tools,
+        cascade_children,
+        has_message,
+        fingerprint,
+    })
+}

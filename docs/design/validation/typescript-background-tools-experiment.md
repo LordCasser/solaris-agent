@@ -1,6 +1,8 @@
 # TypeScript 实验设计：工具从前台转入后台
 
-本稿记录已批准实施的项目 1。实验显式启用，覆盖 TypeScript `interactive` 主对话及其 delegation child。实验验收与后续共同规格评估见 [OpenSpec 变更](../../../openspec/changes/experimental-background-tools/proposal.md)。已发布合同见 [共享工具调用规格](../../../openspec/specs/tool-conversations/spec.md)。
+> **历史实验记录（已由 v0.4.0 [Layer 2 归档](../../../openspec/changes/archive/2026-11-28-layer-2-scheduler-and-directives/proposal.md) 与 [async-execution-engine](../../../openspec/specs/async-execution-engine/spec.md) 正式取代，原实验提案目录已随归档清理）。**
+
+本稿保留早期批准实施的项目 1 历史实验记录。正式跨语言合同见 [共享工具调用规格](../../../openspec/specs/tool-conversations/spec.md) 与 [异步执行引擎规格](../../../openspec/specs/async-execution-engine/spec.md)。
 
 ## 生命周期与容量
 

@@ -1,91 +1,79 @@
-# 4. Session 存储
+# 4. Session 存储引擎、统一记录键空间与显式恢复
 
-本章描述 Solaris Agent 的会话持久化布局、提交日志内容、原子写入顺序、派生读索引机制、历史与模型上下文的关系，以及进程重启后的显式恢复与运维边界。
+> **架构状态说明**：本章定义会话工作区的磁盘文件布局、主/子对话完全同构的正交记录键空间、单写事件日志（`SessionJournal`）的原子提交协议、不可变附件与派生索引机制，以及面向多持久存续对话与待决 HITL 交互单的两阶段显式恢复流程。
 
-## 4.1 文件布局
+## 4.1 目录布局与唯一事实源原则
 
-持久化数据在宿主指定的 `dataDir` 下按 `channel` 与 `sessionId` 分目录组织。每个 `Session` 拥有一份按提交序号严格递增的 UTF-8 JSONL 主日志（`main.jsonl`）以及用于存放大体积不可变内容的附件目录（`artifacts/`）。三种语言遵循相同的持久语义与可观察恢复边界，但不承诺跨语言直接混开同一个磁盘数据卷。
+会话数据在宿主指定的 `dataDir` 下按 `sessions/<sessionId>/` 扁平分目录组织：
 
-除权威 JSONL 主日志外，各语言实现可维护与主日志同步推进、可随时整体删除重建的**派生读索引（Derived Read Index）**与**已验证前缀按需发布快照（Journal Publication）**：
+- **`.solaris-agent.lock`（卷级排他锁与句柄隔离）**：服务打开数据卷时持有带 `FD_CLOEXEC` / 不可继承属性的文件锁，杜绝领域工具派生的子进程意外继承卷锁文件描述符；`server.close()` 先排空所有调度器、后台任务与异步压缩器，再释放卷锁。
+- **`main.jsonl`（唯一事实权威源）**：按物理提交序号 `commitSeq`（从 `1` 严格单调递增）顺序追加的 UTF-8 JSONL 事件日志。运行时不引入任何在后台原地改写或压缩历史日志行的线程。
+- **`artifacts/<sha256>` 与 `<session>.artifacts/<sha256>.bin`（内容寻址不可变附件库）**：存放超过 `8192` 字节的大体积工具序列化参数、工具原始证据、快照文本以及二进制多模态图片载荷（`> 8192` 字节图片解码校验魔数后落盘 `.bin`，日志内仅持久化 `{ type: "image", mediaType, bytes, artifactRef }`）。
+- **可选派生读索引（Derived Read Index）**：各语言实现可维护用于加速冷打开与分页读取的派生索引文件。打开会话或执行查询时严格核对派生索引记录的 `commitSeq` 与校验摘要；一旦缺失、版本不符或摘要失配，立即整体丢弃并从 `main.jsonl` 首行顺序重放还原，绝不采信半截派生视图。
 
-- **唯一权威原则**：JSONL 主日志始终是会话状态的唯一权威事实源。派生读索引与发布快照仅用于加速冷打开、历史查询或避免在 `loop`/`generation` 场景下反复重放已闭合的旧前缀。
-- **失配整体回退**：打开会话或执行只读查询时，运行时严格核对派生索引清单与主日志的物理提交边界及校验摘要。一旦发现索引缺失、版本不符、提交序号落后或摘要失配，立即丢弃派生视图并整体回退到从 `main.jsonl` 首行顺序全量重放，绝不采用半截派生状态。
+## 4.2 统一正交记录键空间（Unified Record Keyspace）
 
-文件路径本身不承担权限判定，会话的主体归属（`principal`）与数据来源（`sources`）均记录在持久日志中。运行时不引入后台改写历史行的日志压缩线程。
+早期版本将主对话与委派子对话拆分为异构键格式，将子对话的主键绑定在创建它的父轮次 `parentTurnId` 上，阻碍了跨轮上下文复用与拓扑迁移。最终架构将所有持久化状态收敛为一套**所有对话 100% 同构的正交记录键空间**（每行 `main.jsonl` 提交承载一组带逻辑 `key` 的 `Change[]` 变更项）：
 
-## 4.2 保存什么
-
-会话日志不仅保存用户与助手的对话文本，还完整记录所有用于判定幂等、恢复在途工作、核对证据和统计用量的执行事实：
-
-| 持久化类别 | 保存位置与核心字段 | 架构用途 |
+| 记录键模式（Key Pattern） | 归属模块 | 核心持久化字段与设计意图 |
 |---|---|---|
-| 会话初始化与绑定 | `main.jsonl` 首批及后续绑定记录：通道类型、`principal`、锁定 `ConversationConfig`、固定知识快照、有效工具定义与 `implementationHash` | 固定会话归属与配置快照；恢复时核对代码实现与配置兼容性 |
-| 业务输入（`Submission`） | `main.jsonl`：`requestId`、`submissionId`、来源、原始与解析后内容、接纳时间、截止时间、投递状态（`queued`/`included`/`discarded`）及关联 `turnId` | 保证按 `requestId` 幂等去重、断线重连找回凭据及恢复输入队列 |
-| 流程检查点与周期调度 | `main.jsonl`：workflow 的阶段 `checkpoint`、公开 `progress`、稳定 `key` 的直接请求/调查引用；loop 的首次锚点、`nextAt`、活动 `submissionId` 与停止事实 | 支撑 workflow 从最近阶段恢复，以及 loop 按固定节拍无重叠推进 |
-| 对话消息与分支节点 | `main.jsonl`：不可变消息记录、提交节点前驱关系（`parentCommitSeq`）、分支起点、安全点引用与 `rewind` 操作回执 | 构建分支时间线、支持空闲时原子 `rewind` 并保留冻结旧分支可查 |
-| 模型请求与 Attempt | `main.jsonl`：冻结请求（`requestRef`、完整 `providerId/modelId`、消息前缀与压缩引用、估算预算）、每次 `attempt` 的状态、五项 Token 计数与 `finalFields` | 避免重试时篡改请求上下文，支撑崩溃收尾与逐字段确认的用量统计 |
-| 模型响应与工具调用 | `main.jsonl` 与 `artifacts/`：模型响应有序 `blocks`（`text`/`reasoning`）与原始 `toolCalls`；解析后的工具参数（`prepared`/`preparedArtifact`）、派发标记、原始证据与有界模型投影 | 避免在派生记录中重复拷贝大参数，保证工具崩溃恢复时不重解析、不盲目重执行 |
-| 委派与同树通信 | `main.jsonl`：父子 `Conversation` 归属、出生权限上限、`ask` 固定快照回执、`send` 接纳与安全边界消费状态 | 维护父子监督收尾链，保证 `ask`/`send` 恢复幂等 |
-| 阻塞上下文压缩 | `main.jsonl`：摘要请求、被替换的已闭合历史区间、采用的摘要正文及来源范围 | 在不删除原始历史记录的前提下，为后续模型请求替换旧前缀 |
+| `session:meta` | `Session` | `sessionId`、根 `profileId`、业务扩展 `metadata`、锁定的远端 MCP 工具与技能目录快照、`implementationHash`、可选会话级成本水位配置 |
+| `session:foreground` | `ConversationRegistry` | `{ foregroundConversationId, updatedAt }`：记录当前前台焦点对话标识（默认初始化为 `'main'`） |
+| `branch:<branchId>` / `session:head` | `Timeline` | 分支前驱截点 `baseCommitSeq` 及会话当前活动分支指针 `{ branchId, head }` |
+| `conversation:<cid>` | `ConversationRegistry` | **统一对话控制记录（`ConversationRecord`）**：`conversationId`、`parentId: string \| null`、`depth`、`profileId`、可选只读属性 `metadata`（`<= 16 KiB` JSON 对象）、`birthTools`、`activeBinding`、`retention`（`'persistent'` \| `'ephemeral'`）、当前状态 `lifecycle`（`'idle'` / `'active'` / `'paused'` / `'closed'`）、当前 `activeTurnId` |
+| `spawn-key:<parentTurnId>:<key>` | `ConversationRegistry` | 独立幂等派生索引 `-> conversationId`：确保同一父轮重试 `conversation_spawn` 时幂等找回原对话，同时保持 `conversation:<cid>` 主键与父轮次解耦 |
+| `turn:<cid>:<turnId>` | `ReActLoop` | 对话单轮执行周期记录：唤醒源（`directiveId` 或收件箱 `messageIds`）、本轮已耗步数/采样计数、终态状态及文本或结构化 `output` |
+| `message:<cid>:<seq>` | `Conversation` | 统一对话消息序列：`role`（`user` / `assistant` / `tool`）、生成该响应的源模型身份 `model`（`assistant` 消息必填，用于跨模型不透明签名隔离）、有序 `blocks`（`text` / `reasoning` / `image`）、`toolCalls`、`synthetic?: boolean` 与所属上下文单元标识 `unitId` |
+| `directive:<requestId>` | `Directive` | 外部幂等控制事务：`control`、目标 `conversationId`、无序归约后的 `normalizedBehaviors`、状态（`queued` / `pending` / `applied` / `discarded`） |
+| `interaction:<interactionId>` | `InteractionChannel` | **统一 HITL 待回复交互单（非阅后即焚持久记录）**：`conversationId`、`turnId`、`callRef`、`kind`（`'ask_user'` / `'tool_approval'` / 扩展类型）、`payload`、必填有限截止时间 `expiresAt`、默认超时策略 `timeoutBehavior` 及状态（`pending` / `resolved` / `timed_out` / `cancelled`；未成功 `resolve` 落盘且未超时前始终保持 `pending` 可重复读取） |
+| `inbox:<cid>:<msgId>` | 跨对话协同器 / 宿主事件入口 | 异步 `conversation_send` 与宿主 `post_event` 消息记录：来源（对话 `(senderCid, senderCallRef)` 或外部 `source`）、正文、可选结构化 `data`/`artifactRefs`、可选合并键 `coalesceKey`/`coalesceCount`、投递状态（`queued` / `delivered` / `cancelled`） |
+| `sideband:<cid>:<runId>` | `SidebandRunner` | 旁路采样审计记录：`kind`（`ask`/`compact`/`probe`/自定义名）、快照截点 `snapshotSeq`、关联 `requestRef`、结算状态与产物摘要 |
+| `staged-backfill:<cid>:<id>` | `SidebandRunner` | 活跃对话尚未到达 `BoundaryCommit` 刷入主消息序列的已完成旁路合成记录（刷入 `message:<cid>:<seq>` 时同批标为 `flushed`） |
+| `compaction-view:<cid>:<viewId>` | `ContextManager` | 分支感知的选择性区间压缩视图：`coveredThroughSeq`（即 `snapshotSeq`）与有序区间段（`keep` 原文段 / `compact` 摘要段与 `preservedRefs`） |
+| `request:<requestRef>` / `attempt:<ref>:<n>` | `Sampler` | 冻结模型请求快照（含当时 `activeBinding`、窗口预算快照与异步调度差量投影）与每次实际网络采样尝试的五项 Token 计数 |
+| `call:<callRef>` | `ToolScheduler` | 工具调用全生命周期记录：所属调度轨、参数快照（`prepared`/`preparedArtifact`）、关联 `interactionId`、`dispatchStarted`、原始证据附件引用、8 KiB 有界模型投影、交付状态与 `DeliveryBarrier` 传输确认标记 |
 
-流式生成过程中的临时文本片段（`delta` / `partial`）、内存观察者连接与并发信号量仅存在于当前进程内存中，不写入持久化日志；进程重启后只恢复已提交的完整消息与请求状态，不会将崩溃前的半截流式输出拼入回答。
+流式增量预览（`delta`）、内存 `DependencyWaitGraph` 邻接关系与并发信号量仅驻留当前服务进程内存，不写入磁盘日志。
 
-## 4.3 提交格式与写入顺序
+## 4.3 单写事件日志提交协议与写入顺序
 
-单个 `Session` 的所有状态变更通过会话内的单写队列串行提交：
+单个 `Session` 内的所有持久状态修改均通过单写队列串行执行：
 
-1. **单行原子批次**：每次 `commit` 对应 `main.jsonl` 中的一行完整 UTF-8 JSON 并以换行符（`\n`）结尾。单行包含格式版本、严格递增的物理提交序号（`commitSeq`）以及本次事务涉及的全部记录变更数组（例如创建子对话、登记父级引用和写入初始输入必须在同一行原子提交）。单批序列化大小受 1 MiB 上限约束。
-2. **先写附件、后写日志**：当工具参数、工具原始证据或模型内容需要转存不可变附件时，运行时先将内容写入同文件系统下的临时文件，写完后原子重命名为正式不可变附件，最后才在 `main.jsonl` 提交包含该附件路径、字节大小与内容摘要的批次记录。未被已提交日志引用的孤立附件在恢复时不代表任何操作已完成；若已提交日志引用的附件缺失或摘要失配，则按存储损坏处理。
-3. **落盘后再更新内存与发布通知**：提交回调在独立的暂存写集中计算变更，不得直接修改共享内存状态或发起外部 I/O。只有当整行 JSON 完整写入文件后，运行时才更新内存状态索引、唤醒观察流（`watch`）并向 API 调用方确认成功。
-4. **尾部截断与损坏判定**：进程重启恢复时从头顺序校验日志（或结合已验证的派生发布前缀校验尾部）。若文件末尾存在不含换行符的半行字节，说明崩溃发生在一次批次写入中途，写入者将其安全截除后恢复到上一完整批次；若已包含换行符的行出现 JSON 解析失败、提交序号不连续或内部引用缺失，则立即标记为 `corrupt-session` 并拒绝继续执行，绝不跳过中间损坏行。
-5. **只读查询的零副作用边界**：冷打开会话执行查询（如读取视图、消息、响应、预算或用量）只解析到最后一个完整换行边界，不截除尾行、不补写状态、不调用业务回调或触发恢复。
-6. **写入失败熔断**：一旦发生磁盘满或文件写入异常，立即停止该会话的后续派发与写入，使当前内存执行资格（`invocation`）全部失效并取消本地在途调用，禁止在旧内存状态上继续推进或追加“失败记录”掩盖底层 I/O 故障。
+1. **单行 JSON 原子批次**：每次提交写入一行以 `\n` 结尾的完整 UTF-8 JSON（包含格式版本、`commitSeq`、`branchId`、`parentCommitSeq` 与 `changes[]` 数组），单批上限 `1 MiB`。逻辑强耦合的动作——如“创建子对话记录 + 登记 `spawn-key` 幂等映射 + 启动首轮 `Turn`”，或“创建 `interaction:<id>` 待决单 + 挂起工具调用状态”——必须在**同一行**原子落盘。
+2. **先持久化不可变附件，后提交日志引用**：大体积工具参数或原始证据必须先写入同文件系统下的临时文件，刷盘后原子重命名为 `artifacts/<sha256>`，最后才向 `main.jsonl` 提交携带该哈希引用的批次记录。未被已提交日志引用的孤立附件不影响恢复；已提交记录引用的附件若缺失或哈希失配，立即判定为 `corrupt-session`。
+3. **并行波次与终态合并提交（Group Commit）**：同一微任务窗口内并行启动的首波工具派发标记（`dispatchStarted: true`），或整批最后一项工具终态与原序 `role: 'tool'` 回执，在核验单批 `1 MiB` 字节上限与恢复收口预算通过的前提下合并为一次日志追加。
+4. **落盘先于内存刷新与通道通知**：提交计算在纯快照暂存区完成；仅当整行字节确认落盘后，运行时才更新内存状态并向 `watch` 流及 `InteractionChannel` 消费者推送事件。
+5. **写入故障熔断**：一旦遭遇磁盘空间耗尽或底层写入异常，立即使当前会话的内存执行令牌（`invocation`）失效并中止全部在途流，严禁在失步内存状态上继续推进。
 
-当前实现承诺**进程级中断（如 `SIGKILL`、容器重启）后的完整日志恢复**；若宿主需要防范物理主机断电导致内核页缓存丢失，需在存储卷与文件系统层配置同步挂载策略。
+## 4.4 只读查询零副作用与日志完整性校验
 
-## 4.4 历史与上下文
+- **冷只读查询零副作用**：通过 `openSession` 执行只读读取（如 `view`、`listConversations`、`interactions.listPending`、`messages`、`activity`、`usage`）仅顺序解析到最后一个完整 `\n` 换行符，不截除末尾半行、不补写状态、不调用模型或工具。
+- **结构与拓扑不变量核验**：打开日志时校验 `commitSeq` 严格递增、分支前驱链连续、同一对话至多一个未闭合 `activeTurnId`、所有已闭合步工具调用一一配对以及父子对话拓扑无环且引用有效；任何中间行解析错误或结构矛盾立即标记为 `corrupt-session`。
 
-发送给大模型的有效上下文（Effective Context）是从当前分支路径上的固定配置和有效历史记录投影得出的视图，不等同于把 `main.jsonl` 全文发送给模型：
+## 4.5 两阶段显式恢复过程（`recover`）
 
-- **固定前缀与有效历史**：请求组装按固定顺序读取系统护栏、通道与角色指令、锁定工具提醒、固定知识（含 `configuration.knowledge` 选定的技能正文），随后沿当前分支 `head` 的前驱链提取本 `Conversation` 已纳入的输入、助手响应与配对工具回执（具体分支投影规则见 [第 16 章](16-timeline-branches.md)）。
-- **阻塞上下文压缩**：当上下文估算触及窗口预算边界时，阻塞压缩仅追加一条记录被替换区间（`startMessageId` 至 `endMessageId`）与摘要正文的采用记录，绝不物理删除原消息。后续模型请求在还原上下文时用摘要块加保留的输入原文替换该区间，而审计与历史查询仍可访问原记录。
-- **附件与原文隔离**：转存为不可变附件的大体积工具原始证据不会自动进入模型上下文，模型仅看到有界投影与 `artifactRef` 引用，需通过 `read_artifact` 显式按需分页读取。
+服务重启后不在后台自动唤醒全部历史会话。当宿主显式调用 `session.recover()` 时，运行时先安全截除崩溃瞬间可能遗留的未完成末尾半行字节，随后执行两阶段恢复：
 
-## 4.5 恢复过程
+### 第一阶段：无条件确定性收尾（纯本地状态收敛）
 
-服务进程重启后不会在后台自动扫盘跑起所有旧任务，也不会因收到只读 `GET` 请求而隐式恢复执行。恢复遵循严格的顺序：
+1. **已落盘取消与超时轮次结算**：凡已写入 `cancel` 决定或已超过单轮截止时限的活跃 `Turn`，将其关联的未决 `interaction:<id>` 标为 `cancelled`，补齐配对停止回执并收尾回 `Idle`（若标记了关闭则归档至 `Closed`）。
+2. **已过期 HITL 交互单默认回退结算**：扫描所有 `status === 'pending'` 且满足 `now >= expiresAt` 的 `interaction:<id>` 记录，按其持久化的 `timeoutBehavior` 确定性结算为 `timed_out`——`ask_user` 生成超时未回复提示回执，`tool_approval` 直接按未审批拒绝生成失败回执（绝不触发外部 `execute()`）。
+3. **中断采样与非幂等工具收敛**：崩溃时尚未保存完整响应的模型采样尝试标记中止；已写入 `dispatchStarted: true` 但尚无证据落盘的**非幂等领域工具**严禁自动重执行，统一收敛为 `result-unknown` 并生成配对错误回执。
+4. **半途 `SidebandRun` 清理**：崩溃前尚未完成 `onComplete` 提交的在途旁路采样直接标为 `aborted`，对源对话历史保持零副作用；已落盘 `staged-backfill` 的记录完整保留待步前汇入。
 
-1. **获取数据卷独占锁与装配定义**：启动 `Server` 时先获取 `dataDir` 的 OS 级独占锁，加载通道、模型目录与工具定义。若卷锁已被另一进程持有，直接以 `volume-already-open`（HTTP 409）拒绝启动。
-2. **校验日志结构与重建索引**：打开会话时校验初始化记录、分支前驱链、输入与 `Turn` 绑定关系、工具调用配对以及父子对话归属。若存在结构性矛盾（如同一输入绑定两个 `Turn`、同一对话有两个未收尾 `Turn`、终态工作仍有未收尾子项），直接判定为 `corrupt-session`。
-3. **显式调用 `recover` 的两阶段执行**：
-   - **第一阶段（无条件确定性收尾）**：在检查宿主 `execute` 权限之前，先完成无需外部调用的确定性收尾：将已有持久停止决定的未完结工作收尾为 `cancelled`；将已超过绝对截止时间（`deadlineAt`）的工作收尾为 `deadline`；将崩溃中断时尚未保存结果的单次生成（`generation`）、交互主轮模型请求或非幂等已派发工具按规则收敛为 `result-unknown` 并补齐配对停止/未知回执。
-   - **第二阶段（核对实现指纹与当前 `execute` 权限后续行）**：核对会话锁定的 `implementationHash`、模型目录配置及所引用工具定义是否与当前部署一致，并向宿主询问当前主体的 `execute` 权限及已冻结材料来源的读取权。若实现不匹配或授权返回 `unknown`，会话保持 `blocked` 状态暂停派发（此时只读查询与显式取消仍可执行）；若核验通过，则从持久检查点继续推进未完结的 `workflow`/`loop` 阶段、处于 `blocked` 或 `observe(wait=true)` 等待中的主轮，以及交互队列中的后续输入。
+### 第二阶段：核验实现指纹兼容性后续行
 
-下表汇总进程在不同位置中断后的恢复行为：
+核对当前服务部署的 `implementationHash`、模型目录及锁定的 MCP 工具 Schema 与会话记录一致后，按各对话状态续行：
 
-| 崩溃发生位置 | 显式恢复（`recover`）后的可观察行为 |
+| 崩溃前对话所处状态 | `recover()` 第二阶段恢复行为 |
 |---|---|
-| 输入落盘前中断 | 日志无接纳记录；客户端使用原 `requestId` 重试时按新输入接纳 |
-| 输入已落盘、响应返回前中断 | 客户端使用相同 `requestId` 重试或查询时直接找回原 `Submission` 凭据，不重复创建 |
-| 工具意图已落盘、尚未写入派发标记前中断 | 在权限与期限有效时按已保存的准备参数执行首次调用 |
-| 工具派发标记已落盘、证据结果落盘前中断 | 按 §1.8 规则处理：非幂等工具收敛为 `result-unknown` 配对回执，不盲目重执行 |
-| 工具原始证据已落盘、工具终态提交前中断 | 跳过外部 `execute`，基于已保存证据恢复投影或完成子对话收尾 |
-| 子对话创建批次提交前后中断 | 子对话、创建归属、初始输入与初始 `Turn` 保证同批存在或同批不存在，按稳定键幂等找回 |
-| `interruptAndSend` 停止批次提交后、旧轮收尾前中断 | 先完成旧轮的取消收尾，再以同批保存的新输入启动下一轮 |
-| 最终业务结果已落盘、通知送达前中断 | 查询或重新订阅观察流直接返回已完成结果，不重复调用模型 |
+| **`Idle`（空闲待命态，含已完成前轮的持久子对话）** | 原样恢复对话控制记录与 `CompactionView`，保持 `Idle`；若收件箱已有待唤醒来信或 `followUp` 队列非空，自动进入 `BoundaryCommit` 开启新 `Turn` |
+| **存在未过期 `pending` 交互单（`ask_user` 或 `tool_approval`）** | 按剩余窗口 `expiresAt - now` 重新挂载超时计时器，该单继续保留在 `interactions.listPending()` 队列中供宿主拉取并调用 `resolve()` 唤醒；若已在阶段一超时产生回执，则直接携带超时回执恢复推理循环 |
+| **`Paused`（空 `interrupt` 暂停或成本水位挂起）** | 完整保留暂停状态，不自动发起模型采样，等待宿主发送 `steer` 解冻 |
+| **`SuspendedWait`（挂起在 `conversation_observe(wait=true)`）** | 重建内存 `DependencyWaitGraph` 等待边；若被等待的子对话在第一阶段收尾中已发生状态变化，立即唤醒进入 `PairReceipts -> BoundaryCommit`，否则继续零采样等待 |
+| **含未派发或幂等在途工具的 `Active` 对话** | 尚未写入 `dispatchStarted`（且无需审批或已获批）的工具与声明 `idempotent: true` 的工具重新进入 `ToolScheduler` 派发并驱动推理循环继续推进 |
 
-## 4.6 运维边界
+## 4.6 静止会话原子删除与备份边界
 
-- **单卷独占锁**：`Server` 在打开任何会话日志前获取数据卷锁文件（`.lock`）的 OS 级独占锁，并在 `server.close()` 等待全部会话队列、观察流和受控删除 I/O 排空后释放锁。进程崩溃时由操作系统内核自动回收文件描述符锁；锁文件本身不删除，也不采用基于超时或 PID 文件的猜测式抢锁。
-- **句柄表与内存生命周期**：同一 `Server` 进程维护已打开会话的内存句柄表，确保同一 `sessionId` 在进程内只有一份状态实例。当会话存在在途执行、活动的 `loop` 定时调度或活跃观察者时，句柄保持驻留；客户端断开观察流仅移除该观察者，绝不中断后台正在执行的业务工作。
-- **静止会话的原子删除（`deleteSession`）**：删除操作要求当前主体具备 `delete` 权限，且目标会话处于完全静止状态（无在途请求、无排队输入、无活动 `loop` 调度、无未收尾子对话）。若会话忙碌，直接以 `session-busy`（409）拒绝，不隐式取消在途工作。确认可删后，运行时先在同一文件系统内将会话目录原子重命名（`rename`）至不可见的临时清理路径，使旧句柄立即失效并移出 `list`/`open`/`recover` 可见范围，随后删除临时目录内容。此后使用同一 UUID 调用 `createSession` 将创建全新的独立会话。
-- **冷备份建议**：备份数据卷应在服务停止（或确保无活跃写入）后整体复制 `dataDir`（含各会话的 `main.jsonl` 与 `artifacts/`），不承诺在持续写入过程中使用普通文件拷贝工具热备的一致性。
-
-## 4.7 四类 channel 的恢复一致性
-
-会话初始化记录永久固定其 `channel` 类型（`kind`），恢复时严禁将旧会话切换为其他通道类型：
-
-- **`generation`**：若最终输出已校验落盘则直接保持 `completed`；若崩溃前仅停在授权 `blocked` 且未到期，则在获准后沿原冻结请求继续；若模型调用已发出但未落盘响应即崩溃，则在恢复第一阶段收敛为 `result-unknown`。
-- **`workflow`**：从外部 `Submission`（或 `rewind` 后的显式续行输入）关联的最新已提交 `checkpoint` 重新进入宿主 `advance` 回调。已完成的稳定 `key` 直接请求与已终结子调查直接从日志返回缓存结果，不重复发起采样或取证。
-- **`interactive`**：恢复主 `Conversation` 的有效分支历史。若崩溃时在途主轮已无法安全重放，则将其收敛为 `result-unknown`（或 `deadline`/`cancelled`）并补齐配对回执，随后按接纳顺序依次激活队列中剩余的输入。会话空闲时支持通过 `rebind` 追加新实现哈希绑定，新绑定仅作用于后续新接纳的输入，历史请求、工具来源与用量统计仍保留各自出生时的绑定快照。
-- **`loop`**：恢复长期调度记录与当前活动轮（若存在）。已保存停止决定时直接收敛为 `stopped`；否则先恢复或收尾活动轮，再按首次接纳锚点与 `intervalMs` 计算未来的下一个触发点 `nextAt`，跨过停机期间的历史触发点一律跳过不补跑。
+- **全对话静止删除（`deleteSession`）**：仅当注册表内所有对话均处于 `Idle` 或 `Closed`、无排队 `Directive`、无 `pending` HITL 交互单、无未投递收件箱来信且无在途 `SidebandRun` 时，才允许在同文件系统内将会话目录原子重命名至隔离清理区并删除；否则以 `409 session-busy` 拒绝。
+- **冷备与宿主目录级写时复制克隆（CoW `/fork`）约束**：物理备份应在服务停机或确认无活跃写入后整体复制 `dataDir`（含各会话 `main.jsonl` 与 `artifacts/`）。若宿主采用“单外层目录一会话卷 + 卷内固定 `sessionId`（如 `'main'`）”模式，并通过文件系统写时复制（如 APFS CoW）克隆静止会话目录后再调用 `rewind` 实现外部分叉，克隆出的新卷在 SDK 内部仍携带原 `session:meta.sessionId`；宿主路由层须以外层目录标识作为外部会话主键（不得假设目录复制会自动改写卷内 `sessionId`），且严禁将两个同源克隆目录同时挂载进共享同一多会话 `dataDir` 的单个 `AgentServer` 实例。

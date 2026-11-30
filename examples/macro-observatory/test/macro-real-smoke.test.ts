@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createAgentServer } from 'solaris-agent';
-import { macroChannels } from '../src/macro/channels.js';
+import { macroProfiles } from '../src/macro/channels.js';
 import { parseRoundOutput, validateRoundEvidence } from '../src/macro/report.js';
 import { macroSnapshotTool, snapshotMaterial } from '../src/macro/service.js';
-import { DAY, HOUR, type Snapshot } from '../src/macro/types.js';
+import type { Snapshot } from '../src/macro/types.js';
 
 const timeoutMs = 300_000;
 const maxOutputTokens = 16_384;
@@ -28,9 +28,10 @@ function sampleSnapshot(): Snapshot {
       url: `https://example.invalid/survey/${i + 1}`, publishedAt: new Date(at).toISOString(), retrievedAt: at,
       excerpt: Array.from({ length: 30 }, (_, j) => `样本${j + 1}：计划维持现有信贷额度，未来投资取决于融资成本及订单恢复。`).join('\n'),
     })),
-    quotes: [], gaps: ['缺少可核验的资产报价。'], evaluations: [],
-    history: { total: 0, previousId: null, memory: '', recent: [], calibration: null },
+    quotes: [], indicators: [], knowledge: [], activeThreads: [], gaps: ['缺少可核验的资产报价。'], evaluations: [],
+    history: { total: 0, previousId: null, memory: '', briefMemory: '', recent: [], calibration: null },
     market: { closed: false, reason: '交易时段', nextOpenAt: null },
+    heldInformation: [], reopeningObservations: [],
     changes: { baselineId: null, since: null, newsSourceIds: [], unverifiedSourceIds: [], marketMoves: [] },
   };
 }
@@ -73,17 +74,20 @@ test('real macro-hourly loop reads the full snapshot and finishes a valid report
   const outputLimitField = process.env.SOLARIS_REAL_OUTPUT_FIELD || 'max_tokens';
   assert.ok(outputLimitField === 'max_tokens' || outputLimitField === 'max_completion_tokens');
   const snapshot = sampleSnapshot();
-  const channel = macroChannels('analyst-model', maxOutputTokens, { hourly: HOUR, daily: DAY }, () => snapshot)
-    .find(c => c.name === 'macro-hourly')!;
+  const profile = macroProfiles('analyst-model', maxOutputTokens, {
+    getSnapshot: () => snapshot,
+    turnDurationMs: timeoutMs,
+  }).find(p => p.id === 'macro-hourly')!;
   const dataDir = await mkdtemp(join(tmpdir(), 'solaris-macro-real-'));
   let executions = 0;
-  const server = createAgentServer({
-    dataDir, channels: [{ ...channel, limits: { ...channel.limits, timeoutMs } }],
+  const server = await createAgentServer({
+    dataDir,
+    profiles: [profile],
     providers: [{ id: 'primary', type: 'chat-completions', baseUrl: process.env.SOLARIS_REAL_ENDPOINT || 'http://127.0.0.1:3425/v1',
       auth: { scheme: 'bearer', credentialRef: 'real-key' }, outputLimitField,
       models: [{ id: 'analyst-model', wireModelId, contextTokens: 131_072, maxOutputTokens }] }],
     registeredTools: [macroSnapshotTool(evidenceBudget, () => { executions++; return snapshot; })],
-    authorize: () => true, resolveCredential: () => process.env.SOLARIS_REAL_KEY || 'placeholder',
+    resolveCredential: () => process.env.SOLARIS_REAL_KEY || 'placeholder',
   });
   t.after(async () => { await server.close(); await rm(dataDir, { recursive: true, force: true }); });
   const send = globalThis.fetch;
@@ -92,15 +96,17 @@ test('real macro-hourly loop reads the full snapshot and finishes a valid report
     messages = JSON.parse(String(init.body)).messages;
     return send(url, init);
   });
-  const session = server.createSession({ channel: channel.name, sessionId: randomUUID(), principal: { namespace: 'test', id: 'macro-observatory' } });
-  const result = await (await session.submit('hourly-start', '持续跟踪全球宏观变化，以可追溯证据更新判断。')).wait();
+  const session = await server.createSession({ profileId: profile.id, sessionId: randomUUID() });
+  await session.submit('持续跟踪全球宏观变化，以可追溯证据更新判断。', { requestId: 'hourly-start' });
+  await session.whenIdle();
+  const result = session.turns().at(-1)!;
   assert.equal(result.status, 'completed', JSON.stringify(result));
   const report = parseRoundOutput(JSON.stringify(result.output));
   assert.ok('title' in report, 'expected a published-format hourly report');
   validateRoundEvidence(report, snapshot);
   assert.ok(executions > 0);
   const pages = verifyPages(messages, snapshotMaterial(snapshot, evidenceBudget));
-  assert.equal(session.listInputs().items.length, 1);
+  assert.equal(session.turns().length, 1);
   const usage = session.usage().totals;
   t.diagnostic(`model=${wireModelId} modelCalls=${usage.attempts} snapshotCalls=${executions} pages=${pages} done=true report=valid tokens=${usage.tokens.input.observed}/${usage.tokens.output.observed}`);
 });

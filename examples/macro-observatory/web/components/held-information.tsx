@@ -106,11 +106,11 @@ export function HeldReviewPanel({
   report: Report;
   formatDate: (n: number) => string;
 }) {
-  const reviews = report.heldReviews ?? [];
+  const reviews = report.heldReviews;
   if (!reviews.length) return null;
 
-  const informationById = new Map((report.snapshot.heldInformation ?? []).map((item) => [item.id, item]));
-  const observations = report.snapshot.reopeningObservations ?? [];
+  const informationById = new Map(report.snapshot.heldInformation.map((item) => [item.id, item]));
+  const observations = report.snapshot.reopeningObservations;
   const quotesBySymbol = new Map(report.snapshot.quotes.map((quote) => [quote.symbol, quote]));
 
   return (

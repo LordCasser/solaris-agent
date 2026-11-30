@@ -1,4 +1,16 @@
-import type { ProviderProtocol, ModelEvent, ModelPayload, ModelRequest, ModelResult, ModelToolCall, Usage, UsageField, ContentBlock } from './types.js';
+import type {
+  ProviderProtocol,
+  ModelEvent,
+  ModelMessage,
+  ModelMessagePart,
+  ModelPayload,
+  ModelRequest,
+  ModelResult,
+  ModelToolCall,
+  Usage,
+  UsageField,
+  ContentBlock,
+} from './types.js';
 import type { Provider, ProviderModel } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
 import { ServiceError } from '../errors/serviceError.js';
@@ -19,13 +31,13 @@ function normalized(raw: Record<string, any>): Usage {
 
 /** What one attempt's usage events reported so far: the cumulative snapshot and
     the fields a protocol event already confirmed as final. */
-type UsageTally = { usage: Usage; final: ReadonlySet<UsageField> };
+export type UsageTally = { usage: Usage; final: ReadonlySet<UsageField> };
 
 /** Fold one usage block into the attempt's tally: the cumulative snapshot
     updates per field and the confirmation set grows with the fields the
     protocol's final usage block reports. The wire transcribes what the
     protocol reports; no cross-event rejection lives here. */
-function foldUsage(previous: UsageTally, block: Usage, confirming: boolean): { tally: UsageTally; finalFields: UsageField[] } {
+export function foldUsage(previous: UsageTally, block: Usage, confirming: boolean): { tally: UsageTally; finalFields: UsageField[] } {
   const values: Usage = { ...previous.usage, ...block };
   // Only a block that carries a metric can confirm it, and only the block the
   // protocol reports as the attempt's final usage confirms anything at all.
@@ -35,7 +47,7 @@ function foldUsage(previous: UsageTally, block: Usage, confirming: boolean): { t
   return { tally: { usage: values, final }, finalFields };
 }
 
-function responseError(status: number, code: string | undefined) {
+export function responseError(status: number, code: string | undefined) {
   if (code === 'context_length_exceeded' || code === 'context_overflow') return new ModelError('context-overflow');
   if (status === 401 || status === 403) return new ModelError('model-auth');
   if (status === 429) return new ModelError('rate-limit',true);
@@ -64,7 +76,7 @@ const TOKEN_CLASSES: readonly (readonly [readonly string[], string, boolean])[] 
   [['api_error'], 'model-error', false],
 ];
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value==='object' && value!==null && !Array.isArray(value);
 }
 
@@ -162,7 +174,7 @@ function upstreamDiagnostic(error: Record<string, unknown>): ModelErrorDetails |
     the error, is the `upstream.type` this function already stored. The
     diagnostic does not build a second token table. An embedded 5xx is
     `sse-embedded-status`, not the HTTP response status. */
-function streamError(value: unknown, started: number, bytes: number): ModelError {
+export function streamError(value: unknown, started: number, bytes: number): ModelError {
   if (!isRecord(value)) return new ModelError('model-error');
   const placed = tokenClass(value);
   if (!placed) {
@@ -229,7 +241,7 @@ function firstJsonObject(text: string | undefined): Record<string, unknown> | un
     compared case-insensitively. `text/event-stream; charset=utf-8` matches.
     `text/event-stream-bad` and `application/json; note=text/event-stream` do
     not: a substring check would treat both as SSE and confirm too early. */
-function eventStreamType(header: string | null): boolean {
+export function eventStreamType(header: string | null): boolean {
   if (header === null) return false;
   const split = header.indexOf(';');
   const essence = (split === -1 ? header : header.slice(0, split)).trim().toLowerCase();
@@ -239,7 +251,7 @@ function eventStreamType(header: string | null): boolean {
 /** Classify a 2xx body that is not `text/event-stream` from its bounded error
     object. Any other shape stays `invalid-stream`; neither the body nor its
     `message` is copied onto the error. */
-function nonSseError(status: number, sample: Buffer, truncated: boolean, started: number, bytes: number): ModelError {
+export function nonSseError(status: number, sample: Buffer, truncated: boolean, started: number, bytes: number): ModelError {
   const parsed = firstJsonObject(boundedText(sample,truncated));
   const error = parsed?.error;
   if (isRecord(error)) return fromErrorObject(status,error,started,bytes);
@@ -249,7 +261,7 @@ function nonSseError(status: number, sample: Buffer, truncated: boolean, started
 /** Read no more than the bounded sample of a 2xx body that is not an event
     stream. One extra byte is read only to notice truncation; it is neither
     decoded nor retained. */
-async function boundedBody(response: Response): Promise<{ sample: Buffer; truncated: boolean; bytes: number }> {
+export async function boundedBody(response: Response): Promise<{ sample: Buffer; truncated: boolean; bytes: number }> {
   const reader = response.body?.getReader();
   if (!reader) return { sample: Buffer.alloc(0), truncated: false, bytes: 0 };
   const chunks: Buffer[] = [];
@@ -269,27 +281,158 @@ async function boundedBody(response: Response): Promise<{ sample: Buffer; trunca
 
 type PartialToolCall = { id: string; name: string; arguments: string };
 
-function wireInput(payload: ModelPayload) {
-  const messages=payload.messages.map(message => {
-    if (message.role === 'tool') return { role: 'tool', tool_call_id: message.callId, content: message.content };
-    if (message.role === 'assistant' && message.toolCalls?.length) return {
-      role: 'assistant', content: message.content,
-      ...(message.blocks?.some(block=>block.type==='reasoning')?{reasoning_content:message.blocks.filter(block=>block.type==='reasoning').map(block=>block.text).join('')}:{ }),
-      tool_calls: message.toolCalls.map(call => ({
-        id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments },
-      })),
-    };
-    if(message.role==='assistant'&&message.blocks?.some(block=>block.type==='reasoning'))return {role:'assistant',content:message.content,reasoning_content:message.blocks.filter(block=>block.type==='reasoning').map(block=>block.text).join('')};
-    return { role: message.role, content: message.content };
+function hasImagePart(parts: readonly ModelMessagePart[] | undefined): boolean {
+  return parts !== undefined && parts.some(part => part.type === 'image' && typeof part.data === 'string' && part.data !== '');
+}
+
+function chatUserContentParts(message: Extract<ModelMessage, { role: 'user' }>): string | Array<Record<string, unknown>> {
+  if (!hasImagePart(message.parts)) return message.content;
+  const out: Array<Record<string, unknown>> = [];
+  for (const part of message.parts!) {
+    if (part.type === 'text') {
+      if (part.text.length > 0) out.push({ type: 'text', text: part.text });
+    } else if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
+      out.push({
+        type: 'image_url',
+        image_url: { url: `data:${part.mediaType};base64,${part.data}` },
+      });
+    }
+  }
+  return out.length > 0 ? out : message.content;
+}
+
+function formatChatToolOmittedImages(message: Extract<ModelMessage, { role: 'tool' }>): string {
+  if (message.parts === undefined || message.parts.length === 0) return message.content;
+  const imageParts = message.parts.filter(
+    (part): part is Extract<ModelMessagePart, { type: 'image' }> => part.type === 'image',
+  );
+  if (imageParts.length === 0 || message.content.includes('[Image omitted')) {
+    return message.content;
+  }
+  const omittedLines = imageParts.map(part => {
+    const byteCount = part.bytes ?? (typeof part.data === 'string' ? Buffer.from(part.data, 'base64').length : 0);
+    const ref = part.artifactRef ?? part.sha256 ?? 'inline';
+    return `[Image omitted in chat-completions tool result: mediaType=${part.mediaType}, bytes=${byteCount}, ref=${ref}]`;
   });
-  const tools=payload.tools?.map(tool => ({
-    type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+  return message.content.length > 0
+    ? `${message.content}\n${omittedLines.join('\n')}`
+    : omittedLines.join('\n');
+}
+
+export function wireInput(payload: ModelPayload) {
+  const messages: Array<Record<string, unknown>> = [];
+
+  for (const message of payload.messages) {
+    if (message.role === 'tool') {
+      messages.push({
+        role: 'tool',
+        tool_call_id: message.callId,
+        content: formatChatToolOmittedImages(message),
+      });
+      continue;
+    }
+
+    if (message.role === 'assistant' && message.toolCalls?.length) {
+      const hasReasoning = message.blocks?.some(block => block.type === 'reasoning') === true;
+      const reasoningContent = hasReasoning
+        ? message.blocks!.filter(block => block.type === 'reasoning').map(block => block.text).join('')
+        : message.synthetic === true
+          ? ''
+          : undefined;
+      messages.push({
+        role: 'assistant',
+        content: message.content,
+        ...(reasoningContent === undefined ? {} : { reasoning_content: reasoningContent }),
+        tool_calls: message.toolCalls.map(call => ({
+          id: call.id,
+          type: 'function',
+          function: { name: call.name, arguments: call.arguments },
+        })),
+      });
+      continue;
+    }
+    if (message.role === 'assistant' && message.blocks?.some(block => block.type === 'reasoning')) {
+      messages.push({
+        role: 'assistant',
+        content: message.content,
+        reasoning_content: message.blocks.filter(block => block.type === 'reasoning').map(block => block.text).join(''),
+      });
+      continue;
+    }
+    if (message.role === 'user') {
+      messages.push({ role: 'user', content: chatUserContentParts(message) });
+      continue;
+    }
+    messages.push({ role: message.role, content: message.content });
+  }
+
+  const tools = payload.tools?.map(tool => ({
+    type: 'function',
+    function: { name: tool.name, description: tool.description, parameters: tool.parameters },
   }));
-  return {messages,...(tools?{tools}:{})};
+  return {
+    messages,
+    ...(tools ? { tools } : {}),
+    ...(payload.toolChoice !== undefined ? { tool_choice: payload.toolChoice } : {}),
+    ...(payload.responseFormat !== undefined
+      ? {
+          response_format: {
+            type: 'json_schema',
+            json_schema: {
+              name: payload.responseFormat.name,
+              schema: payload.responseFormat.schema,
+              strict: true,
+            },
+          },
+        }
+      : {}),
+    ...(payload.effort !== undefined ? { reasoning_effort: payload.effort } : {}),
+  };
+}
+
+/** Estimate visual tokens of one image content part using standard 512x512 tile accounting. */
+export function estimateImagePartTokens(width?: number, height?: number): number {
+  if (
+    typeof width === 'number'
+    && Number.isFinite(width)
+    && width > 0
+    && typeof height === 'number'
+    && Number.isFinite(height)
+    && height > 0
+  ) {
+    const tiles = Math.ceil(width / 512) * Math.ceil(height / 512);
+    return Math.min(2560, Math.max(255, tiles * 170 + 85));
+  }
+  return 1600;
 }
 
 export function estimateInputTokens(payload: ModelPayload): number {
-  return Math.ceil(Buffer.byteLength(JSON.stringify(wireInput(payload)),'utf8')/3);
+  let imageTokens = 0;
+  let sawParts = false;
+  for (const msg of payload.messages) {
+    if ((msg.role === 'user' || msg.role === 'tool') && msg.parts !== undefined) {
+      sawParts = true;
+      for (const part of msg.parts) {
+        if (part.type === 'image') {
+          imageTokens += estimateImagePartTokens(part.width, part.height);
+        }
+      }
+    }
+  }
+  if (!sawParts) {
+    return Math.ceil(Buffer.byteLength(JSON.stringify(wireInput(payload)),'utf8')/3);
+  }
+  const strippedMessages: ModelMessage[] = payload.messages.map(msg => {
+    if ((msg.role === 'user' || msg.role === 'tool') && msg.parts !== undefined) {
+      const { parts: _parts, ...rest } = msg;
+      return rest as ModelMessage;
+    }
+    return msg;
+  });
+  const textTokens = Math.ceil(
+    Buffer.byteLength(JSON.stringify(wireInput({ ...payload, messages: strippedMessages })), 'utf8') / 3,
+  );
+  return textTokens + imageTokens;
 }
 
 const MIB = 1024*1024;
@@ -300,13 +443,13 @@ const SEMANTIC_CAP = 8*MIB;
 const TRANSPORT_FLOOR = 4*MIB;
 const TRANSPORT_CAP = 64*MIB;
 /** One SSE frame, or an unfinished residual, stays small even when the stream may grow. */
-const FRAME_LIMIT = MIB;
+export const FRAME_LIMIT = MIB;
 
 /** The one catalog entry that sends `wire`, when a direct call has no frozen id.
 
     Zero matches leave the output-cap fallback. Two matches are not ordered:
     the call is `invalid-model` before any byte ceiling or HTTP request. */
-function uniqueWireEntry(provider: Provider, wire: string): ProviderModel | undefined {
+export function uniqueWireEntry(provider: Provider, wire: string): ProviderModel | undefined {
   let matched: ProviderModel | undefined;
   for (const entry of provider.models) {
     if ((entry.wireModelId ?? entry.id) !== wire) continue;
@@ -316,7 +459,7 @@ function uniqueWireEntry(provider: Provider, wire: string): ProviderModel | unde
   return matched;
 }
 
-function ceilings(model: ProviderModel | undefined, payload: ModelPayload): { semantic: number; transport: number } {
+export function ceilings(model: ProviderModel | undefined, payload: ModelPayload): { semantic: number; transport: number } {
   const tokens = model === undefined ? payload.maxOutputTokens : Math.min(model.maxOutputTokens, model.contextTokens);
   const semantic = Math.min(SEMANTIC_CAP, Math.max(SEMANTIC_FLOOR, tokens*4));
   const transport = model?.streamByteLimit ?? Math.min(TRANSPORT_CAP, Math.max(TRANSPORT_FLOOR, semantic*8));
@@ -337,7 +480,7 @@ export function streamLimits(provider: Provider, payload: ModelPayload, entry?: 
 }
 
 /** Count one decoded text fragment against the semantic ceiling, or refuse it. */
-function countSemantic(total: number, value: string, limit: number): number {
+export function countSemantic(total: number, value: string, limit: number): number {
   const next = total + Buffer.byteLength(value,'utf8');
   if (next > limit) throw new ModelError('model-output-too-large');
   return next;

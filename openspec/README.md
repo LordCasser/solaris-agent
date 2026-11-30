@@ -4,28 +4,29 @@ OpenSpec 分为两层：根目录 `openspec/specs/` 定义 TypeScript、Rust、P
 
 | 层级 | 定义内容 | 不在此层决定的内容 |
 |---|---|---|
-| 根 `openspec/` | 会话生命周期、幂等接纳、三态授权、停止与恢复、四类 channel 语义、工具与委派、分支与压缩、模型目录与用量统计 | 各语言函数命名风格、类或 trait 结构、异步原语、源码目录组织、内部 JSONL 物理编码 |
+| 根 `openspec/` | 会话生命周期、统一 `Conversation` 树、声明式 `Profile`、11 相位 `ReActLoop`、五车道工具调度、正交 `Directive`、非侵入 `sideband`、闭合单元选择性压缩、持久化 HITL 通道、分支与用量统计 | 各语言函数命名风格、类或 trait 结构、异步原语、源码目录组织、内部 JSONL 物理编码 |
 | [typescript/openspec/](../typescript/openspec/README.md) | TypeScript / Node.js (>= 24) 的导出边界、Promise 与 AbortSignal 生命周期、SQLite 卷锁与缓冲约束 | 独立于根合同的公开业务语义 |
 | [rust/openspec/](../rust/openspec/README.md) | Rust 的所有权、Tokio 任务生命周期、同步提交守卫与 crate 导出边界 | 照搬其他语言的类层次或回调包装 |
-| [python/openspec/](../python/openspec/README.md) | Python 的 `asyncio` 生命周期、线程卸载存储、上下文管理器与包导出边界 | 照搬其他语言的类型或内部模块树 |
+| [python/openspec/](../python/openspec/README.md) | Python 的 `asyncio` 生命周期、跨平台存储与包导出边界 | 照搬其他语言的类型或内部模块树 |
 
-## 当前共同规格与 Schema 版本（v0.3.0）
+## 当前共同规格与 Schema 版本（v0.5.0）
 
-除治理规格 `multilanguage-sdk` 外，其余 11 份根规格各自声明独立的共同 Schema 标识与版本，并由 [scripts/check-release.py](../scripts/check-release.py) 与 [根 README](../README.md#版本与兼容性) 自动核对一致性：
+除治理规格 `multilanguage-sdk` 外，其余 12 份根规格各自声明独立的共同 Schema 标识与版本，并由 [scripts/check-release.py](../scripts/check-release.py) 与 [根 README](../README.md#版本与兼容性) 自动核对一致性：
 
 | 共同规格 / Schema 标识 | 当前 Schema 版本 | 核心约束范围 |
 |---|---|---|
-| [session-service](specs/session-service/spec.md) | `0.3.0` | 会话创建与打开、可信提交者、按 `requestId` 持久幂等接纳、三态授权、停止优先、同轮打断的 `pending` 投递与打断说明、显式 `recover`、元数据与静止删除、只读 `watch` 观察流 |
-| [session-configuration](specs/session-configuration/spec.md) | `0.3.0` | 有限配置选项、会话技能快照与可发现目录、输入树共享预算和声明期限的 workflow `limits.timeoutMs` |
-| [generation-channel](specs/generation-channel/spec.md) | `0.1.0` | 单会话单输入、无工具单次生成、输出结构校验与结果交付 |
-| [workflow-channel](specs/workflow-channel/spec.md) | `0.2.0` | `initial`/`advance` 阶段检查点、稳定调用 key、必备 `end` 工具与漏调纠正、已提交工具事实读取；`0.2.0` 起包含直接请求同 key 在途唯一与通道级 `timeoutMs` |
-| [interactive-channel](specs/interactive-channel/spec.md) | `0.3.0` | 多轮对话、补充与打断发送、同轮原位打断、最终回复与正文观察、空闲手动压缩 |
-| [loop-channel](specs/loop-channel/spec.md) | `0.1.0` | 首次输入触发长期固定间隔调度、轮次不重叠、错过时间点不补跑、各轮独立上下文、停止单轮或停止整个调度 |
-| [tool-conversations](specs/tool-conversations/spec.md) | `0.3.0` | 工具定义、断言、投影与回执配对、并发与压缩、附件续读、历史召回、按需发现工具与加载技能 |
-| [timeline-branches](specs/timeline-branches/spec.md) | `0.2.0` | 安全截点、固定历史与游标、workflow 续行、压缩范围继承与同树交接的分支归属 |
-| [model-catalog](specs/model-catalog/spec.md) | `0.2.0` | `providerId/modelId` 精确身份、wire 模型名映射、请求冻结、Chat 网关声明与恢复绑定 |
-| [usage-statistics](specs/usage-statistics/spec.md) | `0.2.0` | token 与缓存用量逐字段确认、多范围只读聚合、召回合成和手动压缩计量 |
-| [conversation-delegation](specs/conversation-delegation/spec.md) | `0.2.0` | 受监督父子对话、无采样等待、闭合快照问答、线索投递与同树附件交接、局部取消与代数/并发上限 |
+| [conversation-runtime](specs/conversation-runtime/spec.md) | `0.2.0` | 统一 `Session`/`ConversationRegistry`、宿主权威只读 `Conversation.metadata`、声明式 `Profile`、三模式 `CompletionPolicy`、双层工具装配、纯拓扑守卫与三维解耦配额 |
+| [async-execution-engine](specs/async-execution-engine/spec.md) | `0.2.0` | 11 相位 `ReActLoop`、`BoundaryCommit` 单一漏斗、五车道 `ToolScheduler`、宿主 `postEvent` 合成收件箱投递与含多模态 `message` / 单调 `allowAskUser` 槽的正交 `Directive` |
+| [sideband-and-collaboration](specs/sideband-and-collaboration/spec.md) | `0.1.0` | 非侵入 `sideband`（KV Prefix 一致）、受控 `SidebandCommit` 与 `stagedBackfills`、成对合成工具记录与只读 `probe` |
+| [context-compaction](specs/context-compaction/spec.md) | `0.2.0` | 闭合 `ContextUnit` 寻址、聚焦 `compact({ focus?, model? })` 抢占、紧凑 `maxOutputTokens <= 4096`、`replaced_history_only` 作用域锚点与无锁尾部拼接 |
+| [human-interaction](specs/human-interaction/spec.md) | `0.1.0` | 持久化非破坏性 `InteractionChannel`、`ask_user` 零槽位挂起、`tool_approval` 释放槽位审批与有界超时默认降级 |
+| [session-service](specs/session-service/spec.md) | `0.5.0` | 会话创建与打开、按 `requestId` 持久幂等接纳、实时 `context`/`contextBudget`、显式 `recover` 与 12 事件有界 `watch`（`503 slow-observer(lastCommitSeq)`） |
+| [session-configuration](specs/session-configuration/spec.md) | `0.4.0` | 声明式 `Profile` 配置面、会话技能快照与可发现目录、动态绑定校验 |
+| [tool-conversations](specs/tool-conversations/spec.md) | `0.5.0` | 本机与 MCP 工具、多模态 `image` 块与有界 `toModelParts`、全工具 `reportProgress`、五车道并发与压缩、附件续读、历史召回、按需发现工具与加载技能 |
+| [timeline-branches](specs/timeline-branches/spec.md) | `0.3.0` | 安全截点、固定历史与游标、空闲 `rewind`、压缩视图范围继承与同树附件分支归属 |
+| [model-catalog](specs/model-catalog/spec.md) | `0.4.0` | `providerId/modelId` 精确身份、`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 三内置协议、源模型签名隔离与无签名步 thinking 安全降级 |
+| [usage-statistics](specs/usage-statistics/spec.md) | `0.3.0` | token 与缓存用量逐字段确认（含总量语义归一）、按对话/轮次/用途只读聚合与旁路/压缩计量 |
+| [conversation-delegation](specs/conversation-delegation/spec.md) | `0.4.0` | 五正交跨对话工具（子对话只读继承父宿主 `metadata` 并禁止模型伪造）、`reparent` 拓扑守卫、无采样四源等待、sideband 问答、四态零丢弃收件箱与同树附件交接 |
 | [multilanguage-sdk](specs/multilanguage-sdk/spec.md) | 治理合同 | 三语言原生实现边界、公开包消费要求、SemVer 与共同 Schema 升版规则、跨语言验收门禁 |
 
 ## 变更管理（Changes）与分层规则
@@ -59,6 +60,8 @@ OpenSpec 分为两层：根目录 `openspec/specs/` 定义 TypeScript、Rust、P
 3. **三语言原生 SDK 从头重写与契约闭环（2026-11-02 至 2026-11-16）**：通过 [rewrite-native-sdks](changes/archive/2026-11-10-rewrite-native-sdks/proposal.md)（F1–F12 及 S0–S7 阶段）与 [close-contract-gaps](changes/archive/2026-11-11-close-contract-gaps/proposal.md)，在三种语言按各自原生架构完整实现全部共同规格，补齐 `steer`、普通工具批次并发、同阶段并行调查、全动作面三态授权及冷开按需物化（hydrate）优化，冻结发布 `0.1.0`。
 4. **0.2.0 增量演进（2026-11-18 至 2026-11-19）**：完成 [unique-direct-request-key](changes/archive/2026-11-18-unique-direct-request-key/proposal.md)（workflow 同一次 `advance` 内直接请求同 key 在途唯一）与 [workflow-deadline-declaration](changes/archive/2026-11-19-workflow-deadline-declaration/proposal.md)（workflow 通道期限声明与配置面上限接入），发布 `0.2.0`。
 5. **0.3.0 按需能力与核心交互（2026-11-22）**：归档上表七项共同变更。工具结果支持分页和同树交接，模型可召回压缩证据、发现工具并加载技能，interactive 支持空闲手动压缩与同轮原位打断。
+6. **0.4.0 统一 Conversation 运行时与 Layers 1–5 归档（2026-11-29）**：合并归档 [Layer 1](changes/archive/2026-11-28-layer-1-conversation-core/proposal.md)、[Layer 2](changes/archive/2026-11-28-layer-2-scheduler-and-directives/proposal.md)、[Layer 3](changes/archive/2026-11-28-layer-3-sideband-and-collaboration/proposal.md)、[Layer 4](changes/archive/2026-11-28-layer-4-selective-unit-compaction/proposal.md) 与 [Layer 5](changes/archive/2026-11-28-layer-5-hitl-interaction-channel/proposal.md)，退役旧四通道独立规格并清理三个旧实验提案目录，TypeScript、Python、Rust 三套原生 SDK 全部通过多轮独立 Carbon 审查 `PASS / GO`。
+7. **0.5.0 多协议原生适配、多模态图片、统一有界 WatchStream 与宿主事件投递（2026-11-30）**：归档 [v0-5-0-multimodal-protocols-and-watch](changes/archive/2026-11-30-v0-5-0-multimodal-protocols-and-watch/proposal.md)，交付内置无状态 `openai-responses` 与 `anthropic-messages` 线协议、源模型绑定推理签名隔离、受检 `image` 多模态块与 `.bin` 内容寻址附件、12 事件有界 `WatchStream`（`503 slow-observer`）、只读 `Conversation.metadata`、宿主 `postEvent` 合成收件箱事件投递、实时 `context`/`contextBudget`、聚焦压缩抢占以及 `VolumeLock` `CLOEXEC` 排空加固。
 
 详细的逐阶段测试计数、独立审查结论与验证范围见 [跨语言实施与验收矩阵](../docs/implementation-matrix.md)。
 

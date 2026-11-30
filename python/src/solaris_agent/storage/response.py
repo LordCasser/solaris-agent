@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..errors import ServiceError
 from ..records import timeline
+from ..records.conversation import message_key, parse_message_key, parse_turn_key
 
 INLINE_BODY_BYTES = 8192
 _MAX_SAFE_INTEGER = 9007199254740991
@@ -25,9 +26,24 @@ def _blocks_text(blocks):
     if not isinstance(blocks, list):
         raise _corrupt()
     for block in blocks:
-        if (not isinstance(block, dict) or set(block) != {"type", "text"}
-                or block["type"] not in ("text", "reasoning")
-                or not isinstance(block["text"], str)):
+        if not isinstance(block, dict):
+            raise _corrupt()
+        btype = block.get("type")
+        if btype == "text":
+            if set(block) != {"type", "text"} or not isinstance(block.get("text"), str):
+                raise _corrupt()
+        elif btype == "reasoning":
+            if (
+                not set(block).issubset({"type", "text", "signature", "redactedData", "encryptedContent"})
+                or "text" not in block
+                or not isinstance(block["text"], str)
+                or any(
+                    key in block and (not isinstance(block[key], str) or not block[key])
+                    for key in ("signature", "redactedData", "encryptedContent")
+                )
+            ):
+                raise _corrupt()
+        else:
             raise _corrupt()
     return "".join(block["text"] for block in blocks
                    if block["type"] == "text")
@@ -82,7 +98,37 @@ def _source_identity(request):
     return source["conversationKey"], source["conversationId"]
 
 
+def _is_message_id(identifier: str) -> bool:
+    return identifier.startswith("message:") or parse_message_key(identifier) is not None
+
+
+def _is_turn_id(identifier: str) -> bool:
+    return identifier.startswith("turn:") or parse_turn_key(identifier) is not None
+
+
 def _message_result(identifier, value, candidate):
+    parsed_ortho = parse_message_key(identifier)
+    if parsed_ortho is not None:
+        cid, parsed_idx = parsed_ortho
+        index = value.get("index")
+        ref = value.get("responseRef")
+        if (
+            type(index) is not int
+            or index != parsed_idx
+            or value.get("role") != "assistant"
+            or not isinstance(ref, str)
+            or not ref
+        ):
+            raise _corrupt()
+        request = candidate.get("request:" + ref)
+        if not isinstance(request, dict):
+            raise _corrupt()
+        _request_ref("request:" + ref, request)
+        owner = request.get("owner")
+        if not isinstance(owner, dict) or owner.get("conversationId") != cid:
+            raise _corrupt()
+        return _result(request.get("result"))
+
     cid, separator, ordinal = identifier[len("message:"):].rpartition(":")
     index = value.get("index")
     ref = value.get("responseRef")
@@ -115,6 +161,34 @@ def _message_result(identifier, value, candidate):
 
 
 def _turn_result(identifier, value, candidate):
+    parsed_ortho = parse_turn_key(identifier)
+    if parsed_ortho is not None:
+        cid, tid = parsed_ortho
+        ref = value.get("responseRef")
+        if (
+            value.get("turnId") != tid
+            or value.get("conversationId") != cid
+            or value.get("status") != "completed"
+            or not isinstance(ref, str)
+            or not ref
+        ):
+            raise _corrupt()
+        request = candidate.get("request:" + ref)
+        if not isinstance(request, dict):
+            raise _corrupt()
+        _request_ref("request:" + ref, request)
+        owner = request.get("owner")
+        if (
+            not isinstance(owner, dict)
+            or owner.get("conversationId") != cid
+            or owner.get("turnId") != tid
+        ):
+            raise _corrupt()
+        result = _result(request.get("result"))
+        if result["stop"] not in ("stop", "length"):
+            raise _corrupt()
+        return result
+
     turn_id = value.get("turnId")
     ref = value.get("responseRef")
     if (not isinstance(turn_id, str) or not turn_id
@@ -188,6 +262,23 @@ def _check_message_body(message, result):
 
 def _payload_original(request, message, candidate):
     """Bind a frozen item to its actual message and original answer result."""
+    owner = request.get("owner")
+    if isinstance(owner, dict) and isinstance(owner.get("conversationId"), str) and owner["conversationId"]:
+        cid = owner["conversationId"]
+        idx = message.get("index")
+        if type(idx) is not int or idx < 0:
+            raise _corrupt()
+        identifier = message_key(cid, idx)
+        result = _message_result(identifier, message, candidate)
+        original = candidate.get(identifier)
+        if (not isinstance(original, dict)
+                or not _json_values_equal(
+                    _without_message_body(original),
+                    _without_message_body(message))):
+            raise _corrupt()
+        _check_message_body(original, result)
+        return original, result
+
     source_key, cid = _source_identity(request)
     identifier = f"message:{cid}:{message.get('index')}"
     result = _message_result(identifier, message, candidate)
@@ -295,7 +386,13 @@ def _body_path(path, digest):
     return path.with_name(path.stem + ".artifacts") / (digest + ".json")
 
 
+_WINDOWS = os.name == "nt"
+
+
 def _sync_directory(path):
+    """POSIX directory entry durability; Windows has no directory fsync."""
+    if _WINDOWS:
+        return
     descriptor = os.open(path, os.O_RDONLY)
     try:
         os.fsync(descriptor)
@@ -317,7 +414,8 @@ def _write_body(path, body):
                 if (len(existing) != len(body)
                         or hashlib.sha256(existing).hexdigest() != digest):
                     raise OSError("response body does not match its address")
-                os.fsync(handle.fileno())
+                if not _WINDOWS:
+                    os.fsync(handle.fileno())
         else:
             with tempfile.NamedTemporaryFile(
                     dir=target.parent, prefix=".response-", delete=False
@@ -386,11 +484,11 @@ def encode(changes, records, path, *, snapshot):
             if any(field not in value or value[field] != result[field]
                    for field in ("text", "blocks", "stop")):
                 raise _corrupt()
-        if (identifier.startswith("message:") and isinstance(value, dict)
+        if (_is_message_id(identifier) and isinstance(value, dict)
                 and "responseRef" in value):
             result = _message_result(identifier, value, candidate)
             _check_message_body(value, result)
-        if (identifier.startswith("turn:") and isinstance(value, dict)
+        if (_is_turn_id(identifier) and isinstance(value, dict)
                 and "responseRef" in value):
             result = _turn_result(identifier, value, candidate)
             if (not isinstance(value.get("output"), str)
@@ -424,10 +522,10 @@ def encode(changes, records, path, *, snapshot):
                 and "responseRef" in value):
             value = {key: item for key, item in value.items()
                      if key not in ("text", "blocks")}
-        elif (identifier.startswith("message:") and isinstance(value, dict)
+        elif (_is_message_id(identifier) and isinstance(value, dict)
                 and "responseRef" in value):
             value = _without_message_body(value)
-        elif (identifier.startswith("turn:") and isinstance(value, dict)
+        elif (_is_turn_id(identifier) and isinstance(value, dict)
                 and "responseRef" in value):
             value = {key: item for key, item in value.items()
                      if key != "output"}
@@ -478,7 +576,7 @@ def decode(changes, records, path, *, snapshot):
             }
     for change in logical:
         identifier, value = change["id"], change["value"]
-        if (identifier.startswith("message:") and isinstance(value, dict)
+        if (_is_message_id(identifier) and isinstance(value, dict)
                 and "responseRef" in value):
             result = _message_result(identifier, value, candidate)
             if "content" in value or "blocks" in value:
@@ -503,7 +601,7 @@ def decode(changes, records, path, *, snapshot):
             change["value"] = {**value, "messages": messages}
     for change in logical:
         identifier, value = change["id"], change["value"]
-        if (identifier.startswith("turn:") and isinstance(value, dict)
+        if (_is_turn_id(identifier) and isinstance(value, dict)
                 and "responseRef" in value):
             result = _turn_result(identifier, value, candidate)
             if "output" in value:

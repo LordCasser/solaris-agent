@@ -7,14 +7,14 @@ import type { ChartPlan, Draft, Quote, Snapshot } from '../src/macro/types.js';
 const collectedAt=Date.UTC(2026,9,25,12);
 const point=(day:number,close:number)=>({at:Date.UTC(2026,9,day,12),close});
 const quote=(symbol:string,name:string,group:Quote['group'],unit:string,series:{at:number;close:number}[],more:Partial<Quote>={}):Quote=>({symbol,name,group,currency:unit,instrument:symbol,price:series.at(-1)!.close,previousClose:series.at(-2)?.close??null,changePct:null,asOf:series.at(-1)!.at,sourceUrl:`https://data.example/${symbol}`,sourceName:'Test Source',unit,status:'reference',series,...more});
-const snapshot=(overrides:Partial<Snapshot>={}):Snapshot=>({id:'chart-snapshot',kind:'hourly',scheduledAt:collectedAt-1000,collectedAt,day:'2026-10-25',timezone:'UTC',sources:[],quotes:[
+const snapshot=(overrides:Partial<Snapshot>={}):Snapshot=>({id:'chart-snapshot',kind:'hourly',scheduledAt:collectedAt-1000,collectedAt,day:'2026-10-25',timezone:'UTC',sources:[{id:'s1',region:'US',title:'Market note',url:'https://news.example/1',excerpt:'fact',publishedAt:null,retrievedAt:collectedAt}],quotes:[
   quote('GOLD','Gold','commodity','USD/oz',[point(20,100),point(21,102),point(22,101),point(23,105),point(24,107),point(25,110)]),
   quote('SPX','S&P 500','equity','index points',[point(20,5000),point(21,5100),point(22,5050),point(23,5150),point(24,5200),point(25,5300)],{marketType:'index'}),
   quote('NDX','Nasdaq','equity','index points',[point(20,16000),point(21,16200),point(22,16300),point(23,16100),point(24,16600),point(25,16800)],{marketType:'index'}),
   quote('EURUSD=X','Euro/Dollar','fx','USD per EUR',[point(20,1.1),point(21,1.11),point(22,1.09),point(23,1.12),point(24,1.13),point(25,1.14)]),
-],gaps:[],history:{total:0,previousId:null,memory:'',recent:[],calibration:null},evaluations:[],indicators:[{id:'US10Y',name:'US 10-year Treasury yield',unit:'%',value:4.2,asOf:point(25,4.2).at,sourceName:'Rates API',sourceUrl:'https://rates.example/10y',series:[point(20,4),point(21,4.1),point(22,4.05),point(23,4.15),point(24,4.17),point(25,4.2)]}],...overrides});
+],knowledge:[],activeThreads:[],gaps:[],history:{total:0,previousId:null,memory:'',briefMemory:'',recent:[],calibration:null},evaluations:[],changes:{baselineId:null,since:null,newsSourceIds:[],unverifiedSourceIds:[],marketMoves:[]},market:{closed:false,reason:'open',nextOpenAt:null},heldInformation:[],reopeningObservations:[],indicators:[{id:'US10Y',name:'US 10-year Treasury yield',unit:'%',value:4.2,asOf:point(25,4.2).at,sourceName:'Rates API',sourceUrl:'https://rates.example/10y',series:[point(20,4),point(21,4.1),point(22,4.05),point(23,4.15),point(24,4.17),point(25,4.2)]}],...overrides});
 const plan=(overrides:Partial<ChartPlan>={}):ChartPlan=>({title:'Gold and equities',question:'Did the assets move together?',kind:'indexed',symbols:['GOLD','SPX','NDX'],invert:[],context:'US10Y',days:30,takeaway:'Gold and equity indices rose over the period.',caveat:'A short window does not establish a causal link.',...overrides});
-const draft=(charts?:ChartPlan[]):Draft=>({snapshotId:'chart-snapshot',title:'Market',summary:'Summary',regime:'mixed',developments:[],transmission:[],outlook:'Outlook',forecasts:[],risks:[],memory:'Memory',calibrationNotes:[],...(charts===undefined?{}:{charts})});
+const draft=(charts:ChartPlan[]=[]):Draft=>({snapshotId:'chart-snapshot',title:'Market',summary:'Summary',regime:'mixed',structuralBackdrop:[{region:'US',issue:'Fiscal debt',interaction:'Rates firm',pressure:'elevated',sourceIds:['s1']}],developments:[{region:'US',domain:'monetary_fiscal',headline:'Rates',detail:'Steady',sourceIds:['s1']}],transmission:[],threads:[{id:'rates-gold-thread',title:'Rates and Gold',domain:'monetary_fiscal',status:'monitoring',hypothesis:'Real rates anchor gold',latestEvidence:'Firm',falsificationTriggers:'Breakout',watchSymbols:['GOLD'],watchQueries:[],sourceIds:['s1']}],charts,outlook:'Outlook',forecasts:[],risks:['Shock'],memory:'Memory',calibrationNotes:[],heldReviews:[]});
 
 test('indexed series use a shared base date and same-date independent context rows',()=>{
   const data=prepareChart(plan(),snapshot());
@@ -127,11 +127,12 @@ test('change computes source-time daily changes and inverse FX with reciprocal d
   assert.throws(()=>prepareChart(plan({kind:'change',symbols:['GOLD'],context:null}),snapshot({quotes:[quote('GOLD','Gold','commodity','USD/oz',[point(25,110)],{previousClose:null})]})),/invalid-chart-change-previous-close/);
 });
 
-test('insufficient shared dates and malformed plans are explicit and report validation preserves legacy charts omission',()=>{
+test('insufficient shared dates and malformed plans are explicit and charts field is strictly required in v2',()=>{
   const current=snapshot({quotes:[quote('GOLD','Gold','commodity','USD/oz',[point(25,110)]),quote('SPX','S&P 500','equity','index points',[point(24,5200)])]});
   const data=prepareChart(plan({symbols:['GOLD','SPX'],context:null}),current);
   assert.equal(data.status,'insufficient');assert.equal(data.start,null);
-  const parsed=parseDraft(JSON.stringify(draft()));assert.equal(parsed.charts,undefined);
+  const withoutCharts={...draft()} as Record<string,unknown>;delete withoutCharts.charts;
+  assert.throws(()=>parseDraft(JSON.stringify(withoutCharts)),/invalid-macro-report/);
   assert.deepEqual(parseDraft(JSON.stringify(draft([plan()]))).charts,[plan()]);
   assert.throws(()=>parseDraft(JSON.stringify({...draft(),charts:[{...plan(),data:[1,2,3]}]})),/invalid-macro-report/);
   assert.throws(()=>validateEvidence(draft([plan({symbols:['GOLD','UNKNOWN']})]),snapshot()),/invalid-chart-unknown-id/);

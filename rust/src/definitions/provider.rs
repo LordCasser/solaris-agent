@@ -37,17 +37,30 @@ const RESERVED_HEADERS: &[&str] = &[
     "upgrade",
     "expect",
 ];
-const MODEL_KEYS: [&str; 5] = [
+const MODEL_KEYS: [&str; 8] = [
     "id",
     "wireModelId",
     "contextTokens",
     "maxOutputTokens",
     "streamByteLimit",
+    "reasoningEfforts",
+    "inputModalities",
+    "thinkingBudgets",
 ];
+pub(crate) const PROVIDER_TYPES: [&str; 3] = [
+    "chat-completions",
+    "openai-responses",
+    "anthropic-messages",
+];
+pub(crate) const REASONING_EFFORTS: [&str; 7] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+const THINKING_EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const INPUT_MODALITIES: [&str; 2] = ["text", "image"];
 /// `streamByteLimit` 只替换传输上限,不得超过合同里的 64 MiB。
 const MAX_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 const SCHEMES: [&str; 2] = ["bearer", "x-api-key"];
-const LIMIT_FIELDS: [&str; 2] = ["max_tokens", "max_completion_tokens"];
+const CHAT_LIMIT_FIELDS: [&str; 2] = ["max_tokens", "max_completion_tokens"];
 /// JSON 安全整数上界;限额与期限共用。
 pub(crate) const SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
@@ -95,14 +108,20 @@ pub(crate) fn model_binding_hash(model: &str, provider: &Value, entry: &Value) -
             .to_ascii_lowercase()
     };
 
+    let kind = provider["type"].as_str().unwrap_or("chat-completions");
+    let default_limit_field = match kind {
+        "openai-responses" => "max_output_tokens",
+        "anthropic-messages" => "max_tokens",
+        _ => "max_completion_tokens",
+    };
     let mut descriptor = json!({
         "model": model,
         "entry": selected_entry,
         "address": address,
         "query": query,
         "headers": headers,
-        "type": provider["type"].as_str().unwrap_or("chat-completions"),
-        "outputLimitField": provider["outputLimitField"].as_str().unwrap_or("max_completion_tokens"),
+        "type": kind,
+        "outputLimitField": provider["outputLimitField"].as_str().unwrap_or(default_limit_field),
         "auth": {"scheme": scheme, "header": header, "credentialRef": auth["credentialRef"].as_str()},
     });
     // 下游 crate 可以统一启用 serde_json 的 preserve_order 特性。
@@ -121,7 +140,7 @@ pub(crate) fn validate_provider(provider: &Value) -> Result<Value> {
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("chat-completions");
-    if kind != "chat-completions" {
+    if provider.get("type").is_some_and(|v| !v.is_string()) || !PROVIDER_TYPES.contains(&kind) {
         return Err(Error::new("unsupported-provider", 400));
     }
     let endpoint = provider.get("endpoint");
@@ -137,12 +156,19 @@ pub(crate) fn validate_provider(provider: &Value) -> Result<Value> {
     if let Some(endpoint) = endpoint {
         validate_endpoint_options(endpoint, auth_header.as_ref())?;
     }
-    let limit_field = provider
-        .get("outputLimitField")
-        .and_then(Value::as_str)
-        .unwrap_or("max_completion_tokens");
-    if !LIMIT_FIELDS.contains(&limit_field) {
-        return Err(Error::new("invalid-output-limit-field", 400));
+    if let Some(raw_limit_field) = provider.get("outputLimitField") {
+        let lf = raw_limit_field
+            .as_str()
+            .ok_or_else(|| Error::new("invalid-output-limit-field", 400))?;
+        let valid_lf = match kind {
+            "chat-completions" => CHAT_LIMIT_FIELDS.contains(&lf),
+            "openai-responses" => lf == "max_output_tokens",
+            "anthropic-messages" => lf == "max_tokens",
+            _ => false,
+        };
+        if !valid_lf {
+            return Err(Error::new("invalid-output-limit-field", 400));
+        }
     }
     validate_models(&provider["models"])?;
     Ok(provider.clone())
@@ -231,6 +257,54 @@ fn validate_models(models: &Value) -> Result<()> {
             positive(limit, "invalid-model")?;
             if config_integer(limit).is_none_or(|value| value > MAX_STREAM_BYTES) {
                 return Err(Error::new("invalid-model", 400));
+            }
+        }
+        if let Some(efforts) = entry.get("reasoningEfforts") {
+            let list = efforts
+                .as_array()
+                .filter(|arr| !arr.is_empty())
+                .ok_or_else(|| Error::new("invalid-model", 400))?;
+            let mut seen_eff = HashSet::new();
+            for item in list {
+                let s = item
+                    .as_str()
+                    .filter(|v| REASONING_EFFORTS.contains(v))
+                    .ok_or_else(|| Error::new("invalid-model", 400))?;
+                if !seen_eff.insert(s) {
+                    return Err(Error::new("invalid-model", 400));
+                }
+            }
+        }
+        if let Some(modalities) = entry.get("inputModalities") {
+            let list = modalities
+                .as_array()
+                .filter(|arr| !arr.is_empty())
+                .ok_or_else(|| Error::new("invalid-model", 400))?;
+            let mut seen_mod = HashSet::new();
+            for item in list {
+                let m = item
+                    .as_str()
+                    .filter(|v| INPUT_MODALITIES.contains(v))
+                    .ok_or_else(|| Error::new("invalid-model", 400))?;
+                if !seen_mod.insert(m) {
+                    return Err(Error::new("invalid-model", 400));
+                }
+            }
+            if !seen_mod.contains("text") {
+                return Err(Error::new("invalid-model", 400));
+            }
+        }
+        if let Some(budgets) = entry.get("thinkingBudgets") {
+            let map = budgets
+                .as_object()
+                .ok_or_else(|| Error::new("invalid-model", 400))?;
+            for (k, v) in map {
+                if !THINKING_EFFORTS.contains(&k.as_str()) {
+                    return Err(Error::new("invalid-model", 400));
+                }
+                if config_integer(v).is_none_or(|n| n < 1024) {
+                    return Err(Error::new("invalid-model", 400));
+                }
             }
         }
     }

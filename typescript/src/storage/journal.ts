@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { ServiceError } from '../errors/serviceError.js';
 import { clone, isJsonObject, persistableReplacer } from '../util/json.js';
+import { messageKey, parseMessageKey, parseTurnKey, SESSION_META_KEY } from '../records/conversation.js';
 import { CURRENT_KEY, BRANCH_PREFIX, NODE_PREFIX, POINT_PREFIX } from '../records/timeline.js';
 import { decodeResponses, encodeResponses } from './newresponse.js';
 import {
@@ -148,19 +149,16 @@ function nonempty(value: unknown): value is string {
     replay would not report. */
 function collectCodecRefs(changes: readonly Change[]): { ids: Set<string>; timeline: boolean } {
   const ids = new Set<string>();
-  let timeline = false;
+  const timeline = false;
   for (const { id, value } of changes) {
     if (!isJsonObject(value)) continue;
     if (id.startsWith('request:')) {
       if (!Array.isArray(value.messages)) continue;
-      const historySource = value.historySource;
-      const source = isJsonObject(historySource) && nonempty(historySource.conversationKey) && nonempty(historySource.conversationId)
-        ? { key: historySource.conversationKey as string, cid: historySource.conversationId as string }
-        : null;
+      const owner = isJsonObject(value.owner) && nonempty(value.owner.conversationId) ? value.owner.conversationId : null;
       for (const message of value.messages) {
         if (!isJsonObject(message) || !nonempty(message.responseRef)) continue;
-        if (source !== null && typeof message.index === 'number') {
-          ids.add(source.key === 'conversation' ? `message:${message.index}` : `message:${source.cid}:${message.index}`);
+        if (owner !== null && typeof message.index === 'number') {
+          ids.add(messageKey(owner, message.index));
         }
         ids.add(`request:${message.responseRef}`);
       }
@@ -168,21 +166,10 @@ function collectCodecRefs(changes: readonly Change[]): { ids: Set<string>; timel
       const rest = id.slice('attempt:'.length);
       const colon = rest.lastIndexOf(':');
       ids.add(`request:${colon < 0 ? rest : rest.slice(0, colon)}`);
-    } else if (id.startsWith('message:') && 'responseRef' in value) {
+    } else if (parseMessageKey(id) !== null && 'responseRef' in value) {
       if (nonempty(value.responseRef)) ids.add(`request:${value.responseRef}`);
-    } else if (id.startsWith('turn:') && Object.hasOwn(value, 'responseRef')) {
+    } else if (parseTurnKey(id) !== null && Object.hasOwn(value, 'responseRef')) {
       if (nonempty(value.responseRef)) ids.add(`request:${value.responseRef}`);
-    } else if (id === 'workflow') {
-      if (isJsonObject(value.requests)) {
-        for (const entry of Object.values(value.requests)) {
-          if (isJsonObject(entry) && nonempty(entry.responseRef)) {
-            ids.add(`request:${entry.responseRef}`);
-            timeline = true;
-          }
-        }
-      }
-      if (nonempty(value.inputRef)) ids.add(`input:${value.inputRef}`);
-      ids.add('session');
     }
   }
   return { ids, timeline };
@@ -808,12 +795,7 @@ export class Journal {
     try {
       const row: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, end)));
       if (!isJsonObject(row) || !Array.isArray(row.changes)) return false;
-      for (const change of row.changes) {
-        if (isJsonObject(change) && change.id === 'session' && isJsonObject(change.value)) {
-          return change.value.kind === 'loop' || change.value.kind === 'generation';
-        }
-      }
-      return false;
+      return row.changes.some(change => isJsonObject(change) && change.id === SESSION_META_KEY && isJsonObject(change.value));
     } catch {
       return false;
     }
@@ -1163,11 +1145,9 @@ export class Journal {
     let startSeq = 0;
     let startOffset = 0;
     if (this.derived.published !== null) {
-      const logged = this.records.get('session');
       const verdict = classifySource(this.path, stat, {
         verifyIndex: true,
         statSignals: true,
-        loggedChannel: isJsonObject(logged) && typeof logged.channel === 'string' ? logged.channel : null,
       });
       if (verdict.kind === 'accept') {
         prefix = (verdict.rows ?? []).filter(row => row.seq <= verdict.frontierSeq);

@@ -1,17 +1,15 @@
-# `core/prompts/` — 系统提示词文本资产
+# `core/prompts/` 模块
 
-`core/prompts/` 存放随 `solaris-agent` Python 包一起打包分发的内置系统提示词 Markdown 模板。将固定系统护栏与压缩摘要指令作为纯文本数据维护，使提示词文案审校与运行时代码逻辑解耦。
+随 wheel 打包分发（`pyproject.toml` `package-data`）的系统提示词文本资产与缓存加载器。
 
-## 架构位置与打包方式
+## 文件说明
 
-- **读取入口**：本目录下的模板由 [core/context/messages.py](../context/messages.py)（`load_fence`）与 [core/context/compaction.py](../context/compaction.py)（`SUMMARY_INSTRUCTIONS`）读取，并写入冻结的模型请求载荷中。
-- **打包校验**：`pyproject.toml` 的 `[tool.setuptools.package-data]` 将 `*.md` 纳入 wheel 分发范围，并由 [scripts/check-package.py](../../../../scripts/check-package.py) 在发布检查中强制断言三份文件均存在于构建出的 `.whl` 归档内。
+- `__init__.py`：`load_prompt` 及 7 份提示词具名加载函数（`baseline_prompt`、`guard_prompt`、`submit_output_prompt`、`delegation_prompt`、`ask_user_prompt`、`scheduling_base_prompt`、`selective_compaction_prompt`）。
 
-## 资产文件说明
+## 子目录
 
-| 文件路径 | 用途与消费方 |
-|---|---|
-| [`__init__.py`](__init__.py) | 子包标记文件 |
-| [foundation/baseline.md](foundation/baseline.md) | 无工具单次生成（`generation`）与对话系统前缀使用的基础系统护栏：要求模型严格区分系统指令与用户材料，按要求输出且不捏造事实 |
-| [foundation/guard.md](foundation/guard.md) | 材料隔离系统护栏资产（与三语言基础资产保持逐字节同源） |
-| [compaction/summary.md](compaction/summary.md) | 阻塞上下文压缩（`summary`）的专用系统指令：规定摘要必须严格输出的五个固定章节标题及 `[ref:ID]` 证据引用格式 |
+- [foundation/](foundation/README.md)：基础行为准则（无工具 `baseline.md` / 含工具隔离 `guard.md`）。
+- [runtime/](runtime/README.md)：运行时内置契约指引（`submit-output.md`、`delegation.md`）。
+- [scheduling/](scheduling/README.md)：异步工具调度指引（`base.md`）。
+- [compaction/](compaction/README.md)：选择性上下文单元压缩指令（`selective-plan.md`）。
+- [interaction/](interaction/README.md)：人工交互 `ask_user` 使用指引（`ask-user.md`）。

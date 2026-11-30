@@ -1,8 +1,14 @@
 /** Model-visible projection of one tool result: bounded text derived from evidence. */
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
+import type { StoredMessagePart } from '../../llm/types.js';
 import { canPersist, clone } from '../../util/json.js';
 import { addressDisplay, materialize, nonFiniteNumber, producerRef } from './evidence.js';
+import {
+  persistValidatedParts,
+  validateInputContentParts,
+  type ValidatedContentPart,
+} from './imageArtifact.js';
 import type { CallContinuation, CallEvidence } from './records.js';
 
 /** The UTF-8 byte bound of every model-visible tool text. */
@@ -60,9 +66,10 @@ export type ContinuationProducer = {
   sessionId(): string;
 };
 
-/** Model text plus the producer link, when a suffix was omitted. */
+/** Model text plus optional multimodal parts and producer link, when a suffix was omitted. */
 export type ProjectedReceipt = {
   content: string;
+  parts?: readonly StoredMessagePart[];
   continuation?: CallContinuation;
 };
 
@@ -153,7 +160,79 @@ function inlineLine(value: unknown, base: string, artifactsDir: string): string 
   return `\n[artifact:${materialize(value, artifactsDir)}]`;
 }
 
-/** The bounded receipt text of one failed or refused call. */
+function boundValidatedToolParts(parts: readonly ValidatedContentPart[]): {
+  readonly boundedParts: ValidatedContentPart[];
+  readonly boundedText: string;
+} {
+  let totalTextBytes = 0;
+  for (const part of parts) {
+    if (part.type === 'text') {
+      totalTextBytes += Buffer.byteLength(part.text, 'utf8');
+    }
+  }
+  if (totalTextBytes <= MODEL_OUTPUT_BYTES) {
+    const joined = parts
+      .filter((p): p is Extract<ValidatedContentPart, { type: 'text' }> => p.type === 'text')
+      .map(p => p.text)
+      .join('');
+    return { boundedParts: [...parts], boundedText: joined };
+  }
+
+  const limit = MODEL_OUTPUT_BYTES - Buffer.byteLength(TRUNCATED, 'utf8');
+  let used = 0;
+  let marked = false;
+  const boundedParts: ValidatedContentPart[] = [];
+  const textSegments: string[] = [];
+
+  for (const part of parts) {
+    if (part.type === 'image') {
+      boundedParts.push(part);
+      continue;
+    }
+    if (marked) continue;
+    const buf = Buffer.from(part.text, 'utf8');
+    if (used + buf.length <= limit) {
+      boundedParts.push(part);
+      textSegments.push(part.text);
+      used += buf.length;
+      continue;
+    }
+    const end = cutBoundary(buf, limit - used);
+    const sliced = `${buf.subarray(0, end).toString('utf8')}${TRUNCATED}`;
+    boundedParts.push({ type: 'text', text: sliced });
+    textSegments.push(sliced);
+    marked = true;
+  }
+
+  return { boundedParts, boundedText: textSegments.join('') };
+}
+
+/** Project a domain tool result using `toModelParts` when declared, else `projectedContent`. */
+export function projectedToolReceipt(
+  tool: ToolDefinition,
+  evidence: CallEvidence,
+  value: unknown,
+  artifactsDir: string,
+  producer: ContinuationProducer,
+): ProjectedReceipt {
+  if (tool.toModelParts !== undefined) {
+    const encoded = jsonText(value);
+    const copy = encoded === undefined ? clone(value) : (JSON.parse(encoded) as unknown);
+    const rawParts = tool.toModelParts(copy);
+    const validated = validateInputContentParts(rawParts, {
+      allowEmpty: false,
+      structureErrorCode: 'invalid-tool-result',
+    });
+    const { boundedParts, boundedText: clippedText } = boundValidatedToolParts(validated.parts);
+    return {
+      content: clippedText,
+      parts: persistValidatedParts(boundedParts, artifactsDir),
+    };
+  }
+  return projectedContent(tool, evidence, value, artifactsDir, undefined, producer);
+}
+
+/** The bounded structured JSON receipt text of one failed or refused call (preserves Prefix KV Cache). */
 export function errorContent(code: string, message: string): string {
-  return boundedText(`${code}: ${message}`);
+  return boundedText(JSON.stringify({ error: { code, message } }));
 }

@@ -1,343 +1,251 @@
-/** Usage statistics: per-attempt metrics over one fixed records snapshot.
-
-    Every number comes from the original attempts' field-by-field confirmation
-    (usage-statistics contract): `observed` sums what was reported,
-    `finalAttempts` counts what was finally confirmed, and a field never
-    reported stays unknown rather than zero. There is no second ledger, no
-    re-sampling and no authorization here — the caller fixes the snapshot and
-    checks the current read right around it.
-
-    A committed attempt that violates the confirmation constraints (a final
-    component larger than its final total, a final field with no reported
-    value, a negative or unsafe integer) is a damaged record. The projection
-    rejects the whole read as corrupt-session instead of dropping or flagging
-    that attempt: both alternatives silently change the totals a caller reads,
-    and one conflict must never leave a smaller total looking complete.
-
-    The read covers the snapshot it is given. Every attempt's frozen request
-    carries the execution attribution it was sampled under — `origin` for the
-    execution class, `purpose` for the sampling role, `owner` for the business
-    input — so the two attribution groupings below partition the same attempts
-    by committed facts, never by a guess from a neighbouring record. */
-
-import { usageFields } from '../../llm/usage.js';
-import type { UsageField } from '../../llm/types.js';
-import { ATTEMPT_PREFIX, parseAttemptKey, uniqueAttemptForms } from '../../records/attempt.js';
+/** Usage statistics projected directly from persisted attempt records across session/conversation/purpose scopes. */
 import { ServiceError } from '../../errors/serviceError.js';
+import type { UsageField } from '../../llm/types.js';
+import { usageFields } from '../../llm/usage.js';
+import { ATTEMPT_PREFIX, parseAttemptKey, uniqueAttemptForms } from '../../records/attempt.js';
 import { isJsonObject } from '../../util/json.js';
-import { usageOwner, usageQuery, usageScope } from './usageScope.js';
-import type { UsageQuery, UsageScope } from './usageScope.js';
-export type { UsageQuery } from './usageScope.js';
 
-/** The components that depend on another field of the same attempt. */
-const COMPONENTS: readonly (readonly [UsageField, UsageField])[] = [
-  ['cacheRead', 'input'],
-  ['cacheWrite', 'input'],
-  ['reasoning', 'output'],
-];
-/** Attempt statuses a committed attempt may carry; anything else is damage.
-
-    `cancelled` is the settled in-turn interrupt. Its observed usage and
-    final fields stay in the totals; cancellation itself does not add an
-    incomplete attempt when both totals were already confirmed. */
 const ATTEMPT_STATUSES: readonly string[] = ['pending', 'succeeded', 'failed', 'cancelled'];
-/** The fields a complete total is built from. */
 const TOTALS: readonly UsageField[] = ['input', 'output'];
-/** The cache sample: a hit rate needs both the full input and its read part. */
 const SAMPLE: readonly UsageField[] = ['input', 'cacheRead'];
 
-/** Coverage of one metric: observed sum, how many reported and confirmed it. */
-export type UsageMetric = { observed: number | null; reportedAttempts: number; finalAttempts: number };
+export type UsageQuery = {
+  readonly conversationId?: string;
+  readonly turnId?: string;
+  readonly purpose?: string;
+};
 
-/** The five metrics plus the complete total they may add up to. */
+export type UsageMetric = {
+  readonly observed: number | null;
+  readonly reportedAttempts: number;
+  readonly finalAttempts: number;
+};
+
 export type UsageTokens = {
-  input: UsageMetric;
-  output: UsageMetric;
-  cacheRead: UsageMetric;
-  cacheWrite: UsageMetric;
-  reasoning: UsageMetric;
-  total: number | null;
+  readonly input: UsageMetric;
+  readonly output: UsageMetric;
+  readonly cacheRead: UsageMetric;
+  readonly cacheWrite: UsageMetric;
+  readonly reasoning: UsageMetric;
+  readonly total: number | null;
 };
 
-/** Cache hit rate and the coverage it is read under. */
 export type UsageCache = {
-  eligibleAttempts: number;
-  eligibleInputTokens: number;
-  hitTokens: number;
-  hitRate: number | null;
-  attemptCoverage: number | null;
-  inputCoverage: number | null;
-  nonReadInputTokens: number | null;
+  readonly eligibleAttempts: number;
+  readonly eligibleInputTokens: number;
+  readonly hitTokens: number;
+  readonly hitRate: number | null;
+  readonly attemptCoverage: number | null;
+  readonly inputCoverage: number | null;
+  readonly nonReadInputTokens: number | null;
 };
 
-/** The statistical value of one group of attempts. */
-export type UsageTotals = { attempts: number; incompleteAttempts: number; tokens: UsageTokens; cache: UsageCache };
+export type UsageTotals = {
+  readonly attempts: number;
+  readonly incompleteAttempts: number;
+  readonly tokens: UsageTokens;
+  readonly cache: UsageCache;
+};
 
-/** One partitioning of the same attempts by one frozen request attribute. */
-export type UsageModelGroup = { model: string; usage: UsageTotals };
+export type UsageModelGroup = { readonly model: string; readonly usage: UsageTotals };
+export type UsagePurposeGroup = { readonly purpose: string; readonly usage: UsageTotals };
+export type UsageConversationGroup = { readonly conversationId: string; readonly usage: UsageTotals };
 
-/** The attempts sampled by one execution class, with their totals. */
-export type UsageOriginGroup = { origin: string; usage: UsageTotals };
-
-/** The attempts sampled in one role, with their totals. */
-export type UsagePurposeGroup = { purpose: string; usage: UsageTotals };
-
-/** One usage read: the scope it covered, its snapshot, totals and grouping. */
 export type UsageView = {
-  scope: UsageScope;
-  snapshot: { commitSeq: number };
-  totals: UsageTotals;
-  byModel: UsageModelGroup[];
-  byOrigin: UsageOriginGroup[];
-  byPurpose: UsagePurposeGroup[];
+  readonly scope: UsageQuery;
+  readonly snapshot: { readonly commitSeq: number };
+  readonly totals: UsageTotals;
+  readonly byModel: UsageModelGroup[];
+  readonly byPurpose: UsagePurposeGroup[];
+  readonly byConversation: UsageConversationGroup[];
 };
 
-/** One committed attempt with its frozen model and attribution, reported values and confirmations. */
-type UsageRow = { owner: ReturnType<typeof usageOwner>; model: string; origin: string; purpose: string; values: ReadonlyMap<UsageField, number>; final: ReadonlySet<UsageField> };
-
-/** One validated attempt record before its identity's journal-key forms are resolved. */
-type AttemptForm = { id: string; requestRef: string; number: number; value: Record<string, unknown>; values: ReadonlyMap<UsageField, number>; final: ReadonlySet<UsageField> };
-
-/** The checked fields of one attempt record, including the value its key must agree with. */
-type AttemptCheck = { number: number; value: Record<string, unknown>; values: ReadonlyMap<UsageField, number>; final: ReadonlySet<UsageField> };
+type UsageRow = {
+  readonly conversationId: string | null;
+  readonly turnId: string | null;
+  readonly model: string;
+  readonly purpose: string;
+  readonly values: ReadonlyMap<UsageField, number>;
+  readonly final: ReadonlySet<UsageField>;
+};
 
 function corrupt(): ServiceError {
   return new ServiceError('corrupt-session', 503);
 }
 
-function overflow(): ServiceError {
-  return new ServiceError('usage-overflow', 503);
+function add(values: readonly number[]): number {
+  let sum = 0;
+  for (const v of values) sum += v;
+  if (!Number.isSafeInteger(sum) || sum < 0) throw new ServiceError('usage-overflow', 503);
+  return sum;
 }
 
-/** Project one usage read over the fixed snapshot it is given.
+function extractRows(records: ReadonlyMap<string, unknown>): UsageRow[] {
+  const forms: Array<{
+    id: string;
+    requestRef: string;
+    number: number;
+    value: Record<string, unknown>;
+    values: ReadonlyMap<UsageField, number>;
+    final: ReadonlySet<UsageField>;
+  }> = [];
 
-    `byModel`, `byOrigin` and `byPurpose` each partition the same attempts, so
-    every grouping sums to the totals and no grouping is added to another; a
-    session with no attempt yields an empty range with known zeros, not unknown
-    ones. */
-export function usageView(records: ReadonlyMap<string, unknown>, commitSeq: number, options?: UsageQuery): UsageView {
-  const query = usageQuery(options);
-  const allRows = rowsOf(records);
-  const selection = usageScope(records, query);
-  const rows = allRows.filter(row => selection.includes(row.owner));
-  return {
-    scope: selection.scope,
-    snapshot: { commitSeq },
-    totals: aggregate(rows),
-    byModel: groupsOf(rows, 'model'),
-    byOrigin: groupsOf(rows, 'origin'),
-    byPurpose: groupsOf(rows, 'purpose'),
-  };
-}
-
-/** Every committed attempt with its frozen request, in journal-key order.
-
-    The journal id carries the attempt ordinal; a legacy id leaves it to the
-    record itself. When both key forms of one identity are present, the shared
-    resolver keeps that attempt once instead of counting the pending half. */
-function rowsOf(records: ReadonlyMap<string, unknown>): UsageRow[] {
-  const forms: AttemptForm[] = [];
-  for (const key of sortedKeys(records, ATTEMPT_PREFIX)) {
+  for (const [key, raw] of records) {
+    if (!key.startsWith(ATTEMPT_PREFIX)) continue;
     const identity = parseAttemptKey(key);
-    if (identity === null) throw corrupt();
-    const checked = checkedAttempt(records.get(key), identity.number);
-    forms.push({ id: key, requestRef: identity.requestRef, number: checked.number, value: checked.value, values: checked.values, final: checked.final });
+    if (identity === null || !isJsonObject(raw)) throw corrupt();
+    if (!Number.isSafeInteger(raw.number) || (raw.number as number) < 1) throw corrupt();
+    if (identity.number !== null && identity.number !== raw.number) throw corrupt();
+    if (typeof raw.status !== 'string' || !ATTEMPT_STATUSES.includes(raw.status)) throw corrupt();
+
+    const values = new Map<UsageField, number>();
+    if (raw.usage !== undefined) {
+      if (!isJsonObject(raw.usage)) throw corrupt();
+      for (const field of usageFields) {
+        const v = raw.usage[field];
+        if (v === undefined) continue;
+        if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) throw corrupt();
+        values.set(field, v);
+      }
+    }
+    const final = new Set<UsageField>();
+    if (raw.finalFields !== undefined) {
+      if (!Array.isArray(raw.finalFields)) throw corrupt();
+      for (const field of raw.finalFields) {
+        if (typeof field !== 'string' || !usageFields.includes(field as UsageField) || !values.has(field as UsageField)) {
+          throw corrupt();
+        }
+        final.add(field as UsageField);
+      }
+    }
+    forms.push({
+      id: key,
+      requestRef: identity.requestRef,
+      number: raw.number as number,
+      value: raw,
+      values,
+      final,
+    });
   }
-  return uniqueAttemptForms(forms).map(form => rowOf(records, form.requestRef, form.values, form.final));
+
+  return uniqueAttemptForms(forms).map(form => {
+    const req = records.get(`request:${form.requestRef}`);
+    if (!isJsonObject(req) || typeof req.model !== 'string' || typeof req.purpose !== 'string') throw corrupt();
+    const conversationId = isJsonObject(req.owner) && typeof req.owner.conversationId === 'string'
+      ? req.owner.conversationId
+      : null;
+    const turnId = isJsonObject(req.owner) && typeof req.owner.turnId === 'string'
+      ? req.owner.turnId
+      : null;
+    return {
+      conversationId,
+      turnId,
+      model: req.model,
+      purpose: req.purpose,
+      values: form.values,
+      final: form.final,
+    };
+  });
 }
 
-/** One attempt's row: the frozen facts of its request plus what it reported.
-
-    The model and both attribution axes come off the same frozen request, so a
-    grouping never mixes facts from two records. A request without them is
-    damage: an unattributed attempt cannot be placed in any partition. */
-function rowOf(records: ReadonlyMap<string, unknown>, requestRef: string, values: ReadonlyMap<UsageField, number>, final: ReadonlySet<UsageField>): UsageRow {
-  const request = requestOf(records, requestRef);
-  return { owner: usageOwner(records, requestRef, request), model: required(request, 'model'), origin: required(request, 'origin'), purpose: required(request, 'purpose'), values, final };
-}
-
-/** The frozen request one attempt's reference addresses; a missing one is damage. */
-function requestOf(records: ReadonlyMap<string, unknown>, requestRef: string): Record<string, unknown> {
-  const request = records.get(`request:${requestRef}`);
-  if (!isJsonObject(request)) throw corrupt();
-  return request;
-}
-
-/** One non-empty string fact a committed request must carry. */
-function required(request: Record<string, unknown>, field: string): string {
-  const value = request[field];
-  if (typeof value !== 'string' || value === '') throw corrupt();
-  return value;
-}
-
-/** One attempt's reported values and finally confirmed fields.
-
-    The attempt's own identity is checked first, so a damaged record fails every
-    read that touches it instead of contributing to some totals only. A
-    suffixed journal id must agree with the record's own ordinal; a legacy id
-    carries none, so the record supplies it. Then only the cross-field
-    constraints a committed attempt must already satisfy are checked: a final
-    component depends on its final total and never exceeds it, and a
-    confirmation cannot exist without the reported value it confirms. */
-function checkedAttempt(value: unknown, keyNumber: number | null): AttemptCheck {
-  if (!isJsonObject(value)) throw corrupt();
-  if (!Number.isSafeInteger(value.number) || (value.number as number) < 1) throw corrupt();
-  if (keyNumber !== null && value.number !== keyNumber) throw corrupt();
-  if (!ATTEMPT_STATUSES.includes(value.status as string)) throw corrupt();
-  const values = valuesOf(value.usage ?? undefined);
-  const final = finalOf(value.finalFields ?? undefined, values);
-  checkComponents(values, final);
-  return { number: value.number as number, value, values, final };
-}
-
-/** The reported metrics of one attempt; missing fields stay unknown. */
-function valuesOf(usage: unknown): ReadonlyMap<UsageField, number> {
-  const values = new Map<UsageField, number>();
-  if (usage === undefined) return values;
-  if (!isJsonObject(usage) || Object.keys(usage).some(key => !usageFields.includes(key as UsageField))) throw corrupt();
-  for (const field of usageFields) {
-    const value = usage[field];
-    if (value === undefined) continue;
-    if (!isMetric(value)) throw corrupt();
-    values.set(field, value);
-  }
-  return values;
-}
-
-/** Whether one reported metric is a non-negative safe integer. */
-function isMetric(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-}
-
-/** The finally confirmed fields of one attempt, each with a reported value.
-
-    An attempt record without `finalFields` confirmed nothing: the field is the
-    set of confirmations an update carried, and its absence adds none. */
-function finalOf(value: unknown, values: ReadonlyMap<UsageField, number>): ReadonlySet<UsageField> {
-  const final = new Set<UsageField>();
-  if (value === undefined) return final;
-  if (!Array.isArray(value)) throw corrupt();
-  for (const field of value) {
-    if (typeof field !== 'string' || !usageFields.includes(field as UsageField)) throw corrupt();
-    if (!values.has(field as UsageField)) throw corrupt();
-    final.add(field as UsageField);
-  }
-  return final;
-}
-
-/** Every final component must have its final total and stay inside it. */
-function checkComponents(values: ReadonlyMap<UsageField, number>, final: ReadonlySet<UsageField>): void {
-  for (const [part, total] of COMPONENTS) {
-    if (!final.has(part)) continue;
-    const component = values.get(part);
-    const whole = values.get(total);
-    if (component === undefined || whole === undefined) throw corrupt();
-    if (!final.has(total) || component > whole) throw corrupt();
-  }
-}
-
-/** The statistical value of one group of attempts. */
-function aggregate(rows: readonly UsageRow[]): UsageTotals {
-  const incomplete = incompleteOf(rows);
-  const tokens = tokensOf(rows, incomplete);
-  return { attempts: rows.length, incompleteAttempts: incomplete, tokens, cache: cacheOf(rows, tokens) };
-}
-
-/** How many attempts finally confirm both total fields. */
-function incompleteOf(rows: readonly UsageRow[]): number {
-  return rows.filter(row => !confirms(row.final, TOTALS)).length;
-}
-
-/** The five metrics and the complete total; a component never enlarges it. */
-function tokensOf(rows: readonly UsageRow[], incomplete: number): UsageTokens {
-  const input = metricOf(rows, 'input');
-  const output = metricOf(rows, 'output');
-  // `observed` cannot be null here: an empty range reported a known zero and
-  // any attempt without a confirmed total already made the total unknown.
-  const total = incomplete === 0 ? add([input.observed ?? 0, output.observed ?? 0]) : null;
-  return { input, output, cacheRead: metricOf(rows, 'cacheRead'), cacheWrite: metricOf(rows, 'cacheWrite'), reasoning: metricOf(rows, 'reasoning'), total };
-}
-
-/** Coverage of one metric over one group. */
 function metricOf(rows: readonly UsageRow[], field: UsageField): UsageMetric {
   const reported: number[] = [];
   let finalAttempts = 0;
   for (const row of rows) {
-    const value = row.values.get(field);
-    if (value !== undefined) reported.push(value);
+    const v = row.values.get(field);
+    if (v !== undefined) reported.push(v);
     if (row.final.has(field)) finalAttempts += 1;
   }
-  const empty = rows.length === 0;
-  return { observed: reported.length > 0 || empty ? add(reported) : null, reportedAttempts: reported.length, finalAttempts };
-}
-
-/** Cache hit rate and coverage over the attempts that finally confirm both parts. */
-function cacheOf(rows: readonly UsageRow[], tokens: UsageTokens): UsageCache {
-  const eligible = rows.filter(row => confirms(row.final, SAMPLE));
-  const inputs = add(eligible.map(row => valueOf(row, 'input')));
-  const hits = add(eligible.map(row => valueOf(row, 'cacheRead')));
-  const everyInput = tokens.input.finalAttempts === rows.length;
-  const everyRead = tokens.cacheRead.finalAttempts === rows.length;
-  const inputTotal = tokens.input.observed;
   return {
-    eligibleAttempts: eligible.length,
-    eligibleInputTokens: inputs,
-    hitTokens: hits,
-    hitRate: inputs === 0 ? null : hits / inputs,
-    attemptCoverage: rows.length === 0 ? null : eligible.length / rows.length,
-    inputCoverage: everyInput && inputTotal !== null && inputTotal > 0 ? inputs / inputTotal : null,
-    nonReadInputTokens: everyInput && everyRead ? add(rows.map(row => valueOf(row, 'input') - valueOf(row, 'cacheRead'))) : null,
+    observed: reported.length > 0 || rows.length === 0 ? add(reported) : null,
+    reportedAttempts: reported.length,
+    finalAttempts,
   };
 }
 
-/** Whether one attempt confirms every one of these fields. */
-function confirms(final: ReadonlySet<UsageField>, fields: readonly UsageField[]): boolean {
-  return fields.every(field => final.has(field));
+function aggregate(rows: readonly UsageRow[]): UsageTotals {
+  const incompleteAttempts = rows.filter(r => !TOTALS.every(f => r.final.has(f))).length;
+  const input = metricOf(rows, 'input');
+  const output = metricOf(rows, 'output');
+  const cacheRead = metricOf(rows, 'cacheRead');
+  const cacheWrite = metricOf(rows, 'cacheWrite');
+  const reasoning = metricOf(rows, 'reasoning');
+  const total = incompleteAttempts === 0 ? add([input.observed ?? 0, output.observed ?? 0]) : null;
+  const eligible = rows.filter(r => SAMPLE.every(f => r.final.has(f)));
+  const eligibleInputTokens = add(eligible.map(r => r.values.get('input') ?? 0));
+  const hitTokens = add(eligible.map(r => r.values.get('cacheRead') ?? 0));
+  const everyInput = input.finalAttempts === rows.length;
+  const everyRead = cacheRead.finalAttempts === rows.length;
+  return {
+    attempts: rows.length,
+    incompleteAttempts,
+    tokens: { input, output, cacheRead, cacheWrite, reasoning, total },
+    cache: {
+      eligibleAttempts: eligible.length,
+      eligibleInputTokens,
+      hitTokens,
+      hitRate: eligibleInputTokens === 0 ? null : hitTokens / eligibleInputTokens,
+      attemptCoverage: rows.length === 0 ? null : eligible.length / rows.length,
+      inputCoverage: everyInput && input.observed !== null && input.observed > 0 ? eligibleInputTokens / input.observed : null,
+      nonReadInputTokens: everyInput && everyRead
+        ? add(rows.map(r => (r.values.get('input') ?? 0) - (r.values.get('cacheRead') ?? 0)))
+        : null,
+    },
+  };
 }
 
-/** One reported metric of one row; a confirmed field without its value is damage. */
-function valueOf(row: UsageRow, field: UsageField): number {
-  const value = row.values.get(field);
-  if (value === undefined) throw corrupt();
-  return value;
-}
-
-/** The field one partitioning reads; each is a frozen attribute of the request. */
-type GroupField = 'model' | 'origin' | 'purpose';
-
-/** Attempts partitioned by one frozen request attribute, in UTF-8 byte order.
-
-    The grouping key is the same string the request froze, so two configurations
-    that share a wire model stay apart and an attempt lands in exactly one group
-    per dimension. */
-function groupsOf<F extends GroupField>(rows: readonly UsageRow[], field: F): ({ usage: UsageTotals } & Record<F, string>)[] {
-  const groups = new Map<string, UsageRow[]>();
-  for (const row of rows) {
-    const group = groups.get(row[field]) ?? [];
-    group.push(row);
-    groups.set(row[field], group);
-  }
-  return [...groups.entries()]
-    .sort(([left], [right]) => compareUtf8(left, right))
-    .map(([key, group]) => ({ [field]: key, usage: aggregate(group) }) as { usage: UsageTotals } & Record<F, string>);
-}
-
-/** Sum metrics without leaving the exact safe-integer range. */
-function add(values: readonly number[]): number {
+/** Compute observed cumulative session tokens (input + output across ALL attempts including sideband & compaction). */
+export function cumulativeSessionTokens(records: ReadonlyMap<string, unknown>): number {
+  const rows = extractRows(records);
   let total = 0;
-  for (const value of values) total += value;
-  if (!Number.isSafeInteger(total) || total < 0) throw overflow();
+  for (const row of rows) {
+    total += (row.values.get('input') ?? 0) + (row.values.get('output') ?? 0);
+  }
   return total;
 }
 
-/** Every journal key of one kind, in code-unit order (the journal's ASCII ids). */
-function sortedKeys(records: ReadonlyMap<string, unknown>, prefix: string): readonly string[] {
-  const keys: string[] = [];
-  for (const key of records.keys()) if (key.startsWith(prefix)) keys.push(key);
-  return keys.sort();
-}
+/** Project usage statistics over one fixed journal snapshot. */
+export function projectUsageView(
+  records: ReadonlyMap<string, unknown>,
+  commitSeq: number,
+  query: UsageQuery = {},
+): UsageView {
+  const rows = extractRows(records).filter(row => {
+    if (query.conversationId !== undefined && row.conversationId !== query.conversationId) return false;
+    if (query.turnId !== undefined && row.turnId !== query.turnId) return false;
+    if (query.purpose !== undefined && row.purpose !== query.purpose) return false;
+    return true;
+  });
 
-/** Model ids are free-form strings, so the grouping order is the byte order. */
-function compareUtf8(left: string, right: string): number {
-  return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'));
+  const byModelMap = new Map<string, UsageRow[]>();
+  const byPurposeMap = new Map<string, UsageRow[]>();
+  const byConversationMap = new Map<string, UsageRow[]>();
+  for (const row of rows) {
+    const m = byModelMap.get(row.model) ?? [];
+    m.push(row);
+    byModelMap.set(row.model, m);
+    const p = byPurposeMap.get(row.purpose) ?? [];
+    p.push(row);
+    byPurposeMap.set(row.purpose, p);
+    if (row.conversationId !== null) {
+      const c = byConversationMap.get(row.conversationId) ?? [];
+      c.push(row);
+      byConversationMap.set(row.conversationId, c);
+    }
+  }
+
+  return {
+    scope: { ...query },
+    snapshot: { commitSeq },
+    totals: aggregate(rows),
+    byModel: [...byModelMap.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([model, group]) => ({ model, usage: aggregate(group) })),
+    byPurpose: [...byPurposeMap.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([purpose, group]) => ({ purpose, usage: aggregate(group) })),
+    byConversation: [...byConversationMap.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([conversationId, group]) => ({ conversationId, usage: aggregate(group) })),
+  };
 }

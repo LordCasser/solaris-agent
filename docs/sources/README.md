@@ -4,6 +4,7 @@
 |---|---|
 | [Pi Durable 对话摘录与演进](discussions/pi-durable.md) | 可读取的原话，标记时间、消息来源及缺失正文。 |
 | [一致性与反馈学习原文](discussions/feedback-consistency-original.md)、[结合黑板文章的原文](discussions/feedback-blackboard-original.md) | 用户于 2026-10-20 补充的两份完整讨论答复，按粘贴内容原样保存。 |
+| [Solaris Agent 架构演进设计意图原稿](discussions/2026-11-28-solaris-runtime-design-intent.md) | 2026-11-28 架构演进讨论的核心设计意图、边界减法、原语定义与 Gall 定律推进原则原稿。 |
 | [固定来源清单](manifest.json) | 仓库、完整commit、博客读取日期和历史报告基线。 |
 
 它们是设计讨论，建议阈值、组件名称和外部主张不自动成为本项目事实或要求；采用范围见[架构附录 A.9](../design/references/appendix-references.md#a9-feedback-与结构化约束的采用范围)。

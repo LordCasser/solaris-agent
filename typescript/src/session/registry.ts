@@ -1,0 +1,525 @@
+/** Session-owned ConversationRegistry: multi-conversation tree topology, foreground pointer, and reparent (Layer 1). */
+import type { ProfileDefinition, RetentionPolicy } from '../definitions/profile.js';
+import { ServiceError } from '../errors/serviceError.js';
+import {
+  CONVERSATION_PREFIX,
+  conversationChange,
+  parseConversationRecord,
+  parseSessionMeta,
+  ROOT_CONVERSATION_ID,
+  SESSION_META_KEY,
+  sessionMetaChange,
+  validateConversationMetadata,
+  type ActiveBinding,
+  type ConversationCreator,
+  type ConversationLifecycle,
+  type ConversationRecord,
+  type SessionMetaRecord,
+} from '../records/conversation.js';
+import type { Change } from '../storage/journal.js';
+import { newRef } from '../util/ids.js';
+import { clone } from '../util/json.js';
+import { now } from '../util/time.js';
+import { DependencyWaitGraph } from '../core/conversation/delegation/waitGraph.js';
+import { intersectTools, type ModelBinding } from '../core/model/selection.js';
+
+export type ConversationListFilter = {
+  readonly parentId?: string | null;
+  readonly lifecycle?: ConversationLifecycle | readonly ConversationLifecycle[];
+  readonly profileKey?: string;
+};
+
+export type CreateConversationOptions = {
+  readonly conversationId?: string;
+  readonly parentId?: string;
+  readonly profileId: string;
+  readonly retention?: RetentionPolicy;
+  readonly tools?: readonly string[];
+  readonly allowAskUser?: boolean;
+  readonly remainingDepth?: number;
+  readonly metadata?: Record<string, unknown>;
+  readonly createdBy?: ConversationCreator;
+  readonly branchId: string;
+};
+
+export type TopologyPolicy = {
+  readonly allowReparent?: boolean;
+};
+
+const CONVERSATION_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+
+export class ConversationRegistry {
+  private readonly map = new Map<string, ConversationRecord>();
+  private readonly children = new Map<string | null, Set<string>>();
+  private metaRecord!: SessionMetaRecord;
+  readonly waitGraph: DependencyWaitGraph;
+
+  constructor(
+    private readonly profiles: ReadonlyMap<string, ProfileDefinition>,
+    private readonly modelCatalog: ReadonlyMap<string, ModelBinding>,
+    private readonly topologyPolicy: TopologyPolicy = {},
+  ) {
+    this.waitGraph = new DependencyWaitGraph(cid => this.activeChildIds(cid));
+  }
+
+  /** Rebuild the entire in-memory topology synchronously from journal records. */
+  hydrate(records: ReadonlyMap<string, unknown>): void {
+    this.map.clear();
+    this.children.clear();
+    const rawMeta = records.get(SESSION_META_KEY);
+    this.metaRecord = parseSessionMeta(rawMeta);
+    for (const [key, value] of records) {
+      if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+      const cid = key.slice(CONVERSATION_PREFIX.length);
+      const record = parseConversationRecord(cid, value);
+      this.insertInMemory(record);
+    }
+    if (!this.map.has(this.metaRecord.rootConversationId)) {
+      throw new ServiceError('corrupt-session', 503);
+    }
+  }
+
+  private insertInMemory(record: ConversationRecord): void {
+    const existing = this.map.get(record.conversationId);
+    if (existing !== undefined && existing.parentId !== record.parentId) {
+      this.children.get(existing.parentId)?.delete(record.conversationId);
+    }
+    this.map.set(record.conversationId, clone(record));
+    let siblings = this.children.get(record.parentId);
+    if (siblings === undefined) {
+      siblings = new Set();
+      this.children.set(record.parentId, siblings);
+    }
+    siblings.add(record.conversationId);
+  }
+
+  /** Adopt committed changes into the live in-memory registry after `journal.append` succeeds. */
+  adoptConversation(record: ConversationRecord): void {
+    this.insertInMemory(record);
+    this.waitGraph.notify(record.conversationId);
+  }
+
+  adoptMeta(meta: SessionMetaRecord): void {
+    this.metaRecord = clone(meta);
+  }
+
+  get meta(): SessionMetaRecord {
+    return clone(this.metaRecord);
+  }
+
+  get rootConversationId(): string {
+    return this.metaRecord.rootConversationId;
+  }
+
+  get foregroundConversationId(): string {
+    return this.metaRecord.foregroundConversationId;
+  }
+
+  get(conversationId: string): ConversationRecord | undefined {
+    const rec = this.map.get(conversationId);
+    return rec === undefined ? undefined : clone(rec);
+  }
+
+  /** Fast internal reference without cloning (callers must never mutate). */
+  peek(conversationId: string): ConversationRecord | undefined {
+    return this.map.get(conversationId);
+  }
+
+  all(): ConversationRecord[] {
+    return [...this.map.values()].map(r => clone(r));
+  }
+
+  list(filter: ConversationListFilter = {}): ConversationRecord[] {
+    const lifecycles = filter.lifecycle === undefined
+      ? null
+      : new Set(Array.isArray(filter.lifecycle) ? filter.lifecycle : [filter.lifecycle]);
+    const out: ConversationRecord[] = [];
+    for (const rec of this.map.values()) {
+      if (filter.parentId !== undefined && rec.parentId !== filter.parentId) continue;
+      if (lifecycles !== null && !lifecycles.has(rec.lifecycle)) continue;
+      if (filter.profileKey !== undefined && rec.profileKey !== filter.profileKey) continue;
+      out.push(clone(rec));
+    }
+    return out;
+  }
+
+  /** Direct children IDs of `parentId`. */
+  childIds(parentId: string | null): string[] {
+    return [...(this.children.get(parentId) ?? [])];
+  }
+
+  /** Direct children currently `lifecycle === 'active'` (used for implicit WaitGraph edges & CompletionGate). */
+  activeChildIds(parentId: string): string[] {
+    const out: string[] = [];
+    for (const cid of this.children.get(parentId) ?? []) {
+      const rec = this.map.get(cid);
+      if (rec !== undefined && rec.lifecycle === 'active') out.push(cid);
+    }
+    return out;
+  }
+
+  /** Count of direct non-closed children occupying `maxActiveChildren` (`idle`, `active`, or `paused`). */
+  nonClosedChildCount(parentId: string): number {
+    let count = 0;
+    for (const cid of this.children.get(parentId) ?? []) {
+      const rec = this.map.get(cid);
+      if (rec !== undefined && rec.lifecycle !== 'closed') count += 1;
+    }
+    return count;
+  }
+
+  /** Whether `targetId` is a strict descendant of `ancestorId`. */
+  isDescendant(ancestorId: string, targetId: string): boolean {
+    if (ancestorId === targetId) return false;
+    let cursor = this.map.get(targetId)?.parentId ?? null;
+    let guard = this.map.size + 1;
+    while (cursor !== null && guard > 0) {
+      if (cursor === ancestorId) return true;
+      cursor = this.map.get(cursor)?.parentId ?? null;
+      guard -= 1;
+    }
+    return false;
+  }
+
+  /** All conversation IDs in the subtree rooted at `rootId` (in parent-before-child BFS order). */
+  subtreeIds(rootId: string): string[] {
+    if (!this.map.has(rootId)) return [];
+    const out: string[] = [];
+    const queue: string[] = [rootId];
+    const seen = new Set<string>();
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      out.push(current);
+      for (const child of this.children.get(current) ?? []) {
+        queue.push(child);
+      }
+    }
+    return out;
+  }
+
+  /** Whether there is more than one non-closed conversation in the session tree. */
+  hasTreePeers(conversationId: string): boolean {
+    for (const rec of this.map.values()) {
+      if (rec.conversationId !== conversationId && rec.lifecycle !== 'closed') return true;
+    }
+    return false;
+  }
+
+  /** Build the initial root conversation + session metadata records for a brand-new session. */
+  buildRootRecords(params: {
+    readonly sessionId: string;
+    readonly schemaVersion: number;
+    readonly profileId: string;
+    readonly branchId: string;
+    readonly metadata?: Record<string, unknown>;
+    readonly workspaceInstructions?: string;
+    readonly maxSessionTokens?: number | null;
+    readonly createdAt?: string;
+  }): { meta: SessionMetaRecord; root: ConversationRecord; changes: Change[] } {
+    const profile = this.profiles.get(params.profileId);
+    if (profile === undefined) {
+      throw new ServiceError('profile-not-found', 404, { profileId: params.profileId });
+    }
+    if (!this.modelCatalog.has(profile.models.default)) {
+      throw new ServiceError('invalid-model', 400, { model: profile.models.default });
+    }
+    const createdAt = params.createdAt ?? now();
+    const cleanMetadata = validateConversationMetadata(params.metadata);
+    const maxDepth = profile.delegation?.maxDepth ?? 0;
+    const binding = this.defaultBindingFor(profile, profile.tools, profile.humanInteraction?.allowAskUser ?? false);
+
+    const root: ConversationRecord = {
+      conversationId: ROOT_CONVERSATION_ID,
+      parentId: null,
+      depth: 0,
+      remainingDepth: maxDepth,
+      maxDepthCeiling: maxDepth,
+      profileKey: profile.id,
+      createdBy: { kind: 'host' },
+      birthTools: [...profile.tools],
+      retention: profile.retention,
+      activeBinding: binding,
+      lifecycle: 'idle',
+      activeTurnId: null,
+      activeBranchId: params.branchId,
+      messageCount: 0,
+      stagedBackfills: [],
+      ...(cleanMetadata === undefined ? {} : { metadata: clone(cleanMetadata) }),
+      createdAt,
+    };
+
+    const effectiveMaxTokens = params.maxSessionTokens !== undefined
+      ? params.maxSessionTokens
+      : (profile.limits.maxSessionTokens ?? null);
+
+    const meta: SessionMetaRecord = {
+      sessionId: params.sessionId,
+      schemaVersion: params.schemaVersion,
+      rootConversationId: ROOT_CONVERSATION_ID,
+      foregroundConversationId: ROOT_CONVERSATION_ID,
+      ...(cleanMetadata === undefined ? {} : { metadata: clone(cleanMetadata) }),
+      maxSessionTokens: effectiveMaxTokens,
+      ...(params.workspaceInstructions === undefined ? {} : { workspaceInstructions: params.workspaceInstructions }),
+      createdAt,
+    };
+
+    return {
+      meta,
+      root,
+      changes: [sessionMetaChange(meta), conversationChange(root)],
+    };
+  }
+
+  /** Validate and build changes to create a new child conversation (host API or `conversation_spawn`). */
+  prepareCreate(options: CreateConversationOptions): { record: ConversationRecord; changes: Change[] } {
+    const parentId = options.parentId ?? this.metaRecord.rootConversationId;
+    const parent = this.map.get(parentId);
+    if (parent === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId: parentId });
+    }
+    if (parent.lifecycle === 'closed') {
+      throw new ServiceError('conversation-closed', 409, { conversationId: parentId });
+    }
+    const parentProfile = this.profiles.get(parent.profileKey);
+    const childProfile = this.profiles.get(options.profileId);
+    if (childProfile === undefined) {
+      throw new ServiceError('profile-not-found', 404, { profileId: options.profileId });
+    }
+    if (!this.modelCatalog.has(childProfile.models.default)) {
+      throw new ServiceError('invalid-model', 400, { model: childProfile.models.default });
+    }
+
+    const isDelegation = options.createdBy?.kind === 'delegation';
+    const delegation = parentProfile?.delegation;
+    if (isDelegation) {
+      if (delegation === undefined) {
+        throw new ServiceError('delegation-disabled', 403, { conversationId: parentId });
+      }
+      if (delegation.allowedProfiles !== undefined && !delegation.allowedProfiles.includes(childProfile.id)) {
+        throw new ServiceError('profile-not-allowed', 403, { profileId: childProfile.id });
+      }
+    }
+    if (isDelegation || delegation !== undefined) {
+      if (parent.remainingDepth <= 0 || parent.depth + 1 > parent.maxDepthCeiling) {
+        throw new ServiceError('max-depth-exceeded', 409, { depth: parent.depth + 1, ceiling: parent.maxDepthCeiling });
+      }
+      if (delegation !== undefined && this.nonClosedChildCount(parentId) >= delegation.maxActiveChildren) {
+        throw new ServiceError('max-active-children', 409, {
+          parentId,
+          limit: delegation.maxActiveChildren,
+        });
+      }
+    }
+
+    const conversationId = options.conversationId ?? `conv_${newRef().slice(0, 12)}`;
+    if (!CONVERSATION_ID_SHAPE.test(conversationId)) {
+      throw new ServiceError('invalid-input', 400, { field: 'conversationId' });
+    }
+    if (this.map.has(conversationId)) {
+      throw new ServiceError('conversation-already-exists', 409, { conversationId });
+    }
+
+    const childDepth = parent.depth + 1;
+    const childOwnMaxDepth = childProfile.delegation?.maxDepth ?? 0;
+    const hasParentCap = isDelegation || delegation !== undefined;
+    const parentRemainingAfter = Math.max(0, parent.remainingDepth - 1);
+    const requestedRemaining = options.remainingDepth ?? childOwnMaxDepth;
+    if (!Number.isSafeInteger(requestedRemaining) || requestedRemaining < 0) {
+      throw new ServiceError('invalid-input', 400, { field: 'remainingDepth' });
+    }
+    const remainingDepth = hasParentCap
+      ? Math.min(parentRemainingAfter, childOwnMaxDepth, requestedRemaining)
+      : Math.min(childOwnMaxDepth, requestedRemaining);
+    const maxDepthCeiling = hasParentCap
+      ? Math.min(parent.maxDepthCeiling, childDepth + remainingDepth)
+      : childDepth + remainingDepth;
+
+    // Monotonic birthTools intersection:
+    // Child birthTools MUST be a subset of (parent.birthTools ∩ childProfile.tools) and optional requested narrowing.
+    const parentBoundTools = intersectTools(parent.birthTools, childProfile.tools);
+    if (options.tools !== undefined) {
+      const allowedSet = new Set(parentBoundTools);
+      const unauthorized = options.tools.filter(t => !allowedSet.has(t));
+      if (unauthorized.length > 0) {
+        throw new ServiceError('tool-not-allowed', 400, { tools: unauthorized, allowed: parentBoundTools });
+      }
+    }
+    const birthTools = options.tools === undefined
+      ? parentBoundTools
+      : intersectTools(parentBoundTools, options.tools);
+
+    const allowAskUser = options.allowAskUser !== undefined
+      ? (options.allowAskUser && (childProfile.humanInteraction?.allowAskUser ?? false))
+      : (childProfile.humanInteraction?.allowAskUser ?? false);
+
+    const retention: RetentionPolicy = options.retention
+      ?? (isDelegation ? parentProfile?.delegation?.defaultRetention : undefined)
+      ?? childProfile.retention;
+    const cleanMetadata = validateConversationMetadata(options.metadata);
+
+    const record: ConversationRecord = {
+      conversationId,
+      parentId,
+      depth: childDepth,
+      remainingDepth,
+      maxDepthCeiling,
+      profileKey: childProfile.id,
+      createdBy: options.createdBy ?? { kind: 'host' },
+      birthTools,
+      retention,
+      activeBinding: this.defaultBindingFor(childProfile, birthTools, allowAskUser),
+      lifecycle: 'idle',
+      activeTurnId: null,
+      activeBranchId: options.branchId,
+      messageCount: 0,
+      stagedBackfills: [],
+      ...(cleanMetadata === undefined ? {} : { metadata: cleanMetadata }),
+      createdAt: now(),
+    };
+
+    return { record, changes: [conversationChange(record)] };
+  }
+
+  /** Prepare atomic foreground conversation switch (`session.setForeground`). */
+  prepareSetForeground(conversationId: string): { meta: SessionMetaRecord; changes: Change[] } {
+    const target = this.map.get(conversationId);
+    if (target === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId });
+    }
+    if (target.lifecycle === 'closed') {
+      throw new ServiceError('conversation-closed', 409, { conversationId });
+    }
+    const nextMeta: SessionMetaRecord = {
+      ...this.metaRecord,
+      foregroundConversationId: conversationId,
+    };
+    return { meta: nextMeta, changes: [sessionMetaChange(nextMeta)] };
+  }
+
+  /** Zero-await synchronous precheck and atomic changes for `reparent(cid, newParentId)`.
+   *
+   *  Enforces all 4 mandatory invariants:
+   *  1. Target is non-root and neither target nor newParent is `'closed'`;
+   *  2. Acyclicity (`newParentId` is neither `cid` nor in `cid`'s subtree -> `reparent-cycle`);
+   *  3. DependencyWaitGraph acyclicity (`deadlock-detected`);
+   *  4. Subtree depth bound (`max-depth-exceeded`) and `newParent` `maxActiveChildren`;
+   *  5. `birthTools` NEVER widened or mutated. */
+  prepareReparent(
+    conversationId: string,
+    newParentId: string,
+  ): {
+    oldParentId: string | null;
+    updatedRecords: ConversationRecord[];
+    changes: Change[];
+  } {
+    if (this.topologyPolicy.allowReparent === false) {
+      throw new ServiceError('reparent-disabled', 403);
+    }
+    const target = this.map.get(conversationId);
+    if (target === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId });
+    }
+    if (conversationId === this.metaRecord.rootConversationId || target.parentId === null) {
+      throw new ServiceError('invalid-reparent', 409, { reason: 'cannot-reparent-root', conversationId });
+    }
+    if (target.lifecycle === 'closed') {
+      throw new ServiceError('conversation-closed', 409, { conversationId });
+    }
+    const newParent = this.map.get(newParentId);
+    if (newParent === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId: newParentId });
+    }
+    if (newParent.lifecycle === 'closed') {
+      throw new ServiceError('conversation-closed', 409, { conversationId: newParentId });
+    }
+    if (newParentId === conversationId || this.isDescendant(conversationId, newParentId)) {
+      throw new ServiceError('reparent-cycle', 409, { conversationId, newParentId });
+    }
+
+    // No-op reparent to same parent succeeds cleanly without mutating.
+    if (target.parentId === newParentId) {
+      return { oldParentId: target.parentId, updatedRecords: [], changes: [] };
+    }
+
+    // Invariant 3: DependencyWaitGraph acyclicity.
+    const childIsActive = target.lifecycle === 'active';
+    if (this.waitGraph.wouldCycleOnReparent(conversationId, target.parentId, newParentId, childIsActive)) {
+      throw new ServiceError('deadlock-detected', 409, { conversationId, newParentId });
+    }
+
+    // Invariant 4: Depth bound & maxActiveChildren.
+    const subtree = this.subtreeIds(conversationId);
+    let maxRelativeDepth = 0;
+    for (const id of subtree) {
+      const node = this.map.get(id)!;
+      maxRelativeDepth = Math.max(maxRelativeDepth, node.depth - target.depth);
+    }
+    const requiredAdditionalDepth = 1 + maxRelativeDepth;
+    if (newParent.remainingDepth < requiredAdditionalDepth || newParent.depth + requiredAdditionalDepth > newParent.maxDepthCeiling) {
+      throw new ServiceError('max-depth-exceeded', 409, {
+        conversationId,
+        newParentId,
+        requiredAdditionalDepth,
+        remainingDepth: newParent.remainingDepth,
+      });
+    }
+    const newParentProfile = this.profiles.get(newParent.profileKey);
+    if (newParentProfile?.delegation !== undefined) {
+      if (this.nonClosedChildCount(newParentId) >= newParentProfile.delegation.maxActiveChildren) {
+        throw new ServiceError('max-active-children', 409, {
+          parentId: newParentId,
+          limit: newParentProfile.delegation.maxActiveChildren,
+        });
+      }
+    }
+
+    // Recompute depths & monotonically tighten ceilings/remainingDepth across target's subtree (birthTools strictly untouched).
+    const oldParentId = target.parentId;
+    const updatedRecords: ConversationRecord[] = [];
+    const changes: Change[] = [];
+    const depthDelta = (newParent.depth + 1) - target.depth;
+    const nextRemainingMap = new Map<string, number>();
+    const nextCeilingMap = new Map<string, number>();
+    for (const id of subtree) {
+      const node = this.map.get(id)!;
+      const nextDepth = node.depth + depthDelta;
+      const nodeProfile = this.profiles.get(node.profileKey);
+      const ownMax = nodeProfile?.delegation?.maxDepth ?? 0;
+      const parentRem = id === conversationId ? newParent.remainingDepth : nextRemainingMap.get(node.parentId!)!;
+      const parentCeil = id === conversationId ? newParent.maxDepthCeiling : nextCeilingMap.get(node.parentId!)!;
+      // Monotonic non-widening: remainingDepth can only stay equal or tighten, NEVER expand on reparent!
+      const remaining = Math.min(node.remainingDepth, Math.max(0, parentRem - 1), ownMax);
+      const ceiling = Math.min(parentCeil, nextDepth + remaining);
+      nextRemainingMap.set(id, remaining);
+      nextCeilingMap.set(id, ceiling);
+      const nextNode: ConversationRecord = {
+        ...node,
+        ...(id === conversationId ? { parentId: newParentId } : {}),
+        depth: nextDepth,
+        remainingDepth: remaining,
+        maxDepthCeiling: ceiling,
+      };
+      updatedRecords.push(nextNode);
+      changes.push(conversationChange(nextNode));
+    }
+
+    return { oldParentId, updatedRecords, changes };
+  }
+
+  private defaultBindingFor(
+    profile: ProfileDefinition,
+    birthTools: readonly string[],
+    allowAskUser: boolean,
+  ): ActiveBinding {
+    return {
+      model: profile.models.default,
+      ...(profile.models.defaultEffort === undefined ? {} : { effort: profile.models.defaultEffort }),
+      ...(profile.models.maxOutputTokens === undefined ? {} : { maxOutputTokens: profile.models.maxOutputTokens }),
+      tools: [...birthTools],
+      allowAskUser,
+      ...(profile.limits.turnDurationMs === undefined ? {} : { turnDurationMs: profile.limits.turnDurationMs }),
+    };
+  }
+}

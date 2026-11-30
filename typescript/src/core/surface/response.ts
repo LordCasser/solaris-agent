@@ -1,48 +1,56 @@
-/** Complete canonical response from one caller-fixed physical snapshot. */
+/** Complete canonical response view from one fixed snapshot (zero IAM). */
 import { ServiceError } from '../../errors/serviceError.js';
-import { isJsonObject } from '../../util/json.js';
 import type { ContentBlock } from '../../llm/types.js';
-import { usageOwner } from './usageScope.js';
+import { parseSessionMeta, SESSION_META_KEY } from '../../records/conversation.js';
+import { isJsonObject } from '../../util/json.js';
 
 export type ResponseView = {
-  sessionId: string; requestRef: string; commitSeq: number; model: string;
-  text: string; stop: 'stop' | 'tools' | 'length'; blocks: ContentBlock[];
+  readonly sessionId: string;
+  readonly requestRef: string;
+  readonly commitSeq: number;
+  readonly model: string;
+  readonly purpose: string;
+  readonly conversationId: string | null;
+  readonly text: string;
+  readonly stop: 'stop' | 'tools' | 'length';
+  readonly blocks: ContentBlock[];
 };
-const corrupt = () => new ServiceError('corrupt-session', 503);
-const notFound = () => new ServiceError('response-not-found', 404);
 
-/** Opaque response references are nonempty strings, without a public id grammar. */
-export function responseScope(value: unknown): string {
-  if (typeof value !== 'string' || value === '') throw notFound();
-  return value;
-}
-
-export function responseView(records: ReadonlyMap<string, unknown>, commitSeq: number, requestRef: string): ResponseView {
-  responseScope(requestRef);
-  const session = records.get('session');
-  if (!isJsonObject(session) || typeof session.sessionId !== 'string' || session.sessionId === ''
-    || !Number.isSafeInteger(commitSeq) || commitSeq < 0) throw corrupt();
-  if (!records.has(`request:${requestRef}`)) throw notFound();
-  const request = records.get(`request:${requestRef}`);
-  if (!isJsonObject(request) || (request.requestRef !== undefined && request.requestRef !== requestRef)
-    || typeof request.model !== 'string' || request.model === '') throw corrupt();
-  usageOwner(records, requestRef, request);
-  const result = request.result;
-  if (result == null) throw notFound();
-  if (!isJsonObject(result) || !exactKeys(result, ['text', 'blocks', 'stop']) || typeof result.text !== 'string'
-    || (result.stop !== 'stop' && result.stop !== 'tools' && result.stop !== 'length') || !Array.isArray(result.blocks)) throw corrupt();
-  const blocks: ContentBlock[] = [];
-  for (const block of result.blocks) {
-    if (!isJsonObject(block) || !exactKeys(block, ['type', 'text'])
-      || (block.type !== 'text' && block.type !== 'reasoning') || typeof block.text !== 'string') throw corrupt();
-    blocks.push({ type: block.type, text: block.text });
+export function projectResponseView(
+  records: ReadonlyMap<string, unknown>,
+  commitSeq: number,
+  requestRef: string,
+): ResponseView {
+  if (typeof requestRef !== 'string' || requestRef === '') {
+    throw new ServiceError('response-not-found', 404);
   }
-  if (blocks.filter(block => block.type === 'text').map(block => block.text).join('') !== result.text) throw corrupt();
-  return { sessionId: session.sessionId, requestRef, commitSeq, model: request.model,
-    text: result.text, stop: result.stop, blocks };
-}
-
-function exactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
-  const keys = Reflect.ownKeys(value);
-  return keys.length === expected.length && keys.every(key => typeof key === 'string' && expected.includes(key));
+  const meta = parseSessionMeta(records.get(SESSION_META_KEY));
+  const request = records.get(`request:${requestRef}`);
+  if (!isJsonObject(request)) {
+    throw new ServiceError('response-not-found', 404, { requestRef });
+  }
+  const result = request.result;
+  if (!isJsonObject(result) || typeof result.text !== 'string' || !Array.isArray(result.blocks)) {
+    throw new ServiceError('response-not-found', 404, { requestRef });
+  }
+  const blocks: ContentBlock[] = result.blocks.map(b => {
+    if (!isJsonObject(b) || (b.type !== 'text' && b.type !== 'reasoning') || typeof b.text !== 'string') {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    return { type: b.type, text: b.text };
+  });
+  const conversationId = isJsonObject(request.owner) && typeof request.owner.conversationId === 'string'
+    ? request.owner.conversationId
+    : null;
+  return {
+    sessionId: meta.sessionId,
+    requestRef,
+    commitSeq,
+    model: String(request.model ?? ''),
+    purpose: String(request.purpose ?? 'turn'),
+    conversationId,
+    text: result.text,
+    stop: result.stop as 'stop' | 'tools' | 'length',
+    blocks,
+  };
 }

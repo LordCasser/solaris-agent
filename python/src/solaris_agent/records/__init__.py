@@ -1,7 +1,13 @@
-"""Records: interpretation of committed journal facts."""
+"""Persistent journal record schemas, orthogonal key helpers, timeline, and HITL."""
 
-from . import binding, checkpoint, loop, timeline
-from .read_sources import call_sources, tool_sources
+from . import attempt, binding, closure, conversation, interaction, synthetic, timeline
 
-__all__ = ["binding", "call_sources", "checkpoint", "loop", "timeline",
-           "tool_sources"]
+__all__ = [
+    "attempt",
+    "binding",
+    "closure",
+    "conversation",
+    "interaction",
+    "synthetic",
+    "timeline",
+]

@@ -4,19 +4,51 @@
 
 阅读说明：
 
-- **当前验收基线（v0.3.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.5.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
 
-## 当前共同规格与三语言验收总表（v0.3.0）
+## 2026-11-30 多协议、多模态视觉块、有界 WatchStream 与宿主异步事件投递（v0.5.0 三语言齐平归档）
+
+[v0-5-0-multimodal-protocols-and-watch](../openspec/changes/archive/2026-11-30-v0-5-0-multimodal-protocols-and-watch/tasks.md) 在 TypeScript、Python、Rust 三套原生 SDK 同步落地内置三协议（`chat-completions`、无状态 `openai-responses`、`anthropic-messages` 四断点前缀缓存与源模型签名隔离）、受检多模态 `image` 块与 `> 8 KiB` `.bin` 附件、12 事件有界 `WatchStream`（含全工具 `reportProgress` 与 `503 slow-observer(lastCommitSeq)`）、`Conversation.metadata`、宿主 `postEvent` 合成收件箱投递、实时 `context()`/`contextBudget()`、聚焦手动压缩抢占及 `VolumeLock` `CLOEXEC` 排空加固：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 |
+|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**322/322 通过**（含 `v0-5-0-protocols-multimodal-and-watch.test.ts` 全套协议、多模态、Anthropic 无签名步 thinking 自动降级、Confused Deputy 拦截、慢消费者与 `CLOEXEC` 派生子进程验证） | `npm run test:package`：**PASS**（`0.5.0`, 196 entries, 7 prompts，源码外 tarball ESM + strict TS 消费通过） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**169 passed, 380 subtests passed**（含 `test_v0_5_0_protocols_multimodal_and_watch.py` 全套协议、多模态、Anthropic thinking 三场景自动降级、`post_event` 与 `CLOEXEC` 测试） | `.venv/bin/python scripts/check-package.py`（及 `--mcp`）：**OK**（`solaris_agent-0.5.0-py3-none-any.whl`, 111 entries, 7 prompts，源码外 wheel 消费通过） |
+| **Rust** | `cargo test --locked --all-targets` 与 `--all-features`：**全部通过（0 failed）**（含 `v0_5_0_protocols_multimodal_and_watch.rs` 真实本地 SSE 网关协议验证与子进程 `CLOEXEC` 卷锁验证） | `python/.venv/bin/python rust/scripts/check-package.py`：**OK**（`solaris-agent-0.5.0.crate`, 148 entries, 7 prompts，源码外 `.crate` 消费通过；验证后已清理 `rust/target` 并保留 `rust/Cargo.lock`） |
+
+## 2026-11-28 统一运行时架构重构（v0.4.0 · Layers 1–5 三语言齐平与独立 Carbon 审查验收）
+
+TypeScript、Python、Rust 三套原生 SDK 均已完成 Layers 1–5 统一 `Conversation` 架构重构（移除四通道与 SDK 内置 IAM/Principal，落地声明式 `Profile`、5 泳道异步 `ToolScheduler`、11 相位 `ReActLoop`、正交 `Directive`、非侵入 `sideband`/`probe` 与合成协作对、闭合单元选择性压缩以及持久化 HITL `InteractionChannel`），三语言均经过多轮独立 Carbon 架构复审并全部取得 **`PASS`（0 P0 / 0 P1）/ `GO`**，现已合入根 `openspec/specs/`、同步 `0.4.0` 版本映射并归档：
+
+| 层级 Change | TypeScript | Python | Rust |
+|---|---|---|---|
+| [Layer 1: Conversation 核心与结构守卫](../openspec/changes/archive/2026-11-28-layer-1-conversation-core/tasks.md) | 已验收（Carbon `PASS / GO`） | 已验收（Carbon 3 轮 `PASS / GO`） | 已验收（Carbon 4 轮 `PASS / GO`） |
+| [Layer 2: 11 相位 ReActLoop、5 泳道调度与正交 Directive](../openspec/changes/archive/2026-11-28-layer-2-scheduler-and-directives/tasks.md) | 已验收（Carbon `PASS / GO`） | 已验收（Carbon 3 轮 `PASS / GO`） | 已验收（Carbon 4 轮 `PASS / GO`） |
+| [Layer 3: Sideband 原语与成对合成协作](../openspec/changes/archive/2026-11-28-layer-3-sideband-and-collaboration/tasks.md) | 已验收（Carbon `PASS / GO`） | 已验收（Carbon 3 轮 `PASS / GO`） | 已验收（Carbon 4 轮 `PASS / GO`） |
+| [Layer 4: 闭合单元选择性压缩与召回](../openspec/changes/archive/2026-11-28-layer-4-selective-unit-compaction/tasks.md) | 已验收（Carbon `PASS / GO`） | 已验收（Carbon 3 轮 `PASS / GO`） | 已验收（Carbon 4 轮 `PASS / GO`） |
+| [Layer 5: 持久化 HITL InteractionChannel](../openspec/changes/archive/2026-11-28-layer-5-hitl-interaction-channel/tasks.md) | 已验收（Carbon `PASS / GO`） | 已验收（Carbon 3 轮 `PASS / GO`） | 已验收（Carbon 4 轮 `PASS / GO`） |
+
+### 三语言最新全量验证与分发包消费证据
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立 Carbon 审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**313/313 通过**（含 9 项真进程 `SIGKILL` + 18 项对抗回归）；`probe-scheduling-benchmark.mjs --self-test` 通过 | `npm run test:package`：**PASS**（`0.4.0`, 188 entries, 7 prompts，源码外 tarball 消费通过） | **PASS**（0 P0, 0 P1）/ **GO** |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**159 passed, 380 subtests passed**（含 `SIGKILL` 恢复、对抗回归及 Windows CRT/大响应替身测试）；`examples.http_server` 导入通过 | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.4.0-py3-none-any.whl`, 107 entries, 7 prompts，源码外 wheel 消费通过） | **PASS**（0 P0, 0 P1, 0 P2）/ **GO**（3 轮收敛） |
+| **Rust** | `cargo test --all-targets`：**213 passed**（178 单元 + 35 集成，含真进程 `SIGKILL` 与 Carbon R1–R3 回归）；`--features mcp`：**215 passed**（含真实 stdio MCP 子进程取消/有界关闭测试）；`cargo build --example http_server` 通过 | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.4.0.crate`, 143 entries, 7 prompts，源码外 `.crate` 消费通过；验证后已按约束清理 `rust/target` 并保留 `rust/Cargo.lock`） | **PASS**（0 P0, 0 P1, 0 P2）/ **GO**（4 轮收敛） |
+
+---
+
+## 当前共同规格与三语言验收总表（v0.3.0 归档基线）
 
 | 共同规格 | Schema 版本 | TypeScript | Rust | Python | 核心覆盖与验证入口 |
 |---|---|---|---|---|---|
 | [session-service](../openspec/specs/session-service/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 持久接纳、按 `requestId` 幂等返回、三态授权、停止优先、显式 `recover`、元数据/列表/静止删除、实现绑定与 `rebind`、有界 `watch` 观察流 |
 | [session-configuration](../openspec/specs/session-configuration/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 有限配置选项暴露与修改、`skills` 目录扫描与冻结、输入树共享执行预算、声明期限的 workflow `limits.timeoutMs` |
-| [generation-channel](../openspec/specs/generation-channel/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 单会话单输入、无工具生成、输出结构校验、流式过程不泄露未校验正文 |
-| [workflow-channel](../openspec/specs/workflow-channel/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | `initial`/`advance` 检查点、稳定 key 缓存、直接请求同 key 在途唯一、同阶段并行子调查、必备 `end` 工具与漏调纠正、通道级 `timeoutMs` |
-| [interactive-channel](../openspec/specs/interactive-channel/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 多轮主对话、`followUp` 忙碌队列、`steer` 同轮安全边界补充、`interruptAndSend` 原子打断发送、流式正文与推理块观察 |
-| [loop-channel](../openspec/specs/loop-channel/spec.md) | `0.1.0` | 已验收 | 已验收 | 已验收 | 首次输入触发固定间隔调度、轮次不重叠、跳过错过时间点、各轮独立上下文、单轮取消与整个调度停止 |
+| `generation-channel`（`0.4.0` 已退役） | `0.1.0` | 已验收 | 已验收 | 已验收 | 单会话单输入、无工具生成、输出结构校验、流式过程不泄露未校验正文 |
+| `workflow-channel`（`0.4.0` 已退役） | `0.2.0` | 已验收 | 已验收 | 已验收 | `initial`/`advance` 检查点、稳定 key 缓存、直接请求同 key 在途唯一、同阶段并行子调查、必备 `end` 工具与漏调纠正、通道级 `timeoutMs` |
+| `interactive-channel`（`0.4.0` 已退役） | `0.3.0` | 已验收 | 已验收 | 已验收 | 多轮主对话、`followUp` 忙碌队列、`steer` 同轮安全边界补充、`interruptAndSend` 原子打断发送、流式正文与推理块观察 |
+| `loop-channel`（`0.4.0` 已退役） | `0.1.0` | 已验收 | 已验收 | 已验收 | 首次输入触发固定间隔调度、轮次不重叠、跳过错过时间点、各轮独立上下文、单轮取消与整个调度停止 |
 | [tool-conversations](../openspec/specs/tool-conversations/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 本机与 MCP 工具、大参数与大结果不可变附件、有界模型投影、回执配对、`maxConcurrentTools` 批次并发、已闭合范围阻塞压缩 |
 | [timeline-branches](../openspec/specs/timeline-branches/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | 同文件多分支时间线、安全截点、空闲 `rewind`、固定分支历史游标、workflow 显式续行与分支级接纳/取消控制 |
 | [model-catalog](../openspec/specs/model-catalog/spec.md) | `0.2.0` | 已验收 | 已验收 | 已验收 | `providerId/modelId` 唯一身份、wire 映射、请求材料与技能来源冻结、模型响应引用消重、上下文预算只读查询 |
@@ -43,19 +75,19 @@ Python 旧版满页回执再次被截断的复现记录提供回归基线。A �
 
 ### Chat Completions 网关配置
 
-TypeScript、Python、Rust 均通过声明校验、真实回环 HTTP 发送及显式恢复测试。已在源码目录外用 npm tarball、Python wheel 和解包的 Rust `.crate` 连接同一个受控 SSE 网关，核对精确地址与标准后缀模式。绑定漂移后显式恢复零发送，同凭证引用可以轮换值。网关增量对应 `model-catalog@0.2.0`，纳入 `0.3.0` 包版本。 [变更与各语言测试](../openspec/changes/configure-chat-gateway/tasks.md)
+TypeScript、Python、Rust 均通过声明校验、真实回环 HTTP 发送及显式恢复测试。已在源码目录外用 npm tarball、Python wheel 和解包的 Rust `.crate` 连接同一个受控 SSE 网关，核对精确地址与标准后缀模式。绑定漂移后显式恢复零发送，同凭证引用可以轮换值。网关增量对应 `model-catalog@0.2.0`，纳入 `0.3.0` 包版本。 [变更与各语言测试](../openspec/changes/archive/2026-11-22-configure-chat-gateway/tasks.md)
 
 ### 模型请求绑定与上下文预算
 
-三套 SDK 通过双 Provider 路由和授权、请求级冷恢复、同 wire 名流限额及技能预算回归。安装 npm tarball、Python wheel 和解包 Rust `.crate` 后，从源码目录外验证网关派发。技能投影仍使用原会话快照，历史预算保留原估值。本次新增的指纹是私有记录字段，共同 schema 版本沿用现有映射。 [变更与验收记录](../openspec/changes/bind-model-execution/tasks.md)
+三套 SDK 通过双 Provider 路由和授权、请求级冷恢复、同 wire 名流限额及技能预算回归。安装 npm tarball、Python wheel 和解包 Rust `.crate` 后，从源码目录外验证网关派发。技能投影仍使用原会话快照，历史预算保留原估值。本次新增的指纹是私有记录字段，共同 schema 版本沿用现有映射。 [变更与验收记录](../openspec/changes/archive/2026-11-22-bind-model-execution/tasks.md)
 
 ### Interactive 主轮的最终助手回复
 
-三套 SDK 的 interactive 主请求省略 `end`，对模型仍返回的调用保存未启用工具回执，同批合规工具继续执行。终态与主历史保留最终助手正文。workflow/loop 调查和委派子对话继续通过锁定的 `end` 提交候选。Python 验证了完成检查期间先写入的取消和实际到期都能阻止成功终态。 [变更与验证记录](../openspec/changes/interactive-main-reply/tasks.md)
+三套 SDK 的 interactive 主请求省略 `end`，对模型仍返回的调用保存未启用工具回执，同批合规工具继续执行。终态与主历史保留最终助手正文。workflow/loop 调查和委派子对话继续通过锁定的 `end` 提交候选。Python 验证了完成检查期间先写入的取消和实际到期都能阻止成功终态。 [变更与验证记录](../openspec/changes/archive/2026-11-21-interactive-main-reply/tasks.md)
 
 ### 工具调用的可信输入提交者
 
-同一 interactive 会话内，每条可信 `followUp` 独立冻结宿主认证的发件人。工具归属按实际冻结的主请求判定。宿主可按 MCP 来源和远端工具原名启用短期断言，接收进程核验断言和实收参数后登记。 [共同变更](../openspec/changes/2026-11-19-tool-submitter/design.md)
+同一 interactive 会话内，每条可信 `followUp` 独立冻结宿主认证的发件人。工具归属按实际冻结的主请求判定。宿主可按 MCP 来源和远端工具原名启用短期断言，接收进程核验断言和实收参数后登记。 [共同变更](../openspec/changes/archive/2026-11-19-tool-submitter/design.md)
 
 | 验收范围 | 可重复验证入口 |
 |---|---|
@@ -63,7 +95,7 @@ TypeScript、Python、Rust 均通过声明校验、真实回环 HTTP 发送及�
 | Rust | `SOLARIS_SUBMITTER_STDIO=1 cargo test --locked --features mcp`。真实 stdio 和签发到期在 [submitter_mcp.rs](../rust/tests/submitter_mcp.rs)，接纳与冷重开在 [submitter_admission.rs](../rust/tests/submitter_admission.rs) |
 | Python | `.venv/bin/python -m pytest -q tests`，安装可选 MCP extra。真实 stdio 在 [test_submitter_mcp_stdio.py](../python/tests/test_submitter_mcp_stdio.py)，远端已写但丢失回执的冷恢复在 [test_submitter_mcp_recovery.py](../python/tests/test_submitter_mcp_recovery.py) |
 
-TypeScript 全量 2706 项通过，Python 全量 1732 项及 1822 个子测试通过。Rust 默认全量通过，启用 MCP 后全量 1518 项通过。三语言均通过源码外包消费。真实 stdio 验收使用独立的本地 MCP 进程、HMAC 与 SQLite，模型响应由测试脚本生成。该能力纳入本地交付 `0.2.1`，`session-service` 与 `tool-conversations` schema 升至 `0.2.0`。 [验签夹具](../scripts/submitter-mcp-fixture.py) · [版本影响](../openspec/changes/2026-11-19-tool-submitter/proposal.md)
+TypeScript 全量 2706 项通过，Python 全量 1732 项及 1822 个子测试通过。Rust 默认全量通过，启用 MCP 后全量 1518 项通过。三语言均通过源码外包消费。真实 stdio 验收使用独立的本地 MCP 进程、HMAC 与 SQLite，模型响应由测试脚本生成。该能力纳入本地交付 `0.2.1`，`session-service` 与 `tool-conversations` schema 升至 `0.2.0`。 [验签夹具](../scripts/submitter-mcp-fixture.py) · [版本影响](../openspec/changes/archive/2026-11-19-tool-submitter/proposal.md)
 
 ---
 

@@ -530,8 +530,8 @@ test('a stateful boxed conversion is written from the same call JSON.stringify m
     description: 'echo',
     parameters: { type: 'object' },
     execute: () => undefined,
-    sources: [] as const,
     replay: 'safe' as const,
+    idempotent: true,
   };
   assert.deepEqual(prepare({ ...definition, parse: () => number() }, '{}'), { n: 1 });
   assert.deepEqual(prepare({ ...definition, parse: () => text() }, '{}'), { s: 'ok' });

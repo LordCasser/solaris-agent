@@ -1,115 +1,184 @@
-"""Public tool definition: host-declared name, schema, callbacks, and sources."""
+"""Public domain tool declaration with optional usagePrompt, background, and HITL approvalPolicy."""
 
+from dataclasses import dataclass
 import re
+from typing import Any, Callable
 
 from ..errors import ServiceError
 from ..util.json_copy import clone
+from .config_options import is_json_object, only_keys, optional_positive_int
 
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-RESERVED_NAMES = ("end", "read_artifact", "recall", "search_tools",
-                  "conversation_create", "conversation_observe",
-                  "conversation_cancel", "conversation_message",
-                  "search_skills", "load_skill")
+TOOL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
+RESERVED_TOOL_NAMES: tuple[str, ...] = (
+    "submit_turn_output",
+    "read_artifact",
+    "recall_context",
+    "search_tools",
+    "search_skills",
+    "load_skill",
+    "conversation_spawn",
+    "conversation_observe",
+    "conversation_ask",
+    "conversation_send",
+    "conversation_cancel",
+    "background_task",
+    "ask_user",
+    "conversation_consulted",
+    "conversation_inbox_delivery",
+    "compacted_context_anchor",
+    "completion_output_required",
+)
 
-def read_deferred_names(value):
-    """Freeze one ``deferredTools`` list; omission and ``[]`` both show all.
+COLLABORATION_TOOL_NAMES: tuple[str, ...] = (
+    "conversation_spawn",
+    "conversation_observe",
+    "conversation_ask",
+    "conversation_send",
+    "conversation_cancel",
+)
 
-    The list names ordinary tools whose schemas stay hidden until a directory
-    search. Duplicates, malformed names and system reserved names are
-    `invalid-channel` here. Whether each name is registered and inside the
-    position's static ceiling is an assembly check: this reader does not see
-    the registry.
-    """
-    if value is None:
-        return None
-    if not isinstance(value, (list, tuple)) or any(
-            not isinstance(item, str) or _NAME.fullmatch(item) is None
-            for item in value):
-        raise ServiceError("invalid-channel")
-    if not value:
-        return None
-    if len(set(value)) != len(value):
-        raise ServiceError("invalid-channel")
-    for name in value:
-        if name in RESERVED_NAMES:
-            raise ServiceError("invalid-channel")
-    return list(value)
-
-
-def read_recall(value):
-    """Freeze an optional compacted-history recall declaration.
-
-    ``None`` keeps evidence-only recall. Generation refuses the key itself;
-    the other channels store ``{"synthesis": bool}`` and do not sample it
-    in this segment.
-    """
-    if value is None:
-        return None
-    synthesis = value.get("synthesis") if isinstance(value, dict) else None
-    if (not isinstance(value, dict) or set(value) != {"synthesis"}
-            or type(synthesis) is not bool):
-        raise ServiceError("invalid-channel")
-    return {"synthesis": synthesis}
+DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS = 15_000
+DEFAULT_TOOL_MAX_LIFETIME_MS = 1_800_000
 
 
+@dataclass(frozen=True)
 class ToolDefinition:
-    """Frozen host declaration of one executable tool.
+    """Frozen tool definition registered on an AgentServer."""
 
-    The spec fields describe the tool to the registry and the model; the
-    callbacks stay in memory and are never persisted.
-    """
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    execute: Callable[..., Any]
+    replay: str = "unsafe"
+    idempotent: bool = False
+    system: str | None = None
+    usage_prompt: str | None = None
+    parse: Callable[[Any], Any] | None = None
+    to_model: Callable[[Any], str] | None = None
+    to_model_parts: Callable[[Any], list[dict[str, Any]]] | None = None
+    background: dict[str, Any] | None = None
+    approval_policy: Any = None
 
-    def __init__(self, name, description, parameters, parse, execute, to_model,
-                 sources, replay):
-        self.name = name
-        self.description = description
-        self.parameters = parameters
-        self.parse = parse
-        self.execute = execute
-        self.to_model = to_model
-        self.sources = sources
-        self.replay = replay
+
+def read_deferred_names(value: Any, code: str = "invalid-profile") -> tuple[str, ...] | None:
+    """Validate and freeze a deferred_tools name list."""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise ServiceError(code)
+    if len(value) == 0:
+        return None
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or TOOL_NAME.fullmatch(item) is None:
+            raise ServiceError(code)
+        if item in seen or item in RESERVED_TOOL_NAMES:
+            raise ServiceError(code)
+        seen.add(item)
+        out.append(item)
+    return tuple(out)
 
 
-def _sources(sources) -> list:
-    """Freeze the declared material-source list; empty and unique strings."""
-    if sources is None:
-        return []
-    items = list(sources) if isinstance(sources, (list, tuple)) else None
-    if (items is None or any(not isinstance(item, str) or not item for item in items)
-            or len(set(items)) != len(items)):
+def _read_background(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not is_json_object(value):
         raise ServiceError("invalid-tool")
-    return items
+    only_keys(
+        value,
+        {"foregroundTimeoutMs", "maxLifetimeMs", "allowDetach", "kind",
+         "foreground_timeout_ms", "max_lifetime_ms", "allow_detach"},
+        "invalid-tool",
+    )
+    fg = value.get("foregroundTimeoutMs", value.get("foreground_timeout_ms"))
+    life = value.get("maxLifetimeMs", value.get("max_lifetime_ms"))
+    detach = value.get("allowDetach", value.get("allow_detach"))
+    kind = value.get("kind")
 
-
-def define_tool(*, name, description, parameters, execute, parse=None, to_model=None,
-                sources=None, replay="unsafe"):
-    """Validate and freeze one host tool declaration.
-
-    `parse` converts validated raw arguments (JSON value) into the execution
-    snapshot, `to_model` projects the saved evidence copy into model-visible
-    text, and `replay` declares whether a repeated dispatch of the same call
-    is externally safe. That declaration decides the call's pre-dispatch
-    fact: an `unsafe` call is committed as `running` before it leaves this
-    process. A `safe` one stays unrecorded until its host callback is
-    entered, and a crash before that entry leaves it not-executed.
-    """
-    if not isinstance(name, str) or _NAME.fullmatch(name) is None:
+    fg_ms = optional_positive_int(fg, "invalid-tool", minimum=100, maximum=60_000)
+    life_ms = optional_positive_int(life, "invalid-tool", minimum=1_000, maximum=7_200_000)
+    if detach is not None and type(detach) is not bool:
         raise ServiceError("invalid-tool")
-    if name in RESERVED_NAMES:
+    if kind is not None and kind != "service":
+        raise ServiceError("invalid-tool")
+    effective_fg = DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS if fg_ms is None else fg_ms
+    effective_life = DEFAULT_TOOL_MAX_LIFETIME_MS if life_ms is None else life_ms
+    if effective_fg >= effective_life:
+        raise ServiceError("invalid-tool")
+    result: dict[str, Any] = {}
+    if fg_ms is not None:
+        result["foregroundTimeoutMs"] = fg_ms
+    if life_ms is not None:
+        result["maxLifetimeMs"] = life_ms
+    if detach is not None:
+        result["allowDetach"] = detach
+    if kind is not None:
+        result["kind"] = kind
+    return result
+
+
+def define_tool(
+    *,
+    name: str,
+    description: str,
+    parameters: dict[str, Any],
+    execute: Callable[..., Any],
+    usage_prompt: str | None = None,
+    parse: Callable[[Any], Any] | None = None,
+    to_model: Callable[[Any], str] | None = None,
+    to_model_parts: Callable[[Any], list[dict[str, Any]]] | None = None,
+    replay: str | None = None,
+    idempotent: bool | None = None,
+    background: dict[str, Any] | None = None,
+    approval_policy: Any = None,
+) -> ToolDefinition:
+    """Validate and freeze one domain tool declaration."""
+    if not isinstance(name, str) or TOOL_NAME.fullmatch(name) is None:
+        raise ServiceError("invalid-tool")
+    if name in RESERVED_TOOL_NAMES:
         raise ServiceError("reserved-tool-name")
     if not isinstance(description, str) or not description:
         raise ServiceError("invalid-tool")
-    if not isinstance(parameters, dict) or parameters.get("type") != "object":
+    if not is_json_object(parameters) or parameters.get("type") != "object":
         raise ServiceError("invalid-tool")
-    if not callable(execute):
+    if usage_prompt is not None and (not isinstance(usage_prompt, str) or not usage_prompt.strip()):
         raise ServiceError("invalid-tool")
     if parse is not None and not callable(parse):
         raise ServiceError("invalid-tool")
+    if not callable(execute):
+        raise ServiceError("invalid-tool")
     if to_model is not None and not callable(to_model):
         raise ServiceError("invalid-tool")
-    if replay not in ("safe", "unsafe"):
+    if to_model_parts is not None and not callable(to_model_parts):
         raise ServiceError("invalid-tool")
-    return ToolDefinition(name, description, clone(parameters), parse, execute,
-                          to_model, _sources(sources), replay)
+    if replay is not None and replay not in ("safe", "unsafe"):
+        raise ServiceError("invalid-tool")
+    if idempotent is not None and type(idempotent) is not bool:
+        raise ServiceError("invalid-tool")
+    if (
+        approval_policy is not None
+        and approval_policy not in ("never", "always")
+        and not callable(approval_policy)
+    ):
+        raise ServiceError("invalid-tool")
+
+    is_idempotent = (idempotent is True) or (replay == "safe")
+    effective_replay = "safe" if is_idempotent else "unsafe"
+    parsed_bg = _read_background(background)
+
+    return ToolDefinition(
+        name=name,
+        description=description,
+        parameters=clone(parameters),
+        execute=execute,
+        replay=effective_replay,
+        idempotent=is_idempotent,
+        usage_prompt=usage_prompt.strip() if usage_prompt is not None else None,
+        parse=parse,
+        to_model=to_model,
+        to_model_parts=to_model_parts,
+        background=parsed_bg,
+        approval_policy=approval_policy,
+    )

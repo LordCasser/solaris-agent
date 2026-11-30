@@ -623,14 +623,31 @@ async function runLive(plan, items) {
   try {
     const [sdk, { chatCompletions }] = await Promise.all([import('../dist/src/index.js'), import('../dist/src/llm/protocol.js')]);
     dataDir = await mkdtemp(join(tmpdir(), 'solaris-annotation-'));
-    server = sdk.createAgentServer({ dataDir, protocol: observedProtocol(chatCompletions, trace), authorize: () => true,
+    const ch = channelInput(plan.arm, plan.unprompted);
+    const profile = sdk.defineProfile({
+      id: ch.name,
+      models: { default: ch.model, maxOutputTokens: ch.sampling.maxOutputTokens },
+      instructions: ch.instructions,
+      tools: ch.tools,
+      limits: {
+        maxTurnModelCalls: ch.limits.maxModelCalls,
+        maxTurnToolCalls: ch.limits.maxToolCalls,
+        turnDurationMs: ch.limits.timeoutMs,
+      },
+      ...(ch.toolScheduling !== undefined
+        ? { toolScheduling: { maxConcurrentTools: ch.limits.maxConcurrentTools ?? SLOTS } }
+        : {}),
+    });
+    server = await sdk.createAgentServer({ dataDir, protocol: observedProtocol(chatCompletions, trace),
       providers: [{ id: 'magpie', type: 'chat-completions', baseUrl: ENDPOINT, auth: { scheme: 'bearer', credentialRef: 'live-test' },
         outputLimitField: 'max_tokens', models: [{ id: 'glm-5.3-flash', wireModelId: WIRE_MODEL, contextTokens: plan.contextTokens, maxOutputTokens: MAX_OUTPUT_TOKENS }] }],
       resolveCredential: () => process.env.SOLARIS_REAL_KEY || 'placeholder',
-      registeredTools: businessTools(items, sdk, trace), channels: [sdk.defineInteractiveChannel(channelInput(plan.arm, plan.unprompted))],
+      registeredTools: businessTools(items, sdk, trace), profiles: [profile],
     });
-    const session = server.createSession({ channel: 'annotation', sessionId: randomUUID(), principal: { namespace: 'test', id: 'annotation' } });
-    row.result = await (await session.submit('annotation', plan.prompt)).wait();
+    const session = await server.createSession({ profileId: 'annotation', sessionId: randomUUID() });
+    await session.submit(plan.prompt);
+    await session.whenIdle();
+    row.result = session.turns().at(-1) ?? null;
   } catch (error) {
     row.failure = { phase: 'run', ...errorInfo(error) };
   }

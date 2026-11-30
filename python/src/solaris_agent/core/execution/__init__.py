@@ -1,9 +1,12 @@
-"""Execution strategies: generation loop, interactive turns, and workflows."""
+"""Unified 11-phase ConversationTurnDriver, 3-tier Quotas, and single-flight Selective Compaction."""
 
-from .generation import run_generation
-from .interactive import run_turn
-from .workflow import WorkflowContext, run_workflow
-from .loop import run_loop
+from .compaction import ConversationCompactor
+from .quotas import ToolWatchdog, TurnQuotaTracker
+from .turn_driver import ConversationTurnDriver
 
-__all__ = ["WorkflowContext", "run_generation", "run_loop", "run_turn",
-           "run_workflow"]
+__all__ = [
+    "ConversationCompactor",
+    "ConversationTurnDriver",
+    "ToolWatchdog",
+    "TurnQuotaTracker",
+]

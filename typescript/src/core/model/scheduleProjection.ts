@@ -1,6 +1,5 @@
-/** Frozen P2 scheduling input and its provider-only messages. */
+/** Frozen scheduling input and its provider-only messages. */
 import { isDeepStrictEqual } from 'node:util';
-import type { ToolSchedulingMode } from '../../definitions/interactiveChannel.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelMessage } from '../../llm/types.js';
 import { isJsonObject } from '../../util/json.js';
@@ -41,19 +40,17 @@ type ScheduleResult = {
 };
 
 export type ScheduleProjection = {
-  /** Absent on the original P2 format. Version 5 adds mode-specific notices. */
+  /** Absent on the original format. Version 5 uses unified active/settled notices. */
   readonly version?: 2 | 3 | 4 | 5;
   readonly limit: number;
-  /** Required by v1–v4. In v5, present only when there is an active task or barrier. */
+  /** Required by v1–v4. In v5, present only when there is an active task. */
   readonly xml?: string;
-  /** The send barrier's result and any late results selected for this request. */
+  /** Any late results selected for this request. */
   readonly results: readonly ScheduleResult[];
   /** Producers that contributed any visible metadata, count, or result. */
   readonly origins: readonly string[];
-  /** The call awaiting transmission of its committed result. */
+  /** Optional internal send barrier callRef. */
   readonly barrier?: string;
-  /** The frozen capability tier in v5. */
-  readonly mode?: ToolSchedulingMode;
   /** In v5, every task the model last saw in flight has settled. */
   readonly allSettled?: true;
 };
@@ -174,12 +171,13 @@ function snapshotXml(limit: number, tasks: readonly ScheduleView[], origins: Set
 }
 
 /** Show representatives in admission order without exposing queue assignments. */
-function activeXml(limit: number, tasks: readonly ScheduleView[]): string {
+function activeXml(limit: number, tasks: readonly ScheduleView[], barrier: string | undefined): string {
   const running = tasks.filter(task => task.state === 'running');
   const queued = tasks.filter(task => task.state === 'queued');
   const unassigned = queued.filter(task => task.queueId === undefined).length;
   let header = `<tasks view="active" concurrency_limit="${limit}" running_count="${running.length}" queued_count="${queued.length}"`;
   if (unassigned !== 0) header += ` unassigned_count="${unassigned}"`;
+  if (barrier !== undefined) header += ` awaiting_send="${xmlAttribute(barrier)}"`;
   const rows: string[] = [];
   if (running.length > 0) rows.push(taskLine('running', running[0]));
   if (queued.length > 0) rows.push(taskLine('next', queued[0]));
@@ -249,7 +247,7 @@ function selectResults(tasks: readonly ScheduleView[], delivered: ReadonlySet<st
 /** Freeze a view and the actual late-result selection without advancing delivery. */
 export function buildScheduleProjection(limit: number, tasks: readonly ScheduleView[], delivered: ReadonlySet<string>,
   barrier?: string, version: ScheduleVersion = 4,
-  options?: { readonly mode?: ToolSchedulingMode; readonly allSettled?: true },
+  options?: { readonly allSettled?: true },
 ): ScheduleProjection {
   if (!positiveInteger(limit)) throw corrupt();
   const byRef = new Map<string, ScheduleView>();
@@ -262,22 +260,21 @@ export function buildScheduleProjection(limit: number, tasks: readonly ScheduleV
   const origins = new Set<string>();
   if (barrier !== undefined) origins.add(barrier);
   if (version === 5) {
-    const { mode, allSettled } = options ?? {};
-    if (mode !== 'overlap' && mode !== 'control') throw corrupt();
-    if (mode === 'overlap' && barrier !== undefined) throw corrupt();
+    if (options !== undefined && !exactKeys(options as Record<string, unknown>, Object.keys(options).filter(k => k === 'allSettled'))) throw corrupt();
+    const { allSettled } = options ?? {};
     const active = tasks.filter(({ state }) => state === 'running' || state === 'queued' || state === 'awaiting-send');
     const needsNotice = active.length > 0 || barrier !== undefined;
     if (allSettled === true && needsNotice) throw corrupt();
     for (const { callRef } of active) origins.add(callRef);
-    const xml = needsNotice ? (mode === 'control' ? snapshotXml(limit, tasks, origins, barrier) : activeXml(limit, active)) : undefined;
+    const xml = needsNotice ? activeXml(limit, active, barrier) : undefined;
     const results = selectResults(tasks, delivered, waiting, version);
     for (const { callRef } of results) origins.add(callRef);
     return {
-      version: 5, limit, ...(xml === undefined ? {} : { xml }), results, origins: [...origins].sort(), mode,
+      version: 5, limit, ...(xml === undefined ? {} : { xml }), results, origins: [...origins].sort(),
       ...(barrier === undefined ? {} : { barrier }), ...(allSettled === true ? { allSettled: true as const } : {}),
     };
   }
-  if (options !== undefined && ('mode' in options || 'allSettled' in options)) throw corrupt();
+  if (options !== undefined && Object.keys(options).length > 0) throw corrupt();
   const xml = snapshotXml(limit, tasks, origins, barrier);
   const results = selectResults(tasks, delivered, waiting, version);
   for (const { callRef } of results) origins.add(callRef);
@@ -333,7 +330,8 @@ const [RUNNING_ROW, NEXT_ROW, TAIL_ROW] = TASK_ROWS;
 const QUEUED_ROWS = `${NEXT_ROW}(?:${TAIL_ROW})?`;
 const ACTIVE_XML = new RegExp(
   `^<tasks view="active" concurrency_limit="([1-9]\\d*)" running_count="\\d+" queued_count="\\d+"`
-    + `(?: unassigned_count="[1-9]\\d*")?(?:/>|>(?:${RUNNING_ROW}(?:${QUEUED_ROWS})?|${QUEUED_ROWS})\\n</tasks>)$`, 'u',
+    + `(?: unassigned_count="[1-9]\\d*")?(?: awaiting_send="(${ATTRIBUTE_TEXT})")?`
+    + `(?:/>|>(?:${RUNNING_ROW}(?:${QUEUED_ROWS})?|${QUEUED_ROWS})\\n</tasks>)$`, 'u',
 );
 
 /** Read a frozen envelope without taking any editable data from the live task table. */
@@ -346,18 +344,13 @@ export function readScheduleProjection(value: unknown): ScheduleProjection | und
     if (version !== 2 && version !== 3 && version !== 4 && version !== 5) throw corrupt();
     keys.push('version');
   }
-  let mode: ToolSchedulingMode | undefined;
   let allSettled: true | undefined;
   if (version === 5) {
-    if (value.mode !== 'overlap' && value.mode !== 'control') throw corrupt();
-    mode = value.mode;
-    keys.push('mode');
     if (value.allSettled !== undefined) {
-      if (value.allSettled !== true || xml !== undefined) throw corrupt();
+      if (value.allSettled !== true || xml !== undefined || barrier !== undefined) throw corrupt();
       allSettled = true;
       keys.push('allSettled');
     }
-    if (mode === 'overlap' && barrier !== undefined) throw corrupt();
   }
   if (xml !== undefined) keys.push('xml');
   if (barrier !== undefined) keys.push('barrier');
@@ -365,7 +358,7 @@ export function readScheduleProjection(value: unknown): ScheduleProjection | und
     || (barrier !== undefined && !reference(barrier)) || !Array.isArray(origins) || !Array.isArray(results)) throw corrupt();
   if (xml !== undefined) {
     if (typeof xml !== 'string' || Buffer.byteLength(xml, 'utf8') > SCHEDULE_XML_BYTES || INVALID_XML_CHAR.test(xml)) throw corrupt();
-    const notice = (mode === 'overlap' ? ACTIVE_XML : SNAPSHOT_XML).exec(xml);
+    const notice = (version === 5 ? ACTIVE_XML : SNAPSHOT_XML).exec(xml);
     if (notice?.[0] !== xml || notice[1] !== String(limit) || notice[2] !== (barrier === undefined ? undefined : xmlAttribute(barrier))) throw corrupt();
   }
   const originRefs: string[] = [];
@@ -413,7 +406,7 @@ export function readScheduleProjection(value: unknown): ScheduleProjection | und
     || Buffer.byteLength(resultData(selected), 'utf8') > SCHEDULE_RESULT_BYTES) throw corrupt();
   return {
     ...(version === undefined ? {} : { version }), limit, ...(xml === undefined ? {} : { xml }), results: selected, origins: originRefs,
-    ...(mode === undefined ? {} : { mode }), ...(barrier === undefined ? {} : { barrier }), ...(allSettled === true ? { allSettled } : {}),
+    ...(barrier === undefined ? {} : { barrier }), ...(allSettled === true ? { allSettled } : {}),
   };
 }
 
@@ -422,9 +415,8 @@ export function assertScheduleProjection(value: ScheduleProjection, views: reado
   const refs = new Set(value.origins);
   const tasks = views.filter(task => refs.has(task.callRef));
   const rebuilt = value.version === 5
-    ? buildScheduleProjection(value.limit, tasks, delivered, value.barrier, value.version, {
-      mode: value.mode, ...(value.allSettled === true ? { allSettled: true } : {}),
-    })
+    ? buildScheduleProjection(value.limit, tasks, delivered, value.barrier, value.version,
+      value.allSettled === true ? { allSettled: true } : undefined)
     : buildScheduleProjection(value.limit, tasks, delivered, value.barrier, value.version ?? 1);
   if (!isDeepStrictEqual(value, rebuilt)) throw corrupt();
 }
@@ -474,7 +466,7 @@ function hasSchedulingNotice(projection: ScheduleProjection): boolean {
 
 /** Freeze prior P2 blocks from the same History path used to build this answer. */
 export function attachSchedulingHistory(record: FrozenRequest, records: ReadonlyMap<string, unknown>): void {
-  if (record.purpose !== 'answer' || record.scheduling === undefined) return;
+  if (record.purpose !== 'turn' || record.scheduling === undefined) return;
   const entries: ScheduleHistoryEntry[] = [];
   const seen = new Set<string>();
   for (const message of record.messages) {
@@ -483,9 +475,7 @@ export function attachSchedulingHistory(record: FrozenRequest, records: Readonly
     seen.add(responseRef);
     const source = records.get(`request:${responseRef}`);
     if (!isJsonObject(source) || source.scheduling === undefined) continue;
-    // The History/codec binding validates the assistant's canonical body and
-    // ownership. An attempt or a request without a committed answer is no anchor.
-    if (source.purpose !== 'answer' || !isJsonObject(source.result)) throw corrupt();
+    if ((source.purpose !== 'turn' && source.purpose !== 'answer') || !isJsonObject(source.result)) throw corrupt();
     const scheduling = readScheduleProjection(source.scheduling);
     if (scheduling !== undefined && hasSchedulingNotice(scheduling)) entries.push({ responseRef, scheduling });
   }
@@ -503,9 +493,7 @@ export function lastVisibleScheduleProjection(
     if (responseRef === undefined) continue;
     const source = records.get(`request:${responseRef}`);
     if (!isJsonObject(source) || source.scheduling === undefined) continue;
-    // The History/codec binding validates the assistant's canonical body and
-    // ownership. An attempt or a request without a committed answer is no anchor.
-    if (source.purpose !== 'answer' || !isJsonObject(source.result)) throw corrupt();
+    if ((source.purpose !== 'turn' && source.purpose !== 'answer') || !isJsonObject(source.result)) throw corrupt();
     const scheduling = readScheduleProjection(source.scheduling);
     if (scheduling !== undefined && hasSchedulingNotice(scheduling)) return scheduling;
   }
@@ -641,9 +629,12 @@ export function schedulingMessages(messages: readonly ModelMessage[], current: S
   const receipts = new Map<string, string>();
   const output: ModelMessage[] = [];
   const instruction = current.version === 5
-    ? schedulingGuidance(current.limit, current.mode ?? 'control')
+    ? schedulingGuidance(current.limit)
     : guidance(current.limit, current.version);
   const prefix = messages.findIndex(message => message.role === 'system');
+  const alreadyHasV5Guidance = current.version === 5
+    && prefix !== -1
+    && messages[prefix]!.content.includes(instruction);
   if (prefix === -1) output.push({ role: 'system', content: instruction });
   for (const [index, message] of messages.entries()) {
     const ref = responseAnchor(message);
@@ -655,7 +646,11 @@ export function schedulingMessages(messages: readonly ModelMessage[], current: S
       }
     }
     rememberReceipt(message, calls, receipts);
-    output.push(index === prefix ? { ...message, content: `${message.content}\n\n${instruction}` } : message);
+    output.push(
+      index === prefix && !alreadyHasV5Guidance
+        ? { ...message, content: `${message.content}\n\n${instruction}` }
+        : message,
+    );
   }
   appendProjection(output, current, receipts);
   return output;

@@ -1,243 +1,320 @@
-"""Read-only projections of committed session, submission, and message facts."""
+"""Read-only tool facts, tool value, activity, response, context, and session views."""
 
+from pathlib import Path
+from typing import Any
+
+from ...definitions.provider import model_supports_image
 from ...errors import ServiceError
+from ...llm.chat_completions import estimate_input_tokens
+from ...records.closure import closed_boundary_index
+from ...records.conversation import (
+    CONVERSATION_PREFIX,
+    SESSION_META_KEY,
+    load_compaction_view,
+    load_conversation_messages,
+    load_conversation_turns,
+)
+from ...records.interaction import load_interactions
+from ...records.timeline import checked_timeline
 from ...util.json_copy import clone
-from ..conversation import RECORD_KEY, read_messages
-
-DEFAULT_LIMIT = 50
-MAX_LIMIT = 200
-DEFAULT_CURSOR = 0
-# Fixed public text of one in-turn interrupt note. The journal stores it.
-INTERRUPT_NOTE = "本轮回答采样已被打断。"
-# 只有声明了四类 point kind 的 channel 才能分叉(design-f9 六节):判据是 kind,
-# 不是"日志里是否已有分支记录"。
-REWIND_KINDS = ("interactive", "workflow")
-
-_TERMINAL_VIEWS = {"completed": ("output",), "failed": ("code",),
-                   "cancelled": (), "blocked": ("code",), "discarded": ("code",)}
-
-# The one retry table of the public surface. A failed submission publishes
-# `retryable` only for a verdict on the model request. Three of them answer
-# yes — `transport` and `rate-limit` never got a usable answer, and
-# `incomplete-stream` lost a started stream before it produced a result — so
-# one more send of the same request is worth trying. Every other verdict is a
-# deterministic judgement on this request or the result it produced, so
-# sending it again reproduces the same terminal. Everything else that can end
-# an input — a host deadline, an exhausted model/tool quota, an unknown
-# recovery outcome, rejected tool arguments, authorization, storage, damaged
-# records, a host exception — is not a verdict on the model request, so it
-# gets no field at all. `retryable` never enters a record: the fact is saved,
-# the verdict is derived here on read.
-_RETRYABLE_FAILURES = frozenset({"transport", "rate-limit",
-                                 "incomplete-stream"})
-_MODEL_FAILURES = frozenset({
-    # The rest of one send's protocol classification (llm/README), plus the two
-    # size verdicts this SDK reaches on the same request: context-budget
-    # before dispatch and model-output-too-large after it.
-    "transport", "rate-limit", "model-error", "model-auth",
-    "invalid-request", "invalid-stream", "context-overflow", "context-budget",
-    "model-output-too-large", "model-stream-too-large", "protocol-closed",
-    "invalid-usage", "unsupported-finish-reason",
-    # The default transport is missing: sending again in this process
-    # reproduces the failure. Installing the extra is a new runtime.
-    "unsupported-capability",
-})
+from ..context.messages import assemble_system_prompt, build_model_messages
+from ..context.units import build_logical_units
+from ..model.request import build_wire_payload
+from ..model.selection import lookup_catalog_model, resolve_context_budget
+from ..model.skill_catalog import load_active_skills, render_skill_catalog
+from ..tool.evidence import has_delivered_inbox_artifacts, load_evidence_value
+from ..tool.registry import assemble_conversation_tools
 
 
-def model_retryable(code: str) -> bool | None:
-    """The retry classification of one model failure, or None for any other.
-
-    This answers one question: may a host that retries on failure send the
-    same request again? True means the failure looks transient (transport,
-    rate limit, a stream cut off before its result); False means retrying
-    reproduces it. It is **not** a promise that the terminal can be resumed in
-    place, that a remote side effect may be performed twice, or that this SDK
-    already retried the request.
-    """
-    if code in _RETRYABLE_FAILURES:
-        return True
-    if code in _MODEL_FAILURES:
-        return False
-    return None
-
-
-def submission_view(record: dict, turn: dict | None = None) -> dict:
-    """Project one input's result as the Submission.wait() surface.
-
-    The turn owns the terminal when the input has one: `completed` carries the
-    business output, `cancelled` a saved stop decision, and `failed` /
-    `blocked` their stable code. Blocked stays distinct from failed: unknown
-    authorization is a checkpoint, not a failure. An input without a turn —
-    a queued delivery dropped as `discarded`, or a channel whose input is its
-    own processing record — projects its own delivery state.
-
-    A `failed` terminal also publishes the optional diagnostic the record
-    kept (`details`) and, for a model failure, its retry classification
-    (`retryable`, see `model_retryable`). Both sit beside `code` rather than
-    inside a nested error object, and either is absent when the record has
-    nothing to say. Only `failed` carries them: `blocked` is a checkpoint,
-    `discarded` a cascade the input never ran, and `cancelled` a decision.
-
-    This is the single read of a replayed terminal record, so a record without
-    its required fields (status, output, code, requestId) is a corrupt session
-    and never a bare lookup error.
-    """
-    source = turn if turn is not None else record
-    if not isinstance(source, dict) or not isinstance(source.get("requestId"), str):
-        raise ServiceError("corrupt-session", 503)
-    status = source.get("status")
-    required = _TERMINAL_VIEWS.get(status)
-    if required is None:
-        raise ServiceError("corrupt-session", 503)
-    if any(field not in source for field in required):
-        raise ServiceError("corrupt-session", 503)
-    if "code" in required and not isinstance(source["code"], str):
-        raise ServiceError("corrupt-session", 503)
-    view = {"status": status}
-    if status == "completed":
-        view["output"] = source["output"]
-    elif status != "cancelled":
-        view["code"] = source["code"]
-        if status == "failed":
-            _failure_fields(view, source)
-    return view
-
-
-def _failure_fields(view, source) -> None:
-    """Copy the failure's diagnostic and derive its retry class, if any."""
-    if "details" in source:
-        try:
-            view["details"] = clone(source["details"])
-        except (TypeError, ValueError, OverflowError):
-            raise ServiceError("corrupt-session", 503) from None
-    retryable = model_retryable(source["code"])
-    if retryable is not None:
-        view["retryable"] = retryable
-
-
-def session_view(session_id, channel, kind, status, created_at, loop=None,
-                 implementation=None) -> dict:
-    """Project the minimal Session.view() summary.
-
-    `status` is the caller's committed projection: the open turn, else the
-    pending queue, else the latest terminal — a session that never took work
-    reads `open`. `loop` is the caller's schedule projection; it is attached
-    only when the session has one, so other channels keep their exact shape.
-    `implementation` is the caller's binding projection (`boundHash`,
-    `availableHash`, `compatible`); it is attached only for a bound session,
-    so journals written before bindings existed keep their exact shape.
-    `capabilities` is present for every kind: it declares the session-level
-    operations the caller may ask for, and only the on/off facts that follow
-    from the kind rather than from current state (design-f9 §六) — a session
-    that has never forked still supports rewind.
-    """
-    view = {
-        "sessionId": session_id,
-        "channel": channel,
-        "kind": kind,
-        "status": status,
-        "createdAt": created_at,
-        "capabilities": {"rewind": kind in REWIND_KINDS,
-                         "manualCompact": kind == "interactive",
-                         "interruptInTurn": kind == "interactive"},
-    }
-    if loop is not None:
-        view["loop"] = loop
-    if implementation is not None:
-        view["implementation"] = implementation
-    return view
-
-
-def message_page(messages, cursor=DEFAULT_CURSOR, limit=DEFAULT_LIMIT) -> dict:
-    """Paginate public turn messages by physical index; the prefix stays private.
-
-    `messages` is the full physical history including the system prefix at
-    index 0. User, assistant and tool messages are public, and one in-turn
-    interrupt note is projected once from its own physical index. Tool entries
-    carry the bounded projection text, never the raw evidence value. `cursor`
-    is the physical index to read from, `nextCursor` continues after the page.
-    `limit` is bounded by 1..`MAX_LIMIT`.
-
-    This is the list-layer page used by `history_page`; a caller reading a
-    records snapshot goes through that entry so the snapshot owns its history.
-    """
-    bounds(cursor, limit)
-    public = []
-    for message in messages:
-        if message["index"] < max(cursor, 1):
+def project_tool_facts(
+    records: dict[str, Any],
+    *,
+    conversation_id: str | None = None,
+    turn_id: str | None = None,
+    limit: int | None = None,
+    cursor: int = 0,
+) -> list[dict[str, Any]]:
+    """Return committed tool call fact summaries in journal order."""
+    items: list[dict[str, Any]] = []
+    for key, val in records.items():
+        if not key.startswith("call:") or not isinstance(val, dict):
             continue
-        entry = _public_entry(message)
-        if entry is not None:
-            public.append(entry)
-    page = public[:limit]
-    next_cursor = page[-1]["index"] + 1 if len(public) > limit else None
-    return {"messages": clone(page), "nextCursor": next_cursor}
+        if conversation_id is not None and val.get("conversationId") != conversation_id:
+            continue
+        if turn_id is not None and val.get("turnId") != turn_id:
+            continue
+        fact: dict[str, Any] = {
+            "callRef": val.get("callRef"),
+            "conversationId": val.get("conversationId"),
+            "name": val.get("name"),
+            "status": val.get("status"),
+            "turnId": val.get("turnId"),
+            "requestId": val.get("requestId"),
+            "dispatchStarted": bool(val.get("dispatchStarted", False)),
+        }
+        if "interactionId" in val:
+            fact["interactionId"] = val["interactionId"]
+        if "error" in val:
+            fact["error"] = val["error"]
+        if "evidence" in val and isinstance(val["evidence"], dict):
+            fact["evidenceBytes"] = val["evidence"].get("bytes")
+            if "artifactRef" in val["evidence"]:
+                fact["artifactRef"] = val["evidence"]["artifactRef"]
+        items.append(fact)
+    sliced = items[cursor:]
+    if limit is not None:
+        sliced = sliced[:limit]
+    return sliced
 
 
-def _public_entry(message):
-    """One public message, or None for a private system slot.
+def project_tool_value(records: dict[str, Any], artifacts_dir: Path, call_ref: str) -> Any:
+    raw = records.get(f"call:{call_ref}")
+    if not isinstance(raw, dict):
+        return None
+    return load_evidence_value(raw.get("evidence"), artifacts_dir)
 
-    An interrupt note is projected once from its physical index. The body is
-    the fixed sentence, not a model instruction, and the slot is not renumbered.
-    Any other shape of that kind is damage.
-    """
-    if message.get("kind") == "interrupt":
-        request_id = message.get("requestId")
-        turn_id = message.get("turnId")
-        if (message.get("role") != "system"
-                or message.get("content") != INTERRUPT_NOTE
-                or not isinstance(request_id, str) or not request_id
-                or not isinstance(turn_id, str) or not turn_id):
-            raise ServiceError("corrupt-session", 503)
-        return {"index": message["index"], "role": "system",
-                "kind": "interrupt", "content": INTERRUPT_NOTE,
-                "requestId": request_id, "turnId": turn_id}
-    if message.get("role") in ("user", "assistant", "tool"):
-        return message
+
+def project_session_view(
+    *,
+    records: dict[str, Any],
+    implementation_info: dict[str, Any] | None,
+    session_id: str,
+) -> dict[str, Any]:
+    meta = records.get(SESSION_META_KEY) or {}
+    tl = checked_timeline(records)
+    branch = tl.get("current")
+    convs: list[dict[str, Any]] = []
+    for key, val in records.items():
+        if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict):
+            convs.append({
+                "conversationId": val["conversationId"],
+                "parentId": val.get("parentId"),
+                "depth": val["depth"],
+                "remainingDepth": val["remainingDepth"],
+                "profileKey": val["profileKey"],
+                "retention": val["retention"],
+                "lifecycle": val["lifecycle"],
+                **({"pauseReason": val["pauseReason"]} if "pauseReason" in val else {}),
+                **({"metadata": clone(val["metadata"])} if "metadata" in val else {}),
+                "messageCount": val["messageCount"],
+            })
+    pending_interactions = load_interactions(records, status="pending")
+    return {
+        "sessionId": session_id,
+        "rootProfileId": meta.get("rootProfileId"),
+        "foregroundConversationId": meta.get("foregroundConversationId", "main"),
+        "branch": branch,
+        "conversations": convs,
+        "pendingInteractionCount": len(pending_interactions),
+        "implementation": implementation_info,
+    }
+
+
+def project_conversation_activity(
+    records: dict[str, Any],
+    conversation_id: str,
+    *,
+    live_phase: str | None = None,
+) -> dict[str, Any]:
+    conv = records.get(f"{CONVERSATION_PREFIX}{conversation_id}") or {}
+    turns = load_conversation_turns(records, conversation_id)
+    active_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
+    pending = load_interactions(records, conversation_id=conversation_id, status="pending")
+    return {
+        "conversationId": conversation_id,
+        "lifecycle": conv.get("lifecycle", "idle"),
+        **({"pauseReason": conv["pauseReason"]} if "pauseReason" in conv else {}),
+        "phase": live_phase or ("Idle" if conv.get("lifecycle") == "idle" else "Paused"),
+        "activeTurnId": active_turn["turnId"] if active_turn else None,
+        "pendingInteractions": [p["interactionId"] for p in pending],
+    }
+
+
+def project_watch_snapshot(
+    *,
+    records: dict[str, Any],
+    session_id: str,
+    commit_seq: int,
+    drivers: dict[str, Any],
+    conversation_id: str | None = None,
+) -> dict[str, Any]:
+    """Build the initial ``snapshot`` event delivered immediately upon ``watch()`` subscription."""
+    convs: list[dict[str, Any]] = []
+    total_pending = 0
+    for key, val in records.items():
+        if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+            continue
+        cid = val["conversationId"]
+        if conversation_id is not None and cid != conversation_id:
+            continue
+        turns = load_conversation_turns(records, cid)
+        active_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
+        pending = load_interactions(records, conversation_id=cid, status="pending")
+        total_pending += len(pending)
+        drv = drivers.get(cid)
+        lc = val.get("lifecycle", "idle")
+        default_phase = (
+            "Closed" if lc == "closed"
+            else "Paused" if lc == "paused"
+            else "Sampling" if lc == "active"
+            else "Idle"
+        )
+        phase = drv.phase if (drv is not None and drv.is_running) else default_phase
+        convs.append({
+            "conversationId": cid,
+            "parentId": val.get("parentId"),
+            "profileKey": val["profileKey"],
+            "depth": val["depth"],
+            "lifecycle": lc,
+            **({"pauseReason": val["pauseReason"]} if "pauseReason" in val else {}),
+            "phase": phase,
+            "activeTurnId": active_turn["turnId"] if active_turn else None,
+            "pendingInteractions": len(pending),
+        })
+
+    if conversation_id is not None and not convs:
+        raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
+
+    return {
+        "type": "snapshot",
+        "sessionId": session_id,
+        "commitSeq": commit_seq,
+        "conversations": convs,
+        "pendingInteractionCount": total_pending,
+    }
+
+
+def project_live_conversation_budget_and_context(
+    *,
+    session: Any,
+    conversation_id: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute zero-side-effect real-time window budget snapshot and full context view."""
+    conv = session.get_conversation(conversation_id)
+    if conv is None:
+        raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
+    profile = session.get_profile(conv["profileKey"])
+    active_binding = conv["activeBinding"]
+
+    model_key = active_binding.get("model", profile.models["default"])
+    effort = active_binding["effort"] if "effort" in active_binding else profile.models.get("defaultEffort")
+    max_out_opt = active_binding.get("maxOutputTokens")
+    _provider, model_entry = lookup_catalog_model(session.providers, model_key)
+    entry_max = int(model_entry["maxOutputTokens"])
+    resolved_max_out = min(
+        int(max_out_opt if max_out_opt is not None else profile.models.get("maxOutputTokens", entry_max)),
+        entry_max,
+    )
+    raw_budget = resolve_context_budget(profile, model_entry, resolved_max_out)
+
+    raw_msgs = load_conversation_messages(session.records, conversation_id)
+    comp_view = load_compaction_view(session.records, conversation_id)
+    has_compacted_span = bool(
+        isinstance(comp_view, dict)
+        and any(e.get("kind") == "compact" for e in comp_view.get("entries") or ())
+    )
+    assembled = assemble_conversation_tools(
+        profile=profile,
+        conv_record=conv,
+        registered_tools=session.registered_tools,
+        has_compaction_view=has_compacted_span,
+        has_inbox_artifacts=has_delivered_inbox_artifacts(session.records, conversation_id),
+    )
+    loaded_skills = load_active_skills(profile, active_binding.get("loadedSkills") or [])
+    catalog_text = render_skill_catalog(profile)
+    sys_prompt = assemble_system_prompt(
+        profile=profile,
+        active_binding=active_binding,
+        active_tool_defs=assembled["tools"],
+        loaded_skills=loaded_skills,
+        skill_catalog_text=catalog_text,
+        has_delegation=assembled["flags"]["has_delegation"],
+        can_spawn=assembled["flags"]["can_spawn"],
+        can_comm=assembled["flags"]["can_comm"],
+        has_submit_output=assembled["flags"]["has_submit_output"],
+        has_ask_user=assembled["flags"]["has_ask_user"],
+        scheduling_limit=assembled["flags"]["scheduling_limit"],
+    )
+    wire_msgs = build_model_messages(
+        system_prompt=sys_prompt,
+        raw_messages=raw_msgs,
+        compaction_view=comp_view,
+        staged_backfills=list(conv.get("stagedBackfills") or []),
+        supports_image=model_supports_image(model_entry),
+        artifacts_dir=session.artifacts_dir,
+        hydrate_artifacts=False,
+        target_model_key=model_key,
+    )
+    wire_tools = assembled["wire_tools"]
+    payload = build_wire_payload(
+        model_entry=model_entry,
+        messages=wire_msgs,
+        tools=wire_tools if wire_tools else None,
+        max_output_tokens=resolved_max_out,
+        reasoning_effort=effort,
+    )
+    est_tokens = estimate_input_tokens(payload)
+    avail = raw_budget["availableInputTokens"]
+    rem = avail - est_tokens
+    ratio = (est_tokens / avail) if avail > 0 else 1.0
+
+    budget_snapshot: dict[str, Any] = {
+        "contextTokens": raw_budget["contextTokens"],
+        "headroomTokens": raw_budget["headroomTokens"],
+        "reservedOutputTokens": resolved_max_out,
+        "availableInputBudget": avail,
+        "estimatedInputTokens": est_tokens,
+        "remainingInputTokens": rem,
+        "ratio": ratio,
+        "softTriggerTokens": raw_budget["softTriggerTokens"],
+        "blockingTriggerTokens": raw_budget["blockingTriggerTokens"],
+    }
+
+    closed_end = closed_boundary_index(session.records, conversation_id, raw_msgs)
+    closed_msgs = [m for m in raw_msgs if m["index"] < closed_end]
+    units, _, _ = build_logical_units(closed_msgs, comp_view)
+    closed_units_view = [
+        {
+            "unitId": u["unitId"],
+            "kind": u["kind"],
+            "startMsgIndex": u["startMsgIndex"],
+            "endMsgIndex": u["endMsgIndex"],
+            **({"summaryId": u["summaryId"], "summary": u["summary"]} if u["kind"] == "compact" else {}),
+        }
+        for u in units
+    ]
+
+    context_view: dict[str, Any] = {
+        "conversationId": conversation_id,
+        "commitSeq": session.journal.seq,
+        "messageCount": len(raw_msgs),
+        "compaction": clone(comp_view) if comp_view is not None else None,
+        "closedUnits": closed_units_view,
+        "budget": clone(budget_snapshot),
+        **clone(budget_snapshot),
+    }
+    return clone(budget_snapshot), context_view
+
+
+def project_conversation_context(records: dict[str, Any], conversation_id: str) -> dict[str, Any]:
+    msgs = load_conversation_messages(records, conversation_id)
+    comp = load_compaction_view(records, conversation_id)
+    return {
+        "conversationId": conversation_id,
+        "messageCount": len(msgs),
+        "compaction": comp,
+    }
+
+
+def project_last_response(records: dict[str, Any], conversation_id: str) -> dict[str, Any] | None:
+    turns = load_conversation_turns(records, conversation_id)
+    for t in reversed(turns):
+        if t.get("status") == "completed":
+            return {
+                "turnId": t["turnId"],
+                "requestId": t.get("requestId"),
+                "output": t.get("output"),
+                "responseRef": t.get("responseRef"),
+                "finishedAt": t.get("finishedAt"),
+            }
     return None
-
-
-def history_page(records, *, cursor=None, limit=DEFAULT_LIMIT) -> dict:
-    """Project one bounded page of the main conversation's public history.
-
-    Transitional name: F11-2 converges this into the single public paging entry
-    (session.messages delegates here plus authorization) and `message_page`
-    becomes the list-layer helper. `records` is one fixed journal snapshot; the
-    function reads only its main conversation, so a later branch-filtered
-    snapshot can be passed in unchanged. It authorizes nothing, awaits nothing
-    and writes nothing.
-
-    The page is the one `message_page` gives: physical indexes from `cursor`
-    (0 starts at the first public message), the index-0 prefix never returned,
-    `limit` bounded by 1..200. The bounds are refused before the snapshot is
-    consulted, so an unusable request never reads a history it will not get,
-    and the paging rule itself stays in `message_page`. A snapshot whose main
-    conversation record is missing or malformed is damaged rather than empty:
-    the read fails as corrupt-session, and a non-interactive session never
-    reaches this function because the session layer refuses it with
-    unsupported-capability.
-    """
-    start = DEFAULT_CURSOR if cursor is None else cursor
-    bounds(start, limit)
-    return message_page(_history(records), start, limit)
-
-
-def _history(records) -> list:
-    """The committed physical history of the main conversation."""
-    conversation = records.get(RECORD_KEY) if isinstance(records, dict) else None
-    if not isinstance(conversation, dict):
-        raise ServiceError("corrupt-session", 503)
-    return read_messages(records, conversation)
-
-
-def bounds(cursor, limit) -> None:
-    """Refuse a paging request no page could honour: both bounds are declared.
-
-    This is the session-wide bounded-list rule (default 50, range 1..`MAX_LIMIT`),
-    so the message page and the safe-point page answer the same way.
-    """
-    if type(cursor) is not int or cursor < 0:
-        raise ServiceError("invalid-input")
-    if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
-        raise ServiceError("invalid-input")
-

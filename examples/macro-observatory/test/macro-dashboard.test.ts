@@ -42,17 +42,21 @@ function quote(symbol:string,at:number,instrument=symbol,currency='USD',series:Q
   return {symbol,name:symbol,group:'equity',currency,instrument,price,previousClose:null,changePct:null,asOf:at,sourceUrl:'https://example.invalid',status:'reference',series};
 }
 
-test('authenticated latest includes pending closure evidence and preserves missing publication times',async t=>{
+test('authenticated latest includes pending closure evidence, active tracking threads, and /api/threads ledger',async t=>{
   const store=demoStore(),base=store.latest('hourly')!,at=Date.now();
-  const snapshot={...structuredClone(base.snapshot),id:'held-api-snapshot',collectedAt:at,sources:[{id:'pending-source',region:'Global',title:'Source headline',url:'https://news.example/important',excerpt:'An important but unverified lead',publishedAt:null,retrievedAt:at}],changes:undefined};
-  store.holdInformation([{region:'Global',headline:'A material lead',detail:'Needs verification after reopening',sourceIds:['pending-source']}],snapshot);
+  const snapshot={...structuredClone(base.snapshot),id:'held-api-snapshot',collectedAt:at,sources:[{id:'pending-source',region:'Global' as const,title:'Source headline',url:'https://news.example/important',excerpt:'An important but unverified lead',publishedAt:null,retrievedAt:at}],changes:{baselineId:null,since:null,newsSourceIds:[],unverifiedSourceIds:[],marketMoves:[]}};
+  store.holdInformation([{region:'Global',domain:'geopolitics_energy',headline:'A material lead',detail:'Needs verification after reopening',sourceIds:['pending-source']}],snapshot);
   const {base:url,headers}=await serve(t,store);
   assert.equal((await fetch(`${url}/api/latest`)).status,401);
+  assert.equal((await fetch(`${url}/api/threads`)).status,401);
   const latest=await fetch(`${url}/api/latest`,{headers}).then(r=>r.json());
   assert.equal(latest.heldInformation.length,1);
   assert.equal(latest.heldInformation[0].sources[0].publishedAt,null);
   assert.equal(latest.heldInformation[0].sources[0].url,'https://news.example/important');
   assert.equal(latest.heldInformation[0].recordedAt,at);
+  assert.ok(Array.isArray(latest.activeThreads)&&latest.activeThreads.length>=2);
+  const threadsRes=await fetch(`${url}/api/threads`,{headers}).then(r=>r.json());
+  assert.ok(Array.isArray(threadsRes.items)&&threadsRes.items.some((item:{id:string;updateCount:number})=>item.id==='ai-capex-semiconductor-cycle'&&item.updateCount>=4));
 });
 
 test('latest market follows the newest usable collected snapshot without changing published reports',async t=>{

@@ -23,6 +23,8 @@ pub(crate) fn record(available_hash: &str, at: &str) -> Value {
     })
 }
 
+pub(crate) use record as binding_record;
+
 /// 校验一份重放出的绑定记录,返回其绑定哈希;形状偏离是会话损坏。
 pub(crate) fn checked_bound(value: &Value) -> Result<String> {
     let object = value

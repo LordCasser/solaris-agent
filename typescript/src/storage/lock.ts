@@ -21,11 +21,13 @@ function alreadyOpen(): ServiceError {
 /** Exclusive lifecycle lock over one data directory (SQLite BEGIN EXCLUSIVE).
 
     The lock is an open `BEGIN EXCLUSIVE` transaction on a SQLite database
-    file inside the volume: the OS releases it when the owning process dies,
-    so a crashed owner cannot wedge the volume — no stale lockfile remains to
-    remove. SQLite's file locks are per-process, so a same-process second
-    acquire is refused by the owners set. The database file itself may remain
-    after close; ownership is the held transaction, not the file's existence. */
+    file inside the volume: SQLite opens the database descriptor with
+    `O_CLOEXEC` (`FD_CLOEXEC`) so tool-spawned child processes never inherit
+    the lock handle across `exec`, and the OS releases it when the owning
+    process dies so a crashed owner cannot wedge the volume. SQLite's file
+    locks are per-process, so a same-process second acquire is refused by the
+    owners set. The database file itself may remain after close; ownership is
+    the held transaction, not the file's existence. */
 export class VolumeLock {
   readonly path: string;
   private readonly real: string;

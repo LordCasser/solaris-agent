@@ -6,16 +6,26 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createMacroService, snapshotMaterial, type MacroOptions } from '../src/macro/service.js';
+import { createMacroService, roundMetaForTurn, snapshotMaterial, type MacroOptions } from '../src/macro/service.js';
 import { createMacroHttpServer } from '../src/macro/http.js';
 import { demoStore } from '../src/macro/demo.js';
 import { createFinanceKnowledgeServer } from '../src/macro/knowledge.js';
 import type { Draft, Snapshot } from '../src/macro/types.js';
-import { ModelError, type InputView } from 'solaris-agent';
+import { ModelError } from 'solaris-agent';
 import type { ModelEvent, ProviderProtocol } from '../src/macro/protocol.js';
 
-const finish=(text:string):ModelEvent=>({type:'result',stop:'tools',text:'',toolCalls:[{id:'finish',name:'end',arguments:JSON.stringify({text})}]});
-function answer(snapshot:Snapshot):Draft {return {snapshotId:snapshot.id,title:'测试简报',summary:'证据驱动',regime:'观察',developments:[{region:'US',headline:'事件',detail:'受控证据',sourceIds:['source']}],transmission:[],outlook:'等待验证',forecasts:[],risks:[],memory:`前轮 ${snapshot.history.total}`,calibrationNotes:[]};}
+const finish=(text:string,id='finish'):ModelEvent=>({type:'result',stop:'tools',text:'',toolCalls:[{id,name:'submit_turn_output',arguments:JSON.stringify({text})}]});
+function answer(snapshot:Snapshot):Draft {
+  const sourceId=snapshot.sources[0]?.id??'source';
+  return {
+    snapshotId:snapshot.id,title:'测试简报',summary:'证据驱动',regime:'观察',
+    structuralBackdrop:[{region:'US',issue:'财政与利率约束',interaction:'持续验证',pressure:'elevated',sourceIds:[sourceId]}],
+    developments:[{region:'US',domain:'monetary_fiscal',headline:'事件',detail:'受控证据',sourceIds:[sourceId]}],
+    transmission:[],
+    threads:[{id:'us-macro-watch',title:'美国宏观主线',domain:'monetary_fiscal',status:'monitoring',hypothesis:'观察政策传导',latestEvidence:'受控证据',falsificationTriggers:'利率反转',watchSymbols:[],watchQueries:[],sourceIds:[sourceId]}],
+    charts:[],outlook:'等待验证',forecasts:[],risks:['尾部扰动'],memory:`前轮 ${snapshot.history.total}`,calibrationNotes:[],heldReviews:[],
+  };
+}
 const protocol=(mutate?:(draft:Draft)=>void):ProviderProtocol=>({async *stream(request){
   const tool=request.payload.messages.find(m=>m.role==='tool');
   if(!tool){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
@@ -26,34 +36,47 @@ const protocol=(mutate?:(draft:Draft)=>void):ProviderProtocol=>({async *stream(r
 type CorrectionPlan={citationErrors?:Partial<Record<Snapshot['kind'],number>>;schemaErrors?:Partial<Record<Snapshot['kind'],number>>;largeOutput?:Partial<Record<Snapshot['kind'],boolean>>;waitForCorrection?:Snapshot['kind']};
 function correctionProtocol(plan:CorrectionPlan={}) {
   const candidates=new Map<string,number>(),toolRequests=new Map<string,number>(),snapshots=new Map<string,string[]>();
-  const corrections:{kind:Snapshot['kind'];previousOutput:string;feedback:{error:string;sources:{id:string;title:string}[]}}[]=[];
+  const corrections:{kind:Snapshot['kind'];previousOutput:string;feedback:{error:string;sources:{id:string;region:string;title:string}[]}}[]=[];
   let waitingResolve!:()=>void,waited=false;
   const waiting=new Promise<void>(resolve=>{waitingResolve=resolve;});
   const protocol:ProviderProtocol={async *stream(request,signal){
-    const material=JSON.parse(request.payload.messages.find(m=>m.role==='user')!.content) as {task:Snapshot['kind'];scheduledAt:number;previousOutput?:string;validationFeedback?:string};
+    const material=JSON.parse(request.payload.messages.find(m=>m.role==='user')!.content) as {task:Snapshot['kind'];scheduledAt:number};
     const key=`${material.task}:${material.scheduledAt}`;
-    const tool=request.payload.messages.find(m=>m.role==='tool');
-    if(!tool){toolRequests.set(key,(toolRequests.get(key)??0)+1);yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
-    const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
-    const values=snapshots.get(key)??[];values.push(JSON.stringify(snapshot));snapshots.set(key,values);
-    const attempt=(candidates.get(key)??0)+1;
-    if(material.previousOutput!==undefined) {
-      assert.equal(typeof material.validationFeedback,'string');
-      corrections.push({kind:material.task,previousOutput:material.previousOutput,feedback:JSON.parse(material.validationFeedback!)});
+    const callsById=new Map<string,{name:string;arguments:string}>();
+    for(const message of request.payload.messages) {
+      if(message.role==='assistant') {
+        for(const call of message.toolCalls??[])callsById.set(call.id,{name:call.name,arguments:call.arguments});
+      }
     }
-    if(plan.waitForCorrection===material.task&&material.previousOutput!==undefined&&attempt===2&&!waited) {
+    const toolMessages=request.payload.messages.filter((m):m is Extract<typeof m,{role:'tool'}>=>m.role==='tool');
+    const snapshotReceipt=toolMessages.find(m=>callsById.get(m.callId)?.name==='macro_snapshot');
+    if(!snapshotReceipt){toolRequests.set(key,(toolRequests.get(key)??0)+1);yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
+    const snapshot=JSON.parse(snapshotReceipt.content.split('\n[artifact:')[0]) as Snapshot;
+    const values=snapshots.get(key)??[];values.push(JSON.stringify(snapshot));snapshots.set(key,values);
+    const submitReceipts=toolMessages.filter(m=>callsById.get(m.callId)?.name==='submit_turn_output');
+    const attempt=(candidates.get(key)??0)+1;
+    if(submitReceipts.length>0) {
+      const lastReceipt=submitReceipts.at(-1)!;
+      const prevCall=callsById.get(lastReceipt.callId)!;
+      const previousOutput=(JSON.parse(prevCall.arguments) as {text:string}).text;
+      const parsedReceipt=JSON.parse(lastReceipt.content) as {accepted:boolean;feedback:string};
+      assert.equal(parsedReceipt.accepted,false);
+      assert.equal(typeof parsedReceipt.feedback,'string');
+      corrections.push({kind:material.task,previousOutput,feedback:JSON.parse(parsedReceipt.feedback)});
+    }
+    if(plan.waitForCorrection===material.task&&submitReceipts.length>0&&attempt===2&&!waited) {
       waited=true;waitingResolve();await delay(60_000,undefined,{signal});
     }
     candidates.set(key,attempt);
     const schemaFailures=plan.schemaErrors?.[material.task]??0,citationFailures=plan.citationErrors?.[material.task]??0;
     let output:any=answer(snapshot);
     if(plan.largeOutput?.[material.task])output={...output,
-      summary:'策'.repeat(1000),outlook:'判'.repeat(1800),memory:'史'.repeat(3000),risks:Array.from({length:10},()=> '险'.repeat(500)),
-      transmission:Array.from({length:8},()=>({from:'起'.repeat(100),to:'终'.repeat(100),mechanism:'因'.repeat(800),confidence:'medium',sourceIds:['source']})),
+      summary:'策'.repeat(1000),outlook:'判'.repeat(1800),memory:'史'.repeat(2400),risks:Array.from({length:8},()=> '险'.repeat(500)),
+      transmission:Array.from({length:8},()=>({from:'起'.repeat(100),to:'终'.repeat(100),channel:'valuation_rates',mechanism:'因'.repeat(800),confidence:'medium',sourceIds:['source']})),
     };
     if(attempt<=schemaFailures)delete output.title;
     else if(attempt<=schemaFailures+citationFailures)output.developments[0].sourceIds=['invented'];
-    yield finish(JSON.stringify(output));
+    yield finish(JSON.stringify(output),`finish-${attempt}`);
   }};
   return {protocol,candidates,toolRequests,snapshots,corrections,waiting};
 }
@@ -69,8 +92,9 @@ async function fixture(t:TestContext,overrides:Partial<MacroOptions>={}) {
 }
 async function settle(service:Awaited<ReturnType<typeof createMacroService>>) {
   for(let i=0;i<500;i++) {
-    const views=await Promise.all([...service.sessions.values()].map(async session=>({loop:session.view().loop as {status?:string}|undefined,input:session.listInputs({limit:200}).items.at(-1)})));
-    if(views.every(v=>['completed','failed'].includes(v.input?.status??'')&&['waiting','stopped','blocked'].includes(v.loop?.status??''))){await service.sync();return;}
+    const status=await service.status();
+    const views=[...service.sessions].map(([kind,session])=>({job:status.jobs.find(item=>item.kind===kind),turn:session.turns().at(-1)}));
+    if(views.length===2&&views.every(v=>['completed','failed'].includes(v.turn?.status??'')&&['waiting','stopped'].includes(v.job?.status??''))){await service.sync();return;}
     await delay(5);
   }
   throw new Error('Macro rounds did not finish');
@@ -81,7 +105,7 @@ test('status reads a completed round without publishing it',async t=>{
   const deadline=Date.now()+1500;
   let ready=false;
   while(Date.now()<deadline) {
-    const views=[...service.sessions.values()].map(session=>session.listInputs({limit:200}).items.at(-1)?.status);
+    const views=[...service.sessions.values()].map(session=>session.turns().at(-1)?.status);
     if(views.length===2&&views.every(status=>status==='completed'||status==='failed')){ready=true;break;}
     await delay(5);
   }
@@ -102,7 +126,8 @@ test('host starts one pair, persists evidence, and restarts without duplicate ro
   const second=await f.open();await settle(second);
   assert.deepEqual([...second.sessions.values()].map(s=>s.sessionId),ids);
   assert.equal(second.store.list({limit:100}).items.length,2);
-  for(const session of second.sessions.values()){assert.equal(session.listInputs().items.length,1);assert.equal((session.view().loop as {status?:string}).status,'waiting');}
+  const status=await second.status();
+  for(const [kind,session] of second.sessions){assert.equal(session.turns().length,1);assert.equal(status.jobs.find(j=>j.kind===kind)?.status,'waiting');}
 });
 
 test('rebuild imports saved results and retires previous schedules before creating the next pair',async t=>{
@@ -125,14 +150,15 @@ test('rebuild imports saved results and retires previous schedules before creati
 
 test('rebuild retires old schedules beyond the first public session-list page',async t=>{
   const f=await fixture(t),first=await f.open();await settle(first);
-  const principal={namespace:'solaris',id:'macro-observatory',scope:'research'};
   const oldIds=Array.from({length:201},()=>randomUUID());
-  for(const sessionId of oldIds){const session=first.core.createSession({channel:'macro-hourly',sessionId,principal});await session.submit('start','archive');}
+  for(const sessionId of oldIds){const session=await first.core.createSession({profileId:'macro-hourly',sessionId});await session.close();}
   await first.close();
   const next=await f.open({implementationHash:'c'.repeat(64)});await settle(next);
   for(const sessionId of oldIds) {
-    const session=next.core.openSession({channel:'macro-hourly',sessionId,principal});
-    assert.equal((session.view().loop as {status?:string}|undefined)?.status,'stopped');
+    const session=await next.core.openSession(sessionId);
+    const root=session.conversations.list().find(conv=>conv.parentId===null);
+    assert.equal(root?.lifecycle,'closed');
+    await session.close();
   }
   assert.equal(next.sessions.size,2);
 });
@@ -146,9 +172,11 @@ test('an explicit quiet result retains the check but creates no report or foreca
     const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
     yield finish(JSON.stringify(snapshot.kind==='hourly'?{snapshotId:snapshot.id,skipped:true,reason:'闭市，无重要更新。'}:answer(snapshot)));
   }}});await settle(service);
-  const input=service.sessions.get('hourly')!.listInputs({limit:200}).items.filter((item:InputView)=>item.source!==undefined).at(-1)!;
-  assert.equal(input.status,'completed');assert.equal((input.output as any).skipped,true);
-  const saved=service.store.snapshot(`${service.sessions.get('hourly')!.sessionId}:${Date.parse(input.scheduledAt!)}`)!;
+  const hourlySession=service.sessions.get('hourly')!;
+  const turn=hourlySession.turns().at(-1)!;
+  assert.equal(turn.status,'completed');assert.equal((turn.output as any).skipped,true);
+  const meta=roundMetaForTurn(hourlySession,turn.turnId)!;
+  const saved=service.store.snapshot(`${hourlySession.sessionId}:${meta.scheduledAt}`)!;
   assert.equal(saved.changes!.baselineId,baseline);assert.equal(service.store.report(saved.id),undefined);
   assert.equal(service.store.latest('hourly')!.id,baseline);
   assert.equal(service.store.list({limit:100}).items.length,3);
@@ -180,7 +208,7 @@ test('citation errors receive up to two corrections against the same snapshot',a
     assert.match(correction.feedback.error,/unknown-citation/);
     assert.match(correction.feedback.error,/developments\[0\]\.sourceIds/);
     assert.match(correction.feedback.error,/invented/);
-    assert.deepEqual(correction.feedback.sources,[{id:'source',title:'source'}]);
+    assert.deepEqual(correction.feedback.sources,[{id:'source',region:'US',title:'source'}]);
     assert.ok(correction.previousOutput.includes('invented'));
   }
   assert.deepEqual((await service.status()).publicationErrors,[]);
@@ -193,8 +221,8 @@ test('large investigation candidates are paged for evidence correction and archi
   assert.ok(Buffer.byteLength(correction.previousOutput)>8192);
   assert.match(correction.previousOutput,/invented/);
   const report=service.store.latest('hourly')!;
-  assert.equal(report.summary,'策'.repeat(1000));assert.equal(report.outlook,'判'.repeat(1800));assert.equal(report.memory,'史'.repeat(3000));
-  assert.equal(report.risks.length,10);assert.equal(report.transmission.length,8);
+  assert.equal(report.summary,'策'.repeat(1000));assert.equal(report.outlook,'判'.repeat(1800));assert.equal(report.memory,'史'.repeat(2400));
+  assert.equal(report.risks.length,8);assert.equal(report.transmission.length,8);
   assert.equal(service.store.list({limit:100}).items.length,2);
 });
 
@@ -205,7 +233,7 @@ test('schema-invalid output is corrected before strict archive validation',async
   const hourly=plan.corrections.find(item=>item.kind==='hourly')!;
   assert.equal(JSON.parse(hourly.previousOutput).title,undefined);
   assert.match(hourly.feedback.error,/invalid-macro-report/);
-  assert.deepEqual(hourly.feedback.sources,[{id:'source',title:'source'}]);
+  assert.deepEqual(hourly.feedback.sources,[{id:'source',region:'US',title:'source'}]);
   assert.deepEqual((await service.status()).publicationErrors,[]);
 });
 
@@ -220,9 +248,9 @@ test('three invalid candidates are retained and restart does not resample or rec
   assert.equal(collections,2);assert.equal([...plan.candidates.values()].reduce((sum,count)=>sum+count,0),6);
   assert.equal(restarted.store.list({limit:100}).items.length,0);
   for(const session of restarted.sessions.values()) {
-    const input=session.listInputs({limit:200}).items.filter((item:InputView)=>item.source!==undefined).at(-1)!;
-    assert.equal(input.status,'completed');
-    assert.equal((input.output as Draft).developments[0]?.sourceIds[0],'invented');
+    const turn=session.turns().at(-1)!;
+    assert.equal(turn.status,'completed');
+    assert.equal((turn.output as Draft).developments[0]?.sourceIds[0],'invented');
   }
   assert.equal((await restarted.status()).publicationErrors.length,2);
 });
@@ -236,8 +264,8 @@ test('restart during a correction reuses its returned snapshot tool result',asyn
   assert.equal(collections,2);assert.equal(resumed.store.list({limit:100}).items.length,2);
   const hourlyKey=[...plan.candidates.keys()].find(key=>key.startsWith('hourly:'))!;
   assert.equal(plan.candidates.get(hourlyKey),2);assert.equal(plan.snapshots.get(hourlyKey)!.length,3);
-  // Recovery closes the interrupted investigation, so the correction asks for the snapshot again; the saved snapshot is returned without another collection.
-  assert.equal(plan.toolRequests.get(hourlyKey),3);
+  // Conversation history retains both the snapshot tool receipt and prior validation feedback across restart.
+  assert.equal(plan.toolRequests.get(hourlyKey),1);
   assert.equal(new Set(plan.snapshots.get(hourlyKey)).size,1);
   assert.equal(plan.corrections.filter(item=>item.kind==='hourly').length,2);
   assert.deepEqual((await resumed.status()).publicationErrors,[]);
@@ -253,9 +281,12 @@ test('old invalid model output remains journaled without polluting current deplo
   const current=await f.open({implementationHash:'c'.repeat(64),protocol:protocol()});await settle(current);
   assert.equal(current.store.list({limit:100}).items.length,2);
   assert.deepEqual((await current.status()).publicationErrors,[]);
-  const archived=await current.core.openSession({channel:'macro-hourly',sessionId:oldHourly,principal:{namespace:'solaris',id:'macro-observatory',scope:'research'}});
-  const oldDraft=archived.listInputs({limit:200}).items.filter((item:InputView)=>item.source!==undefined).at(-1)?.output as Draft;
+  const archived=await current.core.openSession(oldHourly);
+  const oldTurn=archived.turns().at(-1);
+  assert.equal(oldTurn?.status,'completed');
+  const oldDraft=oldTurn.output as Draft;
   assert.equal(oldDraft.developments[0]?.sourceIds[0],'invented');
+  await archived.close();
 });
 
 test('restart after evidence collection reuses snapshots and retained tool results',async t=>{
@@ -322,7 +353,7 @@ test('a snapshot larger than the tool projection completes through artifact pagi
     }},
   });
   const service=await f.open();await settle(service);
-  for(const session of service.sessions.values())assert.equal(session.listInputs({limit:200}).items.filter(item=>item.source!==undefined).at(-1)?.status,'completed');
+  for(const session of service.sessions.values())assert.equal(session.turns().at(-1)?.status,'completed');
 });
 
 test('knowledge retrieval failures become an explicit snapshot gap',async t=>{
@@ -336,16 +367,17 @@ test('data outage leaves visible failure and no synthetic report, preserving fut
   const f=await fixture(t,{collect:async()=>{throw new Error('outage');}});
   const service=await f.open();await settle(service);
   assert.equal(service.store.list({limit:100}).items.length,0);
-  for(const session of service.sessions.values()){const view=session.view();assert.equal(session.listInputs({limit:200}).items.at(-1)?.status,'failed');assert.equal((view.loop as {status?:string}).status,'waiting');}
+  const status=await service.status();
+  for(const [kind,session] of service.sessions){assert.equal(session.turns().at(-1)?.status,'failed');assert.equal(status.jobs.find(j=>j.kind===kind)?.status,'waiting');}
 });
 
 test('historical quotes without matching units cannot be spliced into a reopening baseline',async t=>{
   const quote={symbol:'GOLD',name:'Gold',group:'commodity' as const,currency:'USD',instrument:'gold',price:100,previousClose:null,changePct:null,asOf:Date.UTC(2026,9,26,11),status:'reference' as const,sourceUrl:'https://market.example/gold',series:[]};
   const f=await fixture(t,{collect:async()=>({sources:[{id:'source',region:'US',title:'source',url:'https://example.invalid',excerpt:'facts',publishedAt:null,retrievedAt:Date.now()}],quotes:[{...quote}],gaps:[]})});
   const first=await f.open();await settle(first);await first.close();
-  const current=await f.open({implementationHash:'c'.repeat(64),collect:async()=>({sources:[],quotes:[{...quote,unit:'USD/oz',price:1,asOf:Date.UTC(2026,9,26,11,59)}],gaps:[]}),protocol:protocol(d=>{d.developments=[];})});await settle(current);
-  const session=current.sessions.get('hourly')!,input=session.listInputs({limit:200}).items.filter((item:InputView)=>item.source!==undefined).at(-1)!;
-  const saved=current.store.snapshot(`${session.sessionId}:${Date.parse(input.scheduledAt!)}`)!;
+  const current=await f.open({implementationHash:'c'.repeat(64),collect:async()=>({sources:[{id:'source',region:'US',title:'source',url:'https://example.invalid',excerpt:'facts',publishedAt:null,retrievedAt:Date.now()}],quotes:[{...quote,unit:'USD/oz',price:1,asOf:Date.UTC(2026,9,26,11,59)}],gaps:[]})});await settle(current);
+  const session=current.sessions.get('hourly')!,turn=session.turns().at(-1)!,meta=roundMetaForTurn(session,turn.turnId)!;
+  const saved=current.store.snapshot(`${session.sessionId}:${meta.scheduledAt}`)!;
   assert.deepEqual(saved.quotes[0].series,[{at:Date.UTC(2026,9,26,11,59),close:1}]);
 });
 
@@ -355,9 +387,9 @@ test('closed rounds retain material information once, survive restart, and hand 
     const tool=request.payload.messages.find(m=>m.role==='tool');
     if(!tool){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
     const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
-    const item={region:'US',headline:'重大政策变化',detail:'新增政策可能影响开市后的宏观判断。',sourceIds:['source']};
-    const output=snapshot.market?.closed?{snapshotId:snapshot.id,held:true,developments:[item]}:answer(snapshot);
-    if(!snapshot.market?.closed&&snapshot.heldInformation?.length) {
+    const item={region:'US' as const,domain:'monetary_fiscal' as const,headline:'重大政策变化',detail:'新增政策可能影响开市后的宏观判断。',sourceIds:['source']};
+    const output=snapshot.market.closed?{snapshotId:snapshot.id,held:true,developments:[item]}:answer(snapshot);
+    if(!snapshot.market.closed&&snapshot.heldInformation.length) {
       output.developments[0].sourceIds=snapshot.heldInformation[0].sourceIds;
       (output as Draft).heldReviews=[{informationId:snapshot.heldInformation[0].id,reaction:'consistent',symbols:['GOLD'],analysis:'新报价较留档前100升至102，走势与假设一致，不能证明新闻已核实或构成唯一驱动。'}];
     }
@@ -374,7 +406,7 @@ test('closed rounds retain material information once, survive restart, and hand 
   const active=await f.open({implementationHash:'c'.repeat(64),now:()=>opened,collect:async()=>({sources:[{id:'source',region:'US',title:'source',url:'https://example.invalid',excerpt:'facts',publishedAt:null,retrievedAt:opened}],quotes:[{symbol:'GOLD',name:'Gold',group:'commodity',currency:'USD',unit:'USD/oz',instrument:'gold',price:102,previousClose:100,changePct:2,asOf:opened-60_000,status:'reference',sourceUrl:'https://market.example/gold',series:[{at:Date.UTC(2026,9,23,20,30),close:100}]}],gaps:[]})});await settle(active);
   assert.equal(active.store.list({limit:100}).items.length,2);
   const report=active.store.latest('hourly')!;
-  assert.equal(report.snapshot.heldInformation!.length,1);
+  assert.equal(report.snapshot.heldInformation.length,1);
   assert.ok(report.developments[0].sourceIds[0].startsWith('held-'));
   assert.equal(active.store.heldInformation().length,0);
   assert.equal((await active.status()).market.closed,false);
@@ -388,25 +420,6 @@ test('the host withholds a complete draft and unissued forecasts if the model di
   assert.equal(service.store.list({limit:100}).items.length,0);
   assert.deepEqual(service.store.evaluations([],Date.now()),[]);
   assert.equal(service.store.heldInformation().length,1);
-  assert.deepEqual((await service.status()).publicationErrors,[]);
-});
-
-test('legacy results without market metadata are not promoted into material closure news',async t=>{
-  let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});
-  let service!:Awaited<ReturnType<typeof createMacroService>>;
-  const f=await fixture(t,{now:()=>Date.UTC(2026,9,25,12),protocol:{async *stream(request){
-    const tool=request.payload.messages.find(m=>m.role==='tool');
-    if(!tool){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'snapshot',name:'macro_snapshot',arguments:'{}'}]};return;}
-    const snapshot=JSON.parse(tool.content.split('\n[artifact:')[0]) as Snapshot;
-    await gate;
-    // Simulate an old deployment's saved schema; production snapshots remain immutable.
-    const legacy=service.store.snapshot(snapshot.id)!;delete legacy.market;
-    service.store.db.prepare('UPDATE snapshots SET body=? WHERE id=?').run(JSON.stringify(legacy),legacy.id);
-    yield finish(JSON.stringify(answer(snapshot)));
-  }}});
-  service=await f.open();release();await settle(service);
-  assert.equal(service.store.list({limit:100}).items.length,0);
-  assert.equal(service.store.heldInformation().length,0);
   assert.deepEqual((await service.status()).publicationErrors,[]);
 });
 
@@ -447,7 +460,7 @@ test('a failed private archive write retries the same retained result without co
   const service=await f.open();for(let n=0;n<500&&waiting<2;n++)await delay(5);assert.equal(waiting,2);
   const original=service.store.holdInformation.bind(service.store);
   service.store.holdInformation=()=>{throw new Error('temporary-write-failure');};release();
-  for(let n=0;n<500;n++){if([...service.sessions.values()].every(session=>session.listInputs({limit:200}).items.at(-1)?.status==='completed'))break;await delay(5);}
+  for(let n=0;n<500;n++){if([...service.sessions.values()].every(session=>session.turns().at(-1)?.status==='completed'))break;await delay(5);}
   await assert.rejects(service.sync(),/temporary-write-failure/);
   assert.equal(service.store.heldInformation().length,0);
   service.store.holdInformation=original;await service.sync();
@@ -460,7 +473,7 @@ test('a full week of Chinese briefs fits the smallest supported context without 
   const f=await fixture(t,{provider:{id:'primary',type:'chat-completions',baseUrl:'https://example.invalid/v1',auth:{scheme:'bearer',credentialRef:'test'},models:[{id:'test',contextTokens:65536,maxOutputTokens:8192}]}});
   const service=await f.open();await settle(service);
   const snapshot=structuredClone(service.store.latest('hourly')!.snapshot);
-  snapshot.history.recent=Array.from({length:168},(_,i)=>({id:`report-${i}`,at:i,title:'政'.repeat(120),summary:'策'.repeat(280),outlook:'判'.repeat(350)}));
+  snapshot.history.recent=Array.from({length:168},(_,i)=>({id:`report-${i}`,at:i,title:'政'.repeat(120),regime:'范式'.repeat(20),summary:'策'.repeat(280),outlook:'判'.repeat(350)}));
   snapshot.sources=Array.from({length:25},(_,i)=>({...snapshot.sources[0],id:`source-${i}`,excerpt:'证'.repeat(1400)}));
   snapshot.knowledge=Array.from({length:6},(_,i)=>({id:`knowledge-${i}`,path:`rates/${i}.md`,title:`知识 ${i}`,excerpt:'利率与汇率传导'.repeat(160),modifiedAt:new Date().toISOString()}));
   const text=snapshotMaterial(snapshot,Math.min(210_000,(f.options.provider.models[0].contextTokens-f.options.maxOutputTokens-12000)*3)),value=JSON.parse(text);
@@ -571,8 +584,8 @@ test('a failed round warns with the public retryable class and does not admit an
   const first=await f.open();
   await settle(first);
   const hourly=first.sessions.get('hourly')!,daily=first.sessions.get('daily')!;
-  assert.equal(hourly.listInputs().items.length,1);
-  assert.equal(daily.listInputs().items.length,1);
+  assert.equal(hourly.turns().length,1);
+  assert.equal(daily.turns().length,1);
   const hourlyLine=lines.filter(line=>line.includes(`sessionId=${hourly.sessionId}`));
   const dailyLine=lines.filter(line=>line.includes(`sessionId=${daily.sessionId}`));
   assert.equal(hourlyLine.length,1);
@@ -584,8 +597,8 @@ test('a failed round warns with the public retryable class and does not admit an
   const second=await f.open();
   await settle(second);
   const nextHourly=second.sessions.get('hourly')!,nextDaily=second.sessions.get('daily')!;
-  assert.equal(nextHourly.listInputs().items.length,1);
-  assert.equal(nextDaily.listInputs().items.length,1);
+  assert.equal(nextHourly.turns().length,1);
+  assert.equal(nextDaily.turns().length,1);
   assert.equal(lines.filter(line=>line.includes(`sessionId=${nextHourly.sessionId}`)&&line.includes('code=transport')).length,1);
   assert.equal(lines.filter(line=>line.includes(`sessionId=${nextDaily.sessionId}`)&&line.includes('code=model-error')).length,1);
 });

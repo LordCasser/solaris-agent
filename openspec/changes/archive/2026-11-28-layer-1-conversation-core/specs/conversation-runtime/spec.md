@@ -1,0 +1,75 @@
+## ADDED Requirements
+
+### Requirement: 统一的 Session 与 ConversationRegistry 核心实体
+SDK SHALL 以 `Session` 作为单数据卷持久事务与共享资源边界，并通过会话内的 `ConversationRegistry` 统一管理根对话及全量动态派生的 `Conversation` 实例，SHALL NOT 将会话能力拆分为互斥的 `generation`、`workflow`、`interactive` 或 `loop` 固定通道类型。
+
+每个 `Conversation` SHALL 拥有稳定唯一的 `conversationId`、正交持久记录 `conversation:<conversationId>`、生命周期状态 `'idle' | 'active' | 'paused' | 'closed'` 以及显式驻留策略 `retention: 'persistent' | 'ephemeral'`：
+- `retention: 'persistent'` 的对话在单轮推理完成后 SHALL 转入 `'idle'` 并完整保留上下文，支持后续宿主输入或跨对话消息再次激活；
+- `retention: 'ephemeral'` 的对话在交付最终轮次输出后 SHALL 自动推进至终态 `'closed'` 并立即释放父级活跃子对话并发槽位，其已提交历史与产物仍可供只读观测。
+
+`Session` SHALL 维护指向当前默认交互焦点的持久字段 `foregroundConversationId`（初始指向根 `Conversation`），并提供 `setForeground(conversationId)` 原语；当目标不存在或已处于 `'closed'` 状态时，`setForeground` SHALL 拒绝切换并返回结构化错误且不产生持久写入。
+
+#### Scenario: 同一 Session 内组合长驻前台对话与一次性子对话
+- **WHEN** 宿主创建根 `Conversation`（`retention: 'persistent'`），并在运行中派生 `retention: 'ephemeral'` 的结构化分析子对话
+- **THEN** 子对话完成交付后自动进入 `'closed'` 且历史可读，根对话完成本轮回复后回到 `'idle'` 并继续接受下一轮输入
+
+#### Scenario: 动态切换前台焦点拒绝已关闭对话
+- **WHEN** 宿主对处于 `'idle'` 或 `'active'` 的子对话调用 `setForeground` 后再对已 `'closed'` 的对话调用 `setForeground`
+- **THEN** 第一次切换原子落盘并更新 `foregroundConversationId`，第二次调用返回结构化状态错误且 `foregroundConversationId` 保持第一次切换后的值
+
+### Requirement: 声明式 Profile 与三模式 CompletionPolicy 完成门控
+SDK SHALL 通过声明式 `Profile` 定义 `Conversation` 的系统指令、模型选择、允许工具集、上下文策略、委派边界与 `CompletionPolicy`，并支持三类显式完成模式：
+- `mode: 'open'`：模型停止发起工具调用并产出合法助手回复即自然完成当前轮次，SHALL NOT 挂载 `submit_turn_output` 工具；
+- `mode: 'strict'`：运行时 SHALL 自动挂载内置工具 `submit_turn_output`（若声明 `outputSchema` 则以其作为参数 Schema），模型 MUST 成功调用 `submit_turn_output` 并通过 Schema 校验与可选宿主 `validate(candidate, ctx)` 门控后方可结束当前轮次；
+- `mode: 'collaborative'`：运行时挂载 `submit_turn_output` 供结构化结论交付，同时允许模型在无挂起任务时以普通助手消息自然回到 `'idle'` 等待后续协作信号。
+
+在 `mode: 'strict'` 下：
+1. 若模型未调用 `submit_turn_output` 即结束工具调用，运行时 SHALL 在剩余单轮预算内注入完成义务提示并继续采样；
+2. 若 `submit_turn_output` 参数未通过 `outputSchema` 校验或宿主 `validate` 返回 `{ accepted: false, feedback }`，运行时 SHALL 将该调用配对为 `isError: true` 且包含具体错误反馈的标准 `role: 'tool'` 回执，SHALL NOT 回删已采样的 `assistant` 消息，以保持前序 Prefix KV Cache 完整命中。
+
+#### Scenario: strict 模式候选被宿主校验器驳回后原地纠偏通过
+- **WHEN** `Profile` 声明 `completionPolicy: { mode: 'strict', outputSchema, validate }`，首次 `submit_turn_output` 触发 `validate` 返回 `{ accepted: false, feedback: '缺少风险等级字段依据' }`
+- **THEN** 运行时保留原 `assistant` 调用并追加带该反馈的 `isError: true` 工具回执触发重采；模型第二次提交合规结构并通过 `validate` 后轮次成功完成并持久化结构化结果
+
+#### Scenario: 无工具单次推理通过 Profile 直接表达
+- **WHEN** 宿主以 `tools: []` 与 `completionPolicy: { mode: 'open' }`（或带 `outputSchema` 的 `'strict'`）运行单轮对话
+- **THEN** 对话按声明完成无业务工具推理或结构化输出校验，无需单独通道类型
+
+### Requirement: 双层工具注册、激活快照与提示词同源装配
+SDK SHALL 将工具体系严格划分为 SDK 内置运行时工具与宿主注册的业务领域工具，并在上下文组装阶段执行分层同源注入：
+1. **Layer 4a（内置运行时工具指引同源装配）**：每个内置工具（如 `submit_turn_output`、`read_artifact`、`conversation_*` 等）的系统提示词片段 MUST 与该工具的能力挂载开关同源判定；当某项内置能力在当前 `Conversation` 配置下未启用时，其工具 Schema 与对应系统提示词片段 SHALL 同时缺席。
+2. **Layer 4b（业务领域工具 `usagePrompt` 动态装配）**：宿主在注册 `ToolDefinition` 时可提供可选字符串 `usagePrompt`。运行时仅对当前 `Conversation` 实际激活的 `activeBinding.tools` 集合（延迟发现工具须在准入激活后）按确定性顺序注入非空 `usagePrompt`；未选中或尚未准入的延迟工具，其 `usagePrompt` SHALL NOT 进入系统提示词。
+
+#### Scenario: 禁用能力时零内置提示词泄漏且延迟工具准入后才注入 usagePrompt
+- **WHEN** 对话配置 `completionPolicy.mode = 'open'`、禁用子对话派生，且业务工具 B 标记为 `deferLoading: true` 并附带 `usagePrompt`
+- **THEN** 初始模型请求中既不包含 `submit_turn_output` 与 `conversation_spawn` 的 Schema/提示词，也不包含工具 B 的 `usagePrompt`；仅当工具 B 被搜索准入后，后续请求才稳定包含工具 B 的 `usagePrompt`
+
+### Requirement: 纯粹的跨 Conversation 结构与协作合法性守卫
+SDK SHALL NOT 执行宿主业务主体身份鉴权（`Principal`）、三态授权回调（`authorize`）或数据血缘撤权过滤（`sources`）；宿主业务权限由宿主应用在调用 SDK 前或业务工具执行体内自行裁决。SDK MUST 强制维护以下跨 `Conversation` 结构与协作合法性不变量：
+1. **出生工具集单调隔离（`birthTools`）**：子 `Conversation` 创建时，`birthTools` SHALL 冻结为父对话 `birthTools` 与子 `Profile` 声明工具集的交集；后续配置切换或拓扑变更 SHALL NOT 赋予超出 `birthTools` 的业务工具权限。
+2. **代数深度双重边界**：每个 `Conversation` 同时受全局 `maxDepth` 与自父节点单调递减的 `remainingDepth` 约束；任一余量为 `0` 时禁止继续派生子对话。
+3. **瞬时活跃子对话上限（`maxActiveChildren`）**：父对话直接派生的未 `'closed'` 子对话数量 SHALL NOT 超过 `maxActiveChildren`；子对话一旦进入 `'closed'` SHALL 立即释放该槽位，允许父对话在后续波次继续派生新子对话。
+4. **严格后代取消边界**：`conversation_cancel` 仅允许祖先对话取消其严格后代节点；尝试取消自身、祖先、兄弟或无关分支对话时 SHALL 拒绝并返回结构化错误 `not-descendant`。
+5. **动态重挂载四项原子预检（`reparent`）**：调用 `reparent(conversationId, newParentId)` 时，运行时 MUST 在同一原子事务内验证：① 目标非根且目标与 `newParentId` 均未 `'closed'`；② `newParentId` 不等于目标自身且不是目标的后代（保持有根树无环）；③ 目标子树最大相对高度叠加到 `newParentId` 后不越过 `maxDepth` 且不突破原出生 `remainingDepth`；④ 若目标未 `'closed'`，`newParentId` 当前活跃子对话数未满 `maxActiveChildren`。任一条件不满足时 SHALL 整体拒绝且零状态变更。
+
+#### Scenario: 子对话关闭后立即释放活跃并发配额
+- **WHEN** 父对话配置 `maxActiveChildren = 2`，先后派生子对话 C1、C2 且 C1 完成任务转入 `'closed'`
+- **THEN** 父对话随即调用 `conversation_spawn` 派生 C3 成功获准，不被已关闭的 C1 阻塞
+
+#### Scenario: 动态重挂载阻断环路与越权取消
+- **WHEN** 树结构为 `Root -> A -> B`，尝试执行 `reparent('A', 'B')` 或由 `B` 对 `A` 调用 `conversation_cancel`
+- **THEN** `reparent` 因环路预检失败被原子拒绝，`conversation_cancel` 返回 `not-descendant` 错误，树拓扑与 `A` 的运行状态保持不变
+
+### Requirement: 三维解耦配额与按轮归零预算
+SDK SHALL 将执行边界正交解耦为三类独立机制：
+1. **单轮软自主预算（Per-Turn Soft Autonomy Budgets）**：包含 `maxTurnSteps`、`maxTurnModelCalls`、`maxTurnToolCalls` 与 `turnDurationMs`，仅统计当前 `Conversation` 单次从 `'idle'` 进入 `'active'` 直至本轮结束期间的前台消耗；每次对话回到 `'idle'` 时，上述单轮计数器 MUST 全部自动归零。达到单轮上限时，对话完成当前配对收口并优雅结束本轮（或进入可恢复暂停），不损毁会话。
+2. **单步存活性看门狗（Step Liveness Watchdogs）**：包含模型流式空闲超时 `streamIdleTimeoutMs`（每收到有效流分片即刷新计时）与单工具调用执行超时 `toolExecutionTimeoutMs`（超时仅终止该慢工具并生成超时错误回执，不连带杀死同对话其他健康工具）。
+3. **可选会话累计安全水位（Session Cumulative Watermark）**：当宿主配置 `maxSessionTokens` 且累计消耗达到阈值时，对话 SHALL 在安全边界转入 `'paused'`（原因标记为 `quota_paused`）；宿主通过 `updateLimits` 提升上限并恢复后，对话从原断点继续推进。
+
+#### Scenario: 长驻对话跨多轮交互不因单轮步数预算累积耗尽
+- **WHEN** 对话配置 `maxTurnSteps = 5`，第 1 轮交互消耗 4 步后回到 `'idle'`，宿主随后发起第 2 轮输入并需要执行 4 步
+- **THEN** 第 2 轮开始时单轮步数计数从 `0` 重新起算并顺利完成全部 4 步，不会因两轮合计 8 步而报错
+
+#### Scenario: 会话级 Token 水位触发可恢复暂停与提额续跑
+- **WHEN** 会话配置 `maxSessionTokens = 50000`，运行中累计消耗达 `50200`
+- **THEN** 当前轮次在完成工具回执闭合边界后转入 `'paused'`（`quota_paused`），宿主调用 `updateLimits({ maxSessionTokens: 100000 })` 并唤醒后对话继续正常执行

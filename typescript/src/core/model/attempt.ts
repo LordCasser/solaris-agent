@@ -2,9 +2,13 @@
 import type { Provider, ProviderModel } from '../../definitions/provider.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
+import { anthropicMessages, streamAnthropicMessages } from '../../llm/anthropicMessages.js';
+import { defaultProtocol, streamDefaultProtocol } from '../../llm/defaultProtocol.js';
+import { openaiResponses, streamOpenaiResponses } from '../../llm/openaiResponses.js';
 import { chatCompletions, streamChatCompletions } from '../../llm/protocol.js';
 import type { ContentBlock, ModelEvent, ModelPayload, ModelResult, ProviderProtocol, Usage, UsageField } from '../../llm/types.js';
 import { expired, millisecondsUntil, now } from '../../util/time.js';
+import { createStreamIdleWatchdog } from '../execution/quotas.js';
 import { providerRequest, type FrozenRequest } from './request.js';
 import { AttemptObservation } from './observation.js';
 import type { Observation } from './observation.js';
@@ -102,18 +106,10 @@ function metricsOf(observed: Observation | undefined): { usage?: Usage; finalFie
 export type AttemptBounds = {
   signal: AbortSignal;
   deadlineAt?: string;
-  /** Protocol copy of the frozen request. Absent sends the frozen messages unchanged. */
+  /** Optional Tier 2 stream idle watchdog timeout in milliseconds (reset on every delta/usage chunk). */
+  streamIdleTimeoutMs?: number;
   outbound?: (request: FrozenRequest) => FrozenRequest;
-  /** One transport-evidence notification. The caller binds request identity.
-
-      This is not local start. The attempt calls it from the protocol hook or,
-      when a custom adapter never calls that hook, from the first provider
-      event. Deadline and abort suppress it. */
   onTransportConfirmed?: () => void;
-  /** Scheduler abort for this live attempt. Not the caller's cancel signal.
-
-      A `ServiceError` reason ends the attempt with that error. The caller's
-      signal and deadline still win. Any other reason is ignored. */
   schedulingSignal?: AbortSignal;
 };
 
@@ -229,20 +225,38 @@ function providerResponse(event: ModelEvent): boolean {
     decoder is the only caller that receives the selected catalog entry; a host
     protocol keeps `stream(request, signal)`. The optional transport hook is the
     only field added, and only when this attempt is listening. */
-async function consume(protocol: ProviderProtocol, provider: Provider, request: FrozenRequest, secret: string, signal: AbortSignal, observed: AttemptObservation, confirm: (() => void) | undefined): Promise<ModelResult | null> {
+async function consume(
+  protocol: ProviderProtocol,
+  provider: Provider,
+  request: FrozenRequest,
+  secret: string,
+  signal: AbortSignal,
+  observed: AttemptObservation,
+  confirm: (() => void) | undefined,
+  onChunk?: () => void,
+): Promise<ModelResult | null> {
   const payload: ModelPayload = {
     model: request.wireModel,
     messages: request.messages,
     maxOutputTokens: request.maxOutputTokens,
+    ...(request.effort === undefined ? {} : { effort: request.effort }),
     ...(request.tools === undefined ? {} : { tools: request.tools }),
+    ...(request.toolChoice === undefined ? {} : { toolChoice: request.toolChoice }),
+    ...(request.responseFormat === undefined ? {} : { responseFormat: request.responseFormat }),
   };
   const sent = { provider, payload, secret, ...(confirm === undefined ? {} : { onTransportConfirmed: confirm }) };
-  const events = protocol === chatCompletions
-    ? streamChatCompletions(sent, signal, selectedEntry(provider, request.model))
-    : protocol.stream(sent, signal);
+  const events = protocol === defaultProtocol
+    ? streamDefaultProtocol(sent, signal, selectedEntry(provider, request.model))
+    : protocol === chatCompletions
+      ? streamChatCompletions(sent, signal, selectedEntry(provider, request.model))
+      : protocol === openaiResponses
+        ? streamOpenaiResponses(sent, signal, selectedEntry(provider, request.model))
+        : protocol === anthropicMessages
+          ? streamAnthropicMessages(sent, signal, selectedEntry(provider, request.model))
+          : protocol.stream(sent, signal);
   let result: ModelResult | null = null;
   for await (const event of events) {
-    // Adapters with no header hook confirm here, once, on real response evidence.
+    onChunk?.();
     if (confirm !== undefined && providerResponse(event)) confirm();
     if (event.type === 'usage' || (event.type === 'result' && !observed.discarded)) observed.observe(event);
     else if (event.type === 'delta') observed.observeDelta(event);
@@ -265,6 +279,13 @@ function aborted(controller: AbortController): Promise<'aborted'> {
   return promise;
 }
 
+const REASONING_OPTIONAL_KEYS: readonly string[] = [
+  'signature',
+  'redactedData',
+  'encryptedContent',
+  'reasoningId',
+];
+
 /** Validate complete blocks without normalizing their boundaries or order. */
 function responseBlocks(text: string, value: unknown): ContentBlock[] {
   if (value === undefined) return text === '' ? [] : [{ type: 'text', text }];
@@ -273,14 +294,44 @@ function responseBlocks(text: string, value: unknown): ContentBlock[] {
   const blocks: ContentBlock[] = [];
   const plain: string[] = [];
   for (const entry of entries) {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)
-      || Reflect.ownKeys(entry).length !== 2 || !Object.hasOwn(entry, 'type') || !Object.hasOwn(entry, 'text')
-      || !('type' in entry) || !('text' in entry)
-      || (entry.type !== 'text' && entry.type !== 'reasoning') || typeof entry.text !== 'string') {
+    if (
+      typeof entry !== 'object'
+      || entry === null
+      || Array.isArray(entry)
+      || !Object.hasOwn(entry, 'type')
+      || !Object.hasOwn(entry, 'text')
+      || !('type' in entry)
+      || !('text' in entry)
+      || typeof entry.text !== 'string'
+    ) {
       throw new ModelError('invalid-stream');
     }
-    blocks.push({ type: entry.type, text: entry.text });
-    if (entry.type === 'text') plain.push(entry.text);
+    const ownKeys = Reflect.ownKeys(entry);
+    if (entry.type === 'text') {
+      if (ownKeys.length !== 2) throw new ModelError('invalid-stream');
+      blocks.push({ type: 'text', text: entry.text });
+      plain.push(entry.text);
+    } else if (entry.type === 'reasoning') {
+      const rec = entry as Record<string, unknown>;
+      const copied: Extract<ContentBlock, { type: 'reasoning' }> = {
+        type: 'reasoning',
+        text: entry.text,
+      };
+      for (const key of ownKeys) {
+        if (key === 'type' || key === 'text') continue;
+        if (typeof key !== 'string' || !REASONING_OPTIONAL_KEYS.includes(key)) {
+          throw new ModelError('invalid-stream');
+        }
+        const fieldVal = rec[key];
+        if (typeof fieldVal !== 'string' || fieldVal === '') {
+          throw new ModelError('invalid-stream');
+        }
+        (copied as Record<string, unknown>)[key] = fieldVal;
+      }
+      blocks.push(copied);
+    } else {
+      throw new ModelError('invalid-stream');
+    }
   }
   if (plain.join('') !== text) throw new ModelError('invalid-stream');
   return blocks;
@@ -322,32 +373,50 @@ export async function runAttempt(protocol: ProviderProtocol, provider: Provider,
   };
   bounds.schedulingSignal?.addEventListener('abort', onScheduling, { once: true });
   if (bounds.schedulingSignal?.aborted) onScheduling();
+  const idleWatchdog = createStreamIdleWatchdog(bounds.streamIdleTimeoutMs, controller.signal);
+  const onIdleAbort = (): void => {
+    if (idleWatchdog.timedOut() && !controller.signal.aborted) {
+      controller.abort(idleWatchdog.signal.reason);
+    }
+  };
+  idleWatchdog.signal.addEventListener('abort', onIdleAbort, { once: true });
   const timer = armDeadline(controller, bounds.deadlineAt);
   let started = false;
-  // The attempt's observation outlives this dispatch's failure, so it is the
-  // one accumulator both the stream and the failure terminal read.
   try {
     const visible = providerRequest(request);
     const sent = bounds.outbound === undefined ? visible : bounds.outbound(visible);
     started = observed.start(controller);
     if (!started) throw new ModelError('invalid-stream');
-    // `started` is local liveness only. Transport confirmation waits for evidence.
-    const pending = consume(protocol, provider, sent, secret, controller.signal, observed, confirmTransport(bounds, controller.signal));
+    const pending = consume(
+      protocol,
+      provider,
+      sent,
+      secret,
+      idleWatchdog.signal,
+      observed,
+      confirmTransport(bounds, idleWatchdog.signal),
+      () => idleWatchdog.touch(),
+    );
     observed.trackStream(pending);
-    // The race may abandon this stream; the abort is the terminal, not its failure.
     pending.catch(() => undefined);
     const outcome = await Promise.race([pending, aborted(controller)]);
+    if (idleWatchdog.timedOut()) {
+      throw remember(new ServiceError('stream-idle-timeout', 408, { limit: bounds.streamIdleTimeoutMs }), observed.snapshot());
+    }
     const bound = boundTerminal(controller, bounds);
     if (outcome === 'aborted' || bound !== null) throw remember(bound ?? new AttemptAborted('cancelled'), observed.snapshot());
-    // A received result is a terminal too: a business rejection of it still
-    // records a failed attempt, which keeps what this send already spent.
     return remember(validated(outcome), observed.snapshot());
   } catch (error) {
+    if (idleWatchdog.timedOut()) {
+      throw remember(new ServiceError('stream-idle-timeout', 408, { limit: bounds.streamIdleTimeoutMs }), observed.snapshot());
+    }
     if (error instanceof AttemptAborted) throw error;
     const bound = boundTerminal(controller, bounds);
     if (bound !== null) throw remember(bound, observed.snapshot());
     throw remember(error, observed.snapshot());
   } finally {
+    idleWatchdog.signal.removeEventListener('abort', onIdleAbort);
+    idleWatchdog.dispose();
     if (started) observed.finish();
     clearTimeout(timer);
     bounds.signal.removeEventListener('abort', relay);

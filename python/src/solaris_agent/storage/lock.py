@@ -22,6 +22,7 @@ class VolumeLock:
         self.path = directory / ".solaris-agent.lock"
         try:
             handle = self.path.open("a+b", buffering=0)
+            os.set_inheritable(handle.fileno(), False)
         except OSError:
             raise ServiceError("storage-failed", 503) from None
         try:

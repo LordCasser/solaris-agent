@@ -1,43 +1,21 @@
-# `core/tool/` — 工具执行门、证据持久化、有界投影与批次调度
+# `core/tool/` 模块
 
-`core/tool/` 负责模型工具调用（`ToolCall`）的全生命周期管理：服务级工具注册表与三级可见性求交、参数 JSON Schema 校验与大参数不可变附件引用化、串行与按 `maxConcurrentTools` 有界并发批次调度、原始证据落盘、有界模型投影格式化、内置 `read_artifact` 与 `end` 工具处理、延迟工具目录的一次有界搜索（`search_tools`）、技能目录的冻结元数据搜索与精确加载（`search_skills`/`load_skill`），以及可选 `mcp` 依赖下的 stdio MCP 客户端协议交互。
-
-## 架构位置与职责边界
-
-本模块位于 [core/execution/](../execution/README.md) 之下，通过对话载体（`Session`、`Investigation`、`Child`）的单下划线提交入口与会话持久化层协作：
-
-- **“参数校验 → 权限复核 → 证据落盘 → 有界投影 → 配对回执”单向流水线**：每个工具调用先解析并校验参数（宿主 `authorize` 看到的就是即将执行的已校验 `prepared` 值），复查输入是否已收束及调用期资格守卫（`Qualification`）后派发执行；原始结果先保存为不可变证据（≤ 8 KiB 内联，超限内容寻址写入 `<sessionId>.artifacts/<sha256>.json`），再经 `to_model` 生成受字节上限约束的模型可见投影，最后与 `call:<callRef>` 终态及对话 `tool` 回执消息同批提交。成功回执省略展示后缀时，同一批还在 `call:` 终态写入 `continuation:{p1,kind,bytes,digest}` 生产者关联：展示字节与既有证据附件相同则复用（`kind=evidence`），不同则把展示文本的 UTF-8 字节按内容摘要另存（`kind=projection`，不做第二次 JSON 序列化），回执保持完整码点前缀加两行 `[truncated model text; source=...]` / `read_artifact({...})` 标记，定位符为 `p1.` 加会话、调用与表示的 NUL 分隔 SHA-256。`read_artifact` 成功页不走这条通用投影：正文就是完整 JSON `{artifactRef,text,nextOffset,done}`，证据内联该页对象，并在 `call:` 记录写入 `producerCallRef`。
-- **两档重放登记（`replay="safe"` vs `replay="unsafe"`）**：`unsafe`（默认）工具在进入外部执行前先持久化 `running`（`dispatchStarted: True`）标记，确保中途崩溃后恢复时收敛为 `result-unknown` 而不盲目重放；`safe` 工具在进入宿主 `execute` 瞬间写入 `running` 与冻结 `sources`，未进入回调前的崩溃不留持久副作用。
-
-## 核心能力
-
-1. **工具注册表与三级求交（`registry.py`）**：
-   - 汇总本机工具与已连接 `McpToolSource` 的工具定义，提供 `channel_tools` 与 `resolve_conversation_tools` 按通道上限与对话声明计算有效用户工具集合。`request_specs` 在有用户工具、委派协调工具或显式 `end` schema 时注入 `read_artifact`；只有调用方传入 `end_spec` 才列出 `end`。interactive 主轮省略 `end`。
-2. **参数校验与大参数唯一持久化（`arguments.py`、`evidence.py`）**：
-   - 校验模型输出的参数 JSON 与根 `object` Schema，执行宿主可选 `parse` 转换（原文或转换后超过 1 MiB 立即以 `not-executed / tool-arguments-too-large` 拒绝）；超过 64 KiB 的原始参数或 `prepared` 快照写入内容寻址附件并以 `{"argumentsRef": sha256, "bytes": N}` / `{"preparedRef": sha256, "bytes": N}` 引用保存，消除历史与调用记录间的重复编码。
-3. **串行与按 `maxConcurrentTools` 有界并发批次执行（`batch.py`）**：
-   - **批次纪律**：只有传入完成闭包的批次把 `end` 当作结束合同。此时 `end` 必须独占，与其他工具同批则整批 `not-executed / invalid-batch`，单独则校验后交给闭包。`complete is None`（interactive 主轮）不计算这条捷径，名为 `end` 的调用按未启用工具 `tool-not-allowed` 配对，同批已允许工具照常派发。派发前先核算输入树共享的 `selection.maxToolCalls` 与对话级 `maxToolCalls`。
-   - **有界并发分组**：当 `maxConcurrentTools == 1`（默认）时按序串行执行；当 `maxConcurrentTools > 1` 时，将连续的普通用户工具按上限切分为固定并发组（`read_artifact`、系统 `recall`、系统 `search_tools`、系统 `search_skills`/`load_skill` 与委派协调工具 `conversation_*` 保持独立串行边界）。系统 `recall`、`search_tools` 与技能工具都只认冻结请求里与系统 schema 深度相等的声明；同名历史业务工具仍走普通组。并发组先一次性提交 `dispatchStarted: True` 与 `prepared` 快照，并发等待执行完成后，按模型原始声明顺序一次性提交证据、投影与配对回执。
-   - **系统目录搜索（`discovery.py` 的执行接线）**：`search_tools` 是批次内的串行边界，绑定到产生它的冻结 answer。目录只读一份已发布注册表快照（本批工具面）内该 answer 私有 `discoverableTools` 上限的条目，按每项 `tool-definition:<完整注册名>` 与其声明来源逐项检查当前 `read`：条目明确拒绝等同未进入搜索范围，授权不可确认按原 `authorization-unavailable` 阻塞并零交付。操作 `read` 被拒绝则调用以 `not-executed / forbidden` 配对。成功回执 `{status,matches}` 完整 JSON ≤ 2048 UTF-8 字节、至多五项、精确名优先、同分按注册名字节序；调用记录保存交付项的来源集合，供回执再读与派发携带时重验，失权即拒绝整次交付，不改写已闭合回执。搜索不派发目标、不签发证明、不刷新 MCP、不采样模型。
-   - **技能搜索与精确加载（`skill_tools.py` 的执行接线）**：两个系统工具只绑定冻结 answer 的私有 `skillDisclosure`：`search_skills` 仅在 search 模式且冻结 schema 深度相等时是系统边界，`load_skill` 仅在整份列出或已冻结交付命中时是。搜索只读披露里逐项 `read` 放行的冻结元数据,查询去首尾空白后 1–256 UTF-8 字节,精确 id 优先、字面子串命中按宿主序,至多五项整项裁剪;放不下一个完整条目即 `skill-catalog-budget`,拒绝/不可确认按 `forbidden`/阻塞,零统计零正文。加载只接受该请求冻结 `loadable` 集合内的精确 id,范围外猜测一律 `invalid-arguments` 零泄露;成功回执 `{id,body}` 是快照完整正文(冷重读,不扫部署目录),完整 JSON(含包装与转义)>8192 UTF-8 字节即 `skill-too-large` 零正文零附件,失败回执仍携带它已披露的 `skill:<id>` 来源。两个调用按已接纳 ToolCall 计数,先操作 `read` 再逐项资源 `read`,授权不可确认沿原 blocked 检查点,成功记录 `skillHits`(搜索)并在同批配对回执。
-4. **内置 `read_artifact`、`end` 与 MCP 客户端（`read_artifact.py`、`end.py`、`mcp.py`）**：
-   - `read_artifact`：在所选路径、目标 conversation 的已提交调用（含本批更早完成的调用）上解析生产者。`p1.` 先查本对话的 `continuation.p1`，再核对同一输入树内本对话已消费的显式交接。多个绑定指向不同生产者时返回 `corrupt-session`；裸 64-hex 仍按最早拥有者。不可寻址为 `artifact-not-found`，且零宿主问询、零附件 I/O。可寻址时先复核 `read_artifact` 操作的当前 `read`（携生产者冻结 sources），通过后才解开 prepared 并复核原工具资源。两门通过后，`p1.` 按 `continuation.digest` 读取并校验 SHA-256 与 `continuation.bytes`；文件缺失、长度或摘要不符为 `artifact-unavailable`（503，有界失败回执，零正文）。成功页用专用编码直接生成完整可解析 JSON `{artifactRef,text,nextOffset,done}`，同时满足 `limit`（1..8192 原始字节）与整份 JSON ≤ 8192 UTF-8 字节，`json.dumps` 默认分隔符即协议形状；不再截断、不产生页附件或新的 `continuation`。页证据内联 `{value:页对象}`，成功页（含裸引用）写入 `producerCallRef`。
-   - `end`：仅调查与委派子对话按声明的 `end` JSON Schema 校验结构化结论（缺省为根 `object`），校验通过后作为该对话的显式完成信号提交。interactive 主轮不以 `end` 完成，也没有 `read_output`。
-   - `mcp.py`：在函数内按需导入官方 `mcp` 库，通过专属后台任务管理 `stdio_client` 与 `ClientSession` 生命周期，实现握手、分页 `tools/list` 与跨任务工具调用。`McpConnection.call_tool` 缺省沿用原来的 `call_tool()`；只有调用方已经持有非空断言时，才用 `RequestParamsMeta` 写入 `params._meta["dev.solaris-agent/submitter-attestation"]`。本模块不签发、不保存密钥。受保护工具在返回 `tools/call` 协程之前同步签发；批次看到 `signs_before_send` 后，会在真正 await 之前再读停止、关闭与期限。期限已过则停止整个输入，已收束的输入零出站。
+工具执行平面，承载参数边界与 Schema 校验、内容寻址取证、多模态回执投影、五车道 `TurnScheduler`、自适应聚拢 `SchedulingTurn`、HITL 门控、后台任务表、MCP 客户端运行时与能力门控注册表。
 
 ## 文件说明
 
-| 文件 | 功能说明 |
-|---|---|
-| [`__init__.py`](__init__.py) | 子包入口，重导出批次执行、注册表、证据与闭合接口 || [registry.py](registry.py) | 实现全局工具注册、三级工具集合求交（`channel_tools`/`resolve_conversation_tools`）与模型可见工具 Schema 生成（`request_specs`） |
-| [discovery.py](discovery.py) | 实现延迟工具目录：`present_deferred` 在 answer 冻结前隐藏延迟名单内的普通 schema 并在交集非空时追加系统 `search_tools` 声明；`rank_directory`（精确名优先、同分按完整注册名字节序）与 `directory_receipt`（至多五项、完整 JSON ≤ 2048 UTF-8 字节，仅在描述内缩短）；`parse_query` 只接受去除首尾空白后 1–256 UTF-8 字节的 `{query}`，其余为原 `invalid-arguments`；`search_call` 在冻结上限内逐项核对当前 `read` 并汇总交付来源。成功回执同批写入 `discovery` 候选；下一次同轮 answer 用 `apply_deferred_admission` 整份试放 schema（`P < B`，放不下则跳过不截断）并钉住指纹。`deferred_dispatch_face` 只派发该冻结名单。冷恢复只补已落盘的目录回执，不重搜、不补候选 |
-| [arguments.py](arguments.py) | 实现工具参数 JSON 解析、JSON Schema 校验、宿主 `parse` 调用与 1 MiB 大小限制检查 |
-| [dispatch.py](dispatch.py) | 实现单次外部工具调用的 `authorize` 权限检查、`ToolContext` 构造与同步/协程 `execute` 调用封装。普通 `execute` 从本批传入的冻结请求解析 `submitter`，为授权描述和执行上下文各放一份独立快照；带提交者时授权看到的 `tool` 也是副本。缺省省略，`read` 不带该字段，且不复制 `tool` |
-| [evidence.py](evidence.py) | 实现原始证据与大参数的 8 KiB / 64 KiB 内联与 `<sessionId>.artifacts/<sha256>.json` 落盘、4 MiB 上限校验与冷恢复还原；`producer_ref` 推导截断展示的 `p1.` 生产者定位符，`address_display` 按摘要相等复用证据附件或另存展示字节。`owned_refs` 在裸引用之后追加形状合法的 `continuation.p1`（供历史递归；批次派发不靠它解析 `p1.`）。`continuation_bytes` 在两道读权通过后按 digest 读目标并核对长度，失败为 `artifact-unavailable` |
-| [model_projection.py](model_projection.py) | 实现宿主 `to_model` 调用与 UTF-8 字节有界截断。`receipt_projection` 供成功回执写路径使用：放得下保持原回执；超限生成完整码点前缀加两行续读标记并返回 `continuation` 关联。`parse_continuation` 与 `parse_producer_call_ref` 在重放采纳时严格校验这两处可选字段；缺少字段的旧记录保持原义。没有 call 身份的调用仍沿用 `project`，内联投影超限时物化原值并附 `artifactRef` 提示 |
-| [receipt.py](receipt.py) | 实现 `call:<callRef>` 记录构造、来源 `sources` 冻结、收口字节预检以及取消/崩溃时的未配对调用批量闭合（`stage_open_closures`/`stage_stranded_closures`）。崩溃闭合（`result-unknown`）若已派发的系统目录搜索或技能搜索/加载已提交精确回执证据，则把该证据补成成功回执且不重搜、不重载、不读快照或部署目录：身份只认冻结 `skillDisclosure`+精确 schema（`turn_declares_system_skill`），搜索写回 `skillHits`、加载只配 `{id,body}`；停止、取消和原期限保留原收口码，不采纳迟到正文 |
-| [batch.py](batch.py) | 实现 `run_batch`：管理批次配额核验、有结束合同时的 `end` 独占检查、串行与按 `maxConcurrentTools` 分组并发执行，以及向 `read_artifact` / 系统 `recall` / 系统 `search_tools` / 系统 `search_skills`/`load_skill` / `end` / `delegation` 的路由。`read_artifact` 在此解析 `p1.` 与裸引用、按序问两道 `read`，并把成功页直接落成最终回执（含 `producerCallRef`）。系统 `recall` 的成功回执同样不经通用投影，JSON 已完整且不超过 4096 字节；系统 `search_tools` 绑定冻结 answer 的私有 `discoverableTools`，成功回执完整且不超过 2048 字节，并在调用记录保存交付项来源和 `discovery` 候选；系统技能工具绑定同一 answer 的 `skillDisclosure`，搜索成功回执完整且不超过 8192 字节并在调用记录保存 `skillHits`，加载成功回执即 `{id,body}` 完整正文，`skill-too-large` 失败回执仍带已披露来源；普通工具调用在串行与并发路径上均将同一 answer 冻结的 `catalogSkills` 并入派发与落盘 `sources`。原名派发只认该冻结 answer 已准入且指纹仍相符的定义；猜名不执行。无完成闭包时 `end` 走普通未启用工具。`submitter_request` 只供给普通用户工具；`answer` 是冻结 answer，供系统 `recall` 绑定范围、供系统 `search_tools` 读取目录上限、供技能工具读取披露与可加载 ID。带 `signs_before_send` 的工具在签发后、出站前再接受停止、关闭与期限检查；并行 worker 在首次 await 前再查一次，首切片前被取消的协程会关闭 |
-| [skill_tools.py](skill_tools.py) | 实现系统技能工具的冻结 schema 身份（`SEARCH_SKILLS_SPEC`/`LOAD_SKILL_SPEC` 与 `declares_skill_*` 深度相等判定）、参数解析（`{query}` 复用目录规则；`parse_load` 只接受非空 `{id}`）、`skill_search`（只读冻结元数据、≤5 项整项裁剪、`skill-catalog-budget`、交付前逐项重验）、`skill_load`（`loadable` 精确匹配、`{id,body}` 完整快照正文、>8192 字节即 `skill-too-large`）、`receipt_fits`（字节上限与目录 token 预算双约束）、`parse_skill_hits`（回执重放校验）、`turn_declares_system_skill`（恢复身份：只认冻结 `skillDisclosure` 与精确 schema，历史同名普通工具不认）与 `saved_skill_receipt`（显式恢复只补一次配对并写回交付项 `skill:` 来源：搜索证据须恰为 `{items}` 并写回 `skillHits`，加载须恰为 `{id,body}`）及固定搜索提示 `SEARCH_HINT` |
-| [read_artifact.py](read_artifact.py) | 实现内置 `read_artifact` 的字节读取与成功页专用编码：起点向前对齐到完整码点，片段同时受 `limit` 与整份 JSON ≤ 8192 约束，非尾页必须前进，恰在末尾返回空 `text` 且 `done=true`。SPEC 说明指引模型见到续读标记即按其中参数调用、沿 `nextOffset` 翻页至 `done`、勿为省略字节重调原工具 |
-| [end.py](end.py) | 实现内置 `end` 工具的 Schema 构造、候选参数校验与调查完成提示文本 |
-| [mcp.py](mcp.py) | 实现可选 `mcp` 依赖下的 `McpConnection` stdio 客户端握手、工具列举与调用适配；可选断言只进入 `_meta` 的单一扩展键 |
+- `__init__.py`：模块导出聚合。
+- `schema.py`：轻量级 JSON Schema 参数校验（`argument_violation`）。
+- `arguments.py`：1 MiB 原始参数字节上限校验与超 64 KiB 参数内容寻址落盘。
+- `evidence.py`：工具结果取证落盘与严格归属隔离的 `read_artifact_slice`（仅限产出对话或已投递收件箱接收方）。
+- `projection.py`：模型工具回执有界文本与多模态 `to_model_parts` 投影（含 `> 8 KiB` 图片 `.bin` 落盘与 `read_artifact` 续读提示）。
+- `records.py`：`call:<ref>` 记录辅助、结构化错误回执 `error_content` 与调度终态序号分配。
+- `scheduling_schema.py`：零污染 Schema 原样透传（`project_scheduling_schema`、`split_scheduling_arguments`）。
+- `submit_turn_output.py`：`submit_turn_output` 动态内置工具定义与 Schema + 宿主 `validate()` 门控。
+- `ask_user.py`：`ask_user` 内置工具定义、参数解析及超时回执（`return_timeout_notice` / `fail_tool`）。
+- `approval_gate.py`：`Tool > Profile > "never"` 审批策略求值与 Fail-Closed 拒绝/超时回执。
+- `background.py`：有界 `BackgroundTaskManager`（含实时 `reportProgress` 与多模态 `to_model_parts`）与按需挂载的 `background_task` 内置工具。
+- `turn_scheduler.py`：五车道异步 `TurnScheduler`（零槽位 `control`/`suspend`、并发池 `parallel`、独占 `serial`、HITL 槽位释放/高优重占与全取消）。
+- `scheduling_turn.py`：自适应微批聚拢窗口（`quietWin`/`maxWin`/`errorWin`）、`non_ack_refs` 守卫与 `CompletionGate` 失败即时抢占。
+- `registry.py`：内置工具工厂与按对话能力门控的工具装配 `assemble_conversation_tools`。
+- `mcp.py`：可选 `mcp` 依赖边界与 stdio `McpConnection` 客户端运行时。

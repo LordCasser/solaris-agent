@@ -93,6 +93,8 @@ def _collect_codec_refs(changes) -> tuple[set, bool]:
             messages = value.get("messages")
             if not isinstance(messages, list):
                 continue
+            owner = value.get("owner")
+            owner_cid = owner.get("conversationId") if isinstance(owner, dict) else None
             source = value.get("historySource")
             located = None
             if (isinstance(source, dict) and _nonempty(source.get("conversationKey"))
@@ -101,7 +103,9 @@ def _collect_codec_refs(changes) -> tuple[set, bool]:
             for message in messages:
                 if not isinstance(message, dict) or not _nonempty(message.get("responseRef")):
                     continue
-                if located is not None and type(message.get("index")) is int:
+                if _nonempty(owner_cid) and type(message.get("index")) is int:
+                    ids.add(f"conv:{owner_cid}:msg:{message['index']}")
+                elif located is not None and type(message.get("index")) is int:
                     key, cid = located
                     if key == "conversation":
                         ids.add(f"message:{message['index']}")
@@ -112,9 +116,9 @@ def _collect_codec_refs(changes) -> tuple[set, bool]:
             rest = identifier[len("attempt:"):]
             colon = rest.rfind(":")
             ids.add("request:" + (rest if colon < 0 else rest[:colon]))
-        elif identifier.startswith("message:") and _nonempty(value.get("responseRef")):
+        elif (identifier.startswith("message:") or ":msg:" in identifier) and _nonempty(value.get("responseRef")):
             ids.add("request:" + value["responseRef"])
-        elif identifier.startswith("turn:") and "responseRef" in value and _nonempty(value.get("responseRef")):
+        elif (identifier.startswith("turn:") or ":turn:" in identifier) and "responseRef" in value and _nonempty(value.get("responseRef")):
             ids.add("request:" + value["responseRef"])
         elif identifier == "workflow":
             requests = value.get("requests")

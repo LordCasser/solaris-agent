@@ -1,6 +1,5 @@
 /** Coordinates one conversation Turn's tool events with its ordinary answer driver. */
 import { isDeepStrictEqual } from 'node:util';
-import type { ToolSchedulingMode } from '../../definitions/interactiveChannel.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelMessage } from '../../llm/types.js';
 import { parseAttemptKey, requestAttempts } from '../../records/attempt.js';
@@ -40,7 +39,8 @@ export interface SchedulingTurnPort {
   readonly turnId: string;
   /** The live Journal view. Its reads reflect a successful synchronous commit. */
   readonly records: ReadonlyMap<string, unknown>;
-  read(call: CallRecord): boolean | null;
+  /** Optional legacy predicate (defaults to always readable when omitted). */
+  read?(call: CallRecord): boolean | null;
   commit(changes: readonly Change[]): void;
   get deadlineAt(): string | undefined;
   onBoundary?(fn: () => void): () => void;
@@ -122,7 +122,7 @@ export function nextScheduleTerminalOrder(records: ReadonlyMap<string, unknown>,
 export { isAdoptableSchedulingReply } from '../model/attempt.js';
 
 function scheduledAnswer(value: unknown, turnId: string): ScheduledAnswer | undefined {
-  if (!isJsonObject(value) || value.purpose !== 'answer' || !isJsonObject(value.owner)
+  if (!isJsonObject(value) || (value.purpose !== 'turn' && value.purpose !== 'answer') || !isJsonObject(value.owner)
     || value.owner.turnId !== turnId || value.scheduling === undefined) return undefined;
   const scheduling = readScheduleProjection(value.scheduling);
   if (!Array.isArray(value.messages) || scheduling === undefined || (value.result !== undefined && !isJsonObject(value.result))) {
@@ -184,6 +184,11 @@ function callsByRef(records: ReadonlyMap<string, unknown>, turnId: string): Map<
   return calls;
 }
 
+/** Whether a legacy or directive stream interrupt discarded this attempt. */
+export function isAttemptInterrupted(records: ReadonlyMap<string, unknown>, requestRef: string, attempt: number): boolean {
+  return records.has(`interrupt:${requestRef}:${attempt}`) || records.has(`directive-interrupt:${requestRef}:${attempt}`);
+}
+
 /** Material covered by an adopted answer's precise frozen payload at this Journal cut. */
 export function scheduleDeliveredAt(records: ReadonlyMap<string, unknown>, turnId: string): ReadonlySet<string> {
   const calls = callsByRef(records, turnId);
@@ -193,7 +198,7 @@ export function scheduleDeliveredAt(records: ReadonlyMap<string, unknown>, turnI
     const identity = parseAttemptKey(key);
     if (identity === null || identity.number === null || identity.number !== value.number) continue;
     const { requestRef, number } = identity;
-    if (records.has(`interrupt:${requestRef}:${number}`)) continue;
+    if (isAttemptInterrupted(records, requestRef, number)) continue;
     const answer = scheduledAnswer(records.get(`${REQUEST_PREFIX}${requestRef}`), turnId);
     if (answer === undefined || !adoptedForDelivery(answer, requestRef, value)) continue;
     for (const callRef of includedResults(answer, calls)) delivered.add(callRef);
@@ -223,8 +228,7 @@ export class SchedulingTurn {
   /** First observed scheduler start timestamp (ms) per callRef, for wave-aware coalescing. */
   private readonly runStartedAt = new Map<string, number>();
 
-  constructor(readonly limit: number, serialTools: readonly string[], private readonly port: SchedulingTurnPort,
-    readonly mode: ToolSchedulingMode = 'control') {
+  constructor(readonly limit: number, serialTools: readonly string[], private readonly port: SchedulingTurnPort) {
     this.serialTools = new Set(serialTools);
     this.scheduler = new TurnScheduler(limit);
     this.delivered = new Set(scheduleDeliveredAt(port.records, port.turnId));
@@ -315,7 +319,9 @@ export class SchedulingTurn {
   }
 
   /** Park the batch before ACK so completed batches and coalesced siblings use original receipts. */
-  async waitForRound(batchRefs: readonly string[], signal: AbortSignal, deadlineAt?: string): Promise<void> {
+  async waitForRound(
+    batchRefs: readonly string[], signal: AbortSignal, deadlineAt?: string, nonAckRefs?: ReadonlySet<string>,
+  ): Promise<void> {
     const startedAt = epochMs(now());
     const batchSet = new Set(batchRefs);
     const baseQuiet = this.observedModelMs === undefined
@@ -345,17 +351,19 @@ export class SchedulingTurn {
     await this.waitAtBoundary(signal, at => {
       nextWakeAt = undefined;
       if (!this.canAcquireAnswer()) return undefined;
-      if (this.gate !== undefined || this.port.hasBoundary?.() === true) return true;
+      if (this.gate !== undefined) return true;
 
       const { records, turnId } = this.port;
       let succeededCount = 0;
       let failedCount = 0;
+      let nonAckRunning = false;
       const runningRefs: { ref: string; dispatchStarted: boolean | undefined }[] = [];
       for (const ref of batchRefs) {
         const value = records.get(`${CALL_PREFIX}${ref}`);
         if (!isJsonObject(value) || value.turnId !== turnId) continue;
         const call = parseCall(ref, value);
         if (call.status === 'running') {
+          if (nonAckRefs?.has(ref) === true) nonAckRunning = true;
           runningRefs.push({ ref, dispatchStarted: call.dispatchStarted });
           continue;
         }
@@ -366,6 +374,8 @@ export class SchedulingTurn {
           failedCount += 1;
         }
       }
+      if (nonAckRunning) return undefined;
+      if (this.port.hasBoundary?.() === true) return true;
       const runningCount = batchRefs.length - succeededCount - failedCount;
       if (runningCount === 0) return true;
 
@@ -433,13 +443,13 @@ export class SchedulingTurn {
     }, deadlineAt, () => this.canAcquireAnswer() ? nextWakeAt : undefined);
   }
 
-  /** A final candidate waits for owned work to converge. A send gate or input can supersede it. */
+  /** A final candidate waits for owned work to converge. A send gate, input, or late failure can supersede it immediately. */
   async readyToFinish(signal: AbortSignal): Promise<boolean> {
     let wasted = false;
     const ready = await this.waitAtBoundary(signal, () => {
       wasted = false;
       if (!this.canAcquireAnswer()) return undefined;
-      if (this.gate !== undefined || this.port.hasBoundary?.() === true) return false;
+      if (this.gate !== undefined || this.port.hasBoundary?.() === true || this.hasUnseenFailure()) return false;
       if (this.scheduler.snapshot().length > 0) return undefined;
       // The candidate's request already paired the immediate results. An isolated child end may have just paired its own receipt.
       if (this.hasUnseen()) {
@@ -478,9 +488,9 @@ export class SchedulingTurn {
     const shownActive = new Set(views.filter(view => view.state === 'running' || view.state === 'queued' || view.state === 'awaiting-send')
       .map(view => view.callRef));
     const allSettled = shownActive.size === 0 && this.shownTasksSettled(records);
-    const candidate = buildScheduleProjection(this.limit, views, present, barrier, 5, {
-      mode: this.mode, ...(allSettled ? { allSettled: true as const } : {}),
-    });
+    const candidate = buildScheduleProjection(
+      this.limit, views, present, barrier, 5, allSettled ? { allSettled: true as const } : undefined,
+    );
     let projection = candidate;
     if (messages !== undefined && candidate.xml !== undefined && barrier === undefined) {
       const lastVisible = lastVisibleScheduleProjection(messages, records);
@@ -488,7 +498,7 @@ export class SchedulingTurn {
         const lastOrigins = new Set(lastVisible.origins);
         if (shownActive.size > 0 && [...shownActive].every(ref => lastOrigins.has(ref))) {
           const nonActive = views.filter(view => view.state !== 'running' && view.state !== 'queued' && view.state !== 'awaiting-send');
-          projection = buildScheduleProjection(this.limit, nonActive, present, undefined, 5, { mode: this.mode });
+          projection = buildScheduleProjection(this.limit, nonActive, present, undefined, 5);
         }
       }
     }
@@ -543,7 +553,7 @@ export class SchedulingTurn {
     if (answer === undefined || answer.result === undefined) return;
     const { records, turnId } = this.port;
     const attempt = requestAttempts(records, requestRef).at(-1);
-    if (attempt === undefined || records.has(`interrupt:${requestRef}:${attempt.number}`)
+    if (attempt === undefined || isAttemptInterrupted(records, requestRef, attempt.number)
       || !adoptedForDelivery(answer, requestRef, attempt.value)) return;
     const calls = callsByRef(records, turnId);
     for (const callRef of includedResults(answer, calls)) this.delivered.add(callRef);
@@ -590,6 +600,7 @@ export class SchedulingTurn {
   }
 
   private readAllowed(call: CallRecord): boolean {
+    if (this.port.read === undefined) return true;
     const decision = this.port.read(call);
     this.failureSignal.throwIfAborted();
     if (decision === null) throw new ServiceError('authorization-unavailable', 503);
@@ -600,6 +611,16 @@ export class SchedulingTurn {
     const records = this.port.records;
     for (const call of scheduledCallsAt(records, this.port.turnId)) {
       if (call.status === 'running' || call.schedule.ack === undefined || call.schedule.content === undefined
+        || this.delivered.has(call.callRef)) continue;
+      if (this.readable(call, records)) return true;
+    }
+    return false;
+  }
+
+  private hasUnseenFailure(): boolean {
+    const records = this.port.records;
+    for (const call of scheduledCallsAt(records, this.port.turnId)) {
+      if (call.status !== 'failed' || call.schedule.ack === undefined || call.schedule.content === undefined
         || this.delivered.has(call.callRef)) continue;
       if (this.readable(call, records)) return true;
     }
@@ -681,13 +702,13 @@ export class SchedulingTurn {
       return false;
     }
     const records = this.port.records;
-    if ((deadline !== undefined && at >= epochMs(deadline)) || records.has(`interrupt:${requestRef}:${attempt}`)) return false;
+    if ((deadline !== undefined && at >= epochMs(deadline)) || isAttemptInterrupted(records, requestRef, attempt)) return false;
     const active = requestAttempts(records, requestRef).at(-1);
     return active?.number === attempt && active.value.status === 'pending';
   }
 
   private matchAnswer(requestRef: string, record: FrozenRequest): ScheduledAnswer | undefined {
-    if (record.purpose !== 'answer' || record.owner.turnId !== this.port.turnId || record.scheduling === undefined) return undefined;
+    if ((record.purpose !== 'turn' && (record.purpose as string) !== 'answer') || record.owner.turnId !== this.port.turnId || record.scheduling === undefined) return undefined;
     const stored = scheduledAnswer(this.port.records.get(`${REQUEST_PREFIX}${requestRef}`), this.port.turnId);
     if (stored === undefined || !isDeepStrictEqual(record.scheduling, stored.scheduling)
       || !isDeepStrictEqual(record.messages, stored.messages)) return undefined;

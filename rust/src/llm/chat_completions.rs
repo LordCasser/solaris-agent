@@ -31,9 +31,9 @@ const SEMANTIC_CAP: u64 = 8 * MIB;
 const TRANSPORT_FLOOR: u64 = 4 * MIB;
 const TRANSPORT_CAP: u64 = 64 * MIB;
 /// 单个 SSE 帧和未收齐的残留各自不超过 1 MiB,与整段传输上限无关。
-const FRAME_LIMIT: u64 = MIB;
+pub(super) const FRAME_LIMIT: u64 = MIB;
 /// 传输计量按至多 8 KiB 分片累加,使已收齐的帧(含 usage)先于后续超限被解析。
-const STREAM_CHUNK: usize = 8192;
+pub(super) const STREAM_CHUNK: usize = 8192;
 
 #[cfg(test)]
 #[derive(Default)]
@@ -48,12 +48,12 @@ fn protocol_client() -> Result<Client> {
         .map_err(|_| model_error("transport", true))
 }
 
-fn model_error(code: &str, retryable: bool) -> Error {
+pub(super) fn model_error(code: &str, retryable: bool) -> Error {
     Error::model(code, retryable)
 }
 
 /// 一条 transport 归并。只交来源和数字;错误文本、异常种类和 URL 没有参数位。
-fn note_transport(source: &str, started: Instant, bytes: Option<u64>, status: Option<u16>) {
+pub(super) fn note_transport(source: &str, started: Instant, bytes: Option<u64>, status: Option<u16>) {
     emit_transport_diagnostic(
         source,
         started,
@@ -98,7 +98,7 @@ fn unique_wire_model<'a>(provider: &'a Value, payload: &'a Value) -> Result<Opti
 /// 语义上限与传输上限。语义是 `min(maxOutputTokens, contextTokens) × 4`,
 /// 夹在 1–8 MiB;传输是 `max(4 MiB, 语义 × 8)`,封顶 64 MiB。
 /// `streamByteLimit` 只替换传输上限。没有目录项时退到 payload 的输出上限,再退到地板。
-fn stream_limits(entry: Option<&Value>, payload: &Value) -> (u64, u64) {
+pub(super) fn stream_limits(entry: Option<&Value>, payload: &Value) -> (u64, u64) {
     let model = entry.unwrap_or(&Value::Null);
     let max_output = model
         .get("maxOutputTokens")
@@ -119,7 +119,7 @@ fn stream_limits(entry: Option<&Value>, payload: &Value) -> (u64, u64) {
     (semantic, transport)
 }
 
-fn add_semantic(total: u64, value: &str, limit: u64) -> Result<u64> {
+pub(super) fn add_semantic(total: u64, value: &str, limit: u64) -> Result<u64> {
     let total = total.saturating_add(value.len() as u64);
     if total > limit {
         return Err(model_error("model-output-too-large", false));
@@ -127,38 +127,212 @@ fn add_semantic(total: u64, value: &str, limit: u64) -> Result<u64> {
     Ok(total)
 }
 
-fn wire_input(payload: &Value) -> Value {
-    let messages: Vec<Value> = payload.get("messages").and_then(Value::as_array).into_iter().flatten().map(|message| {
-        let reasoning_content = message["blocks"].as_array().into_iter().flatten()
+fn has_live_image_part(parts: Option<&Vec<Value>>) -> bool {
+    parts.is_some_and(|arr| {
+        arr.iter()
+            .any(|p| p["type"].as_str() == Some("image") && p["data"].is_string())
+    })
+}
+
+fn chat_user_multimodal_content(content: &str, parts: &[Value]) -> Value {
+    let mut blocks = Vec::new();
+    let mut saw_text_part = false;
+    for part in parts {
+        match part["type"].as_str() {
+            Some("text") => {
+                saw_text_part = true;
+                if let Some(t) = part["text"].as_str()
+                    && !t.is_empty()
+                {
+                    blocks.push(json!({"type": "text", "text": t}));
+                }
+            }
+            Some("image") => {
+                if let (Some(mime), Some(data)) = (part["mediaType"].as_str(), part["data"].as_str())
+                {
+                    blocks.push(json!({
+                        "type": "image_url",
+                        "image_url": {"url": format!("data:{mime};base64,{data}")}
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_text_part && !content.is_empty() {
+        blocks.insert(0, json!({"type": "text", "text": content}));
+    }
+    Value::Array(blocks)
+}
+
+pub(crate) fn wire_input(payload: &Value) -> Value {
+    let raw_list = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut messages: Vec<Value> = Vec::with_capacity(raw_list.len());
+
+    for message in &raw_list {
+        let role = message.get("role").and_then(Value::as_str);
+        let reasoning_content = message["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .filter(|block| block["type"] == "reasoning")
             .map(|block| block["text"].as_str().unwrap_or_default())
             .collect::<String>();
-        match message.get("role").and_then(Value::as_str) {
-            Some("tool") => json!({"role":"tool","tool_call_id":message.get("callId"),"content":message.get("content")}),
-            Some("assistant") if message.get("toolCalls").and_then(Value::as_array).is_some_and(|calls| !calls.is_empty()) => {
-                let calls: Vec<Value> = message["toolCalls"].as_array().unwrap().iter().map(|call| json!({"id":call.get("id"),"type":"function","function":{"name":call.get("name"),"arguments":call.get("arguments")}})).collect();
-                let mut wire = json!({"role":"assistant","content":message.get("content"),"tool_calls":calls});
-                if !reasoning_content.is_empty() { wire["reasoning_content"] = json!(reasoning_content); }
-                wire
+        let is_synthetic = message.get("synthetic").and_then(Value::as_bool) == Some(true);
+        let parts_arr = message.get("parts").and_then(Value::as_array);
+
+        match role {
+            Some("tool") => {
+                let mut text_content = message
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                // P0-1: NEVER fabricate a `role: "user"` message to carry tool images in chat-completions!
+                // Deterministically degrade tool result images in-place inside `role: "tool"` string content.
+                if has_live_image_part(parts_arr)
+                    && let Some(parts) = parts_arr
+                {
+                    for p in parts {
+                        if p["type"].as_str() == Some("image")
+                            && let Some(mime) = p["mediaType"].as_str()
+                        {
+                            let bytes = p["bytes"].as_u64().unwrap_or(0);
+                            let ref_str = p
+                                .get("ref")
+                                .and_then(Value::as_str)
+                                .or_else(|| p.get("artifactRef").and_then(Value::as_str))
+                                .or_else(|| p.get("sha256").and_then(Value::as_str))
+                                .unwrap_or("inline");
+                            if !text_content.is_empty() {
+                                text_content.push('\n');
+                            }
+                            text_content.push_str(&format!(
+                                "[Image omitted in chat-completions tool result: mediaType={mime}, bytes={bytes}, ref={ref_str}]"
+                            ));
+                        }
+                    }
+                }
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": message.get("callId"),
+                    "content": text_content,
+                }));
+            }
+            Some("assistant")
+                if message
+                    .get("toolCalls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| !calls.is_empty()) =>
+            {
+                let calls: Vec<Value> = message["toolCalls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|call| {
+                        json!({
+                            "id": call.get("id"),
+                            "type": "function",
+                            "function": {
+                                "name": call.get("name"),
+                                "arguments": call.get("arguments")
+                            }
+                        })
+                    })
+                    .collect();
+                let mut wire = json!({
+                    "role": "assistant",
+                    "content": message.get("content"),
+                    "tool_calls": calls
+                });
+                if !reasoning_content.is_empty() {
+                    wire["reasoning_content"] = json!(reasoning_content);
+                } else if is_synthetic {
+                    // Reasoning models require reasoning_content on tool_calls assistant messages.
+                    wire["reasoning_content"] = json!("");
+                }
+                messages.push(wire);
             }
             Some("assistant") => {
-                let mut wire = json!({"role":"assistant","content":message.get("content")});
-                if !reasoning_content.is_empty() { wire["reasoning_content"] = json!(reasoning_content); }
-                wire
+                let mut wire = json!({"role": "assistant", "content": message.get("content")});
+                if !reasoning_content.is_empty() {
+                    wire["reasoning_content"] = json!(reasoning_content);
+                }
+                messages.push(wire);
             }
-            _ => json!({"role":message.get("role"),"content":message.get("content")}),
+            Some("user") if has_live_image_part(parts_arr) => {
+                let text = message
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                messages.push(json!({
+                    "role": "user",
+                    "content": chat_user_multimodal_content(text, parts_arr.unwrap()),
+                }));
+            }
+            _ => {
+                messages.push(json!({
+                    "role": message.get("role"),
+                    "content": message.get("content"),
+                }));
+            }
         }
-    }).collect();
+    }
+
     let mut result = Map::new();
     result.insert("messages".into(), json!(messages));
     if let Some(tools) = payload.get("tools").and_then(Value::as_array) {
         result.insert("tools".into(), json!(tools.iter().map(|tool| json!({"type":"function","function":{"name":tool.get("name"),"description":tool.get("description"),"parameters":tool.get("parameters")}})).collect::<Vec<_>>()));
+        if !tools.is_empty()
+            && let Some(choice) = payload.get("toolChoice").filter(|v| !v.is_null())
+        {
+            result.insert("tool_choice".into(), choice.clone());
+        }
+    }
+    if let Some(fmt) = payload.get("responseFormat").filter(|v| !v.is_null()) {
+        result.insert("response_format".into(), fmt.clone());
+    }
+    if let Some(eff) = payload.get("reasoningEffort").filter(|v| !v.is_null()) {
+        result.insert("reasoning_effort".into(), eff.clone());
     }
     Value::Object(result)
 }
 
 pub(crate) fn estimate_input_tokens(payload: &Value) -> usize {
-    (serde_json::to_vec(&wire_input(payload)).map_or(0, |bytes| bytes.len()) + 2) / 3
+    let mut vision_tokens = 0usize;
+    let mut has_images = false;
+    if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            if let Some(parts) = m.get("parts").and_then(Value::as_array) {
+                for p in parts {
+                    if p["type"].as_str() == Some("image") && p["data"].is_string() {
+                        has_images = true;
+                        vision_tokens = vision_tokens.saturating_add(
+                            crate::core::tool::image_artifact::estimate_image_part_tokens(p),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if !has_images {
+        return (serde_json::to_vec(&wire_input(payload)).map_or(0, |bytes| bytes.len()) + 2) / 3;
+    }
+    let mut stripped = payload.clone();
+    if let Some(msgs) = stripped.get_mut("messages").and_then(Value::as_array_mut) {
+        for m in msgs {
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("parts");
+            }
+        }
+    }
+    let text_tokens =
+        (serde_json::to_vec(&wire_input(&stripped)).map_or(0, |bytes| bytes.len()) + 2) / 3;
+    text_tokens.saturating_add(vision_tokens)
 }
 
 #[cfg(test)]
@@ -431,7 +605,7 @@ fn error_object(status: u16, error: &Map<String, Value>, started: Instant, bytes
 /// `error.code` 里的 401/403/429/≥500 回退状态表。其余形状和未命中 token
 /// 都是不可重试的 `model-error`,不是非 SSE 的 `invalid-request` 形状失败;
 /// 能收到诊断的帧另附 token-only 的 `details.upstream`。
-fn stream_error(value: &Value, started: Instant, bytes: u64) -> Error {
+pub(super) fn stream_error(value: &Value, started: Instant, bytes: u64) -> Error {
     let Some(error) = value.as_object() else {
         return model_error("model-error", false);
     };
@@ -1034,7 +1208,7 @@ fn append_tool_deltas(
     Ok(arguments)
 }
 
-fn parse_frame(frame: &[u8]) -> Result<Vec<String>> {
+pub(super) fn parse_frame(frame: &[u8]) -> Result<Vec<String>> {
     let text = std::str::from_utf8(frame).map_err(|_| model_error("transport", true))?;
     Ok(text
         .split("\r\n")
@@ -1046,7 +1220,21 @@ fn parse_frame(frame: &[u8]) -> Result<Vec<String>> {
         .collect())
 }
 
-fn request_url(provider: &Value) -> Result<Url> {
+pub(super) fn parse_event_frame(frame: &[u8]) -> Result<(Option<String>, Vec<String>)> {
+    let text = std::str::from_utf8(frame).map_err(|_| model_error("transport", true))?;
+    let mut event_name: Option<String> = None;
+    let mut data_lines: Vec<String> = Vec::new();
+    for line in text.split("\r\n").flat_map(|l| l.split('\n')) {
+        if let Some(ev) = line.strip_prefix("event:") {
+            event_name = Some(ev.strip_prefix(' ').unwrap_or(ev).trim().to_owned());
+        } else if let Some(d) = line.strip_prefix("data:") {
+            data_lines.push(d.strip_prefix(' ').unwrap_or(d).to_owned());
+        }
+    }
+    Ok((event_name, data_lines))
+}
+
+pub(super) fn request_url_with_suffix(provider: &Value, default_suffix: &str) -> Result<Url> {
     let endpoint = &provider["endpoint"];
     let mut url = if let Some(exact) = endpoint.get("url").and_then(Value::as_str) {
         Url::parse(exact)
@@ -1059,7 +1247,7 @@ fn request_url(provider: &Value) -> Result<Url> {
         if !base.ends_with('/') {
             base.push('/');
         }
-        Url::parse(&base).and_then(|url| url.join("chat/completions"))
+        Url::parse(&base).and_then(|url| url.join(default_suffix))
     }
     .map_err(|_| model_error("invalid-request", false))?;
     if let Some(query) = endpoint
@@ -1074,6 +1262,114 @@ fn request_url(provider: &Value) -> Result<Url> {
         );
     }
     Ok(url)
+}
+
+fn request_url(provider: &Value) -> Result<Url> {
+    request_url_with_suffix(provider, "chat/completions")
+}
+
+/// Shared SSE POST transport opener used by `chat_completions`, `openai_responses`, and `anthropic_messages`.
+pub(super) async fn open_sse_response(
+    provider: &Value,
+    default_suffix: &str,
+    default_headers: &[(&str, &str)],
+    secret: &str,
+    body: Value,
+) -> Result<(reqwest::Response, Instant)> {
+    let url = request_url_with_suffix(provider, default_suffix)?;
+    let started = Instant::now();
+    let client = protocol_client().map_err(|error| {
+        note_transport("send-exception", started, None, None);
+        error
+    })?;
+    let mut builder = client
+        .post(url)
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "text/event-stream")
+        .json(&body);
+    let custom_headers = provider
+        .pointer("/endpoint/headers")
+        .and_then(Value::as_object);
+    for &(def_name, def_val) in default_headers {
+        let overridden = custom_headers.is_some_and(|map| {
+            map.keys()
+                .any(|k| k.eq_ignore_ascii_case(def_name))
+        });
+        if !overridden {
+            builder = builder.header(def_name, def_val);
+        }
+    }
+    if let Some(headers) = custom_headers {
+        for (name, value) in headers {
+            if let Some(value) = value.as_str() {
+                builder = builder.header(name.as_str(), value);
+            }
+        }
+    }
+    let auth = &provider["auth"];
+    let scheme = auth
+        .get("scheme")
+        .and_then(Value::as_str)
+        .unwrap_or("bearer");
+    builder = if scheme == "bearer" {
+        builder.bearer_auth(secret)
+    } else {
+        let name = auth
+            .get("header")
+            .and_then(Value::as_str)
+            .unwrap_or("x-api-key");
+        builder.header(name, secret)
+    };
+    let response = builder.send().await.map_err(|_| {
+        note_transport("send-exception", started, None, None);
+        model_error("transport", true)
+    })?;
+    let status = response.status().as_u16();
+    if !response.status().is_success() {
+        let mut error_body = response.bytes_stream();
+        let code = futures_util::StreamExt::next(&mut error_body)
+            .await
+            .and_then(|chunk| chunk.ok())
+            .filter(|b| b.len() <= 8192)
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| {
+                v.pointer("/error/code")
+                    .or_else(|| v.pointer("/error/type"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        let failure = response_error(status, code.as_deref());
+        if failure.code == "transport" {
+            note_transport("http-response-5xx", started, None, Some(status));
+        }
+        return Err(failure);
+    }
+    if !response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"))
+    {
+        let mut body_stream = response.bytes_stream();
+        let mut sample = Vec::with_capacity(NON_SSE_LIMIT + 1);
+        while sample.len() <= NON_SSE_LIMIT {
+            let Some(chunk) = futures_util::StreamExt::next(&mut body_stream).await else {
+                break;
+            };
+            let Ok(chunk) = chunk else { break };
+            let room = NON_SSE_LIMIT + 1 - sample.len();
+            sample.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        let truncated = sample.len() > NON_SSE_LIMIT;
+        return Err(non_sse_error(
+            status,
+            &sample,
+            truncated,
+            started,
+            sample.len() as u64,
+        ));
+    }
+    Ok((response, started))
 }
 
 /// 内置 Chat 的发送入口。`entry` 是调用方已选定的目录项,上限只读这一项。
@@ -1649,49 +1945,42 @@ mod protocol_limits {
         })));
         let directory = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let server = crate::AgentServer::create(crate::ServerOptions {
-            data_dir: directory.path().into(),
-            channels: vec![
-                crate::define_generation_channel(crate::GenerationChannel {
-                    name: "gen".into(),
-                    version: "1".into(),
-                    model: "prov/text".into(),
-                    instructions: "Answer".into(),
-                    ..Default::default()
-                })
-                .unwrap()
-                .into(),
-            ],
-            providers: vec![json!({
+        let profile = crate::define_profile(crate::ProfileOptions::new(
+            "gen",
+            "Answer",
+            "prov/text",
+        ))
+        .unwrap();
+        let mut opts = crate::AgentServerOptions::new(
+            directory.path(),
+            vec![profile],
+            vec![json!({
                 "id": "prov",
                 "type": "chat-completions",
                 "baseUrl": base,
                 "auth": {"scheme": "bearer", "credentialRef": "key"},
                 "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 128}],
             })],
-            authorize: std::sync::Arc::new(|_| crate::Decision::Allow),
-            resolve_credential: std::sync::Arc::new(|_, _| Ok("secret".into())),
-            protocol: None,
-            registered_tools: vec![],
-            mcp_sources: vec![],
-        })
-        .unwrap();
-        let session = server
-            .create_session(
-                "gen",
-                &id,
-                json!({"namespace": "test", "id": "alice"}),
-                None,
-            )
+        );
+        opts.resolve_credential = Some(std::sync::Arc::new(|_| {
+            Box::pin(async { Ok("secret".to_owned()) })
+        }));
+        let server = crate::create_agent_server(opts).unwrap();
+        let mut s_opts = crate::CreateSessionOptions::new("gen");
+        s_opts.session_id = Some(id.clone());
+        let session = server.create_session(s_opts).await.unwrap();
+        session.submit("hello", None, Some("r1")).await.unwrap();
+        session
+            .when_idle(Some(Duration::from_secs(10)))
             .await
-            .unwrap();
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(10),
-            session.submit("r1", "hello").unwrap().wait(),
-        )
-        .await
-        .expect("call should settle");
-        let path = directory.path().join("gen").join(format!("{id}.jsonl"));
+            .expect("call should settle");
+        let turns = session.turns(Some("main")).unwrap();
+        assert_eq!(turns.last().unwrap()["status"], "failed");
+        assert_eq!(turns.last().unwrap()["code"], "invalid-stream");
+        let path = directory
+            .path()
+            .join("sessions")
+            .join(format!("{id}.jsonl"));
         let text = std::fs::read_to_string(&path).unwrap();
         let mut attempt = None;
         for line in text.lines() {
@@ -1704,10 +1993,6 @@ mod protocol_limits {
             }
         }
         let attempt = attempt.expect("terminal attempt");
-        assert_eq!(
-            outcome,
-            json!({"status": "failed", "code": "invalid-stream", "retryable": false})
-        );
         assert_eq!(attempt["status"], "failed");
         assert_eq!(attempt["error"], json!({"code": "invalid-stream"}));
         server.close().await;

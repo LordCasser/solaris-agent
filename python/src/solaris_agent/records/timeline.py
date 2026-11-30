@@ -13,15 +13,28 @@ NODE_PREFIX = "node:"
 BRANCH_PREFIX = "branch:"
 POINT_PREFIX = "point:"
 CURRENT_KEY = "current"
-POINT_KINDS = ("interactive-start", "interactive-turn", "workflow-start",
-               "workflow-checkpoint")
+POINT_KINDS = (
+    "conversation-start",
+    "conversation-turn",
+    "interactive-start",
+    "interactive-turn",
+    "workflow-start",
+    "workflow-checkpoint",
+)
 _NODE_FIELDS = {"nodeId", "parent", "seq", "depth"}
 _BRANCH_FIELDS = {"branchId", "head", "baseHead", "createdSeq"}
 _POINT_FIELDS = {"pointId", "nodeId", "kind"}
 _CURRENT_FIELDS = {"branchId", "head"}
-_START_KINDS = {"interactive": "interactive-start", "workflow": "workflow-start"}
-_LATER_KINDS = {"interactive": "interactive-turn",
-                "workflow": "workflow-checkpoint"}
+_START_KINDS = {
+    "conversation": "conversation-start",
+    "interactive": "interactive-start",
+    "workflow": "workflow-start",
+}
+_LATER_KINDS = {
+    "conversation": "conversation-turn",
+    "interactive": "interactive-turn",
+    "workflow": "workflow-checkpoint",
+}
 
 
 def _corrupt() -> ServiceError:

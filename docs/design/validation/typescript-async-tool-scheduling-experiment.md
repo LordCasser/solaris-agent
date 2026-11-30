@@ -1,6 +1,8 @@
 # TypeScript 异步工具调度实验（项目 2）
 
-**TypeScript 实验实施合同。** 适用于显式启用实验的 TypeScript `interactive` 主对话及其委派 child。本文记录 TypeScript 实验的配置、执行规则和验收结果。现行共同合同规定固定分组、原序配对、整批闭合后再采样；项目 1 已验证前台超时交接、零采样等待、显式 detach 和 Session 关停。本实验把普通任务的执行、原始回执的配对和结果交给模型的时间分开。根 OpenSpec 的[实验变更](../../../openspec/changes/experimental-async-tool-scheduling/proposal.md)记录本轮验收范围。跨语言采纳另行评估。[现行批次合同](../../../openspec/specs/tool-conversations/spec.md#requirement-显式有界普通工具批并行) · [项目 1](typescript-background-tools-experiment.md)
+> **历史实验记录（已由 v0.4.0 [Layer 2 归档](../../../openspec/changes/archive/2026-11-28-layer-2-scheduler-and-directives/proposal.md) 与 [async-execution-engine](../../../openspec/specs/async-execution-engine/spec.md) 正式取代，原实验提案目录已随归档清理）。**
+
+**TypeScript 实验实施合同。** 适用于早期显式启用实验的 TypeScript `interactive` 主对话及其委派 child。本文保留当时实验的配置、执行规则和验收记录，供追溯五车道统一异步调度器的演进依据。[现行批次合同](../../../openspec/specs/tool-conversations/spec.md#requirement-显式有界普通工具批并行) · [项目 1](typescript-background-tools-experiment.md)
 
 ## 1. 一个 Turn 上的事件调度器
 

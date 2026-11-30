@@ -1,0 +1,806 @@
+//! Anthropic Messages (`POST .../messages`) streaming wire adapter.
+//!
+//! Manages up to 4 deterministic `cache_control: {"type": "ephemeral"}` breakpoints
+//! (preserving `tools` + `tool_choice: {"type": "none"}` on `sideband` and isolating
+//! `responseFormat` in a secondary uncached `system` block), replays signed `thinking` /
+//! `redacted_thinking` blocks while safely stripping unsigned cross-model reasoning history,
+//! and normalizes total-semantics 5-field `Usage` (`input = input_tokens + cache_read + cache_creation`).
+
+use std::collections::BTreeMap;
+
+use async_stream::try_stream;
+use serde_json::{Map, Value, json};
+
+use super::chat_completions::{
+    FRAME_LIMIT, STREAM_CHUNK, add_semantic, model_error, note_transport, open_sse_response,
+    parse_event_frame, stream_error, stream_limits,
+};
+use crate::{
+    definitions::provider::safe_integer,
+    errors::{Error, Result},
+    llm::ModelStream,
+};
+
+fn default_thinking_budget(effort: &str) -> Option<u64> {
+    match effort {
+        "minimal" => Some(1_024),
+        "low" => Some(2_048),
+        "medium" => Some(4_096),
+        "high" => Some(8_192),
+        "xhigh" => Some(16_384),
+        "max" => Some(32_768),
+        _ => None,
+    }
+}
+
+fn anthropic_content_parts(content: &str, parts: Option<&Vec<Value>>) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let mut saw_text = false;
+    if let Some(arr) = parts {
+        for p in arr {
+            match p["type"].as_str() {
+                Some("text") => {
+                    saw_text = true;
+                    if let Some(t) = p["text"].as_str()
+                        && !t.is_empty()
+                    {
+                        blocks.push(json!({"type": "text", "text": t}));
+                    }
+                }
+                Some("image") => {
+                    if let (Some(mime), Some(data)) =
+                        (p["mediaType"].as_str(), p["data"].as_str())
+                    {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": mime,
+                                "data": data,
+                            }
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !saw_text && !content.is_empty() {
+        blocks.insert(0, json!({"type": "text", "text": content}));
+    }
+    blocks
+}
+
+fn push_user_blocks(
+    messages: &mut Vec<Value>,
+    tool_results: Vec<Value>,
+    other_blocks: Vec<Value>,
+) {
+    if tool_results.is_empty() && other_blocks.is_empty() {
+        return;
+    }
+    if let Some(last) = messages.last_mut().filter(|m| m["role"] == "user")
+        && let Some(arr) = last["content"].as_array_mut()
+    {
+        // Anthropic requires `tool_result` blocks at the front of the `user` message content array.
+        if !tool_results.is_empty() {
+            let insert_pos = arr
+                .iter()
+                .position(|b| b["type"] != "tool_result")
+                .unwrap_or(arr.len());
+            for (offset, tr) in tool_results.into_iter().enumerate() {
+                arr.insert(insert_pos + offset, tr);
+            }
+        }
+        arr.extend(other_blocks);
+        return;
+    }
+    let mut content = tool_results;
+    content.extend(other_blocks);
+    messages.push(json!({
+        "role": "user",
+        "content": content,
+    }));
+}
+
+pub(crate) fn wire_body(payload: &Value, entry: &Value) -> Value {
+    let mut sys_parts: Vec<&str> = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
+
+    for msg in payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+        let content_str = msg.get("content").and_then(Value::as_str).unwrap_or_default();
+        let parts = msg.get("parts").and_then(Value::as_array);
+
+        match role {
+            "system" => {
+                if !content_str.is_empty() {
+                    sys_parts.push(content_str);
+                }
+            }
+            "user" => {
+                let mut ublocks = anthropic_content_parts(content_str, parts);
+                if ublocks.is_empty() {
+                    ublocks.push(json!({"type": "text", "text": " "}));
+                }
+                push_user_blocks(&mut messages, Vec::new(), ublocks);
+            }
+            "tool" => {
+                let has_img = parts.is_some_and(|arr| {
+                    arr.iter()
+                        .any(|p| p["type"].as_str() == Some("image") && p["data"].is_string())
+                });
+                let tr_content = if has_img {
+                    Value::Array(anthropic_content_parts(content_str, parts))
+                } else {
+                    json!(content_str)
+                };
+                let mut tr = json!({
+                    "type": "tool_result",
+                    "tool_use_id": msg["callId"],
+                    "content": tr_content,
+                });
+                if msg.get("isError").and_then(Value::as_bool) == Some(true) {
+                    tr["is_error"] = json!(true);
+                }
+                push_user_blocks(&mut messages, vec![tr], Vec::new());
+            }
+            "assistant" => {
+                let mut ablocks: Vec<Value> = Vec::new();
+                let mut saw_text_block = false;
+                if let Some(b_arr) = msg.get("blocks").and_then(Value::as_array) {
+                    for b in b_arr {
+                        match b["type"].as_str() {
+                            Some("reasoning") => {
+                                // Strictly replay ONLY signed `thinking` or `redacted_thinking` blocks;
+                                // unsigned reasoning from cross-model history is safely omitted!
+                                if let Some(sig) = b
+                                    .get("signature")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    ablocks.push(json!({
+                                        "type": "thinking",
+                                        "thinking": b["text"].as_str().unwrap_or_default(),
+                                        "signature": sig,
+                                    }));
+                                } else if let Some(redacted) = b
+                                    .get("redactedData")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    ablocks.push(json!({
+                                        "type": "redacted_thinking",
+                                        "data": redacted,
+                                    }));
+                                }
+                            }
+                            Some("text") => {
+                                saw_text_block = true;
+                                if let Some(t) = b["text"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    ablocks.push(json!({"type": "text", "text": t}));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !saw_text_block && !content_str.is_empty() {
+                    ablocks.push(json!({"type": "text", "text": content_str}));
+                }
+                if let Some(calls) = msg.get("toolCalls").and_then(Value::as_array) {
+                    for tc in calls {
+                        let raw_args = tc["arguments"].as_str().unwrap_or("{}");
+                        let parsed_input = serde_json::from_str::<Value>(raw_args)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}));
+                        ablocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc["id"],
+                            "name": tc["name"],
+                            "input": parsed_input,
+                        }));
+                    }
+                }
+                if ablocks.is_empty() {
+                    ablocks.push(json!({"type": "text", "text": " "}));
+                }
+                if let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant")
+                    && let Some(arr) = last["content"].as_array_mut()
+                {
+                    arr.extend(ablocks);
+                } else {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": ablocks,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // P0-2②: Anthropic API strictly requires `messages` to be non-empty and start with `role: "user"`.
+    if messages.is_empty() || messages[0]["role"].as_str() != Some("user") {
+        messages.insert(
+            0,
+            json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "[Conversation context]"}],
+            }),
+        );
+    }
+
+    // Breakpoint 3 (rolling history prefix): scan backwards in second-to-last message for last cacheable block!
+    if messages.len() >= 2 {
+        let hist_idx = messages.len() - 2;
+        if let Some(arr) = messages[hist_idx]["content"].as_array_mut() {
+            for b in arr.iter_mut().rev() {
+                if let Some(block_obj) = b.as_object_mut()
+                    && !matches!(
+                        block_obj.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                {
+                    block_obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                    break;
+                }
+            }
+        }
+    }
+
+    let max_tokens = payload
+        .get("maxOutputTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(4_096);
+
+    let mut body = Map::new();
+    body.insert(
+        "model".into(),
+        payload.get("model").cloned().unwrap_or(Value::Null),
+    );
+    body.insert("stream".into(), json!(true));
+    body.insert("max_tokens".into(), json!(max_tokens));
+
+    // Breakpoint 2: primary static `system` block; optional `responseFormat` goes in an uncached second block!
+    let mut system_blocks: Vec<Value> = Vec::new();
+    let joined_sys = sys_parts.join("\n\n");
+    if !joined_sys.is_empty() {
+        system_blocks.push(json!({
+            "type": "text",
+            "text": joined_sys,
+            "cache_control": {"type": "ephemeral"},
+        }));
+    }
+    if let Some(fmt) = payload.get("responseFormat").and_then(Value::as_object) {
+        let schema = fmt
+            .get("json_schema")
+            .and_then(|j| j.get("schema"))
+            .or_else(|| fmt.get("schema"))
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object"}));
+        system_blocks.push(json!({
+            "type": "text",
+            "text": format!(
+                "Respond ONLY with a valid JSON object strictly conforming to this JSON Schema (no markdown fences, no commentary):\n{schema}"
+            ),
+        }));
+    }
+    if !system_blocks.is_empty() {
+        body.insert("system".into(), Value::Array(system_blocks));
+    }
+
+    // Breakpoint 1: last tool in `tools` array (preserved verbatim even on `sideband`!)
+    if let Some(tools) = payload.get("tools").and_then(Value::as_array) {
+        let mut mapped: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.get("name"),
+                    "description": t.get("description"),
+                    "input_schema": t.get("parameters"),
+                })
+            })
+            .collect();
+        if let Some(last_tool) = mapped.last_mut().and_then(Value::as_object_mut) {
+            last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
+        body.insert("tools".into(), Value::Array(mapped));
+        if !tools.is_empty()
+            && let Some(choice) = payload.get("toolChoice").and_then(Value::as_str)
+        {
+            body.insert("tool_choice".into(), json!({"type": choice}));
+        }
+    }
+
+    // P0-2①: Anthropic rejects `thinking: enabled` with HTTP 400 whenever ANY `assistant` message
+    // after the last real `user` turn (non-`tool_result`) fails to begin with a valid signed
+    // `thinking` or `redacted_thinking` block (e.g. `post_event`/`conversation_send` synthetic step,
+    // `compaction` anchor, or cross-model signature strip). Automatically omit `thinking` for this request!
+    let last_real_user_idx = messages.iter().rposition(|m| {
+        m["role"].as_str() == Some("user")
+            && m["content"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|b| b["type"].as_str() != Some("tool_result")))
+    });
+    let tail_start = last_real_user_idx.map_or(0, |i| i + 1);
+    let wire_tail_all_signed = messages[tail_start..].iter().all(|m| {
+        if m["role"].as_str() != Some("assistant") {
+            return true;
+        }
+        m["content"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|b| b["type"].as_str())
+            .is_some_and(|t| matches!(t, "thinking" | "redacted_thinking"))
+    });
+    let raw_msgs = payload.get("messages").and_then(Value::as_array);
+    let raw_tail_all_signed = raw_msgs.is_none_or(|arr| {
+        let last_u = arr
+            .iter()
+            .rposition(|m| m["role"].as_str() == Some("user"));
+        let start = last_u.map_or(0, |i| i + 1);
+        arr[start..].iter().all(|m| {
+            if m["role"].as_str() != Some("assistant") {
+                return true;
+            }
+            m.get("blocks")
+                .and_then(Value::as_array)
+                .is_some_and(|bs| {
+                    bs.iter().any(|b| {
+                        b["type"].as_str() == Some("reasoning")
+                            && (b.get("signature")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                                || b.get("redactedData")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.is_empty()))
+                    })
+                })
+        })
+    });
+    let can_enable_thinking = wire_tail_all_signed && raw_tail_all_signed;
+
+    // Effort -> thinking.budget_tokens mapping
+    if can_enable_thinking
+        && let Some(eff) = payload.get("reasoningEffort").and_then(Value::as_str)
+        && eff != "none"
+        && max_tokens >= 1_025
+    {
+        let declared_budget = entry
+            .get("thinkingBudgets")
+            .and_then(|b| b.get(eff))
+            .and_then(Value::as_u64)
+            .or_else(|| default_thinking_budget(eff));
+        if let Some(desired) = declared_budget {
+            let max_budget = if max_tokens >= 2_048 {
+                max_tokens - 1_024
+            } else {
+                max_tokens - 1
+            };
+            let clamped = desired.clamp(1_024, max_budget);
+            body.insert(
+                "thinking".into(),
+                json!({
+                    "type": "enabled",
+                    "budget_tokens": clamped,
+                }),
+            );
+        }
+    }
+
+    body.insert("messages".into(), Value::Array(messages));
+    Value::Object(body)
+}
+
+#[derive(Default)]
+struct AnthUsageState {
+    raw_input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+}
+
+impl AnthUsageState {
+    fn ingest(&mut self, raw: &Value) -> Result<()> {
+        let Some(obj) = raw.as_object() else {
+            return Err(model_error("invalid-usage", false));
+        };
+        if let Some(v) = obj.get("input_tokens").filter(|v| !v.is_null()) {
+            self.raw_input = Some(safe_integer(v).ok_or_else(|| model_error("invalid-usage", false))?);
+        }
+        if let Some(v) = obj.get("output_tokens").filter(|v| !v.is_null()) {
+            self.output = Some(safe_integer(v).ok_or_else(|| model_error("invalid-usage", false))?);
+        }
+        if let Some(v) = obj.get("cache_read_input_tokens").filter(|v| !v.is_null()) {
+            self.cache_read = Some(safe_integer(v).ok_or_else(|| model_error("invalid-usage", false))?);
+        }
+        if let Some(v) = obj.get("cache_creation_input_tokens").filter(|v| !v.is_null()) {
+            self.cache_write = Some(safe_integer(v).ok_or_else(|| model_error("invalid-usage", false))?);
+        }
+        Ok(())
+    }
+
+    fn to_normalized(&self) -> (Value, Vec<Value>) {
+        let mut u = Map::new();
+        let mut fields = Vec::new();
+        if self.raw_input.is_some() || self.cache_read.is_some() || self.cache_write.is_some() {
+            let total_in = self
+                .raw_input
+                .unwrap_or(0)
+                .saturating_add(self.cache_read.unwrap_or(0))
+                .saturating_add(self.cache_write.unwrap_or(0));
+            u.insert("input".into(), json!(total_in));
+            fields.push(json!("input"));
+        }
+        if let Some(out) = self.output {
+            u.insert("output".into(), json!(out));
+            fields.push(json!("output"));
+        }
+        if let Some(cr) = self.cache_read {
+            u.insert("cacheRead".into(), json!(cr));
+            fields.push(json!("cacheRead"));
+        }
+        if let Some(cw) = self.cache_write {
+            u.insert("cacheWrite".into(), json!(cw));
+            fields.push(json!("cacheWrite"));
+        }
+        (Value::Object(u), fields)
+    }
+}
+
+enum OpenBlock {
+    Text {
+        block_pos: usize,
+    },
+    Thinking {
+        block_pos: usize,
+        signature: String,
+    },
+    RedactedThinking {
+        _block_pos: usize,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        partial_json: String,
+        initial_input: Option<Value>,
+    },
+}
+
+pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<ModelStream> {
+    let provider = request
+        .get("provider")
+        .ok_or_else(|| Error::new("invalid-request", 400))?;
+    let payload = request
+        .get("payload")
+        .ok_or_else(|| Error::new("invalid-request", 400))?;
+    let secret = request
+        .get("secret")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new("invalid-request", 400))?;
+    let disallow_tools = payload.get("toolChoice").and_then(Value::as_str) == Some("none");
+    let body = wire_body(payload, entry);
+    let (response, started) = open_sse_response(
+        provider,
+        "messages",
+        &[("anthropic-version", "2023-06-01")],
+        secret,
+        body,
+    )
+    .await?;
+    let mut bytes = response.bytes_stream();
+    let (semantic_limit, stream_limit) = stream_limits(Some(entry), payload);
+
+    let stream = try_stream! {
+        let mut buffer = Vec::<u8>::new();
+        let mut total = 0u64;
+        let mut semantic = 0u64;
+        let mut text = String::new();
+        let mut blocks = Vec::<Value>::new();
+        let mut open_blocks = BTreeMap::<u64, OpenBlock>::new();
+        let mut tool_calls = Vec::<Value>::new();
+        let mut usage_state = AnthUsageState::default();
+        let mut stop_reason: Option<&'static str> = None;
+        let mut stopped = false;
+
+        while let Some(chunk) = futures_util::StreamExt::next(&mut bytes).await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(_) => {
+                    note_transport("stream-read-exception", started, Some(total), None);
+                    Err(model_error("transport", true))?
+                }
+            };
+            let mut offset = 0;
+            while offset < chunk.len() {
+                let end = (offset + STREAM_CHUNK).min(chunk.len());
+                total = total.saturating_add((end - offset) as u64);
+                if total > stream_limit {
+                    Err(model_error("model-stream-too-large", false))?;
+                }
+                buffer.extend_from_slice(&chunk[offset..end]);
+                offset = end;
+
+                loop {
+                    let delim = (0..buffer.len()).find_map(|i| {
+                        if buffer[i..].starts_with(b"\r\n\r\n") { Some((i, 4)) }
+                        else if buffer[i..].starts_with(b"\n\r\n") { Some((i, 3)) }
+                        else if buffer[i..].starts_with(b"\n\n") { Some((i, 2)) }
+                        else { None }
+                    });
+                    let Some((idx, width)) = delim else {
+                        if buffer.len() as u64 > FRAME_LIMIT {
+                            Err(model_error("model-stream-too-large", false))?;
+                        }
+                        break;
+                    };
+                    let frame: Vec<u8> = buffer.drain(..idx + width).take(idx).collect();
+                    let (sse_event, data_lines) = parse_event_frame(&frame)?;
+                    if data_lines.is_empty() {
+                        continue;
+                    }
+                    let joined = data_lines.join("\n");
+                    let ev: Value = serde_json::from_str(&joined)
+                        .map_err(|_| model_error("invalid-stream", false))?;
+                    let ev_type = ev
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .or(sse_event.as_deref())
+                        .unwrap_or_default();
+
+                    match ev_type {
+                        "ping" => {}
+                        "error" => {
+                            let err_obj = ev.get("error").unwrap_or(&ev);
+                            Err(stream_error(err_obj, started, total))?;
+                        }
+                        "message_start" => {
+                            if let Some(u_raw) = ev.pointer("/message/usage").filter(|v| !v.is_null()) {
+                                usage_state.ingest(u_raw)?;
+                                let (u, _) = usage_state.to_normalized();
+                                yield json!({"type": "usage", "usage": u, "finalFields": []});
+                            }
+                        }
+                        "content_block_start" => {
+                            let cidx = ev["index"]
+                                .as_u64()
+                                .ok_or_else(|| model_error("invalid-stream", false))?;
+                            let cb = ev
+                                .get("content_block")
+                                .and_then(Value::as_object)
+                                .ok_or_else(|| model_error("invalid-stream", false))?;
+                            match cb.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    let init = cb.get("text").and_then(Value::as_str).unwrap_or_default();
+                                    let pos = blocks.len();
+                                    blocks.push(json!({"type": "text", "text": init}));
+                                    open_blocks.insert(cidx, OpenBlock::Text { block_pos: pos });
+                                    if !init.is_empty() {
+                                        semantic = add_semantic(semantic, init, semantic_limit)?;
+                                        text.push_str(init);
+                                        yield json!({"type": "delta", "kind": "text", "text": init, "blockIndex": pos});
+                                    }
+                                }
+                                Some("thinking") => {
+                                    let init = cb.get("thinking").and_then(Value::as_str).unwrap_or_default();
+                                    let sig = cb.get("signature").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                    let pos = blocks.len();
+                                    blocks.push(json!({"type": "reasoning", "text": init}));
+                                    open_blocks.insert(cidx, OpenBlock::Thinking { block_pos: pos, signature: sig });
+                                    if !init.is_empty() {
+                                        semantic = add_semantic(semantic, init, semantic_limit)?;
+                                        yield json!({"type": "delta", "kind": "reasoning", "text": init, "blockIndex": pos});
+                                    }
+                                }
+                                Some("redacted_thinking") => {
+                                    let rdata = cb
+                                        .get("data")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    let pos = blocks.len();
+                                    blocks.push(json!({
+                                        "type": "reasoning",
+                                        "text": "",
+                                        "redactedData": rdata,
+                                    }));
+                                    open_blocks.insert(cidx, OpenBlock::RedactedThinking { _block_pos: pos });
+                                }
+                                Some("tool_use") => {
+                                    let id = cb
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .ok_or_else(|| model_error("invalid-stream", false))?
+                                        .to_owned();
+                                    let name = cb
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .ok_or_else(|| model_error("invalid-stream", false))?
+                                        .to_owned();
+                                    let init_in = cb
+                                        .get("input")
+                                        .filter(|v| v.is_object() && !v.as_object().unwrap().is_empty())
+                                        .cloned();
+                                    open_blocks.insert(
+                                        cidx,
+                                        OpenBlock::ToolUse {
+                                            id,
+                                            name,
+                                            partial_json: String::new(),
+                                            initial_input: init_in,
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        "content_block_delta" => {
+                            let cidx = ev["index"]
+                                .as_u64()
+                                .ok_or_else(|| model_error("invalid-stream", false))?;
+                            let delta = ev
+                                .get("delta")
+                                .and_then(Value::as_object)
+                                .ok_or_else(|| model_error("invalid-stream", false))?;
+                            match delta.get("type").and_then(Value::as_str) {
+                                Some("text_delta") => {
+                                    let chunk_txt = delta
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .ok_or_else(|| model_error("invalid-stream", false))?;
+                                    if !chunk_txt.is_empty() {
+                                        semantic = add_semantic(semantic, chunk_txt, semantic_limit)?;
+                                        text.push_str(chunk_txt);
+                                        if let Some(OpenBlock::Text { block_pos }) = open_blocks.get(&cidx) {
+                                            let prev = blocks[*block_pos]["text"].as_str().unwrap_or_default().to_owned();
+                                            blocks[*block_pos]["text"] = json!(format!("{prev}{chunk_txt}"));
+                                            yield json!({"type": "delta", "kind": "text", "text": chunk_txt, "blockIndex": *block_pos});
+                                        }
+                                    }
+                                }
+                                Some("thinking_delta") => {
+                                    let chunk_th = delta
+                                        .get("thinking")
+                                        .and_then(Value::as_str)
+                                        .ok_or_else(|| model_error("invalid-stream", false))?;
+                                    if !chunk_th.is_empty() {
+                                        semantic = add_semantic(semantic, chunk_th, semantic_limit)?;
+                                        if let Some(OpenBlock::Thinking { block_pos, .. }) = open_blocks.get(&cidx) {
+                                            let prev = blocks[*block_pos]["text"].as_str().unwrap_or_default().to_owned();
+                                            blocks[*block_pos]["text"] = json!(format!("{prev}{chunk_th}"));
+                                            yield json!({"type": "delta", "kind": "reasoning", "text": chunk_th, "blockIndex": *block_pos});
+                                        }
+                                    }
+                                }
+                                Some("signature_delta") => {
+                                    if let Some(sig_part) = delta.get("signature").and_then(Value::as_str)
+                                        && let Some(OpenBlock::Thinking { signature, .. }) = open_blocks.get_mut(&cidx)
+                                    {
+                                        signature.push_str(sig_part);
+                                    }
+                                }
+                                Some("input_json_delta") => {
+                                    let part = delta
+                                        .get("partial_json")
+                                        .and_then(Value::as_str)
+                                        .ok_or_else(|| model_error("invalid-stream", false))?;
+                                    semantic = add_semantic(semantic, part, semantic_limit)?;
+                                    if let Some(OpenBlock::ToolUse { partial_json, .. }) = open_blocks.get_mut(&cidx) {
+                                        partial_json.push_str(part);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        "content_block_stop" => {
+                            if let Some(cidx) = ev.get("index").and_then(Value::as_u64)
+                                && let Some(closed_b) = open_blocks.remove(&cidx)
+                            {
+                                match closed_b {
+                                    OpenBlock::Thinking { block_pos, signature } => {
+                                        if !signature.is_empty() {
+                                            blocks[block_pos]["signature"] = json!(signature);
+                                        }
+                                    }
+                                    OpenBlock::ToolUse {
+                                        id,
+                                        name,
+                                        partial_json,
+                                        initial_input,
+                                    } => {
+                                        let arguments = if !partial_json.is_empty() {
+                                            partial_json
+                                        } else if let Some(init) = initial_input {
+                                            init.to_string()
+                                        } else {
+                                            "{}".to_owned()
+                                        };
+                                        tool_calls.push(json!({
+                                            "id": id,
+                                            "name": name,
+                                            "arguments": arguments,
+                                        }));
+                                    }
+                                    OpenBlock::Text { .. } | OpenBlock::RedactedThinking { .. } => {}
+                                }
+                            }
+                        }
+                        "message_delta" => {
+                            if let Some(u_raw) = ev.get("usage").filter(|v| !v.is_null()) {
+                                usage_state.ingest(u_raw)?;
+                                let (u, _) = usage_state.to_normalized();
+                                yield json!({"type": "usage", "usage": u, "finalFields": []});
+                            }
+                            if let Some(sr) = ev.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                                stop_reason = Some(match sr {
+                                    "end_turn" | "stop_sequence" => "stop",
+                                    "tool_use" => "tools",
+                                    "max_tokens" => "length",
+                                    "model_context_window_exceeded" => {
+                                        Err(model_error("context-overflow", false))?
+                                    }
+                                    "refusal" => {
+                                        Err(model_error("model-error", false)
+                                            .with_details(json!({"upstream": {"type": "refusal"}})))?
+                                    }
+                                    _ => Err(model_error("unsupported-finish-reason", false))?,
+                                });
+                            }
+                        }
+                        "message_stop" => {
+                            if disallow_tools && !tool_calls.is_empty() {
+                                Err(model_error("invalid-stream", false))?;
+                            }
+                            let (u, final_fields) = usage_state.to_normalized();
+                            if !final_fields.is_empty() {
+                                yield json!({
+                                    "type": "usage",
+                                    "usage": u.clone(),
+                                    "finalFields": final_fields.clone(),
+                                });
+                            }
+                            let mut stop = stop_reason.unwrap_or(if !tool_calls.is_empty() {
+                                "tools"
+                            } else {
+                                "stop"
+                            });
+                            if stop == "stop" && !tool_calls.is_empty() {
+                                stop = "tools";
+                            }
+                            let mut res_ev = json!({
+                                "type": "result",
+                                "text": text.clone(),
+                                "blocks": blocks.clone(),
+                                "stop": stop,
+                                "usage": u,
+                                "finalFields": final_fields,
+                            });
+                            if !tool_calls.is_empty() {
+                                res_ev["toolCalls"] = Value::Array(tool_calls.clone());
+                            }
+                            stopped = true;
+                            yield res_ev;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if !stopped {
+            Err(model_error("incomplete-stream", true))?;
+        }
+    };
+
+    Ok(Box::pin(stream))
+}

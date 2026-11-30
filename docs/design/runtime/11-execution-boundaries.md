@@ -1,74 +1,80 @@
-# 11. 执行边界
+# 11. 执行边界、分层配额预算与活性看门狗
 
-本章梳理运行时内部各执行实体的职责边界、模型采样器（Sampler）的调用契约、并发输入在执行链路中的采用时机、配额与计量标识，以及隔离辅助采样（Sideband）的设计模型。
+> **架构演进说明**：本章梳理运行时内部各执行标识的职责边界、采样器（`Sampler`）信号量短锁契约，以及**三层解耦的配额与期限模型（单轮自治软配额 + 单步与 HITL 活性看门狗 + 可热扩容会话成本水位）**——既根除长周期对话因累计计数器触顶被迫销毁重启的缺陷，又通过 HITL 强制默认超时彻底消除永久阻塞。
 
-## 11.1 输入、对话与执行
+## 11.1 执行实体与持久标识边界
 
-运行时以实际持久化和恢复所需的记录命名执行边界，各实体的职责与生命周期关系如下：
+运行时按实际持久化与追踪粒度命名各执行边界，不同实体的生命周期相互独立：
 
-| 实体或标识 | 职责与持久边界 |
+| 实体或标识 | 职责定位与生命周期边界 |
 |---|---|
-| `Submission` | 一次经持久接纳的输入记录，保存幂等 `requestId`、来源、解析后内容与投递状态；本身不是执行容器 |
-| `Conversation` | 独立的消息历史与有效模型上下文容器，供多轮交互或单轮调查使用 |
-| `Turn` | `Conversation` 内的一轮完整处理周期，记录并入的 `Submission` 集合、模型请求进展、截止时间与最终输出 |
-| `requestRef`（模型请求） | 一份冻结的模型请求快照及其最终响应；同一请求因网络瞬态错误重试时保持 `requestRef` 不变 |
-| `attempt` | 针对某一个 `requestRef` 发起的单次实际网络采样尝试，每次重发递增 `attempt` 序号并独立记录 Token 用量 |
-| `callRef`（工具调用） | 助手响应中单个工具调用的身份标识，关联解析后参数、派发标记、原始证据、有界模型投影与配对回执 |
-| `invocation` | 当前服务进程内某次异步处理循环持有的内存执行令牌；会话关闭（`close`）、删除或停止后立即失效，不写入磁盘 |
-| `workflow` 阶段 | 宿主程序在流程检查点（`checkpoint`）中维护的业务进度单元，通过稳定 `key` 关联直接请求或调查子对话 |
+| `Session` | 持久工作区与协作边界；跨多天、数百轮对话长期存续，直至宿主显式删除 |
+| `Conversation` | 独立的上下文与执行载体；在 `persistent` 存续模式下可跨任意多轮 `Turn` 反复从 `Idle` 唤醒复用 |
+| `Turn` | 单次活跃推理与行动周期（由 `followUp` 或收件箱来信唤醒启动，满足 `CompletionPolicy` 回到 `Idle` 结束） |
+| `Directive` | 一次经持久接纳的外部控制与正交行为事务，按 `requestId` 幂等去重 |
+| `interactionId` | 统一 `InteractionChannel` 上的单条 HITL 请求标识（`ask_user` 或 `tool_approval`），绑定独立有限截止时间 `expiresAt` |
+| `SidebandRun` | 针对某个 `Conversation` 闭合上下文快照发起的一次隔离旁路采样实例 |
+| `requestRef` / `attempt` | 单份冻结的模型请求载荷（`requestRef`）及针对该请求发起的第 $n$ 次实际网络尝试（`attempt`） |
+| `callRef` | 模型声明的单个工具调用身份，串联参数准备、关联 `interactionId`、宿主执行、原始证据与模型有界投影 |
+| `invocation` | 当前服务进程内某次活跃异步驱动循环持有的内存令牌；`close()` 或存储熔断时立即失效，不写入磁盘 |
 
-在 `interactive` 通道中，一个 `Turn` 可以包含多次“模型采样 → 工具批次执行”的迭代，也可以通过 `steer` 纳入多条外部 `Submission`。典型主轮执行顺序为：取队首 `followUp` 输入创建 `Turn` → 冻结并发送模型请求 → 执行工具批次并提交配对回执 → 在主步边界认领中途到达的 `steer` 输入与内部 `send` 消息 → 发起下一次模型请求 → 完成资格检查通过后原子提交最终助手回复。
+## 11.2 `Sampler` 短锁与无阻塞挂起契约
 
-下表区分常见操作在运行时中的真实动作：
+主轮推理采样与 `conversation.sideband` 旁路采样共用同一条受控 `Sampler` 通道，严格遵守**信号量仅包围网络流**原则：
 
-| 场景描述 | 运行时实际动作 |
-|---|---|
-| 模型请求因瞬态错误重试 | 在原冻结请求 `requestRef` 下登记新 `attempt` 重发相同载荷，不重新执行已完成的工具批次 |
-| 客户端以相同 `requestId` 重复提交 | 直接返回首次接纳的 `Submission` 视图与句柄，不创建第二次执行 |
-| `interactive` 忙时提交 `steer` | 先持久接纳为 `next-step` 待认领状态，不篡改在途模型请求载荷；待当前工具批次闭合后并入当前 `Turn` |
-| `interactive` 忙时调用 `interruptAndSend` | 原子写入当前 `Turn` 的停止决定并接纳新输入入队；待旧 `Turn` 完成有限收尾后以新输入启动新 `Turn` |
-| `loop` 到达下一个触发时间点 | 持久接纳一条带新 `requestId` 的轮次 `Submission` 并初始化新检查点，不复用上一轮的 `Turn` 或对话历史 |
-| 冷打开会话读取状态或历史 | 仅从 JSONL（或已验证派生读索引）解析已提交事实，不触发模型采样、工具执行或隐式恢复 |
+1. **先落盘冻结请求，后申请并发许可**：调用方先将 `request:<requestRef>` 与 `attempt` 写入日志，再进入 `Sampler`。
+2. **信号量获取后复核活跃有效性**：申请到服务级模型并发信号量后、发出 HTTP 请求前，复核当前 `invocation` 有效且对话未被 `interrupt`/`cancel` 中止，并动态解析 BYOK 凭证。
+3. **`finally` 边界立即释放许可**：一旦流正常闭合或异常中止，在 `finally` 块立即归还模型并发信号量。对话处于工具执行等待（`Coalescing`）、挂起等待子对话或 `ask_user` 用户回复（`SuspendedWait`）以及受控暂停（`Paused`）期间，**占用的模型并发许可恒为 `0`**，彻底杜绝并发配额死锁。
 
-## 11.2 Sampler
+## 11.3 为什么必须解耦长期对话的预算与期限模型
 
-Sampler 是 `Core` 与底层模型协议实现（`ProviderProtocol`）之间的受控调用边界，主回答（`answer`）、跨对话问答（`ask`）和阻塞上下文压缩（`summary`）共用同一条 Sampler 路径：
+早期架构将 `maxModelCalls`、`maxToolCalls` 与绝对截止时间 `deadlineAt` 绑定在“整棵输入树 / 会话累计计数器”上，导致两类严重故障：
 
-1. **持久登记先于网络发送**：调用方先在日志中保存冻结请求 `requestRef` 与本次 `attempt` 记录，随后将冻结载荷、主体身份与截止时间交给 Sampler。
-2. **双阶段权限与资格核验**：Sampler 在申请全局模型并发信号量前检查一次 `invocation` 有效性与主体授权；获得信号量许可后、实际发起 HTTP 请求前，再次复核当前会话未关闭、未取消、未超时，并通过宿主回调解析当前 BYOK 密钥。
-3. **单次流消费与许可释放**：底层协议实现（如内置的 Chat Completions 流处理器）负责请求编码、认证头注入、SSE 帧解析与 `usage` 字段归一，向 Sampler 产出有序的 `delta`、`usage`、`result` 事件（协议或网络错误直接抛出结构化异常）。Sampler 在收到 `result` 并确认流正常结束后返回完整结果，并在 `finally` 边界立即释放模型并发信号量——信号量仅包围单次网络流生命周期，绝不在整個 `Turn` 或工具执行期间长期占锁。
+1. **压缩机制与累计配额自相矛盾**：一个设计为依靠 `ContextManager` 异步压缩持续运行数周的长期分析对话（或跨轮反复被唤醒复用的专家子对话），尽管每次请求的实际上下文窗口占用稳定保持在安全范围内，却在累计调用达到硬上限后直接报配额耗尽失败，迫使业务销毁会话丢失全部沉淀上下文。
+2. **单一定时器既误杀人工交互、又防不住无期限挂起**：粗暴的总时长定时器会在用户思考回复时误杀整轮工作；而若完全取消超时又会导致外部通知遗漏时对话永久僵死。
 
-## 11.3 输入与采用边界
+## 11.4 三层正交配额与活性看门狗架构
 
-运行时严格禁止在模型请求发出后动态篡改在途请求载荷或拆散工具调用配对：
+最终架构将资源与时限控制拆解为三个职责正交的层次（在 `Profile.limits`、`Profile.humanInteraction` 与会话配置中声明）：
 
-- **外部输入采用边界**：冻结请求一旦生成，后续到达的 `followUp` 排队等待下一 `Turn`；后续到达的 `steer` 必须等待当前模型响应及其工具批次全部配对闭合后，才能在准备下一次模型请求时并入上下文。
-- **内部通信采用边界**：同会话内其他对话通过 `conversation_message(mode="send")` 投递的补充消息先持久写入目标 `Turn` 的收件箱（inbox），同样只在目标 `Turn` 的工具批次闭合后、准备下一次模型请求或校验最终回答前安全并入。
-- **阻塞压缩采用边界**：上下文阻塞压缩在准备模型请求阶段（尚未发出主请求，或上一次尝试因 Context Overflow 失败后）同步完成，用新摘要替换已闭合的历史步前缀并生成新的替换请求 `requestRef`。
+```mermaid
+flowchart TB
+    subgraph T1["第一层：单轮自治软配额（Per-Turn Autonomy Budget — 每轮重置）"]
+      B_Turn["maxTurnSteps · maxTurnModelCalls · maxTurnToolCalls · turnDurationMs\n仅防单轮无人值守死循环；Turn 正常回到 Idle 即刻清零"]
+    end
 
-## 11.4 限制与观测
+    subgraph T2["第二层：单步与 HITL 有限超时看门狗（Step & HITL Bounded Watchdogs — 零永久阻塞）"]
+      B_Dog["streamIdleTimeoutMs (SSE 吐字停滞超时)\ntoolExecutionTimeoutMs (单工具执行超时，支持心跳续期)\naskTimeoutMs / approvalTimeoutMs (HITL 强制有限超时 + 默认回退回执)"]
+    end
 
-每次模型采样与工具执行均绑定明确的持久身份与预算归属：
+    subgraph T3["第三层：会话级可选成本水位（Session Cost Watermark — 可暂停热扩容）"]
+      B_Sess["默认无累计次数硬顶（依托 ContextManager 无限长周期运行）\n可选 maxSessionTokens：触顶转入可恢复 Paused(quota_paused) 而非销毁"]
+    end
 
-- **标识体系**：模型计量唯一定位到 `(requestRef, attempt)`，工具执行唯一定位到 `callRef`，对话轮次与业务输入分别由 `turnId` 和 `submissionId` 标识；供应商返回的原始响应 ID 仅保留作诊断参考。
-- **输入树共享配额**：一次外部业务输入（`Submission`）及其派生的主对话、workflow 直接请求、阶段调查子对话、多层委派子对话、阻塞摘要与 `ask` 问答，共同消耗该输入冻结的 `maxModelCalls` 与 `maxToolCalls` 总额度，并受根输入截止时间（`deadlineAt`）约束。子对话不能通过递归委派放大调用配额或延长截止时间。
+    T1 --> T2 --> T3
+```
 
-## 11.5 核心并发与边界不变量
+### 第一层：单轮自治软配额（每轮 `Turn` 独立清零）
 
-运行时在并发输入、工具完成与停止竞争下保持以下不变量：
+- **约束范围**：仅计量当前活跃 `Turn` 自启动以来的前台推理步数（`maxTurnSteps`）、前台模型请求数（`maxTurnModelCalls`）、实际派发的业务工具调用数（`maxTurnToolCalls`）及单轮纯活跃计算时长（`turnDurationMs`）。
+- **完结即清零**：一旦该对话满足 `CompletionPolicy` 闭合当前 `Turn` 回到 `Idle`，上述单轮计数器全部归零；下一轮重新享有完整单轮预算，保证 `persistent` 对话可跨数百轮长期服役。
+- **合成与维护动作豁免**：带 `synthetic: true` 标记的跨对话问答/收件箱回插记录，以及 `ContextManager` 后台压缩 `sideband` 采样，均**不扣减**当前 `Turn` 的步数与采样配额。
 
-- **同轮多输入结果唯一**：通过 `steer` 并入同一 `Turn` 的多条输入共享同一个 `turnId` 与最终输出；未被认领即遇上 `Turn` 结束的 `steer` 自动退回 `next-turn` 队列按序启动新 `Turn`。
-- **多工具批次收敛唯一**：当同一批次内的多个工具（含分组并发工具）全部完成配对回执时，只触发一次后续模型请求准备；进程重启恢复不会重复执行已完成配对的工具。
-- **取消与完成原子互斥**：停止决定与最终结果通过单会话串行提交队列定序；先落盘者生效，迟到的网络结果或迟到的控制指令不会跨轮污染后续新 `Turn`。
-- **辅助采样零污染**：`ask` 快照问答与主对话采样共享并发信号量与权限门，但绝不向被询问的目标对话写入消息或修改其活动 `Turn` 状态。
+### 第二层：单步与 HITL 有限超时看门狗（精准防假死、零永久阻塞）
 
-## 11.6 Sideband：隔离的辅助采样（设计模型）
+- **模型流式空闲超时（`streamIdleTimeoutMs`）**：监控单次 HTTP SSE 流相邻数据包的最大静默间隔；只要远端持续吐出 `reasoning` 或 `text` 增量即视为健康活跃。
+- **单工具执行看门狗（`toolExecutionTimeoutMs`）**：限制单个领域工具 `execute()` 的运行时长（支持 `ToolContext.heartbeat()` 续期），超时仅使该 `callRef` 返回超时错误回执供模型降级补救。
+- **HITL 交互通道强制有限超时与默认回退（`askTimeoutMs` / `approvalTimeoutMs`，详见 [第 20.4 节](20-human-interaction-channel.md#204-防永久阻塞强制有限超时与默认回退语义)）**：
+  - 对话在 `InteractionChannel` 上等待用户回复或审批期间，暂停累计第一层的 `turnDurationMs`，转由该交互单独立的 `expiresAt` 严格计时；
+  - 到期未获宿主 `resolve` 回填时，**绝不无限挂死，也不直接炸毁整个会话**：`ask_user` 默认向 LLM 返回“用户超时未回复”提示回执，驱动模型继续完成力所能及的工作；`tool_approval` 默认拒绝并使该次工具调用失败返回错误回执。
 
-在架构概念上，不直接作为主对话回答轮推进的模型调用统称为**辅助采样（Sideband Sampling）**。根据输入上下文的组装方式，辅助采样分为两种模式：
+### 第三层：会话级可选成本水位（软挂起而非硬销毁）
 
-| 上下文模式 | 输入组装方式 | 对应能力与状态 |
-|---|---|---|
-| `conversation` 模式 | 固定目标 `Conversation` 在最近一次闭合步边界的有效模型上下文（含固定指令、锁定知识、已采用摘要与闭合历史消息），在末尾追加本次辅助问题，不挂载任何工具 | 对应已实现的跨对话 `ask` 问答（见 [第 12.3 节](12-agent-communication.md#123-ask等待回答不等待目标-turn)） |
-| `explicit` 模式 | 仅使用专用系统指令与显式传入的结构化材料组装请求，不继承业务角色的最终报告格式，也不挂载任何工具 | 对应已实现的阻塞上下文压缩摘要（`summary`）；未来的工具权限分类（§1.7）同样归入此模式 |
+- 默认情况下，`Session` **不设累计模型调用次数上限**。
+- 若业务配置了可选总 Token 上限 `maxSessionTokens`，累计触顶时对话在 `BoundaryCommit` 平滑转入 **`Paused(reason: 'quota_paused')`** 保留全部上下文；宿主通过 `session.directive` 调高水位后原地解冻继续执行。
 
-两种模式均遵循“先持久化冻结请求与来源引用 → 经过同一 Sampler 权限与并发门 → 结果写回原发起记录而不污染源对话历史”的隔离原则。当前 SDK 将 `ask` 与阻塞压缩分别封装在通信工具与上下文管理模块内部，不对外暴露通用的任意 Sideband HTTP 路由。
+## 11.5 并发与停止裁决核心不变量
+
+1. **步前汇合原子性**：中途到达的 `steer`、收件箱 `conversation_send` 与旁路 `stagedBackfills` 绝不篡改已冻结发出的在途 `requestRef` 载荷，统一在 `BoundaryCommit` 单行落盘生效。
+2. **停止决定优先锁定**：一旦当前 `Turn` 的 `cancel` 决定先于模型响应、工具结果或 `interactions.resolve` 落盘，该轮即锁定为取消收尾方向，关联未决 HITL 交互单同批标为 `cancelled`。
+3. **旁路与前台配额隔离**：`conversation.sideband` 与主对话共享服务级网络并发信号量，但与前台 `Turn` 步数计数完全隔离。

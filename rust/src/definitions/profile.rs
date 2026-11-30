@@ -1,0 +1,383 @@
+//! Declarative Profile definition: completion policy, retention, scheduling, HITL, compaction, and 3-tier quotas.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::definitions::provider::{REASONING_EFFORTS, split_model};
+use crate::definitions::tool::{ApprovalPolicy, BoxFuture, RESERVED_TOOL_NAMES, valid_tool_name};
+use crate::errors::{Error, Result};
+
+pub const DEFAULT_ASK_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_BACKGROUND_TRIGGER_RATIO: f64 = 0.75;
+pub const DEFAULT_BLOCKING_LIMIT_RATIO: f64 = 0.95;
+
+pub(crate) fn valid_profile_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+}
+
+pub(crate) fn valid_conversation_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+}
+
+#[derive(Clone, Debug)]
+pub struct TurnValidationContext {
+    pub session_id: String,
+    pub conversation_id: String,
+    pub parent_conversation_id: Option<String>,
+    pub depth: u32,
+    pub profile_key: String,
+    pub turn_id: String,
+    pub call_ref: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum ValidationVerdict {
+    Accepted {
+        normalized_output: Option<Value>,
+    },
+    Rejected {
+        feedback: String,
+        code: Option<String>,
+    },
+}
+
+pub type OutputValidateFn =
+    Arc<dyn Fn(Value, TurnValidationContext) -> BoxFuture<ValidationVerdict> + Send + Sync>;
+
+#[derive(Clone)]
+pub enum CompletionPolicy {
+    Open,
+    Strict {
+        output_schema: Value,
+        validate: Option<OutputValidateFn>,
+    },
+    Collaborative {
+        output_schema: Value,
+        validate: Option<OutputValidateFn>,
+    },
+}
+
+impl CompletionPolicy {
+    pub fn mode_str(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Strict { .. } => "strict",
+            Self::Collaborative { .. } => "collaborative",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionPolicy {
+    Persistent,
+    Ephemeral,
+}
+
+impl RetentionPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Persistent => "persistent",
+            Self::Ephemeral => "ephemeral",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "persistent" => Some(Self::Persistent),
+            "ephemeral" => Some(Self::Ephemeral),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProfileModelsOptions {
+    pub default: String,
+    pub allowed: Option<Vec<String>>,
+    pub default_effort: Option<String>,
+    pub max_output_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DelegationOptions {
+    pub allowed_profiles: Vec<String>,
+    pub max_depth: u32,
+    pub max_active_children: u32,
+    pub default_retention: Option<RetentionPolicy>,
+    pub allow_communication: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToolSchedulingOptions {
+    pub max_concurrent_tools: Option<u64>,
+    pub serial_tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BackgroundOptions {
+    pub max_tasks: Option<usize>,
+    pub allow_detach: Option<bool>,
+}
+
+#[derive(Clone, Default)]
+pub struct HumanInteractionOptions {
+    pub allow_ask_user: bool,
+    pub ask_timeout_ms: Option<u64>,
+    pub on_ask_timeout: Option<String>,
+    pub approval_timeout_ms: Option<u64>,
+    pub approval_policy: Option<ApprovalPolicy>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SkillCatalogEntry {
+    pub id: String,
+    pub description: String,
+    pub when_to_use: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiscoverableSkillsOptions {
+    pub directory: String,
+    pub entries: Vec<SkillCatalogEntry>,
+    pub catalog_budget_tokens: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct KnowledgeOptions {
+    pub static_text: Option<String>,
+    pub skills_directory: Option<String>,
+    pub default_skills: Vec<String>,
+    pub on_demand_skills: Vec<String>,
+    pub discoverable_skills: Option<DiscoverableSkillsOptions>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CompactionOptions {
+    pub prompt: Option<String>,
+    pub background_trigger_ratio: Option<f64>,
+    pub blocking_limit_ratio: Option<f64>,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContextOptions {
+    pub headroom_tokens: Option<u64>,
+    pub compaction: Option<CompactionOptions>,
+    pub recall_synthesis: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProfileLimits {
+    pub max_turn_steps: Option<u64>,
+    pub max_turn_model_calls: Option<u64>,
+    pub max_turn_tool_calls: Option<u64>,
+    pub turn_duration_ms: Option<u64>,
+    pub max_queued_inputs: Option<usize>,
+    pub stream_idle_timeout_ms: Option<u64>,
+    pub tool_execution_timeout_ms: Option<u64>,
+    pub max_session_tokens: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct ProfileDefinition {
+    pub id: String,
+    pub instructions: String,
+    pub instruction_presets: BTreeMap<String, String>,
+    pub models: ProfileModelsOptions,
+    pub tools: Vec<String>,
+    pub deferred_tools: Vec<String>,
+    pub completion: CompletionPolicy,
+    pub retention: RetentionPolicy,
+    pub delegation: Option<DelegationOptions>,
+    pub tool_scheduling: Option<ToolSchedulingOptions>,
+    pub background: Option<BackgroundOptions>,
+    pub human_interaction: Option<HumanInteractionOptions>,
+    pub knowledge: Option<KnowledgeOptions>,
+    pub context: Option<ContextOptions>,
+    pub limits: ProfileLimits,
+}
+
+pub struct ProfileOptions {
+    pub id: String,
+    pub instructions: String,
+    pub instruction_presets: BTreeMap<String, String>,
+    pub models: ProfileModelsOptions,
+    pub tools: Vec<String>,
+    pub deferred_tools: Vec<String>,
+    pub completion: CompletionPolicy,
+    pub retention: RetentionPolicy,
+    pub delegation: Option<DelegationOptions>,
+    pub tool_scheduling: Option<ToolSchedulingOptions>,
+    pub background: Option<BackgroundOptions>,
+    pub human_interaction: Option<HumanInteractionOptions>,
+    pub knowledge: Option<KnowledgeOptions>,
+    pub context: Option<ContextOptions>,
+    pub limits: ProfileLimits,
+}
+
+impl ProfileOptions {
+    pub fn new(
+        id: impl Into<String>,
+        instructions: impl Into<String>,
+        default_model: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            instructions: instructions.into(),
+            instruction_presets: BTreeMap::new(),
+            models: ProfileModelsOptions {
+                default: default_model.into(),
+                allowed: None,
+                default_effort: None,
+                max_output_tokens: None,
+            },
+            tools: Vec::new(),
+            deferred_tools: Vec::new(),
+            completion: CompletionPolicy::Open,
+            retention: RetentionPolicy::Persistent,
+            delegation: None,
+            tool_scheduling: None,
+            background: None,
+            human_interaction: None,
+            knowledge: None,
+            context: None,
+            limits: ProfileLimits::default(),
+        }
+    }
+}
+
+pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
+    if !valid_profile_id(&opts.id) {
+        return Err(Error::new("invalid-profile", 400));
+    }
+    split_model(&opts.models.default).map_err(|_| Error::new("invalid-profile", 400))?;
+    if let Some(ref allowed) = opts.models.allowed {
+        if allowed.is_empty() {
+            return Err(Error::new("invalid-profile", 400));
+        }
+        let mut seen = HashSet::new();
+        for m in allowed {
+            split_model(m).map_err(|_| Error::new("invalid-profile", 400))?;
+            if !seen.insert(m.as_str()) {
+                return Err(Error::new("invalid-profile", 400));
+            }
+        }
+        if !seen.contains(opts.models.default.as_str()) {
+            return Err(Error::new("invalid-profile", 400));
+        }
+    }
+    if let Some(ref eff) = opts.models.default_effort
+        && !REASONING_EFFORTS.contains(&eff.as_str())
+    {
+        return Err(Error::new("invalid-profile", 400));
+    }
+    if opts.models.max_output_tokens == Some(0) {
+        return Err(Error::new("invalid-profile", 400));
+    }
+
+    let mut tool_set = HashSet::new();
+    for t in &opts.tools {
+        if !valid_tool_name(t) || RESERVED_TOOL_NAMES.contains(&t.as_str()) || !tool_set.insert(t.as_str()) {
+            return Err(Error::new("invalid-profile", 400));
+        }
+    }
+    let mut def_set = HashSet::new();
+    for d in &opts.deferred_tools {
+        if !tool_set.contains(d.as_str()) || !def_set.insert(d.as_str()) {
+            return Err(Error::new("invalid-profile", 400));
+        }
+    }
+
+    match &opts.completion {
+        CompletionPolicy::Open => {}
+        CompletionPolicy::Strict { output_schema, .. }
+        | CompletionPolicy::Collaborative { output_schema, .. } => {
+            if !output_schema.is_object() || output_schema["type"] != "object" {
+                return Err(Error::new("invalid-profile", 400));
+            }
+        }
+    }
+
+    if let Some(ref sched) = opts.tool_scheduling {
+        if sched.max_concurrent_tools == Some(0) {
+            return Err(Error::new("invalid-profile", 400));
+        }
+        let mut seen_serial = HashSet::new();
+        for s in &sched.serial_tools {
+            if !tool_set.contains(s.as_str()) || !seen_serial.insert(s.as_str()) {
+                return Err(Error::new("invalid-profile", 400));
+            }
+        }
+    }
+
+    if let Some(ref bg) = opts.background
+        && let Some(max_t) = bg.max_tasks
+        && !(1..=32).contains(&max_t)
+    {
+        return Err(Error::new("invalid-profile", 400));
+    }
+
+    if let Some(ref hitl) = opts.human_interaction {
+        if hitl.ask_timeout_ms == Some(0) || hitl.approval_timeout_ms == Some(0) {
+            return Err(Error::new("invalid-profile", 400));
+        }
+        if let Some(ref behavior) = hitl.on_ask_timeout
+            && behavior != "return_timeout_notice"
+            && behavior != "fail_tool"
+        {
+            return Err(Error::new("invalid-profile", 400));
+        }
+    }
+
+    if let Some(ref ctx) = opts.context
+        && let Some(ref comp) = ctx.compaction
+    {
+        let bg_r = comp
+            .background_trigger_ratio
+            .unwrap_or(DEFAULT_BACKGROUND_TRIGGER_RATIO);
+        let blk_r = comp
+            .blocking_limit_ratio
+            .unwrap_or(DEFAULT_BLOCKING_LIMIT_RATIO);
+        if !(0.0 < bg_r && bg_r < 1.0 && 0.0 < blk_r && blk_r < 1.0 && bg_r < blk_r) {
+            return Err(Error::new("invalid-profile", 400));
+        }
+        if let Some(ref m) = comp.model {
+            split_model(m).map_err(|_| Error::new("invalid-profile", 400))?;
+        }
+    }
+
+    Ok(ProfileDefinition {
+        id: opts.id,
+        instructions: opts.instructions,
+        instruction_presets: opts.instruction_presets,
+        models: opts.models,
+        tools: opts.tools,
+        deferred_tools: opts.deferred_tools,
+        completion: opts.completion,
+        retention: opts.retention,
+        delegation: opts.delegation,
+        tool_scheduling: opts.tool_scheduling,
+        background: opts.background,
+        human_interaction: opts.human_interaction,
+        knowledge: opts.knowledge,
+        context: opts.context,
+        limits: opts.limits,
+    })
+}

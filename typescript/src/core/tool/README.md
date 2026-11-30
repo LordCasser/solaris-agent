@@ -1,65 +1,35 @@
-# `core/tool/` — 工具执行门、证据持久化、有界投影与批次调度
+# `core/tool/` — 五车道工具调度、内置交互/完成工具与证据管道
 
-`core/tool/` 管理模型工具调用的注册与可见性、参数校验、持久派发、证据和有界投影，并处理 `read_artifact`、`end`、任务控制及 stdio MCP 客户端协议。调度方式包括串行、按 `maxConcurrentTools` 固定分组和交互 Turn 显式启用的异步队列。
+`core/tool/` 管理全部工具的注册表与可见性过滤、单一自动重叠五车道 `TurnScheduler`、跨轮协调 `SchedulingTurn`、内置工具（`submit_turn_output`、`ask_user`、`approvalGate`、`read_artifact`、`search_tools`、`search_skills`/`load_skill`、`background_task`）、原始证据与不可变附件存储、有界模型投影以及 stdio MCP 客户端。
 
 ## 架构位置与职责边界
 
-本模块位于 [core/execution/](../execution/README.md) 之下，通过 `ToolChain` 结构化端口与会话提交边界协作：
+本模块位于 [core/execution/turnDriver.ts](../execution/turnDriver.ts) 之下：
 
-- 每次外部执行先校验参数和权限，并持久保存派发标记、实际 `prepared` 及来源。宿主结果经证据落盘和有界模型投影后提交 `call:<callRef>` 终态。串行和固定分组将终态与 `tool` 回执同批写入。启用异步调度时，批次单独决定首次回执，迟到结果仍归原调用。需要续读的投影在终态上保存 `continuation`。
-- **调度调用的工作终态与配对**：启用 `toolScheduling` 时，声明的原回执按顺序只配对一次。派发和真实终态可各自提交。早期 `queued` 或 `running` ACK 保留在历史中，实际结果保存于原 `callRef` 的 `schedule.content`、证据及续读绑定。显式恢复可直接用已提交投影补配缺失的回执。 [调度实验](../../../../docs/design/validation/typescript-async-tool-scheduling-experiment.md)
-- **配对与收口保证**：在写入 `running` 派发标记前，运行时预先核算崩溃恢复（`recover`）收口批次所需的单行 JSON 字节数；若超出单批 1 MiB 上限则直接以 `not-executed / record-too-large` 拒绝派发，确保已落盘 `running` 的工具调用可在崩溃或异常后写入配对回执。启用调度时，"落盘再执行"和"终态与回执"各自合并成更少的 journal 追加：初始并行波次的派发标记共用一次提交，整批最后一项终态与按声明序补齐的原序回执共用一次提交；两者都在提交前复核预算，超限时回退到逐项/分批写入，不改变崩溃后可见的恢复形状。
-
-## 核心能力
-
-1. **工具注册表与三级求交（`registry.ts`）**：
-   - 汇总本机注册工具与已连接 `McpToolSource` 的工具定义，提供 `resolveConversationTools` 按通道上限与对话声明计算有效用户工具集合。每个启用工具的对话面都有 `read_artifact`；`end` 只在调用方显式传入锁定完成工具时加入（调查与委派子对话）。委派协调工具 Schema 由委派装配另行放入。
-2. **大参数一次解析与附件持久化（`arguments.ts`）**：
-   - 将模型输出的参数 JSON 字符串解析并校验一次（上限 1 MiB，超出报 `tool-arguments-too-large`）。参数的内联上限是 64 KiB；超限的原参数用 `{argumentsRef, bytes}`、已准备参数用 `{preparedRef, bytes}` 引用会话附件。冷恢复时直接从该快照还原 `prepared`，绝不重复解析或重复拷贝大参数。
-3. **串行与按 `maxConcurrentTools` 有界并发批次执行（`batch.ts`）**：
-   - **批次纪律**：定义面上确有系统 `end` 时，它必须独占批次；与其他工具同批则整批以 `not-executed / invalid-batch` 拒绝。面上没有 `end` 时，该名字走普通 `tool-not-allowed` 配对，同批合法工具照常派发。
-   - **执行分组**：常规通道的 `maxConcurrentTools = 1`（默认）按序串行执行。更高的上限将连续的普通外部调用分为固定并发组。`read_artifact`、系统 `recall`、目录与技能工具、委派协调工具和 `background_task` 构成串行边界。每组先提交派发标记，收齐前台结果后按声明序提交终态与配对回执。
-   - **Turn 异步派发**：`toolScheduling` 在交互主 Turn 及委派 child 启用共享队列。`control` 档在每个对象 schema 末尾追加一行 `queue_id`（`Optional serial queue 1..N.`）和 `force_serial`（`Optional serial barrier.`），批次在宿主解析前剥离这两项。`overlap` 档不追加字段，参数字节原样交给宿主：这两个名字属于业务输入，剥离会改写它；该档不产生 `force_serial`，普通工具仍并行，系统工具和 `serialTools` 仍串行。两档都持久保存原答复的声明、原始参数和全部调用记录。取得运行位后，调用按冻结定义解析业务参数，并用实际 `prepared` 复核当前权限。实际分配的队列号和派发标记持久化后才进入宿主：同一初始波次内的普通调用把这一步合并成一次 journal 追加，逐项复核落盘后才各自 `execute`，任一兄弟调用在此之前被停止或阻塞则整波零派发。单对话和输入树的工具额度按声明位置核算。普通积压上限为 256 项，计入未交付的结果和仍在执行的工作，控制调用可在普通积压达到上限时接纳。
-   - **首次回执与迟到结果**：交还模型前，批次按声明序为每项追加唯一 `role:tool` 消息。已有终态使用实际投影，仍在途的工作使用 `queued` 或 `running` ACK。后续真实终态更新原 `callRef` 的状态、证据、续读引用和 `schedule.content`，原 ACK 保持原样。成功的 `conversation_message(mode="send")` 发布收件记录时，同批提交实际结果并按声明顺序补齐截至该调用的首次回执。已有 ACK 时实际结果仍随收件记录提交。持久化预算同时预检恢复收口和真实终态所需空间，必要时先写原序回执释放恢复批次的空间。普通工具在真实退出时释放运行位，停止宽限到期以 `stop-unconfirmed` 收尾并保留实际资源跟踪。显式服务在启动结果提交并公布后释放普通槽，服务资源随真实退出、期限和归属裁决。
-   - **v5 冻结投影**：`SchedulingTurn.freeze()` 产出 `version: 5`。纳入范围不变：发送屏障、排队或运行中的调用，以及已 ACK 且本轮尚未交付的终态；不扩大读取授权。驱动只在内存中记住上一轮实际展示为在途（`running`、`queued`、`awaiting-send`）且已获读授权的 `callRef`。当该集合非空、本轮已无在途项，且其中每一项仍是本 Turn 的调度调用、不再处于运行（尚未派发的排队在记录上仍是 `status: 'running'` 且 `dispatchStarted !== true`）、不是待发送屏障、并且当前可读时，投影带 `allSettled: true`。任务被撤权或从本 Turn 记录中消失时不发该信号。冷打开的 Turn 从空集合开始，只重新通知当前在途任务；因此没有在途项、屏障或迟到结果的轮次不注入 `<tasks>`。**差量抑制**：`freeze` 还会从同一 History 路径取上一条真正带通知的已采用投影，若本次 `xml` 与其逐字相同、屏障为空、且在途引用全在它的 `origins` 内，则省略重复的 `<tasks>`；该判断只依赖已提交事实，压缩、中断或未采纳的轮次会自动重新发出。`mode` 随投影冻结，`providerRequest` 将其传给出向工具 schema（缺省 `control`）。`overlap` 不改写出向 schema，保留字段检查只发生在 `control`。`waitForRound` 的默认窗口不变，但会在观测到真实模型时延后按比例放大，并对补位产生的新一波工作延后聚拢。
-   - **实验性后台交接**：具备 `ToolDefinition.background` 且宿主提供 `ToolChain.background` 的普通工具仍参与普通并发分组。运行标记落盘后原子预留 Session 名额，满额以 `not-executed / background-capacity` 配对。接纳的工具在 `execute` 中收到任务的 `signal`、`expiresAt` 和 `reportProgress`。前台内结束沿用普通结果路径。前台到期时，以原 `callRef` 为 `taskId`，复核运行资格和原期限后，原序成对提交 `backgrounded` 终态及操作指引。由同组提交确认后公布任务，下一 Step 可继续。任一未公布的任务在停机、取消或失去提交时回收。任务沿用原对话及 Turn 的生命周期，实际工作退出时解除活跃跟踪。只有主对话且工具与通道均授权时，任务才允许后续 `detach`。[TypeScript 实验设计](../../../../docs/design/validation/typescript-background-tools-experiment.md)
-   - **显式服务启动**：工具声明 `background.kind: 'service'` 时走同一张任务表的另一条状态机。`start` 为服务预留 Session 名额后，宿主 `execute` 除 `signal`、`expiresAt`、`reportProgress` 外还收到一次性的 `ready(value)`。`foregroundTimeoutMs` 对服务不是终止点：启动窗口到期不停止慢启动，只由批次自行决定是否先发 `running` 回执；服务的真实边界只有 `maxLifetimeMs`、owner deadline 与停止信号。`foreground` 解析为 `{kind:'ready', value}`（就绪时的独立 JSON 快照）、`{kind:'finished', outcome}`（就绪前退出即启动失败）或 `{kind:'stopped'}`（取消或到期）。第二次 `ready`、停止裁决后、退出后或 `abandon` 后的迟到 `ready` 均被拒收。无法暂存的就绪值按 `invalid-tool-result` 记为启动失败并停止进程。若已就绪的服务在公布前退出，交接仍占原 Session 名额直至 `publish` 或 `abandon`，也随原期限及 Turn/Session 清理回收。`publish` 后可从任务表查询实际状态。已退出服务交付 `completed`、`failed`、`cancelled` 或 `timed_out` 终态元数据，沿用有界缓存；`detach`、TTL、`close` 的 5 秒宽限与 `stop-unconfirmed` 沿用普通任务。未传 `kind` 的调用行为不变。装配层只在通道声明 `toolScheduling`（项目 2）时接纳服务工具，否则 `invalid-channel / service-requires-tool-scheduling`；声明了 `toolScheduling` 的通道即使没有 `background` 也持有任务表，额外的 `background` 只配置名额上限 `maxTasks` 与 `allowDetach`。[TypeScript 异步工具调度实验](../../../../docs/design/validation/typescript-async-tool-scheduling-experiment.md)
-   - **未确认停止的通知**：停止裁决后 5 秒内没有真实退出，已公布的任务只在自己的视图上标 `stopUnconfirmed`；未公布的资源对批次不可见，因此 `BackgroundPolicy.onStopUnconfirmed` 是等待其真实退出的批次唯一的通知，每个任务只触发一次，沿 `armConfirm` 或 `close()` 共享宽限的原有计时，不另设计时器。名额保持到真实退出，`Session.close()` 的结果照旧。
-   - **实验性后台控制**：冻结定义的 `system: 'background-task'` 触发内置分派。控制调用计入普通工具额度，等待前提交规范化参数和派发标记，目标从当前路径上已提交的交接解析。`wait` 期间挂起原批，配对前不推进后续工具或模型。成功回执用控制调用自己的 `callRef` 保存证据、可选续读、原工具冻结来源及 `backgroundOriginRefs`。领取可以调用原工具的格式化函数，调用前后均复核当前授权，已保存的停止和原期限优先。只有确认该次成功回执及调用记录已提交后，才同步取消、切换归属或消费结果。
-   - **延迟目录**：`search_tools` 只认冻结 answer 上的系统 schema。它先复核搜索操作的当前 `read`，再从一次已发布注册表快照里取该 answer 的可发现上限；条目被拒绝就不参与匹配，授权不可确认则整次检索零交付。成功回执是完整 JSON `{status,matches}`，至多 5 项、2048 字节，并保存交付条目的 `tool-definition:` 与声明来源。同一次提交写入有序候选（含空命中）及其定义指纹；失败、未执行和明确拒绝不替换。它不执行目标、不刷新目录、不采样。下一次普通 answer 才按命中序试放完整 schema。
-4. **原始证据、有界投影与 `read_artifact`（`evidence.ts`、`projection.ts`）**：
-   - 原始证据的序列化结果超过 8192 字节时写入会话的 `artifacts/`，调用记录保留 `{artifactRef, bytes}`。不超过该上限的证据保持内联。
-   - 展示文本不超过 8192 个 UTF-8 字节时，模型回执保持原样；证据已经外置时仍可在正文后附加 `[artifact:<digest>]` 行。
-   - 展示文本超过 8192 字节时，回执是完整码点前缀、一个 LF 和两行标记：`[truncated model text; source=<kind>]` 与 `read_artifact({"artifactRef":"p1.<hex>","offset":<N>,"limit":8192})`，没有末尾换行。`N` 是前缀的 UTF-8 字节数，整份回执不超过 8192 字节。`kind` 为 `evidence`（展示字节与已有证据附件相同，复用该文件）或 `projection`（把该次展示文本的 UTF-8 按内容摘要另存，原证据保持原样）。内联原值不再因投影超限而被物化。
-   - 产出 `call:` 记录在同一次提交里写入可选 `continuation`（`p1`、`kind`、`bytes`、`digest`）。`p1` 由 `producerRef` 从 sessionId、callRef 与 kind 推导，不是附件文件名；没有这条关联就不会发布续读标记。
-   - `read_artifact({artifactRef,offset,limit})` 在所选路径、目标 conversation 的已提交调用及本批已 staged draft 中解析生产者。`p1.` 引用按 `continuation.p1` 精确解析（重复或矛盾报 `corrupt-session`），裸 64-hex 沿用最早拥有者规则。不可寻址报 `artifact-not-found`，此时无宿主问询和附件 I/O。可寻址时，先复核 `read_artifact` 操作，再以生产者的冻结 `prepared` 复核具体资源，两道读门均携生产者的 `sources`。
-   - `p1.` 和裸摘要选中 `background_task` 领取调用时，前两道读门通过后，再按谱系顺序逐个以原工具的冻结 `prepared` 和 `sources` 复核当前读权。本地谱系来自当前分支中该对话的完整已提交历史，`p1.` 交接谱系由接收方的交接记录定位。明确拒绝返回 `forbidden`，授权未决返回 `authorization-unavailable` 并阻塞 Turn。所有读门放行后才读取正文，`p1.` 按 `continuation.digest` 读字节并校验 SHA-256 与 `continuation.bytes`。`p1.` 文件缺失、长度或摘要不符报 `artifact-unavailable`（503，有界失败回执，零正文交付）。短投影裸摘要的拒绝路径见[专项测试](../../../test/background-bare-artifact.test.ts)。
-   - `read_artifact` 成功页用专用编码直接生成完整可解析 JSON `{artifactRef,text,nextOffset,done}`，同时受 `limit`（1..8192 原始字节）与整份 JSON ≤ 8192 UTF-8 字节约束，保留 U+FEFF 码点，非尾页严格推进；不再走通用投影、不再截断、不产生页附件或 `continuation`。页证据内联 `{value: 页对象}`，并在成功页的 `call:` 记录持久 `producerCallRef`（裸引用与 `p1.` 读取均写入）。
+- **单一自动重叠五车道调度**：彻底移除旧 `overlap | control` 双档枚举与业务工具 Schema 注入（`schedulingSchema.ts` 恒等零拷贝透传），宿主业务工具可自由拥有 `queue_id`/`force_serial` 参数名；五车道由 `TurnScheduler` 与 `turnDriver.ts` 协同执行：`ImmediateControl`（Lane 1）、零槽位 `SuspendWait`（Lane 2，不阻塞同批并发工具）、`ConcurrentPool`（Lane 3）、`ExclusiveSerial`（Lane 4）与独占批次 `ExclusiveTerminal`（Lane 5，`submit_turn_output`）。
+- **ApprovalGate 立即释放槽位**：当 `approvalPolicy` 返回 `require_approval` 时，在写入 `dispatchStarted: true` 之前落盘 `InteractionRecord` 并调用 `TurnScheduler.suspendForApproval(callRef)` 立即归还并发槽位给同批就绪工具，待人类批准后由 `resumeApproved` 优先重新入池派发。
+- **结构化错误回执保持 KV 前缀稳定**：`projection.ts` 的 `errorContent(code, message)` 统一产出结构化 JSON `{"error":{"code":...,"message":...}}`，避免触发非结构化错误注释改写 `system[0]`。
 
 ## 文件说明
 
 | 文件 | 功能说明 |
 |---|---|
-| [registry.ts](registry.ts) | 实现 `ToolRegistry`：管理全局工具注册、三级工具集合求交（`resolveConversationTools`）与模型可见工具 Schema 生成。`read_artifact` 的说明告诉模型：见到两行续读标记就用其中的参数调用，并用返回的 `nextOffset` 翻到 `done` |
-| [backgroundMaterial.ts](backgroundMaterial.ts) | 在已选分支的原对话中解析 `backgroundOriginRefs` 与冻结提示的任务定位，核对声明顺序及原已配对交接，按原记录还原 `prepared`。P1 交接验证对象实参，调度服务支持宿主实际收到的任意 JSON 实参。为后台材料与调度快照解析原生产者冻结的来源，缺少调用来源的快照回查会话保存的工具来源声明 |
-| [schema.ts](schema.ts) | 实现工具参数与 `end` 候选的运行时 JSON Schema 校验器（支持 `type`、`enum`、`properties`、`required`、`items`、`additionalProperties`） |
-| [background.ts](background.ts) | 管理 Session 内存任务名额、前台等待裁决、交接公布、任务期限和停止确认。批次通过 `start` 接纳工作，通过 `publish` 确认可供后续操作的交接。`BackgroundPolicy.kind: 'service'` 提供服务状态机。`ready(value)` 向 `foreground` 交付启动快照，`exited` 解析为进程真实退出的 outcome（`{value}` 或 `{failure}`）。公布前已经退出的服务在原名额内保留其待提交交接；`BackgroundPolicy.onStopUnconfirmed` 在未公布任务的停止 5 秒内未确认时通知批次一次 |
-| [backgroundSpec.ts](backgroundSpec.ts) | 声明实验性 `background_task` 的模型 Schema，解析并约束 `status`、`wait`、`cancel`、`detach` 各自的参数 |
-| [backgroundOperations.ts](backgroundOperations.ts) | 解析控制目标并复核操作和原生产者的当前权限，生成回执所需的来源和提交后动作 |
-| [backgroundControl.ts](backgroundControl.ts) | 在任务变化、可领取消息、停止或计时边界唤醒 `wait`，生成等待回执、可选原工具投影与提交后消费计划 |
-| [backgroundTarget.ts](backgroundTarget.ts) | 从所选分支上已配对的交接和归属切换确认任务可见范围，将已提交的原调用与活任务对应 |
-| [backgroundDetach.ts](backgroundDetach.ts) | 核对任务与通道的切换资格，计算归属切换回执及对应的提交后动作 |
-| [arguments.ts](arguments.ts) | 实现工具已校验参数的 64 KiB 内联 / `.artifacts/<sha256>.json` 附件落盘、1 MiB 上限检查、冷重放还原，以及 `originalPrepared`（读取宿主实际执行的 JSON 快照，支持内联值和经过摘要、长度校验的制品）与 `ownedRefs`（枚举单条调用对外暴露的裸引用与合法 `continuation.p1` 引用） |
-| [evidence.ts](evidence.ts) | 实现工具原始证据的内联/不可变附件写入、展示文本的内容寻址复用或另存（`addressDisplay`）、`p1` 定位（`producerRef`）、SHA-256 与长度校验（`artifactBytes`、`continuationBytes`），以及内置 `read_artifact` 的保留 BOM、UTF-8 码点对齐与整页 ≤ 8192 字节 JSON 专用编码（`encodeArtifactPage`、`readArtifactPage`） |
-| [projection.ts](projection.ts) | 实现工具输出的纯文本格式化与 UTF-8 字节有界截断（`boundedText`）。放得下的正文保持原回执；超长正文截到完整码点并接上两行续读标记 |
-| [end.ts](end.ts) | 实现内置 `end` 工具的 Schema 构造与候选参数校验 |
-| [discovery.ts](discovery.ts) | 按带有业务输入与轮次归属的请求恢复已准入工具，实现延迟目录的展示（`presentDeferred`）、系统 `search_tools` schema、一次快照内的排序和有界回执，以及候选准入（`admitDeferred`）。精确注册名优先，同分按注册名 UTF-8 字节序；用途可缩短，名称不截断。准入只追加放得下的完整 schema，并用 `Deferred tools:` 说明装入、预算落选、定义漂移和当前不可读。预算落选项留到下一次成功搜索。冻结时钉住当时的定义，刷新不能把已冻结请求交给同名新处理函数 |
-| [skillTools.ts](skillTools.ts) | 系统 `search_skills` 与 `load_skill`。只认冻结 answer 上的 schema、`skillDisclosure` 和可加载 id；搜索只查快照元数据，加载只返回快照正文。完整 JSON 回执超过 8192 字节时以 `skill-too-large` 失败且不带正文。历史同名业务工具不因此变成系统工具。显式恢复只在结果未知、且该 turn 的冻结请求声明了对应系统 schema 时，用该调用已经提交的回执证据补上缺失配对并写回交付项 `skill:` 来源；没有这份证据就按结果未知收束，不重新搜索或加载。停止、取消和到期不采纳迟到正文 |
-| [records.ts](records.ts) | 定义和校验 `call:<callRef>`，包括调度调用的私有 `schedule`、原声明身份、首次 ACK、真实终态投影及转交来源。调度调用的工作终态可以在 ACK 之后提交。后台交接记录只有调度服务已确认就绪时持有启动 `evidence` 和可选 `continuation`；旧交接的已读结果由领取调用保存。`backgroundOriginRefs` 记录至多 32 项旧交接来源，调度控制的 `schedule.originRefs` 可承载最多 50 项查询结果 |
-| [batch.ts](batch.ts) | 实现 `runToolBatch`：协调输入树与单对话工具配额检查、串行与有界并发分组派发、收口字节预检、证据与投影流水线、显式 `send(artifactRef)` 的执行授权前归属预检，`read_artifact` 对本地 `p1.`/裸引用及同树已消费 `p1.` 交接的归属解析、后台续读谱系读门与专用成功页落盘（含 `producerCallRef`）以及 `end`/协调工具路由。启用调度时 `driveScheduledBatch` 在 `scheduler.admit()` 前打开一个波次暂存区，`admit` 返回的同一 tick 内合并提交该波次的派发标记，随后关闭暂存区，之后的滚动补位回到逐项派发路径。系统 `recall` 只认冻结声明里的 `system: 'recall'`，作为串行边界并支持异步辅助合成，成功回执保持内联且不超过 4096 字节（含可选 `recallRequestRef`），额度耗尽/停止/期限/绑定漂移沿原有终态穿透；历史同名业务工具不因此获得该身份。`deferredDispatchFace` 只派发该请求冻结表上的直接工具和指纹仍相符的已准入延迟工具。普通工具在冻结归属存在时，向 execute 上下文和授权描述各附一份独立的 `submitter` 快照及 `sessionId`，并在该上下文上非枚举挂上 `recheckMcpDispatch`（只复查当前 signal、deadline 与 dispatch，不再授权）。该门自己检出的原 deadline 走批次既有的 deadline 关闭；保存的 stop 优先，宿主抛出的 `deadline` 不充当这个信号 |
-| [scheduledBatch.ts](scheduledBatch.ts) | 将原答复去重，持久写入派发快照和实际终态，按当前消息尾原序配对一次。`markScheduledDispatchBatch` 把一个初始并行波次的 `dispatchStarted: true` 合并为**一次** journal 追加，并逐个复核落盘后才放行宿主 `execute()`；预算或载荷拒绝时回退为逐项 `markScheduledDispatch`。`commitScheduledTerminal` 在整批最后一项终态落盘时，把按声明序生成的原序回执与终态合并进同一次提交（受恢复与行字节双预算约束，超限则回退到只提交终态）。`acknowledge(record, ack, mode)` 按档位产出回执：`control` 保留 `taskId`/`queue_id`，`overlap` 只写 `{"status":...}`。发布委派收件记录时同批补齐截至该发送调用的未配对回执，并在恢复容量不足时优先提交可配对回执 |
-| [turnScheduler.ts](turnScheduler.ts) | 维护一个 Turn 的队列、串行顺序、运行位、控制边界和发送屏障，并在派发、实际收尾、取消和确认时继续推进 |
-| [schedulingTurn.ts](schedulingTurn.ts) | 协调普通模型采样、控制等待、完成驱动的批次唤醒、异步终态交付和发送屏障，从持久调用记录判定迟到结果是否失败，并跟踪实际结果与已采用交付。合并窗在**未观测到模型时延时**严格使用默认值（250 / 1200 / 1500 / 2000 ms）；`recordModelLatency()` 以 EMA 记录本轮真实往返时延后，四个窗口按比例夹取（`quiet` 0.2×→[250,900]、`max` 0.5×→[1200,2400]、`error` 0.6×→[1500,3000]、`unseen` 0.6×→[2000,3500]）。`readyToFinish` 只在"因仍有在途或模型未见终态"被拒时累计 `wastedCandidates`（上限 2），被采纳的工具轮清零，并据此放大 `max`/`quiet`（上限 4000 ms）。`runStartedAt` 记录每个 `callRef` 首次进入运行态的时刻，使**滚动补位**产生的新一波同质工作也能聚拢：仅当剩余在途项全部是补位或尚未派发时，才把窗口延到 `newestStart + 1.25×maxCompleted + 50 ms`；仍有 Wave-1 慢尾时不加这段延迟。`freeze()` 产出 v5：用内存中的上一轮在途集合判断 `allSettled`（撤权或记录消失则抑制）；当屏障为空、上一轮已可见投影的 `xml` 与本次逐字相同、且本次在途集合完全包含于其 `origins` 时，省略重复的 `<tasks>`（仍更新在途集合，保证排空时 `allSettled` 只发一次） |
-| [schedulingSchema.ts](schedulingSchema.ts) | 按档位处理调度参数。`control` 给对象 schema 追加一行 `queue_id`（`Optional serial queue 1..N.`）和 `force_serial`（`Optional serial barrier.`），校验后剥离这两项并保留模型其余原始参数；`overlap` 原样返回工具列表与参数字节，因为这两个名字属于宿主 |
-| [schedulingControl.ts](schedulingControl.ts) | 声明和解析调度版 `background_task`，按固定路径与 Turn 解析目标并重新检查原生产者授权，分页查询任务，按普通作业和服务事件等待，并在控制终态持久写入后应用取消等动作。该 schema 是控制参数的唯一权威位置：描述里保留一条可被自身解析器接受的紧凑 `wait` 示例（`taskIds` 数组 + `{batch_ref, call_id}` 对象），实测可避免真实模型改写成单数 `taskId` 字符串 |
-| [mcp.ts](mcp.ts) | 封装对可选 peer 依赖 `@modelcontextprotocol/sdk`（`Client` 与 `StdioClientTransport`）的动态导入、工具列表/调用适配，以及仅由带断言调用写入的 `params._meta` 键；`recheckMcpDispatch` 是不进入包入口的私有派发门 |
+| [registry.ts](registry.ts) | 实现 `ToolRegistry`：汇总本机与 MCP 工具、按 `birthTools` 与 `activeBinding.tools` 计算可见工具集合及系统内置工具装配 |
+| [turnScheduler.ts](turnScheduler.ts) | 实现五车道 `TurnScheduler`：支持 `parallel`/`serial`/`control`/`suspend`/`force` 模式、`suspendForApproval` 即时释放槽位、`resumeApproved` 高优恢复、`finishWithoutSlot` 与取消排空 |
+| [schedulingTurn.ts](schedulingTurn.ts) | 实现 `SchedulingTurn`：协调跨轮工具完成唤醒、EMA 模型时延自适应合并窗（`waitForRound`）、`readyToFinish` 完成门、v5 投影冻结与重复通知抑制 |
+| [schedulingSchema.ts](schedulingSchema.ts) | 零注入恒等透传工具 Schema 与原始参数字节，仅做 UTF-8 字节上限校验 |
+| [submitTurnOutput.ts](submitTurnOutput.ts) | Layer 1 独占完成工具 `submit_turn_output`：Schema 构造、`outputSchema` 与宿主 `validate(candidate, ctx)` 校验及原地 `isError: true` 纠偏回执 |
+| [askUser.ts](askUser.ts) | Layer 5 内置 `ask_user` 工具定义、参数解析与有界超时降级回执（默认返回结构化非错误超时通知供模型继续收束） |
+| [approvalGate.ts](approvalGate.ts) | Layer 5 `evaluateToolApproval` 策略求值（`never | always | predicate`）与拒绝/超时失败回执构造 |
+| [records.ts](records.ts) | 定义与校验 `call:<callRef>` 持久记录（含 `conversationId`、`dispatchStarted`、`schedule`、`evidence`、`continuation`、`interactionId` 等） |
+| [arguments.ts](arguments.ts) | 工具参数 1 MiB 上限检查、64 KiB 内联 / `.artifacts/<sha256>.json` 附件落盘与冷恢复还原 |
+| [evidence.ts](evidence.ts) | 原始证据内联/内容寻址附件落盘、`p1.` 续读定位与 `read_artifact` UTF-8 码点对齐专用分页编码 |
+| [imageArtifact.ts](imageArtifact.ts) | 受检多模态图片（PNG/JPEG/WebP/GIF，`<= 20 MiB`，拒绝外链 URL）魔数与像素尺寸解析、`<= 8 KiB` 内联 / `> 8 KiB` `<artifacts>/<sha256>.bin` 临时文件 `fsync` 原子落盘及跨模型文本占位降级 |
+| [projection.ts](projection.ts) | 有界模型回执文本与多模态 `toModelParts` 投影（超 8 KiB 自动附 `read_artifact` 续读标记）及结构化 JSON `errorContent` |
+| [schema.ts](schema.ts) | 运行时 JSON Schema 校验器（供工具参数、`submit_turn_output` 与 `sideband` `outputSchema` 共用） |
+| [background.ts](background.ts) | Session 内存后台任务管理器：名额控制、前台等待交接、`kind: 'service'` 就绪状态机、独立 TTL 与停止宽限确认 |
+| [backgroundSpec.ts](backgroundSpec.ts) | 按需挂载的 `background_task` 控制工具 Schema 与参数解析 |
+| [backgroundControl.ts](backgroundControl.ts) | `background_task` 等待事件循环（支持多任务 `all`/`any`/`until-progress`、超时与外部边界唤醒） |
+| [discovery.ts](discovery.ts) | 延迟工具发现：`search_tools` 词法匹配、结果排序与后续轮次完整 Schema 准入 |
+| [skillTools.ts](skillTools.ts) | 内置技能检索（`search_skills`）与正文按需加载（`load_skill`） |
+| [mcp.ts](mcp.ts) | 可选 peer 依赖 `@modelcontextprotocol/sdk` 动态加载封装与 stdio MCP 工具列表/调用适配 |

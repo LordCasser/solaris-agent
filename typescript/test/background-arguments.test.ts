@@ -10,29 +10,30 @@ const parse = (value: unknown, maxTasks = 8): unknown => parseBackgroundArgument
 const fail = (error: unknown): boolean => error instanceof ServiceError && error.code === 'invalid-arguments';
 
 const context: ToolContext = {
+  sessionId: 'sess-1',
+  conversationId: 'main',
+  parentConversationId: null,
+  depth: 0,
+  profileKey: 'default',
+  turnId: newRef(),
+  callId: 'c1',
   callRef: newRef(),
   name: 'background_task',
-  requestId: newRef(),
-  turnId: newRef(),
-  configurationKey: null,
-  generation: 0,
-  parentConversationId: null,
+  signal: new AbortController().signal,
 };
 
-test('the frozen declaration is one system schema for the four actions', () => {
+test('the frozen declaration is one system schema for background actions', () => {
   assert.equal(BACKGROUND_TASK_TOOL.name, 'background_task');
   assert.equal(BACKGROUND_TASK_TOOL.system, 'background-task');
   assert.equal(BACKGROUND_TASK_TOOL.parameters.type, 'object');
   assert.deepEqual(BACKGROUND_TASK_TOOL.parameters.required, ['action']);
-  assert.equal(BACKGROUND_TASK_TOOL.parameters.additionalProperties, false);
   const properties = BACKGROUND_TASK_TOOL.parameters.properties as Record<string, { type: string; enum?: string[] }>;
-  assert.deepEqual(properties.action.enum, ['status', 'wait', 'cancel', 'detach']);
+  assert.deepEqual(properties.action.enum, ['status', 'list', 'wait', 'cancel', 'detach']);
   assert.equal(properties.taskId.type, 'string');
   assert.equal(properties.taskIds.type, 'array');
   assert.deepEqual(properties.mode.enum, ['any', 'all']);
   assert.deepEqual(properties.until.enum, ['progress', 'terminal']);
   assert.equal(properties.timeoutMs.type, 'integer');
-  assert.deepEqual(BACKGROUND_TASK_TOOL.sources, []);
   assert.equal(BACKGROUND_TASK_TOOL.replay, 'unsafe');
 });
 

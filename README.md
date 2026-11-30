@@ -16,12 +16,14 @@ Solaris Agent 是面向云端 AI 服务的进程内 Agent SDK。业务应用负�
 
 ## 版本与兼容性
 
-当前整体版本为 **`0.3.0`**，TypeScript、Python、Rust 三个语言包版本均为 `0.3.0`。本版支持分页续读和同树交接工具结果、召回已压缩的证据、按需发现工具与加载技能，以及 interactive 空闲手动压缩和同轮原位打断。[变更与升级说明](CHANGELOG.md) · [发布记录](docs/release.md#发布记录)
+当前整体版本为 **`0.5.0`**，TypeScript、Python、Rust 三个语言包版本均为 `0.5.0`。本版在 Layers 1–5 统一 `Conversation` 异步运行时底座之上，交付内置三模型线协议（`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 四断点前缀缓存与源模型绑定推理签名隔离）、受检多模态 `image` 内容块（`> 8 KiB` 内容寻址 `.bin` 附件与跨纯文本模型占位降级）、12 事件有界 `WatchStream`（含全领域工具 `reportProgress` 与 `503 slow-observer(lastCommitSeq)`）、`Conversation.metadata`、宿主非人类异步事件投递 `postEvent`（`coalesceKey` 原地合并与 `Paused`/`ask_user` 保护）、实时 `context()`/`contextBudget()`、聚焦手动压缩 `compact({ focus?, model? })` 以及 `VolumeLock` `CLOEXEC` 与 `close()` 排空加固。[变更与升级说明](CHANGELOG.md) · [发布记录](docs/release.md#发布记录)
 
 | 整体版本 | TypeScript 包 | Python 包 | Rust crate | 状态 |
 |---|---|---|---|---|
-| `0.3.0` | `0.3.0` | `0.3.0` | `0.3.0` | 本地发布基线，七项按需能力与核心交互归档 |
-| `0.2.1` | `0.2.1` | `0.2.1` | `0.2.1` | 本地版本，Python 独立分发包 |
+| `0.5.0` | `0.5.0` | `0.5.0` | `0.5.0` | 本地发布基线，内置三协议、多模态视觉块、统一有界 `WatchStream`、宿主 `postEvent` 与运行时加固归档 |
+| `0.4.0` | `0.4.0` | `0.4.0` | `0.4.0` | 历史基线，Layers 1–5 统一 Conversation 运行时与三语言独立 Carbon 审查归档 |
+| `0.3.0` | `0.3.0` | `0.3.0` | `0.3.0` | 历史基线，七项按需能力与核心交互归档（末代四通道版本） |
+| `0.2.1` | `0.2.1` | `0.2.1` | `0.2.1` | 历史本地版本，Python 独立分发包 |
 | `0.2.0` | `0.2.0` | `0.2.0` | `0.2.0` | 已冻结的发布基线：workflow 直接请求同 key 在途唯一、workflow 期限声明；`workflow-channel` 与 `session-configuration` schema 升至 `0.2.0` |
 | `0.1.0` | `0.1.0` | `0.1.0` | `0.1.0` | 首个正式发布基线（tag `v0.1.0`） |
 
@@ -31,63 +33,86 @@ Solaris Agent 是面向云端 AI 服务的进程内 Agent SDK。业务应用负�
 - **`1.0.0` 及之后**：同一大版本内默认保持兼容，常规破坏性变更延期至下一个大版本边界。无法延期的例外必须记录原因、影响范围、升级路径与验证证据。
 - **统一发包与独立 schema**：正式发布时整体版本与三语言包版本同步递增，已发布版本及 tag 不得原地修改。跨语言共同数据契约使用独立的 schema 版本，仅在共同结构或语义变化时递增。
 
-下表列出 `0.3.0` 的全部共同 schema。此前各版的映射见下方历史表及[发布记录](docs/release.md)。
+下表列出 `0.5.0` 的全部 12 项共同 schema（历史四通道 `generation-channel`、`workflow-channel`、`interactive-channel`、`loop-channel` 已由 Layer 1 退役并归档）。此前各版的映射见下方历史表及[发布记录](docs/release.md)。
 
 | 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
 |---|---|---|---|
-| `0.3.0` | `session-service` | `0.3.0` | [持久接纳、投递状态（含同轮打断的 `pending`）、停止与显式恢复](openspec/specs/session-service/spec.md) |
-| `0.3.0` | `session-configuration` | `0.3.0` | [配置选项、输入树预算与可发现技能目录](openspec/specs/session-configuration/spec.md) |
-| `0.3.0` | `generation-channel` | `0.1.0` | [单次无工具生成与输出校验](openspec/specs/generation-channel/spec.md) |
-| `0.3.0` | `workflow-channel` | `0.2.0` | [阶段检查点、稳定调用 key、工具事实与期限](openspec/specs/workflow-channel/spec.md) |
-| `0.3.0` | `interactive-channel` | `0.3.0` | [多轮对话、空闲手动压缩与同轮原位打断](openspec/specs/interactive-channel/spec.md) |
-| `0.3.0` | `loop-channel` | `0.1.0` | [固定间隔、轮次独立上下文与调度停止](openspec/specs/loop-channel/spec.md) |
-| `0.3.0` | `tool-conversations` | `0.3.0` | [工具配对、附件续读、压缩历史召回与工具技能发现](openspec/specs/tool-conversations/spec.md) |
-| `0.3.0` | `timeline-branches` | `0.2.0` | [分支历史、压缩采用范围继承与附件归属](openspec/specs/timeline-branches/spec.md) |
-| `0.3.0` | `model-catalog` | `0.2.0` | [目录身份、请求冻结与 Chat 网关声明](openspec/specs/model-catalog/spec.md) |
-| `0.3.0` | `usage-statistics` | `0.2.0` | [逐字段用量、召回合成及手动摘要计量](openspec/specs/usage-statistics/spec.md) |
-| `0.3.0` | `conversation-delegation` | `0.2.0` | [受监督子调查与同树附件显式交接](openspec/specs/conversation-delegation/spec.md) |
+| `0.5.0` | `conversation-runtime` | `0.2.0` | [统一 Session / ConversationRegistry、宿主权威只读 `Conversation.metadata`、声明式 Profile、三模式 CompletionPolicy、双层工具装配、树拓扑守卫与三维配额](openspec/specs/conversation-runtime/spec.md) |
+| `0.5.0` | `async-execution-engine` | `0.2.0` | [11 相位 ReActLoop、BoundaryCommit 单一漏斗、五车道 ToolScheduler、宿主 `postEvent` 合成收件箱投递与含多模态 `message` / 单调 `allowAskUser` 槽的正交 Directive](openspec/specs/async-execution-engine/spec.md) |
+| `0.5.0` | `sideband-and-collaboration` | `0.1.0` | [Conversation 级非侵入 sideband 旁路采样（KV 前缀一致）、SidebandCommit 受控写回、成对合成工具记录与只读 probe](openspec/specs/sideband-and-collaboration/spec.md) |
+| `0.5.0` | `context-compaction` | `0.2.0` | [闭合 ContextUnit 寻址、聚焦 `compact({ focus?, model? })` 抢占、紧凑 `maxOutputTokens <= 4096`、`replaced_history_only` 作用域锚点与无锁尾部拼接](openspec/specs/context-compaction/spec.md) |
+| `0.5.0` | `human-interaction` | `0.1.0` | [持久化非破坏性 InteractionChannel、`ask_user`、`tool_approval` 释放槽位审批门控与有界超时默认降级](openspec/specs/human-interaction/spec.md) |
+| `0.5.0` | `session-service` | `0.5.0` | [会话生命周期、持久幂等接纳、实时 `context`/`contextBudget`、显式 `recover` 与 12 事件有界 `watch`（`503 slow-observer(lastCommitSeq)`）](openspec/specs/session-service/spec.md) |
+| `0.5.0` | `session-configuration` | `0.4.0` | [声明式 Profile 配置面、动态绑定切换、会话技能快照与可发现技能目录](openspec/specs/session-configuration/spec.md) |
+| `0.5.0` | `tool-conversations` | `0.5.0` | [本机与 MCP 工具、多模态 `image` 块与有界 `toModelParts`、全工具 `reportProgress`、大参数/大结果附件分页、五车道并发配对与历史召回](openspec/specs/tool-conversations/spec.md) |
+| `0.5.0` | `timeline-branches` | `0.3.0` | [同文件多分支时间线、安全截点、空闲 rewind、CompactionView 分支继承与附件归属](openspec/specs/timeline-branches/spec.md) |
+| `0.5.0` | `model-catalog` | `0.4.0` | [providerId/modelId 身份、`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 三内置协议、源模型签名隔离与无签名步 thinking 安全降级](openspec/specs/model-catalog/spec.md) |
+| `0.5.0` | `usage-statistics` | `0.3.0` | [逐字段确认的五维总量语义 token 与缓存用量、按 Conversation/Turn/用途只读统计与旁路/压缩计量](openspec/specs/usage-statistics/spec.md) |
+| `0.5.0` | `conversation-delegation` | `0.4.0` | [五正交跨对话工具（子对话只读继承父宿主 `metadata` 并禁止模型伪造）、`reparent` 拓扑变更、sideband 问答、四态零丢弃收件箱、无环等待图与同树附件交接](openspec/specs/conversation-delegation/spec.md) |
+
+**历史映射（`0.4.0` 统一 Conversation 运行时本地发布基线）**
+
+| 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
+|---|---|---|---|
+| `0.4.0` | `conversation-runtime` | `0.1.0` | 统一 Session / ConversationRegistry、声明式 Profile、三模式 CompletionPolicy、双层工具装配、树拓扑守卫与三维配额 |
+| `0.4.0` | `async-execution-engine` | `0.1.0` | 11 相位 ReActLoop、BoundaryCommit 单一漏斗、五车道自动重叠 ToolScheduler、CompletionGate 与正交 Directive 事务引擎 |
+| `0.4.0` | `sideband-and-collaboration` | `0.1.0` | Conversation 级非侵入 sideband 旁路采样（KV 前缀一致）、SidebandCommit 受控写回、成对合成工具记录与只读 probe |
+| `0.4.0` | `context-compaction` | `0.1.0` | 闭合上下文单元 ContextUnit 寻址、Schema 驱动选择性跨度压缩、双水位单飞协同与无锁尾部拼接 |
+| `0.4.0` | `human-interaction` | `0.1.0` | 持久化非破坏性 InteractionChannel、`ask_user`、`tool_approval` 释放槽位审批门控与有界超时默认降级 |
+| `0.4.0` | `session-service` | `0.4.0` | 会话生命周期、持久幂等接纳、正交 Directive 取消/暂停/恢复、实现绑定与 rebind、静止删除与有界 watch |
+| `0.4.0` | `session-configuration` | `0.4.0` | 声明式 Profile 配置面、动态绑定切换、会话技能快照与可发现技能目录 |
+| `0.4.0` | `tool-conversations` | `0.4.0` | 本机与 MCP 工具、大参数/大结果附件分页、有界投影、五车道并发配对、选择性压缩与历史召回 |
+| `0.4.0` | `timeline-branches` | `0.3.0` | 同文件多分支时间线、安全截点、空闲 rewind、CompactionView 分支继承与附件归属 |
+| `0.4.0` | `model-catalog` | `0.3.0` | providerId/modelId 精确身份、wire 映射、请求冻结与自定义 Chat Completions 网关声明 |
+| `0.4.0` | `usage-statistics` | `0.3.0` | 逐字段确认的 token 与缓存用量、按 Conversation/Turn/用途只读统计与旁路/压缩计量 |
+| `0.4.0` | `conversation-delegation` | `0.3.0` | 五正交跨对话工具、`reparent` 拓扑变更、sideband 问答、四态零丢弃收件箱、无环等待图与同树附件交接 |
+
+**历史映射（`0.3.0` 末代四通道本地发布基线）**
+
+| 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
+|---|---|---|---|
+| `0.3.0` | `session-service` | `0.3.0` | 持久接纳、三态授权、投递状态（含同轮打断的 `pending`）、停止与显式恢复 |
+| `0.3.0` | `session-configuration` | `0.3.0` | 配置选项、输入树预算与可发现技能目录 |
+| `0.3.0` | `generation-channel` | `0.1.0` | 单次无工具生成与输出校验（`0.4.0` 已退役，见 [Layer 1 归档](openspec/changes/archive/2026-11-28-layer-1-conversation-core/proposal.md)） |
+| `0.3.0` | `workflow-channel` | `0.2.0` | 阶段检查点、稳定调用 key、工具事实与期限（`0.4.0` 已退役） |
+| `0.3.0` | `interactive-channel` | `0.3.0` | 多轮对话、空闲手动压缩与同轮原位打断（`0.4.0` 已退役） |
+| `0.3.0` | `loop-channel` | `0.1.0` | 固定间隔、轮次独立上下文与调度停止（`0.4.0` 已退役） |
+| `0.3.0` | `tool-conversations` | `0.3.0` | 工具配对、附件续读、压缩历史召回与工具技能发现 |
+| `0.3.0` | `timeline-branches` | `0.2.0` | 分支历史、压缩采用范围继承与附件归属 |
+| `0.3.0` | `model-catalog` | `0.2.0` | 目录身份、请求冻结与 Chat 网关声明 |
+| `0.3.0` | `usage-statistics` | `0.2.0` | 逐字段用量、召回合成及手动摘要计量 |
+| `0.3.0` | `conversation-delegation` | `0.2.0` | 受监督子调查与同树附件显式交接 |
 
 **历史映射（`0.2.1` 工作树与当时的本地交付）**
 
 | 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
 |---|---|---|---|
-| `0.2.1` | `session-service` | `0.2.0` | [会话身份、持久接纳、可信提交者、授权三态、停止优先级、显式恢复与只读观察](openspec/specs/session-service/spec.md) |
-| `0.2.1` | `session-configuration` | `0.2.0` | [有限配置选项、skills 目录选择、输入配置冻结与输入树共享预算](openspec/specs/session-configuration/spec.md) |
-| `0.2.1` | `generation-channel` | `0.1.0` | [单次无工具生成、完整输出校验与结果交付](openspec/specs/generation-channel/spec.md) |
-| `0.2.1` | `workflow-channel` | `0.2.0` | [阶段检查点、稳定调用 key、必备 end 工具、工具事实读取与通道期限](openspec/specs/workflow-channel/spec.md) |
-| `0.2.1` | `interactive-channel` | `0.2.0` | [多轮对话、忙碌队列、steer 补充、打断发送与最终助手回复](openspec/specs/interactive-channel/spec.md) |
-| `0.2.1` | `loop-channel` | `0.1.0` | [固定间隔周期执行、轮次独立上下文与调度停止控制](openspec/specs/loop-channel/spec.md) |
-| `0.2.1` | `tool-conversations` | `0.2.0` | [本机与 MCP 工具、提交者断言、结果持久化、有界模型投影、回执配对与阻塞压缩](openspec/specs/tool-conversations/spec.md) |
-| `0.2.1` | `timeline-branches` | `0.1.0` | [同文件分支、安全截点、rewind 分支重选、固定历史与显式续行](openspec/specs/timeline-branches/spec.md) |
-| `0.2.1` | `model-catalog` | `0.2.0` | [目录身份、请求冻结与 Chat 网关声明](openspec/specs/model-catalog/spec.md)，加入工作树后待下一版本发包。此前导出的 `0.2.1` Python 归档使用 `model-catalog@0.1.0` |
-| `0.2.1` | `usage-statistics` | `0.1.0` | [逐字段确认、token 与缓存分项统计、覆盖率与多范围只读查询](openspec/specs/usage-statistics/spec.md) |
-| `0.2.1` | `conversation-delegation` | `0.1.0` | [受监督子调查、无采样等待、ask 快照问答、send 线索投递与权限边界](openspec/specs/conversation-delegation/spec.md) |
+| `0.2.1` | `session-service` | `0.2.0` | 会话身份、持久接纳、可信提交者、授权三态、停止优先级、显式恢复与只读观察 |
+| `0.2.1` | `session-configuration` | `0.2.0` | 有限配置选项、skills 目录选择、输入配置冻结与输入树共享预算 |
+| `0.2.1` | `generation-channel` | `0.1.0` | 单次无工具生成、完整输出校验与结果交付 |
+| `0.2.1` | `workflow-channel` | `0.2.0` | 阶段检查点、稳定调用 key、必备 end 工具、工具事实读取与通道期限 |
+| `0.2.1` | `interactive-channel` | `0.2.0` | 多轮对话、忙碌队列、steer 补充、打断发送与最终助手回复 |
+| `0.2.1` | `loop-channel` | `0.1.0` | 固定间隔周期执行、轮次独立上下文与调度停止控制 |
+| `0.2.1` | `tool-conversations` | `0.2.0` | 本机与 MCP 工具、提交者断言、结果持久化、有界模型投影、回执配对与阻塞压缩 |
+| `0.2.1` | `timeline-branches` | `0.1.0` | 同文件分支、安全截点、rewind 分支重选、固定历史与显式续行 |
+| `0.2.1` | `model-catalog` | `0.2.0` | 目录身份、请求冻结与 Chat 网关声明（此前导出的 `0.2.1` Python 归档使用 `model-catalog@0.1.0`） |
+| `0.2.1` | `usage-statistics` | `0.1.0` | 逐字段确认、token 与缓存分项统计、覆盖率与多范围只读查询 |
+| `0.2.1` | `conversation-delegation` | `0.1.0` | 受监督子调查、无采样等待、ask 快照问答、send 线索投递与权限边界 |
 
-Schema 版本只标识跨语言共同数据结构与可观察语义，不要求三种语言使用相同的内部类结构或 JSONL 物理记录格式。应用声明的 `channel.version`（会话记录中的 `contentVersion`）表示业务提示词与配置版本，`implementationHash` 表示宿主执行实现指纹，内部日志 `version` 表示单语言存储格式版本，三者均不替代共同 schema 版本。
+Schema 版本只标识跨语言共同数据结构与可观察语义，不要求三种语言使用相同的内部类结构或 JSONL 物理记录格式。`implementationHash` 表示宿主执行实现指纹，内部日志 `version` 表示单语言存储格式版本，均不替代共同 schema 版本。
 
 ## 核心能力与执行边界
 
-不同 AI 业务场景在谁推进工作、何时交付结果、执行期间能否追加输入上存在本质差异。Solaris Agent 将执行规则划分为四类通用 channel，共享同一套持久接纳、权限检查、上下文预算和恢复机制：
+Solaris Agent 以**统一的 `Session` 与树形 `Conversation` 实体**替代早期四类独立 channel，宿主通过声明式 `Profile`（`completionPolicy: 'open' | 'strict' | 'collaborative'`、`retention: 'persistent' | 'ephemeral'`、`toolScheduling`、`delegation`、`context.compaction` 与 `humanInteraction`）按需组合单轮结构化输出、多轮对话与多智能体树协作：
 
-| Channel | 适用场景 | 执行与输入规则 |
-|---|---|---|
-| `generation` | 响应推荐、智能呈现、单次结构化生成 | 每个 session 接纳一条业务输入，无多轮对话与工具调用；输出通过 `readOutput` 校验后才作为最终结果交付 |
-| `workflow` | 告警富化、初步研判、恶意文件分析、规则生成 | 程序通过 `initial` 与 `advance` 推进阶段并保存检查点；调查过程强制通过 `end` 工具提交结构化候选，由父流程核对工具事实后决定是否采纳 |
-| `interactive` | 对话式查询、连续追问、Playbook 协同修改 | 用户输入触发各轮对话，主轮以最终助手回复完成；回答期间新输入默认排队（`followUp`），也可在安全边界补充（`steer`）、打断主回答采样并在原轮续答（`interrupt`），或打断后开启新轮（`interruptAndSend`） |
-| `loop` | 周期性安全巡检、定时状态汇总 | 首次提交固定输入后保存长期调度并立即执行首轮，此后按固定间隔触发；轮次不重叠，错过的时间点不补执行，各轮使用独立上下文 |
+1. **统一 `Conversation` 底座与树拓扑守卫（Layer 1）**：单个 `Session` 通过 `ConversationRegistry` 管理根对话与多层级子对话（`idle | active | paused | closed`），提供单焦点 `foregroundConversationId`、原子 `reparent`、`birthTools` 出生交集冻结、`maxActiveChildren` / `maxDepth` / `remainingDepth` 守卫、`strict` 模式下 `submit_turn_output` 完成门控与三维解耦配额（单轮软预算、单步流/工具看门狗与 `heartbeat()`、会话总 Token `paused(quota_paused)` 水位）。身份鉴权统一由宿主业务网关承担，SDK 不内置 IAM/Principal。
+2. **11 相位异步 `ReActLoop`、五车道 `ToolScheduler` 与正交 `Directive`（Layer 2）**：工具批次经 `BatchAdmit` 自动分流至五条正交车道（`ImmediateControl`、`SuspendWait`、`ConcurrentPool`、`ExclusiveSerial`、`ExclusiveTerminal`），由自适应合并窗口（`quietWin` / `maxWin` / `errorWin`）与 `CompletionGate` 驱动并行重叠与原序配对，并在长驻工具超期时按需挂载 `background_task`；宿主通过正交 `directive(control, behaviors, options)`（`followUp | steer | interrupt | cancel` × 无序属性槽 + 交换指纹幂等）控制任意对话（含空行为 `interrupt([])` 暂停与 `resume`）。
+3. **非侵入 `sideband` 原语与成对合成跨对话协作（Layer 3）**：`conversation.sideband()` 在闭合快照边界复用 `lockedTools` 与 `toolChoice: "none"` 实现 100% KV Prefix 缓存一致旁路采样，经 `SidebandCommit` 受控写回与 `stagedBackfills` 排空，并衍生零污染 `probe()`；跨对话协作收敛为五正交工具（`conversation_spawn`、`conversation_observe`、`conversation_ask`、`conversation_send`、`conversation_cancel`），投递内容封装为成对 `synthetic: true` 合成工具交换，严禁冒充 `role: "user"`，支持无环等待图与同树附件引用交接。
+4. **闭合单元选择性压缩与零 LLM 原文召回（Layer 4）**：按不可分割的闭合 `ContextUnit`（`u_1..u_N`）寻址，以 `sideband` 驱动 `CompactionPlanSchema` 选择性保留/折叠跨度，经后台 0.75 与阻塞 0.95 双水位单飞协同、4-part CAS 提交与无锁尾部拼接维持预算安全；支持 `timeline.rewind` 分支视图继承及 `recall_context` 按单元范围精确回读原文。
+5. **持久化非破坏性 HITL `InteractionChannel`（Layer 5）**：`session.interactions` 将 `ask_user`（零槽位 `SuspendWait` 挂起）与 `tool_approval`（等待期间立即释放 `ConcurrentPool` 槽位）持久化落盘，支持非破坏性拉取、`subscribe(replayPending)` 推送、幂等/409 冲突结算、必填有界 `expiresAt` 默认降级（`ask_user` 返回超时提示，`tool_approval` 安全默认拒绝）以及 `SIGKILL` 进程重启后的显式 `recover()` 续跑。
+6. **内置三模型线协议、多模态视觉块与多分支持久化存储**：宿主通过 Provider 目录声明 `chat-completions`、无状态 `openai-responses`（固定 `store: false`）或 `anthropic-messages`（四断点 `cache_control` 与源模型绑定签名隔离），支持多模态 `image` 块（`> 8 KiB` 内容寻址 `.bin` 落盘与纯文本模型占位降级）；三语言均提供带 `CLOEXEC` 隔离的进程级独占卷锁、单文件 `fsync` JSONL 日志、大响应去重附件、12 事件有界 `WatchStream`（`503 slow-observer`）及宿主 `postEvent` 非人类事件收件箱投递。 [模型接入](docs/design/runtime/07-models.md#72-provider-目录网关配置与推理强度effort) · [上下文预算](docs/design/runtime/08-context-budget.md)
 
-围绕四类 channel，SDK 提供以下核心机制：
-
-1. **持久接纳与幂等重试**：输入写入 session Journal 后才向调用方确认。相同 `requestId`（1 至 128 字符）重复提交时直接返回首次接纳句柄，不覆盖原输入内容，也不重复触发模型调用。
-2. **三态授权与请求冻结**：每次宿主授权检查区分允许（`true`）、明确拒绝（`false`，返回 403）与当前无法确认（返回 503，或执行侧落 `blocked` 检查点等待）。准备模型请求时固定 `providerId/modelId`、历史前缀和材料来源；派发前与读取时重新核对当前权限，材料撤权时不删改已冻结请求冒充原请求重试。
-3. **停止优先与显式恢复**：取消决定先落盘再等待在途执行收尾，迟到的模型成功响应不能覆盖已保存的停止决定。进程重启后查询与观察保持只读，宿主显式调用 `recover` 时先收尾已保存的停止、到期与中断状态，再根据当前 `execute` 权限决定是否从检查点继续。
-4. **工具取证与受监督委派**：工具原始结果与模型可见的有界投影分别保存，大参数与大结果写入不可变附件并按片段读取。`workflow`、`interactive` 与 `loop` 支持按 `limits.maxConcurrentTools` 并发执行独立工具批次，以及在 `delegation` 约束下创建受监督的子调查，通过 `observe(wait=true)` 无采样等待、通过 `ask` 对闭合快照问答、通过 `send` 投递线索。宿主可按输入绑定可信提交者，并为指定 MCP 工具签发独立断言。 [提交者接入设计](openspec/changes/2026-11-19-tool-submitter/design.md)
-5. **分支重选与阻塞压缩**：`interactive` 与 `workflow` 在同一 session 日志内维护分支时间线，空闲时可从完整提交的安全点 `rewind` 创建新分支，旧分支的输入与证据仍可按原提交范围读取。上下文接近模型窗口上限或触发长度溢出时，运行时对已闭合的旧历史范围执行一次阻塞摘要压缩，保留固定指令、已接纳输入原文和未配对工具消息。
-6. **有界观察与用量核对**：客户端可通过 `watch` 订阅已提交活动、输入进度、主轮消息与流式正文预览（单观察者上限 32 条通知、1 MiB 正文预算），断开观察不影响业务执行。用量统计按完整 `providerId/modelId` 与调用角色（主回答、摘要、问答）逐字段累加，未报告字段保持未知而不补零。
-
-宿主可通过 Provider 目录接入自定义 Chat Completions 网关，包括精确 POST 地址、query、静态 header 和自定义单凭证认证头。会话选中的完整模型 key 决定本次调用的授权、网关、凭证和流上限。模型输入预算计入本次选择的技能快照正文。 [模型接入](docs/design/runtime/07-models.md#72-provider协议和模型) · [上下文预算](docs/design/runtime/08-context-budget.md)
-
-当前 SDK 仅提供进程内编程接口。HTTP/SSE 路由适配、身份认证、提前后台自动压缩、跨会话反馈闭环（Feedback）与内容发布流程不属于当前核心包已交付范围；目标服务接口与演进规划见 [架构设计](docs/design/README.md) 与 [待确认清单](docs/prd/deferred-decisions.md)。
+当前 SDK 仅提供进程内编程接口。HTTP/SSE 路由适配（各语言 `examples/http_server` 仅作参考示例）、身份认证、跨会话反馈闭环（Feedback）与内容发布流程不属于核心包已交付范围；目标架构与演进说明见 [架构设计](docs/design/README.md) 与 [待确认清单](docs/prd/deferred-decisions.md)。
 
 ## 文档分层与阅读入口
 

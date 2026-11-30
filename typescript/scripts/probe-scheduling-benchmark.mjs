@@ -2148,17 +2148,20 @@ async function runSingle({ mode, scenarioName, arm, seed, model = DEFAULT_MODEL,
     },
   }));
 
-  const channelName = `bench-${scenario.name}`;
-  const channel = sdk.defineInteractiveChannel({
-    name: channelName,
-    version: '1',
-    model: CHANNEL_MODEL,
+  const profileId = `bench-${scenario.name}`;
+  const profile = sdk.defineProfile({
+    id: profileId,
+    models: { default: CHANNEL_MODEL, maxOutputTokens: MAX_OUTPUT_TOKENS },
     instructions: instructionsForArm(scenario, arm),
     tools: scenario.tools.map(t => t.name),
-    limits: { ...LIMITS, maxConcurrentTools: SLOTS[arm] },
-    sampling: { maxOutputTokens: MAX_OUTPUT_TOKENS },
-    ...(arm === 'async8' ? { toolScheduling: {} }
-      : arm === 'async8-overlap' ? { toolScheduling: { mode: 'overlap' } } : {}),
+    limits: {
+      maxTurnModelCalls: LIMITS.maxModelCalls,
+      maxTurnToolCalls: LIMITS.maxToolCalls,
+      turnDurationMs: LIMITS.timeoutMs,
+    },
+    ...(arm === 'async8' || arm === 'async8-overlap'
+      ? { toolScheduling: { maxConcurrentTools: SLOTS[arm] } }
+      : {}),
   });
 
   const adapter = mode === 'live' ? chatCompletions : createSimulatedAdapter(scenario, arm);
@@ -2173,10 +2176,9 @@ async function runSingle({ mode, scenarioName, arm, seed, model = DEFAULT_MODEL,
   let failure = null;
   try {
     dataDir = await mkdtemp(join(tmpdir(), `solaris-bench-${scenario.name}-${arm}-`));
-    server = sdk.createAgentServer({
+    server = await sdk.createAgentServer({
       dataDir,
       protocol,
-      authorize: () => true,
       providers: [{
         id: PROVIDER_ID,
         type: 'chat-completions',
@@ -2187,14 +2189,15 @@ async function runSingle({ mode, scenarioName, arm, seed, model = DEFAULT_MODEL,
       }],
       resolveCredential: () => secret,
       registeredTools,
-      channels: [channel],
+      profiles: [profile],
     });
-    const session = server.createSession({
-      channel: channelName,
+    const session = await server.createSession({
+      profileId,
       sessionId: randomUUID(),
-      principal: { namespace: 'benchmark', id: `${scenario.name}-${arm}` },
     });
-    sdkResult = await (await session.submit(channelName, scenario.prompt)).wait();
+    await session.submit(scenario.prompt);
+    await session.whenIdle();
+    sdkResult = session.turns().at(-1) ?? null;
   } catch (error) {
     failure = { phase: 'run', code: errorCode(error), message: String(error?.message ?? error) };
   }
@@ -2605,9 +2608,13 @@ async function selfTest() {
       { role: 'user', content: 'go' },
     ];
 
-    const fabricated = objectTool();
-    fabricated.parameters.properties = { region: { type: 'string' }, ...legacyEntries };
-    const fabricatedControl = { model: 'm', maxOutputTokens: 1000, messages: withStaticPrefix('control'), tools: [fabricated] };
+    const fabricatedTools = ['check_region', 'fetch_metrics', 'inspect_logs'].map(name => {
+      const t = objectTool();
+      t.name = name;
+      t.parameters.properties = { region: { type: 'string' }, ...legacyEntries };
+      return t;
+    });
+    const fabricatedControl = { model: 'm', maxOutputTokens: 1000, messages: withStaticPrefix('control'), tools: fabricatedTools };
     const prose = proseDecomposition(fabricatedControl, limit, 'control');
     assert.ok(prose.v5.labelTokens > 0, 'the fabricated payload must carry measurable per-tool label prose');
     assert.equal(prose.v4.labelTokens, 0, 'the frozen v4 wordings must replace the fabricated entries byte for byte');

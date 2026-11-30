@@ -16,7 +16,7 @@
    - 分支创建提交满足 `base.seq <= createdSeq`；当新分支刚从截点 `A3` 分出且尚无新节点时，其 `head` 继承截点 `A3`，此时 `createdSeq > head.seq` 是合法且必然的状态。
    - `current` 必须指向一条未冻结且 `head` 对齐的已存在分支；任何结构偏差在冷重放时均返回 `503 corrupt-session`。
 3. **安全点纯判定（`branch.rs`）**：
-   - `safe_point(point_id, node_id, kind, &OpenWork)` 仅当传入的七项未完结工作计数（未配对工具调用、排队输入、未终结输入、未收尾子对话、待消费收件箱、活动 `loop` 调度、正在关闭标志）全部为零时才生成有效安全点记录。
+   - `safe_point(point_id, node_id, kind, &OpenWork)` 仅当传入的未完结工作计数全部为零时才生成有效安全点记录。
 
 ## 文件说明
 

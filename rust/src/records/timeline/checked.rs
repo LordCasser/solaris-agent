@@ -269,11 +269,11 @@ mod tests {
             ),
             (
                 "point:p1",
-                json!({"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"}),
+                json!({"pointId": "p1", "nodeId": "n1", "kind": "conversation-start"}),
             ),
             (
                 "point:p2",
-                json!({"pointId": "p2", "nodeId": "n3", "kind": "interactive-turn"}),
+                json!({"pointId": "p2", "nodeId": "n3", "kind": "conversation-turn"}),
             ),
             ("current", json!({"branchId": "b2", "head": "n5"})),
             (

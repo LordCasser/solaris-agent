@@ -1,180 +1,129 @@
-"""Per-channel implementation identity: the deployed declared-surface hash.
-
-The availableHash is computed once at assembly from exactly the parts of one
-channel's declared deployment that execute and recover the sessions bound to
-it — its instructions, the resolved catalog model identity, the declared
-user-tool names, the declared limits and sampling, each workflow/loop
-configuration, the delegation targets and the loop interval. Tool names are
-that declaration (sorted, de-duplicated), never the resolved face. A
-conversation `tools` declaration keeps its three states in the descriptor:
-`null` when omitted (inherit the ceiling), `[]` when explicitly empty, and
-the sorted names when listed. Omitting `tools` and declaring `[]` are
-different deployment statements, so they must not share a hash. An MCP
-refresh replaces the resolved face and must not move this hash, so an
-existing session is not implementation-drift merely because a server listed
-or dropped a tool. Each model binding that uses a custom gateway also carries
-its effective gateway configuration, including the credential reference.
-Legacy provider bindings retain their original shape. Resolved credential
-values, other channels' surfaces and callbacks stay out of the descriptor.
-
-The descriptor is plain JSON and hashes through canonical serialization
-(sorted keys, no whitespace), so the same declarations produce the same hash
-across restarts and processes.
-"""
+"""Per-session reachable-profile implementationHash computation (P1-2 & P2-2)."""
 
 import hashlib
 import json
+from typing import Any
+
+from ..definitions.provider import model_binding_hash, split_model
 
 
-def _gateway_fields(provider) -> dict:
-    """Add the effective gateway only when a routing extension is active."""
-    endpoint = provider.get("endpoint", {})
-    exact_url = endpoint.get("url")
-    query = endpoint.get("query", {})
-    headers = endpoint.get("headers", {})
-    auth = provider.get("auth", {})
-    default_header = (
-        "authorization" if auth.get("scheme") == "bearer" else "x-api-key"
+def _profile_snapshot(
+    profile: Any,
+    providers: dict[str, dict[str, Any]],
+    registered_tools: dict[str, Any],
+) -> dict[str, Any]:
+    """Build deterministic pure-data fingerprint descriptor for one Profile + its tools + models."""
+    models_to_hash = set(profile.models.get("allowed") or ())
+    models_to_hash.add(profile.models["default"])
+    comp_model = ((profile.context or {}).get("compaction") or {}).get("model")
+    if isinstance(comp_model, str):
+        models_to_hash.add(comp_model)
+
+    model_hashes: dict[str, str] = {}
+    for mkey in sorted(models_to_hash):
+        pid, mid = split_model(mkey)
+        prov = providers.get(pid)
+        if prov is None:
+            continue
+        entry = next((e for e in prov["models"] if e["id"] == mid), None)
+        if entry is not None:
+            model_hashes[mkey] = model_binding_hash(mkey, prov, entry)
+
+    tool_descs: dict[str, Any] = {}
+    for tname in sorted(profile.tools):
+        tdef = registered_tools.get(tname)
+        if tdef is None:
+            continue
+        # P1-2 / P1-8: Include full tool parameters JSON Schema, description, usagePrompt, replay, background, approvalPolicy!
+        t_pol = tdef.approval_policy
+        tool_descs[tname] = {
+            "name": tdef.name,
+            "description": tdef.description,
+            "parameters": tdef.parameters,
+            "usagePrompt": tdef.usage_prompt,
+            "replay": tdef.replay,
+            "idempotent": tdef.idempotent,
+            "background": tdef.background,
+            "approvalPolicy": (t_pol if isinstance(t_pol, str) else ("dynamic" if t_pol is not None else "never")),
+            **({"hasToModelParts": True} if getattr(tdef, "to_model_parts", None) is not None else {}),
+        }
+
+    completion = dict(profile.completion)
+    if "validate" in completion:
+        completion = {k: v for k, v in completion.items() if k != "validate"}
+        completion["hasValidate"] = True
+
+    hitl = None
+    if isinstance(profile.human_interaction, dict):
+        hitl = {k: v for k, v in profile.human_interaction.items() if k != "approvalPolicy"}
+        if "approvalPolicy" in profile.human_interaction:
+            pol = profile.human_interaction["approvalPolicy"]
+            hitl["approvalPolicy"] = pol if isinstance(pol, str) else "dynamic"
+
+    return {
+        "id": profile.id,
+        "instructions": profile.instructions,
+        "instructionPresets": profile.instruction_presets,
+        "models": profile.models,
+        "modelHashes": model_hashes,
+        "tools": list(profile.tools),
+        "toolDefinitions": tool_descs,
+        "deferredTools": list(profile.deferred_tools) if profile.deferred_tools else None,
+        "completion": completion,
+        "retention": profile.retention,
+        "delegation": profile.delegation,
+        "toolScheduling": profile.tool_scheduling,
+        "background": profile.background,
+        "humanInteraction": hitl,
+        "knowledge": profile.knowledge,
+        "context": profile.context,
+        "limits": profile.limits,
+    }
+
+
+def compute_session_implementation_hash(
+    *,
+    root_profile_id: str,
+    profiles: dict[str, Any],
+    providers: dict[str, dict[str, Any]],
+    registered_tools: dict[str, Any],
+    extra_profile_ids: list[str] | tuple[str, ...] = (),
+) -> str:
+    """Compute per-session fingerprint over reachable delegation profiles + persisted child profiles.
+
+    Unrelated profiles registered on the server are deliberately excluded (P1-2), while
+    host-created non-delegated child profiles persisted in the session ARE included (P2-2).
+    """
+    visited: set[str] = set()
+    queue: list[str] = []
+    if root_profile_id:
+        queue.append(root_profile_id)
+    for pid in extra_profile_ids:
+        if pid and pid not in queue:
+            queue.append(pid)
+
+    descriptors: dict[str, Any] = {}
+    while queue:
+        pid = queue.pop(0)
+        if pid in visited:
+            continue
+        visited.add(pid)
+        prof = profiles.get(pid)
+        if prof is None:
+            descriptors[pid] = {"missing": True}
+            continue
+        descriptors[pid] = _profile_snapshot(prof, providers, registered_tools)
+        deleg = prof.delegation
+        if isinstance(deleg, dict):
+            for allowed_pid in deleg.get("allowedProfiles") or ():
+                if allowed_pid not in visited:
+                    queue.append(allowed_pid)
+
+    canonical = json.dumps(
+        {"version": 2, "rootProfileId": root_profile_id, "profiles": descriptors},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
     )
-    auth_header = auth.get("header", default_header).lower()
-    if (
-        exact_url is None and not query and not headers
-        and auth_header == default_header
-    ):
-        return {}
-
-    address = (
-        {"baseUrl": provider["baseUrl"]} if exact_url is None else {"url": exact_url}
-    )
-    return {"gateway": {
-        **address,
-        "query": query,
-        "headers": {name.lower(): value for name, value in headers.items()},
-        "type": provider.get("type", "chat-completions"),
-        "outputLimitField": provider.get(
-            "outputLimitField", "max_completion_tokens"
-        ),
-        "auth": {
-            "scheme": auth["scheme"],
-            "header": auth_header,
-            "credentialRef": auth["credentialRef"],
-        },
-    }}
-
-
-def _model_identity(provider, entry) -> dict:
-    """The resolved catalog identity a channel's requests freeze against."""
-    return {"provider": provider["id"], "entry": entry,
-            **_gateway_fields(provider)}
-
-
-#: Declared limits that resumed work is re-checked against: a recovered turn
-#: or investigation counts its original calls against the deployed ceiling.
-#: `timeoutMs` and `maxQueuedInputs` only act at input admission (deadlines
-#: are absolute on the input record), and `maxConcurrentTools` is snapshotted
-#: into the session record at creation — a deployment changing any of those
-#: cannot alter how an existing session executes or recovers, so it must not
-#: make that session incompatible.
-_RECOVERY_LIMITS = ("maxModelCalls", "maxToolCalls")
-
-
-def _limits(limits) -> dict:
-    return {name: limits[name] for name in _RECOVERY_LIMITS if name in limits}
-
-
-def _declared_tools(names):
-    """Declared tool names, sorted and de-duplicated; `None` stays `None`.
-
-    The deployment identity is the declaration. The resolved face (inherited
-    or intersected with the current registry) is a runtime binding and is
-    not read here. An omitted conversation declaration (`None`) means
-    "inherit the ceiling" and is a different statement from an explicit
-    `[]` ("no user tools"), so the descriptor keeps `null` apart from an
-    empty list. A registry refresh cannot change either.
-    """
-    if names is None:
-        return None
-    return sorted(set(names))
-
-
-def _declared_deferred(names):
-    """Non-empty deferred names, sorted and de-duplicated.
-
-    Omission and an empty list both mean "every ordinary tool shown" and are
-    one deployment statement, so neither enters the descriptor. A non-empty
-    list is part of the channel's implementation binding: a directory
-    refresh or a hit ordering never changes it.
-    """
-    if not names:
-        return None
-    return sorted(set(names))
-
-
-def _configuration(config, provider) -> dict:
-    """One named configuration or delegation target's execution identity."""
-    deferred = _declared_deferred(config.deferred_tools)
-    return {"instructions": config.instructions,
-            "model": config.model,
-            "sampling": dict(config.sampling),
-            "tools": _declared_tools(config.tools),
-            "end": config.end,
-            **({} if deferred is None else {"deferredTools": deferred}),
-            **_gateway_fields(provider)}
-
-
-def _delegation(delegation) -> dict | None:
-    """The delegation targets' declared conversations and recursion bounds."""
-    if delegation is None:
-        return None
-    return {"targets": {name: _configuration(config, provider)
-                        for name, (config, _entry, provider, _tools)
-                        in delegation["targets"].items()},
-            "maxGeneration": delegation["maxGeneration"],
-            "maxChildren": delegation["maxChildren"]}
-
-
-def implementation_descriptor(channel, provider, entry, tools, configurations,
-                              delegation) -> dict:
-    """The declared execution surface of one channel, as canonical JSON data.
-
-    `provider`/`entry` are the channel-level resolved model bindings.
-    `tools` is the resolved `ToolDefinition` face assembly still passes in;
-    it is not part of the identity. Interactive tool names come from
-    `channel.tools`; workflow/loop configuration and delegation-target names
-    come from each configuration's declared `tools`, which keeps its
-    declared state: `None` (omitted, inherit), `[]` (explicitly empty) or
-    the sorted names. Generation and loop channels carry no user tools at
-    channel level.
-    """
-    del tools
-    if channel.kind in ("generation", "interactive"):
-        descriptor = {"kind": channel.kind,
-                      "instructions": channel.instructions,
-                      "model": _model_identity(provider, entry),
-                      "sampling": dict(channel.sampling),
-                      "limits": _limits(channel.limits)}
-        if channel.kind == "interactive":
-            descriptor["tools"] = _declared_tools(channel.tools)
-            deferred = _declared_deferred(
-                getattr(channel, "deferred_tools", None))
-            if deferred is not None:
-                descriptor["deferredTools"] = deferred
-            descriptor["delegation"] = _delegation(delegation)
-    else:
-        descriptor = {"kind": channel.kind,
-                      "limits": _limits(channel.limits),
-                      "configurations": {name: _configuration(config, provider)
-                                         for name, (config, _entry, provider,
-                                                    _tools)
-                                         in configurations.items()},
-                      "delegation": _delegation(delegation)}
-        if channel.kind == "loop":
-            descriptor["intervalMs"] = channel.interval_ms
-    return descriptor
-
-
-def implementation_hash(descriptor) -> str:
-    """The stable sha256 of one descriptor's canonical JSON form."""
-    canonical = json.dumps(descriptor, ensure_ascii=False, sort_keys=True,
-                           separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

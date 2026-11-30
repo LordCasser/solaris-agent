@@ -24,7 +24,7 @@ fn large_response() -> Value {
 
 fn request(result: &Value) -> Value {
     json!({"id":"request:r","value":{
-        "requestRef":"r","purpose":"answer","origin":"interactive-turn",
+        "requestRef":"r","purpose":"answer","origin":"conversation-turn",
         "owner":{"submissionId":"input","turnId":"turn","conversationKey":"conversation:main"},
         "historySource":{"conversationKey":"conversation:main","conversationId":"opaque-old"},
         "result":result

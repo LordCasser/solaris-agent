@@ -1,0 +1,600 @@
+/** Declarative Profile contract: completion policy, retention, scheduling, HITL, compaction, and 3-tier quotas. */
+import { ServiceError } from '../errors/serviceError.js';
+import { clone, isJsonObject, onlyKeys } from '../util/json.js';
+import {
+  isReasoningEffort,
+  optionalNonNegativeInt,
+  optionalPositiveInt,
+  PROFILE_ID,
+  type ReasoningEffort,
+} from './configOptions.js';
+import { splitModel } from './provider.js';
+import { readDeferredNames, RESERVED_TOOL_NAMES, TOOL_NAME, type ApprovalPolicy } from './tool.js';
+
+export type CompletionMode = 'open' | 'strict' | 'collaborative';
+
+export type RetentionPolicy = 'persistent' | 'ephemeral';
+
+/** Context passed to host `CompletionPolicy.validate(candidate, ctx)`. */
+export type TurnValidationContext = {
+  readonly sessionId: string;
+  readonly conversationId: string;
+  readonly parentConversationId: string | null;
+  readonly depth: number;
+  readonly profileKey: string;
+  readonly turnId: string;
+  readonly callRef: string;
+  readonly signal: AbortSignal;
+};
+
+/** Verdict returned by host `CompletionPolicy.validate`. Supports both `accepted` and `ok` spellings. */
+export type ValidationVerdict =
+  | { readonly accepted: true; readonly normalizedOutput?: unknown }
+  | { readonly accepted: false; readonly feedback: string; readonly code?: string }
+  | { readonly ok: true; readonly normalizedOutput?: unknown }
+  | { readonly ok: false; readonly feedback: string; readonly code?: string };
+
+/** Three-mode turn completion contract. */
+export type CompletionPolicy<TOutput = unknown> =
+  | { readonly mode: 'open' }
+  | {
+      readonly mode: 'strict' | 'collaborative';
+      readonly outputSchema: Record<string, unknown>;
+      readonly validate?: (
+        candidate: TOutput,
+        ctx: TurnValidationContext,
+      ) => ValidationVerdict | Promise<ValidationVerdict>;
+    };
+
+/** Conversation-level HITL interaction and bounded timeout options (Layer 5). */
+export type HumanInteractionOptions = {
+  readonly allowAskUser?: boolean;
+  readonly askTimeoutMs?: number;
+  readonly onAskTimeout?: 'return_timeout_notice' | 'fail_tool';
+  readonly approvalTimeoutMs?: number;
+  readonly onApprovalTimeout?: 'deny_and_fail';
+  readonly approvalPolicy?: ApprovalPolicy;
+};
+
+/** Unified single-mode async tool scheduling options (Layer 2). */
+export type ToolSchedulingOptions = {
+  readonly maxConcurrentTools?: number;
+  readonly serialTools?: readonly string[];
+};
+
+/** Background service and task table options. */
+export type BackgroundOptions = {
+  readonly maxTasks?: number;
+  readonly allowDetach?: boolean;
+};
+
+/** Sub-conversation delegation and tree-communication options. */
+export type DelegationOptions = {
+  readonly allowedProfiles?: readonly string[];
+  readonly maxDepth: number;
+  readonly maxActiveChildren: number;
+  readonly defaultRetention?: RetentionPolicy;
+  readonly allowCommunication?: boolean;
+};
+
+/** Static knowledge and skill catalog options. */
+export type SkillCatalogEntryDeclaration = {
+  readonly id: string;
+  readonly description: string;
+  readonly whenToUse: string;
+};
+
+export type KnowledgeOptions = {
+  readonly staticText?: string;
+  readonly skillsDirectory?: string;
+  readonly defaultSkills?: readonly string[];
+  readonly onDemandSkills?: readonly string[];
+  readonly discoverableSkills?: {
+    readonly directory: string;
+    readonly entries: readonly SkillCatalogEntryDeclaration[];
+    readonly catalogBudgetTokens?: number;
+  };
+};
+
+/** Context compaction options (Layer 4). */
+export type CompactionOptions = {
+  readonly prompt?: string;
+  readonly backgroundTriggerRatio?: number;
+  readonly blockingLimitRatio?: number;
+  readonly model?: string;
+};
+
+/** Recall synthesis options. */
+export type RecallOptions = {
+  readonly synthesis?: boolean;
+};
+
+/** Context budget, compaction, and recall options. */
+export type ContextOptions = {
+  readonly headroomTokens?: number;
+  readonly compaction?: CompactionOptions;
+  readonly recall?: RecallOptions;
+};
+
+/** Tier 1: per-turn soft autonomy budgets (auto-reset to 0 whenever conversation returns to 'idle'). */
+export type TurnQuotaOptions = {
+  readonly maxTurnSteps?: number;
+  readonly maxTurnModelCalls?: number;
+  readonly maxTurnToolCalls?: number;
+  readonly turnDurationMs?: number;
+  readonly maxQueuedInputs?: number;
+};
+
+/** Tier 2: per-step liveness watchdogs. */
+export type WatchdogOptions = {
+  readonly streamIdleTimeoutMs?: number;
+  readonly toolExecutionTimeoutMs?: number;
+};
+
+/** Tier 3: optional cumulative session token watermark (parks in Paused(quota_paused), never destroys session). */
+export type SessionLimitOptions = {
+  readonly maxSessionTokens?: number;
+};
+
+export type ProfileLimits = TurnQuotaOptions & WatchdogOptions & SessionLimitOptions;
+
+/** Model catalog bindings for a Profile. */
+export type ProfileModelsOptions = {
+  readonly default: string;
+  readonly allowed?: readonly string[];
+  readonly defaultEffort?: ReasoningEffort;
+  readonly maxOutputTokens?: number;
+};
+
+/** Declarative Profile definition. Pure data fields are frozen; `completion.validate` stays an explicit callback slot. */
+export type ProfileDefinition<TOutput = unknown> = {
+  readonly id: string;
+  readonly instructions: string;
+  readonly instructionPresets?: Readonly<Record<string, string>>;
+  readonly models: ProfileModelsOptions;
+  readonly tools: readonly string[];
+  readonly deferredTools?: readonly string[];
+  readonly completion: CompletionPolicy<TOutput>;
+  readonly retention: RetentionPolicy;
+  readonly delegation?: DelegationOptions;
+  readonly toolScheduling?: ToolSchedulingOptions;
+  readonly background?: BackgroundOptions;
+  readonly humanInteraction?: HumanInteractionOptions;
+  readonly knowledge?: KnowledgeOptions;
+  readonly context?: ContextOptions;
+  readonly limits: ProfileLimits;
+};
+
+export type ProfileInput<TOutput = unknown> = {
+  readonly id: string;
+  readonly instructions: string;
+  readonly instructionPresets?: Readonly<Record<string, string>>;
+  readonly models: ProfileModelsOptions;
+  readonly tools?: readonly string[];
+  readonly deferredTools?: readonly string[];
+  readonly completion?: CompletionPolicy<TOutput>;
+  readonly retention?: RetentionPolicy;
+  readonly delegation?: DelegationOptions;
+  readonly toolScheduling?: ToolSchedulingOptions;
+  readonly background?: BackgroundOptions;
+  readonly humanInteraction?: HumanInteractionOptions;
+  readonly knowledge?: KnowledgeOptions;
+  readonly context?: ContextOptions;
+  readonly limits?: ProfileLimits;
+};
+
+export const DEFAULT_ASK_TIMEOUT_MS = 300_000;
+export const DEFAULT_APPROVAL_TIMEOUT_MS = 300_000;
+export const DEFAULT_BACKGROUND_TRIGGER_RATIO = 0.75;
+export const DEFAULT_BLOCKING_LIMIT_RATIO = 0.95;
+
+const PROFILE_KEYS = [
+  'id',
+  'instructions',
+  'instructionPresets',
+  'models',
+  'tools',
+  'deferredTools',
+  'completion',
+  'retention',
+  'delegation',
+  'toolScheduling',
+  'background',
+  'humanInteraction',
+  'knowledge',
+  'context',
+  'limits',
+];
+
+function invalidProfile(details?: Record<string, unknown>): ServiceError {
+  return new ServiceError('invalid-profile', 400, details);
+}
+
+function readUniqueNames(value: unknown, allowEmpty = true): readonly string[] {
+  if (!Array.isArray(value)) throw invalidProfile();
+  if (!allowEmpty && value.length === 0) throw invalidProfile();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || !TOOL_NAME.test(item) || seen.has(item)) throw invalidProfile();
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+function readModels(value: unknown): ProfileModelsOptions {
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'models' });
+  onlyKeys(value, ['default', 'allowed', 'defaultEffort', 'maxOutputTokens'], 'invalid-profile');
+  try {
+    splitModel(value.default);
+  } catch {
+    throw invalidProfile({ field: 'models.default' });
+  }
+  const def = value.default as string;
+  let allowed: readonly string[] | undefined;
+  if (value.allowed !== undefined) {
+    if (!Array.isArray(value.allowed) || value.allowed.length === 0) throw invalidProfile({ field: 'models.allowed' });
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const item of value.allowed) {
+      try {
+        splitModel(item);
+      } catch {
+        throw invalidProfile({ field: 'models.allowed' });
+      }
+      if (seen.has(item as string)) throw invalidProfile({ field: 'models.allowed' });
+      seen.add(item as string);
+      list.push(item as string);
+    }
+    if (!seen.has(def)) throw invalidProfile({ field: 'models.allowed', reason: 'default-not-in-allowed' });
+    allowed = list;
+  }
+  let defaultEffort: ReasoningEffort | undefined;
+  if (value.defaultEffort !== undefined) {
+    if (!isReasoningEffort(value.defaultEffort)) throw invalidProfile({ field: 'models.defaultEffort' });
+    defaultEffort = value.defaultEffort;
+  }
+  const maxOutputTokens = optionalPositiveInt(value.maxOutputTokens, 'invalid-profile');
+  return clone({
+    default: def,
+    ...(allowed === undefined ? {} : { allowed }),
+    ...(defaultEffort === undefined ? {} : { defaultEffort }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+  });
+}
+
+function readCompletion<TOutput>(value: unknown): CompletionPolicy<TOutput> {
+  if (value === undefined) return { mode: 'open' };
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'completion' });
+  const mode = value.mode;
+  if (mode === 'open') {
+    onlyKeys(value, ['mode'], 'invalid-profile');
+    return { mode: 'open' };
+  }
+  if (mode !== 'strict' && mode !== 'collaborative') {
+    throw invalidProfile({ field: 'completion.mode' });
+  }
+  onlyKeys(value, ['mode', 'outputSchema', 'validate'], 'invalid-profile');
+  if (!isJsonObject(value.outputSchema) || value.outputSchema.type !== 'object') {
+    throw invalidProfile({ field: 'completion.outputSchema' });
+  }
+  if (value.validate !== undefined && typeof value.validate !== 'function') {
+    throw invalidProfile({ field: 'completion.validate' });
+  }
+  return {
+    mode,
+    outputSchema: clone(value.outputSchema),
+    ...(value.validate === undefined
+      ? {}
+      : { validate: value.validate as Extract<CompletionPolicy<TOutput>, { mode: 'strict' | 'collaborative' }>['validate'] }),
+  };
+}
+
+function readDelegation(value: unknown): DelegationOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'delegation' });
+  onlyKeys(value, ['allowedProfiles', 'maxDepth', 'maxActiveChildren', 'defaultRetention', 'allowCommunication'], 'invalid-profile');
+  const maxDepth = optionalNonNegativeInt(value.maxDepth, 'invalid-profile');
+  const maxActiveChildren = optionalNonNegativeInt(value.maxActiveChildren, 'invalid-profile');
+  if (maxDepth === undefined || maxActiveChildren === undefined) throw invalidProfile({ field: 'delegation' });
+  let allowedProfiles: readonly string[] | undefined;
+  if (value.allowedProfiles !== undefined) {
+    if (!Array.isArray(value.allowedProfiles)) throw invalidProfile({ field: 'delegation.allowedProfiles' });
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const id of value.allowedProfiles) {
+      if (typeof id !== 'string' || !PROFILE_ID.test(id) || seen.has(id)) throw invalidProfile({ field: 'delegation.allowedProfiles' });
+      seen.add(id);
+      list.push(id);
+    }
+    allowedProfiles = list;
+  }
+  if (value.defaultRetention !== undefined && value.defaultRetention !== 'persistent' && value.defaultRetention !== 'ephemeral') {
+    throw invalidProfile({ field: 'delegation.defaultRetention' });
+  }
+  if (value.allowCommunication !== undefined && typeof value.allowCommunication !== 'boolean') {
+    throw invalidProfile({ field: 'delegation.allowCommunication' });
+  }
+  return clone({
+    ...(allowedProfiles === undefined ? {} : { allowedProfiles }),
+    maxDepth,
+    maxActiveChildren,
+    ...(value.defaultRetention === undefined ? {} : { defaultRetention: value.defaultRetention as RetentionPolicy }),
+    ...(value.allowCommunication === undefined ? {} : { allowCommunication: value.allowCommunication as boolean }),
+  });
+}
+
+function readToolScheduling(value: unknown): ToolSchedulingOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'toolScheduling' });
+  if ('mode' in value) {
+    throw invalidProfile({ field: 'toolScheduling', reason: 'legacy-scheduling-mode-removed' });
+  }
+  onlyKeys(value, ['maxConcurrentTools', 'serialTools'], 'invalid-profile');
+  const maxConcurrentTools = optionalPositiveInt(value.maxConcurrentTools, 'invalid-profile');
+  let serialTools: readonly string[] | undefined;
+  if (value.serialTools !== undefined) {
+    serialTools = readUniqueNames(value.serialTools, true);
+    for (const name of serialTools) {
+      if (RESERVED_TOOL_NAMES.includes(name)) throw invalidProfile({ field: 'toolScheduling.serialTools' });
+    }
+  }
+  return clone({
+    ...(maxConcurrentTools === undefined ? {} : { maxConcurrentTools }),
+    ...(serialTools === undefined ? {} : { serialTools }),
+  });
+}
+
+function readBackground(value: unknown): BackgroundOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'background' });
+  onlyKeys(value, ['maxTasks', 'allowDetach'], 'invalid-profile');
+  const maxTasks = optionalPositiveInt(value.maxTasks, 'invalid-profile', 1, 32);
+  if (value.allowDetach !== undefined && typeof value.allowDetach !== 'boolean') throw invalidProfile({ field: 'background.allowDetach' });
+  return clone({
+    ...(maxTasks === undefined ? {} : { maxTasks }),
+    ...(value.allowDetach === undefined ? {} : { allowDetach: value.allowDetach as boolean }),
+  });
+}
+
+function readHumanInteraction(value: unknown): HumanInteractionOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'humanInteraction' });
+  onlyKeys(value, ['allowAskUser', 'askTimeoutMs', 'onAskTimeout', 'approvalTimeoutMs', 'onApprovalTimeout', 'approvalPolicy'], 'invalid-profile');
+  if (value.allowAskUser !== undefined && typeof value.allowAskUser !== 'boolean') throw invalidProfile({ field: 'humanInteraction.allowAskUser' });
+  const askTimeoutMs = optionalPositiveInt(value.askTimeoutMs, 'invalid-profile');
+  const approvalTimeoutMs = optionalPositiveInt(value.approvalTimeoutMs, 'invalid-profile');
+  if (value.onAskTimeout !== undefined && value.onAskTimeout !== 'return_timeout_notice' && value.onAskTimeout !== 'fail_tool') {
+    throw invalidProfile({ field: 'humanInteraction.onAskTimeout' });
+  }
+  if (value.onApprovalTimeout !== undefined && value.onApprovalTimeout !== 'deny_and_fail') {
+    throw invalidProfile({ field: 'humanInteraction.onApprovalTimeout' });
+  }
+  const approvalPolicy = value.approvalPolicy;
+  if (
+    approvalPolicy !== undefined
+    && approvalPolicy !== 'never'
+    && approvalPolicy !== 'always'
+    && typeof approvalPolicy !== 'function'
+  ) {
+    throw invalidProfile({ field: 'humanInteraction.approvalPolicy' });
+  }
+  const out: HumanInteractionOptions = {
+    ...(value.allowAskUser === undefined ? {} : { allowAskUser: value.allowAskUser as boolean }),
+    ...(askTimeoutMs === undefined ? {} : { askTimeoutMs }),
+    ...(value.onAskTimeout === undefined ? {} : { onAskTimeout: value.onAskTimeout as HumanInteractionOptions['onAskTimeout'] }),
+    ...(approvalTimeoutMs === undefined ? {} : { approvalTimeoutMs }),
+    ...(value.onApprovalTimeout === undefined ? {} : { onApprovalTimeout: value.onApprovalTimeout as HumanInteractionOptions['onApprovalTimeout'] }),
+    ...(approvalPolicy === undefined ? {} : { approvalPolicy: approvalPolicy as ApprovalPolicy }),
+  };
+  return out;
+}
+
+function readKnowledge(value: unknown): KnowledgeOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'knowledge' });
+  onlyKeys(value, ['staticText', 'skillsDirectory', 'defaultSkills', 'onDemandSkills', 'discoverableSkills'], 'invalid-profile');
+  if (value.staticText !== undefined && typeof value.staticText !== 'string') throw invalidProfile({ field: 'knowledge.staticText' });
+  if (value.skillsDirectory !== undefined && (typeof value.skillsDirectory !== 'string' || value.skillsDirectory === '')) {
+    throw invalidProfile({ field: 'knowledge.skillsDirectory' });
+  }
+  const readSkillIds = (raw: unknown): readonly string[] | undefined => {
+    if (raw === undefined) return undefined;
+    if (!Array.isArray(raw) || raw.some(item => typeof item !== 'string' || item === '')) throw invalidProfile({ field: 'knowledge' });
+    return clone(raw as string[]);
+  };
+  const defaultSkills = readSkillIds(value.defaultSkills);
+  const onDemandSkills = readSkillIds(value.onDemandSkills);
+  let discoverableSkills: KnowledgeOptions['discoverableSkills'];
+  if (value.discoverableSkills !== undefined) {
+    const raw = value.discoverableSkills;
+    if (!isJsonObject(raw)) throw invalidProfile({ field: 'knowledge.discoverableSkills' });
+    onlyKeys(raw, ['directory', 'entries', 'catalogBudgetTokens'], 'invalid-profile');
+    if (typeof raw.directory !== 'string' || raw.directory === '' || !Array.isArray(raw.entries)) {
+      throw invalidProfile({ field: 'knowledge.discoverableSkills' });
+    }
+    const entries: SkillCatalogEntryDeclaration[] = [];
+    const seen = new Set<string>();
+    for (const item of raw.entries) {
+      if (!isJsonObject(item)) throw invalidProfile({ field: 'knowledge.discoverableSkills.entries' });
+      onlyKeys(item, ['id', 'description', 'whenToUse'], 'invalid-profile');
+      if (typeof item.id !== 'string' || item.id === '' || seen.has(item.id)
+        || typeof item.description !== 'string' || typeof item.whenToUse !== 'string') {
+        throw invalidProfile({ field: 'knowledge.discoverableSkills.entries' });
+      }
+      seen.add(item.id);
+      entries.push({ id: item.id, description: item.description, whenToUse: item.whenToUse });
+    }
+    const catalogBudgetTokens = optionalPositiveInt(raw.catalogBudgetTokens, 'invalid-profile');
+    discoverableSkills = {
+      directory: raw.directory,
+      entries,
+      ...(catalogBudgetTokens === undefined ? {} : { catalogBudgetTokens }),
+    };
+  }
+  return clone({
+    ...(value.staticText === undefined ? {} : { staticText: value.staticText as string }),
+    ...(value.skillsDirectory === undefined ? {} : { skillsDirectory: value.skillsDirectory as string }),
+    ...(defaultSkills === undefined ? {} : { defaultSkills }),
+    ...(onDemandSkills === undefined ? {} : { onDemandSkills }),
+    ...(discoverableSkills === undefined ? {} : { discoverableSkills }),
+  });
+}
+
+function readContext(value: unknown): ContextOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'context' });
+  onlyKeys(value, ['headroomTokens', 'compaction', 'recall'], 'invalid-profile');
+  const headroomTokens = optionalPositiveInt(value.headroomTokens, 'invalid-profile');
+  let compaction: CompactionOptions | undefined;
+  if (value.compaction !== undefined) {
+    const raw = value.compaction;
+    if (!isJsonObject(raw)) throw invalidProfile({ field: 'context.compaction' });
+    onlyKeys(raw, ['prompt', 'backgroundTriggerRatio', 'blockingLimitRatio', 'model'], 'invalid-profile');
+    if (raw.prompt !== undefined && (typeof raw.prompt !== 'string' || raw.prompt.trim().length === 0)) {
+      throw invalidProfile({ field: 'context.compaction.prompt' });
+    }
+    const bg = raw.backgroundTriggerRatio;
+    const bl = raw.blockingLimitRatio;
+    if (bg !== undefined && (typeof bg !== 'number' || !Number.isFinite(bg) || bg <= 0 || bg >= 1)) {
+      throw invalidProfile({ field: 'context.compaction.backgroundTriggerRatio' });
+    }
+    if (bl !== undefined && (typeof bl !== 'number' || !Number.isFinite(bl) || bl <= 0 || bl > 1)) {
+      throw invalidProfile({ field: 'context.compaction.blockingLimitRatio' });
+    }
+    if ((bg ?? DEFAULT_BACKGROUND_TRIGGER_RATIO) >= (bl ?? DEFAULT_BLOCKING_LIMIT_RATIO)) {
+      throw invalidProfile({ field: 'context.compaction', reason: 'background-ratio-not-below-blocking' });
+    }
+    if (raw.model !== undefined) {
+      try {
+        splitModel(raw.model);
+      } catch {
+        throw invalidProfile({ field: 'context.compaction.model' });
+      }
+    }
+    compaction = {
+      ...(raw.prompt === undefined ? {} : { prompt: (raw.prompt as string).trim() }),
+      ...(bg === undefined ? {} : { backgroundTriggerRatio: bg as number }),
+      ...(bl === undefined ? {} : { blockingLimitRatio: bl as number }),
+      ...(raw.model === undefined ? {} : { model: raw.model as string }),
+    };
+  }
+  let recall: RecallOptions | undefined;
+  if (value.recall !== undefined) {
+    const raw = value.recall;
+    if (!isJsonObject(raw)) throw invalidProfile({ field: 'context.recall' });
+    onlyKeys(raw, ['synthesis'], 'invalid-profile');
+    if (raw.synthesis !== undefined && typeof raw.synthesis !== 'boolean') throw invalidProfile({ field: 'context.recall.synthesis' });
+    recall = { ...(raw.synthesis === undefined ? {} : { synthesis: raw.synthesis as boolean }) };
+  }
+  return clone({
+    ...(headroomTokens === undefined ? {} : { headroomTokens }),
+    ...(compaction === undefined ? {} : { compaction }),
+    ...(recall === undefined ? {} : { recall }),
+  });
+}
+
+function readLimits(value: unknown): ProfileLimits {
+  if (value === undefined) return {};
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'limits' });
+  onlyKeys(
+    value,
+    [
+      'maxTurnSteps',
+      'maxTurnModelCalls',
+      'maxTurnToolCalls',
+      'turnDurationMs',
+      'maxQueuedInputs',
+      'streamIdleTimeoutMs',
+      'toolExecutionTimeoutMs',
+      'maxSessionTokens',
+    ],
+    'invalid-profile',
+  );
+  const maxTurnSteps = optionalPositiveInt(value.maxTurnSteps, 'invalid-profile');
+  const maxTurnModelCalls = optionalPositiveInt(value.maxTurnModelCalls, 'invalid-profile');
+  const maxTurnToolCalls = optionalPositiveInt(value.maxTurnToolCalls, 'invalid-profile');
+  const turnDurationMs = optionalPositiveInt(value.turnDurationMs, 'invalid-profile');
+  const maxQueuedInputs = optionalPositiveInt(value.maxQueuedInputs, 'invalid-profile');
+  const streamIdleTimeoutMs = optionalPositiveInt(value.streamIdleTimeoutMs, 'invalid-profile');
+  const toolExecutionTimeoutMs = optionalPositiveInt(value.toolExecutionTimeoutMs, 'invalid-profile');
+  const maxSessionTokens = optionalPositiveInt(value.maxSessionTokens, 'invalid-profile');
+  return clone({
+    ...(maxTurnSteps === undefined ? {} : { maxTurnSteps }),
+    ...(maxTurnModelCalls === undefined ? {} : { maxTurnModelCalls }),
+    ...(maxTurnToolCalls === undefined ? {} : { maxTurnToolCalls }),
+    ...(turnDurationMs === undefined ? {} : { turnDurationMs }),
+    ...(maxQueuedInputs === undefined ? {} : { maxQueuedInputs }),
+    ...(streamIdleTimeoutMs === undefined ? {} : { streamIdleTimeoutMs }),
+    ...(toolExecutionTimeoutMs === undefined ? {} : { toolExecutionTimeoutMs }),
+    ...(maxSessionTokens === undefined ? {} : { maxSessionTokens }),
+  });
+}
+
+function readInstructionPresets(value: unknown): Readonly<Record<string, string>> | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'instructionPresets' });
+  const out: Record<string, string> = {};
+  for (const [key, text] of Object.entries(value)) {
+    if (key === '' || typeof text !== 'string' || text === '') throw invalidProfile({ field: 'instructionPresets' });
+    out[key] = text;
+  }
+  return clone(out);
+}
+
+/** Validate and freeze a declarative `ProfileDefinition`. */
+export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): ProfileDefinition<TOutput> {
+  const raw = input as unknown;
+  if (!isJsonObject(raw)) throw invalidProfile();
+  onlyKeys(raw, PROFILE_KEYS, 'invalid-profile');
+  if (typeof raw.id !== 'string' || !PROFILE_ID.test(raw.id)) throw invalidProfile({ field: 'id' });
+  if (typeof raw.instructions !== 'string') throw invalidProfile({ field: 'instructions' });
+  const instructionPresets = readInstructionPresets(raw.instructionPresets);
+  const models = readModels(raw.models);
+  const tools = raw.tools === undefined ? [] : readUniqueNames(raw.tools, true);
+  for (const name of tools) {
+    if (RESERVED_TOOL_NAMES.includes(name)) throw invalidProfile({ field: 'tools', tool: name });
+  }
+  const deferredTools = readDeferredNames(raw.deferredTools, 'invalid-profile');
+  if (deferredTools !== undefined) {
+    const allowed = new Set(tools);
+    for (const name of deferredTools) {
+      if (!allowed.has(name)) throw invalidProfile({ field: 'deferredTools', tool: name });
+    }
+  }
+  const completion = readCompletion<TOutput>(raw.completion);
+  const retention = raw.retention === undefined ? 'persistent' : raw.retention;
+  if (retention !== 'persistent' && retention !== 'ephemeral') throw invalidProfile({ field: 'retention' });
+  const delegation = readDelegation(raw.delegation);
+  const toolScheduling = readToolScheduling(raw.toolScheduling);
+  if (toolScheduling?.serialTools !== undefined) {
+    const allowed = new Set(tools);
+    for (const name of toolScheduling.serialTools) {
+      if (!allowed.has(name)) throw invalidProfile({ field: 'toolScheduling.serialTools', tool: name });
+    }
+  }
+  const background = readBackground(raw.background);
+  const humanInteraction = readHumanInteraction(raw.humanInteraction);
+  const knowledge = readKnowledge(raw.knowledge);
+  const context = readContext(raw.context);
+  const limits = readLimits(raw.limits);
+
+  return {
+    id: raw.id,
+    instructions: raw.instructions,
+    ...(instructionPresets === undefined ? {} : { instructionPresets }),
+    models,
+    tools: [...tools],
+    ...(deferredTools === undefined ? {} : { deferredTools }),
+    completion,
+    retention,
+    ...(delegation === undefined ? {} : { delegation }),
+    ...(toolScheduling === undefined ? {} : { toolScheduling }),
+    ...(background === undefined ? {} : { background }),
+    ...(humanInteraction === undefined ? {} : { humanInteraction }),
+    ...(knowledge === undefined ? {} : { knowledge }),
+    ...(context === undefined ? {} : { context }),
+    limits,
+  };
+}

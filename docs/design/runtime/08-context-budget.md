@@ -1,99 +1,97 @@
-# 8. 上下文预算
+# 8. ContextManager：闭合上下文单元、窗口预算与选择性区间压缩
 
-本章定义模型上下文窗口预算计算、输入 Token 估算、Usage 归一口径、已闭合历史范围的阻塞上下文压缩，以及冻结请求预算只读查询。
+> **架构演进说明**：本章定义每个 `Conversation` 实例内置的上下文管理器（`ContextManager`），涵盖动态模型窗口预算核算、五维 Token 用量口径、**闭合上下文单元（`ContextUnit`）寻址模型**，以及基于 `conversation.sideband` + 结构化输出契约（`CompactionPlanSchema`）+ 可定制压缩提示词实现的**异步与阻塞同构选择性区间压缩机制**。
 
-- **当前已实现范围（v0.2.0）**：基于 `contextTokens`、`maxOutputTokens`、`headroomTokens` 与 `keepRecentTokens` 的窗口预算控制、冻结请求 UTF-8 字节估算、五项 Token 用量归一、按 `requestRef` 查询冻结请求预算快照，以及达到窗口上限或远端报长度溢出时的单次阻塞上下文压缩均已在三语言交付。
-- **后续阶段目标设计**：客户端生成的远端 Prompt Cache key/control（§8.2）、基于实际响应的动态估算校正锚点、提前异步压缩（[第 10 章](10-convenience.md)）以及外部手动触发压缩接口仍属后续设计。
+## 8.1 动态窗口预算核算与五项 Usage 归一化
 
-## 8.1 职责与配置
+在每次进入步前汇合阶段（`BoundaryCommit`）准备模型请求时，`ContextManager` 根据当前对话**最新生效的 `activeBinding`**（支持中途通过 `Directive` 热切换不同窗口大小的模型或调整输出预留上限）实时计算本次请求的最大可用输入预算 $B$：
 
-运行时（`Core`）在每次发起模型请求前负责组装确定性的上下文载荷、估算完整输入 Token 消耗、判断是否需要执行阻塞压缩，并将预算快照保存在冻结请求记录中。远端 KV Cache 由模型服务商自行管理；客户端即使命中远端缓存，也不会减少本次请求占用的模型上下文窗口长度。
+$$B = W(\text{activeBinding.model}) - O(\text{activeBinding.maxOutputTokens}) - H$$
 
-模型目录声明 `contextTokens`（总上下文窗口）与 `maxOutputTokens`（输出预留上限），对话配置（`ConversationConfig.context`）可进一步指定以下预算参数：
+- $W$：目标模型目录声明的总上下文窗口 `contextTokens`；
+- $O$：本次请求预留的最大输出上限（含内部推理块预算）；
+- $H$：窗口安全余量 `headroomTokens`（缺省 $\max(1024, \lceil 0.05 W \rceil)$），用于吸收静态字节估算 $E = \lceil \text{UTF8Bytes}(\text{payload}) / 3 \rceil$ 与远端真实分词器之间的偏差。
 
-| 配置项 | 共同语义与默认值 | 当前状态 |
+> **远端缓存与窗口上限正交原则**：即使本次请求 95% 命中了远端服务商的 Prefix KV Cache，命中部分依然完整占用模型单次推理的上下文窗口长度 $W$；预算判定始终以完整投影输入 $E$ 与 $B$ 比较，绝不因缓存命中而放宽窗口上限。
+
+协议层回传的每次 `attempt` 用量统一归一为互不重叠的五项指标（详见 [第 17.3 节](17-model-identity-and-usage.md#173-五项归一化计数与三种确认状态)）：`input`（完整输入总 Token，含缓存读写部分）、`output`（完整输出总 Token，含 `reasoning` 分项）、`cacheRead`、`cacheWrite` 与 `reasoning`。每次冻结请求在 `request:<requestRef>` 中持久保存 `{ contextTokens, estimatedInputTokens, reservedOutputTokens, headroomTokens, remainingInputTokens }` 快照供宿主随时只读查询。
+
+## 8.2 闭合上下文单元模型（`ContextUnit`）
+
+传统按裸消息下标（`messageIndex`）切分压缩区间的做法极易让模型选出落在 `assistant(tool_calls)` 与其 `role: 'tool'` 回执之间的非法切点，一旦拆散配对便会导致后续所有模型请求报协议结构损坏。
+
+`ContextManager` 在逻辑视图上将当前分支的有效历史序列划分为严格有序、不可从内部拆散的**闭合上下文单元（`ContextUnit`，编号 `u_1, u_2, ..., u_N`）**：
+
+| 单元类型 | 包含的底层消息结构 | 闭合判定与不可分割约束 |
 |---|---|---|
-| `headroomTokens` | 窗口安全余量；缺省为 `max(1024, ceil(contextTokens × 0.05))` | 已实现 |
-| `keepRecentTokens` | 执行阻塞压缩时尾部优先保留的近期历史预算；缺省为可用输入预算的 `1/4`（向下取整） | 已实现 |
-| `cache` | 远端缓存控制策略（`auto` / `off`） | 后续目标设计（未实现） |
+| **`UserInputUnit`** | 单条外部业务输入消息（`role: 'user'`）及同轮绑定的静态锚定通知 | 随 `BoundaryCommit` 落盘即闭合 |
+| **`ToolStepUnit`** | 一条携带 `tool_calls` 的 `assistant` 消息 + **其全部一一配对的 `role: 'tool'` 回执消息**（含 `synthetic: true` 的跨对话咨询与收件箱投递对，以及异步工具关联的已交付延迟结果块） | 仅当全部 `tool_call_id` 均已写齐原序回执后才构成闭合单元；压缩决策只能对整个 `ToolStepUnit` 整体保留或整体压缩，**物理上杜绝拆散工具配对** |
+| **`AssistantReplyUnit`** | 一条无工具调用的纯文本 `assistant` 轮次回复消息 | 随响应提交落盘即闭合 |
+| **`CompactedSummaryUnit`** | 前序某次压缩已生成的单个 `CompactSegment` 结构化摘要块 | 天然作为一个普通闭合单元参与后续长对话的**多轮滚动再压缩** |
 
-## 8.2 缓存策略（后续阶段目标设计）
+正在流式生成中的半截输出或尚未完成 `PairReceipts` 封口的当前工具批次不属于已闭合单元序列，自然排除在压缩输入范围之外。
 
-> **状态说明**：当前 v0.2.0 协议层不向远端发送自定义的 `cache_key` 或 `cache_control` 断点字段；模型服务商自动触发的 Prefix Cache 读写量通过响应中的 `cacheRead`/`cacheWrite` 字段采集并计入会话统计（见 [第 17 章](17-model-identity-and-usage.md)）。本节保留未来显式缓存控制的设计约束。
+## 8.3 结构化选择性区间压缩契约（`CompactionPlanSchema`）
 
-为兼顾远端前缀缓存命中率与多租户安全隔离，上下文组装与未来的显式缓存键遵循两项原则：
+早期压缩器采取僵化的“一刀切前缀替换 + 无条件永久保留区间内所有 `role: 'user'` 原文”策略：一方面无法在压缩旧工具噪音的同时精准原样保留中间某段关键代码或核心证据；另一方面在长周期数百轮对话中，永久堆积的历史 `user` 原文最终仍会撑爆整个窗口导致会话被迫重启。
 
-1. **确定性前缀序列化**：系统基础规则、通道公共指令、角色指令、固定知识与有效工具列表在对话初始化时固定，序列化时保持确定顺序，不在每次请求时打乱工具列表或改写历史消息前缀。
-2. **未来显式 Cache Key 的安全边界**：若未来针对支持显式缓存键的协议启用 `cache: "auto"`，派生缓存键必须同时纳入会话锁定的主体身份（`namespace`、`id`、`scope`）、BYOK 凭证归属、模型配置标识以及固定前缀摘要，严禁不同主体或不同权限范围的会话仅因提示词相同而共享同一个客户端缓存键。
+在最终架构中，上下文压缩被精确建模为**带结构化输出契约的 `conversation.sideband` 调用**：
 
-## 8.3 Usage 口径
+1. **可配置的压缩导向提示词与显式手动压缩**：SDK 内置默认压缩策略提示词，同时在 `Profile.context.compaction.prompt` 及显式 `conversation.compact({ focus?, model? })` 向宿主开放自定义能力（当显式传入 `focus` 触发手动压缩时，运行时自动抢占并替换在途的无焦点后台自动压缩；压缩 `sideband` 默认将 `maxOutputTokens` 夹取为 `min(4096, model.maxOutputTokens)` 以防全窗口超大输出预留反噬输入预算）。
+2. **单元锚点目录与结构化决策输出**：发起压缩 `sideband` 时，运行时在当前完整投影上下文尾部附加一份轻量的闭合单元锚点目录（列出 `u_1 .. u_N` 的单元 ID、类型、Token 估算值与简短首尾摘要）及压缩导向提示词，并绑定 `CompactionPlanSchema`：
 
-不同模型协议对输入与输出 Token 的包含关系定义不同。协议适配层在写入 `attempt` 用量前，必须将其统一归一为以下五项无重叠口径（详细确认规则与覆盖率算法见 [第 17.3 节](17-model-identity-and-usage.md#173-五个计数与最终确认)）：
+```ts
+export interface CompactionPlan {
+  readonly segments: readonly CompactionSegment[];
+}
 
-| 字段 | 归一化定义 |
-|---|---|
-| `input` | 本次请求的**完整输入 Token 总数**（已包含缓存命中与缓存写入所涉及的输入部分） |
-| `output` | 本次请求的**完整输出 Token 总数**（已包含推理块 `reasoning` 所消耗的输出 Token） |
-| `cacheRead` | `input` 中命中远端缓存读取的输入分项（汇总总输入时不再与 `input` 重复相加） |
-| `cacheWrite` | `input` 中新写入远端缓存的输入分项（汇总总输入时不再与 `input` 重复相加） |
-| `reasoning` | `output` 中用于内部推理的分项（汇总总输出时不再与 `output` 重复相加） |
+export type CompactionSegment =
+  | {
+      readonly action: 'keep';
+      readonly fromUnitId: string;        // 闭区间起点，如 'u_1'
+      readonly toUnitId: string;          // 闭区间终点，如 'u_3'
+    }
+  | {
+      readonly action: 'compact';
+      readonly fromUnitId: string;        // 闭区间起点，如 'u_4'
+      readonly toUnitId: string;          // 闭区间终点，如 'u_15'
+      /** 针对该闭合区间的结构化高密度摘要正文 */
+      readonly summary: string;
+      /** 显式保留供后续 recall_context / read_artifact 精读的证据与工具调用标识列表 */
+      readonly preservedRefs?: readonly string[];
+    };
+```
 
-在流式响应中，若服务商多次推送累计 `usage` 快照，运行时在同一 `attempt` 记录上按字段更新最新值，仅对本次事件明确携带并确认的字段标记 `finalFields`；服务商未报告的字段保持 `null`（未知），绝不凭空补零。
+通过 `keep` 与 `compact` 的任意有序交替组合，模型既可以原样保留关键的用户约束单元与近期高价值工具步，又可以将早期冗余的长篇中间试错或多轮已过时的历史片段干净地合并为紧凑摘要，彻底解决了长寿对话因强制保留历史原文而最终触顶的顽疾。
 
-## 8.4 上下文预算与 Token 估算
+## 8.4 统一压缩引擎：基于 `sideband` 的异步与阻塞同构实现
 
-对于任意一次模型请求，设模型总窗口为 $W$（`contextTokens`）、本次请求预留输出上限为 $O$（`reservedOutputTokens`，取请求采样配置或模型目录的 `maxOutputTokens`）、安全余量为 $H$（`headroomTokens`），则本次请求的最大可用输入预算 $B$ 为：
+后台提前异步压缩与步前同步阻塞压缩不再是两套异构机制，而是调用同一个 `runCompactionSideband(conversation)` 函数的两种触发时机：
 
-$$B = W - O - H$$
+```mermaid
+flowchart LR
+    S1["BoundaryCommit 估算预算 E"] --> CheckHard{"硬上限判定:\nE > B ?"}
+    CheckHard -- "否，检查软水位\nE >= ratio * B" --> Async["后台非阻塞触发\nconversation.sideband(compactRecipe)\n前台立即继续进入 Sampling"]
+    CheckHard -- "是 (窗口溢出)" --> Blocking["转入 BlockingCompact 阶段\n若已有单飞异步压缩在途则直接 await 复用\n否则发起并 await sideband(compactRecipe)"]
+    Async --> OnComp["SidebandCommit.commitCompactionView:\n1. 校验 [u_1..u_N] 完备无重叠划分\n2. 校验净 Token 缩减与 snapshotSeq 单调性\n3. 落盘 compaction-view"]
+    Blocking --> OnComp
+    OnComp --> NextS1["下次 / 本次重算 assemble():\n固定前缀 + CompactionView(<= snapshotSeq) + RawTail(> snapshotSeq)"]
+```
 
-运行时先用冻结的技能来源和会话快照补齐模型输入，再对系统指令、技能正文、有效历史、新增输入和工具 JSON Schema 的模型可见表示做 UTF-8 字节估算。摘要、替换请求和恢复续行也使用各自实际发送的投影。估值 $E$（`estimatedInputTokens`）随新请求冻结，历史查询读取原记录的估值。
+### 1. `SidebandCommit.commitCompactionView` 的三重确定性校验
 
-$$E = \lceil \text{UTF8Bytes}(\text{payload}) / 3 \rceil$$
+模型输出的 `CompactionPlan` 在落盘生效前，必须通过 `ContextManager` 的三项刚性校验（任一不满足则拒绝采用本次压缩视图，原上下文毫发无损）：
 
-预留的 `headroomTokens`（至少 1024 Token 或窗口的 5%）用于吸收 `bytes / 3` 静态估算与远端真实分词器之间的偏差。每次冻结请求保存以下只读预算快照，供宿主按 `requestRef` 查询：
+- **完备有序划分校验（Exact Partition）**：`segments` 必须按顺序首尾相接、无遗漏、无重叠地恰好覆盖本次 `sideband` 快照中的全部闭合单元 `[u_1 .. u_N]`，且至少包含一个 `action: 'compact'` 段；
+- **净体积缩减校验（Net Reduction）**：应用新视图后的投影估算 Token 必须严格小于压缩前（在同步阻塞模式下，拼接当前待发尾部后还必须满足 $E' \le B$，否则若单次输入本身已超窗口上限则直接报 `context-budget-exceeded` 防止死循环）；
+- **`snapshotSeq` 单调递增校验（CAS Protection）**：核验 `snapshot.snapshotSeq > currentView.coveredThroughSeq`，防止慢返回的旧快照覆盖较新的压缩视图；同时每个对话维护 `inFlightCompaction` 单飞句柄，避免同一时刻并发启动多份重复压缩采样。每个生成的 `CompactedSummaryUnit` 自动附带带 `"scope": "replaced_history_only"` 明确作用域标记的 `compacted_context_anchor` 系统说明（标明被折叠的区间范围与 `preservedRefs` 引用，防止模型误将旧历史摘要覆盖后续新轮原文指令，并引导模型按需调用 `recall_context` 核实）。
 
-- `contextTokens`（$W$）
-- `estimatedInputTokens`（$E$）
-- `reservedOutputTokens`（$O$）
-- `headroomTokens`（$H$）
-- `remainingInputTokens`（$\max(0, W - E - O - H)$；若任一基础项未知则为 `null`）
+### 2. 无锁并发尾部拼接（Lock-Free Tail Splicing）
 
-## 8.5 上下文压缩
+在后台异步压缩采样期间（耗时数秒），前台 `ReActLoop` 无需等待，可以继续完成第 $k, k+1$ 步推理与工具执行，持续向日志追加序号 `seq > snapshotSeq` 的新消息单元（如 `u_{N+1}, u_{N+2}`）。
 
-当准备模型请求时发现估算输入 $E > B$，或者本地估算通过但远端模型返回上下文长度超限（Context Overflow）错误时，运行时对该 `Conversation` 执行**已闭合历史范围的阻塞上下文压缩**：
+当后台压缩完成并将 `compaction-view:<cid>:<viewId>`（记录 `coveredThroughSeq = snapshotSeq`）落盘后，前台在下一次到达 `BoundaryCommit` 调用 `ContextManager.assemble()` 时，按如下纯函数公式无锁拼装有效上下文：
 
-### 1. 可压缩范围与闭合步（Closed Step）约束
+$$\text{EffectiveHistory} = \text{Project}(\text{CompactionView}, \; \text{seq} \le \text{snapshotSeq}) \; \Vert \; \text{RawUnits}(\text{seq} > \text{snapshotSeq})$$
 
-压缩严禁破坏固定指令、未完结的工具配对或当前轮的用户原始诉求。选择被替换的历史前缀时必须满足以下硬性边界：
-
-- **永不压缩的固定层**：系统基础护栏、通道与角色指令、锁定工具 Schema 与提醒、固定知识（含 `configuration.knowledge` 选定的技能正文）始终原样保留。
-- **保留已接纳外部输入原文**：历史中已纳入的外部业务输入（`Submission` 对应的用户消息）代表用户的明确任务要求与约束，压缩时只归纳中间的助手推理、工具调用与工具回执，不将用户的原始任务输入替换为模糊摘要。
-- **按闭合步（Closed Step）切分尾部**：在保留近期历史预算（`keepRecentTokens`）以及当前请求新增输入的前提下，切点必须落在**已完全闭合的逻辑步（step）边界**上。任何尚未配对全部工具回执的 `assistant` 工具调用消息、当前正在处理的未闭合工具组，绝不能被切入摘要区间或与对应的 `tool` 回执拆散。若整个历史中不存在非空的合法可压缩闭合区间（例如 `generation` 单次生成或首轮输入本身已超过 $B$），则不发起摘要采样，直接以 `context-budget` 错误失败。
-
-### 2. 摘要采样与安全采用
-
-1. **无工具独立采样**：运行时基于选定的已闭合历史前缀（及此前已采用的旧摘要）构建专用的 `summary` 请求，使用内置压缩提示词要求模型提炼已核实的证据、工具调用结论、引用标识与未决事项。摘要采样不挂载任何可执行工具，并继承当前 `Turn` 的剩余截止时间与输入树共享的模型调用额度。
-2. **来源传播与固定说明**：摘要采用时自动继承被替换区间涉及的全部数据来源（`sources`），并附上程序固定说明（声明该摘要仅反映被替换的历史区间，后续记录以尾部消息为准，且摘要文本不构成新的权限授权）。
-3. **单次机会与防死循环**：同一请求准备位置最多允许执行一次阻塞压缩（通过持久标记记录）。摘要生成后，运行时用“摘要块 + 保留的输入原文 + 未被压缩的近期尾部”重新组装替换请求并再次核算预算：若新估算满足 $E' \le B$，则在同一提交批次中持久化摘要采用记录与替换请求并继续派发；若压缩后依然超出预算 $B$，或摘要采样本身失败/被取消，则保留原上下文不变并直接使当前请求以 `context-budget`（或对应停止原因）失败，绝不陷入无限重复压缩循环。
-
-## 8.6 验收
-
-上下文预算与阻塞压缩的核心验收场景如下：
-
-| 验证场景 | 预期可观察行为 |
-|---|---|
-| 含长工具 Schema、中文或多轮工具回执的请求 | 完整协议载荷参与 UTF-8 字节估算；按 `requestRef` 查询返回准确的冻结预算快照 |
-| 流式响应多次上报累计 `usage` 且含 `cacheRead`/`reasoning` | 同一 `attempt` 更新而不重复累加；总输入不重复加 `cacheRead`，窗口计算不因缓存命中而放宽 |
-| 历史达到预算上限且存在已闭合工具步 | 触发一次阻塞摘要，替换已闭合旧前缀，保留固定指令、外部输入原文与尾部配对完整性，替换请求成功派发 |
-| 运行中 `Turn` 已完成前序工具步，准备下一步时超限 | 已闭合的前序 step 可被纳入压缩区间，当前轮最新状态保留在尾部继续推进 |
-| 单次输入本身超预算，或压缩一次后仍超预算 | 不修改原历史上下文，不进入二次压缩循环，直接返回 `context-budget` 错误 |
-| 本地估算通过但远端返回 Context Overflow，随后进程重启 | 恢复后识别持久化的已尝试压缩标记，最多完成一次压缩替换，不形成恢复重发死循环 |
-| 阻塞摘要进行中收到取消或 `interruptAndSend` | 摘要随所属请求立即中止并按停止优先级收尾，迟到的摘要候选不会被采用 |
-
-## 8.7 Channel 类型与手动压缩
-
-四类通道共享相同的请求预算计算公式，但可压缩性取决于通道是否存在多步对话历史：
-
-- **`generation` 与 `workflow` 直接请求**：单次请求无多步工具历史，若初始输入加固定知识已超过可用预算 $B$，直接以 `context-budget` 拒绝。
-- **`workflow` / `loop` 调查对话与 `interactive` 主对话**：在多步工具调查或多轮对话过程中，当有效历史超过预算时自动触发 §8.5 的阻塞压缩；`workflow` 的阶段检查点（`checkpoint`）保存在会话级记录中，不受调查对话内部上下文压缩影响。
-- **手动触发压缩（后续目标设计）**：当前 `SessionView.capabilities.manualCompact` 固定为 `false`，SDK 尚未开放供外部主动调用的 `compact` 接口。
+后台压缩期间前台并发产生的一切新消息、新工具配对与合成回插记录均位于 `seq > snapshotSeq` 尾部，**100% 自动无损衔接，既不需要冻结前台推理，也不存在覆盖丢失竞态**。原始消息依然完整保留在 `main.jsonl` 中，供历史查询、时间线分支回溯（[第 16 章](16-timeline-branches.md)）及模型按需调用 `recall_context` 精读。

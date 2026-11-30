@@ -315,7 +315,7 @@ fn cache_own_workflow_and_loop_do_not_read_snapshot_and_reject_bad_owners_before
         let mut bad_batches = Vec::new();
         for (field, value) in [
             ("purpose", json!("summary")),
-            ("origin", json!("interactive-turn")),
+            ("origin", json!("conversation-turn")),
             ("requestRef", json!("wrong")),
             ("requestRef", json!(null)),
             ("owner", json!({})),

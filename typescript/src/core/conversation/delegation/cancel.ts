@@ -1,23 +1,39 @@
-/** conversation_cancel: stop one direct child and its descendants. */
+/** Built-in `conversation_cancel` strict-descendant subtree cancellation handler (Layer 3). */
 import { ServiceError } from '../../../errors/serviceError.js';
-import type { Caller, DelegationState } from './state.js';
-import { childrenOf } from './state.js';
-import type { Child } from './child.js';
-import { closeSubtree } from './child.js';
+import { isJsonObject } from '../../../util/json.js';
 
-/** Cancel one direct child subtree; the receipt reports its final status. */
-export async function runCancel(state: DelegationState, caller: Caller, prepared: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const conversationId = prepared.conversationId;
-  if (typeof conversationId !== 'string') throw new ServiceError('invalid-arguments');
-  const target = directChild(state, caller.turnId, conversationId);
-  if (target === undefined) throw new ServiceError('conversation-forbidden', 403);
-  const status = target.record.status;
-  if (status !== 'working') return { conversationId, status };
-  closeSubtree(state, target, 'cancelled', 'cancelled');
-  return { conversationId, status: 'cancelled' };
+export type CancelArguments = {
+  readonly targetId: string;
+};
+
+export function parseCancelArguments(value: unknown): CancelArguments {
+  if (!isJsonObject(value) || typeof value.targetId !== 'string' || value.targetId.trim().length === 0) {
+    throw new ServiceError('invalid-arguments');
+  }
+  return { targetId: value.targetId.trim() };
 }
 
-/** The direct child of one turn carrying one conversation id, when present. */
-function directChild(state: DelegationState, turnId: string, conversationId: string): Child | undefined {
-  return childrenOf(state, turnId).find(child => child.record.conversationId === conversationId);
+export type CancelPort = {
+  readonly callerId: string;
+  isDescendant(ancestorId: string, targetId: string): boolean;
+  hasConversation(conversationId: string): boolean;
+  cancelSubtree(targetId: string): Promise<{ readonly cancelledIds: readonly string[]; readonly cancelledInteractions: number }>;
+};
+
+export async function runConversationCancel(args: CancelArguments, port: CancelPort): Promise<Record<string, unknown>> {
+  if (!port.hasConversation(args.targetId)) {
+    throw new ServiceError('conversation-not-found', 404, { conversationId: args.targetId });
+  }
+  if (!port.isDescendant(port.callerId, args.targetId)) {
+    throw new ServiceError('not-descendant', 403, {
+      callerId: port.callerId,
+      targetId: args.targetId,
+    });
+  }
+  const result = await port.cancelSubtree(args.targetId);
+  return {
+    targetId: args.targetId,
+    cancelledIds: result.cancelledIds,
+    cancelledInteractions: result.cancelledInteractions,
+  };
 }

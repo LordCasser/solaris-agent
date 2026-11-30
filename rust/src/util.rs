@@ -3,13 +3,17 @@
 //! 每项进入这里之前先回答“为什么没有所有者”;需要决定授权、提交、重试
 //! 或恢复资格的逻辑留在拥有该状态的模块。
 
-mod ids;
+pub mod base64;
+pub(crate) mod ids;
 mod json_copy;
 pub mod time;
 
+#[allow(unused_imports)]
 pub(crate) use ids::{is_uuid, new_ref};
+#[allow(unused_imports)]
 pub(crate) use json_copy::clone;
 
+#[allow(unused_imports)]
 pub(crate) use time::{
     Timer, call_later, deadline_after, epoch_ms, expired, iso_at, now, remaining,
 };

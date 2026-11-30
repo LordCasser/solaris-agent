@@ -1,4 +1,5 @@
 /** Wire vocabulary of one model send: payload, stream events and complete result. */
+import type { ReasoningEffort } from '../definitions/configOptions.js';
 import type { Provider } from '../definitions/provider.js';
 
 export type UsageField = 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'reasoning';
@@ -11,14 +12,56 @@ export type Usage = {
   reasoning?: number;
 };
 
+export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+
+export type InputContentPart =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image'; readonly mediaType: ImageMediaType; readonly data: string };
+
+export type StoredMessagePart =
+  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'image';
+      readonly mediaType: ImageMediaType;
+      readonly bytes: number;
+      readonly sha256?: string;
+      readonly data?: string;
+      readonly artifactRef?: string;
+      readonly width?: number;
+      readonly height?: number;
+    };
+
+export type ModelMessagePart =
+  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'image';
+      readonly mediaType: ImageMediaType;
+      readonly bytes?: number;
+      readonly sha256?: string;
+      readonly data?: string;
+      readonly artifactRef?: string;
+      readonly width?: number;
+      readonly height?: number;
+    };
+
 export type ModelToolCall = { id: string; name: string; arguments: string };
 
-export type ContentBlock = { type: 'text' | 'reasoning'; text: string };
+export type ContentBlock =
+  | { type: 'text'; text: string }
+  | {
+      type: 'reasoning';
+      text: string;
+      signature?: string;
+      redactedData?: string;
+      encryptedContent?: string;
+      reasoningId?: string;
+    };
 
 export type ModelMessage =
-  | { role: 'system' | 'user'; content: string }
-  | { role: 'assistant'; content: string; toolCalls?: ModelToolCall[]; blocks?: ContentBlock[] }
-  | { role: 'tool'; content: string; callId: string };
+  | { role: 'system'; content: string }
+  | { role: 'user'; content: string; parts?: readonly ModelMessagePart[] }
+  | { role: 'assistant'; content: string; model?: string; toolCalls?: ModelToolCall[]; blocks?: ContentBlock[]; synthetic?: true }
+  | { role: 'tool'; content: string; callId: string; parts?: readonly ModelMessagePart[]; isError?: boolean; synthetic?: true };
 
 export type ModelTool = { name: string; description: string; parameters: unknown };
 
@@ -26,7 +69,16 @@ export type ModelPayload = {
   model: string;
   messages: ModelMessage[];
   tools?: readonly ModelTool[];
+  /** Explicit tool choice override (`'none'` used by `conversation.sideband` to preserve Prefix KV Cache). */
+  toolChoice?: 'auto' | 'none';
+  /** Optional JSON Schema response format constraint for structured sideband / compaction outputs. */
+  responseFormat?: {
+    readonly type: 'json_schema';
+    readonly name: string;
+    readonly schema: Record<string, unknown>;
+  };
   maxOutputTokens: number;
+  effort?: ReasoningEffort;
 };
 
 export type ModelResult = {
@@ -47,12 +99,6 @@ export type ModelRequest = {
   provider: Provider;
   payload: ModelPayload;
   secret: string;
-  /** Built-in transport evidence. Not a stream event, so existing consumers stay exhaustive.
-
-      The built-in adapter calls this once after a 2xx `text/event-stream` response
-      has headers and a body, and before it reads the first token. A custom adapter
-      may call it at an equivalent point. Absent means that adapter has no earlier
-      evidence; the attempt then confirms from the first provider event instead. */
   onTransportConfirmed?: () => void;
 };
 

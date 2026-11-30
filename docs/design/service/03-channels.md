@@ -1,97 +1,138 @@
-# 3. Channel 定义
+# 3. Profile 角色契约、轮次交付策略与宿主层业务编排
 
-本章定义四类业务通道（`generation`、`workflow`、`interactive`、`loop`）的装配结构、SDK 执行接口、分阶段调查规划设计、四个典型业务场景的落地方式，以及固定间隔 `loop` 的调度与恢复规则。
+> **架构演进说明**：本章取代早期架构中的四类预置通道（`generation` / `workflow` / `interactive` / `loop`）定义。最终架构将 SDK 核心收敛为纯粹的对话原语层，通过声明式角色画像 **`Profile`** 与三态轮次交付策略 **`CompletionPolicy`** 描述单个对话的能力边界、人机交互权限与结项契约；多阶段流程、外部事件循环与业务权限判定全部上移至宿主编排层实现。
 
-- **当前已实现范围（v0.2.0）**：四类通道的完整生命周期、工具三级过滤、workflow 稳定 `key` 直接请求（含同 key 在途唯一约束）与单轮调查子对话（含同阶段多 key 并行调查与必备 `end` 工具）、workflow 通道级期限（`deadlineMs`）、已提交工具事实读取、`interactive` 多模式输入（`followUp`/`steer`/`interruptAndSend`）与 `loop` 固定间隔调度均已在三语言交付。
-- **后续阶段目标设计**：由总控规划模型产生产生阶段列表并在运行中按 `planChange` 动态增删阶段的声明式模板（`plannedInvestigation`，§3.2）仍属后续设计，当前宿主可直接通过 `advance(checkpoint, context)` 编码固定或条件分支流程。
+## 3.1 取消四类固化通道的架构动因
 
-## 3.1 四类 channel 与 SDK 入口
+早期版本将对话调度限制在 `generation`、`workflow`、`interactive`、`loop` 四种预设通道中，在复杂业务落地时产生了三类结构性摩擦：
 
-| 通道类型 | 核心执行结构 | 输入接纳与输出交付 |
+1. **阶段外校验导致上下文与远端缓存浪费**：在旧 `workflow` 中，确定性证据核验位于子对话外部的宿主 `advance` 回调中。一旦单轮调查对话 `research-0` 产出的候选未通过业务规则校验，由于该调查对话已关闭，宿主只能丢弃其全部工具证据与远端 Prefix KV Cache，重新拉起 `research-1` 从头重跑工具。
+2. **固定间隔 `loop` 无法对齐业务日历与事件驱动**：硬编码在 SDK 内部的 `anchor + k × intervalMs` 定时器无法感知金融休市日历、突发告警流或自适应退避，在无事发生的窗口仍周期性唤醒大模型空转。
+3. **跨通道能力割裂**：四类通道本质上只是对同一套 `Conversation` 机制施加了互斥限制（例如调查子对话不能跨轮保留上下文继续追问、多阶段流程运行中难以按需开启 HITL 向用户发起提问或审批）。
+
+剥离四类固化通道后，所有对话统一由 `Profile` 声明能力契约，多轮待命复用、结构化契约校验、统一 HITL 交互、异步工具并发与旁路采样可在任意对话上正交开启。
+
+## 3.2 `Profile`：声明式角色与能力契约
+
+`Profile` 是在 `Server` 初始化时注册的角色定义模板（纳入 `implementationHash` 一致性校验），创建任何 `Conversation` 时均通过 `profileId` 绑定其基础契约：
+
+```ts
+export interface ProfileDefinition<TOutput = unknown> {
+  readonly id: string;
+  /** 角色核心职责与研判准则（注入模型上下文第 3 层） */
+  readonly instructions: string;
+  /** 模型目录绑定与推理强度范围 */
+  readonly models: {
+    readonly default: string;             // '<providerId>/<modelId>'
+    readonly allowed?: readonly string[];
+    readonly defaultEffort?: 'low' | 'medium' | 'high' | 'max';
+    readonly maxOutputTokens?: number;
+  };
+  /** 允许装配的领域业务工具白名单（省略时默认无领域工具） */
+  readonly tools?: readonly string[];
+  /** 对接统一 InteractionChannel 的人机交互配置（详见第 20 章） */
+  readonly humanInteraction?: {
+    /** 是否允许该对话主动向用户发起询问；同源决定是否装配 ask_user 系统工具及对应第 4a 层提示词 */
+    readonly allowAskUser?: boolean;
+    /** ask_user 超时时间与默认回退（默认超时向 LLM 返回用户超时未回复提示） */
+    readonly askTimeoutMs?: number;
+    readonly onAskTimeout?: 'return_timeout_notice' | 'fail_tool';
+    /** 领域工具权限审批超时时间与默认回退（默认超时拒绝并使该次工具调用失败） */
+    readonly approvalTimeoutMs?: number;
+    readonly onApprovalTimeout?: 'deny_and_fail';
+  };
+  /** 固定背景知识与技能目录快照配置 */
+  readonly knowledge?: {
+    readonly staticText?: string;
+    readonly skillsDirectory?: string;
+    readonly defaultSkills?: readonly string[];
+    readonly onDemandSkills?: readonly string[];
+  };
+  /** 轮次交付与确定性校验策略（缺省为 { mode: 'open' }） */
+  readonly completion?: CompletionPolicy<TOutput>;
+  /** 子对话委派与并发上限配置 */
+  readonly delegation?: {
+    readonly allowedProfiles: readonly string[];
+    readonly maxDepth: number;            // 允许的最大委派树层级深度
+    readonly maxActiveChildren: number;   // 即时处于活跃/挂起态的直接子对话槽位数上限
+    readonly defaultRetention?: 'persistent' | 'ephemeral';
+  };
+  /** 异步工具并发重叠与互斥配置（详见第 18/19 章，单一自动重叠调度模型） */
+  readonly toolScheduling?: {
+    readonly maxConcurrentTools?: number; // 并发执行池槽位数 N，缺省 1
+    readonly serialTools?: readonly string[];
+  };
+  /** 上下文窗口预算与压缩配置（详见第 8 章） */
+  readonly context?: {
+    readonly headroomTokens?: number;
+    readonly compaction?: {
+      readonly prompt?: string;           // 可自定义压缩导向提示词，省略时采用内置标准模板
+      readonly backgroundTriggerRatio?: number; // 触发后台异步压缩的预算比例软水位（如 0.75）
+      readonly model?: string;            // 省略时默认沿用当前对话生效模型以复用远端前缀缓存
+    };
+  };
+  /** 单轮自治软预算与单步活性看门狗配置（详见第 11 章） */
+  readonly limits?: TurnAndWatchdogLimits;
+}
+```
+
+### 出生边界锁定与运行期动态调整（`activeBinding`）
+
+- **出生工具天花板（`birthTools`）**：对话实例化时，`birthTools = intersect(profile.tools, requestedTools)` 持久化写入 `ConversationRecord`，任何后续运行期配置变更或 `reparent` 拓扑迁移均不可超出该集合。
+- **对话级人机询问开关（`allowAskUser`）**：既可在 `Profile` 中静态指定（例如主协调对话开启 `allowAskUser: true`，纯后台子对话默认 `false`），也可在宿主创建对话或切换某子对话至前台时通过 `Directive` 动态启用，同源控制 `ask_user` 工具与提示词装配。
+
+## 3.3 `CompletionPolicy`：三态轮次交付契约与原位自愈门控
+
+单轮 `Turn` 以何种条件判定完成并交付产出，由 `Profile.completion` 的三种自解释模式定义：
+
+```ts
+export type CompletionPolicy<TOutput = unknown> =
+  | { readonly mode: 'open' }
+  | {
+      readonly mode: 'strict';
+      readonly outputSchema: JsonSchema<TOutput>;
+      readonly validate?: (
+        candidate: TOutput,
+        ctx: TurnValidationContext,
+      ) => ValidationVerdict | Promise<ValidationVerdict>;
+    }
+  | {
+      readonly mode: 'collaborative';
+      readonly outputSchema: JsonSchema<TOutput>;
+      readonly validate?: (
+        candidate: TOutput,
+        ctx: TurnValidationContext,
+      ) => ValidationVerdict | Promise<ValidationVerdict>;
+    };
+
+export type ValidationVerdict =
+  | { readonly ok: true; readonly normalizedOutput?: unknown }
+  | { readonly ok: false; readonly feedback: string; readonly code?: string };
+```
+
+三种交付模式的行为契约对比如下：
+
+| 交付模式 | 是否挂载内置工具 `submit_turn_output` | 模型输出纯文本（无工具调用）时的运行时动作 | 模型调用 `submit_turn_output(candidate)` 时的运行时动作 | 典型角色定位 |
+|---|---|---|---|---|
+| **`open`**（开放回复模式，默认） | **不挂载** | 进入 `CompletionGate`，待后台在途工具与活跃子对话排空且无未读结果后，将该文本作为本轮产出闭合回 `Idle` | 按未启用工具返回配对错误回执并继续推理 | 开放式多轮对话主助手、自由探索协调员 |
+| **`strict`**（严格契约模式） | **挂载**（独占批次执行） | **不允许结项**：若单轮步数预算尚有余量，运行时自动追加系统纠正提示，要求模型调用 `submit_turn_output` 提交结构化结果 | 先校验 `outputSchema`，待在途任务排空后执行宿主 `validate(candidate, ctx)`：**通过**则落盘结构化产出闭合回 `Idle`（或 `ephemeral` 归档）；**未通过**则原位生成带 `feedback` 的错误工具回执，留在当前对话继续下一轮修正 | 定量分析与专项取证子对话、NL2SQL 生成器、确定性阶段处理器 |
+| **`collaborative`**（协同契约模式） | **挂载**（独占批次执行） | **允许阶段交互挂起**：排空在途任务后以对话回复 `{ kind: 'reply', text }` 正常回到 `Idle`，供用户或上级对话补充信息后发起下一轮 `followUp` | 与 `strict` 完全一致：通过 `outputSchema` 与 `validate` 核验后以正式契约 `{ kind: 'contract', data: TOutput }` 结项；未通过则原位回插错误回执驱动自愈 | 需求澄清与结构化交付一体化的专家代理、带交互确认的方案规划器 |
+
+> **在 `strict` 流程中结合 HITL 提问**：即使某个对话采用 `strict` 严格契约模式（不允许用纯文本随意结束整个 `Turn`），只要为其开启了 `humanInteraction.allowAskUser: true`，它依然可以在本轮执行中途随时调用内置 `ask_user` 工具通过 `InteractionChannel` 向用户澄清模糊条件、拿到答复（或超时提示）后在同一 `Turn` 内继续调用 `submit_turn_output` 交付结构化契约产出！这完美覆盖了“半确定性固定契约流程 + 中途 HITL 交互 + 组合工具调用”场景。
+
+## 3.4 宿主编排层标准落地模式（替代原四类通道）
+
+在统一的 `Session`、`Conversation`、`Profile` 与 `InteractionChannel` 原语之上，宿主应用可用简洁直观的控制代码表达任意业务拓扑：
+
+| 业务场景类型 | 宿主编排层组合方式 | 相比旧固化通道的优势 |
 |---|---|---|
-| `generation` | 单次无工具模型请求 + `readOutput` 校验，不创建 `Conversation` 或 `Turn` | 每个会话接纳唯一一条外部输入；仅在完整输出通过校验落盘后交付结果 |
-| `workflow` | 宿主程序通过持久化 `checkpoint` 驱动 `initial` 与 `advance`，按阶段发起直接请求或创建单轮调查 `Conversation` | 接纳一条初始输入（`rewind` 后支持新 `requestId` 显式续行）；公开阶段进度与校验后的最终结果 |
-| `interactive` | 维护持续的主 `Conversation`，支持多轮 `followUp`、同轮 `steer` 补充与 `interruptAndSend` 打断重发 | 公开当前分支消息历史、流式 `text`/`reasoning` 预览、工具活动与每轮结构化输出 |
-| `loop` | 在同一会话内维护固定间隔调度器，每次触发生成一条独立 `Submission` 并执行一轮完整 `workflow` | 首次外部输入启动调度，后续轮次由运行时自动按节拍接纳；轮次不重叠、错过不补跑、不自动串联历史上下文 |
+| **单轮受控结构化生成**（原 `generation`） | 配置 `tools: []`、`completion: { mode: 'strict', outputSchema, validate }` 的 `Profile`；向对话发送一条 `followUp` 获取结构化结果 | 初次输出若违反业务白名单或语法约束，可在同一轮内基于 `validate` 回执原位自动修复，无需宿主手写拼接历史重试 |
+| **带 HITL 的半确定性流水线**（原 `workflow`） | 宿主按业务状态机串联专项对话（设为 `strict` + `validate` + 按需 `allowAskUser` / 工具 `approvalPolicy`），通过 `session.interactions` 对接企微/工单审批 | 专项对话跨阶段保留完整上下文与远端缓存；中途审批或询问统一走 `InteractionChannel` 并具备默认超时兜底，不永久卡死流水线 |
+| **多智能体交互工作台**（原 `interactive`） | `'main'` 开启 `delegation` 与 `allowAskUser: true`；模型按需派生子对话协作，宿主可随时 `setForeground(childId)` 切换人工交互焦点 | 打通子对话跨轮存活复用、挂起等待期间对外部 `steer` 的即时响应，以及主/子对话焦点自由切换 |
+| **日历与事件驱动巡检**（原 `loop`） | 宿主使用自身业务调度器（交易日历触发器、告警流消费者、自适应退避队列）在有效业务窗口调用 `session.directive({ control: 'followUp', ... })` | 彻底消除休市/空闲窗口的无意义轮询唤醒，且支持依赖 `ContextManager` 异步压缩沉淀跨周期记忆 |
 
-### 对话配置与工具选择
+## 3.5 与上下游运行时模块的协作边界
 
-通道与对话的工具权限遵循确定性的集合交集规则：
-
-| 配置位置 | 职责与权限边界 |
-|---|---|
-| `server.registeredTools` | 全局登记本机工具与远端 MCP 工具的定义、来源规则与执行函数；仅登记不代表向通道开放 |
-| `channel.tools` | 声明当前通道允许使用的用户工具上限（省略时默认无用户工具）；`read_artifact` 需在此显式启用 |
-| `conversation.tools` | 具体对话选用的工具集：省略时继承 `channel.tools`；传入 `[]` 时禁用全部用户工具；传入列表时与 `channel.tools` 求交集 |
-| `execute.configurations` | `workflow` / `loop` 中供宿主代码按 `configurationKey` 选用的具名 `ConversationConfig` 映射表 |
-| `interactive.conversation` | `interactive` 主对话使用的 `ConversationConfig` |
-| `delegation.targets` | 允许模型通过 `conversation_create` 动态创建的子对话候选配置映射表（与 `execute.configurations` 命名空间独立） |
-
-每个 `ConversationConfig` 包含 `model`（完整 `providerId/modelId`）、`instructions`、可选 `sampling`、可选 `context`（`headroomTokens`、`keepRecentTokens`）与可选 `tools`。调查及委派目标声明 `end` 输出 Schema。interactive 主对话使用[最终助手回复](../runtime/05-conversations.md#512-最终回答与配对完整性)完成。通道级固定知识通过 `channel.knowledge` 提供，允许会话内选择的技能目录与调用预算通过 `channel.configuration` 声明。
-
-### Workflow 与 Loop 的程序控制接口
-
-在 `workflow` 与 `loop` 通道中，宿主提供 `initial(input)`、`advance(checkpoint, context)` 以及可选的同步进度投影函数 `progress(checkpoint)`：
-
-- `initial(input)` 在首次接纳输入（或接纳新轮次）时根据解析后的输入生成初始 `checkpoint`，并与接纳记录同批持久化；进程恢复时直接从已保存的 `checkpoint` 进入 `advance`，绝不重复执行 `parseInput` 或 `initial`。
-- `advance(checkpoint, context)` 接收当前检查点快照与受控执行上下文 `context`，可使用以下原语推进工作：
-
-| `context` 方法 | 行为语义与幂等边界 |
-|---|---|
-| `request(key, configurationKey, material, options?)` | 发起或读取一次无工具的直接模型请求。稳定 `key` 在当前输入内唯一绑定配置与材料；已完成时直接返回缓存响应，同一 `key` 禁止并发发起第二个在途调用 |
-| `investigate(key, configurationKey, material, deadlineAt?)` | 创建或读取一个拥有独立上下文与工具循环的单 `Turn` 调查 `Conversation`。调查对话必须通过内置 `end` 工具提交符合 `end` Schema 的结构化候选；若模型未调工具直接停止，运行时在剩余额度内自动追加纠正提示要求补调 `end` |
-| `toolFacts(query)` / `readToolValue(query)` | 按调查引用与稳定提交边界分页只读查询已闭合工具调用的事实记录（状态、参数与结果摘要），或按 UTF-8 字节边界分段读取大体积参数与原始证据 |
-| `save(checkpoint)` | 在当前步发起的请求与调查全部闭合收尾后，原子保存新 `checkpoint`（及 `progress(checkpoint)` 生成的公开进度快照），驱动工作流进入下一阶段 |
-| `finish(candidate)` | 在所有子工作闭合收尾后，使用通道 `readOutput` 校验 `candidate` 并原子提交当前业务输入的 `completed` 终态 |
-
-宿主可在单次 `advance` 中并发发起多个不同稳定 `key` 的 `investigate` 或 `request` 并通过 `Promise.all` / `asyncio.gather` / `tokio::join!` 等待它们全部返回；运行时在单会话串行队列内按 `key` 合并状态，待全部并发子调查收尾后再执行 `save` 或 `finish`。此外，`workflow` 通道定义支持声明通道级 `deadlineMs`，在未显式传入输入级截止时间时自动为每次执行绑定总时限。
-
-## 3.2 计划驱动的分阶段调查（后续扩展设计）
-
-> **状态说明**：本节描述在 `advance` 原语之上构建“总控规划器生成阶段计划 + 阶段调查返回 `planChange` 动态增删后续阶段”的高层模板（`plannedInvestigation`）。当前 `v0.2.0` 已交付底层的多阶段 `checkpoint`、稳定 `key` 调查、受监督子委派与工具事实核验原语；动态计划修订模板留作后续扩展（见 [PRD W-06](../../prd/workflow.md)）。
-
-在分阶段调查模式中，复杂研判任务被拆解为“规划（Planner）→ 逐阶段专项取证（Stage Investigation）→ 汇总报告（Reporter）”三个层次：
-
-1. **阶段隔离上下文**：每个调查阶段只接收当前阶段的目标与必要前序结论摘要，在各自独立的 `Conversation` 中执行高频工具查询，仅将经过核实的阶段结论（`StageResult`）与关键证据引用写回会话 `checkpoint`，避免第一阶段的海量原始日志撑爆后续阶段的上下文窗口。
-2. **受控动态计划修订（`planChange`）**：当某个阶段取证发现新线索（如确认横向移动涉及新主机）需要追加后续调查阶段时，子调查仅在 `end` 结构中提交修订建议；由总控流程在阶段边界校验总阶段数上限（`maxStages`）、修订次数上限（`maxPlanRevisions`）且不触碰已完成阶段前缀后，与新 `checkpoint` 同批原子提交。
-
-## 3.3 固定流程与 SDK 使用方式
-
-在绝大多数生产场景（如标准化的告警富化或三步研判流水线）中，调查阶段顺序由业务逻辑确定，无需额外调用规划模型动态生成阶段表。业务开发者直接使用 `workflow` 通道的 `initial` 与 `advance` 编写类型安全的阶段状态机：
-
-1. `initial(input)` 返回 `{ stage: "enrich", alertId: input.alertId }`；
-2. `advance` 在 `stage === "enrich"` 时调用 `context.investigate("enrich-host", "enricher", ...)`，读取返回的候选与 `context.toolFacts(...)` 核验关键取证工具确已成功执行后，调用 `context.save({ stage: "verdict", enrichment })`；
-3. `advance` 在 `stage === "verdict"` 时调用 `context.request("final-verdict", "analyst", ...)` 生成最终研判结构体，最后调用 `context.finish(verdict)` 完成整单交付。
-
-这种模式将确定性的阶段流转、证据门槛校验交给宿主代码，而将灵活的多步工具查询与归纳交给阶段调查对话，兼顾了工程可控性与调查深度。
-
-## 3.4 四个场景如何落地
-
-下表总结四个典型业务场景如何映射到四类通道配置：
-
-| 业务场景 | 通道类型 | 关键配置与执行特征 |
-|---|---|---|
-| 自然语言转 SQL（NL2SQL） | `generation` | 无用户工具；固定知识注入表结构说明；`readOutput` 校验单条只读 `SELECT` 语法与表名白名单，不合格直接报错 |
-| 告警研判工作流 | `workflow` | 配置资产、日志、情报等只读查询工具及调查 `end` Schema；`advance` 分阶段取证并核对 `toolFacts`，最后汇总结构化研判报告 |
-| 交互式威胁狩猎 | `interactive` | 配置主对话查询工具与可选 `delegation` 子调查；开启 `followUp`、`steer`、`interruptAndSend` 与空闲安全点 `rewind` |
-| 周期性安全巡检 | `loop` | 复用 `workflow` 阶段执行器并配置固定 `intervalMs`；首轮输入锚定巡检范围，各轮独立取证并归档单轮报告 |
-
-## 3.5 固定间隔 loop
-
-`loop` 通道用于在同一持久会话内按固定时间间隔周而复始地执行一项确定性 `workflow`，其调度与生命周期遵循以下严格契约（公开规格见 [loop-channel](../../../openspec/specs/loop-channel/spec.md)）：
-
-### 1. 首次接纳锚点与非重叠节拍
-
-- **启动与首轮立即执行**：会话创建后初始处于 `idle` 状态，不自动触发任何工作。调用方首次调用 `submit` 提交业务输入时，运行时在同一提交批次中冻结该输入内容作为长期调度的固定模板、记录首次接纳时间戳作为调度锚点（`anchor`）、立即接纳并启动第 1 轮执行，并将下一次计划触发时间设为 `nextAt = anchor + intervalMs`。启动后，`loop` 会话拒绝接纳第二个外部 `submit` 输入。
-- **固定节拍与漏点跳过**：每当一轮执行进入终态（`completed`、`failed` 或仅针对当前轮的 `cancelled`）并完成收尾后，调度器根据当前时间 `now` 与初始锚点计算未来的下一个触发点：
-  $$\text{nextAt} = \text{anchor} + k \times \text{intervalMs} \quad (\text{取满足 } \text{nextAt} > \text{now} \text{ 的最小正整数 } k)$$
-  若某一轮执行耗时较长或服务曾停机，导致跨过了中间一个或多个计划时间点，被跨过的历史时间点一律跳过，绝不排队补跑或并发启动重叠轮次。
-- **轮次上下文隔离**：每次定时触发时，调度器在同一提交批次中创建一条带有内部唯一 `requestId`、记录计划时间 `scheduledAt` 与本轮 `deadlineAt` 的新 `Submission` 及初始 `workflow` 检查点。每一轮均从干净的初始上下文开始执行，不自动拼接上一轮的对话历史。
-
-### 2. 权限、双粒度取消与显式恢复
-
-- **逐轮权限复核**：定时调度不持有永久免检票据。每次到达 `nextAt` 准备接纳新轮次时，运行时重新调用宿主 `authorize` 核对当前主体的 `execute` 权限；若权限被拒或未知，调度器暂停触发并将 `loop.status` 置为 `blocked`，待宿主修复后通过显式 `recover` 恢复。
-- **双粒度取消（`scope`）**：
-  - `scope: "session"`（默认）：持久化停止整个 `loop` 调度（将 `loop.status` 收尾为 `stopped`），即使当前处于两轮之间的 `waiting` 空闲期或尚未首次提交也立即生效；若当前有在途轮次，同时取消该轮并等待有限收尾。停止后不再触发任何未来轮次。
-  - `scope: "current-turn"`：仅取消当前正在运行的这一轮 `Submission` 并等待其收尾，长期调度保持有效，收尾后继续等待下一个未来 `nextAt` 触发点（若当前无活动轮次则返回 `nothing-to-cancel`）。
-- **状态投影与恢复**：会话视图中的 `loop` 字段实时投影 `{status, intervalMs, nextAt?, reason?}`（其中 `status` 取值为 `idle`、`waiting`、`working`、`blocked`、`stopping`、`stopped`）。进程重启后显式调用 `recover` 时，先处理已保存的停止决定与当前活动轮的到期收尾，再恢复未完结的活动轮或重新挂载指向未来 `nextAt` 的定时器。
+1. **与 `ContextManager` 及请求组装层（[第 15 章](../runtime/15-context.md)）**：`Profile.instructions` 注入第 3 层角色指令；运行时根据 `Profile` 启用的内置能力（含 `allowAskUser`）同源生成第 4a 层内置运行时工具说明；提取当前激活 `activeBinding.tools` 中各领域工具的 `usagePrompt` 拼装第 4b 层领域工具规范。
+2. **与 `InteractionChannel`（[第 20 章](../runtime/20-human-interaction-channel.md)）**：`Profile.humanInteraction` 提供该角色下 `ask_user` 与 `tool_approval` 的开关、默认超时阈值与超时回退策略。
+3. **与 `ConversationRegistry`（[第 5 章](../runtime/05-conversations.md)）及 `ReActLoop`（[第 19 章](../runtime/19-async-react-and-directive-state-machine.md)）**：子对话工具上限由子 `Profile.tools` 独立决定；`submit_turn_output` 在 `CompletionGate` 完成在途排空后运行 `CompletionPolicy.validate`。

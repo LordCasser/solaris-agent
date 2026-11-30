@@ -8,8 +8,9 @@
 //! 不承载参数或结果正文,也不承载上游散文:唯一进入 details 的上游字段是那个
 //! 受控 ASCII token(上游 `message`/错误正文/原始帧都不复制)。
 //! 重试裁决与持久错误投影归各自所有者(session、core/model、core/tool)。
-//! 输入树额度用尽时写在输入上的终态 code 是 `model-call-limit` 与
-//! `tool-call-limit`：超额模型请求不冻结，超额工具批次先保存为未执行再整单失败。
+//! 三层配额保护（Layer 2）的 Turn 级硬限 code 为 `turn-step-limit`、`turn-model-limit`、
+//! `turn-tool-limit`、`turn-duration-exceeded`；工具级超时在单个调用上记 `tool-timeout`；
+//! 会话级累计 Token 水位触发 `Paused(quota_paused)` 而非硬失败。
 
 use std::fmt;
 
@@ -46,11 +47,6 @@ impl Error {
             retry_after_ms: 0,
             details: None,
         }
-    }
-
-    /// 期限到达:持久化的终态原因 code,不作为对外服务错误抛出。
-    pub(crate) fn deadline() -> Self {
-        Self::new("deadline", 503)
     }
 
     /// 附上结构化定位详情;它和 code 一样属于可观察错误合同。

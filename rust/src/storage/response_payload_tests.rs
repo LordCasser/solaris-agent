@@ -35,7 +35,7 @@ fn source() -> Value {
 
 fn original_request(result: &Value) -> Value {
     json!({"id":"request:original","value":{
-        "requestRef":"original","purpose":"answer","origin":"interactive-turn",
+        "requestRef":"original","purpose":"answer","origin":"conversation-turn",
         "owner":{"submissionId":"old-input","turnId":"old-turn","conversationKey":"conversation:main"},
         "historySource":source(),"model":"provider/model","result":result
     }})
@@ -56,7 +56,7 @@ fn payload_request(reference: &str, message: &Value) -> Value {
     let mut history = source();
     history["untilCommit"] = json!(2);
     json!({"id":format!("request:{reference}"),"value":{
-        "requestRef":reference,"purpose":"answer","origin":"interactive-turn",
+        "requestRef":reference,"purpose":"answer","origin":"conversation-turn",
         "owner":{"submissionId":"new-input","turnId":"new-turn","conversationKey":"conversation:main"},
         "historySource":history,"model":"provider/model","maxOutputTokens":200,
         "messages":[{"role":"system","content":"fence"},message,
@@ -265,7 +265,7 @@ fn payload_original_cid_cross_turn_and_ask_target_source_ignore_latest_mirror() 
         (
             "next",
             "answer",
-            "interactive-turn",
+            "conversation-turn",
             json!({"submissionId":"new-input","turnId":"new-turn","conversationKey":"conversation:main"}),
         ),
         (
@@ -277,7 +277,7 @@ fn payload_original_cid_cross_turn_and_ask_target_source_ignore_latest_mirror() 
         (
             "summary",
             "summary",
-            "interactive-turn",
+            "conversation-turn",
             json!({"submissionId":"new-input","turnId":"new-turn","conversationKey":"conversation:main"}),
         ),
         (

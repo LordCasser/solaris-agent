@@ -1,248 +1,293 @@
-/** Copy one admitted input's fixed selection onto the request about to freeze.
-
-    The input record holds the resolved values: host defaults over the explicit
-    layer at the instant it was admitted. Dispatch reads that copy for the model
-    key, output budget, ordinary tools, instruction preset and `skill:` sources;
-    it never reads the session's current explicit layer. A record written before
-    selections existed keeps the caller's binding.
- */
-import { ServiceError } from '../../errors/serviceError.js';
-import { modelBindingHash } from '../../definitions/provider.js';
+/** Co-located runtime capability assembly (Layer 4a), domain tool usagePrompt assembly (Layer 4b), and model binding. */
+import type { ReasoningEffort } from '../../definitions/configOptions.js';
+import type { ProfileDefinition } from '../../definitions/profile.js';
 import type { Provider, ProviderModel } from '../../definitions/provider.js';
-import type { ModelMessage, ModelTool } from '../../llm/types.js';
-import { isJsonObject } from '../../util/json.js';
-import { CONVERSATION_KEY } from '../conversation/conversation.js';
-import type { FrozenRequest, RequestSource } from './request.js';
+import { splitModel } from '../../definitions/provider.js';
+import type { ToolDefinition } from '../../definitions/tool.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import type { ConversationRecord } from '../../records/conversation.js';
+import {
+  loadAskUserGuidance,
+  loadDelegationGuidance,
+  loadFence,
+  loadGuard,
+  loadSubmitOutputGuidance,
+} from '../context/messages.js';
+import {
+  ASK_USER_TOOL,
+  BACKGROUND_TASK_TOOL,
+  CONVERSATION_ASK_TOOL,
+  CONVERSATION_CANCEL_TOOL,
+  CONVERSATION_OBSERVE_TOOL,
+  CONVERSATION_SEND_TOOL,
+  CONVERSATION_SPAWN_TOOL,
+  LOAD_SKILL_TOOL,
+  READ_ARTIFACT_TOOL,
+  RECALL_CONTEXT_TOOL,
+  SEARCH_SKILLS_TOOL,
+  SEARCH_TOOLS_TOOL,
+} from '../tool/registry.js';
+import type { SkillCatalogEntry } from '../tool/skillTools.js';
+import { buildSubmitTurnOutputTool } from '../tool/submitTurnOutput.js';
+import { schedulingGuidance } from './schedulingPrompt.js';
 
-/** One admitted input record, as far as its stored selection is concerned. */
-export type SelectionRecord = { readonly selection?: unknown };
-
-/** A catalog entry together with the provider that owns its route. */
-export type ModelBinding = { provider: Provider; entry: ProviderModel };
-
-/** The host facts one stored selection resolves against. */
-export type SelectionHost = {
-  /** The binding for one `provider/model` key in the session's configured scope. */
-  bindingFor(model: string): ModelBinding | undefined;
-  /** The deployment's private instruction text of one selector's preset id. */
-  presetFor(selector: string, presetId: string): string | undefined;
+export type ModelBinding = {
+  readonly model: string;
+  readonly provider: Provider;
+  readonly entry: ProviderModel;
 };
 
-/** What one dispatch copies its selection from: the admitted record and its host facts. */
-export type SelectionSource = { readonly record: SelectionRecord; readonly host: SelectionHost };
-
-/** The parts of one frozen request a selection may replace.
-
-    `prefix` is the selector's own system-prefix assembly: only `main` and
-    `generate` replace it, because only those requests carry a deployment
-    instruction preset instead of their conversation's fixed contract.
-    `ordinary` names the declared user tools of this selector, so narrowing
-    leaves system tools (the end declaration, coordination) in place. */
-export type SelectionInput = {
-  record: unknown;
-  selector: string | null;
-  source: RequestSource;
-  binding: ModelBinding;
-  messages: ModelMessage[];
-  prefix?: (instructions: string) => string;
-  specs?: readonly ModelTool[];
-  ordinary?: readonly string[];
-};
-
-/** One request's fields after its input's selection was copied over them. */
-export type SelectedRequest = {
-  source: RequestSource;
-  binding: ModelBinding;
-  messages: ModelMessage[];
-  specs: readonly ModelTool[] | undefined;
-};
-
-function corrupt(): ServiceError {
-  return new ServiceError('corrupt-session', 503);
-}
-
-/** The configuration selector of one conversation record, if it has one. */
-export function selectorOf(key: string, conversation: unknown): string | null {
-  if (key === CONVERSATION_KEY) return 'main';
-  if (!isJsonObject(conversation)) return null;
-  const name = conversation.configuration;
-  if (typeof name === 'string' && name !== '') return name;
-  const target = conversation.target;
-  if (typeof target === 'string' && target !== '') return `delegate:${target}`;
-  return null;
-}
-
-/** ``skill:<id>`` copied from the input, or undefined when it selected none. */
-export function skillSources(record: unknown): readonly string[] | undefined {
-  const selection = storedSelection(record);
-  if (selection === undefined) return undefined;
-  const knowledge = selection.knowledge;
-  if (!Array.isArray(knowledge) || knowledge.length === 0) return undefined;
-  const sources: string[] = [];
-  for (const item of knowledge) {
-    if (typeof item !== 'string' || item === '') throw corrupt();
-    sources.push(`skill:${item}`);
+/** Resolve every provider/model pair into a flat catalog map keyed by `"provider/model"`. */
+export function buildModelCatalog(providers: readonly Provider[]): Map<string, ModelBinding> {
+  const map = new Map<string, ModelBinding>();
+  for (const provider of providers) {
+    for (const entry of provider.models) {
+      map.set(`${provider.id}/${entry.id}`, { model: `${provider.id}/${entry.id}`, provider, entry });
+    }
   }
-  return sources;
+  return map;
 }
 
-/** Read one selected tool-name list; a non-string entry is corruption. */
-function toolNames(value: unknown): readonly string[] {
-  if (!Array.isArray(value)) throw corrupt();
-  const names: string[] = [];
-  for (const name of value) {
-    if (typeof name !== 'string') throw corrupt();
-    names.push(name);
-  }
-  return names;
-}
-
-/** Ordinary tool names fixed for one selector, or undefined when it set none.
-
-    A caller that also captures an executable face narrows it by these names,
-    so a call for a tool this input never offered cannot be dispatched. */
-export function selectedTools(record: unknown, selector: string | null): readonly string[] | undefined {
-  const choice = selectedChoice(record, selector);
-  if (choice === undefined || !('tools' in choice)) return undefined;
-  return toolNames(choice.tools);
-}
-
-/** Copy one input's selected skill sources onto its request; empty stays omitted.
-
-    Relayed sources travel with the internal messages this history consumed:
-    they keep a later request checking the material that message carried, as a
-    reference, never as an authorization the message granted. */
-export function attachSources(request: FrozenRequest, record: unknown, messages: readonly SourceMessage[] = []): void {
-  const sources = uniqueSources([...(skillSources(record) ?? []), ...relayedSources(messages)]);
-  if (sources.length > 0) request.sources = sources;
-}
-
-/** The one field relayed material needs from a stored history message. */
-export type SourceMessage = { readonly role: string; readonly sources?: unknown };
-
-/** Validate and copy one frozen source list; absent means none. */
-export function checkedSources(value: unknown): readonly string[] {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) throw corrupt();
-  const sources: string[] = [];
-  for (const item of value) {
-    if (typeof item !== 'string' || item === '') throw corrupt();
-    if (sources.includes(item)) throw corrupt();
-    sources.push(item);
-  }
-  return sources;
-}
-
-/** Deduplicate one source list, keeping the first occurrence order. */
-export function uniqueSources(sources: readonly string[]): readonly string[] {
-  const found: string[] = [];
-  for (const source of sources) {
-    if (!found.includes(source)) found.push(source);
-  }
-  return found;
-}
-
-/** Material sources of the internal messages one history already adopted.
-
-    Only a consumed internal message carries `sources`; an ordinary user input
-    never does. The copy travels with the text so the next send keeps checking
-    the material that message relayed. */
-export function relayedSources(messages: readonly SourceMessage[] | undefined): readonly string[] {
-  if (messages === undefined) return [];
-  const found: string[] = [];
-  for (const message of messages) {
-    if (message.role !== 'user') continue;
-    found.push(...checkedSources(message.sources));
-  }
-  return uniqueSources(found);
-}
-
-/** Return the binding, messages and specs this input already selected.
-
-    A record without a selection keeps the caller's binding untouched. The
-    instruction preset id is resolved against the deployment's own table;
-    nothing here re-reads the explicit layer.
- */
-export function applySelection(host: SelectionHost, input: SelectionInput): SelectedRequest {
-  const choice = selectedChoice(input.record, input.selector);
-  if (choice === undefined) {
-    return { source: input.source, binding: input.binding, messages: input.messages, specs: specsOf(input.specs) };
-  }
-  const model = 'model' in choice ? choice.model : input.source.model;
-  if (typeof model !== 'string' || model === '') throw corrupt();
-  const sampling = { ...input.source.sampling };
-  if ('maxOutputTokens' in choice) {
-    const output = choice.maxOutputTokens;
-    if (typeof output !== 'number' || !Number.isSafeInteger(output)) throw corrupt();
-    sampling.maxOutputTokens = output;
-  }
-  const binding = model === input.source.model ? input.binding : host.bindingFor(model);
-  if (binding === undefined) throw corrupt();
-  const messages = withPreset(host, input, choice);
-  const specs = 'tools' in choice
-    ? narrow(input.specs, input.ordinary ?? [], choice.tools)
-    : input.specs;
-  return { source: { model, sampling }, binding, messages, specs: specsOf(specs) };
-}
-
-/** Resolve the exact frozen route before authorizing or resolving its credential.
- * An unfingerprinted request can only use its original execution position's provider. */
-export function frozenBinding(host: SelectionHost, request: FrozenRequest, carrier: Provider): ModelBinding {
-  const binding = host.bindingFor(request.model);
-  if (binding === undefined || (binding.entry.wireModelId ?? binding.entry.id) !== request.wireModel
-    || (request.modelBindingHash === undefined
-      ? binding.provider.id !== carrier.id
-      : modelBindingHash(request.model, binding.provider, binding.entry) !== request.modelBindingHash)) {
-    throw new ServiceError('implementation-incompatible', 409);
-  }
+/** Resolve one `"provider/model"` key against the catalog. */
+export function resolveCatalogModel(catalog: ReadonlyMap<string, ModelBinding>, key: string): ModelBinding {
+  splitModel(key);
+  const binding = catalog.get(key);
+  if (binding === undefined) throw new ServiceError('invalid-model', 400, { model: key });
   return binding;
 }
 
-/** The stored selection of one input, or undefined when it has none. */
-function storedSelection(record: unknown): Record<string, unknown> | undefined {
-  if (!isJsonObject(record) || !('selection' in record)) return undefined;
-  const selection = record.selection;
-  if (!isJsonObject(selection)) throw corrupt();
-  return selection;
+/** Compute deterministic monotonic intersection of two tool name lists, preserving declaration order. */
+export function intersectTools(parent: readonly string[], requested: readonly string[]): string[] {
+  const allowed = new Set(parent);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const name of requested) {
+    if (allowed.has(name) && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
 }
 
-/** One selector's choice inside the stored selection, if it names that selector. */
-function selectedChoice(record: unknown, selector: string | null): Record<string, unknown> | undefined {
-  const selection = storedSelection(record);
-  if (selection === undefined || typeof selector !== 'string') return undefined;
-  const conversations = selection.conversations;
-  if (!isJsonObject(conversations) || !(selector in conversations)) return undefined;
-  const choice = conversations[selector];
-  if (!isJsonObject(choice)) throw corrupt();
-  return choice;
-}
+export type SkillDisclosureMode =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'inline-index'; readonly entries: readonly SkillCatalogEntry[] }
+  | { readonly kind: 'search'; readonly entries: readonly SkillCatalogEntry[]; readonly searchHitIds: ReadonlySet<string> };
 
-/** Replace the request's system prefix with one deployment instruction preset.
+export type AssembledCapabilities = {
+  /** Exact active ToolDefinitions (domain tools + co-located built-in runtime tools). */
+  readonly tools: Map<string, ToolDefinition>;
+  /** Ordered domain tool definitions that are currently active & admitted. */
+  readonly activeDomainTools: readonly ToolDefinition[];
+  /** Deferred tools still hidden pending `search_tools` admission. */
+  readonly deferredPool: readonly ToolDefinition[];
+  /** Complete deterministic static system prompt combining Layers 1, 2, 3, 4a, 4b, and 5. */
+  readonly systemPrefix: string;
+  /** Whether async scheduling is enabled on this conversation. */
+  readonly schedulingEnabled: boolean;
+  /** Concurrency limit N (>= 1). */
+  readonly concurrencyLimit: number;
+  /** Serial tools subset active for this conversation. */
+  readonly serialTools: readonly string[];
+  /** Whether `background_task` is mounted on demand. */
+  readonly backgroundControlMounted: boolean;
+};
 
-    Only `main` and `generate` carry the preset-open prefix, and only a system
-    first message is that prefix: the conversation's own history is never
-    rewritten. A preset id the deployment no longer holds leaves the request
-    as assembled. */
-function withPreset(host: SelectionHost, input: SelectionInput, choice: Record<string, unknown>): ModelMessage[] {
-  const messages = input.messages;
-  if (input.selector !== 'main' && input.selector !== 'generate') return messages;
-  if (!('instructions' in choice) || input.prefix === undefined) return messages;
-  const presetId = choice.instructions;
-  if (typeof presetId !== 'string' || presetId === '') throw corrupt();
-  const text = host.presetFor(input.selector, presetId);
-  if (text === undefined || messages.length === 0 || messages[0]?.role !== 'system') return messages;
-  return [{ role: 'system', content: input.prefix(text) }, ...messages.slice(1)];
-}
+export type AssemblyInputs = {
+  readonly conversation: ConversationRecord;
+  readonly profile: ProfileDefinition;
+  readonly registry: ReadonlyMap<string, ToolDefinition>;
+  readonly workspaceInstructions?: string;
+  readonly admittedDeferredTools: ReadonlySet<string>;
+  readonly hasCompactedHistory: boolean;
+  readonly hasTreePeers: boolean;
+  readonly skillSnapshot: Readonly<Record<string, string>>;
+  readonly skillDisclosure: SkillDisclosureMode;
+  readonly defaultSkillIds?: readonly string[];
+  readonly effort?: ReasoningEffort;
+};
 
-/** Keep only the selected ordinary tools; every other schema stays. */
-function narrow(specs: readonly ModelTool[] | undefined, ordinary: readonly string[], names: unknown): readonly ModelTool[] | undefined {
-  if (specs === undefined) return undefined;
-  const allowed = new Set(toolNames(names));
-  const declared = new Set(ordinary);
-  return specs.filter(spec => !declared.has(spec.name) || allowed.has(spec.name));
-}
+/** Co-located capability assembly (Layers 1–5):
+ *  - Every built-in runtime tool and its Layer 4a system prompt are evaluated at the SAME site;
+ *    when a capability is disabled, BOTH its schema and its guidance are physically absent.
+ *  - Layer 4b injects `ToolDefinition.usagePrompt` ONLY for currently active & admitted
+ *    domain tools in deterministic declaration order (never for un-admitted deferred tools). */
+export function assembleConversationCapabilities(inputs: AssemblyInputs): AssembledCapabilities {
+  const {
+    conversation,
+    profile,
+    registry,
+    workspaceInstructions,
+    admittedDeferredTools,
+    hasCompactedHistory,
+    hasTreePeers,
+    skillSnapshot,
+    skillDisclosure,
+    defaultSkillIds,
+  } = inputs;
 
-/** A tool-free request stays tool-free instead of freezing an empty list. */
-function specsOf(specs: readonly ModelTool[] | undefined): readonly ModelTool[] | undefined {
-  return specs !== undefined && specs.length > 0 ? specs : undefined;
+  const tools = new Map<string, ToolDefinition>();
+  const activeDomainTools: ToolDefinition[] = [];
+  const deferredPool: ToolDefinition[] = [];
+  const deferredSet = new Set(profile.deferredTools ?? []);
+  const birthSet = new Set(conversation.birthTools);
+
+  // 1. Domain tools: activeBinding.tools intersected with birthTools.
+  //    Deferred tools stay hidden until admitted via `search_tools`.
+  for (const name of conversation.activeBinding.tools) {
+    if (!birthSet.has(name)) continue;
+    const def = registry.get(name);
+    if (def === undefined) continue;
+    if (deferredSet.has(name) && !admittedDeferredTools.has(name)) {
+      deferredPool.push(def);
+      continue;
+    }
+    tools.set(def.name, def);
+    activeDomainTools.push(def);
+  }
+
+  const layer4aSections: string[] = [];
+
+  // 2. CompletionPolicy: `submit_turn_output` co-located with `runtime/submit-output.md`.
+  if (profile.completion.mode === 'strict' || profile.completion.mode === 'collaborative') {
+    const submitTool = buildSubmitTurnOutputTool(profile.completion);
+    tools.set(submitTool.name, submitTool);
+    layer4aSections.push(loadSubmitOutputGuidance());
+  }
+
+  // 3. Deferred tool discovery: `search_tools` ONLY when discoverable deferred pool is non-empty.
+  if (deferredPool.length > 0) {
+    tools.set(SEARCH_TOOLS_TOOL.name, SEARCH_TOOLS_TOOL);
+    layer4aSections.push(
+      '<deferred_tools>\nAdditional domain tools are available via `search_tools({ query })`. Call `search_tools` first to inspect and admit them before calling them by name.\n</deferred_tools>',
+    );
+  }
+
+  // 4. Human-in-the-loop `ask_user` co-located with `interaction/ask-user.md`.
+  if (conversation.activeBinding.allowAskUser === true) {
+    tools.set(ASK_USER_TOOL.name, ASK_USER_TOOL);
+    layer4aSections.push(loadAskUserGuidance());
+  }
+
+  // 5. Delegation & cross-conversation collaboration co-located with `runtime/delegation.md`.
+  const delegation = profile.delegation;
+  const canSpawn = delegation !== undefined
+    && (delegation.allowedProfiles === undefined || delegation.allowedProfiles.length > 0)
+    && conversation.depth < conversation.maxDepthCeiling
+    && conversation.remainingDepth > 0
+    && delegation.maxActiveChildren > 0;
+  const canCommunicate = (delegation !== undefined && delegation.allowCommunication !== false) || hasTreePeers;
+
+  let mountedCollaboration = false;
+  if (canSpawn) {
+    tools.set(CONVERSATION_SPAWN_TOOL.name, CONVERSATION_SPAWN_TOOL);
+    mountedCollaboration = true;
+  }
+  if (delegation !== undefined) {
+    tools.set(CONVERSATION_CANCEL_TOOL.name, CONVERSATION_CANCEL_TOOL);
+    mountedCollaboration = true;
+  }
+  if (canCommunicate) {
+    tools.set(CONVERSATION_OBSERVE_TOOL.name, CONVERSATION_OBSERVE_TOOL);
+    tools.set(CONVERSATION_ASK_TOOL.name, CONVERSATION_ASK_TOOL);
+    tools.set(CONVERSATION_SEND_TOOL.name, CONVERSATION_SEND_TOOL);
+    mountedCollaboration = true;
+  }
+  if (mountedCollaboration) {
+    layer4aSections.push(loadDelegationGuidance());
+  }
+
+  // 6. On-demand `background_task`: mounted ONLY when `profile.background` is declared OR
+  //    any reachable tool declares `tool.background` (including `kind: 'service'`).
+  const hasBackgroundTool = activeDomainTools.some(t => t.background !== undefined)
+    || deferredPool.some(t => t.background !== undefined);
+  const backgroundControlMounted = profile.background !== undefined || hasBackgroundTool;
+  if (backgroundControlMounted) {
+    tools.set(BACKGROUND_TASK_TOOL.name, BACKGROUND_TASK_TOOL);
+  }
+
+  // 7. Skills discovery & loading (`search_skills` / `load_skill`).
+  const layer5Sections: string[] = [];
+  if (profile.knowledge?.staticText) {
+    layer5Sections.push(`<workspace_knowledge>\n${profile.knowledge.staticText}\n</workspace_knowledge>`);
+  }
+  for (const skillId of defaultSkillIds ?? profile.knowledge?.defaultSkills ?? []) {
+    const body = skillSnapshot[skillId];
+    if (body !== undefined) {
+      layer5Sections.push(`<skill id="${skillId}">\n${body}\n</skill>`);
+    }
+  }
+  if (skillDisclosure.kind === 'inline-index' && skillDisclosure.entries.length > 0) {
+    tools.set(LOAD_SKILL_TOOL.name, LOAD_SKILL_TOOL);
+    const lines = skillDisclosure.entries.map(e => `- ${e.id}: ${e.description} (when: ${e.whenToUse})`).join('\n');
+    layer5Sections.push(`<available_skills>\nUse load_skill({ id }) to read a skill:\n${lines}\n</available_skills>`);
+  } else if (skillDisclosure.kind === 'search' && skillDisclosure.entries.length > 0) {
+    tools.set(SEARCH_SKILLS_TOOL.name, SEARCH_SKILLS_TOOL);
+    if (skillDisclosure.searchHitIds.size > 0) {
+      tools.set(LOAD_SKILL_TOOL.name, LOAD_SKILL_TOOL);
+    }
+    layer5Sections.push('<available_skills>\nUse search_skills({ query }) to discover relevant skills, then load_skill({ id }) to read matched entries.\n</available_skills>');
+  }
+
+  // 8. `read_artifact` (whenever any tool is mounted) and `recall_context` (whenever compacted history exists).
+  if (hasCompactedHistory) {
+    tools.set(RECALL_CONTEXT_TOOL.name, RECALL_CONTEXT_TOOL);
+    tools.set(READ_ARTIFACT_TOOL.name, READ_ARTIFACT_TOOL);
+  } else if (tools.size > 0) {
+    tools.set(READ_ARTIFACT_TOOL.name, READ_ARTIFACT_TOOL);
+  }
+
+  // 9. Unified single-mode async scheduling guidance (Layer 2).
+  const schedulingEnabled = profile.toolScheduling !== undefined;
+  const concurrencyLimit = profile.toolScheduling !== undefined
+    ? (profile.toolScheduling.maxConcurrentTools ?? 4)
+    : 1;
+  const serialTools = (profile.toolScheduling?.serialTools ?? []).filter(name => birthSet.has(name));
+  if (schedulingEnabled && tools.size > 0) {
+    layer4aSections.push(schedulingGuidance(concurrencyLimit));
+  }
+
+  // 10. Layer 4b: active admitted domain tool `usagePrompt` in deterministic order.
+  const layer4bSections: string[] = [];
+  for (const tool of activeDomainTools) {
+    if (tool.usagePrompt !== undefined && tool.usagePrompt.length > 0) {
+      layer4bSections.push(`<tool_usage name="${tool.name}">\n${tool.usagePrompt}\n</tool_usage>`);
+    }
+  }
+
+  // Assemble deterministic 5-layer static system prefix (L1 -> L2 -> L3 -> L4a -> L4b -> L5).
+  const hasAnyTools = tools.size > 0;
+  const roleInstructions = conversation.activeBinding.instructionsPreset !== undefined
+    && profile.instructionPresets?.[conversation.activeBinding.instructionsPreset] !== undefined
+    ? profile.instructionPresets[conversation.activeBinding.instructionsPreset]!
+    : profile.instructions;
+
+  const prefixParts: string[] = [hasAnyTools ? loadGuard() : loadFence()];
+  if (workspaceInstructions && workspaceInstructions.trim().length > 0) {
+    prefixParts.push(workspaceInstructions.trim());
+  }
+  if (roleInstructions.trim().length > 0) {
+    prefixParts.push(roleInstructions.trim());
+  }
+  if (layer4aSections.length > 0) {
+    prefixParts.push(layer4aSections.join('\n\n'));
+  }
+  if (layer4bSections.length > 0) {
+    prefixParts.push(layer4bSections.join('\n\n'));
+  }
+  if (layer5Sections.length > 0) {
+    prefixParts.push(layer5Sections.join('\n\n'));
+  }
+
+  return {
+    tools,
+    activeDomainTools,
+    deferredPool,
+    systemPrefix: prefixParts.join('\n\n'),
+    schedulingEnabled,
+    concurrencyLimit,
+    serialTools,
+    backgroundControlMounted,
+  };
 }

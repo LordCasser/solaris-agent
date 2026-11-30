@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createAgentServer, defineInteractiveChannel, defineTool, ServiceError } from '../dist/src/index.js';
+import { createAgentServer, defineProfile, defineTool, ServiceError } from '../dist/src/index.js';
 import { chatCompletions } from '../dist/src/llm/protocol.js';
 
 const wireModel = 'zcode/GLM-5.3-Flash';
@@ -262,15 +262,17 @@ async function run(name, pair) {
         yield event;
       }
     } };
-    server = createAgentServer({ dataDir, providers: [{ id: 'magpie', type: 'chat-completions', baseUrl,
+    server = await createAgentServer({ dataDir, providers: [{ id: 'magpie', type: 'chat-completions', baseUrl,
       auth: { scheme: 'bearer', credentialRef: 'live-test' }, outputLimitField: 'max_tokens',
       models: [{ id: 'glm-5.3-flash', wireModelId: wireModel, contextTokens: 32768, maxOutputTokens: 4096 }] }],
-      authorize: scenario.authorize ?? (() => true), registeredTools: scenario.tools, protocol,
+      registeredTools: scenario.tools, protocol,
       resolveCredential: () => process.env.SOLARIS_REAL_KEY || 'placeholder',
-      channels: [defineInteractiveChannel({ name: 'live', version: '1', model: 'magpie/glm-5.3-flash', instructions: '按用户要求办理，请以工具的实际结果为准。' + (pair?.hint ? barrierHint : ''),
-        tools: scenario.tools.map(t => t.name), ...(scheduled ? { toolScheduling: {} } : {}), limits: { maxConcurrentTools: concurrency, maxModelCalls: 8, maxToolCalls: 16, timeoutMs: 90000 }, sampling: { maxOutputTokens: 4096 } })] });
-    const session = server.createSession({ channel: 'live', sessionId: randomUUID(), principal: { namespace: 'test', id: 'glm-live' } });
-    const result = await (await session.submit('task', prompt)).wait();
+      profiles: [defineProfile({ id: 'live', models: { default: 'magpie/glm-5.3-flash', maxOutputTokens: 4096 }, instructions: '按用户要求办理，请以工具的实际结果为准。' + (pair?.hint ? barrierHint : ''),
+        tools: scenario.tools.map(t => t.name), ...(scheduled ? { toolScheduling: { maxConcurrentTools: concurrency } } : {}), limits: { maxTurnModelCalls: 8, maxTurnToolCalls: 16, turnDurationMs: 90000 } })] });
+    const session = await server.createSession({ profileId: 'live', sessionId: randomUUID() });
+    await session.submit(prompt);
+    await session.whenIdle();
+    const result = session.turns().at(-1) ?? { status: 'failed', code: 'missing-turn' };
     const answer = parseAnswer(result.output);
     const entered = events.filter(e => e.kind === 'enter');
     const business = result.status === 'completed' && (scenario.answerMatches ? scenario.answerMatches(answer)

@@ -3,7 +3,7 @@
 ## Purpose
 定义原 attempt 上的逐字段确认、token 与缓存覆盖统计、scope 和当前授权读取。
 
-共同 Schema：`usage-statistics@0.2.0`。
+共同 Schema：`usage-statistics@0.3.0`。
 
 ## Requirements
 
@@ -24,24 +24,11 @@
 - **THEN** 映射为 cacheWrite；缺失时保持未知，不因为模型支持缓存或字段未出现而补零
 
 ### Requirement: 冻结请求携带执行归属
+每次模型采样尝试（`attempt`）在冻结落盘时 SHALL 精确记录所属 `sessionId`、`conversationId`、`parentConversationId`、`turnId`、模型身份与用途类别（如主循环推理、旁路采样、上下文压缩或召回合成），作为会话与对话两级 Token 计量的唯一权威事实源。
 
-冻结的模型请求记录 SHALL 携带两个正交归属字段及所有权字段。`origin` 取 `interactive-turn`、`investigation`、`generation`、`loop-round`、`child-<kind>` 或 `manual-compaction`，表明采样的执行类别。`purpose` 取 `answer`（主回答）、`summary`（阻塞或空闲手动压缩）、`ask`（委派问答）或 `recall`（宿主启用的历史证据合成）。业务请求的 `owner` 关联发起请求的输入 requestId，委派后代沿 child 创建输入链取最近的业务输入。空闲手动摘要的 owner 关联当前会话的 operationId 与主 conversation，无所属业务输入。`origin` 与 `purpose` 不得合并。统计与活动视图 SHALL 按这三个字段和所选范围关联。
-
-历史合成 SHALL 使用独立 requestRef，关联原 ToolCall、发起它的 answer、conversation、turn/调查及输入 owner，继承调用方冻结的完整 provider/model。session 与父子、输入、调查、loop 轮次的既有归属规则均包含该真实 attempt。各维度只计原 attempt 一次。`byPurpose` 仅在实际登记过该类 attempt 时产生 `recall` 行。模型额度按首次冻结逻辑请求在同一提交中扣除，额度查询、精读、确定性搜索、恢复再读配对结果均不得伪造模型调用。已知失败、格式拒绝、取消和结果未知仍按原逐字段统计，不能将未知消耗计为零。
-
-手动摘要 SHALL 冻结 `origin=manual-compaction` 和 `purpose=summary`。其真实 attempt 计入 session 的 totals、byModel、byOrigin 的 `manual-compaction` 行及 byPurpose 的 `summary` 行，独立于输入树的模型额度；单输入用量不得包含该操作。
-
-#### Scenario: 按 input 范围聚合用量
-- **WHEN** 读取方以某 requestId 为范围查询用量，该输入发起过多次采样且其委派 child 也发起过采样
-- **THEN** 结果只包含 owner 为该输入的记录；child 自身份发起的采样按 child 的 owner 链归属，不并入父输入除非归属链如此声明
-
-#### Scenario: 同一输入查找两次只合成一次
-- **WHEN** 一次确定性召回与另一次有辅助 attempt 的召回属于同一调查；后者发生格式错误，随后冷开再次读取已提交回执
-- **THEN** 两次各占一次工具调用，逻辑模型额度只扣该次辅助请求一次；`byPurpose.recall` 只含一个 attempt，正常加入相同输入、调查和 session，保留供应商已报字段；重开不增加消耗或业务 step
-
-#### Scenario: 操作与业务输入同名
-- **WHEN** 已完成输入的 requestId 与之后空闲手动压缩的 operationId 相同，摘要产生一次 attempt
-- **THEN** session 的 `manual-compaction` 和 `summary` 分组各计该 attempt 一次，查询同名输入仍返回其原用量且其剩余模型额度不变
+#### Scenario: 子对话与根对话的模型消耗各自独立归属且可汇总
+- **WHEN** 根对话与两个子对话各自执行模型请求
+- **THEN** 每条 `attempt` 均携带对应 `conversationId` 与用途分类，既支持单对话维度明细查询，也支持整会话精确汇总
 
 ### Requirement: 逐字段最终确认
 
@@ -94,34 +81,11 @@
 - **THEN** 包含所有物理分支已登记的 attempt，祖先继承不新增消耗，旧分支冻结不减少消耗；不只统计当前分支
 
 ### Requirement: 父子与轮次归属
+会话范围用量统计 SHALL 汇总当前 `Session` 内全部已登记 `attempt`（覆盖根对话、各层子对话、`sideband`、压缩与召回合成），并支持按单个 `conversationId`、指定子树范围或单次 `turnId` 精确筛选；父级或整会话范围直接对唯一 `attempt` 集合去重聚合，SHALL NOT 发生重复累加。未被消费即被回收的排队输入返回零执行消耗。
 
-session 范围 SHALL 包含所有已登记的主处理、直接请求、调查、监督子项、ask、摘要和 loop 各轮 attempt。输入范围 SHALL 由该输入的已纳入执行关系确定；调查范围 SHALL 同时绑定外部 requestId 与 investigationRef，避免不同轮同名引用串用。摘要归属被服务请求的原输入/turn/调查，保留独立 requestRef 与 summary 用途。
-
-父范围 SHALL 直接从该范围的唯一 attempt 集合计算，不再追加子范围小计。同一 turn 关联多个输入时，输入范围可重叠，不能将这些视图相加为 session 总量。未纳入的 queued/discarded 输入 SHALL 返回空执行统计。
-
-#### Scenario: loop 两轮有同名调查
-- **WHEN** 两个轮次均使用局部调查名 scan，分别使用不同 provider/model
-- **THEN** session 总量包含两轮，指定 requestId 与实际返回的 investigationRef 只统计该轮；不得仅扫描当前活动轮、接受局部名作为别名或跨轮合并
-
-#### Scenario: 调查包含摘要
-- **WHEN** 父 workflow 包含调查的 answer attempt 及该调查的 summary attempt
-- **THEN** 父输入与调查范围各可看到对应两次调用，session 仅计这两个 attempt；purpose 分组分别归 answer 和 summary，不额外加 child 小计
-
-输入范围 SHALL 包含原外部 submission 的监督子项，即使其拥有不同 child turn；原主 turn 的已纳入关系仍可形成重叠输入视图。ask SHALL 使用目标角色的锁定模型身份，并归发送方 conversation、原输入及调查树；其上下文来源不是计量接收者。
-
-workflow/loop 的 investigationRef SHALL 仅接受程序调查实际返回的无 parent 根引用，并包含该 conversation 及按冻结父关系属于它的监督后代。摘要沿被服务请求归属。内部 child key、生命周期 conversationId 和局部调查名 SHALL NOT 作为统计查询别名；interactive 的 investigationRef 查询仍返回 404 usage-scope-not-found。
-
-#### Scenario: 不同 child turn 与发送方 ask
-- **WHEN** 父调查创建两个子项，其中一次 ask 使用目标的另一个目录模型
-- **THEN** 输入和父调查分别包含整个监督树的唯一 attempt，ask 按目标 selected key 分组、归发送方，不能归目标调查或因 child turn 不同漏计
-
-#### Scenario: 内部 child 身份不能扩展查询入口
-- **WHEN** 查询者用内部 child key 或生命周期 conversationId 作为 investigationRef
-- **THEN** 返回 404 usage-scope-not-found；既有公开根调查查询仍包含其后代用量
-
-#### Scenario: 后续输入与 rewind 不改变旧消耗
-- **WHEN** 主 conversation 进入另一 turn，或 rewind 到没有当前主 turn 的初始点
-- **THEN** 旧 child 和 ask 的已提交用量仍可按原输入和物理 session 读取，不要求父项仍在当前活动 turn，不重绑新输入
+#### Scenario: 按父对话子树聚合与按单对话聚合互不重复计数
+- **WHEN** 根对话消耗 1000 Token、子对话消耗 500 Token
+- **THEN** 单查根对话返回 1000 Token，单查子对话返回 500 Token，整会话聚合精确返回 1500 Token
 
 ### Requirement: 字段覆盖与精确总量
 
@@ -172,49 +136,22 @@ byModel、byOrigin 和 byPurpose SHALL 分别把同一范围的 attempt 完整�
 - **THEN** ask 计入 byPurpose.ask 及 byModel.model/worker，各维度分别仍等于同一唯一 attempt 总量，模型来源与发送方执行归属不混淆
 
 ### Requirement: 共同 session usage 读取接口
+三语言原生 SDK SHALL 提供统一的编程级用量读取接口（不再绑定特定 HTTP 路由路径），支持整 `Session` 范围或按 `conversationId` / `turnId` 过滤，返回 `{ scope, snapshot: { commitSeq }, totals, byModel, byConversation, byPurpose }`，分组按字典序稳定升序排列，未知指标显式表示为 `null`。
 
-三语言 SHALL 提供同义 SDK 读取，以及 `GET /channels/{channel}/sessions/{sessionId}/usage`。可选参数为 requestId、investigationRef；investigationRef 必须同时提供 requestId。未指定时统计整个 session。不得接纳 from/to、branch、任意 groupBy 或其他未定义参数，也不为本增量实现全局 `/report`。
-
-响应 SHALL 为 `{scope,snapshot,totals,byModel,byOrigin,byPurpose}`：scope 含 channel、sessionId 及实际指定的 requestId/investigationRef；snapshot 为 `{commitSeq}`；totals 使用本规格的统计值；byModel 为 `{model,usage}` 数组，byOrigin 为 `{origin,usage}` 数组，byPurpose 为 `{purpose,usage}` 数组，usage 与 totals 同形。只返回实际存在的组，按 key 的 UTF-8 字节序升序排列；空范围三个分组均为空数组。tokens 包含五个 Metric 和 total，cache 包含上述七个字段；不可知值显式为 null。
-
-#### Scenario: 四种 channel 查询同一统计形态
-- **WHEN** generation、workflow、interactive 或 loop session 已有调用，SDK 查询同一范围
-- **THEN** 使用相同字段和数值口径，只由真实执行结构决定分组与计量；无调用的纯程序流程返回空范围统计
-
-#### Scenario: 查询范围错误
-- **WHEN** 未给 requestId 却给 investigationRef，或请求不存在/不属于指定输入的调查
-- **THEN** 前者返回 400 invalid-usage-scope，后者返回 404 usage-scope-not-found，不扩大到整个 session 作为兜底
+#### Scenario: 空会话或新建未采样对话返回确定性零值结构
+- **WHEN** 宿主对刚创建尚未发起模型请求的 `Session` 调用用量查询接口
+- **THEN** 返回最新 `commitSeq` 快照、零值 `totals` 及空的分组数组
 
 ### Requirement: 统计读取的快照与当前授权
+调用 `Session` 用量统计读取接口 SHALL 基于同一持久物理快照原子汇总全会话或指定对话范围的 Token 消耗与缓存命中率，直接向宿主返回精确统计结果，SHALL NOT 按业务主体或数据血缘对统计数字执行动态遮罩或拦截。
 
-服务 SHALL 一次固定完整 session 的已提交快照及 commitSeq，并在该快照中定位范围、请求与 attempt。读取和交付前检查当前主体归属与基础 session 读取权，基础 read 使用空 sources 且不附带 model；调查范围还须验证所属关系。该接口只投影身份、计量和关联，不展开/交付对话正文、解引用证据或额外读取附件、密钥，不要求旧业务实现或 BYOK 可运行，也不因统计而修复日志、resume 或调用模型。基础 JSONL 打开仍遵守原完整性校验，不跳过损坏行。
-
-权限拒绝 SHALL 返回 403，暂不可确认、归属/引用损坏或存储不可用 SHALL 沿既有 503；计量缺失按未知，不把损坏记录静默排除。查询中发生新提交不得混入该响应或升级它的 snapshot.commitSeq。
-
-#### Scenario: 授权等待期间计量更新
-- **WHEN** 已固定 seq=10 的快照，授权等待期间另一次提交把用量更新到 seq=11
-- **THEN** 本次所有行仍来自 seq=10 并标记 10；下一次查询可以读取 11
-
-#### Scenario: 缺少旧执行配置或正文附件
-- **WHEN** session 的统计记录完整、读取权成立，但旧实现不可运行或正文附件不可用
-- **THEN** 仍返回数字统计，不尝试恢复、加载正文或解析当前模型目录
-
-#### Scenario: 交付前撤权
-- **WHEN** 聚合完成后交付前当前 session 读取权被撤销
-- **THEN** 拒绝交付，不返回之前已计算的聚合，也不修改原业务状态
+#### Scenario: 原子读取整会话与指定对话的缓存命中统计
+- **WHEN** 宿主调用用量查询接口读取整会话或某子对话的累计用量
+- **THEN** 无需传入鉴权回调即可获得与底层 `attempt` 持久记录严格一致的输入、输出与缓存命中 Token 统计
 
 ### Requirement: 同轮失效采样与续采的计量
+当流式采样因同轮打断（`interrupt`）或重试而中止并启动新采样时，运行时 SHALL 保留旧 `attempt` 实际已确认消耗的计量记录并与新 `attempt` 独立并列登记在同一 `conversationId` 与 `turnId` 名下，SHALL NOT 因采样取消而抹除实际已发生的模型调用成本，也 SHALL NOT 按输出字符数臆测推算未确认的最终 Token 值。
 
-服务 SHALL 按原 `requestRef/attempt` 身份独立计入已经登记的旧采样和新采样，保留冻结的模型身份、`origin=interactive-turn`、`purpose=answer` 及同一业务根输入、conversation、turn 所有权。打断操作本身不登记模型调用。旧 attempt 的 `cancelled` 结算不得撤销已消耗的模型次数或抹去已观测 usage/finalFields。有界排空期间合法到达的计量仅可更新对应旧 attempt，按原字段累计快照规则结算；本地结算封口后丢弃残留回调。不得按取消、出字数或缺失最终块补零或推算最终值。`incompleteAttempts` 仅在 input 或 output 缺少最终确认时为该 attempt 增一，两项都最终确认则不因取消而增一。
-
-服务 SHALL 从 session 实际 attempt 集合派生 `totals/byModel/byOrigin/byPurpose`。按 `requestId` 查打断输入，`pending` 或未纳入即 `discarded` 的执行范围为空；`included` 后沿既有共享 turn 归属规则可与原输入看到重叠的旧、新 answer 用量。子调查和辅助请求各按原归属链计量，不因输入认领复制 owner。冻结、重开、重复认领检查、重投或跨分支继承均不增加计数。
-
-#### Scenario: 旧输出只有临时值
-
-- **WHEN** T 的旧 attempt 已最终确认 input=10、仅临时报告 output=2，局部取消后新 attempt 最终确认 input=15、output=3
-- **THEN** 仅考虑这两个 attempt 的 session 范围得到 attempts=2、incompleteAttempts=1、input.observed=25、output.observed=5、tokens.total=null，两次均归 answer。认领前按打断输入查为 0 次，认领后可见这两个 attempt；不将两份输入查询小计再相加
-
-#### Scenario: 取消与最终计量分别判断
-
-- **WHEN** 旧 attempt 的 input 和 output 均有协议最终确认后被打断，且输入树只剩零次模型额度
-- **THEN** 旧 attempt 仍为 cancelled，原计数与最终字段保留，对 incompleteAttempts 贡献 0；不能以打断返还的额度派发，触发输入树共享限制时原轮按 `model-call-limit` 收尾
+#### Scenario: 打断半截流式输出后重采时两次 attempt 均如实入账
+- **WHEN** 第 1 次模型尝试已确认消耗输入 Token 后被打断，随即发起第 2 次采样完成本轮
+- **THEN** 该轮统计如实包含两次 `attempt` 的实际消耗记录

@@ -1,21 +1,41 @@
-"""Solaris Agent native Python SDK."""
+"""Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-from .core.execution import WorkflowContext
-from .definitions import (define_generation_channel, define_interactive_channel,
-                          define_loop_channel, define_mcp_tools, define_tool,
-                          define_workflow_channel)
+from .definitions import (
+    McpToolSource,
+    ProfileDefinition,
+    ToolDefinition,
+    define_mcp_tools,
+    define_profile,
+    define_tool,
+)
 from .errors import ModelError, ServiceError
-from .server import create_agent_server
+from .server import AgentServer, create_agent_server
+from .session import (
+    ConversationHandle,
+    ConversationRegistry,
+    InteractionChannel,
+    Session,
+    WatchStream,
+)
+from .util.time import SystemClock, clock, use_clock
 
 __all__ = [
+    "AgentServer",
+    "ConversationHandle",
+    "ConversationRegistry",
+    "InteractionChannel",
+    "McpToolSource",
     "ModelError",
+    "ProfileDefinition",
     "ServiceError",
-    "WorkflowContext",
+    "Session",
+    "SystemClock",
+    "ToolDefinition",
+    "WatchStream",
+    "clock",
     "create_agent_server",
-    "define_generation_channel",
-    "define_interactive_channel",
-    "define_loop_channel",
     "define_mcp_tools",
+    "define_profile",
     "define_tool",
-    "define_workflow_channel",
+    "use_clock",
 ]

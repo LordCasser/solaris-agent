@@ -1,12 +1,16 @@
 """Binary window reads and sidecar publish on POSIX and Windows-shaped I/O."""
 
+import errno
 import os
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from solaris_agent.storage import journal_index
+from solaris_agent.errors import ServiceError
+from solaris_agent.storage import journal_index, lock as storage_lock, response as storage_response
 
 
 class JournalIndexIoTests(unittest.TestCase):
@@ -89,6 +93,55 @@ class JournalIndexIoTests(unittest.TestCase):
                 with mock.patch.object(journal_index.os, "open", directory_sync):
                     journal_index._fsync_directory(os.path.join(directory, "g"))
                 directory_sync.assert_not_called()
+
+    def test_windows_volume_lock_crt_acquire_contention_and_unlock(self):
+        calls = []
+        fake_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0)
+
+        def fake_locking(fd, mode, nbytes):
+            calls.append((mode, nbytes))
+            if mode == fake_msvcrt.LK_NBLCK and len([c for c in calls if c[0] == 2]) > 1:
+                raise OSError(errno.EACCES, "busy")
+
+        fake_msvcrt.locking = fake_locking
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                mock.patch.object(storage_lock, "_WINDOWS", True),
+                mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}),
+            ):
+                vl = storage_lock.VolumeLock(Path(directory))
+                with self.assertRaises(ServiceError) as ctx:
+                    storage_lock.VolumeLock(Path(directory))
+                self.assertEqual(ctx.exception.code, "volume-already-open")
+                self.assertEqual(ctx.exception.status, 409)
+                vl.close()
+        self.assertIn((fake_msvcrt.LK_NBLCK, 1), calls)
+        self.assertIn((fake_msvcrt.LK_UNLCK, 1), calls)
+
+    def test_windows_response_body_skips_dir_and_readonly_fsync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal_path = Path(directory) / "session.jsonl"
+            body = b'{"text":"' + (b"x" * 9000) + b'"}'
+            opened_dirs = []
+            real_open = os.open
+
+            def spy_open(path, flags, *args, **kwargs):
+                if os.path.isdir(path):
+                    opened_dirs.append(str(path))
+                return real_open(path, flags, *args, **kwargs)
+
+            with (
+                mock.patch.object(storage_response, "_WINDOWS", True),
+                mock.patch.object(storage_response.os, "open", spy_open),
+            ):
+                first = storage_response._write_body(journal_path, body)
+                fsync_spy = mock.Mock()
+                with mock.patch.object(storage_response.os, "fsync", fsync_spy):
+                    second = storage_response._write_body(journal_path, body)
+                fsync_spy.assert_not_called()
+            self.assertEqual(opened_dirs, [])
+            self.assertEqual(first, second)
+            self.assertEqual(first["bytes"], len(body))
 
 
 if __name__ == "__main__":

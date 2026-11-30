@@ -1,90 +1,120 @@
-# 5. 对话执行与委派
+# 5. 对话注册表、存续生命周期与拓扑迁移
 
-本章定义对话轮次（`Turn`）与业务输入（`Submission`）的投递状态机、受监督父子对话委派、有界并发控制、模型与工具交互闭环、停止与恢复优先级裁决，以及停稳等待（`whenIdle`）和 workflow 工具事实读取。
+> **架构状态说明**：本章定义会话内的核心协调结构——**对话注册表（`ConversationRegistry`）**，涵盖对话控制记录结构、`persistent` 跨轮待命复用机制、前台焦点动态切换、即时并发活跃子槽位（`maxActiveChildren`）、多级委派深度控制（`maxDepth`）、父子归属动态迁移（`reparent`）的四重合理性预检，以及基于拓扑关系的对话间可见性与控制边界。
 
-- **当前已实现范围（v0.2.0）**：`interactive` 的 `followUp` 排队、`steer` 同轮主步并入与终态回退、`interruptAndSend` 停止当前轮后启动新轮、已闭合 step 前缀压缩、基于 `limits.maxConcurrentTools` 的普通工具批次有界并发、受监督递归委派（`maxGeneration`、`maxChildren`）、`observe(wait=true)` 无采样等待与防环检查、workflow 同阶段多 key 并行调查与已提交工具事实读取均已在三语言交付。
-- **后续阶段目标设计**：不停止当前 `Turn` 的原位请求打断（in-turn `interrupt`）仍属后续规划。
+## 5.1 对话注册表（`ConversationRegistry`）与统一对话实体
 
-## 5.1 保存实际需要继续的工作
+在 Solaris Agent 中，单个 `Session` 内的所有对话实例统一登记在会话级的 **`ConversationRegistry`** 中（在职责定位上可类比操作系统的执行体登记表，围绕上下文连续性与多智能体树状协同设计）。系统不再区分“主通道对话”、“阶段临时调查对话”或“一次性委派子对话”——无论是会话默认初始化的 `'main'` 对话、模型通过 `conversation_spawn` 派生的子对话，还是宿主通过 `createConversation` 直接拉起的专项对话，均拥有完全相同的控制结构与能力模型：
 
-运行时按四类通道的实际推进责任保存最小持久状态：
+```mermaid
+flowchart TB
+    subgraph Workspace["Session 工作区 (foregroundConversationId = 'c_sql')"]
+      Main["conversation:'main' (depth=0, parent=null)\nProfile: coordinator | Lifecycle: active (SuspendedWait)"]
+      ChildSql["conversation:'c_sql' (depth=1, parent='main') ★ 当前前台焦点\nProfile: sql-analyst | Lifecycle: active (Sampling)"]
+      ChildLog["conversation:'c_log' (depth=1, parent='main')\nProfile: log-investigator | Lifecycle: idle (跨轮保留上下文待命)"]
+      GrandChild["conversation:'c_verify' (depth=2, parent='c_sql')\nProfile: schema-verifier | Lifecycle: active (Coalescing)"]
+      PeerMonitor["conversation:'c_digest' (depth=0, parent=null)\nProfile: briefing-writer | Lifecycle: idle"]
 
-- `generation` 仅保存唯一 `Submission`、模型请求与输出校验结果；
-- `workflow` 与 `loop` 保存关联 `Submission` 的流程检查点（`checkpoint`），仅在调查阶段按需创建 `Conversation`；
-- `interactive` 与各类调查子对话通过 `Conversation` 和 `Turn` 维护连续上下文与模型-工具循环。
+      Main --> ChildSql
+      Main --> ChildLog
+      ChildSql --> GrandChild
+    end
+```
 
-在对话内部，一次已提交的助手决策及其关联工具批次构成一个逻辑步（`step`，由 `(conversationKey, assistantMessageIndex)` 标识）。当该次模型响应的 `answer` 请求、`attempt` 以及全部 `tool_calls` 的配对回执均已落盘时，该 `step` 即告闭合，可安全纳入阻塞上下文压缩的候选前缀。
+### 对话控制记录（`ConversationRecord`）精确结构
 
-### 5.1.1 Submission 与 turn
+每个对话在事件日志中以 `conversation:<conversationId>` 为唯一主键维护如下控制状态：
 
-每条被持久接纳的对话输入保存唯一 `submissionId`、外部幂等 `requestId`、来源、解析与渲染结果、接纳顺序、绝对截止时间（`deadlineAt`）以及投递状态（`delivery`）：
+```ts
+export interface ConversationRecord {
+  readonly conversationId: string;        // 默认主对话为 'main'，支持稳定业务键或 UUID
+  parentId: string | null;                // 父对话 ID；顶层根对话（含 reparent 剥离后）为 null
+  depth: number;                          // 委派拓扑层级：parentId === null 时为 0，否则为 parent.depth + 1
+  readonly profileId: string;             // 绑定的 Profile 角色契约 ID
+  readonly metadata?: Readonly<Record<string, JsonValue>>; // 宿主权威只读隔离属性（<= 16 KiB，禁止模型工具写入，conversation_spawn 只读继承父对话值并透传 ToolContext）
+  readonly createdBy:
+    | { readonly kind: 'host' }
+    | { readonly kind: 'delegation'; readonly callerId: string; readonly turnId: string; readonly callRef: string };
+  readonly birthTools: readonly string[]; // 创建时由该对话 Profile 锁定的领域业务工具上限
+  readonly maxDepthCeiling: number;       // 创建或派生时锁定的最大允许子树层级深度
+  retention: 'persistent' | 'ephemeral';  // 存续策略：默认 'persistent' 跨轮待命；'ephemeral' 首轮完结自动归档
+  activeBinding: ActiveBinding;           // 当前生效的 model / effort / maxOutputTokens / tools / skills
+  lifecycle: 'idle' | 'active' | 'paused' | 'closed'; // 对话宏观生命周期状态
+  activeTurnId: string | null;            // 当前未闭合的活跃 Turn ID（idle 或 closed 时为 null）
+}
+```
 
-| `delivery` 状态 | 语义与转换条件 |
-|---|---|
-| `queued` | 尚未并入具体模型上下文：`next-turn` 队列项按 FIFO 等待启动新 `Turn`；`next-step`（即 `steer`）等待当前活动 `Turn` 到达主步边界认领（claim） |
-| `pending` | 预留给未来同轮原位打断（in-turn interrupt）的中间状态，当前公开 API 不产生该持久状态 |
-| `included` | 已在提交边界正式并入某个 `Turn` 并写入对话历史 |
-| `discarded` | 在并入前因显式取消、超过自身 `deadlineAt` 或前序 `Turn` 失败/取消而被撤销；记录原因码且不产生回答 |
+## 5.2 对话存续策略与跨轮上下文复用（`persistent` vs `ephemeral`）
 
-每个 `Conversation` 在同一时刻最多只有一个未收尾的活动 `Turn`：
+早期架构将“单轮推理结项”与“子对话终结销毁”强绑定：子对话一旦提交结论便永久终止，主对话在后续轮次若想围绕该子对话已查明的线索继续深挖，只能新建子对话重读全部背景材料。
 
-1. **启动新轮（`followUp`）**：当无活动 `Turn` 时，调度器按接纳顺序取出队首第一条未过期的 `next-turn` 输入，在同一提交批次中创建新 `Turn`、将该输入标为 `included` 并追加为用户消息；若队首输入已过期，则直接标为 `discarded` 并继续检查下一项。
-2. **同轮补充（`steer`）**：在活动 `Turn` 运行期间通过 `steer` 接纳的输入初始处于 `queued`（`next-step`）。当当前模型响应的工具批次全部完成配对回执后（或准备提交最终回答前），调度器在主步边界认领所有未过期的 `steer` 输入，将其追加到当前 `Turn` 历史并把 `Turn` 的截止时间收紧为 `min(turn.deadlineAt, steer.deadlineAt)`。若当前 `Turn` 在认领前已进入终态，尚未认领的 `steer` 在同一终态批次中自动回退为普通 `next-turn` 排队输入，按原接纳顺序参与后续新 `Turn`。
-3. **打断重发（`interruptAndSend`）**：当主对话忙碌时调用 `interruptAndSend`，运行时在单次原子提交中完成三件事：为当前活动 `Turn` 写入持久停止决定、按 `queue` 策略（`discard` 或 `preserve`）处置既有排队项、接纳本次新输入入队。待旧 `Turn` 在有限时间内完成取消收尾后，调度器自动以该新输入启动下一轮。
+最终架构将**轮次完成（Turn Completion）**与**对话归档（Conversation Closure）**彻底分离，由 `retention` 存续策略控制：
 
-### 5.1.2 最终回答与配对完整性
+```mermaid
+stateDiagram-v2
+    [*] --> idle: 宿主 createConversation 创建待命对话
+    [*] --> active: conversation_spawn 派生并立即启动首轮 Turn
+    idle --> active: 收到 followUp 指令 / 收到 conversation_send 自动唤醒
+    active --> paused: 空 interrupt([]) / 人工审批挂起 / 成本水位挂起
+    paused --> active: 收到 steer / 带行为 interrupt / 审批裁决通过
+    active --> idle: Turn 满足 CompletionPolicy 完结 (retention == 'persistent')
+    active --> closed: Turn 完结且 retention == 'ephemeral'
+    idle --> closed: 显式 cancel(closeConversation=true) / conversation_cancel / 父级子树关闭
+    active --> closed: 显式 cancel(closeConversation=true) / conversation_cancel / 父级子树关闭
+    paused --> closed: 显式 cancel(closeConversation=true) / conversation_cancel / 父级子树关闭
+```
 
-模型输出的流式增量（`delta`）或工具批次中的文本不构成主轮完成。interactive 主轮以无工具调用的正常助手回复为最终候选。运行时先处理待认领的 `steer`、内部 `send` 与未收尾的子对话，再在同一批次中追加助手消息、更新 `Turn` 并将正文保存为关联 `Submission` 的 `output`。起始 `followUp` 与中途并入的 `steer` 共享该结果。
+1. **持久存续模式（`retention: 'persistent'`，默认）**：对话完成当前 `Turn` 后清空 `activeTurnId` 并平滑退回 **`idle` 待命态**，完整保留已积累的消息历史、`ContextManager` 压缩视图与远端模型的 Prefix KV Cache。在后续任意轮次中，父对话、同树对话或宿主均可通过 `conversation_send` 或 `followUp` 再次唤醒该对话启动第 $2, 3, \dots, k$ 轮 `Turn`，也可随时对其调用 `conversation_ask` 执行零唤醒成本的快照追问。
+2. **单轮临时模式（`retention: 'ephemeral'`）**：对于明确只需单次用完即弃的辅助任务，派生时可指定 `retention: 'ephemeral'`，首轮 `Turn` 交付产出后自动转入 `closed` 归档终态。
 
-主轮不装配 `end`。模型仍返回 `end` 时按未启用工具保存配对回执，并在原额度内继续采样。带结束 schema 的调查和委派子对话用 `end` 提交结构化候选。 [主轮完成合同](../../../openspec/specs/interactive-channel/spec.md#requirement-主轮以最终助手回复完成)
+## 5.3 前台焦点动态切换与任意对话直达操控
 
-## 5.2 受监督的对话委派
+`Session` 持久维护当前前台焦点标识 `foregroundConversationId`（初始指向 `'main'`）：
 
-开启 `channel.delegation` 的通道允许对话在 `delegation.targets` 声明的候选配置范围内创建受监督的子对话（Child Conversation）：
+- **焦点默认路由**：宿主调用 `session.directive`、`session.messages` 或订阅 `followForeground: true` 的观察流时，若省略 `conversationId`，运行时自动指向当前 `foregroundConversationId`。
+- **无缝焦点切换（`setForeground(conversationId)`）**：宿主可在任意时刻将前台焦点从 `'main'` 切换至某个专项子对话（如 `c_sql`），无需中止 `'main'` 正在进行的后台等待或工具任务。切换后外部用户可直接与 `c_sql` 开展多轮交互排障，完毕后再切回 `'main'`。
+- **任意指定对话直控**：无论焦点位于何处，宿主接口始终支持显式指定任意 `conversationId` 直接发送 `followUp`、`steer`、`interrupt`、`cancel`，调用 `sideband` 或调整拓扑关系。
 
-- **生命周期工具**：运行时向具备委派资格的对话自动注入 `conversation_create`、`conversation_observe` 与 `conversation_cancel` 三个内置工具（若代数已达 `maxGeneration` 则不再注入 `conversation_create`，但仍保留 `conversation_observe` 供等待既有目标）。
-- **原子创建与代数约束**：调用 `conversation_create` 时，运行时核对目标 `configurationKey` 是否在 `delegation.targets` 中、当前递归代数 `generation + 1 <= maxGeneration` 以及当前会话活动子对话数是否低于 `maxChildren`。校验通过后，在同一提交批次中创建子 `Conversation`、初始 `Submission` 与初始 `Turn`，并将子对话的截止时间收紧为 `min(parent.deadlineAt, requestedDeadlineAt)`。
-- **监督与级联收尾**：子对话没有脱离父级的独立生命周期。父 `Turn` 在提交最终完成结果前，其名下创建的全部子对话必须已进入终态并完成本地收尾；若父 `Turn` 失败、超时或被取消，运行时在同一停止批次中级联标记所有未完结后代子对话为取消，并等待整棵子树完成有限收尾后才确认父级终结。
+## 5.4 即时并发活跃槽位（`maxActiveChildren`）与层级深度控制（`maxDepth`）
 
-## 5.3 调度与有界并发
+### 5.4.1 `maxActiveChildren`：即时活跃槽位而非历史累计计数
 
-单个服务进程内的并发通过两级信号量与单会话串行提交队列协同控制：
+旧实现将 `maxChildren` 按历史累计创建总数扣减，导致长期运行的协调对话在完成若干轮子调查后耗尽历史名额而无法再派生新子对话。在新架构下，槽位配额严格定义为**即时并发活跃占用数**：
 
-1. **单会话状态变更串行化**：每个 `Session` 内部的状态读取校验与 JSONL 写入严格串行执行，彻底消除同一会话内父子对话或并发工具写坏日志的竞态。
-2. **外部 I/O 许可分离**：模型流式请求与外部工具执行在提交队列锁之外运行，分别受服务级模型并发配额与工具并发配额控制。处于 `blocked`（等待授权）、`observe(wait=true)`（挂起等待子对话）或 `loop` 定时等待中的工作不持有任何模型或工具并发许可，避免父对话等待子对话时发生信号量死锁。
-3. **同对话工具批次有界并发**：同一模型响应产生的多个普通外部工具调用按 `limits.maxConcurrentTools`（缺省为 1，即串行）分组并发派发；每个调用独立保存证据与有界投影，按模型原始调用顺序全部配对闭合后才进入下一轮模型请求。
+$$\text{activeChildCount}(P) = \bigl|\{\, C \in \text{children}(P) \;\big|\; C.\text{lifecycle} \in \{\text{'active'}, \text{'paused'}\}\,\}\bigr|$$
 
-## 5.4 模型与工具交互
+- **准入检查**：父对话 $P$ 通过 `conversation_spawn` 创建子对话（或唤醒处于 `idle` 的既有直接子对话进入 `active`）前，核验 $\text{activeChildCount}(P) < P.\text{profile.delegation.maxActiveChildren}$；槽位已满时同步返回 `409 max-active-children` 工具回执，引导协调模型先调用 `conversation_observe(wait=true)` 等待在途子对话完成本轮退回 `idle` 后再继续扇出。
+- **槽位即时回收**：子对话一旦完成当前 `Turn` 回到 `idle` 或归档为 `closed`，在同一日志提交批次立即释放占用的父级活跃槽位。
 
-在单个 `Turn` 的 ReAct 循环中，每次迭代严格遵循以下阶段：
+### 5.4.2 `maxDepth` 与 `remainingDepth`：静态天花板加派生期动态收紧
 
-1. **上下文准备与请求冻结**：汇总固定指令、锁定知识、有效历史（含已采用的压缩摘要）以及最新并入的 `steer` 或内部 `send` 消息，计算完整输入预算。若超出预算且存在可压缩的已闭合历史前缀，先执行一次阻塞摘要压缩；随后保存冻结的模型请求记录（`requestRef`）。
-2. **发起采样 Attempt**：登记新的 `attempt`，复核当前主体对 `model` 及汇总 `sources` 的 `execute` 权限，通过协议层接收流式事件。
-3. **响应分支处理**：
-   - 若响应因 `length` 截断或格式非法结束，直接按失败收尾，不执行半截响应中的工具调用；
-   - 若响应包含 `toolCalls`，写入助手工具调用消息并为每个调用创建持久 `callRef`，经 §1.8 执行门派发工具、落盘证据并生成配对 `tool` 回执消息，随后进入下一主步；
-   - 若在 `workflow` 调查对话中模型未调用任何工具便停止输出，但尚未调用必备的本机 `end` 工具，运行时在剩余截止时间与模型调用额度内自动追加一条系统纠正提示，要求模型补调 `end` 提交结构化结论；
-   - 若在 `interactive` 主对话中模型正常结束且无工具调用，完成资格检查通过后提交最终助手消息与 `Turn` 终态。
+委派递归深度同时支持 `Profile` 级全局上限与单次派生调用的精细收紧：
 
-## 5.5 停止、有限收尾与恢复顺序
+1. 父对话 $P$ 派生子对话 $C$ 时，$C.\text{depth} = P.\text{depth} + 1$，必须满足 $C.\text{depth} \le P.\text{maxDepthCeiling}$。
+2. `conversation_spawn` 与 `createConversation` 支持可选参数 `remainingDepth?: number`（限定新对话允许继续向下派生的最大层数，传入 `0` 即限定该子对话作为叶子节点不可再向下派生）：
+   $$C.\text{maxDepthCeiling} = \min\bigl(P.\text{maxDepthCeiling},\; C.\text{profile.delegation?.maxDepth} ?? C.\text{depth},\; C.\text{depth} + \text{remainingDepth}\bigr)$$
+3. 当对话满足 $C.\text{depth} \ge C.\text{maxDepthCeiling}$ 时，运行时在装配工具面时自动隐藏 `conversation_spawn`，同时保留 `conversation_observe`、`conversation_ask` 与 `conversation_send` 供同树协作。
 
-在分布式或异步环境中，用户取消、执行期限到期、权限撤销与模型/工具正常返回可能同时到达。运行时在単会话串行提交边界按以下优先级确定性裁决：
+## 5.5 父子拓扑动态迁移：`reparent(conversationId, newParentId)`
 
-1. **已持久化终态不可篡改**：一旦 `Submission` 或 `Turn` 已提交 `completed`、`failed` 或 `cancelled` 终态，任何迟到的网络响应、定时器触发或取消请求均不再改变该终态。
-2. **首个有效停止决定锁定结果方向**：当工作尚未进入终态时，若取消请求或期限到期先于模型/工具成功结果提交了持久停止决定（`cancelRequested` 或 `deadline`），该工作即被锁定为非成功方向。此后即使在途模型流或外部工具刚好返回了完整有效数据，运行时也严禁将其采纳为成功回答，而是丢弃迟到成功候选，直接生成配对的停止回执（`cancelled` 或 `deadline`）完成收尾。
-3. **同次检查中期限优先于撤权**：若在同一检查点同时发现已过 `deadlineAt` 与授权变为 `deny`/`unknown`，优先按确定性的 `deadline` 收尾，避免已过期的任务因授权状态波动无限滞留在 `blocked`。
-4. **配对回执闭合保证**：无论因取消、超时、撤权还是进程崩溃中断，任何已写入对话历史的助手 `tool_calls` 都必须在 `Turn` 收尾前补齐一一对应的 `tool` 回执消息（记录为已保存证据停止或外部结果未知 `result-unknown`），确保后续新 `Turn` 或 `rewind` 分支不会看到悬空的工具调用。
-5. **有限本地收尾（Bounded Settling）**：写入停止决定后，运行时向在途模型流和工具发出取消信号（`abortSignal`），并在有限收尾超时内等待本地任务退出以释放并发许可。
+当业务需要将某个临时委派的子对话提升为独立长期存活的顶层对话（`newParentId = null`），或移交给另一个协调对话接管监督时，调用 `session.reparent(conversationId, newParentId)`。
 
-## 5.6 状态查询与停稳等待
+在会话串行提交队列中，`reparent(C, P_new)` 必须同时通过以下**四重结构合理性预检**方可落盘，任一条件不满足则零副作用拒绝：
 
-- **只读状态投影**：会话视图（`view`）、输入列表（`inputs`）、活动快照（`activity`）与观察流（`watch`）均从已提交的 JSONL 事实派生，查询过程不触发模型调用、不写日志、也不自动恢复中断工作。
-- **停稳等待（`whenIdle`）**：`whenIdle` 供调用方（尤其是在发起 `rewind` 或 `rebind` 前）等待会话内所有在途异步工作彻底停稳。运行时检查当前是否存在未终结 `Turn`、排队输入、无 `Turn` 的活动输入、在途外部调用、归属于活动工作的未决 `attempt`、未收尾子对话、未消费内部来信或正在进行的关闭流程；若计数全为零则立即返回，否则等待当前活动提交与收尾任务结算后返回（注：已被取消且完成本地收尾的工作所遗留的历史孤儿 `attempt` 记录不阻塞 `whenIdle`）。
-- **Workflow 已提交工具事实读取（`toolFacts` / `readToolValue`）**：在 `workflow` 与 `loop` 的 `advance` 回调及会话只读接口中，宿主可按调查身份与稳定提交边界分页读取已闭合工具调用的事实记录（含状态 `succeeded`/`failed`/`cancelled`/`result-unknown`、参数与结果摘要），并通过 `readToolValue` 按 UTF-8 安全字节边界分段读取大体积参数或原始证据附件。
+| 合理性预检项 | 精确判定条件 | 防范的结构异常与提交联动动作 |
+|---|---|---|
+| **1. 拓扑树无环性（Tree Acyclicity）** | $P_{\text{new}} \ne C$ 且 $P_{\text{new}} \notin \text{Subtree}(C)$，同时 $C$ 与 $P_{\text{new}}$ 均未处于 `closed` 终态 | 防止子树挂载到自身后代下形成孤立环路（违者返回 `400 reparent-cycle`） |
+| **2. 依赖等待图无环与旧父唤醒（WaitGraph Acyclicity）** | 活跃父子间存在隐式收尾等待边 $P_{\text{new}} \to C$；预演将 $(P_{\text{old}} \to C)$ 替换为 $(P_{\text{new}} \to C)$ 后执行 `DependencyWaitGraph.wouldCycle()` 必须为 `false`，且若 $C$ 非 `idle` 则 $P_{\text{new}}$ 活跃子槽位未满 | 防止例如“$C$ 正通过 `observe(wait=true)` 等待 $P_{\text{new}}$，而宿主将 $C$ 挂为 $P_{\text{new}}$ 的子对话”造成双向互锁（违者返回 `409 wait-deadlock`）。**提交成功后立即通知 `P_old`**，若旧父对话正停在 `CompletionGate` 或 `SuspendedWait` 等待 $C$，立即解除阻塞 |
+| **3. 子树层级深度守恒（Subtree Depth Bound）** | 设新基准层级 $d_0 = (P_{\text{new}} == \text{null} ? 0 : P_{\text{new}}.\text{depth} + 1)$，层差 $\Delta = d_0 - C.\text{depth}$；对 $\forall X \in \text{Subtree}(C)$，重算后层级 $X.\text{depth}' = X.\text{depth} + \Delta$ 不得超过目标树根允许的最大深度上限 | 防止将深层子树挂载至高层级节点下突破委派深度约束（违者返回 `400 max-depth-exceeded`） |
+| **4. 角色工具边界独立守恒（Tool Scope Isolation）** | $\forall X \in \text{Subtree}(C)$，其 `birthTools` 与 `activeBinding.tools` 保持各自 `Profile` 绑定的原值不变 | 确保改变父子监督归属不会错乱或隐式放大被迁移对话自身的工具集合 |
 
-## 5.7 Workflow 与委派收尾
+## 5.6 对话间可见性、控制合理性与级联收尾规则
 
-在 `workflow` 与 `loop` 中，流程由关联外部 `Submission` 的检查点驱动：
+各对话间的可见性与操作合理性直接由实时拓扑关系推导，同时允许宿主传入可选的拓扑策略函数 `topologyPolicy.canInteract(caller, target, operation)` 按业务需要收紧：
 
-- **规划与报告 vs. 调查对话**：无工具的规划或汇总请求（`context.request`）直接发起单次受控模型调用，不创建 `Conversation`，也不占用活动子对话名额；阶段取证（`context.investigate`）创建独立的单 `Turn` 调查 `Conversation`，并计入 `maxChildren` 名额。
-- **同阶段多 key 并行与串行合并**：宿主可在单次 `advance` 回调中通过原生异步并发（如 `Promise.all`、`asyncio.gather`、`tokio::join!`）同时等待多个不同稳定 `key` 的 `investigate` 或 `request`。各调查拥有各自独立的上下文与配额，运行时在单会话提交队列内按稳定 `key` 串行合并检查点状态；只有当本次 `advance` 发起的全部调查及其后代子对话均已完成并收尾后，才允许执行 `context.save(checkpoint)` 推进阶段或 `context.finish(candidate)` 提交最终结果。
+| 操作入口 | 对话间合理性约束 | 轮次完结与取消级联规则 |
+|---|---|---|
+| **宿主层 SDK 操作** | 宿主可直接查询、切换焦点、迁移拓扑或向注册表内任意存在的 `conversationId` 发送 `Directive` | 宿主对指定 `cid` 执行 `cancel` 时级联清理 `Subtree(cid)` 内的活跃工作，不影响父对话与兄弟对话 |
+| **模型调用 `conversation_cancel`** | **严格后代约束**：仅允许祖先对话取消位于自身后代子树 `Subtree(caller)` 内的子对话，严禁子对话取消父对话或平级互撤（违者返回 `invalid-hierarchy-cancel`） | 目标子树内所有活跃 `Turn` 与在途工具在同一批次转入取消清场并归档为 `closed` |
+| **模型协同调用（`ask` / `send` / `observe`）** | **同连通拓扑树可见且非自指**（默认允许同一根树内的父、子、兄弟对话互调；两个无血缘关系的独立顶层树默认隔离，除非宿主策略显式放行） | 父对话当前 `Turn` 在 `CompletionGate` 完结前，其名下处于 `active` 态的直接子对话须已收敛回 `idle` 或 `closed`（**已处于 `idle` 待命态的子对话不阻塞父对话完结本轮**） |
+| **父对话归档级联保护** | 当父对话被彻底关闭（`closed`）时，仍归属其名下的子对话一并级联关闭；若需保留某子对话独立存续，可在关闭父对话前执行 `reparent(childId, null)` 剥离归属 | 确保会话内不遗留失去拓扑监管的悬空在途任务 |

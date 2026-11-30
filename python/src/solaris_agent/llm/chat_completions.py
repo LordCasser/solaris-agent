@@ -7,8 +7,10 @@ which is an optional extra rather than a package dependency. A missing
 import fails as ``unsupported-capability`` with a fixed install hint.
 """
 
+import base64
 import codecs
 import asyncio
+import hashlib
 import json
 import math
 import re
@@ -18,6 +20,7 @@ from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
 from ..errors import ModelError, ServiceError
+from ..records.media import estimate_image_tokens, image_ref_prefix
 from .transport_diagnostics import emit_transport_diagnostic
 
 # Persisted as-is by ``public_diagnostics``. The wording is fixed so a
@@ -28,31 +31,122 @@ _AIOHTTP_DETAILS = {
 }
 
 
+def _encode_chat_completions_tool_content(message: dict[str, Any]) -> str:
+    """Render ``role: 'tool'`` content in-place without ever fabricating ``role: 'user'``."""
+    base_content = message.get("content", "")
+    parts = message.get("parts")
+    if not parts or "[Image omitted" in base_content:
+        return base_content
+
+    image_placeholders: list[str] = []
+    text_chunks: list[str] = []
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        if p.get("type") == "text":
+            if isinstance(p.get("text"), str) and p["text"]:
+                text_chunks.append(p["text"])
+        elif p.get("type") == "image":
+            media_type = p.get("mediaType", "application/octet-stream")
+            if isinstance(p.get("bytes"), int):
+                byte_len = p["bytes"]
+            elif isinstance(p.get("data"), str):
+                byte_len = len(base64.b64decode(p["data"]))
+            else:
+                byte_len = 0
+            ref = p.get("artifactRef") or p.get("sha256") or image_ref_prefix(p)
+            image_placeholders.append(
+                f"[Image omitted in chat-completions tool result: mediaType={media_type}, bytes={byte_len}, ref={ref}]"
+            )
+
+    if not image_placeholders:
+        return base_content
+
+    if text_chunks:
+        prefix = "".join(text_chunks)
+    elif base_content and base_content != "[image attachment]":
+        prefix = base_content
+    else:
+        prefix = ""
+
+    suffix = "\n".join(image_placeholders)
+    return f"{prefix}\n{suffix}" if prefix else suffix
+
+
 def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
-    messages = []
+    messages: list[dict[str, Any]] = []
     for message in payload["messages"]:
         role = message["role"]
         reasoning = "".join(block["text"] for block in message.get("blocks", [])
                             if block.get("type") == "reasoning")
-        reasoning_field = {"reasoning_content": reasoning} if role == "assistant" and reasoning else {}
+        if role == "assistant" and reasoning:
+            reasoning_field: dict[str, Any] = {"reasoning_content": reasoning}
+        elif role == "assistant" and message.get("synthetic") is True and message.get("toolCalls"):
+            # Reasoning models (e.g. DeepSeek Reasoner) require reasoning_content on tool_calls assistants.
+            reasoning_field = {"reasoning_content": ""}
+        else:
+            reasoning_field = {}
         if role == "tool":
-            messages.append({"role": "tool", "tool_call_id": message["callId"], "content": message["content"]})
+            messages.append({
+                "role": "tool",
+                "tool_call_id": message["callId"],
+                "content": _encode_chat_completions_tool_content(message),
+            })
         elif role == "assistant" and message.get("toolCalls"):
             messages.append({
                 "role": "assistant", "content": message["content"], **reasoning_field,
                 "tool_calls": [{"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}} for call in message["toolCalls"]],
             })
+        elif role == "user" and any(
+            isinstance(p, dict) and p.get("type") == "image" and isinstance(p.get("data"), str)
+            for p in (message.get("parts") or ())
+        ):
+            user_blocks: list[dict[str, Any]] = []
+            for p in message["parts"]:
+                if p.get("type") == "text":
+                    user_blocks.append({"type": "text", "text": p.get("text", "")})
+                elif p.get("type") == "image" and isinstance(p.get("data"), str):
+                    user_blocks.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{p['mediaType']};base64,{p['data']}"},
+                    })
+            messages.append({"role": "user", "content": user_blocks})
         else:
             messages.append({"role": role, "content": message["content"], **reasoning_field})
     result: dict[str, Any] = {"messages": messages}
-    if payload.get("tools") is not None:
-        result["tools"] = [{"type": "function", "function": {"name": tool["name"], "description": tool["description"], "parameters": tool["parameters"]}} for tool in payload["tools"]]
+    tools = payload.get("tools")
+    if tools is not None:
+        result["tools"] = [{"type": "function", "function": {"name": tool["name"], "description": tool["description"], "parameters": tool["parameters"]}} for tool in tools]
+        if payload.get("toolChoice") is not None and len(tools) > 0:
+            result["tool_choice"] = payload["toolChoice"]
+    if payload.get("responseFormat") is not None:
+        result["response_format"] = payload["responseFormat"]
+    if payload.get("reasoningEffort") is not None:
+        result["reasoning_effort"] = payload["reasoningEffort"]
     return result
 
 
 def estimate_input_tokens(payload: dict[str, Any]) -> int:
-    wire = json.dumps(_wire_input(payload), ensure_ascii=False, separators=(",", ":"))
-    return math.ceil(len(wire.encode("utf-8")) / 3)
+    has_parts = any(isinstance(m, dict) and m.get("parts") for m in payload.get("messages", ()))
+    if not has_parts:
+        wire = json.dumps(_wire_input(payload), ensure_ascii=False, separators=(",", ":"))
+        return math.ceil(len(wire.encode("utf-8")) / 3)
+
+    image_tokens = 0
+    stripped_messages: list[dict[str, Any]] = []
+    for m in payload["messages"]:
+        parts = m.get("parts")
+        if not parts:
+            stripped_messages.append(m)
+            continue
+        for p in parts:
+            if isinstance(p, dict) and p.get("type") == "image":
+                image_tokens += estimate_image_tokens(p)
+        stripped_messages.append({k: v for k, v in m.items() if k != "parts"})
+
+    stripped_payload = {**payload, "messages": stripped_messages}
+    wire = json.dumps(_wire_input(stripped_payload), ensure_ascii=False, separators=(",", ":"))
+    return math.ceil(len(wire.encode("utf-8")) / 3) + image_tokens
 
 
 def _usage(raw: dict[str, Any]) -> dict[str, int]:
@@ -101,7 +195,7 @@ def _fold_usage(previous: dict, block: dict, confirming: bool) -> tuple[dict, li
 
 
 def _response_error(status: int, code: str | None = None) -> ModelError:
-    if code in ("context_length_exceeded", "context_overflow"):
+    if code in ("context_length_exceeded", "context_overflow", "model_context_window_exceeded"):
         return ModelError("context-overflow")
     if status in (401, 403):
         return ModelError("model-auth")
@@ -146,7 +240,7 @@ async def _read_non_sse_body(stream: Any) -> tuple[bytes, bool, int]:
 # The same table classifies a bounded non-SSE error body and one stream error
 # frame, so a token means one thing in both places.
 _TOKEN_CLASSES = (
-    (frozenset(("context_length_exceeded", "context_overflow")), "context-overflow", False),
+    (frozenset(("context_length_exceeded", "context_overflow", "model_context_window_exceeded")), "context-overflow", False),
     (frozenset((
         "authentication_error", "permission_error", "invalid_api_key",
         "invalid_authentication", "permission_denied", "access_denied",

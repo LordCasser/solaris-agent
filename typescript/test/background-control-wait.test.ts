@@ -125,7 +125,7 @@ function harness(fake: Fake, options: {
       if (found === undefined) throw new ServiceError('background-task-not-found', 404);
       calls.authorized.push(`read:${taskId}`);
       if (options.refuse?.(found) === true) throw new ServiceError('forbidden', 403);
-      return { taskId, target: { view: found, sources: ['tool:dev'], originRef: taskId } };
+      return { taskId, target: { view: found, originRef: taskId } };
     }),
     ...(options.boundary === undefined ? {} : {
       onBoundary: () => { boundaries.registered += 1; return () => { boundaries.released += 1; }; },
@@ -155,7 +155,6 @@ test('a terminal single target returns at once: the result is claimed, and consu
     result: { state: 'available', value: { url: 'http://127.0.0.1:3000' } },
   });
   assert.deepEqual(outcome.originRefs, ['a']);
-  assert.deepEqual(outcome.sources, ['tool:dev']);
   assert.equal(outcome.format, undefined);
   assert.deepEqual(h.calls.resolved, ['a']);
   assert.deepEqual(h.calls.authorized, ['read:a']);
@@ -518,7 +517,7 @@ function livePort(tasks: BackgroundTasks, owner: AbortController): BackgroundCon
   return {
     tasks,
     signal: owner.signal,
-    resolveTargets: () => [{ taskId: 'a', target: { view: tasks.get('a') as BackgroundTaskView, sources: [], originRef: 'a' } }],
+    resolveTargets: () => [{ taskId: 'a', target: { view: tasks.get('a') as BackgroundTaskView, originRef: 'a' } }],
   };
 }
 

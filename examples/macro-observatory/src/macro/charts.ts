@@ -47,7 +47,7 @@ function evidence(snapshot:MarketSnapshot):Map<string,EvidenceSeries> {
   const result=new Map<string,EvidenceSeries>();
   for(const q of snapshot.quotes)result.set(q.symbol,{id:q.symbol,name:q.name,unit:q.unit??q.currency,sourceName:q.sourceName??'Unknown',sourceUrl:q.sourceUrl,asOf:q.asOf,group:q.group,marketType:q.marketType,instrument:q.instrument,timeNote:q.timeNote,
     points:[...q.series,{at:q.asOf,close:q.price}]});
-  for(const item of snapshot.indicators??[])result.set(item.id,{id:item.id,name:item.name,unit:item.unit,sourceName:item.sourceName,sourceUrl:item.sourceUrl,asOf:item.asOf,timePrecision:item.timePrecision,timeNote:item.timeNote,
+  for(const item of snapshot.indicators)result.set(item.id,{id:item.id,name:item.name,unit:item.unit,sourceName:item.sourceName,sourceUrl:item.sourceUrl,asOf:item.asOf,timePrecision:item.timePrecision,timeNote:item.timeNote,
     points:[...item.series,{at:item.asOf,close:item.value}]});
   return result;
 }
@@ -73,7 +73,7 @@ function equityIndex(item:EvidenceSeries) {
 function preflight(plans:ChartPlan[],snapshot:MarketSnapshot):Map<string,EvidenceSeries> {
   if(!validateSchema(plans))bad('schema');
   for(const plan of plans)for(const field of ['title','question','takeaway','caveat'] as const)if(forbiddenText(plan[field]))bad('text');
-  if(snapshot.quotes.some(q=>(snapshot.indicators??[]).some(item=>item.id===q.symbol)))bad('duplicate-id');
+  if(snapshot.quotes.some(q=>snapshot.indicators.some(item=>item.id===q.symbol)))bad('duplicate-id');
   const catalog=evidence(snapshot);
   for(const plan of plans) {
     if(plan.symbols.length<1||(plan.kind==='indexed'||plan.kind==='levels')&&plan.symbols.length===1&&plan.context===null)bad('symbol-count');
@@ -192,6 +192,8 @@ const marketTrendThemes=[
     takeaway:'黄金使用GLD每股净值；原油与铜使用连续参考价格。',caveat:'ETF净值不是现货金价；CFD换月不等于可交易回报。'},
   {title:'主要汇率 · 美元方向',question:'统一美元方向，比较主要货币走势',symbols:['EURUSD=X','GBPUSD=X','CNY=X','JPY=X'],invert:['EURUSD=X','GBPUSD=X'],
     takeaway:'曲线上升表示美元相对该货币走强；欧元、英镑报价取倒数后归一。',caveat:'历史仅覆盖已经采集到的观测，不补造更早汇率。'},
+  {title:'科技算力与美债信用锚',question:'费城半导体、纳指100与长债、高收益债的分化与共振',symbols:['SOXX','QQQ','TLT','HYG'],invert:[],
+    takeaway:'观察AI算力与芯片板块回调时，长端美债是否避险走强、高收益信用是否受传染。',caveat:'ETF价格受分红除权与美股交易时段约束，缺失日期不补值。'},
 ] as const;
 
 /** Prepare stable market-trend charts from the current snapshot, independent of report prose. */
