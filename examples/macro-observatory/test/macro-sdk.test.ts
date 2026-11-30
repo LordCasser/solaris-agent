@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +12,9 @@ import {
   type ProviderProtocol,
   type WatchEvent,
 } from 'solaris-agent';
+import { macroProfiles } from '../src/macro/channels.js';
 import { budgetedChatCompletions, type ModelEvent } from '../src/macro/protocol.js';
+import { createMacroService } from '../src/macro/service.js';
 
 test('installed SDK preserves the macro token budget through a reasoning-heavy stream',async t=>{
   let body:Record<string,unknown>={};
@@ -306,4 +308,77 @@ test('installed SDK v0.8.0 supports dynamic toolPool, updateSurface, session ove
   const lastProbeReq = seenRequests.at(-1);
   assert.equal(lastProbeReq?.tools, undefined);
   assert.equal(lastProbeReq?.toolChoice, undefined);
+});
+
+test('macroProfiles configures v0.8.0 locked toolPool and disabled-tools compaction, and service skips legacy v4 sessions + reports tool telemetry', async t => {
+  const profiles = macroProfiles('glm-5.3-flash', 16384, {
+    enablePursue: true,
+    getSnapshot: () => undefined,
+  });
+  assert.equal(profiles.length, 2);
+  for (const profile of profiles) {
+    assert.equal(profile.toolPool?.mode, 'locked');
+    assert.equal(profile.context?.compaction?.toolsMode, 'disabled');
+    assert.equal(profile.limits?.toolExecutionTimeoutMs, 180_000);
+    assert.equal(profile.limits?.streamIdleTimeoutMs, 180_000);
+  }
+
+  const dataDir = mkdtempSync(join(tmpdir(), 'macro-service-080-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+
+  // Seed a legacy v0.7.0 (schemaVersion=4) session directory in runtime/sessions/ to ensure startup skips it cleanly.
+  const legacyDir = join(dataDir, 'runtime', 'sessions', 'legacy-v4-session');
+  mkdirSync(legacyDir, { recursive: true });
+  writeFileSync(
+    join(legacyDir, 'journal.jsonl'),
+    `${JSON.stringify({
+      version: 1,
+      seq: 1,
+      changes: [
+        {
+          id: 'session:meta',
+          value: {
+            sessionId: 'legacy-v4-session',
+            schemaVersion: 4,
+            createdAt: '2026-11-29T00:00:00.000Z',
+          },
+        },
+      ],
+    })}\n`,
+    'utf8',
+  );
+
+  const protocol: ProviderProtocol = {
+    async *stream() {
+      yield { type: 'result', text: 'noop', stop: 'stop' };
+    },
+  };
+  const service = await createMacroService({
+    dataDir,
+    implementationHash: 'test-hash-v080',
+    provider: {
+      id: 'primary',
+      type: 'chat-completions',
+      baseUrl: 'https://example.invalid/v1',
+      auth: { scheme: 'bearer', credentialRef: 'primary-key' },
+      models: [{ id: 'glm-5.3-flash', contextTokens: 128_000, maxOutputTokens: 16_384 }],
+    },
+    modelId: 'glm-5.3-flash',
+    maxOutputTokens: 16_384,
+    resolveKey: () => 'test-key',
+    deepseekKey: 'test-deepseek',
+    timezone: 'Asia/Shanghai',
+    protocol,
+    collect: async () => ({ sources: [], quotes: [], gaps: [] }),
+  });
+  t.after(() => service.close());
+
+  const status = await service.status();
+  assert.equal(status.toolCatalogCount, 2);
+  assert.equal(status.jobs.length, 2);
+  for (const job of status.jobs) {
+    assert.ok(job.tools);
+    assert.equal(job.tools.active, 2);
+    assert.equal(job.tools.disabled, 0);
+  }
 });

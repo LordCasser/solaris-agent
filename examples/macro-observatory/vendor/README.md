@@ -5,9 +5,9 @@
 ## 当前固定基线
 
 - **包文件名**：`solaris-agent-0.8.0.tgz`
-- **源码基线**：`solaris-agent@0.8.0`（Layers 1–5 + 多协议/多模态 + `CompletionGate` / `TaskBoard` / `forkSession` + 声明式 `storage` 布局与会话锁 + 动态 `HostSurface` 单一原子 `updateSurface`、中性 `toolPool`［默认 `locked`］、统一工具分类与枚举、三层会话覆盖栈、Layer 7 `<tool_changes>` 与可配置 `sideband.toolsMode`），由 `typescript/` 标准构建后执行 `npm pack` 生成（205 个打包文件）。
-- **SHA-256**：`c622d0f829af350b0a3f21957078ee84d6e41d0c90b61a042839b85dac9dd77a`
-- **示例验收**：`npm run check` 通过。`npm test` 与 `npm run test:package` 各 128 项通过、1 项按环境门控跳过。隔离安装的 SDK 运行时变更也会改变 `macroImplementationHash`。
+- **源码基线**：`solaris-agent@0.8.0`（Layers 1–5 + 多协议/多模态 + `CompletionGate` / `TaskBoard` / `forkSession` + 声明式 `storage` 布局与会话锁 + 动态 `HostSurface` 单一原子 `updateSurface`、中性 `toolPool`［默认 `locked`］、统一工具分类与枚举、三层会话覆盖栈、Layer 7 `<tool_changes>`、可配置 `sideband.toolsMode` 及严格无环 6 层 ESM 内核重分层），由 `typescript/` 标准构建后执行 `npm pack` 生成（229 个打包文件）。
+- **SHA-256**：`0faca20e0d7616aa3fd58921329969a186eb22bec11b4867db8dee79cc108912`
+- **示例验收**：`npm run check` 通过。`npm test` 与 `npm run test:package` 各 129 项通过、1 项按环境门控跳过。隔离安装的 SDK 运行时变更也会改变 `macroImplementationHash`。
 - **真实模型验收**：提供 `test/macro-real-smoke.test.ts`（环境变量 `SOLARIS_REAL_PROVIDER=1` 启用）验证真实模型在 `macro-hourly` Profile 下调用 `macro_snapshot`、按 `read_artifact` 续读至 `done=true` 并通过 `submit_turn_output` 提交校验报告。运行步骤见[示例 README](../README.md#真实模型单轮冒烟)。
 
 ## 刷新本地 SDK 包的步骤
@@ -19,7 +19,7 @@ npm --prefix typescript run build
 npm pack ./typescript --pack-destination examples/macro-observatory/vendor
 cd examples/macro-observatory
 npm uninstall solaris-agent --ignore-scripts
-npm install --save-exact ./vendor/solaris-agent-0.7.0.tgz --ignore-scripts
+npm install --save-exact ./vendor/solaris-agent-0.8.0.tgz --ignore-scripts
 npm run check
 npm test
 npm run test:package

@@ -3,6 +3,7 @@ import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ServiceError,
   createAgentServer,
   defineTool,
   type Provider,
@@ -548,6 +549,8 @@ export async function createMacroService(options: MacroOptions) {
           const day = dayFormat.format(now());
           const signal = AbortSignal.any([context.signal, AbortSignal.timeout(120_000)]);
           const activeThreads = market.closed ? [] : store.activeThreads(6);
+          context.reportProgress?.(`Collecting ${kind} market & news evidence (${day})`);
+          context.heartbeat?.();
 
           const evidence: Evidence & { indicators: MacroIndicator[] } = await (async () => {
             if (options.collect) {
@@ -617,6 +620,8 @@ export async function createMacroService(options: MacroOptions) {
           const gaps = [...evidence.gaps];
           let knowledge: KnowledgeDocument[] = [];
           if (options.knowledge && !market.closed) {
+            context.heartbeat?.();
+            context.reportProgress?.('Querying finance knowledge MCP');
             const themes = '利率 美元 汇率 资金流 通胀预期 股票 黄金 原油 半导体 估值 信用利差 传导机制';
             const threadTitles = activeThreads
               .slice(0, 2)
@@ -921,7 +926,18 @@ export async function createMacroService(options: MacroOptions) {
     const currentIdSet = new Set(currentIds.values());
     for (const existingSessionId of core.listSessions()) {
       if (currentIdSet.has(existingSessionId)) continue;
-      const oldSession = await core.openSession(existingSessionId);
+      let oldSession: Session;
+      try {
+        oldSession = await core.openSession(existingSessionId);
+      } catch (error) {
+        if (error instanceof ServiceError && error.code === 'session-schema-unsupported') {
+          console.warn(
+            `macro-observatory skipped legacy session=${existingSessionId} (${error.code})`,
+          );
+          continue;
+        }
+        throw error;
+      }
       try {
         if (rootProfileKind(oldSession) === undefined) continue;
         await syncSession(oldSession);
@@ -997,6 +1013,15 @@ export async function createMacroService(options: MacroOptions) {
           const job = schedules.get(kind);
           const latest = session.turns().at(-1);
           const convActivity = session.activity('main').conversations[0];
+          const toolViews = session.listTools('main');
+          const toolSummary = {
+            active: toolViews.filter(t => t.owner === 'registered' && t.status === 'active').length,
+            deferred: toolViews.filter(t => t.status === 'deferred').length,
+            disabled: toolViews.filter(
+              t => t.status === 'disabled_by_session' || t.status === 'disabled_by_server',
+            ).length,
+            system: toolViews.filter(t => t.owner === 'system').length,
+          };
           const meta = latest ? roundMetaForTurn(session, latest.turnId) : undefined;
           const id = meta === undefined ? undefined : snapshotId(session.sessionId, meta.scheduledAt);
           if (id) visibleErrors.add(id);
@@ -1007,6 +1032,7 @@ export async function createMacroService(options: MacroOptions) {
             lastStatus: latest?.status,
             reason: latest?.status === 'failed' ? latest.code : undefined,
             activeHeadline: convActivity?.activeHeadline ?? null,
+            tools: toolSummary,
             ...(convActivity?.taskBoard ? { taskBoard: convActivity.taskBoard } : {}),
             ...(id
               ? {
@@ -1036,6 +1062,7 @@ export async function createMacroService(options: MacroOptions) {
         jobs,
         market: { ...marketAt(now()), pendingInformation: store.heldInformation().length },
         activeThreadCount: store.activeThreads(24).length,
+        toolCatalogCount: core.listTools().length,
         knowledge: { enabled: Boolean(options.knowledge), documentCount: options.knowledge?.documentCount ?? 0 },
         publicationErrors: errors,
       };

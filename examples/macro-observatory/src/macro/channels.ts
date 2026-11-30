@@ -191,6 +191,12 @@ export function macroProfiles(
         maxOutputTokens,
       },
       tools,
+      toolPool: { mode: 'locked' },
+      context: {
+        compaction: {
+          toolsMode: 'disabled',
+        },
+      },
       ...(hooks.enableTaskBoard ? { taskBoard: { requireCleanOnSettle: false } } : {}),
       toolScheduling: { maxConcurrentTools: 4 },
       limits: {
@@ -198,6 +204,8 @@ export function macroProfiles(
         maxTurnModelCalls: 1000,
         maxTurnToolCalls: 1000,
         turnDurationMs,
+        toolExecutionTimeoutMs: 180_000,
+        streamIdleTimeoutMs: 180_000,
       },
       completion: {
         mode: 'strict',

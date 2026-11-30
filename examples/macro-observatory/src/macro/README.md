@@ -7,8 +7,8 @@
 | 文件 | 职责说明 |
 | --- | --- |
 | `types.ts` | 时间窗口常量与 v2 纯净业务类型定义（七大区域、五维事件领域、六大跨界传导通道、各国内生结构诊断 `structuralBackdrop`、持续追踪主线账本 `threads`、证据快照、图表计划、留档复核等）。 |
-| `channels.ts` | 使用 `defineProfile`（`completion.mode: 'strict'` + `submit_turn_output` 原位校验闭环，开启有界并发工具批次 `toolScheduling.maxConcurrentTools: 4` 与可选 `taskBoard`）声明 `macro-hourly` 与 `macro-daily` 两个研究 Profile，定制四维深度研究提示词（各国内生结构矛盾、跨界事件共振、AI/半导体等全产业链三态泡沫检验、持续追踪账本接力与四象限概率校准）及精准纠偏反馈。 |
-| `service.ts` | 应用装配核心：创建 `AgentServer`（支持可选透传 `storage?: StorageOptions` 兼容旧布局或自定义锁名）、维护宿主侧 `hourly`/`daily` 非重叠周期调度与崩溃恢复续跑、装配 `macro_snapshot`（自动继承活跃主线 `watchSymbols` / `watchQueries` 开展跨轮次接力盯盘，并在模型投影层预计算 `stats30d`、`macroPulse` 与 `chartGuide` 以高信噪比压缩上下文体积）与线程安全的 `macro_pursue` 主动追索工具、接入 MCP 知识源、按节拍同步归档并提供只读 `status()`（含实时 `activeHeadline` 与可选 `taskBoard` 进度摘要）。 |
+| `channels.ts` | 使用 `defineProfile`（`completion.mode: 'strict'` + `submit_turn_output` 原位校验闭环、显式 `toolPool: { mode: 'locked' }`、长周期上下文压缩启用 `context.compaction.toolsMode: 'disabled'` 省略工具 Schema 并折叠工具历史、180s 流与工具看门狗、有界并发工具批次 `toolScheduling.maxConcurrentTools: 4` 与可选 `taskBoard`）声明 `macro-hourly` 与 `macro-daily` 两个研究 Profile，定制四维深度研究提示词及精准纠偏反馈。 |
+| `service.ts` | 应用装配核心：创建 `AgentServer`（支持可选透传 `storage?: StorageOptions` 兼容旧布局或自定义锁名）、启动期优雅跳过旧非 v5 会话（`409 session-schema-unsupported`）、维护宿主侧 `hourly`/`daily` 非重叠周期调度与崩溃恢复续跑、装配带 `heartbeat()`/`reportProgress()` 活性上报的 `macro_snapshot` 与线程安全的 `macro_pursue` 主动追索工具、接入 MCP 知识源、按节拍同步归档并提供只读 `status()`（含实时 `activeHeadline`、`session.listTools()` 工具态汇总、`toolCatalogCount` 与可选 `taskBoard` 进度摘要）。 |
 | `pursue.ts` | 主动跨领域与全产业链追索工具定义与参数校验：支持在初稿调查中按需追加七大区域专题检索、探测美股/ADR/行业 ETF 实时报价与 30 日 K 线（如 `NVDA`、`TSM`、`ASML`、`AVGO`、`MSFT`、`SMH`）及检索金融知识库，并将核验后的证据幂等并入当轮快照。 |
 | `main.ts` | 进程入口：加载并校验环境变量、启动内置知识库 MCP 服务、初始化业务服务与 HTTP 监听、处理退出信号。 |
 | `http.ts` | 只读 HTTP API 与静态资源服务：无参读取使用 `GET`（含 `/api/latest` 活跃主线与 `/api/threads` 追踪主线全账本），带筛选或寻址参数的读取使用 `POST`（`/api/reports/queries`、`/api/reports/lookups`、`/api/market-history/queries`），统一错误体与缓存安全头。 |
