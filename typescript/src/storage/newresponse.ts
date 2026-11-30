@@ -150,7 +150,10 @@ function payloadOriginal(request: Record<string, unknown>, message: Record<strin
   return { original, result };
 }
 
-function bodyPath(path: string, digest: string): string {
+function bodyPath(path: string, digest: string, responseArtifactsDir?: string): string {
+  if (responseArtifactsDir !== undefined) {
+    return join(responseArtifactsDir, `${digest}.json`);
+  }
   const stem = basename(path, extname(path));
   return join(dirname(path), `${stem}.artifacts`, `${digest}.json`);
 }
@@ -169,9 +172,9 @@ function syncDirectory(path: string): void {
   }
 }
 
-function writeBody(path: string, body: Buffer): Body {
+function writeBody(path: string, body: Buffer, responseArtifactsDir?: string): Body {
   const artifactRef = digestOf(body);
-  const target = bodyPath(path, artifactRef);
+  const target = bodyPath(path, artifactRef, responseArtifactsDir);
   let temporary: string | undefined;
   try {
     mkdirSync(dirname(target), { recursive: true });
@@ -218,13 +221,13 @@ function writeBody(path: string, body: Buffer): Body {
   return { artifactRef, bytes: body.length };
 }
 
-function readBody(path: string, descriptor: unknown): unknown {
+function readBody(path: string, descriptor: unknown, responseArtifactsDir?: string): unknown {
   if (!exact(descriptor, ['artifactRef', 'bytes']) || typeof descriptor.artifactRef !== 'string'
     || !/^[0-9a-f]{64}$/.test(descriptor.artifactRef) || !Number.isSafeInteger(descriptor.bytes)
     || (descriptor.bytes as number) < 0) throw corrupt();
   let decoded: unknown;
   try {
-    const body = readFileSync(bodyPath(path, descriptor.artifactRef));
+    const body = readFileSync(bodyPath(path, descriptor.artifactRef, responseArtifactsDir));
     if (body.length !== descriptor.bytes || digestOf(body) !== descriptor.artifactRef) throw corrupt();
     decoded = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
   } catch {
@@ -234,7 +237,13 @@ function readBody(path: string, descriptor: unknown): unknown {
   return decoded.blocks;
 }
 
-export function encodeResponses(changes: readonly Change[], records: ReadonlyMap<string, unknown>, path: string, _snapshot: Snapshot): Change[] {
+export function encodeResponses(
+  changes: readonly Change[],
+  records: ReadonlyMap<string, unknown>,
+  path: string,
+  _snapshot: Snapshot,
+  responseArtifactsDir?: string,
+): Change[] {
   const candidate = new Map(records);
   for (const change of changes) candidate.set(change.id, change.value);
   for (const { id, value } of changes) {
@@ -272,7 +281,7 @@ export function encodeResponses(changes: readonly Change[], records: ReadonlyMap
         const body = Buffer.from(JSON.stringify({ blocks: result.blocks }), 'utf8');
         encoded = body.length <= INLINE_BODY_BYTES
           ? { ...value, result: { blocks: result.blocks, stop: result.stop } }
-          : { ...value, result: { stop: result.stop }, resultBody: writeBody(path, body) };
+          : { ...value, result: { stop: result.stop }, resultBody: writeBody(path, body, responseArtifactsDir) };
       }
       if (Array.isArray(value.messages)) {
         encoded = {
@@ -293,7 +302,13 @@ export function encodeResponses(changes: readonly Change[], records: ReadonlyMap
   });
 }
 
-export function decodeResponses(changes: readonly Change[], records: ReadonlyMap<string, unknown>, path: string, _snapshot: Snapshot): Change[] {
+export function decodeResponses(
+  changes: readonly Change[],
+  records: ReadonlyMap<string, unknown>,
+  path: string,
+  _snapshot: Snapshot,
+  responseArtifactsDir?: string,
+): Change[] {
   const candidate = new Map(records);
   const logical = changes.map(change => {
     const { id, value } = change;
@@ -303,7 +318,7 @@ export function decodeResponses(changes: readonly Change[], records: ReadonlyMap
       requestRef(id, value);
       const external = 'resultBody' in value;
       if (!exact(value.result, external ? ['stop'] : ['blocks', 'stop'])) throw corrupt();
-      const blocks = external ? readBody(path, value.resultBody) : value.result.blocks;
+      const blocks = external ? readBody(path, value.resultBody, responseArtifactsDir) : value.result.blocks;
       const { resultBody: _body, ...request } = value;
       hydrated = { ...request, result: resultOf({ text: blocksText(blocks), blocks, stop: value.result.stop }) };
     }

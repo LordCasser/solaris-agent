@@ -11,21 +11,26 @@
 ## Requirements
 
 ### Requirement: Crate 公开导出面与特性边界
-Rust SHALL 通过 `src/lib.rs` 仅公开声明定义（含 `ContentPart`、`ToolToModelPartsFn`、`ApprovalEvaluationContext`、`TurnValidationContext`、`TurnSettleContext`、`SettleCandidate`、`SettleDecision`、`SettlePolicyFn`、`SettleProbeOptions`、`SettleProbeResult`、`TaskBoardConfig`、`TaskBoardVisibility`、`CompactOptions`、`PostEventOptions`、`ResolveSpawnMetadataContext`、`ResolveSpawnMetadataFn`、`ForkSessionOptions`）、错误、服务句柄（`AgentServer`、`Session`、`ConversationHandle`、`InteractionChannel`、`WatchStream`）及协议（`Protocol` trait 与无状态 `DefaultProtocol`），将 `mod storage;` 保持 crate 私有而不向外部暴露 `Journal` 或 `VolumeLock`。可选 MCP 客户端实现（`src/core/tool/mcp.rs`）SHALL 仅在启用 `--features mcp` 时编译 `rmcp`，默认构建保持零 MCP 依赖。
+Rust SHALL 通过 `src/lib.rs` 仅公开声明定义（含 `ContentPart`、`ToolToModelPartsFn`、`ApprovalEvaluationContext`、`TurnValidationContext`、`TurnSettleContext`、`SettleCandidate`、`SettleDecision`、`SettlePolicyFn`、`SettleProbeOptions`、`SettleProbeResult`、`TaskBoardConfig`、`TaskBoardVisibility`、`CompactOptions`、`PostEventOptions`、`ResolveSpawnMetadataContext`、`ResolveSpawnMetadataFn`、`ForkSessionOptions`、`StorageOptions`、`StorageLockScope`、`StorageLayout`、`DEFAULT_LOCK_FILE`、`DEFAULT_SESSIONS_DIR`、`DEFAULT_JOURNAL_FILE`）、错误、服务句柄（`AgentServer`、`Session`、`ConversationHandle`、`InteractionChannel`、`WatchStream`）及协议（`Protocol` trait 与无状态 `DefaultProtocol`），将 `mod storage;` 保持 crate 私有而不向外部暴露 `Journal` 或 `VolumeLock`。可选 MCP 客户端实现（`src/core/tool/mcp.rs`）SHALL 仅在启用 `--features mcp` 时编译 `rmcp`，默认构建保持零 MCP 依赖。
 
 #### Scenario: 源码目录外以默认特性消费解包 crate
 - **WHEN** 外部 Rust 工程仅依赖解包后的 `solaris-agent` crate（未启用 `mcp` feature）
 - **THEN** 可通过 crate 根公开入口装配服务并执行全流程，内部 `storage` 模块不可见
 
-### Requirement: 跨平台存储卷锁与单文件原子日志
-Rust SHALL 在私有 `src/storage/`（`lock.rs`、`journal.rs`、`response.rs`、`journal_index.rs`）实现持久化底层：
-1. `VolumeLock` 使用 Rust 1.89+ 稳定的跨平台 `std::fs::File::try_lock` 并显式保证锁文件描述符 `FD_CLOEXEC`（不可继承）语义，在进程退出或 `SIGKILL` 后由操作系统内核自动回收，`AgentServer::close()` 完整排空调度器、后台任务与压缩器后释放锁；
-2. `Journal` 维护单文件正交键 JSONL 与 `write_all + sync_all` 原子追加（上限 1 MiB），写入失败置 `faulted`；
-3. `read_at` 与 `timestamps` 按 `#[cfg(unix)]` / `#[cfg(not(unix))]` 提供跨平台回退，`sync_directory`/`fsync_directory` 与只读已存在文件同步在非 Unix 平台安全跳过，且 `response.rs` 在 `fs::rename` 前显式 `drop(file)` 避免 Windows 共享冲突。
+### Requirement: 跨平台声明式存储布局、双粒度锁与单文件原子日志
+Rust SHALL 在私有 `src/storage/`（`layout.rs`、`lock.rs`、`journal.rs`、`response.rs`、`journal_index.rs`）实现持久化底层：
+1. `layout.rs` 作为 `is_valid_session_id` 单一事实来源并实现声明式 `StorageOptions`（默认中性锁文件名 `.lock`、`StorageLockScope::Volume`、`StorageLayout::PerSessionDir`、`sessions_dir = "sessions"`、`journal_file = "journal.jsonl"`；兼容 `StorageLayout::Flat` 与 `sessions_dir = ""` / 嵌套路径），并在 `create_agent_server` 创建目录或加锁前执行同步严格校验（UTF-8 字节上限 `lock_file`/`journal_file` 128 字节、`sessions_dir` 256 字节，大小写不敏感保留名/后缀/sidecar 冲突、Windows 非法字符与保留设备名统一返回 `reason: "reserved-device-name"`、空 `sessions_dir` 下防 `is_valid_session_id` 碰撞、`Flat` 下拒绝非默认 `journal_file`、严格小写 `.jsonl` 后缀，违规返回 `400 invalid-server-config` 且零触盘）；同时提供零写入 `detect_storage_layout_mismatch`，在 `create_agent_server` 取得卷锁后探测 `sessions_root` 是否已存在相反布局的历史会话，若冲突立即释放卷锁并以 `409 storage-layout-mismatch`（`details: { constraint: "storage-layout", expectedLayout, detectedLayout }`）拒绝启动；
+2. `VolumeLock` 使用 Rust 1.89+ 稳定的跨平台 `std::fs::File::try_lock`（`OpenOptions` 保证 Unix `O_CLOEXEC` / Windows 不可继承；锁文件为 SDK 内部资源，宿主代码不得直接打开/关闭）搭配进程级规范化路径集合 `OWNERS`（`format!("{canonical_dir}\0{lock_file}")`）与 POSIX 加锁后 `(dev, ino)` 核对（过期 inode 立刻放弃并在有界循环内重试，绝不删活锁文件；`create_dir = true` 下遭遇并发删除导致的 `NotFound` 自动重建并重试），支持 `Volume`（冲突 `409 volume-already-open`）与 `Session`（冲突 `409 session-already-open` + `sessionId`）双粒度；打开/删除/分叉既有会话传入 `create_dir = false`，不存在时直接返回 `404 session-not-found` 不复活空目录；删除与回滚在持锁期间先原子 `fs::rename` 移出目录/锁文件再释放锁并清理暂存目录（POSIX 绝不在释放锁后 `remove_file` 活锁路径）；
+3. `Journal` 通过 `Journal::open_with(..., JournalOpenOptions)` 支持显式 `session_id`（派生索引 `manifest.session.sessionId` 永不为 `"journal"`）、显式 `response_artifacts_dir`/`index_dir` 与严格零副作用只读快照模式（`read_only: true` + 单次预读 `initial_data`，不建目录、不开写句柄、不修尾、不写索引，支撑 `StorageLockScope::Session` 下跨进程活跃源历史 `point_id` 无锁 `fork_session`）；可写模式保持单行 1 MiB 上限与 `write_all + sync_all` 原子追加；
+4. `Session::close()` 与 `AgentServer::close(&self)` 采用单飞关闭（`watch::Sender::send_replace(true)` 唤醒全部并发/重复调用方），`Session::close()` 同步置位并经 `on_closing` 标记 `closing` 后排空驱动、压缩器、后台任务及关闭 `Journal`，最终经 RAII `CloseFinalizeGuard` 必释会话锁；`AgentServer` 通过 `ServerLifecycle`（`active_ops` / `closing` / `exclusive_ops` / `open_by_identity` / `deleting_by_identity`）、RAII `ServerOpGuard`、`DeletingIdentityGuard` 与 `HeldSessionLockGuard` 串行化 `create_session`/`open_session`/`delete_session`/`fork_session`（`delete_session` 在 `lifecycle` 内原子预留删除并接管会话锁，future 取消不泄漏锁且绝不无锁删盘；未成功注册的 `Session` 通过 `registered: AtomicBool` 彻底隔离宿主回调；在大小写不敏感文件系统上通过底层 `FileIdentity`（Unix `(dev, ino)` / 非 Unix 小写规范路径）拦截活会话或删除中会话的大小写别名返回 `409`，并在冷打开/只读删除/冷分叉时校验持久化 `session:meta.sessionId` 失配返回 `404 session-not-found` 且不污染规范会话索引），`AgentServer::close(&self)` 排空全部打开会话与在途操作后再释放 `VolumeLock`；`read_at`/`timestamps`/`sync_directory`/`fsync_directory` 按 `#[cfg(unix)]` / `#[cfg(not(unix))]` 提供跨平台回退，且 `response.rs` 在 `fs::rename` 前显式 `drop(file)` 避免 Windows 共享冲突。
 
 #### Scenario: 跨平台文件句柄生命周期与大响应原子替换
 - **WHEN** 存储层持久化超过内联阈值的大模型响应或派生索引文件
 - **THEN** 临时文件完成 `write_all` 与 `sync_all` 并显式关闭句柄后才执行同目录 `fs::rename`，非 Unix 目标省略目录 `fsync` 而不产生权限错误
+
+#### Scenario: 会话级排他锁跨进程并发与活跃源历史安全点零锁分叉
+- **WHEN** 进程 A 与进程 B 以 `StorageLockScope::Session` 共享同一 `data_dir` 并发操作不同会话，且进程 B 在进程 A 活跃运行 `S1` 第 2 轮时调用 `fork_session("S1", point_id = P1)`
+- **THEN** 不同会话零冲突并发推进、同会话争用返回 `409 session-already-open`、历史安全点 `fork_session` 以 `read_only: true` 单次字节快照零副作用截取（不抢源写锁、不截断 torn tail）并验证/硬链接所需附件，待进程 A 关闭或 `SIGKILL` 后进程 B 可立即接管 `S1`
 
 ### Requirement: 短锁提交临界区、锁序与无死锁关闭生命周期
 Rust SHALL 在 `src/session/session.rs` 中通过 `Session::with_state` 串行化所有状态读写与 `Journal` 提交，并严守以下并发不变量：
@@ -60,7 +65,7 @@ Rust SHALL 在 `src/core/sideband/`、`src/core/context/`、`src/core/execution/
 ### Requirement: 内置三协议适配器、内容寻址多模态附件与有界 WatchStream
 Rust SHALL 在 `src/llm/`、`src/core/tool/image_artifact.rs`、`src/session/watch.rs` 与 `src/session/session.rs` 落地 `v0.5.0` 契约：
 1. `src/llm/` 同时内置 `chat_completions.rs`、`openai_responses.rs` 与 `anthropic_messages.rs`，按来源 `<providerId>/<modelId>` 隔离回传不透明推理签名；
-2. `image_artifact.rs` 校验 PNG/JPEG/WebP/GIF 魔数与 `20 MiB` 上限，并在提交锁外将 `> 8 KiB` 图像通过临时文件 `sync_all` + `rename` 原子持久化至 `<session>.artifacts/<sha256>.bin`；
+2. `image_artifact.rs` 校验 PNG/JPEG/WebP/GIF 魔数与 `20 MiB` 上限，并在提交锁外将 `> 8 KiB` 图像通过临时文件 `sync_all` + `rename` 原子持久化至 `artifacts_dir/<sha256>.bin`（`PerSessionDir` 默认 `<sid>/artifacts/`，`Flat` 为 `<sid>.artifacts/`）；
 3. `WatchStream::next(&mut self)` 返回 `Option<Result<Value>>`（支持 `into_stream()`），每订阅者维护有界队列（128 条 / 1 MiB）与已交付 `last_delivered_seq`，溢出时返回 `Some(Err(Error("slow-observer", 503)))`；`Session::post_event` 经持久化 `Inbox` 物化 `synthetic: true` 成对事件并保护 `Paused` 与挂起中的 `ask_user`。
 
 #### Scenario: WatchStream 慢消费溢出返回带已交付序号的 slow-observer 错误

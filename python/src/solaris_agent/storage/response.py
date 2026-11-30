@@ -382,8 +382,13 @@ def _cache_entry(key, entry, workflow, candidate, snapshot, *, physical=False):
     return entry
 
 
-def _body_path(path, digest):
-    return path.with_name(path.stem + ".artifacts") / (digest + ".json")
+def _body_path(path, digest, artifacts_dir=None):
+    base = (
+        Path(artifacts_dir)
+        if artifacts_dir is not None
+        else path.with_name(path.stem + ".artifacts")
+    )
+    return base / (digest + ".json")
 
 
 _WINDOWS = os.name == "nt"
@@ -400,13 +405,13 @@ def _sync_directory(path):
         os.close(descriptor)
 
 
-def _write_body(path, body):
+def _write_body(path, body, artifacts_dir=None):
     """Persist bytes and directory entries before Journal may append a ref."""
     digest = hashlib.sha256(body).hexdigest()
-    target = _body_path(path, digest)
+    target = _body_path(path, digest, artifacts_dir)
     temporary = None
     try:
-        target.parent.mkdir(exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         _sync_directory(target.parent.parent)
         if target.exists():
             with target.open("rb") as handle:
@@ -438,7 +443,7 @@ def _write_body(path, body):
     return {"artifactRef": digest, "bytes": len(body)}
 
 
-def _read_body(path, descriptor):
+def _read_body(path, descriptor, artifacts_dir=None):
     if (not isinstance(descriptor, dict)
             or set(descriptor) != {"artifactRef", "bytes"}
             or not isinstance(descriptor["artifactRef"], str)
@@ -447,7 +452,7 @@ def _read_body(path, descriptor):
             or not 0 <= descriptor["bytes"] <= _MAX_SAFE_INTEGER):
         raise _corrupt()
     try:
-        body = _body_path(path, descriptor["artifactRef"]).read_bytes()
+        body = _body_path(path, descriptor["artifactRef"], artifacts_dir).read_bytes()
         if (len(body) != descriptor["bytes"]
                 or hashlib.sha256(body).hexdigest() != descriptor["artifactRef"]):
             raise _corrupt()
@@ -459,7 +464,7 @@ def _read_body(path, descriptor):
     return decoded["blocks"]
 
 
-def encode(changes, records, path, *, snapshot):
+def encode(changes, records, path, *, snapshot, artifacts_dir=None):
     """Return physical changes, leaving logical inputs and records untouched.
 
     Inputs are Journal's already JSON-isolated batch. Explicit references
@@ -510,7 +515,7 @@ def encode(changes, records, path, *, snapshot):
             if len(body) <= INLINE_BODY_BYTES:
                 value["result"]["blocks"] = result["blocks"]
             else:
-                value["resultBody"] = _write_body(path, body)
+                value["resultBody"] = _write_body(path, body, artifacts_dir)
         if (identifier.startswith("request:") and isinstance(value, dict)
                 and any(_payload_references(value))):
             value = {**value, "messages": [
@@ -539,7 +544,7 @@ def encode(changes, records, path, *, snapshot):
     return physical
 
 
-def decode(changes, records, path, *, snapshot):
+def decode(changes, records, path, *, snapshot, artifacts_dir=None):
     """Hydrate explicit references; preserve original batch order."""
     candidate = dict(records)
     logical = [{**change} for change in changes]
@@ -552,7 +557,7 @@ def decode(changes, records, path, *, snapshot):
                 expected = {"stop"} if "resultBody" in value else {"stop", "blocks"}
                 if not isinstance(result, dict) or set(result) != expected:
                     raise _corrupt()
-                blocks = (_read_body(path, value["resultBody"])
+                blocks = (_read_body(path, value["resultBody"], artifacts_dir)
                           if "resultBody" in value else result["blocks"])
                 value = {key: item for key, item in value.items()
                          if key != "resultBody"}

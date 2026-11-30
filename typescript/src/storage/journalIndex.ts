@@ -57,6 +57,8 @@ export type ClassifyOptions = {
   verifyIndex?: boolean;
   statSignals?: boolean;
   from?: { data: Buffer };
+  indexDir?: string;
+  sessionId?: string;
 };
 
 export const RejectReason = {
@@ -100,13 +102,14 @@ function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-export function indexDirectoryFor(journalPath: string): string {
+export function indexDirectoryFor(journalPath: string, indexDir?: string): string {
+  if (indexDir !== undefined) return indexDir;
   return `${journalPath.slice(0, -'.jsonl'.length)}.index`;
 }
 
-/** Session identity derived from the journal file path: sessionId + schemaVersion. */
-export function sourceIdentityOf(journalPath: string): { sessionId: string; schemaVersion: number } {
-  return { sessionId: basename(journalPath, '.jsonl'), schemaVersion: SESSION_SCHEMA_VERSION };
+/** Session identity derived from explicit `sessionId` or the journal file basename + schemaVersion. */
+export function sourceIdentityOf(journalPath: string, sessionId?: string): { sessionId: string; schemaVersion: number } {
+  return { sessionId: sessionId ?? basename(journalPath, '.jsonl'), schemaVersion: SESSION_SCHEMA_VERSION };
 }
 
 export function valueDigestOf(value: unknown): string {
@@ -253,7 +256,7 @@ export function observeSource(journalPath: string, from?: { data: Buffer }): { s
 }
 
 export function classifySource(journalPath: string, observation: SourceObservation, options: ClassifyOptions = {}): SourceVerdict {
-  const indexDir = indexDirectoryFor(journalPath);
+  const indexDir = indexDirectoryFor(journalPath, options.indexDir);
   let manifest: JournalManifest;
   try {
     const parsed: unknown = JSON.parse(readFileSync(join(indexDir, 'manifest.json'), 'utf8'));
@@ -265,7 +268,7 @@ export function classifySource(journalPath: string, observation: SourceObservati
   if (manifest.indexVersion !== INDEX_VERSION || manifest.verification.family !== VALIDATION_FAMILY) {
     return reject(RejectReason.unsupportedVersion);
   }
-  const identity = sourceIdentityOf(journalPath);
+  const identity = sourceIdentityOf(journalPath, options.sessionId);
   if (manifest.session.sessionId !== identity.sessionId || manifest.session.schemaVersion !== identity.schemaVersion) {
     return reject(RejectReason.sessionMismatch);
   }
@@ -341,6 +344,7 @@ function rowsCoverPrefix(rows: readonly IndexRow[]): boolean {
 
 export function buildManifest(inputs: {
   journalPath: string;
+  sessionId?: string;
   rows: readonly IndexRow[];
   generationBytes: Buffer;
   stat: SourceObservation;
@@ -354,7 +358,7 @@ export function buildManifest(inputs: {
     throw new Error('journal size moved during publication');
   }
   const generation = sha256(inputs.generationBytes);
-  const identity = sourceIdentityOf(inputs.journalPath);
+  const identity = sourceIdentityOf(inputs.journalPath, inputs.sessionId);
   return {
     indexVersion: INDEX_VERSION,
     session: {

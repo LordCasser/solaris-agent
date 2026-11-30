@@ -2,18 +2,19 @@
 
 > **架构状态说明**：本章定义会话工作区的磁盘文件布局、主/子对话完全同构的正交记录键空间、单写事件日志（`SessionJournal`）的原子提交协议、不可变附件与派生索引机制，以及面向多持久存续对话与待决 HITL 交互单的两阶段显式恢复流程。
 
-## 4.1 目录布局与唯一事实源原则
+## 4.1 目录布局、双粒度排他锁与唯一事实源原则
 
-会话数据在宿主指定的 `dataDir` 下按 `sessions/<sessionId>/` 扁平分目录组织：
+会话数据在宿主指定的 `dataDir` 下通过声明式 `storage` 配置组织（`lockScope`、`lockFile`、`layout`、`sessionsDir`、`journalFile`），默认采用高度内聚的 `'per-session-dir'` 布局（`<dataDir>/<sessionsDir>/<sessionId>/`，`sessionsDir` 默认 `'sessions'` 且允许 `''` 直接挂于 `dataDir` 下），并保留 `'flat'` 兼容布局：
 
-- **`.solaris-agent.lock`（卷级排他锁与句柄隔离）**：服务打开数据卷时持有带 `FD_CLOEXEC` / 不可继承属性的文件锁，杜绝领域工具派生的子进程意外继承卷锁文件描述符；`server.close()` 先排空所有调度器、后台任务与异步压缩器，再释放卷锁。
-- **`main.jsonl`（唯一事实权威源）**：按物理提交序号 `commitSeq`（从 `1` 严格单调递增）顺序追加的 UTF-8 JSONL 事件日志。运行时不引入任何在后台原地改写或压缩历史日志行的线程。
-- **`artifacts/<sha256>` 与 `<session>.artifacts/<sha256>.bin`（内容寻址不可变附件库）**：存放超过 `8192` 字节的大体积工具序列化参数、工具原始证据、快照文本以及二进制多模态图片载荷（`> 8192` 字节图片解码校验魔数后落盘 `.bin`，日志内仅持久化 `{ type: "image", mediaType, bytes, artifactRef }`）。
-- **可选派生读索引（Derived Read Index）**：各语言实现可维护用于加速冷打开与分页读取的派生索引文件。打开会话或执行查询时严格核对派生索引记录的 `commitSeq` 与校验摘要；一旦缺失、版本不符或摘要失配，立即整体丢弃并从 `main.jsonl` 首行顺序重放还原，绝不采信半截派生视图。
+- **中性排他锁（默认 `.lock`）与双粒度 `lockScope`（`'volume' | 'session'`）**：默认 `'volume'` 模式在 `dataDir/<lockFile>` 持有覆盖服务生命周期的操作系统级非阻塞排他锁（携带 `FD_CLOEXEC` / 不可继承属性，进程异常终止由 OS 回收，冲突返 `409 volume-already-open`）；可选 `'session'` 模式将排他锁下沉至单会话（默认 `<sessionDir>/<lockFile>`，冲突返 `409 session-already-open`），支持无守护进程的多终端本地应用共享同一 `dataDir` 并发操作不同会话，同时允许跨进程对活跃源会话的历史安全点执行零副作用只读 `forkSession(pointId)`。三语言 POSIX 加锁后均核对 `(dev, ino)` 防过期 inode 双写；锁文件属 SDK 内部资源，宿主进程不得直接打开或关闭锁文件。`server.close()` 先排空所有调度器、后台任务与异步压缩器再释放锁。
+- **启动期布局错配探测与大小写别名防线**：`createAgentServer` 启动时探测目录中是否已存在另一布局的持久化会话（`'per-session-dir'` 遇遗留 `*.jsonl` 或 `'flat'` 遇 `<sid>/journal.jsonl`），错配时立即关锁并以 `409 storage-layout-mismatch` 拒绝启动；内存中维护基于日志底层文件身份（POSIX `(dev, ino)` / Windows 规范路径）的反向表，防止大小写不敏感文件系统下对已打开会话的大小写别名双写或误删。
+- **`<journalFile>`（默认 `journal.jsonl`，唯一事实权威源）**：按物理提交序号 `commitSeq`（从 `1` 严格单调递增）顺序追加的 UTF-8 JSONL 事件日志（`'flat'` 布局下为 `<sessionId>.jsonl`）。运行时不引入任何在后台原地改写或压缩历史日志行的线程。
+- **`artifacts/`（内容寻址不可变附件库）**：默认 `'per-session-dir'` 下统一收敛于 `<sessionDir>/artifacts/`（`'flat'` 下为 `<session>.artifacts/` / `<session>/artifacts/`），存放超过 `8192` 字节的大体积工具序列化参数、工具原始证据、模型大正文响应（`<sha256>.json`）以及二进制多模态图片载荷（`<sha256>.bin`，日志内仅持久化 `{ type: "image", mediaType, bytes, artifactRef }`）。
+- **可选派生读索引（`index/`，Derived Read Index）**：各语言实现可维护用于加速冷打开与分页读取的派生索引目录（显式绑定 `sessionId` 身份，避免与 `journal.jsonl` basename 冲突）。打开会话或执行查询时严格核对派生索引记录的 `commitSeq`、`sessionId` 与校验摘要；一旦缺失、版本不符或摘要失配，立即整体丢弃并从主日志首行顺序重放还原，绝不采信半截派生视图。
 
 ## 4.2 统一正交记录键空间（Unified Record Keyspace）
 
-早期版本将主对话与委派子对话拆分为异构键格式，将子对话的主键绑定在创建它的父轮次 `parentTurnId` 上，阻碍了跨轮上下文复用与拓扑迁移。最终架构将所有持久化状态收敛为一套**所有对话 100% 同构的正交记录键空间**（每行 `main.jsonl` 提交承载一组带逻辑 `key` 的 `Change[]` 变更项）：
+早期版本将主对话与委派子对话拆分为异构键格式，将子对话的主键绑定在创建它的父轮次 `parentTurnId` 上，阻碍了跨轮上下文复用与拓扑迁移。最终架构将所有持久化状态收敛为一套**所有对话 100% 同构的正交记录键空间**（每行 `journal.jsonl` 提交承载一组带逻辑 `key` 的 `Change[]` 变更项）：
 
 | 记录键模式（Key Pattern） | 归属模块 | 核心持久化字段与设计意图 |
 |---|---|---|
@@ -41,7 +42,7 @@
 单个 `Session` 内的所有持久状态修改均通过单写队列串行执行：
 
 1. **单行 JSON 原子批次**：每次提交写入一行以 `\n` 结尾的完整 UTF-8 JSON（包含格式版本、`commitSeq`、`branchId`、`parentCommitSeq` 与 `changes[]` 数组），单批上限 `1 MiB`。逻辑强耦合的动作——如“创建子对话记录 + 登记 `spawn-key` 幂等映射 + 启动首轮 `Turn`”，或“创建 `interaction:<id>` 待决单 + 挂起工具调用状态”——必须在**同一行**原子落盘。
-2. **先持久化不可变附件，后提交日志引用**：大体积工具参数或原始证据必须先写入同文件系统下的临时文件，刷盘后原子重命名为 `artifacts/<sha256>`，最后才向 `main.jsonl` 提交携带该哈希引用的批次记录。未被已提交日志引用的孤立附件不影响恢复；已提交记录引用的附件若缺失或哈希失配，立即判定为 `corrupt-session`。
+2. **先持久化不可变附件，后提交日志引用**：大体积工具参数或原始证据必须先写入同文件系统下的临时文件，刷盘后原子重命名为 `artifacts/<sha256>`，最后才向 `journal.jsonl` 提交携带该哈希引用的批次记录。未被已提交日志引用的孤立附件不影响恢复；已提交记录引用的附件若缺失或哈希失配，立即判定为 `corrupt-session`。
 3. **并行波次与终态合并提交（Group Commit）**：同一微任务窗口内并行启动的首波工具派发标记（`dispatchStarted: true`），或整批最后一项工具终态与原序 `role: 'tool'` 回执，在核验单批 `1 MiB` 字节上限与恢复收口预算通过的前提下合并为一次日志追加。
 4. **落盘先于内存刷新与通道通知**：提交计算在纯快照暂存区完成；仅当整行字节确认落盘后，运行时才更新内存状态并向 `watch` 流及 `InteractionChannel` 消费者推送事件。
 5. **写入故障熔断**：一旦遭遇磁盘空间耗尽或底层写入异常，立即使当前会话的内存执行令牌（`invocation`）失效并中止全部在途流，严禁在失步内存状态上继续推进。
@@ -76,5 +77,5 @@
 
 ## 4.6 静止会话原子删除与备份边界
 
-- **全对话静止删除（`deleteSession`）**：仅当注册表内所有对话均处于 `Idle` 或 `Closed`、无排队 `Directive`、无 `pending` HITL 交互单、无未投递收件箱来信且无在途 `SidebandRun` 时，才允许在同文件系统内将会话目录原子重命名至隔离清理区并删除；否则以 `409 session-busy` 拒绝。
+- **全对话静止删除（`deleteSession`）**：仅当注册表内所有对话均处于 `Idle` 或 `Closed`、无排队 `Directive`、无 `pending` HITL 交互单、无未投递收件箱来信且无在途 `SidebandRun` 时（对未打开会话以只读方式按持久化记录校验 `pointReady`，崩溃残留非静止会话返 `409 session-busy`，须先 `open → recover → close`），才允许在持锁期间将目标会话目录或扁平锁文件原子重命名至 `.delete-*` 隔离清理区，释放锁后再物理删除（POSIX 下绝不在解锁后删除原锁文件）；否则以 `409 session-busy`（或他进程持锁返 `409 session-already-open`）拒绝。
 - **原生安全点跨会话分叉（`server.forkSession`）与冷备边界**：物理冷备应在服务停机或确认无活跃写入后整体复制 `dataDir`。需要在同一 `AgentServer` 的 `dataDir` 内从静止会话头或任意历史 `pointId`（即使源会话正在后续轮次活跃运行）派生独立新会话时，应直接调用存储层原语 `server.forkSession(sourceSessionId, { pointId?, newSessionId?, metadata? })`——该原语沿目标安全点分支路径提取可见提交、连续重排为单一未冻结分支、将 `session:meta.sessionId` 与 `interaction:*` 重写为 `newSessionId`（支持覆盖 `metadata`），并仅硬链接（跨设备回退原子复制）被引用的 64 位 `<sha256>` 附件，杜绝手工目录克隆导致的 `sessionId` 冲突与废弃分支残留。

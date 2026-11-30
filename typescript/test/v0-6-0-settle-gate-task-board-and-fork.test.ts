@@ -1661,7 +1661,7 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
     () => rfForkP3.listSafePoints({ branchId: deadBranchId }),
     (err: unknown) => err instanceof ServiceError && err.code === 'branch-not-found',
   );
-  assert.equal(existsSync(join(rfDataDir, 'sessions', 'RF_P3.jsonl')), true);
+  assert.equal(existsSync(join(rfDataDir, 'sessions', 'RF_P3', 'journal.jsonl')), true);
 
   await rfServer.close();
   const rfReopened = await createAgentServer({

@@ -727,7 +727,7 @@ test('v0.5.0 multimodal images: <=8KiB inline vs >8KiB .bin atomic storage, toMo
   const session = await server.createSession({ sessionId: 'mm-sess', profileId: 'mm-p' });
   const main = session.conversations.foreground();
   const artifactsDir = join(dataDir, 'sessions', 'mm-sess', 'artifacts');
-  const journalPath = join(dataDir, 'sessions', 'mm-sess.jsonl');
+  const journalPath = join(dataDir, 'sessions', 'mm-sess', 'journal.jsonl');
 
   // 2) Invalid image magic header / external URL -> 400 invalid-image (zero side effects!)
   await assert.rejects(
@@ -1509,10 +1509,10 @@ test('v0.5.0 compact({ focus }) preempts background compaction with maxOutputTok
   assert.ok(childPid !== undefined && childPid > 0);
 
   // Check the frozen request of Turn 3 in journal/context for `scope: "replaced_history_only"`
-  const s1Journal = readFileSync(join(dataDir, 'sessions', 's-cloexec.jsonl'), 'utf8');
+  const s1Journal = readFileSync(join(dataDir, 'sessions', 's-cloexec', 'journal.jsonl'), 'utf8');
   assert.ok(s1Journal.includes('replaced_history_only'), 'compacted_context_anchor must declare scope: replaced_history_only');
 
-  // Verify child process is STILL alive, close server1 (draining all sessions & releasing .solaris-agent.lock),
+  // Verify child process is STILL alive, close server1 (draining all sessions & releasing the volume lock),
   // and immediately reopen server2 on the exact same `dataDir` without 409 volume-already-open!
   process.kill(childPid!, 0); // throws if dead
   await server1.close();
@@ -1547,7 +1547,7 @@ test('v0.5.0 compact({ focus }) preempts background compaction with maxOutputTok
   const reopened = await server2.openSession('s-cloexec');
   assert.equal(reopened.turns('main').length, 3);
   await server2.close();
-  assert.equal(readdirSync(join(dataDir, 'sessions')).includes('s-cloexec.jsonl'), true);
+  assert.equal(readdirSync(join(dataDir, 'sessions')).includes('s-cloexec'), true);
 });
 
 test('v0.5.0 Round 2 P0-2: anthropic-messages thinking budget clamping & auto-omitting thinking on unsigned tail assistant (postEvent wake, compaction anchor, cross-model switch) + resume on next real user turn', async t => {

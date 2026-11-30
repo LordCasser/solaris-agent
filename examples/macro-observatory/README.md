@@ -1,6 +1,6 @@
 # Solaris Macro Observatory
 
-`examples/macro-observatory/` 是基于 `solaris-agent` TypeScript SDK 0.6.0 公开包入口构建的自包含宏观金融研究与监测示例应用。
+`examples/macro-observatory/` 是基于 `solaris-agent` TypeScript SDK 0.7.0 公开包入口构建的自包含宏观金融研究与监测示例应用。
 
 ## 职责边界
 

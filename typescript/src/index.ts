@@ -9,6 +9,9 @@ export type {
   ForkSessionOptions,
   ResolveSpawnMetadata,
   ResolveSpawnMetadataContext,
+  StorageLayoutMode,
+  StorageLockScope,
+  StorageOptions,
 } from './server/agentServer.js';
 export { Session } from './session/session.js';
 export type {

@@ -127,6 +127,7 @@ class Session:
         compute_impl_hash: Callable[[str, list[str]], str],
         on_interaction: Callable[[dict[str, Any]], Any] | None = None,
         resolve_spawn_metadata: Callable[[dict[str, Any]], Any] | None = None,
+        artifacts_dir: str | Path | None = None,
         on_close: Callable[[str], None] | None = None,
     ) -> None:
         self.session_id = session_id
@@ -141,8 +142,13 @@ class Session:
         self._on_close = on_close
         self._closed = False
         self._resources_closed = False
+        self._close_task: asyncio.Task[None] | None = None
 
-        self.artifacts_dir = Path(journal.path).with_name(Path(journal.path).stem + ".artifacts")
+        self.artifacts_dir = (
+            Path(artifacts_dir)
+            if artifacts_dir is not None
+            else Path(journal.path).with_name(Path(journal.path).stem + ".artifacts")
+        )
         self._commit_lock = asyncio.Lock()
         self._state_listeners: list[Callable[[], None]] = []
         self._in_flight_directives: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = {}
@@ -2438,17 +2444,31 @@ class Session:
             await asyncio.wait(running_tasks, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
 
     async def close(self) -> None:
+        if self._close_task is not None:
+            if not self._close_task.done():
+                await asyncio.shield(self._close_task)
+            return
         if self._resources_closed:
             return
         self._closed = True
         self._resources_closed = True
-        for drv in list(self.drivers.values()):
-            if drv.is_running:
-                await drv.abort_for_cancel()
-        await self.compactor.close()
-        await self.background_tasks.close()
-        self.interactions.close()
-        self.watch_hub.close()
-        self.journal.close()
-        if self._on_close is not None:
-            self._on_close(self.session_id)
+
+        async def _do_close() -> None:
+            try:
+                for drv in list(self.drivers.values()):
+                    if drv.is_running:
+                        await drv.abort_for_cancel()
+                await self.compactor.close()
+                await self.background_tasks.close()
+                self.interactions.close()
+                self.watch_hub.close()
+            finally:
+                try:
+                    self.journal.close()
+                finally:
+                    if self._on_close is not None:
+                        self._on_close(self.session_id)
+
+        task = asyncio.create_task(_do_close())
+        self._close_task = task
+        await asyncio.shield(task)

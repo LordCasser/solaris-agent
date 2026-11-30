@@ -586,7 +586,7 @@ async fn multimodal_images_artifacts_tool_parts_preflight_budget_and_text_only_d
     let user_sha = user_img["artifactRef"].as_str().unwrap();
     assert!(
         dir.path()
-            .join("sessions/s_mm.artifacts")
+            .join("sessions/s_mm/artifacts")
             .join(format!("{user_sha}.bin"))
             .is_file()
     );
@@ -594,7 +594,7 @@ async fn multimodal_images_artifacts_tool_parts_preflight_budget_and_text_only_d
     let tool_sha = tool_msg["parts"][1]["artifactRef"].as_str().unwrap();
     assert!(
         dir.path()
-            .join("sessions/s_mm.artifacts")
+            .join("sessions/s_mm/artifacts")
             .join(format!("{tool_sha}.bin"))
             .is_file()
     );
@@ -1121,14 +1121,14 @@ async fn compaction_focus_preemption_compact_budget_anchor_allow_ask_user_and_cl
     sess.close().await;
     srv.close().await;
 
-    // If `.solaris-agent.lock` leaked to `sleep` without CLOEXEC, this would fail with `409 volume-already-open`!
+    // If `.lock` leaked to `sleep` without CLOEXEC, this would fail with `409 volume-already-open`!
     let reopen_opts = AgentServerOptions::new(
         dir.path(),
         vec![define_profile(ProfileOptions::new("main", "Reopen", "prov/smart")).unwrap()],
         vec![common::default_provider()],
     );
     let srv_reopened = create_agent_server(reopen_opts)
-        .expect("VolumeLock MUST be CLOEXEC so live child processes never hold .solaris-agent.lock");
+        .expect("VolumeLock MUST be CLOEXEC so live child processes never hold .lock");
     srv_reopened.close().await;
 
     let _ = child.kill();

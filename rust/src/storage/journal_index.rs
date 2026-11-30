@@ -162,6 +162,8 @@ pub(crate) struct ClassifyOptions<'a> {
     pub stat_signals: bool,
     pub logged_channel: Option<&'a str>,
     pub from: Option<&'a [u8]>,
+    pub index_dir: Option<&'a Path>,
+    pub session_id: Option<&'a str>,
 }
 
 impl<'a> Default for ClassifyOptions<'a> {
@@ -171,6 +173,8 @@ impl<'a> Default for ClassifyOptions<'a> {
             stat_signals: false,
             logged_channel: None,
             from: None,
+            index_dir: None,
+            session_id: None,
         }
     }
 }
@@ -241,18 +245,34 @@ pub(crate) fn index_directory_for(journal_path: &Path) -> PathBuf {
     journal_path.with_file_name(format!("{stem}.index"))
 }
 
-pub(crate) fn source_identity(journal_path: &Path) -> (String, String) {
+pub(crate) fn index_directory_for_with(
+    journal_path: &Path,
+    explicit_dir: Option<&Path>,
+) -> PathBuf {
+    match explicit_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => index_directory_for(journal_path),
+    }
+}
+
+pub(crate) fn source_identity(
+    journal_path: &Path,
+    explicit_session_id: Option<&str>,
+) -> (String, String) {
     let channel = journal_path
         .parent()
         .and_then(|parent| parent.file_name())
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_owned();
-    let session_id = journal_path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default()
-        .to_owned();
+    let session_id = match explicit_session_id {
+        Some(sid) => sid.to_owned(),
+        None => journal_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+    };
     (channel, session_id)
 }
 
@@ -509,7 +529,7 @@ pub(crate) fn classify_source(
     observation: &SourceObservation,
     options: ClassifyOptions<'_>,
 ) -> SourceVerdict {
-    let index_dir = index_directory_for(journal_path);
+    let index_dir = index_directory_for_with(journal_path, options.index_dir);
     let manifest = match fs::read(index_dir.join("manifest.json")) {
         Ok(bytes) => match Manifest::parse(&bytes) {
             Some(manifest) if manifest_shape(&manifest) => manifest,
@@ -524,7 +544,7 @@ pub(crate) fn classify_source(
     {
         return SourceVerdict::Reject(RejectReason::UnsupportedVersion);
     }
-    let (channel, session_id) = source_identity(journal_path);
+    let (channel, session_id) = source_identity(journal_path, options.session_id);
     if manifest.session.channel != channel || manifest.session.session_id != session_id {
         return SourceVerdict::Reject(RejectReason::SessionMismatch);
     }
@@ -640,6 +660,7 @@ pub(crate) fn build_manifest(
     rows: &[IndexRow],
     generation_bytes: &[u8],
     stat: &SourceObservation,
+    explicit_session_id: Option<&str>,
 ) -> std::result::Result<Manifest, &'static str> {
     let Some(last) = rows.last() else {
         return Err("publication rows must cover 1..seq from offset 0");
@@ -651,7 +672,7 @@ pub(crate) fn build_manifest(
         return Err("journal size moved during publication");
     }
     let generation = sha256_hex(generation_bytes);
-    let (channel, session_id) = source_identity(journal_path);
+    let (channel, session_id) = source_identity(journal_path, explicit_session_id);
     Ok(Manifest {
         index_version: INDEX_VERSION,
         session: ManifestSession {
@@ -733,12 +754,17 @@ pub(crate) fn cleanup_generations(index_dir: &Path, keep: &str) {
     }
 }
 
-pub(crate) fn remove_index_directory(journal_path: &Path) -> Result<()> {
-    match fs::remove_dir_all(index_directory_for(journal_path)) {
+pub(crate) fn remove_index_directory_at(index_dir: &Path) -> Result<()> {
+    match fs::remove_dir_all(index_dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(Error::new("storage-failed", 503)),
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn remove_index_directory(journal_path: &Path) -> Result<()> {
+    remove_index_directory_at(&index_directory_for(journal_path))
 }
 
 fn fsync_directory(path: &Path) -> io::Result<()> {

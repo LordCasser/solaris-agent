@@ -1982,7 +1982,8 @@ mod protocol_limits {
         let path = directory
             .path()
             .join("sessions")
-            .join(format!("{id}.jsonl"));
+            .join(&id)
+            .join("journal.jsonl");
         let text = std::fs::read_to_string(&path).unwrap();
         let mut attempt = None;
         for line in text.lines() {

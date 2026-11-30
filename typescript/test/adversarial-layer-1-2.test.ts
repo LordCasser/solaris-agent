@@ -384,7 +384,7 @@ test('P1-2: per-session implementationHash ignores unrelated profiles, catches t
   assert.equal(s3.turns('main').at(-1)?.status, 'completed');
 
   // deleteSession removes journal, artifacts, index, skills files
-  const jsonlPath = join(dataDir, 'sessions', 'impl-sess.jsonl');
+  const jsonlPath = join(dataDir, 'sessions', 'impl-sess', 'journal.jsonl');
   assert.equal(existsSync(jsonlPath), true);
   await s3Server.deleteSession('impl-sess');
   assert.equal(existsSync(jsonlPath), false);
@@ -775,7 +775,7 @@ test('P0-8: concurrent identical directive requestIds single-flight atomically i
   assert.equal(session.turns('main').length, 1);
 
   // Idempotency key and Turn creation MUST share the exact same commitSeq!
-  const journalPath = join(dataDir, 'sessions', 'idem-single.jsonl');
+  const journalPath = join(dataDir, 'sessions', 'idem-single', 'journal.jsonl');
   const idemSeqs = commitSeqsOf(journalPath, id => id === 'directive:main:dup-1');
   const turnSeqs = commitSeqsOf(journalPath, id => id === `conv:main:turn:${r1.turnId}`);
   assert.equal(idemSeqs[0], turnSeqs[0]);

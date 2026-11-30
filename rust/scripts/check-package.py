@@ -29,6 +29,7 @@ REQUIRED_ENTRIES = (
     "README.md",
     "LICENSE",
     "src/lib.rs",
+    "src/storage/layout.rs",
     "src/core/prompts/compaction/selective-plan.md",
     "src/core/prompts/foundation/baseline.md",
     "src/core/prompts/foundation/guard.md",
@@ -40,6 +41,7 @@ REQUIRED_ENTRIES = (
     "tests/layer_1_conversation_core.rs",
     "tests/crash_recovery_sigkill.rs",
     "tests/v0_6_0_settle_gate_task_board_and_fork.rs",
+    "tests/v0_7_0_storage_layout_and_session_locks.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -88,12 +90,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServerOptions, CompletionPolicy, CreateSessionOptions, DEFAULT_MAX_SETTLE_BOUNCES,
-    DefaultProtocol, Error, ForkSessionOptions, HumanInteractionOptions, ModelStream,
-    ProfileOptions, Protocol, ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, Session,
-    SettleCandidate, SettleDecision, SettleProbeOptions, TaskBoardConfig, TaskBoardVisibility,
-    ToolOptions, ToolSchedulingOptions, TurnSettleContext, create_agent_server, define_profile,
-    define_tool,
+    AgentServerOptions, CompletionPolicy, CreateSessionOptions, DEFAULT_JOURNAL_FILE,
+    DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DefaultProtocol, Error,
+    ForkSessionOptions, HumanInteractionOptions, ModelStream, ProfileOptions, Protocol,
+    ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, Session, SettleCandidate, SettleDecision,
+    SettleProbeOptions, StorageLayout, StorageLockScope, StorageOptions, TaskBoardConfig,
+    TaskBoardVisibility, ToolOptions, ToolSchedulingOptions, TurnSettleContext,
+    create_agent_server, define_profile, define_tool,
 };
 
 struct ScriptedProtocol {
@@ -219,10 +222,16 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     }));
 
     let srv = create_agent_server(s_opts).unwrap();
+    assert_eq!(DEFAULT_LOCK_FILE, ".lock");
+    assert_eq!(DEFAULT_SESSIONS_DIR, "sessions");
+    assert_eq!(DEFAULT_JOURNAL_FILE, "journal.jsonl");
+    assert!(dir.path().join(".lock").is_file());
+    assert!(!dir.path().join(".solaris-agent.lock").exists());
     let mut create_opts = CreateSessionOptions::new("main");
     create_opts.session_id = Some("pkg-s1".into());
     create_opts.initial_tasks = Some(vec![json!({"id": "t1", "title": "Check package", "status": "done"})]);
     let sess = srv.create_session(create_opts).await.unwrap();
+    assert!(dir.path().join("sessions/pkg-s1/journal.jsonl").is_file());
     assert_eq!(sess.task_board(None).unwrap().unwrap()["rev"], json!(1));
     *sess_slot.lock().unwrap() = Some(Arc::clone(&sess));
 
@@ -271,6 +280,40 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     forked.close().await;
     reopened.close().await;
     srv2.close().await;
+
+    // v0.7.0 declarative StorageOptions + StorageLockScope::Session from unpacked crate
+    let sess_dir = tempfile::tempdir().unwrap();
+    let shared_storage = StorageOptions::new()
+        .with_lock_scope(StorageLockScope::Session)
+        .with_layout(StorageLayout::PerSessionDir)
+        .with_sessions_dir("")
+        .with_lock_file(".app.lock")
+        .with_journal_file("events.jsonl");
+    let p_simple = define_profile(ProfileOptions::new("main", "Session lock check", "prov/fast")).unwrap();
+    let srv_a = create_agent_server(
+        AgentServerOptions::new(sess_dir.path(), vec![p_simple.clone()], vec![provider()])
+            .with_storage(shared_storage.clone()),
+    )
+    .unwrap();
+    let srv_b = create_agent_server(
+        AgentServerOptions::new(sess_dir.path(), vec![p_simple], vec![provider()])
+            .with_storage(shared_storage),
+    )
+    .unwrap();
+    let mut ca = CreateSessionOptions::new("main");
+    ca.session_id = Some("sa".into());
+    let sa = srv_a.create_session(ca).await.unwrap();
+    let mut cb = CreateSessionOptions::new("main");
+    cb.session_id = Some("sb".into());
+    let sb = srv_b.create_session(cb).await.unwrap();
+    assert!(sess_dir.path().join("sa/events.jsonl").is_file());
+    assert!(sess_dir.path().join("sa/.app.lock").is_file());
+    assert!(sess_dir.path().join("sb/events.jsonl").is_file());
+    assert_eq!(srv_b.open_session("sa").await.unwrap_err().code, "session-already-open");
+    sa.close().await;
+    sb.close().await;
+    srv_a.close().await;
+    srv_b.close().await;
 
     println!("CONSUMER_OK calls={calls_before_reopen} replay_calls=0");
 }

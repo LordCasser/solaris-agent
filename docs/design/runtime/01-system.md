@@ -2,13 +2,15 @@
 
 > **架构状态说明**：本章定义 Solaris Agent 分层运行时架构的部署前提、核心领域实体、单向模块依赖、**内置运行时工具与领域业务工具的双层隔离机制**、**业务鉴权外置与对话间合理性护栏原则**，以及对接统一 HITL 交互通道的工具执行门。
 
-## 1.1 部署范围与单卷独占前提
+## 1.1 部署范围与双粒度锁模型
 
-Solaris Agent 作为进程内原生 SDK 运行在业务自有服务器或容器进程中，数据目录（`dataDir`）挂载持久化存储卷：
+Solaris Agent 作为进程内原生 SDK 运行在业务自有服务器、容器或无守护进程的本地多终端 CLI 进程中，数据目录（`dataDir`）挂载持久化存储卷，并支持声明式 `storage.lockScope` 两种部署形态：
 
-1. **单数据卷独占写锁**：同一 `dataDir` 在任意时刻只允许一个 `Server` 实例持有操作系统文件级独占写锁。服务异常退出时锁句柄自动释放，绝不采用基于超时或 PID 文件的猜测式抢锁。
+1. **卷级独占写锁（默认 `lockScope: 'volume'`）与会话级独占写锁（可选 `lockScope: 'session'`）**：
+   - 云端长驻服务默认采用 `lockScope: 'volume'`：同一 `dataDir` 在任意时刻仅允许一个 `Server` 实例持有操作系统级非阻塞排他写锁（默认中性文件名 `.lock`，携带 `FD_CLOEXEC` / 不可继承属性，异常退出自动回收，绝不采用基于超时或 PID 文件的猜测式抢锁）。
+   - 无守护进程的多终端本地应用（如多窗口 CLI）可声明 `lockScope: 'session'`：允许同一操作系统下多个独立 `Server` 共享同一 `dataDir` 并发操作互不重叠的 `Session`，对单会话持有独立排他锁（同会话冲突返 `409 session-already-open`），同时支持跨进程对活跃源会话的历史安全点执行零副作用只读 `forkSession(pointId)`。
 2. **多会话并发与单写日志串行**：同一服务进程内可并发打开并运行任意多个独立的 `Session`；单个 `Session` 内部可同时活跃多个 `Conversation`，它们的模型流式请求与外部工具调用在锁外并发执行，而状态变更统一经由会话级单写日志队列（`SessionJournal`）串行落盘。
-3. **多副本扩展边界**：单卷独占省去了跨节点分布式事务与外部消息总线。若生产环境需水平扩展多个服务容器，应在接入网关层按 `sessionId` 实施一致性路由，确保同一会话在单时刻仅由一个节点挂载读写。
+3. **多副本扩展边界**：本地 OS 文件锁省去了跨节点分布式事务与外部消息总线（不构成跨主机分布式锁承诺）。若云端生产环境需水平扩展多个服务容器，应在接入网关层按 `sessionId` 实施一致性路由，确保同一会话在单时刻仅由一个节点挂载读写。
 4. **默认零隐式高危能力**：SDK 核心不内置本地 Shell、代码解释器或任意外部网络工具；一切外部业务查询或变更工具均须由宿主显式注册并装配到指定 `Profile`。
 
 ## 1.2 核心领域实体体系
@@ -19,7 +21,7 @@ Solaris Agent 作为进程内原生 SDK 运行在业务自有服务器或容器�
 |---|---|
 | `Server` | 运行时装配根实例：持有数据卷独占锁，管理模型提供商目录（`providers`）、领域业务工具注册池（`registeredTools`）、角色画像目录（`profiles`）、全局交互默认配置与已打开会话句柄表 |
 | `Profile` | 声明式角色画像与契约模板：定义一类对话的角色指令、候选模型范围、允许挂载的领域业务工具白名单、是否允许询问用户（`allowAskUser`）、委派上限、异步工具并发与互斥配置、上下文压缩配置与轮次交付策略（`CompletionPolicy`） |
-| `Session` | 持久工作区与协作容器：维护单写事件日志 `main.jsonl`、不可变附件库 `artifacts/`、对话注册表（`ConversationRegistry`）、统一 HITL 交互通道（`InteractionChannel`）与当前前台焦点标识 `foregroundConversationId` |
+| `Session` | 持久工作区与协作容器：维护单写事件日志 `journal.jsonl`、不可变附件库 `artifacts/`、对话注册表（`ConversationRegistry`）、统一 HITL 交互通道（`InteractionChannel`）与当前前台焦点标识 `foregroundConversationId` |
 | `Conversation` | 有状态推理与执行载体：拥有唯一 `conversationId`、父子拓扑关系（`parentId`、`depth`）、存续策略（`retention: 'persistent' \| 'ephemeral'`）、当前生效绑定（`activeBinding`）、异步推理循环（`ReActLoop`）、多轨工具调度器（`ToolScheduler`）与上下文管理器（`ContextManager`） |
 | `Turn` | 单轮活跃执行周期：一个 `Conversation` 从 `Idle` 待命态被外部指令或跨对话来信唤醒，直至满足 `CompletionPolicy` 闭合回 `Idle`（或归档为 `Closed`）的一次完整自治闭环；持有每轮独立重置的软配额计数器 |
 | `Directive` | 幂等控制与配置变更事务：由控制切入时机 `Control`（`followUp` \| `steer` \| `interrupt` \| `cancel`）与无序正交行为集 `BehaviorSet`（追加消息、热切模型/推理强度、收放工具/技能等）组成 |

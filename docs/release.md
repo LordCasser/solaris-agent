@@ -4,7 +4,7 @@
 
 ## 当前发布概览
 
-- **当前本地发布基线（`0.6.0`）**　三语言包与锁文件统一升至 `0.6.0`，交付通用 `CompletionGate` 结算裁决器、可选每对话 `TaskBoard`（13 事件有界 `WatchStream` 与 `activeHeadline`）、动态子对话隔离钩子 `resolveSpawnMetadata`、三语言公开 `DefaultProtocol` 以及存储层原生跨会话安全点分叉 `forkSession`，涉及五项共同 schema 升版。[变更与升级说明](../CHANGELOG.md)
+- **当前本地发布基线（`0.7.0`）**　三语言包与锁文件统一升至 `0.7.0`，交付声明式 `storage` 存储布局（默认内聚 `'per-session-dir'` 与中性无品牌 `.lock`，保留 `'flat'` 兼容布局）、可选 `lockScope: 'session'` 多进程并发排他锁与跨进程活跃源只读安全点 `forkSession(pointId)`，并完成三语言 POSIX `(dev, ino)` 过期 inode 防脑裂、未打开会话 `deleteSession` 只读 `pointReady` 对齐、大小写不敏感文件系统文件身份别名防线与启动期 `409 storage-layout-mismatch` 升级防护，涉及 `session-service@0.7.0` 升版。[变更与升级说明](../CHANGELOG.md)
 - **最近带附注 tag 的发布基线**：`0.2.0`（附注 tag `v0.2.0` 指向提交 `ffc4342`）。在该基线中，三语言包版本统一为 `0.2.0`，`workflow-channel` 与 `session-configuration` schema 为 `0.2.0`，其余 9 项为 `0.1.0`。
 - **首个发布基线**：`0.1.0`（附注 tag `v0.1.0` 指向提交 `4a8f68f`）。
 - **许可证与分发范围**：本项目采用 **Proprietary / All rights reserved** 许可（见 [LICENSE](../LICENSE)）。三个语言包仅允许上传至私有 registry 或在书面许可下交付，不得发布到公共 npm、PyPI 或 crates.io。

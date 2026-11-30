@@ -4,8 +4,8 @@
 Builds a wheel from an isolated temporary copy of ``pyproject.toml``, ``README.md``,
 ``LICENSE``, and ``src/``, verifies all 8 packaged prompt assets and zero runtime
 dependencies, installs the wheel into a fresh virtual environment, and exercises
-Layers 1–5 + v0.6.0 SettleGate, TaskBoard, and fork_session strictly through the
-public ``solaris_agent`` root exports.
+Layers 1–5 + v0.6.0 SettleGate, TaskBoard, fork_session + v0.7.0 StorageOptions
+and session-scoped locking strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
     .venv/bin/python scripts/check-package.py
@@ -55,6 +55,7 @@ from solaris_agent import (
     DefaultProtocol,
     ModelError,
     ServiceError,
+    StorageOptions,
     create_agent_server,
     define_profile,
     define_tool,
@@ -158,9 +159,14 @@ async def main():
             pr = await sess.conversations.foreground().probe(prompt="status?")
             assert pr["text"] == "probe-ok"
 
+            assert (Path(td) / ".lock").is_file()
+            assert not (Path(td) / ".solaris-agent.lock").exists()
+            assert (Path(td) / "sessions" / "pkg-s1" / "journal.jsonl").is_file()
+
             forked = await srv.fork_session("pkg-s1", new_session_id="pkg-fork-1")
             assert forked.turns("main")[-1]["output"] == {"result": "PASS"}
             assert forked.task_board()["rev"] == 1
+            assert (Path(td) / "sessions" / "pkg-fork-1" / "journal.jsonl").is_file()
             await forked.close()
             await sess.close()
 
@@ -169,6 +175,47 @@ async def main():
             await reopened.close()
         finally:
             await srv.close()
+
+        # v0.7.0 StorageOptions & lock_scope="session" out-of-tree check
+        sess_dir = Path(td) / "session_scope"
+        sess_storage = StorageOptions(
+            lock_scope="session",
+            lock_file=".pkg.lock",
+            layout="per-session-dir",
+            sessions_dir="",
+            journal_file="events.jsonl",
+        )
+        p_simple = define_profile(id="main", instructions="Simple", models={"default": "prov/fast"})
+        srv_a = create_agent_server(
+            data_dir=sess_dir,
+            storage=sess_storage,
+            profiles=[p_simple],
+            providers=[PROV],
+            protocol=OfflineProto([{"text": "a-ok", "stop": "stop"}]),
+        )
+        srv_b = create_agent_server(
+            data_dir=sess_dir,
+            storage=sess_storage,
+            profiles=[p_simple],
+            providers=[PROV],
+            protocol=OfflineProto([{"text": "b-ok", "stop": "stop"}]),
+        )
+        try:
+            sa = await srv_a.create_session(session_id="S_A", profile_id="main")
+            sb = await srv_b.create_session(session_id="S_B", profile_id="main")
+            assert (sess_dir / "S_A" / "events.jsonl").is_file()
+            assert (sess_dir / "S_A" / ".pkg.lock").is_file()
+            assert (sess_dir / "S_B" / "events.jsonl").is_file()
+            try:
+                await srv_b.open_session("S_A")
+                raise SystemExit("expected 409 session-already-open")
+            except ServiceError as exc:
+                assert exc.code == "session-already-open" and exc.status == 409
+            await sa.close()
+            await sb.close()
+        finally:
+            await srv_b.close()
+            await srv_a.close()
 
 asyncio.run(main())
 print("CONSUMER_OK")

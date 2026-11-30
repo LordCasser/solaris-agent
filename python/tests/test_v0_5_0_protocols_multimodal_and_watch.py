@@ -942,10 +942,10 @@ def test_multimodal_images_inline_vs_artifact_bin_tool_parts_tile_budget_and_mod
             await sess.when_idle(timeout_s=5.0)
             assert sess.turns("main")[-1]["status"] == "completed"
 
-            # Verify > 8 KiB user PNG AND > 8 KiB tool PNG are stored as .bin files and NOT inlined in main.jsonl!
+            # Verify > 8 KiB user PNG AND > 8 KiB tool PNG are stored as .bin files and NOT inlined in journal.jsonl!
             assert (sess.artifacts_dir / f"{large_png_sha}.bin").read_bytes() == large_png
             assert (sess.artifacts_dir / f"{tool_png_sha}.bin").read_bytes() == tool_png
-            jsonl_raw = (tmp_path / "sessions" / "mm-s1.jsonl").read_text(encoding="utf-8")
+            jsonl_raw = (tmp_path / "sessions" / "mm-s1" / "journal.jsonl").read_text(encoding="utf-8")
             assert large_png_b64[:64] not in jsonl_raw
             assert tool_png_b64[:64] not in jsonl_raw
 

@@ -292,8 +292,25 @@ class LazyRecords extends Map<string, unknown> {
     reads whole histories (interactive, workflow). A rewind batch is still
     published into that frontier (片 5); the frontier is not the authority
     for current or branch ownership. */
+export type JournalOptions = {
+  /** Explicit session identifier used in derived index manifests instead of basename(path). */
+  readonly sessionId?: string;
+  /** Explicit response-body artifacts directory (defaults to `<stem>.artifacts` beside journal). */
+  readonly responseArtifactsDir?: string;
+  /** Explicit derived read-index directory (defaults to `<stem>.index` beside journal). */
+  readonly indexDir?: string;
+  /** Strictly read-only snapshot mode: never creates dirs, never opens writer, never repairs tail, never writes index. */
+  readonly readOnly?: boolean;
+  /** Optional pre-read journal bytes for single-read TOCTOU-free read-only loading. */
+  readonly initialData?: Buffer;
+};
+
 export class Journal {
   readonly path: string;
+  private readonly sessionIdOption: string | undefined;
+  private readonly responseArtifactsDirOption: string | undefined;
+  private readonly indexDirOption: string | undefined;
+  private readonly readOnly: boolean;
   seq = 0;
   /** Latest value per id on the dense path; on the hydrate path this stays
       empty and the lazy view below serves the same contract. */
@@ -336,10 +353,20 @@ export class Journal {
       the read path only through the verified frontier of the hydrate path. */
   private readonly derived: DerivedState = { published: null, pendingRows: [], pendingBytes: 0, pendingBatches: 0, forcePublish: false };
 
-  constructor(path: string) {
+  constructor(path: string, options: JournalOptions = {}) {
     this.path = path;
-    mkdirSync(dirname(path), { recursive: true });
-    this.load();
+    this.sessionIdOption = options.sessionId;
+    this.responseArtifactsDirOption = options.responseArtifactsDir;
+    this.indexDirOption = options.indexDir;
+    this.readOnly = options.readOnly === true;
+    if (!this.readOnly) {
+      try {
+        mkdirSync(dirname(path), { recursive: true });
+      } catch {
+        throw storageFailure();
+      }
+    }
+    this.load(options.initialData);
   }
 
   /** Replay, repair or hydrate the journal's committed bytes.
@@ -349,15 +376,24 @@ export class Journal {
       前沿之后）。分类一次；接受且会话形状在快速路径范围内时，frontier 内的行按
       需物化（不读已闭合历史正文），frontier 之后的完整尾行走现有 dense 解码，
       残尾交给 repairTail；其余一切形状整体回退 dense 重放。 */
-  private load(): void {
+  private load(initialData?: Buffer): void {
     let data: Buffer;
-    try {
-      data = readFileSync(this.path);
-    } catch (error) {
-      if (!isErrno(error, 'ENOENT')) throw storageFailure();
-      data = Buffer.alloc(0);
+    if (initialData !== undefined) {
+      data = initialData;
+    } else {
+      try {
+        data = readFileSync(this.path);
+      } catch (error) {
+        if (!isErrno(error, 'ENOENT')) throw storageFailure();
+        data = Buffer.alloc(0);
+      }
     }
     const complete = data.lastIndexOf(0x0a) + 1;
+    if (this.readOnly) {
+      this.size = complete;
+      this.replay(data.subarray(0, complete));
+      return;
+    }
     const torn = complete !== data.length;
     const verdict = this.observeIndex(data);
     const accepted = verdict !== null && verdict.kind === 'accept' ? verdict : null;
@@ -443,7 +479,16 @@ export class Journal {
       have had in its map at this line. */
   private hydrate(row: JournalRow): JournalRow {
     const candidate = this.fast === null ? this.records : this.afterDrift(() => this.candidateFor(row.changes, this.seq + 1));
-    return { ...row, changes: decodeResponses(row.changes, candidate, this.path, options => this.snapshot(options)) };
+    return {
+      ...row,
+      changes: decodeResponses(
+        row.changes,
+        candidate,
+        this.path,
+        options => this.snapshot(options),
+        this.responseArtifactsDirOption,
+      ),
+    };
   }
 
   private publish(row: JournalRow): void {
@@ -674,7 +719,16 @@ export class Journal {
     }
     const row = JSON.parse(logical) as JournalRow;
     const candidate = this.fast === null ? this.records : this.afterDrift(() => this.candidateFor(row.changes, this.seq + 1));
-    const physical = { ...row, changes: encodeResponses(row.changes, candidate, this.path, options => this.snapshot(options)) };
+    const physical = {
+      ...row,
+      changes: encodeResponses(
+        row.changes,
+        candidate,
+        this.path,
+        options => this.snapshot(options),
+        this.responseArtifactsDirOption,
+      ),
+    };
     const text = `${JSON.stringify(physical)}\n`;
     if (Buffer.byteLength(text, 'utf8') > MAX_RECORD_BYTES) throw new ServiceError('record-too-large', 413);
     const line = Buffer.from(text, 'utf8');
@@ -765,7 +819,13 @@ export class Journal {
   private observeIndex(data: Buffer): SourceVerdict | null {
     try {
       const observation = observeSource(this.path, { data });
-      return classifySource(this.path, observation.stat, { verifyIndex: true, statSignals: true, from: { data } });
+      return classifySource(this.path, observation.stat, {
+        verifyIndex: true,
+        statSignals: true,
+        from: { data },
+        indexDir: this.indexDirOption,
+        sessionId: this.sessionIdOption,
+      });
     } catch { /* Sidecar trouble never fails open. */ }
     return null;
   }
@@ -945,7 +1005,13 @@ export class Journal {
       }
     }
     const subset = parsed.changes.filter(change => closure.has(change.id));
-    const logical = decodeResponses(subset, this.candidateFor(subset, seq), this.path, options => this.snapshot(options));
+    const logical = decodeResponses(
+      subset,
+      this.candidateFor(subset, seq),
+      this.path,
+      options => this.snapshot(options),
+      this.responseArtifactsDirOption,
+    );
     for (const hydrated of logical) {
       if (valueDigestOf(hydrated.value) !== row.ids[hydrated.id]) throw new DigestDrift('published value digest mismatch');
       fast.recordValues.set(`${hydrated.id}@${seq}`, hydrated.value);
@@ -980,7 +1046,13 @@ export class Journal {
     const row = fast.rows[seq - 1];
     if (row === undefined || row.seq !== seq) throw corrupt();
     const parsed = this.readVerifiedPrefixRow(seq);
-    const logical = decodeResponses(parsed.changes, this.candidateFor(parsed.changes, seq), this.path, options => this.snapshot(options));
+    const logical = decodeResponses(
+      parsed.changes,
+      this.candidateFor(parsed.changes, seq),
+      this.path,
+      options => this.snapshot(options),
+      this.responseArtifactsDirOption,
+    );
     const values = new Map<string, unknown>();
     const stored: Change[] = [];
     for (const change of logical) {
@@ -1148,6 +1220,8 @@ export class Journal {
       const verdict = classifySource(this.path, stat, {
         verifyIndex: true,
         statSignals: true,
+        indexDir: this.indexDirOption,
+        sessionId: this.sessionIdOption,
       });
       if (verdict.kind === 'accept') {
         prefix = (verdict.rows ?? []).filter(row => row.seq <= verdict.frontierSeq);
@@ -1157,7 +1231,16 @@ export class Journal {
     }
     const rows = [...prefix, ...this.scanRegionRows(startSeq, startOffset), ...this.derived.pendingRows];
     const generationBytes = serializeRows(rows);
-    return { manifest: buildManifest({ journalPath: this.path, rows, generationBytes, stat }), generationBytes };
+    return {
+      manifest: buildManifest({
+        journalPath: this.path,
+        sessionId: this.sessionIdOption,
+        rows,
+        generationBytes,
+        stat,
+      }),
+      generationBytes,
+    };
   }
 
   /** Line facts of the durable-but-unrecorded region between `startOffset`
@@ -1190,13 +1273,17 @@ export class Journal {
       windows the adversarial tests exercise (generation written, manifest not
       renamed). */
   private writeGenerationArtifact(publication: Publication): void {
-    writeGenerationFile(indexDirectoryFor(this.path), publication.manifest.index.generation, publication.generationBytes);
+    writeGenerationFile(
+      indexDirectoryFor(this.path, this.indexDirOption),
+      publication.manifest.index.generation,
+      publication.generationBytes,
+    );
   }
 
   /** Publication step 3: rename the manifest, fsync the directory, retire the
       orphans, and commit the writer's derived state. */
   private publishManifest(publication: Publication): void {
-    const indexDir = indexDirectoryFor(this.path);
+    const indexDir = indexDirectoryFor(this.path, this.indexDirOption);
     publishManifestFile(indexDir, publication.manifest);
     cleanupGenerations(indexDir, publication.manifest.index.generation);
     this.derived.published = {

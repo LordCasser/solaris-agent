@@ -5,7 +5,7 @@
 ## 文件说明
 
 - `__init__.py`：导出 `Session`、`ConversationHandle`、`ConversationRegistry`、`InteractionChannel`、`WatchHub`、`WatchStream` 及指令/时间线辅助函数。
-- `session.py`：`Session` 主协调器（单飞幂等 `directive`、多模态 `.bin` 落盘后单批原子提交、提交边界 13 类 `watch` 事件自动发射含 `task_board` 与带 `pauseNote` 的 `conversation_state`、`spawn_child` 并发预占防竞态与取消防孤儿的 `resolve_spawn_metadata` 执行、`task_board()`/`activity()` 只读查询、宿主异步收件箱事件投递 `post_event`、实时窗口预算 `context()`/`context_budget()`、`compact(focus=..., model=...)`、`recover`、`cancel_conversation`、`rebind` CAS、`rewind`、`update_limits` 与 `when_idle`）。
+- `session.py`：`Session` 主协调器（支持显式 `artifacts_dir`、单飞 `close()` 与 `try ... finally` 保底释放会话锁回调、单飞幂等 `directive`、多模态 `.bin` 落盘后单批原子提交、提交边界 13 类 `watch` 事件自动发射含 `task_board` 与带 `pauseNote` 的 `conversation_state`、`spawn_child` 并发预占防竞态与取消防孤儿的 `resolve_spawn_metadata` 执行、`task_board()`/`activity()` 只读查询、宿主异步收件箱事件投递 `post_event`、实时窗口预算 `context()`/`context_budget()`、`compact(focus=..., model=...)`、`recover`、`cancel_conversation`、`rebind` CAS、`rewind`、`update_limits` 与 `when_idle`）。
 - `registry.py`：`ConversationHandle`（含 `task_board()`、`steer()`、`interrupt()`、`post_event()`、`context()`、`context_budget()`、`compact()`）与 `ConversationRegistry`（支持 `<= 16 KiB` 自定义 `metadata` 与 `initial_tasks` 原子创建，禁用 `task_board` 时拒绝非空 `initial_tasks`，强制 `birthTools` 交集、计入预占槽位的 `maxActiveChildren`、`reparent` 单调深度收紧与后代树查询）。
 - `directive.py`：`Directive = Control × BehaviorSet` 槽位去重（含 `allowAskUser`、`settlePolicy` 与多模态图文 `message`）、冲突检测（`conflicting-behaviors`）、`settlePresets` 存在性校验、目标态 `B_next` 与 `modality-not-supported` 联合预检及稳定指纹计算。
 - `interactions.py`：持久化待回复 `InteractionChannel`（单批原子创建、有界在线/离线超时、幂等 `resolve`、`subscribe(replay_pending=...)` 全状态广播与原子批量取消）。

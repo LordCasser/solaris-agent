@@ -1,6 +1,6 @@
 # Solaris Agent for TypeScript
 
-`solaris-agent`（TypeScript）是 Solaris Agent 的 Node.js 原生进程内统一 Conversation 运行时 SDK。宿主应用通过包根入口声明模型服务商（`providers`）、本机与 MCP 工具（`registeredTools`/`mcpSources`）以及声明式对话画像（`defineProfile`）；SDK 在单数据卷独占锁（`node:sqlite`）保护下管理多对话注册表（`ConversationRegistry`）、11 相位 ReActLoop、单一自动重叠五车道 `ToolScheduler`、正交 `Directive` 事务、非侵入式 `conversation.sideband` 与成对合成跨对话协作、闭合单元选择性压缩（`CompactionView + RawTail`）以及传输无关的持久化 HITL 待回复通道（`session.interactions`）。
+`solaris-agent`（TypeScript）是 Solaris Agent 的 Node.js 原生进程内统一 Conversation 运行时 SDK。宿主应用通过包根入口声明模型服务商（`providers`）、本机与 MCP 工具（`registeredTools`/`mcpSources`）以及声明式对话画像（`defineProfile`）；SDK 在可配置单数据卷或按会话粒度独占锁（`node:sqlite`，`storage.lockScope: 'volume' | 'session'`）保护下管理多对话注册表（`ConversationRegistry`）、11 相位 ReActLoop、单一自动重叠五车道 `ToolScheduler`、正交 `Directive` 事务、非侵入式 `conversation.sideband` 与成对合成跨对话协作、闭合单元选择性压缩（`CompactionView + RawTail`）以及传输无关的持久化 HITL 待回复通道（`session.interactions`）。
 
 SDK 内核彻底剥离了业务 IAM 鉴权（无 `Principal`/`Authorizer`/`Submitter`/`sources`）和四通道枚举（`generation`/`workflow`/`interactive`/`loop`），将控制面收口到 `Session`、`ConversationHandle` 与 `InteractionChannel`。对外 HTTP 路由、SSE 帧传输、身份认证与进程监听由宿主应用负责；参考交付层见 [examples/http-server.ts](examples/http-server.ts)。跨语言共同行为规格与五层演进提案见根 [OpenSpec](../openspec/README.md)，TypeScript 实现约束与五层变更记录见 [typescript/openspec/](openspec/README.md)。
 
@@ -21,6 +21,8 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 - `npm test`：先执行构建，再通过 `node --test dist/test/*.test.js` 运行全量测试套件（含真实子进程 `SIGKILL` 崩溃恢复验证）。
 - `npm run test:package`：运行 [scripts/check-package.mjs](scripts/check-package.mjs)，在源码目录之外的临时工程中安装 `npm pack` 生成的实际 `.tgz` 产物，端到端验证 8 份提示词资产、Layers 1–5 ESM 运行时消费与严格 TypeScript 类型消费。
 
+> **从 `0.6.0` 升级至 `0.7.0` 须知**：`0.7.0` 将默认锁文件名由 `.solaris-agent.lock` 切换为中性 `.lock`，默认存储布局由扁平 `'flat'` 切换为内聚 `'per-session-dir'`。升级前必须先停止全部 `0.6.0` 进程（两版本锁名不同不可混跑）；若启动时检测到旧版 `*.jsonl` 扁平会话文件，默认 `'per-session-dir'` 模式会以 `409 storage-layout-mismatch` 拒绝启动以防静默孤立旧历史——如需原地沿用旧数据卷，请显式传入 `storage: { layout: 'flat', lockFile: '.solaris-agent.lock' }`。此外，锁文件属 SDK 内部资源，同一进程内的宿主代码切勿直接打开或关闭锁文件（POSIX `fcntl` 锁按进程生效）。
+
 ## 五层统一架构概览
 
 1. **Layer 1 — 统一 Conversation 核心与声明式 Profile**：以 `defineProfile` 声明完成策略（`open | strict | collaborative`，统一支持 `CompletionGate` 结算裁决器 `onBeforeSettle`、命名预设 `settlePresets` 与 `maxSettleBounces`）、可选对话级任务黑板 `taskBoard`（默认 `'tree'` 拓扑可见性与第 7 层保 KV Cache 增量提醒）、驻留语义（`persistent | ephemeral`）、跨对话结构守卫（`maxActiveChildren`、`maxDepth`/`remainingDepth`、`birthTools` 出生交集、`not-descendant` 取消隔离与四不变量 `reparent`）、对话隔离 `metadata`（`<= 16 KiB` 统一只读透传至工具/审批/校验/结算四类回调，支持 `resolveSpawnMetadata` 动态派生隔离）、存储层跨会话安全点分叉 `server.forkSession`、Layer 4a/4b 双层提示词装配及三维解耦配额（单轮软预算归零、流静默/单工具看门狗、可选 `maxSessionTokens` 可恢复暂停）。
@@ -35,11 +37,11 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 
 | 类别 | 导出符号 | 说明 |
 |---|---|---|
-| 运行时入口 | `createAgentServer`、`Session` | 校验 Profiles、模型目录与工具定义，获取 `O_CLOEXEC` 数据卷独占锁并返回 `AgentServer`（支持 `createSession`、`openSession`、`forkSession`、`deleteSession`）；会话实例类型为 `Session` |
+| 运行时入口 | `createAgentServer`、`Session` | 校验 Profiles、模型目录、工具定义与可选 `storage` 布局/锁配置（默认中性 `.lock` + 内聚 `'per-session-dir'`，支持 `lockScope: 'volume' | 'session'`），获取 `O_CLOEXEC` 排他锁并返回 `AgentServer`（支持 `createSession`、`openSession`、`forkSession`、`deleteSession`）；会话实例类型为 `Session` |
 | 协议适配 | `defaultProtocol`、`chatCompletions`、`openaiResponses`、`anthropicMessages`、`estimateInputTokens` | 内置三模型流式协议（支持薄层装饰器组合、来源 `<providerId>/<modelId>` 推理签名隔离与四断点缓存）及视觉瓦片感知的输入 Token 估算器 |
 | 声明工厂 | `defineProfile`、`defineTool`、`defineMcpTools`、`McpToolSource` | 声明统一 `ProfileDefinition`（含 `onBeforeSettle`/`settlePresets` 与 `taskBoard`）、本机工具（含 `usagePrompt`、`toModelParts`、`idempotent`、`approvalPolicy`、`background`）与 stdio MCP 工具源 |
 | 错误类型 | `ServiceError`、`ModelError` | 携带稳定 `code`、HTTP 状态提示与受限详情的结构化错误类 |
-| 公开句柄与核心类型 | `AgentServer`、`ForkSessionOptions`、`ResolveSpawnMetadata`、`ConversationHandle`、`ConversationRegistryHandle`、`InteractionChannel`、`DirectiveControl`、`DirectiveBehavior`、`SettlePolicyFn`、`TurnSettleContext`、`SettleDecision`、`TaskBoardOptions`、`TaskBoardRecord`、`TaskBoardSummary`、`InputContentPart`、`PostEventOptions`、`PostEventResult`、`SidebandSpec`、`SidebandOutcome`、`ProbeResult`、`WatchEvent`、`ApprovalPolicy`、`RebindOptions`、`RewindOptions`、`SafePointsPage`、`RecoveryReport`、`InteractionRecord`、`ConversationRecord`、`UsageView`、`ActivityView`、`ToolFactView` 等 | 供宿主类型安全调用的只读接口、控制输入与投影视图类型 |
+| 公开句柄与核心类型 | `AgentServer`、`StorageOptions`、`StorageLockScope`、`StorageLayoutMode`、`ForkSessionOptions`、`ResolveSpawnMetadata`、`ConversationHandle`、`ConversationRegistryHandle`、`InteractionChannel`、`DirectiveControl`、`DirectiveBehavior`、`SettlePolicyFn`、`TurnSettleContext`、`SettleDecision`、`TaskBoardOptions`、`TaskBoardRecord`、`TaskBoardSummary`、`InputContentPart`、`PostEventOptions`、`PostEventResult`、`SidebandSpec`、`SidebandOutcome`、`ProbeResult`、`WatchEvent`、`ApprovalPolicy`、`RebindOptions`、`RewindOptions`、`SafePointsPage`、`RecoveryReport`、`InteractionRecord`、`ConversationRecord`、`UsageView`、`ActivityView`、`ToolFactView` 等 | 供宿主类型安全调用的只读接口、控制输入与投影视图类型 |
 
 ## 源码模块分层与目录导航
 
@@ -62,7 +64,7 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 | [src/core/surface/](src/core/surface/README.md) | 无 IAM 过滤的纯同步只读视图投影（会话/对话摘要、输入、响应、预算、活动、工具事实/事件与 Token 用量） |
 | [src/core/prompts/](src/core/prompts/README.md) | 随包分发的 8 份系统提示词资产（`foundation/`、`scheduling/`、`runtime/`、`compaction/`、`interaction/`） |
 | [src/records/](src/records/README.md) | 正交键空间持久记录语义与重放校验（`conversation`、`taskBoard`、`synthetic`、`interaction`、`timeline`、`closure`、`attempt`、`binding`） |
-| [src/storage/](src/storage/README.md) | 物理存储层：`node:sqlite` `VolumeLock`、JSONL `Journal`、`newresponse` 去重编码与 `journalIndex` 派生索引 |
+| [src/storage/](src/storage/README.md) | 物理存储层：声明式 `StorageOptions`/`layout`（默认 `'per-session-dir'` + 中性 `.lock`）、`node:sqlite` 双粒度 `VolumeLock`、JSONL `Journal`（含 `readOnly` 快照）、`newresponse` 去重编码与 `journalIndex` 派生索引 |
 | [src/llm/](src/llm/README.md) | 内置三线协议适配（`chat-completions`、无状态 `openai-responses`、四断点缓存 `anthropic-messages`）、来源模型签名隔离、多模态编码与双上限 SSE 解码 |
 | [src/util/](src/util/README.md) | 零业务状态的横切基础函数：JSON 校验与规范序列化、UUID 生成与可注入时钟 |
 

@@ -13,8 +13,8 @@ export type LoadedSkillSnapshot = {
 
 const DEFAULT_CATALOG_BUDGET_TOKENS = 1024;
 
-function snapshotFilePath(journalPath: string): string {
-  return `${journalPath.slice(0, -'.jsonl'.length)}.skills.json`;
+function snapshotFilePath(journalPath: string, explicitPath?: string): string {
+  return explicitPath ?? `${journalPath.slice(0, -'.jsonl'.length)}.skills.json`;
 }
 
 function readSkillFile(rootDir: string, id: string): string | null {
@@ -35,6 +35,7 @@ function readSkillFile(rootDir: string, id: string): string | null {
 export function captureSkillSnapshot(
   journalPath: string,
   profiles: Iterable<ProfileDefinition>,
+  snapshotPath?: string,
 ): LoadedSkillSnapshot {
   const bodies: Record<string, string> = {};
   const entriesById = new Map<string, SkillCatalogEntry>();
@@ -72,7 +73,7 @@ export function captureSkillSnapshot(
   const entries = [...entriesById.values()];
   const payload: LoadedSkillSnapshot = { bodies, entries, catalogBudgetTokens };
   if (Object.keys(bodies).length > 0 || entries.length > 0) {
-    const target = snapshotFilePath(journalPath);
+    const target = snapshotFilePath(journalPath, snapshotPath);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, JSON.stringify(payload), 'utf8');
   }
@@ -80,8 +81,8 @@ export function captureSkillSnapshot(
 }
 
 /** Load previously frozen skill snapshot beside the journal (never rescans disk on cold open). */
-export function loadSkillSnapshot(journalPath: string): LoadedSkillSnapshot {
-  const target = snapshotFilePath(journalPath);
+export function loadSkillSnapshot(journalPath: string, snapshotPath?: string): LoadedSkillSnapshot {
+  const target = snapshotFilePath(journalPath, snapshotPath);
   if (!existsSync(target)) {
     return { bodies: {}, entries: [], catalogBudgetTokens: DEFAULT_CATALOG_BUDGET_TOKENS };
   }
@@ -98,8 +99,8 @@ export function loadSkillSnapshot(journalPath: string): LoadedSkillSnapshot {
 }
 
 /** Delete the skill snapshot file when deleting a quiescent session. */
-export function removeSkillSnapshot(journalPath: string): void {
-  const target = snapshotFilePath(journalPath);
+export function removeSkillSnapshot(journalPath: string, snapshotPath?: string): void {
+  const target = snapshotFilePath(journalPath, snapshotPath);
   try {
     rmSync(target, { force: true });
   } catch { /* ignore */ }

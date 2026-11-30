@@ -242,8 +242,23 @@ class Journal:
     digest-checked journal bytes. Every other shape stays dense.
     """
 
-    def __init__(self, path):
+    def __init__(
+        self,
+        path,
+        *,
+        session_id: str | None = None,
+        response_artifacts_dir: str | Path | None = None,
+        index_dir: str | Path | None = None,
+        read_only: bool = False,
+        initial_data: bytes | None = None,
+    ):
         self.path = Path(path)
+        self._session_id = session_id
+        self._response_artifacts_dir = (
+            Path(response_artifacts_dir) if response_artifacts_dir is not None else None
+        )
+        self._index_dir = Path(index_dir) if index_dir is not None else None
+        self._read_only = bool(read_only)
         self.seq = 0
         self.records = {}
         self._versions: dict[str, list[tuple[int, object]]] = {}
@@ -262,18 +277,29 @@ class Journal:
             "pending_batches": 0,
             "force_publish": False,
         }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._load()
+        if not self._read_only:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                raise ServiceError("storage-failed", 503) from None
+        self._load(initial_data=initial_data)
 
-    def _load(self) -> None:
+    def _load(self, *, initial_data: bytes | None = None) -> None:
         """Replay, repair, or hydrate. Classification runs once, before tail repair."""
-        try:
-            data = self.path.read_bytes()
-        except FileNotFoundError:
-            data = b""
-        except OSError:
-            raise ServiceError("storage-failed", 503) from None
+        if initial_data is not None:
+            data = initial_data
+        else:
+            try:
+                data = self.path.read_bytes()
+            except FileNotFoundError:
+                data = b""
+            except OSError:
+                raise ServiceError("storage-failed", 503) from None
         complete = data.rfind(b"\n") + 1
+        if self._read_only:
+            self._size = complete
+            self._replay(data[:complete])
+            return
         torn = complete != len(data)
         verdict = self._observe_index(data)
         accepted = verdict if verdict is not None and verdict["kind"] == "accept" else None
@@ -303,7 +329,7 @@ class Journal:
             observation = journal_index.observe_source(self.path, data)
             return journal_index.classify_source(
                 self.path, observation["stat"], verify_index=True, stat_signals=True,
-                from_data=data)
+                from_data=data, index_dir=self._index_dir, session_id=self._session_id)
         except Exception:
             return None
 
@@ -397,7 +423,9 @@ class Journal:
             candidate = self.records
         else:
             candidate = self._after_drift(lambda: self._candidate_for(changes, self.seq + 1))
-        return response.decode(changes, candidate, self.path, snapshot=self.snapshot)
+        return response.decode(
+            changes, candidate, self.path, snapshot=self.snapshot,
+            artifacts_dir=self._response_artifacts_dir)
 
     def _publish(self, seq: int, changes: list[dict]) -> None:
         versions = _published_values(changes)
@@ -517,7 +545,8 @@ class Journal:
             candidate = self._after_drift(
                 lambda: self._candidate_for(isolated_changes, seq))
         physical_changes = response.encode(
-            isolated_changes, candidate, self.path, snapshot=self.snapshot)
+            isolated_changes, candidate, self.path, snapshot=self.snapshot,
+            artifacts_dir=self._response_artifacts_dir)
         text = json.dumps(
             {"version": 1, "seq": seq, "changes": physical_changes},
             ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
@@ -600,7 +629,8 @@ class Journal:
                 channel = None
             verdict = journal_index.classify_source(
                 self.path, stat, verify_index=True, stat_signals=True,
-                logged_channel=channel)
+                logged_channel=channel, index_dir=self._index_dir,
+                session_id=self._session_id)
             if verdict["kind"] == "accept":
                 prefix = [row for row in verdict.get("rows", [])
                           if row["seq"] <= verdict["frontierSeq"]]
@@ -610,7 +640,8 @@ class Journal:
                 *self._derived["pending_rows"]]
         generation_bytes = journal_index.serialize_rows(rows)
         manifest = journal_index.build_manifest(
-            journal_path=self.path, rows=rows, generation_bytes=generation_bytes, stat=stat)
+            journal_path=self.path, rows=rows, generation_bytes=generation_bytes,
+            stat=stat, session_id=self._session_id)
         return {"manifest": manifest, "generation_bytes": generation_bytes}
 
     def _scan_region_rows(self, start_seq: int, start_offset: int) -> list:
@@ -646,12 +677,12 @@ class Journal:
     def _write_generation_artifact(self, publication: dict) -> None:
         """Seam the crash and failure tests replace. Generation, then return."""
         journal_index.write_generation_file(
-            journal_index.index_directory_for(self.path),
+            journal_index.index_directory_for(self.path, self._index_dir),
             publication["manifest"]["index"]["generation"],
             publication["generation_bytes"])
 
     def _publish_manifest(self, publication: dict) -> None:
-        index_dir = journal_index.index_directory_for(self.path)
+        index_dir = journal_index.index_directory_for(self.path, self._index_dir)
         journal_index.publish_manifest_file(index_dir, publication["manifest"])
         journal_index.cleanup_generations(index_dir, publication["manifest"]["index"]["generation"])
         manifest = publication["manifest"]
@@ -733,7 +764,8 @@ class Journal:
                         grew = True
         subset = [change for change in parsed["changes"] if change["id"] in closure]
         logical = response.decode(
-            subset, self._candidate_for(subset, seq), self.path, snapshot=self.snapshot)
+            subset, self._candidate_for(subset, seq), self.path, snapshot=self.snapshot,
+            artifacts_dir=self._response_artifacts_dir)
         for hydrated in logical:
             if journal_index.value_digest_of(hydrated["value"]) != row["ids"].get(hydrated["id"]):
                 raise _DigestDrift("published value digest mismatch")
@@ -764,7 +796,8 @@ class Journal:
         parsed = self._read_verified_prefix_row(seq)
         logical = response.decode(
             parsed["changes"], self._candidate_for(parsed["changes"], seq),
-            self.path, snapshot=self.snapshot)
+            self.path, snapshot=self.snapshot,
+            artifacts_dir=self._response_artifacts_dir)
         stored = []
         for change in logical:
             if journal_index.value_digest_of(change["value"]) != row["ids"].get(change["id"]):
@@ -1108,7 +1141,7 @@ class Journal:
             self._remove_index()
 
     def _remove_index(self) -> None:
-        directory = journal_index.index_directory_for(self.path)
+        directory = journal_index.index_directory_for(self.path, self._index_dir)
         try:
             shutil.rmtree(directory)
         except FileNotFoundError:

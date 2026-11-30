@@ -1,5 +1,6 @@
-"""In-process AgentServer: Profile/Provider/Tool assembly, VolumeLock ownership, and Session lifecycle."""
+"""In-process AgentServer: Profile/Provider/Tool assembly, declarative storage layout, ownership locks, and Session lifecycle."""
 
+import asyncio
 import json
 import os
 import re
@@ -8,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..core.model.selection import lookup_catalog_model
+from ..core.tool.arguments import INLINE_ARGUMENT_BYTES
 from ..definitions.mcp_tool import McpToolSource, convert_face
 from ..definitions.profile import ProfileDefinition
 from ..definitions.provider import validate_provider
@@ -20,6 +22,9 @@ from ..records.conversation import (
     SESSION_META_KEY,
     conversation_change,
     parse_compaction_key,
+    parse_inbox_key,
+    parse_message_key,
+    parse_pending_directive_key,
     parse_turn_key,
     session_meta_change,
     validate_conversation_metadata,
@@ -31,24 +36,261 @@ from ..records.task_board import (
 )
 from ..session.session import Session
 from ..session.timeline_commit import commit_with_timeline, point_ready
-from ..storage.journal import Journal, _decode as _decode_journal_line
-from ..storage.lock import VolumeLock
+from ..storage.journal import Journal, MAX_RECORD_BYTES, _decode as _decode_journal_line
+from ..storage.journal_index import _fsync_directory
+from ..storage.layout import (
+    SessionPaths,
+    StorageOptions,
+    detect_storage_layout_mismatch,
+    list_stored_session_ids,
+    resolve_storage_options,
+    session_paths_of,
+    sessions_root_of,
+)
+from ..storage.lock import VolumeLock, cleanup_lock_artifacts
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
 from .implementation import compute_session_implementation_hash
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_TERMINAL_CALL_STATUSES = frozenset({"succeeded", "failed", "not-executed", "backgrounded"})
+_FileIdentity = tuple[int, int] | str
+
+
+def _file_identity(path: Path) -> _FileIdentity | None:
+    """Stable underlying file identity for case-insensitive FS aliasing checks."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if st.st_ino != 0:
+        return (st.st_dev, st.st_ino)
+    return os.path.realpath(path).casefold()
+
+
+def _meta_session_id(records: dict[str, Any]) -> str | None:
+    meta = records.get(SESSION_META_KEY)
+    if isinstance(meta, dict) and isinstance(meta.get("sessionId"), str):
+        return meta["sessionId"]
+    return None
+
+
+def _first_line_meta_session_id(journal_path: Path) -> str | None:
+    """Peek at line 1's authoritative ``session:meta.sessionId`` without opening a writer."""
+    try:
+        with journal_path.open("rb") as fh:
+            first = fh.readline(MAX_RECORD_BYTES + 1)
+    except OSError:
+        return None
+    if not first.endswith(b"\n"):
+        return None
+    try:
+        row = json.loads(first.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(row, dict) or not isinstance(row.get("changes"), list):
+        return None
+    for ch in row["changes"]:
+        if isinstance(ch, dict) and ch.get("id") == SESSION_META_KEY:
+            val = ch.get("value")
+            if isinstance(val, dict) and isinstance(val.get("sessionId"), str):
+                return val["sessionId"]
+    return None
+
+
+def _parse_raw_rows(raw_bytes: bytes, read_until_seq: int) -> list[dict[str, Any]]:
+    complete = raw_bytes.rfind(b"\n") + 1
+    if complete <= 0:
+        raise ServiceError("corrupt-session", 503)
+    try:
+        text = raw_bytes[:complete].decode("utf-8")
+    except UnicodeDecodeError:
+        raise ServiceError("corrupt-session", 503) from None
+    lines = [line for line in text[:-1].split("\n") if line]
+    if len(lines) < read_until_seq:
+        raise ServiceError("corrupt-session", 503)
+    return [_decode_journal_line(lines[i], i + 1) for i in range(read_until_seq)]
+
+
+def _collect_required_artifacts(
+    rewritten_batches: list[list[dict[str, Any]]],
+) -> tuple[set[str], set[str], set[str]]:
+    """Extract required artifact filenames strictly from storage-owned schema slots keyed by ``ch["id"]``.
+
+    Never inspects opaque business payloads (``metadata``, inline ``evidence.value``,
+    inline ``prepared``, ``turn.output``, ``post-event``, or ``content`` text).
+    """
+    required_artifacts: set[str] = set()
+    required_responses: set[str] = set()
+    optional_digests: set[str] = set()
+
+    def _is_hex64(value: Any) -> bool:
+        return isinstance(value, str) and _HEX64_RE.fullmatch(value) is not None
+
+    def _is_exact_artifact_desc(obj: Any) -> bool:
+        return (
+            isinstance(obj, dict)
+            and set(obj) == {"artifactRef", "bytes"}
+            and _is_hex64(obj.get("artifactRef"))
+            and type(obj.get("bytes")) is int
+            and obj["bytes"] >= 0
+        )
+
+    def _walk_parts(parts: Any) -> None:
+        if not isinstance(parts, list):
+            return
+        for part in parts:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "image"
+                and "data" not in part
+                and _is_hex64(part.get("artifactRef"))
+                and type(part.get("bytes")) is int
+                and part["bytes"] > 0
+            ):
+                required_artifacts.add(f"{part['artifactRef']}.bin")
+
+    def _walk_tool_calls(tool_calls: Any) -> None:
+        if not isinstance(tool_calls, list):
+            return
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                args = tc.get("arguments")
+                if _is_exact_artifact_desc(args):
+                    required_artifacts.add(f"{args['artifactRef']}.json")
+
+    latest_call_status: dict[str, Any] = {}
+    for batch in rewritten_batches:
+        for ch in batch:
+            k = ch.get("id")
+            v = ch.get("value")
+            if isinstance(k, str) and k.startswith("call:") and isinstance(v, dict):
+                latest_call_status[k] = v.get("status")
+
+    for batch in rewritten_batches:
+        for ch in batch:
+            key = ch.get("id")
+            val = ch.get("value")
+            if not isinstance(key, str) or not isinstance(val, dict):
+                continue
+
+            if key.startswith("request:"):
+                rb = val.get("resultBody")
+                if _is_exact_artifact_desc(rb):
+                    required_responses.add(f"{rb['artifactRef']}.json")
+                msgs = val.get("messages")
+                if isinstance(msgs, list):
+                    for msg in msgs:
+                        if isinstance(msg, dict):
+                            _walk_parts(msg.get("parts"))
+                            _walk_tool_calls(msg.get("toolCalls"))
+                continue
+
+            if key.startswith("attempt:"):
+                _walk_tool_calls(val.get("toolCalls"))
+                continue
+
+            if key.startswith("call:"):
+                ev = val.get("evidence")
+                if _is_exact_artifact_desc(ev):
+                    required_artifacts.add(f"{ev['artifactRef']}.json")
+                raw_args = val.get("rawArguments")
+                if _is_exact_artifact_desc(raw_args):
+                    required_artifacts.add(f"{raw_args['artifactRef']}.json")
+                prep = val.get("prepared")
+                if _is_exact_artifact_desc(prep) and prep["bytes"] > INLINE_ARGUMENT_BYTES:
+                    if latest_call_status.get(key) in _TERMINAL_CALL_STATUSES:
+                        optional_digests.add(prep["artifactRef"])
+                    else:
+                        required_artifacts.add(f"{prep['artifactRef']}.json")
+                for field in ("argumentsRef", "preparedRef"):
+                    ref = val.get(field)
+                    if _is_hex64(ref):
+                        required_artifacts.add(f"{ref}.json")
+                cont = val.get("continuation")
+                if isinstance(cont, dict):
+                    if _is_hex64(cont.get("artifactRef")):
+                        required_artifacts.add(f"{cont['artifactRef']}.json")
+                    if _is_hex64(cont.get("digest")):
+                        optional_digests.add(cont["digest"])
+                _walk_parts(val.get("receiptParts"))
+                continue
+
+            if parse_message_key(key) is not None:
+                _walk_parts(val.get("parts"))
+                _walk_tool_calls(val.get("toolCalls"))
+                continue
+
+            if parse_pending_directive_key(key) is not None:
+                _walk_parts(val.get("messageParts"))
+                behaviors = val.get("behaviors")
+                if isinstance(behaviors, list):
+                    for behavior in behaviors:
+                        if isinstance(behavior, dict) and behavior.get("type") == "message":
+                            _walk_parts(behavior.get("parts"))
+                continue
+
+            if parse_inbox_key(key) is not None:
+                artifact_refs = val.get("artifactRefs")
+                if isinstance(artifact_refs, list):
+                    for ref in artifact_refs:
+                        if isinstance(ref, str):
+                            clean = ref[3:] if ref.startswith("p1.") else ref
+                            if _is_hex64(clean):
+                                optional_digests.add(clean)
+                continue
+
+    return required_artifacts, required_responses, optional_digests
+
+
+def _release_and_remove_lock(
+    lock: VolumeLock,
+    lock_path: Path,
+    *,
+    ignore_errors: bool = True,
+) -> None:
+    """Rename-stage a held lock file before closing.
+
+    On POSIX, if rename fails we NEVER unlink ``lock_path`` after unlocking,
+    because another process may already own a new inode at ``lock_path``.
+    Post-unlock best-effort unlink is permitted on Windows (``os.name == "nt"``)
+    only, where open files cannot be renamed while locked.
+    """
+    staging: Path | None = None
+    rename_error: OSError | None = None
+    try:
+        candidate = lock_path.parent / f".delete-lock-{new_ref()}"
+        os.rename(lock_path, candidate)
+        staging = candidate
+    except FileNotFoundError:
+        staging = None
+    except OSError as exc:
+        staging = None
+        rename_error = exc
+    finally:
+        try:
+            lock.close()
+        except Exception:
+            pass
+    if staging is not None:
+        cleanup_lock_artifacts(staging)
+    elif os.name == "nt":
+        cleanup_lock_artifacts(lock_path)
+    elif rename_error is not None and not ignore_errors:
+        raise ServiceError("storage-failed", 503) from None
 
 
 class AgentServer:
-    """In-process Solaris Agent host holding exclusive VolumeLock and Session registry."""
+    """In-process Solaris Agent host managing storage layout, ownership locks, and Sessions."""
 
     def __init__(
         self,
         *,
         data_dir: Path,
-        lock: VolumeLock,
+        storage: StorageOptions,
+        lock: VolumeLock | None,
         profiles: dict[str, ProfileDefinition],
         providers: dict[str, dict[str, Any]],
         registered_tools: dict[str, ToolDefinition],
@@ -60,7 +302,8 @@ class AgentServer:
         resolve_spawn_metadata: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.data_dir = data_dir
-        self.sessions_dir = data_dir / "sessions"
+        self.storage = storage
+        self.sessions_dir = sessions_root_of(data_dir, storage)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self._lock = lock
         self.profiles = profiles
@@ -73,16 +316,242 @@ class AgentServer:
         self._on_interaction = on_interaction
         self._resolve_spawn_metadata = resolve_spawn_metadata
         self._open_sessions: dict[str, Session] = {}
+        self._open_by_identity: dict[_FileIdentity, str] = {}
+        self._identity_by_open_sid: dict[str, _FileIdentity] = {}
+        self._session_locks: dict[str, VolumeLock] = {}
+        self._suppress_unlock_on_close: set[str] = set()
+        self._deleting_sessions: dict[str, asyncio.Future[None]] = {}
+        self._deleting_by_identity: set[_FileIdentity] = set()
+        self._close_task: asyncio.Task[None] | None = None
         self._closed = False
 
     def _ensure_open(self) -> None:
         if self._closed:
             raise ServiceError("server-closed", 503)
 
-    def _session_path(self, session_id: str) -> Path:
+    def _register_open_session(self, session_id: str, session: Session, journal_path: Path) -> None:
+        self._open_sessions[session_id] = session
+        ident = _file_identity(journal_path)
+        if ident is not None:
+            self._open_by_identity[ident] = session_id
+            self._identity_by_open_sid[session_id] = ident
+
+    def _unregister_open_session(self, session_id: str) -> None:
+        self._open_sessions.pop(session_id, None)
+        ident = self._identity_by_open_sid.pop(session_id, None)
+        if ident is not None and self._open_by_identity.get(ident) == session_id:
+            self._open_by_identity.pop(ident, None)
+
+    def _paths_for(self, session_id: str) -> SessionPaths:
         if not isinstance(session_id, str) or _SESSION_ID_RE.fullmatch(session_id) is None:
             raise ServiceError("invalid-session-id", 400, {"sessionId": session_id})
-        return self.sessions_dir / f"{session_id}.jsonl"
+        return session_paths_of(self.data_dir, self.storage, session_id)
+
+    def _release_session_lock(self, session_id: str) -> None:
+        held = self._session_locks.pop(session_id, None)
+        if held is None:
+            return
+        try:
+            held.close()
+        except Exception:
+            pass
+
+    def _on_session_close(self, session_id: str) -> None:
+        self._unregister_open_session(session_id)
+        if session_id not in self._suppress_unlock_on_close:
+            self._release_session_lock(session_id)
+
+    def _atomic_cleanup_session_files(
+        self,
+        paths: SessionPaths,
+        held_lock: VolumeLock | None,
+        *,
+        remove_session_dir: bool,
+        rollback: bool = False,
+    ) -> None:
+        """Delete session files while still holding ``held_lock``; never do post-unlock recursive rmtree or POSIX lock unlink."""
+        if paths.layout == "per-session-dir" and paths.session_dir is not None and remove_session_dir:
+            staging_dir: Path | None = None
+            staging_lock: Path | None = None
+            cleanup_error: OSError | None = None
+            try:
+                # Atomically move the entire locked session directory out of the active namespace before unlocking.
+                candidate = self.sessions_dir / f".delete-{new_ref()}"
+                os.rename(paths.session_dir, candidate)
+                staging_dir = candidate
+            except FileNotFoundError:
+                staging_dir = None
+            except OSError:
+                # Fallback (e.g. Windows lock preventing directory rename): remove committed journal & data while locked.
+                for action in (
+                    lambda: paths.journal_path.unlink(missing_ok=True),
+                    lambda: shutil.rmtree(paths.artifacts_dir) if paths.artifacts_dir.exists() else None,
+                    lambda: shutil.rmtree(paths.index_dir) if paths.index_dir.exists() else None,
+                ):
+                    try:
+                        action()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        cleanup_error = cleanup_error or exc
+                # On POSIX, isolate paths.lock_path out of session_dir WHILE STILL LOCKED before unlock & rmdir.
+                if held_lock is not None and os.name != "nt":
+                    try:
+                        lock_candidate = self.sessions_dir / f".delete-lock-{new_ref()}"
+                        os.rename(paths.lock_path, lock_candidate)
+                        staging_lock = lock_candidate
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        cleanup_error = cleanup_error or exc
+            finally:
+                if held_lock is not None:
+                    try:
+                        held_lock.close()
+                    except Exception:
+                        pass
+            if staging_dir is not None:
+                try:
+                    shutil.rmtree(staging_dir)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    cleanup_error = cleanup_error or exc
+            else:
+                if staging_lock is not None:
+                    cleanup_lock_artifacts(staging_lock)
+                elif held_lock is not None and os.name == "nt":
+                    cleanup_lock_artifacts(paths.lock_path)
+                try:
+                    paths.session_dir.rmdir()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    # Do not recursively force-delete if a concurrent creator already claimed the directory.
+                    pass
+            if cleanup_error is not None and not rollback:
+                raise ServiceError("storage-failed", 503) from None
+            return
+
+        # Flat layout, or per-session-dir rollback where the session directory already existed prior to this call.
+        cleanup_error = None
+        try:
+            for action in (
+                lambda: paths.journal_path.unlink(missing_ok=True),
+                lambda: shutil.rmtree(paths.artifacts_dir) if paths.artifacts_dir.exists() else None,
+                lambda: (
+                    shutil.rmtree(paths.response_artifacts_dir)
+                    if paths.response_artifacts_dir != paths.artifacts_dir
+                    and paths.response_artifacts_dir.exists()
+                    else None
+                ),
+                lambda: shutil.rmtree(paths.index_dir) if paths.index_dir.exists() else None,
+            ):
+                try:
+                    action()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    cleanup_error = cleanup_error or exc
+        finally:
+            if held_lock is not None:
+                _release_and_remove_lock(held_lock, paths.lock_path, ignore_errors=rollback)
+        if cleanup_error is not None and not rollback:
+            raise ServiceError("storage-failed", 503) from None
+
+    def _acquire_existing_session_lock(self, paths: SessionPaths) -> VolumeLock:
+        if not paths.journal_path.is_file():
+            raise ServiceError("session-not-found", 404, {"sessionId": paths.session_id})
+        lock = VolumeLock(
+            paths.lock_dir,
+            lock_file=paths.lock_file,
+            session_id=paths.session_id,
+            create_dir=False,
+        )
+        if not paths.journal_path.is_file():
+            # Rename-stage and remove the orphan lock while still holding it (zero lock theft / zero orphan).
+            _release_and_remove_lock(lock, paths.lock_path)
+            raise ServiceError("session-not-found", 404, {"sessionId": paths.session_id})
+        return lock
+
+    def _acquire_new_session_lock(self, paths: SessionPaths) -> tuple[VolumeLock, bool]:
+        dir_created = paths.session_dir is not None and not paths.session_dir.exists()
+        try:
+            lock = VolumeLock(
+                paths.lock_dir,
+                lock_file=paths.lock_file,
+                session_id=paths.session_id,
+            )
+        except ServiceError as exc:
+            if exc.code == "session-already-open" and paths.journal_path.exists():
+                raise ServiceError(
+                    "session-already-exists", 409, {"sessionId": paths.session_id}
+                ) from None
+            raise
+        if paths.journal_path.exists():
+            try:
+                lock.close()
+            except Exception:
+                pass
+            raise ServiceError("session-already-exists", 409, {"sessionId": paths.session_id})
+        return lock, dir_created
+
+    def _attach_opened_session(
+        self,
+        paths: SessionPaths,
+        acquired_lock: VolumeLock | None,
+        *,
+        release_lock_on_error: bool = True,
+    ) -> Session:
+        journal: Journal | None = None
+        try:
+            # Zero-side-effect pre-check: reject case-alias mismatches before opening a writable Journal.
+            first_meta_sid = _first_line_meta_session_id(paths.journal_path)
+            if first_meta_sid is not None and first_meta_sid != paths.session_id:
+                raise ServiceError("session-not-found", 404, {"sessionId": paths.session_id})
+            journal = Journal(
+                paths.journal_path,
+                session_id=paths.session_id,
+                response_artifacts_dir=paths.response_artifacts_dir,
+                index_dir=paths.index_dir,
+            )
+            if SESSION_META_KEY not in journal.records:
+                raise ServiceError("corrupt-session", 503)
+            meta_sid = _meta_session_id(journal.records)
+            if meta_sid != paths.session_id:
+                journal._derived["pending_batches"] = 0
+                journal._derived["force_publish"] = False
+                raise ServiceError("session-not-found", 404, {"sessionId": paths.session_id})
+            session = Session(
+                session_id=paths.session_id,
+                journal=journal,
+                profiles=self.profiles,
+                providers=self.providers,
+                registered_tools=self.registered_tools,
+                resolve_credential=self._resolve_credential,
+                protocol=self.protocol,
+                compute_impl_hash=self._compute_hash,
+                on_interaction=self._on_interaction,
+                resolve_spawn_metadata=self._resolve_spawn_metadata,
+                artifacts_dir=paths.artifacts_dir,
+                on_close=self._on_session_close,
+            )
+            self._register_open_session(paths.session_id, session, paths.journal_path)
+            if acquired_lock is not None:
+                self._session_locks[paths.session_id] = acquired_lock
+            return session
+        except Exception:
+            if journal is not None:
+                try:
+                    journal.close()
+                except Exception:
+                    pass
+            if release_lock_on_error and acquired_lock is not None:
+                try:
+                    acquired_lock.close()
+                except Exception:
+                    pass
+            raise
 
     def _compute_hash(self, root_profile_id: str, extra_profile_ids: list[str]) -> str:
         return compute_session_implementation_hash(
@@ -95,9 +564,7 @@ class AgentServer:
 
     def list_sessions(self) -> list[str]:
         self._ensure_open()
-        if not self.sessions_dir.is_dir():
-            return []
-        return sorted(p.stem for p in self.sessions_dir.glob("*.jsonl"))
+        return list_stored_session_ids(self.data_dir, self.storage, _SESSION_ID_RE)
 
     async def create_session(
         self,
@@ -119,9 +586,11 @@ class AgentServer:
                     400,
                     {"field": "initialTasks", "reason": "task-board-disabled"},
                 )
-        sid = session_id or new_ref()
-        path = self._session_path(sid)
-        if sid in self._open_sessions or path.exists():
+        sid = session_id if session_id is not None else new_ref()
+        paths = self._paths_for(sid)
+        if sid in self._deleting_sessions:
+            raise ServiceError("session-busy", 409, {"sessionId": sid})
+        if sid in self._open_sessions or paths.journal_path.exists():
             raise ServiceError("session-already-exists", 409, {"sessionId": sid})
         validated_metadata = validate_conversation_metadata(metadata)
         stamp = now()
@@ -137,7 +606,13 @@ class AgentServer:
             else None
         )
 
-        journal = Journal(path)
+        acquired_lock: VolumeLock | None = None
+        dir_created = False
+        if self.storage.lock_scope == "session":
+            acquired_lock, dir_created = self._acquire_new_session_lock(paths)
+        else:
+            dir_created = paths.session_dir is not None and not paths.session_dir.exists()
+
         impl_hash = self._compute_hash(profile_id, [profile_id])
         meta_rec: dict[str, Any] = {
             "sessionId": sid,
@@ -185,7 +660,14 @@ class AgentServer:
         if validated_metadata is not None:
             root_conv["metadata"] = clone(validated_metadata)
 
+        journal: Journal | None = None
         try:
+            journal = Journal(
+                paths.journal_path,
+                session_id=sid,
+                response_artifacts_dir=paths.response_artifacts_dir,
+                index_dir=paths.index_dir,
+            )
             # P2-4: Single atomic initial batch including root conversation, binding, optional TaskBoard, and initial timeline branch!
             init_changes: list[dict[str, Any]] = [
                 session_meta_change(meta_rec),
@@ -201,53 +683,75 @@ class AgentServer:
                 emit_safe_point=True,
                 initial_branch_id=initial_branch_id,
             )
+            session = Session(
+                session_id=sid,
+                journal=journal,
+                profiles=self.profiles,
+                providers=self.providers,
+                registered_tools=self.registered_tools,
+                resolve_credential=self._resolve_credential,
+                protocol=self.protocol,
+                compute_impl_hash=self._compute_hash,
+                on_interaction=self._on_interaction,
+                resolve_spawn_metadata=self._resolve_spawn_metadata,
+                artifacts_dir=paths.artifacts_dir,
+                on_close=self._on_session_close,
+            )
+            self._register_open_session(sid, session, paths.journal_path)
+            if acquired_lock is not None:
+                self._session_locks[sid] = acquired_lock
+            return session
         except Exception:
-            journal.close()
+            if journal is not None:
+                try:
+                    journal.close()
+                except Exception:
+                    pass
+            self._atomic_cleanup_session_files(
+                paths,
+                acquired_lock,
+                remove_session_dir=dir_created,
+                rollback=True,
+            )
             raise
-
-        session = Session(
-            session_id=sid,
-            journal=journal,
-            profiles=self.profiles,
-            providers=self.providers,
-            registered_tools=self.registered_tools,
-            resolve_credential=self._resolve_credential,
-            protocol=self.protocol,
-            compute_impl_hash=self._compute_hash,
-            on_interaction=self._on_interaction,
-            resolve_spawn_metadata=self._resolve_spawn_metadata,
-            on_close=lambda closed_id: self._open_sessions.pop(closed_id, None),
-        )
-        self._open_sessions[sid] = session
-        return session
 
     async def open_session(self, session_id: str) -> Session:
         """Open an existing session from disk (cold replay via Journal)."""
         self._ensure_open()
-        if session_id in self._open_sessions:
-            return self._open_sessions[session_id]
-        path = self._session_path(session_id)
-        if not path.is_file():
+        paths = self._paths_for(session_id)
+        if session_id in self._deleting_sessions:
+            raise ServiceError("session-busy", 409, {"sessionId": session_id})
+        existing = self._open_sessions.get(session_id)
+        if existing is not None:
+            if not existing._closed:
+                return existing
+            # Wait for in-flight close() to finish draining & releasing lock before reopening cleanly.
+            await existing.close()
+            self._ensure_open()
+            if session_id in self._deleting_sessions:
+                raise ServiceError("session-busy", 409, {"sessionId": session_id})
+            rechecked = self._open_sessions.get(session_id)
+            if rechecked is not None and not rechecked._closed:
+                return rechecked
+        if not paths.journal_path.is_file():
             raise ServiceError("session-not-found", 404, {"sessionId": session_id})
-        journal = Journal(path)
-        if SESSION_META_KEY not in journal.records:
-            journal.close()
-            raise ServiceError("corrupt-session", 503)
-        session = Session(
-            session_id=session_id,
-            journal=journal,
-            profiles=self.profiles,
-            providers=self.providers,
-            registered_tools=self.registered_tools,
-            resolve_credential=self._resolve_credential,
-            protocol=self.protocol,
-            compute_impl_hash=self._compute_hash,
-            on_interaction=self._on_interaction,
-            resolve_spawn_metadata=self._resolve_spawn_metadata,
-            on_close=lambda closed_id: self._open_sessions.pop(closed_id, None),
+        ident = _file_identity(paths.journal_path)
+        if ident is not None:
+            other_sid = self._open_by_identity.get(ident)
+            if other_sid is not None and other_sid != session_id:
+                raise ServiceError(
+                    "session-already-open",
+                    409,
+                    {"constraint": "storage-owner", "sessionId": session_id},
+                )
+            if ident in self._deleting_by_identity:
+                raise ServiceError("session-busy", 409, {"sessionId": session_id})
+        acquired_lock = (
+            self._acquire_existing_session_lock(paths)
+            if self.storage.lock_scope == "session"
+            else None
         )
-        self._open_sessions[session_id] = session
-        return session
+        return self._attach_opened_session(paths, acquired_lock)
 
     async def fork_session(
         self,
@@ -287,23 +791,37 @@ class AgentServer:
             else (options.get("metadata") if options is not None else None)
         )
 
-        source_path = self._session_path(source_session_id)
+        source_paths = self._paths_for(source_session_id)
         if eff_point_id is not None and (not isinstance(eff_point_id, str) or not eff_point_id.strip()):
             raise ServiceError("invalid-input", 400, {"field": "pointId"})
         clean_metadata = validate_conversation_metadata(eff_meta_raw)
 
         dest_sid = eff_new_sid if eff_new_sid is not None else new_ref()
-        dest_path = self._session_path(dest_sid)
+        dest_paths = self._paths_for(dest_sid)
+
+        if source_session_id in self._deleting_sessions:
+            raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
+        if dest_sid in self._deleting_sessions:
+            raise ServiceError("session-busy", 409, {"sessionId": dest_sid})
 
         opened_source = self._open_sessions.get(source_session_id)
-        if opened_source is None and not source_path.is_file():
-            raise ServiceError("session-not-found", 404, {"sessionId": source_session_id})
-        if dest_sid in self._open_sessions or dest_path.exists():
+        if opened_source is None:
+            if not source_paths.journal_path.is_file():
+                raise ServiceError("session-not-found", 404, {"sessionId": source_session_id})
+            src_ident = _file_identity(source_paths.journal_path)
+            if src_ident is not None:
+                if src_ident in self._deleting_by_identity:
+                    raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
+                other_src_sid = self._open_by_identity.get(src_ident)
+                if other_src_sid is not None and other_src_sid != source_session_id:
+                    raise ServiceError("session-not-found", 404, {"sessionId": source_session_id})
+        if dest_sid in self._open_sessions or dest_paths.journal_path.exists():
             raise ServiceError("session-already-exists", 409, {"sessionId": dest_sid})
 
         def _extract_cut(
             src_journal: Journal,
             live_session: Session | None,
+            raw_bytes: bytes,
         ) -> tuple[
             list[dict[str, Any]],
             set[str],
@@ -409,17 +927,7 @@ class AgentServer:
             elif isinstance(src_bind, dict):
                 effective_binding_rec = clone(src_bind)
 
-            raw_rows: list[dict[str, Any]] = []
-            with source_path.open("r", encoding="utf-8") as fh:
-                for line_no, raw_line in enumerate(fh, start=1):
-                    if line_no > read_until_seq:
-                        break
-                    stripped = raw_line.strip()
-                    if not stripped:
-                        continue
-                    raw_rows.append(_decode_journal_line(stripped, line_no))
-            if len(raw_rows) < read_until_seq:
-                raise ServiceError("corrupt-session", 503)
+            raw_rows = _parse_raw_rows(raw_bytes, read_until_seq)
 
             return (
                 raw_rows,
@@ -431,19 +939,18 @@ class AgentServer:
                 effective_binding_rec,
             )
 
-        if opened_source is not None:
-            (
-                raw_rows,
-                visible_node_ids,
-                visible_node_seqs,
-                visible_turn_ids,
-                visible_response_refs,
-                live_limit_overrides,
-                effective_binding_rec,
-            ) = await opened_source.run_with_commit_lock(lambda: _extract_cut(opened_source.journal, opened_source))
-        else:
-            temp_journal = Journal(source_path)
-            try:
+        source_lock: VolumeLock | None = None
+        try:
+            if opened_source is not None and not opened_source._closed:
+                def _extract_from_open():
+                    try:
+                        raw_bytes = source_paths.journal_path.read_bytes()
+                    except FileNotFoundError:
+                        raise ServiceError("session-not-found", 404, {"sessionId": source_session_id}) from None
+                    except OSError:
+                        raise ServiceError("storage-failed", 503) from None
+                    return _extract_cut(opened_source.journal, opened_source, raw_bytes)
+
                 (
                     raw_rows,
                     visible_node_ids,
@@ -452,295 +959,557 @@ class AgentServer:
                     visible_response_refs,
                     live_limit_overrides,
                     effective_binding_rec,
-                ) = _extract_cut(temp_journal, None)
-            finally:
-                temp_journal.close()
+                ) = await opened_source.run_with_commit_lock(_extract_from_open)
 
-        # Filter to visible branch node rows + referenced accounting-only rows (request:* / attempt:*).
-        kept_rows: list[dict[str, Any]] = []
-        last_seen_node_visible = True
-        for row in raw_rows:
-            rseq = row["seq"]
-            rchanges = row["changes"]
-            for ch in rchanges:
-                if ch["id"].startswith("node:") and isinstance(ch["value"], dict):
-                    last_seen_node_visible = ch["value"].get("nodeId") in visible_node_ids
-                elif ch["id"] == timeline.CURRENT_KEY and isinstance(ch["value"], dict):
-                    last_seen_node_visible = ch["value"].get("head") in visible_node_ids
-            if rseq in visible_node_seqs:
-                kept_rows.append(row)
-                continue
-            if rchanges and all(ch["id"].startswith(("request:", "attempt:")) for ch in rchanges):
-                keep_acc = False
+                # [P0-2]: Revalidate server open state and destination slot after crossing the await boundary.
+                self._ensure_open()
+                if dest_sid in self._deleting_sessions:
+                    raise ServiceError("session-busy", 409, {"sessionId": dest_sid})
+                if dest_sid in self._open_sessions or dest_paths.journal_path.exists():
+                    raise ServiceError("session-already-exists", 409, {"sessionId": dest_sid})
+            elif opened_source is not None and eff_point_id is None:
+                # Source session is mid-close -> reject head fork rather than racing with drain.
+                raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
+            else:
+                # Head fork (no point_id) acquires exclusive source lock in session-lock mode
+                # and holds it until referenced artifacts have been copied;
+                # historical safePoint fork reads committed lines strictly read-only without blocking an active writer.
+                if self.storage.lock_scope == "session" and eff_point_id is None:
+                    source_lock = self._acquire_existing_session_lock(source_paths)
+                temp_journal: Journal | None = None
+                try:
+                    try:
+                        raw_bytes = source_paths.journal_path.read_bytes()
+                    except FileNotFoundError:
+                        raise ServiceError("session-not-found", 404, {"sessionId": source_session_id}) from None
+                    except OSError:
+                        raise ServiceError("storage-failed", 503) from None
+                    temp_journal = Journal(
+                        source_paths.journal_path,
+                        session_id=source_session_id,
+                        response_artifacts_dir=source_paths.response_artifacts_dir,
+                        index_dir=source_paths.index_dir,
+                        read_only=True,
+                        initial_data=raw_bytes,
+                    )
+                    src_meta_sid = _meta_session_id(temp_journal.records)
+                    if src_meta_sid != source_session_id:
+                        raise ServiceError("session-not-found", 404, {"sessionId": source_session_id})
+                    (
+                        raw_rows,
+                        visible_node_ids,
+                        visible_node_seqs,
+                        visible_turn_ids,
+                        visible_response_refs,
+                        live_limit_overrides,
+                        effective_binding_rec,
+                    ) = _extract_cut(temp_journal, None, raw_bytes)
+                finally:
+                    if temp_journal is not None:
+                        temp_journal.close()
+
+            # Filter to visible branch node rows + referenced accounting-only rows (request:* / attempt:*).
+            kept_rows: list[dict[str, Any]] = []
+            last_seen_node_visible = True
+            for row in raw_rows:
+                rseq = row["seq"]
+                rchanges = row["changes"]
                 for ch in rchanges:
-                    cid_key = ch["id"]
-                    cval = ch["value"]
-                    if not isinstance(cval, dict):
-                        continue
-                    if cid_key.startswith("request:"):
-                        rref = cid_key[len("request:") :]
-                        owner = cval.get("owner") if isinstance(cval.get("owner"), dict) else {}
-                        if (
-                            rref in visible_response_refs
-                            or owner.get("turnId") in visible_turn_ids
-                            or (owner.get("turnId") is None and last_seen_node_visible)
-                        ):
-                            keep_acc = True
-                            break
-                    elif cid_key.startswith("attempt:"):
-                        rest = cid_key[len("attempt:") :]
-                        rref = rest.rsplit(":", 1)[0] if ":" in rest else rest
-                        if (
-                            rref in visible_response_refs
-                            or cval.get("turnId") in visible_turn_ids
-                            or (cval.get("turnId") is None and last_seen_node_visible)
-                        ):
-                            keep_acc = True
-                            break
-                if keep_acc:
+                    if ch["id"].startswith("node:") and isinstance(ch["value"], dict):
+                        last_seen_node_visible = ch["value"].get("nodeId") in visible_node_ids
+                    elif ch["id"] == timeline.CURRENT_KEY and isinstance(ch["value"], dict):
+                        last_seen_node_visible = ch["value"].get("head") in visible_node_ids
+                if rseq in visible_node_seqs:
                     kept_rows.append(row)
-
-        if not kept_rows:
-            raise ServiceError("corrupt-session", 503)
-
-        seq_remap = {row["seq"]: idx_pos + 1 for idx_pos, row in enumerate(kept_rows)}
-        sorted_old_seqs = sorted(seq_remap)
-
-        def _remap_seq(old_seq: int) -> int:
-            if old_seq in seq_remap:
-                return seq_remap[old_seq]
-            best = 1
-            for k in sorted_old_seqs:
-                if k <= old_seq:
-                    best = seq_remap[k]
-                else:
-                    break
-            return best
-
-        fork_branch_id = f"fork_{new_ref()[:12]}"
-        root_node_id: str | None = None
-        root_node_seq = 1
-        last_node_id: str | None = None
-        node_depth = 0
-        rewritten_batches: list[list[dict[str, Any]]] = []
-
-        last_meta_row_pos = max(
-            (
-                i
-                for i, r in enumerate(kept_rows)
-                if any(c["id"] == SESSION_META_KEY for c in r["changes"])
-            ),
-            default=-1,
-        )
-
-        for idx_pos, row in enumerate(kept_rows):
-            new_seq = idx_pos + 1
-            new_changes: list[dict[str, Any]] = []
-            row_has_node = False
-
-            for ch in row["changes"]:
-                key = ch["id"]
-                val = ch["value"]
-                if (
-                    key == timeline.CURRENT_KEY
-                    or key.startswith(timeline.BRANCH_PREFIX)
-                    or key.startswith("rewind:")
-                    or key.startswith("rewind-op:")
-                    or key == binding_rec.BINDING_KEY
-                ):
                     continue
-                if key.startswith(timeline.POINT_PREFIX):
-                    if not isinstance(val, dict) or val.get("nodeId") not in visible_node_ids:
+                if rchanges and all(ch["id"].startswith(("request:", "attempt:")) for ch in rchanges):
+                    keep_acc = False
+                    for ch in rchanges:
+                        cid_key = ch["id"]
+                        cval = ch["value"]
+                        if not isinstance(cval, dict):
+                            continue
+                        if cid_key.startswith("request:"):
+                            rref = cid_key[len("request:") :]
+                            owner = cval.get("owner") if isinstance(cval.get("owner"), dict) else {}
+                            if (
+                                rref in visible_response_refs
+                                or owner.get("turnId") in visible_turn_ids
+                                or (owner.get("turnId") is None and last_seen_node_visible)
+                            ):
+                                keep_acc = True
+                                break
+                        elif cid_key.startswith("attempt:"):
+                            rest = cid_key[len("attempt:") :]
+                            rref = rest.rsplit(":", 1)[0] if ":" in rest else rest
+                            if (
+                                rref in visible_response_refs
+                                or cval.get("turnId") in visible_turn_ids
+                                or (cval.get("turnId") is None and last_seen_node_visible)
+                            ):
+                                keep_acc = True
+                                break
+                    if keep_acc:
+                        kept_rows.append(row)
+
+            if not kept_rows:
+                raise ServiceError("corrupt-session", 503)
+
+            seq_remap = {row["seq"]: idx_pos + 1 for idx_pos, row in enumerate(kept_rows)}
+            sorted_old_seqs = sorted(seq_remap)
+
+            def _remap_seq(old_seq: int) -> int:
+                if old_seq in seq_remap:
+                    return seq_remap[old_seq]
+                best = 1
+                for k in sorted_old_seqs:
+                    if k <= old_seq:
+                        best = seq_remap[k]
+                    else:
+                        break
+                return best
+
+            fork_branch_id = f"fork_{new_ref()[:12]}"
+            root_node_id: str | None = None
+            root_node_seq = 1
+            last_node_id: str | None = None
+            node_depth = 0
+            rewritten_batches: list[list[dict[str, Any]]] = []
+
+            last_meta_row_pos = max(
+                (
+                    i
+                    for i, r in enumerate(kept_rows)
+                    if any(c["id"] == SESSION_META_KEY for c in r["changes"])
+                ),
+                default=-1,
+            )
+
+            for idx_pos, row in enumerate(kept_rows):
+                new_seq = idx_pos + 1
+                new_changes: list[dict[str, Any]] = []
+                row_has_node = False
+
+                for ch in row["changes"]:
+                    key = ch["id"]
+                    val = ch["value"]
+                    if (
+                        key == timeline.CURRENT_KEY
+                        or key.startswith(timeline.BRANCH_PREFIX)
+                        or key.startswith("rewind:")
+                        or key.startswith("rewind-op:")
+                        or key == binding_rec.BINDING_KEY
+                    ):
+                        continue
+                    if key.startswith(timeline.POINT_PREFIX):
+                        if not isinstance(val, dict) or val.get("nodeId") not in visible_node_ids:
+                            continue
+                        new_changes.append(clone(ch))
+                        continue
+                    if key.startswith(timeline.NODE_PREFIX):
+                        if not isinstance(val, dict):
+                            raise ServiceError("corrupt-session", 503)
+                        row_has_node = True
+                        node_depth += 1
+                        nid = val["nodeId"]
+                        if root_node_id is None:
+                            root_node_id = nid
+                            root_node_seq = new_seq
+                        last_node_id = nid
+                        new_changes.append({
+                            "id": key,
+                            "value": {**clone(val), "seq": new_seq, "depth": node_depth},
+                        })
+                        continue
+                    if key == SESSION_META_KEY and isinstance(val, dict):
+                        m_val = {**clone(val), "sessionId": dest_sid}
+                        if clean_metadata is not None:
+                            m_val["metadata"] = clone(clean_metadata)
+                        if idx_pos == last_meta_row_pos and live_limit_overrides is not None:
+                            m_val["limitOverrides"] = clone(live_limit_overrides)
+                        new_changes.append({"id": SESSION_META_KEY, "value": m_val})
+                        continue
+                    if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict):
+                        c_val = {**clone(val), "activeBranchId": fork_branch_id}
+                        if key == "conversation:main" and clean_metadata is not None:
+                            c_val["metadata"] = clone(clean_metadata)
+                        new_changes.append({"id": key, "value": c_val})
+                        continue
+                    if key.startswith("interaction:") and isinstance(val, dict):
+                        i_val = clone(val)
+                        if "sessionId" in i_val:
+                            i_val["sessionId"] = dest_sid
+                        new_changes.append({"id": key, "value": i_val})
+                        continue
+                    if parse_compaction_key(key) is not None and isinstance(val, dict):
+                        cp_val = clone(val)
+                        if type(cp_val.get("snapshotSeq")) is int:
+                            cp_val["snapshotSeq"] = _remap_seq(cp_val["snapshotSeq"])
+                        if type(cp_val.get("coveredThroughSeq")) is int:
+                            cp_val["coveredThroughSeq"] = _remap_seq(cp_val["coveredThroughSeq"])
+                        if "branchId" in cp_val:
+                            cp_val["branchId"] = fork_branch_id
+                        new_changes.append({"id": key, "value": cp_val})
+                        continue
+                    if parse_task_board_key(key) is not None and isinstance(val, dict):
+                        tb_val = clone(val)
+                        if type(tb_val.get("lastUpdatedCommitSeq")) is int:
+                            tb_val["lastUpdatedCommitSeq"] = _remap_seq(tb_val["lastUpdatedCommitSeq"])
+                        new_changes.append({"id": key, "value": tb_val})
+                        continue
+                    if key.startswith("directive:") and isinstance(val, dict):
+                        d_val = clone(val)
+                        if type(d_val.get("commitSeq")) is int:
+                            d_val["commitSeq"] = _remap_seq(d_val["commitSeq"])
+                        new_changes.append({"id": key, "value": d_val})
+                        continue
+                    if key.startswith("post-event:") and isinstance(val, dict):
+                        pe_val = clone(val)
+                        if isinstance(pe_val.get("receipt"), dict) and type(pe_val["receipt"].get("commitSeq")) is int:
+                            pe_val["receipt"]["commitSeq"] = _remap_seq(pe_val["receipt"]["commitSeq"])
+                        new_changes.append({"id": key, "value": pe_val})
+                        continue
+                    if key.startswith("request:") and isinstance(val, dict):
+                        req_val = clone(val)
+                        if isinstance(req_val.get("owner"), dict) and type(req_val["owner"].get("snapshotSeq")) is int:
+                            req_val["owner"] = {
+                                **req_val["owner"],
+                                "snapshotSeq": _remap_seq(req_val["owner"]["snapshotSeq"]),
+                            }
+                        new_changes.append({"id": key, "value": req_val})
                         continue
                     new_changes.append(clone(ch))
-                    continue
-                if key.startswith(timeline.NODE_PREFIX):
-                    if not isinstance(val, dict):
-                        raise ServiceError("corrupt-session", 503)
-                    row_has_node = True
-                    node_depth += 1
-                    nid = val["nodeId"]
-                    if root_node_id is None:
-                        root_node_id = nid
-                        root_node_seq = new_seq
-                    last_node_id = nid
+
+                if idx_pos == 0 and effective_binding_rec is not None:
+                    new_changes.append({"id": binding_rec.BINDING_KEY, "value": clone(effective_binding_rec)})
+
+                if row_has_node:
+                    assert root_node_id is not None and last_node_id is not None
                     new_changes.append({
-                        "id": key,
-                        "value": {**clone(val), "seq": new_seq, "depth": node_depth},
+                        "id": timeline.BRANCH_PREFIX + fork_branch_id,
+                        "value": timeline.new_branch(fork_branch_id, last_node_id, root_node_id, root_node_seq),
                     })
-                    continue
-                if key == SESSION_META_KEY and isinstance(val, dict):
-                    m_val = {**clone(val), "sessionId": dest_sid}
-                    if clean_metadata is not None:
-                        m_val["metadata"] = clone(clean_metadata)
-                    if idx_pos == last_meta_row_pos and live_limit_overrides is not None:
-                        m_val["limitOverrides"] = clone(live_limit_overrides)
-                    new_changes.append({"id": SESSION_META_KEY, "value": m_val})
-                    continue
-                if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict):
-                    c_val = {**clone(val), "activeBranchId": fork_branch_id}
-                    if key == "conversation:main" and clean_metadata is not None:
-                        c_val["metadata"] = clone(clean_metadata)
-                    new_changes.append({"id": key, "value": c_val})
-                    continue
-                if key.startswith("interaction:") and isinstance(val, dict):
-                    i_val = clone(val)
-                    if "sessionId" in i_val:
-                        i_val["sessionId"] = dest_sid
-                    new_changes.append({"id": key, "value": i_val})
-                    continue
-                if parse_compaction_key(key) is not None and isinstance(val, dict):
-                    cp_val = clone(val)
-                    if type(cp_val.get("snapshotSeq")) is int:
-                        cp_val["snapshotSeq"] = _remap_seq(cp_val["snapshotSeq"])
-                    if type(cp_val.get("coveredThroughSeq")) is int:
-                        cp_val["coveredThroughSeq"] = _remap_seq(cp_val["coveredThroughSeq"])
-                    if "branchId" in cp_val:
-                        cp_val["branchId"] = fork_branch_id
-                    new_changes.append({"id": key, "value": cp_val})
-                    continue
-                if parse_task_board_key(key) is not None and isinstance(val, dict):
-                    tb_val = clone(val)
-                    if type(tb_val.get("lastUpdatedCommitSeq")) is int:
-                        tb_val["lastUpdatedCommitSeq"] = _remap_seq(tb_val["lastUpdatedCommitSeq"])
-                    new_changes.append({"id": key, "value": tb_val})
-                    continue
-                if key.startswith("directive:") and isinstance(val, dict):
-                    d_val = clone(val)
-                    if type(d_val.get("commitSeq")) is int:
-                        d_val["commitSeq"] = _remap_seq(d_val["commitSeq"])
-                    new_changes.append({"id": key, "value": d_val})
-                    continue
-                if key.startswith("post-event:") and isinstance(val, dict):
-                    pe_val = clone(val)
-                    if isinstance(pe_val.get("receipt"), dict) and type(pe_val["receipt"].get("commitSeq")) is int:
-                        pe_val["receipt"]["commitSeq"] = _remap_seq(pe_val["receipt"]["commitSeq"])
-                    new_changes.append({"id": key, "value": pe_val})
-                    continue
-                if key.startswith("request:") and isinstance(val, dict):
-                    req_val = clone(val)
-                    if isinstance(req_val.get("owner"), dict) and type(req_val["owner"].get("snapshotSeq")) is int:
-                        req_val["owner"] = {
-                            **req_val["owner"],
-                            "snapshotSeq": _remap_seq(req_val["owner"]["snapshotSeq"]),
-                        }
-                    new_changes.append({"id": key, "value": req_val})
-                    continue
-                new_changes.append(clone(ch))
+                    new_changes.append({
+                        "id": timeline.CURRENT_KEY,
+                        "value": timeline.new_current(fork_branch_id, last_node_id),
+                    })
 
-            if idx_pos == 0 and effective_binding_rec is not None:
-                new_changes.append({"id": binding_rec.BINDING_KEY, "value": clone(effective_binding_rec)})
+                if new_changes:
+                    rewritten_batches.append(new_changes)
 
-            if row_has_node:
-                assert root_node_id is not None and last_node_id is not None
-                new_changes.append({
-                    "id": timeline.BRANCH_PREFIX + fork_branch_id,
-                    "value": timeline.new_branch(fork_branch_id, last_node_id, root_node_id, root_node_seq),
-                })
-                new_changes.append({
-                    "id": timeline.CURRENT_KEY,
-                    "value": timeline.new_current(fork_branch_id, last_node_id),
-                })
+            serialized_lines: list[str] = []
+            for idx_pos, chs in enumerate(rewritten_batches):
+                encoded = (
+                    json.dumps(
+                        {"version": 1, "seq": idx_pos + 1, "changes": chs},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+                if len(encoded.encode("utf-8")) > MAX_RECORD_BYTES:
+                    raise ServiceError("record-too-large", 413)
+                serialized_lines.append(encoded)
+            jsonl_payload = "".join(serialized_lines)
 
-            if new_changes:
-                rewritten_batches.append(new_changes)
+            required_artifact_files, required_response_files, optional_artifact_digests = (
+                _collect_required_artifacts(rewritten_batches)
+            )
 
-        jsonl_payload = "".join(
-            json.dumps(
-                {"version": 1, "seq": idx_pos + 1, "changes": chs},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ) + "\n"
-            for idx_pos, chs in enumerate(rewritten_batches)
-        )
-
-        referenced_digests = set(re.findall(r"[0-9a-f]{64}", jsonl_payload))
-        src_artifacts = source_path.with_name(source_path.stem + ".artifacts")
-        dest_artifacts = dest_path.with_name(dest_path.stem + ".artifacts")
-        tmp_path = self.sessions_dir / f".fork-{new_ref()}.tmp"
-
-        try:
-            if src_artifacts.is_dir() and referenced_digests:
-                matched_files = [
-                    entry
-                    for entry in src_artifacts.iterdir()
-                    if entry.is_file() and entry.name.split(".", 1)[0] in referenced_digests
-                ]
-                if matched_files:
-                    dest_artifacts.mkdir(parents=True, exist_ok=True)
-                    for entry in matched_files:
-                        target_file = dest_artifacts / entry.name
+            def _copy_artifacts(
+                src_dir: Path,
+                dst_dir: Path,
+                required_files: set[str],
+                optional_digests: set[str],
+            ) -> None:
+                if not required_files and not optional_digests:
+                    return
+                names_to_copy: set[str] = set(required_files)
+                try:
+                    src_exists = src_dir.is_dir()
+                except OSError:
+                    raise ServiceError("storage-failed", 503) from None
+                if optional_digests and src_exists:
+                    try:
+                        for entry in src_dir.iterdir():
+                            try:
+                                if (
+                                    entry.is_file()
+                                    and not entry.name.startswith(".")
+                                    and entry.name.split(".", 1)[0] in optional_digests
+                                ):
+                                    names_to_copy.add(entry.name)
+                            except OSError:
+                                continue
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        raise ServiceError("storage-failed", 503) from None
+                if not names_to_copy:
+                    return
+                for name in sorted(required_files):
+                    try:
+                        req_exists = (src_dir / name).is_file()
+                    except OSError:
+                        raise ServiceError("storage-failed", 503) from None
+                    if not req_exists:
+                        raise ServiceError("artifact-unavailable", 503, {"artifact": name})
+                try:
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    raise ServiceError("storage-failed", 503) from None
+                for name in sorted(names_to_copy):
+                    src_file = src_dir / name
+                    try:
+                        src_is_file = src_file.is_file()
+                    except OSError:
+                        raise ServiceError("storage-failed", 503) from None
+                    if not src_is_file:
+                        if name in required_files:
+                            raise ServiceError("artifact-unavailable", 503, {"artifact": name})
+                        continue
+                    dst_file = dst_dir / name
+                    try:
+                        dst_exists = dst_file.exists()
+                    except OSError:
+                        raise ServiceError("storage-failed", 503) from None
+                    if dst_exists:
+                        continue
+                    try:
+                        os.link(src_file, dst_file)
+                    except FileNotFoundError:
+                        if name in required_files:
+                            raise ServiceError("artifact-unavailable", 503, {"artifact": name}) from None
+                        continue
+                    except OSError:
                         try:
-                            os.link(entry, target_file)
+                            shutil.copy2(src_file, dst_file)
+                        except FileNotFoundError:
+                            if name in required_files:
+                                raise ServiceError("artifact-unavailable", 503, {"artifact": name}) from None
+                            continue
                         except OSError:
-                            shutil.copy2(entry, target_file)
+                            raise ServiceError("storage-failed", 503) from None
+                    try:
+                        copied_ok = dst_file.is_file()
+                    except OSError:
+                        raise ServiceError("storage-failed", 503) from None
+                    if name in required_files and not copied_ok:
+                        raise ServiceError("artifact-unavailable", 503, {"artifact": name})
 
-            with tmp_path.open("w", encoding="utf-8") as fh:
-                fh.write(jsonl_payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, dest_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            if dest_artifacts.exists():
-                shutil.rmtree(dest_artifacts, ignore_errors=True)
-            dest_path.unlink(missing_ok=True)
-            raise
+            dest_lock: VolumeLock | None = None
+            dest_dir_created = False
+            if self.storage.lock_scope == "session":
+                dest_lock, dest_dir_created = self._acquire_new_session_lock(dest_paths)
+            else:
+                dest_dir_created = dest_paths.session_dir is not None and not dest_paths.session_dir.exists()
 
-        return await self.open_session(dest_sid)
+            dest_journal_dir = dest_paths.journal_path.parent
+            tmp_path = dest_journal_dir / f".fork-{new_ref()}.tmp"
+
+            try:
+                try:
+                    dest_journal_dir.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    raise ServiceError("storage-failed", 503) from None
+                if source_paths.response_artifacts_dir == source_paths.artifacts_dir:
+                    _copy_artifacts(
+                        source_paths.artifacts_dir,
+                        dest_paths.artifacts_dir,
+                        required_artifact_files | required_response_files,
+                        optional_artifact_digests,
+                    )
+                else:
+                    _copy_artifacts(
+                        source_paths.artifacts_dir,
+                        dest_paths.artifacts_dir,
+                        required_artifact_files,
+                        optional_artifact_digests,
+                    )
+                    _copy_artifacts(
+                        source_paths.response_artifacts_dir,
+                        dest_paths.response_artifacts_dir,
+                        required_response_files,
+                        set(),
+                    )
+
+                # Source artifacts are copied; release source_lock before writing/opening dest.
+                if source_lock is not None:
+                    sl, source_lock = source_lock, None
+                    try:
+                        sl.close()
+                    except Exception:
+                        pass
+
+                try:
+                    with tmp_path.open("wb") as fh:
+                        fh.write(jsonl_payload.encode("utf-8"))
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_path, dest_paths.journal_path)
+                    _fsync_directory(str(dest_journal_dir))
+                except OSError:
+                    raise ServiceError("storage-failed", 503) from None
+
+                # Hand off `dest_lock` directly into the opened Session inside the rollback boundary.
+                return self._attach_opened_session(
+                    dest_paths,
+                    dest_lock,
+                    release_lock_on_error=False,
+                )
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._atomic_cleanup_session_files(
+                    dest_paths,
+                    dest_lock,
+                    remove_session_dir=dest_dir_created,
+                    rollback=True,
+                )
+                raise
+        finally:
+            if source_lock is not None:
+                try:
+                    source_lock.close()
+                except Exception:
+                    pass
 
     forkSession = fork_session
 
     async def delete_session(self, session_id: str) -> None:
         """Delete a quiescent session's journal, artifacts, and index files; reject active sessions with 409 session-busy (P1-1)."""
         self._ensure_open()
-        path = self._session_path(session_id)
-        opened = self._open_sessions.get(session_id)
-        if opened is not None:
-            def _check_idle_and_reserve() -> None:
-                if opened.is_busy():
+        paths = self._paths_for(session_id)
+        if session_id in self._deleting_sessions:
+            raise ServiceError("session-busy", 409, {"sessionId": session_id})
+        del_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._deleting_sessions[session_id] = del_done
+        deleting_ident: _FileIdentity | None = None
+        try:
+            held_lock: VolumeLock | None = None
+            opened = self._open_sessions.get(session_id)
+            if opened is not None:
+                if opened._closed:
                     raise ServiceError("session-busy", 409, {"sessionId": session_id})
-                # R2-P2-5: Atomically prevent concurrent submissions between busy check and close!
-                opened._closed = True
+                deleting_ident = self._identity_by_open_sid.get(session_id) or _file_identity(
+                    paths.journal_path
+                )
+                if deleting_ident is not None:
+                    self._deleting_by_identity.add(deleting_ident)
 
-            await opened.run_with_commit_lock(_check_idle_and_reserve)
-            await opened.close()
-        else:
-            if not path.exists():
-                raise ServiceError("session-not-found", 404, {"sessionId": session_id})
-            journal = Journal(path)
-            try:
-                from ..session.timeline_commit import point_ready
+                def _check_idle_and_reserve() -> None:
+                    if opened.is_busy():
+                        raise ServiceError("session-busy", 409, {"sessionId": session_id})
+                    # R2-P2-5: Atomically prevent concurrent submissions between busy check and close!
+                    opened._closed = True
 
-                if not point_ready(journal.records):
-                    raise ServiceError("session-busy", 409, {"sessionId": session_id})
-            finally:
-                journal.close()
-        if not path.exists():
-            raise ServiceError("session-not-found", 404, {"sessionId": session_id})
-        path.unlink(missing_ok=True)
-        artifacts = path.with_name(path.stem + ".artifacts")
-        if artifacts.exists():
-            shutil.rmtree(artifacts, ignore_errors=True)
-        index_dir = path.with_name(path.stem + ".index")
-        if index_dir.exists():
-            shutil.rmtree(index_dir, ignore_errors=True)
+                await opened.run_with_commit_lock(_check_idle_and_reserve)
+                self._suppress_unlock_on_close.add(session_id)
+                try:
+                    await opened.close()
+                except Exception:
+                    self._suppress_unlock_on_close.discard(session_id)
+                    self._release_session_lock(session_id)
+                    raise
+                finally:
+                    self._suppress_unlock_on_close.discard(session_id)
+                held_lock = self._session_locks.pop(session_id, None)
+            else:
+                if not paths.journal_path.is_file():
+                    raise ServiceError("session-not-found", 404, {"sessionId": session_id})
+                ident = _file_identity(paths.journal_path)
+                if ident is not None:
+                    other_sid = self._open_by_identity.get(ident)
+                    if other_sid is not None and other_sid != session_id:
+                        raise ServiceError(
+                            "session-already-open",
+                            409,
+                            {"constraint": "storage-owner", "sessionId": session_id},
+                        )
+                    if ident in self._deleting_by_identity:
+                        raise ServiceError("session-busy", 409, {"sessionId": session_id})
+                    deleting_ident = ident
+                    self._deleting_by_identity.add(deleting_ident)
+                if self.storage.lock_scope == "session":
+                    held_lock = self._acquire_existing_session_lock(paths)
+                try:
+                    journal = Journal(
+                        paths.journal_path,
+                        session_id=session_id,
+                        response_artifacts_dir=paths.response_artifacts_dir,
+                        index_dir=paths.index_dir,
+                        read_only=True,
+                    )
+                    try:
+                        meta_sid = _meta_session_id(journal.records)
+                        if SESSION_META_KEY in journal.records and meta_sid != session_id:
+                            raise ServiceError("session-not-found", 404, {"sessionId": session_id})
+                        if not point_ready(journal.records):
+                            raise ServiceError("session-busy", 409, {"sessionId": session_id})
+                    finally:
+                        journal.close()
+                except Exception:
+                    if held_lock is not None:
+                        try:
+                            held_lock.close()
+                        except Exception:
+                            pass
+                    raise
+
+            self._atomic_cleanup_session_files(
+                paths,
+                held_lock,
+                remove_session_dir=True,
+                rollback=False,
+            )
+        finally:
+            if deleting_ident is not None:
+                self._deleting_by_identity.discard(deleting_ident)
+            self._deleting_sessions.pop(session_id, None)
+            if not del_done.done():
+                del_done.set_result(None)
 
     async def close(self) -> None:
+        if self._close_task is not None:
+            if not self._close_task.done():
+                await asyncio.shield(self._close_task)
+            return
         if self._closed:
             return
         self._closed = True
-        for sess in list(self._open_sessions.values()):
-            await sess.close()
-        self._open_sessions.clear()
-        if self._owns_protocol and hasattr(self.protocol, "close"):
-            await self.protocol.close()
-        self._lock.close()
+
+        async def _do_close() -> None:
+            try:
+                pending_deletes = list(self._deleting_sessions.values())
+                if pending_deletes:
+                    await asyncio.gather(*pending_deletes, return_exceptions=True)
+                for sess in list(self._open_sessions.values()):
+                    try:
+                        await sess.close()
+                    except Exception:
+                        pass
+                self._open_sessions.clear()
+                self._open_by_identity.clear()
+                self._identity_by_open_sid.clear()
+                for sid in list(self._session_locks.keys()):
+                    self._release_session_lock(sid)
+                if self._owns_protocol and hasattr(self.protocol, "close"):
+                    await self.protocol.close()
+            finally:
+                if self._lock is not None:
+                    self._lock.close()
+
+        task = asyncio.create_task(_do_close())
+        self._close_task = task
+        await asyncio.shield(task)
 
 
 def create_agent_server(
     *,
     data_dir: str | Path,
+    storage: StorageOptions | dict[str, Any] | None = None,
     profiles: list[ProfileDefinition] | tuple[ProfileDefinition, ...],
     providers: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     registered_tools: list[ToolDefinition] | tuple[ToolDefinition, ...] = (),
@@ -750,7 +1519,17 @@ def create_agent_server(
     on_interaction: Callable[[dict[str, Any]], Any] | None = None,
     resolve_spawn_metadata: Callable[[dict[str, Any]], Any] | None = None,
 ) -> AgentServer:
-    """Validate Profiles, Providers, Tools, and optional MCP sources, acquire VolumeLock, and return AgentServer."""
+    """Validate storage, Profiles, Providers, Tools, and optional MCP sources, acquire ownership lock, and return AgentServer."""
+    if not isinstance(data_dir, (str, os.PathLike)):
+        raise ServiceError("invalid-server-config", 400, {"field": "dataDir"})
+    try:
+        raw_data_dir = os.fspath(data_dir)
+    except TypeError:
+        raise ServiceError("invalid-server-config", 400, {"field": "dataDir"}) from None
+    if not isinstance(raw_data_dir, str) or not raw_data_dir.strip():
+        raise ServiceError("invalid-server-config", 400, {"field": "dataDir"})
+    resolved_storage = resolve_storage_options(storage)
+
     if not isinstance(profiles, (list, tuple)) or not profiles:
         raise ServiceError("invalid-profile", 400, {"reason": "profiles-required"})
     if not isinstance(providers, (list, tuple)) or not providers:
@@ -822,23 +1601,55 @@ def create_agent_server(
                     raise ServiceError("unknown-profile", 400, {"profile": prof.id, "target": target_pid})
 
     dir_path = Path(data_dir)
-    dir_path.mkdir(parents=True, exist_ok=True)
-    lock = VolumeLock(dir_path)
+    volume_lock: VolumeLock | None = None
+    if resolved_storage.lock_scope == "volume":
+        volume_lock = VolumeLock(dir_path, lock_file=resolved_storage.lock_file)
+    else:
+        try:
+            dir_path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            raise ServiceError("storage-failed", 503) from None
 
-    owns_proto = protocol is None
-    eff_protocol = DefaultProtocol() if owns_proto else protocol
-    eff_cred = resolve_credential if resolve_credential is not None else (lambda _ref: "dummy-credential")
+    try:
+        sessions_root = sessions_root_of(dir_path, resolved_storage)
+        detected_layout = detect_storage_layout_mismatch(sessions_root, resolved_storage)
+        if detected_layout is not None:
+            raise ServiceError(
+                "storage-layout-mismatch",
+                409,
+                {
+                    "constraint": "storage-layout",
+                    "expectedLayout": resolved_storage.layout,
+                    "detectedLayout": detected_layout,
+                },
+            )
+        try:
+            sessions_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            raise ServiceError("storage-failed", 503) from None
 
-    return AgentServer(
-        data_dir=dir_path,
-        lock=lock,
-        profiles=profile_map,
-        providers=provider_map,
-        registered_tools=tool_map,
-        mcp_sources=list(mcp_sources),
-        resolve_credential=eff_cred,
-        protocol=eff_protocol,
-        owns_protocol=owns_proto,
-        on_interaction=on_interaction,
-        resolve_spawn_metadata=resolve_spawn_metadata,
-    )
+        owns_proto = protocol is None
+        eff_protocol = DefaultProtocol() if owns_proto else protocol
+        eff_cred = resolve_credential if resolve_credential is not None else (lambda _ref: "dummy-credential")
+
+        return AgentServer(
+            data_dir=dir_path,
+            storage=resolved_storage,
+            lock=volume_lock,
+            profiles=profile_map,
+            providers=provider_map,
+            registered_tools=tool_map,
+            mcp_sources=list(mcp_sources),
+            resolve_credential=eff_cred,
+            protocol=eff_protocol,
+            owns_protocol=owns_proto,
+            on_interaction=on_interaction,
+            resolve_spawn_metadata=resolve_spawn_metadata,
+        )
+    except Exception:
+        if volume_lock is not None:
+            try:
+                volume_lock.close()
+            except Exception:
+                pass
+        raise

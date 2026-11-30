@@ -6,7 +6,7 @@
 
 ## 1. SDK 包消费与版本更新
 
-本应用从包根 `solaris-agent` 导入 `createAgentServer`、`defineProfile`、`defineTool`、`ModelError` 及公开类型。生产依赖固定为 `vendor/solaris-agent-0.4.0.tgz`，由 `package-lock.json` 锁定完整性。打包基线、摘要与更新步骤见 [vendor/README.md](../vendor/README.md)。
+本应用从包根 `solaris-agent` 导入 `createAgentServer`、`defineProfile`、`defineTool`、`ModelError` 及公开类型。生产依赖固定为 `vendor/solaris-agent-0.7.0.tgz`，由 `package-lock.json` 锁定完整性。打包基线、摘要与更新步骤见 [vendor/README.md](../vendor/README.md)。
 
 - **历史会话交接**：服务启动时通过 `core.listSessions()` 全量枚举持久化会话，识别属于 `macro-hourly` 与 `macro-daily` 的历史会话，先将已完成的终端轮次幂等导入 SQLite 归档，再通过 `directive('cancel', undefined, { closeConversation: true, reclaimQueuedInputs: true })` 退役旧会话（若实现摘要变更则先显式 `recover` + `rebind` 后关闭）。
 - **实现摘要计算**：`macroImplementationHash` 综合计算金融应用编译产物、已安装 SDK 的运行时文件以及应用锁文件。当业务代码或 SDK 包字节发生变化时，摘要随之改变，宿主自动完成旧计划退役与新计划启动。
@@ -187,4 +187,4 @@ ssh <user>@<host> 'cd <项目目录> && docker compose -p <项目名> up -d --bu
 ssh <user>@<host> 'curl -fsS http://127.0.0.1:3000/healthz'
 ```
 
-若升级涉及 Runtime 存储格式变更，应在步骤 2 前使用备份数据卷在断网隔离容器（`--network none`）中验证旧会话扫描、结果导入与停止逻辑；如需回滚，执行 `docker compose -p <项目名> down`（不加 `-v`），恢复步骤 1 的备份归档并使用旧镜像重新启动。
+若升级涉及 Runtime 存储格式变更（尤其是从 `solaris-agent@0.6.0` 升级至 `0.7.0`：默认锁文件名由 `.solaris-agent.lock` 切换为中性 `.lock`，默认布局由 `'flat'` 切换为内聚 `'per-session-dir'`），**必须先完全停止旧版容器**（严禁 0.6 与 0.7 滚动混跑挂载同一数据卷）；如检测到 `runtime/sessions/*.jsonl` 遗留扁平文件，SDK 0.7.0 启动期将以 `409 storage-layout-mismatch` 拒绝启动以防静默孤立历史——此时要么显式传入 `storage: { layout: 'flat', lockFile: '.solaris-agent.lock' }` 原地沿用旧布局，要么先归档清理 `runtime/` 目录再以默认新布局冷启动。应在步骤 2 前使用备份数据卷在断网隔离容器（`--network none`）中验证旧会话扫描、结果导入与停止逻辑；如需回滚，执行 `docker compose -p <项目名> down`（不加 `-v`），恢复步骤 1 的备份归档并使用旧镜像重新启动。

@@ -148,7 +148,7 @@ TypeScript SHALL 在 `storage/newresponse.ts` 中复用原 message 校验，并�
 
 > 来源:旧 native-runtime「Node 文件提交与历史引用」;改写(删除候选 root、写集热校验与共享不可变树;新增损坏分级与尾修判据)。
 
-存储引擎 SHALL 是每 session 一个追加式 JSONL 文件 `dataDir/<channel>/<sessionId>.jsonl`(`storage/journal.ts`),每批一行 `{version:1, seq, changes:[{id,value}]}`;不引入数据库承载业务记录、作为第二权威的独立索引或跨 session 日志。Journal MAY 另行发布由 canonical JSONL 重建、可整体删除的派生读索引;索引缺失、版本不识、前沿或摘要失配时 SHALL 整体回退到日志重放,不得部分采用或把索引当作提交权威。`Journal.append` SHALL 在写入前校验:批次非空、变更 id 匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]*$` 且非 `.`/`..`(不另设总长上限)、批内 id 唯一(违者 `invalid-change`),JSON 不可编码、含非有限数字或孤立 surrogate → `invalid-json`,单行超过 `MAX_RECORD_BYTES`(1 MiB)→ `record-too-large`/413。公开 requestId 的 1..128 字符限制 SHALL 仍由 `session/input.ts` 校验;Journal SHALL 保留调用方的 id 字面值,不解释 `input`/`rewind` 等前缀,内部组键不得消耗公开 requestId 的长度额度(共同合同见根 [session-service](../../../../openspec/specs/session-service/spec.md)「持久接纳与原 ID 去重」)。写入成功后 SHALL 才更新 `records` 与 `seq`;`writeSync`/`fsyncSync` 任一失败 SHALL 置 faulted,并以 `storage-failed`/503 拒绝本次及全部后续 append,不以旧内存快照继续确认成功。冷重放 SHALL 逐行校验 `version`、`seq` 自 1 连续与批次形状,UTF-8 解码失败或完整区域内任何坏行(含中间坏行)SHALL 以 `corrupt-session`/503 拒绝且不修改文件;末行缺换行符时 SHALL 先按完整批次判据尝试保留并补写换行,解析失败才 `ftruncate` 截断尾修。`session/session.ts` SHALL 只在 append 返回后 adopt。
+存储引擎 SHALL 是每 session 一个追加式 JSONL 文件（按 `storage/layout.ts` 决定落点：默认 `'per-session-dir'` 为 `<sessionsRoot>/<sessionId>/<journalFile>`，`'flat'` 为 `<sessionsRoot>/<sessionId>.jsonl`，见 `storage/journal.ts`）,每批一行 `{version:1, seq, changes:[{id,value}]}`;不引入数据库承载业务记录、作为第二权威的独立索引或跨 session 日志。Journal MAY 另行发布由 canonical JSONL 重建、可整体删除的派生读索引;索引缺失、版本不识、前沿或摘要失配时 SHALL 整体回退到日志重放,不得部分采用或把索引当作提交权威。`Journal.append` SHALL 在写入前校验:批次非空、变更 id 匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]*$` 且非 `.`/`..`(不另设总长上限)、批内 id 唯一(违者 `invalid-change`),JSON 不可编码、含非有限数字或孤立 surrogate → `invalid-json`,单行超过 `MAX_RECORD_BYTES`(1 MiB)→ `record-too-large`/413。公开 requestId 的 1..128 字符限制 SHALL 仍由 `session/input.ts` 校验;Journal SHALL 保留调用方的 id 字面值,不解释 `input`/`rewind` 等前缀,内部组键不得消耗公开 requestId 的长度额度(共同合同见根 [session-service](../../../../openspec/specs/session-service/spec.md)「持久接纳与原 ID 去重」)。写入成功后 SHALL 才更新 `records` 与 `seq`;`writeSync`/`fsyncSync` 任一失败 SHALL 置 faulted,并以 `storage-failed`/503 拒绝本次及全部后续 append,不以旧内存快照继续确认成功。冷重放 SHALL 逐行校验 `version`、`seq` 自 1 连续与批次形状,UTF-8 解码失败或完整区域内任何坏行(含中间坏行)SHALL 以 `corrupt-session`/503 拒绝且不修改文件;末行缺换行符时 SHALL 先按完整批次判据尝试保留并补写换行,解析失败才 `ftruncate` 截断尾修。`session/session.ts` SHALL 只在 append 返回后 adopt。
 
 #### Scenario: 批次追加抛错
 - **WHEN** 写入或 fsync 失败,或只完成部分追加
@@ -178,9 +178,14 @@ TypeScript SHALL 在 `storage/newresponse.ts` 中复用原 message 校验，并�
 
 ### Requirement: 数据卷由 node:sqlite 独占事务锁定
 
-> 来源:旧 native-runtime「Node 数据卷 OS 独占锁」;改写(锁改为构造期取得、持有到 close;删除"锁文件不存储业务记录"之外的登记叙述与目录创建语义变化)。
+> 来源:根 [数据卷单进程独占](../../../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) 与旧 native-runtime「Node 数据卷 OS 独占锁」;升级支持声明式 `storage` 配置（中性默认 `.lock`、自定义锁名与布局、以及 `lockScope: 'volume' | 'session'` 双粒度排他锁）。
 
-`createAgentServer` SHALL 在访问任何 Journal 之前,对 `realpathSync` 后的数据目录取得非阻塞独占所有权(`storage/lock.ts` 的 `VolumeLock`):在该目录内 `.solaris-agent.lock` 上以 `node:sqlite` 的 `DatabaseSync`(构造 `timeout: 0`)打开数据库并执行 `BEGIN EXCLUSIVE`。所有权即这个打开的事务,SHALL 持有至 `AgentServer.close()` 完成或进程退出;进程终止(含 SIGKILL)时由 OS 关闭描述符回收,不遗留需要人工清理的陈旧状态。SQLite 文件锁按进程生效,同进程重复取得 SHALL 由模块级 real-path `owners` 集合拒绝。busy/locked(errcode 5 或 6)SHALL 映射为 `volume-already-open`/409,`details` 为单键对象 `constraint: 'storage-owner'`;目录创建、realpath、打开或事务的其他失败 SHALL 映射为不含底层 message 与路径的 `storage-failed`/503,不得伪装为卷冲突。`close()` SHALL ROLLBACK 后关闭数据库连接并移出 owners,锁文件 SHALL NOT 被 unlink(文件存在不代表持有)。实现不声明跨主机或分布式文件系统语义。
+`createAgentServer` SHALL 先经 `storage/layout.ts` 严格校验可选 `storage` 配置（按 UTF-8 字节长度校验上限、拒绝未知键并携带 `field: 'storage'`、拒绝非法路径/Windows 设备名/保留名冲突/`flat` 下非默认 `journalFile`，一律以 `400 invalid-server-config` 在触盘前拒绝），再按 `lockScope` 取得基于 `node:sqlite` `DatabaseSync`（`timeout: 0` + `BEGIN EXCLUSIVE`）的非阻塞排他所有权（`storage/lock.ts` 的 `VolumeLock`，默认中性锁文件名 `.lock`），并执行零写入 `detectStorageLayoutMismatch` 探测（若 `'per-session-dir'` 下发现遗留 `*.jsonl` 扁平文件或 `'flat'` 下发现 `<sid>/journal.jsonl` 子目录，释放锁并以 `409 storage-layout-mismatch` 拒绝启动），随后才连接可选 `mcpSources`（失败时关闭已连接 MCP 并释放锁）：
+- `lockScope === 'volume'`（默认）在访问任何 Journal 之前锁定 `<realpath(dataDir)>/<lockFile>` 并持有至 `AgentServer.close()` 或进程退出，busy/locked（errcode 5 或 6）或同进程重复取得 SHALL 映射为 `volume-already-open`/409（`details: { constraint: 'storage-owner' }`）；
+- `lockScope === 'session'` 在 `createSession`/`openSession`/`deleteSession` 与无 `pointId` 的 `forkSession` 时仅锁定目标会话路径（`'per-session-dir'` 为 `<sessionDir>/<lockFile>`，`'flat'` 为 `<sessionsRoot>/<sid><lockFile>`（若 `lockFile` 以 `.` 开头）或 `<sessionsRoot>/<sid>.<lockFile>`），在 `session.close()` 单飞排空并关闭 Journal 后立即释放；冲突 SHALL 映射为 `session-already-open`/409（`details: { constraint: 'storage-owner', sessionId }`）；指定历史 `pointId` 的跨进程 `forkSession` SHALL 以 `Journal({ readOnly: true })` 零副作用读取源前缀而不抢源写锁；未打开会话的 `deleteSession` SHALL 以只读 `Journal` 核验 `session:meta.sessionId` 与 `pointReady` 静止态（未静止返 `409 session-busy`）；
+- 大小写不敏感文件系统别名防线：服务在内存中维护基于日志底层文件身份（`statSync(..., { bigint: true })` `(dev, ino)`）的反向表，对已打开/删除中会话的大小写别名发起 `openSession` / `deleteSession` 返回 `409`；冷读取已关闭会话时若 `session:meta.sessionId` 与请求不符返回 `404 session-not-found`。
+
+SQLite 文件锁在 POSIX 下按进程生效（锁文件属 SDK 内部资源，宿主进程不得直接打开或关闭）：同进程重复取得 SHALL 在打开任何句柄前由模块级 `realpath.native(dir) + '\0' + lockFile` `owners` 集合拒绝；POSIX 加锁前打开伴随生命周期的探测 fd 记录 `(dev, ino)`，`BEGIN EXCLUSIVE` 成功后复核 `statSync(lockPath)` `(dev, ino)`（失配回滚关闭并最多重试 8 次），且探测 fd 严格保持至 `database.close()` 之后关闭以防提前释放 POSIX `fcntl` 锁；目录创建、realpath、打开或事务的其他失败 SHALL 映射为不含底层 message 与路径的 `storage-failed`/503（`createDir: false` 且目录不存在时映射为 `404 session-not-found`）。`close()` SHALL ROLLBACK 后关闭数据库连接与探测 fd 并移出 owners（常规关闭保留锁文件；`deleteSession` 与失败回滚在持锁期间先原子重命名移除会话目录或扁平锁文件后再关锁清理，POSIX 下绝不在解锁后 `unlink` 原锁路径）。实现不声明跨主机或分布式文件系统语义。
 
 #### Scenario: 同卷进程冲突与路径别名
 - **WHEN** 一个进程已创建服务,另一进程以同一路径或其符号链接别名再次创建
@@ -360,7 +365,7 @@ rawArguments 序列化后超过 `ARGUMENTS_INLINE_BYTES`(64 KiB)时,`core/tool/a
 `src/records/timeline.ts` 与 `src/storage/journalIndex.ts` SHALL 支持会话内任意 `Conversation` 独立维护各自的分支树与安全点，并将全部 `conversation:<cid>` 及 `conv:<cid>:*` 记录纳入派生索引生成文件与 `stateDigest` 校验折叠；任何索引缺失或校验失配 MUST 自动回退至 canonical JSONL 全量重放，公开读取结果逐字节等价。
 
 #### Scenario: 删除派生索引目录后重开多对话会话公开读取逐字节一致
-- **WHEN** 手工删除 `<session>.index/` 目录后重新 `openSession`
+- **WHEN** 手工删除会话派生索引目录（默认 `<sessionDir>/index/` 或扁平模式 `<session>.index/`）后重新 `openSession`
 - **THEN** 存储层自动回退全量 JSONL 重放，所有对话分支、历史与状态与删除前完全一致
 
 ### Requirement: session History 固定版本与稀疏消息
@@ -544,12 +549,12 @@ TypeScript 实现 SHALL 在 `src/llm/defaultProtocol.ts`、`src/llm/protocol.ts`
 
 ### Requirement: 多模态图片校验、内容寻址 .bin 原子落盘与跨模型降级的模块落点
 TypeScript 实现 SHALL 在 `src/core/tool/imageArtifact.ts`、`src/core/tool/projection.ts` 与 `src/session/directive.ts` 中落地多模态图片契约：
-1. `imageArtifact.ts` 在同步预检帧校验 MIME（`image/png | image/jpeg | image/webp | image/gif`）、拒绝外部 URL、解码校验文件头魔数与 `<= 20 MiB` 字节上限并提取像素宽高；仅在 `preflightDirectiveBinding` 模态联合预检通过后，才将 `> 8192` 字节图片经临时文件写入、`fsyncSync` 与 `renameSync` 原子落盘至 `<session>.artifacts/<sha256>.bin`，`main.jsonl` 与 `FrozenRequest` 仅保存 `artifactRef` 引用；
+1. `imageArtifact.ts` 在同步预检帧校验 MIME（`image/png | image/jpeg | image/webp | image/gif`）、拒绝外部 URL、解码校验文件头魔数与 `<= 20 MiB` 字节上限并提取像素宽高；仅在 `preflightDirectiveBinding` 模态联合预检通过后，才将 `> 8192` 字节图片经临时文件写入、`fsyncSync` 与 `renameSync` 原子落盘至会话附件目录 `<artifactsDir>/<sha256>.bin`，会话主日志与 `FrozenRequest` 仅保存 `artifactRef` 引用；
 2. `estimateInputTokens` 按瓦片公式计算图片输入预算而不将 Base64 字符串计入 JSON 字节膨胀；`runAttempt` 的 `outbound` 钩子在派发前按目标模型 `inputModalities` 从 `.bin`（校验 SHA-256）还原 Base64 或无损降级为 `[Image omitted: ...]` 文本占位符。
 
 #### Scenario: 大于 8 KiB 的图片仅在预检通过后原子落盘 .bin 且保持日志紧凑
 - **WHEN** 向支持 `['text', 'image']` 的视觉模型提交 `32 KiB` PNG 图片后又切换至纯文本模型继续对话
-- **THEN** 原始二进制原子写入 `<session>.artifacts/<sha256>.bin`，`main.jsonl` 消息记录不含内联 Base64，后续纯文本模型出站载荷收到结构化 `[Image omitted: ...]` 说明
+- **THEN** 原始二进制原子写入 `<artifactsDir>/<sha256>.bin`，会话日志消息记录不含内联 Base64，后续纯文本模型出站载荷收到结构化 `[Image omitted: ...]` 说明
 
 ### Requirement: 全事件有界 WatchStream、宿主 postEvent、对话 metadata 与关闭排空的模块落点
 TypeScript 实现 SHALL 在 `src/session/watch.ts`、`src/core/conversation/inbox.ts`、`src/session/session.ts` 与 `src/storage/lock.ts` 中兑现观察、异步事件汇合与卷锁排空保证：
@@ -565,7 +570,7 @@ TypeScript 实现 SHALL 在 `src/session/watch.ts`、`src/core/conversation/inbo
 TypeScript 实现 SHALL 在 `src/definitions/profile.ts`、`src/records/taskBoard.ts`、`src/core/tool/taskBoard.ts`、`src/core/execution/turnDriver.ts` 与 `src/server/agentServer.ts` 中兑现 [conversation-runtime](../../../../openspec/specs/conversation-runtime/spec.md)、[async-execution-engine](../../../../openspec/specs/async-execution-engine/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md) 与 [session-service](../../../../openspec/specs/session-service/spec.md) 的 `0.6.0` 契约：
 1. `CompletionGate` 在排空后台工具与活跃子对话后，依次检查 `strict` 契约、`TaskBoard` 防悬空守卫（`requireCleanOnSettle`，每个 `rev` 至多提醒一次）及宿主 `SettlePolicy`（由 `activeBinding.settlePreset` 选中的 `settlePresets` 或默认 `onBeforeSettle`，提供包含候选回复的零污染 `ctx.probe()`）；返回 `continue` 时在 `maxSettleBounces` 上限内单批落盘 `synthetic: true` `completion_settle_feedback` 留在本轮续跑，返回 `pause` 时置入 `Paused(host_pause)`；
 2. `Profile.taskBoard` 启用时同源装配第 1 车道 `ImmediateControl` 内置工具 `task_board` 与 `src/core/prompts/runtime/task-board.md`（纳入 `scripts/check-package.mjs` 打包校验），单写持久化 `conv:<cid>:board` 并在 `Session.publishWatchEvents` 同步推送第 13 类 `task_board` 事件；第 7 层增量提示通过 `providerRequest` 尾部的成对 `synthetic: true` `task_board_notice` 投递，保持第 1–5 层 `system` 前缀在全部三种协议下逐字节不变；
-3. `AgentServerOptions.resolveSpawnMetadata` 在通过委派与拓扑同步预检后于提交锁外异步求值并校验 `<= 16 KiB` 元数据，统一只读透传至 `ApprovalEvaluationContext`、`ToolContext`、`TurnValidationContext` 与 `TurnSettleContext`；`AgentServer.forkSession` 截取目标安全点前缀重写 `session:meta.sessionId` 并硬链接（跨设备回退复制）`<source>.artifacts/` 下全部不可变附件。
+3. `AgentServerOptions.resolveSpawnMetadata` 在通过委派与拓扑同步预检后于提交锁外异步求值并校验 `<= 16 KiB` 元数据，统一只读透传至 `ApprovalEvaluationContext`、`ToolContext`、`TurnValidationContext` 与 `TurnSettleContext`；`AgentServer.forkSession` 截取目标安全点前缀重写 `session:meta.sessionId` 并硬链接（跨设备回退复制）源会话附件目录（默认 `<sourceDir>/artifacts/` 或扁平模式 `<source>/artifacts/` 与 `<source>.artifacts/`）下全部被引用的不可变附件。
 
 #### Scenario: 跨压缩与多步执行期间 TaskBoard 保持 system 前缀逐字节不变且 forkSession 保留附件可读性
 - **WHEN** 启用 `taskBoard: true` 的会话在执行多步工具、压缩及 `forkSession` 分叉后于新会话内继续运行并调用 `read_artifact`

@@ -230,13 +230,42 @@ assert.ok(main.activeCompactionView() !== null);
 await session.rewind(spBefore);
 assert.equal(session.conversations.get('main').activeCompactionView(), null);
 
-// Layer 1: child conversation create + forkSession + cold reopen
+// Layer 1: child conversation create + forkSession + cold reopen + default neutral .lock & per-session-dir layout
 const child = await session.conversations.create({ conversationId: 'w1', parentId: 'main', profileId: 'worker' });
 assert.equal(child.record().depth, 1);
 const forked = await server.forkSession(session.sessionId, { metadata: { forkedFromPkg: true } });
 assert.notEqual(forked.sessionId, session.sessionId);
 assert.equal(forked.taskBoard('main')?.summary.done, 1);
 await server.close();
+
+// v0.7.0: session-scoped multi-server lock + custom neutral lockFile & flat/empty sessionsDir
+const sessionScopeDir = dataDir + '-session-scope';
+const srvA = await createAgentServer({
+  dataDir: sessionScopeDir,
+  storage: { lockScope: 'session', layout: 'per-session-dir', sessionsDir: '', lockFile: '.app.lock', journalFile: 'events.jsonl' },
+  profiles: [mainProfile, workerProfile],
+  providers,
+  registeredTools: [riskyTool, safeTool],
+  resolveCredential: () => 'secret',
+  protocol,
+});
+const srvB = await createAgentServer({
+  dataDir: sessionScopeDir,
+  storage: { lockScope: 'session', layout: 'per-session-dir', sessionsDir: '', lockFile: '.app.lock', journalFile: 'events.jsonl' },
+  profiles: [mainProfile, workerProfile],
+  providers,
+  registeredTools: [riskyTool, safeTool],
+  resolveCredential: () => 'secret',
+  protocol,
+});
+await srvA.createSession({ sessionId: 'S_PKG_A', profileId: 'coordinator' });
+await srvB.createSession({ sessionId: 'S_PKG_B', profileId: 'coordinator' });
+await assert.rejects(
+  () => srvB.openSession('S_PKG_A'),
+  err => err instanceof ServiceError && err.code === 'session-already-open' && err.status === 409,
+);
+await srvA.close();
+await srvB.close();
 
 assert.equal(new ServiceError('x').code, 'x');
 console.log('CONSUMER_ESM_OK');
@@ -264,6 +293,9 @@ const CONSUMER_TS = `import {
   type ProbeResult,
   type ResolveSpawnMetadata,
   type SidebandSpec,
+  type StorageLayoutMode,
+  type StorageLockScope,
+  type StorageOptions,
   type TaskBoardRecord,
   type TurnSettleContext,
   type WatchEvent,
@@ -271,6 +303,10 @@ const CONSUMER_TS = `import {
 
 export async function typeCheck(server: AgentServer): Promise<void> {
   const spawnHook: ResolveSpawnMetadata = ({ childConversationId }) => ({ cid: childConversationId });
+  const storageScope: StorageLockScope = 'session';
+  const storageLayout: StorageLayoutMode = 'per-session-dir';
+  const storageOpts: StorageOptions = { lockScope: storageScope, layout: storageLayout, lockFile: '.app.lock', sessionsDir: '', journalFile: 'events.jsonl' };
+  void storageOpts;
   void spawnHook;
   const tool = defineTool({
     name: 'ping',

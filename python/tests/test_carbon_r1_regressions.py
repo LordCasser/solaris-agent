@@ -626,7 +626,7 @@ def test_p1_1_p1_2_p2_2_p2_3_lifecycle_and_quiescence_guards(tmp_path: Path):
             with pytest.raises(ServiceError) as exc_del:
                 await srv.delete_session("busy-s")
             assert exc_del.value.code == "session-busy"
-            assert (tmp_path / "sessions" / "busy-s.jsonl").is_file()
+            assert (tmp_path / "sessions" / "busy-s" / "journal.jsonl").is_file()
 
             # P2-3: rebind() and rewind() reject while open work exists!
             with pytest.raises(ServiceError) as exc_rb:
@@ -657,7 +657,7 @@ def test_p1_1_p1_2_p2_2_p2_3_lifecycle_and_quiescence_guards(tmp_path: Path):
 
             # Now quiescent -> delete_session succeeds!
             await srv.delete_session("busy-s")
-            assert not (tmp_path / "sessions" / "busy-s.jsonl").exists()
+            assert not (tmp_path / "sessions" / "busy-s").exists()
         finally:
             await srv.close()
 

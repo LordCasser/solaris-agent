@@ -332,10 +332,11 @@ def test_p1_2_implementation_hash_rebind_cas_and_delete_session(tmp_path: Path):
             await s3.when_idle()
             assert s3.turns("main")[-1]["output"] == "after-rebind"
 
-            jsonl_file = tmp_path / "sessions" / "impl-s.jsonl"
+            jsonl_file = tmp_path / "sessions" / "impl-s" / "journal.jsonl"
             assert jsonl_file.exists()
             await srv3.delete_session("impl-s")
             assert not jsonl_file.exists()
+            assert not (tmp_path / "sessions" / "impl-s").exists()
             assert "impl-s" not in srv3.list_sessions()
         finally:
             await srv3.close()

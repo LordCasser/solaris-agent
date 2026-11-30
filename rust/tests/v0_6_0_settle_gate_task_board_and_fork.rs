@@ -1325,7 +1325,7 @@ async fn fork_session_quiescence_p1_2_paused_historical_point_dead_branch_and_re
     src.submit("turn-2-live", None, None).await.unwrap();
     src.when_idle(Some(Duration::from_secs(5))).await.unwrap();
 
-    let src_art_dir = dir.path().join("sessions").join("src-sess.artifacts");
+    let src_art_dir = dir.path().join("sessions").join("src-sess").join("artifacts");
     let src_art_count = fs::read_dir(&src_art_dir).unwrap().count();
     assert_eq!(src_art_count, 3, "Source session holds all 3 historical artifacts");
 
@@ -1373,8 +1373,8 @@ async fn fork_session_quiescence_p1_2_paused_historical_point_dead_branch_and_re
     );
     assert_eq!(fork_t1.turns(None).unwrap().len(), 1);
     assert_eq!(fork_t1.task_board(None).unwrap().unwrap()["rev"], json!(1));
-    // `[P1-2]`: `fork-at-t1.artifacts` MUST contain ONLY `BLOB_T1` (1 file, NOT 3)!
-    let fork_t1_art_dir = dir.path().join("sessions").join("fork-at-t1.artifacts");
+    // `[P1-2]`: `fork-at-t1/artifacts` MUST contain ONLY `BLOB_T1` (1 file, NOT 3)!
+    let fork_t1_art_dir = dir.path().join("sessions").join("fork-at-t1").join("artifacts");
     assert_eq!(
         fs::read_dir(&fork_t1_art_dir).unwrap().count(),
         1,
@@ -1508,7 +1508,7 @@ async fn fork_session_quiescence_p1_2_paused_historical_point_dead_branch_and_re
         fork_latest.task_board(None).unwrap().unwrap()["rev"],
         json!(2)
     );
-    let fork_latest_art_dir = dir.path().join("sessions").join("fork-latest.artifacts");
+    let fork_latest_art_dir = dir.path().join("sessions").join("fork-latest").join("artifacts");
     assert_eq!(
         fs::read_dir(&fork_latest_art_dir).unwrap().count(),
         2,

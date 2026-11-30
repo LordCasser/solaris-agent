@@ -9,8 +9,8 @@
 | [registry.rs](registry.rs) | 按 Profile 能力、冻结 `birthTools`、已发现 `discoveredTools`、活跃 `CompactionView`、`task_board` 与 `humanInteraction` 动态计算可见工具集 |
 | [schema.rs](schema.rs) | 轻量级 JSON Schema 校验器（类型、必填键、枚举、数组/对象递归校验） |
 | [arguments.rs](arguments.rs) | 解析工具 JSON 参数、强制 1 MiB 原始参数字节上界（超限拒绝落盘 JSONL）与预处理参数引用 |
-| [evidence.rs](evidence.rs) | 内容寻址工具证据落盘（> 16 KiB 写入 `<sessionId>.artifacts/<sha256>.json`）与严格限制生产对话或已投递收件箱接收者的 `read_artifact` 切片读取 |
-| [image_artifact.rs](image_artifact.rs) | 受检多模态图片校验（PNG/JPEG/WebP/GIF 魔数、像素宽高解析与 `20 MiB` 上限）、`> 8 KiB` 内容寻址 `<sessionId>.artifacts/<sha256>.bin` 原子落盘/SHA-256 读回校验、视觉瓦片 Token 估值及纯文本模型省略占位生成 |
+| [evidence.rs](evidence.rs) | 内容寻址工具证据落盘（> 16 KiB 写入会话 `artifacts_dir/<sha256>.json`，`PerSessionDir` 默认为 `<sid>/artifacts/`、`Flat` 为 `<sid>.artifacts/`）与严格限制生产对话或已投递收件箱接收者的 `read_artifact` 切片读取 |
+| [image_artifact.rs](image_artifact.rs) | 受检多模态图片校验（PNG/JPEG/WebP/GIF 魔数、像素宽高解析与 `20 MiB` 上限）、`> 8 KiB` 内容寻址会话 `artifacts_dir/<sha256>.bin` 原子落盘/SHA-256 读回校验、视觉瓦片 Token 估值及纯文本模型省略占位生成 |
 | [projection.rs](projection.rs) | 有界模型回执投影（`to_model`、`to_model_parts` 多模态图文投影、错误格式化与超长截断续读提示） |
 | [records.rs](records.rs) | `call:<callRef>` 记录键与调用记录辅助构造器 |
 | [turn_scheduler.rs](turn_scheduler.rs) | 5 泳道 Tokio `TurnScheduler`（`Control`/`Suspend`/`Parallel`/`Serial` + `suspend_for_approval` 立即释放并发槽位并保留取消句柄 + `resume_approved` 队头优先重入 + `cancel_all_live`） |

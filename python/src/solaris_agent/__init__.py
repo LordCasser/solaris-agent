@@ -23,6 +23,7 @@ from .session import (
     Session,
     WatchStream,
 )
+from .storage.layout import StorageOptions
 from .util.time import SystemClock, clock, use_clock
 
 __all__ = [
@@ -41,6 +42,7 @@ __all__ = [
     "RESERVED_TOOL_NAMES",
     "ServiceError",
     "Session",
+    "StorageOptions",
     "SystemClock",
     "ToolDefinition",
     "WatchStream",

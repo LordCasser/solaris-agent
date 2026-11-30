@@ -113,6 +113,22 @@ struct FastPrefix {
     logical: Cell<bool>,
 }
 
+/// Options for opening a [`Journal`] with explicit session identity, artifact/index directories,
+/// or strictly read-only snapshot semantics.
+#[derive(Clone, Debug, Default)]
+pub struct JournalOpenOptions {
+    /// Explicit session ID written into derived index manifests instead of deriving from journal filename.
+    pub session_id: Option<String>,
+    /// Explicit directory for externalized response bodies (`<sha256>.json`).
+    pub response_artifacts_dir: Option<PathBuf>,
+    /// Explicit directory for derived read index (`manifest.json` and `g/<sha256>.idx`).
+    pub index_dir: Option<PathBuf>,
+    /// Strictly read-only snapshot mode: never creates dirs, never opens writer, never repairs tail, never writes index.
+    pub read_only: bool,
+    /// Optional pre-read journal bytes for single-read TOCTOU-free read-only loading.
+    pub initial_data: Option<Vec<u8>>,
+}
+
 /// 一个 session 的追加日志:打开时重放完整行,之后只追加。
 ///
 /// 单进程单写者。`records` 是当前记录状态:打开时由日志重建,之后每次成功
@@ -125,6 +141,10 @@ struct FastPrefix {
 /// 不重试、不继续追加,也不占用序号。
 pub struct Journal {
     path: PathBuf,
+    session_id_override: Option<String>,
+    response_artifacts_dir_override: Option<PathBuf>,
+    index_dir_override: Option<PathBuf>,
+    read_only: bool,
     seq: u64,
     /// 当前投影。hydrate 完成前，前缀里还没被点名的记录可能仍是物理值；
     /// `ensure_logical` 之后与 dense 重放逐值相同。
@@ -211,12 +231,27 @@ impl Journal {
     ///
     /// 路径不存在即空日志;完整区域内的坏行是 `corrupt-session`,不改文件。
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with(path, JournalOpenOptions::default())
+    }
+
+    /// 以显式布局路径、会话身份或只读快照选项打开日志。
+    ///
+    /// 当 `opts.read_only == true` 时绝不创建目录、绝不打开写句柄、绝不尾修或截断、
+    /// 绝不读写派生索引，仅以只读方式重放至最后一个完整 `\n` 的已提交前缀。
+    pub fn open_with(path: impl Into<PathBuf>, opts: JournalOpenOptions) -> Result<Self> {
         let path = path.into();
-        if let Some(parent) = path.parent() {
+        if !opts.read_only
+            && let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent).map_err(|_| storage_failed())?;
         }
         let mut journal = Self {
             path,
+            session_id_override: opts.session_id,
+            response_artifacts_dir_override: opts.response_artifacts_dir,
+            index_dir_override: opts.index_dir,
+            read_only: opts.read_only,
             seq: 0,
             records: UnsafeCell::new(BTreeMap::new()),
             order: Vec::new(),
@@ -234,7 +269,7 @@ impl Journal {
             #[cfg(test)]
             trace: RefCell::new(None),
         };
-        journal.load()?;
+        journal.load(opts.initial_data)?;
         Ok(journal)
     }
 
@@ -243,7 +278,8 @@ impl Journal {
         self.seq
     }
 
-    /// 日志文件路径(session 级 artifact 目录由它派生)。
+    /// 日志文件路径。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -564,17 +600,25 @@ impl Journal {
     ///
     /// 索引源在这次 load 里只观察一次。loop/generation 且整份分类通过时，
     /// 已发布前缀不重放，只留下偏移表；未发布尾部和尾修仍走现有解码。
-    fn load(&mut self) -> Result<()> {
-        let data = match fs::read(&self.path) {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(_) => return Err(storage_failed()),
+    fn load(&mut self, initial_data: Option<Vec<u8>>) -> Result<()> {
+        let data = match initial_data {
+            Some(bytes) => bytes,
+            None => match fs::read(&self.path) {
+                Ok(data) => data,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(_) => return Err(storage_failed()),
+            },
         };
-        self.size = data.len() as u64;
         let complete = data
             .iter()
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |last| last + 1);
+        if self.read_only {
+            self.size = complete as u64;
+            self.replay(&data[..complete])?;
+            return Ok(());
+        }
+        self.size = data.len() as u64;
         let verdict = self.observe_index(&data);
         let installed = if let Some(SourceVerdict::Accept(accepted)) = verdict.as_ref() {
             self.try_fast(&data, accepted, complete)?
@@ -638,9 +682,13 @@ impl Journal {
 
     fn logical_batch(&self, row: &Value) -> Result<Vec<(String, Value)>> {
         let changes = row["changes"].as_array().ok_or_else(corrupt_session)?;
-        let logical = response::decode(changes, self.records(), &self.path, |seqs, upper| {
-            self.snapshot_from(seqs, upper)
-        })?;
+        let logical = response::decode_with_dir(
+            changes,
+            self.records(),
+            &self.path,
+            self.response_artifacts_dir_override.as_deref(),
+            |seqs, upper| self.snapshot_from(seqs, upper),
+        )?;
         Ok(logical
             .into_iter()
             .map(|change| {
@@ -679,7 +727,7 @@ impl Journal {
     /// 写入或落盘失败即置 faulted:坏写不占序号,之后每次 append 都以
     /// `storage-failed` 拒绝,不重试也不在其后继续追加。
     pub fn append(&mut self, changes: &[Value]) -> Result<u64> {
-        if self.handle.is_none() {
+        if self.read_only || self.handle.is_none() {
             return Err(Error::new("session-closed", 503));
         }
         if self.faulted {
@@ -688,9 +736,13 @@ impl Journal {
         validate_changes(changes)?;
         self.ensure_logical()?;
         self.prepare_changes(changes)?;
-        let physical = response::encode(changes, self.records(), &self.path, |seqs, upper| {
-            self.snapshot_from(seqs, upper)
-        })?;
+        let physical = response::encode_with_dir(
+            changes,
+            self.records(),
+            &self.path,
+            self.response_artifacts_dir_override.as_deref(),
+            |seqs, upper| self.snapshot_from(seqs, upper),
+        )?;
         let mut line = encode_line(self.seq + 1, &physical)?;
         line.push('\n');
         let handle = self.handle.as_mut().expect("checked append handle");
@@ -767,8 +819,12 @@ impl Journal {
     /// 关闭追加句柄;之后追加返回 `session-closed`。
     ///
     /// 未发布尾部先尝试发布。发布失败留下旧 manifest，不成为 close 的新错误。
-    /// 句柄由 `File` 的 drop 关闭,std 无法回报 close 错误。
+    /// 只读模式下为无副作用空操作。句柄由 `File` 的 drop 关闭,std 无法回报 close 错误。
     pub fn close(&mut self) {
+        if self.read_only {
+            self.handle = None;
+            return;
+        }
         if self.handle.is_some() && self.ensure_logical().is_ok() {
             self.publish_derived();
         }
@@ -796,6 +852,8 @@ impl Journal {
                 stat_signals: true,
                 logged_channel: None,
                 from: Some(data),
+                index_dir: self.index_dir_override.as_deref(),
+                session_id: self.session_id_override.as_deref(),
             },
         ))
     }
@@ -1018,9 +1076,13 @@ impl Journal {
 
     fn decode_subset(&self, subset: &[Value]) -> Result<Vec<(String, Value)>> {
         self.in_materialization.set(true);
-        let decoded = response::decode(subset, self.records(), &self.path, |seqs, upper| {
-            self.snapshot_from(seqs, upper)
-        });
+        let decoded = response::decode_with_dir(
+            subset,
+            self.records(),
+            &self.path,
+            self.response_artifacts_dir_override.as_deref(),
+            |seqs, upper| self.snapshot_from(seqs, upper),
+        );
         self.in_materialization.set(false);
         Ok(decoded?
             .into_iter()
@@ -1085,9 +1147,13 @@ impl Journal {
         let mut scratch = BTreeMap::new();
         for seq in 1..=frontier {
             let changes = self.read_prefix_changes(seq)?;
-            let decoded = response::decode(&changes, &scratch, &self.path, |seqs, upper| {
-                self.snapshot_from(seqs, upper)
-            })?;
+            let decoded = response::decode_with_dir(
+                &changes,
+                &scratch,
+                &self.path,
+                self.response_artifacts_dir_override.as_deref(),
+                |seqs, upper| self.snapshot_from(seqs, upper),
+            )?;
             let pairs: Vec<(String, Value)> = decoded
                 .into_iter()
                 .map(|change| {
@@ -1165,7 +1231,7 @@ impl Journal {
     }
 
     fn publish_derived(&mut self) {
-        if self.faulted || self.handle.is_none() {
+        if self.read_only || self.faulted || self.handle.is_none() {
             return;
         }
         if !self.derived.force && self.derived.pending_batches == 0 {
@@ -1179,9 +1245,16 @@ impl Journal {
         self.seam("journal-fsynced");
         let (rows, bytes) = self.build_publication()?;
         let (stat, _) = journal_index::observe_source(&self.path, None);
-        let manifest = journal_index::build_manifest(&self.path, &rows, &bytes, &stat)
-            .map_err(|_| storage_failed())?;
-        let index_dir = journal_index::index_directory_for(&self.path);
+        let manifest = journal_index::build_manifest(
+            &self.path,
+            &rows,
+            &bytes,
+            &stat,
+            self.session_id_override.as_deref(),
+        )
+        .map_err(|_| storage_failed())?;
+        let index_dir =
+            journal_index::index_directory_for_with(&self.path, self.index_dir_override.as_deref());
         journal_index::write_generation_file(&index_dir, &manifest.index.generation, &bytes)
             .map_err(|_| storage_failed())?;
         self.seam("generation-written");
@@ -1223,6 +1296,8 @@ impl Journal {
                     stat_signals: true,
                     logged_channel: logged.as_deref(),
                     from: None,
+                    index_dir: self.index_dir_override.as_deref(),
+                    session_id: self.session_id_override.as_deref(),
                 },
             );
             if let SourceVerdict::Accept(accepted) = verdict {

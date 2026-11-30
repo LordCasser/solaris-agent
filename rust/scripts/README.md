@@ -16,5 +16,5 @@ python3 rust/scripts/check-package.py
 
 | 文件 | 功能说明 |
 |---|---|
-| [check-package.py](check-package.py) | 执行 4 项打包验收：(1) 在独立临时 `CARGO_TARGET_DIR` 中运行 `cargo package --locked --allow-dirty`；(2) 核验 `.crate` 仅含 `Cargo.toml` 白名单条目、包含全部 8 份 `src/core/prompts/**.md` 资产且 `LICENSE` 与源码一致；(3) 核验 `cargo metadata --offline` 发布元数据；(4) 在独立目录构建 consumer crate，仅通过 `solaris_agent` 根导出跑通 Layers 1–5 + v0.6.0（`DefaultProtocol`、`define_tool`、`define_profile` 严格输出与 `on_before_settle`、`TaskBoardConfig` + `initial_tasks`、`ask_user`、`probe()`、`fork_session`、关闭后冷重开及原 `requestId` 零模型调用幂等重放） |
+| [check-package.py](check-package.py) | 执行 4 项打包验收：(1) 在独立临时 `CARGO_TARGET_DIR` 中运行 `cargo package --locked --allow-dirty`；(2) 核验 `.crate` 仅含 `Cargo.toml` 白名单条目、包含全部 8 份 `src/core/prompts/**.md` 资产且 `LICENSE` 与源码一致；(3) 核验 `cargo metadata --offline` 发布元数据；(4) 在独立目录构建 consumer crate，仅通过 `solaris_agent` 根导出跑通 Layers 1–5 + v0.6.0 + v0.7.0（`DefaultProtocol`、`define_tool`、`define_profile` 严格输出与 `on_before_settle`、`TaskBoardConfig` + `initial_tasks`、`ask_user`、`probe()`、`fork_session`、默认中性 `.lock` 与 `PerSessionDir` 布局验证、`StorageOptions` + `StorageLockScope::Session` 多服务并发与同会话 `409 session-already-open` 互斥、关闭后冷重开及原 `requestId` 零模型调用幂等重放） |
 | `README.md` | 本目录打包验证流程与脚本说明 |

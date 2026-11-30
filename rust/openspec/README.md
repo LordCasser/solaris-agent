@@ -15,9 +15,9 @@
 
 - [specs/native-runtime/spec.md](specs/native-runtime/spec.md)：Rust 原生运行时规格，涵盖：
   - crate 根导出面（`src/lib.rs`）与内部 `pub(crate)` 模块隔离；
-  - `AgentServer::close(self)` 按值消费生命周期与 `std::fs::File::try_lock` 数据卷独占锁；
+  - `AgentServer::close(&self)` 单飞共享引用关闭生命周期与 `std::fs::File::try_lock` 双粒度（`Volume`/`Session`）独占锁；
   - `SessionState` 短锁临界区与锁外异步宿主回调/模型流等待纪律；
-  - JSONL `Journal` 的 `write_all` + `sync_all` 原子追加、响应正文去重编码与 `<stem>.index/` 派生发布索引及按需水合（hydrate）；
+  - JSONL `Journal` 的 `write_all` + `sync_all` 原子追加、响应正文去重编码与派生发布索引（`PerSessionDir` 默认 `<sid>/index/`、`Flat` 为 `<stem>.index/`）及按需水合（hydrate）；
   - 每通道 `implementationHash` 计算、会话绑定与显式 `rebind` / `recover`；
   - 受监督父子对话委派、调用期资格守卫（`Qualification`）、同树 `observe(wait=true)` 有向图防环与 `ask`/`send` 来源闭包；
   - Chat Completions 流式解码、语义与传输字节双上限、五项 Token 用量确认与表面纯函数投影；

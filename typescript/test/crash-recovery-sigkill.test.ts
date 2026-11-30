@@ -53,8 +53,8 @@ test('SIGKILL mid-tool execution + deleted .index/ recovers cleanly without re-e
   const dataDir = tempDataDir(t, 'solaris-sigkill-l1-');
   await runAndSigkill('mid-tool', dataDir, 'crash-l1');
 
-  // Delete .index/ sidecar to force pure .jsonl dense replay recovery!
-  rmSync(join(dataDir, 'sessions', 'crash-l1.index'), { recursive: true, force: true });
+  // Delete derived index/ sidecar to force pure journal dense replay recovery!
+  rmSync(join(dataDir, 'sessions', 'crash-l1', 'index'), { recursive: true, force: true });
 
   let reexecuted = 0;
   const sideEffectTool = defineTool({
@@ -165,7 +165,7 @@ test('SIGKILL during unexpired ask_user -> recover() -> interactions.resolve() r
   const interactionId = match[1]!;
 
   // P0-11: interaction:<id> and call:<ref> (with interactionId) MUST be committed in ONE atomic commitSeq!
-  const journalPath = join(dataDir, 'sessions', 'crash-ask.jsonl');
+  const journalPath = join(dataDir, 'sessions', 'crash-ask', 'journal.jsonl');
   const interSeqs = findCommitSeqs(journalPath, `interaction:${interactionId}`);
   const callSeqs = findCommitSeqs(journalPath, 'call:', false);
   assert.equal(interSeqs.length, 1);
@@ -403,7 +403,7 @@ test('SIGKILL right after Directive + reparent preserves single-batch idempotenc
   const turnId = match[1]!;
 
   // Verify directive idempotency record and turn record share the EXACT same commitSeq!
-  const journalPath = join(dataDir, 'sessions', 'crash-dir.jsonl');
+  const journalPath = join(dataDir, 'sessions', 'crash-dir', 'journal.jsonl');
   const idemSeqs = findCommitSeqs(journalPath, 'directive:main:idem-sigkill-1');
   const turnSeqs = findCommitSeqs(journalPath, `conv:main:turn:${turnId}`);
   assert.equal(idemSeqs.length, 1);

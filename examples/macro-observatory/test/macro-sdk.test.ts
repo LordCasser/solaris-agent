@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -148,4 +148,76 @@ test('installed SDK v0.6.0 exposes TaskBoard activeHeadline, SettleGate onBefore
   assert.equal(forked.sessionId, 'macro-s2');
   assert.equal(forked.taskBoard()?.summary.done, 1);
   assert.deepEqual(forked.view().metadata, { scenario: 'counterfactual' });
+  assert.equal(existsSync(join(dataDir, '.lock')), true);
+  assert.equal(existsSync(join(dataDir, '.solaris-agent.lock')), false);
+  assert.equal(existsSync(join(dataDir, 'sessions', 'macro-s1', 'journal.jsonl')), true);
+  assert.equal(existsSync(join(dataDir, 'sessions', 'macro-s2', 'journal.jsonl')), true);
+});
+
+test('installed SDK v0.7.0 supports lockScope=session concurrent servers and declarative storage layout', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'macro-sdk-070-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+
+  const profile = defineProfile({
+    id: 'macro-concurrent',
+    instructions: 'Concise analyst.',
+    models: { default: 'primary/glm-5.3-flash' },
+  });
+  const providers = [
+    {
+      id: 'primary',
+      type: 'chat-completions' as const,
+      baseUrl: 'https://example.invalid/v1',
+      auth: { scheme: 'bearer' as const, credentialRef: 'test' },
+      models: [{ id: 'glm-5.3-flash', contextTokens: 64000, maxOutputTokens: 4096 }],
+    },
+  ];
+  const protocol: ProviderProtocol = {
+    async *stream() {
+      yield { type: 'result', text: 'ok', stop: 'stop' };
+    },
+  };
+  const storage = {
+    lockScope: 'session' as const,
+    lockFile: '.macro.lock',
+    sessionsDir: '',
+    journalFile: 'events.jsonl',
+  };
+
+  const serverA = await createAgentServer({
+    dataDir,
+    storage,
+    profiles: [profile],
+    providers,
+    resolveCredential: () => 'test',
+    protocol,
+  });
+  const serverB = await createAgentServer({
+    dataDir,
+    storage,
+    profiles: [profile],
+    providers,
+    resolveCredential: () => 'test',
+    protocol,
+  });
+  t.after(async () => {
+    await serverA.close();
+    await serverB.close();
+  });
+
+  const s1 = await serverA.createSession({ sessionId: 'desk-a', profileId: 'macro-concurrent' });
+  const s2 = await serverB.createSession({ sessionId: 'desk-b', profileId: 'macro-concurrent' });
+  await Promise.all([s1.submit('alpha'), s2.submit('beta')]);
+  await Promise.all([s1.whenIdle(), s2.whenIdle()]);
+
+  assert.equal(existsSync(join(dataDir, 'desk-a', 'events.jsonl')), true);
+  assert.equal(existsSync(join(dataDir, 'desk-a', '.macro.lock')), true);
+  assert.equal(existsSync(join(dataDir, 'desk-b', 'events.jsonl')), true);
+  assert.equal(existsSync(join(dataDir, 'desk-b', '.macro.lock')), true);
+
+  await assert.rejects(
+    () => serverB.openSession('desk-a'),
+    (err: { status?: number; code?: string }) =>
+      err.status === 409 && err.code === 'session-already-open',
+  );
 });

@@ -16,8 +16,8 @@
 - [specs/native-runtime/spec.md](specs/native-runtime/spec.md)：Python 原生运行时规格，涵盖：
   - 包根导出面（`solaris_agent.__all__`）与私有单下划线内部方法隔离；
   - 声明深拷贝冻结与同步/协程宿主回调兼容边界；
-  - 单 `asyncio` 事件循环下的同步 Journal 提交、`os.fsync` 落盘确认、响应正文去重与 `<stem>.index/` 派生发布索引及按需水合（hydrate）；
-  - 基于 POSIX `fcntl.flock` 或 Windows `msvcrt.locking` 的数据卷独占锁（`.solaris-agent.lock`），锁的生命周期由服务持有；
+  - 单 `asyncio` 事件循环下的同步 Journal 提交、`os.fsync` 落盘确认、响应正文去重、显式 `sessionId` 绑定的派生发布索引（默认 `<sid>/index/`，`'flat'` 为 `<sid>.index/`）及严格零副作用 `read_only` 只读快照加载；
+  - 基于 POSIX `fcntl.flock` 或 Windows `msvcrt.locking`（含 `CLOEXEC` 与进程内 canonical owners 防重入集合）的独占锁，默认中性锁文件名 `.lock`，支持 `lock_scope="volume" | "session"` 与声明式 `StorageOptions` 布局（默认 `'per-session-dir'`，兼容 `'flat'`）；
   - 每通道 `implementationHash` 计算、会话绑定与显式 `rebind` / `recover`；
   - 受监督父子对话委派、调用期资格守卫（`Qualification`）、同树 `observe(wait=true)` 有向图防环与 `ask`/`send` 来源闭包；
   - Chat Completions 流式解码、语义与传输字节双上限、五项 Token 用量确认与表面纯函数投影；

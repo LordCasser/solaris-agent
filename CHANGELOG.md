@@ -2,6 +2,22 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 0.7.0 — 声明式存储布局、中性无品牌锁文件名、会话级排他锁与跨语言架构加固（2026-11-30）
+
+- **BREAKING（默认值切换）· 声明式 `storage` 配置与默认中性无品牌布局（`session-service@0.7.0`）**：`AgentServerOptions` 新增可选声明式 `storage` 配置（`lockScope`、`lockFile`、`layout`、`sessionsDir`、`journalFile`）：
+  - 默认锁文件名由 `.solaris-agent.lock` 切换为中性无品牌 **`.lock`**（允许自定义安全单级文件名，三语言统一按 UTF-8 字节上限 `1..=128` 校验，拒绝路径穿越、控制字符、Windows 保留设备名 `reserved-device-name` 与 SQLite sidecar 碰撞）；
+  - 默认磁盘布局由 `'flat'` 切换为高度内聚的 **`'per-session-dir'`**（`<sessionsRoot>/<sid>/{journal.jsonl, artifacts/, index/, skills.json?, <lockFile>?}`，工具证据/响应正文 `.json` 与多模态 `.bin` 统一内容寻址汇聚于单一 `artifacts/`，派生索引显式绑定 `sessionId`），同时保留 `'flat'` 兼容布局与 `sessionsDir: ''` 直挂 `dataDir` 根的能力。[v0.7.0 归档](openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/proposal.md)
+- **可选会话级排他锁 `lockScope: 'session'` 与跨进程无锁安全点分叉（`session-service@0.7.0`）**：
+  - 允许无守护进程的多终端本地 CLI 应用（如 Grow v3）在多个 OS 进程间共享同一 `dataDir` 并发操作互不重叠的 `Session`，同会话双开或跨进程删除返回 `409 session-already-open`（`details: { constraint: "storage-owner", sessionId }`），对不存在会话优先返回 `404 session-not-found`（零空目录与孤儿锁残留）；
+  - `forkSession(sourceId, { pointId })` 在源会话由另一进程活跃持有时走单次读快照与零副作用只读 `Journal`（不抢源写锁、不修尾、不写源索引、按存储自有 schema 槽位校验必选附件），实现跨进程并发无锁历史分叉。
+- **跨语言安全与一致性加固（Claude Opus 5.5 独立审计闭环）**：
+  - **POSIX 过期 inode 防脑裂与持锁原子删除**：三语言（含 TypeScript SQLite 伴随生命周期探测 fd、Python `flock`、Rust `File::try_lock()`）在 POSIX 加锁后均核对 `(dev, ino)` 并有界重试（最多 8 次）；`deleteSession` 与失败回滚均在持锁状态下先原子 `rename` 目录或锁文件至 `.delete-*`/`.delete-lock-*` 隔离区再释放锁，POSIX 下严禁释放锁后 `unlink` 原锁路径；锁文件属 SDK 内部资源，宿主进程内代码不得直接打开或关闭。
+  - **未打开会话静止删除对齐**：三语言 `deleteSession` 对未打开会话统一以只读方式核验 `pointReady`，崩溃残留非静止会话统一返回 `409 session-busy`（须先 `open → recover → close` 后删除）。
+  - **大小写不敏感文件系统别名防线**：在保留 `sessionId` 大小写兼容的前提下，三语言内部以日志底层文件身份（POSIX `(dev, ino)` / Windows 规范路径）反查已打开与删除中会话，拦截 macOS APFS / Windows NTFS 下对活会话的大小写别名调用（`409`），并在冷读取发现 `session:meta.sessionId` 不匹配时零副作用返回 `404 session-not-found`。
+  - **启动期布局错配探测与 MCP 防泄漏**：`createAgentServer` 在 `'per-session-dir'` 下探测到遗留 `*.jsonl` 扁平文件（或 `'flat'` 下探测到 `<sid>/journal.jsonl`）时立即释放锁并以 `409 storage-layout-mismatch`（`details: { constraint: "storage-layout", expectedLayout, detectedLayout }`）拒绝启动；TypeScript 将 MCP 建连移至配置、锁与布局检查之后并在失败时完整回收。
+- **从 `0.6.0` 升级至 `0.7.0` 须知**：因默认锁文件名由 `.solaris-agent.lock` 变为 `.lock`，**升级前必须先停止全部 `0.6.0` 进程**（切勿将 0.6 与 0.7 实例混跑在同一 `dataDir`）。若需原地继续使用既有扁平数据卷，请显式传入 `storage: { layout: "flat", lockFile: ".solaris-agent.lock" }`；否则请先停机归档/迁移旧 `sessions/*.jsonl` 后再以默认配置启动（未迁移时启动期将以 `409 storage-layout-mismatch` 安全拦截）。
+- **版本与共同 Schema**：整体与三语言包统一升至 `0.7.0`；升版 `session-service@0.7.0`，其余 11 项共同 Schema 维持原版。三语言全量测试（TS 335/335、Python 190/190 + 380 subtests、Rust 246/246）、各语言多轮独立审查与 Claude Opus 5.5 跨语言独立审计全部闭环，源码外 `.tgz` / `.whl` / `.crate` 包消费与 `examples/macro-observatory` 示例升级全部通过。
+
 ## 0.6.0 — 通用 CompletionGate 结算裁决器、可选对话级 TaskBoard、动态子对话隔离与原生 forkSession（2026-11-30）
 
 - **通用 `CompletionGate` 结算裁决器与运行期预设热切（`conversation-runtime@0.3.0`、`async-execution-engine@0.3.0`）**：`CompletionPolicy` 在 `'open'`、`'collaborative'`、`'strict'` 三种模式下统一支持可选 `onBeforeSettle`、命名策略表 `settlePresets` 与单轮打回上限 `maxSettleBounces`（缺省 `5`），`Directive` `BehaviorSet` 新增 `{ type: "settlePolicy", preset: string | null }` 槽支持会话中途动态激活或显式关闭门控；`TurnSettleContext` 暴露候选产出、只读 `conversationMetadata`、`taskBoard` 快照及包含未落盘文本候选且 100% 复用 Prefix KV Cache 的零污染 `probe()`；返回 `continue` 时以成对 `synthetic: true` `completion_settle_feedback` 留在本轮续跑（零伪造 `role: "user"`、绝不提前落入 `Idle` 或提前唤醒父对话 `conversation_observe(wait=true)`），返回 `pause` 时置入 `Paused(host_pause)`（携带可选 `pauseNote`，冷重开或恢复时无损重入结算而无需重复调用 `submit_turn_output`）。[v0.6.0 归档](openspec/changes/archive/2026-11-30-v0-6-0-settle-gate-and-task-board/proposal.md)

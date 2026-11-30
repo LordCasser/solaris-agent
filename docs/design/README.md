@@ -1,6 +1,6 @@
 # Solaris Agent 运行时架构总纲
 
-> **架构状态与基线说明**：本文档集定义 Solaris Agent 最终版**分层对话中心型运行时架构（Layered Conversation-Centric Agent Runtime）**规范，作为 TypeScript、Rust、Python 三套原生 SDK 的统一架构权威。当前仓库代码树已交付 `v0.2.0` 基线；向本架构规范的跨语言升级通过根 [OpenSpec](../../openspec/README.md) 变更提案分阶段实施，对齐进展登记于 [实现矩阵](../implementation-matrix.md)。
+> **架构状态与基线说明**：本文档集定义 Solaris Agent **分层对话中心型运行时架构（Layered Conversation-Centric Agent Runtime）**规范，作为 TypeScript、Rust、Python 三套原生 SDK 的统一架构权威。当前仓库代码树已全面交付至 `v0.7.0` 基线（含 Layers 1–5 统一运行时、三模型协议/多模态/WatchStream、通用 `CompletionGate`/`TaskBoard`/`forkSession` 及声明式 `storage` 布局与 `lockScope: 'session'` 双粒度排他锁），跨语言共同合同登记于根 [OpenSpec](../../openspec/README.md)，各阶段验收证据登记于 [实现矩阵](../implementation-matrix.md)。
 
 Solaris Agent 是嵌入在自有服务进程内的多智能体运行时 SDK，提供 TypeScript、Rust、Python 三语言原生实现。架构遵循**“运行时原语与业务策略解耦”**的核心原则：
 - **不固化业务流程通道**：取消旧版 `generation`、`workflow`、`interactive`、`loop` 四类预置通道封装，围绕统一的**对话实体（`Conversation`）**构建自顶向下自洽的分层体系；多阶段确定性编排、外部业务时钟触发与具体通知媒介交由宿主编排层自由组合。
@@ -22,7 +22,7 @@ Solaris Agent 是嵌入在自有服务进程内的多智能体运行时 SDK，�
    - **对人交互统一走非阅后即焚的 `InteractionChannel`**：所有需要外部人类参与的挂起点（按对话开关装配的 `ask_user` 询问工具、领域工具执行前的 `tool_approval` 权限审批）统一写入持久化待回复队列并 `await` 结果；推送与拉取读取均不销毁消息，网络或业务异常未能成功提交回复时消息始终保留在 `pending` 队列中，并强制配备默认超时行为（`ask_user` 超时默认向 LLM 返回用户超时未回复提示，`tool_approval` 超时默认拒绝并使工具调用失败），既防丢单又杜绝永久卡死。
    - **跨对话交互统一回插为合成工具对**：`role: 'user'` 专属于外部业务输入；跨对话咨询留痕（`conversation_consulted`）与收件箱来信（`conversation_inbox_delivery`）统一以 `synthetic: true` 的 `assistant(tool_calls) + role: 'tool'` 成对回插，发往 `idle` 待命对话的 `conversation_send` 自动入箱并按需唤醒新轮次。
 6. **单写事件日志权威与对话间拓扑合理性护栏（`SessionJournal` & Topology Guardrails）**
-   单个 `Session` 内所有状态演进通过串行队列向 `main.jsonl` 追加单行原子变更集，崩溃后通过显式两阶段 `recover()` 确定性收敛。SDK 在运行时严格核验父子拓扑无环、委派深度与活跃槽位上限、后代子树取消边界、有向依赖等待图无死锁以及工具配对闭合完整性。
+   单个 `Session` 内所有状态演进通过串行队列向 `journal.jsonl` 追加单行原子变更集，崩溃后通过显式两阶段 `recover()` 确定性收敛。SDK 在运行时严格核验父子拓扑无环、委派深度与活跃槽位上限、后代子树取消边界、有向依赖等待图无死锁以及工具配对闭合完整性。
 
 ## 2. 五层架构全景与核心模块交互关系
 
@@ -53,7 +53,7 @@ flowchart TB
 
     subgraph L5_Base["5. 持久日志、配额看门狗与外部适配层（Journal, Quota & Adapter Layer）"]
       Gate["工具执行门与分层配额看门狗\n参数准备 · 单轮软配额 · 流与工具活性超时 · 会话可选成本水位"]
-      Journal["SessionJournal 单写提交引擎\nmain.jsonl 原子批次 · SHA-256 artifacts/ · 树状分支时间线"]
+      Journal["SessionJournal 单写提交引擎\njournal.jsonl 原子批次 · SHA-256 artifacts/ · 树状分支时间线"]
       Adapters["模型协议适配器 (Sampler) · 领域业务工具与 MCP 适配器"]
     end
 
@@ -78,7 +78,7 @@ flowchart TB
 |---|---|---|---|---|
 | **工具双层目录与执行门** | [第 1 章](runtime/01-system.md) | 内置运行时工具与领域业务工具双层目录 | 来自 `ToolScheduler` 的调用准入与参数准备 | 核验参数 Schema 与对话 `birthTools` 边界；需人工审批时交由 `InteractionChannel` 挂起等待；拆分原始证据附件与 8 KiB 模型投影 |
 | **`SessionAPI` & `Profile` 目录** | [第 2 章](service/02-api.md)、[第 3 章](service/03-channels.md) | 已注册 `Profile` 定义、`CompletionPolicy`、`humanInteraction` 配置 | 宿主管理会话与对话、提交 `Directive`、消费回填 `interactions`、调用 `sideband`、订阅 `watch` | 路由 `conversationId` 至 `ConversationRegistry`；按 `allowAskUser` 控制 `ask_user` 工具与提示词装配；在 `CompletionGate` 执行宿主 `validate` |
-| **`SessionJournal` & `Timeline`** | [第 4 章](runtime/04-storage.md)、[第 16 章](runtime/16-timeline-branches.md) | `main.jsonl` 物理提交链、统一正交记录键空间、`artifacts/` 附件、分支头与静止安全点 | 各模块暂存的 `Change[]` 变更集、静止态 `rewind` 与显式 `recover()` | 单行原子写入磁盘；落盘后刷新内存视图并推送 `watch` / `InteractionChannel` 事件；按分支前驱链隔离历史与压缩视图 |
+| **`SessionJournal` & `Timeline`** | [第 4 章](runtime/04-storage.md)、[第 16 章](runtime/16-timeline-branches.md) | `journal.jsonl` 物理提交链、统一正交记录键空间、`artifacts/` 附件、分支头与静止安全点 | 各模块暂存的 `Change[]` 变更集、静止态 `rewind` 与显式 `recover()` | 单行原子写入磁盘；落盘后刷新内存视图并推送 `watch` / `InteractionChannel` 事件；按分支前驱链隔离历史与压缩视图 |
 | **`ConversationRegistry`（对话注册表）** | [第 5 章](runtime/05-conversations.md) | `conversation:<cid>` 控制记录、父子拓扑关系、`foregroundConversationId`、活跃子对话槽位计数 | 宿主 `createConversation` / `setForeground` / `reparent`，或内置工具 `conversation_spawn` / `cancel` | 维护 `persistent` 对话跨轮 `Idle` 待命状态；校验父子拓扑无环、`maxActiveChildren` 即时槽位、`maxDepth` 层级与后代取消合理性 |
 | **`SidebandRunner` & 跨对话协同器** | [第 10 章](runtime/10-convenience.md)、[第 12 章](runtime/12-agent-communication.md) | 在途 `SidebandRun`、串行提交锁、`stagedBackfills` 待汇合队列、`inbox:<cid>` 与有向 `DependencyWaitGraph` | `conversation.sideband`、`conversation_ask`、`conversation_send`、`conversation_observe(wait=true)` 及外部指令信号 | 无锁捕获闭合单元快照发起前缀复用采样；通过 `SidebandCommit` 回插合成工具对或提交压缩视图；驱动四源统一唤醒与环路死锁拦截 |
 | **`InteractionChannel`（统一 HITL 通道）** | [第 20 章](runtime/20-human-interaction-channel.md) | 持久化待决交互队列 `interaction:<id>`、`expiresAt` 超时定时器与宿主消费监听器 | 内置工具 `ask_user`、执行门 `tool_approval`、宿主 `listPending` / `resolve` | 向宿主投递结构化交互单并挂起对应调用；正常回填时唤醒续行，超时未响应时按默认策略自动返回未回复提示或使工具调用失败 |
@@ -109,7 +109,7 @@ flowchart TB
 | | [1. 系统边界、工具分层与对话合理性护栏](runtime/01-system.md) | 单卷部署前提、核心运行时实体、业务鉴权外置原则、对话间合理性校验边界、双层工具隔离与执行门 |
 | | [2. 会话服务接口（SDK API）](service/02-api.md) | 会话工作区生命周期、对话注册表操控、统一 `directive`、`interactions` 通道接口、`sideband` 与实时观察流 |
 | | [3. Profile 角色契约与宿主编排](service/03-channels.md) | 取消固化通道的演进背景、`Profile` 结构（含 `humanInteraction` 开关）、`CompletionPolicy` 与宿主层标准编排范式 |
-| **存储、对话拓扑与交互层** | [4. Session 存储与统一记录键空间](runtime/04-storage.md) | `main.jsonl` 单行原子批次、正交记录键空间（含 `interaction:<id>`）、并行波次合并提交、不可变附件与两阶段显式 `recover()` |
+| **存储、对话拓扑与交互层** | [4. Session 存储与统一记录键空间](runtime/04-storage.md) | `journal.jsonl` 单行原子批次、正交记录键空间（含 `interaction:<id>`）、并行波次合并提交、不可变附件与两阶段显式 `recover()` |
 | | [5. 对话注册表、生命周期与拓扑迁移](runtime/05-conversations.md) | `ConversationRecord` 结构、`persistent` 跨轮待命复用、焦点切换、`maxActiveChildren` 即时槽位、`maxDepth` 与 `reparent` 四重预检 |
 | | [10. Sideband 对话级旁路采样原语](runtime/10-convenience.md) | `conversation.sideband` 三阶段协议（闭合快照捕获、保留工具前缀采样、`SidebandCommit` 串行回调）及四大内置机制配方 |
 | | [12. 跨对话协同、合成回插与等待图](runtime/12-agent-communication.md) | 成对合成工具回插规范、双端留痕 `conversation_ask`、无静默丢弃四态 `conversation_send`、全源唤醒 `observe` 与动态 `DependencyWaitGraph` |

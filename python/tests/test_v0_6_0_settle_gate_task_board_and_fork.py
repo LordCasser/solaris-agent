@@ -1477,21 +1477,21 @@ async def test_fork_session_errors_artifacts_rewind_filtering_and_cold_reopen(tm
     await s1.when_idle(timeout_s=5.0)
     sp_turn3 = s1.safe_points()[-1]["pointId"]
 
-    s1_artifacts_dir = tmp_path / "fork_suite" / "sessions" / "RF_S1.artifacts"
+    s1_artifacts_dir = tmp_path / "fork_suite" / "sessions" / "RF_S1" / "artifacts"
     s1_files = sorted(p.name for p in s1_artifacts_dir.iterdir() if p.is_file())
     # Turn 1 created 3 artifacts (.bin image + .json tool blob + .json >8KB response), DeadB1 created 1, LiveB2 created 1 = 5 total!
     assert len(s1_files) == 5
 
     # Fork RF_P1 at sp_turn1 -> ONLY Turn 1's 3 artifacts (excludes DeadB1 and LiveB2!)
     rf_p1 = await srv.fork_session("RF_S1", {"pointId": sp_turn1, "newSessionId": "RF_P1", "metadata": {"tag": "fork-p1"}})
-    p1_files = sorted(p.name for p in (tmp_path / "fork_suite" / "sessions" / "RF_P1.artifacts").iterdir() if p.is_file())
+    p1_files = sorted(p.name for p in (tmp_path / "fork_suite" / "sessions" / "RF_P1" / "artifacts").iterdir() if p.is_file())
     assert len(p1_files) == 3
     assert len(rf_p1.turns()) == 1
 
     # Fork RF_P3 at sp_turn3 (after rewind!) -> ONLY 4 artifacts (Turn 1's 3 + LiveB2's 1; excludes DeadB1!),
     # dead_branch_id is absent, and independent evolution works!
     rf_p3 = await srv.fork_session("RF_S1", point_id=sp_turn3, new_session_id="RF_P3", metadata={"tag": "fork-p3"})
-    p3_files = sorted(p.name for p in (tmp_path / "fork_suite" / "sessions" / "RF_P3.artifacts").iterdir() if p.is_file())
+    p3_files = sorted(p.name for p in (tmp_path / "fork_suite" / "sessions" / "RF_P3" / "artifacts").iterdir() if p.is_file())
     assert len(p3_files) == 4
     with pytest.raises(ServiceError) as e_dead_br:
         rf_p3.list_safe_points(branch_id=dead_branch_id)

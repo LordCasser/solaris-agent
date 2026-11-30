@@ -41,10 +41,22 @@ fn is_turn_id(id: &str) -> bool {
 }
 
 /// Validate the entire logical batch before persisting any body files.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn encode(
     changes: &[Value],
     records: &BTreeMap<String, Value>,
     path: &Path,
+    snapshot: impl Fn(Option<&BTreeSet<u64>>, Option<u64>) -> BTreeMap<String, Value>,
+) -> Result<Vec<Value>> {
+    encode_with_dir(changes, records, path, None, snapshot)
+}
+
+/// Validate the entire logical batch before persisting any body files into an explicit artifacts directory.
+pub(super) fn encode_with_dir(
+    changes: &[Value],
+    records: &BTreeMap<String, Value>,
+    path: &Path,
+    artifacts_dir: Option<&Path>,
     snapshot: impl Fn(Option<&BTreeSet<u64>>, Option<u64>) -> BTreeMap<String, Value>,
 ) -> Result<Vec<Value>> {
     let candidate = candidate(changes, records);
@@ -102,7 +114,7 @@ pub(super) fn encode(
             if body.len() <= INLINE_BODY_BYTES {
                 encoded["blocks"] = result["blocks"].clone();
             } else {
-                value["resultBody"] = write_body(path, &body)?;
+                value["resultBody"] = write_body(path, artifacts_dir, &body)?;
             }
             value["result"] = encoded;
         } else if is_turn_id(&id) && value.get("responseRef").is_some() {
@@ -148,10 +160,22 @@ pub(super) fn encode(
 }
 
 /// Hydrate canonical requests, originals, frozen history, then explicit direct caches.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn decode(
     changes: &[Value],
     records: &BTreeMap<String, Value>,
     path: &Path,
+    snapshot: impl Fn(Option<&BTreeSet<u64>>, Option<u64>) -> BTreeMap<String, Value>,
+) -> Result<Vec<Value>> {
+    decode_with_dir(changes, records, path, None, snapshot)
+}
+
+/// Hydrate canonical requests, originals, frozen history, then explicit direct caches from an explicit artifacts directory.
+pub(super) fn decode_with_dir(
+    changes: &[Value],
+    records: &BTreeMap<String, Value>,
+    path: &Path,
+    artifacts_dir: Option<&Path>,
     snapshot: impl Fn(Option<&BTreeSet<u64>>, Option<u64>) -> BTreeMap<String, Value>,
 ) -> Result<Vec<Value>> {
     let mut logical = changes.to_vec();
@@ -167,7 +191,7 @@ pub(super) fn decode(
             let result = &value["result"];
             let blocks = if let Some(descriptor) = value.get("resultBody") {
                 exact_fields(result, &["stop"])?;
-                read_body(path, descriptor)?
+                read_body(path, artifacts_dir, descriptor)?
             } else {
                 exact_fields(result, &["blocks", "stop"])?;
                 result["blocks"].clone()
@@ -682,12 +706,20 @@ fn nonempty_string(value: &Value) -> Result<&str> {
         .ok_or_else(corrupt)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn body_path(path: &Path, digest: &str) -> PathBuf {
-    path.with_file_name(format!(
-        "{}.artifacts",
-        path.file_stem().unwrap_or_default().to_string_lossy()
-    ))
-    .join(format!("{digest}.json"))
+    body_path_in(path, None, digest)
+}
+
+fn body_path_in(path: &Path, artifacts_dir: Option<&Path>, digest: &str) -> PathBuf {
+    let dir = match artifacts_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => path.with_file_name(format!(
+            "{}.artifacts",
+            path.file_stem().unwrap_or_default().to_string_lossy()
+        )),
+    };
+    dir.join(format!("{digest}.json"))
 }
 
 fn digest(body: &[u8]) -> String {
@@ -706,9 +738,9 @@ fn sync_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-fn write_body(path: &Path, body: &[u8]) -> Result<Value> {
+fn write_body(path: &Path, artifacts_dir: Option<&Path>, body: &[u8]) -> Result<Value> {
     let hash = digest(body);
-    let target = body_path(path, &hash);
+    let target = body_path_in(path, artifacts_dir, &hash);
     let directory = target.parent().ok_or_else(storage_failed)?;
     let mut temporary = None;
     let written = (|| -> io::Result<()> {
@@ -793,7 +825,7 @@ pub(crate) fn body_read_bytes() -> u64 {
     BODY_READ_BYTES.with(|cell| cell.get())
 }
 
-fn read_body(path: &Path, descriptor: &Value) -> Result<Value> {
+fn read_body(path: &Path, artifacts_dir: Option<&Path>, descriptor: &Value) -> Result<Value> {
     exact_fields(descriptor, &["artifactRef", "bytes"])?;
     let hash = descriptor["artifactRef"]
         .as_str()
@@ -808,7 +840,7 @@ fn read_body(path: &Path, descriptor: &Value) -> Result<Value> {
         .as_u64()
         .filter(|bytes| *bytes <= MAX_SAFE_INTEGER)
         .ok_or_else(corrupt)?;
-    let body = fs::read(body_path(path, hash)).map_err(|_| corrupt())?;
+    let body = fs::read(body_path_in(path, artifacts_dir, hash)).map_err(|_| corrupt())?;
     #[cfg(test)]
     BODY_READ_BYTES.with(|cell| cell.set(cell.get().saturating_add(body.len() as u64)));
     if body.len() as u64 != bytes || digest(&body) != hash {

@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.6.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.7.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-11-30 声明式存储布局、中性锁文件名、会话级排他锁与跨语言独立审计（v0.7.0 三语言齐平归档）
+
+[v0-7-0-storage-layout-and-session-locks](../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/tasks.md) 在 TypeScript、Python、Rust 三套原生 SDK 同步落地声明式 `storage` 布局与双粒度排他锁（默认中性 `.lock` + 内聚 `'per-session-dir'` 布局、`'flat'` 兼容布局、`sessionsDir` 与 `journalFile` 自定义、可选 `lockScope: 'session'` 多进程并发锁与跨进程无锁只读 `forkSession(pointId)`），并经三语言各自多轮独立架构审查（全部 **`0 P0 / 0 P1 / 0 P2 — Approved`**）及 **Claude Opus 5.5（`claude-opus-5-5-high`）** 跨语言独立审计，完整关闭全部 4 项 P1 与跨语言 P2 齐平项（POSIX `(dev, ino)` 过期 inode 防脑裂、未打开崩溃会话 `deleteSession` 只读 `pointReady` 对齐、大小写不敏感文件系统文件身份别名防线、启动期 `409 storage-layout-mismatch` 防护、UTF-8 字节长度口径统一与 TS MCP 建连防泄漏）：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**335/335 通过**（含 `v0-7-0-storage-layout-and-session-locks.test.ts` 全套多进程并发、`SIGKILL` 恢复、stale-inode 重试、未打开崩溃删除、APFS 别名拦截与布局错配回归） | `npm run test:package`：**PASS**（`0.7.0`, 203 entries, 8 prompts）；`examples/macro-observatory` 127/127 通过（+ 1 环境跳过） | **PASS / GO**（3 轮单语言审查 + Opus 5.5 跨语言闭环） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**190 passed, 380 subtests passed**（含 `test_v0_7_0_storage_layout_and_session_locks.py` 全套多进程、POSIX stale-inode、`fork_session` 跨 `await`、APFS 别名与布局错配回归） | `.venv/bin/python scripts/check-package.py`（及 `--mcp`）：**OK**（`solaris_agent-0.7.0-py3-none-any.whl`, 115 entries, 8 prompts） | **PASS / GO**（2 轮单语言审查 + Opus 5.5 跨语言闭环） |
+| **Rust** | `cargo test --offline --locked --all-features`：**246 passed, 0 failed**（含 `v0_7_0_storage_layout_and_session_locks.rs` 13 项多线程竞态压测、future 取消防锁泄漏、APFS 别名与布局错配回归） | `python/.venv/bin/python rust/scripts/check-package.py`：**OK**（`solaris-agent-0.7.0.crate`, 154 entries, 8 prompts；已清理 `rust/target`） | **PASS / GO**（2 轮单语言审查 + Opus 5.5 跨语言闭环） |
 
 ## 2026-11-30 通用结算裁决器、可选任务黑板、动态子对话隔离与原生跨会话分叉（v0.6.0 三语言齐平与独立 Carbon 审查归档）
 

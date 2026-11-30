@@ -89,18 +89,27 @@ def _safe_int(value, minimum: int) -> int | None:
     return None
 
 
-def index_directory_for(journal_path) -> str:
-    """The ``.index`` directory beside one journal file."""
+def index_directory_for(journal_path, index_dir=None) -> str:
+    """The derived index directory for one journal file."""
+    if index_dir is not None:
+        return str(index_dir)
     path = str(journal_path)
     if path.endswith(".jsonl"):
         return path[:-len(".jsonl")] + ".index"
     return path + ".index"
 
 
-def source_identity_of(journal_path) -> dict:
-    """Channel is the parent directory name; session id is the file stem."""
+def source_identity_of(
+    journal_path,
+    session_id: str | None = None,
+    channel: str | None = None,
+) -> dict:
+    """Session identity using explicit ``session_id``/``channel`` when supplied."""
     path = Path(journal_path)
-    return {"channel": path.parent.name, "sessionId": path.stem}
+    return {
+        "channel": path.parent.name if channel is None else channel,
+        "sessionId": path.stem if session_id is None else session_id,
+    }
 
 
 def value_digest_of(value) -> str:
@@ -328,15 +337,17 @@ def _rows_aligned(rows, manifest) -> bool:
 
 def classify_source(journal_path, observation: dict, *, verify_index=False,
                     stat_signals=False, logged_channel=None,
-                    from_data: bytes | None = None) -> dict:
+                    from_data: bytes | None = None,
+                    index_dir=None, session_id: str | None = None,
+                    channel: str | None = None) -> dict:
     """Whether the sidecar may be trusted for the observed journal.
 
     Every reject reason discards the candidate as a whole. Stat timestamps are
     a same-length mismatch signal only; the frontier line digest is the hit.
     Inode is not part of the binding.
     """
-    index_dir = index_directory_for(journal_path)
-    manifest_path = os.path.join(index_dir, "manifest.json")
+    resolved_index_dir = index_directory_for(journal_path, index_dir)
+    manifest_path = os.path.join(resolved_index_dir, "manifest.json")
     try:
         parsed = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
         manifest = _manifest_shape(parsed)
@@ -349,7 +360,7 @@ def classify_source(journal_path, observation: dict, *, verify_index=False,
     if (manifest["indexVersion"] != INDEX_VERSION
             or manifest["verification"]["family"] != VALIDATION_FAMILY):
         return _reject(UNSUPPORTED_VERSION)
-    identity = source_identity_of(journal_path)
+    identity = source_identity_of(journal_path, session_id=session_id, channel=channel)
     if (manifest["session"]["channel"] != identity["channel"]
             or manifest["session"]["sessionId"] != identity["sessionId"]):
         return _reject(SESSION_MISMATCH)
@@ -377,7 +388,8 @@ def classify_source(journal_path, observation: dict, *, verify_index=False,
             return _reject(CTIME_CHANGED)
     rows = None
     if verify_index:
-        generation_path = os.path.join(index_dir, "g", manifest["index"]["generation"] + ".idx")
+        generation_path = os.path.join(
+            resolved_index_dir, "g", manifest["index"]["generation"] + ".idx")
         try:
             data = Path(generation_path).read_bytes()
         except OSError:
@@ -413,7 +425,8 @@ def _rows_cover_prefix(rows) -> bool:
     return True
 
 
-def build_manifest(*, journal_path, rows, generation_bytes: bytes, stat: dict) -> dict:
+def build_manifest(*, journal_path, rows, generation_bytes: bytes, stat: dict,
+                   session_id: str | None = None, channel: str | None = None) -> dict:
     """Manifest of one publication. ``stat.size`` must equal the frontier end."""
     if not rows or len(rows) != rows[-1]["seq"] or not _rows_cover_prefix(rows):
         raise ValueError("publication rows must cover 1..seq from offset 0")
@@ -421,7 +434,7 @@ def build_manifest(*, journal_path, rows, generation_bytes: bytes, stat: dict) -
     if stat["size"] != last["offset"] + last["length"]:
         raise ValueError("journal size moved during publication")
     generation = _sha256(generation_bytes)
-    identity = source_identity_of(journal_path)
+    identity = source_identity_of(journal_path, session_id=session_id, channel=channel)
     return {
         "indexVersion": INDEX_VERSION,
         "session": {

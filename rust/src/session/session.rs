@@ -456,7 +456,10 @@ pub struct Session {
     resolve_credential_fn: CredentialResolverFn,
     resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
     protocol: Option<Arc<dyn Protocol>>,
+    on_closing: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     on_close: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    on_close_fired: AtomicBool,
+    close_done_tx: watch::Sender<bool>,
     state: Mutex<SessionState>,
     resources_closed: AtomicBool,
     in_flight_directives: Mutex<HashMap<(String, String), InFlightSlot>>,
@@ -482,6 +485,7 @@ impl Session {
     pub(crate) fn new(
         session_id: String,
         journal: Journal,
+        artifacts_dir: PathBuf,
         profiles: BTreeMap<String, ProfileDefinition>,
         providers: BTreeMap<String, Value>,
         registered_tools: BTreeMap<String, ToolDefinition>,
@@ -489,12 +493,9 @@ impl Session {
         resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
         protocol: Option<Arc<dyn Protocol>>,
         on_interaction: Option<InteractionCallbackFn>,
+        on_closing: Option<Arc<dyn Fn(&str) + Send + Sync>>,
         on_close: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     ) -> Arc<Self> {
-        let jpath = journal.path().to_path_buf();
-        let stem = jpath.file_stem().unwrap_or_default().to_string_lossy();
-        let artifacts_dir = jpath.with_file_name(format!("{stem}.artifacts"));
-
         let max_bg = journal
             .records()
             .get(SESSION_META_KEY)
@@ -514,6 +515,7 @@ impl Session {
             .unwrap_or(0);
 
         let watch_hub = WatchHub::new(128);
+        let (close_done_tx, _) = watch::channel(false);
         let session = Arc::new(Self {
             session_id,
             artifacts_dir,
@@ -523,7 +525,10 @@ impl Session {
             resolve_credential_fn,
             resolve_spawn_metadata,
             protocol,
+            on_closing,
             on_close,
+            on_close_fired: AtomicBool::new(false),
+            close_done_tx,
             state: Mutex::new(SessionState {
                 journal,
                 watch_hub: watch_hub.clone(),
@@ -549,6 +554,10 @@ impl Session {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.resources_closed.load(Ordering::SeqCst)
     }
 
     pub(crate) fn artifacts_dir(&self) -> &Path {
@@ -3403,8 +3412,48 @@ impl Session {
 
     pub async fn close(&self) {
         if self.resources_closed.swap(true, Ordering::SeqCst) {
+            let mut rx = self.close_done_tx.subscribe();
+            while !*rx.borrow_and_update() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
             return;
         }
+        // Notify host immediately before awaiting drain so concurrent open/fork/delete cannot grab a closing handle.
+        if let Some(ref cb) = self.on_closing {
+            cb(&self.session_id);
+        }
+
+        // RAII guard guarantees journal close, resource teardown, on_close (session lock release),
+        // and close_done broadcast ALWAYS fire even on future cancellation or panic.
+        struct CloseFinalizeGuard<'a> {
+            session: &'a Session,
+        }
+        impl Drop for CloseFinalizeGuard<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut st = self
+                        .session
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.closed = true;
+                    st.journal.close();
+                }
+                self.session.state_notify.notify_waiters();
+                self.session.interactions.close();
+                self.session.watch_hub.close();
+                if !self.session.on_close_fired.swap(true, Ordering::SeqCst)
+                    && let Some(ref cb) = self.session.on_close
+                {
+                    cb(&self.session.session_id);
+                }
+                self.session.close_done_tx.send_replace(true);
+            }
+        }
+        let _finalize_guard = CloseFinalizeGuard { session: self };
+
         // R2-P1-3: Wake any waiters parked in `when_idle(None)` immediately so they observe
         // `resources_closed == true` via `with_state()` and exit with `503 session-closed`.
         self.state_notify.notify_waiters();
@@ -3615,10 +3664,8 @@ impl Session {
         if !cancelled_hitl.is_empty() {
             self.interactions.finalize_settled_records(&cancelled_hitl);
         }
-        self.interactions.close();
-        self.watch_hub.close();
-        if let Some(ref cb) = self.on_close {
-            cb(&self.session_id);
-        }
+        // CloseFinalizeGuard::drop closes interactions/watch_hub, invokes on_close (releasing any
+        // held session lock AFTER journal close), and notifies all concurrent close() waiters.
+        drop(_finalize_guard);
     }
 }

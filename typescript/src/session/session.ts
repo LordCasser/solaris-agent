@@ -244,6 +244,8 @@ export type SessionRuntimeDeps = {
   readonly onInteraction?: InteractionHook;
   readonly resolveSpawnMetadata?: ResolveSpawnMetadata;
   readonly topologyPolicy?: TopologyPolicy;
+  readonly artifactsDir?: string;
+  readonly skillsPath?: string;
   readonly onClose?: () => void;
 };
 
@@ -281,11 +283,12 @@ export class Session {
   private branchRecords = new Map<string, unknown>();
   private currentAvailableHash: string;
   private closed = false;
+  private closePromise: Promise<void> | null = null;
 
   constructor(private readonly deps: SessionRuntimeDeps) {
     this.sessionId = deps.sessionId;
     this.journal = deps.journal;
-    this.artifactsDir = artifactsDirOf(deps.journal.path);
+    this.artifactsDir = deps.artifactsDir ?? artifactsDirOf(deps.journal.path);
     this.currentAvailableHash = deps.availableHash;
 
     const maxBgTasks = [...deps.profiles.values()].reduce(
@@ -335,7 +338,7 @@ export class Session {
     });
 
     // Capture frozen skill snapshot across all configured profiles.
-    captureSkillSnapshot(deps.journal.path, deps.profiles.values());
+    captureSkillSnapshot(deps.journal.path, deps.profiles.values(), deps.skillsPath);
 
     const initChanges: Change[] = [
       ...changes,
@@ -1214,24 +1217,35 @@ export class Session {
     }
   }
 
-  /** Cleanly shut down this Session: drain schedulers, background tasks, compactions & sidebands, close watchers cleanly, then close journal. */
-  async close(): Promise<void> {
-    if (this.closed) return;
+  /** Whether this Session has started or completed closing. */
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  /** Cleanly shut down this Session: single-flight drain schedulers, background tasks, compactions & sidebands, close watchers cleanly, then close journal and fire onClose. */
+  close(): Promise<void> {
+    if (this.closePromise !== null) return this.closePromise;
     this.closed = true;
-    this.sessionAbort.abort(new ServiceError('session-closed', 503));
-    this.interactionChannel.close();
-    for (const watcher of [...this.watchers]) {
-      watcher.close();
-    }
-    this.watchers.clear();
-    for (const driver of [...this.drivers.values()]) {
-      await driver.stopForClose().catch(() => undefined);
-    }
-    await this.backgroundTasks.close(2_000);
-    await this.whenIdle().catch(() => undefined);
-    await this.commitMutex.run(() => undefined).catch(() => undefined);
-    this.journal.close();
-    this.deps.onClose?.();
+    this.closePromise = (async () => {
+      this.sessionAbort.abort(new ServiceError('session-closed', 503));
+      this.interactionChannel.close();
+      for (const watcher of [...this.watchers]) {
+        watcher.close();
+      }
+      this.watchers.clear();
+      for (const driver of [...this.drivers.values()]) {
+        await driver.stopForClose().catch(() => undefined);
+      }
+      await this.backgroundTasks.close(2_000);
+      await this.whenIdle().catch(() => undefined);
+      await this.commitMutex.run(() => undefined).catch(() => undefined);
+      try {
+        this.journal.close();
+      } finally {
+        this.deps.onClose?.();
+      }
+    })();
+    return this.closePromise;
   }
 
   // ==================== Internal Core Plumbing ====================
@@ -1274,7 +1288,7 @@ export class Session {
     this.lastPublishedConvState.clear();
 
     // Load frozen skill snapshot if present.
-    this.skillSnapshot = loadSkillSnapshot(this.journal.path);
+    this.skillSnapshot = loadSkillSnapshot(this.journal.path, this.deps.skillsPath);
   }
 
   private implementationStatus(): ImplementationView | null {

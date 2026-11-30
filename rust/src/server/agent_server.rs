@@ -1,13 +1,16 @@
-//! In-process AgentServer: Profile/Provider/Tool assembly, VolumeLock ownership, and Session lifecycle.
+//! In-process AgentServer: declarative storage layout, Profile/Provider/Tool assembly,
+//! volume/session-scoped exclusive locks, and Session lifecycle.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use tokio::sync::{Notify, watch};
 
 use crate::core::model::selection::lookup_catalog_model;
 use crate::definitions::provider::validate_provider;
@@ -28,19 +31,21 @@ use crate::records::timeline::{
 use crate::server::implementation::compute_session_implementation_hash;
 use crate::session::timeline_commit::{commit_with_timeline, point_ready};
 use crate::session::{CredentialResolverFn, InteractionCallbackFn, Session};
-use crate::storage::{Journal, VolumeLock, remove_index_directory};
+use crate::storage::{
+    Journal, JournalOpenOptions, SessionPaths, StorageLayout, StorageLockScope, StorageOptions,
+    VolumeLock, cleanup_lock_file, detect_storage_layout_mismatch, is_valid_session_id,
+    list_stored_session_ids, remove_index_directory_at, session_paths_of, sessions_root_of,
+    validate_storage_options,
+};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
 
-fn valid_session_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 {
-        return false;
-    }
-    bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+const MAX_JOURNAL_RECORD_BYTES: usize = 1024 * 1024;
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn collect_referenced_hex_digests(text: &str) -> HashSet<String> {
@@ -69,56 +74,348 @@ fn collect_referenced_hex_digests(text: &str) -> HashSet<String> {
     out
 }
 
-fn copy_referenced_artifacts(
-    src_dir: &Path,
-    dst_dir: &Path,
-    referenced: &HashSet<String>,
-) -> std::io::Result<()> {
-    let mut created_dir = false;
-    for entry_res in fs::read_dir(src_dir)? {
-        let entry = entry_res?;
-        let src_path = entry.path();
-        if !src_path.is_file() {
-            continue;
+fn collect_image_part_artifacts(parts: Option<&Value>, required_files: &mut HashSet<String>) {
+    let Some(arr) = parts.and_then(Value::as_array) else {
+        return;
+    };
+    for part in arr {
+        if part.get("type").and_then(Value::as_str) == Some("image")
+            && let Some(aref) = part.get("artifactRef").and_then(Value::as_str)
+            && is_hex64(aref)
+        {
+            required_files.insert(format!("{aref}.bin"));
         }
-        let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if fname.starts_with('.') {
-            continue;
-        }
-        let stem = fname.split('.').next().unwrap_or_default();
-        if stem.len() != 64 || !referenced.contains(stem) {
-            continue;
-        }
-        if !created_dir {
-            fs::create_dir_all(dst_dir)?;
-            created_dir = true;
-        }
-        let dst_path = dst_dir.join(&fname);
-        if dst_path.exists() {
-            continue;
-        }
-        if fs::hard_link(&src_path, &dst_path).is_err() {
-            let data = fs::read(&src_path)?;
-            let tmp_path = dst_dir.join(format!(".fork-art-{}-{}", new_ref(), fname));
-            let mut f = File::create(&tmp_path)?;
-            f.write_all(&data)?;
-            f.sync_all()?;
-            drop(f);
-            if let Err(err) = fs::rename(&tmp_path, &dst_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
+    }
+}
+
+/// Match ONLY an exact storage-owned 2-key JSON artifact descriptor `{"artifactRef": <64-hex>, "bytes": <u64>}`.
+/// Never misclassifies opaque inline business objects (e.g. inline `prepared` or `metadata`)!
+fn collect_exact_json_descriptor(val: Option<&Value>, required_files: &mut HashSet<String>) {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return;
+    };
+    if obj.len() == 2
+        && let Some(aref) = obj.get("artifactRef").and_then(Value::as_str)
+        && is_hex64(aref)
+        && obj.get("bytes").and_then(Value::as_u64).is_some()
+    {
+        required_files.insert(format!("{aref}.json"));
+    }
+}
+
+fn collect_tool_call_argument_artifacts(
+    tool_calls: Option<&Value>,
+    required_files: &mut HashSet<String>,
+) {
+    let Some(arr) = tool_calls.and_then(Value::as_array) else {
+        return;
+    };
+    for tc in arr {
+        collect_exact_json_descriptor(tc.get("arguments"), required_files);
+    }
+}
+
+/// Extract every authoritative storage-owned artifact filename referenced by forked batches.
+/// Inspects ONLY storage-owned schema slots keyed by `ch.id`, never opaque business payloads
+/// (`metadata`, inline `evidence.value`, inline `prepared`, `turn.output`, `post-event`, or text).
+fn collect_required_artifact_files(rewritten_batches: &[(u64, Vec<Value>)]) -> HashSet<String> {
+    // Track each `call:*` record's FINAL status at the fork cut point so an earlier `running`
+    // batch for a call that already settled (`succeeded`/`failed`/`not-executed`/`backgrounded`)
+    // never falsely demands an inline `prepared` parameter as a missing artifact.
+    let mut latest_call_status: HashMap<&str, &str> = HashMap::new();
+    for (_, changes) in rewritten_batches {
+        for ch in changes {
+            if let Some(id) = ch["id"].as_str()
+                && id.starts_with("call:")
+                && let Some(status) = ch["value"].get("status").and_then(Value::as_str)
+            {
+                latest_call_status.insert(id, status);
             }
         }
     }
-    #[cfg(unix)]
-    if created_dir
-        && let Ok(df) = File::open(dst_dir)
-    {
-        let _ = df.sync_all();
+
+    let mut required = HashSet::new();
+    for (_, changes) in rewritten_batches {
+        for ch in changes {
+            let Some(id) = ch["id"].as_str() else {
+                continue;
+            };
+            let val = &ch["value"];
+            if !val.is_object() {
+                continue;
+            }
+            if id.starts_with("request:") {
+                collect_exact_json_descriptor(val.get("resultBody"), &mut required);
+                if let Some(msgs) = val.get("messages").and_then(Value::as_array) {
+                    for msg in msgs {
+                        collect_image_part_artifacts(msg.get("parts"), &mut required);
+                        collect_tool_call_argument_artifacts(msg.get("toolCalls"), &mut required);
+                    }
+                }
+            } else if id.starts_with("attempt:") {
+                collect_tool_call_argument_artifacts(val.get("toolCalls"), &mut required);
+            } else if id.starts_with("call:") {
+                collect_exact_json_descriptor(val.get("evidence"), &mut required);
+                collect_exact_json_descriptor(val.get("rawArguments"), &mut required);
+                // Terminal calls (`succeeded`/`failed`/`not-executed`/`backgrounded`) never re-execute
+                // `prepared`; treat a 2-key `{artifactRef, bytes > 65536}` on terminal calls as optional
+                // (opportunistically copied via `referenced_digests` if present on disk) so inline
+                // business parameters matching that shape never falsely abort a healthy fork.
+                let is_terminal = matches!(
+                    latest_call_status.get(id).copied(),
+                    Some("succeeded" | "failed" | "not-executed" | "backgrounded")
+                );
+                if !is_terminal
+                    && let Some(prep_obj) = val.get("prepared").and_then(Value::as_object)
+                    && prep_obj.len() == 2
+                    && let Some(aref) = prep_obj.get("artifactRef").and_then(Value::as_str)
+                    && is_hex64(aref)
+                    && prep_obj
+                        .get("bytes")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|b| b > 65_536)
+                {
+                    required.insert(format!("{aref}.json"));
+                }
+                if let Some(s) = val.get("argumentsRef").and_then(Value::as_str)
+                    && is_hex64(s)
+                {
+                    required.insert(format!("{s}.json"));
+                } else {
+                    collect_exact_json_descriptor(val.get("argumentsRef"), &mut required);
+                }
+                if !is_terminal {
+                    if let Some(s) = val.get("preparedRef").and_then(Value::as_str)
+                        && is_hex64(s)
+                    {
+                        required.insert(format!("{s}.json"));
+                    } else {
+                        collect_exact_json_descriptor(val.get("preparedRef"), &mut required);
+                    }
+                }
+                if let Some(digest) = val
+                    .get("continuation")
+                    .and_then(|c| c.get("digest"))
+                    .and_then(Value::as_str)
+                {
+                    let raw = digest.strip_prefix("sha256:").unwrap_or(digest);
+                    if is_hex64(raw) {
+                        required.insert(format!("{raw}.json"));
+                    }
+                }
+                collect_image_part_artifacts(val.get("receiptParts"), &mut required);
+            } else if (id.starts_with("conv:") && id.contains(":msg:"))
+                || id.starts_with("message:")
+            {
+                collect_image_part_artifacts(val.get("parts"), &mut required);
+                collect_tool_call_argument_artifacts(val.get("toolCalls"), &mut required);
+            } else if id.starts_with("directive:") || id.contains(":pending-directive:") {
+                collect_image_part_artifacts(val.get("parts"), &mut required);
+                collect_image_part_artifacts(val.get("messageParts"), &mut required);
+                if let Some(behaviors) = val.get("behaviors").and_then(Value::as_array) {
+                    for b in behaviors {
+                        collect_image_part_artifacts(b.get("parts"), &mut required);
+                    }
+                }
+            }
+        }
+    }
+    required
+}
+
+fn link_or_atomic_copy(src_path: &Path, dst_dir: &Path, fname: &str) -> io::Result<()> {
+    let dst_path = dst_dir.join(fname);
+    if dst_path.exists() {
+        return Ok(());
+    }
+    if fs::hard_link(src_path, &dst_path).is_err() {
+        let data = fs::read(src_path)?;
+        let tmp_path = dst_dir.join(format!(".fork-art-{}-{}", new_ref(), fname));
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+        drop(f);
+        if let Err(err) = fs::rename(&tmp_path, &dst_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
     Ok(())
+}
+
+/// Copy all required artifacts (failing strictly if any vanishes concurrently) plus any other
+/// existing artifact files referenced by 64-hex digest in the forked payload.
+fn copy_fork_artifacts(
+    src_paths: &SessionPaths,
+    dst_paths: &SessionPaths,
+    required_files: &HashSet<String>,
+    referenced_digests: &HashSet<String>,
+) -> io::Result<()> {
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut ensure_dir = |dir: &Path| -> io::Result<()> {
+        if !created_dirs.contains(dir) {
+            fs::create_dir_all(dir)?;
+            created_dirs.insert(dir.to_path_buf());
+        }
+        Ok(())
+    };
+
+    // 1. Verify and copy every required artifact file strictly.
+    for fname in required_files {
+        let primary_src = src_paths.artifacts_dir.join(fname);
+        if primary_src.is_file() {
+            ensure_dir(&dst_paths.artifacts_dir)?;
+            link_or_atomic_copy(&primary_src, &dst_paths.artifacts_dir, fname)?;
+            continue;
+        }
+        if src_paths.response_artifacts_dir != src_paths.artifacts_dir {
+            let alt_src = src_paths.response_artifacts_dir.join(fname);
+            if alt_src.is_file() {
+                ensure_dir(&dst_paths.response_artifacts_dir)?;
+                link_or_atomic_copy(&alt_src, &dst_paths.response_artifacts_dir, fname)?;
+                continue;
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("missing required source artifact: {fname}"),
+        ));
+    }
+
+    // 2. Also link/copy any remaining referenced digest files present in source artifact directories.
+    let copy_dir_matches = |src_dir: &Path,
+                            dst_dir: &Path,
+                            ensure: &mut dyn FnMut(&Path) -> io::Result<()>|
+     -> io::Result<()> {
+        if referenced_digests.is_empty() || !src_dir.is_dir() {
+            return Ok(());
+        }
+        for entry_res in fs::read_dir(src_dir)? {
+            let entry = entry_res?;
+            let src_path = entry.path();
+            if !src_path.is_file() {
+                continue;
+            }
+            let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if fname.starts_with('.') {
+                continue;
+            }
+            let stem = fname.split('.').next().unwrap_or_default();
+            if stem.len() != 64 || !referenced_digests.contains(stem) {
+                continue;
+            }
+            ensure(dst_dir)?;
+            link_or_atomic_copy(&src_path, dst_dir, &fname)?;
+        }
+        Ok(())
+    };
+
+    copy_dir_matches(
+        &src_paths.artifacts_dir,
+        &dst_paths.artifacts_dir,
+        &mut ensure_dir,
+    )?;
+    if src_paths.response_artifacts_dir != src_paths.artifacts_dir {
+        copy_dir_matches(
+            &src_paths.response_artifacts_dir,
+            &dst_paths.response_artifacts_dir,
+            &mut ensure_dir,
+        )?;
+    }
+
+    #[cfg(unix)]
+    for dir in created_dirs {
+        if let Ok(df) = File::open(&dir) {
+            let _ = df.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Atomically remove session artifacts and release `held_lock` without ANY post-unlock recursive
+/// deletion or lock-file unlink race against concurrent creators.
+fn locked_cleanup_session_paths(
+    sessions_root: &Path,
+    paths: &SessionPaths,
+    mut held_lock: Option<VolumeLock>,
+    owns_session_dir: bool,
+) {
+    if paths.layout == StorageLayout::PerSessionDir
+        && let Some(ref sdir) = paths.session_dir
+    {
+        if owns_session_dir {
+            let staging_candidate = sessions_root.join(format!(".delete-{}", new_ref()));
+            let staging_dir = match fs::rename(sdir, &staging_candidate) {
+                Ok(()) => Some(staging_candidate),
+                Err(_) => {
+                    // Fallback (e.g. Windows lock preventing directory rename): delete data while locked.
+                    let _ = fs::remove_file(&paths.journal_path);
+                    let _ = fs::remove_dir_all(&paths.artifacts_dir);
+                    if paths.response_artifacts_dir != paths.artifacts_dir {
+                        let _ = fs::remove_dir_all(&paths.response_artifacts_dir);
+                    }
+                    let _ = remove_index_directory_at(&paths.index_dir);
+                    None
+                }
+            };
+            if let Some(mut lk) = held_lock.take() {
+                lk.close();
+            }
+            if let Some(staging) = staging_dir {
+                let _ = fs::remove_dir_all(&staging);
+            } else {
+                cleanup_lock_file(&paths.lock_path);
+                // Strictly non-recursive rmdir: never destroy a concurrently recreated directory.
+                let _ = fs::remove_dir(sdir);
+            }
+            return;
+        }
+
+        // Rollback on a pre-existing session directory we did NOT create: remove only our data
+        // and stage-rename our lock file while still holding the lock.
+        let _ = fs::remove_file(&paths.journal_path);
+        let _ = fs::remove_dir_all(&paths.artifacts_dir);
+        if paths.response_artifacts_dir != paths.artifacts_dir {
+            let _ = fs::remove_dir_all(&paths.response_artifacts_dir);
+        }
+        let _ = remove_index_directory_at(&paths.index_dir);
+        if let Some(mut lk) = held_lock.take() {
+            let staging_lock = paths
+                .lock_dir
+                .join(format!(".delete-lock-{}", new_ref()));
+            let staged = fs::rename(&paths.lock_path, &staging_lock).is_ok();
+            lk.close();
+            if staged {
+                let _ = fs::remove_file(&staging_lock);
+            } else {
+                cleanup_lock_file(&paths.lock_path);
+            }
+        }
+        return;
+    }
+
+    // Flat layout: remove ONLY `<sid>.jsonl`, `<sid>.artifacts`, `<sid>.index` (NEVER `sessions_root.join(sid)`!).
+    let _ = fs::remove_file(&paths.journal_path);
+    let _ = fs::remove_dir_all(&paths.artifacts_dir);
+    if paths.response_artifacts_dir != paths.artifacts_dir {
+        let _ = fs::remove_dir_all(&paths.response_artifacts_dir);
+    }
+    let _ = remove_index_directory_at(&paths.index_dir);
+
+    if let Some(mut lk) = held_lock.take() {
+        let staging_lock = paths
+            .lock_dir
+            .join(format!(".delete-lock-{}", new_ref()));
+        let staged = fs::rename(&paths.lock_path, &staging_lock).is_ok();
+        lk.close();
+        if staged {
+            let _ = fs::remove_file(&staging_lock);
+        } else {
+            cleanup_lock_file(&paths.lock_path);
+        }
+    }
 }
 
 /// Read-only context passed to [`AgentServerOptions::resolve_spawn_metadata`] when `conversation_spawn` creates a child conversation.
@@ -145,6 +442,7 @@ pub struct ForkSessionOptions {
 
 pub struct AgentServerOptions {
     pub data_dir: PathBuf,
+    pub storage: StorageOptions,
     pub profiles: Vec<ProfileDefinition>,
     pub providers: Vec<Value>,
     pub registered_tools: Vec<ToolDefinition>,
@@ -163,6 +461,7 @@ impl AgentServerOptions {
     ) -> Self {
         Self {
             data_dir: data_dir.into(),
+            storage: StorageOptions::default(),
             profiles,
             providers,
             registered_tools: Vec::new(),
@@ -172,6 +471,36 @@ impl AgentServerOptions {
             protocol: None,
             on_interaction: None,
         }
+    }
+
+    pub fn with_storage(mut self, storage: StorageOptions) -> Self {
+        self.storage = storage;
+        self
+    }
+
+    pub fn with_lock_scope(mut self, lock_scope: StorageLockScope) -> Self {
+        self.storage.lock_scope = lock_scope;
+        self
+    }
+
+    pub fn with_lock_file(mut self, lock_file: impl Into<String>) -> Self {
+        self.storage.lock_file = lock_file.into();
+        self
+    }
+
+    pub fn with_layout(mut self, layout: StorageLayout) -> Self {
+        self.storage.layout = layout;
+        self
+    }
+
+    pub fn with_sessions_dir(mut self, sessions_dir: impl Into<String>) -> Self {
+        self.storage.sessions_dir = sessions_dir.into();
+        self
+    }
+
+    pub fn with_journal_file(mut self, journal_file: impl Into<String>) -> Self {
+        self.storage.journal_file = journal_file.into();
+        self
     }
 }
 
@@ -194,11 +523,161 @@ impl CreateSessionOptions {
     }
 }
 
-/// In-process Solaris Agent host holding exclusive VolumeLock and Session registry.
+/// Underlying filesystem identity of a journal file for case-insensitive FS alias detection
+/// (macOS APFS / Windows NTFS) while preserving full case-sensitive `sessionId` compatibility.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FileIdentity {
+    #[cfg(unix)]
+    Unix { dev: u64, ino: u64 },
+    #[cfg(not(unix))]
+    CanonicalPath(String),
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some(FileIdentity::Unix {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let canonical = fs::canonicalize(path).ok()?;
+        Some(FileIdentity::CanonicalPath(
+            canonical.to_string_lossy().to_ascii_lowercase(),
+        ))
+    }
+}
+
+/// Fast zero-side-effect check of line 1's `session:meta.sessionId` before opening a writable
+/// `Journal` (prevents tail repair or derived index mutation when a case-insensitive alias path
+/// resolves to another session's file). Returns `404 session-not-found` only when line 1 parses
+/// cleanly with an authoritative `session:meta.sessionId != expected_session_id`; otherwise defers
+/// full validation to `Journal::open_with`.
+fn verify_readonly_meta_session_id(journal_path: &Path, expected_session_id: &str) -> Result<()> {
+    let Ok(file) = File::open(journal_path) else {
+        return Ok(());
+    };
+    let mut reader = io::BufReader::new(file);
+    let mut first_line = String::new();
+    let Ok(n) = io::BufRead::read_line(&mut reader, &mut first_line) else {
+        return Ok(());
+    };
+    if n == 0 || !first_line.ends_with('\n') {
+        return Ok(());
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&first_line) else {
+        return Ok(());
+    };
+    if let Some(changes) = parsed.get("changes").and_then(Value::as_array) {
+        for ch in changes {
+            if ch.get("id").and_then(Value::as_str) == Some(SESSION_META_KEY)
+                && let Some(meta_sid) = ch
+                    .get("value")
+                    .and_then(|v| v.get("sessionId"))
+                    .and_then(Value::as_str)
+            {
+                if meta_sid != expected_session_id {
+                    return Err(Error::new("session-not-found", 404)
+                        .with_details(json!({"sessionId": expected_session_id})));
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ServerLifecycle {
+    closed: bool,
+    /// In-flight server lifecycle operations (`create_session`, `open_session`, `delete_session`, `fork_session`).
+    active_ops: usize,
+    /// Sessions actively draining inside `Session::close()` (inserted by `on_closing`, cleared ONLY by `on_close`).
+    closing: HashSet<String>,
+    /// Sessions currently owned exclusively by an in-flight server operation (cleared ONLY by `ServerOpGuard::drop`).
+    exclusive_ops: HashSet<String>,
+    /// Canonical `sessionId` indexed by live journal `FileIdentity` (registered on open/create/fork, cleared on close).
+    open_by_identity: HashMap<FileIdentity, String>,
+    /// Reverse index from canonical `sessionId` to its registered journal `FileIdentity` for O(1) teardown.
+    identity_by_session: HashMap<String, FileIdentity>,
+    /// Journal `FileIdentity` entries currently undergoing `delete_session` cleanup (cleared by RAII guard).
+    deleting_by_identity: HashSet<FileIdentity>,
+}
+
+/// RAII tracker for an in-flight `delete_session` journal `FileIdentity`.
+struct DeletingIdentityGuard<'a> {
+    lifecycle: &'a Mutex<ServerLifecycle>,
+    notify: &'a Notify,
+    identity: FileIdentity,
+}
+
+impl Drop for DeletingIdentityGuard<'_> {
+    fn drop(&mut self) {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deleting_by_identity
+            .remove(&self.identity);
+        self.notify.notify_waiters();
+    }
+}
+
+/// RAII tracker for an in-flight server lifecycle operation and optional per-session exclusivity.
+struct ServerOpGuard<'a> {
+    lifecycle: &'a Mutex<ServerLifecycle>,
+    notify: &'a Notify,
+    exclusive_session_id: Option<String>,
+}
+
+impl Drop for ServerOpGuard<'_> {
+    fn drop(&mut self) {
+        let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        lc.active_ops = lc.active_ops.saturating_sub(1);
+        if let Some(ref sid) = self.exclusive_session_id {
+            lc.exclusive_ops.remove(sid);
+        }
+        drop(lc);
+        self.notify.notify_waiters();
+    }
+}
+
+/// RAII owner of a per-session `VolumeLock` transferred out of `session_locks` (or newly acquired).
+/// Guarantees `VolumeLock::close()` executes even if an async operation (e.g. `delete_session`)
+/// is cancelled/dropped mid-await, preventing `session_locks` / global `OWNERS` leaks.
+struct HeldSessionLockGuard(Option<VolumeLock>);
+
+impl HeldSessionLockGuard {
+    fn new(lock: Option<VolumeLock>) -> Self {
+        Self(lock)
+    }
+
+    fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn take(&mut self) -> Option<VolumeLock> {
+        self.0.take()
+    }
+}
+
+impl Drop for HeldSessionLockGuard {
+    fn drop(&mut self) {
+        if let Some(mut lk) = self.0.take() {
+            lk.close();
+        }
+    }
+}
+
+/// In-process Solaris Agent host holding volume/session exclusive ownership locks and Session registry.
 pub struct AgentServer {
     data_dir: PathBuf,
-    sessions_dir: PathBuf,
+    storage: StorageOptions,
+    sessions_root: PathBuf,
     lock: Mutex<Option<VolumeLock>>,
+    session_locks: Arc<Mutex<HashMap<String, VolumeLock>>>,
     profiles: BTreeMap<String, ProfileDefinition>,
     providers: BTreeMap<String, Value>,
     registered_tools: BTreeMap<String, ToolDefinition>,
@@ -209,44 +688,297 @@ pub struct AgentServer {
     open_sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     #[cfg(feature = "mcp")]
     mcp_connections: Mutex<Vec<Arc<crate::core::tool::mcp::McpConnection>>>,
-    closed: AtomicBool,
+    lifecycle: Arc<Mutex<ServerLifecycle>>,
+    lifecycle_notify: Arc<Notify>,
+    close_done_tx: watch::Sender<bool>,
 }
 
 impl AgentServer {
     fn ensure_open(&self) -> Result<()> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+        {
             return Err(Error::new("server-closed", 503));
         }
         Ok(())
     }
 
-    fn session_path(&self, session_id: &str) -> Result<PathBuf> {
-        if !valid_session_id(session_id) {
+    fn transitioning_error(&self, session_id: &str) -> Error {
+        if self.storage.lock_scope == StorageLockScope::Session {
+            Error::new("session-already-open", 409).with_details(json!({
+                "constraint": "storage-owner",
+                "sessionId": session_id,
+            }))
+        } else {
+            Error::new("session-busy", 409).with_details(json!({"sessionId": session_id}))
+        }
+    }
+
+    fn paths_for(&self, session_id: &str) -> Result<SessionPaths> {
+        if !is_valid_session_id(session_id) {
             return Err(Error::new("invalid-session-id", 400)
                 .with_details(json!({"sessionId": session_id})));
         }
-        Ok(self.sessions_dir.join(format!("{session_id}.jsonl")))
+        Ok(session_paths_of(&self.data_dir, &self.storage, session_id))
+    }
+
+    /// Construct `(registered, on_closing, on_close)` callbacks for a freshly built `Session`.
+    /// Callbacks are strict no-ops until `register_opened_session` flips `registered` to `true`,
+    /// guaranteeing unregistered rollback closes can NEVER evict a winner's `open_sessions`,
+    /// release a winner's lock, or mutate `lifecycle.closing`.
+    ///
+    /// Lock order strictly follows `lifecycle -> open_sessions -> session_locks`.
+    fn make_session_hooks(
+        &self,
+    ) -> (
+        Arc<AtomicBool>,
+        Arc<dyn Fn(&str) + Send + Sync>,
+        Arc<dyn Fn(&str) + Send + Sync>,
+    ) {
+        let registered = Arc::new(AtomicBool::new(false));
+        let reg_closing = Arc::clone(&registered);
+        let open_weak_closing = Arc::downgrade(&self.open_sessions);
+        let lc_closing = Arc::clone(&self.lifecycle);
+        let on_closing = Arc::new(move |closing_id: &str| {
+            if !reg_closing.load(Ordering::SeqCst) {
+                return;
+            }
+            // Record `closing` BEFORE removing from `open_sessions` under the same `lifecycle` lock
+            // so concurrent `delete_session` / `open_session` can never slip into the unopened branch!
+            let mut lc = lc_closing.lock().unwrap_or_else(|e| e.into_inner());
+            lc.closing.insert(closing_id.to_owned());
+            if let Some(open_map) = open_weak_closing.upgrade() {
+                open_map
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(closing_id);
+            }
+        });
+
+        let reg_close = Arc::clone(&registered);
+        let open_weak_close = Arc::downgrade(&self.open_sessions);
+        let locks_ref = Arc::clone(&self.session_locks);
+        let lc_close = Arc::clone(&self.lifecycle);
+        let notify_close = Arc::clone(&self.lifecycle_notify);
+        let on_close = Arc::new(move |closed_id: &str| {
+            if !reg_close.load(Ordering::SeqCst) {
+                return;
+            }
+            let held = {
+                let _lc = lc_close.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(open_map) = open_weak_close.upgrade() {
+                    open_map
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(closed_id);
+                }
+                // If `delete_session` already transferred lock ownership out of `session_locks`,
+                // `remove` returns `None` and `delete_session` retains exclusive lock ownership.
+                locks_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(closed_id)
+            };
+            // Release OS lock & global `OWNERS` BEFORE clearing `lc.closing`, `open_by_identity`, and waking waiters.
+            if let Some(mut lk) = held {
+                lk.close();
+            }
+            {
+                let mut lc = lc_close.lock().unwrap_or_else(|e| e.into_inner());
+                lc.closing.remove(closed_id);
+                if let Some(ident) = lc.identity_by_session.remove(closed_id)
+                    && lc.open_by_identity.get(&ident).map(String::as_str) == Some(closed_id)
+                {
+                    lc.open_by_identity.remove(&ident);
+                }
+            }
+            notify_close.notify_waiters();
+        });
+
+        (registered, on_closing, on_close)
+    }
+
+    fn acquire_existing_session_lock(&self, paths: &SessionPaths) -> Result<VolumeLock> {
+        if !paths.journal_path.is_file() {
+            return Err(Error::new("session-not-found", 404)
+                .with_details(json!({"sessionId": paths.session_id})));
+        }
+        // `create_dir = false` guarantees we NEVER resurrect a concurrently deleted session dir.
+        let mut lock = VolumeLock::acquire_with(
+            &paths.lock_dir,
+            &paths.lock_file,
+            Some(&paths.session_id),
+            false,
+        )?;
+        if !paths.journal_path.is_file() {
+            // Stage-rename orphan lock while STILL holding it before dropping.
+            let staging = paths
+                .lock_dir
+                .join(format!(".delete-lock-{}", new_ref()));
+            let staged = fs::rename(&paths.lock_path, &staging).is_ok();
+            lock.close();
+            if staged {
+                let _ = fs::remove_file(&staging);
+            } else {
+                cleanup_lock_file(&paths.lock_path);
+            }
+            return Err(Error::new("session-not-found", 404)
+                .with_details(json!({"sessionId": paths.session_id})));
+        }
+        Ok(lock)
+    }
+
+    fn acquire_new_session_lock(&self, paths: &SessionPaths) -> Result<(VolumeLock, bool)> {
+        let dir_created = paths.session_dir.as_ref().is_some_and(|d| !d.exists());
+        let mut lock = match VolumeLock::acquire_with(
+            &paths.lock_dir,
+            &paths.lock_file,
+            Some(&paths.session_id),
+            true,
+        ) {
+            Ok(lk) => lk,
+            Err(err) => {
+                if err.code == "session-already-open" && paths.journal_path.is_file() {
+                    return Err(Error::new("session-already-exists", 409)
+                        .with_details(json!({"sessionId": paths.session_id})));
+                }
+                return Err(err);
+            }
+        };
+        if paths.journal_path.is_file() {
+            lock.close();
+            return Err(Error::new("session-already-exists", 409)
+                .with_details(json!({"sessionId": paths.session_id})));
+        }
+        Ok((lock, dir_created))
+    }
+
+    fn open_journal_and_build_session(
+        &self,
+        session_id: &str,
+        paths: &SessionPaths,
+    ) -> Result<(Arc<Session>, Arc<AtomicBool>)> {
+        let journal = Journal::open_with(
+            &paths.journal_path,
+            JournalOpenOptions {
+                session_id: Some(session_id.to_owned()),
+                response_artifacts_dir: Some(paths.response_artifacts_dir.clone()),
+                index_dir: Some(paths.index_dir.clone()),
+                read_only: false,
+                initial_data: None,
+            },
+        )?;
+        let Some(meta) = journal.records().get(SESSION_META_KEY) else {
+            drop(journal);
+            return Err(Error::new("corrupt-session", 503));
+        };
+        if meta["sessionId"].as_str() != Some(session_id) {
+            // Drop without `journal.close()` so we NEVER overwrite the canonical session's
+            // derived index manifest with a case-alias `sessionId`.
+            drop(journal);
+            return Err(Error::new("session-not-found", 404)
+                .with_details(json!({"sessionId": session_id})));
+        }
+        let (registered, on_closing, on_close) = self.make_session_hooks();
+        let session = Session::new(
+            session_id.to_owned(),
+            journal,
+            paths.artifacts_dir.clone(),
+            self.profiles.clone(),
+            self.providers.clone(),
+            self.registered_tools.clone(),
+            Arc::clone(&self.resolve_credential),
+            self.resolve_spawn_metadata.clone(),
+            self.protocol.clone(),
+            self.on_interaction.clone(),
+            Some(on_closing),
+            Some(on_close),
+        );
+        Ok((session, registered))
+    }
+
+    fn register_opened_session(
+        &self,
+        session_id: &str,
+        session: &Arc<Session>,
+        registered: &AtomicBool,
+        acquired_lock: Option<VolumeLock>,
+        journal_identity: Option<FileIdentity>,
+    ) -> std::result::Result<(), (Error, Option<VolumeLock>)> {
+        let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.closed {
+            return Err((Error::new("server-closed", 503), acquired_lock));
+        }
+        if lc.closing.contains(session_id) {
+            return Err((self.transitioning_error(session_id), acquired_lock));
+        }
+        if let Some(ref ident) = journal_identity {
+            if lc
+                .open_by_identity
+                .get(ident)
+                .is_some_and(|other| other != session_id)
+            {
+                return Err((
+                    Error::new("session-already-open", 409).with_details(json!({
+                        "constraint": "storage-owner",
+                        "sessionId": session_id,
+                    })),
+                    acquired_lock,
+                ));
+            }
+            if lc.deleting_by_identity.contains(ident) {
+                return Err((
+                    Error::new("session-busy", 409)
+                        .with_details(json!({"sessionId": session_id})),
+                    acquired_lock,
+                ));
+            }
+        }
+        let mut open = self
+            .open_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if open.contains_key(session_id) {
+            return Err((
+                Error::new("session-already-exists", 409)
+                    .with_details(json!({"sessionId": session_id})),
+                acquired_lock,
+            ));
+        }
+        if let Some(lk) = acquired_lock {
+            self.session_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_id.to_owned(), lk);
+        }
+        if let Some(ident) = journal_identity {
+            lc.open_by_identity
+                .insert(ident.clone(), session_id.to_owned());
+            lc.identity_by_session.insert(session_id.to_owned(), ident);
+        }
+        open.insert(session_id.to_owned(), Arc::clone(session));
+        registered.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
 
+    pub fn storage(&self) -> &StorageOptions {
+        &self.storage
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<String>> {
         self.ensure_open()?;
-        let mut out = Vec::new();
-        if let Ok(entries) = fs::read_dir(&self.sessions_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                {
-                    out.push(stem.to_owned());
-                }
-            }
-        }
-        out.sort();
-        Ok(out)
+        Ok(list_stored_session_ids(
+            &self.data_dir,
+            &self.storage,
+            is_valid_session_id,
+        ))
     }
 
     /// Create a new durable Session initialized with root `main` Conversation and start safePoint (P2-4 atomic batch!).
@@ -256,12 +988,7 @@ impl AgentServer {
             Error::new("unknown-profile", 404).with_details(json!({"profileId": opts.profile_id}))
         })?;
         let sid = opts.session_id.unwrap_or_else(new_ref);
-        let path = self.session_path(&sid)?;
-        if self.open_sessions.lock().unwrap().contains_key(&sid) || path.exists() {
-            return Err(
-                Error::new("session-already-exists", 409).with_details(json!({"sessionId": sid}))
-            );
-        }
+        let paths = self.paths_for(&sid)?;
         if let Some(ref m) = opts.metadata
             && (!m.is_object() || m.to_string().len() > 16_384)
         {
@@ -287,7 +1014,73 @@ impl AgentServer {
             None => None,
         };
 
-        let mut journal = Journal::open(&path)?;
+        // Atomically acquire per-session exclusivity & `active_ops` under `lifecycle` (serializes
+        // concurrent `create_session`/`open_session`/`delete_session` on `sid` even in `Volume` scope).
+        let _op_guard = loop {
+            let mut notified = pin!(self.lifecycle_notify.notified());
+            notified.as_mut().enable();
+            let acquired = {
+                let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.closed {
+                    return Err(Error::new("server-closed", 503));
+                }
+                if lc.closing.contains(&sid) {
+                    return Err(self.transitioning_error(&sid));
+                }
+                if lc.exclusive_ops.contains(&sid) {
+                    None
+                } else {
+                    if self
+                        .open_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&sid)
+                        || paths.journal_path.exists()
+                    {
+                        return Err(Error::new("session-already-exists", 409)
+                            .with_details(json!({"sessionId": sid})));
+                    }
+                    lc.active_ops += 1;
+                    lc.exclusive_ops.insert(sid.clone());
+                    Some(ServerOpGuard {
+                        lifecycle: &self.lifecycle,
+                        notify: &self.lifecycle_notify,
+                        exclusive_session_id: Some(sid.clone()),
+                    })
+                }
+            };
+            if let Some(guard) = acquired {
+                break guard;
+            }
+            notified.await;
+        };
+
+        let (acquired_lock, dir_created) =
+            if self.storage.lock_scope == StorageLockScope::Session {
+                let (lk, created) = self.acquire_new_session_lock(&paths)?;
+                (Some(lk), created)
+            } else {
+                let created = paths.session_dir.as_ref().is_some_and(|d| !d.exists());
+                (None, created)
+            };
+
+        let mut journal = match Journal::open_with(
+            &paths.journal_path,
+            JournalOpenOptions {
+                session_id: Some(sid.clone()),
+                response_artifacts_dir: Some(paths.response_artifacts_dir.clone()),
+                index_dir: Some(paths.index_dir.clone()),
+                read_only: false,
+                initial_data: None,
+            },
+        ) {
+            Ok(j) => j,
+            Err(err) => {
+                locked_cleanup_session_paths(&self.sessions_root, &paths, acquired_lock, dir_created);
+                return Err(err);
+            }
+        };
+
         let impl_hash = compute_session_implementation_hash(
             &opts.profile_id,
             &self.profiles,
@@ -372,16 +1165,15 @@ impl AgentServer {
             Some(&initial_branch_id),
         ) {
             journal.close();
+            locked_cleanup_session_paths(&self.sessions_root, &paths, acquired_lock, dir_created);
             return Err(err);
         }
 
-        let map_ref = Arc::clone(&self.open_sessions);
-        let on_close = Arc::new(move |closed_id: &str| {
-            map_ref.lock().unwrap().remove(closed_id);
-        });
+        let (registered, on_closing, on_close) = self.make_session_hooks();
         let session = Session::new(
             sid.clone(),
             journal,
+            paths.artifacts_dir.clone(),
             self.profiles.clone(),
             self.providers.clone(),
             self.registered_tools.clone(),
@@ -389,100 +1181,299 @@ impl AgentServer {
             self.resolve_spawn_metadata.clone(),
             self.protocol.clone(),
             self.on_interaction.clone(),
+            Some(on_closing),
             Some(on_close),
         );
-        self.open_sessions
-            .lock()
-            .unwrap()
-            .insert(sid, Arc::clone(&session));
+        let journal_ident = file_identity(&paths.journal_path);
+        if let Err((err, returned_lock)) =
+            self.register_opened_session(&sid, &session, &registered, acquired_lock, journal_ident)
+        {
+            // `registered` is still false -> `session.close()` will NOT invoke host callbacks.
+            session.close().await;
+            locked_cleanup_session_paths(&self.sessions_root, &paths, returned_lock, dir_created);
+            return Err(err);
+        }
         Ok(session)
     }
 
     /// Open an existing session from disk (cold replay via Journal).
     pub async fn open_session(&self, session_id: &str) -> Result<Arc<Session>> {
-        self.ensure_open()?;
-        if let Some(existing) = self.open_sessions.lock().unwrap().get(session_id).cloned() {
-            return Ok(existing);
-        }
-        let path = self.session_path(session_id)?;
-        if !path.is_file() {
+        let paths = self.paths_for(session_id)?;
+
+        // Wait for any in-flight exclusive op (`open_session`/`create_session`/`delete_session`/`fork_session`)
+        // on `session_id` so concurrent dual-open returns the live handle idempotently and concurrent
+        // open+delete never resurrects a zombie empty `journal.jsonl`.
+        let _op_guard = loop {
+            let mut notified = pin!(self.lifecycle_notify.notified());
+            notified.as_mut().enable();
+            let step = {
+                let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.closed {
+                    return Err(Error::new("server-closed", 503));
+                }
+                if lc.closing.contains(session_id) {
+                    return Err(self.transitioning_error(session_id));
+                }
+                if let Some(existing) = self
+                    .open_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(session_id)
+                    .cloned()
+                {
+                    if existing.is_closing() {
+                        return Err(self.transitioning_error(session_id));
+                    }
+                    return Ok(existing);
+                }
+                // Case-insensitive filesystem alias guard: reject if the underlying journal file
+                // belongs to another currently open or deleting session.
+                if paths.journal_path.is_file()
+                    && let Some(ident) = file_identity(&paths.journal_path)
+                {
+                    if lc
+                        .open_by_identity
+                        .get(&ident)
+                        .is_some_and(|other| other != session_id)
+                    {
+                        return Err(Error::new("session-already-open", 409).with_details(json!({
+                            "constraint": "storage-owner",
+                            "sessionId": session_id,
+                        })));
+                    }
+                    if lc.deleting_by_identity.contains(&ident) {
+                        return Err(Error::new("session-busy", 409)
+                            .with_details(json!({"sessionId": session_id})));
+                    }
+                }
+                if lc.exclusive_ops.contains(session_id) {
+                    None
+                } else {
+                    lc.active_ops += 1;
+                    lc.exclusive_ops.insert(session_id.to_owned());
+                    Some(ServerOpGuard {
+                        lifecycle: &self.lifecycle,
+                        notify: &self.lifecycle_notify,
+                        exclusive_session_id: Some(session_id.to_owned()),
+                    })
+                }
+            };
+            if let Some(guard) = step {
+                break guard;
+            }
+            notified.await;
+        };
+
+        if !paths.journal_path.is_file() {
             return Err(Error::new("session-not-found", 404)
                 .with_details(json!({"sessionId": session_id})));
         }
-        let mut journal = Journal::open(&path)?;
-        if !journal.records().contains_key(SESSION_META_KEY) {
-            journal.close();
-            return Err(Error::new("corrupt-session", 503));
+        let acquired_lock = if self.storage.lock_scope == StorageLockScope::Session {
+            Some(self.acquire_existing_session_lock(&paths)?)
+        } else {
+            None
+        };
+        verify_readonly_meta_session_id(&paths.journal_path, session_id)?;
+        let (session, registered) = self.open_journal_and_build_session(session_id, &paths)?;
+        let journal_ident = file_identity(&paths.journal_path);
+        if let Err((err, mut returned_lock)) = self.register_opened_session(
+            session_id,
+            &session,
+            &registered,
+            acquired_lock,
+            journal_ident,
+        ) {
+            // `registered` is still false -> `session.close()` will NOT invoke host callbacks.
+            session.close().await;
+            if let Some(mut lk) = returned_lock.take() {
+                lk.close();
+            }
+            return Err(err);
         }
-        let map_ref = Arc::clone(&self.open_sessions);
-        let on_close = Arc::new(move |closed_id: &str| {
-            map_ref.lock().unwrap().remove(closed_id);
-        });
-        let session = Session::new(
-            session_id.to_owned(),
-            journal,
-            self.profiles.clone(),
-            self.providers.clone(),
-            self.registered_tools.clone(),
-            Arc::clone(&self.resolve_credential),
-            self.resolve_spawn_metadata.clone(),
-            self.protocol.clone(),
-            self.on_interaction.clone(),
-            Some(on_close),
-        );
-        self.open_sessions
-            .lock()
-            .unwrap()
-            .insert(session_id.to_owned(), Arc::clone(&session));
         Ok(session)
     }
 
     /// Delete a quiescent session's journal, artifacts, and index files; reject busy live OR cold sessions with 409 session-busy (P1-1, R2-P2-5).
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
-        self.ensure_open()?;
-        let path = self.session_path(session_id)?;
-        let opened = self.open_sessions.lock().unwrap().get(session_id).cloned();
+        let paths = self.paths_for(session_id)?;
+
+        // Atomically acquire per-session exclusivity, inspect `open_sessions`, reserve an open
+        // session for deletion, record `deleting_by_identity`, and transfer `session_locks[session_id]`
+        // into `HeldSessionLockGuard` under `lifecycle`.
+        // Lock order: `lifecycle -> open_sessions -> session_locks -> Session.state`.
+        // Separate declarations enforce drop order on future cancellation:
+        // `sess.close()` -> `held_lock` (closes VolumeLock) -> `_del_ident_guard` -> `_op_guard`.
+        let (op_guard, opened, taken_lock, del_ident) = loop {
+            let mut notified = pin!(self.lifecycle_notify.notified());
+            notified.as_mut().enable();
+            let acquired = {
+                let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.closed {
+                    return Err(Error::new("server-closed", 503));
+                }
+                if lc.closing.contains(session_id) {
+                    return Err(self.transitioning_error(session_id));
+                }
+                if lc.exclusive_ops.contains(session_id) {
+                    None
+                } else {
+                    let existing = {
+                        let open = self
+                            .open_sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        open.get(session_id).cloned()
+                    };
+                    let (taken_lock, del_ident) = if let Some(ref sess) = existing {
+                        if sess.is_closing() {
+                            return Err(self.transitioning_error(session_id));
+                        }
+                        // Atomically verify quiescent & close journal BEFORE transferring lock
+                        // ownership, eliminating any window where a failed `409 session-busy`
+                        // temporarily removes `session_locks[session_id]` from a concurrent `sess.close()`.
+                        if let Err(err) = sess.reserve_for_deletion() {
+                            if err.code == "session-closed" {
+                                return Err(self.transitioning_error(session_id));
+                            }
+                            return Err(err);
+                        }
+                        self.open_sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(session_id);
+                        let lk = self
+                            .session_locks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(session_id);
+                        let ident = lc
+                            .identity_by_session
+                            .get(session_id)
+                            .cloned()
+                            .or_else(|| file_identity(&paths.journal_path));
+                        if let Some(ref id) = ident {
+                            lc.deleting_by_identity.insert(id.clone());
+                        }
+                        (lk, ident)
+                    } else {
+                        // Case-insensitive filesystem alias guard: NEVER delete an underlying
+                        // journal file owned by another open or deleting session.
+                        let ident = if paths.journal_path.is_file() {
+                            if let Some(id) = file_identity(&paths.journal_path) {
+                                if lc
+                                    .open_by_identity
+                                    .get(&id)
+                                    .is_some_and(|other| other != session_id)
+                                {
+                                    return Err(Error::new("session-already-open", 409)
+                                        .with_details(json!({
+                                            "constraint": "storage-owner",
+                                            "sessionId": session_id,
+                                        })));
+                                }
+                                if lc.deleting_by_identity.contains(&id) {
+                                    return Err(Error::new("session-busy", 409)
+                                        .with_details(json!({"sessionId": session_id})));
+                                }
+                                lc.deleting_by_identity.insert(id.clone());
+                                Some(id)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        (None, ident)
+                    };
+                    lc.active_ops += 1;
+                    lc.exclusive_ops.insert(session_id.to_owned());
+                    let guard = ServerOpGuard {
+                        lifecycle: &self.lifecycle,
+                        notify: &self.lifecycle_notify,
+                        exclusive_session_id: Some(session_id.to_owned()),
+                    };
+                    Some((guard, existing, taken_lock, del_ident))
+                }
+            };
+            if let Some(tuple) = acquired {
+                break tuple;
+            }
+            notified.await;
+        };
+        let _op_guard = op_guard;
+        let _del_ident_guard = del_ident.map(|identity| DeletingIdentityGuard {
+            lifecycle: &self.lifecycle,
+            notify: &self.lifecycle_notify,
+            identity,
+        });
+        let mut held_lock = HeldSessionLockGuard::new(taken_lock);
+
         if let Some(sess) = opened {
-            sess.reserve_for_deletion()?;
+            // `held_lock` is already owned by this `delete_session` call; `on_close` will see
+            // `session_locks.remove(session_id) == None`. If this future is cancelled mid-await,
+            // `CloseFinalizeGuard::drop` -> `HeldSessionLockGuard::drop` -> `DeletingIdentityGuard::drop`
+            // -> `ServerOpGuard::drop` guarantees zero lock leak and zero unlocked disk deletion!
             sess.close().await;
+            if self.storage.lock_scope == StorageLockScope::Session && !held_lock.is_some() {
+                return Err(Error::new("storage-failed", 503));
+            }
         } else {
-            if !path.exists() {
+            if !paths.journal_path.is_file() {
                 return Err(Error::new("session-not-found", 404)
                     .with_details(json!({"sessionId": session_id})));
             }
-            let mut journal = Journal::open(&path)?;
+            if self.storage.lock_scope == StorageLockScope::Session {
+                held_lock = HeldSessionLockGuard::new(Some(
+                    self.acquire_existing_session_lock(&paths)?,
+                ));
+            }
+            let journal = Journal::open_with(
+                &paths.journal_path,
+                JournalOpenOptions {
+                    session_id: Some(session_id.to_owned()),
+                    response_artifacts_dir: Some(paths.response_artifacts_dir.clone()),
+                    index_dir: Some(paths.index_dir.clone()),
+                    read_only: true,
+                    initial_data: None,
+                },
+            )?;
+            let Some(meta) = journal.records().get(SESSION_META_KEY) else {
+                return Err(Error::new("corrupt-session", 503));
+            };
+            if meta["sessionId"].as_str() != Some(session_id) {
+                return Err(Error::new("session-not-found", 404)
+                    .with_details(json!({"sessionId": session_id})));
+            }
             let ready = point_ready(journal.records());
-            journal.close();
             if !ready {
                 return Err(Error::new("session-busy", 409)
                     .with_details(json!({"sessionId": session_id})));
             }
         }
-        if !path.exists() {
+
+        // Never physically remove disk files without holding the session lock in `Session` scope.
+        if self.storage.lock_scope == StorageLockScope::Session && !held_lock.is_some() {
+            return Err(Error::new("storage-failed", 503));
+        }
+        if !paths.journal_path.exists() {
             return Err(Error::new("session-not-found", 404)
                 .with_details(json!({"sessionId": session_id})));
         }
-        let _ = fs::remove_file(&path);
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let artifacts = path.with_file_name(format!("{stem}.artifacts"));
-        if artifacts.exists() {
-            let _ = fs::remove_dir_all(&artifacts);
-        }
-        let _ = remove_index_directory(&path);
+        locked_cleanup_session_paths(&self.sessions_root, &paths, held_lock.take(), true);
         Ok(())
     }
 
     /// Storage-layer clone of a quiescent session or any historical `pointId` (even across dead branches
-    /// or while the source session is currently active/paused on a later turn).
+    /// or while the source session is currently active/paused on a later turn or held by another process).
     pub async fn fork_session(
         &self,
         source_session_id: &str,
         opts: ForkSessionOptions,
     ) -> Result<Arc<Session>> {
         self.ensure_open()?;
-        let source_path = self.session_path(source_session_id)?;
+        let source_paths = self.paths_for(source_session_id)?;
         let new_sid = opts.new_session_id.unwrap_or_else(new_ref);
-        let dest_path = self.session_path(&new_sid)?;
+        let dest_paths = self.paths_for(&new_sid)?;
         if let Some(ref pid) = opts.point_id
             && pid.trim().is_empty()
         {
@@ -495,24 +1486,76 @@ impl AgentServer {
                 Error::new("invalid-input", 400).with_details(json!({"field": "metadata"})),
             );
         }
-        // [P2-1]: Verify source session exists BEFORE checking destination collision!
-        let existing_source = self
-            .open_sessions
-            .lock()
-            .unwrap()
-            .get(source_session_id)
-            .cloned();
-        if existing_source.is_none() && !source_path.is_file() {
-            return Err(Error::new("session-not-found", 404)
-                .with_details(json!({"sessionId": source_session_id})));
-        }
-        if new_sid == source_session_id
-            || self.open_sessions.lock().unwrap().contains_key(&new_sid)
-            || dest_path.exists()
-        {
-            return Err(Error::new("session-already-exists", 409)
-                .with_details(json!({"sessionId": new_sid})));
-        }
+
+        // Atomically verify server open, source existence (P2-1 before destination collision),
+        // and reserve `active_ops` + `exclusive_ops[new_sid]` under `lifecycle` so `AgentServer::close()`
+        // waits for this fork to complete or roll back before releasing `volume_lock`.
+        let (_op_guard, existing_source) = loop {
+            let mut notified = pin!(self.lifecycle_notify.notified());
+            notified.as_mut().enable();
+            let acquired = {
+                let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.closed {
+                    return Err(Error::new("server-closed", 503));
+                }
+                if opts.point_id.is_none()
+                    && (lc.closing.contains(source_session_id)
+                        || lc.exclusive_ops.contains(source_session_id))
+                {
+                    return Err(self.transitioning_error(source_session_id));
+                }
+                let open = self
+                    .open_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let src_sess = open
+                    .get(source_session_id)
+                    .cloned()
+                    .filter(|s| !s.is_closing());
+                if src_sess.is_none() {
+                    if !source_paths.journal_path.is_file() {
+                        return Err(Error::new("session-not-found", 404)
+                            .with_details(json!({"sessionId": source_session_id})));
+                    }
+                    if let Some(ident) = file_identity(&source_paths.journal_path)
+                        && lc
+                            .open_by_identity
+                            .get(&ident)
+                            .is_some_and(|other| other != source_session_id)
+                    {
+                        return Err(Error::new("session-not-found", 404)
+                            .with_details(json!({"sessionId": source_session_id})));
+                    }
+                    verify_readonly_meta_session_id(&source_paths.journal_path, source_session_id)?;
+                }
+                if new_sid == source_session_id
+                    || open.contains_key(&new_sid)
+                    || dest_paths.journal_path.exists()
+                {
+                    return Err(Error::new("session-already-exists", 409)
+                        .with_details(json!({"sessionId": new_sid})));
+                }
+                if lc.closing.contains(&new_sid) {
+                    return Err(self.transitioning_error(&new_sid));
+                }
+                if lc.exclusive_ops.contains(&new_sid) {
+                    None
+                } else {
+                    lc.active_ops += 1;
+                    lc.exclusive_ops.insert(new_sid.clone());
+                    let guard = ServerOpGuard {
+                        lifecycle: &self.lifecycle,
+                        notify: &self.lifecycle_notify,
+                        exclusive_session_id: Some(new_sid.clone()),
+                    };
+                    Some((guard, src_sess))
+                }
+            };
+            if let Some(pair) = acquired {
+                break pair;
+            }
+            notified.await;
+        };
 
         let is_quiescent_records = |records: &BTreeMap<String, Value>| -> bool {
             if !point_ready(records) {
@@ -626,22 +1669,51 @@ impl AgentServer {
             }
         };
 
-        let cut = if let Some(sess) = existing_source {
+        // For head fork (no point_id) on a session not open in this server under Session lock scope,
+        // hold `source_lock` until referenced artifacts have been copied.
+        // For historical `point_id` fork, read strictly read-only with ZERO source write lock!
+        let mut source_lock: Option<VolumeLock> = None;
+        let (cut, raw_bytes) = if let Some(sess) = existing_source {
             let comp_busy = sess.compactor().has_in_flight();
             sess.with_state(|st| {
                 let live_busy =
                     comp_busy || sess.is_busy_locked(st) || !st.pending_spawn_ids.is_empty();
-                resolve_cut(st.journal.records(), st.journal.seq(), live_busy)
+                let cut = resolve_cut(st.journal.records(), st.journal.seq(), live_busy)?;
+                let bytes = fs::read(&source_paths.journal_path)
+                    .map_err(|_| Error::new("storage-failed", 503))?;
+                Ok((cut, bytes))
             })?
         } else {
-            if !source_path.is_file() {
+            if self.storage.lock_scope == StorageLockScope::Session && opts.point_id.is_none() {
+                source_lock = Some(self.acquire_existing_session_lock(&source_paths)?);
+            }
+            let bytes = match fs::read(&source_paths.journal_path) {
+                Ok(b) => b,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err(Error::new("session-not-found", 404)
+                        .with_details(json!({"sessionId": source_session_id})));
+                }
+                Err(_) => return Err(Error::new("storage-failed", 503)),
+            };
+            let tmp_journal = Journal::open_with(
+                &source_paths.journal_path,
+                JournalOpenOptions {
+                    session_id: Some(source_session_id.to_owned()),
+                    response_artifacts_dir: Some(source_paths.response_artifacts_dir.clone()),
+                    index_dir: Some(source_paths.index_dir.clone()),
+                    read_only: true,
+                    initial_data: Some(bytes.clone()),
+                },
+            )?;
+            let Some(meta) = tmp_journal.records().get(SESSION_META_KEY) else {
+                return Err(Error::new("corrupt-session", 503));
+            };
+            if meta["sessionId"].as_str() != Some(source_session_id) {
                 return Err(Error::new("session-not-found", 404)
                     .with_details(json!({"sessionId": source_session_id})));
             }
-            let mut tmp_journal = Journal::open(&source_path)?;
-            let cut_res = resolve_cut(tmp_journal.records(), tmp_journal.seq(), false);
-            tmp_journal.close();
-            cut_res?
+            let cut = resolve_cut(tmp_journal.records(), tmp_journal.seq(), false)?;
+            (cut, bytes)
         };
         let (path_nodes, path_node_seqs, upper_seq) = (cut.nodes, cut.seqs, cut.upper_seq);
 
@@ -649,13 +1721,15 @@ impl AgentServer {
             return Err(Error::new("corrupt-session", 503));
         }
 
-        let raw_text =
-            fs::read_to_string(&source_path).map_err(|_| Error::new("storage-failed", 503))?;
-        let complete_end = raw_text.rfind('\n').map_or(0, |idx| idx + 1);
-        let raw_lines: Vec<&str> = raw_text[..complete_end]
-            .split('\n')
-            .filter(|l| !l.is_empty())
-            .collect();
+        // Slice raw bytes at the last `\n` BEFORE UTF-8 decoding so any uncommitted torn tail
+        // (even a split multi-byte UTF-8 character from an active peer writer) is safely ignored!
+        let complete_end = raw_bytes
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |idx| idx + 1);
+        let raw_text = std::str::from_utf8(&raw_bytes[..complete_end])
+            .map_err(|_| Error::new("corrupt-session", 503))?;
+        let raw_lines: Vec<&str> = raw_text.split('\n').filter(|l| !l.is_empty()).collect();
         if (raw_lines.len() as u64) < upper_seq {
             return Err(Error::new("corrupt-session", 503));
         }
@@ -727,8 +1801,6 @@ impl AgentServer {
                 filtered_rows.push((seq, changes));
                 continue;
             }
-            // Allow session-global accounting rows (`request:*` / `attempt:*`)
-            // ONLY if they belong to visible turns / visible branch snapshots!
             let is_accounting = !changes.is_empty()
                 && changes.iter().all(|ch| {
                     ch["id"].as_str().is_some_and(|id| {
@@ -738,8 +1810,6 @@ impl AgentServer {
             if !is_accounting {
                 continue;
             }
-            // Evaluate `request:*` first within the batch so a same-batch `[request:R, attempt:R:1]`
-            // pair records `R` before checking `attempt:R:1`.
             let mut batch_req_refs: Vec<String> = Vec::new();
             let mut belongs_to_visible = true;
             for ch in &changes {
@@ -1063,6 +2133,7 @@ impl AgentServer {
             }
         }
 
+        let required_artifact_files = collect_required_artifact_files(&rewritten_batches);
         let mut serialized = String::new();
         for (seq, changes) in &rewritten_batches {
             if changes.is_empty() {
@@ -1074,76 +2145,267 @@ impl AgentServer {
                 "changes": changes,
             }))
             .map_err(|_| Error::new("storage-failed", 503))?;
+            if line.len() + 1 > MAX_JOURNAL_RECORD_BYTES {
+                return Err(Error::new("record-too-large", 413));
+            }
             serialized.push_str(&line);
             serialized.push('\n');
         }
-
         let referenced_digests = collect_referenced_hex_digests(&serialized);
-        let src_artifacts = self
-            .sessions_dir
-            .join(format!("{source_session_id}.artifacts"));
-        let dst_artifacts = self.sessions_dir.join(format!("{new_sid}.artifacts"));
-        let tmp_jsonl = self
-            .sessions_dir
-            .join(format!(".fork-{new_sid}-{}.tmp", new_ref()));
 
-        let write_res = (|| -> std::io::Result<()> {
-            if !referenced_digests.is_empty() && src_artifacts.is_dir() {
-                copy_referenced_artifacts(&src_artifacts, &dst_artifacts, &referenced_digests)?;
+        // Re-validate server open state, non-closing dest, and destination uniqueness
+        // immediately before touching destination disk / acquiring destination lock.
+        {
+            let lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if lc.closed {
+                return Err(Error::new("server-closed", 503));
             }
-            let mut f = File::create(&tmp_jsonl)?;
+            if lc.closing.contains(&new_sid) {
+                return Err(self.transitioning_error(&new_sid));
+            }
+        }
+        if self
+            .open_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&new_sid)
+            || dest_paths.journal_path.exists()
+        {
+            return Err(Error::new("session-already-exists", 409)
+                .with_details(json!({"sessionId": new_sid})));
+        }
+
+        // Acquire destination lock and keep it across artifact copy, journal write, AND opening!
+        let (dest_lock, dest_dir_created) =
+            if self.storage.lock_scope == StorageLockScope::Session {
+                let (lk, created) = self.acquire_new_session_lock(&dest_paths)?;
+                (Some(lk), created)
+            } else {
+                let created = dest_paths.session_dir.as_ref().is_some_and(|d| !d.exists());
+                (None, created)
+            };
+
+        let dest_journal_dir = dest_paths
+            .journal_path
+            .parent()
+            .unwrap_or(&self.sessions_root);
+        let tmp_jsonl = dest_journal_dir.join(format!(".fork-{new_sid}-{}.tmp", new_ref()));
+
+        let write_res = (|| -> io::Result<()> {
+            fs::create_dir_all(dest_journal_dir)?;
+            copy_fork_artifacts(
+                &source_paths,
+                &dest_paths,
+                &required_artifact_files,
+                &referenced_digests,
+            )?;
+            // Release source lock immediately after artifacts are linked/copied.
+            if let Some(mut slk) = source_lock.take() {
+                slk.close();
+            }
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_jsonl)?;
             f.write_all(serialized.as_bytes())?;
             f.sync_all()?;
             drop(f);
-            fs::rename(&tmp_jsonl, &dest_path)?;
+            fs::rename(&tmp_jsonl, &dest_paths.journal_path)?;
             #[cfg(unix)]
-            if let Ok(dir_f) = File::open(&self.sessions_dir) {
+            if let Ok(dir_f) = File::open(dest_journal_dir) {
                 let _ = dir_f.sync_all();
             }
             Ok(())
         })();
 
+        // Ensure source lock is released even on error.
+        if let Some(mut slk) = source_lock.take() {
+            slk.close();
+        }
+
         if write_res.is_err() {
             let _ = fs::remove_file(&tmp_jsonl);
-            if dst_artifacts.exists() {
-                let _ = fs::remove_dir_all(&dst_artifacts);
-            }
+            locked_cleanup_session_paths(
+                &self.sessions_root,
+                &dest_paths,
+                dest_lock,
+                dest_dir_created,
+            );
             return Err(Error::new("storage-failed", 503));
         }
 
-        self.open_session(&new_sid).await
+        // Open and attach destination session INSIDE the rollback boundary while STILL holding `dest_lock`!
+        let (session, registered) = match self.open_journal_and_build_session(&new_sid, &dest_paths)
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                locked_cleanup_session_paths(
+                    &self.sessions_root,
+                    &dest_paths,
+                    dest_lock,
+                    dest_dir_created,
+                );
+                return Err(err);
+            }
+        };
+
+        // Atomically hand off `dest_lock` directly into `session_locks` without releasing in between!
+        let dest_ident = file_identity(&dest_paths.journal_path);
+        if let Err((err, returned_lock)) =
+            self.register_opened_session(&new_sid, &session, &registered, dest_lock, dest_ident)
+        {
+            // `registered` is still false -> `session.close()` will NOT invoke host callbacks.
+            session.close().await;
+            locked_cleanup_session_paths(
+                &self.sessions_root,
+                &dest_paths,
+                returned_lock,
+                dest_dir_created,
+            );
+            return Err(err);
+        }
+        Ok(session)
     }
 
     pub async fn close(&self) {
-        if self.closed.swap(true, Ordering::SeqCst) {
+        let already_closed = {
+            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if lc.closed {
+                true
+            } else {
+                lc.closed = true;
+                false
+            }
+        };
+        if already_closed {
+            let mut rx = self.close_done_tx.subscribe();
+            while !*rx.borrow_and_update() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
             return;
         }
-        let sessions: Vec<Arc<Session>> = self
-            .open_sessions
+        // Wake any lifecycle waiters parked on `exclusive_ops` so they immediately observe `lc.closed`.
+        self.lifecycle_notify.notify_waiters();
+
+        struct ServerCloseDoneGuard<'a> {
+            tx: &'a watch::Sender<bool>,
+        }
+        impl Drop for ServerCloseDoneGuard<'_> {
+            fn drop(&mut self) {
+                self.tx.send_replace(true);
+            }
+        }
+        let _done_guard = ServerCloseDoneGuard {
+            tx: &self.close_done_tx,
+        };
+
+        // Drain all open sessions and wait for every in-flight `create_session` / `open_session` /
+        // `delete_session` / `fork_session` and concurrent `Session::close()` to finish completely
+        // BEFORE releasing MCP connections and `volume_lock`!
+        loop {
+            let sessions: Vec<Arc<Session>> = self
+                .open_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, s)| s)
+                .collect();
+            for s in sessions {
+                s.close().await;
+            }
+
+            let mut notified = pin!(self.lifecycle_notify.notified());
+            notified.as_mut().enable();
+            let drained = {
+                let lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                let open_empty = self
+                    .open_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                lc.active_ops == 0
+                    && lc.closing.is_empty()
+                    && lc.exclusive_ops.is_empty()
+                    && lc.deleting_by_identity.is_empty()
+                    && open_empty
+            };
+            if drained {
+                break;
+            }
+            notified.await;
+        }
+
+        let remaining_locks: Vec<VolumeLock> = self
+            .session_locks
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .drain()
-            .map(|(_, s)| s)
+            .map(|(_, lk)| lk)
             .collect();
-        for s in sessions {
-            s.close().await;
+        for mut lk in remaining_locks {
+            lk.close();
         }
         #[cfg(feature = "mcp")]
         {
-            let conns: Vec<Arc<crate::core::tool::mcp::McpConnection>> =
-                std::mem::take(&mut *self.mcp_connections.lock().unwrap());
+            let conns: Vec<Arc<crate::core::tool::mcp::McpConnection>> = std::mem::take(
+                &mut *self
+                    .mcp_connections
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
             for conn in conns {
                 conn.close().await;
             }
         }
-        if let Some(mut lk) = self.lock.lock().unwrap().take() {
+        if let Some(mut lk) = self.lock.lock().unwrap_or_else(|e| e.into_inner()).take() {
             lk.close();
         }
     }
 }
 
-/// Validate Profiles, Providers, Tools, and optional MCP sources, acquire VolumeLock, and return AgentServer.
+impl Drop for AgentServer {
+    fn drop(&mut self) {
+        {
+            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            lc.closed = true;
+            lc.open_by_identity.clear();
+            lc.identity_by_session.clear();
+            lc.deleting_by_identity.clear();
+        }
+        self.open_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let remaining_locks: Vec<VolumeLock> = self
+            .session_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, lk)| lk)
+            .collect();
+        for mut lk in remaining_locks {
+            lk.close();
+        }
+        if let Some(mut lk) = self.lock.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            lk.close();
+        }
+        self.close_done_tx.send_replace(true);
+    }
+}
+
+/// Validate `StorageOptions`, Profiles, Providers, Tools, and optional MCP sources, acquire
+/// VolumeLock (in `Volume` scope), and return `AgentServer`.
 pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
+    if opts.data_dir.as_os_str().is_empty() || opts.data_dir.to_string_lossy().trim().is_empty() {
+        return Err(
+            Error::new("invalid-server-config", 400).with_details(json!({"field": "dataDir"}))
+        );
+    }
+    // Validate declarative storage configuration strictly BEFORE creating any directory or lock.
+    validate_storage_options(&opts.storage)?;
+
     if opts.profiles.is_empty() {
         return Err(Error::new("invalid-profile", 400)
             .with_details(json!({"reason": "profiles-required"})));
@@ -1257,19 +2519,49 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         }
     }
 
-    fs::create_dir_all(&opts.data_dir).map_err(|_| Error::new("storage-failed", 503))?;
-    let sessions_dir = opts.data_dir.join("sessions");
-    fs::create_dir_all(&sessions_dir).map_err(|_| Error::new("storage-failed", 503))?;
-    let lock = VolumeLock::acquire(&opts.data_dir)?;
+    let sessions_root = sessions_root_of(&opts.data_dir, &opts.storage);
+    let mut volume_lock = match opts.storage.lock_scope {
+        StorageLockScope::Volume => {
+            let mut lk =
+                VolumeLock::acquire_with(&opts.data_dir, &opts.storage.lock_file, None, true)?;
+            if fs::create_dir_all(&sessions_root).is_err() {
+                lk.close();
+                return Err(Error::new("storage-failed", 503));
+            }
+            Some(lk)
+        }
+        StorageLockScope::Session => {
+            fs::create_dir_all(&opts.data_dir).map_err(|_| Error::new("storage-failed", 503))?;
+            fs::create_dir_all(&sessions_root).map_err(|_| Error::new("storage-failed", 503))?;
+            None
+        }
+    };
+
+    if let Some(detected) = detect_storage_layout_mismatch(&sessions_root, &opts.storage) {
+        if let Some(mut lk) = volume_lock.take() {
+            lk.close();
+        }
+        return Err(
+            Error::new("storage-layout-mismatch", 409).with_details(json!({
+                "constraint": "storage-layout",
+                "expectedLayout": opts.storage.layout.as_str(),
+                "detectedLayout": detected.as_str(),
+            })),
+        );
+    }
 
     let resolve_credential = opts.resolve_credential.unwrap_or_else(|| {
         Arc::new(|_ref: String| Box::pin(async { Ok("dummy-credential".to_owned()) }))
     });
 
+    let (close_done_tx, _) = watch::channel(false);
+
     Ok(AgentServer {
         data_dir: opts.data_dir,
-        sessions_dir,
-        lock: Mutex::new(Some(lock)),
+        storage: opts.storage,
+        sessions_root,
+        lock: Mutex::new(volume_lock),
+        session_locks: Arc::new(Mutex::new(HashMap::new())),
         profiles: profile_map,
         providers: provider_map,
         registered_tools: tool_map,
@@ -1280,7 +2572,17 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         open_sessions: Arc::new(Mutex::new(HashMap::new())),
         #[cfg(feature = "mcp")]
         mcp_connections: Mutex::new(mcp_connections),
-        closed: AtomicBool::new(false),
+        lifecycle: Arc::new(Mutex::new(ServerLifecycle {
+            closed: false,
+            active_ops: 0,
+            closing: HashSet::new(),
+            exclusive_ops: HashSet::new(),
+            open_by_identity: HashMap::new(),
+            identity_by_session: HashMap::new(),
+            deleting_by_identity: HashSet::new(),
+        })),
+        lifecycle_notify: Arc::new(Notify::new()),
+        close_done_tx,
     })
 }
 

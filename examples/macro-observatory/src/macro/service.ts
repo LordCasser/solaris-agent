@@ -7,6 +7,7 @@ import {
   defineTool,
   type Provider,
   type Session,
+  type StorageOptions,
   type ToolContext,
   type TurnListEntry,
 } from 'solaris-agent';
@@ -47,6 +48,7 @@ type JobSchedule = {
 
 export type MacroOptions = {
   dataDir: string;
+  storage?: StorageOptions;
   implementationHash: string;
   provider: MacroProvider;
   modelId: string;
@@ -516,6 +518,7 @@ export async function createMacroService(options: MacroOptions) {
   try {
     core = await createAgentServer({
       dataDir: join(options.dataDir, 'runtime'),
+      ...(options.storage ? { storage: options.storage } : {}),
       providers: [options.provider],
       profiles: macroProfiles(options.modelId, options.maxOutputTokens, {
         enablePursue: true,
