@@ -6,8 +6,9 @@ Builds a wheel from an isolated temporary copy of ``pyproject.toml``, ``README.m
 dependencies, installs the wheel into a fresh virtual environment, and exercises
 Layers 1–5 + v0.6.0 SettleGate, TaskBoard, fork_session + v0.7.0 StorageOptions
 and session-scoped locking + v0.8.0 dynamic HostSurface, ToolPool, 3-layer
-overrides, list_tools, and sideband tools_mode strictly through the public
-``solaris_agent`` root exports.
+overrides, list_tools, and sideband tools_mode + v0.9.0 Agent Skills discovery,
+volume CAS skills.json v2, resolve_spawn, load_skill, read_artifact, and Schema v6
+strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
     .venv/bin/python scripts/check-package.py
@@ -58,12 +59,16 @@ from solaris_agent import (
     ModelError,
     SESSION_SCHEMA_VERSION,
     ServiceError,
+    SpawnResolution,
     StorageOptions,
     ToolGroupUpdate,
+    __version__,
     create_agent_server,
     define_profile,
     define_tool,
+    discover_skills,
     intersect_group_patterns,
+    parse_skill_markdown,
 )
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "default"
@@ -147,7 +152,7 @@ async def main():
             on_interaction=lambda r: session_box and asyncio.create_task(
                 session_box[0].interactions.resolve(r["interactionId"], {"answer": "yes"})
             ),
-            resolve_spawn_metadata=lambda ctx: ctx.parent_metadata,
+            resolve_spawn=lambda ctx: SpawnResolution(metadata=ctx.parent_metadata),
         )
         try:
             sess = await srv.create_session(
@@ -222,15 +227,31 @@ async def main():
             await srv_b.close()
             await srv_a.close()
 
-        # v0.8.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools, and sideband tools_mode="disabled" check
-        assert SESSION_SCHEMA_VERSION == 5
+        # v0.8.0 / v0.9.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools, sideband tools_mode,
+        # Agent Skills discovery, volume CAS .skill-blobs, resolve_spawn, and KV-safe load_skill
+        assert __version__ == "0.9.0"
+        assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
-        dyn_dir = Path(td) / "v080_surface"
+
+        parsed_md = parse_skill_markdown("---\nname: wheel-sk\ndescription: Wheel test skill\n---\nWheel skill body\n")
+        assert parsed_md.skill is not None and parsed_md.skill.name == "wheel-sk"
+
+        skills_root = Path(td) / "wheel_skills"
+        (skills_root / "domain" / "demo").mkdir(parents=True)
+        (skills_root / "domain" / "demo" / "SKILL.md").write_text(
+            "---\nname: demo\ndescription: Demo skill\n---\nDemo body text\n",
+            encoding="utf-8",
+        )
+        disc = discover_skills([skills_root])
+        assert [s.id for s in disc.skills] == ["domain/demo"]
+
+        dyn_dir = Path(td) / "v090_surface"
         dyn_prof = define_profile(
             id="dyn",
             instructions="Dynamic consumer",
             models={"default": "prov/fast"},
             tool_pool={"mode": "dynamic", "groups": ["mcp:*"], "dynamicDelivery": "eager"},
+            knowledge={"allowedSkills": ["domain/*"]},
         )
         dyn_tool = define_tool(
             name="gh_ping",
@@ -243,12 +264,26 @@ async def main():
             data_dir=dyn_dir,
             profiles=[dyn_prof],
             providers=[PROV],
+            skills=disc.skills,
             protocol=OfflineProto([
+                {"text": "", "stop": "tools", "toolCalls": [{"id": "ls1", "name": "load_skill", "arguments": json.dumps({"id": "domain/demo"})}]},
+                {"text": "loaded-ok", "stop": "stop"},
                 {"text": "probe-disabled-ok", "stop": "stop"},
             ]),
         )
         try:
+            listed_skills = srv_dyn.list_skills(prefix="domain/")
+            assert [s["id"] for s in listed_skills] == ["domain/demo"]
+            assert "body" not in listed_skills[0] and "filePath" not in listed_skills[0]
+
             sd = await srv_dyn.create_session(session_id="S_DYN", profile_id="dyn")
+            assert (dyn_dir / ".skill-blobs").is_dir()
+            await sd.submit("load demo")
+            await sd.when_idle(timeout_s=5.0)
+            assert sd.turns("main")[-1]["output"] == "loaded-ok"
+            # KV-cache safe: load_skill does NOT mutate activeBinding.loadedSkills
+            assert sd.conversations.foreground().record()["activeBinding"]["loadedSkills"] == []
+
             upd = await srv_dyn.update_surface(
                 tool_groups={"mcp:github": ToolGroupUpdate(tools=[dyn_tool], delivery="eager")},
                 workspace_instructions="Wheel WS",

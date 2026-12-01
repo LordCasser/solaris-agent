@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from ..definitions.mcp_tool import McpToolSource, convert_face
 from ..definitions.profile import ProfileDefinition
+from ..definitions.skill import SkillDefinition, is_valid_skill_id
 from ..definitions.tool import DEFAULT_TOOL_GROUP, ToolDefinition
 from ..errors import ServiceError
 from ..llm.default_protocol import DefaultProtocol
@@ -43,6 +44,7 @@ from ..storage.layout import (
     resolve_storage_options,
     session_paths_of,
     sessions_root_of,
+    skill_blobs_dir_of,
 )
 from ..storage.lock import (
     FileIdentity as _FileIdentity,
@@ -52,8 +54,16 @@ from ..storage.lock import (
     release_and_remove_lock as _release_and_remove_lock,
 )
 from ..surface.implementation import compute_session_implementation_hash
-from ..surface.skills import capture_skill_snapshot, load_skill_snapshot
-from ..surface.snapshot import HostSurfaceSnapshot, build_surface_snapshot
+from ..surface.skills import (
+    capture_skill_snapshot,
+    load_skill_snapshot,
+    resolve_profile_allowed_skill_ids,
+)
+from ..surface.snapshot import (
+    HostSurfaceSnapshot,
+    build_surface_snapshot,
+    list_registered_skills,
+)
 from ..surface.tool_pool import initial_root_tool_pool, list_registered_surface_tools
 from ..util.ids import new_ref
 from ..util.json_copy import clone
@@ -78,11 +88,12 @@ class AgentServer:
         protocol: Any,
         owns_protocol: bool,
         on_interaction: Callable[[dict[str, Any]], Any] | None = None,
-        resolve_spawn_metadata: Callable[[dict[str, Any]], Any] | None = None,
+        resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.data_dir = data_dir
         self.storage = storage
         self.sessions_dir = sessions_root_of(data_dir, storage)
+        self.blobs_dir = skill_blobs_dir_of(data_dir)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self._lock = lock
         self._surface = surface
@@ -92,7 +103,7 @@ class AgentServer:
         self.protocol = protocol
         self._owns_protocol = owns_protocol
         self._on_interaction = on_interaction
-        self._resolve_spawn_metadata = resolve_spawn_metadata
+        self._resolve_spawn = resolve_spawn
         self._open_sessions: dict[str, Session] = {}
         self._open_by_identity: dict[_FileIdentity, str] = {}
         self._identity_by_open_sid: dict[str, _FileIdentity] = {}
@@ -125,6 +136,10 @@ class AgentServer:
         return self._surface.core_tools
 
     @property
+    def skills(self) -> dict[str, SkillDefinition]:
+        return self._surface.skills
+
+    @property
     def workspace_instructions(self) -> str | None:
         return self._surface.workspace_instructions
 
@@ -155,6 +170,18 @@ class AgentServer:
 
     listTools = list_tools
 
+    def list_skills(
+        self,
+        filter: dict[str, Any] | None = None,
+        *,
+        prefix: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read-only metadata summary listing of server-registered skills (sorted by id, omitting body & host paths)."""
+        self._ensure_open()
+        return list_registered_skills(self._surface, filter, prefix=prefix)
+
+    listSkills = list_skills
+
     async def update_surface(
         self,
         patch: dict[str, Any] | None = None,
@@ -164,6 +191,7 @@ class AgentServer:
         default_profile_id: Any = _UNSET,
         registered_tools: Any = _UNSET,
         tool_groups: Any = _UNSET,
+        skills: Any = _UNSET,
         workspace_instructions: Any = _UNSET,
         refresh_open_session_skills: bool | None = None,
     ) -> dict[str, Any]:
@@ -176,6 +204,7 @@ class AgentServer:
             default_profile_id=default_profile_id,
             registered_tools=registered_tools,
             tool_groups=tool_groups,
+            skills=skills,
             workspace_instructions=workspace_instructions,
             refresh_open_session_skills=refresh_open_session_skills,
         )
@@ -283,7 +312,7 @@ class AgentServer:
             journal = Journal(
                 paths.journal_path,
                 session_id=paths.session_id,
-                response_artifacts_dir=paths.response_artifacts_dir,
+                response_artifacts_dir=paths.artifacts_dir,
                 index_dir=paths.index_dir,
             )
             if SESSION_META_KEY not in journal.records:
@@ -299,7 +328,7 @@ class AgentServer:
                 journal._derived["pending_batches"] = 0
                 journal._derived["force_publish"] = False
                 raise
-            skill_snap = load_skill_snapshot(paths.skills_path)
+            skill_snap = load_skill_snapshot(paths.skills_path, blobs_dir=self.blobs_dir)
             session = Session(
                 session_id=paths.session_id,
                 journal=journal,
@@ -309,8 +338,9 @@ class AgentServer:
                 protocol=self.protocol,
                 compute_impl_hash=self._compute_hash,
                 on_interaction=self._on_interaction,
-                resolve_spawn_metadata=self._resolve_spawn_metadata,
+                resolve_spawn=self._resolve_spawn,
                 artifacts_dir=paths.artifacts_dir,
+                blobs_dir=self.blobs_dir,
                 skills_path=paths.skills_path,
                 skill_snapshot=skill_snap,
                 on_close=self._on_session_close,
@@ -332,7 +362,12 @@ class AgentServer:
                     pass
             raise
 
-    def _compute_hash(self, root_profile_id: str, extra_profile_ids: list[str]) -> str:
+    def _compute_hash(
+        self,
+        root_profile_id: str,
+        extra_profile_ids: list[str],
+        active_models: list[str] | tuple[str, ...] = (),
+    ) -> str:
         surf = self._surface
         return compute_session_implementation_hash(
             root_profile_id=root_profile_id,
@@ -340,7 +375,7 @@ class AgentServer:
             providers=surf.providers,
             registered_tools=surf.core_tools,
             extra_profile_ids=extra_profile_ids,
-            workspace_instructions=surf.workspace_instructions,
+            active_models=active_models,
         )
 
     def list_sessions(self) -> list[str]:
@@ -352,10 +387,12 @@ class AgentServer:
         *,
         profile_id: str | None = None,
         session_id: str | None = None,
+        skills: list[str] | tuple[str, ...] | None = None,
+        instruction_preset: str | None = None,
         metadata: dict[str, Any] | None = None,
         initial_tasks: list[dict[str, Any]] | None = None,
     ) -> Session:
-        """Create a new durable Session initialized with root ``main`` Conversation, schema v5, and start safePoint."""
+        """Create a new durable Session initialized with root ``main`` Conversation, schema v6, and start safePoint."""
         self._ensure_open()
         async with self._update_lock:
             self._ensure_open()
@@ -363,7 +400,32 @@ class AgentServer:
             eff_profile_id = profile_id if profile_id is not None else surf.default_profile_id
             profile = surf.profiles.get(eff_profile_id)
             if profile is None:
-                raise ServiceError("unknown-profile", 404, {"profileId": eff_profile_id})
+                raise ServiceError("profile-not-found", 404, {"profileId": eff_profile_id})
+            if instruction_preset is not None:
+                if (
+                    not isinstance(instruction_preset, str)
+                    or instruction_preset not in (profile.instruction_presets or {})
+                ):
+                    raise ServiceError("invalid-instruction-preset", 400, {"preset": instruction_preset})
+            allowed_skill_ids = set(resolve_profile_allowed_skill_ids(profile, surf.skills))
+            if skills is None:
+                loaded_skills = [
+                    sid
+                    for sid in ((profile.knowledge or {}).get("defaultSkills") or ())
+                    if sid in allowed_skill_ids
+                ]
+            else:
+                if not isinstance(skills, (list, tuple)):
+                    raise ServiceError("skill-not-allowed", 400, {"field": "skills"})
+                loaded_skills = []
+                seen_sk: set[str] = set()
+                for sid in skills:
+                    if not is_valid_skill_id(sid) or sid not in allowed_skill_ids:
+                        raise ServiceError("skill-not-allowed", 400, {"skillId": sid, "profileId": eff_profile_id})
+                    if sid not in seen_sk:
+                        seen_sk.add(sid)
+                        loaded_skills.append(sid)
+
             if profile.task_board is None and initial_tasks is not None:
                 if not isinstance(initial_tasks, (list, tuple)) or len(initial_tasks) > 0:
                     raise ServiceError(
@@ -398,7 +460,7 @@ class AgentServer:
             else:
                 dir_created = paths.session_dir is not None and not paths.session_dir.exists()
 
-            impl_hash = self._compute_hash(eff_profile_id, [eff_profile_id])
+            impl_hash = self._compute_hash(eff_profile_id, [eff_profile_id], [profile.models["default"]])
             meta_rec: dict[str, Any] = {
                 "schemaVersion": SESSION_SCHEMA_VERSION,
                 "sessionId": sid,
@@ -412,10 +474,11 @@ class AgentServer:
 
             active_binding: dict[str, Any] = {
                 "model": profile.models["default"],
-                "instructions": profile.instructions,
                 "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
-                "loadedSkills": [],
+                "loadedSkills": loaded_skills,
             }
+            if instruction_preset is not None:
+                active_binding["instructionPreset"] = instruction_preset
             if profile.models.get("defaultEffort") is not None:
                 active_binding["effort"] = profile.models["defaultEffort"]
             if profile.models.get("maxOutputTokens") is not None:
@@ -449,10 +512,15 @@ class AgentServer:
                 journal = Journal(
                     paths.journal_path,
                     session_id=sid,
-                    response_artifacts_dir=paths.response_artifacts_dir,
+                    response_artifacts_dir=paths.artifacts_dir,
                     index_dir=paths.index_dir,
                 )
-                skill_snap = capture_skill_snapshot(paths.skills_path, surf.profiles.values())
+                skill_snap = capture_skill_snapshot(
+                    skills_path=paths.skills_path,
+                    blobs_dir=self.blobs_dir,
+                    root_profile_id=eff_profile_id,
+                    surface=surf,
+                )
                 init_changes: list[dict[str, Any]] = [
                     session_meta_change(meta_rec),
                     {"id": binding_rec.BINDING_KEY, "value": binding_rec.record(impl_hash, stamp)},
@@ -476,8 +544,9 @@ class AgentServer:
                     protocol=self.protocol,
                     compute_impl_hash=self._compute_hash,
                     on_interaction=self._on_interaction,
-                    resolve_spawn_metadata=self._resolve_spawn_metadata,
+                    resolve_spawn=self._resolve_spawn,
                     artifacts_dir=paths.artifacts_dir,
+                    blobs_dir=self.blobs_dir,
                     skills_path=paths.skills_path,
                     skill_snapshot=skill_snap,
                     on_close=self._on_session_close,
@@ -501,7 +570,7 @@ class AgentServer:
                 raise
 
     async def open_session(self, session_id: str) -> Session:
-        """Open an existing session from disk (cold replay via Journal, schema v5 check first)."""
+        """Open an existing session from disk (cold replay via Journal, schema v6 check first)."""
         self._ensure_open()
         paths = self._paths_for(session_id)
         if session_id in self._deleting_sessions:
@@ -743,7 +812,7 @@ class AgentServer:
                     journal = Journal(
                         paths.journal_path,
                         session_id=session_id,
-                        response_artifacts_dir=paths.response_artifacts_dir,
+                        response_artifacts_dir=paths.artifacts_dir,
                         index_dir=paths.index_dir,
                         read_only=True,
                     )
@@ -822,13 +891,25 @@ def create_agent_server(
     registered_tools: list[ToolDefinition] | tuple[ToolDefinition, ...] = (),
     mcp_sources: list[McpToolSource] | tuple[McpToolSource, ...] = (),
     tool_groups: dict[str, Any] | None = None,
+    skills: list[Any] | tuple[Any, ...] = (),
     workspace_instructions: str | None = None,
     resolve_credential: Callable[[str], Any] | None = None,
     protocol: Any = None,
     on_interaction: Callable[[dict[str, Any]], Any] | None = None,
-    resolve_spawn_metadata: Callable[[dict[str, Any]], Any] | None = None,
+    resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
+    **_removed_or_unknown: Any,
 ) -> AgentServer:
-    """Validate storage, Profiles, Providers, Tools, ToolGroups, and optional MCP sources, acquire ownership lock, and return AgentServer."""
+    """Validate storage, Profiles, Providers, Tools, ToolGroups, Skills, and optional MCP sources, acquire ownership lock, and return AgentServer."""
+    if _removed_or_unknown:
+        if "resolve_spawn_metadata" in _removed_or_unknown or "resolveSpawnMetadata" in _removed_or_unknown:
+            raise ServiceError(
+                "invalid-configuration",
+                400,
+                {"field": "resolveSpawnMetadata", "reason": "removed-use-resolveSpawn"},
+            )
+        unknown_key = next(iter(_removed_or_unknown))
+        raise TypeError(f"create_agent_server() got an unexpected keyword argument {unknown_key!r}")
+
     if not isinstance(data_dir, (str, os.PathLike)):
         raise ServiceError("invalid-server-config", 400, {"field": "dataDir"})
     try:
@@ -839,8 +920,8 @@ def create_agent_server(
         raise ServiceError("invalid-server-config", 400, {"field": "dataDir"})
     resolved_storage = resolve_storage_options(storage)
 
-    if resolve_spawn_metadata is not None and not callable(resolve_spawn_metadata):
-        raise ServiceError("invalid-configuration", 400, {"field": "resolveSpawnMetadata"})
+    if resolve_spawn is not None and not callable(resolve_spawn):
+        raise ServiceError("invalid-configuration", 400, {"field": "resolveSpawn"})
 
     startup_mcp_tools: dict[str, ToolDefinition] = {}
     for source in mcp_sources:
@@ -868,6 +949,7 @@ def create_agent_server(
         registered_tools=registered_tools,
         existing_tool_groups=None,
         tool_groups_patch=tool_groups,
+        skills=skills,
         workspace_instructions=workspace_instructions,
         allow_group_deletion=False,
     )
@@ -914,7 +996,7 @@ def create_agent_server(
             protocol=eff_protocol,
             owns_protocol=owns_proto,
             on_interaction=on_interaction,
-            resolve_spawn_metadata=resolve_spawn_metadata,
+            resolve_spawn=resolve_spawn,
         )
     except Exception:
         if volume_lock is not None:

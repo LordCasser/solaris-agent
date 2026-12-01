@@ -193,7 +193,6 @@ export async function executeToolBatch(
           ...(update.continuation === undefined ? {} : { continuation: update.continuation }),
           ...(update.error === undefined ? {} : { error: update.error }),
           ...(update.discovery === undefined ? {} : { discovery: update.discovery }),
-          ...(update.skillHits === undefined ? {} : { skillHits: update.skillHits }),
           ...(update.producerCallRef === undefined ? {} : { producerCallRef: update.producerCallRef }),
           ...(update.recallRequestRef === undefined ? {} : { recallRequestRef: update.recallRequestRef }),
           ...(update.interactionId === undefined
@@ -203,13 +202,22 @@ export async function executeToolBatch(
           ...(update.parts === undefined ? {} : { receiptParts: update.parts }),
           receiptIsError: update.isError,
           ...(schedulingEnabled
-            ? {
-                schedule: {
-                  ...(existing?.schedule ?? { batchRef: responseRef, callId: entry.callId }),
-                  content: update.content,
-                  ...(order === undefined ? {} : { terminalOrder: order }),
-                },
-              }
+            ? nonAckRefs.has(entry.callRef)
+              ? {
+                  // Control / built-in non-ACK calls (including `load_skill` up to 32 KiB) pair synchronously
+                  // in PairReceipts and NEVER write `schedule.content` (which is strictly capped at 8 KiB).
+                  schedule: {
+                    ...(existing?.schedule ?? { batchRef: responseRef, callId: entry.callId }),
+                    ...(order === undefined ? {} : { terminalOrder: order }),
+                  },
+                }
+              : {
+                  schedule: {
+                    ...(existing?.schedule ?? { batchRef: responseRef, callId: entry.callId }),
+                    content: update.content,
+                    ...(order === undefined ? {} : { terminalOrder: order }),
+                  },
+                }
             : {}),
         };
         ctx.host.commitChanges([callChange(nextRecord)]);
@@ -670,7 +678,7 @@ export async function executeToolBatch(
       scheduledBatch.push({
         callRef: entry.callRef,
         mode,
-        start: async (_queueId, callSignal) => {
+        start: async callSignal => {
           const conv = ctx.host.getConversation(cid)!;
           // Point 1 atomic pre-dispatch re-check BEFORE `parse` / `referencePrepared` / `evaluateToolApproval`
           const preApprovalCheck = recheckDomainToolBeforeDispatch(ctx, conv, entry.name, entry.expectedFingerprint);
@@ -898,7 +906,7 @@ export async function executeToolBatch(
                 }
                 nonAckRefs.delete(entry.callRef);
                 schedulingTurn.notify();
-                const resumed = schedulingTurn.scheduler.resumeApproved(entry.callRef, async (_q, approvedSignal) => {
+                const resumed = schedulingTurn.scheduler.resumeApproved(entry.callRef, async approvedSignal => {
                   try {
                     await runDomainBody(approvedSignal, preparedArgs, persistedPrepared, releasePending);
                   } finally {

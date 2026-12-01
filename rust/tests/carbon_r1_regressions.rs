@@ -118,9 +118,11 @@ async fn r1_p0_1_domain_tool_projection_raw_value_and_large_continuation() {
     let c3_json: Value = serde_json::from_str(c3).unwrap();
     assert_eq!(c3_json["truncated"], json!(true));
     assert!(c3_json["preview"].as_str().unwrap().starts_with("HEAD_"));
-    assert!(c3_json["callRef"].is_string());
+    assert!(c3_json["artifactRef"].as_str().unwrap().starts_with("p1."));
+    assert!(c3_json["nextOffset"].is_number());
+    assert!(c3_json["totalBytes"].is_number());
     assert!(c3_json["hint"].as_str().unwrap().contains("read_artifact"));
-    assert!(c3_json.get("artifactRef").is_none());
+    assert!(c3_json.get("callRef").is_none());
 
     sess.close().await;
     srv.close().await;
@@ -574,6 +576,7 @@ async fn r1_p1_1_p1_3_p1_7_and_p2_invariants() {
         max_active_children: 5,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
     let mut p_worker = ProfileOptions::new("worker", "Worker", "prov/fast");
     p_worker.delegation = Some(DelegationOptions {
@@ -582,6 +585,7 @@ async fn r1_p1_1_p1_3_p1_7_and_p2_invariants() {
         max_active_children: 5,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let seen_order: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));

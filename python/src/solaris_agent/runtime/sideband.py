@@ -31,7 +31,7 @@ from ..records.conversation import (
     load_conversation_messages,
     load_session_overrides,
 )
-from ..surface.skills import load_active_skills, render_skill_catalog
+from ..surface.skills import load_active_skills
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
@@ -43,7 +43,7 @@ from .context.selection import (
     validate_model_for_profile,
 )
 from .context.tool_assembly import assemble_conversation_tools
-from .tools.evidence import has_delivered_inbox_artifacts
+from .tools.evidence import has_delivered_inbox_artifacts, has_own_persisted_artifacts
 from .tools.schema import argument_violation
 
 
@@ -203,12 +203,16 @@ async def run_sideband(
         else:
             prompt_text = directive_prompt
 
-        loaded_skills = load_active_skills(
-            profile,
-            active_binding.get("loadedSkills") or [],
-            skill_snapshot=host.skill_snapshot,
+        drv = getattr(host, "drivers", {}).get(conversation_id)
+        eff_skill_snap = (
+            drv._pinned_skill_snapshot
+            if (drv is not None and drv.is_running and getattr(drv, "_pinned_skill_snapshot", None) is not None)
+            else host.skill_snapshot
         )
-        catalog_text = render_skill_catalog(profile)
+        loaded_skills = load_active_skills(
+            active_binding.get("loadedSkills") or [],
+            skill_snapshot=eff_skill_snap,
+        )
 
         if tools_mode == "disabled":
             system_prompt = assemble_system_prompt(
@@ -217,7 +221,7 @@ async def run_sideband(
                 active_tool_defs=[],
                 workspace_instructions=host.workspace_instructions,
                 loaded_skills=loaded_skills,
-                skill_catalog_text=catalog_text,
+                skill_catalog_text=None,
             )
             wire_messages = build_model_messages(
                 system_prompt=system_prompt,
@@ -237,13 +241,16 @@ async def run_sideband(
                 profile=profile,
                 conv_record=conv,
                 surface=host.surface,
+                skill_snapshot=eff_skill_snap,
                 memory_overrides=host._memory_overrides,
                 session_overrides=load_session_overrides(host.records),
                 journal=host.journal,
                 has_compaction_view=_has_compact_span(comp_view),
                 has_inbox_artifacts=has_delivered_inbox_artifacts(host.records, conversation_id),
+                has_own_persisted_artifacts=has_own_persisted_artifacts(host.records, conversation_id),
                 has_active_background_tasks=host.background_tasks.has_active_for_conversation(conversation_id),
             )
+            catalog_text = assembled["skill_disclosure"]["catalog_text"]
             system_prompt = assemble_system_prompt(
                 profile=profile,
                 active_binding=active_binding,

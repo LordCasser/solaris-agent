@@ -117,12 +117,14 @@ class BatchContext:
         if eff_inter is not None:
             next_rec["interactionId"] = eff_inter
         if self.scheduling_enabled:
+            is_system_builtin = entry.get("def") is not None and getattr(entry["def"], "system", None) is not None
             prev_sched = dict(
                 existing_dict.get("schedule") or {"batchRef": self.response_ref, "callId": entry["callId"]}
             )
-            prev_sched["content"] = content
-            if parts:
-                prev_sched["parts"] = parts
+            if not is_system_builtin:
+                prev_sched["content"] = content
+                if parts:
+                    prev_sched["parts"] = parts
             if order is not None:
                 prev_sched["terminalOrder"] = order
             next_rec["schedule"] = prev_sched

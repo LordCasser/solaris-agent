@@ -11,7 +11,6 @@ import type { ContentBlock, ModelMessage, ModelTool } from '../../llm/types.js';
 import { newRef } from '../../util/ids.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { toolFingerprint } from '../../surface/snapshot.js';
-import { projectSchedulingSchema } from '../scheduler/backgroundSpec.js';
 import { providerToolReceiptMessages, type LogicalModelMessage } from './messages.js';
 import { schedulingMessages, type ScheduleHistoryEntry, type ScheduleProjection } from '../scheduler/scheduleProjection.js';
 
@@ -403,15 +402,10 @@ export function providerRequest(request: FrozenRequest): FrozenRequest {
   const messages: ModelMessage[] = noticeMessages.length === 0
     ? scheduled
     : [...scheduled, ...noticeMessages];
-  const tools = request.tools === undefined
-    ? undefined
-    : request.scheduling === undefined
-      ? request.tools
-      : projectSchedulingSchema(request.tools);
   return {
     ...request,
     messages,
-    ...(tools === undefined ? {} : { tools }),
+    ...(request.tools === undefined ? {} : { tools: request.tools }),
   };
 }
 

@@ -21,6 +21,7 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
                 | "remainingDepth"
                 | "allowAskUser"
                 | "tools"
+                | "skills"
                 | "model"
                 | "instructions"
         ) {
@@ -79,6 +80,22 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
             return Err(Error::new("invalid-arguments", 400));
         }
         out["tools"] = Value::Array(arr.clone());
+    }
+    if let Some(skills) = obj.get("skills").filter(|v| !v.is_null()) {
+        let arr = skills
+            .as_array()
+            .ok_or_else(|| Error::new("invalid-arguments", 400))?;
+        if arr.len() > 64 {
+            return Err(Error::new("invalid-arguments", 400)
+                .with_details(json!({"field": "skills", "maxItems": 64})));
+        }
+        for v in arr {
+            if !v.as_str().is_some_and(|s| !s.is_empty()) {
+                return Err(Error::new("invalid-arguments", 400)
+                    .with_details(json!({"field": "skills"})));
+            }
+        }
+        out["skills"] = Value::Array(arr.clone());
     }
     if let Some(model) = obj.get("model").filter(|v| !v.is_null()) {
         let s = model

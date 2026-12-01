@@ -16,7 +16,7 @@
 | `volume-already-open` | `409` | `{ constraint: 'storage-owner' }` | `lockScope: 'volume'` 下另一进程或同进程已持有该 `dataDir` 排他锁 |
 | `session-already-open` | `409` | `{ constraint: 'storage-owner', sessionId }` | `lockScope: 'session'` 下另一进程已持有目标会话锁，或在大小写不敏感 FS 上以不同大小写别名访问已打开会话 |
 | `storage-layout-mismatch` | `409` | `{ constraint: 'storage-layout', expectedLayout, detectedLayout }` | 启动期探测到 `sessionsRoot` 已存在另一布局的持久化会话；按升级规程切换配置或迁移后重试 |
-| `session-schema-unsupported` | `409` | `{ found, supported: 5 }` | `openSession`/`recover`/`forkSession` 首行零副作用预检发现非 v5 历史/未来会话卷（如 v0.7.0 `schemaVersion = 4`）；绝不误报 `503 corrupt-session` |
+| `session-schema-unsupported` | `409` | `{ found, supported: 6 }` | `openSession`/`recover`/`forkSession`/未打开 `deleteSession` 首行零副作用预检发现非 v6 历史/未来会话卷（如 v0.8.0 `schemaVersion = 5`）；绝不误报 `503 corrupt-session` |
 | `session-not-found` | `404` | `{ sessionId }` | 会话不存在，或在大小写不敏感 FS 上冷读取权威 `session:meta.sessionId` 与请求不符 |
 | `session-already-exists` | `409` | `{ sessionId }` | `createSession` 或 `forkSession` 目标 `sessionId` 已存在 |
 | `session-busy` | `409` | `{ sessionId }` | 对活跃会话或未打开的崩溃残留非静止会话调用 `deleteSession` / 头部 `forkSession`；先 `open → recover → close` 再操作 |
@@ -32,16 +32,18 @@
 | `invalid-directive` / `conflicting-behaviors` / `invalid-override` | `400` | 非法指令控制词、同条指令重复槽，或 `session.setOverrides` 载荷/键名/保留名非法 |
 | `modality-not-supported` / `invalid-image` | `400` | 向纯文本模型发图，或图片魔数/尺寸/`> 20 MiB` 非法 |
 | `model-not-allowed` / `effort-not-allowed` / `tool-not-registered` | `400` | 越出 `Profile` 模型/档位白名单，或 `Profile.tools`/`deferredTools`/`serialTools` 引用未注册/非核心组工具 |
-| `reserved-tool-name` / `invalid-tool` / `invalid-profile` | `400` | 注册占用 20 个保留工具名、`toolGroups` 组内 `kind` 混杂、非法 `toolPool.groups` 通配符或非法声明 |
+| `reserved-tool-name` / `invalid-tool` / `invalid-profile` | `400` | 注册占用 20 个保留工具名、`toolGroups` 组内 `kind` 混杂、非法 `toolPool.groups` 通配符或非法声明（如使用已移除的 `resolveSpawnMetadata`/`skillsDirectory`） |
+| `invalid-skill` / `invalid-skill-id` / `skill-not-registered` / `skill-not-allowed` / `invalid-spawn-resolution` | `400` | 非法技能定义或 `SKILL_ID`、引用未注册技能、出生或指令传入不在 Profile 允许集内的技能，或 `resolveSpawn` 返回非法结构 |
+| `invalid-instruction-preset` / `invalid-settle-preset` | `400` | 出生参数、指令或 `rebind` 引用了未在对应 `Profile` 定义的指令预设或结算预设 |
 | `deadlock-detected` / `self-target-forbidden` / `conversation-cycle` | `400` | `conversation_observe`/`ask` 等待环、自问或非法 `reparent` 成环 |
 | `tool-outside-pool` | `403` | `Directive({ type: 'tools', tools })` 请求的工具超出该对话 `toolPool` 边界（取代历史 `tool-outside-birth-scope`） |
 | `not-descendant` / `board-access-denied` / `approval-denied` | `403` | 越权取消非后代、越出 `TaskBoard.visibility` 读取黑板、审批被拒 |
-| `safe-point-not-found` / `rewind-point-not-found` / `interaction-not-found` / `artifact-not-found` | `404` | 目标安全点、交互单或同树附件不可达 |
-| `tool-name-conflict` / `surface-in-use` / `model-in-use` / `reentrant-surface-update` | `409` | 装配或 `updateSurface` 存在跨组重名、删除在用 Profile 或在用模型（全分支/`PendingDirective`）、或在持 `commitMutex` 回调内重入 `updateSurface` |
+| `safe-point-not-found` / `rewind-point-not-found` / `interaction-not-found` / `artifact-not-found` / `skill-not-found` / `profile-not-found` | `404` | 目标安全点、交互单、同树附件、允许集外技能或缺失 Profile 不可达 |
+| `tool-name-conflict` / `surface-in-use` / `model-in-use` / `skill-in-use` / `reentrant-surface-update` | `409` | 装配或 `updateSurface` 存在跨组重名、删除在用 Profile/预设/模型/固定技能（全分支/`PendingDirective`）、或在持 `commitMutex` 回调内重入 `updateSurface` |
 | `request-id-conflict` / `stale-branch` / `interaction-already-settled` / `sideband-commit-closed` / `target-closed` / `max-active-children` / `delegation-depth-exceeded` | `409` | 幂等键载荷冲突、过期分支头、交互单已结、旁路提交已封口、发往已关闭对话或拓扑容量/深度超限 |
 | `turn-duration-exceeded` / `tool-timeout` / `ask-user-timed-out` / `approval-timed-out` | `408` | 单轮时间、单工具看门狗或 HITL 超时 |
 | `queue-full` / `turn-step-limit` / `turn-model-limit` / `turn-tool-limit` / `background-capacity` | `429` | 排队输入、单轮软预算或后台任务容量达上限 |
-| `slow-observer` | `503` | `WatchStream` 超出 `128` 条 / `1 MiB` 上限，携带 `{ constraint: 'observation', lastCommitSeq }` |
+| `slow-observer` / `artifact-unavailable` | `503` | `WatchStream` 超出 `128` 条 / `1 MiB` 上限（携带 `{ constraint: 'observation', lastCommitSeq }`），或自有 `<64-hex>` 产物文件缺失/SHA-256 篡改 |
 | `tool-disabled` / `tool-changed`（工具 `isError: true` 回执码） | — | 3 点执行前复检发现工具在中途已被禁用/删除（`tool-disabled`）或规范 Schema 指纹漂移（`tool-changed`），零宿主调用并反馈模型重试 |
 
 ---
@@ -64,6 +66,7 @@
 | 创建服务 | `await createAgentServer(opts)` | `await create_agent_server(...)` | `create_agent_server(opts)?` |
 | 存储配置 | `storage: { lockScope, lockFile, layout, sessionsDir, journalFile }` | `StorageOptions(lock_scope=..., lock_file=..., ...)` | `StorageOptions::new().with_lock_scope(...).with_layout(...)` |
 | 声明画像/工具/MCP | `defineProfile` / `defineTool` / `defineMcpTools` | `define_profile` / `define_tool` / `define_mcp_tools` | `define_profile` / `define_tool` / `define_mcp_tools` |
+| 技能发现解析与枚举 | `discoverSkills` / `parseSkillDir` / `parseSkillMarkdown` / `server.listSkills` | `discover_skills` / `parse_skill_dir` / `parse_skill_markdown` / `server.list_skills` | `discover_skills` / `parse_skill_dir` / `parse_skill_markdown` / `server.list_skills` |
 | 热更新与工具枚举 | `server.updateSurface(patch)` / `server.listTools(filter)` | `server.update_surface(...)` / `server.list_tools(...)` | `server.update_surface(patch)` / `server.list_tools(filter)` |
 | 会话覆盖与 6 态视图 | `session.setOverrides(patch)` / `session.listTools(filter)` | `session.set_overrides(...)` / `session.list_tools(...)` | `session.set_overrides(patch)` / `session.list_tools(filter)` |
 | 协议装饰基元 | `defaultProtocol` | `DefaultProtocol` | `DefaultProtocol` |
@@ -94,8 +97,8 @@
 - **裁决实现**：在 `onBeforeSettle(ctx)` 中组合确定性检查（测试退出码、Schema 规则、工作树洁净度）与零污染 `ctx.probe()` 裁判；未达标返 `{ action: 'continue', feedback }` 留在本轮内原位续跑，需人工裁决返 `{ action: 'pause', reason }` 停驻 `Paused(host_pause)`。
 - **动态开关**：用户通过 CLI/UI 命令切换模式时，宿主仅需向对话发送一条 `{ type: 'settlePolicy', preset: 'goal' | null }` 的 `Directive`，运行期实时生效且冷重开持久化。
 
-### 范式四：多智能体隔离工作树协作 + 外部事件驱动
-- **隔离派生**：在 `createAgentServer({ resolveSpawnMetadata })` 中为每次 `conversation_spawn` 分配独立 Git worktree / 沙盒路径并注入 `metadata`，在业务工具（`read_file`/`run_cmd`）内强制将操作路径限制在 `ctx.conversationMetadata.workspaceDir` 内。
+### 范式四：多智能体隔离工作树协作 + 领域技能继承与外部事件驱动
+- **隔离派生与动态技能注入**：通过 `discoverSkills(roots)` 在启动期发现并筛选标准 `agentskills.io` 技能包注册至 `AgentServerOptions.skills`；在 `createAgentServer({ resolveSpawn })` 中为每次 `conversation_spawn` 分配独立 Git worktree / 沙盒路径并同时注入 `metadata`、`skills`（或开启 `Profile.delegation.inheritSkills: 'intersect'` 自动继承父对话领域技能）与 `instructionPreset`，无需复制“Profile × 领域”变体；在业务工具（`read_file`/`run_cmd`）内强制将操作路径限制在 `ctx.conversationMetadata.workspaceDir` 内。
 - **树协作**：根对话 `Profile` 配置 `delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 4, allowCommunication: true }`，模型并行 `conversation_spawn` 多个子工作树任务，通过 `conversation_observe(wait=true)` 零采样汇总进度与各子对话 `activeHeadline`。
 - **外部系统接入**：CI、定时巡检或监控 Webhook 通过 `session.postEvent({ source, content, data, coalesceKey, wake: 'always' })` 以成对合成工具记录安全投递至目标对话，既不伪造用户消息，又不打断已暂停或正在等待人类回复的对话。
 

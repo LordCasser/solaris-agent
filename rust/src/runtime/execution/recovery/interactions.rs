@@ -20,6 +20,7 @@ use crate::runtime::tools::arguments::resolve_prepared_reference;
 use crate::runtime::tools::evidence::store_evidence;
 use crate::runtime::tools::projection::projected_content;
 use crate::runtime::tools::records::{call_change, error_content};
+use crate::surface::skills::LoadedSkillSnapshot;
 use crate::surface::{HostSurfaceSnapshot, tool_exec_addr};
 use crate::util::time::now;
 
@@ -36,6 +37,7 @@ impl ConversationTurnDriver {
         pending_calls: Vec<RecoveredPendingCall>,
         sched_turn: &Arc<SchedulingTurn>,
         pinned_core: &Arc<HostSurfaceSnapshot>,
+        pinned_skill_snapshot: &Arc<LoadedSkillSnapshot>,
     ) -> Result<()> {
         let profile = self.core.with_state(|st| -> Result<Option<ProfileDefinition>> {
             let Some(conv) = st.get_conversation(&self.cid) else {
@@ -47,7 +49,7 @@ impl ConversationTurnDriver {
                     .profiles
                     .get(pk)
                     .cloned()
-                    .ok_or_else(|| Error::new("unknown-profile", 404).with_details(json!({"profileId": pk})))?,
+                    .ok_or_else(|| Error::new("profile-not-found", 404).with_details(json!({"profileId": pk})))?,
             ))
         })?;
         let Some(profile) = profile else {
@@ -74,6 +76,7 @@ impl ConversationTurnDriver {
             let tid = turn_id.to_owned();
             let tool_timeout_ms = limits.tool_execution_timeout_ms;
             let pinned_core_r = Arc::clone(pinned_core);
+            let pinned_skill_r = Arc::clone(pinned_skill_snapshot);
 
             handles.push(tokio::spawn(async move {
                 let (_, dummy_abort_rx) = watch::channel(false);
@@ -259,6 +262,7 @@ impl ConversationTurnDriver {
                 let tid_run = tid.clone();
                 let exec_tx_run = exec_tx.clone();
                 let pinned_core_run = Arc::clone(&pinned_core_r);
+                let pinned_skill_run = Arc::clone(&pinned_skill_r);
                 let tname_run = tname.clone();
 
                 let start_rec = Box::new(move |call_cancel: watch::Receiver<bool>| {
@@ -291,6 +295,7 @@ impl ConversationTurnDriver {
                             match drv_run.check_tool_dispatch_allowed_locked(
                                 st,
                                 &pinned_core_run,
+                                &pinned_skill_run,
                                 &tname_run,
                                 expected_fp.as_deref(),
                             ) {
@@ -418,6 +423,7 @@ impl ConversationTurnDriver {
                                         match projected_content(
                                             &tdef_run,
                                             &val,
+                                            drv_run.core.session_id(),
                                             call_run["callRef"].as_str().unwrap_or_default(),
                                             drv_run.core.artifacts_dir(),
                                         ) {

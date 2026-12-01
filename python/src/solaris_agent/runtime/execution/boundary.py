@@ -45,7 +45,17 @@ def apply_binding_behaviors(binding: dict[str, Any], behaviors: list[dict[str, A
         elif btype == "maxOutputTokens":
             next_binding["maxOutputTokens"] = b["maxOutputTokens"]
         elif btype == "instructions":
-            next_binding["instructions"] = b["instructions"]
+            if "preset" in b:
+                preset_val = b["preset"]
+                if preset_val is None:
+                    next_binding.pop("instructionPreset", None)
+                    next_binding.pop("instructions", None)
+                else:
+                    next_binding["instructionPreset"] = preset_val
+                    next_binding.pop("instructions", None)
+            elif "instructions" in b:
+                next_binding["instructions"] = b["instructions"]
+                next_binding.pop("instructionPreset", None)
         elif btype == "tools":
             if b.get("tools") is None:
                 next_binding.pop("tools", None)
@@ -189,6 +199,13 @@ async def run_boundary_commit(
                 if isinstance(pd, dict) and pd.get("status") == "queued":
                     changes.append(pending_directive_change({**pd, "status": "absorbed", "absorbedAt": stamp}))
 
+        def _append_binding_reconciliation() -> None:
+            if updated["activeBinding"].get("model") != conv["activeBinding"].get("model"):
+                if hasattr(host, "build_binding_reconciliation_change"):
+                    b_ch = host.build_binding_reconciliation_change(changes, stamp=stamp)
+                    if b_ch is not None:
+                        changes.append(b_ch)
+
         # 5. Check pause from empty interrupt([])
         if should_pause_interrupt:
             updated["messageCount"] = cursor
@@ -197,6 +214,7 @@ async def run_boundary_commit(
             updated.pop("pauseNote", None)
             updated["updatedAt"] = stamp
             changes.append(conversation_change(updated))
+            _append_binding_reconciliation()
             host.commit_changes(changes)
             return {"action": "pause", "conv": updated}
 
@@ -211,6 +229,7 @@ async def run_boundary_commit(
                 updated.pop("pauseNote", None)
                 updated["updatedAt"] = stamp
                 changes.append(conversation_change(updated))
+                _append_binding_reconciliation()
                 host.commit_changes(changes)
                 return {"action": "pause", "conv": updated}
 
@@ -224,6 +243,7 @@ async def run_boundary_commit(
             updated["messageCount"] = cursor
             updated["updatedAt"] = stamp
             changes.append(conversation_change(updated))
+            _append_binding_reconciliation()
             host.commit_changes(changes)
 
         return {"action": "continue", "conv": updated, "appended_messages": appended_messages}

@@ -25,13 +25,12 @@ def _timeline() -> dict:
         "branch:b2": {"branchId": "b2", "head": "n5", "baseHead": "n3",
                       "createdSeq": 5},
         "point:p1": {"pointId": "p1", "nodeId": "n1",
-                     "kind": "interactive-start"},
+                     "kind": "conversation-start"},
         "point:p2": {"pointId": "p2", "nodeId": "n3",
-                     "kind": "interactive-turn"},
+                     "kind": "conversation-turn"},
         "current": {"branchId": "b2", "head": "n5"},
-        "conversation:main": {"conversationId": "c1", "messageCount": 1,
-                              "key": "conversation:main"},
-        "message:c1:0": {"index": 0, "role": "system", "content": "prefix"},
+        "conversation:c1": {"conversationId": "c1", "messageCount": 1},
+        "conv:c1:msg:0": {"index": 0, "role": "system", "content": "prefix"},
     }
 
 
@@ -111,39 +110,18 @@ class TimelineShapeTest(_Case):
         self.assertEqual(caught.exception.code, "invalid-change")
         self.assertEqual(frozen["head"], "n1")
 
-    def test_point_kinds_come_from_the_node_and_channel(self):
-        self.assertEqual(timeline.point_kind("interactive", True),
-                         "interactive-start")
-        self.assertEqual(timeline.point_kind("interactive", False),
-                         "interactive-turn")
-        self.assertEqual(timeline.point_kind("workflow", True),
-                         "workflow-start")
-        self.assertEqual(timeline.point_kind("workflow", False),
-                         "workflow-checkpoint")
-        with self.assertRaises(ServiceError) as caught:
-            timeline.point_kind("loop", True)
-        self.assertEqual(caught.exception.code, "invalid-change")
-
-    def test_point_record_rejects_an_unknown_kind(self):
-        self.assertEqual(timeline.new_point("p1", "n1", "workflow-start"),
+    def test_point_record_accepts_conversation_kinds_and_rejects_others(self):
+        self.assertEqual(timeline.new_point("p1", "n1", "conversation-start"),
                          {"pointId": "p1", "nodeId": "n1",
-                          "kind": "workflow-start"})
-        with self.assertRaises(ServiceError) as caught:
-            timeline.new_point("p1", "n1", "generation-start")
-        self.assertEqual(caught.exception.code, "invalid-change")
-
-    def test_safe_point_needs_a_settled_and_empty_commit(self):
-        closed = timeline.safe_point("p1", "n1", "interactive-turn",
-                                     settled=True)
-        self.assertEqual(closed, {"pointId": "p1", "nodeId": "n1",
-                                 "kind": "interactive-turn"})
-        self.assertIsNone(timeline.safe_point("p1", "n1", "interactive-turn",
-                                              settled=False))
-        for fact in ("unpaired_calls", "queued_inputs", "open_children"):
-            with self.subTest(fact=fact):
-                point = timeline.safe_point("p1", "n1", "interactive-turn",
-                                            settled=True, **{fact: 1})
-                self.assertIsNone(point)
+                          "kind": "conversation-start"})
+        self.assertEqual(timeline.new_point("p2", "n2", "conversation-turn"),
+                         {"pointId": "p2", "nodeId": "n2",
+                          "kind": "conversation-turn"})
+        for bad in ("interactive-start", "interactive-turn",
+                    "workflow-start", "workflow-checkpoint", "generation-start"):
+            with self.subTest(kind=bad), self.assertRaises(ServiceError) as caught:
+                timeline.new_point("p1", "n1", bad)
+            self.assertEqual(caught.exception.code, "invalid-change")
 
 
 class TimelineIndexTest(_Case):
@@ -201,10 +179,10 @@ class TimelineLinearTest(_Case):
                                  "current": None})
 
     def test_linear_sessions_keep_every_commit_visible(self):
-        linear = {"conversation:main": {"conversationId": "c1",
-                                        "messageCount": 1},
-                  "message:c1:0": {"index": 0, "role": "system",
-                                   "content": "prefix"}}
+        linear = {"conversation:c1": {"conversationId": "c1",
+                                      "messageCount": 1},
+                  "conv:c1:msg:0": {"index": 0, "role": "system",
+                                    "content": "prefix"}}
         index = timeline.checked_timeline(linear)
         self.assertEqual(timeline.visible(index),
                          {"branchId": None, "head": None, "nodes": (),

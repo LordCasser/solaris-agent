@@ -7,10 +7,14 @@ export type {
   AgentServerOptions,
   CreateSessionOptions,
   ForkSessionOptions,
+  ListSkillsFilter,
   ListToolsFilter,
-  ResolveSpawnMetadata,
-  ResolveSpawnMetadataContext,
+  ResolveSpawn,
   ServerToolView,
+  SkillDefinition,
+  SkillSummary,
+  SpawnResolution,
+  SpawnResolveContext,
   StorageLayoutMode,
   StorageLockScope,
   StorageOptions,
@@ -40,6 +44,43 @@ export type {
   SetOverridesOptions,
 } from './session/session.js';
 export type { PostEventDelivery, PostEventOptions, PostEventResult } from './runtime/collaboration/inbox.js';
+
+// Agent Skills (agentskills.io parser, disk discovery & validators)
+export {
+  discoverSkills,
+  parseSkillDir,
+  parseSkillMarkdown,
+} from './surface/skillParser.js';
+export {
+  DEFAULT_CATALOG_BUDGET_TOKENS,
+  MAX_SKILL_BODY_BYTES,
+  MAX_SKILL_ID_BYTES,
+  MAX_SKILL_ID_SEGMENTS,
+  SKILL_ID_SEGMENT,
+  SKILL_INLINE_RECEIPT_BYTES,
+  isValidSkillId,
+  isValidSkillPattern,
+  isValidSkillPrefixFilter,
+  matchesSkillPattern,
+} from './definitions/skill.js';
+export type {
+  DiscoveredSkill,
+  DiscoverSkillsOptions,
+  DiscoverSkillsResult,
+  ParsedSkill,
+  ParseSkillDirOptions,
+  ParseSkillDirResult,
+  ParseSkillMarkdownOptions,
+  ParseSkillMarkdownResult,
+  SkillDisclosurePolicy,
+  SkillDiscoveryDiagnostic,
+  SkillDiscoverySeverity,
+  SkillDuplicateStrategy,
+  SkillIdStrategy,
+  SkillResourceEntry,
+  SkillResourceKind,
+  SkillValidationMode,
+} from './definitions/skill.js';
 
 // Declarative Profiles, Tools, Providers, MCP
 export {
@@ -77,7 +118,7 @@ export type {
   SettleProbeOptions,
   SettleProbeResult,
   SidebandToolsMode,
-  SkillCatalogEntryDeclaration,
+  SkillInheritancePolicy,
   TaskBoardOptions,
   TaskBoardVisibility,
   ToolDiscoveryMode,

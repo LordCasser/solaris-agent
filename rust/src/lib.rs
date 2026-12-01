@@ -16,18 +16,27 @@ pub use crate::definitions::{
     ApprovalDecision, ApprovalEvaluationContext, ApprovalPolicy, BackgroundOptions, BoxFuture,
     CompactionOptions, CompletionPolicy, ContentPart, ContextOptions, DEFAULT_APPROVAL_TIMEOUT_MS,
     DEFAULT_ASK_TIMEOUT_MS, DEFAULT_BACKGROUND_TRIGGER_RATIO, DEFAULT_BLOCKING_LIMIT_RATIO,
-    DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_TASK_BOARD_MAX_ITEMS, DEFAULT_TASK_BOARD_STALE_STEPS,
-    DEFAULT_TASK_BOARD_VISIBILITY, DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_GROUP,
-    DEFAULT_TOOL_KIND, DEFAULT_TOOL_MAX_LIFETIME_MS, DelegationOptions, DiscoverableSkillsOptions,
-    DynamicApprovalFn, HumanInteractionOptions, KnowledgeOptions, LAYER7_NOTICE_NAMES,
-    McpToolSource, OutputValidateFn, ProfileDefinition, ProfileLimits, ProfileModelsOptions,
-    ProfileOptions, RESERVED_TOOL_NAMES, RetentionPolicy, SettleCandidate, SettleDecision,
+    DEFAULT_CATALOG_BUDGET_TOKENS, DEFAULT_DISCOVER_MAX_DEPTH, DEFAULT_DISCOVER_MAX_DIRECTORIES,
+    DEFAULT_MAX_RESOURCES_PER_SKILL, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SKILL_IGNORE_DIRS,
+    DEFAULT_TASK_BOARD_MAX_ITEMS, DEFAULT_TASK_BOARD_STALE_STEPS, DEFAULT_TASK_BOARD_VISIBILITY,
+    DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND,
+    DEFAULT_TOOL_MAX_LIFETIME_MS, DelegationOptions, DiscoverSkillsOptions, DiscoveredSkill,
+    DynamicApprovalFn, HumanInteractionOptions, InheritSkillsMode, KnowledgeOptions,
+    LAYER7_NOTICE_NAMES, MAX_SKILL_BODY_BYTES, MAX_SKILL_ID_BYTES, MAX_SKILL_ID_SEGMENTS,
+    MAX_SKILL_SEGMENT_BYTES, McpToolSource, MetadataOverride, OutputValidateFn, ParseSkillOptions,
+    ParsedSkill, ProfileDefinition, ProfileLimits, ProfileModelsOptions, ProfileOptions,
+    RESERVED_TOOL_NAMES, ResolveSpawnFn, RetentionPolicy, SettleCandidate, SettleDecision,
     SettlePolicyFn, SettleProbeFn, SettleProbeOptions, SettleProbeResult, SidebandToolsMode,
-    SkillCatalogEntry, TaskBoardConfig, TaskBoardVisibility, ToolBackground, ToolContext,
-    ToolDefinition, ToolDelivery, ToolDiscoveryMode, ToolExecuteFn, ToolOptions, ToolOwner,
-    ToolParseFn, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus, ToolToModelFn,
-    ToolToModelPartsFn, TurnSettleContext, TurnValidationContext, ValidationVerdict,
-    define_mcp_tools, define_profile, define_tool,
+    SkillDefinition, SkillDiagnosticSeverity, SkillDirParseResult, SkillDisclosureMode,
+    SkillDiscoveryDiagnostic, SkillDiscoveryResult, SkillDuplicatePolicy, SkillIdStrategy,
+    SkillMarkdownParseResult, SkillResourceEntry, SkillResourceKind, SkillSummary,
+    SkillValidationMode, SpawnResolution, SpawnResolveContext, TaskBoardConfig,
+    TaskBoardVisibility, ToolBackground, ToolContext, ToolDefinition, ToolDelivery,
+    ToolDiscoveryMode, ToolExecuteFn, ToolOptions, ToolOwner, ToolParseFn, ToolPoolConfig,
+    ToolPoolMode, ToolSchedulingOptions, ToolStatus, ToolToModelFn, ToolToModelPartsFn,
+    TurnSettleContext, TurnValidationContext, ValidationVerdict, define_mcp_tools, define_profile,
+    define_tool, is_valid_skill_id, is_valid_skill_pattern, is_valid_skill_resource_path,
+    match_skill_pattern,
 };
 pub use crate::errors::{Error, Result};
 pub use crate::llm::{DefaultProtocol, ModelStream, Protocol};
@@ -39,10 +48,10 @@ pub use crate::runtime::tools::mcp::{McpConnection, connect_stdio_mcp};
 pub use crate::server::{
     AgentServer, AgentServerOptions, CreateSessionOptions, DEFAULT_JOURNAL_FILE,
     DEFAULT_LOCK_FILE, DEFAULT_SESSIONS_DIR, EffectiveOverrideScope, ForkSessionOptions,
-    OverrideScope, OverridesLayer, ResolveSpawnMetadataContext, ResolveSpawnMetadataFn,
-    ServerToolEntry, SessionOverridesPatch, SessionOverridesView, SessionToolEntry, StorageLayout,
-    StorageLockScope, StorageOptions, ToolGroupUpdate, ToolListFilter, ToolOverrideState,
-    UpdateSurfacePatch, UpdateSurfaceResult, create_agent_server,
+    OverrideScope, OverridesLayer, ServerToolEntry, SessionOverridesPatch, SessionOverridesView,
+    SessionToolEntry, StorageLayout, StorageLockScope, StorageOptions, ToolGroupUpdate,
+    ToolListFilter, ToolOverrideState, UpdateSurfacePatch, UpdateSurfaceResult,
+    create_agent_server,
 };
 pub use crate::session::{
     ConversationHandle, ConversationRegistry, CreateConversationOptions, CredentialResolverFn,
@@ -50,4 +59,5 @@ pub use crate::session::{
     InteractionSubscription, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS, PostEventOptions,
     ProbeOptions, Session, WatchStream,
 };
+pub use crate::surface::{discover_skills, parse_skill_dir, parse_skill_markdown};
 pub use crate::util::time::{Clock, Timer, use_clock};

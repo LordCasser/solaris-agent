@@ -1,16 +1,16 @@
 # 08 · 崩溃恢复、时间线分支与跨会话安全点分叉
 
-> 对应共同合同：[session-service@0.8.0](../../openspec/specs/session-service/spec.md) · [timeline-branches@0.3.0](../../openspec/specs/timeline-branches/spec.md)
+> 对应共同合同：[session-service@0.9.0](../../openspec/specs/session-service/spec.md) · [timeline-branches@0.3.0](../../openspec/specs/timeline-branches/spec.md)
 
-本层规范 `SESSION_SCHEMA_VERSION = 5` 零副作用版本预检、进程 `SIGKILL` 强制终止后的确定性两阶段恢复、单会话内同文件多分支 `rewind` 时间线，以及存储层原生跨会话安全点分叉 `forkSession`。
+本层规范 `SESSION_SCHEMA_VERSION = 6` 零副作用版本预检、进程 `SIGKILL` 强制终止后的确定性两阶段恢复、单会话内同文件多分支 `rewind` 时间线（含离线结构漂移守卫与 `BINDING_KEY` 原子对账），以及存储层原生跨会话安全点分叉 `forkSession`。
 
 ---
 
-## 0. `SESSION_SCHEMA_VERSION = 5` 零副作用前置校验
+## 0. `SESSION_SCHEMA_VERSION = 6` 零副作用前置校验
 
-在进入 `openSession`、`recover` 或 `forkSession` 的可写 `Journal` 打开、尾行修剪、索引刷新或任何 `conversation:*` 解析之前，三语言统一执行只读首行预检：
-- 若首行 `session:meta.schemaVersion !== 5`（例如 `v0.7.0` 生成的 `schemaVersion = 4` 历史卷或更高版本卷），立即释放锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 5 }`）返回；
-- 保证对原日志、派生索引与锁目录**零改写副作用**，绝不因 `birthTools` 字段缺失误报为 `503 corrupt-session`。
+在进入 `openSession`、`recover`、`forkSession` 或未打开会话 `deleteSession` 的可写 `Journal` 打开、尾行修剪、索引刷新或任何 `conversation:*` 解析之前，三语言统一执行只读首行预检：
+- 若首行 `session:meta.schemaVersion !== 6`（例如 `v0.8.0` 生成的 `schemaVersion = 5`、`v0.7.0` 的 `4` 或更高未来版本卷），立即释放锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 6 }`）返回；
+- 保证对原日志、派生索引与锁目录**零改写副作用**，绝不误报为 `503 corrupt-session`。
 
 ---
 

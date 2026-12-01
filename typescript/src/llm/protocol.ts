@@ -466,19 +466,6 @@ export function ceilings(model: ProviderModel | undefined, payload: ModelPayload
   return { semantic, transport };
 }
 
-/** The two ceilings one request runs under: decoded text bytes, raw stream bytes.
-
-    Semantic bytes are `min(maxOutputTokens, contextTokens) * 4`, clamped to
-    1–8 MiB. An explicit catalog entry is that window. Without one, a wire name
-    selects an entry only when exactly one entry sends it; no match falls back
-    to the request's own output cap, and more than one match is `invalid-model`.
-    Transport bytes are `max(4 MiB, semantic * 8)` clamped to 64 MiB, and the
-    selected entry's declared `streamByteLimit` replaces only that transport ceiling. */
-export function streamLimits(provider: Provider, payload: ModelPayload, entry?: ProviderModel): { semantic: number; transport: number } {
-  const model = arguments.length >= 3 ? entry : uniqueWireEntry(provider, payload.model);
-  return ceilings(model, payload);
-}
-
 /** Count one decoded text fragment against the semantic ceiling, or refuse it. */
 export function countSemantic(total: number, value: string, limit: number): number {
   const next = total + Buffer.byteLength(value,'utf8');

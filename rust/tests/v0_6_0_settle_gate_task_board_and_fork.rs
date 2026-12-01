@@ -1,5 +1,5 @@
 //! v0.6.0 integration & adversarial tests:
-//! 1. Public `DefaultProtocol` decorator + 4-callback `conversation_metadata` parity + `[P1-1]` `resolve_spawn_metadata`
+//! 1. Public `DefaultProtocol` decorator + 4-callback `conversation_metadata` parity + `[P1-1]` `resolve_spawn`
 //! 2. Universal `CompletionGate` settle policy (`on_before_settle`, `settle_presets`, `max_settle_bounces`, `probe`, `[P1-3]`, `[P2-1]`, `[P2-R2-1]`)
 //! 3. Optional per-conversation `TaskBoard` (`initial_tasks`, `[P2-2]`, Lane 1 co-dispatch, visibility, `require_clean_on_settle`, `rewind`, `[P0-1]` Anthropic thinking + Breakpoint 3)
 //! 4. Storage-layer `AgentServer::fork_session` (quiescent & historical `point_id`, dead-branch stripping, `[P1-2]` open/closed `Paused` busy check & referenced-only artifacts)
@@ -17,10 +17,11 @@ use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, ApprovalDecision, ApprovalPolicy, CompactionOptions, CompletionPolicy,
     ContextOptions, CreateConversationOptions, CreateSessionOptions, DefaultProtocol,
-    DelegationOptions, DirectiveOptions, ForkSessionOptions, ModelStream, ProfileOptions, Protocol,
-    ResolveSpawnMetadataContext, Result, RetentionPolicy, SettleDecision, SettleProbeOptions,
-    TaskBoardConfig, TaskBoardVisibility, ToolOptions, ToolSchedulingOptions, TurnSettleContext,
-    ValidationVerdict, create_agent_server, define_profile, define_tool,
+    DelegationOptions, DirectiveOptions, ForkSessionOptions, HumanInteractionOptions, ModelStream,
+    ProfileOptions, Protocol, Result, RetentionPolicy, SettleDecision, SettleProbeOptions,
+    SpawnResolution, SpawnResolveContext, TaskBoardConfig, TaskBoardVisibility, ToolOptions,
+    ToolSchedulingOptions, TurnSettleContext, ValidationVerdict, create_agent_server,
+    define_profile, define_tool,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -243,7 +244,7 @@ async fn default_protocol_decorator_4_callback_metadata_and_p1_1_spawn_metadata_
     srv.close().await;
     sse_task.abort();
 
-    // 2. `[P1-1]` Two-phase short-lock `resolve_spawn_metadata` reservation, non-blocking reads, & cancel cleanup!
+    // 2. `[P1-1]` Two-phase short-lock `resolve_spawn` reservation, non-blocking reads, & cancel cleanup!
     let hook_entered = Arc::new(Notify::new());
     let hook_release = Arc::new(Notify::new());
     let he_c = Arc::clone(&hook_entered);
@@ -258,6 +259,7 @@ async fn default_protocol_decorator_4_callback_metadata_and_p1_1_spawn_metadata_
         max_active_children: 1,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
+        ..Default::default()
     });
     let p_worker = ProfileOptions::new("worker", "Child worker", "prov/fast");
 
@@ -272,7 +274,7 @@ async fn default_protocol_decorator_4_callback_metadata_and_p1_1_spawn_metadata_
         }
         let n = step_c.fetch_add(1, Ordering::SeqCst);
         match n {
-            // Turn 1: slow spawn that will be cancelled while `resolve_spawn_metadata` is parked!
+            // Turn 1: slow spawn that will be cancelled while `resolve_spawn` is parked!
             0 => Ok(tool_reply(vec![json!({
                 "id": "sp_park",
                 "name": "conversation_spawn",
@@ -302,7 +304,7 @@ async fn default_protocol_decorator_4_callback_metadata_and_p1_1_spawn_metadata_
         vec![default_provider()],
     );
     srv2_opts.protocol = Some(proto2);
-    srv2_opts.resolve_spawn_metadata = Some(Arc::new(move |ctx: ResolveSpawnMetadataContext| {
+    srv2_opts.resolve_spawn = Some(Arc::new(move |ctx: SpawnResolveContext| {
         let he = Arc::clone(&he_c);
         let hr = Arc::clone(&hr_c);
         let hc = Arc::clone(&hc_c);
@@ -313,10 +315,12 @@ async fn default_protocol_decorator_4_callback_metadata_and_p1_1_spawn_metadata_
             if call_no == 0 {
                 he.notify_waiters();
                 hr.notified().await;
-                return Ok(Some(json!({"childTag": "never-committed"})));
+                return Ok(Some(
+                    SpawnResolution::new().with_metadata(json!({"childTag": "never-committed"})),
+                ));
             }
-            // Second valid spawn explicitly returns `None` -> strips inherited metadata!
-            Ok(None)
+            // Second valid spawn explicitly clears inherited metadata!
+            Ok(Some(SpawnResolution::new().clear_metadata()))
         })
     }));
 
@@ -330,10 +334,10 @@ async fn default_protocol_decorator_4_callback_metadata_and_p1_1_spawn_metadata_
         .await
         .unwrap();
 
-    // `[P1-1]`: While `resolve_spawn_metadata` is parked awaiting `hook_release`, `Session::with_state` MUST NOT be held!
+    // `[P1-1]`: While `resolve_spawn` is parked awaiting `hook_release`, `Session::with_state` MUST NOT be held!
     let view_now = tokio::time::timeout(Duration::from_millis(200), async { sess2.view() })
         .await
-        .expect("Session::view() must not block while resolve_spawn_metadata is parked")
+        .expect("Session::view() must not block while resolve_spawn is parked")
         .unwrap();
     assert_eq!(view_now["conversations"].as_array().unwrap().len(), 1);
 
@@ -354,7 +358,7 @@ async fn default_protocol_decorator_4_callback_metadata_and_p1_1_spawn_metadata_
         "max-active-children"
     );
 
-    // Cancel parent while `resolve_spawn_metadata` is parked -> ZERO orphan child created AND slot released!
+    // Cancel parent while `resolve_spawn` is parked -> ZERO orphan child created AND slot released!
     sess2
         .cancel_conversation("main", true, None)
         .await
@@ -420,6 +424,7 @@ async fn completion_gate_settle_policy_probe_timeout_abort_host_pause_rehydrate_
         max_active_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let bounce_entered = Arc::new(Notify::new());
@@ -587,7 +592,7 @@ async fn completion_gate_settle_policy_probe_timeout_abort_host_pause_rehydrate_
         .await
         .unwrap();
 
-    // Unknown preset rejected at Stage 2 preflight (`400 invalid-directive`)!
+    // Unknown preset rejected at Stage 2 preflight (`400 invalid-settle-preset`)!
     let bad_dir = sess2
         .directive(
             "steer",
@@ -596,7 +601,7 @@ async fn completion_gate_settle_policy_probe_timeout_abort_host_pause_rehydrate_
         )
         .await
         .unwrap_err();
-    assert_eq!(bad_dir.code, "invalid-directive");
+    assert_eq!(bad_dir.code, "invalid-settle-preset");
 
     let mut watch2 = sess2.watch(Some("main")).unwrap();
     let _ = watch2.next().await;
@@ -833,6 +838,7 @@ async fn task_board_lifecycle_visibility_rewind_p2_2_and_p0_1_anthropic_thinking
         max_active_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let mut p_self_child = ProfileOptions::new("self_child", "Private board child", "prov/fast");
@@ -848,6 +854,7 @@ async fn task_board_lifecycle_visibility_rewind_p2_2_and_p0_1_anthropic_thinking
         max_active_children: 0,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let step = Arc::new(AtomicUsize::new(0));
@@ -1728,10 +1735,15 @@ async fn carbon_cross_language_edge_cases_reply_rehydrate_rebind_limits_and_repa
     s_v1.close().await;
     srv_v1.close().await;
 
-    // Reopen under v2 server (`v2 instructions`), call standalone `rebind()`, then fork BOTH `point_id: None` AND `point_id: Some(pt1)`!
+    // Reopen under structurally upgraded v2 server, call standalone `rebind()`, then fork BOTH `point_id: None` AND `point_id: Some(pt1)`!
+    let mut p_v2_rebind = ProfileOptions::new("main", "v2 instructions", "prov/fast");
+    p_v2_rebind.human_interaction = Some(HumanInteractionOptions {
+        allow_ask_user: true,
+        ..Default::default()
+    });
     let mut s_v2_opts = AgentServerOptions::new(
         &d_rebind,
-        vec![define_profile(ProfileOptions::new("main", "v2 instructions", "prov/fast")).unwrap()],
+        vec![define_profile(p_v2_rebind).unwrap()],
         vec![default_provider()],
     );
     s_v2_opts.protocol = Some(MockProtocol::from_fn(|_| Ok(text_reply("ok-v2"))));
@@ -1791,6 +1803,7 @@ async fn carbon_cross_language_edge_cases_reply_rehydrate_rebind_limits_and_repa
         max_active_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
+        ..Default::default()
     });
     let mut p_sub2 = ProfileOptions::new("sub", "Subsupervisor", "prov/fast");
     p_sub2.delegation = Some(DelegationOptions {
@@ -1799,6 +1812,7 @@ async fn carbon_cross_language_edge_cases_reply_rehydrate_rebind_limits_and_repa
         max_active_children: 1,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
+        ..Default::default()
     });
     let p_leaf2 = ProfileOptions::new("leaf", "Leaf", "prov/fast");
     let sp2 = Arc::new(Notify::new());
@@ -1829,7 +1843,7 @@ async fn carbon_cross_language_edge_cases_reply_rehydrate_rebind_limits_and_repa
         }
         Ok(text_reply("done"))
     }));
-    s_rep2_opts.resolve_spawn_metadata = Some(Arc::new(move |_| {
+    s_rep2_opts.resolve_spawn = Some(Arc::new(move |_| {
         let sp = Arc::clone(&sp2_c);
         let sr = Arc::clone(&sr2_c);
         Box::pin(async move {
@@ -1853,7 +1867,7 @@ async fn carbon_cross_language_edge_cases_reply_rehydrate_rebind_limits_and_repa
     sib_o.conversation_id = Some("sib_leaf".into());
     let _sib_leaf = sess_rep2.conversations().create(sib_o).await.unwrap();
 
-    // Park `sub_target` inside `resolve_spawn_metadata` (holding its 1 active-child reservation!)
+    // Park `sub_target` inside `resolve_spawn` (holding its 1 active-child reservation!)
     sub_target.submit("spawn leaf", None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), sp2.notified())
         .await
@@ -1921,6 +1935,7 @@ async fn carbon_r1_rust_p1_2_child_drain_and_p1_3_multigen_fork_probe_accounting
         max_active_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
+        ..Default::default()
     });
     p_parent.on_before_settle = Some(Arc::new(move |_| {
         let sc = Arc::clone(&sc_settle);

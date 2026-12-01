@@ -1,10 +1,10 @@
-"""Built-in ``conversation_send`` durable inbox delivery + zero-drop target wake (Layer 3)."""
+"""Built-in ``conversation_send`` durable inbox delivery, p1./sha256 artifact handoff, and peer wake (Layer 3)."""
 
 from typing import Any, Callable
 
 from ...errors import ServiceError
 from ...records.conversation import inbox_change
-from ..tools.evidence import can_conversation_access_artifact
+from ..tools.evidence import ARTIFACT_REF_RE, find_accessible_call_for_artifact_ref
 from .inbox import build_inbox_record
 
 
@@ -33,23 +33,38 @@ def parse_send_arguments(raw: Any) -> dict[str, Any]:
         out["wakeMode"] = raw["wakeMode"]
     if "artifactRefs" in raw and raw["artifactRefs"] is not None:
         refs = raw["artifactRefs"]
-        if not isinstance(refs, list) or any(not isinstance(r, str) or not r for r in refs):
-            raise ServiceError("invalid-arguments")
-        out["artifactRefs"] = list(dict.fromkeys(refs))
+        if not isinstance(refs, list):
+            raise ServiceError("invalid-input", 400, {"field": "artifactRefs"})
+        cleaned: list[str] = []
+        for r in refs:
+            if not isinstance(r, str):
+                raise ServiceError("invalid-input", 400, {"field": "artifactRefs"})
+            s = r.strip()
+            if ARTIFACT_REF_RE.fullmatch(s) is None:
+                raise ServiceError("invalid-input", 400, {"field": "artifactRefs", "artifactRef": r})
+            cleaned.append(s)
+        out["artifactRefs"] = list(dict.fromkeys(cleaned))
     return out
 
 
-def _find_call_for_artifact_ref(records: dict[str, Any], ref: str) -> dict[str, Any] | None:
-    direct = records.get(f"call:{ref}")
-    if isinstance(direct, dict):
-        return direct
-    for key, val in records.items():
-        if not key.startswith("call:") or not isinstance(val, dict):
-            continue
-        ev = val.get("evidence")
-        if isinstance(ev, dict) and ev.get("artifactRef") == ref:
-            return val
-    return None
+def _original_producer_call_ref(
+    records: dict[str, Any],
+    caller_id: str,
+    ref: str,
+    matched_call: dict[str, Any],
+) -> str:
+    """Preserve original producer's ``callRef`` across multi-hop inbox forwarding."""
+    if matched_call.get("conversationId") != caller_id:
+        prefix = f"conv:{caller_id}:inbox:"
+        for key, val in records.items():
+            if not key.startswith(prefix) or not isinstance(val, dict):
+                continue
+            if val.get("status") != "delivered":
+                continue
+            producers = val.get("artifactProducers")
+            if isinstance(producers, dict) and isinstance(producers.get(ref), str) and producers[ref]:
+                return producers[ref]
+    return str(matched_call.get("callRef") or "")
 
 
 def run_conversation_send_locked(
@@ -72,18 +87,25 @@ def run_conversation_send_locked(
     if target.get("lifecycle") == "closed":
         raise ServiceError("target-closed", 409, {"conversationId": target_id})
 
-    # P0-7: Sender MUST hold access to EVERY handed-off artifactRef!
+    # Sender MUST hold access to EVERY handed-off artifactRef (p1.<sha256> or <sha256>).
     artifact_refs = args.get("artifactRefs") or []
+    artifact_producers: dict[str, str] = {}
     for ref in artifact_refs:
-        call_rec = _find_call_for_artifact_ref(records, ref)
-        if call_rec is None or not can_conversation_access_artifact(records, caller_id, call_rec):
+        if ARTIFACT_REF_RE.fullmatch(ref) is None:
+            raise ServiceError("invalid-input", 400, {"field": "artifactRefs", "artifactRef": ref})
+        call_rec, _digest = find_accessible_call_for_artifact_ref(records, caller_id, ref)
+        if call_rec is None:
             raise ServiceError("artifact-not-found", 404, {"artifactRef": ref})
+        prod_ref = _original_producer_call_ref(records, caller_id, ref, call_rec)
+        if prod_ref:
+            artifact_producers[ref] = prod_ref
 
     rec = build_inbox_record(
         sender_id=caller_id,
         target_id=target_id,
         content=args["content"],
         artifact_refs=artifact_refs or None,
+        artifact_producers=artifact_producers or None,
         call_ref=call_ref,
     )
     commit_changes([inbox_change(target_id, rec)])

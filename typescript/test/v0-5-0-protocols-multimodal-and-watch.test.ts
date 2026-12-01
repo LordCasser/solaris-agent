@@ -1974,7 +1974,7 @@ test('v0.5.0 Round 2 P0-4, P0-5, & P1-2: postEvent artifactRefs (400/404/read_ar
   const rawMainMsgs = main.rawMessages();
   const hugeToolMsg = rawMainMsgs.find(m => m.role === 'tool' && m.name === 'huge_mm_tool')!;
   assert.ok(Buffer.byteLength(hugeToolMsg.content, 'utf8') <= 8192, 'toModelParts content must obey 8192-byte cap');
-  assert.ok(hugeToolMsg.content.endsWith('\n[truncated]'));
+  assert.ok(hugeToolMsg.content.includes('read_artifact({"artifactRef":"p1.'));
   const partsTextBytes = (hugeToolMsg.parts ?? [])
     .filter((p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text')
     .reduce((sum, p) => sum + Buffer.byteLength(p.text, 'utf8'), 0);

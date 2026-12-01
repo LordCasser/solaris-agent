@@ -7,8 +7,13 @@ import inspect
 from typing import Any
 
 from ..definitions.config_options import CONVERSATION_ID
+from ..definitions.skill import (
+    INHERIT_METADATA,
+    MAX_SPAWN_SKILLS,
+    SpawnResolution,
+    is_valid_skill_id,
+)
 from ..errors import ServiceError
-from ..records import binding as binding_rec
 from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
@@ -20,11 +25,163 @@ from ..records.conversation import (
 from ..records.task_board import build_initial_task_board, task_board_change
 from ..runtime.context.selection import validate_model_for_profile
 from ..runtime.execution.boundary import CallbackContext
+from ..surface.skills import (
+    materialize_profile_into_snapshot,
+    resolve_profile_allowed_skill_ids,
+)
 from ..surface.tool_pool import derive_child_tool_pool
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
 from .conversation import ConversationHandle
+
+
+class _SpawnAbortSignal(asyncio.Event):
+    """Cancellation signal passed to ``resolve_spawn(ctx)`` supporting both ``asyncio.Event`` and ``.aborted``."""
+
+    @property
+    def aborted(self) -> bool:
+        return self.is_set()
+
+
+def _profile_allowed_and_default_skills(
+    profile_id: str,
+    profile: Any,
+    skill_snapshot: Any,
+    surface: Any,
+) -> tuple[set[str], list[str]]:
+    """Return ``(allowed_skill_ids, default_skill_ids)`` from snapshot if materialized, else live surface."""
+    if profile_id in skill_snapshot.profiles:
+        allowed = {
+            sid
+            for sid in skill_snapshot.profile_allowed_skill_ids(profile_id)
+            if sid in skill_snapshot.skills
+        }
+        defaults = [
+            sid
+            for sid in skill_snapshot.profile_default_skills(profile_id)
+            if sid in allowed
+        ]
+        return allowed, defaults
+    allowed_list = resolve_profile_allowed_skill_ids(profile, surface.skills)
+    allowed = set(allowed_list)
+    defaults = [
+        sid
+        for sid in ((getattr(profile, "knowledge", None) or {}).get("defaultSkills") or ())
+        if sid in allowed
+    ]
+    return allowed, defaults
+
+
+def _dedup_skills(items: list[str] | tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for sid in items:
+        if sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+    return out
+
+
+def _parse_spawn_resolution(raw: Any) -> dict[str, Any]:
+    """Strictly parse ``resolve_spawn(ctx)`` return value distinguishing omitted vs explicit ``None`` metadata."""
+    if raw is None:
+        return {
+            "inherit_metadata": True,
+            "explicit_metadata": None,
+            "skills": None,
+            "instruction_preset": None,
+            "initial_tasks": None,
+        }
+
+    if isinstance(raw, SpawnResolution):
+        if raw.metadata is INHERIT_METADATA:
+            inherit_meta = True
+            explicit_meta = None
+        elif raw.metadata is None:
+            inherit_meta = False
+            explicit_meta = None
+        elif isinstance(raw.metadata, dict):
+            inherit_meta = False
+            explicit_meta = validate_conversation_metadata(raw.metadata)
+        else:
+            raise ServiceError("invalid-spawn-resolution", 400, {"field": "metadata"})
+
+        skills_val: list[str] | None = None
+        if raw.skills is not None:
+            if not isinstance(raw.skills, (list, tuple)) or any(not isinstance(s, str) for s in raw.skills):
+                raise ServiceError("invalid-spawn-resolution", 400, {"field": "skills"})
+            skills_val = list(raw.skills)
+
+        inst_preset = raw.instruction_preset
+        if inst_preset is not None and not isinstance(inst_preset, str):
+            raise ServiceError("invalid-spawn-resolution", 400, {"field": "instructionPreset"})
+
+        init_tasks = raw.initial_tasks
+        if init_tasks is not None and not isinstance(init_tasks, (list, tuple)):
+            raise ServiceError("invalid-spawn-resolution", 400, {"field": "initialTasks"})
+
+        return {
+            "inherit_metadata": inherit_meta,
+            "explicit_metadata": explicit_meta,
+            "skills": skills_val,
+            "instruction_preset": inst_preset,
+            "initial_tasks": list(init_tasks) if init_tasks is not None else None,
+        }
+
+    if not isinstance(raw, dict):
+        raise ServiceError("invalid-spawn-resolution", 400, {"reason": "must-be-object-or-none"})
+
+    allowed_keys = {
+        "metadata",
+        "skills",
+        "instructionPreset",
+        "instruction_preset",
+        "initialTasks",
+        "initial_tasks",
+    }
+    extra = set(raw) - allowed_keys
+    if extra:
+        raise ServiceError("invalid-spawn-resolution", 400, {"unknownFields": sorted(extra)})
+    if "instructionPreset" in raw and "instruction_preset" in raw:
+        raise ServiceError("invalid-spawn-resolution", 400, {"field": "instructionPreset"})
+    if "initialTasks" in raw and "initial_tasks" in raw:
+        raise ServiceError("invalid-spawn-resolution", 400, {"field": "initialTasks"})
+
+    if "metadata" not in raw:
+        inherit_meta = True
+        explicit_meta = None
+    elif raw["metadata"] is None:
+        inherit_meta = False
+        explicit_meta = None
+    elif isinstance(raw["metadata"], dict):
+        inherit_meta = False
+        explicit_meta = validate_conversation_metadata(raw["metadata"])
+    else:
+        raise ServiceError("invalid-spawn-resolution", 400, {"field": "metadata"})
+
+    skills_val = None
+    if "skills" in raw and raw["skills"] is not None:
+        raw_skills = raw["skills"]
+        if not isinstance(raw_skills, (list, tuple)) or any(not isinstance(s, str) for s in raw_skills):
+            raise ServiceError("invalid-spawn-resolution", 400, {"field": "skills"})
+        skills_val = list(raw_skills)
+
+    raw_preset = raw.get("instructionPreset") if "instructionPreset" in raw else raw.get("instruction_preset")
+    if raw_preset is not None and not isinstance(raw_preset, str):
+        raise ServiceError("invalid-spawn-resolution", 400, {"field": "instructionPreset"})
+
+    raw_tasks = raw.get("initialTasks") if "initialTasks" in raw else raw.get("initial_tasks")
+    if raw_tasks is not None and not isinstance(raw_tasks, (list, tuple)):
+        raise ServiceError("invalid-spawn-resolution", 400, {"field": "initialTasks"})
+
+    return {
+        "inherit_metadata": inherit_meta,
+        "explicit_metadata": explicit_meta,
+        "skills": skills_val,
+        "instruction_preset": raw_preset,
+        "initial_tasks": list(raw_tasks) if raw_tasks is not None else None,
+    }
 
 
 def _normalize_host_tool_pool(raw: Any) -> dict[str, Any]:
@@ -141,12 +298,22 @@ class ConversationRegistry:
         tool_pool: dict[str, Any] | None = None,
         model: str | None = None,
         instructions: str | None = None,
+        instruction_preset: str | None = None,
+        skills: list[str] | tuple[str, ...] | None = None,
         metadata: dict[str, Any] | None = None,
         initial_tasks: list[dict[str, Any]] | None = None,
         from_delegation: bool = False,
     ) -> ConversationHandle:
-        """Create a new Conversation enforcing ToolPool monotonic convergence, remainingDepth, and maxActiveChildren."""
+        """Create a new Conversation enforcing ToolPool convergence, skills/presets, remainingDepth, and maxActiveChildren."""
         self._session.ensure_compatible()
+        if instructions is not None and instruction_preset is not None:
+            raise ServiceError(
+                "invalid-input",
+                400,
+                {"reason": "instructions-and-preset-mutually-exclusive"},
+            )
+        if instructions is not None and not isinstance(instructions, str):
+            raise ServiceError("invalid-instructions", 400)
         validated_metadata = validate_conversation_metadata(metadata)
         validated_custom_pool = (
             _normalize_host_tool_pool(tool_pool)
@@ -156,6 +323,12 @@ class ConversationRegistry:
 
         def _commit() -> str:
             profile = self._session.get_profile(profile_id)
+            if instruction_preset is not None:
+                if (
+                    not isinstance(instruction_preset, str)
+                    or instruction_preset not in (profile.instruction_presets or {})
+                ):
+                    raise ServiceError("invalid-instruction-preset", 400, {"preset": instruction_preset})
             if profile.task_board is None and initial_tasks is not None:
                 if not isinstance(initial_tasks, (list, tuple)) or len(initial_tasks) > 0:
                     raise ServiceError(
@@ -222,12 +395,58 @@ class ConversationRegistry:
             chosen_model = model if model is not None else profile.models["default"]
             validate_model_for_profile(profile, self._session.providers, chosen_model)
 
+            allowed_skills, default_skills = _profile_allowed_and_default_skills(
+                profile_id,
+                profile,
+                self._session.skill_snapshot,
+                self._session.surface,
+            )
+            if skills is None:
+                loaded_skills = list(default_skills)
+            else:
+                if not isinstance(skills, (list, tuple)):
+                    raise ServiceError("skill-not-allowed", 400, {"field": "skills"})
+                loaded_skills = []
+                seen_sk: set[str] = set()
+                for sid in skills:
+                    if not is_valid_skill_id(sid) or sid not in allowed_skills:
+                        raise ServiceError("skill-not-allowed", 400, {"skillId": sid, "profileId": profile_id})
+                    if sid not in seen_sk:
+                        seen_sk.add(sid)
+                        loaded_skills.append(sid)
+
+            stamp = now()
+            board_rec = (
+                build_initial_task_board(
+                    conversation_id=cid,
+                    initial_tasks=initial_tasks,
+                    max_items=int(profile.task_board["maxItems"]),
+                    commit_seq=self._session.journal.seq + 1,
+                    created_at=stamp,
+                )
+                if profile.task_board is not None
+                else None
+            )
+
+            # All validations passed — incrementally materialize profile skills if not yet in snapshot
+            if profile_id not in self._session.skill_snapshot.profiles:
+                self._session.skill_snapshot = materialize_profile_into_snapshot(
+                    existing=self._session.skill_snapshot,
+                    profile_id=profile_id,
+                    surface=self._session.surface,
+                    blobs_dir=self._session.blobs_dir,
+                    skills_path=self._session.skills_path,
+                )
+
             active_binding: dict[str, Any] = {
                 "model": chosen_model,
-                "instructions": instructions if instructions is not None else profile.instructions,
                 "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
-                "loadedSkills": [],
+                "loadedSkills": loaded_skills,
             }
+            if instruction_preset is not None:
+                active_binding["instructionPreset"] = instruction_preset
+            elif instructions is not None:
+                active_binding["instructions"] = instructions
             if profile.models.get("defaultEffort") is not None:
                 active_binding["effort"] = profile.models["defaultEffort"]
             if profile.models.get("maxOutputTokens") is not None:
@@ -236,7 +455,6 @@ class ConversationRegistry:
                 active_binding["turnDurationMs"] = profile.limits["turnDurationMs"]
 
             branch_id = (self._session.view().get("branch") or {}).get("branchId") or "main"
-            stamp = now()
             conv_rec: dict[str, Any] = {
                 "conversationId": cid,
                 "parentId": parent_id,
@@ -256,27 +474,11 @@ class ConversationRegistry:
             if validated_metadata is not None:
                 conv_rec["metadata"] = clone(validated_metadata)
             changes = [conversation_change(conv_rec)]
-            if profile.task_board is not None:
-                board_rec = build_initial_task_board(
-                    conversation_id=cid,
-                    initial_tasks=initial_tasks,
-                    max_items=int(profile.task_board["maxItems"]),
-                    commit_seq=self._session.journal.seq + 1,
-                    created_at=stamp,
-                )
-                if board_rec is not None:
-                    changes.append(task_board_change(board_rec))
-            meta = self._session.records.get(SESSION_META_KEY) or {}
-            root_pid = meta.get("rootProfileId", "")
-            existing_profiles = {
-                val["profileKey"]
-                for key, val in self._session.records.items()
-                if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict) and isinstance(val.get("profileKey"), str)
-            }
-            if profile_id not in existing_profiles:
-                existing_profiles.add(profile_id)
-                new_hash = self._session._compute_impl_hash(root_pid, sorted(existing_profiles))
-                changes.append({"id": binding_rec.BINDING_KEY, "value": binding_rec.record(new_hash, stamp)})
+            if board_rec is not None:
+                changes.append(task_board_change(board_rec))
+            binding_ch = self._session.build_binding_reconciliation_change(changes, stamp=stamp)
+            if binding_ch is not None:
+                changes.append(binding_ch)
             self._session.commit_changes(changes)
             return cid
 
@@ -384,16 +586,32 @@ async def spawn_child_conversation(
     *,
     call_cancel: asyncio.Event | None = None,
 ) -> dict[str, Any]:
-    """Pre-validate delegation & reserve ID + child slot BEFORE awaiting ``resolve_spawn_metadata``."""
+    """Two-phase short-lock slot reservation with lock-free ``resolve_spawn`` hook and live Phase-2 re-validation."""
     session.ensure_compatible()
 
-    def _precheck_and_reserve() -> tuple[str, str, dict[str, Any] | None]:
+    raw_req_skills = args.get("skills")
+    requested_skills: list[str] | None = None
+    if raw_req_skills is not None:
+        if not isinstance(raw_req_skills, (list, tuple)) or len(raw_req_skills) > MAX_SPAWN_SKILLS:
+            raise ServiceError("invalid-arguments", 400, {"field": "skills"})
+        dedup_req: list[str] = []
+        seen_req: set[str] = set()
+        for sid in raw_req_skills:
+            if not is_valid_skill_id(sid):
+                raise ServiceError("invalid-arguments", 400, {"field": "skills", "skillId": sid})
+            if sid not in seen_req:
+                seen_req.add(sid)
+                dedup_req.append(sid)
+        requested_skills = dedup_req
+
+    def _precheck_and_reserve() -> dict[str, Any]:
         parent = session.get_conversation(parent_cid)
         if parent is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": parent_cid})
         if parent.get("lifecycle") == "closed":
             raise ServiceError("conversation-closed", 409, {"conversationId": parent_cid})
-        parent_profile = session.get_profile(parent["profileKey"])
+        parent_profile_id = parent["profileKey"]
+        parent_profile = session.get_profile(parent_profile_id)
         parent_deleg = parent_profile.delegation
         if parent_deleg is None:
             raise ServiceError("delegation-disabled", 403)
@@ -433,71 +651,174 @@ async def spawn_child_conversation(
         chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
         validate_model_for_profile(profile, session.providers, chosen_model)
 
+        parent_binding = parent.get("activeBinding") or {}
+        parent_pinned = [s for s in (parent_binding.get("loadedSkills") or ()) if isinstance(s, str)]
+        parent_allowed, _ = _profile_allowed_and_default_skills(
+            parent_profile_id, parent_profile, session.skill_snapshot, session.surface
+        )
+        parent_visible = set(parent_pinned) | parent_allowed
+        child_allowed, _ = _profile_allowed_and_default_skills(
+            profile_id, profile, session.skill_snapshot, session.surface
+        )
+        if requested_skills:
+            permitted = parent_visible & child_allowed
+            for sid in requested_skills:
+                if sid not in permitted:
+                    raise ServiceError(
+                        "skill-not-allowed",
+                        400,
+                        {"skillId": sid, "profileId": profile_id},
+                    )
+
         session._pending_spawn_ids.add(cid)
         session._pending_spawn_counts_by_parent[parent_cid] = pending_count + 1
         session._pending_spawn_profiles[cid] = profile_id
         session._pending_spawn_models[cid] = (profile_id, chosen_model)
-        parent_meta = clone(parent["metadata"]) if isinstance(parent.get("metadata"), dict) else None
-        return cid, parent["profileKey"], parent_meta
 
-    reserved_cid, parent_profile_id, parent_meta = await session.run_with_commit_lock(_precheck_and_reserve)
+        parent_meta = clone(parent["metadata"]) if isinstance(parent.get("metadata"), dict) else None
+        parent_inst_preset = (
+            parent_binding.get("instructionPreset")
+            if isinstance(parent_binding.get("instructionPreset"), str)
+            else None
+        )
+        return {
+            "cid": cid,
+            "parent_profile_id": parent_profile_id,
+            "parent_meta": parent_meta,
+            "parent_pinned": parent_pinned,
+            "parent_inst_preset": parent_inst_preset,
+        }
+
+    reserved = await session.run_with_commit_lock(_precheck_and_reserve)
+    reserved_cid: str = reserved["cid"]
+    reservation_released = False
+
+    def _release_reservation_locked() -> None:
+        nonlocal reservation_released
+        if reservation_released:
+            return
+        reservation_released = True
+        session._pending_spawn_ids.discard(reserved_cid)
+        session._pending_spawn_profiles.pop(reserved_cid, None)
+        session._pending_spawn_models.pop(reserved_cid, None)
+        rem_count = session._pending_spawn_counts_by_parent.get(parent_cid, 0) - 1
+        if rem_count <= 0:
+            session._pending_spawn_counts_by_parent.pop(parent_cid, None)
+        else:
+            session._pending_spawn_counts_by_parent[parent_cid] = rem_count
 
     try:
-        if session._resolve_spawn_metadata is None:
-            resolved_metadata = parent_meta
+        parent_drv = session.drivers.get(parent_cid)
+        cancel_events = [
+            ev
+            for ev in (
+                call_cancel,
+                getattr(parent_drv, "_batch_abort_event", None),
+                getattr(parent_drv, "_cancel_event", None),
+            )
+            if ev is not None
+        ]
+        abort_signal = _SpawnAbortSignal()
+        if session._closed or any(ev.is_set() for ev in cancel_events):
+            abort_signal.set()
+            raise ServiceError("cancelled", 499)
+
+        if session._resolve_spawn is None:
+            parsed_res = _parse_spawn_resolution(None)
         else:
-            hook_ctx = CallbackContext({
+            ctx_payload: dict[str, Any] = {
                 "sessionId": session.session_id,
                 "session_id": session.session_id,
                 "parentConversationId": parent_cid,
                 "parent_conversation_id": parent_cid,
-                "parentProfileId": parent_profile_id,
-                "parent_profile_id": parent_profile_id,
-                "parentMetadata": clone(parent_meta) if parent_meta is not None else None,
-                "parent_metadata": clone(parent_meta) if parent_meta is not None else None,
+                "parentProfileId": reserved["parent_profile_id"],
+                "parent_profile_id": reserved["parent_profile_id"],
+                "parentMetadata": clone(reserved["parent_meta"]) if reserved["parent_meta"] is not None else None,
+                "parent_metadata": clone(reserved["parent_meta"]) if reserved["parent_meta"] is not None else None,
+                "parentPinnedSkills": list(reserved["parent_pinned"]),
+                "parent_pinned_skills": list(reserved["parent_pinned"]),
+                "parentInstructionPreset": reserved["parent_inst_preset"],
+                "parent_instruction_preset": reserved["parent_inst_preset"],
                 "childConversationId": reserved_cid,
                 "child_conversation_id": reserved_cid,
                 "profileId": args["profileId"],
                 "profile_id": args["profileId"],
-            })
-            raw_meta = session._resolve_spawn_metadata(hook_ctx)
-            if inspect.isawaitable(raw_meta):
-                raw_meta = await raw_meta
-            if raw_meta is None:
-                resolved_metadata = None
-            else:
-                resolved_metadata = validate_conversation_metadata(raw_meta)
+                "signal": abort_signal,
+            }
+            if requested_skills is not None:
+                ctx_payload["requestedSkills"] = list(requested_skills)
+                ctx_payload["requested_skills"] = list(requested_skills)
+            hook_ctx = CallbackContext(ctx_payload)
+
+            raw_res = session._resolve_spawn(hook_ctx)
+            if inspect.isawaitable(raw_res):
+                hook_task = asyncio.ensure_future(raw_res)
+                watchers = [asyncio.create_task(ev.wait()) for ev in cancel_events]
+                try:
+                    done, _pending = await asyncio.wait(
+                        [hook_task, *watchers],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if hook_task not in done:
+                        abort_signal.set()
+                        hook_task.cancel()
+                        await asyncio.gather(hook_task, return_exceptions=True)
+                        raise ServiceError("cancelled", 499)
+                    raw_res = hook_task.result()
+                except asyncio.CancelledError:
+                    abort_signal.set()
+                    if not hook_task.done():
+                        hook_task.cancel()
+                        await asyncio.gather(hook_task, return_exceptions=True)
+                    raise
+                finally:
+                    for w in watchers:
+                        if not w.done():
+                            w.cancel()
+                    if watchers:
+                        await asyncio.gather(*watchers, return_exceptions=True)
+            parsed_res = _parse_spawn_resolution(raw_res)
 
         def _commit_spawn() -> dict[str, Any]:
-            if session._closed or (call_cancel is not None and call_cancel.is_set()):
+            if session._closed or any(ev.is_set() for ev in cancel_events):
                 raise ServiceError("cancelled", 499)
             parent = session.get_conversation(parent_cid)
             parent_turn = session.journal.records.get(f"conv:{parent_cid}:turn:{turn_id}")
-            parent_drv = session.drivers.get(parent_cid)
+            live_drv = session.drivers.get(parent_cid)
             if (
                 parent is None
                 or parent.get("lifecycle") != "active"
                 or not isinstance(parent_turn, dict)
                 or parent_turn.get("status") != "running"
-                or (parent_drv is not None and parent_drv.is_running and parent_drv._active_turn_id != turn_id)
+                or (live_drv is not None and live_drv.is_running and live_drv._active_turn_id != turn_id)
             ):
                 raise ServiceError("cancelled", 499)
 
             if session.get_conversation(reserved_cid) is not None:
                 raise ServiceError("conversation-already-exists", 409, {"conversationId": reserved_cid})
 
-            parent_profile = session.get_profile(parent["profileKey"])
+            live_parent_pid = parent["profileKey"]
+            parent_profile = session.get_profile(live_parent_pid)
             parent_deleg = parent_profile.delegation
             if parent_deleg is None:
                 raise ServiceError("delegation-disabled", 403)
             profile_id = args["profileId"]
             profile = session.get_profile(profile_id)
+            allowed_profiles = parent_deleg.get("allowedProfiles") or []
+            if profile_id not in allowed_profiles:
+                raise ServiceError("delegation-profile-not-allowed", 400, {"profileId": profile_id})
+            if parent["remainingDepth"] <= 0:
+                raise ServiceError("delegation-depth-exceeded", 409, {"parentId": parent_cid})
+
             max_children = parent_deleg.get("maxActiveChildren", 0)
             non_closed = len(session.conversations.children_of(parent_cid, include_closed=False))
-            if non_closed >= max_children:
+            sibling_pending = max(0, session._pending_spawn_counts_by_parent.get(parent_cid, 1) - 1)
+            if non_closed + sibling_pending >= max_children:
                 raise ServiceError("max-active-children", 409, {"parentId": parent_cid, "limit": max_children})
 
             eff_retention = args.get("retention") or parent_deleg.get("defaultRetention") or profile.retention
+            if eff_retention not in ("persistent", "ephemeral"):
+                raise ServiceError("invalid-input", 400, {"retention": eff_retention})
             depth = parent["depth"] + 1
             own_max_depth = (profile.delegation or {}).get("maxDepth", 0)
             remaining_depth = min(max(0, parent["remainingDepth"] - 1), own_max_depth)
@@ -511,14 +832,110 @@ async def spawn_child_conversation(
 
             chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
             validate_model_for_profile(profile, session.providers, chosen_model)
-            instructions = args.get("instructions")
 
+            # Live Phase-2 skill snapshot & allowed-set re-validation
+            live_parent_binding = parent.get("activeBinding") or {}
+            live_parent_pinned = [
+                s for s in (live_parent_binding.get("loadedSkills") or ()) if isinstance(s, str)
+            ]
+            live_parent_allowed, _ = _profile_allowed_and_default_skills(
+                live_parent_pid, parent_profile, session.skill_snapshot, session.surface
+            )
+            live_parent_visible = set(live_parent_pinned) | live_parent_allowed
+            live_child_allowed, live_child_defaults = _profile_allowed_and_default_skills(
+                profile_id, profile, session.skill_snapshot, session.surface
+            )
+
+            if requested_skills:
+                live_permitted = live_parent_visible & live_child_allowed
+                for sid in requested_skills:
+                    if sid not in live_permitted:
+                        raise ServiceError(
+                            "skill-not-allowed",
+                            400,
+                            {"skillId": sid, "profileId": profile_id},
+                        )
+
+            res_skills = parsed_res["skills"]
+            if res_skills is not None:
+                final_skills: list[str] = []
+                seen_f: set[str] = set()
+                for sid in res_skills:
+                    if not is_valid_skill_id(sid) or sid not in live_child_allowed:
+                        raise ServiceError(
+                            "skill-not-allowed",
+                            400,
+                            {"skillId": sid, "profileId": profile_id},
+                        )
+                    if sid not in seen_f:
+                        seen_f.add(sid)
+                        final_skills.append(sid)
+            else:
+                inherit_mode = parent_deleg.get("inheritSkills", "none")
+                inherited = (
+                    [sid for sid in live_parent_pinned if sid in live_child_allowed]
+                    if inherit_mode == "intersect"
+                    else []
+                )
+                final_skills = _dedup_skills([
+                    *live_child_defaults,
+                    *inherited,
+                    *(requested_skills or ()),
+                ])
+
+            res_preset = parsed_res["instruction_preset"]
+            if res_preset is not None:
+                if res_preset not in (profile.instruction_presets or {}):
+                    raise ServiceError("invalid-instruction-preset", 400, {"preset": res_preset})
+
+            res_tasks = parsed_res["initial_tasks"]
+            if profile.task_board is None and res_tasks is not None and len(res_tasks) > 0:
+                raise ServiceError(
+                    "invalid-input",
+                    400,
+                    {"field": "initialTasks", "reason": "task-board-disabled"},
+                )
+
+            stamp = now()
+            board_rec = (
+                build_initial_task_board(
+                    conversation_id=reserved_cid,
+                    initial_tasks=res_tasks,
+                    max_items=int(profile.task_board["maxItems"]),
+                    commit_seq=session.journal.seq + 1,
+                    created_at=stamp,
+                )
+                if profile.task_board is not None
+                else None
+            )
+
+            # All validations passed — incrementally materialize child profile if missing from snapshot
+            if profile_id not in session.skill_snapshot.profiles:
+                session.skill_snapshot = materialize_profile_into_snapshot(
+                    existing=session.skill_snapshot,
+                    profile_id=profile_id,
+                    surface=session.surface,
+                    blobs_dir=session.blobs_dir,
+                    skills_path=session.skills_path,
+                )
+
+            if parsed_res["inherit_metadata"]:
+                resolved_metadata = (
+                    clone(parent["metadata"]) if isinstance(parent.get("metadata"), dict) else None
+                )
+            else:
+                resolved_metadata = parsed_res["explicit_metadata"]
+
+            instructions = args.get("instructions")
             active_binding: dict[str, Any] = {
                 "model": chosen_model,
-                "instructions": instructions if instructions is not None else profile.instructions,
                 "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
-                "loadedSkills": [],
+                "loadedSkills": final_skills,
             }
+            if res_preset is not None:
+                active_binding["instructionPreset"] = res_preset
+            elif instructions is not None:
+                active_binding["instructions"] = instructions
             if profile.models.get("defaultEffort") is not None:
                 active_binding["effort"] = profile.models["defaultEffort"]
             if profile.models.get("maxOutputTokens") is not None:
@@ -527,7 +944,6 @@ async def spawn_child_conversation(
                 active_binding["turnDurationMs"] = profile.limits["turnDurationMs"]
 
             branch_id = (session.view().get("branch") or {}).get("branchId") or "main"
-            stamp = now()
             conv_rec: dict[str, Any] = {
                 "conversationId": reserved_cid,
                 "parentId": parent_cid,
@@ -548,33 +964,24 @@ async def spawn_child_conversation(
                 conv_rec["metadata"] = clone(resolved_metadata)
 
             changes: list[dict[str, Any]] = [conversation_change(conv_rec)]
-            meta = session.journal.records.get(SESSION_META_KEY) or {}
-            root_pid = meta.get("rootProfileId", "")
-            existing_profiles = {
-                val["profileKey"]
-                for key, val in session.journal.records.items()
-                if key.startswith(CONVERSATION_PREFIX)
-                and isinstance(val, dict)
-                and isinstance(val.get("profileKey"), str)
-            }
-            if profile_id not in existing_profiles:
-                existing_profiles.add(profile_id)
-                new_hash = session._compute_impl_hash(root_pid, sorted(existing_profiles))
-                changes.append({"id": binding_rec.BINDING_KEY, "value": binding_rec.record(new_hash, stamp)})
+            if board_rec is not None:
+                changes.append(task_board_change(board_rec))
+            binding_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
+            if binding_ch is not None:
+                changes.append(binding_ch)
 
             session.commit_changes(changes)
+            _release_reservation_locked()
             return conv_rec
 
         await session.run_with_commit_lock(_commit_spawn)
     finally:
-        session._pending_spawn_ids.discard(reserved_cid)
-        session._pending_spawn_profiles.pop(reserved_cid, None)
-        session._pending_spawn_models.pop(reserved_cid, None)
-        rem_count = session._pending_spawn_counts_by_parent.get(parent_cid, 0) - 1
-        if rem_count <= 0:
-            session._pending_spawn_counts_by_parent.pop(parent_cid, None)
-        else:
-            session._pending_spawn_counts_by_parent[parent_cid] = rem_count
+        if not reservation_released:
+            async def _release_reservation() -> None:
+                async with session._commit_lock:
+                    _release_reservation_locked()
+
+            await asyncio.shield(_release_reservation())
 
     session.notify_state_change()
     handle = ConversationHandle(session, reserved_cid)

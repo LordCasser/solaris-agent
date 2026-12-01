@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::json;
@@ -59,17 +59,10 @@ pub(crate) fn cleanup_lock_file(lock_path: &Path) {
 pub struct VolumeLock {
     /// 文件描述关闭即释放；`None` 表示所有权已显式释放。
     handle: Option<File>,
-    path: PathBuf,
     owner_key: String,
 }
 
 impl VolumeLock {
-    /// 使用默认中性锁文件名 `.lock` 取得数据卷独占所有权。
-    #[allow(dead_code)]
-    pub fn acquire(directory: &Path) -> Result<Self> {
-        Self::acquire_with(directory, DEFAULT_LOCK_FILE, None, true)
-    }
-
     /// 以指定锁文件名及可选 `session_id` 取得数据卷或单会话非阻塞独占所有权。
     ///
     /// - `create_dir == false` 用于打开/删除/分叉既有会话：若目标目录已被并发删除（`NotFound`），
@@ -171,7 +164,6 @@ impl VolumeLock {
                     }
                     return Ok(Self {
                         handle: Some(handle),
-                        path: lock_path,
                         owner_key,
                     });
                 }
@@ -194,12 +186,6 @@ impl VolumeLock {
             }
         }
         Err(storage_failed())
-    }
-
-    /// 规范化锁文件完整路径。
-    #[allow(dead_code)]
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// 释放所有权并从进程内 `OWNERS` 移出；常规关闭保留锁文件本身。

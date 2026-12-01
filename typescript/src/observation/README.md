@@ -12,7 +12,7 @@
 |---|---|
 | [watch.ts](watch.ts) | 实现 `SessionWatchObserver` 与 `WatchStream` / `WatchEvent`（覆盖 `snapshot`、`activity`、`delta`、`turn_*`、`conversation_state`、`tool`、`tool_progress`、`interaction`、`task_board`、`compaction_*` 与 `tools_changed` 共 14 类事件；双上限 `128` 条 / `1 MiB`，溢出抛 `503 slow-observer`） |
 | [observation.ts](observation.ts) | 观察层出口：重导出 [llm/attempt.ts](../llm/attempt.ts) 中的 `AttemptObservation`、`DeltaBody`、`Observation` 与 `ObservationPort` |
-| [views.ts](views.ts) | 纯同步投影 `SessionView`、`ImplementationView`、`TurnResultView`、`MessageView` 与分页 `MessagePage` |
+| [views.ts](views.ts) | 纯同步投影 `SessionView`、`ImplementationView`（含可选活动分支引用完整性诊断字段 `missingProfiles`/`invalidModels`/`missingInstructionPresets`/`missingSettlePresets`）、`TurnResultView`、`MessageView` 与分页 `MessagePage` |
 | [activity.ts](activity.ts) | 纯同步投影全会话或单对话 `ActivityView`（整合持久分支快照、活跃相位、在途请求、工具计数、待决 HITL 与 TaskBoard 摘要） |
 | [usage.ts](usage.ts) | 基于持久 `attempt` 唯一计量事实投影 `UsageView`（按会话/模型/用途/对话聚合五维 Token 与缓存命中率）并计算会话累计 Token（`cumulativeSessionTokens`） |
 | [facts.ts](facts.ts) | 纯同步投影单条与批量持久化工具调用事实与产物值（`ToolFactView`） |

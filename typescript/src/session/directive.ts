@@ -4,6 +4,7 @@
  *  every Conversation in a Session (`main` or any child conversation). */
 import { isReasoningEffort, type ReasoningEffort } from '../definitions/configOptions.js';
 import type { ProfileDefinition } from '../definitions/profile.js';
+import { isValidSkillId } from '../definitions/skill.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, StoredMessagePart } from '../llm/types.js';
 import {
@@ -105,7 +106,7 @@ export function reduceBehaviorSet(behaviors: readonly DirectiveBehavior[] | unde
     model?: string;
     effort?: ReasoningEffort;
     maxOutputTokens?: number;
-    instructionsPreset?: string | null;
+    instructionPreset?: string | null;
     settlePreset?: string | null;
     tools?: readonly string[] | null;
     allowAskUser?: boolean;
@@ -187,7 +188,7 @@ export function reduceBehaviorSet(behaviors: readonly DirectiveBehavior[] | unde
         if (item.preset !== undefined && item.preset !== null && (typeof item.preset !== 'string' || item.preset === '')) {
           throw new ServiceError('invalid-directive', 400, { slot });
         }
-        out.instructionsPreset = item.preset === undefined ? null : (item.preset as string | null);
+        out.instructionPreset = item.preset === undefined ? null : (item.preset as string | null);
         break;
       }
       case 'settlePolicy': {
@@ -383,16 +384,17 @@ export function preflightDirectiveBinding(params: {
     nextMaxOutputTokens = modelCap;
   }
 
-  // 4. Instructions preset validation
-  let nextInstructionsPreset = current.instructionsPreset;
-  if (reduced.instructionsPreset !== undefined) {
-    if (reduced.instructionsPreset === null) {
-      nextInstructionsPreset = undefined;
+  // 4. Instruction preset validation
+  let nextInstructionPreset = current.instructionPreset;
+  if (reduced.instructionPreset !== undefined) {
+    if (reduced.instructionPreset === null) {
+      nextInstructionPreset = undefined;
     } else {
-      if (profile.instructionPresets === undefined || !(reduced.instructionsPreset in profile.instructionPresets)) {
-        throw new ServiceError('invalid-instructions-preset', 400, { preset: reduced.instructionsPreset });
+      const presets = profile.instructionPresets;
+      if (presets === undefined || !Object.hasOwn(presets, reduced.instructionPreset)) {
+        throw new ServiceError('invalid-instruction-preset', 400, { preset: reduced.instructionPreset });
       }
-      nextInstructionsPreset = reduced.instructionsPreset;
+      nextInstructionPreset = reduced.instructionPreset;
     }
   }
 
@@ -404,8 +406,7 @@ export function preflightDirectiveBinding(params: {
     } else {
       const presets = profile.completion.settlePresets;
       if (presets === undefined || !Object.hasOwn(presets, reduced.settlePreset)) {
-        throw new ServiceError('invalid-directive', 400, {
-          slot: 'settlePolicy',
+        throw new ServiceError('invalid-settle-preset', 400, {
           preset: reduced.settlePreset,
         });
       }
@@ -442,17 +443,15 @@ export function preflightDirectiveBinding(params: {
     nextAllowAskUser = reduced.allowAskUser;
   }
 
-  // 7. Skills validation
-  let nextSkills = current.skills;
+  // 7. Skills validation (`activeBinding.loadedSkills` exact replacement; `[]` clears all pinned skills)
+  let nextLoadedSkills: readonly string[] = current.loadedSkills;
   if (reduced.skills !== undefined) {
-    if (availableSkillIds !== undefined) {
-      for (const skillId of reduced.skills) {
-        if (!availableSkillIds.has(skillId)) {
-          throw new ServiceError('skill-not-found', 404, { id: skillId });
-        }
+    for (const skillId of reduced.skills) {
+      if (!isValidSkillId(skillId) || (availableSkillIds !== undefined && !availableSkillIds.has(skillId))) {
+        throw new ServiceError('skill-not-allowed', 400, { skillId, profileId: profile.id });
       }
     }
-    nextSkills = [...reduced.skills];
+    nextLoadedSkills = [...reduced.skills];
   }
 
   // 8. Turn duration timeout override
@@ -465,11 +464,11 @@ export function preflightDirectiveBinding(params: {
     model: nextModel,
     ...(nextEffort === undefined ? {} : { effort: nextEffort }),
     ...(nextMaxOutputTokens === undefined ? {} : { maxOutputTokens: nextMaxOutputTokens }),
-    ...(nextInstructionsPreset === undefined ? {} : { instructionsPreset: nextInstructionsPreset }),
+    ...(nextInstructionPreset === undefined ? {} : { instructionPreset: nextInstructionPreset }),
     ...(nextSettlePreset === undefined ? {} : { settlePreset: nextSettlePreset }),
     ...(nextTools === undefined ? {} : { tools: [...nextTools] }),
     allowAskUser: nextAllowAskUser,
-    ...(nextSkills === undefined ? {} : { skills: [...nextSkills] }),
+    loadedSkills: [...nextLoadedSkills],
     ...(nextTurnDurationMs === undefined ? {} : { turnDurationMs: nextTurnDurationMs }),
   });
 
@@ -641,16 +640,20 @@ export async function executeSessionDirective(
       }
 
       const existingDriver = ctx.drivers.get(conversationId);
+      const isMidTurnOverride = (control === 'steer' || control === 'interrupt') && existingDriver?.isRunning === true;
       const surface = (control === 'steer' || control === 'interrupt') && existingDriver !== undefined
         ? existingDriver.effectiveTurnSurface()
         : ctx.getSurface();
       const profile = surface.profiles.get(conv.profileKey);
       if (profile === undefined) throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
 
-      const skillBodies = ctx.getSkillSnapshot().bodies;
-      const availableSkills = Object.keys(skillBodies).length === 0
-        ? undefined
-        : new Set(Object.keys(skillBodies));
+      const liveSkillSnapshot = ctx.getSkillSnapshot();
+      const liveAllowed = new Set(liveSkillSnapshot.manifest.profiles[profile.id]?.allowedSkillIds ?? []);
+      let availableSkills: ReadonlySet<string> = liveAllowed;
+      if (isMidTurnOverride) {
+        const pinnedAllowed = new Set(existingDriver.effectiveSkillSnapshot().manifest.profiles[profile.id]?.allowedSkillIds ?? []);
+        availableSkills = new Set([...liveAllowed].filter(id => pinnedAllowed.has(id)));
+      }
       const checked = preflightDirectiveBinding({
         conversation: conv,
         profile,

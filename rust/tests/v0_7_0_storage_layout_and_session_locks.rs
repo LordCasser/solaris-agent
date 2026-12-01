@@ -1153,7 +1153,7 @@ async fn v070_adversarial_single_flight_close_missing_artifact_rollback_and_erro
         )
         .await
         .unwrap_err();
-    assert_eq!(fork_err.code, "storage-failed");
+    assert_eq!(fork_err.code, "artifact-unavailable");
     assert_eq!(fork_err.status, 503);
     assert!(
         !dir2.path().join("sessions").join("S_ART_BROKEN").exists(),

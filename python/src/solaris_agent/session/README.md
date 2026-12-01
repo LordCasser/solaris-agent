@@ -8,10 +8,10 @@
 ## 文件说明
 
 - `__init__.py`：导出本模块自身符号 `Session`、`ConversationHandle`、`ConversationRegistry` 及指令/时间线辅助函数（`InteractionChannel` 与 `WatchStream` 由包根 `__init__.py` 直接从 `runtime/interaction.py` 与 `observation/` 导出）。
-- `session.py`：精简 `Session` 协调器，负责 `Journal`/表面/配额/技能快照生命周期、`run_with_commit_lock`、提交边界 `WatchStream` 发射、只读视图委派、跨对话协作宿主钩子、`when_idle` 与单飞 `close()`。
+- `session.py`：精简 `Session` 协调器，负责 `Journal`/表面/配额/卷级 CAS 技能快照生命周期、活动分支结构化 `implementation_info()` 与原子 `BINDING_KEY` 对账（`build_binding_reconciliation_change`）、`run_with_commit_lock`、提交边界 `WatchStream` 发射、只读视图委派、跨对话协作宿主钩子、`when_idle` 与单飞 `close()`。
 - `conversation.py`：公开每对话句柄 `ConversationHandle`（`record`、`messages`、`turns`、`activity`、`context`、`context_budget`、`response`、`task_board`、`list_tools`、`submit`、`steer`、`interrupt`、`directive`、`cancel`、`resume`、`compact`、`post_event`、`sideband`、`probe`、`when_idle`、`close`）。
-- `registry.py`：`ConversationRegistry`（根/子对话创建、中性 `toolPool` 单调收敛、`initial_tasks` 原子建板、`maxActiveChildren` 含预占守卫、`reparent` 单调深度收紧、前景切换与关闭）与并发预占防竞态的 `spawn_child_conversation`。
-- `directive.py`：正交 `Directive = Control × BehaviorSet` 校验、联合 `B_next` 预检、交换指纹计算、并发单飞执行（`execute_directive_entry`）、空闲后跟随排空（`drain_one_follow_up`）、暂停恢复（`resume_conversation`）与全子树单批原子取消（`cancel_session_conversation`）。
+- `registry.py`：`ConversationRegistry`（根/子对话创建、对称 `skills`/`instruction_preset` 初始化、按需增量物化未物化 Profile 技能快照、中性 `toolPool` 单调收敛、`initial_tasks` 原子建板、`maxActiveChildren` 含预占守卫、`reparent` 单调深度收紧、前景切换与关闭）与统一两阶段短锁预占的 `spawn_child_conversation`（集成 `resolve_spawn`、取消信号竞态、`inheritSkills` 与锁内原子释放预留）。
+- `directive.py`：正交 `Directive = Control × BehaviorSet` 校验（统一错误码 `skill-not-allowed`/`invalid-instruction-preset`/`invalid-settle-preset` 与 `preset=None` 清除）、联合 `B_next` 预检、交换指纹计算、原子 `BINDING_KEY` 对账、并发单飞执行（`execute_directive_entry`）、空闲后跟随排空（`drain_one_follow_up`）、暂停恢复（`resume_conversation`）与全子树单批原子取消（`cancel_session_conversation`）。
 - `overrides.py`：三层工具覆写查询与更新（`get_session_overrides`、`set_session_overrides`，支持 `scope="memory"|"session"` 与 `tools_changed` 事件发射）及对话级 6 态工具枚举（`list_session_tools`）。
-- `timeline.py`：时间线安全点提交（`commit_with_timeline`）、分页查询（`list_safe_points`）、带 `CompactionView`/`TaskBoard`/`session:overrides` 继承的分支回退（`rewind_to_safe_point`、`rewind_session`）与带 CAS 守卫的会话实现重绑（`rebind_session`）。
+- `timeline.py`：时间线安全点提交（`commit_with_timeline`）、分页查询（`list_safe_points`）、带目标分支引用/结构核验、`CompactionView`/`TaskBoard`/`session:overrides` 继承与 `BINDING_KEY` 对账的分支回退（`rewind_to_safe_point`、`rewind_session`）以及带精确引用错误码校验与 CAS 守卫的会话实现重绑（`rebind_session`）。
 - `events.py`：宿主非人类异步事件投递（`post_session_event`），支持持久化 `Inbox` `coalesce_key` 原地合并、产物可达校验与三态安全唤醒（`always` / `if_active` / `never`）。

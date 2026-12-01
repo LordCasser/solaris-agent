@@ -1,6 +1,6 @@
 # 04 · Layer 2：ReAct 循环、五车道调度、正交指令与结算裁决
 
-> 对应共同合同：[async-execution-engine@0.3.0](../../openspec/specs/async-execution-engine/spec.md) · [tool-conversations@0.7.0](../../openspec/specs/tool-conversations/spec.md)
+> 对应共同合同：[async-execution-engine@0.3.0](../../openspec/specs/async-execution-engine/spec.md) · [tool-conversations@0.8.0](../../openspec/specs/tool-conversations/spec.md)
 
 Layer 2 是单对话的执行内核：将模型推理循环、异步多工具并行重叠、外部干预控制与轮次结算门控统一收敛在单一确定性状态机中。
 

@@ -106,7 +106,6 @@ impl Journal {
             self.records(),
             &self.path,
             self.response_artifacts_dir_override.as_deref(),
-            |seqs, upper| self.snapshot_from(seqs, upper),
         )?;
         Ok(logical
             .into_iter()
@@ -372,7 +371,6 @@ impl Journal {
             self.records(),
             &self.path,
             self.response_artifacts_dir_override.as_deref(),
-            |seqs, upper| self.snapshot_from(seqs, upper),
         );
         self.in_materialization.set(false);
         Ok(decoded?
@@ -443,7 +441,6 @@ impl Journal {
                 &scratch,
                 &self.path,
                 self.response_artifacts_dir_override.as_deref(),
-                |seqs, upper| self.snapshot_from(seqs, upper),
             )?;
             let pairs: Vec<(String, Value)> = decoded
                 .into_iter()

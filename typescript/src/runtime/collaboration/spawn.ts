@@ -11,8 +11,11 @@ const SPAWN_ARGUMENT_KEYS = [
   'retention',
   'remainingDepth',
   'tools',
+  'skills',
   'allowAskUser',
 ] as const;
+
+export const MAX_SPAWN_SKILLS = 64;
 
 export type SpawnArguments = {
   readonly conversationId?: string;
@@ -21,6 +24,7 @@ export type SpawnArguments = {
   readonly retention?: RetentionPolicy;
   readonly remainingDepth?: number;
   readonly tools?: readonly string[];
+  readonly skills?: readonly string[];
   readonly allowAskUser?: boolean;
 };
 
@@ -46,6 +50,15 @@ export function parseSpawnArguments(value: unknown): SpawnArguments {
   if (value.tools !== undefined && (!Array.isArray(value.tools) || value.tools.some(t => typeof t !== 'string' || t.length === 0))) {
     throw new ServiceError('invalid-arguments');
   }
+  if (value.skills !== undefined) {
+    if (
+      !Array.isArray(value.skills)
+      || value.skills.length > MAX_SPAWN_SKILLS
+      || value.skills.some(s => typeof s !== 'string' || s.length === 0)
+    ) {
+      throw new ServiceError('invalid-arguments');
+    }
+  }
   if (value.allowAskUser !== undefined && typeof value.allowAskUser !== 'boolean') {
     throw new ServiceError('invalid-arguments');
   }
@@ -56,6 +69,7 @@ export function parseSpawnArguments(value: unknown): SpawnArguments {
     ...(value.retention === undefined ? {} : { retention: value.retention as RetentionPolicy }),
     ...(value.remainingDepth === undefined ? {} : { remainingDepth: value.remainingDepth }),
     ...(value.tools === undefined ? {} : { tools: [...(value.tools as string[])] }),
+    ...(value.skills === undefined ? {} : { skills: [...(value.skills as string[])] }),
     ...(value.allowAskUser === undefined ? {} : { allowAskUser: value.allowAskUser }),
   };
 }

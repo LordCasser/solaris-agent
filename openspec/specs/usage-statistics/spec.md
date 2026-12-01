@@ -1,7 +1,7 @@
 # usage-statistics Specification
 
 ## Purpose
-定义原 attempt 上的逐字段确认、token 与缓存覆盖统计、scope 和当前授权读取。
+定义原 attempt 上的逐字段确认、token 与缓存覆盖统计、scope 和原子快照读取。
 
 共同 Schema：`usage-statistics@0.3.0`。
 
@@ -121,15 +121,15 @@ attemptCoverage=eligibleAttempts/attempts，attempts=0 时为 null。inputCovera
 
 ### Requirement: 固定模型与用途分组
 
-byModel、byOrigin 和 byPurpose SHALL 分别把同一范围的 attempt 完整且不重叠地划分；每组沿用相同统计值。模型使用冻结的完整 provider/model，禁止用 wire 响应 model 或当前目录改名；执行类使用原请求的 origin，用途使用原请求的 purpose。每个维度的分子、分母及计数先求和再算比率，不平均各组比率，也不把不同维度相加。
+byModel、byConversation 和 byPurpose SHALL 分别把同一范围的 attempt 完整且不重叠地划分；每组沿用相同统计值。模型使用冻结的完整 provider/model，禁止用 wire 响应 model 或当前目录改名；对话维度使用原请求的 conversationId，用途使用原请求的 purpose。每个维度的分子、分母及计数先求和再算比率，不平均各组比率，也不把不同维度相加。
 
 #### Scenario: 相同 wire model 的两项目录
 - **WHEN** a/shared 与 b/shared 分别消耗 300、150 个完整 token，响应均为 same-wire-model
 - **THEN** byModel 保留两行和各自消耗，totals=450，不出现响应别名组
 
-#### Scenario: 摘要与主请求用量
-- **WHEN** answer 与 summary 使用相同模型
-- **THEN** byModel 是一行，byPurpose 是两行，两个分组各自汇总都等于 totals；summary 不冒充额外业务输入或主 turn
+#### Scenario: 压缩摘要与主轮请求用量
+- **WHEN** `turn` 与 `compaction` 使用相同模型
+- **THEN** byModel 是一行，byPurpose 是两行，两个分组各自汇总都等于 totals；`compaction` 不冒充额外业务输入或主 turn
 
 #### Scenario: Ask 的模型和用途
 - **WHEN** 发送方选用 model/parent，向选用 model/worker 的目标发出一次 ask
@@ -142,7 +142,7 @@ byModel、byOrigin 和 byPurpose SHALL 分别把同一范围的 attempt 完整�
 - **WHEN** 宿主对刚创建尚未发起模型请求的 `Session` 调用用量查询接口
 - **THEN** 返回最新 `commitSeq` 快照、零值 `totals` 及空的分组数组
 
-### Requirement: 统计读取的快照与当前授权
+### Requirement: 统计读取的原子快照一致性
 调用 `Session` 用量统计读取接口 SHALL 基于同一持久物理快照原子汇总全会话或指定对话范围的 Token 消耗与缓存命中率，直接向宿主返回精确统计结果，SHALL NOT 按业务主体或数据血缘对统计数字执行动态遮罩或拦截。
 
 #### Scenario: 原子读取整会话与指定对话的缓存命中统计

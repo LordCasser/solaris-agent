@@ -159,54 +159,9 @@ function inlineLine(value: unknown, base: string, artifactsDir: string): string 
   return `\n[artifact:${materialize(value, artifactsDir)}]`;
 }
 
-function boundValidatedToolParts(parts: readonly ValidatedContentPart[]): {
-  readonly boundedParts: ValidatedContentPart[];
-  readonly boundedText: string;
-} {
-  let totalTextBytes = 0;
-  for (const part of parts) {
-    if (part.type === 'text') {
-      totalTextBytes += Buffer.byteLength(part.text, 'utf8');
-    }
-  }
-  if (totalTextBytes <= MODEL_OUTPUT_BYTES) {
-    const joined = parts
-      .filter((p): p is Extract<ValidatedContentPart, { type: 'text' }> => p.type === 'text')
-      .map(p => p.text)
-      .join('');
-    return { boundedParts: [...parts], boundedText: joined };
-  }
-
-  const limit = MODEL_OUTPUT_BYTES - Buffer.byteLength(TRUNCATED, 'utf8');
-  let used = 0;
-  let marked = false;
-  const boundedParts: ValidatedContentPart[] = [];
-  const textSegments: string[] = [];
-
-  for (const part of parts) {
-    if (part.type === 'image') {
-      boundedParts.push(part);
-      continue;
-    }
-    if (marked) continue;
-    const buf = Buffer.from(part.text, 'utf8');
-    if (used + buf.length <= limit) {
-      boundedParts.push(part);
-      textSegments.push(part.text);
-      used += buf.length;
-      continue;
-    }
-    const end = cutBoundary(buf, limit - used);
-    const sliced = `${buf.subarray(0, end).toString('utf8')}${TRUNCATED}`;
-    boundedParts.push({ type: 'text', text: sliced });
-    textSegments.push(sliced);
-    marked = true;
-  }
-
-  return { boundedParts, boundedText: textSegments.join('') };
-}
-
-/** Project a domain tool result using `toModelParts` when declared, else `projectedContent`. */
+/** Project a domain tool result using `toModelParts` when declared, else `projectedContent`.
+ *  Multiple text parts from `toModelParts` are joined with `"\n"`; when exceeding `MODEL_OUTPUT_BYTES`,
+ *  the joined display text is persisted via `addressDisplay` with a `p1.` continuation while preserving all image parts. */
 export function projectedToolReceipt(
   tool: ToolDefinition,
   evidence: CallEvidence,
@@ -222,10 +177,41 @@ export function projectedToolReceipt(
       allowEmpty: false,
       structureErrorCode: 'invalid-tool-result',
     });
-    const { boundedParts, boundedText: clippedText } = boundValidatedToolParts(validated.parts);
+    const textSegments: string[] = [];
+    let firstTextIdx = -1;
+    for (let i = 0; i < validated.parts.length; i += 1) {
+      const part = validated.parts[i]!;
+      if (part.type === 'text') {
+        if (firstTextIdx === -1) firstTextIdx = i;
+        textSegments.push(part.text);
+      }
+    }
+    const joinedText = textSegments.join('\n');
+    if (Buffer.byteLength(joinedText, 'utf8') <= MODEL_OUTPUT_BYTES) {
+      return {
+        content: joinedText,
+        parts: persistValidatedParts(validated.parts, artifactsDir),
+      };
+    }
+    const continued = continuedReceipt(evidence, joinedText, artifactsDir, producer);
+    const boundedParts: ValidatedContentPart[] = [];
+    let insertedText = false;
+    for (let i = 0; i < validated.parts.length; i += 1) {
+      const part = validated.parts[i]!;
+      if (part.type === 'image') {
+        boundedParts.push(part);
+      } else if (!insertedText && i === firstTextIdx) {
+        boundedParts.push({ type: 'text', text: continued.content });
+        insertedText = true;
+      }
+    }
+    if (!insertedText) {
+      boundedParts.push({ type: 'text', text: continued.content });
+    }
     return {
-      content: clippedText,
+      content: continued.content,
       parts: persistValidatedParts(boundedParts, artifactsDir),
+      continuation: continued.continuation,
     };
   }
   return projectedContent(tool, evidence, value, artifactsDir, undefined, producer);

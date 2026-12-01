@@ -65,6 +65,10 @@ pub struct CreateConversationOptions {
     pub tool_pool: Option<ConversationToolPool>,
     pub model: Option<String>,
     pub instructions: Option<String>,
+    /// Optional named preset key in `profile.instruction_presets` (persisted as `activeBinding.instructionPreset`).
+    pub instruction_preset: Option<String>,
+    /// Optional initial Layer 3 pinned skill IDs (`None` -> `profile.knowledge.default_skills`; `Some(vec![])` clears all).
+    pub skills: Option<Vec<String>>,
     pub metadata: Option<Value>,
     pub initial_tasks: Option<Vec<Value>>,
 }
@@ -75,6 +79,16 @@ impl CreateConversationOptions {
             profile_id: profile_id.into(),
             ..Default::default()
         }
+    }
+
+    pub fn with_skills(mut self, skills: Vec<String>) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+
+    pub fn with_instruction_preset(mut self, preset: impl Into<String>) -> Self {
+        self.instruction_preset = Some(preset.into());
+        self
     }
 }
 

@@ -1,9 +1,8 @@
-/** Coordinates one conversation Turn's tool events with its ordinary answer driver. */
+/** Coordinates one conversation Turn's tool events with its model sampling loop. */
 import { isDeepStrictEqual } from 'node:util';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelMessage } from '../../llm/types.js';
 import { parseAttemptKey, requestAttempts } from '../../records/attempt.js';
-import type { Change } from '../../records/change.js';
 import { isJsonObject } from '../../util/json.js';
 import { callLater, epochMs, now, type Timer } from '../../util/time.js';
 import {
@@ -17,7 +16,6 @@ const COALESCE_QUIET_MS = 250;
 const COALESCE_MAX_MS = 1_200;
 const ERROR_SIBLING_GRACE_MS = 1_500;
 const UNSEEN_GRACE_MS = 2_000;
-const CONFIRMATION_MS = 60_000;
 const MAX_TIMER_MS = 2_147_483_647;
 const CALL_PREFIX = 'call:';
 const REQUEST_PREFIX = 'request:';
@@ -27,21 +25,16 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 type ScheduledCallRecord = CallRecord & { schedule: CallSchedule };
-type SchedulingProjection = ScheduleProjection;
 type ScheduledAnswer = {
   messages: readonly unknown[];
-  scheduling: SchedulingProjection;
+  scheduling: ScheduleProjection;
   result?: Record<string, unknown>;
 };
-type SendGate = { callRef: string; until?: number; timer?: Timer };
 
 export interface SchedulingTurnPort {
   readonly turnId: string;
   /** The live Journal view. Its reads reflect a successful synchronous commit. */
   readonly records: ReadonlyMap<string, unknown>;
-  /** Optional legacy predicate (defaults to always readable when omitted). */
-  read?(call: CallRecord): boolean | null;
-  commit(changes: readonly Change[]): void;
   get deadlineAt(): string | undefined;
   onBoundary?(fn: () => void): () => void;
   hasBoundary?(): boolean;
@@ -62,54 +55,22 @@ function* scheduledCallsAt(records: ReadonlyMap<string, unknown>, turnId: string
   }
 }
 
-function releaseKey(callRef: string): string {
-  return `schedule-release:${callRef}`;
-}
-
-function sendReleased(records: ReadonlyMap<string, unknown>, call: ScheduledCallRecord): boolean {
-  const release = records.get(releaseKey(call.callRef));
-  if (release === undefined) return false;
-  if (!isJsonObject(release) || release.callRef !== call.callRef || release.turnId !== call.turnId
-    || typeof release.requestRef !== 'string' || typeof release.attempt !== 'number'
-    || !Number.isSafeInteger(release.attempt) || release.attempt < 1) throw new ServiceError('corrupt-session', 503);
-  return true;
-}
-
-function awaitingSend(records: ReadonlyMap<string, unknown>, call: ScheduledCallRecord): boolean {
-  return call.status !== 'running' && call.schedule.awaitingSend === true && !sendReleased(records, call);
-}
-
-function viewAt(records: ReadonlyMap<string, unknown>, call: ScheduledCallRecord): ScheduleView {
+function viewOf(call: ScheduledCallRecord): ScheduleView {
   const { callRef, name, status, schedule } = call;
-  const { batchRef, callId, queueId, ack, content, terminalOrder, deliveredRef } = schedule;
+  const { batchRef, callId, ack, content, terminalOrder, deliveredRef } = schedule;
   let state: ScheduleView['state'];
   if (status === 'running') state = call.dispatchStarted === true ? 'running' : 'queued';
-  else if (awaitingSend(records, call)) state = 'awaiting-send';
   else if (status === 'succeeded') state = 'completed';
   else if (status === 'failed' && call.error?.code === 'cancelled') state = 'cancelled';
   else state = status;
   return {
     callRef, batchRef, callId, name, state,
-    ...(queueId === undefined ? {} : { queueId }),
     ...(ack === undefined ? {} : { ack }),
     ...(content === undefined ? {} : { content }),
     ...(status === 'failed' || status === 'not-executed' ? { isError: true } : {}),
     ...(terminalOrder === undefined ? {} : { terminalOrder }),
     ...(deliveredRef === undefined ? {} : { deliveredRef }),
   };
-}
-
-/** The durable state of one Turn at the supplied Journal cut, in admission order. */
-export function scheduleViewsAt(records: ReadonlyMap<string, unknown>, turnId: string): ScheduleView[] {
-  return Array.from(scheduledCallsAt(records, turnId), call => viewAt(records, call));
-}
-
-/** The send gate at that cut. A release fact takes precedence over the gate marker. */
-export function scheduleBarrierAt(records: ReadonlyMap<string, unknown>, turnId: string): string | undefined {
-  for (const call of scheduledCallsAt(records, turnId)) {
-    if (awaitingSend(records, call)) return call.callRef;
-  }
-  return undefined;
 }
 
 /** Allocate after the latest durable terminal. One atomic batch can share this order. */
@@ -122,7 +83,7 @@ export function nextScheduleTerminalOrder(records: ReadonlyMap<string, unknown>,
 export { isAdoptableSchedulingReply } from '../../llm/attempt.js';
 
 function scheduledAnswer(value: unknown, turnId: string): ScheduledAnswer | undefined {
-  if (!isJsonObject(value) || (value.purpose !== 'turn' && value.purpose !== 'answer') || !isJsonObject(value.owner)
+  if (!isJsonObject(value) || value.purpose !== 'turn' || !isJsonObject(value.owner)
     || value.owner.turnId !== turnId || value.scheduling === undefined) return undefined;
   const scheduling = readScheduleProjection(value.scheduling);
   if (!Array.isArray(value.messages) || scheduling === undefined || (value.result !== undefined && !isJsonObject(value.result))) {
@@ -184,12 +145,12 @@ function callsByRef(records: ReadonlyMap<string, unknown>, turnId: string): Map<
   return calls;
 }
 
-/** Whether a legacy or directive stream interrupt discarded this attempt. */
+/** Whether a stream interrupt discarded this attempt. */
 export function isAttemptInterrupted(records: ReadonlyMap<string, unknown>, requestRef: string, attempt: number): boolean {
   return records.has(`interrupt:${requestRef}:${attempt}`) || records.has(`directive-interrupt:${requestRef}:${attempt}`);
 }
 
-/** Material covered by an adopted answer's precise frozen payload at this Journal cut. */
+/** Material covered by an adopted Turn request's precise frozen payload at this Journal cut. */
 export function scheduleDeliveredAt(records: ReadonlyMap<string, unknown>, turnId: string): ReadonlySet<string> {
   const calls = callsByRef(records, turnId);
   const delivered = new Set<string>();
@@ -210,7 +171,7 @@ export class SchedulingTurn {
   readonly serialTools: ReadonlySet<string>;
   readonly scheduler: TurnScheduler;
   private readonly shutdown = new AbortController();
-  /** The driver can also observe fatal scheduler errors and the send cap during transport. */
+  /** The driver observes fatal scheduler errors through this signal. */
   readonly failureSignal = this.shutdown.signal;
   private readonly waiters = new Set<() => void>();
   private readonly delivered: Set<string>;
@@ -218,8 +179,7 @@ export class SchedulingTurn {
   private readonly offErrors: () => void;
   private answerActive = false;
   private activeWaits = 0;
-  private gate?: SendGate;
-  /** Refs the previous frozen projection showed as active and read-authorized. */
+  /** Refs the previous frozen projection showed as active. */
   private lastShownActive = new Set<string>();
   /** In-memory EMA of observed live model round-trip latency (ms). */
   private observedModelMs?: number;
@@ -258,7 +218,6 @@ export class SchedulingTurn {
     if (this.failureSignal.aborted) return;
     try {
       this.recordRunningStarts();
-      this.updateSendGate();
     } catch (error) {
       this.fail(error);
     } finally {
@@ -275,11 +234,10 @@ export class SchedulingTurn {
     return () => { this.waiters.delete(wake); };
   }
 
-  /** Own one logical answer across its transport attempts. The lease is taken before returning. */
+  /** Own one logical model step across its transport attempts. The lease is taken before returning. */
   async acquireAnswer(signal: AbortSignal): Promise<() => void> {
     for (;;) {
       this.bounds(signal, undefined);
-      this.checkSendWindow();
       this.requireOpen(signal);
       if (this.canAcquireAnswer()) {
         this.answerActive = true;
@@ -303,7 +261,7 @@ export class SchedulingTurn {
     return !this.answerActive && !this.failureSignal.aborted;
   }
 
-  /** A control call parks only once the current answer has been adopted or abandoned. */
+  /** A suspend-wait call parks only once the current sampling step has been adopted or abandoned. */
   beginWait(): (() => void) | undefined {
     this.failureSignal.throwIfAborted();
     if (!this.canParkWait()) return undefined;
@@ -351,7 +309,6 @@ export class SchedulingTurn {
     await this.waitAtBoundary(signal, at => {
       nextWakeAt = undefined;
       if (!this.canAcquireAnswer()) return undefined;
-      if (this.gate !== undefined) return true;
 
       const { records, turnId } = this.port;
       let succeededCount = 0;
@@ -443,15 +400,14 @@ export class SchedulingTurn {
     }, deadlineAt, () => this.canAcquireAnswer() ? nextWakeAt : undefined);
   }
 
-  /** A final candidate waits for owned work to converge. A send gate, input, or late failure can supersede it immediately. */
+  /** A final candidate waits for owned work to converge. External input or a late failure supersedes it immediately. */
   async readyToFinish(signal: AbortSignal): Promise<boolean> {
     let wasted = false;
     const ready = await this.waitAtBoundary(signal, () => {
       wasted = false;
       if (!this.canAcquireAnswer()) return undefined;
-      if (this.gate !== undefined || this.port.hasBoundary?.() === true || this.hasUnseenFailure()) return false;
+      if (this.port.hasBoundary?.() === true || this.hasUnseenFailure()) return false;
       if (this.scheduler.snapshot().length > 0) return undefined;
-      // The candidate's request already paired the immediate results. An isolated child end may have just paired its own receipt.
       if (this.hasUnseen()) {
         wasted = true;
         return false;
@@ -472,33 +428,31 @@ export class SchedulingTurn {
    * The runtime judgment is intentionally in-memory: a cold-opened Turn starts
    * with an empty shown set and simply re-notifies current active tasks.
    */
-  freeze(records: ReadonlyMap<string, unknown> = this.port.records, messages?: readonly ModelMessage[]): SchedulingProjection {
-    const barrier = scheduleBarrierAt(records, this.port.turnId);
+  freeze(records: ReadonlyMap<string, unknown> = this.port.records, messages?: readonly ModelMessage[]): ScheduleProjection {
     const delivered = records === this.port.records ? this.delivered : scheduleDeliveredAt(records, this.port.turnId);
     const present = new Set(delivered);
     if (messages !== undefined) {
       for (const call of immediateReceipts(messages, callsByRef(records, this.port.turnId))) {
         const origin = call.schedule.deliveredRef;
-        if (origin !== undefined && this.readable(call, records)) present.add(origin);
+        if (origin !== undefined) present.add(origin);
       }
     }
-    const views = this.visibleViews(records, view => view.callRef === barrier || view.state === 'queued' || view.state === 'running'
+    const views = this.visibleViews(records, view => view.state === 'queued' || view.state === 'running'
       || (view.ack !== undefined && view.content !== undefined && !present.has(view.callRef)));
-    if (barrier !== undefined && !views.some(view => view.callRef === barrier)) throw new ServiceError('forbidden', 403);
-    const shownActive = new Set(views.filter(view => view.state === 'running' || view.state === 'queued' || view.state === 'awaiting-send')
+    const shownActive = new Set(views.filter(view => view.state === 'running' || view.state === 'queued')
       .map(view => view.callRef));
     const allSettled = shownActive.size === 0 && this.shownTasksSettled(records);
     const candidate = buildScheduleProjection(
-      this.limit, views, present, barrier, 5, allSettled ? { allSettled: true as const } : undefined,
+      this.limit, views, present, allSettled ? { allSettled: true as const } : undefined,
     );
     let projection = candidate;
-    if (messages !== undefined && candidate.xml !== undefined && barrier === undefined) {
+    if (messages !== undefined && candidate.xml !== undefined) {
       const lastVisible = lastVisibleScheduleProjection(messages, records);
       if (lastVisible?.xml === candidate.xml) {
         const lastOrigins = new Set(lastVisible.origins);
         if (shownActive.size > 0 && [...shownActive].every(ref => lastOrigins.has(ref))) {
-          const nonActive = views.filter(view => view.state !== 'running' && view.state !== 'queued' && view.state !== 'awaiting-send');
-          projection = buildScheduleProjection(this.limit, nonActive, present, undefined, 5);
+          const nonActive = views.filter(view => view.state !== 'running' && view.state !== 'queued');
+          projection = buildScheduleProjection(this.limit, nonActive, present);
         }
       }
     }
@@ -506,45 +460,15 @@ export class SchedulingTurn {
     return projection;
   }
 
-  /** Whether every task the previous freeze showed as active has since settled and stays readable. */
+  /** Whether every task the previous freeze showed as active has since settled. */
   private shownTasksSettled(records: ReadonlyMap<string, unknown>): boolean {
     if (this.lastShownActive.size === 0) return false;
     const calls = callsByRef(records, this.port.turnId);
     for (const callRef of this.lastShownActive) {
       const call = calls.get(callRef);
-      // Queued work is still `status: 'running'` until dispatch starts. A revoked or vanished task must not count as settled.
-      if (call === undefined || call.status === 'running' || awaitingSend(records, call) || !this.readable(call, records)) return false;
+      if (call === undefined || call.status === 'running') return false;
     }
     return true;
-  }
-
-  /** Check the absolute send bound before a new attempt, including before its timer callback runs. */
-  checkSendWindow(): void {
-    this.failureSignal.throwIfAborted();
-    const gate = this.gate;
-    if (gate?.until !== undefined && epochMs(now()) >= gate.until) this.expireSendGate(gate);
-    this.failureSignal.throwIfAborted();
-  }
-
-  /** Commit the send proof before the scheduler can dispatch the barrier's successors. */
-  confirmed(requestRef: string, record: SchedulableRequest, attempt: number): void {
-    const gate = this.gate;
-    if (gate === undefined || record.scheduling?.barrier !== gate.callRef || !this.confirmationOpen(gate, requestRef, attempt)) return;
-    const answer = this.matchAnswer(requestRef, record);
-    if (answer === undefined || answer.result !== undefined) return;
-    const calls = callsByRef(this.port.records, this.port.turnId);
-    const call = calls.get(gate.callRef);
-    if (call === undefined || !awaitingSend(this.port.records, call) || !includedResults(answer, calls).has(gate.callRef)) return;
-    const readable = this.readable(call, this.port.records);
-    if (!this.confirmationOpen(gate, requestRef, attempt)) return;
-    if (!readable) throw new ServiceError('forbidden', 403);
-    const id = releaseKey(gate.callRef);
-    if (this.port.records.has(id)) return;
-    const value = { callRef: gate.callRef, turnId: this.port.turnId, requestRef, attempt };
-    this.port.commit([{ id, value }]);
-    if (this.failureSignal.aborted) return;
-    if (!isDeepStrictEqual(this.port.records.get(id), value)) throw new ServiceError('storage-failed', 503);
-    this.notify();
   }
 
   /** Record in memory only the material the adopted response durably covered. */
@@ -573,7 +497,6 @@ export class SchedulingTurn {
 
   private close(error: ServiceError): void {
     if (this.failureSignal.aborted) return;
-    this.clearSendGate();
     this.offScheduler();
     this.offErrors();
     this.shutdown.abort(error);
@@ -581,30 +504,12 @@ export class SchedulingTurn {
   }
 
   private visibleViews(records: ReadonlyMap<string, unknown>, include?: (view: ScheduleView) => boolean): ScheduleView[] {
-    const candidates = Array.from(scheduledCallsAt(records, this.port.turnId), call => ({ call, view: viewAt(records, call) }));
     const views: ScheduleView[] = [];
-    for (const { call, view } of candidates) {
-      if (include?.(view) !== false && this.readable(call, records)) views.push(view);
+    for (const call of scheduledCallsAt(records, this.port.turnId)) {
+      const view = viewOf(call);
+      if (include?.(view) !== false) views.push(view);
     }
     return views;
-  }
-
-  private readable(call: ScheduledCallRecord, records: ReadonlyMap<string, unknown>): boolean {
-    if (!this.readAllowed(call)) return false;
-    for (const ref of call.schedule.originRefs ?? []) {
-      const origin = scheduledCall(ref, records.get(`${CALL_PREFIX}${ref}`), this.port.turnId);
-      if (origin === undefined) throw new ServiceError('corrupt-session', 503);
-      if (!this.readAllowed(origin)) return false;
-    }
-    return true;
-  }
-
-  private readAllowed(call: CallRecord): boolean {
-    if (this.port.read === undefined) return true;
-    const decision = this.port.read(call);
-    this.failureSignal.throwIfAborted();
-    if (decision === null) throw new ServiceError('authorization-unavailable', 503);
-    return decision;
   }
 
   private hasUnseen(): boolean {
@@ -612,7 +517,7 @@ export class SchedulingTurn {
     for (const call of scheduledCallsAt(records, this.port.turnId)) {
       if (call.status === 'running' || call.schedule.ack === undefined || call.schedule.content === undefined
         || this.delivered.has(call.callRef)) continue;
-      if (this.readable(call, records)) return true;
+      return true;
     }
     return false;
   }
@@ -622,7 +527,7 @@ export class SchedulingTurn {
     for (const call of scheduledCallsAt(records, this.port.turnId)) {
       if (call.status !== 'failed' || call.schedule.ack === undefined || call.schedule.content === undefined
         || this.delivered.has(call.callRef)) continue;
-      if (this.readable(call, records)) return true;
+      return true;
     }
     return false;
   }
@@ -633,82 +538,13 @@ export class SchedulingTurn {
     for (const call of scheduledCallsAt(records, this.port.turnId)) {
       if (exclude.has(call.callRef) || call.status === 'running' || call.schedule.ack === undefined
         || call.schedule.content === undefined || this.delivered.has(call.callRef)) continue;
-      if (this.readable(call, records)) count += 1;
+      count += 1;
     }
     return count;
   }
 
-  private updateSendGate(): void {
-    const { records, turnId } = this.port;
-    const snapshot = this.scheduler.snapshot();
-    const waiting = snapshot.find(item => item.state === 'awaiting-send');
-    if (waiting !== undefined) {
-      const { callRef } = waiting;
-      const call = scheduledCall(callRef, records.get(`${CALL_PREFIX}${callRef}`), turnId);
-      if (call === undefined || call.status === 'running' || call.schedule.awaitingSend !== true) {
-        throw new ServiceError('corrupt-session', 503);
-      }
-      if (sendReleased(records, call)) {
-        this.clearSendGate();
-        const deadline = this.port.deadlineAt;
-        const ended = deadline !== undefined && epochMs(now()) >= epochMs(deadline);
-        if (ended) this.close(new ServiceError('deadline'));
-        else if (!this.failureSignal.aborted) this.scheduler.release(callRef);
-        return;
-      }
-    }
-    const active = waiting ?? snapshot.find(item => {
-      if (item.state !== 'running') return false;
-      const call = scheduledCall(item.callRef, records.get(`${CALL_PREFIX}${item.callRef}`), turnId);
-      return call !== undefined && awaitingSend(records, call);
-    });
-    if (this.gate?.callRef === active?.callRef) return;
-    this.clearSendGate();
-    if (active === undefined) return;
-    const gate: SendGate = { callRef: active.callRef };
-    this.gate = gate;
-    if (this.port.deadlineAt !== undefined) return;
-    const until = epochMs(now()) + CONFIRMATION_MS;
-    if (this.gate !== gate) return;
-    gate.until = until;
-    gate.timer = callLater(CONFIRMATION_MS, () => this.expireSendGate(gate));
-  }
-
-  private expireSendGate(gate: SendGate): void {
-    if (this.gate !== gate) return;
-    try {
-      const { records, turnId } = this.port;
-      const call = scheduledCall(gate.callRef, records.get(`${CALL_PREFIX}${gate.callRef}`), turnId);
-      if (call !== undefined && sendReleased(records, call)) this.notify();
-      else this.close(new ServiceError('deadline'));
-    } catch (error) {
-      this.fail(error);
-    }
-  }
-
-  private clearSendGate(): void {
-    const gate = this.gate;
-    this.gate = undefined;
-    gate?.timer?.cancel();
-  }
-
-  private confirmationOpen(gate: SendGate, requestRef: string, attempt: number): boolean {
-    if (this.gate !== gate || this.failureSignal.aborted) return false;
-    const deadline = this.port.deadlineAt;
-    const at = epochMs(now());
-    if (this.gate !== gate) return false;
-    if (gate.until !== undefined && at >= gate.until) {
-      this.expireSendGate(gate);
-      return false;
-    }
-    const records = this.port.records;
-    if ((deadline !== undefined && at >= epochMs(deadline)) || isAttemptInterrupted(records, requestRef, attempt)) return false;
-    const active = requestAttempts(records, requestRef).at(-1);
-    return active?.number === attempt && active.value.status === 'pending';
-  }
-
   private matchAnswer(requestRef: string, record: SchedulableRequest): ScheduledAnswer | undefined {
-    if ((record.purpose !== 'turn' && record.purpose !== 'answer') || record.owner.turnId !== this.port.turnId || record.scheduling === undefined) return undefined;
+    if (record.purpose !== 'turn' || record.owner.turnId !== this.port.turnId || record.scheduling === undefined) return undefined;
     const stored = scheduledAnswer(this.port.records.get(`${REQUEST_PREFIX}${requestRef}`), this.port.turnId);
     if (stored === undefined || !isDeepStrictEqual(record.scheduling, stored.scheduling)
       || !isDeepStrictEqual(record.messages, stored.messages)) return undefined;

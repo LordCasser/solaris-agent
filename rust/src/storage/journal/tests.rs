@@ -33,54 +33,9 @@ fn journal(directory: &Path) -> Journal {
 }
 
 #[test]
-fn derived_seq_cache_keeps_two_recent_bounds_and_shares_the_vec() {
+fn journal_is_send() {
     fn assert_send<T: Send>() {}
     assert_send::<Journal>();
-
-    let directory = tempfile::tempdir().unwrap();
-    let journal = journal(directory.path());
-    let mut retained = std::collections::HashMap::new();
-    for until in 1..=20 {
-        let seqs = std::sync::Arc::new(vec![until, until]);
-        journal.remember_seqs(until, std::sync::Arc::clone(&seqs));
-        retained.insert(until, seqs);
-        assert!(
-            journal.derived_seq_entries() <= 2,
-            "bound {until} left {} entries",
-            journal.derived_seq_entries()
-        );
-    }
-    assert_eq!(journal.derived_seq_entries(), 2);
-    assert!(journal.cached_seqs(18).is_none(), "an older bound is gone");
-
-    let page = journal.cached_seqs(20).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&page, &retained[&20]));
-    let before = std::sync::Arc::strong_count(&page);
-    let again = journal.cached_seqs(20).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&again, &page));
-    assert_eq!(std::sync::Arc::strong_count(&page), before + 1);
-    assert_eq!(again.as_slice(), &[20, 20]);
-
-    let cursor = journal.cached_seqs(19).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&cursor, &retained[&19]));
-    journal.remember_seqs(21, std::sync::Arc::new(vec![21]));
-    assert_eq!(journal.derived_seq_entries(), 2);
-    assert!(
-        journal.cached_seqs(19).is_some(),
-        "touching the previous cursor keeps it ahead of the untouched page"
-    );
-    assert!(journal.cached_seqs(20).is_none());
-    assert!(journal.cached_seqs(21).is_some());
-
-    let replaced = std::sync::Arc::new(vec![7]);
-    journal.remember_seqs(21, std::sync::Arc::clone(&replaced));
-    assert_eq!(
-        journal.derived_seq_entries(),
-        2,
-        "the same bound does not grow the cache"
-    );
-    let hit = journal.cached_seqs(21).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&hit, &replaced));
 }
 
 #[test]

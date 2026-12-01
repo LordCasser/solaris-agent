@@ -9,7 +9,6 @@ from ..errors import ServiceError
 MAX_RECORD_BYTES = 1024 * 1024
 _VALID_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 _ABSENT = object()
-_DELETED_KEY = "deleted"
 
 
 def _corrupt() -> ServiceError:
@@ -64,15 +63,12 @@ def _nonempty(value) -> bool:
     return isinstance(value, str) and value != ""
 
 
-def _collect_codec_refs(changes) -> tuple[set, bool]:
-    """Record ids one batch's codec validation may look up, plus a timeline flag.
+def _collect_codec_refs(changes) -> set[str]:
+    """Record ids one batch's codec validation may look up.
 
-    Mirrors the lookups in ``response.decode`` / ``response.encode``. The
-    workflow cache's continuation check walks the timeline, so its caller adds
-    the complete timeline set.
+    Mirrors the lookups in ``response.decode`` / ``response.encode``.
     """
-    ids = set()
-    needs_timeline = False
+    ids: set[str] = set()
     for change in changes:
         identifier, value = change["id"], change["value"]
         if not isinstance(value, dict):
@@ -83,42 +79,21 @@ def _collect_codec_refs(changes) -> tuple[set, bool]:
                 continue
             owner = value.get("owner")
             owner_cid = owner.get("conversationId") if isinstance(owner, dict) else None
-            source = value.get("historySource")
-            located = None
-            if (isinstance(source, dict) and _nonempty(source.get("conversationKey"))
-                    and _nonempty(source.get("conversationId"))):
-                located = (source["conversationKey"], source["conversationId"])
             for message in messages:
                 if not isinstance(message, dict) or not _nonempty(message.get("responseRef")):
                     continue
                 if _nonempty(owner_cid) and type(message.get("index")) is int:
                     ids.add(f"conv:{owner_cid}:msg:{message['index']}")
-                elif located is not None and type(message.get("index")) is int:
-                    key, cid = located
-                    if key == "conversation":
-                        ids.add(f"message:{message['index']}")
-                    else:
-                        ids.add(f"message:{cid}:{message['index']}")
                 ids.add("request:" + message["responseRef"])
         elif identifier.startswith("attempt:") and "responseRef" in value:
             rest = identifier[len("attempt:"):]
             colon = rest.rfind(":")
             ids.add("request:" + (rest if colon < 0 else rest[:colon]))
-        elif (identifier.startswith("message:") or ":msg:" in identifier) and _nonempty(value.get("responseRef")):
+        elif ":msg:" in identifier and _nonempty(value.get("responseRef")):
             ids.add("request:" + value["responseRef"])
-        elif (identifier.startswith("turn:") or ":turn:" in identifier) and "responseRef" in value and _nonempty(value.get("responseRef")):
+        elif ":turn:" in identifier and "responseRef" in value and _nonempty(value.get("responseRef")):
             ids.add("request:" + value["responseRef"])
-        elif identifier == "workflow":
-            requests = value.get("requests")
-            if isinstance(requests, dict):
-                for entry in requests.values():
-                    if isinstance(entry, dict) and _nonempty(entry.get("responseRef")):
-                        ids.add("request:" + entry["responseRef"])
-                        needs_timeline = True
-            if _nonempty(value.get("inputRef")):
-                ids.add("input:" + value["inputRef"])
-            ids.add("session")
-    return ids, needs_timeline
+    return ids
 
 
 class _LazyRecords(dict):

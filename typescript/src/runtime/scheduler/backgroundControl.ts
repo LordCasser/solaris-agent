@@ -2,15 +2,15 @@
 
     The batch and the operation entry own every judgement this module does
     not make: `resolveTargets` resolves each `taskId` for the current caller
-    (branch, creator, a committed `detach`, loss) under both current gates and
-    throws the typed refusal; the batch maps that onto the call's failed
-    receipt. A wait fixes its target list at admission, suspends on task
-    events, the stop signal, an admitted boundary and one clock timer, and
-    resolves and authorizes every target again after each wake before
-    anything is delivered. Its own timeout is a normal receipt that leaves
-    the tasks alone. The batch commits the receipt; only then does `commit`
-    consume a claimed result and mark the terminal statuses the model has now
-    seen. Nothing here mutates a task before that receipt is durable. */
+    (branch, creator, a committed `detach`, loss) and throws the typed
+    refusal; the batch maps that onto the call's failed receipt. A wait fixes
+    its target list at admission, suspends on task events, the stop signal,
+    an admitted boundary and one clock timer, and re-resolves every target
+    again after each wake before anything is delivered. Its own timeout is a
+    normal receipt that leaves the tasks alone. The batch commits the
+    receipt; only then does `commit` consume a claimed result and mark the
+    terminal statuses the model has now seen. Nothing here mutates a task
+    before that receipt is durable. */
 import { ServiceError } from '../../errors/serviceError.js';
 import { canPersist } from '../../util/json.js';
 import { callLater, epochMs, expired, isoAt, millisecondsUntil, now } from '../../util/time.js';
@@ -40,10 +40,10 @@ export type BackgroundControlPort = {
   readonly signal: AbortSignal;
   /** The turn deadline, read live; reached means the original `deadline` adjudication. */
   readonly deadlineAt?: string;
-  /** Resolve every target of the fixed list for the current caller under the
-      current decisions, or throw the typed refusal: `background-task-not-found`,
-      `result-unknown`, `forbidden`, `authorization-unavailable`, `cancelled`
-      or `deadline`. Called at admission and again after every wake. */
+  /** Resolve every target of the fixed list for the current caller, or throw
+      the typed refusal: `background-task-not-found`, `result-unknown`,
+      `cancelled`, or `deadline`. Called at admission and again after every
+      wake. */
   resolveTargets(): readonly { readonly taskId: string; readonly target: BackgroundTarget }[];
   /** Register one broad wake; only `hasBoundary()` / `boundaryReason()` decides whether a boundary applies. */
   readonly onBoundary?: (wake: () => void) => () => void;

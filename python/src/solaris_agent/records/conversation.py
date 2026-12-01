@@ -1,7 +1,7 @@
 """Orthogonal Conversation, Turn, Message, PendingDirective, Inbox, Overrides, and SessionMeta records.
 
 All keys follow the cross-language orthogonal namespace:
-  - ``session:meta`` (``schemaVersion = 5``)
+  - ``session:meta`` (``schemaVersion = 6``)
   - ``session:overrides`` (Layer 2 branch-scoped durable session overrides)
   - ``conversation:<cid>`` (with neutral ``toolPool``)
   - ``conv:<cid>:msg:<index>``
@@ -20,7 +20,7 @@ from ..definitions.tool import RESERVED_TOOL_NAMES, TOOL_NAME, is_valid_group_pa
 from ..errors import ServiceError
 from ..util.json_copy import clone
 
-SESSION_SCHEMA_VERSION = 5
+SESSION_SCHEMA_VERSION = 6
 SESSION_META_KEY = "session:meta"
 SESSION_OVERRIDES_KEY = "session:overrides"
 CONVERSATION_PREFIX = "conversation:"
@@ -144,7 +144,7 @@ def load_session_overrides(records: dict[str, Any]) -> dict[str, dict[str, str]]
 
 
 def check_session_schema_version(records: dict[str, Any]) -> None:
-    """Validate ``session:meta.schemaVersion == 5`` strictly BEFORE parsing any ``conversation:*`` record."""
+    """Validate ``session:meta.schemaVersion == 6`` strictly BEFORE parsing any ``conversation:*`` record."""
     meta = records.get(SESSION_META_KEY)
     if not isinstance(meta, dict):
         raise ServiceError("corrupt-session", 503)

@@ -2,16 +2,14 @@
 
 mod common;
 
-use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, CompletionPolicy, CreateConversationOptions, CreateSessionOptions,
-    DelegationOptions, DiscoverableSkillsOptions, KnowledgeOptions, ProfileOptions,
-    RetentionPolicy, SkillCatalogEntry, ToolOptions, ValidationVerdict, create_agent_server,
-    define_profile, define_tool,
+    DelegationOptions, KnowledgeOptions, ProfileOptions, RetentionPolicy, SkillDefinition,
+    ToolOptions, ValidationVerdict, create_agent_server, define_profile, define_tool,
 };
 
 use common::{MockProtocol, default_provider, text_reply, tool_reply};
@@ -42,6 +40,7 @@ async fn layer_1_conversation_tree_birth_tools_reparent_and_retention() {
         max_active_children: 2,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let mut p_worker = ProfileOptions::new("worker", "Worker", "prov/fast");
@@ -53,6 +52,7 @@ async fn layer_1_conversation_tree_birth_tools_reparent_and_retention() {
         max_active_children: 2,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let proto = MockProtocol::from_fn(|_| Ok(text_reply("done")));
@@ -219,9 +219,6 @@ async fn layer_1_strict_completion_validator_and_batch_exclusivity() {
 #[tokio::test]
 async fn layer_1_deferred_tools_skills_read_artifact_and_rewind_cas() {
     let dir = tempfile::tempdir().unwrap();
-    let skills_dir = dir.path().join("skills");
-    fs::create_dir_all(&skills_dir).unwrap();
-    fs::write(skills_dir.join("alpha.md"), "# Alpha Skill\nUse alpha rules.").unwrap();
 
     let big_tool = define_tool(ToolOptions::new(
         "big_out",
@@ -241,21 +238,11 @@ async fn layer_1_deferred_tools_skills_read_artifact_and_rewind_cas() {
     let mut p = ProfileOptions::new("main", "Base", "prov/fast");
     p.tools = vec!["big_out".into(), "secret_calc".into()];
     p.deferred_tools = vec!["secret_calc".into()];
-    p.knowledge = Some(KnowledgeOptions {
-        static_text: Some("Static guide".into()),
-        skills_directory: Some(skills_dir.to_string_lossy().into_owned()),
-        default_skills: vec![],
-        on_demand_skills: vec!["alpha".into()],
-        discoverable_skills: Some(DiscoverableSkillsOptions {
-            directory: skills_dir.to_string_lossy().into_owned(),
-            entries: vec![SkillCatalogEntry {
-                id: "alpha".into(),
-                description: "Alpha rules".into(),
-                when_to_use: "When alpha needed".into(),
-            }],
-            catalog_budget_tokens: Some(500),
-        }),
-    });
+    let mut kn = KnowledgeOptions::new();
+    kn.static_text = Some("Static guide".into());
+    kn.allowed_skills = vec!["alpha".into()];
+    kn.catalog_budget_tokens = Some(500);
+    p.knowledge = Some(kn);
 
     let proto = MockProtocol::from_fn(|req| {
         let msgs = req["payload"]["messages"].as_array().unwrap();
@@ -273,13 +260,14 @@ async fn layer_1_deferred_tools_skills_read_artifact_and_rewind_cas() {
                 assert!(tools.contains(&"search_tools"));
                 return Ok(tool_reply(vec![
                     json!({"id": "st1", "name": "search_tools", "arguments": "{\"query\":\"calculator\"}"}),
-                    json!({"id": "ls1", "name": "load_skill", "arguments": "{\"skillId\":\"alpha\"}"}),
+                    json!({"id": "ls1", "name": "load_skill", "arguments": "{\"id\":\"alpha\"}"}),
                     json!({"id": "bo1", "name": "big_out", "arguments": "{}"}),
                 ]));
             }
-            // After search_tools & load_skill, secret_calc is now mounted & Alpha Skill is in system prompt!
+            // After search_tools & load_skill, secret_calc is now mounted & Alpha Skill is returned in the KV-cache-safe tool receipt (NOT mutated into system prompt)!
             assert!(tools.contains(&"secret_calc"));
-            assert!(msgs[0]["content"].as_str().unwrap().contains("Alpha Skill"));
+            assert!(non_sys.contains("Alpha Skill"));
+            assert!(!msgs[0]["content"].as_str().unwrap().contains("Alpha Skill"));
             if !non_sys.contains("secret_calc") {
                 return Ok(tool_reply(vec![
                     json!({"id": "sc1", "name": "secret_calc", "arguments": "{}"}),
@@ -296,6 +284,10 @@ async fn layer_1_deferred_tools_skills_read_artifact_and_rewind_cas() {
         vec![default_provider()],
     );
     s_opts.registered_tools = vec![big_tool, hidden];
+    let mut alpha_skill =
+        SkillDefinition::new("alpha", "Alpha rules", "# Alpha Skill\nUse alpha rules.");
+    alpha_skill.when_to_use = Some("When alpha needed".into());
+    s_opts.skills = vec![alpha_skill];
     s_opts.protocol = Some(proto);
 
     let srv = create_agent_server(s_opts).unwrap();

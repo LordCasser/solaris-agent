@@ -462,33 +462,6 @@ def _wire_name(model: dict[str, Any]) -> str | None:
     return None
 
 
-def _catalog_entry(provider: dict[str, Any], model_key: str) -> dict[str, Any] | None:
-    """The one catalog entry named by a full ``providerId/modelId`` key.
-
-    Identity is the entry id under that provider id. A wire name is not an
-    identity, and a second entry with the same id is not a match to guess.
-    """
-    if not isinstance(provider, dict) or not isinstance(model_key, str):
-        return None
-    slash = model_key.find("/")
-    if slash <= 0 or slash == len(model_key) - 1:
-        return None
-    if provider.get("id") != model_key[:slash]:
-        return None
-    model_id = model_key[slash + 1:]
-    models = provider.get("models")
-    if not isinstance(models, list):
-        return None
-    found = None
-    for model in models:
-        if not isinstance(model, dict) or model.get("id") != model_id:
-            continue
-        if found is not None:
-            return None
-        found = model
-    return found
-
-
 def _unique_wire_entry(provider: dict[str, Any], wire: Any) -> dict[str, Any] | None:
     """The only entry that sends ``wire``.
 

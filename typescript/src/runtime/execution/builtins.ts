@@ -10,8 +10,9 @@ import {
   taskBoardChange,
 } from '../../records/taskBoard.js';
 import { newRef } from '../../util/ids.js';
-import { isJsonObject } from '../../util/json.js';
+import { isJsonObject, onlyKeys } from '../../util/json.js';
 import { now } from '../../util/time.js';
+import { onDemandSkillEntriesFor } from '../../surface/skills.js';
 import { parseAskArguments, runConversationAsk } from '../collaboration/ask.js';
 import { parseCancelArguments, runConversationCancel } from '../collaboration/cancel.js';
 import { hasActiveWakeableInbox, resolveSessionArtifactProducer } from '../collaboration/inbox.js';
@@ -19,7 +20,7 @@ import { parseObserveArguments, runConversationObserve } from '../collaboration/
 import { parseSendArguments, runConversationSend } from '../collaboration/send.js';
 import { parseSpawnArguments, runConversationSpawn } from '../collaboration/spawn.js';
 import {
-  loadSkillBody,
+  buildLoadSkillReceipt,
   parseLoadSkillArguments,
   parseSearchSkillsArguments,
   parseSearchToolsArguments,
@@ -49,7 +50,7 @@ import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import type { ScheduledCall } from '../scheduler/turnScheduler.js';
 import { canReadConversationTaskBoard, parseTaskBoardArguments } from '../taskboard.js';
 import { referencePrepared } from '../tools/arguments.js';
-import { CONTINUATION_REF, readArtifactPage } from '../tools/evidence.js';
+import { CONTINUATION_REF, MAX_READ_BYTES, readArtifactPage } from '../tools/evidence.js';
 import { errorContent } from '../tools/projection.js';
 import { callChange } from '../tools/records.js';
 import { evaluateTurnOutput } from '../tools/submitTurnOutput.js';
@@ -91,7 +92,7 @@ export function admitSubmitTurnOutput(env: BuiltinAdmissionEnv, entry: BatchEntr
   scheduledBatch.push({
     callRef: entry.callRef,
     mode: 'serial',
-    start: async (_queueId, callSignal) => {
+    start: async callSignal => {
       try {
         const policy = batchProfile.completion;
         if (policy.mode !== 'strict' && policy.mode !== 'collaborative') {
@@ -171,7 +172,7 @@ export function admitAskUser(env: BuiltinAdmissionEnv, entry: BatchEntry, rawPar
   scheduledBatch.push({
     callRef: entry.callRef,
     mode: 'suspend',
-    start: async (_queueId, callSignal) => {
+    start: async callSignal => {
       const releaseWait = schedulingTurn.beginWait();
       const exitSuspend = ctx.enterSuspendPhase();
       const exitHitl = ctx.quotaTracker.enterHitlWait();
@@ -285,7 +286,7 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
       scheduledBatch.push({
         callRef: entry.callRef,
         mode: 'control',
-        start: async (_q, callSignal) => {
+        start: async callSignal => {
           try {
             const res = await runConversationObserve(obsArgs, {
               callerId: cid,
@@ -357,7 +358,7 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
     scheduledBatch.push({
       callRef: entry.callRef,
       mode: 'suspend',
-      start: async (_q, callSignal) => {
+      start: async callSignal => {
         const releaseWait = schedulingTurn.beginWait();
         const exitSuspend = ctx.enterSuspendPhase();
         try {
@@ -438,7 +439,7 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
   scheduledBatch.push({
     callRef: entry.callRef,
     mode: isAsk ? 'parallel' : 'control',
-    start: async (_q, callSignal) => {
+    start: async callSignal => {
       try {
         let value: Record<string, unknown>;
         if (entry.name === 'conversation_spawn') {
@@ -534,7 +535,7 @@ export function admitSystemBuiltin(
   scheduledBatch.push({
     callRef: entry.callRef,
     mode: isBackgroundWait ? 'suspend' : isSerialBuiltin ? 'serial' : 'control',
-    start: async (_q, callSignal) => {
+    start: async callSignal => {
       const releaseWait = isBackgroundWait ? schedulingTurn.beginWait() : undefined;
       const exitSuspend = isBackgroundWait ? ctx.enterSuspendPhase() : undefined;
       try {
@@ -544,8 +545,8 @@ export function admitSystemBuiltin(
           content: outcome.content,
           isError: false,
           evidence: outcome.evidence,
+          continuation: outcome.continuation,
           discovery: outcome.discovery,
-          skillHits: outcome.skillHits,
           producerCallRef: outcome.producerCallRef,
           recallRequestRef: outcome.recallRequestRef,
           prepared: rawParsed,
@@ -602,38 +603,64 @@ export async function executeBuiltinTool(
   }
 
   if (role === 'skill-search') {
-    const { query } = parseSearchSkillsArguments(rawParsed);
-    const entries = profile.knowledge?.discoverableSkills?.entries ?? [];
-    const hits = searchSkillCatalog(query, entries);
-    for (const h of hits) ctx.searchSkillHitIds.add(h.id);
-    const value = { query, matches: hits };
+    const { query, prefix, limit } = parseSearchSkillsArguments(rawParsed);
+    const conv = ctx.host.getConversation(cid)!;
+    const snapshot = ctx.effectiveSkillSnapshot();
+    const { entries } = onDemandSkillEntriesFor(snapshot, profile.id, conv.activeBinding.loadedSkills);
+    const { totalMatched, matches } = searchSkillCatalog(query, entries, { prefix, limit });
+    const value = {
+      query,
+      ...(prefix === undefined ? {} : { prefix }),
+      totalMatched,
+      matches,
+    };
     return {
       content: JSON.stringify(value),
       evidence: { value },
-      skillHits: hits,
     };
   }
 
   if (role === 'skill-load') {
     const { id } = parseLoadSkillArguments(rawParsed);
+    const conv = ctx.host.getConversation(cid)!;
+    const snapshot = ctx.effectiveSkillSnapshot();
+    const profileEntry = snapshot.manifest.profiles[profile.id];
     const allowedIds = new Set<string>([
-      ...(profile.knowledge?.defaultSkills ?? []),
-      ...(profile.knowledge?.onDemandSkills ?? []),
-      ...(profile.knowledge?.discoverableSkills?.entries.map(e => e.id) ?? []),
-      ...ctx.searchSkillHitIds,
+      ...(profileEntry?.allowedSkillIds ?? []),
+      ...conv.activeBinding.loadedSkills,
     ]);
-    const body = loadSkillBody(id, allowedIds, ctx.host.getSkillSnapshot());
-    const value = { id, content: body };
-    return { content: JSON.stringify(value), evidence: { value } };
+    const receipt = buildLoadSkillReceipt({
+      id,
+      allowedIds,
+      snapshot,
+      artifactsDir: ctx.host.artifactsDir,
+      sessionId: ctx.host.sessionId,
+      callRef: _entry.callRef,
+    });
+    return {
+      content: receipt.content,
+      evidence: receipt.evidence,
+      ...(receipt.continuation === undefined ? {} : { continuation: receipt.continuation }),
+    };
   }
 
   if (role === 'read-artifact') {
-    if (!isJsonObject(rawParsed)
-      || typeof rawParsed.artifactRef !== 'string'
-      || typeof rawParsed.offset !== 'number'
-      || typeof rawParsed.limit !== 'number') {
+    if (!isJsonObject(rawParsed)) {
       throw new ServiceError('invalid-arguments');
     }
+    onlyKeys(rawParsed, ['artifactRef', 'offset', 'limit'], 'invalid-arguments');
+    if (typeof rawParsed.artifactRef !== 'string' || rawParsed.artifactRef.length === 0) {
+      throw new ServiceError('invalid-arguments');
+    }
+    const offset = rawParsed.offset === undefined ? 0 : rawParsed.offset;
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new ServiceError('invalid-arguments');
+    }
+    const rawLimit = rawParsed.limit === undefined ? MAX_READ_BYTES : rawParsed.limit;
+    if (typeof rawLimit !== 'number' || !Number.isSafeInteger(rawLimit) || rawLimit < 1) {
+      throw new ServiceError('invalid-arguments');
+    }
+    const limit = Math.min(MAX_READ_BYTES, rawLimit);
     const ref = rawParsed.artifactRef;
     const producerCallRef = resolveSessionArtifactProducer(ctx.host.records, ref, cid);
     const rawProducer = ctx.host.records.get(`call:${producerCallRef}`);
@@ -643,7 +670,7 @@ export async function executeBuiltinTool(
       && producerCall.continuation.p1 === ref
       ? producerCall.continuation as { p1: string; kind: 'evidence' | 'projection'; digest: string; bytes: number }
       : undefined;
-    const encoded = readArtifactPage(ctx.host.artifactsDir, ref, rawParsed.offset, rawParsed.limit, continuation);
+    const encoded = readArtifactPage(ctx.host.artifactsDir, ref, offset, limit, continuation);
     return {
       content: encoded.content,
       evidence: { value: encoded.page },

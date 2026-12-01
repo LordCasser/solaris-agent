@@ -1,9 +1,9 @@
 # session-service Specification
 
-共同 Schema：`session-service@0.8.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+共同 Schema：`session-service@0.9.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
 
 ## Purpose
-为调用方提供具有稳定身份、可持久接纳和可重新查询的服务入口，使业务处理独立于原网络连接，并在取消、权限变化及进程重启时保持明确的结果和恢复边界。
+为调用方提供具有稳定身份、可持久接纳和可重新查询的服务入口，使业务处理独立于原网络连接，并在取消、配置热更新及进程重启时保持明确的结果和恢复边界。
 
 ## Requirements
 
@@ -16,31 +16,23 @@
 
 ### Requirement: 查询与观察不改变执行
 
-服务 SHALL 提供 session 和输入的查询、列表及输入状态观察；GET、重连、退出观察和网络断开均不得启动、重做或取消业务处理。观察建立及逐项交付均检查当前读取权限；失权、凭证过期或权限不明时拒绝交付，已建立的观察丢弃缓冲并关流，不改变业务状态。
+服务 SHALL 提供 session 与对话的查询、列表及活动流观察；只读查询、重连、退出观察和订阅断开均 SHALL NOT 启动、重做或取消业务处理。观察流遵循统一有界缓冲规则，在消费端断开或会话关闭时干净清理缓冲与监听器，不改变持久日志或业务终态。
 
 #### Scenario: 原连接断开后重新观察
-- **WHEN** 调用方在输入执行期间断开，再以原输入 ID 建立观察
-- **THEN** 服务提供当前提交边界的快照及后续状态，已完成时返回原结果
+- **WHEN** 调用方在输入执行期间断开观察订阅，再重新建立观察
+- **THEN** 服务提供当前提交边界的快照及后续状态，已完成时返回原结果，期间不中断业务执行
 
-#### Scenario: 结果保存后观察权限失效
-- **WHEN** 结果已经保存，但交付前调用方的读取权失效或无法确认
-- **THEN** 服务拒绝交付或关闭已有观察，不泄露缓冲正文，不将原成功改为 blocked、失败或取消；后续获准读取仍取得原结果
-
-#### Scenario: 观察的异步认证期间撤销材料读取权
-- **WHEN** 快照已进入观察缓冲，重新认证等待期间材料读取权被撤销
-- **THEN** 交付前重新检查读取权限，拒绝正文；首个观察事件尚未写出时拒绝，已建立观察则关流，保存的业务终态不变
-
-#### Scenario: 空闲观察期间凭证或读取权失效
-- **WHEN** 已建立的观察流暂无业务事件，到达心跳检查时凭证失效、身份变化或当前读取权不成立
-- **THEN** 重新认证并检查读取权限后关流；心跳与业务事件串行检查和写出，不交付缓冲正文、不积压心跳，也不改变 JSONL 或业务执行。断连清理观察和计时器，后续获准重连仍从当前快照开始
+#### Scenario: 只读查询不触发隐式恢复或变更状态
+- **WHEN** 会话处于中断待恢复或空闲态，调用方连续查询元数据、消息分页、活动快照与用量统计
+- **THEN** 所有查询仅基于已持久提交事实返回确定性结果，零模型派发且零持久日志写入
 
 ### Requirement: 进程恢复与版本固定
 
-服务 SHALL 按持久记录及原配置、内容、期限和实现依赖恢复。先按共享停止顺序处理终态、停止和到期；其余未结束工作因依赖或当前授权不足而保持 blocked，仍允许获准的查询和通用取消。
+服务 SHALL 按持久记录及原配置、期限和实现依赖恢复。先按共享停止顺序处理终态、停止和到期；若会话结构实现指纹漂移或引用完整性失配（`compatible: false`），则保持只读可见且支持通用取消，待宿主显式 `rebind()` 后方可继续推进。
 
-宿主 SHALL 在启动时或修复条件后显式调用 SDK 的恢复入口（下文简称 resume，具体命名由语言层定义）；该入口负责完整恢复检查，检查通过且没有新停止才继续原工作。读取、重新登录及重复提交不触发恢复，不新增独立的恢复资源。
+宿主 SHALL 在启动时或修复条件后显式调用 SDK 的恢复入口（`recover()`）；该入口负责完整恢复检查，检查通过且没有新停止才继续原工作。读取与重复提交不触发恢复。
 
-对话历史 SHALL 以不可变消息记录保存；冻结请求固定准备时的完整历史前缀及停止说明，后续检查点更新不复制历史正文。追加消息 SHALL 与对应的输入、工具回执或终态同批提交。结果、计数和取消状态更新不得重复保存历史正文，也不得通过提高单批上限代替消除重复。
+对话历史 SHALL 以不可变消息记录保存；冻结请求固定准备时的完整历史前缀，后续检查点更新不复制历史正文。追加消息 SHALL 与对应的输入、工具回执或终态同批提交。结果、计数和取消状态更新不得重复保存历史正文，也不得通过提高单批上限代替消除重复。
 
 #### Scenario: 长历史请求恢复与后续输入
 - **WHEN** 对话已有大量完整历史，冻结请求后接纳排队输入，随后进程关闭并恢复
@@ -50,10 +42,6 @@
 - **WHEN** 新消息与关联检查点所在批次只写入部分字节便中断
 - **THEN** 未完成批次不发布任何消息或终态；恢复沿原检查点处理，已经保存的模型结果不重新采样，历史不重复追加
 
-#### Scenario: 授权恢复后继续原请求
-- **WHEN** 工作仅因授权未知而 blocked，授权恢复且原期限、额度与实现仍有效
-- **THEN** 查询仍只读；宿主调用 resume 后才恢复原检查点。重复 resume 不产生并行处理，也不复活已取消或失败的工作
-
 #### Scenario: 完成后重启并修改部署默认内容
 - **WHEN** 已完成输入所在服务重启，部署默认提示词已变化
 - **THEN** 原输入返回保存的结果，旧 session 不改用新默认内容重新执行
@@ -62,12 +50,12 @@
 - **WHEN** 一次提交的写入失败或结果无法确认
 - **THEN** 服务停止该 session 派发，重新读取记录判断事实，不以旧内存状态确认成功
 
-#### Scenario: 缺少旧实现时取消未完成工作
-- **WHEN** session 因业务实现缺失而 blocked，调用方仍具备当前取消权
+#### Scenario: 实现指纹漂移时取消未完成工作
+- **WHEN** session 因结构实现变更处于 `compatible: false`，宿主对其发起取消
 - **THEN** 服务保存停止决定并完成通用收尾，不调用旧业务函数或模型；读取和观察本身仍不触发恢复执行
 
 #### Scenario: 恢复检查期间关闭
-- **WHEN** resume 正等待存储或授权检查，宿主关闭该 session
+- **WHEN** `recover()` 正等待存储检查，宿主关闭该 session
 - **THEN** 这次恢复不能重新启用执行；之后新的显式恢复重新检查条件，不采用旧恢复的结果。关闭前尚未提交的输入也不能跨过这次关闭继续接纳；已保存的取消或终态不复活
 
 #### Scenario: 停止决定已保存但收尾写入失败
@@ -146,7 +134,7 @@ SDK 抛出的所有服务错误 SHALL 携带稳定的机器可读 `code`、清�
 #### Scenario: 可重试与不可重试的边界
 - **WHEN** 读取一次模型失败的公开错误
 - **THEN** `transport`、`rate-limit`、`incomplete-stream` 为可重试；`context-overflow`、`context-budget`、`model-auth`、`invalid-request`、`invalid-stream`、`invalid-usage`、`unsupported-finish-reason`、`protocol-closed`、`model-error`、`model-output-too-large`、`model-stream-too-large` 为不可重试
-- **AND** 期限到期、逻辑额度耗尽、恢复结果未知、工具参数或执行失败、授权拒绝、存储故障与会话损坏属非模型失败，不写 `retryable`
+- **AND** 期限到期、逻辑额度耗尽、恢复结果未知、工具参数或执行失败、策略或边界拒绝、存储故障与会话损坏属非模型失败，不写 `retryable`
 
 #### Scenario: 上游 token 的语义歧义不进入可重试桶
 - **WHEN** 上游用同一 token（例如 `api_error`）既表示瞬态服务故障，又表示确定性的输出预算耗尽
@@ -154,24 +142,23 @@ SDK 抛出的所有服务错误 SHALL 携带稳定的机器可读 `code`、清�
 
 ### Requirement: 工具错误详情沿原调用保存
 
-SDK 产生的工具失败详情 SHALL 随原 ToolCall 保存，公开工具事实可含可选 details。有 details 的模型工具错误回执 SHALL 使用 `{error:{code,message,details}}`，以便调用方定位拒绝；没有 details 的既有工具回执保持原合同。来源读取拒绝 SHALL 只失败本次协调操作，不把它升级为父级执行撤权。第一停止原因与终态 SHALL 保持不可覆盖，取消与迟到失败竞争仍遵循原提交顺序。
+SDK 产生的工具失败详情 SHALL 随原 ToolCall 保存，公开工具事实可含可选 details。有 details 的模型工具错误回执 SHALL 使用 `{error:{code,message,details}}`，以便调用方定位拒绝；没有 details 的既有工具回执保持原合同。单次协调边界拒绝（如目标 Profile 未授权、槽位上限或技能不在允许集）SHALL 只失败本次协调操作，不中断父对话继续运行。第一停止原因与终态 SHALL 保持不可覆盖，取消与迟到失败竞争仍遵循原提交顺序。
 
-#### Scenario: 目标材料读取失败但父级仍可执行
-- **WHEN** 已声明目标对交付材料的当前 read 授权被拒绝，父级自身执行权仍成立
-- **THEN** 本次创建回执保存 conversation-forbidden 和 material-read 约束详情；父级仍可处理该错误并选择获准目标，未创建的 child 不占容量
+#### Scenario: 协调边界拒绝仅失败本次派生调用而不中断父对话
+- **WHEN** 父对话尝试调用 `conversation_spawn` 派生未列入 `allowedProfiles` 或携带越界 `skills` 的子对话
+- **THEN** 本次调用回执保存结构化错误码与详情；父对话仍可处理该错误并选择合法配置，未创建的 child 不占活跃槽位
 
 #### Scenario: 迟到错误不覆盖取消
 - **WHEN** 取消决定已持久提交后，在途调用返回带 details 的失败
 - **THEN** 原取消和停止原因保持；后来的错误不得改写已确定终态或重新启动执行
 
 ### Requirement: 数据卷单进程独占
-
 服务 SHALL 支持通过可选的声明式 `storage` 配置控制排他锁粒度、锁文件名与会话目录组成，并在访问可写 session Journal、创建/恢复 session 或修复 Journal 尾部之前取得操作系统级非阻塞排他锁（携带不可继承 / `FD_CLOEXEC` 属性，进程退出含 `SIGKILL` 时由操作系统自动回收；同进程重入由进程内真实路径集合拒绝；单次 append 不得重新获取锁；此合同只保证同一操作系统文件锁语义，不构成分布式锁承诺）：
 - **`lockScope`**（默认 `'volume'`）：
   - `'volume'` 模式在创建 `AgentServer` 时即持有覆盖整个 `dataDir` 的生命周期排他锁至服务关闭完成或进程退出；冲突时以 `volume-already-open`（409）与 `details: { constraint: "storage-owner" }` 拒绝，不得静默等待或写入卷内容；
   - `'session'` 模式不在创建 `AgentServer` 时持有整卷锁，允许同一操作系统下的多个独立进程共享同一 `dataDir` 并发操作互不重叠的 `Session`；仅在 `createSession`、`openSession`、`deleteSession` 及无 `pointId` 的 `forkSession` 时对目标 `Session` 持有覆盖该 `Session` 生命周期的排他锁，并在 `session.close()` 排空全部后台工作与关闭 Journal 后立即释放；冲突时以 `session-already-open`（409）与 `details: { constraint: "storage-owner", sessionId }` 拒绝，且对不存在的 `sessionId` MUST 先返回 `404 session-not-found` 而不得创建空目录或孤儿锁文件；
-- **`lockFile`**（默认中性无品牌名 `'.lock'`）：允许宿主自定义合法单级文件名（UTF-8 长度 `1..=128`，严禁路径分隔符、`.`/`..`、控制字符、Windows 保留设备名及与保留目录/文件冲突），访问同一目录的协作进程 MUST 使用一致的 `lockScope` 与 `lockFile`；锁文件属于 SDK 内部资源，宿主进程内代码 SHALL NOT 直接打开或关闭锁文件；三语言加锁成功后在 POSIX 上 MUST 核对锁文件路径与当前持有句柄的 `(dev, ino)` 一致（失配重试，防止并发删除/重建引发过期 inode 双写），且 POSIX 下严禁在释放锁后 `unlink` 原锁路径；
-- **目录组成与启动期布局错配防护**：支持 `layout: 'per-session-dir' | 'flat'`（默认 `'per-session-dir'`，将单会话主日志、统一内容寻址 `artifacts/`、派生 `index/` 与可选技能快照/会话锁内聚于 `<sessionsRoot>/<sessionId>/`；`'flat'` 保留同级扁平布局）、`sessionsDir`（相对 `dataDir` 的安全子路径，UTF-8 长度 `0..=256`，默认 `'sessions'`，允许 `''` 直接挂于 `dataDir` 根下）与 `journalFile`（`'per-session-dir'` 主日志单级严格小写 `.jsonl` 文件名，UTF-8 长度 `7..=128`，默认 `'journal.jsonl'`）；任何非法 `storage` 配置（含路径穿越、非法字符、未知字段、Windows 设备名、保留名冲突或在 `'flat'` 模式下指定非默认 `journalFile`）MUST 在 `createAgentServer` 阶段以 `400 invalid-server-config` 拒绝；若 `createAgentServer` 启动时探测到 `sessionsRoot` 已存在另一布局的持久化会话（`'per-session-dir'` 下发现非隐藏 `*.jsonl` 文件，或 `'flat'` 下发现 `<sid>/journal.jsonl` 子目录），MUST 立即释放已获取锁并以 `409 storage-layout-mismatch`（`details: { constraint: "storage-layout", expectedLayout, detectedLayout }`）拒绝启动；
+- **`lockFile`**（默认中性无品牌名 `'.lock'`）：允许宿主自定义合法单级文件名（UTF-8 长度 `1..=128`，严禁路径分隔符、`.`/`..`、控制字符、Windows 保留设备名及与保留目录/文件［含数据卷级隐藏技能 Blob 目录 `'.skill-blobs'` 及其 SQLite sidecar `-journal`/`-wal`/`-shm`，覆盖 `volume` 与 `session` 两种锁粒度］冲突），访问同一目录的协作进程 MUST 使用一致的 `lockScope` 与 `lockFile`；锁文件属于 SDK 内部资源，宿主进程内代码 SHALL NOT 直接打开或关闭锁文件；三语言加锁成功后在 POSIX 上 MUST 核对锁文件路径与当前持有句柄的 `(dev, ino)` 一致（失配重试，防止并发删除/重建引发过期 inode 双写），且 POSIX 下严禁在释放锁后 `unlink` 原锁路径；
+- **目录组成与启动期布局错配防护**：支持 `layout: 'per-session-dir' | 'flat'`（默认 `'per-session-dir'`，将单会话主日志、统一内容寻址 `artifacts/`、派生 `index/` 与可选轻量 `skills.json` 清单/会话锁内聚于 `<sessionsRoot>/<sessionId>/`；`'flat'` 保留同级扁平布局；共享内容寻址技能正文存放于 `<dataDir>/.skill-blobs/`，被会话列表与布局探测自动跳过）、`sessionsDir`（相对 `dataDir` 的安全子路径，UTF-8 长度 `0..=256`，默认 `'sessions'`，允许 `''` 直接挂于 `dataDir` 根下；首段大小写不敏感严禁为 `'.skill-blobs'`）与 `journalFile`（`'per-session-dir'` 主日志单级严格小写 `.jsonl` 文件名，UTF-8 长度 `7..=128`，默认 `'journal.jsonl'`）；任何非法 `storage` 配置（含路径穿越、非法字符、未知字段、Windows 设备名、保留名冲突、`.skill-blobs` 冲突或在 `'flat'` 模式下指定非默认 `journalFile`）MUST 在 `createAgentServer` 阶段以 `400 invalid-server-config` 拒绝；若 `createAgentServer` 启动时探测到 `sessionsRoot` 已存在另一布局的持久化会话（`'per-session-dir'` 下发现非隐藏 `*.jsonl` 文件，或 `'flat'` 下发现 `<sid>/journal.jsonl` 子目录），MUST 立即释放已获取锁并以 `409 storage-layout-mismatch`（`details: { constraint: "storage-layout", expectedLayout, detectedLayout }`）拒绝启动；
 - **大小写不敏感文件系统别名防线**：在保留 `sessionId` 大小写兼容的前提下，服务 MUST 在内部通过日志底层文件身份（POSIX `(dev, ino)` / Windows 规范路径或文件索引）反查当前已打开或正在删除的会话；在大小写不敏感文件系统（如 macOS APFS / Windows NTFS）上，对已打开会话的大小写别名发起 `openSession` / `deleteSession` MUST 以 `409` 拒绝而不得双写或误删活会话；冷读取已关闭会话时若持久化 `session:meta.sessionId` 与请求 `sessionId` 不一致 MUST 返回 `404 session-not-found`。
 
 #### Scenario: 第二服务打开同一卷
@@ -199,7 +186,7 @@ SDK 产生的工具失败详情 SHALL 随原 ToolCall 保存，公开工具事�
 - **THEN** `S1` 与 `S2` 各自落盘于 `<dataDir>/<sid>/{journal.jsonl, artifacts/, index/, .app.lock}` 并完全无锁冲突地并发推进；进程 B 对 `S1` 的 `openSession` 以 `409 session-already-open`（`details: { constraint: 'storage-owner', sessionId: 'S1' }`）被明确拒绝；待进程 A 调用 `S1.close()` 释放会话锁后，进程 B 可立即成功接管 `S1`
 
 #### Scenario: 非法 storage 配置被同步拒绝
-- **WHEN** 宿主传入含 `..` 或绝对路径的 `sessionsDir`、含路径分隔符或与 `artifacts`/`journal.jsonl` 冲突的 `lockFile`、或在 `layout: 'flat'` 下传入非默认 `journalFile`
+- **WHEN** 宿主传入含 `..` 或绝对路径或首段为 `.skill-blobs` 的 `sessionsDir`、含路径分隔符或与 `artifacts`/`journal.jsonl`/`.skill-blobs` 冲突的 `lockFile`、或在 `layout: 'flat'` 下传入非默认 `journalFile`
 - **THEN** `createAgentServer` 在创建目录或获取锁之前以 `400 invalid-server-config` 明确拒绝
 
 #### Scenario: 启动期探测到与所选 layout 冲突的遗留会话文件时拒绝启动
@@ -209,6 +196,10 @@ SDK 产生的工具失败详情 SHALL 随原 ToolCall 保存，公开工具事�
 #### Scenario: 大小写不敏感文件系统上对已打开会话的大小写别名调用被拦截
 - **WHEN** 在大小写不敏感文件系统（如 macOS APFS）的 `lockScope: 'volume'` 服务中已创建并打开会话 `abc`，随后以 `ABC` 调用 `openSession('ABC')` 或 `deleteSession('ABC')`
 - **THEN** 调用均被以 `409` 拒绝（若 `abc` 已关闭则冷读取核对权威 `session:meta.sessionId` 不一致返回 `404 session-not-found`），原会话 `abc` 的句柄与磁盘日志完好无损
+
+#### Scenario: 卷级 .skill-blobs 与 sessionsDir='' 和 session 锁多进程共享无冲突
+- **WHEN** 两个独立进程以 `storage: { lockScope: 'session', sessionsDir: '' }` 共享同一 `dataDir` 并发创建含技能的会话 S1、S2 并列举会话
+- **THEN** 两进程无锁并发幂等写入 `<dataDir>/.skill-blobs/<sha256>.md` 且 `listSessions` / 布局探测自动跳过 `.skill-blobs`
 
 ### Requirement: 创建、打开与恢复各自明确
 SDK SHALL 通过统一的 `Session` 入口区分 `createSession`、`openSession` 与显式 `recover` 操作，SHALL NOT 按 `generation`、`workflow`、`interactive` 或 `loop` 区分会话类型：
@@ -221,26 +212,32 @@ SDK SHALL 通过统一的 `Session` 入口区分 `createSession`、`openSession`
 - **THEN** `openSession` 还原已持久提交的历史与未收口状态快照，且在宿主显式调用 `recover` 或发送新控制指令前不发起任何外部网络或工具调用
 
 ### Requirement: Session 实现依赖和显式重绑定
-`Session` SHALL 采用 `SESSION_SCHEMA_VERSION = 5` 与实现指纹 descriptor `version = 5`（覆盖会话实际可达的核心 `Profile`［含 `toolPool`］、核心静态注册工具［含 `kind`/`group`/`delivery`］、模型目录项与 `workspaceInstructions`，不受无关全局配置与动态 `toolGroups` 异步增删影响）：
-- **旧持久格式显式版本拒绝**：`openSession`、`forkSession` 与未打开会话只读 `deleteSession` 在加载 `Journal` 后 MUST **最先校验 `session:meta.schemaVersion !== 5`**（覆盖 `< 5` 如 `v0.7.0` 的 `schemaVersion = 4` 与未来 `> 5`，严格早于任何 `conversation:*` 解析），不匹配时立即以独立结构化错误 **`409 session-schema-unsupported`**（`details: { found, supported: 5 }`）明确拒绝，严禁误报 `503 corrupt-session`；
-- **动态工具组豁免漂移锁定**：通过 `toolGroups` 异步加载、同 Schema 重连、更新或移除的扩展工具（含 `kind: 'mcp'` 工具）SHALL NOT 导致已打开或冷重启的 `Session` 进入 `409 implementation-incompatible`；历史冻结请求 `request:*` 与 `call:*` 自身保留原调用工具事实，冷恢复按原保守边界收口；
-- **进程内显式热更新同步推进（严禁洗白冷开漂移）**：当宿主在运行中主动调用 `server.updateSurface(...)` 更新核心配置导致可达核心指纹变化时，仅对更新前**已处于 `compatible === true`** 的已打开会话，在已持有的会话 `commitMutex` 下同步追加落盘最新 `BINDING_KEY`（单会话写入失败通过返回值 `bindingFailures` 逐会话报告，保留原指纹），避免空闲会话下次操作自锁或未提交重启误判漂移；原本在冷开时已处于 `compatible === false` 的漂移会话 SHALL NOT 被 `updateSurface` 自动推进，仍须显式 `rebind()`。若核心热更落盘后进程崩溃并冷重启，`recover()` 按既有规则将普通中断活跃轮次保守收口为 `recovered-interrupted`，仅存的未过期 HITL 待决交互按宿主显式热更后的当前核心快照恢复等待并执行派发前 `toolFingerprint` 复核；
-- **冷重启漂移门禁保持不变**：进程冷重启经 `openSession` 探测到核心实现指纹漂移（含会话引用的 `Profile` 已被删除）时，已打开的 `Session` 保持 `compatible: false`、历史可读与通用取消可用，SHALL NOT 静默用漂移实现恢复在途步骤；宿主在全部 `Conversation` 处于静止边界时调用显式 `rebind({ expectedCommitSeq, expectedHash })` 验证通过后原子更新绑定指纹（若所引用 Profile 不存在则 `rebind` 以 `404 profile-not-found` 拒绝）。
+`Session` SHALL 采用 `SESSION_SCHEMA_VERSION = 6` 与收缩至**纯结构契约不变量**的实现指纹 descriptor `version = 6`：
+- **活动分支统一 `seedProfileIds` 与 `boundModels`**：`seedProfileIds` 恒为 `{ rootProfileId } ∪ { 当前活动分支可见对话的 profileKey }`（含活动分支已关闭对话，不混入已 `rewind` 冷冻分支），`boundModels` 恒为 `{ p.models.default | p ∈ seedProfiles } ∪ { 当前活动分支对话的 activeBinding.model }`（不含尚未生效的排队指令模型，避免取消/回收排队输入导致假漂移）及其各自 `modelBindingHash`。仅哈希可达 Profile 的结构字段：核心静态工具结构定义（不含软文案 `description`/`usagePrompt`）、`toolPool`、完成门控结构（`mode`/`outputSchema`/`hasValidate`/`hasSettlePolicy`）、`retention`、`delegation` 结构开关（不含增量 `allowedProfiles`）、`toolScheduling`、`background`、`humanInteraction`（不含软超时 `askTimeoutMs`/`approvalTimeoutMs`）与 `taskBoard`；**显式剔除** `workspaceInstructions`、`profile.instructions`、`profile.instructionPresets`、`profile.knowledge`、`profile.limits`、`profile.context`、未使用的增量 `models.allowed`/`defaultEffort`/`maxOutputTokens`、增量 `settlePresets`/`maxSettleBounces`、`server.skills` 与动态 `toolGroups`；
+- **原子绑定对账与 `rewind` 门禁**：首次在活动分支引入新 `profileKey`、任意原子提交变更了 `activeBinding.model`（对称覆盖 `M1 -> M2` 与切回 `M2 -> M1`）且重算后 `nextHash !== currentAvailableHash`、或执行 `rewind(pointId)` 切换分支时，三语言 MUST 在同一原子事务内同步对账更新 `BINDING_KEY` 与 `currentAvailableHash`（`rewind` 前核验目标分支结构与引用有效性，防止回退至离线漂移冷冻分支被误判兼容）；`forkSession` 复制源会话轻量 `skills.json` 与全部必填 `continuation.digest` 产物文件，且历史 `p1.` 续读按字面值匹配不受新 `sessionId` 影响；
+- **旧持久格式显式版本拒绝**：`openSession`、`forkSession` 与未打开会话只读 `deleteSession` 在加载 `Journal` 后 MUST **最先校验 `session:meta.schemaVersion !== 6`**（覆盖 `< 6` 如 `v0.8.0` 的 `schemaVersion = 5` 与未来 `> 6`，严格早于任何 `conversation:*` 解析），不匹配时立即以独立结构化错误 **`409 session-schema-unsupported`**（`details: { found, supported: 6 }`）明确拒绝，严禁误报 `503 corrupt-session`；
+- **兼容判定公式与精确引用完整性守卫**：`compatible = (boundHash === availableHash) && referentialIntegrityOk`。修改软提示词、知识技能配置、软配额或新增未使用的模型/预设/技能 SHALL NOT 触发 `409 implementation-incompatible`；`openSession`、`recover` 与 `rebind` MUST 对活动分支对话及排队指令执行精确引用完整性校验（`profileKey ∈ surface.profiles`、`activeBinding.model ∈ surface.modelCatalog` 且满足 `models.allowed`、非空 `activeBinding.instructionPreset ∈ profile.instructionPresets`、非空 `activeBinding.settlePreset ∈ profile.completion.settlePresets`），并在 `implementationInfo()` 暴露缺失诊断；
+- **进程内显式热更新同步推进（严禁洗白冷开漂移）**：当宿主在运行中主动调用 `server.updateSurface(...)` 导致结构指纹变化时，仅对更新前**已处于 `compatible === true`** 的已打开会话，在已持有的会话 `commitMutex` 下同步追加落盘最新 `BINDING_KEY`（单会话写入失败通过返回值 `bindingFailures` 逐会话报告，保留原指纹）；原本在冷开时已处于 `compatible === false` 的漂移会话 SHALL NOT 被 `updateSurface` 自动推进，仍须显式 `rebind()`；若 `updateSurface` 仅修改软内容（结构指纹不变），零 `BINDING_KEY` 写入；
+- **冷重启结构漂移门禁保持不变**：进程冷重启经 `openSession` 探测到结构指纹漂移或实际引用缺失时，已打开的 `Session` 保持 `compatible: false`、历史可读与通用取消可用，SHALL NOT 静默恢复在途步骤；宿主在全部 `Conversation` 处于静止边界时调用显式 `rebind({ expectedCommitSeq, expectedHash })` 验证结构与引用完整性均成立后原子更新绑定指纹（若引用缺失分别报 `404 profile-not-found`、`400 invalid-model`、`400 invalid-instruction-preset` 或 `400 invalid-settle-preset`）。
 
 #### Scenario: 会话静止边界执行显式 rebind 后无缝接纳新轮次
-- **WHEN** 宿主冷重启并升级核心工具定义导致指纹变化，确认会话静止后调用 `rebind` 并传入匹配的 `expectedCommitSeq`
+- **WHEN** 宿主冷重启并升级核心工具结构定义导致指纹变化，确认会话静止后调用 `rebind` 并传入匹配的 `expectedCommitSeq`
 - **THEN** 绑定指纹原子更新，历史已提交记录保持不变，后续新输入按新绑定正常执行
 
 #### Scenario: 动态 MCP 组离线重启保持兼容，进程内核心热更同步落盘不自锁且不洗白冷开漂移会话，v0.7 旧日志报 409 session-schema-unsupported
-- **WHEN** 用例 A：会话 S1 含 `mcp:github` 跑完一轮后重启且未加载 `mcp:github` 冷开；用例 B：空闲且 `compatible: true` 的 S2 经历 `updateSurface({ workspaceInstructions: 'v2' })` 后直接提交新轮次并重启，而冷开已 `compatible: false` 的 S3 同时在场；用例 C：尝试打开 `schemaVersion = 4` 的旧日志
-- **THEN** 用例 A 中 S1 保持 `compatible: true`；用例 B 中 S2 的 `BINDING_KEY` 同步落盘、提交与重启均保持 `compatible: true`，而 S3 保持 `compatible: false` 不被洗白；用例 C 明确返回 `409 session-schema-unsupported`（`found: 4, supported: 5`）
+- **WHEN** 用例 A：会话 S1 含 `mcp:github` 跑完一轮后重启且未加载 `mcp:github` 冷开；用例 B：空闲且 `compatible: true` 的 S2 经历核心结构 `updateSurface` 变更后直接提交新轮次并重启，而冷开已 `compatible: false` 的 S3 同时在场；用例 C：尝试打开 `schemaVersion < 6` 的旧日志（如 v0.7 的 4 或 v0.8 的 5）
+- **THEN** 用例 A 中 S1 保持 `compatible: true`；用例 B 中 S2 的 `BINDING_KEY` 同步落盘、提交与重启均保持 `compatible: true`，而 S3 保持 `compatible: false` 不被洗白；用例 C 明确返回 `409 session-schema-unsupported`（`supported: 6`）
+
+#### Scenario: 软内容与技能增量更新冷开零 409，rewind+spawn 保持活动分支一致，结构/已绑定模型/在用预设漂移仍精确拦截
+- **WHEN** 会话 S1 绑定 `instructionPreset: 'strict'`、经 `Directive` 切换至 `models.allowed` 中非默认模型 `M2`、在安全点 P1 后派生子对话再 `rewind(P1)` 派生另一子对话；重启后版本 A 仅新增 10 张技能卡、修改 `instructions`/`workspaceInstructions`/`limits` 并新增 `models.allowed` 与 `delegation.allowedProfiles`；版本 B 更改 `M2` 的 provider `endpoint`、修改核心工具 `parameters` Schema 或删除 `strict` 预设
+- **THEN** 版本 A 冷开 S1 保持 `compatible: true` 且可直接继续推进（`rewind` + `spawn` 不误报 409）；版本 B 冷开 S1 精确标记 `compatible: false`（删除 `strict` 时 `rebind` 返回 `400 invalid-instruction-preset`）
 
 ### Requirement: 绑定切换与输入冻结
-`Session` 与各 `Conversation` SHALL 支持在不重建会话的前提下显式重绑（`rebind`）、热刷新 `HostSurface` 或切换声明式绑定配置。核心配置（`providers`/`profiles`/`coreTools`/`workspaceInstructions`）在**轮次接纳（Turn Start）时**锁定快照贯穿全轮，防止轮次中途核心策略突变；动态 `toolGroups` 与三层会话覆盖层在每次 `BoundaryCommit` 生效；已经冻结落盘的模型请求快照 MUST 保持其出生时的模型身份、系统提示词与激活工具 Schema 不变，且各对话的工具集合始终受其 `toolPool`（默认 `'locked'`，或业务声明的 `'dynamic'`）与三层会话覆盖栈约束。
+`Session` 与各 `Conversation` SHALL 支持在不重建会话的前提下显式重绑（`rebind`）、热刷新 `HostSurface` 或切换声明式绑定配置。核心配置（`providers`/`profiles`/`coreTools`/`skills`/`workspaceInstructions`）与会话技能快照（`pinnedSkillSnapshot`）在**轮次接纳（Turn Start）时**锁定快照贯穿全轮，防止轮次中途核心策略或 Layer 3 技能快照突变；动态 `toolGroups` 与三层会话覆盖层在每次 `BoundaryCommit` 生效；已经冻结落盘的模型请求快照 MUST 保持其出生时的模型身份、系统提示词与激活工具 Schema 不变，且各对话的工具集合始终受其 `toolPool`（默认 `'locked'`，或业务声明的 `'dynamic'`）与三层会话覆盖栈约束。
 
 #### Scenario: 轮次边界切换 Profile 不篡改已冻结历史请求
-- **WHEN** 宿主在对话运行期间调用 `server.updateSurface` 更新核心 `completion.mode` 与动态工具组，随后对话结束本轮并开启下一轮
-- **THEN** 进行中的轮次保持原核心策略与已冻结历史请求不变（动态工具组在下次 `BoundaryCommit` 生效），新一轮接纳时采用更新后的核心快照
+- **WHEN** 宿主在对话运行期间调用 `server.updateSurface` 更新 `skills`（`refreshOpenSessionSkills: true`）、核心 `completion.mode` 与动态工具组，随后对话结束本轮并开启下一轮
+- **THEN** 进行中的轮次保持原核心策略、原 `pinnedSkillSnapshot` 与已冻结历史请求不变（动态工具组在下次 `BoundaryCommit` 生效），新一轮接纳时采用更新后的快照
 
 ### Requirement: Session 活动投影与范围观察
 `Session` SHALL 提供同步活动快照查询与统一的有界事件流订阅 `watch`，支持按整会话或指定 `conversationId` 过滤观察以下 14 类事件族，且观察读取无需传入任何业务主体鉴权参数：
@@ -368,11 +365,11 @@ recover SHALL 在任意修尾或写入前确认对象具有有效初始化且未
 
 ### Requirement: 恢复扫描固定原对象身份
 
-recover SHALL 固定本次扫描的原session对象；扫描/加载与创建初始化、删除的生命周期顺序 SHALL 协调，授权及执行等待 SHALL 位于扫描边界外。原对象被删除后，本次恢复 SHALL 跳过它，不按原ID恢复同ID新对象，不越过新对象的close。新对象仍可由宿主新的显式resume正常恢复。
+recover SHALL 固定本次扫描的原session对象；扫描/加载与创建初始化、删除的生命周期顺序 SHALL 协调，执行等待 SHALL 位于扫描边界外。原对象被删除后，本次恢复 SHALL 跳过它，不按原ID恢复同ID新对象，不越过新对象的close。新对象仍可由宿主新的显式 `recover()` 正常恢复。
 
-#### Scenario: 授权等待期间删除并同ID重建
-- **WHEN** recover已固定A/B，在A的execute授权等待期间，旧B被删除，同ID新B接纳输入并在第一次模型请求后被close
-- **THEN** 放行A只恢复原快照中的有效对象，新B不新增模型调用且Journal字节不变；新的显式resume后新B可继续原输入
+#### Scenario: 恢复执行等待期间删除并同ID重建
+- **WHEN** recover已固定A/B，在A的恢复执行等待期间，旧B被删除，同ID新B接纳输入并在第一次模型请求后被close
+- **THEN** 放行A只恢复原快照中的有效对象，新B不新增模型调用且Journal字节不变；新的显式 `recover()` 后新B可继续原输入
 
 #### Scenario: 扫描等待受控I/O时关闭
 - **WHEN** 扫描/冷加载受控I/O尚未结束，宿主关闭server

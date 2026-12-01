@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.8.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.9.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-01 独立 Agent Skills 解析器、卷级 CAS 技能库、统一 `resolveSpawn`、保 KV Cache `load_skill`、统一 `read_artifact` 与结构化实现指纹（v0.9.0 三语言齐平归档）
+
+[v0-9-0-agent-skills-and-spawn-resolution](../openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/tasks.md) 在正式编码前经独立 `software-architect` 2 轮对抗规格审查（全部 5 P0 / 6 P1 / 4 P2 / R2-P1 清零），随后在 TypeScript、Python、Rust 三套原生 SDK 同步落地零依赖 `agentskills.io` 磁盘发现解析器（`discoverSkills`/`parseSkillDir`/`parseSkillMarkdown`）、服务器级 `HostSurface.skills` + 卷级无锁 CAS `.skill-blobs/<sha256>.md` + 轻量 `skills.json` v2、移除 `resolveSpawnMetadata` 并落地两阶段统一 `resolveSpawn` + `inheritSkills` 与三入口对称 `skills`/`instructionPreset`、Turn-Start `pinnedSkillSnapshot`、保 KV Cache `load_skill({ id })`（32 KiB 内联 + `> 32 KiB` `p1.` 溢出，永不改写 Layer 3）、非静默两阶段披露、三语言统一终态自封顶 `read_artifact({ artifactRef, offset?, limit? })`（`<= 8192` UTF-8 JSON 字节）、结构化 `implementation_hash` v6（软变更零 `409`）与 `SESSION_SCHEMA_VERSION = 6`，并完成全仓 pre-v0.4–v0.8 遗留死代码清理（TS `-1,115L`、Python `-1,033L`、Rust `-2,537L`）与根规格遗留清理。三语言实现各经 2–3 轮独立架构师代码审查全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**360/360 通过**（含 `v0-9-0` 全套解析、CAS、派生、KV Cache、自限页 `read_artifact` 与 v6 指纹对抗测试）；历史清理净减 `1,115` 行 | `npm run test:package`：**PASS**（`0.9.0`, 233 entries, 8 prompts） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，108 文件 0 向上/0 SCC） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**205 passed, 249 subtests passed**（核心 `dependencies = []`）；历史清理净减 `1,033` 行 | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.9.0-py3-none-any.whl`, 124 entries, 8 prompts） | 3 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，105 文件 0 向上/0 SCC） |
+| **Rust** | `cargo test --locked --all-targets --all-features`：**255 passed, 0 failed**（`0` warnings）；`--all-targets`：**253 passed, 0 failed**（`0` warnings，`0` 新增 crate）；历史清理净减 `2,537` 行 | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.9.0.crate`, 181 entries, 8 prompts；已清理 `rust/target`） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，0 向上/0 SCC） |
 
 ## 2026-11-30 动态 Host Surface、中性工具池、三层会话覆盖栈与双模式 Sideband（v0.8.0 三语言齐平归档）
 
@@ -69,9 +79,11 @@ TypeScript、Python、Rust 三套原生 SDK 均已完成 Layers 1–5 统一 `Co
 
 ---
 
-## 当前共同规格与三语言验收总表（v0.3.0 归档基线）
+## 历史归档：v0.3.0 共同规格与三语言验收总表（2026-11-22，四通道与内置鉴权已由 v0.4.0–v0.9.0 演进取代）
 
-| 共同规格 | Schema 版本 | TypeScript | Rust | Python | 核心覆盖与验证入口 |
+> 注：下表保留 `v0.3.0` 末代四通道基线归档快照；当前最新 12 项共同 Schema 版本映射与能力请以 [根 README](../README.md#版本与兼容性) 及上方 `v0.9.0` 验收表为准。
+
+| 共同规格（v0.3.0 快照） | 当时 Schema 版本 | TypeScript | Rust | Python | 当时覆盖范围 |
 |---|---|---|---|---|---|
 | [session-service](../openspec/specs/session-service/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 持久接纳、按 `requestId` 幂等返回、三态授权、停止优先、显式 `recover`、元数据/列表/静止删除、实现绑定与 `rebind`、有界 `watch` 观察流 |
 | [session-configuration](../openspec/specs/session-configuration/spec.md) | `0.3.0` | 已验收 | 已验收 | 已验收 | 有限配置选项暴露与修改、`skills` 目录扫描与冻结、输入树共享执行预算、声明期限的 workflow `limits.timeoutMs` |

@@ -6,7 +6,8 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [profile.rs](profile.rs) | 不可变 `ProfileDefinition`/`ProfileOptions`、模型/工具池/结算策略/任务板/调度/后台/委派/上下文/压缩/HITL 配置、`define_profile` 校验工厂，以及跨层共享回调类型 `CredentialResolverFn`、`ResolveSpawnMetadataContext`、`ResolveSpawnMetadataFn` |
+| [profile.rs](profile.rs) | 不可变 `ProfileDefinition`/`ProfileOptions`、声明式 `KnowledgeOptions`、模型/工具池/结算策略/任务板/调度/后台/委派（含 `InheritSkillsMode`）/上下文/压缩/HITL 配置、`define_profile` 校验工厂，以及跨层共享回调类型 `CredentialResolverFn`、`SpawnResolveContext`、`SpawnResolution`、`MetadataOverride`、`ResolveSpawnFn` |
+| [skill.rs](skill.rs) | 统一 ASCII `SKILL_ID`/`SKILL_PATTERN`/资源路径校验器（`is_valid_skill_id`、`is_valid_skill_pattern`、`match_skill_pattern`、`is_valid_skill_resource_path`）、`SkillDefinition`、`SkillSummary`、`SkillDisclosureMode`、`SkillResourceKind`/`Entry`、`ParsedSkill`、`DiscoveredSkill`（含 `From<DiscoveredSkill> for SkillDefinition` 路径剥离）、发现/解析选项与诊断类型 |
 | [tool.rs](tool.rs) | `ToolOptions`/`ToolDefinition`（含 `kind`/`group`/`delivery` 与 SHA-256 `tool_fingerprint`）、`ToolOwner`/`ToolDelivery`/`ToolStatus`、四回调共享 `conversation_metadata` 上下文、`ApprovalPolicy`、`RESERVED_TOOL_NAMES`、`LAYER7_NOTICE_NAMES` 与 `define_tool` 校验工厂 |
 | [provider.rs](provider.rs) | Provider 目录索引与 `providerId/modelId` 校验查找 `lookup_catalog_model`、`split_model`、`model_binding_hash` |
 | [mcp_tool.rs](mcp_tool.rs) | 纯 MCP 客户端契约类型（`McpClient` trait、`McpConnection`、`McpDeclaredSource`、`McpToolListing`/`Page`、`McpCallResult`/`McpContent`）、`McpToolSource`、`define_mcp_tools` 与 `#[cfg(feature = "mcp")]` 工具定义转换 `convert_face`（零 `rmcp` 或 `runtime/` 依赖） |

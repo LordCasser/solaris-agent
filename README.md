@@ -16,11 +16,12 @@ Solaris Agent 是面向云端 AI 服务的进程内 Agent SDK。业务应用负�
 
 ## 版本与兼容性
 
-当前整体版本为 **`0.8.0`**，TypeScript、Python、Rust 三个语言包版本均为 `0.8.0`。本版交付**动态 Host Surface 热更新、中性工具池与统一工具分类、三层会话覆盖栈及双模式 `sideband`**：提供单一原子热更新入口 `server.updateSurface(patch)`（全分支引用完整性预检、同 Schema 闭包热替换与 `retired` 排空 Promise、两阶段原子 `refreshOpenSessionSkills`）、以中性 `toolPool`（`mode: 'locked' | 'dynamic'`，默认 `'locked'`）取代 `birthTools`、统一工具分类体系（`owner: 'system' | 'registered'`、`kind`、`group`、`delivery`、`server.listTools()`）、会话级三层覆盖栈 `session.setOverrides`（`scope: 'memory' | 'session'` 覆写 `HostSurface`，支持会话/全局禁用并由 `session.listTools()` 返回 6 态实时视图）、KV Cache 零污染 Layer 7 `<tool_changes>` 尾部差量通知（仅通报工具名/组增减并按需引导 `search_tools`）、3 点原子执行前复检（`tool-disabled`/`tool-changed`）、第 14 类 `tools_changed` 观察事件、`sideband.toolsMode: 'inherit' | 'disabled'`（含确定性历史工具折叠）以及 `SESSION_SCHEMA_VERSION = 5`（非 v5 卷零副作用拒绝返回 `409 session-schema-unsupported`）。[变更与升级说明](CHANGELOG.md) · [发布记录](docs/release.md#发布记录)
+当前整体版本为 **`0.9.0`**，TypeScript、Python、Rust 三个语言包版本均为 `0.9.0`。本版交付**独立 `agentskills.io` 磁盘发现解析器、服务器级 `HostSurface.skills` 与卷级 CAS 技能库、统一子对话派生解析钩子 `resolveSpawn`（移除 `resolveSpawnMetadata`）、保 KV Cache 的 `load_skill` 与非静默两阶段渐进披露、三语言统一终态自封顶 `read_artifact`、结构化 `implementation_hash`（Descriptor v6）与 `SESSION_SCHEMA_VERSION = 6`**，并完成全仓 pre-v0.4–v0.8 遗留死代码与旧规格清理（三语言净删 4,685 行历史代码，零新增第三方依赖）：独立同步原语 `discoverSkills` / `parseSkillDir` / `parseSkillMarkdown` 支持标准 `SKILL.md` 目录与资源清单枚举（零符号链接跟随、宿主自由筛选注入且服务端彻底剥离宿主路径）；数据卷级无锁不可变 CAS `<dataDir>/.skill-blobs/<sha256>.md` 与轻量 `skills.json` v2 消除会话创建写放大；`resolveSpawn(ctx)` 与 `Profile.delegation.inheritSkills` 令 `createSession` / `conversations.create` / `conversation_spawn` 三入口对称支持 `skills` 与 `instructionPreset`；运行中 `load_skill({ id })` 永不改写 System Prompt Layer 3（32 KiB 内联 + `> 32 KiB` `p1.` 溢出，Prefix KV Cache 0% 失效）；三语言统一终态自限页 `read_artifact({ artifactRef, offset?, limit? })` 严格封顶 `<= 8192` UTF-8 JSON 字节杜绝递归截断；`implementation_hash` v6 仅哈希活动分支结构契约不变量，软文本与技能增量热更零 `409`。[变更与升级说明](CHANGELOG.md) · [发布记录](docs/release.md#发布记录)
 
 | 整体版本 | TypeScript 包 | Python 包 | Rust crate | 状态 |
 |---|---|---|---|---|
-| `0.8.0` | `0.8.0` | `0.8.0` | `0.8.0` | 本地发布基线，动态 Host Surface（`updateSurface`）、中性 `toolPool`（默认 `locked`/可选 `dynamic`）、统一工具分类、三层会话覆盖栈、`Layer 7 <tool_changes>`、`sideband.toolsMode` 与 `SESSION_SCHEMA_VERSION=5` 归档 |
+| `0.9.0` | `0.9.0` | `0.9.0` | `0.9.0` | 本地发布基线，独立 `agentskills.io` 解析器、卷级 CAS `.skill-blobs/`、`resolveSpawn` + `inheritSkills`、保 KV Cache `load_skill`、统一终态 `read_artifact`、结构化 `implementation_hash` v6 与 `SESSION_SCHEMA_VERSION=6` 归档 |
+| `0.8.0` | `0.8.0` | `0.8.0` | `0.8.0` | 历史基线，动态 Host Surface（`updateSurface`）、中性 `toolPool`（默认 `locked`/可选 `dynamic`）、统一工具分类、三层会话覆盖栈、`Layer 7 <tool_changes>`、`sideband.toolsMode` 与 `SESSION_SCHEMA_VERSION=5` 归档 |
 | `0.7.0` | `0.7.0` | `0.7.0` | `0.7.0` | 历史基线，声明式 `storage` 布局（默认 `'per-session-dir'` + 中性 `.lock`）、`lockScope: 'session'` 多进程并发锁、跨进程只读安全点分叉与 `409 storage-layout-mismatch` 防护归档 |
 | `0.6.0` | `0.6.0` | `0.6.0` | `0.6.0` | 历史基线，通用 `CompletionGate` 结算裁决器、可选 `TaskBoard`、`resolveSpawnMetadata`、公开 `DefaultProtocol` 与存储层 `forkSession` 归档 |
 | `0.5.0` | `0.5.0` | `0.5.0` | `0.5.0` | 历史基线，内置三协议、多模态视觉块、统一有界 `WatchStream`、宿主 `postEvent` 与运行时加固归档 |
@@ -36,22 +37,39 @@ Solaris Agent 是面向云端 AI 服务的进程内 Agent SDK。业务应用负�
 - **`1.0.0` 及之后**：同一大版本内默认保持兼容，常规破坏性变更延期至下一个大版本边界。无法延期的例外必须记录原因、影响范围、升级路径与验证证据。
 - **统一发包与独立 schema**：正式发布时整体版本与三语言包版本同步递增，已发布版本及 tag 不得原地修改。跨语言共同数据契约使用独立的 schema 版本，仅在共同结构或语义变化时递增。
 
-下表列出 `0.8.0` 的全部 12 项共同 schema（历史四通道 `generation-channel`、`workflow-channel`、`interactive-channel`、`loop-channel` 已由 Layer 1 退役并归档）。此前各版的映射见下方历史表及[发布记录](docs/release.md)。
+下表列出 `0.9.0` 的全部 12 项共同 schema（历史四通道 `generation-channel`、`workflow-channel`、`interactive-channel`、`loop-channel` 已由 Layer 1 退役并归档）。此前各版的映射见下方历史表及[发布记录](docs/release.md)。
 
 | 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
 |---|---|---|---|
-| `0.8.0` | `conversation-runtime` | `0.4.0` | [统一 Session / ConversationRegistry、中性 `toolPool`（默认 `locked`/可选 `dynamic`）、统一工具分类（`owner`/`kind`/`group`/`delivery`）、四回调透传 `Conversation.metadata`、`resolveSpawnMetadata`、全模式 `onBeforeSettle`/`settlePresets` 与三维配额](openspec/specs/conversation-runtime/spec.md) |
-| `0.8.0` | `async-execution-engine` | `0.3.0` | [11 相位 ReActLoop、BoundaryCommit 单一漏斗、五车道 ToolScheduler、`CompletionGate` 结算裁决/防悬空守卫/`Paused(host_pause)`、宿主 `postEvent` 与含 `settlePolicy` 槽的正交 Directive](openspec/specs/async-execution-engine/spec.md) |
-| `0.8.0` | `sideband-and-collaboration` | `0.2.0` | [Conversation 级非侵入 `sideband`（支持 `toolsMode: 'inherit' \| 'disabled'`、确定性历史工具折叠与锁外 `onComplete`）、`SidebandCommit` 受控写回、成对合成工具记录与只读 `probe`](openspec/specs/sideband-and-collaboration/spec.md) |
-| `0.8.0` | `context-compaction` | `0.2.0` | [闭合 ContextUnit 寻址、聚焦 `compact({ focus?, model? })` 抢占、紧凑 `maxOutputTokens <= 4096`、`replaced_history_only` 作用域锚点与无锁尾部拼接](openspec/specs/context-compaction/spec.md) |
-| `0.8.0` | `human-interaction` | `0.1.0` | [持久化非破坏性 InteractionChannel、`ask_user`、`tool_approval` 释放槽位审批门控与有界超时默认降级](openspec/specs/human-interaction/spec.md) |
-| `0.8.0` | `session-service` | `0.8.0` | [会话生命周期、声明式 `storage` 布局与双粒度排他锁、`SESSION_SCHEMA_VERSION=5` 与 `409 session-schema-unsupported` 预检、会话三层覆盖栈 `setOverrides`/`listTools`、跨进程只读 `forkSession`、实时 `context`/`taskBoard`、显式 `recover` 与 14 事件有界 `watch`（含 `tools_changed`）](openspec/specs/session-service/spec.md) |
-| `0.8.0` | `session-configuration` | `0.5.0` | [单一原子热更新 `server.updateSurface(patch)`、不可变版本化 `HostSurfaceSnapshot`、`toolGroups` 与 `Profile.toolPool`、全分支引用校验与两阶段 `refreshOpenSessionSkills`、可选收窄 `activeBinding.tools`（`403 tool-outside-pool`）与会话技能快照](openspec/specs/session-configuration/spec.md) |
-| `0.8.0` | `tool-conversations` | `0.7.0` | [本机与 MCP 工具、统一工具分类与 4 段确定性出站序、Layer 7 保 KV Cache `<tool_changes>` 差量通知与按需 `search_tools`、3 点执行前复检（`tool-disabled`/`tool-changed`）、可选 `TaskBoard`、多模态 `image` 块、全工具 `reportProgress`、附件分页与历史召回](openspec/specs/tool-conversations/spec.md) |
-| `0.8.0` | `timeline-branches` | `0.3.0` | [同文件多分支时间线、安全截点、空闲 rewind、CompactionView 分支继承与附件归属](openspec/specs/timeline-branches/spec.md) |
-| `0.8.0` | `model-catalog` | `0.4.0` | [providerId/modelId 身份、`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 三内置协议与 `DefaultProtocol` 公开装饰基元、源模型签名隔离](openspec/specs/model-catalog/spec.md) |
-| `0.8.0` | `usage-statistics` | `0.3.0` | [逐字段确认的五维总量语义 token 与缓存用量、按 Conversation/Turn/用途只读统计与旁路/压缩计量](openspec/specs/usage-statistics/spec.md) |
-| `0.8.0` | `conversation-delegation` | `0.6.0` | [五正交跨对话工具、`toolPool` 单调求交委派衰减（禁止突破父边界）、`resolveSpawnMetadata` 动态子对话隔离、`TaskBoard` 拓扑可见性（`tree \| ancestors \| self`）、`reparent` 与无环等待图](openspec/specs/conversation-delegation/spec.md) |
+| `0.9.0` | `conversation-runtime` | `0.5.0` | [统一 Session / ConversationRegistry、中性 `toolPool`（默认 `locked`/可选 `dynamic`）、统一工具分类、四回调透传 `Conversation.metadata`、统一 `resolveSpawn`（移除 `resolveSpawnMetadata`）与三入口对称 `skills`/`instructionPreset`、全模式 `onBeforeSettle`/`settlePresets` 与三维配额](openspec/specs/conversation-runtime/spec.md) |
+| `0.9.0` | `async-execution-engine` | `0.3.0` | [11 相位 ReActLoop、BoundaryCommit 单一漏斗、五车道 ToolScheduler、`CompletionGate` 结算裁决/防悬空守卫/`Paused(host_pause)`、宿主 `postEvent` 与含 `settlePolicy` 槽的正交 Directive](openspec/specs/async-execution-engine/spec.md) |
+| `0.9.0` | `sideband-and-collaboration` | `0.2.0` | [Conversation 级非侵入 `sideband`（支持 `toolsMode: 'inherit' \| 'disabled'`、确定性历史工具折叠与锁外 `onComplete`）、`SidebandCommit` 受控写回、成对合成工具记录与只读 `probe`](openspec/specs/sideband-and-collaboration/spec.md) |
+| `0.9.0` | `context-compaction` | `0.2.0` | [闭合 ContextUnit 寻址、聚焦 `compact({ focus?, model? })` 抢占、紧凑 `maxOutputTokens <= 4096`、`replaced_history_only` 作用域锚点与无锁尾部拼接](openspec/specs/context-compaction/spec.md) |
+| `0.9.0` | `human-interaction` | `0.1.0` | [持久化非破坏性 InteractionChannel、`ask_user`、`tool_approval` 释放槽位审批门控与有界超时默认降级](openspec/specs/human-interaction/spec.md) |
+| `0.9.0` | `session-service` | `0.9.0` | [会话生命周期、声明式 `storage` 布局与双粒度排他锁（含 `.skill-blobs` 隔离）、`SESSION_SCHEMA_VERSION=6`、结构化 `implementation_hash` v6（软变更零 409 + 活动分支原子对账 + 精确引用完整性守卫）、Turn-Start `pinnedSkillSnapshot`、三层覆盖栈、`forkSession`、显式 `recover` 与 14 事件有界 `watch`](openspec/specs/session-service/spec.md) |
+| `0.9.0` | `session-configuration` | `0.6.0` | [独立 `agentskills.io` 磁盘发现解析器（`discoverSkills`/`parseSkillDir`/`parseSkillMarkdown`）、服务器级 `HostSurface.skills` 与 `server.listSkills`、声明式 `Profile.knowledge` 与卷级 CAS `.skill-blobs/` + `skills.json` v2、单一原子热更新 `updateSurface(patch)`（含 `409 skill-in-use` 全分支校验）与三层配置覆盖栈](openspec/specs/session-configuration/spec.md) |
+| `0.9.0` | `tool-conversations` | `0.8.0` | [本机与 MCP 工具、保 KV Cache 的 `load_skill({ id })`（32 KiB 内联 + `> 32 KiB` `p1.` 溢出，永不改写 Layer 3）、非静默两阶段技能披露（默认 2048 tokens / `search_skills`）、统一终态自封顶 `read_artifact({ artifactRef, offset?, limit? })`（严格 `<= 8192` UTF-8 JSON 字节）、Layer 7 `<tool_changes>`、3 点执行前复检、可选 `TaskBoard`、多模态 `image` 块与历史召回](openspec/specs/tool-conversations/spec.md) |
+| `0.9.0` | `timeline-branches` | `0.3.0` | [同文件多分支时间线、安全截点、空闲 rewind、CompactionView 分支继承与附件归属](openspec/specs/timeline-branches/spec.md) |
+| `0.9.0` | `model-catalog` | `0.4.0` | [providerId/modelId 身份、`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 三内置协议与 `DefaultProtocol` 公开装饰基元、源模型签名隔离](openspec/specs/model-catalog/spec.md) |
+| `0.9.0` | `usage-statistics` | `0.3.0` | [逐字段确认的五维总量语义 token 与缓存用量、按 Conversation/Turn/用途只读统计与旁路/压缩计量](openspec/specs/usage-statistics/spec.md) |
+| `0.9.0` | `conversation-delegation` | `0.7.0` | [五正交跨对话工具、`toolPool` 单调求交委派衰减、统一两阶段 `resolveSpawn`（支持 `metadata`/`skills`/`instructionPreset`/`initialTasks`）与 `inheritSkills`、`conversation_spawn` 受控 `skills` 传递、`TaskBoard` 拓扑可见性、`reparent` 与无环等待图](openspec/specs/conversation-delegation/spec.md) |
+
+**历史映射（`0.8.0` 动态 Host Surface、中性工具池与三层会话覆盖栈本地发布基线）**
+
+| 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
+|---|---|---|---|
+| `0.8.0` | `conversation-runtime` | `0.4.0` | 统一 Session / ConversationRegistry、中性 `toolPool`（默认 `locked`/可选 `dynamic`）、统一工具分类（`owner`/`kind`/`group`/`delivery`）、四回调透传 `Conversation.metadata`、`resolveSpawnMetadata`、全模式 `onBeforeSettle`/`settlePresets` 与三维配额 |
+| `0.8.0` | `async-execution-engine` | `0.3.0` | 11 相位 ReActLoop、BoundaryCommit 单一漏斗、五车道 ToolScheduler、`CompletionGate` 结算裁决/防悬空守卫/`Paused(host_pause)`、宿主 `postEvent` 与含 `settlePolicy` 槽的正交 Directive |
+| `0.8.0` | `sideband-and-collaboration` | `0.2.0` | Conversation 级非侵入 `sideband`（支持 `toolsMode: 'inherit' \| 'disabled'`、确定性历史工具折叠与锁外 `onComplete`）、`SidebandCommit` 受控写回、成对合成工具记录与只读 `probe` |
+| `0.8.0` | `context-compaction` | `0.2.0` | 闭合 ContextUnit 寻址、聚焦 `compact({ focus?, model? })` 抢占、紧凑 `maxOutputTokens <= 4096`、`replaced_history_only` 作用域锚点与无锁尾部拼接 |
+| `0.8.0` | `human-interaction` | `0.1.0` | 持久化非破坏性 InteractionChannel、`ask_user`、`tool_approval` 释放槽位审批门控与有界超时默认降级 |
+| `0.8.0` | `session-service` | `0.8.0` | 会话生命周期、声明式 `storage` 布局与双粒度排他锁、`SESSION_SCHEMA_VERSION=5` 与 `409 session-schema-unsupported` 预检、会话三层覆盖栈 `setOverrides`/`listTools`、跨进程只读 `forkSession`、实时 `context`/`taskBoard`、显式 `recover` 与 14 事件有界 `watch`（含 `tools_changed`） |
+| `0.8.0` | `session-configuration` | `0.5.0` | 单一原子热更新 `server.updateSurface(patch)`、不可变版本化 `HostSurfaceSnapshot`、`toolGroups` 与 `Profile.toolPool`、全分支引用校验与两阶段 `refreshOpenSessionSkills`、可选收窄 `activeBinding.tools`（`403 tool-outside-pool`）与会话技能快照 |
+| `0.8.0` | `tool-conversations` | `0.7.0` | 本机与 MCP 工具、统一工具分类与 4 段确定性出站序、Layer 7 保 KV Cache `<tool_changes>` 差量通知与按需 `search_tools`、3 点执行前复检（`tool-disabled`/`tool-changed`）、可选 `TaskBoard`、多模态 `image` 块、全工具 `reportProgress`、附件分页与历史召回 |
+| `0.8.0` | `timeline-branches` | `0.3.0` | 同文件多分支时间线、安全截点、空闲 rewind、CompactionView 分支继承与附件归属 |
+| `0.8.0` | `model-catalog` | `0.4.0` | providerId/modelId 身份、`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 三内置协议与 `DefaultProtocol` 公开装饰基元、源模型签名隔离 |
+| `0.8.0` | `usage-statistics` | `0.3.0` | 逐字段确认的五维总量语义 token 与缓存用量、按 Conversation/Turn/用途只读统计与旁路/压缩计量 |
+| `0.8.0` | `conversation-delegation` | `0.6.0` | 五正交跨对话工具、`toolPool` 单调求交委派衰减（禁止突破父边界）、`resolveSpawnMetadata` 动态子对话隔离、`TaskBoard` 拓扑可见性（`tree \| ancestors \| self`）、`reparent` 与无环等待图 |
 
 **历史映射（`0.7.0` 声明式存储布局与双粒度排他锁本地发布基线）**
 
@@ -164,7 +182,7 @@ Solaris Agent 以**统一的 `Session` 与树形 `Conversation` 实体**替代�
 3. **非侵入双模式 `sideband` 原语与成对合成跨对话协作（Layer 3）**：`conversation.sideband()` 在闭合快照边界支持 `toolsMode: 'inherit'`（默认，复用有效 `tools` 与 `tool_choice: 'none'` 实现 100% KV Prefix 缓存一致）与 `toolsMode: 'disabled'`（省略工具并确定性折叠历史工具调用/回执为纯文本，省 Token 且防 Anthropic/OpenAI 400），在 `commitMutex` 外执行 `onComplete` 后经 `SidebandCommit` 受控写回与 `stagedBackfills` 排空，并衍生零污染 `probe()`；跨对话协作收敛为五正交工具（`conversation_spawn`、`conversation_observe`、`conversation_ask`、`conversation_send`、`conversation_cancel`），投递内容封装为成对 `synthetic: true` 合成工具交换，严禁冒充 `role: "user"`，支持无环等待图与同树附件引用交接。
 4. **闭合单元选择性压缩与零 LLM 原文召回（Layer 4）**：按不可分割的闭合 `ContextUnit`（`u_1..u_N`）寻址，以 `sideband` 驱动 `CompactionPlanSchema` 选择性保留/折叠跨度，经后台 0.75 与阻塞 0.95 双水位单飞协同、4-part CAS 提交与无锁尾部拼接维持预算安全；支持 `timeline.rewind` 分支视图继承及 `recall_context` 按单元范围精确回读原文。
 5. **持久化非破坏性 HITL `InteractionChannel`（Layer 5）**：`session.interactions` 将 `ask_user`（零槽位 `SuspendWait` 挂起）与 `tool_approval`（等待期间立即释放 `ConcurrentPool` 槽位）持久化落盘，支持非破坏性拉取、`subscribe(replayPending)` 推送、幂等/409 冲突结算、必填有界 `expiresAt` 默认降级（`ask_user` 返回超时提示，`tool_approval` 安全默认拒绝）以及 `SIGKILL` 进程重启后的显式 `recover()` 续跑。
-6. **内置三模型线协议、多模态视觉块、声明式存储布局与双粒度排他锁**：宿主通过 Provider 目录声明 `chat-completions`、无状态 `openai-responses`（固定 `store: false`）或 `anthropic-messages`（四断点 `cache_control` 与源模型绑定签名隔离），支持多模态 `image` 块（`> 8 KiB` 内容寻址 `.bin` 落盘与纯文本模型占位降级）；三语言支持声明式 `storage` 配置（默认中性无品牌 `.lock` 与高度内聚 `'per-session-dir'` 布局 `<sessionsRoot>/<sid>/{journal.jsonl, artifacts/, index/, skills.json?, <lockFile>?}`，可选 `'flat'` 布局与 `lockScope: 'volume' | 'session'` 双粒度 `CLOEXEC` 排他锁，内置 POSIX `(dev, ino)` 核对、启动期 `409 storage-layout-mismatch` 与 `SESSION_SCHEMA_VERSION = 5` `409 session-schema-unsupported` 预检、大小写不敏感 FS 文件身份别名防线与跨进程活跃源只读 `forkSession(pointId)`）、单文件 `fsync` JSONL 日志、大响应去重附件、14 事件有界 `WatchStream`（含 `task_board`、`tools_changed` 与 `503 slow-observer`）及宿主 `postEvent` 非人类事件收件箱投递。 [模型接入](docs/design/runtime/07-models.md#72-provider-目录网关配置与推理强度effort) · [上下文预算](docs/design/runtime/08-context-budget.md)
+6. **内置三模型线协议、多模态视觉块、卷级 CAS 技能库与声明式存储布局**：宿主通过 Provider 目录声明 `chat-completions`、无状态 `openai-responses`（固定 `store: false`）或 `anthropic-messages`（四断点 `cache_control` 与源模型绑定签名隔离），支持多模态 `image` 块（`> 8 KiB` 内容寻址 `.bin` 落盘与纯文本模型占位降级）；独立 `agentskills.io` 磁盘发现解析器（`discoverSkills`/`parseSkillDir`/`parseSkillMarkdown`）与服务器级 `HostSurface.skills`、数据卷级无锁 CAS `<dataDir>/.skill-blobs/<sha256>.md`、轻量 `skills.json` v2、保 KV Cache `load_skill({ id })`（32 KiB 内联 + `p1.` 溢出）及统一终态自封顶 `read_artifact`（`<= 8192` UTF-8 JSON 字节）协同工作；三语言支持声明式 `storage` 配置（默认中性无品牌 `.lock` 与 `'per-session-dir'` 布局、可选 `'flat'` 与 `lockScope: 'volume' | 'session'` 双粒度 `CLOEXEC` 排他锁、POSIX `(dev, ino)` 核对、`409 storage-layout-mismatch`、`SESSION_SCHEMA_VERSION = 6` `409 session-schema-unsupported` 与结构化 `implementation_hash` v6 预检、大小写不敏感 FS 别名防线与跨进程活跃源只读 `forkSession(pointId)`）、单文件 `fsync` JSONL 日志、14 事件有界 `WatchStream` 及宿主 `postEvent` 非人类事件收件箱投递。 [模型接入](docs/design/runtime/07-models.md#72-provider-目录网关配置与推理强度effort) · [上下文预算](docs/design/runtime/08-context-budget.md)
 
 当前 SDK 仅提供进程内编程接口。HTTP/SSE 路由适配（各语言 `examples/http_server` 仅作参考示例）、身份认证、跨会话反馈闭环（Feedback）与内容发布流程不属于核心包已交付范围；目标架构与演进说明见 [架构设计](docs/design/README.md) 与 [待确认清单](docs/prd/deferred-decisions.md)。
 
@@ -174,13 +192,13 @@ Solaris Agent 以**统一的 `Session` 与树形 `Conversation` 实体**替代�
 
 | 层级 | 位置 | 内容 |
 |---|---|---|
-| 根层 | `README.md`、[docs/](docs/README.md)、[openspec/](openspec/README.md) | 产品需求、共同架构设计、跨语言共同规格、发布流程与跨语言验收记录 |
+| 根层 | `README.md`、[docs/](docs/README.md)、[openspec/](openspec/README.md) | 共同架构设计、内核参考手册、跨语言共同规格、发布流程与跨语言验收记录 |
 | 语言包层 | [typescript/README.md](typescript/README.md)、[rust/README.md](rust/README.md)、[python/README.md](python/README.md) | 各语言公开 API、安装与构建命令、并发与资源管理、打包消费验证 |
 | 源码模块层 | 各语言 `src/**/README.md` 与 `test(s)/README.md` | 模块职责边界、上下游关系、当前能力与逐文件说明 |
 
 常用入口：
 
-- **逐层使用与内核参考手册（推荐首选）**：阅读 [Solaris Agent Kernel Reference Manual（v0.8.0）](docs/manual/README.md)（按存储/锁、服务装配/热更新/三协议、Layers 1–5、恢复/分叉、错误码与宿主范式逐层展开）。
+- **逐层使用与内核参考手册（推荐首选）**：阅读 [Solaris Agent Kernel Reference Manual（v0.9.0）](docs/manual/README.md)（按存储/锁、服务装配/热更新/技能库/三协议、Layers 1–5、恢复/分叉、错误码与宿主范式逐层展开）。
 - **理解场景与范围**：阅读 [产品需求 PRD](docs/prd/README.md) 与 [交付记录](docs/prd/delivery-plan.md)。
 - **理解系统架构与共同合同**：阅读 [Solaris Agent 架构设计](docs/design/README.md) 与 [共同 OpenSpec 规格](openspec/README.md)。
 - **本地开发、测试与打包验证**：阅读 [开发与验收入口](docs/development.md)、[发布流程](docs/release.md) 与 [跨语言实施矩阵](docs/implementation-matrix.md)。

@@ -389,10 +389,13 @@ impl Session {
                     return Ok(None);
                 };
                 let stamp = now();
+                let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
                 let mut upd_conv = conv;
                 let behaviors = nxt["behaviors"].as_array().cloned().unwrap_or_default();
                 upd_conv["activeBinding"] =
                     apply_binding_behaviors(&upd_conv["activeBinding"], &behaviors);
+                let model_changed =
+                    upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
                 let mut absorbed_pd = nxt.clone();
                 absorbed_pd["status"] = json!("absorbed");
                 absorbed_pd["absorbedAt"] = json!(stamp);
@@ -432,6 +435,10 @@ impl Session {
                     "createdAt": stamp,
                 })));
                 changes.push(conversation_change(upd_conv));
+                if model_changed {
+                    self.core
+                        .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                }
                 st.commit_changes(&changes)?;
                 Ok(Some((turn_id, req_id)))
             })

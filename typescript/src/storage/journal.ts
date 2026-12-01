@@ -11,7 +11,6 @@ import { dirname } from 'node:path';
 import { ServiceError } from '../errors/serviceError.js';
 import { clone, isJsonObject, persistableReplacer } from '../util/json.js';
 import { SESSION_META_KEY } from '../records/conversation.js';
-import { CURRENT_KEY, BRANCH_PREFIX, NODE_PREFIX, POINT_PREFIX } from '../records/timeline.js';
 import { decodeResponses, encodeResponses } from './response.js';
 import {
   buildManifest, classifySource, cleanupGenerations, indexDirectoryFor, observeSource,
@@ -22,7 +21,6 @@ import type { IndexRow, JournalManifest, SourceVerdict } from './journalIndex.js
 import {
   collectCodecRefs,
   corrupt,
-  coveredPrefix,
   decodeRow,
   DigestDrift,
   isErrno,
@@ -65,22 +63,19 @@ type DerivedState = {
     changes, so it is parsed once into `batches` and `versionsById` (the index
     points at the same parsed values; the JSON text is not kept). `snapshot`
     and `versions` clone from that index instead of reparsing.
-    `sharedSnapshot` is an internal unfiltered prefix: its map is new, but its
-    values alias the published batch objects. `firstCommitSeq` returns only the
-    earliest commit seq and does not clone. Once a write or fsync fails the
-    journal is faulted: every later append is rejected with `storage-failed`,
-    never retried or continued.
+    `firstCommitSeq` returns only the earliest commit seq and does not clone.
+    Once a write or fsync fails the journal is faulted: every later append is
+    rejected with `storage-failed`, never retried or continued.
 
-    Hydrate path (T6 片 4): with a verified manifest over a loop or generation
-    session, the published prefix is not replayed at open. Its values
-    materialize on demand — per line, from digest-verified journal bytes,
-    decoded by the existing codec and reconciled against the published per-id
-    value digests before caching — and only the unpublished tail replays
-    densely. Dense replay remains the whole-candidate fallback for every
-    mismatch, for damaged sidecars, and for the session shapes whose open
-    reads whole histories (interactive, workflow). A rewind batch is still
-    published into that frontier (片 5); the frontier is not the authority
-    for current or branch ownership. */
+    Hydrate path: with a verified manifest over a conversation session, the
+    published prefix is not replayed at open. Its values materialize on demand
+    — per line, from digest-verified journal bytes, decoded by the existing
+    codec and reconciled against the published per-id value digests before
+    caching — and only the unpublished tail replays densely. Dense replay
+    remains the whole-candidate fallback for every mismatch, for damaged
+    sidecars, and for journals without a verified index. A rewind batch is
+    still published into that frontier; the frontier is not the authority for
+    current or branch ownership. */
 export type JournalOptions = {
   /** Explicit session identifier used in derived index manifests instead of basename(path). */
   readonly sessionId?: string;
@@ -115,8 +110,6 @@ export class Journal {
   /** Logical changes per committed seq, immutable after `remember`. Prefix
       entries of the hydrate path fill in as their lines materialize. */
   private readonly batches: Change[][] = [];
-  /** Retained unfiltered prefix for a later, larger `sharedSnapshot`. Not returned. */
-  private sharedBase: { untilSeq: number; entries: Map<string, unknown> } | null = null;
   /** Versions of one id in ascending commit order. Values alias `batches`. */
   private readonly versionsById = new Map<string, StoredVersion[]>();
   /** Test observation of which ids, slots, batches and clones a read touched. Production leaves this unset. */
@@ -274,7 +267,6 @@ export class Journal {
         row.changes,
         candidate,
         this.path,
-        options => this.snapshot(options),
         this.responseArtifactsDirOption,
       ),
     };
@@ -344,49 +336,6 @@ export class Journal {
         snapshot.set(id, isolate(value));
       }
       return snapshot;
-    });
-  }
-
-  /** Caller-owned prefix of every committed batch through `untilSeq`. Not a package export.
-
-      No `seqs` filter: a selected set is not a prefix of the retained base, so
-      those reads stay on `snapshot`. A bound at or above the base applies only
-      the batches after it; a shorter bound is replayed on its own and does not
-      shrink the base. Values are the objects `remember` stored. Nothing writes
-      them after that — `records` keeps a different object — so sharing them
-      does not alias the live map. The returned Map is still new: mutating it
-      does not change the base, a previously returned map, or `batches`. The
-      base belongs to this instance. It is dropped when `seq` falls below it,
-      which a new journal after tail repair never inherits. */
-  sharedSnapshot(options: { untilSeq?: number } = {}): Map<string, unknown> {
-    if (!this.inMaterialization) this.openWindow = false;
-    return this.afterDrift(() => {
-      const untilSeq = options.untilSeq ?? this.seq;
-      const target = coveredPrefix(untilSeq, this.seq);
-      const traced = this.traced;
-      let base = this.sharedBase;
-      if (base !== null && base.untilSeq > this.seq) {
-        base = null;
-        this.sharedBase = null;
-      }
-      if (base !== null && base.untilSeq <= target) {
-        for (let seq = base.untilSeq + 1; seq <= target; seq += 1) {
-          if (traced !== null) traced.batches += 1;
-          for (const change of this.batchAt(seq)) base.entries.set(change.id, change.value);
-        }
-        base.untilSeq = target;
-        return new Map(base.entries);
-      }
-      const rebuilt = new Map<string, unknown>();
-      for (let seq = 1; seq <= target; seq += 1) {
-        if (traced !== null) traced.batches += 1;
-        for (const change of this.batchAt(seq)) rebuilt.set(change.id, change.value);
-      }
-      if (base === null || target > base.untilSeq) {
-        this.sharedBase = { untilSeq: target, entries: rebuilt };
-        return new Map(rebuilt);
-      }
-      return rebuilt;
     });
   }
 
@@ -514,7 +463,6 @@ export class Journal {
         row.changes,
         candidate,
         this.path,
-        options => this.snapshot(options),
         this.responseArtifactsDirOption,
       ),
     };
@@ -631,12 +579,8 @@ export class Journal {
 
   /** Whether the accepted publication may drive the hydrate path.
 
-      The fast path serves the sessions whose open and public reads reach the
-      published prefix through value lookups and keyspace walks only. Interactive
-      reopen walks whole conversation histories and workflow restore walks the
-      full record map at open — those consumer paths need the historical bodies
-      during open, which the hydrate path deliberately does not read, so those
-      shapes keep the dense replay (保守正确：消费路径回退 dense). */
+      The fast path serves session journals initialized with a session meta
+      record whose open and reads resolve published-prefix values on demand. */
   private fastPathEligible(accepted: Extract<SourceVerdict, { kind: 'accept' }>, data: Buffer): boolean {
     if (accepted.rows === undefined) return false;
     const end = data.indexOf(0x0a);
@@ -677,10 +621,8 @@ export class Journal {
         latest.set(id, row.seq);
       }
     }
-    const timelineIds = keyOrder.filter(id =>
-      id.startsWith(NODE_PREFIX) || id.startsWith(BRANCH_PREFIX) || id.startsWith(POINT_PREFIX) || id === CURRENT_KEY);
     this.seq = frontierSeq;
-    const fast: FastPrefix = { frontierSeq, frontierOffset: accepted.frontierOffset, rows, keyOrder, keyset, versionSeqs, latest, timelineIds, lines: new Map(), recordValues: new Map() };
+    const fast: FastPrefix = { frontierSeq, frontierOffset: accepted.frontierOffset, rows, keyOrder, keyset, versionSeqs, latest, lines: new Map(), recordValues: new Map() };
     this.fast = fast;
     this.openWindow = true;
     const owner: JournalInternals = {
@@ -717,8 +659,7 @@ export class Journal {
   private candidateFor(changes: readonly Change[], beforeSeq: number): ReadonlyMap<string, unknown> {
     const fast = this.fast;
     if (fast === null) return this.records;
-    const { ids, timeline } = collectCodecRefs(changes);
-    if (timeline) for (const id of fast.timelineIds) ids.add(id);
+    const ids = collectCodecRefs(changes);
     const candidate = new Map<string, unknown>();
     for (const id of ids) {
       const value = this.valueOfAsOf(id, beforeSeq);
@@ -785,7 +726,7 @@ export class Journal {
       grew = false;
       for (const change of parsed.changes) {
         if (!closure.has(change.id)) continue;
-        for (const ref of collectCodecRefs([change]).ids) {
+        for (const ref of collectCodecRefs([change])) {
           if (byId.has(ref) && !closure.has(ref)) {
             closure.add(ref);
             grew = true;
@@ -798,7 +739,6 @@ export class Journal {
       subset,
       this.candidateFor(subset, seq),
       this.path,
-      options => this.snapshot(options),
       this.responseArtifactsDirOption,
     );
     for (const hydrated of logical) {
@@ -839,7 +779,6 @@ export class Journal {
       parsed.changes,
       this.candidateFor(parsed.changes, seq),
       this.path,
-      options => this.snapshot(options),
       this.responseArtifactsDirOption,
     );
     const values = new Map<string, unknown>();
@@ -951,7 +890,6 @@ export class Journal {
     this.batches.length = 0;
     this.versionsById.clear();
     this.seq = 0;
-    this.sharedBase = null;
     let data: Buffer;
     try {
       data = readFileSync(this.path);

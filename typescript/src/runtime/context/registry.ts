@@ -12,10 +12,10 @@ export { ASK_USER_TOOL, BACKGROUND_TASK_TOOL, TASK_BOARD_TOOL };
 export const READ_ARTIFACT_TOOL: ToolDefinition = {
   name: 'read_artifact',
   description:
-    'Read one bounded UTF-8 byte slice of a saved tool result by artifactRef. '
-    + 'When a tool receipt shows "[truncated model text; source=...]" and "read_artifact({...})", '
+    'Read one bounded UTF-8 byte slice of a saved tool result or oversized skill body by artifactRef. '
+    + 'When a receipt shows "[truncated model text; source=...]" or "read_artifact({...})", '
     + 'call this tool with those arguments and continue with nextOffset until done is true. '
-    + 'Parameters: {artifactRef, offset, limit} (limit 1..8192).',
+    + 'Parameters: {artifactRef, offset?, limit?} (offset defaults to 0; limit defaults to 8192 and clamps to 8192).',
   parameters: {
     type: 'object',
     properties: {
@@ -23,7 +23,8 @@ export const READ_ARTIFACT_TOOL: ToolDefinition = {
       offset: { type: 'integer' },
       limit: { type: 'integer' },
     },
-    required: ['artifactRef', 'offset', 'limit'],
+    required: ['artifactRef'],
+    additionalProperties: false,
   },
   system: 'read-artifact',
   execute: () => {
@@ -82,16 +83,19 @@ export const SEARCH_TOOLS_TOOL: ToolDefinition = {
   idempotent: true,
 };
 
-/** Built-in `search_skills`: search discoverable skills in the frozen session skill catalog. */
+/** Built-in `search_skills`: search discoverable on-demand skills in the frozen session skill catalog. */
 export const SEARCH_SKILLS_TOOL: ToolDefinition = {
   name: 'search_skills',
-  description: 'Search the session skill catalog by query to find relevant SKILL.md identifiers.',
+  description: 'Search the session on-demand skill catalog by query (supports "*" and optional namespace prefix/limit).',
   parameters: {
     type: 'object',
     properties: {
       query: { type: 'string' },
+      prefix: { type: 'string' },
+      limit: { type: 'integer' },
     },
     required: ['query'],
+    additionalProperties: false,
   },
   system: 'skill-search',
   execute: () => {
@@ -101,16 +105,17 @@ export const SEARCH_SKILLS_TOOL: ToolDefinition = {
   idempotent: true,
 };
 
-/** Built-in `load_skill`: load the full SKILL.md body of an allowed skill identifier. */
+/** Built-in `load_skill`: load the full SKILL.md body of an allowed skill identifier into the tool receipt. */
 export const LOAD_SKILL_TOOL: ToolDefinition = {
   name: 'load_skill',
-  description: 'Load the full SKILL.md content of a disclosed skill by its id.',
+  description: 'Load the full SKILL.md content of an allowed skill by its id.',
   parameters: {
     type: 'object',
     properties: {
       id: { type: 'string' },
     },
     required: ['id'],
+    additionalProperties: false,
   },
   system: 'skill-load',
   execute: () => {
@@ -135,6 +140,7 @@ export const CONVERSATION_SPAWN_TOOL: ToolDefinition = {
       retention: { type: 'string', enum: ['persistent', 'ephemeral'] },
       remainingDepth: { type: 'integer', description: 'Optional remaining subtree depth cap (>= 0).' },
       tools: { type: 'array', items: { type: 'string' }, description: 'Optional subset of allowed business tools.' },
+      skills: { type: 'array', items: { type: 'string' }, description: 'Optional subset of parent-visible skills allowed on the child profile.' },
       allowAskUser: { type: 'boolean', description: 'Optional override for ask_user permission.' },
     },
     required: ['profileId', 'prompt'],

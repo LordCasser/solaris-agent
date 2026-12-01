@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::{Value, json};
 
 use crate::runtime::collaboration::inbox::build_inbox_record;
-use crate::runtime::tools::evidence::can_conversation_access_artifact;
+use crate::runtime::tools::evidence::{find_accessible_artifact_producer, is_valid_artifact_ref};
 use crate::errors::{Error, Result};
 use crate::records::conversation::inbox_change;
 
@@ -52,8 +52,13 @@ pub(crate) fn parse_send_arguments(raw: &Value) -> Result<Value> {
         for item in arr {
             let s = item
                 .as_str()
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| Error::new("invalid-arguments", 400))?;
+                .ok_or_else(|| Error::new("invalid-input", 400))?;
+            if !is_valid_artifact_ref(s) {
+                return Err(Error::new("invalid-input", 400)
+                    .with_details(json!({"field": "artifactRefs", "artifactRef": s})));
+            }
             if seen.insert(s.to_owned()) {
                 dedup.push(json!(s));
             }
@@ -63,30 +68,7 @@ pub(crate) fn parse_send_arguments(raw: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// P2-2: Check whether ANY call record matching `aref` (by callRef or content-addressed artifactRef)
-/// is accessible to `caller_id`, preventing false denials when two conversations produce identical content.
-fn caller_can_access_artifact_ref(
-    records: &BTreeMap<String, Value>,
-    caller_id: &str,
-    aref: &str,
-) -> bool {
-    if let Some(direct) = records.get(&format!("call:{aref}")).filter(|v| v.is_object()) {
-        return can_conversation_access_artifact(records, caller_id, direct);
-    }
-    for (k, v) in records {
-        if !k.starts_with("call:") || !v.is_object() {
-            continue;
-        }
-        if v["evidence"]["artifactRef"].as_str() == Some(aref)
-            && can_conversation_access_artifact(records, caller_id, v)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Validate target + artifact authorization and build the durable inbox change + optional wake plan (P0-7, P0-9).
+/// Validate target + artifact authorization and build the durable inbox change + optional wake plan.
 pub(crate) fn prepare_conversation_send_locked(
     args: &Value,
     caller_id: &str,
@@ -119,22 +101,42 @@ pub(crate) fn prepare_conversation_send_locked(
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect()
         });
+    let mut artifact_origins: BTreeMap<String, String> = BTreeMap::new();
     if let Some(ref refs) = artifact_refs {
         for r in refs {
-            if !caller_can_access_artifact_ref(records, caller_id, r) {
+            let Some((producer_call, _)) =
+                find_accessible_artifact_producer(records, caller_id, r)
+            else {
                 return Err(
                     Error::new("artifact-not-found", 404).with_details(json!({"artifactRef": r}))
                 );
+            };
+            if let Some(orig_call_ref) = producer_call["callRef"].as_str() {
+                artifact_origins.insert(r.clone(), orig_call_ref.to_owned());
             }
         }
     }
+
+    // Preserve the true original producer `callRef` on single/multi-hop handoff when artifactRefs
+    // are attached; fall back to `call_ref` for plain text messages.
+    let origin_source_call_ref = artifact_refs
+        .as_ref()
+        .and_then(|refs| refs.first())
+        .and_then(|r| artifact_origins.get(r))
+        .map(String::as_str)
+        .unwrap_or(call_ref);
 
     let rec = build_inbox_record(
         caller_id,
         target_id,
         args["content"].as_str().unwrap_or_default(),
         artifact_refs.as_deref(),
-        Some(call_ref),
+        Some(origin_source_call_ref),
+        if artifact_origins.is_empty() {
+            None
+        } else {
+            Some(&artifact_origins)
+        },
     );
     let msg_id = rec["messageId"].as_str().unwrap_or_default().to_owned();
     let change = inbox_change(target_id, rec);

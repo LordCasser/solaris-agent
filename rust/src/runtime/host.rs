@@ -13,15 +13,15 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::definitions::{
-    CredentialResolverFn, ProfileDefinition, ProfileLimits, ResolveSpawnMetadataFn,
+    CredentialResolverFn, ProfileDefinition, ProfileLimits, ResolveSpawnFn,
 };
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
-use crate::records::binding::BINDING_KEY;
+use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::closure::point_ready;
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_OVERRIDES_KEY, conversation_change,
-    conversation_key, load_conversation_messages, message_change,
+    SESSION_META_KEY, SESSION_OVERRIDES_KEY, conversation_change, conversation_key,
+    load_conversation_messages, message_change,
 };
 use crate::records::timeline::{
     BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, branch_record, checked_timeline,
@@ -31,7 +31,10 @@ use crate::records::timeline::{
 use crate::runtime::scheduler::background::BackgroundTaskManager;
 use crate::runtime::tools::records::error_content;
 use crate::storage::Journal;
-use crate::surface::implementation::compute_session_implementation_hash;
+use crate::surface::implementation::{
+    check_active_branch_referential_integrity, compute_session_implementation_hash,
+    extract_active_branch_seeds,
+};
 use crate::surface::skills::LoadedSkillSnapshot;
 use crate::surface::{
     CommitReentrancyGuard, HostSurfaceSnapshot, InFlightToolTracker, OverridesLayer,
@@ -322,12 +325,13 @@ impl SessionState {
 /// Core session state & lock funnel owned by Layer 4 (`runtime/`) and wrapped by Layer 5 [`crate::session::Session`].
 pub(crate) struct SessionCore {
     session_id: String,
+    data_dir: PathBuf,
     artifacts_dir: PathBuf,
     skills_path: PathBuf,
     surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
     in_flight_tools: Arc<InFlightToolTracker>,
     resolve_credential_fn: CredentialResolverFn,
-    resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
+    resolve_spawn: Option<ResolveSpawnFn>,
     protocol: Option<Arc<dyn Protocol>>,
     state: Mutex<SessionState>,
     resources_closed: AtomicBool,
@@ -341,13 +345,14 @@ impl SessionCore {
     pub(crate) fn new(
         session_id: String,
         journal: Journal,
+        data_dir: PathBuf,
         artifacts_dir: PathBuf,
         skills_path: PathBuf,
         skill_snapshot: LoadedSkillSnapshot,
         surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
         in_flight_tools: Arc<InFlightToolTracker>,
         resolve_credential_fn: CredentialResolverFn,
-        resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
+        resolve_spawn: Option<ResolveSpawnFn>,
         protocol: Option<Arc<dyn Protocol>>,
         event_sink: Arc<dyn WatchEventSink>,
         initial_pd_seq: u64,
@@ -355,12 +360,13 @@ impl SessionCore {
     ) -> Arc<Self> {
         Arc::new(Self {
             session_id,
+            data_dir,
             artifacts_dir,
             skills_path,
             surface,
             in_flight_tools,
             resolve_credential_fn,
-            resolve_spawn_metadata,
+            resolve_spawn,
             protocol,
             state: Mutex::new(SessionState {
                 journal,
@@ -398,6 +404,10 @@ impl SessionCore {
         self.resources_closed.load(Ordering::SeqCst) || self.state.lock().unwrap().closed
     }
 
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub(crate) fn artifacts_dir(&self) -> &Path {
         &self.artifacts_dir
     }
@@ -424,8 +434,8 @@ impl SessionCore {
         self.protocol.as_ref()
     }
 
-    pub(crate) fn resolve_spawn_metadata(&self) -> Option<&ResolveSpawnMetadataFn> {
-        self.resolve_spawn_metadata.as_ref()
+    pub(crate) fn resolve_spawn(&self) -> Option<&ResolveSpawnFn> {
+        self.resolve_spawn.as_ref()
     }
 
     pub(crate) fn background_tasks(&self) -> &BackgroundTaskManager {
@@ -447,7 +457,7 @@ impl SessionCore {
     pub(crate) fn get_profile(&self, profile_id: &str) -> Result<ProfileDefinition> {
         let snap = self.surface_snapshot();
         snap.profiles.get(profile_id).cloned().ok_or_else(|| {
-            Error::new("unknown-profile", 404).with_details(json!({"profileId": profile_id}))
+            Error::new("profile-not-found", 404).with_details(json!({"profileId": profile_id}))
         })
     }
 
@@ -487,22 +497,6 @@ impl SessionCore {
         f(&mut st)
     }
 
-    pub(crate) fn compute_impl_hash(
-        &self,
-        root_profile_id: &str,
-        extra_profile_ids: &[String],
-    ) -> String {
-        let snap = self.surface_snapshot();
-        compute_session_implementation_hash(
-            root_profile_id,
-            &snap.profiles,
-            &snap.providers,
-            &snap.core_tools,
-            snap.workspace_instructions.as_deref(),
-            extra_profile_ids,
-        )
-    }
-
     pub(crate) fn implementation_info_for_surface_locked(
         &self,
         st: &SessionState,
@@ -513,32 +507,90 @@ impl SessionCore {
             .get(SESSION_META_KEY)
             .and_then(|m| m["rootProfileId"].as_str())
             .unwrap_or_default();
-        let mut extra: Vec<String> = records
-            .iter()
-            .filter(|(k, v)| k.starts_with(CONVERSATION_PREFIX) && v.is_object())
-            .filter_map(|(_, v)| v["profileKey"].as_str().map(str::to_owned))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        extra.sort();
+        let (seed_profiles, active_models) = extract_active_branch_seeds(records, root_pid);
         let available_hash = compute_session_implementation_hash(
             root_pid,
             &snap.profiles,
             &snap.providers,
             &snap.core_tools,
-            snap.workspace_instructions.as_deref(),
-            &extra,
+            &seed_profiles,
+            &active_models,
         );
         let bound_hash = records
             .get(BINDING_KEY)
             .and_then(|b| b["boundHash"].as_str())
             .unwrap_or(&available_hash)
             .to_owned();
-        json!({
+        let integrity =
+            check_active_branch_referential_integrity(records, &snap.profiles, &snap.providers);
+        let compatible = (bound_hash == available_hash) && integrity.is_ok();
+        let mut info = json!({
             "boundHash": bound_hash,
             "availableHash": available_hash,
-            "compatible": bound_hash == available_hash,
-        })
+            "compatible": compatible,
+        });
+        if !integrity.missing_profiles.is_empty() {
+            info["missingProfiles"] = json!(integrity.missing_profiles);
+        }
+        if !integrity.invalid_models.is_empty() {
+            info["invalidModels"] = Value::Array(integrity.invalid_models);
+        }
+        if !integrity.missing_instruction_presets.is_empty() {
+            info["missingInstructionPresets"] = Value::Array(integrity.missing_instruction_presets);
+        }
+        if !integrity.missing_settle_presets.is_empty() {
+            info["missingSettlePresets"] = Value::Array(integrity.missing_settle_presets);
+        }
+        info
+    }
+
+    /// Reconcile `BINDING_KEY` atomically inside `out_changes` whenever a compatible session's
+    /// active-branch `seedProfileIds` or `boundModels` change (new profile birth or ANY
+    /// `activeBinding.model` switch including `M1 -> M2` and `M2 -> M1`).
+    pub(crate) fn append_reconciled_binding_if_needed_locked(
+        &self,
+        st: &SessionState,
+        out_changes: &mut Vec<Value>,
+        stamp: &str,
+    ) {
+        let snap = self.surface_snapshot();
+        if self.implementation_info_for_surface_locked(st, &snap)["compatible"].as_bool()
+            != Some(true)
+        {
+            return;
+        }
+        let mut candidate = st.journal.records().clone();
+        for ch in out_changes.iter() {
+            if let Some(id) = ch["id"].as_str() {
+                candidate.insert(id.to_owned(), ch["value"].clone());
+            }
+        }
+        let root_pid = candidate
+            .get(SESSION_META_KEY)
+            .and_then(|m| m["rootProfileId"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let (seed_profiles, active_models) = extract_active_branch_seeds(&candidate, &root_pid);
+        let next_hash = compute_session_implementation_hash(
+            &root_pid,
+            &snap.profiles,
+            &snap.providers,
+            &snap.core_tools,
+            &seed_profiles,
+            &active_models,
+        );
+        let cur_bound = st
+            .journal
+            .records()
+            .get(BINDING_KEY)
+            .and_then(|b| b["boundHash"].as_str());
+        if cur_bound != Some(next_hash.as_str()) {
+            out_changes.retain(|c| c["id"].as_str() != Some(BINDING_KEY));
+            out_changes.push(json!({
+                "id": BINDING_KEY,
+                "value": binding_record(&next_hash, stamp),
+            }));
+        }
     }
 
     pub(crate) fn implementation_info_locked(&self, st: &SessionState) -> Value {

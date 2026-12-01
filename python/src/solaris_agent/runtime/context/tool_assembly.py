@@ -3,11 +3,11 @@
 from typing import Any
 
 from ...definitions.tool import ToolDefinition
+from ...surface.skills import LoadedSkillSnapshot, resolve_skill_disclosure
 from ...surface.snapshot import HostSurfaceSnapshot
 from ...surface.tool_pool import resolve_conversation_tool_states
 from ..interaction import ASK_USER_TOOL_NAME, build_ask_user_tool
 from ..scheduler.background import BACKGROUND_TASK_TOOL_NAME, build_background_task_tool
-from ..scheduler.turn_scheduler import project_scheduling_schema
 from ..taskboard import TASK_BOARD_TOOL_NAME, build_task_board_tool
 from ..tools.submit_turn_output import SUBMIT_TURN_OUTPUT_NAME, build_submit_turn_output_tool
 
@@ -15,14 +15,15 @@ from ..tools.submit_turn_output import SUBMIT_TURN_OUTPUT_NAME, build_submit_tur
 def build_read_artifact_tool() -> ToolDefinition:
     return ToolDefinition(
         name="read_artifact",
-        description="Read a character slice from a previously persisted tool call output artifact (pass callRef or handed-off artifactRef).",
+        description="Read a UTF-8 byte-aligned page (<= 8192 UTF-8 JSON bytes) from a persisted artifact referenced by p1.<sha256> or <sha256>.",
         parameters={
             "type": "object",
-            "required": ["callRef"],
+            "additionalProperties": False,
+            "required": ["artifactRef"],
             "properties": {
-                "callRef": {"type": "string", "minLength": 1},
+                "artifactRef": {"type": "string", "minLength": 1},
                 "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 32000},
+                "limit": {"type": "integer", "minimum": 1},
             },
         },
         execute=lambda _a, _c: None,
@@ -77,13 +78,15 @@ def build_search_tools_tool() -> ToolDefinition:
 def build_search_skills_tool() -> ToolDefinition:
     return ToolDefinition(
         name="search_skills",
-        description="Search the discoverable skills catalog for relevant operational guidance.",
+        description="Search the on-demand skills catalog for relevant operational guidance (use query='*' to list).",
         parameters={
             "type": "object",
+            "additionalProperties": False,
             "required": ["query"],
             "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                "query": {"type": "string", "minLength": 1},
+                "prefix": {"type": "string", "minLength": 1},
+                "limit": {"type": "integer", "minimum": 1},
             },
         },
         execute=lambda _a, _c: None,
@@ -96,12 +99,13 @@ def build_search_skills_tool() -> ToolDefinition:
 def build_load_skill_tool() -> ToolDefinition:
     return ToolDefinition(
         name="load_skill",
-        description="Load a declared skill's full Markdown instructions into this conversation's active context.",
+        description="Load an allowed skill's full Markdown instructions and relative resource inventory as a tool receipt.",
         parameters={
             "type": "object",
-            "required": ["skillId"],
+            "additionalProperties": False,
+            "required": ["id"],
             "properties": {
-                "skillId": {"type": "string", "minLength": 1},
+                "id": {"type": "string", "minLength": 1},
             },
         },
         execute=lambda _a, _c: None,
@@ -125,6 +129,7 @@ def build_conversation_spawn_tool() -> ToolDefinition:
                 "retention": {"type": "string", "enum": ["persistent", "ephemeral"]},
                 "initialMessage": {"type": "string"},
                 "tools": {"type": "array", "items": {"type": "string"}},
+                "skills": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
                 "model": {"type": "string"},
                 "instructions": {"type": "string"},
             },
@@ -221,11 +226,13 @@ def assemble_conversation_tools(
     profile: Any,
     conv_record: dict[str, Any],
     surface: HostSurfaceSnapshot,
+    skill_snapshot: LoadedSkillSnapshot | None = None,
     memory_overrides: dict[str, dict[str, str]] | None = None,
     session_overrides: dict[str, dict[str, str]] | None = None,
     journal: Any = None,
     has_compaction_view: bool = False,
     has_inbox_artifacts: bool = False,
+    has_own_persisted_artifacts: bool = False,
     has_active_background_tasks: bool = False,
 ) -> dict[str, Any]:
     """Assemble exact 4-segment capability-gated active ToolDefinitions and wire declarations.
@@ -277,8 +284,26 @@ def assemble_conversation_tools(
     discovery_mode = (profile.tool_pool or {}).get("discovery", "auto")
     has_search_tools = (discovery_mode == "always") or (len(deferred_pool) > 0)
 
-    # 2. read_artifact (whenever domain tools, deferred tools, discovery='always', comm, or inbox artifacts exist)
-    if active_domain_defs or deferred_pool or has_search_tools or can_comm or has_inbox_artifacts:
+    # Skills progressive disclosure (computed early so read_artifact mounts when load_skill is mounted)
+    skill_disclosure = resolve_skill_disclosure(
+        profile_id=profile.id,
+        loaded_skill_ids=active_binding.get("loadedSkills") or (),
+        skill_snapshot=skill_snapshot,
+    )
+    has_load_skill = bool(skill_disclosure["mount_load_skill"])
+    has_search_skills = bool(skill_disclosure["mount_search_skills"])
+
+    # 2. read_artifact (full unified predicate across domain tools, skills, comm, compaction, and own/inbox artifacts)
+    if (
+        active_domain_defs
+        or deferred_pool
+        or has_search_tools
+        or can_comm
+        or has_load_skill
+        or has_compaction_view
+        or has_inbox_artifacts
+        or has_own_persisted_artifacts
+    ):
         builtin_defs.append(build_read_artifact_tool())
 
     # 3. recall_context (strictly mounted ONLY after at least one compacted span exists on this branch)
@@ -289,11 +314,10 @@ def assemble_conversation_tools(
     if has_search_tools:
         builtin_defs.append(build_search_tools_tool())
 
-    # 5. skills tools
-    knowledge = profile.knowledge or {}
-    if knowledge.get("discoverableSkills"):
+    # 5. skills tools (non-silent two-stage progressive disclosure; both mounted from Turn 1 in search mode)
+    if has_search_skills:
         builtin_defs.append(build_search_skills_tool())
-    if knowledge.get("onDemandSkills") or knowledge.get("discoverableSkills"):
+    if has_load_skill:
         builtin_defs.append(build_load_skill_tool())
 
     # 6. Delegation / collaboration tools (only when enabled)
@@ -331,7 +355,7 @@ def assemble_conversation_tools(
         {
             "name": t.name,
             "description": t.description,
-            "parameters": project_scheduling_schema(t.parameters),
+            "parameters": t.parameters,
         }
         for t in all_defs
     ]
@@ -357,6 +381,7 @@ def assemble_conversation_tools(
         "announced_tool_pool": resolved["announced_tool_pool"],
         "registered_entries": resolved["entries"],
         "tool_fingerprints": tool_fingerprints,
+        "skill_disclosure": skill_disclosure,
         "flags": {
             "has_submit_output": has_submit_output,
             "has_delegation": has_delegation,
@@ -366,6 +391,8 @@ def assemble_conversation_tools(
             "has_background_task": has_bg_tool,
             "has_task_board": has_task_board,
             "has_search_tools": has_search_tools,
+            "has_load_skill": has_load_skill,
+            "has_search_skills": has_search_skills,
             "scheduling_limit": scheduling_limit,
         },
     }

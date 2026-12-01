@@ -391,10 +391,10 @@ async def test_settle_presets_host_pause_resume_cancel_and_timeout_abort(tmp_pat
     sess = await server.create_session(session_id="S_strict", profile_id="strict_pause")
     main = sess.conversations.foreground()
 
-    # Unknown settlePolicy preset rejected in Stage 2 preflight with 400 invalid-directive
+    # Unknown settlePolicy preset rejected in Stage 2 preflight with 400 invalid-settle-preset
     with pytest.raises(ServiceError) as exc_bad_preset:
         await main.directive("followUp", [{"type": "settlePolicy", "preset": "nonexistent"}, {"type": "message", "content": "hi"}])
-    assert exc_bad_preset.value.code == "invalid-directive"
+    assert exc_bad_preset.value.code == "invalid-settle-preset"
     assert exc_bad_preset.value.status == 400
 
     # 1. Default onBeforeSettle pauses turn in Paused(host_pause) with pauseNote
@@ -1088,15 +1088,15 @@ async def test_resolve_spawn_metadata_four_callbacks_and_p1_1_guards(tmp_path: P
         nonlocal spawn_entered
         cid = ctx.childConversationId
         if cid == "c_stripped":
-            return None  # Explicitly strips inherited parent metadata!
+            return {"metadata": None}  # Explicitly strips inherited parent metadata!
         if cid == "c_custom":
-            return {**(ctx.parentMetadata or {}), "scopedRole": "auditor", "child": cid}
+            return {"metadata": {**(ctx.parentMetadata or {}), "scopedRole": "auditor", "child": cid}}
         if cid in ("same_id", "zombie_child"):
             spawn_entered += 1
             spawn_entered_ev.set()
             await spawn_gate.wait()
-            return {"race": cid}
-        return ctx.parent_metadata
+            return {"metadata": {"race": cid}}
+        return None
 
     srv = create_agent_server(
         data_dir=tmp_path / "spawn_meta",
@@ -1104,7 +1104,7 @@ async def test_resolve_spawn_metadata_four_callbacks_and_p1_1_guards(tmp_path: P
         providers=[DEFAULT_PROVIDER],
         registered_tools=[domain_tool],
         protocol=SpawnProto(),
-        resolve_spawn_metadata=resolve_meta,
+        resolve_spawn=resolve_meta,
     )
     sess = await srv.create_session(
         session_id="S_spawn",
@@ -1659,15 +1659,15 @@ async def test_collaborative_normalized_object_max_children_race_and_validation_
         hook_calls += 1
         await asyncio.sleep(0.02)
         if ctx.child_conversation_id == "w_huge":
-            return {"big": "X" * 17_000}
-        return {"ok": ctx.child_conversation_id}
+            return {"metadata": {"big": "X" * 17_000}}
+        return {"metadata": {"ok": ctx.child_conversation_id}}
 
     srv_cap = create_agent_server(
         data_dir=tmp_path / "cap_race",
         profiles=[parent_p, child_p],
         providers=[DEFAULT_PROVIDER],
         protocol=CapProto(),
-        resolve_spawn_metadata=cap_hook,
+        resolve_spawn=cap_hook,
     )
     s_cap = await srv_cap.create_session(session_id="S_cap", profile_id="p_cap1", metadata={"parent": 1})
     await s_cap.submit("OVERSUBSCRIBE")
@@ -2063,8 +2063,13 @@ async def test_carbon_r2_p1_3_fork_session_preserves_rebind_and_post_rewind_limi
     sp1 = s1.safe_points()[-1]["pointId"]
     await srv_v1.close()
 
-    # Reopen under upgraded prof_v2, call rebind(), then fork BOTH head and sp1!
-    prof_v2 = define_profile(id="rb_prof", instructions="v2 upgraded instructions", models={"default": "prov/fast"})
+    # Reopen under structurally upgraded prof_v2, call rebind(), then fork BOTH head and sp1!
+    prof_v2 = define_profile(
+        id="rb_prof",
+        instructions="v2 upgraded instructions",
+        models={"default": "prov/fast"},
+        task_board=True,
+    )
     srv_v2 = create_agent_server(
         data_dir=tmp_path / "p1_3_rebind",
         profiles=[prof_v2],
@@ -2176,14 +2181,14 @@ async def test_carbon_r2_p2_1_reparent_respects_pending_spawn_reservation(tmp_pa
     async def slow_meta_hook(_ctx):
         spawn_in_hook.set()
         await release_hook.wait()
-        return {"ok": True}
+        return {"metadata": {"ok": True}}
 
     srv = create_agent_server(
         data_dir=tmp_path / "p2_1_reparent",
         profiles=[root_prof, sub_parent_prof, leaf_prof],
         providers=[DEFAULT_PROVIDER],
         protocol=SubSpawnProto(),
-        resolve_spawn_metadata=slow_meta_hook,
+        resolve_spawn=slow_meta_hook,
     )
     sess = await srv.create_session(session_id="S_rep", profile_id="root_p")
     sub_p = await sess.conversations.create(conversation_id="sub_p", parent_id="main", profile_id="sub_parent")

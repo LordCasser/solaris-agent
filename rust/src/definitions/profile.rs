@@ -6,6 +6,9 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::definitions::provider::{REASONING_EFFORTS, split_model};
+use crate::definitions::skill::{
+    DEFAULT_CATALOG_BUDGET_TOKENS, SkillDisclosureMode, is_valid_skill_id, is_valid_skill_pattern,
+};
 use crate::definitions::tool::{
     ApprovalPolicy, BoxFuture, RESERVED_TOOL_NAMES, ToolDelivery, valid_tool_group_pattern,
     valid_tool_name,
@@ -72,19 +75,102 @@ pub type OutputValidateFn =
 /// Async credential resolver callback: receives `provider.auth.credentialRef` and returns the secret token.
 pub type CredentialResolverFn = Arc<dyn Fn(String) -> BoxFuture<Result<String>> + Send + Sync>;
 
-/// Read-only context passed to `AgentServerOptions::resolve_spawn_metadata` when `conversation_spawn` creates a child conversation.
+/// Declarative skill inheritance mode for `Profile.delegation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InheritSkillsMode {
+    /// Do not inherit parent pinned skills (default).
+    #[default]
+    None,
+    /// Inherit `parent_pinned_skills ∩ child_allowed_skills` (preserving parent order).
+    Intersect,
+}
+
+impl InheritSkillsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Intersect => "intersect",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Self::None),
+            "intersect" => Some(Self::Intersect),
+            _ => None,
+        }
+    }
+}
+
+/// Three-way metadata override returned inside [`SpawnResolution`] so omitted vs explicit `null` is unambiguous.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum MetadataOverride {
+    /// Inherit `parent_metadata` read-only (default).
+    #[default]
+    Inherit,
+    /// Explicitly clear child metadata (`None`).
+    Clear,
+    /// Bind a custom JSON object (`<= 16 KiB`) on the child conversation.
+    Set(Value),
+}
+
+/// Read-only context passed to `AgentServerOptions::resolve_spawn` when `conversation_spawn` creates a child conversation.
 #[derive(Clone, Debug)]
-pub struct ResolveSpawnMetadataContext {
+pub struct SpawnResolveContext {
     pub session_id: String,
     pub parent_conversation_id: String,
     pub parent_profile_id: String,
     pub parent_metadata: Option<Value>,
+    pub parent_pinned_skills: Vec<String>,
+    pub parent_instruction_preset: Option<String>,
     pub child_conversation_id: String,
     pub profile_id: String,
+    pub requested_skills: Option<Vec<String>>,
+    pub signal: tokio::sync::watch::Receiver<bool>,
 }
 
-pub type ResolveSpawnMetadataFn =
-    Arc<dyn Fn(ResolveSpawnMetadataContext) -> BoxFuture<Result<Option<Value>>> + Send + Sync>;
+/// Authoritative host resolution returned by `AgentServerOptions::resolve_spawn`.
+#[derive(Clone, Debug, Default)]
+pub struct SpawnResolution {
+    pub metadata: MetadataOverride,
+    pub skills: Option<Vec<String>>,
+    pub instruction_preset: Option<String>,
+    pub initial_tasks: Option<Vec<Value>>,
+}
+
+impl SpawnResolution {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_metadata(mut self, metadata: Value) -> Self {
+        self.metadata = MetadataOverride::Set(metadata);
+        self
+    }
+
+    pub fn clear_metadata(mut self) -> Self {
+        self.metadata = MetadataOverride::Clear;
+        self
+    }
+
+    pub fn with_skills(mut self, skills: Vec<String>) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+
+    pub fn with_instruction_preset(mut self, preset: impl Into<String>) -> Self {
+        self.instruction_preset = Some(preset.into());
+        self
+    }
+
+    pub fn with_initial_tasks(mut self, tasks: Vec<Value>) -> Self {
+        self.initial_tasks = Some(tasks);
+        self
+    }
+}
+
+pub type ResolveSpawnFn =
+    Arc<dyn Fn(SpawnResolveContext) -> BoxFuture<Result<Option<SpawnResolution>>> + Send + Sync>;
 
 /// Candidate turn output inspected by `on_before_settle` / `settle_presets`.
 #[derive(Clone, Debug, PartialEq)]
@@ -454,13 +540,14 @@ pub struct ProfileModelsOptions {
     pub max_output_tokens: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DelegationOptions {
     pub allowed_profiles: Vec<String>,
     pub max_depth: u32,
     pub max_active_children: u32,
     pub default_retention: Option<RetentionPolicy>,
     pub allow_communication: Option<bool>,
+    pub inherit_skills: InheritSkillsMode,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -484,27 +571,58 @@ pub struct HumanInteractionOptions {
     pub approval_policy: Option<ApprovalPolicy>,
 }
 
+/// Declarative skill & knowledge selector attached to a `Profile` (zero disk scanning).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SkillCatalogEntry {
-    pub id: String,
-    pub description: String,
-    pub when_to_use: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct DiscoverableSkillsOptions {
-    pub directory: String,
-    pub entries: Vec<SkillCatalogEntry>,
+pub struct KnowledgeOptions {
+    pub static_text: Option<String>,
+    pub default_skills: Vec<String>,
+    pub allowed_skills: Vec<String>,
+    pub disclosure: SkillDisclosureMode,
+    /// Token budget for inline `<available_skills>` disclosure (`Some(2048)` by default; `None` = unlimited).
     pub catalog_budget_tokens: Option<usize>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct KnowledgeOptions {
-    pub static_text: Option<String>,
-    pub skills_directory: Option<String>,
-    pub default_skills: Vec<String>,
-    pub on_demand_skills: Vec<String>,
-    pub discoverable_skills: Option<DiscoverableSkillsOptions>,
+impl Default for KnowledgeOptions {
+    fn default() -> Self {
+        Self {
+            static_text: None,
+            default_skills: Vec::new(),
+            allowed_skills: Vec::new(),
+            disclosure: SkillDisclosureMode::Auto,
+            catalog_budget_tokens: Some(DEFAULT_CATALOG_BUDGET_TOKENS),
+        }
+    }
+}
+
+impl KnowledgeOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_static_text(mut self, text: impl Into<String>) -> Self {
+        self.static_text = Some(text.into());
+        self
+    }
+
+    pub fn with_default_skills(mut self, skills: Vec<String>) -> Self {
+        self.default_skills = skills;
+        self
+    }
+
+    pub fn with_allowed_skills(mut self, patterns: Vec<String>) -> Self {
+        self.allowed_skills = patterns;
+        self
+    }
+
+    pub fn with_disclosure(mut self, disclosure: SkillDisclosureMode) -> Self {
+        self.disclosure = disclosure;
+        self
+    }
+
+    pub fn with_catalog_budget_tokens(mut self, budget: Option<usize>) -> Self {
+        self.catalog_budget_tokens = budget;
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -677,6 +795,11 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
         }
     }
 
+    for k in opts.instruction_presets.keys() {
+        if k.trim().is_empty() {
+            return Err(Error::new("invalid-profile", 400));
+        }
+    }
     for k in opts.settle_presets.keys() {
         if k.trim().is_empty() {
             return Err(Error::new("invalid-profile", 400));
@@ -766,6 +889,49 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
         None
     };
 
+    let normalized_knowledge = if let Some(k) = opts.knowledge {
+        if k.catalog_budget_tokens == Some(0) {
+            return Err(Error::new("invalid-profile", 400).with_details(json!({
+                "field": "knowledge.catalogBudgetTokens",
+            })));
+        }
+        let mut seen_def = HashSet::new();
+        let mut norm_def = Vec::with_capacity(k.default_skills.len());
+        for sid in k.default_skills {
+            if !is_valid_skill_id(&sid) {
+                return Err(Error::new("invalid-profile", 400).with_details(json!({
+                    "field": "knowledge.defaultSkills",
+                    "skillId": sid,
+                })));
+            }
+            if seen_def.insert(sid.clone()) {
+                norm_def.push(sid);
+            }
+        }
+        let mut seen_pat = HashSet::new();
+        let mut norm_allowed = Vec::with_capacity(k.allowed_skills.len());
+        for pat in k.allowed_skills {
+            if !is_valid_skill_pattern(&pat) {
+                return Err(Error::new("invalid-profile", 400).with_details(json!({
+                    "field": "knowledge.allowedSkills",
+                    "pattern": pat,
+                })));
+            }
+            if seen_pat.insert(pat.clone()) {
+                norm_allowed.push(pat);
+            }
+        }
+        Some(KnowledgeOptions {
+            static_text: k.static_text,
+            default_skills: norm_def,
+            allowed_skills: norm_allowed,
+            disclosure: k.disclosure,
+            catalog_budget_tokens: k.catalog_budget_tokens,
+        })
+    } else {
+        None
+    };
+
     Ok(ProfileDefinition {
         id: opts.id,
         instructions: opts.instructions,
@@ -783,7 +949,7 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
         tool_scheduling: opts.tool_scheduling,
         background: opts.background,
         human_interaction: opts.human_interaction,
-        knowledge: opts.knowledge,
+        knowledge: normalized_knowledge,
         context: opts.context,
         task_board: opts.task_board,
         limits: opts.limits,

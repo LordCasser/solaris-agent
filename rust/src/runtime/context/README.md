@@ -7,7 +7,7 @@
 | 文件 | 功能说明 |
 |---|---|
 | [../context.rs](../context.rs) | 父模块声明 |
-| [messages.rs](messages.rs) | 系统提示词组装 `assemble_system_prompt`、逻辑消息投影 `build_model_messages_for_model`（含图片附件水合与无视觉模型降级占位）及跨三协议工具历史折叠 `fold_tool_history_to_text` |
+| [messages.rs](messages.rs) | 系统提示词组装 `assemble_system_prompt`（实时解析 Layer 2 `instructionPreset`/`profile.instructions` 与 Layer 3 `loadedSkills`/渐进披露摘要）、逻辑消息投影 `build_model_messages_for_model`（含图片附件水合与无视觉模型降级占位）及跨三协议工具历史折叠 `fold_tool_history_to_text` |
 | [units.rs](units.rs) | 逻辑消息单元切分 `build_logical_units`、有效消息投影 `project_effective_messages`、单元物理范围解析及分支回退压缩视图裁剪 `trim_compaction_view_to_messages` |
 | [compaction_plan.rs](compaction_plan.rs) | 选择性压缩指令格式化、压缩计划 Schema 与校验物化 `validate_and_materialize_compaction_plan` |
 | [request.rs](request.rs) | 冻结请求记录 `build_request_record`、线载荷构造 `build_wire_payload` 及 Layer 7 尾部瞬态通知（`<task_board>` + `<tool_changes>`）构建与追加 |

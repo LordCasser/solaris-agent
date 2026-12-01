@@ -21,6 +21,7 @@ from solaris_agent import (
     create_agent_server,
     define_profile,
     define_tool,
+    discover_skills,
     intersect_group_patterns,
 )
 from solaris_agent.runtime.context.messages import fold_tool_history_to_text
@@ -281,7 +282,7 @@ def test_tool_taxonomy_partition_conflicts_and_startup_mcp_preservation(tmp_path
 
 def test_schema_v5_rejection_across_open_fork_and_delete(tmp_path: Path):
     async def run():
-        assert SESSION_SCHEMA_VERSION == 5
+        assert SESSION_SCHEMA_VERSION == 6
         p = define_profile(id="p", instructions="I", models={"default": "prov/fast"})
         srv = create_agent_server(
             data_dir=tmp_path,
@@ -289,13 +290,13 @@ def test_schema_v5_rejection_across_open_fork_and_delete(tmp_path: Path):
             providers=[DEFAULT_PROVIDER],
         )
         try:
-            sess = await srv.create_session(profile_id="p", session_id="s-v5")
+            sess = await srv.create_session(profile_id="p", session_id="s-v6")
             await sess.close()
-            paths = session_paths_of(tmp_path, StorageOptions(), "s-v5")
+            paths = session_paths_of(tmp_path, StorageOptions(), "s-v6")
             orig_text = paths.journal_path.read_text(encoding="utf-8")
 
-            # Mutate schemaVersion -> 4 AND inject legacy birthTools to prove schema check runs BEFORE conv parsing!
-            for bad_ver in (4, 6, None):
+            # Mutate schemaVersion -> 4, 5, 7, None AND inject legacy birthTools to prove schema check runs BEFORE conv parsing!
+            for bad_ver in (4, 5, 7, None):
                 sid = f"s-bad-{bad_ver}"
                 bad_paths = session_paths_of(tmp_path, StorageOptions(), sid)
                 bad_paths.journal_path.parent.mkdir(parents=True, exist_ok=True)
@@ -320,7 +321,7 @@ def test_schema_v5_rejection_across_open_fork_and_delete(tmp_path: Path):
                     await srv.open_session(sid)
                 assert exc_open.value.code == "session-schema-unsupported"
                 assert exc_open.value.status == 409
-                assert exc_open.value.details == {"found": bad_ver, "supported": 5}
+                assert exc_open.value.details == {"found": bad_ver, "supported": 6}
 
                 # fork_session -> 409 session-schema-unsupported
                 with pytest.raises(ServiceError) as exc_fork:
@@ -629,7 +630,7 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
         async def _slow_spawn_meta(_ctx):
             spawn_entered.set()
             await spawn_gate.wait()
-            return {"tag": "spawned"}
+            return {"metadata": {"tag": "spawned"}}
 
         proto = MockProtocol([
             {"text": "turn1-ok", "stop": "stop"},
@@ -642,7 +643,7 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
             profiles=[p_main, p_worker],
             providers=[prov_two_models],
             protocol=proto,
-            resolve_spawn_metadata=_slow_spawn_meta,
+            resolve_spawn=_slow_spawn_meta,
         )
         try:
             sess = await srv.create_session(profile_id="main", session_id="s1")
@@ -744,6 +745,7 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
             id="main",
             instructions="CHANGED-OFFLINE",
             models={"default": "prov/fast", "allowed": ["prov/fast", "prov/pro"]},
+            task_board=True,
         )
         srv2 = create_agent_server(
             data_dir=tmp_path / "srv",
@@ -751,7 +753,7 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
             providers=[prov_two_models],
         )
         try:
-            # s1 had no worker on current branch (rewound), only main -> incompatible due to instruction drift!
+            # s1 had no worker on current branch (rewound), only main -> incompatible due to structural drift!
             s1_reopened = await srv2.open_session("s1")
             assert s1_reopened.implementation_info()["compatible"] is False
             # update_surface MUST NOT auto-wash already-incompatible s1!
@@ -776,14 +778,20 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
 def test_two_phase_atomic_skill_refresh_and_offline_isolation(tmp_path: Path):
     async def run():
         skills_dir = tmp_path / "skills_src"
-        skills_dir.mkdir()
-        (skills_dir / "sk1.md").write_text("Skill v1 body", encoding="utf-8")
+        sk1_dir = skills_dir / "sk1"
+        sk1_dir.mkdir(parents=True)
+        (sk1_dir / "SKILL.md").write_text(
+            "---\nname: sk1\ndescription: Skill one\n---\nSkill v1 body",
+            encoding="utf-8",
+        )
+        disc_v1 = discover_skills([skills_dir])
+        assert [s.id for s in disc_v1.skills] == ["sk1"]
 
         p = define_profile(
             id="main",
             instructions="M",
             models={"default": "prov/fast"},
-            knowledge={"skillsDirectory": str(skills_dir), "defaultSkills": ["sk1"], "onDemandSkills": ["sk1"]},
+            knowledge={"defaultSkills": ["sk1"], "allowedSkills": ["sk1"]},
         )
         proto = MockProtocol([
             {"text": "ok1", "stop": "stop"},
@@ -794,6 +802,7 @@ def test_two_phase_atomic_skill_refresh_and_offline_isolation(tmp_path: Path):
             data_dir=tmp_path / "data",
             profiles=[p],
             providers=[DEFAULT_PROVIDER],
+            skills=disc_v1.skills,
             protocol=proto,
         )
         try:
@@ -802,41 +811,53 @@ def test_two_phase_atomic_skill_refresh_and_offline_isolation(tmp_path: Path):
             await sess.when_idle()
             assert "Skill v1 body" in proto.requests[0]["payload"]["messages"][0]["content"]
 
-            # Phase 1 abort: if a declared skill file is missing on disk, refresh aborts BEFORE swap!
-            (skills_dir / "sk1.md").unlink()
-            with pytest.raises(ServiceError) as exc_miss:
-                await srv.update_surface(workspace_instructions="Should abort", refresh_open_session_skills=True)
-            assert exc_miss.value.code == "storage-failed" and exc_miss.value.status == 503
+            # Phase 1 abort: removing an in-use pinned skill with refresh_open_session_skills=True -> 409 skill-in-use!
+            p_empty = define_profile(id="main", instructions="M", models={"default": "prov/fast"})
+            with pytest.raises(ServiceError) as exc_in_use:
+                await srv.update_surface(
+                    profiles=[p_empty],
+                    workspace_instructions="Should abort",
+                    refresh_open_session_skills=True,
+                )
+            assert exc_in_use.value.code == "skill-in-use" and exc_in_use.value.status == 409
             # Snapshot NOT swapped and no .tmp files left behind!
             assert srv.workspace_instructions is None
             sess_dir = session_paths_of(tmp_path / "data", StorageOptions(), "sk-sess").skills_path.parent
             assert not any(f.name.startswith(".skills-") for f in sess_dir.iterdir())
 
-            # Restore with v2 content -> atomic two-phase refresh succeeds!
-            (skills_dir / "sk1.md").write_text("Skill v2 UPDATED", encoding="utf-8")
-            res = await srv.update_surface(refresh_open_session_skills=True)
+            # Update disk skill to v2 -> re-discover & atomic two-phase refresh succeeds!
+            (sk1_dir / "SKILL.md").write_text(
+                "---\nname: sk1\ndescription: Skill one\n---\nSkill v2 UPDATED",
+                encoding="utf-8",
+            )
+            disc_v2 = discover_skills([skills_dir])
+            res = await srv.update_surface(skills=disc_v2.skills, refresh_open_session_skills=True)
             assert res["skillsRefreshed"] is True
             await sess.submit("t2")
             await sess.when_idle()
             assert "Skill v2 UPDATED" in proto.requests[1]["payload"]["messages"][0]["content"]
 
-            # Delete original skill directory completely -> cold open & turn STILL read frozen skills.json!
+            # Delete original skill directory completely -> cold open & turn STILL read frozen skills.json + .skill-blobs/!
             await sess.close()
-            (skills_dir / "sk1.md").unlink()
+            (sk1_dir / "SKILL.md").unlink()
+            sk1_dir.rmdir()
             skills_dir.rmdir()
 
             sess_reopened = await srv.open_session("sk-sess")
             await sess_reopened.submit("t3")
             await sess_reopened.when_idle()
             assert "Skill v2 UPDATED" in proto.requests[2]["payload"]["messages"][0]["content"]
+            await sess_reopened.close()
 
-            # Refreshing to an EMPTY skill set overwrites skills.json with empty JSON!
-            p_empty = define_profile(id="main", instructions="M", models={"default": "prov/fast"})
+            # Refreshing to an EMPTY skill set on an open session with no pinned sk1 overwrites skills.json with empty v2!
+            sess_unpinned = await srv.create_session(profile_id="main", session_id="sk-sess-unpinned", skills=[])
             res_empty = await srv.update_surface(profiles=[p_empty], refresh_open_session_skills=True)
             assert res_empty["skillsRefreshed"] is True
-            sp_path = session_paths_of(tmp_path / "data", StorageOptions(), "sk-sess").skills_path
-            assert json.loads(sp_path.read_text(encoding="utf-8"))["bodies"] == {}
-            await sess_reopened.close()
+            sp_path = session_paths_of(tmp_path / "data", StorageOptions(), "sk-sess-unpinned").skills_path
+            parsed_sp = json.loads(sp_path.read_text(encoding="utf-8"))
+            assert parsed_sp["version"] == 2
+            assert parsed_sp["skills"] == {}
+            await sess_unpinned.close()
         finally:
             await srv.close()
 
@@ -2327,8 +2348,8 @@ def test_r1_p1_4_and_p2_regressions(tmp_path: Path):
             await sess_a.close()
             await sess_b.close()
 
-            # P2-4: Rejected v4/v6 journal with incomplete trailing bytes -> 409 with ZERO bytes modified!
-            for bad_ver, sid in ((4, "legacy-v4-tail"), (6, "future-v6-tail")):
+            # P2-4: Rejected v4/v5/v7 journal with incomplete trailing bytes -> 409 with ZERO bytes modified!
+            for bad_ver, sid in ((4, "legacy-v4-tail"), (5, "legacy-v5-tail"), (7, "future-v7-tail")):
                 paths = session_paths_of(tmp_path / "srv", srv.storage, sid)
                 paths.journal_path.parent.mkdir(parents=True, exist_ok=True)
                 line1 = json.dumps({
@@ -2353,7 +2374,7 @@ def test_r1_p1_4_and_p2_regressions(tmp_path: Path):
                     await srv.open_session(sid)
                 assert ei_open.value.status == 409
                 assert ei_open.value.code == "session-schema-unsupported"
-                assert ei_open.value.details == {"found": bad_ver, "supported": 5}
+                assert ei_open.value.details == {"found": bad_ver, "supported": 6}
                 assert paths.journal_path.read_bytes() == raw_payload
                 assert not paths.index_dir.exists()
 

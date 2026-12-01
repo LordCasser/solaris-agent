@@ -2,17 +2,15 @@
 //! (`read_artifact`, `recall_context`, `search_tools`, `search_skills`, `load_skill`, `task_board`,
 //! and `background_task`).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::definitions::skill::is_valid_skill_id;
 use crate::definitions::{BoxFuture, DEFAULT_ASK_TIMEOUT_MS, ProfileDefinition};
 use crate::errors::{Error, Result};
-use crate::records::conversation::{
-    conversation_change, is_descendant_in_records, load_compaction_view,
-};
+use crate::records::conversation::{is_descendant_in_records, load_compaction_view};
 use crate::records::task_board::{
     apply_task_board_update, empty_task_board_summary, load_task_board, task_board_change,
 };
@@ -25,10 +23,16 @@ use crate::runtime::taskboard::{
     TaskBoardToolArgs, can_read_conversation_task_board, parse_task_board_arguments,
 };
 use crate::runtime::tools::arguments::reference_prepared;
-use crate::runtime::tools::evidence::read_artifact_slice;
+use crate::runtime::tools::evidence::{
+    DEFAULT_READ_ARTIFACT_LIMIT, SKILL_INLINE_RECEIPT_BYTES, read_artifact_slice, store_evidence,
+};
+use crate::runtime::tools::projection::format_skill_overflow_receipt;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::runtime::tools::registry::evaluate_conversation_tools;
-use crate::surface::skills::{load_skill_body_from_snapshot, search_discoverable_skills};
+use crate::surface::skills::{
+    DEFAULT_SEARCH_SKILLS_LIMIT, LoadedSkillSnapshot, read_skill_blob_verified,
+    search_allowed_skills,
+};
 use crate::surface::{EffectiveSurface, HostSurfaceSnapshot};
 use crate::util::time::now;
 
@@ -324,6 +328,7 @@ impl ConversationTurnDriver {
         let drv_s = Arc::clone(self);
         let babort_s = ctx.batch_abort_rx.clone();
         let pinned_core_b = Arc::clone(&ctx.pinned_core);
+        let pinned_skill_b = Arc::clone(&ctx.pinned_skill_snapshot);
 
         let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
             Box::pin(async move {
@@ -351,22 +356,24 @@ impl ConversationTurnDriver {
                 match drv_s
                     .execute_builtin(
                         &sys_role,
+                        &e_s.call_ref,
                         &rp_s,
                         &prof_s,
                         &pinned_core_b,
+                        &pinned_skill_b,
                         &call_cancel,
                         &babort_s,
                     )
                     .await
                 {
-                    Ok((content, ev)) => cct_s(
+                    Ok((content, ev, cont)) => cct_s(
                         &e_s,
                         "succeeded",
                         content,
                         false,
                         Some(&rp_s),
                         Some(ev),
-                        None,
+                        cont,
                         None,
                         None,
                         Some(true),
@@ -423,30 +430,43 @@ impl ConversationTurnDriver {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_builtin(
         &self,
         system_role: &str,
+        call_ref: &str,
         raw_parsed: &Value,
         profile: &ProfileDefinition,
         pinned_core: &Arc<HostSurfaceSnapshot>,
+        pinned_skill_snapshot: &Arc<LoadedSkillSnapshot>,
         call_cancel: &watch::Receiver<bool>,
         batch_abort: &watch::Receiver<bool>,
-    ) -> Result<(String, Value)> {
+    ) -> Result<(String, Value, Option<Value>)> {
         match system_role {
             "read-artifact" => {
-                let cref = raw_parsed["callRef"]
-                    .as_str()
+                let obj = raw_parsed
+                    .as_object()
+                    .ok_or_else(|| Error::new("invalid-arguments", 400))?;
+                for k in obj.keys() {
+                    if !matches!(k.as_str(), "artifactRef" | "offset" | "limit") {
+                        return Err(Error::new("invalid-arguments", 400)
+                            .with_details(json!({"field": k})));
+                    }
+                }
+                let aref = obj
+                    .get("artifactRef")
+                    .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| Error::new("invalid-arguments", 400))?;
-                let offset = match raw_parsed.get("offset") {
+                let offset = match obj.get("offset") {
                     None | Some(Value::Null) => 0usize,
                     Some(v) => v
                         .as_u64()
                         .ok_or_else(|| Error::new("invalid-arguments", 400))?
                         as usize,
                 };
-                let limit = match raw_parsed.get("limit") {
-                    None | Some(Value::Null) => 8_000usize,
+                let limit = match obj.get("limit") {
+                    None | Some(Value::Null) => DEFAULT_READ_ARTIFACT_LIMIT,
                     Some(v) => v
                         .as_u64()
                         .filter(|n| *n >= 1)
@@ -458,17 +478,18 @@ impl ConversationTurnDriver {
                         st.journal.records(),
                         self.core.artifacts_dir(),
                         &self.cid,
-                        cref,
+                        aref,
                         offset,
                         limit,
                     )
                 })?;
-                Ok((res.to_string(), json!({"value": res})))
+                // Terminal paging primitive: NEVER re-truncated, NEVER creates secondary artifact.
+                Ok((res.to_string(), json!({"value": res}), None))
             }
             "recall" => {
                 let parsed = parse_recall_arguments(raw_parsed)?;
                 let res = run_recall_context(&self.core, &self.cid, &parsed).await?;
-                Ok((res.to_string(), json!({"value": res})))
+                Ok((res.to_string(), json!({"value": res}), None))
             }
             "search-tools" => {
                 let query = raw_parsed["query"]
@@ -499,6 +520,7 @@ impl ConversationTurnDriver {
                         &sess_ov,
                         &st.memory_overrides,
                         &st.journal,
+                        pinned_skill_snapshot,
                         has_comp,
                         has_bg,
                     );
@@ -528,69 +550,111 @@ impl ConversationTurnDriver {
                     }
                     Ok(json!({"tools": matches, "admitted": admitted}))
                 })?;
-                Ok((res.to_string(), json!({"value": res})))
+                Ok((res.to_string(), json!({"value": res}), None))
             }
             "skill-search" => {
-                let query = raw_parsed["query"]
-                    .as_str()
+                let obj = raw_parsed
+                    .as_object()
                     .ok_or_else(|| Error::new("invalid-arguments", 400))?;
-                let limit = raw_parsed["limit"].as_u64().unwrap_or(8) as usize;
-                let hits = self.core.with_state(|st| {
-                    Ok(search_discoverable_skills(
-                        profile,
-                        &st.skill_snapshot,
-                        query,
-                        limit,
-                    ))
+                for k in obj.keys() {
+                    if !matches!(k.as_str(), "query" | "prefix" | "limit") {
+                        return Err(Error::new("invalid-arguments", 400)
+                            .with_details(json!({"field": k})));
+                    }
+                }
+                let query = obj
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::new("invalid-arguments", 400))?;
+                let prefix = match obj.get("prefix") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| Error::new("invalid-arguments", 400))?,
+                    ),
+                };
+                let limit = match obj.get("limit") {
+                    None | Some(Value::Null) => DEFAULT_SEARCH_SKILLS_LIMIT,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|n| *n >= 1)
+                        .ok_or_else(|| Error::new("invalid-arguments", 400))?
+                        as usize,
+                };
+                let loaded_ids = self.core.with_state(|st| {
+                    Ok(st
+                        .get_conversation(&self.cid)
+                        .and_then(|c| c["activeBinding"]["loadedSkills"].as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Vec<String>>())
                 })?;
-                let res = json!({"skills": hits});
-                Ok((res.to_string(), json!({"value": res})))
+                let res = search_allowed_skills(
+                    &profile.id,
+                    &loaded_ids,
+                    pinned_skill_snapshot,
+                    query,
+                    prefix,
+                    limit,
+                )?;
+                Ok((res.to_string(), json!({"value": res}), None))
             }
             "skill-load" => {
-                let sid = raw_parsed["skillId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
+                let obj = raw_parsed
+                    .as_object()
                     .ok_or_else(|| Error::new("invalid-arguments", 400))?;
-                let k = profile
-                    .knowledge
-                    .as_ref()
-                    .ok_or_else(|| Error::new("invalid-arguments", 404))?;
-                let mut allowed: HashSet<&str> =
-                    k.on_demand_skills.iter().map(String::as_str).collect();
-                if let Some(ref d) = k.discoverable_skills {
-                    for e in &d.entries {
-                        allowed.insert(&e.id);
+                for k in obj.keys() {
+                    if k != "id" {
+                        return Err(Error::new("invalid-arguments", 400)
+                            .with_details(json!({"field": k})));
                     }
                 }
-                if !allowed.contains(sid) {
+                let sid = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_valid_skill_id(s))
+                    .ok_or_else(|| Error::new("invalid-arguments", 400))?;
+                let allowed_set = pinned_skill_snapshot.allowed_skill_set_for(&profile.id);
+                let Some(entry) = pinned_skill_snapshot
+                    .skills
+                    .get(sid)
+                    .filter(|_| allowed_set.contains(sid))
+                else {
                     return Err(
-                        Error::new("invalid-arguments", 404).with_details(json!({"skillId": sid})),
+                        Error::new("skill-not-found", 404).with_details(json!({"skillId": sid}))
                     );
+                };
+                // KV-cache-safe: read verified CAS blob and return directly as `role: "tool"` tail receipt.
+                // NEVER mutate `activeBinding.loadedSkills` or Layer 3 system prompt!
+                let body = read_skill_blob_verified(self.core.data_dir(), &entry.sha256)?;
+                let mut receipt_obj = json!({
+                    "id": entry.id,
+                    "name": entry.name,
+                    "description": entry.description,
+                    "content": body,
+                });
+                if let Some(ref compat) = entry.compatibility {
+                    receipt_obj["compatibility"] = json!(compat);
                 }
-                let text = self.core.with_state(|st| -> Result<String> {
-                    let body = load_skill_body_from_snapshot(profile, sid, &st.skill_snapshot)
-                        .ok_or_else(|| {
-                            Error::new("invalid-arguments", 404)
-                                .with_details(json!({"skillId": sid}))
-                        })?;
-                    if let Some(mut upd) = st.get_conversation(&self.cid) {
-                        let mut loaded: Vec<String> = upd["activeBinding"]["loadedSkills"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect();
-                        if !loaded.iter().any(|x| x == sid) {
-                            loaded.push(sid.to_owned());
-                            upd["activeBinding"]["loadedSkills"] = json!(loaded);
-                            upd["updatedAt"] = json!(now());
-                            st.commit_changes(&[conversation_change(upd)])?;
-                        }
-                    }
-                    Ok(body)
-                })?;
-                let res = json!({"skillId": sid, "loaded": true, "length": text.chars().count()});
-                Ok((res.to_string(), json!({"value": res})))
+                if !entry.resources.is_empty() {
+                    let paths: Vec<&str> = entry.resources.iter().map(|r| r.path.as_str()).collect();
+                    receipt_obj["resources"] = json!(paths);
+                }
+                let receipt_str = receipt_obj.to_string();
+                if receipt_str.len() <= SKILL_INLINE_RECEIPT_BYTES {
+                    let ev = store_evidence(&receipt_obj, self.core.artifacts_dir())?;
+                    Ok((receipt_str, ev, None))
+                } else {
+                    let (preview_str, preview_val, cont) = format_skill_overflow_receipt(
+                        entry,
+                        &body,
+                        self.core.session_id(),
+                        call_ref,
+                        self.core.artifacts_dir(),
+                    )?;
+                    Ok((preview_str, json!({"value": preview_val}), Some(cont)))
+                }
             }
             "background-task" => {
                 let res = self
@@ -598,7 +662,7 @@ impl ConversationTurnDriver {
                     .background_tasks()
                     .execute_tool(&self.cid, raw_parsed, call_cancel, batch_abort, &self.cancel_rx)
                     .await?;
-                Ok((res.to_string(), json!({"value": res})))
+                Ok((res.to_string(), json!({"value": res}), None))
             }
             "task-board" => match parse_task_board_arguments(raw_parsed)? {
                 TaskBoardToolArgs::Update {
@@ -646,7 +710,7 @@ impl ConversationTurnDriver {
                         "summary": updated["summary"],
                         "items": updated["items"],
                     });
-                    Ok((val.to_string(), json!({"value": val})))
+                    Ok((val.to_string(), json!({"value": val}), None))
                 }
                 TaskBoardToolArgs::Read { conversation_id } => {
                     let target_id = conversation_id.unwrap_or_else(|| self.cid.clone());
@@ -688,7 +752,7 @@ impl ConversationTurnDriver {
                         };
                         Ok(out)
                     })?;
-                    Ok((val.to_string(), json!({"value": val})))
+                    Ok((val.to_string(), json!({"value": val}), None))
                 }
             },
             _ => Err(Error::new("unknown-tool", 400)),

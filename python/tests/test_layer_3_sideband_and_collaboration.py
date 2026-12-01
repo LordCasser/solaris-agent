@@ -121,18 +121,18 @@ def test_p0_9_and_p1_9_collaboration_ask_closed_send_artifact_ownership_and_3nod
                     "toolCalls": [{"id": "pr1", "name": "produce", "arguments": "{}"}],
                 }
             if last.startswith("read artifact:"):
-                cref = last.split(":", 1)[1]
+                aref = last.split(":", 1)[1]
                 return {
                     "text": "", "stop": "tools",
-                    "toolCalls": [{"id": "ra1", "name": "read_artifact", "arguments": json.dumps({"callRef": cref})}],
+                    "toolCalls": [{"id": "ra1", "name": "read_artifact", "arguments": json.dumps({"artifactRef": aref})}],
                 }
             if last.startswith("send artifact:"):
-                cref = last.split(":", 1)[1]
+                aref = last.split(":", 1)[1]
                 return {
                     "text": "", "stop": "tools",
                     "toolCalls": [{
                         "id": "sd1", "name": "conversation_send",
-                        "arguments": json.dumps({"targetId": "p1", "content": "check artifact", "artifactRefs": [cref], "autoWake": True}),
+                        "arguments": json.dumps({"targetId": "p1", "content": "check artifact", "artifactRefs": [aref], "autoWake": True}),
                     }],
                 }
             return {"text": "ok", "stop": "stop"}
@@ -187,13 +187,13 @@ def test_p0_9_and_p1_9_collaboration_ask_closed_send_artifact_ownership_and_3nod
             await sess.submit("make artifact")
             await sess.when_idle()
             prod_fact = next(f for f in sess.tool_facts("main") if f["name"] == "produce")
-            prod_ref = prod_fact["callRef"]
+            prod_ref = prod_fact["artifactRef"]
 
             p1 = await sess.conversations.create(profile_id="peer", parent_id="main", conversation_id="p1")
             await p1.submit(f"read artifact:{prod_ref}")
             await sess.when_idle()
             p1_ra1 = next(f for f in sess.tool_facts("p1") if f["name"] == "read_artifact")
-            assert p1_ra1["status"] == "failed" and p1_ra1["error"]["code"] == "artifact-forbidden"
+            assert p1_ra1["status"] == "failed" and p1_ra1["error"]["code"] == "artifact-not-found"
 
             # Now send artifact ref via conversation_send (auto-wakes p1 and delivers inbox as synthetic exchange!)
             await sess.submit(f"send artifact:{prod_ref}")

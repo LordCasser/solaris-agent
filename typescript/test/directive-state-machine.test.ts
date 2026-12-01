@@ -77,13 +77,13 @@ test('Stage 1 rejects duplicate behavior slots; Stage 2 joint preflight fails at
     (e: unknown) => e instanceof ServiceError && e.code === 'invalid-directive' && e.status === 400,
   );
 
-  // Stage 2: unknown preset -> invalid-instructions-preset
+  // Stage 2: unknown preset -> invalid-instruction-preset
   await assert.rejects(
     main.directive('followUp', [
       { type: 'instructions', preset: 'nonexistent' },
       { type: 'message', content: 'hi' },
     ]),
-    (e: unknown) => e instanceof ServiceError && e.code === 'invalid-instructions-preset',
+    (e: unknown) => e instanceof ServiceError && e.code === 'invalid-instruction-preset',
   );
 
   // Stage 2: maxOutputTokens above model cap -> max-output-tokens-exceeded

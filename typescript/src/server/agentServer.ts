@@ -11,6 +11,11 @@ import {
 import { dirname, join } from 'node:path';
 import type { ProfileDefinition } from '../definitions/profile.js';
 import { type Provider } from '../definitions/provider.js';
+import type {
+  ListSkillsFilter,
+  SkillDefinition,
+  SkillSummary,
+} from '../definitions/skill.js';
 import { type ToolDefinition } from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { defaultProtocol } from '../llm/defaultProtocol.js';
@@ -18,8 +23,6 @@ import type { ProviderProtocol } from '../llm/types.js';
 import { convertFace, type McpToolSource } from '../runtime/tools/mcpTool.js';
 import {
   assertSupportedSessionSchema,
-  CONVERSATION_PREFIX,
-  parseConversationRecord,
   validateConversationMetadata,
 } from '../records/conversation.js';
 import type { TaskBoardItemInput } from '../records/taskBoard.js';
@@ -29,8 +32,9 @@ import type { TopologyPolicy } from '../session/registry.js';
 import {
   Session,
   type ResolveCredential,
-  type ResolveSpawnMetadata,
-  type ResolveSpawnMetadataContext,
+  type ResolveSpawn,
+  type SpawnResolution,
+  type SpawnResolveContext,
 } from '../session/session.js';
 import {
   persistedSessionIdOf,
@@ -51,11 +55,17 @@ import {
   type StorageOptions,
 } from '../storage/layout.js';
 import { cleanupLockArtifacts, VolumeLock } from '../storage/lock.js';
-import { implementationHash, sessionImplementationDescriptor } from '../surface/implementation.js';
+import {
+  extractActiveBranchImplementationSeeds,
+  implementationHash,
+  sessionImplementationDescriptor,
+  type ActiveBranchImplementationSeeds,
+} from '../surface/implementation.js';
 import { removeSkillSnapshot } from '../surface/skills.js';
 import {
   buildHostSurfaceSnapshot,
   CommitMutex,
+  listServerSkills,
   ToolRetirementTracker,
   type HostSurfaceSnapshot,
   type ToolGroupUpdate,
@@ -72,10 +82,14 @@ import { isJsonObject, onlyKeys } from '../util/json.js';
 import { executeSurfaceUpdate, SurfaceReadWriteGate } from './surfaceUpdate.js';
 
 export type {
+  ListSkillsFilter,
   ListToolsFilter,
-  ResolveSpawnMetadata,
-  ResolveSpawnMetadataContext,
+  ResolveSpawn,
   ServerToolView,
+  SkillDefinition,
+  SkillSummary,
+  SpawnResolution,
+  SpawnResolveContext,
   StorageLayoutMode,
   StorageLockScope,
   StorageOptions,
@@ -91,12 +105,13 @@ export type AgentServerOptions = {
   readonly providers: readonly Provider[];
   readonly registeredTools?: readonly ToolDefinition[];
   readonly toolGroups?: Readonly<Record<string, ToolGroupUpdate>>;
+  readonly skills?: readonly SkillDefinition[];
   readonly mcpSources?: readonly McpToolSource[];
   readonly resolveCredential: ResolveCredential;
   readonly protocol?: ProviderProtocol;
   readonly workspaceInstructions?: string;
   readonly onInteraction?: InteractionHook;
-  readonly resolveSpawnMetadata?: ResolveSpawnMetadata;
+  readonly resolveSpawn?: ResolveSpawn;
   readonly topologyPolicy?: TopologyPolicy;
   readonly defaultProfileId?: string;
 };
@@ -105,6 +120,8 @@ export type CreateSessionOptions = {
   readonly sessionId?: string;
   readonly profileId?: string;
   readonly metadata?: Record<string, unknown>;
+  readonly skills?: readonly string[];
+  readonly instructionPreset?: string;
   readonly initialTasks?: readonly TaskBoardItemInput[];
   readonly maxSessionTokens?: number | null;
 };
@@ -123,6 +140,7 @@ export type AgentServer = {
   listSessions(): string[];
   profiles(): readonly ProfileDefinition[];
   listTools(filter?: ListToolsFilter): ServerToolView[];
+  listSkills(filter?: ListSkillsFilter): SkillSummary[];
   updateSurface(patch: UpdateSurfacePatch): Promise<UpdateSurfaceResult>;
   close(): Promise<void>;
 };
@@ -156,11 +174,17 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
   if (typeof options.resolveCredential !== 'function') {
     throw new ServiceError('invalid-server-config', 400, { field: 'resolveCredential' });
   }
-  if (options.resolveSpawnMetadata !== undefined && typeof options.resolveSpawnMetadata !== 'function') {
+  if (Object.hasOwn(options, 'resolveSpawnMetadata')) {
     throw new ServiceError('invalid-server-config', 400, { field: 'resolveSpawnMetadata' });
+  }
+  if (options.resolveSpawn !== undefined && typeof options.resolveSpawn !== 'function') {
+    throw new ServiceError('invalid-server-config', 400, { field: 'resolveSpawn' });
   }
   if (options.toolGroups !== undefined && !isJsonObject(options.toolGroups)) {
     throw new ServiceError('invalid-tool', 400, { field: 'toolGroups' });
+  }
+  if (options.skills !== undefined && !Array.isArray(options.skills)) {
+    throw new ServiceError('invalid-skill', 400, { field: 'skills' });
   }
   const storage = resolveStorageOptions(options.storage);
   const mcpSources = [...(options.mcpSources ?? [])];
@@ -177,6 +201,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       startupMcpTools: [],
       staticRegisteredTools: options.registeredTools ?? [],
       ...(options.toolGroups === undefined ? {} : { toolGroupPatch: options.toolGroups }),
+      ...(options.skills === undefined ? {} : { skills: options.skills }),
       workspaceInstructions: options.workspaceInstructions,
     });
   } else {
@@ -193,6 +218,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       startupMcpTools: [],
       staticRegisteredTools: options.registeredTools ?? [],
       ...(options.toolGroups === undefined ? {} : { toolGroupPatch: options.toolGroups }),
+      ...(options.skills === undefined ? {} : { skills: options.skills }),
       workspaceInstructions: options.workspaceInstructions,
     });
   }
@@ -251,6 +277,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         startupMcpTools,
         staticRegisteredTools: options.registeredTools ?? [],
         ...(options.toolGroups === undefined ? {} : { toolGroupPatch: options.toolGroups }),
+        ...(options.skills === undefined ? {} : { skills: options.skills }),
         workspaceInstructions: options.workspaceInstructions,
       });
     }
@@ -271,19 +298,23 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
   const updateMutex = new CommitMutex();
   const surfaceGate = new SurfaceReadWriteGate();
 
-  const availableHashForSurface = (surface: HostSurfaceSnapshot, seedProfileIds: string | Iterable<string>): string => {
-    const descriptor = sessionImplementationDescriptor(
-      seedProfileIds,
-      surface.profiles,
-      surface.providers,
-      surface.coreTools,
-      surface.workspaceInstructions,
-    );
+  const availableHashForSurface = (
+    surface: HostSurfaceSnapshot,
+    seeds: ActiveBranchImplementationSeeds,
+  ): string => {
+    const descriptor = sessionImplementationDescriptor({
+      rootProfileId: seeds.rootProfileId,
+      seedProfileIds: seeds.seedProfileIds,
+      boundModelKeys: seeds.boundModelKeys,
+      profiles: surface.profiles,
+      modelCatalog: surface.modelCatalog,
+      coreTools: surface.coreTools,
+    });
     return implementationHash(descriptor);
   };
 
-  const availableHashFor = (seedProfileIds: string | Iterable<string>): string =>
-    availableHashForSurface(currentSurface, seedProfileIds);
+  const availableHashFor = (seeds: ActiveBranchImplementationSeeds): string =>
+    availableHashForSurface(currentSurface, seeds);
 
   const openSessions = new Map<string, Session>();
   const openByIdentity = new Map<string, string>();
@@ -512,16 +543,16 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         throw new ServiceError('session-not-found', 404, { sessionId });
       }
       assertSupportedSessionSchema(journal.records);
-      const persistedProfileIds = new Set<string>();
-      for (const [key, val] of journal.records) {
-        if (!key.startsWith(CONVERSATION_PREFIX) || !isJsonObject(val)) continue;
-        const cid = key.slice(CONVERSATION_PREFIX.length);
-        persistedProfileIds.add(parseConversationRecord(cid, val).profileKey);
-      }
-      if (persistedProfileIds.size === 0) persistedProfileIds.add(currentSurface.defaultProfileId);
-      const availableHash = availableHashFor(persistedProfileIds);
+      const timeline = checkedTimeline(journal.records);
+      const range = visible(timeline);
+      const branchRecords = range === null || range.seqs === null
+        ? journal.records
+        : journal.snapshot({ seqs: range.seqs });
+      const seeds = extractActiveBranchImplementationSeeds(branchRecords, currentSurface.defaultProfileId);
+      const availableHash = availableHashFor(seeds);
       const session = new Session({
         sessionId,
+        dataDir: options.dataDir,
         journal,
         getSurface: () => currentSurface,
         serverToken,
@@ -529,9 +560,9 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         protocol: options.protocol ?? defaultProtocol,
         resolveCredential: options.resolveCredential,
         availableHash,
-        computeAvailableHash: profileIds => availableHashFor(profileIds),
+        computeAvailableHash: s => availableHashFor(s),
         onInteraction: options.onInteraction,
-        resolveSpawnMetadata: options.resolveSpawnMetadata,
+        resolveSpawn: options.resolveSpawn,
         topologyPolicy: options.topologyPolicy,
         artifactsDir: paths.artifactsDir,
         skillsPath: paths.skillsPath,
@@ -598,7 +629,12 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         } else {
           dirCreated = paths.sessionDir !== null && !existsSync(paths.sessionDir);
         }
-        const availableHash = availableHashFor(profileId);
+        const profile = currentSurface.profiles.get(profileId)!;
+        const availableHash = availableHashFor({
+          rootProfileId: profileId,
+          seedProfileIds: [profileId],
+          boundModelKeys: [profile.models.default],
+        });
         let journal: Journal | null = null;
         try {
           journal = new Journal(paths.journalPath, {
@@ -609,6 +645,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
           const session = Session.create(
             {
               sessionId,
+              dataDir: options.dataDir,
               journal,
               getSurface: () => currentSurface,
               serverToken,
@@ -616,9 +653,9 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
               protocol: options.protocol ?? defaultProtocol,
               resolveCredential: options.resolveCredential,
               availableHash,
-              computeAvailableHash: profileIds => availableHashFor(profileIds),
+              computeAvailableHash: s => availableHashFor(s),
               onInteraction: options.onInteraction,
-              resolveSpawnMetadata: options.resolveSpawnMetadata,
+              resolveSpawn: options.resolveSpawn,
               topologyPolicy: options.topologyPolicy,
               artifactsDir: paths.artifactsDir,
               skillsPath: paths.skillsPath,
@@ -633,6 +670,8 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
             {
               profileId,
               metadata: createOpts.metadata,
+              skills: createOpts.skills,
+              instructionPreset: createOpts.instructionPreset,
               initialTasks: createOpts.initialTasks,
               maxSessionTokens: createOpts.maxSessionTokens,
             },
@@ -931,9 +970,15 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       return listServerTools(currentSurface, filter);
     },
 
+    listSkills(filter?: ListSkillsFilter): SkillSummary[] {
+      assertOpen();
+      return listServerSkills(currentSurface, filter);
+    },
+
     updateSurface(patch: UpdateSurfacePatch): Promise<UpdateSurfaceResult> {
       return executeSurfaceUpdate(
         {
+          dataDir: options.dataDir,
           serverToken,
           updateMutex,
           surfaceGate,

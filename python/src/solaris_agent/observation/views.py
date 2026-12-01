@@ -22,9 +22,13 @@ from ..runtime.context.messages import assemble_system_prompt, build_model_messa
 from ..runtime.context.request import append_layer7_notices, build_wire_payload, collect_layer7_notices
 from ..runtime.context.selection import lookup_catalog_model, resolve_context_budget
 from ..runtime.context.units import build_logical_units
-from ..runtime.tools.evidence import has_delivered_inbox_artifacts, load_evidence_value
+from ..runtime.tools.evidence import (
+    has_delivered_inbox_artifacts,
+    has_own_persisted_artifacts,
+    load_evidence_value,
+)
 from ..runtime.context.tool_assembly import assemble_conversation_tools
-from ..surface.skills import load_active_skills, render_skill_catalog
+from ..surface.skills import load_active_skills
 from ..util.json_copy import clone
 
 
@@ -62,6 +66,10 @@ def project_tool_facts(
             fact["evidenceBytes"] = val["evidence"].get("bytes")
             if "artifactRef" in val["evidence"]:
                 fact["artifactRef"] = val["evidence"]["artifactRef"]
+        if isinstance(val.get("continuation"), dict):
+            fact["continuation"] = clone(val["continuation"])
+            if "artifactRef" not in fact and isinstance(val["continuation"].get("p1"), str):
+                fact["artifactRef"] = val["continuation"]["p1"]
         items.append(fact)
     sliced = items[cursor:]
     if limit is not None:
@@ -242,19 +250,20 @@ def project_live_conversation_budget_and_context(
         profile=profile,
         conv_record=conv,
         surface=session.surface,
+        skill_snapshot=session.skill_snapshot,
         memory_overrides=session._memory_overrides,
         session_overrides=load_session_overrides(session.records),
         journal=session.journal,
         has_compaction_view=has_compacted_span,
         has_inbox_artifacts=has_delivered_inbox_artifacts(session.records, conversation_id),
+        has_own_persisted_artifacts=has_own_persisted_artifacts(session.records, conversation_id),
         has_active_background_tasks=session.background_tasks.has_active_for_conversation(conversation_id),
     )
     loaded_skills = load_active_skills(
-        profile,
         active_binding.get("loadedSkills") or [],
         skill_snapshot=session.skill_snapshot,
     )
-    catalog_text = render_skill_catalog(profile)
+    catalog_text = assembled["skill_disclosure"]["catalog_text"]
     sys_prompt = assemble_system_prompt(
         profile=profile,
         active_binding=active_binding,

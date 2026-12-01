@@ -38,7 +38,7 @@ use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::runtime::tools::schema::argument_violation;
 use crate::surface::EffectiveSurface;
-use crate::surface::skills::{load_active_skills, render_skill_catalog};
+use crate::surface::skills::{evaluate_skill_disclosure, load_active_skills};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
 
@@ -241,7 +241,7 @@ pub(crate) async fn run_sideband(
         let eff_surface = EffectiveSurface::from_single(Arc::clone(&surface_snap));
         let profile_key = conv["profileKey"].as_str().unwrap_or_default();
         let profile = surface_snap.profiles.get(profile_key).ok_or_else(|| {
-            Error::new("unknown-profile", 404).with_details(json!({"profileId": profile_key}))
+            Error::new("profile-not-found", 404).with_details(json!({"profileId": profile_key}))
         })?;
         let active_binding = &conv["activeBinding"];
         let comp_override_model = profile
@@ -349,6 +349,7 @@ pub(crate) async fn run_sideband(
             &sess_ov,
             &st.memory_overrides,
             &st.journal,
+            &st.skill_snapshot,
             has_compact_span(comp_view.as_ref()),
             has_bg,
         );
@@ -358,8 +359,18 @@ pub(crate) async fn run_sideband(
             .flatten()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
-        let loaded_skills = load_active_skills(profile, &loaded_skill_ids, &st.skill_snapshot);
-        let catalog_text = render_skill_catalog(profile, &st.skill_snapshot);
+        let loaded_skills = load_active_skills(
+            &loaded_skill_ids,
+            &st.skill_snapshot,
+            core.data_dir(),
+        )?;
+        // Prefix parity for `Inherit`; `Disabled` sideband omits extra skill search catalog text.
+        let catalog_text = if opts.tools_mode == SidebandToolsMode::Disabled {
+            None
+        } else {
+            evaluate_skill_disclosure(&profile.id, &loaded_skill_ids, &st.skill_snapshot)
+                .catalog_text
+        };
         let system_prompt = assemble_system_prompt(
             profile,
             eff_surface.workspace_instructions(),

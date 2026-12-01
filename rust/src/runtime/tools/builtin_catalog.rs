@@ -41,14 +41,15 @@ fn builtin_stub(
 pub(crate) fn build_read_artifact_tool() -> ToolDefinition {
     builtin_stub(
         "read_artifact",
-        "Read a character slice from a previously persisted tool call output artifact.",
+        "Read a UTF-8 byte slice from a previously persisted tool or skill output artifact.",
         json!({
             "type": "object",
-            "required": ["callRef"],
+            "required": ["artifactRef"],
+            "additionalProperties": false,
             "properties": {
-                "callRef": {"type": "string", "minLength": 1},
+                "artifactRef": {"type": "string", "minLength": 1},
                 "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 32000},
+                "limit": {"type": "integer", "minimum": 1},
             }
         }),
         "read-artifact",
@@ -94,13 +95,15 @@ pub(crate) fn build_search_tools_tool() -> ToolDefinition {
 pub(crate) fn build_search_skills_tool() -> ToolDefinition {
     builtin_stub(
         "search_skills",
-        "Search the discoverable skills catalog for relevant operational guidance.",
+        "Search on-demand skills available to this conversation by query and optional prefix.",
         json!({
             "type": "object",
             "required": ["query"],
+            "additionalProperties": false,
             "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                "query": {"type": "string", "minLength": 1},
+                "prefix": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
             }
         }),
         "skill-search",
@@ -111,11 +114,12 @@ pub(crate) fn build_search_skills_tool() -> ToolDefinition {
 pub(crate) fn build_load_skill_tool() -> ToolDefinition {
     builtin_stub(
         "load_skill",
-        "Load a declared skill's full Markdown instructions into this conversation's active context.",
+        "Load a skill's full Markdown instructions by ID and return them directly in the tool receipt.",
         json!({
             "type": "object",
-            "required": ["skillId"],
-            "properties": {"skillId": {"type": "string", "minLength": 1}}
+            "required": ["id"],
+            "additionalProperties": false,
+            "properties": {"id": {"type": "string", "minLength": 1}}
         }),
         "skill-load",
         true,
@@ -139,6 +143,11 @@ pub(crate) fn build_conversation_spawn_tool() -> ToolDefinition {
                 "remainingDepth": {"type": "integer", "minimum": 0},
                 "allowAskUser": {"type": "boolean"},
                 "tools": {"type": "array", "items": {"type": "string"}},
+                "skills": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {"type": "string", "minLength": 1},
+                },
                 "model": {"type": "string"},
                 "instructions": {"type": "string"},
             }
@@ -291,10 +300,5 @@ pub(crate) fn build_task_board_tool() -> ToolDefinition {
         "task-board",
         false,
     )
-}
-
-/// Zero-copy schema passthrough under unified single-mode async tool scheduling (Layer 2).
-pub(crate) fn project_scheduling_schema(schema: &Value) -> Value {
-    schema.clone()
 }
 

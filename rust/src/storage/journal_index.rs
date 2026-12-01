@@ -233,7 +233,7 @@ pub(crate) struct AcceptedSource {
 #[derive(Clone, Debug)]
 pub(crate) enum SourceVerdict {
     Accept(AcceptedSource),
-    Reject(RejectReason),
+    Reject(#[allow(dead_code)] RejectReason),
 }
 
 pub(crate) fn index_directory_for(journal_path: &Path) -> PathBuf {
@@ -309,6 +309,7 @@ pub(crate) fn fold_rows_latest(rows: &[IndexRow], through_seq: u64) -> String {
     fold_state_digest(latest.into_iter().collect())
 }
 
+#[cfg(test)]
 pub(crate) fn state_digest_of_records(records: &BTreeMap<String, Value>) -> Result<String> {
     let mut entries = Vec::with_capacity(records.len());
     for (id, value) in records {

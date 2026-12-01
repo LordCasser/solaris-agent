@@ -18,6 +18,7 @@ pub(crate) fn build_inbox_record(
     content: &str,
     artifact_refs: Option<&[String]>,
     call_ref: Option<&str>,
+    artifact_origins: Option<&BTreeMap<String, String>>,
 ) -> Value {
     let mut rec = json!({
         "messageId": new_ref(),
@@ -35,6 +36,11 @@ pub(crate) fn build_inbox_record(
     }
     if let Some(cr) = call_ref {
         rec["sourceCallRef"] = json!(cr);
+    }
+    if let Some(origins) = artifact_origins
+        && !origins.is_empty()
+    {
+        rec["artifactOrigins"] = json!(origins);
     }
     rec
 }
@@ -57,6 +63,8 @@ pub(crate) fn build_or_coalesce_external_inbox_record(
     content: &str,
     data: Option<&Value>,
     artifact_refs: Option<&[String]>,
+    source_call_ref: Option<&str>,
+    artifact_origins: Option<&BTreeMap<String, String>>,
     coalesce_key: Option<&str>,
     wake: &str,
 ) -> (Value, bool, u64, String) {
@@ -103,6 +111,41 @@ pub(crate) fn build_or_coalesce_external_inbox_record(
                 } else if let Some(obj) = updated.as_object_mut() {
                     obj.remove("artifactRefs");
                 }
+                let mut merged_origins: BTreeMap<String, String> = BTreeMap::new();
+                if let Some(prev_map) = updated.get("artifactOrigins").and_then(Value::as_object) {
+                    for (k, v) in prev_map {
+                        if let Some(s) = v.as_str()
+                            && !s.is_empty()
+                        {
+                            merged_origins.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
+                if let Some(origins) = artifact_origins {
+                    for (k, v) in origins {
+                        if !v.is_empty() {
+                            merged_origins.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+                if !merged_origins.is_empty() {
+                    updated["artifactOrigins"] = json!(merged_origins);
+                }
+                let has_prev_scr = updated
+                    .get("sourceCallRef")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if !has_prev_scr {
+                    if let Some(cr) = source_call_ref.filter(|s| !s.is_empty()) {
+                        updated["sourceCallRef"] = json!(cr);
+                    } else if let Some(first_origin) = merged_refs
+                        .first()
+                        .and_then(|r| merged_origins.get(r))
+                        .map(String::as_str)
+                    {
+                        updated["sourceCallRef"] = json!(first_origin);
+                    }
+                }
                 return (updated, true, next_count, merged_wake.to_owned());
             }
         }
@@ -126,6 +169,12 @@ pub(crate) fn build_or_coalesce_external_inbox_record(
     }
     if let Some(refs) = artifact_refs.filter(|r| !r.is_empty()) {
         rec["artifactRefs"] = json!(refs);
+    }
+    if let Some(cr) = source_call_ref.filter(|s| !s.is_empty()) {
+        rec["sourceCallRef"] = json!(cr);
+    }
+    if let Some(origins) = artifact_origins.filter(|m| !m.is_empty()) {
+        rec["artifactOrigins"] = json!(origins);
     }
     (rec, false, 1, wake.to_owned())
 }

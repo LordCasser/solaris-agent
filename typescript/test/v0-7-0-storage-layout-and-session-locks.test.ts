@@ -43,9 +43,11 @@ function makeLargeTool() {
 
 test('v0.7.0 default storage uses neutral .lock and cohesive per-session-dir layout with explicit manifest identity', async t => {
   const dataDir = tempDataDir(t, 'solaris-v070-default-');
-  const skillsDir = join(dataDir, '_skills_src');
-  mkdirSync(join(skillsDir, 'alpha'), { recursive: true });
-  writeFileSync(join(skillsDir, 'alpha', 'SKILL.md'), '# Alpha Skill\nUse alpha carefully.\n', 'utf8');
+  const alphaSkill = {
+    id: 'alpha',
+    description: 'Alpha skill',
+    body: '# Alpha Skill\nUse alpha carefully.\n',
+  };
 
   const bigReply = 'R'.repeat(10_500);
   const protocol = new MockProtocol([
@@ -62,7 +64,7 @@ test('v0.7.0 default storage uses neutral .lock and cohesive per-session-dir lay
     instructions: 'Default layout check.',
     models: { default: 'prov/fast' },
     tools: ['emit_large'],
-    knowledge: { skillsDirectory: skillsDir, defaultSkills: ['alpha'] },
+    knowledge: { defaultSkills: ['alpha'] },
   });
 
   const server = await createAgentServer({
@@ -70,6 +72,7 @@ test('v0.7.0 default storage uses neutral .lock and cohesive per-session-dir lay
     profiles: [profile],
     providers: [DEFAULT_PROVIDER],
     registeredTools: [makeLargeTool()],
+    skills: [alphaSkill],
     resolveCredential: () => 'secret',
     protocol,
   });
@@ -88,6 +91,7 @@ test('v0.7.0 default storage uses neutral .lock and cohesive per-session-dir lay
         profiles: [profile],
         providers: [DEFAULT_PROVIDER],
         registeredTools: [makeLargeTool()],
+        skills: [alphaSkill],
         resolveCredential: () => 'secret',
         protocol: new MockProtocol([]),
       }),
@@ -132,6 +136,7 @@ test('v0.7.0 default storage uses neutral .lock and cohesive per-session-dir lay
     profiles: [profile],
     providers: [DEFAULT_PROVIDER],
     registeredTools: [makeLargeTool()],
+    skills: [alphaSkill],
     resolveCredential: () => 'secret',
     protocol: new MockProtocol([]),
   });
@@ -833,7 +838,7 @@ test('v0.7.0 Adversarial review regressions (P0-1..P2-2): case-insensitive/suffi
   rmSync(join(forkRollbackDir, 'sessions', 'S_SRC_MISS', 'artifacts'), { recursive: true, force: true });
   await assert.rejects(
     () => forkSrv.forkSession('S_SRC_MISS', { pointId: pMiss, newSessionId: 'S_DEST_ROLLBACK' }),
-    (err: unknown) => err instanceof ServiceError && err.code === 'storage-failed' && err.status === 503,
+    (err: unknown) => err instanceof ServiceError && err.code === 'artifact-unavailable' && err.status === 503,
   );
   // Destination MUST be completely rolled back with zero orphan dir/journal/lock!
   assert.equal(existsSync(join(forkRollbackDir, 'sessions', 'S_DEST_ROLLBACK')), false);

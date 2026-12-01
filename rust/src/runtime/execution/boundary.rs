@@ -34,7 +34,25 @@ pub(crate) fn apply_binding_behaviors(binding: &Value, behaviors: &[Value]) -> V
                 next_b["maxOutputTokens"] = b["maxOutputTokens"].clone();
             }
             Some("instructions") => {
-                next_b["instructions"] = b["instructions"].clone();
+                if let Some(preset) = b.get("preset") {
+                    if let Some(obj) = next_b.as_object_mut() {
+                        obj.remove("instructions");
+                        if preset.is_null() {
+                            obj.remove("instructionPreset");
+                        } else {
+                            obj.insert("instructionPreset".to_owned(), preset.clone());
+                        }
+                    }
+                } else if let Some(inst) = b.get("instructions") {
+                    if let Some(obj) = next_b.as_object_mut() {
+                        obj.remove("instructionPreset");
+                        if inst.is_null() {
+                            obj.remove("instructions");
+                        } else {
+                            obj.insert("instructions".to_owned(), inst.clone());
+                        }
+                    }
+                }
             }
             Some("tools") => {
                 if b["tools"].is_null() {
@@ -107,8 +125,9 @@ impl ConversationTurnDriver {
             let profile = pinned_core
                 .profiles
                 .get(pk)
-                .ok_or_else(|| Error::new("unknown-profile", 404).with_details(json!({"profileId": pk})))?;
+                .ok_or_else(|| Error::new("profile-not-found", 404).with_details(json!({"profileId": pk})))?;
             let limits = st.effective_limits(profile);
+            let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
             let mut updated = conv;
             let mut changes: Vec<Value> = Vec::new();
             let initial_cursor = updated["messageCount"].as_u64().unwrap_or(0);
@@ -288,6 +307,10 @@ impl ConversationTurnDriver {
                 }
                 updated["updatedAt"] = json!(stamp);
                 changes.push(conversation_change(updated.clone()));
+                if updated["activeBinding"]["model"].as_str() != orig_model.as_deref() {
+                    self.core
+                        .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                }
                 st.commit_changes(&changes)?;
                 return Ok(BoundaryResult {
                     action: BoundaryAction::Pause,
@@ -310,6 +333,10 @@ impl ConversationTurnDriver {
                     }
                     updated["updatedAt"] = json!(stamp);
                     changes.push(conversation_change(updated.clone()));
+                    if updated["activeBinding"]["model"].as_str() != orig_model.as_deref() {
+                        self.core
+                            .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                    }
                     st.commit_changes(&changes)?;
                     return Ok(BoundaryResult {
                         action: BoundaryAction::Pause,
@@ -322,6 +349,10 @@ impl ConversationTurnDriver {
                 updated["messageCount"] = json!(cursor);
                 updated["updatedAt"] = json!(stamp);
                 changes.push(conversation_change(updated.clone()));
+                if updated["activeBinding"]["model"].as_str() != orig_model.as_deref() {
+                    self.core
+                        .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                }
                 st.commit_changes(&changes)?;
             }
 

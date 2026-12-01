@@ -39,7 +39,12 @@ import {
 import { newRef } from '../../util/ids.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { now } from '../../util/time.js';
-import { drainInboxToSynthetic, loadQueuedInbox } from '../collaboration/inbox.js';
+import {
+  drainInboxToSynthetic,
+  hasConversationInboxArtifacts,
+  hasConversationPersistedArtifacts,
+  loadQueuedInbox,
+} from '../collaboration/inbox.js';
 import { buildConversationMessages, providerToolReceiptMessages } from '../context/messages.js';
 import {
   buildAnnouncedToolPool,
@@ -213,9 +218,9 @@ export function assembleDriverCapabilities(
     hasCompactedHistory: activeView !== null,
     hasTreePeers: ctx.host.hasTreePeers(),
     hasActiveBackgroundTasks: ctx.host.backgroundTasks.hasActiveForConversation(ctx.host.conversationId),
-    skillSnapshot: ctx.host.getSkillSnapshot(),
-    skillDisclosure: ctx.host.skillDisclosure(ctx.searchSkillHitIds),
-    defaultSkillIds: record.activeBinding.skills ?? profile.knowledge?.defaultSkills,
+    hasInboxArtifacts: hasConversationInboxArtifacts(ctx.host.records, ctx.host.conversationId),
+    hasOwnPersistedArtifacts: hasConversationPersistedArtifacts(ctx.host.records, ctx.host.conversationId),
+    skillSnapshot: ctx.effectiveSkillSnapshot(),
     effort: record.activeBinding.effort,
   });
 }

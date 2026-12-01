@@ -1,14 +1,13 @@
 """Append-only JSONL journal: cold replay, tail repair, fsynced batches.
 
-A loop or generation session with an accepted sidecar hydrates the published
-prefix on demand. The JSONL file stays the authority; interactive and workflow
-sessions, and every rejected sidecar, keep the dense replay.
+The JSONL file is the source of truth; sessions with an accepted read-index
+sidecar hydrate the published prefix on demand while rejected sidecars and
+unindexed sessions perform full dense replay.
 """
 
 import hashlib
 import json
 import os
-import shutil
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -18,7 +17,6 @@ from . import journal_index, response
 from .journal_codec import (
     MAX_RECORD_BYTES,
     _ABSENT,
-    _DELETED_KEY,
     _DigestDrift,
     _LazyRecords,
     _collect_codec_refs,
@@ -228,7 +226,7 @@ class Journal:
         else:
             candidate = self._after_drift(lambda: self._candidate_for(changes, self.seq + 1))
         return response.decode(
-            changes, candidate, self.path, snapshot=self.snapshot,
+            changes, candidate, self.path,
             artifacts_dir=self._response_artifacts_dir)
 
     def _publish(self, seq: int, changes: list[dict]) -> None:
@@ -349,7 +347,7 @@ class Journal:
             candidate = self._after_drift(
                 lambda: self._candidate_for(isolated_changes, seq))
         physical_changes = response.encode(
-            isolated_changes, candidate, self.path, snapshot=self.snapshot,
+            isolated_changes, candidate, self.path,
             artifacts_dir=self._response_artifacts_dir)
         text = json.dumps(
             {"version": 1, "seq": seq, "changes": physical_changes},
@@ -503,9 +501,7 @@ class Journal:
         fast = self.fast
         if fast is None:
             return self.records
-        ids, needs_timeline = _collect_codec_refs(changes)
-        if needs_timeline:
-            ids.update(fast["timeline_ids"])
+        ids = _collect_codec_refs(changes)
         candidate = {}
         for identifier in ids:
             value = self._value_of_as_of(identifier, before_seq)
@@ -561,14 +557,14 @@ class Journal:
             for change in parsed["changes"]:
                 if change["id"] not in closure:
                     continue
-                refs, _needs_timeline = _collect_codec_refs([change])
+                refs = _collect_codec_refs([change])
                 for ref in refs:
                     if ref in by_id and ref not in closure:
                         closure.add(ref)
                         grew = True
         subset = [change for change in parsed["changes"] if change["id"] in closure]
         logical = response.decode(
-            subset, self._candidate_for(subset, seq), self.path, snapshot=self.snapshot,
+            subset, self._candidate_for(subset, seq), self.path,
             artifacts_dir=self._response_artifacts_dir)
         for hydrated in logical:
             if journal_index.value_digest_of(hydrated["value"]) != row["ids"].get(hydrated["id"]):
@@ -600,7 +596,7 @@ class Journal:
         parsed = self._read_verified_prefix_row(seq)
         logical = response.decode(
             parsed["changes"], self._candidate_for(parsed["changes"], seq),
-            self.path, snapshot=self.snapshot,
+            self.path,
             artifacts_dir=self._response_artifacts_dir)
         stored = []
         for change in logical:
@@ -926,8 +922,7 @@ class Journal:
         """Close the append handle; later appends are rejected.
 
         A non-empty unpublished tail is published once. Failure keeps the old
-        manifest and does not change the close error. A removed session also
-        drops its ``.index`` directory so a same-id recreate cannot inherit it.
+        manifest and does not change the close error.
         """
         handle = self._handle
         if handle is None:
@@ -939,16 +934,5 @@ class Journal:
         self._handle = None
         try:
             handle.close()
-        except OSError:
-            raise ServiceError("storage-failed", 503) from None
-        if _DELETED_KEY in self.records:
-            self._remove_index()
-
-    def _remove_index(self) -> None:
-        directory = journal_index.index_directory_for(self.path, self._index_dir)
-        try:
-            shutil.rmtree(directory)
-        except FileNotFoundError:
-            pass
         except OSError:
             raise ServiceError("storage-failed", 503) from None

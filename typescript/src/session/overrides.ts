@@ -16,13 +16,17 @@ import {
   type ToolOverrideState,
 } from '../records/conversation.js';
 import {
+  hasConversationInboxArtifacts,
+  hasConversationPersistedArtifacts,
+} from '../runtime/collaboration/inbox.js';
+import {
   assembleConversationCapabilities,
   listSessionToolsFromCapabilities,
 } from '../runtime/context/selection.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import type { BackgroundTasks } from '../runtime/scheduler/background.js';
 import type { Change } from '../storage/journal.js';
-import { chooseSkillDisclosure, type LoadedSkillSnapshot } from '../surface/skills.js';
+import type { LoadedSkillSnapshot } from '../surface/skills.js';
 import type { CommitMutex, HostSurfaceSnapshot } from '../surface/snapshot.js';
 import {
   deriveAdmittedDeferredTools,
@@ -183,18 +187,6 @@ export function listSessionTools(
   }
   const driver = ctx.drivers.get(cid);
   const branchRecords = ctx.getBranchRecords();
-  const skillHitIds = new Set<string>();
-  if (driver === undefined) {
-    for (const [key, value] of branchRecords) {
-      if (!key.startsWith('call:') || !isJsonObject(value)) continue;
-      if (value.conversationId !== cid || value.status !== 'succeeded') continue;
-      if (value.name === 'search_skills' && Array.isArray(value.skillHits)) {
-        for (const item of value.skillHits) {
-          if (isJsonObject(item) && typeof item.id === 'string') skillHitIds.add(item.id);
-        }
-      }
-    }
-  }
   const skillSnapshot = ctx.getSkillSnapshot();
   const caps = driver !== undefined
     ? driver.assembleCapabilities(conv, surface)
@@ -212,9 +204,9 @@ export function listSessionTools(
         hasCompactedHistory: ctx.activeCompactionViewOf(cid) !== null,
         hasTreePeers: ctx.registry.hasTreePeers(cid),
         hasActiveBackgroundTasks: ctx.backgroundTasks.hasActiveForConversation(cid),
-        skillSnapshot: skillSnapshot.bodies,
-        skillDisclosure: chooseSkillDisclosure(skillSnapshot.entries, skillSnapshot.catalogBudgetTokens, skillHitIds),
-        defaultSkillIds: conv.activeBinding.skills ?? profile.knowledge?.defaultSkills,
+        hasInboxArtifacts: hasConversationInboxArtifacts(branchRecords, cid),
+        hasOwnPersistedArtifacts: hasConversationPersistedArtifacts(branchRecords, cid),
+        skillSnapshot,
         effort: conv.activeBinding.effort,
       });
   return listSessionToolsFromCapabilities(caps, filter);

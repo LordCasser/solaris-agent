@@ -15,8 +15,6 @@
    - 每个 `Node` 的 `parent.seq` 必须严格小于自身 `seq`，深度满足 `depth == parent.depth + 1`（根节点深度为 `1`）。
    - 分支创建提交满足 `base.seq <= createdSeq`；当新分支刚从截点 `A3` 分出且尚无新节点时，其 `head` 继承截点 `A3`，此时 `createdSeq > head.seq` 是合法且必然的状态。
    - `current` 必须指向一条未冻结且 `head` 对齐的已存在分支；任何结构偏差在冷重放时均返回 `503 corrupt-session`。
-3. **安全点纯判定（`branch.rs`）**：
-   - `safe_point(point_id, node_id, kind, &OpenWork)` 仅当传入的未完结工作计数全部为零时才生成有效安全点记录。
 
 ## 文件说明
 
@@ -24,6 +22,6 @@
 |---|---|
 | [../timeline.rs](../timeline.rs) | 子模块声明与重导出、四个日志键前缀常量（`node:`/`branch:`/`point:`/`current`）及错误/形状辅助函数 |
 | [node.rs](node.rs) | 定义 `Node` 结构，实现带前驱序号与深度守卫的 `new_node` 及日志序列化 `node_record` |
-| [branch.rs](branch.rs) | 定义分支、安全点与当前指针结构，实现 `new_branch`、`with_head`、`freeze`、`new_point`、`new_current`、`point_kind` 以及 `OpenWork` / `safe_point` 安全点判定 |
+| [branch.rs](branch.rs) | 定义分支、安全点与当前指针结构，实现 `new_branch`、`with_head`、`freeze`、`new_point` 与 `new_current` |
 | [checked.rs](checked.rs) | 实现 `checked_timeline`：对全表时间线记录执行字段形状与跨记录引用完整性校验，构建 `TimelineIndex` |
 | [index.rs](index.rs) | 定义 `TimelineIndex` 与 `VisibleRange`，实现沿前驱链回溯的 `chain` 与计算分支可见提交序号集合的 `visible` |

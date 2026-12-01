@@ -18,10 +18,10 @@ use solaris_agent::{
     DirectiveOptions, EffectiveOverrideScope, Error, ForkSessionOptions, HumanInteractionOptions,
     KnowledgeOptions, ModelStream, OverrideScope, ProbeOptions, ProfileOptions, Protocol, Result,
     RetentionPolicy, SESSION_SCHEMA_VERSION, SessionOverridesPatch, SidebandOptions,
-    SidebandToolsMode, TaskBoardConfig, ToolBackground, ToolDelivery, ToolDiscoveryMode,
-    ToolGroupUpdate, ToolListFilter, ToolOptions, ToolOverrideState, ToolOwner, ToolPoolConfig,
-    ToolPoolMode, ToolSchedulingOptions, ToolStatus, UpdateSurfacePatch, create_agent_server,
-    define_profile, define_tool,
+    SidebandToolsMode, SkillDefinition, SpawnResolution, TaskBoardConfig, ToolBackground,
+    ToolDelivery, ToolDiscoveryMode, ToolGroupUpdate, ToolListFilter, ToolOptions,
+    ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
+    UpdateSurfacePatch, create_agent_server, define_profile, define_tool,
 };
 
 use common::{MockProtocol, default_provider, text_reply, tool_reply};
@@ -321,13 +321,13 @@ async fn v080_taxonomy_validation_group_partition_kind_inference_and_conflicts()
 
 #[tokio::test]
 async fn v080_schema_v5_rejection_before_conversation_parsing() {
-    assert_eq!(SESSION_SCHEMA_VERSION, 5);
+    assert_eq!(SESSION_SCHEMA_VERSION, 6);
     let dir = tempfile::tempdir().unwrap();
     let prof = define_profile(ProfileOptions::new("main", "sys", "prov/fast")).unwrap();
     let opts = AgentServerOptions::new(dir.path(), vec![prof], vec![default_provider()]);
     let srv = create_agent_server(opts).unwrap();
 
-    for (sid, found_ver) in [("legacy-v4", 4u64), ("future-v99", 99u64)] {
+    for (sid, found_ver) in [("legacy-v4", 4u64), ("legacy-v5", 5u64), ("future-v99", 99u64)] {
         // Create an authentic journal, close it, then rewrite `schemaVersion` & replace `toolPool` with legacy `birthTools`!
         let mut cs = CreateSessionOptions::new("main");
         cs.session_id = Some(sid.into());
@@ -365,7 +365,7 @@ async fn v080_schema_v5_rejection_before_conversation_parsing() {
         assert_eq!(err_open.status, 409);
         assert_eq!(
             err_open.details.unwrap(),
-            json!({"found": found_ver, "supported": 5})
+            json!({"found": found_ver, "supported": 6})
         );
 
         let err_fork = srv
@@ -377,7 +377,7 @@ async fn v080_schema_v5_rejection_before_conversation_parsing() {
         assert_eq!(err_fork.status, 409);
         assert_eq!(
             err_fork.details.unwrap(),
-            json!({"found": found_ver, "supported": 5})
+            json!({"found": found_ver, "supported": 6})
         );
 
         let err_del = srv.delete_session(sid).await.err().unwrap();
@@ -385,7 +385,7 @@ async fn v080_schema_v5_rejection_before_conversation_parsing() {
         assert_eq!(err_del.status, 409);
         assert_eq!(
             err_del.details.unwrap(),
-            json!({"found": found_ver, "supported": 5})
+            json!({"found": found_ver, "supported": 6})
         );
     }
 
@@ -410,6 +410,7 @@ async fn v080_neutral_tool_pool_directive_narrowing_and_delegation_algebra() {
         max_active_children: 8,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let mut p_dyn_child = ProfileOptions::new("dyn_child", "Dynamic child", "prov/fast");
@@ -426,6 +427,7 @@ async fn v080_neutral_tool_pool_directive_narrowing_and_delegation_algebra() {
         max_active_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let mut p_locked = ProfileOptions::new("locked_child", "Locked sandbox", "prov/fast");
@@ -697,6 +699,7 @@ async fn v080_update_surface_concurrency_closure_refresh_retired_drain_and_refer
         max_active_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let p_worker_old = ProfileOptions::new("worker_old", "Old worker", "prov/fast");
@@ -802,7 +805,7 @@ async fn v080_update_surface_concurrency_closure_refresh_retired_drain_and_refer
     );
     srv_opts.registered_tools = vec![core_tool];
     srv_opts.protocol = Some(Arc::clone(&proto) as Arc<dyn Protocol>);
-    srv_opts.resolve_spawn_metadata = Some(Arc::new(move |ctx| {
+    srv_opts.resolve_spawn = Some(Arc::new(move |ctx| {
         let se = Arc::clone(&se);
         let sr = Arc::clone(&sr);
         Box::pin(async move {
@@ -810,7 +813,9 @@ async fn v080_update_surface_concurrency_closure_refresh_retired_drain_and_refer
                 se.notify_one();
                 sr.notified().await;
             }
-            Ok(Some(json!({"spawned": true})))
+            Ok(Some(
+                SpawnResolution::new().with_metadata(json!({"spawned": true})),
+            ))
         })
     }));
 
@@ -994,7 +999,7 @@ async fn v080_update_surface_concurrency_closure_refresh_retired_drain_and_refer
     assert_eq!(err_allowed.code, "model-in-use");
     assert_eq!(err_allowed.status, 409);
 
-    // 5. In-flight `pendingSpawn` barrier (`resolve_spawn_metadata` paused):
+    // 5. In-flight `pendingSpawn` barrier (`resolve_spawn` paused):
     //    `update_surface` trying to delete `worker_spawn` MUST fail with `409 surface-in-use`!
     main_h.submit("SPAWN_PENDING", None).await.unwrap();
     spawn_entered.notified().await;
@@ -1021,39 +1026,41 @@ async fn v080_update_surface_concurrency_closure_refresh_retired_drain_and_refer
 #[tokio::test]
 async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
     let dir = tempfile::tempdir().unwrap();
-    let skills_dir = dir.path().join("skills");
-    fs::create_dir_all(skills_dir.join("alpha")).unwrap();
-    fs::write(skills_dir.join("alpha").join("SKILL.md"), "ALPHA V1 BODY").unwrap();
+    let alpha_v1 = SkillDefinition::new("alpha", "Alpha rules", "ALPHA V1 BODY");
+    let alpha_v2 = SkillDefinition::new("alpha", "Alpha rules", "ALPHA V2 BODY");
 
-    let make_prof = |id: &str, skills: Vec<String>| {
+    let make_prof = |id: &str, skills: Vec<String>, allow_ask: bool| {
         let mut p = ProfileOptions::new(id, format!("Inst {id}"), "prov/fast");
         p.tool_pool = Some(ToolPoolConfig {
             mode: ToolPoolMode::Dynamic,
             groups: vec!["mcp:*".into()],
             ..Default::default()
         });
-        if !skills.is_empty() {
-            p.knowledge = Some(KnowledgeOptions {
-                static_text: None,
-                skills_directory: Some(skills_dir.to_string_lossy().into_owned()),
-                default_skills: skills,
-                on_demand_skills: Vec::new(),
-                discoverable_skills: None,
+        if allow_ask {
+            p.human_interaction = Some(HumanInteractionOptions {
+                allow_ask_user: true,
+                ..Default::default()
             });
+        }
+        if !skills.is_empty() {
+            let mut kn = KnowledgeOptions::new();
+            kn.default_skills = skills;
+            p.knowledge = Some(kn);
         }
         define_profile(p).unwrap()
     };
 
-    // Create 3 sessions: `s_dyn` (uses mcp:github), `s_drift` (will drift offline), `s_orphan` (profile deleted offline).
+    // Create 3 sessions: `s_dyn` (uses mcp:github), `s_drift` (will drift structurally offline), `s_orphan` (profile deleted offline).
     let proto1 = MockProtocol::from_fn(|_| Ok(text_reply("ok")));
     let mut opts1 = AgentServerOptions::new(
         dir.path(),
         vec![
-            make_prof("main", vec!["alpha".into()]),
-            make_prof("ephemeral_prof", vec![]),
+            make_prof("main", vec!["alpha".into()], false),
+            make_prof("ephemeral_prof", vec![], false),
         ],
         vec![default_provider()],
     );
+    opts1.skills = vec![alpha_v1.clone()];
     opts1.workspace_instructions = Some("WS_V1".into());
     opts1.tool_groups.insert(
         "mcp:github".into(),
@@ -1083,13 +1090,14 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
     let _s_orphan = srv1.create_session(cs_orphan).await.unwrap();
     srv1.close().await;
 
-    // Cold restart #2 WITHOUT `mcp:github`, same `WS_V1` -> `s_dyn` MUST remain `compatible: true`!
+    // Cold restart #2 WITHOUT `mcp:github`, same structural surface -> `s_dyn` MUST remain `compatible: true`!
     let proto2 = MockProtocol::from_fn(|_| Ok(text_reply("ok2")));
     let mut opts2 = AgentServerOptions::new(
         dir.path(),
-        vec![make_prof("main", vec!["alpha".into()])],
+        vec![make_prof("main", vec!["alpha".into()], false)],
         vec![default_provider()],
     );
+    opts2.skills = vec![alpha_v1.clone()];
     opts2.workspace_instructions = Some("WS_V1".into());
     opts2.protocol = Some(Arc::clone(&proto2) as Arc<dyn Protocol>);
     let srv2 = create_agent_server(opts2).unwrap();
@@ -1098,13 +1106,14 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
     assert_eq!(s_dyn2.implementation_info().unwrap()["compatible"], json!(true));
     srv2.close().await;
 
-    // Cold restart #3 with `WS_V2` (drifted vs disk `WS_V1`!) and without `ephemeral_prof`.
+    // Cold restart #3 with structural drift (`allow_ask = true`) and without `ephemeral_prof`.
     let proto3 = MockProtocol::from_fn(|_| Ok(text_reply("ok3")));
     let mut opts3 = AgentServerOptions::new(
         dir.path(),
-        vec![make_prof("main", vec!["alpha".into()])],
+        vec![make_prof("main", vec!["alpha".into()], true)],
         vec![default_provider()],
     );
+    opts3.skills = vec![alpha_v1.clone()];
     opts3.workspace_instructions = Some("WS_V2".into());
     opts3.protocol = Some(Arc::clone(&proto3) as Arc<dyn Protocol>);
     let srv3 = create_agent_server(opts3).unwrap();
@@ -1136,7 +1145,7 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
     assert_eq!(s_live.implementation_info().unwrap()["compatible"], json!(true));
 
     // Hot-update `workspace_instructions` to `WS_V3`:
-    //   - `s_live` (was compatible: true) synchronously advances `BINDING_KEY` and stays compatible!
+    //   - `s_live` (was compatible: true) stays compatible!
     //   - `s_drift` (was compatible: false) is NEVER auto-rebound!
     let upd_ws = srv3
         .update_surface(UpdateSurfacePatch::new().with_workspace_instructions(Some("WS_V3".into())))
@@ -1161,19 +1170,19 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
     assert!(sys_text.contains("ALPHA V1 BODY"));
 
     // Two-phase `refresh_open_session_skills`:
-    // Phase 1 failure: delete skill file -> `update_surface` MUST abort atomically with zero mutation!
+    // Phase 1 failure: removing registered `alpha` while profile references it -> abort atomically with zero mutation!
     let gen_before = srv3.generation();
-    fs::remove_file(skills_dir.join("alpha").join("SKILL.md")).unwrap();
     let err_sk = srv3
         .update_surface(
             UpdateSurfacePatch::new()
+                .with_skills(vec![])
                 .with_workspace_instructions(Some("WS_V4_ABORTED".into()))
                 .with_refresh_open_session_skills(true),
         )
         .await
         .err()
         .unwrap();
-    assert_eq!(err_sk.code, "invalid-skill");
+    assert_eq!(err_sk.code, "skill-not-registered");
     assert_eq!(srv3.generation(), gen_before);
     let live_dir = dir.path().join("sessions").join("s_live");
     for entry in fs::read_dir(&live_dir).unwrap() {
@@ -1181,18 +1190,28 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
         assert!(!name.contains(".tmp"), "leftover staging file: {name}");
     }
 
-    // Write ALPHA V2 BODY and succeed with `refresh_open_session_skills: true`!
-    fs::write(skills_dir.join("alpha").join("SKILL.md"), "ALPHA V2 BODY").unwrap();
+    // Update `alpha` body to V2 with `refresh_open_session_skills: true` -> `changed: true` & `skills_refreshed: true`!
     let upd_sk = srv3
-        .update_surface(UpdateSurfacePatch::new().with_refresh_open_session_skills(true))
+        .update_surface(
+            UpdateSurfacePatch::new()
+                .with_skills(vec![alpha_v2.clone()])
+                .with_refresh_open_session_skills(true),
+        )
         .await
         .unwrap();
-    assert!(!upd_sk.changed, "skill-only refresh keeps surface generation unchanged");
+    assert!(upd_sk.changed, "updating skill body changes canonical surface descriptor");
     assert!(upd_sk.skills_refreshed);
     assert!(upd_sk.skill_refresh_failures.is_empty());
 
-    // Delete original `skills_dir` completely! In-memory AND cold-reopened `s_live` MUST serve V2!
-    fs::remove_dir_all(&skills_dir).unwrap();
+    // Pure `refresh_open_session_skills: true` with identical skills keeps surface generation unchanged!
+    let upd_noop = srv3
+        .update_surface(UpdateSurfacePatch::new().with_refresh_open_session_skills(true))
+        .await
+        .unwrap();
+    assert!(!upd_noop.changed, "skill-only refresh keeps surface generation unchanged");
+    assert!(upd_noop.skills_refreshed);
+
+    // In-memory AND cold-reopened `s_live` MUST serve V2!
     s_live.conversation("main").unwrap().submit("check v2", None).await.unwrap();
     s_live.when_idle(Some(Duration::from_secs(5))).await.unwrap();
     let sys_v2 = proto3.requests.lock().unwrap().last().unwrap()["payload"]["messages"][0]["content"]
@@ -1203,13 +1222,14 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
 
     srv3.close().await;
 
-    // Cold reopen #4 after `skills_dir` is deleted -> loads V2 strictly from `skills.json`!
+    // Cold reopen #4 even when server registers V1 -> `s_live` loads V2 strictly from `skills.json` + `.skill-blobs/`!
     let proto4 = MockProtocol::from_fn(|_| Ok(text_reply("ok4")));
     let mut opts4 = AgentServerOptions::new(
         dir.path(),
-        vec![make_prof("main", vec!["alpha".into()])],
+        vec![make_prof("main", vec!["alpha".into()], true)],
         vec![default_provider()],
     );
+    opts4.skills = vec![alpha_v1.clone()];
     opts4.workspace_instructions = Some("WS_V3".into());
     opts4.protocol = Some(Arc::clone(&proto4) as Arc<dyn Protocol>);
     let srv4 = create_agent_server(opts4).unwrap();
@@ -1223,34 +1243,58 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
         .to_owned();
     assert!(sys_cold.contains("ALPHA V2 BODY"));
 
-    // Emptying skills with `refresh_open_session_skills: true` overwrites stale `skills.json`!
+    // Shrinking profile skills while `s_live4` still references `alpha` (including historical branch) MUST fail with `409 skill-in-use`!
+    let err_in_use = srv4
+        .update_surface(
+            UpdateSurfacePatch::new()
+                .with_profiles(vec![make_prof("main", vec![], true)])
+                .with_refresh_open_session_skills(true),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err_in_use.code, "skill-in-use");
+    assert_eq!(err_in_use.status, 409);
+    s_live4.close().await;
+
+    // A session created with `skills: Some(vec![])` has `skills.json` materialized for `main` yet zero pinned refs:
+    // emptying skills with `refresh_open_session_skills: true` succeeds and overwrites stale `skills.json`!
+    let mut cs_od = CreateSessionOptions::new("main");
+    cs_od.session_id = Some("s_od".into());
+    cs_od.skills = Some(vec![]);
+    let s_od = srv4.create_session(cs_od).await.unwrap();
+    let od_dir = dir.path().join("sessions").join("s_od");
+    assert!(od_dir.join("skills.json").is_file());
     let upd_empty = srv4
         .update_surface(
             UpdateSurfacePatch::new()
-                .with_profiles(vec![make_prof("main", vec![])])
+                .with_profiles(vec![make_prof("main", vec![], true)])
                 .with_refresh_open_session_skills(true),
         )
         .await
         .unwrap();
     assert!(upd_empty.skills_refreshed);
+    s_od.close().await;
     srv4.close().await;
 
     let proto5 = MockProtocol::from_fn(|_| Ok(text_reply("ok5")));
     let mut opts5 = AgentServerOptions::new(
         dir.path(),
-        vec![make_prof("main", vec![])],
+        vec![make_prof("main", vec![], true)],
         vec![default_provider()],
     );
     opts5.workspace_instructions = Some("WS_V3".into());
     opts5.protocol = Some(Arc::clone(&proto5) as Arc<dyn Protocol>);
     let srv5 = create_agent_server(opts5).unwrap();
-    let s_live5 = srv5.open_session("s_live").await.unwrap();
-    let skills_json_txt = fs::read_to_string(live_dir.join("skills.json")).unwrap();
-    assert!(
-        !skills_json_txt.contains("ALPHA V2 BODY"),
-        "stale skills.json MUST be overwritten with empty JSON"
+    let s_od5 = srv5.open_session("s_od").await.unwrap();
+    let skills_json_val: Value =
+        serde_json::from_str(&fs::read_to_string(od_dir.join("skills.json")).unwrap()).unwrap();
+    assert_eq!(
+        skills_json_val["skills"].as_object().unwrap().len(),
+        0,
+        "stale skills.json MUST be overwritten with empty skills map"
     );
-    s_live5.close().await;
+    s_od5.close().await;
     srv5.close().await;
 }
 
@@ -2251,11 +2295,9 @@ async fn v080_sideband_tools_mode_inherit_vs_disabled_and_on_complete_hot_update
 #[tokio::test]
 async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_torn_v6_extended() {
     let dir = tempfile::tempdir().unwrap();
-    let skills_dir = dir.path().join("skills");
-    fs::create_dir_all(skills_dir.join("alpha")).unwrap();
-    fs::create_dir_all(skills_dir.join("orphan_sk")).unwrap();
-    fs::write(skills_dir.join("alpha").join("SKILL.md"), "ALPHA V1").unwrap();
-    fs::write(skills_dir.join("orphan_sk").join("SKILL.md"), "ORPHAN V1 BODY").unwrap();
+    let alpha_v1 = SkillDefinition::new("alpha", "Alpha desc", "ALPHA V1");
+    let alpha_v2 = SkillDefinition::new("alpha", "Alpha desc", "ALPHA V2");
+    let orphan_sk = SkillDefinition::new("orphan_sk", "Orphan desc", "ORPHAN V1 BODY");
 
     let make_prof = |id: &str, skills: Vec<String>| {
         let mut p = ProfileOptions::new(id, format!("Inst {id}"), "prov/fast");
@@ -2265,13 +2307,9 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
             ..Default::default()
         });
         if !skills.is_empty() {
-            p.knowledge = Some(KnowledgeOptions {
-                static_text: None,
-                skills_directory: Some(skills_dir.to_string_lossy().into_owned()),
-                default_skills: skills,
-                on_demand_skills: Vec::new(),
-                discoverable_skills: None,
-            });
+            let mut kn = KnowledgeOptions::new();
+            kn.default_skills = skills;
+            p.knowledge = Some(kn);
         }
         define_profile(p).unwrap()
     };
@@ -2286,6 +2324,7 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
         ],
         vec![default_provider()],
     );
+    opts1.skills = vec![alpha_v1, orphan_sk];
     opts1.protocol = Some(Arc::clone(&proto) as Arc<dyn Protocol>);
     let srv1 = create_agent_server(opts1).unwrap();
 
@@ -2298,15 +2337,13 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
     let _sl = srv1.create_session(cs_l).await.unwrap();
     srv1.close().await;
 
-    // 2. Restart server WITHOUT `ephemeral_prof`; delete `orphan_sk` and update `alpha` to V2 on disk!
-    fs::remove_dir_all(skills_dir.join("orphan_sk")).unwrap();
-    fs::write(skills_dir.join("alpha").join("SKILL.md"), "ALPHA V2").unwrap();
-
+    // 2. Restart server WITHOUT `ephemeral_prof` / `orphan_sk`, and update `alpha` to V2!
     let mut opts2 = AgentServerOptions::new(
         dir.path(),
         vec![make_prof("main", vec!["alpha".into()])],
         vec![default_provider()],
     );
+    opts2.skills = vec![alpha_v2];
     opts2.protocol = Some(Arc::clone(&proto) as Arc<dyn Protocol>);
     let srv2 = create_agent_server(opts2).unwrap();
 
@@ -2332,7 +2369,7 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
         .expect("orphan read-only session MUST NOT block unrelated update_surface");
     assert!(upd_unrelated.changed);
 
-    // P1-6a: `refresh_open_session_skills: true` MUST preserve `s_orphan`'s historical `skills.json`
+    // P1-6a: `refresh_open_session_skills: true` MUST preserve `s_orphan`'s historical `skills.json` + CAS blob
     // while refreshing `s_live` to `ALPHA V2`!
     let upd_sk = srv2
         .update_surface(UpdateSurfacePatch::new().with_refresh_open_session_skills(true))
@@ -2341,15 +2378,33 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
     assert!(upd_sk.skills_refreshed);
     assert!(upd_sk.skill_refresh_failures.is_empty());
 
-    let orphan_skills_txt =
-        fs::read_to_string(dir.path().join("sessions/s_orphan/skills.json")).unwrap();
-    assert!(
-        orphan_skills_txt.contains("ORPHAN V1 BODY"),
-        "orphan read-only session's historical skills.json MUST be preserved intact"
-    );
-    let live_skills_txt =
-        fs::read_to_string(dir.path().join("sessions/s_live/skills.json")).unwrap();
-    assert!(live_skills_txt.contains("ALPHA V2"));
+    let orphan_skills: Value = serde_json::from_str(
+        &fs::read_to_string(dir.path().join("sessions/s_orphan/skills.json")).unwrap(),
+    )
+    .unwrap();
+    let orphan_sha = orphan_skills["skills"]["orphan_sk"]["sha256"]
+        .as_str()
+        .expect("orphan read-only session's historical skills.json MUST preserve orphan_sk");
+    let orphan_blob = fs::read_to_string(
+        dir.path()
+            .join(".skill-blobs")
+            .join(format!("{orphan_sha}.md")),
+    )
+    .unwrap();
+    assert_eq!(orphan_blob, "ORPHAN V1 BODY");
+
+    let live_skills: Value = serde_json::from_str(
+        &fs::read_to_string(dir.path().join("sessions/s_live/skills.json")).unwrap(),
+    )
+    .unwrap();
+    let live_sha = live_skills["skills"]["alpha"]["sha256"].as_str().unwrap();
+    let live_blob = fs::read_to_string(
+        dir.path()
+            .join(".skill-blobs")
+            .join(format!("{live_sha}.md")),
+    )
+    .unwrap();
+    assert_eq!(live_blob, "ALPHA V2");
 
     // P1-6b: Unconditional Phase 1 validation across ALL profiles in `new_snap.profiles`,
     // even when open sessions exist that don't reference the broken profile!
@@ -2365,7 +2420,7 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
         .await
         .err()
         .unwrap();
-    assert_eq!(err_unused_sk.code, "invalid-skill");
+    assert_eq!(err_unused_sk.code, "skill-not-registered");
 
     // 3. P1-2: v4 journal with torn tail -> `409 session-schema-unsupported` AND zero disk mutation!
     let mut cs_v4 = CreateSessionOptions::new("main");
@@ -2399,7 +2454,7 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
     ] {
         assert_eq!(err.code, "session-schema-unsupported", "v4-torn {op_name}");
         assert_eq!(err.status, 409);
-        assert_eq!(err.details.unwrap(), json!({"found": 4, "supported": 5}));
+        assert_eq!(err.details.unwrap(), json!({"found": 4, "supported": 6}));
     }
     assert_eq!(
         fs::read(&v4_jpath).unwrap(),
@@ -2407,40 +2462,40 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
         "rejected v4 torn-tail journal MUST NOT be modified on disk!"
     );
 
-    // 4. P1-2: v6 journal with extended future line-2 envelope -> `409 session-schema-unsupported` (NEVER `503 corrupt-session`)!
-    let mut cs_v6 = CreateSessionOptions::new("main");
-    cs_v6.session_id = Some("v6-future".into());
-    let s_v6 = srv2.create_session(cs_v6).await.unwrap();
-    s_v6.close().await;
-    let v6_dir = dir.path().join("sessions/v6-future");
-    let _ = fs::remove_dir_all(v6_dir.join("index"));
-    let v6_jpath = v6_dir.join("journal.jsonl");
-    let raw_v6 = fs::read_to_string(&v6_jpath).unwrap();
-    let mut v6_line1: Value = serde_json::from_str(raw_v6.lines().next().unwrap()).unwrap();
-    for ch in v6_line1["changes"].as_array_mut().unwrap() {
+    // 4. P1-2: v7 future journal with extended future line-2 envelope -> `409 session-schema-unsupported` (NEVER `503 corrupt-session`)!
+    let mut cs_v7 = CreateSessionOptions::new("main");
+    cs_v7.session_id = Some("v7-future".into());
+    let s_v7 = srv2.create_session(cs_v7).await.unwrap();
+    s_v7.close().await;
+    let v7_dir = dir.path().join("sessions/v7-future");
+    let _ = fs::remove_dir_all(v7_dir.join("index"));
+    let v7_jpath = v7_dir.join("journal.jsonl");
+    let raw_v7 = fs::read_to_string(&v7_jpath).unwrap();
+    let mut v7_line1: Value = serde_json::from_str(raw_v7.lines().next().unwrap()).unwrap();
+    for ch in v7_line1["changes"].as_array_mut().unwrap() {
         if ch["id"] == "session:meta" {
-            ch["value"]["schemaVersion"] = json!(6);
+            ch["value"]["schemaVersion"] = json!(7);
         }
     }
-    let v6_content = format!(
-        "{v6_line1}\n{{\"version\":99,\"seq\":2,\"futureEnvelope\":true,\"payload\":[]}}\n"
+    let v7_content = format!(
+        "{v7_line1}\n{{\"version\":99,\"seq\":2,\"futureEnvelope\":true,\"payload\":[]}}\n"
     );
-    fs::write(&v6_jpath, &v6_content).unwrap();
+    fs::write(&v7_jpath, &v7_content).unwrap();
 
     for (op_name, err) in [
-        ("open", srv2.open_session("v6-future").await.err().unwrap()),
+        ("open", srv2.open_session("v7-future").await.err().unwrap()),
         (
             "fork",
-            srv2.fork_session("v6-future", ForkSessionOptions::default())
+            srv2.fork_session("v7-future", ForkSessionOptions::default())
                 .await
                 .err()
                 .unwrap(),
         ),
-        ("delete", srv2.delete_session("v6-future").await.err().unwrap()),
+        ("delete", srv2.delete_session("v7-future").await.err().unwrap()),
     ] {
-        assert_eq!(err.code, "session-schema-unsupported", "v6-future {op_name}");
+        assert_eq!(err.code, "session-schema-unsupported", "v7-future {op_name}");
         assert_eq!(err.status, 409);
-        assert_eq!(err.details.unwrap(), json!({"found": 6, "supported": 5}));
+        assert_eq!(err.details.unwrap(), json!({"found": 7, "supported": 6}));
     }
 
     srv2.close().await;

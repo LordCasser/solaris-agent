@@ -17,8 +17,10 @@ use crate::runtime::tools::image_artifact::{
 use crate::runtime::tools::registry::conversation_pool_boundary_tools;
 use crate::definitions::ProfileDefinition;
 use crate::definitions::provider::REASONING_EFFORTS;
+use crate::definitions::skill::is_valid_skill_id;
 use crate::errors::{Error, Result};
 use crate::surface::EffectiveSurface;
+use crate::surface::skills::LoadedSkillSnapshot;
 
 /// Strongly-typed helper enum for constructing Directive behaviors (e.g. `Tools(None)` -> `{"type":"tools","tools":null}`).
 #[derive(Clone, Debug, PartialEq)]
@@ -28,7 +30,9 @@ pub enum DirectiveBehavior {
     Effort(Option<String>),
     MaxOutputTokens(u64),
     Instructions(String),
-    InstructionsPreset(String),
+    /// `Some(key)` activates `profile.instruction_presets[key]`; `None` (JSON `null`) clears
+    /// preset/custom override and reverts Layer 2 to `profile.instructions`.
+    InstructionsPreset(Option<String>),
     /// `Some(list)` narrows `activeBinding.tools` within the pool boundary;
     /// `None` (JSON `null`) clears narrowing and follows `toolPool`.
     Tools(Option<Vec<String>>),
@@ -80,17 +84,6 @@ const SINGLETON_SLOTS: [&str; 9] = [
     "settlePolicy",
 ];
 
-fn valid_skill_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
-        return false;
-    }
-    bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
-}
-
 #[derive(Clone, Debug)]
 pub struct DirectiveOptions {
     pub conversation_id: Option<String>,
@@ -121,7 +114,6 @@ impl DirectiveOptions {
 
 #[derive(Clone, Debug)]
 pub(crate) struct NormalizedDirective {
-    pub control: String,
     pub behaviors: Vec<Value>,
     pub cancel_running_tools: bool,
     pub cascade_children: bool,
@@ -225,24 +217,6 @@ pub(crate) fn canonical_directive_fingerprint(
     format!("{:x}", Sha256::digest(doc.to_string().as_bytes()))
 }
 
-fn allowed_skill_ids(profile: &ProfileDefinition) -> HashSet<String> {
-    let mut out = HashSet::new();
-    if let Some(ref k) = profile.knowledge {
-        for s in &k.default_skills {
-            out.insert(s.clone());
-        }
-        for s in &k.on_demand_skills {
-            out.insert(s.clone());
-        }
-        if let Some(ref d) = k.discoverable_skills {
-            for e in &d.entries {
-                out.insert(e.id.clone());
-            }
-        }
-    }
-    out
-}
-
 /// Persist `> 8 KiB` validated images in normalized behaviors to `<session>.artifacts/<sha256>.bin`
 /// OUTSIDE the commit lock, returning a `sha256 -> stored_part_json` map.
 pub(crate) fn persist_directive_images(
@@ -308,6 +282,7 @@ pub(crate) fn normalize_and_validate_directive(
     conv: &Value,
     profile: &ProfileDefinition,
     surface: &EffectiveSurface,
+    skill_snapshot: &LoadedSkillSnapshot,
     cancel_running_tools: bool,
     cascade_children: bool,
     reclaim_queued_inputs: bool,
@@ -337,7 +312,7 @@ pub(crate) fn normalize_and_validate_directive(
     let mut has_message = false;
     let mut has_image = false;
     let pool_boundary = conversation_pool_boundary_tools(conv, profile, surface);
-    let declared_skills = allowed_skill_ids(profile);
+    let allowed_skills_in_snap = skill_snapshot.allowed_skill_set_for(&profile.id);
 
     for item in behaviors {
         let obj = item
@@ -477,20 +452,27 @@ pub(crate) fn normalize_and_validate_directive(
                 normalized.push(json!({"type": "maxOutputTokens", "maxOutputTokens": val}));
             }
             "instructions" => {
-                if let Some(preset_val) = obj.get("preset").filter(|v| !v.is_null()) {
-                    let preset = preset_val.as_str().ok_or_else(|| {
-                        Error::new("invalid-instructions", 400)
-                            .with_details(json!({"preset": preset_val}))
-                    })?;
-                    let text = profile.instruction_presets.get(preset).ok_or_else(|| {
-                        Error::new("invalid-instructions", 400)
-                            .with_details(json!({"preset": preset}))
-                    })?;
-                    normalized.push(json!({"type": "instructions", "instructions": text}));
+                if let Some(preset_val) = obj.get("preset") {
+                    if preset_val.is_null() {
+                        normalized.push(json!({"type": "instructions", "preset": Value::Null}));
+                    } else {
+                        let preset = preset_val
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| {
+                                Error::new("invalid-instruction-preset", 400)
+                                    .with_details(json!({"preset": preset_val}))
+                            })?;
+                        if !profile.instruction_presets.contains_key(preset) {
+                            return Err(Error::new("invalid-instruction-preset", 400)
+                                .with_details(json!({"preset": preset})));
+                        }
+                        normalized.push(json!({"type": "instructions", "preset": preset}));
+                    }
                 } else if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
                     normalized.push(json!({"type": "instructions", "instructions": inst}));
                 } else {
-                    return Err(Error::new("invalid-instructions", 400));
+                    return Err(Error::new("invalid-instruction-preset", 400));
                 }
             }
             "tools" => {
@@ -538,8 +520,11 @@ pub(crate) fn normalize_and_validate_directive(
                         Error::new("invalid-directive", 400)
                             .with_details(json!({"field": "skills"}))
                     })?;
-                    if !valid_skill_id(s) || !declared_skills.contains(s) {
-                        return Err(Error::new("invalid-directive", 400)
+                    if !is_valid_skill_id(s)
+                        || !allowed_skills_in_snap.contains(s)
+                        || !skill_snapshot.skills.contains_key(s)
+                    {
+                        return Err(Error::new("skill-not-allowed", 400)
                             .with_details(json!({"field": "skills", "skillId": s})));
                     }
                     if seen_s.insert(s.to_owned()) {
@@ -591,7 +576,7 @@ pub(crate) fn normalize_and_validate_directive(
                     }
                 }
                 let Some(preset_val) = obj.get("preset") else {
-                    return Err(Error::new("invalid-directive", 400)
+                    return Err(Error::new("invalid-settle-preset", 400)
                         .with_details(json!({"field": "settlePolicy.preset"})));
                 };
                 if preset_val.is_null() {
@@ -601,11 +586,11 @@ pub(crate) fn normalize_and_validate_directive(
                         .as_str()
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| {
-                            Error::new("invalid-directive", 400)
+                            Error::new("invalid-settle-preset", 400)
                                 .with_details(json!({"field": "settlePolicy.preset"}))
                         })?;
                     if !profile.settle_presets.contains_key(preset) {
-                        return Err(Error::new("invalid-directive", 400).with_details(json!({
+                        return Err(Error::new("invalid-settle-preset", 400).with_details(json!({
                             "field": "settlePolicy.preset",
                             "preset": preset,
                         })));
@@ -666,7 +651,6 @@ pub(crate) fn normalize_and_validate_directive(
     );
 
     Ok(NormalizedDirective {
-        control: control.to_owned(),
         behaviors: normalized,
         cancel_running_tools,
         cascade_children,

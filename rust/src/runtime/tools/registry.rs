@@ -15,10 +15,12 @@ use crate::runtime::tools::builtin_catalog::{
     build_conversation_cancel_tool, build_conversation_observe_tool, build_conversation_send_tool,
     build_conversation_spawn_tool, build_load_skill_tool, build_read_artifact_tool,
     build_recall_context_tool, build_search_skills_tool, build_search_tools_tool,
-    build_task_board_tool, project_scheduling_schema,
+    build_task_board_tool,
 };
+use crate::runtime::tools::evidence::conversation_has_artifact_access_sources;
 use crate::runtime::tools::submit_turn_output::build_submit_turn_output_tool;
 use crate::storage::Journal;
+use crate::surface::skills::{LoadedSkillSnapshot, evaluate_skill_disclosure};
 use crate::surface::snapshot::EffectiveSurface;
 pub(crate) use crate::surface::tool_pool::{
     AnnouncedToolGroup, AnnouncedToolPool, AssembledTools, ConversationToolsSnapshot,
@@ -39,6 +41,7 @@ pub(crate) fn evaluate_conversation_tools(
     session_overrides: &OverridesLayer,
     memory_overrides: &OverridesLayer,
     journal: &Journal,
+    skill_snapshot: &LoadedSkillSnapshot,
     has_compaction_view: bool,
     has_active_bg_task: bool,
 ) -> AssembledTools {
@@ -351,12 +354,25 @@ pub(crate) fn evaluate_conversation_tools(
     let discovery_always = profile.effective_tool_pool().discovery == ToolDiscoveryMode::Always;
     let has_search_tools = discovery_always || !effective_deferred_pool.is_empty();
 
-    // `read_artifact` mounted whenever domain tools, deferred tools, `search_tools`, or cross-conv comm exist.
-    // Including `has_search_tools` guarantees byte-identical prefix stability under `discovery: Always`!
+    let loaded_skill_ids: Vec<String> = active_binding["loadedSkills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    let skill_disc = evaluate_skill_disclosure(&profile.id, &loaded_skill_ids, skill_snapshot);
+    let (has_inbox_artifacts, has_own_persisted_artifacts) =
+        conversation_has_artifact_access_sources(journal.records(), cid);
+
+    // Unified `read_artifact` mount predicate across all artifact producers and handoff consumers.
     if !active_domain_by_name.is_empty()
         || !effective_deferred_pool.is_empty()
         || has_search_tools
         || can_comm
+        || skill_disc.mount_load_skill
+        || has_compaction_view
+        || has_inbox_artifacts
+        || has_own_persisted_artifacts
     {
         seg2_builtins.push(build_read_artifact_tool());
     }
@@ -369,13 +385,11 @@ pub(crate) fn evaluate_conversation_tools(
         seg2_builtins.push(build_search_tools_tool());
     }
 
-    if let Some(ref k) = profile.knowledge {
-        if k.discoverable_skills.is_some() {
-            seg2_builtins.push(build_search_skills_tool());
-        }
-        if !k.on_demand_skills.is_empty() || k.discoverable_skills.is_some() {
-            seg2_builtins.push(build_load_skill_tool());
-        }
+    if skill_disc.mount_search_skills {
+        seg2_builtins.push(build_search_skills_tool());
+    }
+    if skill_disc.mount_load_skill {
+        seg2_builtins.push(build_load_skill_tool());
     }
 
     if can_spawn {
@@ -428,7 +442,7 @@ pub(crate) fn evaluate_conversation_tools(
             json!({
                 "name": t.name,
                 "description": t.description,
-                "parameters": project_scheduling_schema(&t.parameters),
+                "parameters": t.parameters.clone(),
             })
         })
         .collect();

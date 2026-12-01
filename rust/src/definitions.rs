@@ -1,8 +1,9 @@
-//! Public declaration factories and static validation for Profile, Tool, Provider, and optional MCP.
+//! Public declaration factories and static validation for Profile, Tool, Skill, Provider, and optional MCP.
 
 pub mod mcp_tool;
 pub mod profile;
 pub(crate) mod provider;
+pub mod skill;
 pub mod tool;
 
 pub use mcp_tool::{McpToolSource, define_mcp_tools};
@@ -11,13 +12,23 @@ pub use profile::{
     DEFAULT_APPROVAL_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS, DEFAULT_BACKGROUND_TRIGGER_RATIO,
     DEFAULT_BLOCKING_LIMIT_RATIO, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_TASK_BOARD_MAX_ITEMS,
     DEFAULT_TASK_BOARD_STALE_STEPS, DEFAULT_TASK_BOARD_VISIBILITY, DelegationOptions,
-    DiscoverableSkillsOptions, HumanInteractionOptions, KnowledgeOptions, OutputValidateFn,
-    ProfileDefinition, ProfileLimits, ProfileModelsOptions, ProfileOptions,
-    ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, RetentionPolicy, SettleCandidate,
-    SettleDecision, SettlePolicyFn, SettleProbeFn, SettleProbeOptions, SettleProbeResult,
-    SidebandToolsMode, SkillCatalogEntry, TaskBoardConfig, TaskBoardVisibility, ToolDiscoveryMode,
-    ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, TurnSettleContext, TurnValidationContext,
+    HumanInteractionOptions, InheritSkillsMode, KnowledgeOptions, MetadataOverride,
+    OutputValidateFn, ProfileDefinition, ProfileLimits, ProfileModelsOptions, ProfileOptions,
+    ResolveSpawnFn, RetentionPolicy, SettleCandidate, SettleDecision, SettlePolicyFn,
+    SettleProbeFn, SettleProbeOptions, SettleProbeResult, SidebandToolsMode, SpawnResolution,
+    SpawnResolveContext, TaskBoardConfig, TaskBoardVisibility, ToolDiscoveryMode, ToolPoolConfig,
+    ToolPoolMode, ToolSchedulingOptions, TurnSettleContext, TurnValidationContext,
     ValidationVerdict, define_profile,
+};
+pub use skill::{
+    DEFAULT_CATALOG_BUDGET_TOKENS, DEFAULT_DISCOVER_MAX_DEPTH, DEFAULT_DISCOVER_MAX_DIRECTORIES,
+    DEFAULT_MAX_RESOURCES_PER_SKILL, DEFAULT_SKILL_IGNORE_DIRS, DiscoverSkillsOptions,
+    DiscoveredSkill, MAX_SKILL_BODY_BYTES, MAX_SKILL_ID_BYTES, MAX_SKILL_ID_SEGMENTS,
+    MAX_SKILL_SEGMENT_BYTES, ParseSkillOptions, ParsedSkill, SkillDefinition,
+    SkillDiagnosticSeverity, SkillDirParseResult, SkillDisclosureMode, SkillDiscoveryDiagnostic,
+    SkillDiscoveryResult, SkillDuplicatePolicy, SkillIdStrategy, SkillMarkdownParseResult,
+    SkillResourceEntry, SkillResourceKind, SkillSummary, SkillValidationMode, is_valid_skill_id,
+    is_valid_skill_pattern, is_valid_skill_resource_path, match_skill_pattern,
 };
 pub use tool::{
     ApprovalDecision, ApprovalEvaluationContext, ApprovalPolicy, BoxFuture, ContentPart,

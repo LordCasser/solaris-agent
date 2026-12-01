@@ -53,6 +53,7 @@ impl Session {
                 &sess_ov,
                 &st.memory_overrides,
                 &st.journal,
+                &st.skill_snapshot,
                 has_comp,
                 has_bg,
             );
@@ -112,6 +113,7 @@ impl Session {
                         &before_sess_ov,
                         &before_mem_ov,
                         &st.journal,
+                        &st.skill_snapshot,
                         has_comp,
                         has_bg,
                     );
@@ -154,6 +156,7 @@ impl Session {
                         &after_sess_ov,
                         &after_mem_ov,
                         &st.journal,
+                        &st.skill_snapshot,
                         has_comp,
                         has_bg,
                     );

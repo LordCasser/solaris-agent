@@ -53,7 +53,7 @@ export function persistedSessionIdOf(records: ReadonlyMap<string, unknown>): str
 /** Zero-side-effect first-line pre-check: rejects case-alias mismatches (`404 session-not-found`)
  *  AND unsupported `schemaVersion !== SESSION_SCHEMA_VERSION` (`409 session-schema-unsupported`)
  *  strictly BEFORE `new Journal(...)` can touch `index/manifest.json`, truncate a tail, or reject
- *  future v6 record shapes as `503 corrupt-session`. */
+ *  future schema record shapes as `503 corrupt-session`. */
 export function verifyFirstLineSessionMeta(journalPathOrBuf: string | Buffer, expectedSessionId: string): void {
   let raw: Buffer;
   if (typeof journalPathOrBuf === 'string') {
@@ -591,7 +591,7 @@ export function writeForkedSessionFiles(params: {
         if (!existsSync(sourcePaths.journalPath)) {
           throw new ServiceError('session-not-found', 404, { sessionId: sourceSessionId });
         }
-        throw new ServiceError('storage-failed', 503);
+        throw new ServiceError('artifact-unavailable', 503);
       }
       return;
     }
@@ -638,7 +638,7 @@ export function writeForkedSessionFiles(params: {
         if (!existsSync(sourcePaths.journalPath)) {
           throw new ServiceError('session-not-found', 404, { sessionId: sourceSessionId });
         }
-        throw new ServiceError('storage-failed', 503);
+        throw new ServiceError('artifact-unavailable', 503, { artifact: reqFile });
       }
     }
   };

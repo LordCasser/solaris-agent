@@ -1,26 +1,28 @@
-/** ConversationHandle facade, SidebandPort wiring, peer observe projection, and child delegation spawning. */
+/** ConversationHandle facade, SidebandPort wiring, peer observe projection, and unified `resolveSpawn` child delegation. */
 import { isReasoningEffort } from '../definitions/configOptions.js';
+import { isValidSkillId } from '../definitions/skill.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import type { ActivityView } from '../observation/activity.js';
 import type { ContextView } from '../observation/context.js';
 import { projectTurns, type TurnListEntry } from '../observation/inputs.js';
 import type { MessagePage } from '../observation/views.js';
-import { BINDING_KEY, bindingRecord } from '../records/binding.js';
 import {
   loadConversationMessages,
+  validateConversationMetadata,
   type CompactionViewRecord,
   type ConversationRecord,
   type ReActPhase,
   type StoredMessage,
 } from '../records/conversation.js';
-import { loadTaskBoard, type TaskBoardRecord } from '../records/taskBoard.js';
+import { loadTaskBoard, type TaskBoardItemInput, type TaskBoardRecord } from '../records/taskBoard.js';
 import type { PostEventOptions, PostEventResult } from '../runtime/collaboration/inbox.js';
 import type { ObserveItem } from '../runtime/collaboration/observe.js';
 import type { SpawnArguments } from '../runtime/collaboration/spawn.js';
 import { effectiveMaxOutputTokens, type ContextBudgetSnapshot } from '../runtime/context/request.js';
 import type { CompactionOutcome, CompactionRunOptions } from '../runtime/execution/compaction.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
+import { raceWithAbort } from '../runtime/execution/types.js';
 import {
   runConversationProbe,
   type ProbeOptions,
@@ -31,11 +33,11 @@ import {
 } from '../runtime/sideband.js';
 import { canReadConversationTaskBoard } from '../runtime/taskboard.js';
 import type { Change } from '../storage/journal.js';
+import { resolveProfileAllowedSkillIds, type LoadedSkillSnapshot } from '../surface/skills.js';
 import type { CommitMutex, HostSurfaceSnapshot } from '../surface/snapshot.js';
 import type { ListToolsFilter, SessionToolView } from '../surface/toolPool.js';
 import { newRef } from '../util/ids.js';
-import { clone } from '../util/json.js';
-import { now } from '../util/time.js';
+import { clone, isJsonObject } from '../util/json.js';
 import type {
   DirectiveBehavior,
   DirectiveControl,
@@ -44,18 +46,33 @@ import type {
 } from './directive.js';
 import type { ConversationRegistry } from './registry.js';
 
-export type ResolveSpawnMetadataContext = {
+/** Read-only context supplied to `AgentServerOptions.resolveSpawn(ctx)` outside `commitMutex`. */
+export type SpawnResolveContext = {
   readonly sessionId: string;
   readonly parentConversationId: string;
   readonly parentProfileId: string;
   readonly parentMetadata?: Readonly<Record<string, unknown>>;
+  readonly parentPinnedSkills: readonly string[];
+  readonly parentInstructionPreset: string | null;
   readonly childConversationId: string;
   readonly profileId: string;
+  readonly requestedSkills?: readonly string[];
+  readonly signal: AbortSignal;
 };
 
-export type ResolveSpawnMetadata = (
-  ctx: ResolveSpawnMetadataContext,
-) => Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>;
+/** Host override returned by `AgentServerOptions.resolveSpawn(ctx)`.
+ *  - Top-level `null` / `undefined`: use all default rules (inherit `parentMetadata`, base skills, no preset/tasks).
+ *  - Inside object: omitted `metadata` inherits `parentMetadata`; `metadata: null` clears metadata. */
+export type SpawnResolution = {
+  readonly metadata?: Record<string, unknown> | null;
+  readonly skills?: readonly string[];
+  readonly instructionPreset?: string | null;
+  readonly initialTasks?: readonly TaskBoardItemInput[];
+};
+
+export type ResolveSpawn = (
+  ctx: SpawnResolveContext,
+) => SpawnResolution | null | undefined | Promise<SpawnResolution | null | undefined>;
 
 export type ConversationHandle = {
   readonly id: string;
@@ -315,23 +332,106 @@ export function createSidebandPort(
 
 export type SpawnChildContext = {
   readonly sessionId: string;
+  readonly sessionSignal: AbortSignal;
   readonly commitMutex: CommitMutex;
   readonly registry: ConversationRegistry;
   readonly pendingSpawnIds: Set<string>;
   readonly pendingSpawnProfiles: Map<string, string>;
   readonly pendingSpawnCountsByParent: Map<string, number>;
-  readonly resolveSpawnMetadata?: ResolveSpawnMetadata;
-  readonly computeAvailableHash?: (profileIds: Iterable<string>) => string;
+  readonly resolveSpawn?: ResolveSpawn;
   requireOpen(): void;
+  getSurface(): HostSurfaceSnapshot;
+  getSkillSnapshot(): LoadedSkillSnapshot;
+  ensureProfileSkillSnapshot(profileId: string): LoadedSkillSnapshot;
   currentBranchId(): string;
   currentSeq(): number;
-  getAvailableHash(): string;
-  setAvailableHash(hash: string): void;
   commitInternal(changes: readonly Change[]): number;
   ensureDriver(conversationId: string): ConversationTurnDriver;
 };
 
-/** Reserve slot under lock, invoke optional host `resolveSpawnMetadata`, commit child conversation, and submit initial prompt. */
+type ParsedSpawnResolution = {
+  readonly metadataOverride: 'inherit' | 'clear' | 'set';
+  readonly metadata?: Record<string, unknown>;
+  readonly skills?: readonly string[];
+  readonly instructionPreset?: string;
+  readonly initialTasks?: readonly TaskBoardItemInput[];
+};
+
+const SPAWN_RESOLUTION_KEYS = new Set(['metadata', 'skills', 'instructionPreset', 'initialTasks']);
+
+function parseRawSpawnResolution(raw: unknown): ParsedSpawnResolution {
+  if (raw === null || raw === undefined) {
+    return { metadataOverride: 'inherit' };
+  }
+  if (!isJsonObject(raw)) {
+    throw new ServiceError('invalid-spawn-resolution', 400, { reason: 'resolution-must-be-object' });
+  }
+  for (const key of Object.keys(raw)) {
+    if (!SPAWN_RESOLUTION_KEYS.has(key)) {
+      throw new ServiceError('invalid-spawn-resolution', 400, { field: key });
+    }
+  }
+
+  let metadataOverride: 'inherit' | 'clear' | 'set' = 'inherit';
+  let metadata: Record<string, unknown> | undefined;
+  if (Object.hasOwn(raw, 'metadata') && raw.metadata !== undefined) {
+    if (raw.metadata === null) {
+      metadataOverride = 'clear';
+    } else if (!isJsonObject(raw.metadata)) {
+      throw new ServiceError('invalid-spawn-resolution', 400, { field: 'metadata' });
+    } else {
+      metadataOverride = 'set';
+      metadata = validateConversationMetadata(raw.metadata);
+    }
+  }
+
+  let skills: readonly string[] | undefined;
+  if (Object.hasOwn(raw, 'skills') && raw.skills !== undefined) {
+    if (!Array.isArray(raw.skills) || raw.skills.some(s => typeof s !== 'string')) {
+      throw new ServiceError('invalid-spawn-resolution', 400, { field: 'skills' });
+    }
+    skills = [...(raw.skills as string[])];
+  }
+
+  let instructionPreset: string | undefined;
+  if (Object.hasOwn(raw, 'instructionPreset') && raw.instructionPreset !== undefined && raw.instructionPreset !== null) {
+    if (typeof raw.instructionPreset !== 'string' || raw.instructionPreset.length === 0) {
+      throw new ServiceError('invalid-spawn-resolution', 400, { field: 'instructionPreset' });
+    }
+    instructionPreset = raw.instructionPreset;
+  }
+
+  let initialTasks: readonly TaskBoardItemInput[] | undefined;
+  if (Object.hasOwn(raw, 'initialTasks') && raw.initialTasks !== undefined) {
+    if (!Array.isArray(raw.initialTasks)) {
+      throw new ServiceError('invalid-spawn-resolution', 400, { field: 'initialTasks' });
+    }
+    initialTasks = raw.initialTasks as readonly TaskBoardItemInput[];
+  }
+
+  return {
+    metadataOverride,
+    ...(metadata === undefined ? {} : { metadata }),
+    ...(skills === undefined ? {} : { skills }),
+    ...(instructionPreset === undefined ? {} : { instructionPreset }),
+    ...(initialTasks === undefined ? {} : { initialTasks }),
+  };
+}
+
+function dedupPreserveOrder(items: Iterable<string>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+/** Two-phase short-lock child spawn protocol with `resolveSpawn`, `inheritSkills`, Phase-2 live re-validation,
+ *  cancel-signal racing, incremental profile skill materialization, and atomic `finally` slot release. */
 export async function spawnChildConversation(
   ctx: SpawnChildContext,
   parentId: string,
@@ -341,11 +441,12 @@ export async function spawnChildConversation(
   signal: AbortSignal,
 ): Promise<{ conversation: ConversationRecord; turnId: string }> {
   const childConversationId = args.conversationId ?? `conv_${newRef().slice(0, 12)}`;
+  const effectiveSignal = AbortSignal.any([signal, ctx.sessionSignal]);
 
-  let reservationReleased = false;
-  const releaseReservation = (): void => {
-    if (reservationReleased) return;
-    reservationReleased = true;
+  let reservationHeld = false;
+  const releaseReservationLocked = (): void => {
+    if (!reservationHeld) return;
+    reservationHeld = false;
     ctx.pendingSpawnIds.delete(childConversationId);
     ctx.pendingSpawnProfiles.delete(childConversationId);
     const cur = ctx.pendingSpawnCountsByParent.get(parentId) ?? 0;
@@ -353,10 +454,10 @@ export async function spawnChildConversation(
     else ctx.pendingSpawnCountsByParent.set(parentId, cur - 1);
   };
 
-  // Pre-validate topology & delegation invariants AND reserve ID/slot under lock BEFORE running external `resolveSpawnMetadata`.
-  const parentSnapshot = await ctx.commitMutex.run(async () => {
+  // Phase 1 (holding `commitMutex`): pre-validate topology, delegation, requested skills, and reserve slot/ID.
+  const resolveContext = await ctx.commitMutex.run(async (): Promise<SpawnResolveContext> => {
     ctx.requireOpen();
-    if (signal.aborted) {
+    if (effectiveSignal.aborted) {
       throw new ServiceError('cancelled');
     }
     const parentConv = ctx.registry.peek(parentId);
@@ -366,6 +467,7 @@ export async function spawnChildConversation(
     if (parentConv.lifecycle !== 'active' || parentConv.activeTurnId !== turnId) {
       throw new ServiceError('cancelled');
     }
+    // Dry-run topology, depth, maxActiveChildren, allowedProfiles, toolPool, and ID uniqueness.
     ctx.registry.prepareCreate({
       conversationId: childConversationId,
       parentId,
@@ -379,43 +481,138 @@ export async function spawnChildConversation(
       createdBy: { kind: 'delegation', callerId: parentId, turnId, callRef },
       branchId: ctx.currentBranchId(),
     });
-    ctx.pendingSpawnIds.add(childConversationId);
-    ctx.pendingSpawnProfiles.set(childConversationId, args.profileId);
-    ctx.pendingSpawnCountsByParent.set(parentId, (ctx.pendingSpawnCountsByParent.get(parentId) ?? 0) + 1);
-    return clone(parentConv);
-  });
 
-  try {
-    let childMetadata: Record<string, unknown> | undefined =
-      parentSnapshot.metadata === undefined ? undefined : clone(parentSnapshot.metadata);
-    if (ctx.resolveSpawnMetadata !== undefined) {
-      const resolved = await ctx.resolveSpawnMetadata({
-        sessionId: ctx.sessionId,
-        parentConversationId: parentId,
-        parentProfileId: parentSnapshot.profileKey,
-        ...(parentSnapshot.metadata === undefined
-          ? {}
-          : { parentMetadata: Object.freeze(clone(parentSnapshot.metadata)) }),
-        childConversationId,
-        profileId: args.profileId,
-      });
-      if (resolved === null) {
-        childMetadata = undefined;
-      } else if (resolved !== undefined) {
-        childMetadata = resolved;
+    // Validate model-requested `skills` strictly against `parentVisibleSkills ∩ childAllowedSkills` BEFORE `resolveSpawn`.
+    if (args.skills !== undefined) {
+      const surface = ctx.getSurface();
+      const snapshot = ctx.getSkillSnapshot();
+      const parentVisible = new Set<string>([
+        ...(snapshot.manifest.profiles[parentConv.profileKey]?.allowedSkillIds ?? []),
+        ...parentConv.activeBinding.loadedSkills,
+      ]);
+      const childProfile = surface.profiles.get(args.profileId)!;
+      const childAllowed = Object.hasOwn(snapshot.manifest.profiles, args.profileId)
+        ? new Set(snapshot.manifest.profiles[args.profileId]!.allowedSkillIds)
+        : new Set(resolveProfileAllowedSkillIds(childProfile, surface.skills));
+      for (const sid of args.skills) {
+        if (!isValidSkillId(sid) || !parentVisible.has(sid) || !childAllowed.has(sid)) {
+          throw new ServiceError('skill-not-allowed', 400, { skillId: sid, profileId: args.profileId });
+        }
       }
     }
 
+    ctx.pendingSpawnIds.add(childConversationId);
+    ctx.pendingSpawnProfiles.set(childConversationId, args.profileId);
+    ctx.pendingSpawnCountsByParent.set(parentId, (ctx.pendingSpawnCountsByParent.get(parentId) ?? 0) + 1);
+    reservationHeld = true;
+
+    return {
+      sessionId: ctx.sessionId,
+      parentConversationId: parentId,
+      parentProfileId: parentConv.profileKey,
+      ...(parentConv.metadata === undefined
+        ? {}
+        : { parentMetadata: Object.freeze(clone(parentConv.metadata)) }),
+      parentPinnedSkills: Object.freeze([...parentConv.activeBinding.loadedSkills]),
+      parentInstructionPreset: parentConv.activeBinding.instructionPreset ?? null,
+      childConversationId,
+      profileId: args.profileId,
+      ...(args.skills === undefined ? {} : { requestedSkills: Object.freeze([...args.skills]) }),
+      signal: effectiveSignal,
+    };
+  });
+
+  try {
+    // Unlocked external `resolveSpawn` invocation raced against cancel/session abort signal.
+    let parsedResolution: ParsedSpawnResolution = { metadataOverride: 'inherit' };
+    if (ctx.resolveSpawn !== undefined) {
+      const raced = await raceWithAbort(Promise.resolve(ctx.resolveSpawn(resolveContext)), effectiveSignal);
+      if (raced === 'aborted') {
+        throw new ServiceError('cancelled');
+      }
+      parsedResolution = parseRawSpawnResolution(raced);
+    }
+
+    // Phase 2 (re-acquiring `commitMutex`): re-read live surface & live `skills.json`, incrementally materialize
+    // `childProfile` if needed, recompute & re-validate `baseSkills` / `resolution.skills`, commit, and launch first turn.
     return await ctx.commitMutex.run(async () => {
       ctx.requireOpen();
-      if (signal.aborted) {
+      if (effectiveSignal.aborted) {
         throw new ServiceError('cancelled');
       }
       const liveParent = ctx.registry.peek(parentId);
       if (liveParent === undefined || liveParent.lifecycle !== 'active' || liveParent.activeTurnId !== turnId) {
         throw new ServiceError('cancelled');
       }
-      releaseReservation();
+
+      const liveSurface = ctx.getSurface();
+      const liveChildProfile = liveSurface.profiles.get(args.profileId);
+      if (liveChildProfile === undefined) {
+        throw new ServiceError('profile-not-found', 404, { profileId: args.profileId });
+      }
+      const liveParentProfile = liveSurface.profiles.get(liveParent.profileKey);
+
+      // Incrementally materialize `childProfile` into `.skill-blobs/` and `skills.json` if newly introduced!
+      const liveSkillSnapshot = ctx.ensureProfileSkillSnapshot(args.profileId);
+      const childProfileSnap = liveSkillSnapshot.manifest.profiles[args.profileId];
+      const childAllowedSet = new Set<string>(childProfileSnap?.allowedSkillIds ?? []);
+      const childDefaultSkills = (childProfileSnap?.defaultSkills ?? []).filter(id => childAllowedSet.has(id));
+
+      // Re-validate model `requestedSkills` against LIVE `parentVisibleSkills ∩ childAllowedSkills` (TOCTOU guard!).
+      const liveParentVisible = new Set<string>([
+        ...(liveSkillSnapshot.manifest.profiles[liveParent.profileKey]?.allowedSkillIds ?? []),
+        ...liveParent.activeBinding.loadedSkills,
+      ]);
+      if (args.skills !== undefined) {
+        for (const sid of args.skills) {
+          if (!isValidSkillId(sid) || !liveParentVisible.has(sid) || !childAllowedSet.has(sid)) {
+            throw new ServiceError('skill-not-allowed', 400, { skillId: sid, profileId: args.profileId });
+          }
+        }
+      }
+
+      // Compute LIVE `baseSkills = dedup(childDefault + (inheritSkills==='intersect' ? parentPinned ∩ childAllowed : []) + requestedSkills)`.
+      const inheritSkills = liveParentProfile?.delegation?.inheritSkills === 'intersect'
+        ? liveParent.activeBinding.loadedSkills.filter(sid => childAllowedSet.has(sid))
+        : [];
+      const baseSkills = dedupPreserveOrder([
+        ...childDefaultSkills,
+        ...inheritSkills,
+        ...(args.skills ?? []),
+      ]);
+
+      let finalLoadedSkills: readonly string[];
+      if (parsedResolution.skills !== undefined) {
+        for (const sid of parsedResolution.skills) {
+          if (!isValidSkillId(sid) || !childAllowedSet.has(sid)) {
+            throw new ServiceError('skill-not-allowed', 400, { skillId: sid, profileId: args.profileId });
+          }
+        }
+        finalLoadedSkills = dedupPreserveOrder(parsedResolution.skills);
+      } else {
+        finalLoadedSkills = baseSkills;
+      }
+
+      // Validate `instructionPreset` against LIVE `childProfile.instructionPresets`.
+      if (parsedResolution.instructionPreset !== undefined) {
+        const presets = liveChildProfile.instructionPresets;
+        if (presets === undefined || !Object.hasOwn(presets, parsedResolution.instructionPreset)) {
+          throw new ServiceError('invalid-instruction-preset', 400, { preset: parsedResolution.instructionPreset });
+        }
+      }
+
+      // Resolve metadata: omitted -> inherit live parent metadata; `null` -> clear; object -> validated set.
+      let childMetadata: Record<string, unknown> | undefined;
+      if (parsedResolution.metadataOverride === 'inherit') {
+        childMetadata = liveParent.metadata === undefined ? undefined : clone(liveParent.metadata);
+      } else if (parsedResolution.metadataOverride === 'clear') {
+        childMetadata = undefined;
+      } else {
+        childMetadata = parsedResolution.metadata;
+      }
+
+      // Release our own reservation atomically inside `commitMutex` right before `prepareCreate` + commit.
+      releaseReservationLocked();
       const prepared = ctx.registry.prepareCreate({
         conversationId: childConversationId,
         parentId,
@@ -428,20 +625,15 @@ export async function spawnChildConversation(
         reservedChildCount: ctx.pendingSpawnCountsByParent.get(parentId) ?? 0,
         commitSeq: ctx.currentSeq() + 1,
         ...(childMetadata === undefined ? {} : { metadata: childMetadata }),
+        loadedSkills: finalLoadedSkills,
+        ...(parsedResolution.instructionPreset === undefined
+          ? {}
+          : { instructionPreset: parsedResolution.instructionPreset }),
+        ...(parsedResolution.initialTasks === undefined ? {} : { initialTasks: parsedResolution.initialTasks }),
         createdBy: { kind: 'delegation', callerId: parentId, turnId, callRef },
         branchId: ctx.currentBranchId(),
       });
-      const changes: Change[] = [...prepared.changes];
-      if (ctx.computeAvailableHash !== undefined) {
-        const profileIds = new Set(ctx.registry.all().map(c => c.profileKey));
-        profileIds.add(prepared.record.profileKey);
-        const expandedHash = ctx.computeAvailableHash(profileIds);
-        if (expandedHash !== ctx.getAvailableHash()) {
-          ctx.setAvailableHash(expandedHash);
-          changes.push({ id: BINDING_KEY, value: bindingRecord(expandedHash, now()) });
-        }
-      }
-      ctx.commitInternal(changes);
+      ctx.commitInternal(prepared.changes);
       ctx.registry.adoptConversation(prepared.record);
 
       const childDriver = ctx.ensureDriver(prepared.record.conversationId);
@@ -459,7 +651,13 @@ export async function spawnChildConversation(
       };
     });
   } finally {
-    releaseReservation();
+    if (reservationHeld) {
+      await ctx.commitMutex.run(() => {
+        releaseReservationLocked();
+      }).catch(() => {
+        releaseReservationLocked();
+      });
+    }
   }
 }
 

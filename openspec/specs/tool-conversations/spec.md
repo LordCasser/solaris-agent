@@ -1,11 +1,11 @@
 # tool-conversations Specification
 
-共同 Schema：`tool-conversations@0.7.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+共同 Schema：`tool-conversations@0.8.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
 
 设计依据：[对话执行与委派](../../../docs/design/runtime/05-conversations.md)、[服务接口](../../../docs/design/service/02-api.md)。
 
 ## Purpose
-使调查对话能够在固定配置和当前权限内进行有限的模型与工具交互，保存证据和上下文来源，并在工具错误、预算耗尽、取消或进程重启时保持可解释的结果与恢复行为。
+使调查对话能够在固定配置与工具池边界内进行有限的模型与工具交互，保存工具证据与产物引用，并在工具错误、预算耗尽、取消或进程重启时保持可解释的结果与恢复行为。
 
 ## Requirements
 
@@ -35,22 +35,22 @@
 
 ### Requirement: 外部结果未知时保守恢复
 
-服务 SHALL 区分尚未执行和可能已经执行的工具动作；未知结果仅在原调用允许安全再次执行、当前权限及原额度期限均成立时才可再次执行。
+服务 SHALL 区分尚未执行和可能已经执行的工具动作；未知结果仅在原调用允许安全再次执行、原额度期限与当前工具可用性均成立时才可再次执行。
 
 #### Scenario: 非安全动作响应丢失
 - **WHEN** 外部动作可能已执行，结果未保存且该工具未声明安全再次执行
 - **THEN** 服务记录结果未知或中断，不因恢复再次发起动作
 
 #### Scenario: MCP 重连后定义变化
-- **WHEN** MCP server 断连后重连且工具 schema 发生变化（新增、修改或移除工具），调用方显式刷新该 MCP 工具源
-- **THEN** 注册面跟随刷新后的新 schema：新增工具经 channel.tools 求交后可用，移除工具不再可派发；刷新前的已冻结请求沿其原冻结 schema 与参数执行，不静默改用新参数；刷新失败（仍断连）时沿用原注册面并返回错误，不产生半更新状态
+- **WHEN** MCP server 断连后重连且工具 schema 发生变化（新增、修改或移除工具），宿主通过 `updateSurface` 刷新该 MCP 工具组
+- **THEN** 注册面跟随刷新后的新 schema：新增工具经 `Profile.toolPool` 边界与会话覆盖栈解析后可用，移除工具不再可派发；刷新前的已冻结请求沿其原冻结 schema 指纹复核，不静默改用新参数；刷新失败（仍断连）时沿用原注册面并返回错误，不产生半更新状态
 
 ### Requirement: 有界正文与来源读取
-工具返回的原始结果超过内联阈值（8 KiB）时，运行时 SHALL 将完整载荷落盘为内容寻址产物 `artifact:<sha256>`，向模型注入有界预览摘要及内置 `read_artifact` 续读指引；任何对此产物的分页续读均直接按归属对话树范围校验结构可达性，不再维护或复核业务 `sources` 血缘数组。
+领域工具返回经 `toModel` / `toModelParts`（多文本段统一以 `"\n"` 拼接）渲染后的展示文本超过内联阈值 `MODEL_OUTPUT_BYTES`（`8192` UTF-8 字节）时，三语言运行时 SHALL 统一经 `addressDisplay` 持久化原始未二次 JSON 编码的展示 UTF-8 字节并绑定标准生产者作用域续读句柄 `call.continuation = { p1, kind: "evidence" | "projection", digest, bytes }`（`p1 = "p1." + sha256("p1\0" + sessionId + "\0" + callRef + "\0" + kind)`），向模型注入在 UTF-8 码点边界截断的有界预览（总回执 `<= 8192` 字节，保留 `toModelParts` 全部 `image` 块）及精确 `offset = previewUtf8Bytes` 的内置 `read_artifact` 续读指引；`read_artifact` 同源挂载于满足 `hasActiveDomainTools || hasDeferredPool || hasSearchTools || canComm || hasLoadSkill || hasCompactedHistory || hasInboxArtifacts || hasOwnPersistedArtifacts` 的全部对话。
 
 #### Scenario: 超大工具输出自动转存产物并通过 read_artifact 分页读取
-- **WHEN** 业务工具返回 64 KiB 文本
-- **THEN** `role: 'tool'` 回执仅内联 8 KiB 安全前缀与产物句柄，模型调用 `read_artifact` 可按 UTF-8 安全字节边界确定性续读后续分片
+- **WHEN** 业务工具（含自定义 `toModel` 与 `toModelParts`）返回 64 KiB 文本
+- **THEN** `role: 'tool'` 回执严格控制在 8 KiB UTF-8 字节内并附 `p1.<sha256>` 与精确 `offset = previewUtf8Bytes`，模型调用 `read_artifact({ artifactRef, offset, limit })` 可按 UTF-8 码点边界无缝续读剩余全部字节且与原渲染文本逐字节一致
 
 ### Requirement: 工具事实读取的归属范围
 宿主通过 `Session` 查询已提交工具调用事实（参数、结果摘要、耗时与错误状态）时，SDK SHALL 仅校验目标 `callRef` 属于当前 `Session`（以及可选过滤的 `conversationId` 或分支路径），直接返回确定性持久记录，无需业务主体二次授权。
@@ -110,7 +110,7 @@
 
 ### Requirement: 本机与 MCP 工具使用统一执行事实
 
-服务 SHALL 支持宿主在本机定义的工具处理器及可选 MCP 工具，将模型 ToolCall 通过同一语义的参数验证、当前权限、预算、执行登记、证据持久化、配对和恢复边界处理。本机工具 SHALL 不依赖 MCP 服务或 MCP 可选依赖。
+服务 SHALL 支持宿主在本机定义的工具处理器及可选 MCP 工具，将模型 ToolCall 通过同一语义的参数验证、预算、执行登记、证据持久化、配对和恢复边界处理。本机工具 SHALL 不依赖 MCP 服务或 MCP 可选依赖。
 
 #### Scenario: 未安装 MCP 时调用本机工具
 - **WHEN** 宿主只安装核心包并登记本机工具，模型提出获准调用
@@ -156,7 +156,7 @@ SDK SHALL 提供只读枚举查询入口 `server.listTools(filter?)`（仅枚举
 
 ### Requirement: 活动中的工具调用摘要
 
-活动投影 SHALL 从原工具调用及回执事实派生工具状态，至少能表达 `not-executed`、`running`、`completed`、`failed`、`cancelled` 与 `unknown`。摘要可返回 callRef、工具名、状态、已提交时间及参数摘要，但 SHALL NOT 将工具参数或结果值内嵌在活动/观察事件中。完整工具值 SHALL 仅通过既有 `read_tool_value` 路径交付并逐次检查当前授权。
+活动投影 SHALL 从原工具调用及回执事实派生工具状态，至少能表达 `not-executed`、`running`、`completed`、`failed`、`cancelled` 与 `unknown`。摘要可返回 callRef、工具名、状态、已提交时间及参数摘要，但 SHALL NOT 将工具参数或结果值内嵌在活动/观察事件中。完整工具值 SHALL 仅通过既有 `read_tool_value` 路径按当前会话归属交付。
 
 #### Scenario: 工具未实际派发
 - **WHEN** 调用已被拒绝或配对为未执行，且没有外部执行证据
@@ -171,10 +171,10 @@ SDK SHALL 提供只读枚举查询入口 `server.listTools(filter?)`（仅枚举
 - **THEN** 活动按已提交事实依次呈现 running 和 completed，摘要不包含参数/结果值
 
 #### Scenario: 调用方读取完整工具值
-- **WHEN** 调用方通过 `read_tool_value` 请求相应参数或结果且当前权限成立
-- **THEN** 服务只返回被授权读取的值；失权时拒绝读取，即使活动摘要已可见
+- **WHEN** 宿主通过 `read_tool_value` 请求当前会话内相应参数或结果
+- **THEN** 服务按 `callRef` 归属返回完整分片值，不把大载荷内嵌在活动摘要或观察事件中
 
-### Requirement: Interactive 工具事实按真实会话读取
+### Requirement: 对话工具事实按真实会话分支读取
 统一收敛至 `ConversationRegistry` 后，任意 `persistent` 或 `ephemeral` 对话的工具事实读取 SHALL 直接对齐该 `Conversation` 当前选定分支（或显式指定分支点）上的真实已提交记录，SHALL NOT 区分通道类型或执行额外主体重授权。
 
 #### Scenario: 跨多轮长驻对话按当前分支读取工具事实
@@ -237,7 +237,7 @@ SDK SHALL 提供只读枚举查询入口 `server.listTools(filter?)`（仅枚举
 
 #### Scenario: 已解析参数后关闭并恢复
 - **WHEN** 执行参数快照已保存，派发前关闭，随后显式恢复
-- **THEN** 使用原参数和原callRef，不重跑parseArguments，当前授权和原安全重放规则仍适用
+- **THEN** 使用原参数和原callRef，不重跑parseArguments，原工具池边界和原安全重放规则仍适用
 
 #### Scenario: 参数文件写入失败
 - **WHEN** 参数内容文件写入失败且Journal仍可用、没有更早停止
@@ -249,7 +249,7 @@ SDK SHALL 提供只读枚举查询入口 `server.listTools(filter?)`（仅枚举
 
 ### Requirement: 工具派发以协议适配层接纳并归一化的轮次为依据
 
-工具派发 SHALL 以协议适配层接纳并归一化后的**工具轮次**为依据。满足既有完整流结束条件、且累积调用通过与 `tool_calls` 轮次相同的协议结构校验 `stop` 响应，若携带非空工具调用列表，SHALL 归一化为 `tools`，与 `tool_calls` 响应使用相同的工具处理规则（保留原调用身份、顺序与参数，并照常经过参数校验、当前授权、停止、期限与持久派发）。
+工具派发 SHALL 以协议适配层接纳并归一化后的**工具轮次**为依据。满足既有完整流结束条件、且累积调用通过与 `tool_calls` 轮次相同的协议结构校验 `stop` 响应，若携带非空工具调用列表，SHALL 归一化为 `tools`，与 `tool_calls` 响应使用相同的工具处理规则（保留原调用身份、顺序与参数，并照常经过参数校验、停止、期限与持久派发）。
 
 普通文本中的工具描述不构成工具调用。`length`、不完整流与错误响应 SHALL NOT 因含有调用片段而升级为可派发工具轮次。
 
@@ -293,7 +293,7 @@ SDK SHALL 提供只读枚举查询入口 `server.listTools(filter?)`（仅枚举
 工具声明 SHALL 通过 `replay`（`safe` / `unsafe`）声明"重复派发同一调用在外部是否安全"。该声明决定**何时**登记派发事实（`unsafe` 更早，`safe` 紧贴 `execute`），但 SHALL NOT 决定一个尚未派发的调用被读作"已派发"还是"未执行"——后者只取决于该调用是否跨过自己的派发线性化点：
 
 - `unsafe`：在 `execute` 之前先提交该调用为 `running`（连同其声明与批次草稿）。崩溃留下的形状是"结果未知的已发出调用"，绝不是一个没有记录声明的调用。
-- `safe`：**不**在授权前登记。它的派发事实在**进入 `execute` 前的那一刻**提交（与 `unsafe` 同一线性化点，见下）。若进程在该事实提交**之前**终止，该调用保持 `not-executed`，宿主据此可知它确定没有发生。
+- `safe`：**不**提前于执行派发边界登记。它的派发事实在**进入 `execute` 前的那一刻**提交（与 `unsafe` 同一线性化点，见下）。若进程在该事实提交**之前**终止，该调用保持 `not-executed`，宿主据此可知它确定没有发生。
 - 一旦派发事实已经提交，两档在任何终止原因下（崩溃、取消、停止、期限）SHALL 留下相同的形状：调用为已派发、结果未知，并保留其材料归属；`not-executed` SHALL NOT 用于派发事实已提交的调用，否则等于伪造"没有发生"。
 - 同一模型声明批中的每个调用 SHALL 独立区分**声明事实**与**派发事实**，且该区分 SHALL NOT 由 `replay` 档位决定。声明、配对占位或额度预留本身 SHALL NOT 构成派发。尚未跨过自身持久派发线性化点的调用——包括串行批里未轮到的兄弟（无论其 `replay` 档位）与尚未开始的后续组——冷开读取与显式恢复收尾均 SHALL 为 `not-executed`。
 - 并行组的一次派发提交 SHALL 同时构成其覆盖的每个准派发成员的线性化点（不覆盖被拒绝的成员与后续组）。该提交之后仍无已提交结果的成员为结果未知。
@@ -308,22 +308,21 @@ SDK SHALL 提供只读枚举查询入口 `server.listTools(filter?)`（仅枚举
 - **AND** 同一声明在三种语言实现上产生相同的公开状态、相同的输入终态与相同的模型调用次数；内部日志编码可以不同
 
 ### Requirement: 附件成功页完整编码并按字节推进
+三语言内置系统 `read_artifact` SHALL 统一接收 `{ artifactRef, offset?, limit? }`（移除历史 `callRef` 参数；`artifactRef` 为必填 `p1.<sha256>` 或 `<sha256>`，`offset` 缺省 `0` 且须为 `>= 0` 安全整数［`offset > totalBytes` 报 `400 invalid-arguments`］，`limit` 缺省 `8192` 且须为 `>= 1` 安全整数，传入 `limit > 8192` 时**安全限幅至 `8192`** 而非报错打回）。成功工具消息的 `content` SHALL 是完整可解析 JSON 对象 `{ artifactRef, text, nextOffset, totalBytes, done }`。选片由三语言一致的二分编码器 `encodeArtifactPage` 计算，同时满足 `effectiveLimit` 与**完整序列化 JSON 工具回执的 `8192` UTF-8 字节硬上限**（精确计入 `artifactRef`、字段名、坐标数字宽度、定界符与全部 `"`/`\`/`\n`/`\u00xx` 转义膨胀）。该系统页属于**终态分页原语**，MUST 严格绕过通用回执截断管线，**绝不二次截断、绝不生成新二次产物文件、绝不挂接 `continuation` 或发布嵌套续读提示**，其证据以 `{ value: page }` 直接内联保存。
 
-系统 `read_artifact` SHALL 继续接收 `{artifactRef,offset,limit}`。`offset` 是目标表示的 UTF-8 字节位置，`limit` 是本次原始片段字节上限（1–8192）。成功工具消息的 `content` SHALL 是一个完整可解析的 JSON 对象，含原请求的 `artifactRef`、字符串 `text`、下个绝对字节位置 `nextOffset` 及布尔 `done`。选片须同时满足原始片段上限和完整 JSON 工具正文的 8192 字节上限，计入字符串转义、字段、坐标及定界符。该系统页 SHALL 用专用编码直接形成最终正文，成功页与调用配对，页对象不再被截断、生成新附件或发布新的续读目标。
-
-起点若落在一个字符内部，沿既有工具语义向前对齐到下一个完整字符。终点须落在完整字符边界。`text` 解码后与所取字节逐字节相符；`nextOffset` 等于实际终点，`done` 当且仅当已到原表示字节末尾。非尾成功页 SHALL 含非空片段且严格推进。
+起点落于多字节 UTF-8 字符内部时向前对齐到下一完整码点起点；当起点未到末尾（`start < totalBytes`）且 `limit`（如 `1..3`）小于起点单个多字节字符字节宽度时，自动将本次切片上限推进至该完整单字符末尾（仍受 `8192` JSON 上限约束），保证任意合法非 EOF 请求均严格推进至少 1 个完整 UTF-8 码点；`start === totalBytes` 时返回 `text: ""`、`nextOffset: totalBytes`、`done: true`。`p1.` 查找 MUST 按 `call.continuation.p1` 持久字面值匹配，严禁按当前 `sessionId` 重算（保障 `forkSession` 换新 `sessionId` 后无缝续读）。
 
 #### Scenario: 满页含需要转义的文本
-- **WHEN** 模型请求 `limit=8192`，材料含连续引号、反斜线、换行、控制字符及跨页中文
-- **THEN** 下一次 provider 请求的 tool 正文是预算内的完整 JSON，即使本次能放入的原始字节少于 `limit`；逐页使用原引用和 `nextOffset` 可读完，页的 `text` 拼接后与目标字节一致，原业务工具只执行一次
+- **WHEN** 模型请求 `limit=8192`（或超额 `limit=32768`），材料含连续引号、反斜线、换行、控制字符（`\u0000`）及跨页中文
+- **THEN** 超额 `limit` 自动限幅至 `8192`，每次返回的完整 JSON 回执严格 `<= 8192` UTF-8 字节且绝不被二次截断或生成新产物；逐页沿 `nextOffset` 可读至 `done=true`，各页 `text` 拼接后与原字节逐字节一致，原业务工具只执行一次
 
 #### Scenario: 最后一页及恰在末尾
-- **WHEN** 剩余字节均可放入本页，或请求从末尾开始
-- **THEN** 返回 `done=true`、`nextOffset` 等于原长度；从末尾开始时 `text` 为空
+- **WHEN** 剩余字节均可放入本页，或请求从 `offset === totalBytes` 开始
+- **THEN** 返回 `done=true`、`nextOffset === totalBytes`、`totalBytes` 准确；从末尾开始时 `text` 为空
 
 #### Scenario: 请求范围非法或不可能前进
-- **WHEN** 起点超出原长度、参数越界，或原始片段上限无法容纳对齐后位置的首个完整字符
-- **THEN** 返回有界的 `invalid-arguments` 错误且无成功页；完整回执预算也放不下可推进片段时同样显式失败
+- **WHEN** `offset > totalBytes`、`offset < 0` 或 `limit < 1`；另在 3 字节中文字符起点处传入 `limit = 1`
+- **THEN** 前者返回有界 `400 invalid-arguments`；后者安全推进该单个完整中文字符（3 字节）且 `nextOffset === start + 3`，永不零推进死循环
 
 ### Requirement: 续读材料绑定原生产者并保留来源
 `read_artifact` 与跨对话交接的产物引用 SHALL 持久绑定原生产工具调用的 `callRef` 与归属对话树范围；只要调用方与原生产者处于同一 `Session` 对话树（或经显式交接句柄授权），即可确定性续读原字节内容，不再因外部 `sources` 撤权回调将产物句柄置为永久失效。
@@ -365,10 +364,10 @@ SDK SHALL 提供只读枚举查询入口 `server.listTools(filter?)`（仅枚举
 - **THEN** 第 1 轮与第 2 轮出站请求的 `tools` 数组与顶部 `system[0]` 完全逐字节一致（均含常量 `search_tools`），`mcp:github` 进入 `deferredPool` 可由 `search_tools` 发现；后台任务存活期间 `background_task` 仍保持挂载可观察与取消
 
 ### Requirement: 延迟工具搜索仅返回当前可读的有界目录项
-当 `Conversation` 包含可发现的候选延迟业务工具时，内置 `search_tools` 搜索范围 MUST 严格限定在当前对话允许的延迟候选集合（子对话受 `birthTools` 约束）之内，返回匹配工具的名称与有界描述摘要，无需触发宿主业务读授权回调。
+当 `Conversation` 包含可发现的候选延迟业务工具时，内置 `search_tools` 搜索范围 MUST 严格限定在当前对话允许的延迟候选集合（受对话 `toolPool` 与三层覆盖栈约束）之内，返回匹配工具的名称与有界描述摘要，无需触发宿主业务读授权回调。
 
 #### Scenario: 子对话调用 search_tools 不会发现父对话未授予的延迟工具
-- **WHEN** 全局存在延迟工具 `D1`、`D2`，父对话 `birthTools` 仅含 `D1`，子对话调用 `search_tools`
+- **WHEN** 全局存在延迟工具 `D1`、`D2`，父对话锁止 `toolPool` 仅含 `D1`，子对话调用 `search_tools`
 - **THEN** 搜索结果最多包含 `D1`，绝不暴露 `D2`
 
 ### Requirement: 延迟工具的候选替换与请求冻结
@@ -386,34 +385,49 @@ SDK SHALL 提供只读枚举查询入口 `server.listTools(filter?)`（仅枚举
 - **THEN** 运行时判定其不在当前冻结准入集合中，零宿主执行并返回未授权工具错误回执
 
 ### Requirement: 按冻结请求预算披露技能目录并精确加载
-对配置了可发现技能范围的 `Conversation` 主推理请求，SDK SHALL 按上下文预算自适应注入全量精简技能目录 + `load_skill`（小目录）或 `search_skills` + `load_skill`（大目录），无需逐条回调宿主业务读授权；`load_skill({ id })` 仅允许加载当前请求已披露或最近一次搜索命中的合法技能 ID，返回完整 `SKILL.md` 正文，超工具回执上限时返回有界 `skill-too-large` 错误。`sideband` 旁路无工具请求不额外注入新技能搜索要求。
+对配置了允许技能集的 `Conversation` 主推理请求，SDK SHALL 基于当前轮次锁定的冻结 `skills.json` v2 清单（`pinnedSkillSnapshot`）与 `activeBinding.loadedSkills`（排除已固定在 Layer 3 的技能后形成 `onDemandEntries`，按 `id` 码点序排列）执行确定性非静默两阶段渐进披露（默认 `catalogBudgetTokens = 2048`，支持 `null` 不限）：
+- 当 `onDemandEntries` 为空时，不注入 `<available_skills>` 且不挂载 `load_skill` 与 `search_skills`；
+- 当 `disclosure === 'inline'`，或 `disclosure === 'auto'` 且内联目录估算 Token 未超过 `catalogBudgetTokens`（或为 `null`）时，在 Layer 3 注入完整 `<available_skills>` 目录并挂载 `load_skill({ id })`（不挂载 `search_skills`）；
+- 当 `disclosure === 'search_only'`，或 `disclosure === 'auto'` 且超出 `catalogBudgetTokens` 时，SHALL NOT 静默截断条目，MUST 在 Layer 3 注入含 `total="N"` 与顶层 `/` 命名空间分组计数的明确 `<available_skills mode="search" total="N">` 摘要，并从首轮起同时恒定挂载 `search_skills({ query, prefix?, limit? })`（搜索范围为 `onDemandEntries`，`query` 必填非空去空白［允许 `"*"`］、`prefix` 禁非法路径、`limit` 默认 `16` 超 `50` 限幅至 `50`）与 `load_skill({ id })`（出站 `tools` 前缀跨轮恒定、跨重启无状态）；
+- 三语言统一 `load_skill` 参数为 `{ id: string }`，允许加载当前对话 `profileAllowedSkills` 在会话冻结快照内的任意技能（含幂等读取已固定技能；非法路径或非法 `SKILL_ID` 返回 `400 invalid-arguments`，不在允许集返回 `404 skill-not-found` 且不泄漏其他技能存在性）；`sideband` 旁路无工具请求不额外注入技能搜索要求。
 
 #### Scenario: 模型调用 load_skill 精确加载目录内技能并拒绝未授权路径猜测
 - **WHEN** 目录披露技能 `git-workflow`，模型分别调用 `load_skill({ id: 'git-workflow' })` 与 `load_skill({ id: '../secret' })`
-- **THEN** 前者成功返回技能正文，后者立即返回参数或范围非法错误回执
+- **THEN** 前者成功返回规范 JSON 技能正文，后者立即返回 `invalid-arguments` 错误回执
+
+#### Scenario: 超预算大目录不静默截断，输出命名空间摘要并支持 prefix 搜索与精确加载
+- **WHEN** Profile 通过 `allowedSkills: ['domain/*', 'component/*']` 匹配 35 张技能卡且 `catalogBudgetTokens = 256`，模型先调用 `search_skills({ query: '*', prefix: 'domain/' })`，再调用 `load_skill({ id: 'domain/jvm' })` 与未授权 `load_skill({ id: 'other/hidden' })`
+- **THEN** 首轮 Layer 3 输出含 `total="35"` 与 `domain/*`/`component/*` 计数的摘要且首轮已同时挂载 `search_skills` 与 `load_skill`；按前缀搜索仅返回 `domain/` 下未固定技能；加载 `domain/jvm` 成功，加载 `other/hidden` 返回 `skill-not-found`
 
 ### Requirement: 技能披露来源随实际消费传播
-运行时 SHALL 按对话 `Profile` 允许的技能目录向系统提示词注入有界技能索引，并在模型调用 `load_skill` 时将技能正文作为标准工具结果纳入对话历史；技能加载记录自身的技能标识与版本摘要供审计追踪，SHALL NOT 向对话消息传染业务 `sources` 撤权标签。
+运行时 SHALL 严格区分 **Prefix 固定技能**（`activeBinding.loadedSkills` → Layer 3 系统提示词）与**运行中按需 `load_skill({ id })`**，确保动态加载技能 **0% 破坏既有历史 Prefix KV Cache**：
+- 调用 `load_skill({ id })` SHALL NOT 修改 `activeBinding.loadedSkills`，SHALL NOT 变更 Layer 3 系统提示词，MUST 将技能正文（规范 JSON：`{ id, name, description, content, compatibility?, resources? }`，严禁包含宿主磁盘路径）直接作为当前工具调用的 `role: 'tool'` 尾部回执写入对话历史；
+- `load_skill` 回执采用专用内联阈值 **`32 KiB`（`32,768` UTF-8 字节）**：序列化 JSON 回执 `<= 32 KiB` 时一次完整内联返回（其 `call.evidence` 经 `storeEvidence` 持久化为合法 JSON 且不写入调度器 8 KiB `schedule.content`）；超过 `32 KiB` 时将**原始未二次 JSON 编码的技能 `body` UTF-8 字节**经 `addressDisplay` 持久化并挂接标准 `call.continuation`（`p1.<sha256>`），在严格 `<= 8192` 字节的预览 JSON 回执中返回 `{ id, name, description, compatibility?, resources?, truncated: true, artifactRef: p1, totalBytes, nextOffset: previewUtf8Bytes, preview, hint }`（`call.evidence` 仅存该合法 JSON 预览对象），模型按 `offset: nextOffset` 调用 `read_artifact` 即可逐字节无缝拼接出完整技能正文，不再因超过 8 KiB 硬报错 `skill-too-large`；
+- 技能加载回执不向对话消息传染业务 `sources` 撤权标签，且可跨冷重启与历史查询确定性读取。
 
 #### Scenario: 加载技能后正常参与后续采样与历史读取
-- **WHEN** 模型调用 `load_skill` 加载允许范围内的技能说明
-- **THEN** 技能正文持久记录在对应工具回执中，后续历史查询与上下文组装均可确定性读取
+- **WHEN** 模型调用 `load_skill({ id })` 加载允许范围内的技能说明
+- **THEN** 技能正文持久记录在对应 `role: 'tool'` 回执中且 `activeBinding.loadedSkills` 不变，后续历史查询与上下文组装均可确定性读取
 
-### Requirement: 技能系统调用归属、停止恢复及旧同名工具
+#### Scenario: 深度对话中途调用 load_skill 保持 System Prompt 逐字节恒定并支持 20 KiB 一次内联与 48 KiB 产物分页
+- **WHEN** 已进行多轮推理且开启 `toolScheduling` 的对话在运行中先调用 `load_skill({ id: 'domain/jvm' })`（正文 20 KiB），再调用 `load_skill({ id: 'domain/huge' })`（正文 48 KiB）
+- **THEN** 两次调用后下一次出站请求的 `system[0]` 与 `activeBinding.loadedSkills` 与调用前逐字节完全一致（Prefix KV Cache 0% 失效）；20 KiB 技能在 `role: 'tool'` 中一次完整返回且零 `corrupt-session`；48 KiB 技能自动落盘 `p1.<sha256>` 续读产物并返回 `<= 8192` 字节预览与 `nextOffset`，通过 `read_artifact` 从 `nextOffset` 续读拼接后与原 48 KiB 技能正文逐字节一致且每页均 `<= 8192` 字节
 
-技能系统调用 SHALL 通过冻结请求明确标为 SDK 提供的操作，并绑定原 session、input、分支路径及 head、conversation、turn、requestRef 和稳定调用身份。按已接纳的 ToolCall 计数，包括失败和未执行项。在原工具批内作为串行边界，依原序保存配对、收齐后才可继续。兄弟 conversation 的命中、分叉之后的事实、其他输入或会话的标识不可寻址；宿主从可达的继承前缀读事实沿用原归属和当前读权，不授予新 turn 加载资格。关停前已提交证据可在显式恢复时经原授权完成同一调用的剩余配对。停止/到期优先，关闭只留检查点，迟到结果不能提交成功；冷开、重绑、轮询、只读查询不得触发执行或重扫目录。
+### Requirement: 技能系统调用归属、停止恢复及保留工具名
 
-`search_skills`、`load_skill` SHALL 全局保留给 SDK。新登记、装配或显式 MCP 刷新须拒绝普通本机工具或带来源前缀后使用任何一个保留名的 MCP 工具，即使该 channel 关闭技能发现。失败刷新或重绑不发布部分新注册面。新系统身份必须来自受信冻结事实，不能从 tool name、schema 相似性或模型参数猜测。旧冻结请求和旧证据缺少此身份时保持原普通工具的绑定、授权、来源、replay 和结果未知纪律。新系统调用的派发事实已登记但结果未提交时，恢复按原身份收束中断/结果未知，不自动重做搜索或加载；已提交证据可补尚缺的配对。
+技能系统调用 SHALL 通过冻结请求明确标为 SDK 提供的操作，并绑定原 session、分支路径及 head、conversation、turn、requestRef 和稳定调用身份。按已接纳的 ToolCall 计数，包括失败和未执行项。在原工具批内依原序保存配对、收齐后才可继续。兄弟 conversation 的命中、分叉之后的事实、其他会话的标识不可寻址；关停前已提交证据可在显式恢复时完成同一调用的剩余配对。停止/到期优先，关闭只留检查点，迟到结果不能提交成功；冷开、重绑、轮询、只读查询不得触发执行或重扫外部目录。
 
-#### Scenario: 已提交命中后权限变化或进程关闭
+`search_skills`、`load_skill` SHALL 全局保留给 SDK。新登记、装配或热更新须拒绝普通本机工具或带来源前缀后使用任何一个保留名的 MCP 工具，即使目标 `Profile` 未配置任何技能。失败热更新或重绑不发布部分新注册面。新系统身份必须来自受信冻结事实，不能从 tool name、schema 相似性或模型参数猜测。系统调用的派发事实已登记但结果未提交时，恢复按原身份收束中断/结果未知，不自动重做搜索或加载；已提交证据可补尚缺的配对。
 
-- **WHEN** 搜索证据已落盘，配对前进程关闭，旧目录被删除，另一分支或 child 已成功搜索同名 ID
-- **THEN** 冷开零采样零工具，显式恢复只按原身份和原快照续配对，不借用其他命中。若取消决定已提交或期限已到则先收尾，迟到元数据或正文不能成为成功
+#### Scenario: 已提交命中后外部目录变更或进程关闭
 
-#### Scenario: 旧普通工具与新系统操作同名
+- **WHEN** 技能证据已落盘，配对前进程关闭，原外部目录被删除，另一分支或 child 已成功加载同名 ID
+- **THEN** 冷开零采样零工具，显式恢复只按原身份和原卷级 CAS 快照续配对，不借用其他命中。若取消决定已提交或期限已到则先收尾，迟到元数据或正文不能成为成功
 
-- **WHEN** 原请求冻结了宿主的 `load_skill` 普通工具并可能已执行，升级后恢复该调用；同时新注册或显式刷新试图引入同名普通工具
-- **THEN** 前者保持原始派发与 replay 规则，缺原绑定按缺依赖或结果未知收束，不能改为 SDK 内部读取或双派发；后者无论部署是否启用发现都在任何新请求之前拒绝冲突
+#### Scenario: 宿主尝试注册与技能系统工具同名的业务工具
+
+- **WHEN** 宿主在装配期或热更新期尝试注册名为 `search_skills` 或 `load_skill` 的业务工具或 MCP 工具
+- **THEN** 无论部署是否启用技能发现都在任何新请求之前以 `400 reserved-tool-name` 拒绝冲突，且既有注册面完好无损
 
 ### Requirement: 跨对话交接附件沿原生产者续读
 当接收方 `Conversation` 消费了同会话对话树交接过来的 `p1.` `artifactRef` 并调用 `read_artifact({ artifactRef, offset, limit })` 时，运行时 SHALL 通过交接记录定位最初真实原生产者 `callRef`，直接按 8 KiB 安全 JSON 页与 UTF-8 码点边界读取不可变产物字节（原业务工具绝不重复执行），不再附加宿主业务 `sources` 读门复核；若持久交接记录与底层原产物校验不一致则按 `corrupt-session` 拒绝。

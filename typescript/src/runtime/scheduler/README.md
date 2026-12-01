@@ -12,7 +12,7 @@
 |---|---|
 | [turnScheduler.ts](turnScheduler.ts) | 实现五车道 `TurnScheduler`：管理并发槽位上限（`maxConcurrentTools`）、`serialTools` 串行队列、即时释放槽位与原始 `Promise` 驱动的唤醒调度 |
 | [scheduleProjection.ts](scheduleProjection.ts) | 渲染 `prompts/scheduling/base.md`（`schedulingGuidance`），定义结构接口 `SchedulableRequest` / `ScheduleProjection`，负责冻结 `<tasks view="active"|"settled"/>` 差量视图、迟到结果预算裁剪与 `schedulingMessages` 投影 |
-| [schedulingTurn.ts](schedulingTurn.ts) | 实现轮次级异步聚拢器 `SchedulingTurn`：管理并发窗口合并、`running`/`queued` 占位回执、发送闸门确认与跨步迟到结果投递追踪 |
+| [schedulingTurn.ts](schedulingTurn.ts) | 实现轮次级异步聚拢器 `SchedulingTurn`：管理并发窗口合并、`running`/`queued` 占位回执与跨步迟到结果投递追踪 |
 | [background.ts](background.ts) | 实现会话级后台任务管理器 `BackgroundTasks`：托管前台超时转后台与 `kind: 'service'` 常驻任务、任务上限、输出缓冲、进度汇报与关闭排空 |
 | [backgroundControl.ts](backgroundControl.ts) | 实现 `background_task` 控制面动作（`list`、`status`、`output`、`stop`、`wait`），支持事件驱动 `SuspendWait` 等待与一次性结果消费 |
-| [backgroundSpec.ts](backgroundSpec.ts) | 定义 `BACKGROUND_TASK_TOOL` 冻结 Schema、`parseBackgroundArguments` 参数校验及原调度 Schema 透传辅助函数（`projectSchedulingSchema`、`splitSchedulingArguments`） |
+| [backgroundSpec.ts](backgroundSpec.ts) | 定义 `BACKGROUND_TASK_TOOL` 冻结 Schema 与 `parseBackgroundArguments` 参数校验 |

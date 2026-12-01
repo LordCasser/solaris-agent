@@ -5,7 +5,6 @@ import { dirname, join } from 'node:path';
 import { ServiceError } from '../../errors/serviceError.js';
 import type {
   ImageMediaType,
-  InputContentPart,
   ModelMessage,
   ModelMessagePart,
   StoredMessagePart,
@@ -381,26 +380,6 @@ export function persistValidatedParts(
     }
   }
   return out;
-}
-
-/** Validate and persist tool `toModelParts` output in one step. */
-export function persistToolModelParts(
-  rawParts: readonly InputContentPart[],
-  artifactsDir: string,
-): {
-  readonly text: string;
-  readonly parts: StoredMessagePart[];
-  readonly hasImages: boolean;
-} {
-  const validated = validateInputContentParts(rawParts, {
-    allowEmpty: false,
-    structureErrorCode: 'invalid-tool-result',
-  });
-  return {
-    text: validated.text,
-    parts: persistValidatedParts(validated.parts, artifactsDir),
-    hasImages: validated.hasImages,
-  };
 }
 
 /** Format a deterministic text placeholder when an active model does not support `'image'` input modality. */

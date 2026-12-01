@@ -62,6 +62,8 @@ export type CreateConversationOptions = {
   readonly allowAskUser?: boolean;
   readonly remainingDepth?: number;
   readonly metadata?: Record<string, unknown>;
+  readonly loadedSkills?: readonly string[];
+  readonly instructionPreset?: string;
   readonly initialTasks?: readonly TaskBoardItemInput[];
   readonly reservedIds?: ReadonlySet<string>;
   readonly reservedChildCount?: number;
@@ -126,7 +128,7 @@ export class ConversationRegistry {
     this.waitGraph = new DependencyWaitGraph(cid => this.activeChildIds(cid));
   }
 
-  /** Rebuild the entire in-memory topology synchronously from journal records (checks schemaVersion === 5 FIRST). */
+  /** Rebuild the entire in-memory topology synchronously from journal records (checks schemaVersion === SESSION_SCHEMA_VERSION FIRST). */
   hydrate(records: ReadonlyMap<string, unknown>): void {
     this.map.clear();
     this.children.clear();
@@ -277,6 +279,8 @@ export class ConversationRegistry {
     readonly profileId: string;
     readonly branchId: string;
     readonly metadata?: Record<string, unknown>;
+    readonly loadedSkills?: readonly string[];
+    readonly instructionPreset?: string;
     readonly initialTasks?: readonly TaskBoardItemInput[];
     readonly commitSeq?: number;
     readonly workspaceInstructions?: string;
@@ -291,10 +295,26 @@ export class ConversationRegistry {
     if (!surface.modelCatalog.has(profile.models.default)) {
       throw new ServiceError('invalid-model', 400, { model: profile.models.default });
     }
+    if (params.instructionPreset !== undefined) {
+      const presets = profile.instructionPresets;
+      if (
+        typeof params.instructionPreset !== 'string'
+        || params.instructionPreset.length === 0
+        || presets === undefined
+        || !Object.hasOwn(presets, params.instructionPreset)
+      ) {
+        throw new ServiceError('invalid-instruction-preset', 400, { preset: params.instructionPreset });
+      }
+    }
     const createdAt = params.createdAt ?? now();
     const cleanMetadata = validateConversationMetadata(params.metadata);
     const maxDepth = profile.delegation?.maxDepth ?? 0;
-    const binding = this.defaultBindingFor(profile, profile.humanInteraction?.allowAskUser ?? false);
+    const binding = this.defaultBindingFor(
+      profile,
+      profile.humanInteraction?.allowAskUser ?? false,
+      params.loadedSkills ?? [...(profile.knowledge?.defaultSkills ?? [])],
+      params.instructionPreset,
+    );
 
     const poolMode = profile.toolPool?.mode ?? 'locked';
     const toolPool: ConversationToolPool = poolMode === 'dynamic'
@@ -476,6 +496,18 @@ export class ConversationRegistry {
       ?? childProfile.retention;
     const cleanMetadata = validateConversationMetadata(options.metadata);
 
+    if (options.instructionPreset !== undefined) {
+      const presets = childProfile.instructionPresets;
+      if (
+        typeof options.instructionPreset !== 'string'
+        || options.instructionPreset.length === 0
+        || presets === undefined
+        || !Object.hasOwn(presets, options.instructionPreset)
+      ) {
+        throw new ServiceError('invalid-instruction-preset', 400, { preset: options.instructionPreset });
+      }
+    }
+
     const createdAt = now();
     const record: ConversationRecord = {
       conversationId,
@@ -487,7 +519,12 @@ export class ConversationRegistry {
       createdBy: options.createdBy ?? { kind: 'host' },
       toolPool,
       retention,
-      activeBinding: this.defaultBindingFor(childProfile, allowAskUser),
+      activeBinding: this.defaultBindingFor(
+        childProfile,
+        allowAskUser,
+        options.loadedSkills ?? [...(childProfile.knowledge?.defaultSkills ?? [])],
+        options.instructionPreset,
+      ),
       lifecycle: 'idle',
       activeTurnId: null,
       activeBranchId: options.branchId,
@@ -648,12 +685,16 @@ export class ConversationRegistry {
   private defaultBindingFor(
     profile: ProfileDefinition,
     allowAskUser: boolean,
+    loadedSkills: readonly string[],
+    instructionPreset?: string,
   ): ActiveBinding {
     return {
       model: profile.models.default,
       ...(profile.models.defaultEffort === undefined ? {} : { effort: profile.models.defaultEffort }),
       ...(profile.models.maxOutputTokens === undefined ? {} : { maxOutputTokens: profile.models.maxOutputTokens }),
+      ...(instructionPreset === undefined ? {} : { instructionPreset }),
       allowAskUser,
+      loadedSkills: [...loadedSkills],
       ...(profile.limits.turnDurationMs === undefined ? {} : { turnDurationMs: profile.limits.turnDurationMs }),
     };
   }

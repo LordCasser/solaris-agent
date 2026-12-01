@@ -1146,8 +1146,8 @@ test('P1-A, P1-B, P2-2: interrupt({ cancelRunningTools: true }) preserves Turn &
     models: { default: 'prov/fast' },
     humanInteraction: { allowAskUser: true, askTimeoutMs: 30_000 },
   });
-  const childV1 = defineProfile({ id: 'extra', instructions: 'Extra v1', models: { default: 'prov/fast' } });
-  const childV2 = defineProfile({ id: 'extra', instructions: 'Extra v2 CHANGED', models: { default: 'prov/fast' } });
+  const childV1 = defineProfile({ id: 'extra', instructions: 'Extra v1', models: { default: 'prov/fast' }, retention: 'persistent' });
+  const childV2 = defineProfile({ id: 'extra', instructions: 'Extra v2 CHANGED', models: { default: 'prov/fast' }, retention: 'ephemeral' });
 
   let driftAskId = '';
   const srv1 = await createAgentServer({

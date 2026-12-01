@@ -12,6 +12,7 @@ from ..records.conversation import (
 )
 from ..runtime.collaboration.inbox import load_queued_inbox
 from ..runtime.context.tool_assembly import assemble_conversation_tools
+from ..runtime.tools.evidence import has_delivered_inbox_artifacts, has_own_persisted_artifacts
 from ..surface.snapshot import IN_COMMIT_LOCK_SESSIONS
 from ..surface.tool_pool import (
     diff_tools_changed_event,
@@ -197,22 +198,29 @@ def list_session_tools(
     surf = session.surface
     sess_ov = load_session_overrides(session.journal.records)
     mem_ov = session._memory_overrides
-    has_compaction_view = load_compaction_view(session.journal.records, cid) is not None
-    has_inbox_artifacts = any(
+    comp_view = load_compaction_view(session.journal.records, cid)
+    has_compaction_view = bool(
+        isinstance(comp_view, dict)
+        and any(e.get("kind") == "compact" for e in comp_view.get("entries") or ())
+    )
+    has_inbox_artifacts = has_delivered_inbox_artifacts(session.journal.records, cid) or any(
         bool(m.get("artifactRefs"))
         for m in load_queued_inbox(session.journal.records, cid)
     )
+    has_own_artifacts = has_own_persisted_artifacts(session.journal.records, cid)
     has_active_bg = session.background_tasks.has_active_for_conversation(cid)
 
     assembled = assemble_conversation_tools(
         profile=profile,
         conv_record=conv,
         surface=surf,
+        skill_snapshot=session.skill_snapshot,
         memory_overrides=mem_ov,
         session_overrides=sess_ov,
         journal=session.journal,
         has_compaction_view=has_compaction_view,
         has_inbox_artifacts=has_inbox_artifacts,
+        has_own_persisted_artifacts=has_own_artifacts,
         has_active_background_tasks=has_active_bg,
     )
 

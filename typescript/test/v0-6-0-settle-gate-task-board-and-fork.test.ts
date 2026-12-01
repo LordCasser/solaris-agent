@@ -295,7 +295,7 @@ test('v0.6.0 SettleGate: runtime Directive settlePolicy presets, cold reopen per
         { type: 'settlePolicy', preset: 'nonexistent' },
         { type: 'message', content: 'hi' },
       ]),
-    (err: unknown) => err instanceof ServiceError && err.code === 'invalid-directive' && err.status === 400,
+    (err: unknown) => err instanceof ServiceError && err.code === 'invalid-settle-preset' && err.status === 400,
   );
   assert.equal(main.record().activeBinding.settlePreset, undefined);
 
@@ -873,13 +873,15 @@ test('v0.6.0 resolveSpawnMetadata & all-callback conversationMetadata parity + C
     registeredTools: [writeFileTool],
     resolveCredential: () => 'secret',
     protocol,
-    resolveSpawnMetadata: async ctx => {
+    resolveSpawn: async ctx => {
       hookCalls += 1;
       assert.deepEqual(ctx.parentMetadata, { tenant: 'acme', worktree: '/tmp/wt-main' });
       await new Promise(r => setTimeout(r, 10));
       return {
-        tenant: ctx.parentMetadata?.tenant,
-        worktree: `/tmp/wt-${ctx.childConversationId}`,
+        metadata: {
+          tenant: ctx.parentMetadata?.tenant,
+          worktree: `/tmp/wt-${ctx.childConversationId}`,
+        },
       };
     },
   });
@@ -1367,7 +1369,7 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
     profiles: [parentSpawnProfile, childSpawnProfile],
     providers: [DEFAULT_PROVIDER],
     resolveCredential: () => 'secret',
-    resolveSpawnMetadata: async ({ childConversationId }) => {
+    resolveSpawn: async ({ childConversationId }) => {
       hookCalls.push(childConversationId);
       if (blockHookForCancel) {
         hookEntered.resolve();
@@ -1375,7 +1377,7 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
       } else {
         await new Promise(r => setTimeout(r, 20));
       }
-      return { wt: childConversationId };
+      return { metadata: { wt: childConversationId } };
     },
     protocol: spawnProtocol,
   });
@@ -1553,7 +1555,7 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
   // [P1-3] Verify `turnDurationMs` expiry during async `onBeforeSettle` immediately aborts `ctx.signal`!
   await strictMain.directive('followUp', [
     { type: 'settlePolicy', preset: 'slowTimeout' },
-    { type: 'timeout', turnDurationMs: 60 },
+    { type: 'timeout', turnDurationMs: 250 },
     { type: 'message', content: 'Timeout settle' },
   ]);
   await strictMain.whenIdle();

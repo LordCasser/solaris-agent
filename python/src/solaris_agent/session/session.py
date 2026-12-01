@@ -43,6 +43,11 @@ from ..runtime.scheduler.background import BackgroundTaskManager
 from ..runtime.sideband import run_sideband
 from ..runtime.taskboard import can_read_conversation_task_board
 from ..storage.journal import Journal
+from ..storage.layout import skill_blobs_dir_of
+from ..surface.implementation import (
+    check_active_branch_referential_integrity,
+    extract_active_branch_seeds,
+)
 from ..surface.skills import LoadedSkillSnapshot
 from ..surface.snapshot import IN_COMMIT_LOCK_SESSIONS, HostSurfaceSnapshot
 from ..util.ids import new_ref
@@ -79,10 +84,11 @@ class Session:
         acquire_tool_lease: Callable[[ToolDefinition], Callable[[], None]],
         resolve_credential: Callable[[str], Any],
         protocol: Any,
-        compute_impl_hash: Callable[[str, list[str]], str],
+        compute_impl_hash: Callable[[str, list[str], list[str]], str],
         on_interaction: Callable[[dict[str, Any]], Any] | None = None,
-        resolve_spawn_metadata: Callable[[dict[str, Any]], Any] | None = None,
+        resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
         artifacts_dir: str | Path | None = None,
+        blobs_dir: str | Path | None = None,
         skills_path: str | Path | None = None,
         skill_snapshot: LoadedSkillSnapshot | None = None,
         on_close: Callable[[str], None] | None = None,
@@ -94,7 +100,7 @@ class Session:
         self._resolve_credential = resolve_credential
         self.protocol = protocol
         self._compute_impl_hash = compute_impl_hash
-        self._resolve_spawn_metadata = resolve_spawn_metadata
+        self._resolve_spawn = resolve_spawn
         self._on_close = on_close
         self._closed = False
         self._resources_closed = False
@@ -109,9 +115,16 @@ class Session:
             if artifacts_dir is not None
             else Path(journal.path).with_name(Path(journal.path).stem + ".artifacts")
         )
+        self.blobs_dir: Path = (
+            Path(blobs_dir)
+            if blobs_dir is not None
+            else skill_blobs_dir_of(Path(journal.path).parent)
+        )
         self.skills_path: Path | None = Path(skills_path) if skills_path is not None else None
         self.skill_snapshot: LoadedSkillSnapshot = (
-            skill_snapshot if skill_snapshot is not None else LoadedSkillSnapshot()
+            skill_snapshot
+            if skill_snapshot is not None
+            else LoadedSkillSnapshot(blobs_dir=self.blobs_dir)
         )
         self._commit_lock = asyncio.Lock()
         self._state_listeners: list[Callable[[], None]] = []
@@ -181,7 +194,7 @@ class Session:
     def get_profile(self, profile_id: str) -> Any:
         prof = self.profiles.get(profile_id)
         if prof is None:
-            raise ServiceError("unknown-profile", 404, {"profileId": profile_id})
+            raise ServiceError("profile-not-found", 404, {"profileId": profile_id})
         return prof
 
     def get_conversation(self, cid: str) -> dict[str, Any] | None:
@@ -201,45 +214,61 @@ class Session:
         return int(project_usage(self.journal.records)["totals"]["tokens"]["total"])
 
     def implementation_info(self) -> dict[str, Any]:
-        meta = self.journal.records.get(SESSION_META_KEY) or {}
-        root_pid = meta.get("rootProfileId", "")
-        extra_profiles = sorted({
-            val["profileKey"]
-            for key, val in self.journal.records.items()
-            if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict) and isinstance(val.get("profileKey"), str)
-        })
-        surf_profiles = self.profiles
-        missing = sorted({
-            pid
-            for pid in ([root_pid] if root_pid else []) + extra_profiles
-            if pid not in surf_profiles
-        })
+        root_pid, seed_profiles, active_models = extract_active_branch_seeds(self.journal.records)
+        ref_check = check_active_branch_referential_integrity(self.journal.records, self.surface)
         bind = self.journal.records.get(binding_rec.BINDING_KEY)
-        if missing:
-            bound_hash = bind["boundHash"] if isinstance(bind, dict) else ""
-            return {
-                "boundHash": bound_hash,
-                "availableHash": "",
-                "compatible": False,
-                "missingProfiles": missing,
-            }
-        available_hash = self._compute_impl_hash(root_pid, extra_profiles)
+        available_hash = self._compute_impl_hash(root_pid, seed_profiles, active_models)
         bound_hash = bind["boundHash"] if isinstance(bind, dict) else available_hash
-        return {
+        out: dict[str, Any] = {
             "boundHash": bound_hash,
             "availableHash": available_hash,
-            "compatible": bound_hash == available_hash,
+            "compatible": (bound_hash == available_hash) and bool(ref_check["ok"]),
         }
+        for diag_key in ("missingProfiles", "invalidModels", "missingInstructionPresets", "missingSettlePresets"):
+            vals = ref_check.get(diag_key)
+            if vals:
+                out[diag_key] = vals
+        return out
+
+    def build_binding_reconciliation_change(
+        self,
+        pending_changes: list[dict[str, Any]],
+        *,
+        stamp: str,
+    ) -> dict[str, Any] | None:
+        """Atomically reconcile ``BINDING_KEY`` when a compatible session changes active-branch profiles or bound models."""
+        pre_root, pre_profiles, pre_models = extract_active_branch_seeds(self.journal.records)
+        pre_hash = self._compute_impl_hash(pre_root, pre_profiles, pre_models)
+        cur_bind = self.journal.records.get(binding_rec.BINDING_KEY)
+        if isinstance(cur_bind, dict) and cur_bind.get("boundHash") != pre_hash:
+            return None
+
+        post_records = dict(self.journal.records)
+        for ch in pending_changes:
+            if isinstance(ch, dict) and isinstance(ch.get("id"), str):
+                val = ch.get("value")
+                if val is None:
+                    post_records.pop(ch["id"], None)
+                else:
+                    post_records[ch["id"]] = val
+        post_root, post_profiles, post_models = extract_active_branch_seeds(post_records)
+        post_hash = self._compute_impl_hash(post_root, post_profiles, post_models)
+        if post_hash == pre_hash:
+            return None
+        return {"id": binding_rec.BINDING_KEY, "value": binding_rec.record(post_hash, stamp)}
 
     def ensure_compatible(self) -> None:
         self._ensure_open()
         info = self.implementation_info()
         if not info["compatible"]:
-            raise ServiceError(
-                "implementation-incompatible",
-                409,
-                {"boundHash": info["boundHash"], "availableHash": info["availableHash"]},
-            )
+            details: dict[str, Any] = {
+                "boundHash": info["boundHash"],
+                "availableHash": info["availableHash"],
+            }
+            for diag_key in ("missingProfiles", "invalidModels", "missingInstructionPresets", "missingSettlePresets"):
+                if diag_key in info:
+                    details[diag_key] = info[diag_key]
+            raise ServiceError("implementation-incompatible", 409, details)
 
     async def run_with_commit_lock(self, fn: Callable[[], Any]) -> Any:
         self._ensure_open()
@@ -633,6 +662,8 @@ class Session:
         tool_pool: dict[str, Any] | None = None,
         model: str | None = None,
         instructions: str | None = None,
+        instruction_preset: str | None = None,
+        skills: list[str] | tuple[str, ...] | None = None,
         metadata: dict[str, Any] | None = None,
         initial_tasks: list[dict[str, Any]] | None = None,
     ) -> ConversationHandle:
@@ -645,6 +676,8 @@ class Session:
             tool_pool=tool_pool,
             model=model,
             instructions=instructions,
+            instruction_preset=instruction_preset,
+            skills=skills,
             metadata=metadata,
             initial_tasks=initial_tasks,
         )

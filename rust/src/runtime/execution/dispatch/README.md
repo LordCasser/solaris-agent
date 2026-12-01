@@ -6,7 +6,7 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [builtins.rs](builtins.rs) | Lane 2 `ask_user` 准入、其余内置工具准入（`read_artifact`/`recall_context`/`search_tools`/`search_skills`/`load_skill`/`task_board`/`background_task`）及内置执行分发 `execute_builtin` |
+| [builtins.rs](builtins.rs) | Lane 2 `ask_user` 准入、其余内置工具准入（`read_artifact({ artifactRef })` 终态分页、`recall_context`、`search_tools`、`search_skills`、保 KV Cache `load_skill({ id })` 零 `loadedSkills` 改写与零 `schedule.content` 写入、`task_board`、`background_task`）及内置执行分发 `execute_builtin` |
 | [collaboration.rs](collaboration.rs) | 跨对话协作工具准入（`conversation_observe`/`spawn`/`send`/`cancel`/`ask`），在 `BatchAdmit` 同步接入 `DependencyWaitGraph` 死锁检测 |
 | [domain_admit.rs](domain_admit.rs) | 域工具（Lane 3 并发 / Lane 4 串行）准入：JSON Schema 与 `parse` 校验、Point 1 审批前 `toolFingerprint` 原子复核、`ApprovalGate` 挂起等待与后台分离入队 |
 | [domain_exec.rs](domain_exec.rs) | 域工具执行体 `run_domain_body`：Point 2 写 `dispatchStarted` 锁内复核、登记 `InFlightCallGuard`、Tier 2 `ToolWatchdog`、前台超时转后台分离、证据与多模态投影落盘 |

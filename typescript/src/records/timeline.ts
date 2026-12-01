@@ -129,11 +129,6 @@ export function hasOpenWork(work: OpenWork): boolean {
     || work.closing;
 }
 
-export function safePoint(point: TimelinePoint, work: OpenWork): TimelinePoint | null {
-  if (hasOpenWork(work)) return null;
-  return { pointId: point.pointId, nodeId: point.nodeId, kind: point.kind };
-}
-
 function checkedNode(key: string, value: unknown): TimelineNode {
   if (!isJsonObject(value) || !exactFields(value, NODE_FIELDS)) throw corrupt();
   const { nodeId, parent, seq, depth } = value;

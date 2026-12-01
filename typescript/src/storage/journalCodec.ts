@@ -45,9 +45,6 @@ export type FastPrefix = {
   readonly versionSeqs: Map<string, readonly number[]>;
   /** id → its latest prefix commit seq. */
   readonly latest: Map<string, number>;
-  /** Timeline-family ids: the codec's workflow-cache check walks the candidate
-      with `checkedTimeline`, so a candidate must carry the complete set. */
-  readonly timelineIds: readonly string[];
   /** seq → materialized line, populated on demand. */
   readonly lines: Map<number, MaterializedLine>;
   /** `id@seq` → the records-layer logical value of one change, populated by
@@ -67,13 +64,6 @@ export function storageFailure(): ServiceError {
 export function isolate(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
   return clone(value);
-}
-
-/** Highest integer seq `snapshot` would walk for this bound. `seq <= untilSeq` on the journal's own 1..committed sequence. */
-export function coveredPrefix(untilSeq: number, committed: number): number {
-  if (committed < 1 || !(untilSeq >= 1)) return 0;
-  if (untilSeq >= committed) return committed;
-  return Math.floor(untilSeq);
 }
 
 export function isErrno(error: unknown, code: string): boolean {
@@ -110,14 +100,12 @@ function nonempty(value: unknown): value is string {
 
 /** The record ids a batch's codec validation may look up.
 
-    Mirror of the lookups in decodeResponses/encodeResponses: request results
-    and their frozen-message originals, attempt/message/turn responseRefs, and
-    the workflow cache's input/session/request members. Collecting more is
-    harmless — the codec only reads these ids — while a missing one would fake
-    a corruption dense replay would not report. */
-export function collectCodecRefs(changes: readonly Change[]): { ids: Set<string>; timeline: boolean } {
+    Mirror of the lookups in decodeResponses/encodeResponses: request results,
+    their frozen-message originals, and attempt/message/turn responseRefs.
+    Collecting more is harmless — the codec only reads these ids — while a
+    missing one would fake a corruption dense replay would not report. */
+export function collectCodecRefs(changes: readonly Change[]): Set<string> {
   const ids = new Set<string>();
-  const timeline = false;
   for (const { id, value } of changes) {
     if (!isJsonObject(value)) continue;
     if (id.startsWith('request:')) {
@@ -140,7 +128,7 @@ export function collectCodecRefs(changes: readonly Change[]): { ids: Set<string>
       if (nonempty(value.responseRef)) ids.add(`request:${value.responseRef}`);
     }
   }
-  return { ids, timeline };
+  return ids;
 }
 
 /** The Journal surface LazyRecords resolves through. Journal keeps these

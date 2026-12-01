@@ -6,11 +6,21 @@ import {
   type ProfileDefinition,
 } from '../definitions/profile.js';
 import {
-  splitModel,
   validateProvider,
   type Provider,
   type ProviderModel,
 } from '../definitions/provider.js';
+import {
+  isValidSkillId,
+  isValidSkillPattern,
+  isValidSkillPrefixFilter,
+  normalizeSkillDefinition,
+  skillSummaryOf,
+  type ListSkillsFilter,
+  type NormalizedSkill,
+  type SkillDefinition,
+  type SkillSummary,
+} from '../definitions/skill.js';
 import {
   DEFAULT_TOOL_GROUP,
   DEFAULT_TOOL_KIND,
@@ -41,14 +51,6 @@ export function buildModelCatalog(providers: readonly Provider[]): Map<string, M
     }
   }
   return map;
-}
-
-/** Resolve one `"provider/model"` key against the catalog. */
-export function resolveCatalogModel(catalog: ReadonlyMap<string, ModelBinding>, key: string): ModelBinding {
-  splitModel(key);
-  const binding = catalog.get(key);
-  if (binding === undefined) throw new ServiceError('invalid-model', 400, { model: key });
-  return binding;
 }
 
 /** Pure JSON representation of a tool's declared background policy. */
@@ -103,6 +105,7 @@ export type UpdateSurfacePatch = {
   readonly defaultProfileId?: string;
   readonly registeredTools?: readonly ToolDefinition[];
   readonly toolGroups?: Readonly<Record<string, ToolGroupUpdate | null>>;
+  readonly skills?: readonly SkillDefinition[];
   readonly workspaceInstructions?: string | null;
   readonly refreshOpenSessionSkills?: boolean;
 };
@@ -134,6 +137,8 @@ export type HostSurfaceSnapshot = {
   readonly toolGroups: ReadonlyMap<string, ToolGroupSnapshot>;
   /** Union of `coreTools` and all `toolGroups[g].tools` with globally unique tool names. */
   readonly allTools: ReadonlyMap<string, ToolDefinition>;
+  /** Server-level immutable skill registry keyed by validated ASCII `SKILL_ID` (zero host paths). */
+  readonly skills: ReadonlyMap<string, NormalizedSkill>;
   readonly workspaceInstructions?: string;
 };
 
@@ -402,6 +407,7 @@ export function buildHostSurfaceSnapshot(params: {
   readonly staticRegisteredTools: readonly ToolDefinition[];
   readonly existingToolGroups?: ReadonlyMap<string, ToolGroupSnapshot>;
   readonly toolGroupPatch?: Readonly<Record<string, ToolGroupUpdate | null>>;
+  readonly skills?: readonly SkillDefinition[] | ReadonlyMap<string, NormalizedSkill>;
   readonly workspaceInstructions?: string;
   readonly replacedCoreTools?: boolean;
 }): HostSurfaceSnapshot {
@@ -602,7 +608,29 @@ export function buildHostSurfaceSnapshot(params: {
     }
   }
 
-  // 6. Enforce Profile.tools, Profile.deferredTools, Profile.toolScheduling.serialTools reference ONLY coreTools
+  // 6. Validate & normalize server-level skills (`HostSurface.skills`)
+  const skillsMap = new Map<string, NormalizedSkill>();
+  if (params.skills !== undefined) {
+    if (params.skills instanceof Map) {
+      for (const [id, skill] of params.skills) {
+        skillsMap.set(id, skill);
+      }
+    } else {
+      if (!Array.isArray(params.skills)) {
+        throw new ServiceError('invalid-skill', 400, { field: 'skills' });
+      }
+      for (const rawSkill of params.skills) {
+        const normalized = normalizeSkillDefinition(rawSkill);
+        if (skillsMap.has(normalized.id)) {
+          throw new ServiceError('invalid-skill', 400, { id: normalized.id, reason: 'duplicate-skill-id' });
+        }
+        skillsMap.set(normalized.id, normalized);
+      }
+    }
+  }
+
+  // 7. Enforce Profile.tools, Profile.deferredTools, Profile.toolScheduling.serialTools reference ONLY coreTools,
+  //    AND enforce Profile.knowledge defaultSkills / exact allowedSkills exist in server `skills` (`400 skill-not-registered`).
   for (const profile of profileMap.values()) {
     for (const toolName of profile.tools) {
       if (!coreTools.has(toolName)) {
@@ -619,6 +647,28 @@ export function buildHostSurfaceSnapshot(params: {
         throw new ServiceError('tool-not-registered', 400, { profileId: profile.id, tool: toolName });
       }
     }
+    if (profile.knowledge !== undefined) {
+      const kRaw = profile.knowledge as Record<string, unknown>;
+      if ('skillsDirectory' in kRaw || 'onDemandSkills' in kRaw || 'discoverableSkills' in kRaw) {
+        throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'knowledge' });
+      }
+      for (const skillId of profile.knowledge.defaultSkills ?? []) {
+        if (!isValidSkillId(skillId)) {
+          throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'knowledge.defaultSkills', skillId });
+        }
+        if (!skillsMap.has(skillId)) {
+          throw new ServiceError('skill-not-registered', 400, { profileId: profile.id, skillId });
+        }
+      }
+      for (const pattern of profile.knowledge.allowedSkills ?? []) {
+        if (!isValidSkillPattern(pattern)) {
+          throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'knowledge.allowedSkills', pattern });
+        }
+        if (!pattern.includes('*') && !skillsMap.has(pattern)) {
+          throw new ServiceError('skill-not-registered', 400, { profileId: profile.id, skillId: pattern });
+        }
+      }
+    }
   }
 
   return {
@@ -632,8 +682,33 @@ export function buildHostSurfaceSnapshot(params: {
     coreTools,
     toolGroups,
     allTools,
+    skills: skillsMap,
     ...(params.workspaceInstructions === undefined ? {} : { workspaceInstructions: params.workspaceInstructions }),
   };
+}
+
+/** Read-only query `server.listSkills(filter?)` returning sorted `SkillSummary[]` (no body, zero host paths). */
+export function listServerSkills(surface: HostSurfaceSnapshot, filter?: ListSkillsFilter): SkillSummary[] {
+  let prefix: string | undefined;
+  if (filter !== undefined) {
+    if (!isJsonObject(filter)) {
+      throw new ServiceError('invalid-input', 400, { field: 'filter' });
+    }
+    onlyKeys(filter, ['prefix'], 'invalid-input');
+    if (filter.prefix !== undefined) {
+      if (!isValidSkillPrefixFilter(filter.prefix)) {
+        throw new ServiceError('invalid-skill-id', 400, { prefix: filter.prefix });
+      }
+      prefix = filter.prefix;
+    }
+  }
+  const matched: NormalizedSkill[] = [];
+  for (const skill of surface.skills.values()) {
+    if (prefix !== undefined && !skill.id.startsWith(prefix)) continue;
+    matched.push(skill);
+  }
+  matched.sort((a, b) => asciiCompare(a.id, b.id));
+  return matched.map(skillSummaryOf);
 }
 
 function surfaceToolCanonical(tool: ToolDefinition): Record<string, unknown> {
@@ -750,6 +825,22 @@ function surfaceProviderCanonical(provider: Provider): Record<string, unknown> {
   };
 }
 
+function surfaceSkillCanonical(skill: NormalizedSkill): Record<string, unknown> {
+  return {
+    id: skill.id,
+    name: skill.name,
+    description: skill.description,
+    ...(skill.whenToUse === undefined ? {} : { whenToUse: skill.whenToUse }),
+    sha256: skill.sha256,
+    bytes: skill.bytes,
+    ...(skill.license === undefined ? {} : { license: skill.license }),
+    ...(skill.compatibility === undefined ? {} : { compatibility: skill.compatibility }),
+    ...(skill.metadata === undefined ? {} : { metadata: skill.metadata }),
+    ...(skill.allowedTools === undefined ? {} : { allowedTools: skill.allowedTools }),
+    ...(skill.resources === undefined ? {} : { resources: skill.resources }),
+  };
+}
+
 /** Pure canonical declaration descriptor of a full `HostSurfaceSnapshot` (excludes executable function identities). */
 export function hostSurfaceCanonicalDescriptor(surface: HostSurfaceSnapshot): string {
   const groups = [...surface.toolGroups.values()]
@@ -772,6 +863,9 @@ export function hostSurfaceCanonicalDescriptor(surface: HostSurfaceSnapshot): st
   const providers = [...surface.providers]
     .sort((a, b) => asciiCompare(a.id, b.id))
     .map(surfaceProviderCanonical);
+  const skills = [...surface.skills.values()]
+    .sort((a, b) => asciiCompare(a.id, b.id))
+    .map(surfaceSkillCanonical);
   return canonicalJson({
     defaultProfileId: surface.defaultProfileId,
     workspaceInstructions: surface.workspaceInstructions ?? null,
@@ -779,6 +873,7 @@ export function hostSurfaceCanonicalDescriptor(surface: HostSurfaceSnapshot): st
     profiles,
     coreTools: core,
     toolGroups: groups,
+    skills,
   });
 }
 

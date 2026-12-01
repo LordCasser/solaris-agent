@@ -48,16 +48,10 @@ const MAX_COUNTED_BYTES = 64 * 1024 * 1024;
 const SOURCES: ReadonlySet<string> = new Set(TRANSPORT_SOURCES);
 
 let sink: TransportDiagnosticSink = writeStderr;
-let built = 0;
 
 /** Replace the stderr line, or pass `null` to restore it. Not a package export. */
 export function installTransportDiagnostics(next: TransportDiagnosticSink | null): void {
   sink = next ?? writeStderr;
-}
-
-/** Events actually handed to the sink. A rejected source does not count. */
-export function transportDiagnosticsBuilt(): number {
-  return built;
 }
 
 function elapsedMs(started: number): number {
@@ -108,7 +102,6 @@ export function emitTransportDiagnostic(
 ): void {
   const event = bound(source, started, extra);
   if (event === undefined) return;
-  built += 1;
   const current = sink;
   try { current(event); }
   catch { /* A diagnostic must not change the failure the protocol is raising. */ }

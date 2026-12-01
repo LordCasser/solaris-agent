@@ -7,17 +7,6 @@ import { stoppedUnknownAttempt, type AttemptRecord } from '../llm/attempt.js';
 import type { Change } from '../storage/journal.js';
 import { isJsonObject } from '../util/json.js';
 
-export function nextAttemptNumber(records: ReadonlyMap<string, unknown>, requestRef: string): number {
-  let highest = 0;
-  for (const [key, value] of records) {
-    const parsed = parseAttemptKey(key);
-    if (parsed === null || parsed.requestRef !== requestRef || !isJsonObject(value)) continue;
-    const ordinal = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
-    if (ordinal > highest) highest = ordinal;
-  }
-  return highest + 1;
-}
-
 export function pendingAttemptChanges(records: ReadonlyMap<string, unknown>, requestRef?: string): Change[] {
   const forms: Array<{ id: string; value: AttemptRecord; requestRef: string; number: number }> = [];
   for (const [id, value] of records) {

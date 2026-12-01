@@ -8,12 +8,12 @@
 |---|---|---|---|
 | 入口 | `pub` | [lib.rs](lib.rs) | Crate 根公开导出面：声明 6 个 `pub mod` 与 5 个 crate 私有 `mod`，集中 re-export 稳定公开 API |
 | L0 基础 | `pub mod` | [errors.rs](errors.rs) | 统一 `Error`（稳定 `code`、HTTP 中性 `status`、`retryable`、`retry_after_ms`、`details`）与 `Result<T>` |
-| L0 基础 | `pub mod` | [util.rs](util.rs) / [util/](util/README.md) | 零状态叶子工具：RFC 4648 Base64、ID 生成、JSON 深拷贝与可注入测试时钟 `Clock`/`Timer` |
-| L1 声明与记录 | `pub mod` | [definitions.rs](definitions.rs) / [definitions/](definitions/README.md) | 不可变配置声明（`ProfileDefinition`、`ToolDefinition`、Provider 目录、`CredentialResolverFn`、`ResolveSpawnMetadataFn`、纯 MCP 客户端契约类型与 `McpToolSource`） |
-| L1 声明与记录 | `mod`（私有） | [records.rs](records.rs) / [records/](records/README.md) | 持久化 JSONL 记录契约与纯投影（Schema v5、对话树查询、任务板、时间线、`attempt` 用量聚合 `project_usage`、闭合判据、交互与合成配对） |
-| L2 存储与协议 | `mod`（私有） | [storage.rs](storage.rs) / [storage/](storage/README.md) | 声明式布局 `layout`、排他锁 `lock`（`VolumeLock` 与 `DEFAULT_LOCK_FILE`）、分层 `Journal`（`journal/{codec,replay}.rs`）、派生读索引 `journal_index`、大响应去重 `response` 与存储层单分支 `fork` |
+| L0 基础 | `pub mod` | [util.rs](util.rs) / [util/](util/README.md) | 零状态叶子工具：RFC 4648 Base64、ID 生成与可注入测试时钟 `Clock`/`Timer` |
+| L1 声明与记录 | `pub mod` | [definitions.rs](definitions.rs) / [definitions/](definitions/README.md) | 不可变配置声明（`ProfileDefinition`、`ToolDefinition`、Agent Skills 类型与校验原语 `skill.rs`、Provider 目录、`CredentialResolverFn`、`ResolveSpawnFn`、`SpawnResolution`、`MetadataOverride`、`InheritSkillsMode`、纯 MCP 客户端契约类型与 `McpToolSource`） |
+| L1 声明与记录 | `mod`（私有） | [records.rs](records.rs) / [records/](records/README.md) | 持久化 JSONL 记录契约与纯投影（Schema v6、对话树查询、任务板、时间线、`attempt` 用量聚合 `project_usage`、闭合判据、交互与合成配对） |
+| L2 存储与协议 | `mod`（私有） | [storage.rs](storage.rs) / [storage/](storage/README.md) | 声明式布局 `layout`（含 `.skill-blobs` 碰撞守卫与 Schema v6 预检）、排他锁 `lock`（`VolumeLock` 与 `DEFAULT_LOCK_FILE`）、分层 `Journal`（`journal/{codec,replay}.rs`）、派生读索引 `journal_index`、大响应去重 `response` 与存储层单分支 `fork`（含 `skills.json` 与 `continuation.digest` 必填校验） |
 | L2 存储与协议 | `pub mod` | [llm.rs](llm.rs) / [llm/](llm/README.md) | `Protocol` trait、无状态 `DefaultProtocol`、三内置流式协议适配器、传输诊断与单次流式尝试看门狗 `attempt` |
-| L3 宿主表面 | `mod`（私有） | [surface.rs](surface.rs) / [surface/](surface/README.md) | 不可变版本化 `HostSurfaceSnapshot`、`CommitReentrancyGuard`、`InFlightToolTracker`、中性 `ToolPool` 与三层覆盖代数、冻结 `skills.json` 两阶段刷新及 `implementationHash` v5 |
+| L3 宿主表面 | `mod`（私有） | [surface.rs](surface.rs) / [surface/](surface/README.md) | 不可变版本化 `HostSurfaceSnapshot`（含 `skills`）、独立 `agentskills.io` 解析与发现 `skill_parser`、`CommitReentrancyGuard`、`InFlightToolTracker`、中性 `ToolPool` 与三层覆盖代数、卷级 CAS `.skill-blobs/` 与 `skills.json` v2 刷新及纯结构 `implementationHash` v6 |
 | L4 执行内核 | `mod`（私有） | [runtime.rs](runtime.rs) / [runtime/](runtime/README.md) | 无环内核：`prompts`、`tools`、`scheduler`、`taskboard.rs` → `host.rs`（`SessionCore`/`SessionState`/`WatchEventSink`）→ `context` / `interaction.rs` → `sideband.rs` → `collaboration` → `execution`（含 `ExecutionHost`、`compaction`、`recall` 与 11 相位驱动） |
 | L5 观测与门面 | `mod`（私有） | [observation.rs](observation.rs) / [observation/](observation/README.md) | 只读观测面：实现 `WatchEventSink` 的有界 `WatchHub`/`WatchStream`（含提交事件派生）、同步视图投影 `views` 及重导出用量聚合 `usage` |
 | L5 观测与门面 | `pub mod` | [session.rs](session.rs) / [session/](session/README.md) | `Session` 协调门面：封装 `Arc<SessionCore>` + `Arc<WatchHub>` + `Arc<InteractionChannel>` 并实现 `ExecutionHost`；按领域分文件 `impl Session`（`conversation`、`registry`、`directive`、`overrides`、`timeline`、`events`），并保留 `session::{interactions, watch}` 公开路径 |

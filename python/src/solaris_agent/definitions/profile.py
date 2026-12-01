@@ -7,7 +7,6 @@ from ..errors import ServiceError
 from ..util.json_copy import clone
 from .config_options import (
     PROFILE_ID,
-    SKILL_ID,
     is_json_object,
     is_reasoning_effort,
     only_keys,
@@ -15,6 +14,13 @@ from .config_options import (
     optional_positive_int,
 )
 from .provider import split_model
+from .skill import (
+    DEFAULT_SKILL_CATALOG_BUDGET_TOKENS,
+    VALID_INHERIT_SKILLS,
+    VALID_SKILL_DISCLOSURES,
+    is_valid_skill_id,
+    is_valid_skill_pattern,
+)
 from .tool import (
     RESERVED_TOOL_NAMES,
     TOOL_NAME,
@@ -256,9 +262,12 @@ def _read_delegation(value: Any) -> dict[str, Any] | None:
             "maxActiveChildren", "max_active_children",
             "defaultRetention", "default_retention",
             "allowCommunication", "allow_communication",
+            "inheritSkills", "inherit_skills",
         },
         "invalid-profile",
     )
+    if "inheritSkills" in value and "inherit_skills" in value:
+        raise _invalid_profile({"field": "delegation.inheritSkills"})
     max_depth = optional_non_negative_int(value.get("maxDepth", value.get("max_depth")), "invalid-profile")
     max_active = optional_non_negative_int(
         value.get("maxActiveChildren", value.get("max_active_children")), "invalid-profile"
@@ -287,7 +296,17 @@ def _read_delegation(value: Any) -> dict[str, Any] | None:
     if allow_comm is not None and type(allow_comm) is not bool:
         raise _invalid_profile({"field": "delegation.allowCommunication"})
 
-    out: dict[str, Any] = {"maxDepth": max_depth, "maxActiveChildren": max_active}
+    inherit_skills = value.get("inheritSkills", value.get("inherit_skills"))
+    if inherit_skills is None:
+        inherit_skills = "none"
+    if not isinstance(inherit_skills, str) or inherit_skills not in VALID_INHERIT_SKILLS:
+        raise _invalid_profile({"field": "delegation.inheritSkills"})
+
+    out: dict[str, Any] = {
+        "maxDepth": max_depth,
+        "maxActiveChildren": max_active,
+        "inheritSkills": inherit_skills,
+    }
     if parsed_allowed is not None:
         out["allowedProfiles"] = parsed_allowed
     if default_retention is not None:
@@ -404,10 +423,24 @@ def _read_skill_ids(value: Any, field: str) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for sid in value:
-        if not isinstance(sid, str) or SKILL_ID.fullmatch(sid) is None or sid in seen:
-            raise _invalid_profile({"field": field})
+        if not is_valid_skill_id(sid) or sid in seen:
+            raise _invalid_profile({"field": field, "skillId": sid})
         seen.add(sid)
         out.append(sid)
+    return out
+
+
+def _read_skill_patterns(value: Any, field: str) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        raise _invalid_profile({"field": field})
+    seen: set[str] = set()
+    out: list[str] = []
+    for pat in value:
+        if not is_valid_skill_pattern(pat):
+            raise _invalid_profile({"field": field, "pattern": pat})
+        if pat not in seen:
+            seen.add(pat)
+            out.append(pat)
     return out
 
 
@@ -420,63 +453,56 @@ def _read_knowledge(value: Any) -> dict[str, Any] | None:
         value,
         {
             "staticText", "static_text",
-            "skillsDirectory", "skills_directory",
             "defaultSkills", "default_skills",
-            "onDemandSkills", "on_demand_skills",
-            "discoverableSkills", "discoverable_skills",
+            "allowedSkills", "allowed_skills",
+            "disclosure",
+            "catalogBudgetTokens", "catalog_budget_tokens",
         },
         "invalid-profile",
     )
+    for camel, snake in (
+        ("staticText", "static_text"),
+        ("defaultSkills", "default_skills"),
+        ("allowedSkills", "allowed_skills"),
+        ("catalogBudgetTokens", "catalog_budget_tokens"),
+    ):
+        if camel in value and snake in value:
+            raise _invalid_profile({"field": f"knowledge.{camel}"})
+
     out: dict[str, Any] = {}
     static_text = value.get("staticText", value.get("static_text"))
     if static_text is not None:
         if not isinstance(static_text, str):
             raise _invalid_profile({"field": "knowledge.staticText"})
         out["staticText"] = static_text
-    skills_dir = value.get("skillsDirectory", value.get("skills_directory"))
-    if skills_dir is not None:
-        if not isinstance(skills_dir, str) or not skills_dir:
-            raise _invalid_profile({"field": "knowledge.skillsDirectory"})
-        out["skillsDirectory"] = skills_dir
+
     default_skills = value.get("defaultSkills", value.get("default_skills"))
     if default_skills is not None:
         out["defaultSkills"] = _read_skill_ids(default_skills, "knowledge.defaultSkills")
-    on_demand = value.get("onDemandSkills", value.get("on_demand_skills"))
-    if on_demand is not None:
-        out["onDemandSkills"] = _read_skill_ids(on_demand, "knowledge.onDemandSkills")
-    disc = value.get("discoverableSkills", value.get("discoverable_skills"))
-    if disc is not None:
-        if not is_json_object(disc):
-            raise _invalid_profile({"field": "knowledge.discoverableSkills"})
-        only_keys(disc, {"directory", "entries", "catalogBudgetTokens", "catalog_budget_tokens"}, "invalid-profile")
-        directory = disc.get("directory")
-        entries = disc.get("entries")
-        if not isinstance(directory, str) or not directory or not isinstance(entries, list):
-            raise _invalid_profile({"field": "knowledge.discoverableSkills"})
-        parsed_entries: list[dict[str, str]] = []
-        seen_ids: set[str] = set()
-        for entry in entries:
-            if not is_json_object(entry):
-                raise _invalid_profile({"field": "knowledge.discoverableSkills.entries"})
-            only_keys(entry, {"id", "description", "whenToUse", "when_to_use"}, "invalid-profile")
-            eid = entry.get("id")
-            desc = entry.get("description")
-            when = entry.get("whenToUse", entry.get("when_to_use"))
-            if (
-                not isinstance(eid, str) or SKILL_ID.fullmatch(eid) is None or eid in seen_ids
-                or not isinstance(desc, str) or not desc
-                or not isinstance(when, str) or not when
-            ):
-                raise _invalid_profile({"field": "knowledge.discoverableSkills.entries"})
-            seen_ids.add(eid)
-            parsed_entries.append({"id": eid, "description": desc, "whenToUse": when})
-        budget = optional_positive_int(
-            disc.get("catalogBudgetTokens", disc.get("catalog_budget_tokens")), "invalid-profile"
-        )
-        d_out: dict[str, Any] = {"directory": directory, "entries": parsed_entries}
-        if budget is not None:
-            d_out["catalogBudgetTokens"] = budget
-        out["discoverableSkills"] = d_out
+
+    allowed_skills = value.get("allowedSkills", value.get("allowed_skills"))
+    if allowed_skills is not None:
+        out["allowedSkills"] = _read_skill_patterns(allowed_skills, "knowledge.allowedSkills")
+
+    disclosure = value.get("disclosure")
+    if disclosure is None:
+        disclosure = "auto"
+    if not isinstance(disclosure, str) or disclosure not in VALID_SKILL_DISCLOSURES:
+        raise _invalid_profile({"field": "knowledge.disclosure", "disclosure": disclosure})
+    out["disclosure"] = disclosure
+
+    has_budget = ("catalogBudgetTokens" in value) or ("catalog_budget_tokens" in value)
+    if not has_budget:
+        out["catalogBudgetTokens"] = DEFAULT_SKILL_CATALOG_BUDGET_TOKENS
+    else:
+        raw_budget = value["catalogBudgetTokens"] if "catalogBudgetTokens" in value else value["catalog_budget_tokens"]
+        if raw_budget is None:
+            out["catalogBudgetTokens"] = None
+        else:
+            parsed_budget = optional_positive_int(raw_budget, "invalid-profile")
+            assert parsed_budget is not None
+            out["catalogBudgetTokens"] = parsed_budget
+
     return out
 
 

@@ -397,10 +397,12 @@ async fn sigkill_unexpired_ask_user_and_tool_approval_plus_drift_and_queued_foll
         on_ask_timeout: Some("return_timeout_notice".into()),
         ..Default::default()
     });
+    let mut prov3 = default_provider();
+    prov3["baseUrl"] = json!("https://drifted.example.test");
     let o3 = AgentServerOptions::new(
         dir3.path(),
         vec![define_profile(p3).unwrap()],
-        vec![default_provider()],
+        vec![prov3],
     );
     let srv3 = create_agent_server(o3).unwrap();
     let sess3 = srv3.open_session("s-drift").await.unwrap();

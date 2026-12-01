@@ -1,17 +1,65 @@
-"""Content-addressed tool evidence persistence and owner-scoped read_artifact paging."""
+"""Content-addressed evidence/display persistence, producer-scoped p1 refs, and terminal self-capping read_artifact."""
 
 import hashlib
 import json
 import os
-import tempfile
 from pathlib import Path
+import re
+import stat as stat_mod
+import tempfile
 from typing import Any
 
 from ...errors import ServiceError
 
 INLINE_EVIDENCE_BYTES = 16 * 1024
-DEFAULT_READ_ARTIFACT_CHARS = 8_000
-MAX_READ_ARTIFACT_CHARS = 32_000
+MODEL_OUTPUT_BYTES = 8192
+DEFAULT_READ_ARTIFACT_LIMIT = 8192
+MAX_READ_ARTIFACT_LIMIT = 8192
+
+ARTIFACT_REF_RE = re.compile(r"^(?:p1\.[0-9a-f]{64}|[0-9a-f]{64})$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_READABLE_CALL_STATUSES = frozenset({"succeeded", "backgrounded"})
+
+
+def compute_producer_ref(session_id: str, call_ref: str, kind: str) -> str:
+    """Canonical producer-scoped continuation handle: ``p1. + sha256('p1\\0' + sessionId + '\\0' + callRef + '\\0' + kind)``."""
+    raw = f"p1\0{session_id}\0{call_ref}\0{kind}".encode("utf-8")
+    return "p1." + hashlib.sha256(raw).hexdigest()
+
+
+def _write_artifact_bytes(artifacts_dir: Path, digest: str, raw: bytes) -> None:
+    target = artifacts_dir / f"{digest}.json"
+    try:
+        st = os.lstat(target)
+        if stat_mod.S_ISLNK(st.st_mode) or not stat_mod.S_ISREG(st.st_mode):
+            raise ServiceError("storage-failed", 503, {"artifactRef": digest})
+        if st.st_size == len(raw):
+            return
+    except FileNotFoundError:
+        pass
+    except ServiceError:
+        raise
+    except OSError:
+        raise ServiceError("storage-failed", 503, {"artifactRef": digest}) from None
+
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=artifacts_dir, prefix=".ev-", delete=False) as fh:
+            tmp = Path(fh.name)
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+        tmp = None
+    except OSError:
+        raise ServiceError("storage-failed", 503) from None
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def store_evidence(value: Any, artifacts_dir: Path) -> dict[str, Any]:
@@ -25,27 +73,50 @@ def store_evidence(value: Any, artifacts_dir: Path) -> dict[str, Any]:
     if len(raw) <= INLINE_EVIDENCE_BYTES:
         return {"value": value, "bytes": len(raw)}
     digest = hashlib.sha256(raw).hexdigest()
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    target = artifacts_dir / f"{digest}.json"
-    if not target.exists():
-        tmp = None
-        try:
-            with tempfile.NamedTemporaryFile(dir=artifacts_dir, prefix=".ev-", delete=False) as fh:
-                tmp = Path(fh.name)
-                fh.write(raw)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, target)
-            tmp = None
-        except OSError:
-            raise ServiceError("storage-failed", 503) from None
-        finally:
-            if tmp is not None:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+    _write_artifact_bytes(artifacts_dir, digest, raw)
     return {"artifactRef": digest, "bytes": len(raw)}
+
+
+def address_display(
+    text: str,
+    artifacts_dir: Path | None,
+    *,
+    session_id: str,
+    call_ref: str,
+    kind: str = "projection",
+) -> tuple[dict[str, Any], bytes]:
+    """Persist raw UTF-8 display text (NOT re-JSON-encoded) to ``<artifactsDir>/<sha256>.json`` and build ``CallContinuation``."""
+    raw = text.encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    if artifacts_dir is not None:
+        _write_artifact_bytes(artifacts_dir, digest, raw)
+    p1 = compute_producer_ref(session_id, call_ref, kind)
+    continuation = {
+        "p1": p1,
+        "kind": kind,
+        "digest": digest,
+        "bytes": len(raw),
+    }
+    return continuation, raw
+
+
+def _read_verified_artifact_bytes(artifacts_dir: Path, digest: str) -> bytes:
+    if not isinstance(digest, str) or _HEX64_RE.fullmatch(digest) is None:
+        raise ServiceError("artifact-unavailable", 503)
+    target = artifacts_dir / f"{digest}.json"
+    try:
+        st = os.lstat(target)
+    except OSError:
+        raise ServiceError("artifact-unavailable", 503, {"digest": digest}) from None
+    if stat_mod.S_ISLNK(st.st_mode) or not stat_mod.S_ISREG(st.st_mode):
+        raise ServiceError("artifact-unavailable", 503, {"digest": digest})
+    try:
+        raw = target.read_bytes()
+    except OSError:
+        raise ServiceError("artifact-unavailable", 503, {"digest": digest}) from None
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ServiceError("artifact-unavailable", 503, {"digest": digest, "reason": "checksum-mismatch"})
+    return raw
 
 
 def load_evidence_value(evidence: dict[str, Any] | None, artifacts_dir: Path) -> Any:
@@ -57,10 +128,121 @@ def load_evidence_value(evidence: dict[str, Any] | None, artifacts_dir: Path) ->
     ref = evidence.get("artifactRef")
     if not isinstance(ref, str) or not ref:
         return None
-    target = artifacts_dir / f"{ref}.json"
-    if not target.is_file():
-        raise ServiceError("artifact-unavailable", 503)
-    return json.loads(target.read_text(encoding="utf-8"))
+    raw = _read_verified_artifact_bytes(artifacts_dir, ref)
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ServiceError("artifact-unavailable", 503) from None
+
+
+def align_utf8_start(data: bytes, offset: int) -> int:
+    """Advance ``offset`` forward to the start of the next complete UTF-8 code point if inside a multi-byte sequence."""
+    n = len(data)
+    pos = max(0, min(offset, n))
+    while pos < n and (data[pos] & 0xC0) == 0x80:
+        pos += 1
+    return pos
+
+
+def utf8_char_end(data: bytes, pos: int) -> int:
+    """Given ``pos`` at a UTF-8 code-point start (``pos < len(data)``), return the byte index immediately after that char."""
+    n = len(data)
+    if pos >= n:
+        return n
+    end = pos + 1
+    while end < n and (data[end] & 0xC0) == 0x80:
+        end += 1
+    return end
+
+
+def align_utf8_end(data: bytes, start: int, end: int) -> int:
+    """Retreat ``end`` backward (down to ``start``) so ``data[start:end]`` ends cleanly on a UTF-8 code-point boundary."""
+    n = len(data)
+    pos = min(end, n)
+    if pos <= start:
+        return start
+    if pos == n:
+        return n
+    while pos > start and (data[pos] & 0xC0) == 0x80:
+        pos -= 1
+    return pos
+
+
+def encode_artifact_page(
+    data: bytes,
+    artifact_ref: str,
+    offset: int,
+    effective_limit: int,
+    *,
+    max_json_bytes: int = MODEL_OUTPUT_BYTES,
+) -> tuple[dict[str, Any], str]:
+    """Terminal self-capping binary-search page encoder guaranteeing final UTF-8 JSON bytes <= ``max_json_bytes``.
+
+    - Advances ``offset`` forward if inside a multi-byte UTF-8 character (``align_utf8_start``).
+    - Guarantees forward progress of >= 1 complete UTF-8 code point for any ``effective_limit >= 1``
+      when ``start < totalBytes`` (even when ``limit`` is 1..3 on a 2..4 byte UTF-8 character).
+    - Binary searches over UTF-8 code-point boundaries so the exact serialized JSON (including all
+      ``\\n`` / ``\\"`` / ``\\\\`` / ``\\u00xx`` escapes and field overhead) is strictly ``<= max_json_bytes``.
+    """
+    total_bytes = len(data)
+    start = align_utf8_start(data, offset)
+    if start >= total_bytes:
+        page: dict[str, Any] = {
+            "artifactRef": artifact_ref,
+            "text": "",
+            "nextOffset": total_bytes,
+            "totalBytes": total_bytes,
+            "done": True,
+        }
+        return page, json.dumps(page, ensure_ascii=False, separators=(",", ":"))
+
+    raw_max_end = min(total_bytes, start + max(1, effective_limit))
+    max_end = align_utf8_end(data, start, raw_max_end)
+    if max_end == start:
+        # Advance across at least one complete multi-byte UTF-8 code point so paging NEVER stalls.
+        max_end = utf8_char_end(data, start)
+
+    def _try_end(end_pos: int) -> tuple[dict[str, Any], str, int]:
+        text = data[start:end_pos].decode("utf-8", errors="replace")
+        p = {
+            "artifactRef": artifact_ref,
+            "text": text,
+            "nextOffset": end_pos,
+            "totalBytes": total_bytes,
+            "done": end_pos >= total_bytes,
+        }
+        enc = json.dumps(p, ensure_ascii=False, separators=(",", ":"))
+        return p, enc, len(enc.encode("utf-8"))
+
+    # Fast path: whole requested slice fits within max_json_bytes
+    fast_page, fast_enc, fast_bytes = _try_end(max_end)
+    if fast_bytes <= max_json_bytes:
+        return fast_page, fast_enc
+
+    lo = start
+    hi = max_end
+    best_page: dict[str, Any] | None = None
+    best_enc: str | None = None
+
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = align_utf8_end(data, start, mid)
+        if cand < lo:
+            cand = utf8_char_end(data, cand)
+            if cand > hi:
+                break
+        p, enc, nbytes = _try_end(cand)
+        if nbytes <= max_json_bytes:
+            best_page, best_enc = p, enc
+            lo = cand + 1
+        else:
+            hi = cand - 1
+
+    if best_page is None or best_enc is None:
+        # Even empty slice (should never happen for max_json_bytes=8192)
+        p0, enc0, _ = _try_end(start)
+        return p0, enc0
+    return best_page, best_enc
 
 
 def has_delivered_inbox_artifacts(records: dict[str, Any], cid: str) -> bool:
@@ -73,26 +255,41 @@ def has_delivered_inbox_artifacts(records: dict[str, Any], cid: str) -> bool:
     return False
 
 
+def has_own_persisted_artifacts(records: dict[str, Any], cid: str) -> bool:
+    """True when ``cid`` has at least one readable call record with a persisted continuation or evidence artifact."""
+    for key, val in records.items():
+        if not key.startswith("call:") or not isinstance(val, dict):
+            continue
+        if val.get("conversationId") != cid:
+            continue
+        if val.get("status") not in _READABLE_CALL_STATUSES:
+            continue
+        cont = val.get("continuation")
+        if isinstance(cont, dict) and (isinstance(cont.get("p1"), str) or isinstance(cont.get("digest"), str)):
+            return True
+        ev = val.get("evidence")
+        if isinstance(ev, dict) and isinstance(ev.get("artifactRef"), str):
+            return True
+    return False
+
+
 def can_conversation_access_artifact(
     records: dict[str, Any],
     caller_cid: str,
     call_record: dict[str, Any],
 ) -> bool:
-    """P1-9: Strictly scope artifact access to producer conversation OR delivered inbox recipient."""
-    producer_cid = call_record.get("conversationId")
-    if producer_cid == caller_cid:
+    """Strictly scope artifact access to producer conversation OR delivered inbox recipient."""
+    if call_record.get("conversationId") == caller_cid:
         return True
-    target_ref = call_record.get("callRef")
     evidence = call_record.get("evidence") or {}
-    target_artifact_ref = evidence.get("artifactRef")
     cont = call_record.get("continuation") or {}
-    cont_p1 = cont.get("p1")
-    cont_digest = cont.get("digest")
     candidate_refs = {
-        r for r in (target_ref, target_artifact_ref, cont_p1, cont_digest)
+        r
+        for r in (evidence.get("artifactRef"), cont.get("p1"), cont.get("digest"))
         if isinstance(r, str) and r
     }
-    # Check already-delivered inbox records targeting caller_cid.
+    if not candidate_refs:
+        return False
     prefix = f"conv:{caller_cid}:inbox:"
     for key, val in records.items():
         if not key.startswith(prefix) or not isinstance(val, dict):
@@ -105,62 +302,75 @@ def can_conversation_access_artifact(
     return False
 
 
-def _resolve_call_record_for_read(
+def find_accessible_call_for_artifact_ref(
     records: dict[str, Any],
     caller_cid: str,
-    call_or_artifact_ref: str,
-) -> dict[str, Any] | None:
-    direct = records.get(f"call:{call_or_artifact_ref}")
-    if isinstance(direct, dict):
-        return direct
-    fallback: dict[str, Any] | None = None
+    artifact_ref: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve ``p1.<64-hex>`` or ``<64-hex>`` to an accessible call record and its on-disk digest.
+
+    Matches ``p1.`` strictly by stored literal ``call.continuation.p1`` (NEVER recomputing with
+    the current ``session_id`` so forked sessions continue reading historical ``p1.`` handles).
+    """
+    if not isinstance(artifact_ref, str) or ARTIFACT_REF_RE.fullmatch(artifact_ref) is None:
+        return None, None
+
+    is_p1 = artifact_ref.startswith("p1.")
     for key, val in records.items():
         if not key.startswith("call:") or not isinstance(val, dict):
             continue
-        if val.get("status") not in ("succeeded", "backgrounded"):
+        if val.get("status") not in _READABLE_CALL_STATUSES:
             continue
-        ev = val.get("evidence") or {}
-        cont = val.get("continuation") or {}
-        if call_or_artifact_ref in (ev.get("artifactRef"), cont.get("p1"), cont.get("digest")):
-            if can_conversation_access_artifact(records, caller_cid, val):
-                return val
-            if fallback is None:
-                fallback = val
-    return fallback
+        cont = val.get("continuation")
+        ev = val.get("evidence")
+        matched_digest: str | None = None
+        if is_p1:
+            if isinstance(cont, dict) and cont.get("p1") == artifact_ref and isinstance(cont.get("digest"), str):
+                matched_digest = cont["digest"]
+        else:
+            if isinstance(cont, dict) and cont.get("digest") == artifact_ref:
+                matched_digest = artifact_ref
+            elif isinstance(ev, dict) and ev.get("artifactRef") == artifact_ref:
+                matched_digest = artifact_ref
+        if matched_digest is not None and can_conversation_access_artifact(records, caller_cid, val):
+            return val, matched_digest
+    return None, None
 
 
-def read_artifact_slice(
+def read_artifact_page(
     *,
     records: dict[str, Any],
     artifacts_dir: Path,
     caller_cid: str,
-    call_ref: str,
+    artifact_ref: str,
     offset: int = 0,
-    limit: int = DEFAULT_READ_ARTIFACT_CHARS,
-) -> dict[str, Any]:
-    """Read a bounded character slice of a tool call's persisted evidence (by callRef or handed-off artifactRef)."""
-    call_record = _resolve_call_record_for_read(records, caller_cid, call_ref)
-    if not isinstance(call_record, dict):
-        raise ServiceError("artifact-not-found", 404, {"callRef": call_ref})
-    if not can_conversation_access_artifact(records, caller_cid, call_record):
-        raise ServiceError("artifact-forbidden", 403, {"callRef": call_ref})
-    evidence = call_record.get("evidence")
-    if not isinstance(evidence, dict):
-        raise ServiceError("artifact-not-found", 404, {"callRef": call_ref})
+    limit: int = DEFAULT_READ_ARTIFACT_LIMIT,
+) -> tuple[dict[str, Any], str]:
+    """Read one UTF-8 byte-aligned, self-capping (<= 8192 UTF-8 JSON bytes) page of a persisted artifact."""
+    if not isinstance(artifact_ref, str) or not artifact_ref:
+        raise ServiceError("invalid-arguments", 400, {"field": "artifactRef"})
+    if type(offset) is not int or offset < 0:
+        raise ServiceError("invalid-arguments", 400, {"field": "offset"})
+    if type(limit) is not int or limit < 1:
+        raise ServiceError("invalid-arguments", 400, {"field": "limit"})
 
-    val = load_evidence_value(evidence, artifacts_dir)
-    text = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, separators=(",", ":"))
-    clamped_offset = max(0, offset)
-    clamped_limit = max(1, min(limit, MAX_READ_ARTIFACT_CHARS))
-    chunk = text[clamped_offset : clamped_offset + clamped_limit]
-    next_offset = clamped_offset + len(chunk)
-    has_more = next_offset < len(text)
-    return {
-        "callRef": call_ref,
-        "offset": clamped_offset,
-        "length": len(chunk),
-        "totalLength": len(text),
-        "hasMore": has_more,
-        **({"nextOffset": next_offset} if has_more else {}),
-        "content": chunk,
-    }
+    effective_limit = min(limit, MAX_READ_ARTIFACT_LIMIT)
+    call_rec, digest = find_accessible_call_for_artifact_ref(records, caller_cid, artifact_ref)
+    if call_rec is None or digest is None:
+        raise ServiceError("artifact-not-found", 404, {"artifactRef": artifact_ref})
+
+    raw = _read_verified_artifact_bytes(artifacts_dir, digest)
+    if offset > len(raw):
+        raise ServiceError(
+            "invalid-arguments",
+            400,
+            {"field": "offset", "offset": offset, "totalBytes": len(raw)},
+        )
+
+    return encode_artifact_page(
+        raw,
+        artifact_ref,
+        offset,
+        effective_limit,
+        max_json_bytes=MODEL_OUTPUT_BYTES,
+    )

@@ -1,7 +1,7 @@
 /** Session Timeline commit decoration, safe points, rewind, rebind, and cross-branch referential scanning. */
 import { ServiceError } from '../errors/serviceError.js';
 import type { ImplementationView } from '../observation/views.js';
-import { BINDING_KEY, bindingRecord } from '../records/binding.js';
+import { BINDING_KEY, bindingRecord, checkedBinding } from '../records/binding.js';
 import {
   compactionViewPrefixFor,
   CONVERSATION_PREFIX,
@@ -38,6 +38,11 @@ import { countQueuedInbox } from '../runtime/collaboration/inbox.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import type { InteractionChannelImpl } from '../runtime/interaction.js';
 import type { Change, Journal } from '../storage/journal.js';
+import {
+  checkSessionReferentialIntegrity,
+  extractActiveBranchImplementationSeeds,
+  type ActiveBranchImplementationSeeds,
+} from '../surface/implementation.js';
 import type { CommitMutex, HostSurfaceSnapshot } from '../surface/snapshot.js';
 import { newRef } from '../util/ids.js';
 import { canonicalJson, isJsonObject } from '../util/json.js';
@@ -245,14 +250,148 @@ export function collectReferencedModelsAllBranches(
   return out;
 }
 
+/** Collect every `(conversationId, profileKey, preset)` instructionPreset and settlePreset referenced across all branches & queued directives. */
+export function collectReferencedPresetsAllBranches(
+  journal: Journal,
+  branchRecords: ReadonlyMap<string, unknown>,
+  registry: ConversationRegistry,
+): {
+  readonly instructionPresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }>;
+  readonly settlePresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }>;
+} {
+  const seenInst = new Set<string>();
+  const instructionPresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }> = [];
+  const seenSettle = new Set<string>();
+  const settlePresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }> = [];
+
+  const addInst = (conversationId: string, profileKey: string, preset: string): void => {
+    const k = `${conversationId}\0${profileKey}\0${preset}`;
+    if (!seenInst.has(k)) {
+      seenInst.add(k);
+      instructionPresets.push({ conversationId, profileKey, preset });
+    }
+  };
+  const addSettle = (conversationId: string, profileKey: string, preset: string): void => {
+    const k = `${conversationId}\0${profileKey}\0${preset}`;
+    if (!seenSettle.has(k)) {
+      seenSettle.add(k);
+      settlePresets.push({ conversationId, profileKey, preset });
+    }
+  };
+
+  for (const key of journal.records.keys()) {
+    if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+    const cid = key.slice(CONVERSATION_PREFIX.length);
+    for (const ver of journal.versions(key)) {
+      if (!isJsonObject(ver.value)) continue;
+      const rec = parseConversationRecord(cid, ver.value);
+      if (rec.activeBinding.instructionPreset !== undefined) {
+        addInst(cid, rec.profileKey, rec.activeBinding.instructionPreset);
+      }
+      if (typeof rec.activeBinding.settlePreset === 'string') {
+        addSettle(cid, rec.profileKey, rec.activeBinding.settlePreset);
+      }
+    }
+  }
+
+  const scanQueued = (snap: ReadonlyMap<string, unknown>): void => {
+    for (const [key, raw] of snap) {
+      if (!key.includes(':pending-directive:') || !isJsonObject(raw) || raw.status !== 'queued') continue;
+      const rec = raw as unknown as PendingDirectiveRecord;
+      const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
+      const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
+        ? convRaw.profileKey
+        : registry.peek(rec.conversationId)?.profileKey;
+      if (profileKey === undefined || rec.nextBinding === undefined) continue;
+      if (typeof rec.nextBinding.instructionPreset === 'string') {
+        addInst(rec.conversationId, profileKey, rec.nextBinding.instructionPreset);
+      }
+      if (typeof rec.nextBinding.settlePreset === 'string') {
+        addSettle(rec.conversationId, profileKey, rec.nextBinding.settlePreset);
+      }
+    }
+  };
+
+  scanQueued(branchRecords);
+  const timeline = checkedTimeline(journal.records);
+  for (const branch of timeline.branches.values()) {
+    const range = visible(timeline, branch.branchId);
+    if (range === null) continue;
+    const snap = range.seqs === null ? journal.records : journal.snapshot({ seqs: range.seqs });
+    scanQueued(snap);
+  }
+
+  return { instructionPresets, settlePresets };
+}
+
+/** Collect every `(conversationId, profileKey, skillId)` pinned in `activeBinding.loadedSkills` across all branches & queued directives. */
+export function collectReferencedSkillsAllBranches(
+  journal: Journal,
+  branchRecords: ReadonlyMap<string, unknown>,
+  registry: ConversationRegistry,
+): Array<{ readonly conversationId: string; readonly profileKey: string; readonly skillId: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ readonly conversationId: string; readonly profileKey: string; readonly skillId: string }> = [];
+  const add = (conversationId: string, profileKey: string, skillId: string): void => {
+    const k = `${conversationId}\0${profileKey}\0${skillId}`;
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push({ conversationId, profileKey, skillId });
+    }
+  };
+
+  for (const key of journal.records.keys()) {
+    if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+    const cid = key.slice(CONVERSATION_PREFIX.length);
+    for (const ver of journal.versions(key)) {
+      if (!isJsonObject(ver.value)) continue;
+      const rec = parseConversationRecord(cid, ver.value);
+      for (const sid of rec.activeBinding.loadedSkills) {
+        add(cid, rec.profileKey, sid);
+      }
+    }
+  }
+
+  const scanQueued = (snap: ReadonlyMap<string, unknown>): void => {
+    for (const [key, raw] of snap) {
+      if (!key.includes(':pending-directive:') || !isJsonObject(raw) || raw.status !== 'queued') continue;
+      const rec = raw as unknown as PendingDirectiveRecord;
+      const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
+      const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
+        ? convRaw.profileKey
+        : registry.peek(rec.conversationId)?.profileKey;
+      if (profileKey === undefined || rec.nextBinding === undefined) continue;
+      if (Array.isArray(rec.nextBinding.loadedSkills)) {
+        for (const sid of rec.nextBinding.loadedSkills) {
+          if (typeof sid === 'string') add(rec.conversationId, profileKey, sid);
+        }
+      }
+    }
+  };
+
+  scanQueued(branchRecords);
+  const timeline = checkedTimeline(journal.records);
+  for (const branch of timeline.branches.values()) {
+    const range = visible(timeline, branch.branchId);
+    if (range === null) continue;
+    const snap = range.seqs === null ? journal.records : journal.snapshot({ seqs: range.seqs });
+    scanQueued(snap);
+  }
+
+  return out;
+}
+
 export type SessionTimelineContext = {
   readonly journal: Journal;
   readonly commitMutex: CommitMutex;
   readonly registry: ConversationRegistry;
   requireOpen(): void;
   computeOpenWork(): OpenWork;
+  getBranchRecords(): ReadonlyMap<string, unknown>;
   getSurface(): HostSurfaceSnapshot;
   getAvailableHash(): string;
+  setAvailableHash(hash: string): void;
+  computeAvailableHash(seeds: ActiveBranchImplementationSeeds): string;
   implementationStatus(): ImplementationView | null;
   commitInternal(changes: readonly Change[]): number;
   resetAndHydrateBranch(): void;
@@ -348,8 +487,26 @@ export async function executeSessionRewind(
       changes.push(conversationChange({ ...rec, activeBranchId: newBranchId }));
     }
 
+    // Reconcile `BINDING_KEY` and `currentAvailableHash` against the target branch's active-branch seeds.
+    // Never launder an offline structurally drifted or referentially invalid frozen branch into `compatible: true`!
+    const surface = ctx.getSurface();
+    const targetSeeds = extractActiveBranchImplementationSeeds(cutRecords, surface.defaultProfileId);
+    const targetHash = ctx.computeAvailableHash(targetSeeds);
+    const targetIntegrity = checkSessionReferentialIntegrity(cutRecords, surface);
+    const cutBindingRaw = cutRecords.get(BINDING_KEY);
+    if (cutBindingRaw !== undefined) {
+      const cutBinding = checkedBinding(cutBindingRaw);
+      if (targetIntegrity.ok && cutBinding.boundHash === targetHash) {
+        changes.push({ id: BINDING_KEY, value: bindingRecord(targetHash, now()) });
+      } else {
+        // Restore historical binding so structural/referential drift stays visible (`compatible: false`).
+        changes.push({ id: BINDING_KEY, value: cutBinding });
+      }
+    }
+
     ctx.journal.requestForcedPublication();
     ctx.journal.append(changes);
+    ctx.setAvailableHash(targetHash);
     ctx.resetAndHydrateBranch();
 
     return result;
@@ -369,10 +526,19 @@ export async function executeSessionRebind(
       throw new ServiceError('session-busy', 409, { openWork: work });
     }
     const surface = ctx.getSurface();
-    for (const profileId of collectPersistedProfileIdsAllBranches(ctx.journal, ctx.registry)) {
-      if (!surface.profiles.has(profileId)) {
-        throw new ServiceError('profile-not-found', 404, { profileId });
-      }
+    const branchRecords = ctx.getBranchRecords();
+    const integrity = checkSessionReferentialIntegrity(branchRecords, surface);
+    if (integrity.missingProfiles.length > 0) {
+      throw new ServiceError('profile-not-found', 404, { profileId: integrity.missingProfiles[0] });
+    }
+    if (integrity.invalidModels.length > 0) {
+      throw new ServiceError('invalid-model', 400, integrity.invalidModels[0]);
+    }
+    if (integrity.missingInstructionPresets.length > 0) {
+      throw new ServiceError('invalid-instruction-preset', 400, integrity.missingInstructionPresets[0]);
+    }
+    if (integrity.missingSettlePresets.length > 0) {
+      throw new ServiceError('invalid-settle-preset', 400, integrity.missingSettlePresets[0]);
     }
     if (options.expectedCommitSeq !== undefined && options.expectedCommitSeq !== ctx.journal.seq) {
       throw new ServiceError('stale-branch', 409, {
@@ -380,13 +546,15 @@ export async function executeSessionRebind(
         actualCommitSeq: ctx.journal.seq,
       });
     }
-    const availableHash = ctx.getAvailableHash();
+    const seeds = extractActiveBranchImplementationSeeds(branchRecords, surface.defaultProfileId);
+    const availableHash = ctx.computeAvailableHash(seeds);
     if (options.expectedHash !== undefined && options.expectedHash !== availableHash) {
       throw new ServiceError('implementation-mismatch', 409, {
         expectedHash: options.expectedHash,
         availableHash,
       });
     }
+    ctx.setAvailableHash(availableHash);
     ctx.commitInternal([{ id: BINDING_KEY, value: bindingRecord(availableHash, now()) }]);
   });
   return ctx.implementationStatus()!;

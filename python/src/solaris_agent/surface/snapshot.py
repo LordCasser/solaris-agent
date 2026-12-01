@@ -6,6 +6,13 @@ from typing import Any, Sequence
 
 from ..definitions.profile import ProfileDefinition
 from ..definitions.provider import split_model, validate_provider
+from ..definitions.skill import (
+    SkillDefinition,
+    is_valid_skill_prefix,
+    normalize_skill_definition,
+    skill_canonical_descriptor,
+    skill_summary,
+)
 from ..definitions.tool import (
     DEFAULT_TOOL_GROUP,
     DEFAULT_TOOL_KIND,
@@ -73,6 +80,8 @@ class HostSurfaceSnapshot:
     tool_groups: dict[str, ToolGroupState]
     all_tools: dict[str, ToolDefinition]
     tool_fingerprints: dict[str, str]
+    skills: dict[str, SkillDefinition]
+    skill_digests: dict[str, tuple[str, int]]
     workspace_instructions: str | None
     canonical_descriptor: dict[str, Any]
 
@@ -222,6 +231,8 @@ def _build_canonical_descriptor(
     profiles: dict[str, ProfileDefinition],
     core_tools: dict[str, ToolDefinition],
     tool_groups: dict[str, ToolGroupState],
+    skills: dict[str, SkillDefinition],
+    skill_digests: dict[str, tuple[str, int]],
 ) -> dict[str, Any]:
     return {
         "defaultProfileId": default_profile_id,
@@ -239,6 +250,10 @@ def _build_canonical_descriptor(
             }
             for gid, grp in sorted(tool_groups.items())
         },
+        "skills": [
+            skill_canonical_descriptor(skills[sid], skill_digests[sid][0], skill_digests[sid][1])
+            for sid in sorted(skills)
+        ],
     }
 
 
@@ -252,6 +267,7 @@ def build_surface_snapshot(
     registered_tools: Sequence[ToolDefinition] = (),
     existing_tool_groups: dict[str, ToolGroupState] | None = None,
     tool_groups_patch: dict[str, Any] | None = None,
+    skills: Sequence[Any] = (),
     workspace_instructions: str | None = None,
     allow_group_deletion: bool = False,
 ) -> HostSurfaceSnapshot:
@@ -355,6 +371,17 @@ def build_surface_snapshot(
             seen_owner[tdef.name] = gid
             all_tools[tdef.name] = tdef
 
+    if not isinstance(skills, (list, tuple)):
+        raise ServiceError("invalid-skill", 400, {"field": "skills"})
+    skill_map: dict[str, SkillDefinition] = {}
+    skill_digests: dict[str, tuple[str, int]] = {}
+    for raw_skill in skills:
+        clean_sk, sha_hex, nbytes = normalize_skill_definition(raw_skill)
+        if clean_sk.id in skill_map:
+            raise ServiceError("invalid-skill", 400, {"duplicate": clean_sk.id})
+        skill_map[clean_sk.id] = clean_sk
+        skill_digests[clean_sk.id] = (sha_hex, nbytes)
+
     profile_map: dict[str, ProfileDefinition] = {}
     for prof in profiles:
         if not isinstance(prof, ProfileDefinition):
@@ -412,6 +439,14 @@ def build_surface_snapshot(
                 if target_pid not in profile_map:
                     raise ServiceError("unknown-profile", 400, {"profile": prof.id, "target": target_pid})
 
+        if isinstance(prof.knowledge, dict):
+            for sid in prof.knowledge.get("defaultSkills") or ():
+                if sid not in skill_map:
+                    raise ServiceError("skill-not-registered", 400, {"profileId": prof.id, "skillId": sid})
+            for pat in prof.knowledge.get("allowedSkills") or ():
+                if "*" not in pat and pat not in skill_map:
+                    raise ServiceError("skill-not-registered", 400, {"profileId": prof.id, "skillId": pat})
+
     tool_fingerprints = {name: tool_fingerprint(tdef) for name, tdef in all_tools.items()}
     canonical_desc = _build_canonical_descriptor(
         default_profile_id=eff_default_profile_id,
@@ -420,6 +455,8 @@ def build_surface_snapshot(
         profiles=profile_map,
         core_tools=core_tools,
         tool_groups=candidate_groups,
+        skills=skill_map,
+        skill_digests=skill_digests,
     )
 
     return HostSurfaceSnapshot(
@@ -433,6 +470,8 @@ def build_surface_snapshot(
         tool_groups=candidate_groups,
         all_tools=all_tools,
         tool_fingerprints=tool_fingerprints,
+        skills=skill_map,
+        skill_digests=skill_digests,
         workspace_instructions=workspace_instructions,
         canonical_descriptor=canonical_desc,
     )
@@ -561,6 +600,35 @@ def compose_turn_surface(
         tool_groups=merged_groups,
         all_tools=all_tools,
         tool_fingerprints=fingerprints,
+        skills=pinned_core.skills,
+        skill_digests=pinned_core.skill_digests,
         workspace_instructions=pinned_core.workspace_instructions,
         canonical_descriptor=pinned_core.canonical_descriptor,
     )
+
+
+def list_registered_skills(
+    surface: HostSurfaceSnapshot,
+    filter: dict[str, Any] | None = None,
+    *,
+    prefix: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only summary listing of server-registered skills (sorted by id, omitting body & host paths)."""
+    if filter is not None:
+        if not isinstance(filter, dict):
+            raise ServiceError("invalid-input", 400, {"field": "filter"})
+        extra = set(filter) - {"prefix"}
+        if extra:
+            raise ServiceError("invalid-input", 400, {"unknownFields": sorted(extra)})
+        if prefix is None and "prefix" in filter:
+            prefix = filter["prefix"]
+    if prefix is not None and not is_valid_skill_prefix(prefix):
+        raise ServiceError("invalid-input", 400, {"field": "prefix", "prefix": prefix})
+
+    out: list[dict[str, Any]] = []
+    for sid in sorted(surface.skills):
+        if prefix is not None and not sid.startswith(prefix):
+            continue
+        sha_hex, nbytes = surface.skill_digests[sid]
+        out.append(skill_summary(surface.skills[sid], sha_hex, nbytes))
+    return out

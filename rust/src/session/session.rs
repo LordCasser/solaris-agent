@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
-use crate::definitions::{BoxFuture, ProfileDefinition, ResolveSpawnMetadataFn};
+use crate::definitions::{BoxFuture, ProfileDefinition, ResolveSpawnFn};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::observation::usage::project_usage;
@@ -79,13 +79,14 @@ impl Session {
     pub(crate) fn new(
         session_id: String,
         journal: Journal,
+        data_dir: std::path::PathBuf,
         artifacts_dir: std::path::PathBuf,
         skills_path: std::path::PathBuf,
         skill_snapshot: LoadedSkillSnapshot,
         surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
         in_flight_tools: Arc<InFlightToolTracker>,
         resolve_credential_fn: CredentialResolverFn,
-        resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
+        resolve_spawn: Option<ResolveSpawnFn>,
         protocol: Option<Arc<dyn Protocol>>,
         on_interaction: Option<InteractionCallbackFn>,
         on_closing: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -115,13 +116,14 @@ impl Session {
         let core = SessionCore::new(
             session_id,
             journal,
+            data_dir,
             artifacts_dir,
             skills_path,
             skill_snapshot,
             surface,
             in_flight_tools,
             resolve_credential_fn,
-            resolve_spawn_metadata,
+            resolve_spawn,
             protocol,
             event_sink,
             initial_pd_seq,
@@ -162,6 +164,10 @@ impl Session {
 
     pub(crate) fn is_closing(&self) -> bool {
         self.core.is_closing()
+    }
+
+    pub(crate) fn data_dir(&self) -> &Path {
+        self.core.data_dir()
     }
 
     pub(crate) fn artifacts_dir(&self) -> &Path {
@@ -220,14 +226,6 @@ impl Session {
         self.core.with_state(f)
     }
 
-    pub(crate) fn compute_impl_hash(
-        &self,
-        root_profile_id: &str,
-        extra_profile_ids: &[String],
-    ) -> String {
-        self.core.compute_impl_hash(root_profile_id, extra_profile_ids)
-    }
-
     pub(crate) fn implementation_info_for_surface_locked(
         &self,
         st: &SessionState,
@@ -277,6 +275,28 @@ impl Session {
             }
         }
         EffectiveSurface::from_single(live)
+    }
+
+    pub(super) fn effective_skill_snapshot_for_directive_locked(
+        &self,
+        cid: &str,
+        conv: &Value,
+        control: &str,
+        live_snapshot: &LoadedSkillSnapshot,
+    ) -> LoadedSkillSnapshot {
+        if matches!(control, "steer" | "interrupt") && conv["lifecycle"].as_str() == Some("active")
+        {
+            let pinned = self
+                .drivers
+                .lock()
+                .unwrap()
+                .get(cid)
+                .and_then(|d| d.active_pinned_skill_snapshot());
+            if let Some(snap) = pinned {
+                return snap.intersect(live_snapshot);
+            }
+        }
+        live_snapshot.clone()
     }
 
     pub(crate) fn live_running_cids(&self) -> HashSet<String> {
@@ -466,6 +486,7 @@ impl Session {
                 &st.memory_overrides,
                 &st.skill_snapshot,
                 has_bg,
+                self.data_dir(),
                 self.artifacts_dir(),
             )
         })
@@ -487,6 +508,7 @@ impl Session {
                 &st.memory_overrides,
                 &st.skill_snapshot,
                 has_bg,
+                self.data_dir(),
                 self.artifacts_dir(),
             )
         })

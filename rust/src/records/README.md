@@ -11,9 +11,9 @@
 | 文件 | 功能说明 |
 |---|---|
 | [attempt.rs](attempt.rs) | `request:<ref>` 与 `attempt:<ref>:<num>` 键/变更构造器，以及纯五维用量聚合扫描 `project_usage`（供 L4 `boundary` 配额检查与 L5 `observation::usage` 复用） |
-| [binding.rs](binding.rs) | `binding` 记录构造与读取（存储会话 `boundHash` 与绑定时间，对应 L3 [../surface/implementation.rs](../surface/implementation.rs)） |
+| [binding.rs](binding.rs) | `binding` 记录键与构造器（存储会话 `boundHash` 与绑定时间，对应 L3 [../surface/implementation.rs](../surface/implementation.rs)） |
 | [closure.rs](closure.rs) | 纯闭合与静态判据：`closed_boundary_index`（无未配对工具调用的物理消息上界）与 `point_ready`（整会话零开放工作安全点判据） |
-| [conversation.rs](conversation.rs) | `SESSION_SCHEMA_VERSION = 5` 与前置 `validate_session_schema_version`、`session:meta`/`session:overrides`/`conversation:<cid>`（含 `ConversationToolPool`）/消息/轮次/压缩/待决指令记录构造与加载器，以及纯对话树查询 `children_of_in_records` / `is_descendant_in_records` |
+| [conversation.rs](conversation.rs) | `SESSION_SCHEMA_VERSION = 6` 与前置 `validate_session_schema_version`、`session:meta`/`session:overrides`/`conversation:<cid>`（含 `ConversationToolPool` 与规范 `ActiveBinding`）/消息/轮次/压缩/待决指令记录构造与加载器，以及纯对话树查询 `children_of_in_records` / `is_descendant_in_records` |
 | [interaction.rs](interaction.rs) | `interaction:<id>` 持久化 HITL 记录键与过滤加载器 |
 | [synthetic.rs](synthetic.rs) | 合规合成工具配对构造器（`assistant(toolCalls)` + `tool`，覆盖压缩锚点、收件箱、咨询写回、完成提醒、任务板清理提醒、结算反馈及 Layer 7 尾部瞬态通知） |
 | [task_board.rs](task_board.rs) | 分支作用域 `conv:<cid>:board` 记录键、校验与汇总构造器（运行时解析、可见性授权与 XML 通知投影位于 L4 [../runtime/taskboard.rs](../runtime/taskboard.rs)） |

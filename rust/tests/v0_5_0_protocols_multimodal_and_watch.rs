@@ -659,6 +659,7 @@ async fn watch_stream_events_tool_progress_and_503_slow_observer_reconnect() {
         max_active_children: 4,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let step_n = Arc::new(AtomicUsize::new(0));
@@ -830,6 +831,7 @@ async fn post_event_coalescing_ask_user_paused_safety_target_closed_and_conversa
         max_active_children: 4,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let step = Arc::new(AtomicUsize::new(0));
@@ -1548,6 +1550,7 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
         max_active_children: 4,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
     root_p.context = Some(ContextOptions {
         headroom_tokens: Some(1024),
@@ -1758,11 +1761,23 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
     assert_eq!(e_miss.code, "artifact-not-found");
     assert_eq!(e_miss.status, 404);
 
-    // Real artifact produced by `c_ok`'s `child_work` (`20_000` bytes > 16 KiB -> stored as `.json` artifact!)
+    // Real artifact produced by `c_ok`'s `child_work` (`20_000` bytes > 8 KiB -> `continuation.p1`!)
+    // Bare UUID `callRef` MUST be rejected with `400 invalid-input` in v0.9.0!
     let child_facts = sess.tool_facts(Some("c_ok"), None, None, 0).unwrap();
-    let real_call_ref = child_facts[0]["callRef"].as_str().unwrap().to_owned();
+    let bare_uuid_call_ref = child_facts[0]["callRef"].as_str().unwrap().to_owned();
+    let mut bad_uuid = PostEventOptions::new("monitor", "bare uuid rejected");
+    bad_uuid.artifact_refs = Some(vec![bare_uuid_call_ref]);
+    let e_uuid = sess.post_event(bad_uuid).await.unwrap_err();
+    assert_eq!(e_uuid.code, "invalid-input");
+    assert_eq!(e_uuid.status, 400);
+
+    let real_art_ref = child_facts[0]["continuation"]["p1"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(real_art_ref.starts_with("p1."));
     let mut ok_ref_ev = PostEventOptions::new("monitor", "valid artifact ref");
-    ok_ref_ev.artifact_refs = Some(vec![real_call_ref.clone()]);
+    ok_ref_ev.artifact_refs = Some(vec![real_art_ref.clone()]);
     ok_ref_ev.wake = Some("if_active".into());
     ok_ref_ev.coalesce_key = Some("m:1".into());
     let ok_res1 = sess.post_event(ok_ref_ev).await.unwrap();
@@ -1782,8 +1797,8 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
     let ok_res2 = sess.post_event(m1_never).await.unwrap();
     assert_eq!(ok_res2["coalesced"], json!(true));
     assert_eq!(ok_res2["coalesceCount"], json!(2));
-    // Verify `m:1` preserved `real_call_ref` via order-preserving union when `m1_never` omitted `artifactRefs`,
-    // AND upgraded wake when `m:1` receives `wake: "always"` on Idle -> wakes into turn and delivers `[real_call_ref]`!
+    // Verify `m:1` preserved `real_art_ref` via order-preserving union when `m1_never` omitted `artifactRefs`,
+    // AND upgraded wake when `m:1` receives `wake: "always"` on Idle -> wakes into turn and delivers `[real_art_ref]`!
     let mut m1_wake = PostEventOptions::new("monitor", "valid artifact ref 3");
     m1_wake.coalesce_key = Some("m:1".into());
     m1_wake.wake = Some("always".into());
@@ -1800,7 +1815,7 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
         .find(|m| m["role"] == "tool" && m["synthetic"] == true)
         .unwrap();
     let delivered_json: Value = serde_json::from_str(delivered_m1["content"].as_str().unwrap()).unwrap();
-    assert_eq!(delivered_json["artifactRefs"], json!([real_call_ref]));
+    assert_eq!(delivered_json["artifactRefs"], json!([real_art_ref]));
 
     // P1-2③ & P1-3②: Launch unfocused background compaction, then preempt with focused `compact(Some(CompactOptions::with_focus(...)))`!
     // Drain watch up to now:

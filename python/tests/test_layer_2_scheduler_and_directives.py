@@ -254,7 +254,7 @@ def test_p1_a_p1_r3_2_p1_r4_1_interrupt_cancel_running_and_queued_domain_and_ser
                     "stop": "tools",
                     "toolCalls": [
                         {"id": "p1", "name": "slow_task", "arguments": "{}"},
-                        {"id": "ra1", "name": "read_artifact", "arguments": json.dumps({"callRef": "missing-ref"})},
+                        {"id": "ra1", "name": "read_artifact", "arguments": json.dumps({"artifactRef": "0" * 64})},
                     ],
                 }
             if any(m["role"] == "user" and m["content"] == "plan-B-serial" for m in req["payload"]["messages"]):
@@ -363,7 +363,12 @@ def test_p1_b_and_p1_6_and_p2_2_paused_cancel_directive_validation_and_drifted_c
             human_interaction={"allowAskUser": True, "askTimeoutMs": 30_000},
         )
         extra_v1 = define_profile(id="extra", instructions="Extra v1", models={"default": "prov/fast"})
-        extra_v2 = define_profile(id="extra", instructions="Extra v2 CHANGED", models={"default": "prov/fast"})
+        extra_v2 = define_profile(
+            id="extra",
+            instructions="Extra v2 CHANGED",
+            models={"default": "prov/fast"},
+            retention="ephemeral",
+        )
 
         drift_ask_fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         srv_d1 = create_agent_server(

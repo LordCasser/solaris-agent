@@ -5,6 +5,7 @@ from typing import Any, Callable
 
 from ...errors import ServiceError
 from ...records.conversation import load_conversation_messages
+from ...surface.skills import LoadedSkillSnapshot
 from ...surface.snapshot import HostSurfaceSnapshot
 from ...util.json_copy import clone
 from ..collaboration.inbox import load_queued_inbox
@@ -52,6 +53,7 @@ class ConversationTurnDriver:
         self._active_turn_id: str | None = None
         self._active_request_id: str | None = None
         self._pinned_core: HostSurfaceSnapshot | None = None
+        self._pinned_skill_snapshot: LoadedSkillSnapshot | None = None
         self._seen_failed_call_refs: set[str] = set()
         self._inbox_wake_pending = False
 
@@ -186,6 +188,7 @@ class ConversationTurnDriver:
         self._active_turn_id = turn_id
         self._active_request_id = request_id
         self._pinned_core = self.host.surface
+        self._pinned_skill_snapshot = self.host.skill_snapshot
         self._seen_failed_call_refs.clear()
         if fresh_turn:
             self.quota_tracker.reset_for_fresh_turn()
@@ -238,6 +241,7 @@ class ConversationTurnDriver:
                     self._scheduling_turn = None
                 await self.host.background_tasks.stop_turn(self.cid, turn_id)
                 self._pinned_core = None
+                self._pinned_skill_snapshot = None
                 self._active_turn_id = None
                 self._active_request_id = None
                 self.host.notify_state_change()
@@ -265,6 +269,12 @@ class ConversationTurnDriver:
             return
         pinned_core = self._pinned_core if self._pinned_core is not None else self.host.surface
         self._pinned_core = pinned_core
+        pinned_skill_snap = (
+            self._pinned_skill_snapshot
+            if self._pinned_skill_snapshot is not None
+            else self.host.skill_snapshot
+        )
+        self._pinned_skill_snapshot = pinned_skill_snap
         pinned_profile = pinned_core.profiles.get(conv["profileKey"]) or self.host.get_profile(conv["profileKey"])
         sched_cfg = pinned_profile.tool_scheduling
         scheduling_enabled = isinstance(sched_cfg, dict)
@@ -453,3 +463,4 @@ class ConversationTurnDriver:
                 await fail_turn(self, turn_id, request_id, "internal-error", str(exc))
         finally:
             self._pinned_core = None
+            self._pinned_skill_snapshot = None

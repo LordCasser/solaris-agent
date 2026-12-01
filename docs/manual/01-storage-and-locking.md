@@ -1,6 +1,6 @@
 # 01 · 物理存储、声明式布局与双粒度排他锁
 
-> 对应共同合同：[session-service@0.8.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md) · [2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool](../../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/design.md)
+> 对应共同合同：[session-service@0.9.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md) · [2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool](../../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/design.md) · [2026-12-01-v0-9-0-agent-skills-and-spawn-resolution](../../openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/design.md)
 
 本层定义 Solaris Agent 在本地持久化文件系统上的物理数据边界、并发所有权模型、日志提交原子性以及启动期防护机制。
 
@@ -29,10 +29,11 @@
    - `sessionsDir` 非空时禁止绝对路径（首 `/`）、尾 `/`、连续 `//`、`\` 或 `:`。
    - **Windows 保留设备名**：对首段（首个 `.` 之前）执行 `.trimEnd()` 并大小写不敏感匹配 `CON`、`PRN`、`AUX`、`NUL`、`COM1..9`、`LPT1..9`（拦截如 `"CON .lock"`），统一返回 `details: { field, reason: 'reserved-device-name' }`。
 4. **保留名与 SQLite Sidecar 碰撞（大小写不敏感）**：
-   - `'per-session-dir'` + `lockScope: 'session'`：`lockFile` 及其 `-journal`/`-wal`/`-shm` sidecar 不得与 `artifacts`、`index`、`skills.json` 或 `journalFile` 碰撞（`reason: 'reserved-name'`）。
+   - **卷级 `.skill-blobs` 保护（两种锁粒度均强制校验）**：`sessionsDir` 首个路径段以及 `lockFile`（含 `-journal`/`-wal`/`-shm` sidecar）大小写不敏感均严禁为 `'.skill-blobs'`。
+   - `'per-session-dir'` + `lockScope: 'session'`：`lockFile` 及其 `-journal`/`-wal`/`-shm` sidecar 不得与 `artifacts`、`index`、`skills.json`、`.skill-blobs` 或 `journalFile` 碰撞（`reason: 'reserved-name'`）。
    - `'flat'` + `lockScope: 'session'`：扁平锁后缀（以 `.` 开头为 `<lockFile>`，否则为 `.<lockFile>`）不得以 `.jsonl`、`.artifacts`、`.index`、`.skills.json` 结尾。
    - `lockScope: 'volume'` + `sessionsDir !== ''`：`lockFile` 及其 `-journal`/`-wal`/`-shm` sidecar 不得等于 `sessionsDir` 的首个路径段（`reason: 'conflicts-with-sessionsDir'`）。
-   - `lockScope: 'volume'` + `sessionsDir === ''`：`lockFile` 不得匹配 `SESSION_ID_SHAPE`（`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`）、保留目录名或扁平保留后缀（`reason: 'conflicts-with-sessions'`）；含 `@`/`+`/`#` 等非会话 ID 字符的安全锁名（如 `app@host.lock`）三语言一致放行。
+   - `lockScope: 'volume'` + `sessionsDir === ''`：`lockFile` 不得匹配 `SESSION_ID_SHAPE`（`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`）、保留目录名（含 `.skill-blobs`）或扁平保留后缀（`reason: 'conflicts-with-sessions'`）；含 `@`/`+`/`#` 等非会话 ID 字符的安全锁名（如 `app@host.lock`）三语言一致放行。
 
 ---
 
@@ -40,21 +41,23 @@
 
 设 `sessionsRoot = sessionsDir === '' ? dataDir : join(dataDir, sessionsDir)`：
 
-### 2.1 `'per-session-dir'`（v0.7.0 默认布局）
+### 2.1 `'per-session-dir'`（默认布局）
 
 ```text
 <dataDir>/
   <lockFile>                      # 仅 lockScope === 'volume'（默认 '.lock'）
+  .skill-blobs/                   # 卷级无锁内容寻址技能正文仓库（deleteSession 不删）：
+    <64-hex-sha256>.md            #   O_EXCL 临时文件 + fsync + 原子 rename；lstat 防符号链接
   <sessionsDir>/                  # sessionsDir === '' 时子目录直接位于 <dataDir>/
     <sessionId>/
       <journalFile>               # 默认 'journal.jsonl'（唯一事实权威源）
       artifacts/                  # 统一内容寻址不可变附件库：
-        <64-hex-sha256>.json      #   > 8 KiB 工具证据、> 64 KiB 参数、> 8 KiB 模型大响应正文
+        <64-hex-sha256>.json      #   > 8 KiB 工具证据、> 64 KiB 参数、> 8 KiB 模型大响应正文、> 32 KiB 技能溢出正文
         <64-hex-sha256>.bin       #   > 8 KiB 多模态图片二进制
       index/                      # 可随时丢弃重建的派生读索引
         manifest.json             #   显式绑定 session.sessionId（绝不取 journal.jsonl basename）
         g/<sha256>.idx
-      skills.json                 # 可选会话技能目录快照
+      skills.json                 # 可选轻量 v2 会话技能清单（仅元数据与 sha256 指针；零技能时不写文件）
       <lockFile>                  # 仅 lockScope === 'session'（默认 '.lock'）
 ```
 
@@ -135,11 +138,11 @@
    ```
 3. **切换至新默认内聚布局**：先归档/清空旧 `sessions/*.jsonl`（或逐个迁移），再以默认 `storage` 启动（若未迁移，启动期将触发 `409 storage-layout-mismatch` 安全拦截，不会静默孤立历史）。
 
-### 4.4 `SESSION_SCHEMA_VERSION = 5` 零副作用版本预检与 `0.7 → 0.8` 升级
+### 4.4 `SESSION_SCHEMA_VERSION = 6` 零副作用版本预检与 `0.8 → 0.9` 升级
 
-- **`v0.8.0` 存储格式升级**：持久日志将 `ConversationRecord.birthTools` 替换为中性 `ConversationRecord.toolPool` 并新增 `session:overrides` 记录，当前 `SESSION_SCHEMA_VERSION` 递增为 **`5`**。
-- **零副作用首行预检**：`openSession`、`recover` 与 `forkSession` 在打开可写 `Journal`、修尾、写入派生索引或解析任何 `conversation:*` 记录**之前**，先以只读方式预检日志首行 `session:meta.schemaVersion`；凡 `schemaVersion !== 5`（如 `v0.7.0` 的 `schemaVersion = 4` 或更高未来版本），立即释放会话锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 5 }`）零副作用拒绝，**绝不误报为 `503 corrupt-session`**。
-- **升级规程**：`0.8.0` 不自动迁移 `0.7.0` 旧卷；升级前须先停机并归档/清理历史 `v4` 会话数据。
+- **`v0.9.0` 存储格式升级**：统一三语言 `activeBinding.loadedSkills` / `activeBinding.instructionPreset`（移除出生期静态拷贝 `profile.instructions`）、升级 `skills.json` 为卷级 CAS v2 清单并收敛结构化 `implementation_hash` Descriptor 至 v6，当前 `SESSION_SCHEMA_VERSION` 递增为 **`6`**。
+- **零副作用首行预检**：`openSession`、`recover`、`forkSession` 与未打开会话 `deleteSession` 在打开可写 `Journal`、修尾、写入派生索引或解析任何 `conversation:*` 记录**之前**，先以只读方式预检日志首行 `session:meta.schemaVersion`；凡 `schemaVersion !== 6`（如 `v0.8.0` 的 `schemaVersion = 5`、`v0.7.0` 的 `4` 或更高未来版本），立即释放会话锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 6 }`）零副作用拒绝，**绝不误报为 `503 corrupt-session`**。
+- **升级规程**：`0.9.0` 不自动迁移 `0.8.0` 旧卷；升级前须先停机并归档/清理历史 `v5` 会话数据。
 
 ---
 

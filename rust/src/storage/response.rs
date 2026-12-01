@@ -1,6 +1,6 @@
-//! Private request/attempt/message/turn/payload/cache response encoding. Journal owns publication.
+//! Private request/attempt/message/turn/payload response encoding. Journal owns publication.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -33,22 +33,11 @@ fn parse_ortho_turn_key(id: &str) -> Option<(&str, &str)> {
 }
 
 fn is_message_id(id: &str) -> bool {
-    id.starts_with("message:") || parse_ortho_message_key(id).is_some()
+    parse_ortho_message_key(id).is_some()
 }
 
 fn is_turn_id(id: &str) -> bool {
-    id.starts_with("turn:") || parse_ortho_turn_key(id).is_some()
-}
-
-/// Validate the entire logical batch before persisting any body files.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn encode(
-    changes: &[Value],
-    records: &BTreeMap<String, Value>,
-    path: &Path,
-    snapshot: impl Fn(Option<&BTreeSet<u64>>, Option<u64>) -> BTreeMap<String, Value>,
-) -> Result<Vec<Value>> {
-    encode_with_dir(changes, records, path, None, snapshot)
+    parse_ortho_turn_key(id).is_some()
 }
 
 /// Validate the entire logical batch before persisting any body files into an explicit artifacts directory.
@@ -57,7 +46,6 @@ pub(super) fn encode_with_dir(
     records: &BTreeMap<String, Value>,
     path: &Path,
     artifacts_dir: Option<&Path>,
-    snapshot: impl Fn(Option<&BTreeSet<u64>>, Option<u64>) -> BTreeMap<String, Value>,
 ) -> Result<Vec<Value>> {
     let candidate = candidate(changes, records);
     for change in changes {
@@ -74,11 +62,6 @@ pub(super) fn encode_with_dir(
             for message in payload_messages(value) {
                 let (_, result) = payload_original(value, message, &candidate)?;
                 validate_message_body(message, result)?;
-            }
-        }
-        if id == "workflow" {
-            for (key, entry) in cache_entries(value) {
-                validate_cache_entry(key, entry, value, &candidate, &snapshot)?;
             }
         }
         if is_turn_id(id) && value.get("responseRef").is_some() {
@@ -128,18 +111,6 @@ pub(super) fn encode_with_dir(
             object.remove("content");
             object.remove("blocks");
         }
-        if id == "workflow" {
-            for entry in value
-                .get_mut("requests")
-                .and_then(Value::as_object_mut)
-                .into_iter()
-                .flat_map(|entries| entries.values_mut())
-            {
-                if entry.is_object() && entry.get("responseRef").is_some() {
-                    entry.as_object_mut().ok_or_else(corrupt)?.remove("text");
-                }
-            }
-        }
         // A request can own a result and frozen history in the same revision.
         if id.starts_with("request:") {
             for message in value
@@ -159,24 +130,12 @@ pub(super) fn encode_with_dir(
     Ok(physical)
 }
 
-/// Hydrate canonical requests, originals, frozen history, then explicit direct caches.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn decode(
-    changes: &[Value],
-    records: &BTreeMap<String, Value>,
-    path: &Path,
-    snapshot: impl Fn(Option<&BTreeSet<u64>>, Option<u64>) -> BTreeMap<String, Value>,
-) -> Result<Vec<Value>> {
-    decode_with_dir(changes, records, path, None, snapshot)
-}
-
-/// Hydrate canonical requests, originals, frozen history, then explicit direct caches from an explicit artifacts directory.
+/// Hydrate canonical requests, originals, and frozen history from an explicit artifacts directory.
 pub(super) fn decode_with_dir(
     changes: &[Value],
     records: &BTreeMap<String, Value>,
     path: &Path,
     artifacts_dir: Option<&Path>,
-    snapshot: impl Fn(Option<&BTreeSet<u64>>, Option<u64>) -> BTreeMap<String, Value>,
 ) -> Result<Vec<Value>> {
     let mut logical = changes.to_vec();
     for change in &mut logical {
@@ -276,30 +235,6 @@ pub(super) fn decode_with_dir(
     }
     for (index, ordinal, message) in hydrated_payloads {
         logical[index]["value"]["messages"][ordinal] = message;
-    }
-    // Cache identity includes the full logical entry, so restore text before checking inheritance.
-    let candidate = self::candidate(&logical, records);
-    let mut hydrated_caches = Vec::new();
-    for (index, change) in logical.iter().enumerate() {
-        if change["id"] != "workflow" {
-            continue;
-        }
-        let workflow = &change["value"];
-        for (key, entry) in cache_entries(workflow) {
-            if entry.get("text").is_some() {
-                return Err(corrupt());
-            }
-            let reference = nonempty_string(&entry["responseRef"])?;
-            let request_key = format!("request:{reference}");
-            let request = candidate.get(request_key.as_str()).ok_or_else(corrupt)?;
-            let mut hydrated = entry.clone();
-            hydrated["text"] = request["result"]["text"].clone();
-            validate_cache_entry(key, &hydrated, workflow, &candidate, &snapshot)?;
-            hydrated_caches.push((index, key.to_owned(), hydrated));
-        }
-    }
-    for (index, key, entry) in hydrated_caches {
-        logical[index]["value"]["requests"][key] = entry;
     }
     Ok(logical)
 }
@@ -416,129 +351,60 @@ fn attempt_result<'a>(
     Ok(result)
 }
 
-/// Check terminal ownership only; Session decides whether a turn may complete.
+/// Check terminal ownership on an orthogonal `conv:<cid>:turn:<tid>` record; Session owns completion.
 fn turn_result<'a>(
     id: &str,
     value: &Value,
     candidate: &BTreeMap<&str, &'a Value>,
 ) -> Result<&'a Value> {
-    if let Some((cid, tid)) = parse_ortho_turn_key(id) {
-        let reference = nonempty_string(&value["responseRef"])?;
-        if value["turnId"].as_str() != Some(tid)
-            || value["conversationId"].as_str() != Some(cid)
-            || value["status"] != "completed"
-        {
-            return Err(corrupt());
-        }
-        let request_key = format!("request:{reference}");
-        let request = candidate.get(request_key.as_str()).ok_or_else(corrupt)?;
-        request_ref(&request_key, request)?;
-        let owner = &request["owner"];
-        if owner["conversationId"].as_str() != Some(cid) || owner["turnId"].as_str() != Some(tid) {
-            return Err(corrupt());
-        }
-        let result = &request["result"];
-        validate_result(result)?;
-        if !matches!(result["stop"].as_str(), Some("stop" | "length")) {
-            return Err(corrupt());
-        }
-        return Ok(result);
-    }
-
-    let turn = nonempty_string(&value["turnId"])?;
-    let submission = nonempty_string(&value["requestId"])?;
+    let (cid, tid) = parse_ortho_turn_key(id).ok_or_else(corrupt)?;
     let reference = nonempty_string(&value["responseRef"])?;
-    if id.strip_prefix("turn:") != Some(turn) || value["status"] != "completed" {
+    if value["turnId"].as_str() != Some(tid)
+        || value["conversationId"].as_str() != Some(cid)
+        || value["status"] != "completed"
+    {
         return Err(corrupt());
     }
     let request_key = format!("request:{reference}");
     let request = candidate.get(request_key.as_str()).ok_or_else(corrupt)?;
     request_ref(&request_key, request)?;
     let owner = &request["owner"];
-    let (source_key, _) = source_identity(request)?;
-    if request["purpose"] != "answer"
-        || owner["turnId"].as_str() != Some(turn)
-        || owner["submissionId"].as_str() != Some(submission)
-        || owner["conversationKey"] != "conversation:main"
-        || source_key != "conversation:main"
-    {
+    if owner["conversationId"].as_str() != Some(cid) || owner["turnId"].as_str() != Some(tid) {
         return Err(corrupt());
     }
     let result = &request["result"];
     validate_result(result)?;
-    if result["stop"] != "stop" {
+    if !matches!(result["stop"].as_str(), Some("stop" | "length")) {
         return Err(corrupt());
     }
     Ok(result)
 }
 
-/// Resolve only an explicit original message reference against its frozen lifecycle.
+/// Resolve an explicit orthogonal `conv:<cid>:msg:<index>` assistant message reference.
 fn message_result<'a>(
     id: &str,
     value: &Value,
     candidate: &BTreeMap<&str, &'a Value>,
 ) -> Result<&'a Value> {
-    if let Some((cid, parsed_idx)) = parse_ortho_message_key(id) {
-        let index = value["index"]
-            .as_u64()
-            .filter(|index| *index == parsed_idx)
-            .ok_or_else(corrupt)?;
-        let reference = nonempty_string(&value["responseRef"])?;
-        if value["role"] != "assistant" || index != parsed_idx {
-            return Err(corrupt());
-        }
-        let request_key = format!("request:{reference}");
-        let request = candidate.get(request_key.as_str()).ok_or_else(corrupt)?;
-        request_ref(&request_key, request)?;
-        let owner = &request["owner"];
-        if owner["conversationId"].as_str() != Some(cid) {
-            return Err(corrupt());
-        }
-        let result = &request["result"];
-        validate_result(result)?;
-        return Ok(result);
-    }
-
-    let key = id.strip_prefix("message:").ok_or_else(corrupt)?;
-    let (cid, ordinal) = key.rsplit_once(':').ok_or_else(corrupt)?;
+    let (cid, parsed_idx) = parse_ortho_message_key(id).ok_or_else(corrupt)?;
     let index = value["index"]
         .as_u64()
-        .filter(|index| *index <= MAX_SAFE_INTEGER)
+        .filter(|index| *index <= MAX_SAFE_INTEGER && *index == parsed_idx)
         .ok_or_else(corrupt)?;
     let reference = nonempty_string(&value["responseRef"])?;
-    let turn = nonempty_string(&value["turnId"])?;
-    if cid.is_empty() || ordinal != index.to_string() || value["role"] != "assistant" {
+    if value["role"] != "assistant" || index != parsed_idx {
         return Err(corrupt());
     }
     let request_key = format!("request:{reference}");
     let request = candidate.get(request_key.as_str()).ok_or_else(corrupt)?;
     request_ref(&request_key, request)?;
     let owner = &request["owner"];
-    let submission = nonempty_string(&owner["submissionId"])?;
-    let owner_turn = nonempty_string(&owner["turnId"])?;
-    let owner_key = nonempty_string(&owner["conversationKey"])?;
-    let (source_key, source_cid) = source_identity(request)?;
-    if request["purpose"] != "answer"
-        || source_key != owner_key
-        || source_cid != cid
-        || owner_turn != turn
-        || value
-            .get("requestId")
-            .is_some_and(|value| value.as_str() != Some(submission))
-    {
+    if owner["conversationId"].as_str() != Some(cid) {
         return Err(corrupt());
     }
     let result = &request["result"];
     validate_result(result)?;
     Ok(result)
-}
-
-fn source_identity(request: &Value) -> Result<(&str, &str)> {
-    let source = &request["historySource"];
-    Ok((
-        nonempty_string(&source["conversationKey"])?,
-        nonempty_string(&source["conversationId"])?,
-    ))
 }
 
 fn payload_messages(request: &Value) -> impl Iterator<Item = &Value> {
@@ -557,21 +423,24 @@ fn validate_message_body(message: &Value, result: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Bind frozen history to the actual original, without rebinding it to the new owner.
+/// Bind frozen `request.messages` history item to its orthogonal `conv:<cid>:msg:<index>` original.
 fn payload_original<'a>(
     request: &Value,
     message: &Value,
     candidate: &BTreeMap<&str, &'a Value>,
 ) -> Result<(&'a Value, &'a Value)> {
-    let source = source_identity(request)?;
-    let message_key = format!("message:{}:{}", source.1, message["index"]);
-    // This is the sole rule for the original answer's CID/index/turn/input identity.
+    let owner = request["owner"].as_object().ok_or_else(corrupt)?;
+    let cid = owner
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.contains(':'))
+        .ok_or_else(corrupt)?;
+    let idx = message["index"]
+        .as_u64()
+        .filter(|n| *n <= MAX_SAFE_INTEGER)
+        .ok_or_else(corrupt)?;
+    let message_key = format!("conv:{cid}:msg:{idx}");
     let result = message_result(&message_key, message, candidate)?;
-    let request_key = format!("request:{}", nonempty_string(&message["responseRef"])?);
-    let original_request = candidate.get(request_key.as_str()).ok_or_else(corrupt)?;
-    if source_identity(original_request)? != source {
-        return Err(corrupt());
-    }
     let original = *candidate.get(message_key.as_str()).ok_or_else(corrupt)?;
     let expected = original.as_object().ok_or_else(corrupt)?;
     let actual = message.as_object().ok_or_else(corrupt)?;
@@ -587,118 +456,6 @@ fn payload_original<'a>(
     Ok((original, result))
 }
 
-fn cache_entries(workflow: &Value) -> impl Iterator<Item = (&str, &Value)> {
-    workflow
-        .get("requests")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|entries| entries.iter())
-        .filter(|(_, entry)| entry.is_object() && entry.get("responseRef").is_some())
-        .map(|(key, entry)| (key.as_str(), entry))
-}
-
-/// Validate direct cache integrity; current execution eligibility remains with Session.
-fn validate_cache_entry(
-    key: &str,
-    entry: &Value,
-    workflow: &Value,
-    candidate: &BTreeMap<&str, &Value>,
-    snapshot: &impl Fn(Option<&BTreeSet<u64>>, Option<u64>) -> BTreeMap<String, Value>,
-) -> Result<()> {
-    let reference = nonempty_string(&entry["responseRef"])?;
-    if entry["status"] != "completed" {
-        return Err(corrupt());
-    }
-    let request_key = format!("request:{reference}");
-    let request = candidate.get(request_key.as_str()).ok_or_else(corrupt)?;
-    request_ref(&request_key, request)?;
-    let result = &request["result"];
-    validate_result(result)?;
-    if result["stop"] != "stop" || entry.get("text") != result.get("text") {
-        return Err(corrupt());
-    }
-    let kind = candidate
-        .get("session")
-        .and_then(|session| session["kind"].as_str())
-        .ok_or_else(corrupt)?;
-    let origin = match kind {
-        "workflow" => "investigation",
-        "loop" => "loop-round",
-        _ => return Err(corrupt()),
-    };
-    let input_ref = nonempty_string(&workflow["inputRef"])?;
-    let input_key = format!("input:{input_ref}");
-    let input = candidate.get(input_key.as_str()).ok_or_else(corrupt)?;
-    if input["requestId"].as_str() != Some(input_ref) {
-        return Err(corrupt());
-    }
-    if kind == "loop" {
-        let input_round = positive_safe_integer(&input["round"])?;
-        if input_round != positive_safe_integer(&workflow["round"])? {
-            return Err(corrupt());
-        }
-    }
-    let owner = request["owner"].as_object().ok_or_else(corrupt)?;
-    let submission = nonempty_string(owner.get("submissionId").ok_or_else(corrupt)?)?;
-    if request["purpose"] != "answer"
-        || request["origin"] != origin
-        || owner.contains_key("turnId")
-        || owner.contains_key("conversationKey")
-    {
-        return Err(corrupt());
-    }
-    if submission != input_ref {
-        inherited_cache(key, entry, input, candidate, snapshot)?;
-    }
-    Ok(())
-}
-
-fn positive_safe_integer(value: &Value) -> Result<u64> {
-    value
-        .as_u64()
-        .filter(|number| (1..=MAX_SAFE_INTEGER).contains(number))
-        .ok_or_else(corrupt)
-}
-
-fn inherited_cache(
-    key: &str,
-    entry: &Value,
-    input: &Value,
-    candidate: &BTreeMap<&str, &Value>,
-    snapshot: &impl Fn(Option<&BTreeSet<u64>>, Option<u64>) -> BTreeMap<String, Value>,
-) -> Result<()> {
-    let continuation = &input["continuation"];
-    let source_ref = nonempty_string(&continuation["requestId"])?;
-    let head = nonempty_string(&continuation["head"])?;
-    let branch_id = nonempty_string(&input["branchId"])?;
-    // Only cross-input references need an owned record map for the pure timeline interpreter.
-    let records = candidate
-        .iter()
-        .map(|(id, value)| ((*id).to_owned(), (*value).clone()))
-        .collect();
-    let index = crate::records::timeline::checked_timeline(&records)?;
-    let branch = index.branches.get(branch_id).ok_or_else(corrupt)?;
-    if branch.base_head != head {
-        return Err(corrupt());
-    }
-    let range = crate::records::timeline::visible(&index, Some(branch_id), Some(head))?
-        .ok_or_else(corrupt)?;
-    let source = snapshot(range.seqs.as_ref(), range.until_seq);
-    let source_workflow = source.get("workflow").ok_or_else(corrupt)?;
-    let source_input_key = format!("input:{source_ref}");
-    let source_input = source.get(&source_input_key).ok_or_else(corrupt)?;
-    if source_input["requestId"].as_str() != Some(source_ref)
-        || source_workflow["inputRef"].as_str() != Some(source_ref)
-        || source_workflow
-            .get("requests")
-            .and_then(|entries| entries.get(key))
-            != Some(entry)
-    {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
 fn nonempty_string(value: &Value) -> Result<&str> {
     value
         .as_str()
@@ -706,7 +463,7 @@ fn nonempty_string(value: &Value) -> Result<&str> {
         .ok_or_else(corrupt)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn body_path(path: &Path, digest: &str) -> PathBuf {
     body_path_in(path, None, digest)
 }
@@ -901,8 +658,6 @@ fn fail_body_at(point: BodyFailure) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_cache;
 #[cfg(test)]
 mod tests_message;
 #[cfg(test)]

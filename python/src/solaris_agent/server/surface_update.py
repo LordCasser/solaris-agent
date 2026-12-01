@@ -18,9 +18,11 @@ from ..records.conversation import (
 )
 from ..surface.skills import (
     LoadedSkillSnapshot,
+    build_skill_snapshot_for_profiles,
     commit_staged_skill_snapshot,
-    scan_skill_snapshot,
+    reachable_profile_ids,
     stage_skill_snapshot,
+    write_skill_blob,
 )
 from ..surface.snapshot import (
     IN_COMMIT_LOCK_SESSIONS,
@@ -125,6 +127,8 @@ def validate_open_sessions_referential_integrity(
     for sid, sess in open_sessions:
         used_profiles: set[str] = set()
         used_profile_models: set[tuple[str, str]] = set()
+        used_profile_inst_presets: set[tuple[str, str]] = set()
+        used_profile_settle_presets: set[tuple[str, str]] = set()
         conv_profiles: dict[str, set[str]] = {}
 
         journal = sess.journal
@@ -148,10 +152,16 @@ def validate_open_sessions_referential_integrity(
                         if isinstance(cid, str) and cid:
                             conv_profiles.setdefault(cid, set()).add(pid)
                     binding = val.get("activeBinding")
-                    if isinstance(binding, dict):
+                    if isinstance(binding, dict) and isinstance(pid, str) and pid:
                         mkey = binding.get("model")
-                        if isinstance(mkey, str) and mkey and isinstance(pid, str) and pid:
+                        if isinstance(mkey, str) and mkey:
                             used_profile_models.add((pid, mkey))
+                        ipreset = binding.get("instructionPreset")
+                        if isinstance(ipreset, str) and ipreset:
+                            used_profile_inst_presets.add((pid, ipreset))
+                        spreset = binding.get("settlePreset")
+                        if isinstance(spreset, str) and spreset:
+                            used_profile_settle_presets.add((pid, spreset))
 
         for _cid, target_pid in getattr(sess, "_pending_spawn_profiles", {}).items():
             if isinstance(target_pid, str) and target_pid:
@@ -169,13 +179,27 @@ def validate_open_sessions_referential_integrity(
             if not isinstance(live_pd, dict) or live_pd.get("status") != "queued":
                 continue
             pd_models: list[str] = []
+            pd_inst_presets: list[str] = []
+            pd_settle_presets: list[str] = []
             next_b = live_pd.get("nextBinding")
-            if isinstance(next_b, dict) and isinstance(next_b.get("model"), str):
-                pd_models.append(next_b["model"])
+            if isinstance(next_b, dict):
+                if isinstance(next_b.get("model"), str):
+                    pd_models.append(next_b["model"])
+                if isinstance(next_b.get("instructionPreset"), str) and next_b["instructionPreset"]:
+                    pd_inst_presets.append(next_b["instructionPreset"])
+                if isinstance(next_b.get("settlePreset"), str) and next_b["settlePreset"]:
+                    pd_settle_presets.append(next_b["settlePreset"])
             for beh in live_pd.get("behaviors") or ():
-                if isinstance(beh, dict) and beh.get("type") == "model" and isinstance(beh.get("model"), str):
+                if not isinstance(beh, dict):
+                    continue
+                btype = beh.get("type")
+                if btype == "model" and isinstance(beh.get("model"), str):
                     pd_models.append(beh["model"])
-            if pd_models:
+                elif btype == "instructions" and isinstance(beh.get("preset"), str) and beh["preset"]:
+                    pd_inst_presets.append(beh["preset"])
+                elif btype == "settlePolicy" and isinstance(beh.get("preset"), str) and beh["preset"]:
+                    pd_settle_presets.append(beh["preset"])
+            if pd_models or pd_inst_presets or pd_settle_presets:
                 live_conv = journal.records.get(f"{CONVERSATION_PREFIX}{cid}")
                 pids = set(conv_profiles.get(cid, ()))
                 if isinstance(live_conv, dict) and isinstance(live_conv.get("profileKey"), str):
@@ -187,6 +211,12 @@ def validate_open_sessions_referential_integrity(
                     else:
                         for pid in pids:
                             used_profile_models.add((pid, mkey))
+                for ipreset in pd_inst_presets:
+                    for pid in pids:
+                        used_profile_inst_presets.add((pid, ipreset))
+                for spreset in pd_settle_presets:
+                    for pid in pids:
+                        used_profile_settle_presets.add((pid, spreset))
 
         for pid in sorted(used_profiles):
             if pid in old.profiles and pid not in candidate.profiles:
@@ -203,6 +233,141 @@ def validate_open_sessions_referential_integrity(
                 if _model_allowed_in_profile(old_prof, mkey) and not _model_allowed_in_profile(new_prof, mkey):
                     raise ServiceError("model-in-use", 409, {"sessionId": sid, "profileId": pid, "model": mkey})
 
+        for pid, ipreset in sorted(used_profile_inst_presets):
+            old_prof = old.profiles.get(pid)
+            new_prof = candidate.profiles.get(pid)
+            if old_prof is not None and new_prof is not None:
+                if ipreset in (old_prof.instruction_presets or {}) and ipreset not in (
+                    new_prof.instruction_presets or {}
+                ):
+                    raise ServiceError(
+                        "surface-in-use",
+                        409,
+                        {"sessionId": sid, "profileId": pid, "instructionPreset": ipreset},
+                    )
+
+        for pid, spreset in sorted(used_profile_settle_presets):
+            old_prof = old.profiles.get(pid)
+            new_prof = candidate.profiles.get(pid)
+            if old_prof is not None and new_prof is not None:
+                old_sp = (old_prof.completion or {}).get("settlePresets") or {}
+                new_sp = (new_prof.completion or {}).get("settlePresets") or {}
+                if spreset in old_sp and spreset not in new_sp:
+                    raise ServiceError(
+                        "surface-in-use",
+                        409,
+                        {"sessionId": sid, "profileId": pid, "settlePreset": spreset},
+                    )
+
+
+def _plan_open_session_skill_refreshes(
+    *,
+    candidate: HostSurfaceSnapshot,
+    active_sessions: list[tuple[str, Any]],
+    blobs_dir: Path,
+) -> list[tuple[str, Any, LoadedSkillSnapshot]]:
+    """Plan per-session candidate skill snapshots and enforce all-branch ``prev -> candidate`` ``409 skill-in-use``."""
+    planned: list[tuple[str, Any, LoadedSkillSnapshot]] = []
+    for sid, sess in active_sessions:
+        meta = sess.journal.records.get(SESSION_META_KEY)
+        root_pid = meta.get("rootProfileId", "") if isinstance(meta, dict) else ""
+        if not isinstance(root_pid, str) or not root_pid or root_pid not in candidate.profiles:
+            continue
+
+        all_branch_profiles: set[str] = {root_pid}
+        conv_profiles: dict[str, set[str]] = {}
+        used_profile_skills: set[tuple[str, str]] = set()
+
+        journal = sess.journal
+        all_keys = set(journal.records.keys())
+        if hasattr(journal, "_versions") and isinstance(journal._versions, dict):
+            all_keys.update(journal._versions.keys())
+
+        for key in all_keys:
+            if key == SESSION_META_KEY:
+                for _seq, val in journal.versions(key):
+                    if isinstance(val, dict) and isinstance(val.get("rootProfileId"), str) and val["rootProfileId"]:
+                        all_branch_profiles.add(val["rootProfileId"])
+            elif key.startswith(CONVERSATION_PREFIX):
+                for _seq, val in journal.versions(key):
+                    if not isinstance(val, dict):
+                        continue
+                    cid = val.get("conversationId")
+                    pid = val.get("profileKey")
+                    if isinstance(pid, str) and pid:
+                        all_branch_profiles.add(pid)
+                        if isinstance(cid, str) and cid:
+                            conv_profiles.setdefault(cid, set()).add(pid)
+                    binding = val.get("activeBinding")
+                    if isinstance(binding, dict) and isinstance(pid, str) and pid:
+                        for sk_id in binding.get("loadedSkills") or ():
+                            if isinstance(sk_id, str) and sk_id:
+                                used_profile_skills.add((pid, sk_id))
+
+        for _cid, target_pid in getattr(sess, "_pending_spawn_profiles", {}).items():
+            if isinstance(target_pid, str) and target_pid:
+                all_branch_profiles.add(target_pid)
+
+        for key in all_keys:
+            parsed_pd = parse_pending_directive_key(key)
+            if parsed_pd is None:
+                continue
+            cid, _req_id = parsed_pd
+            live_pd = journal.records.get(key)
+            if not isinstance(live_pd, dict) or live_pd.get("status") != "queued":
+                continue
+            pd_skills: list[str] = []
+            next_b = live_pd.get("nextBinding")
+            if isinstance(next_b, dict):
+                for sk_id in next_b.get("loadedSkills") or ():
+                    if isinstance(sk_id, str) and sk_id:
+                        pd_skills.append(sk_id)
+            for beh in live_pd.get("behaviors") or ():
+                if isinstance(beh, dict) and beh.get("type") == "skills" and isinstance(beh.get("skills"), list):
+                    for sk_id in beh["skills"]:
+                        if isinstance(sk_id, str) and sk_id:
+                            pd_skills.append(sk_id)
+            if pd_skills:
+                live_conv = journal.records.get(f"{CONVERSATION_PREFIX}{cid}")
+                pids = set(conv_profiles.get(cid, ()))
+                if isinstance(live_conv, dict) and isinstance(live_conv.get("profileKey"), str):
+                    pids.add(live_conv["profileKey"])
+                for pid in pids:
+                    for sk_id in pd_skills:
+                        used_profile_skills.add((pid, sk_id))
+
+        target_pids = reachable_profile_ids(
+            root_pid,
+            candidate.profiles,
+            extra_profile_ids=all_branch_profiles,
+        )
+        cand_snap = build_skill_snapshot_for_profiles(
+            profile_ids=target_pids,
+            surface=candidate,
+            blobs_dir=blobs_dir,
+            write_blobs=False,
+        )
+
+        prev_snap = sess.skill_snapshot
+        for pid, sk_id in sorted(used_profile_skills):
+            was_valid_in_prev = (
+                sk_id in prev_snap.profile_allowed_skill_ids(pid)
+                and sk_id in prev_snap.skills
+            )
+            is_valid_in_cand = (
+                sk_id in cand_snap.profile_allowed_skill_ids(pid)
+                and sk_id in cand_snap.skills
+            )
+            if was_valid_in_prev and not is_valid_in_cand:
+                raise ServiceError(
+                    "skill-in-use",
+                    409,
+                    {"sessionId": sid, "profileId": pid, "skillId": sk_id},
+                )
+
+        planned.append((sid, sess, cand_snap))
+    return planned
+
 
 async def execute_update_surface(
     server: Any,
@@ -213,6 +378,7 @@ async def execute_update_surface(
     default_profile_id: Any = _UNSET,
     registered_tools: Any = _UNSET,
     tool_groups: Any = _UNSET,
+    skills: Any = _UNSET,
     workspace_instructions: Any = _UNSET,
     refresh_open_session_skills: bool | None = None,
 ) -> dict[str, Any]:
@@ -230,6 +396,7 @@ async def execute_update_surface(
             "defaultProfileId", "default_profile_id",
             "registeredTools", "registered_tools",
             "toolGroups", "tool_groups",
+            "skills",
             "workspaceInstructions", "workspace_instructions",
             "refreshOpenSessionSkills", "refresh_open_session_skills",
         }
@@ -265,6 +432,8 @@ async def execute_update_surface(
                 tool_groups = patch["toolGroups"]
             elif "tool_groups" in patch:
                 tool_groups = patch["tool_groups"]
+        if skills is _UNSET and "skills" in patch:
+            skills = patch["skills"]
         if workspace_instructions is _UNSET:
             if "workspaceInstructions" in patch:
                 workspace_instructions = patch["workspaceInstructions"]
@@ -300,6 +469,7 @@ async def execute_update_surface(
                 if registered_tools is _UNSET
                 else registered_tools
             )
+            next_skills = list(old.skills.values()) if skills is _UNSET else skills
             next_ws_inst = (
                 old.workspace_instructions
                 if workspace_instructions is _UNSET
@@ -315,6 +485,7 @@ async def execute_update_surface(
                 registered_tools=next_static_tools,
                 existing_tool_groups=old.tool_groups,
                 tool_groups_patch=None if tool_groups is _UNSET else tool_groups,
+                skills=next_skills,
                 workspace_instructions=next_ws_inst,
                 allow_group_deletion=True,
             )
@@ -324,36 +495,49 @@ async def execute_update_surface(
             descriptors_eq = surface_descriptors_equal(old, candidate)
             callables_eq = surface_callables_equal(old, candidate) if descriptors_eq else False
 
-            staged_skills: list[tuple[str, Any, Path]] = []
-            new_skill_snap: LoadedSkillSnapshot | None = None
+            staged_skills: list[tuple[str, Any, LoadedSkillSnapshot, Path | None]] = []
             if do_refresh_skills:
+                planned_refreshes = _plan_open_session_skill_refreshes(
+                    candidate=candidate,
+                    active_sessions=active_sessions,
+                    blobs_dir=server.blobs_dir,
+                )
                 try:
-                    new_skill_snap = scan_skill_snapshot(candidate.profiles.values(), strict=True)
-                    for sid, sess in active_sessions:
+                    blobs_to_write: set[str] = set()
+                    for _sid, _sess, cand_snap in planned_refreshes:
+                        blobs_to_write.update(cand_snap.skills.keys())
+                    for sk_id in sorted(blobs_to_write):
+                        sdef = candidate.skills.get(sk_id)
+                        if sdef is not None:
+                            write_skill_blob(server.blobs_dir, sdef.body)
+                    for sid, sess, cand_snap in planned_refreshes:
                         if sess.skills_path is not None:
-                            tmp_path = stage_skill_snapshot(sess.skills_path, new_skill_snap)
-                            staged_skills.append((sid, sess, tmp_path))
+                            tmp_path = stage_skill_snapshot(sess.skills_path, cand_snap)
+                            staged_skills.append((sid, sess, cand_snap, tmp_path))
+                        else:
+                            staged_skills.append((sid, sess, cand_snap, None))
                 except Exception:
-                    for _sid, _sess, tmp_path in staged_skills:
-                        try:
-                            tmp_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                    for _sid, _sess, _cand_snap, tmp_path in staged_skills:
+                        if tmp_path is not None:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                     raise
 
             def _commit_staged_skills() -> dict[str, str]:
                 failures: dict[str, str] = {}
-                assert new_skill_snap is not None
-                for sid, sess, tmp_path in staged_skills:
+                for sid, sess, cand_snap, tmp_path in staged_skills:
                     try:
-                        assert sess.skills_path is not None
-                        commit_staged_skill_snapshot(tmp_path, sess.skills_path)
-                        sess.skill_snapshot = new_skill_snap
+                        if tmp_path is not None and sess.skills_path is not None:
+                            commit_staged_skill_snapshot(tmp_path, sess.skills_path)
+                        sess.skill_snapshot = cand_snap
                     except OSError as exc:
-                        try:
-                            tmp_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        if tmp_path is not None:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                         failures[sid] = str(exc)
                 return failures
 

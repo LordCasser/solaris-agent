@@ -27,7 +27,6 @@ type Block =
     };
 type Result = { text: string; blocks: Block[]; stop: 'stop' | 'tools' | 'length' };
 type Body = { artifactRef: string; bytes: number };
-type Snapshot = (options?: { seqs?: ReadonlySet<number>; untilSeq?: number }) => ReadonlyMap<string, unknown>;
 
 function corrupt(): ServiceError {
   return new ServiceError('corrupt-session', 503);
@@ -241,7 +240,6 @@ export function encodeResponses(
   changes: readonly Change[],
   records: ReadonlyMap<string, unknown>,
   path: string,
-  _snapshot: Snapshot,
   responseArtifactsDir?: string,
 ): Change[] {
   const candidate = new Map(records);
@@ -306,7 +304,6 @@ export function decodeResponses(
   changes: readonly Change[],
   records: ReadonlyMap<string, unknown>,
   path: string,
-  _snapshot: Snapshot,
   responseArtifactsDir?: string,
 ): Change[] {
   const candidate = new Map(records);

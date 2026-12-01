@@ -42,7 +42,6 @@ def _is_session_artifact_reachable(records: dict[str, Any], ref: str) -> bool:
                 cont.get("p1"),
                 cont.get("digest"),
                 cont.get("artifactRef"),
-                cont.get("callRef"),
             ):
                 return True
             rparts = val.get("receiptParts")

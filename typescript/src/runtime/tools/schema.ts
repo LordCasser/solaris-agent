@@ -29,11 +29,6 @@ export function jsonPointer(field: string, key: string | number): string {
   return `${field}[${JSON.stringify(key)}]`;
 }
 
-/** Report the first violated constraint as a stable message, or null when valid. */
-export function schemaError(schema: Schema, value: unknown, where: string): string | null {
-  return argumentViolation(schema, value, where, '$')?.message ?? null;
-}
-
 /** The first violated field. `field` starts at `$` for a tool-argument root. */
 export function argumentViolation(schema: Schema, value: unknown, where: string, field: string): ArgumentViolation | null {
   const type = schema.type;

@@ -63,12 +63,14 @@ thread_local! {
 }
 
 /// 替换 stderr 那一行,或用 `None` 恢复。不从 crate 根导出。
+#[cfg(test)]
 pub(crate) fn install_transport_diagnostics(next: Option<TransportDiagnosticSink>) {
     let mut guard = GLOBAL.lock().unwrap_or_else(|poison| poison.into_inner());
     *guard = next;
 }
 
 /// 实际交给 sink 的条数。被拒绝的来源不计。
+#[cfg(test)]
 pub(crate) fn transport_diagnostics_built() -> u64 {
     BUILT.load(Ordering::Relaxed)
 }

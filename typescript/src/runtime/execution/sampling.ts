@@ -122,9 +122,6 @@ export async function executeSamplingPhase(
             messages: resolveModelMessagesModalities(visible.messages, supportsImage, ctx.host.artifactsDir),
           };
         },
-        onTransportConfirmed: schedulingEnabled
-          ? () => schedulingTurn.confirmed(prepared.request.requestRef, prepared.request, attemptNumber)
-          : undefined,
       },
       observation,
     );

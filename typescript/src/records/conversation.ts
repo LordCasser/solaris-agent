@@ -10,7 +10,6 @@ import {
   TOOL_NAME,
 } from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
-import type { ContentBlock, StoredMessagePart } from '../definitions/content.js';
 import { canPersist, clone, isJsonObject } from '../util/json.js';
 import type { Change } from './change.js';
 import type { StoredMessage, StoredToolCallEntry } from './message.js';
@@ -18,7 +17,7 @@ import { parseSyntheticExchange, type SyntheticExchangeRecord } from './syntheti
 
 export type { StoredMessage, StoredToolCallEntry };
 
-export const SESSION_SCHEMA_VERSION = 5;
+export const SESSION_SCHEMA_VERSION = 6;
 export const MAX_CONVERSATION_METADATA_BYTES = 16 * 1024;
 export const SESSION_META_KEY = 'session:meta';
 export const SESSION_OVERRIDES_KEY = 'session:overrides';
@@ -27,7 +26,7 @@ export const CONVERSATION_PREFIX = 'conversation:';
 export const CONV_PREFIX = 'conv:';
 export const SIDEBAND_PREFIX = 'sideband:';
 
-/** Neutral conversation-level tool pool persisted in `ConversationRecord.toolPool` (Schema v5). */
+/** Neutral conversation-level tool pool persisted in `ConversationRecord.toolPool` (Schema v6). */
 export type ConversationToolPool =
   | { readonly mode: 'locked'; readonly tools: readonly string[] }
   | {
@@ -98,11 +97,11 @@ export type ActiveBinding = {
   readonly model: string;
   readonly effort?: ReasoningEffort;
   readonly maxOutputTokens?: number;
-  readonly instructionsPreset?: string;
+  readonly instructionPreset?: string;
   readonly settlePreset?: string | null;
   readonly tools?: readonly string[];
   readonly allowAskUser: boolean;
-  readonly skills?: readonly string[];
+  readonly loadedSkills: readonly string[];
   readonly turnDurationMs?: number;
 };
 
@@ -415,12 +414,20 @@ export function parseActiveBinding(value: unknown): ActiveBinding {
   if (value.maxOutputTokens !== undefined && (typeof value.maxOutputTokens !== 'number' || !Number.isSafeInteger(value.maxOutputTokens) || value.maxOutputTokens < 1)) {
     throw corrupt();
   }
+  if (value.instructionPreset !== undefined && (typeof value.instructionPreset !== 'string' || value.instructionPreset === '')) {
+    throw corrupt();
+  }
+  if (value.instructionsPreset !== undefined || value.skills !== undefined) {
+    throw corrupt();
+  }
   if (value.settlePreset !== undefined && value.settlePreset !== null && (typeof value.settlePreset !== 'string' || value.settlePreset === '')) {
     throw corrupt();
   }
   if (value.tools !== undefined && (!Array.isArray(value.tools) || value.tools.some(item => typeof item !== 'string'))) throw corrupt();
   if (typeof value.allowAskUser !== 'boolean') throw corrupt();
-  if (value.skills !== undefined && (!Array.isArray(value.skills) || value.skills.some(item => typeof item !== 'string'))) throw corrupt();
+  if (!Array.isArray(value.loadedSkills) || value.loadedSkills.some(item => typeof item !== 'string' || item === '')) {
+    throw corrupt();
+  }
   if (value.turnDurationMs !== undefined && (typeof value.turnDurationMs !== 'number' || !Number.isSafeInteger(value.turnDurationMs) || value.turnDurationMs < 1)) {
     throw corrupt();
   }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::definitions::provider::lookup_catalog_model;
+use crate::definitions::skill::SkillDefinition;
 use crate::definitions::{
     DEFAULT_TOOL_GROUP, ProfileDefinition, ToolDefinition, valid_tool_group,
 };
@@ -25,8 +26,8 @@ use crate::runtime::tools::registry::{
 };
 use crate::session::Session;
 use crate::surface::skills::{
-    collect_skill_snapshot_strict, commit_staged_skill_snapshot,
-    stage_skill_snapshot_tmp,
+    LoadedSkillSnapshot, collect_skill_snapshot_for_profiles, commit_staged_skill_snapshot,
+    stage_skill_snapshot_tmp, write_skill_blobs,
 };
 use crate::surface::{
     EffectiveSurface, ToolGroupUpdate, UpdateSurfacePatch, UpdateSurfaceResult,
@@ -164,6 +165,10 @@ impl AgentServer {
                 }
             }
         }
+        let next_skills: Vec<SkillDefinition> = match patch.skills {
+            Some(s) => s,
+            None => old_snap.skills.values().map(|ns| ns.to_definition()).collect(),
+        };
         let next_workspace_instructions: Option<String> = match patch.workspace_instructions {
             Some(opt) => opt,
             None => old_snap.workspace_instructions.clone(),
@@ -177,13 +182,23 @@ impl AgentServer {
             old_snap.startup_mcp_tools.clone(),
             next_static_reg_tools,
             next_raw_groups,
+            next_skills,
             next_workspace_instructions,
         )?;
 
-        // Full-branch referential integrity checks across EVERY open session (no orphan_model_policy; always reject).
+        // Full-branch referential integrity checks across EVERY open session:
+        // collects all-branch profiles, models, instructionPresets, settlePresets, and loadedSkills.
+        let mut per_session_all_branch_profiles: Vec<BTreeSet<String>> =
+            Vec::with_capacity(locked_sessions.len());
+        let mut per_session_all_branch_skills: Vec<BTreeSet<(String, String)>> =
+            Vec::with_capacity(locked_sessions.len());
+
         for (sid, _, st) in &locked_sessions {
             let mut ref_profiles: BTreeSet<String> = BTreeSet::new();
             let mut ref_models: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut ref_inst_presets: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut ref_settle_presets: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut ref_loaded_skills: BTreeSet<(String, String)> = BTreeSet::new();
             let mut conv_profile_by_id: HashMap<String, String> = HashMap::new();
 
             st.journal.for_each_batch_change(|_seq, id, val| {
@@ -209,6 +224,30 @@ impl AgentServer {
                     {
                         ref_models.insert((pk.to_owned(), m.to_owned()));
                     }
+                    if let Some(ip) = val
+                        .pointer("/activeBinding/instructionPreset")
+                        .and_then(Value::as_str)
+                        && !ip.is_empty()
+                    {
+                        ref_inst_presets.insert((pk.to_owned(), ip.to_owned()));
+                    }
+                    if let Some(sp) = val
+                        .pointer("/activeBinding/settlePreset")
+                        .and_then(Value::as_str)
+                        && !sp.is_empty()
+                    {
+                        ref_settle_presets.insert((pk.to_owned(), sp.to_owned()));
+                    }
+                    if let Some(skills_arr) = val
+                        .pointer("/activeBinding/loadedSkills")
+                        .and_then(Value::as_array)
+                    {
+                        for s in skills_arr.iter().filter_map(Value::as_str) {
+                            if !s.is_empty() {
+                                ref_loaded_skills.insert((pk.to_owned(), s.to_owned()));
+                            }
+                        }
+                    }
                 }
             });
 
@@ -219,7 +258,7 @@ impl AgentServer {
                 }
             }
 
-            // Include all queued `PendingDirective` target models on the live branch!
+            // Include all queued `PendingDirective` target models, presets, and skills!
             for (id, val) in st.journal.records() {
                 if let Some((cid, _)) = parse_pending_directive_key(id)
                     && val.is_object()
@@ -237,11 +276,38 @@ impl AgentServer {
                     }
                     if let Some(behaviors) = val["behaviors"].as_array() {
                         for b in behaviors {
-                            if b["type"].as_str() == Some("model")
-                                && let Some(m) = b["model"].as_str()
-                                && !m.is_empty()
-                            {
-                                ref_models.insert((pk.clone(), m.to_owned()));
+                            match b["type"].as_str() {
+                                Some("model") => {
+                                    if let Some(m) = b["model"].as_str()
+                                        && !m.is_empty()
+                                    {
+                                        ref_models.insert((pk.clone(), m.to_owned()));
+                                    }
+                                }
+                                Some("instructions") => {
+                                    if let Some(ip) = b["preset"].as_str()
+                                        && !ip.is_empty()
+                                    {
+                                        ref_inst_presets.insert((pk.clone(), ip.to_owned()));
+                                    }
+                                }
+                                Some("settlePolicy") => {
+                                    if let Some(sp) = b["preset"].as_str()
+                                        && !sp.is_empty()
+                                    {
+                                        ref_settle_presets.insert((pk.clone(), sp.to_owned()));
+                                    }
+                                }
+                                Some("skills") => {
+                                    if let Some(arr) = b["skills"].as_array() {
+                                        for s in arr.iter().filter_map(Value::as_str) {
+                                            if !s.is_empty() {
+                                                ref_loaded_skills.insert((pk.clone(), s.to_owned()));
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -287,6 +353,37 @@ impl AgentServer {
                     }
                 }
             }
+
+            for (pk, ip) in &ref_inst_presets {
+                if let (Some(old_prof), Some(new_prof)) =
+                    (old_snap.profiles.get(pk), candidate.profiles.get(pk))
+                    && old_prof.instruction_presets.contains_key(ip)
+                    && !new_prof.instruction_presets.contains_key(ip)
+                {
+                    return Err(Error::new("surface-in-use", 409).with_details(json!({
+                        "sessionId": sid,
+                        "profileId": pk,
+                        "instructionPreset": ip,
+                    })));
+                }
+            }
+
+            for (pk, sp) in &ref_settle_presets {
+                if let (Some(old_prof), Some(new_prof)) =
+                    (old_snap.profiles.get(pk), candidate.profiles.get(pk))
+                    && old_prof.settle_presets.contains_key(sp)
+                    && !new_prof.settle_presets.contains_key(sp)
+                {
+                    return Err(Error::new("surface-in-use", 409).with_details(json!({
+                        "sessionId": sid,
+                        "profileId": pk,
+                        "settlePreset": sp,
+                    })));
+                }
+            }
+
+            per_session_all_branch_profiles.push(ref_profiles);
+            per_session_all_branch_skills.push(ref_loaded_skills);
         }
 
         // Canonical descriptor equality vs handler closure identity decoupling (design.md §4.2 #2).
@@ -315,52 +412,65 @@ impl AgentServer {
         let new_snap = Arc::new(candidate);
 
         // Phase 1 of `refresh_open_session_skills` BEFORE swapping snapshot:
-        // Unconditionally validate ALL profiles in `new_snap.profiles` strictly, then stage
-        // `.skills-<ref>.tmp` + `fsync` for every non-orphan open session (skipping read-only
-        // orphan sessions whose referenced profile is absent from `new_snap.profiles` so their
-        // historical `skills.json` is preserved!).
-        let mut staged_skills: Vec<
-            Option<(PathBuf, crate::surface::skills::LoadedSkillSnapshot)>,
-        > = vec![None; locked_sessions.len()];
+        // 1) For every non-orphan open session, compute candidate v2 skill snapshot over all-branch seeds
+        //    and enforce all-branch `prev -> candidate` delta `409 skill-in-use` guard.
+        // 2) Write all deduplicated blobs to `<dataDir>/.skill-blobs/` locklessly.
+        // 3) Stage `.skills-<ref>.tmp` + `fsync` for every non-orphan open session (writing empty v2
+        //    JSON when empty so stale `skills.json` is cleanly overwritten). Abort & clean tmps on error.
+        let mut staged_skills: Vec<Option<(PathBuf, LoadedSkillSnapshot)>> =
+            vec![None; locked_sessions.len()];
         let mut staged_count = 0usize;
         if patch.refresh_open_session_skills {
-            let all_pids: Vec<String> = new_snap.profiles.keys().cloned().collect();
-            collect_skill_snapshot_strict(&new_snap.profiles, &all_pids)?;
+            let mut candidates_to_stage: Vec<(usize, LoadedSkillSnapshot)> = Vec::new();
+            let mut all_blobs_to_write: BTreeMap<String, String> = BTreeMap::new();
 
-            let mut created_tmps: Vec<PathBuf> = Vec::new();
-            for (idx, (_, sess, st)) in locked_sessions.iter().enumerate() {
-                let records = st.journal.records();
-                let mut seeds: Vec<String> = Vec::new();
-                if let Some(rpid) = records
-                    .get(SESSION_META_KEY)
-                    .and_then(|m| m["rootProfileId"].as_str())
-                    && !rpid.is_empty()
-                {
-                    seeds.push(rpid.to_owned());
-                }
-                for (k, v) in records {
-                    if k.starts_with(CONVERSATION_PREFIX)
-                        && v.is_object()
-                        && let Some(pk) = v["profileKey"].as_str()
-                        && !seeds.iter().any(|s| s == pk)
-                    {
-                        seeds.push(pk.to_owned());
-                    }
-                }
+            for (idx, (sid, _, st)) in locked_sessions.iter().enumerate() {
+                let seeds: Vec<String> = per_session_all_branch_profiles[idx]
+                    .iter()
+                    .cloned()
+                    .collect();
                 if seeds.iter().any(|p| !new_snap.profiles.contains_key(p)) {
                     // Orphan read-only session whose profile was deleted offline: preserve its
                     // historical `skills.json` and in-memory skill snapshot untouched!
                     continue;
                 }
-                let collected = match collect_skill_snapshot_strict(&new_snap.profiles, &seeds) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        for p in created_tmps {
-                            let _ = fs::remove_file(p);
-                        }
-                        return Err(err);
+                let (collected, blobs) = collect_skill_snapshot_for_profiles(
+                    &new_snap.profiles,
+                    &new_snap.skills,
+                    &seeds,
+                );
+                // All-branch `prev -> candidate` delta `409 skill-in-use` guard:
+                // Only reject skills that were valid & allowed in `prev` and disappear/become disallowed
+                // in `candidate` (never deadlocking cold-opened sessions that already had stale refs!).
+                for (pk, skill_id) in &per_session_all_branch_skills[idx] {
+                    let prev_ok = st.skill_snapshot.skills.contains_key(skill_id)
+                        && st
+                            .skill_snapshot
+                            .allowed_skill_set_for(pk)
+                            .contains(skill_id.as_str());
+                    let next_ok = collected.skills.contains_key(skill_id)
+                        && collected
+                            .allowed_skill_set_for(pk)
+                            .contains(skill_id.as_str());
+                    if prev_ok && !next_ok {
+                        return Err(Error::new("skill-in-use", 409).with_details(json!({
+                            "sessionId": sid,
+                            "profileId": pk,
+                            "skillId": skill_id,
+                        })));
                     }
-                };
+                }
+                all_blobs_to_write.extend(blobs);
+                candidates_to_stage.push((idx, collected));
+            }
+
+            if !all_blobs_to_write.is_empty() {
+                write_skill_blobs(&self.data_dir, &all_blobs_to_write)?;
+            }
+
+            let mut created_tmps: Vec<PathBuf> = Vec::new();
+            for (idx, collected) in candidates_to_stage {
+                let sess = locked_sessions[idx].1;
                 let tmp_path = match stage_skill_snapshot_tmp(sess.skills_path(), &collected) {
                     Ok(p) => p,
                     Err(err) => {
@@ -406,6 +516,7 @@ impl AgentServer {
                             &sess_ov,
                             &st.memory_overrides,
                             &st.journal,
+                            &st.skill_snapshot,
                             has_comp,
                             has_bg,
                         );
@@ -440,8 +551,10 @@ impl AgentServer {
         for (idx, (sid, sess, st)) in locked_sessions.iter_mut().enumerate() {
             if pre_compatible[idx] {
                 let info_after = sess.implementation_info_for_surface_locked(st, &new_snap);
-                if info_after["compatible"].as_bool() != Some(true)
-                    && let Some(new_hash) = info_after["availableHash"].as_str()
+                let bound_after = info_after["boundHash"].as_str();
+                let avail_after = info_after["availableHash"].as_str();
+                if bound_after != avail_after
+                    && let Some(new_hash) = avail_after
                 {
                     if let Err(err) = st.journal.append(&[json!({
                         "id": BINDING_KEY,
@@ -486,6 +599,7 @@ impl AgentServer {
                             &sess_ov,
                             &st.memory_overrides,
                             &st.journal,
+                            &st.skill_snapshot,
                             has_comp,
                             has_bg,
                         );

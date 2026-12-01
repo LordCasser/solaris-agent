@@ -303,7 +303,7 @@ impl AgentServer {
             &paths.journal_path,
             JournalOpenOptions {
                 session_id: Some(session_id.to_owned()),
-                response_artifacts_dir: Some(paths.response_artifacts_dir.clone()),
+                response_artifacts_dir: Some(paths.artifacts_dir.clone()),
                 index_dir: Some(paths.index_dir.clone()),
                 read_only: false,
                 initial_data: None,
@@ -320,23 +320,24 @@ impl AgentServer {
             return Err(Error::new("session-not-found", 404)
                 .with_details(json!({"sessionId": session_id})));
         }
-        // Strictly check `session:meta.schemaVersion == 5` BEFORE parsing any `conversation:*` record!
+        // Strictly check `session:meta.schemaVersion == 6` BEFORE parsing any `conversation:*` record!
         if let Err(err) = validate_session_schema_version(journal.records()) {
             drop(journal);
             return Err(err);
         }
-        let skill_snapshot = load_skill_snapshot(&paths.skills_path)?;
+        let skill_snapshot = load_skill_snapshot(&paths.skills_path, &self.data_dir)?;
         let (registered, on_closing, on_close) = self.make_session_hooks();
         let session = Session::new(
             session_id.to_owned(),
             journal,
+            self.data_dir.clone(),
             paths.artifacts_dir.clone(),
             paths.skills_path.clone(),
             skill_snapshot,
             Arc::clone(&self.surface),
             Arc::clone(&self.in_flight_tools),
             Arc::clone(&self.resolve_credential),
-            self.resolve_spawn_metadata.clone(),
+            self.resolve_spawn.clone(),
             self.protocol.clone(),
             self.on_interaction.clone(),
             Some(on_closing),
@@ -550,7 +551,7 @@ impl AgentServer {
                 &paths.journal_path,
                 JournalOpenOptions {
                     session_id: Some(session_id.to_owned()),
-                    response_artifacts_dir: Some(paths.response_artifacts_dir.clone()),
+                    response_artifacts_dir: Some(paths.artifacts_dir.clone()),
                     index_dir: Some(paths.index_dir.clone()),
                     read_only: true,
                     initial_data: None,

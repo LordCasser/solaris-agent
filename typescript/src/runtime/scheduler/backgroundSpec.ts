@@ -1,21 +1,8 @@
 /** Built-in `background_task` specification and argument parser (on-demand mounted for background/service tools). */
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
-import type { ModelTool } from '../../llm/types.js';
 import { isUuid } from '../../util/ids.js';
 import { isJsonObject } from '../../util/json.js';
-import { oversizedRaw } from '../tools/arguments.js';
-
-/** Return outbound tool schemas untouched (zero business-tool schema tax). */
-export function projectSchedulingSchema(tools: readonly ModelTool[]): readonly ModelTool[] {
-  return tools;
-}
-
-/** Validate the 1 MiB raw argument bound and preserve the provider's exact argument bytes. */
-export function splitSchedulingArguments(raw: string): { raw: string; queueId?: undefined; forceSerial: false } {
-  if (oversizedRaw(raw)) throw new ServiceError('tool-arguments-too-large');
-  return { raw, forceSerial: false };
-}
 
 export type BackgroundArguments =
   | { action: 'status'; taskId: string }

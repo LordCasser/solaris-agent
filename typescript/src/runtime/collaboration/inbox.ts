@@ -126,6 +126,28 @@ export function validatePostEventInput(options: unknown): ValidatedPostEventInpu
   };
 }
 
+/** Whether `conversationId` has any inbox message (queued or delivered) carrying artifact references. */
+export function hasConversationInboxArtifacts(records: ReadonlyMap<string, unknown>, conversationId: string): boolean {
+  const prefix = inboxPrefixFor(conversationId);
+  for (const [key, value] of records) {
+    if (!key.startsWith(prefix) || !isJsonObject(value)) continue;
+    if (typeof value.artifactRef === 'string' && value.artifactRef.length > 0) return true;
+    if (Array.isArray(value.artifactRefs) && value.artifactRefs.length > 0) return true;
+  }
+  return false;
+}
+
+/** Whether `conversationId` owns any committed call record with a persisted evidence artifact or `p1.` continuation. */
+export function hasConversationPersistedArtifacts(records: ReadonlyMap<string, unknown>, conversationId: string): boolean {
+  for (const [key, value] of records) {
+    if (!key.startsWith('call:') || !isJsonObject(value)) continue;
+    if (value.conversationId !== conversationId) continue;
+    if (isJsonObject(value.continuation)) return true;
+    if (isJsonObject(value.evidence) && typeof value.evidence.artifactRef === 'string') return true;
+  }
+  return false;
+}
+
 /** Load all queued inbox records addressed to `conversationId` in ascending creation order. */
 export function loadQueuedInbox(records: ReadonlyMap<string, unknown>, conversationId: string): InboxMessageRecord[] {
   const prefix = inboxPrefixFor(conversationId);

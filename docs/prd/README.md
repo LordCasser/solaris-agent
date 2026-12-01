@@ -1,4 +1,11 @@
-# Solaris Agent 产品需求（PRD）
+# Solaris Agent 产品需求（PRD · 早期四通道历史基线）
+
+> **历史演进提示**：本目录（`docs/prd/`）记录的是 `v0.1.0–v0.3.0` 阶段的早期四通道（`generation` / `workflow` / `interactive` / `loop`）与内置三态 `authorize` 鉴权模型产品需求，已自 `v0.4.0` 起由统一的 `Session` / `ConversationRegistry` + 声明式 `Profile` 架构（`v0.9.0` 最新）正式取代，仅作为需求背景与历史演进参考保留。
+>
+> 当前最新架构、公开契约与使用手册请查阅：
+> - [Solaris Agent Kernel Reference Manual（v0.9.0）](../manual/README.md)
+> - [Solaris Agent 架构设计](../design/README.md)
+> - [跨语言共同 OpenSpec 规格](../../openspec/README.md)
 
 安全运营与云端业务中的 AI 服务分布在不同环节：告警台需要富化、初步研判和响应推荐，规则管理需要生成检测规则，调查过程需要自然语言查询和恶意文件分析，报告与详情页需要生成结构化卡片，分析人员还会围绕同一事件连续追问，或安排系统定时执行有 AI 参与的周期巡检。
 

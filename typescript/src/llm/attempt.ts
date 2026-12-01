@@ -632,14 +632,6 @@ export function publicDiagnostics(details: unknown): PublicDiagnostics | undefin
   return { upstream: { type } };
 }
 
-export function judgedFailure(attempt: unknown): { code: string; details?: PublicDiagnostics } | undefined {
-  if (!isJsonObject(attempt) || attempt.status !== 'failed' || !isJsonObject(attempt.error)) return undefined;
-  const code = attempt.error.code;
-  if (typeof code !== 'string' || code === '' || code === 'stop-unknown') return undefined;
-  const details = publicDiagnostics(attempt.error.details);
-  return { code, ...(details === undefined ? {} : { details }) };
-}
-
 function declaredDetails(cause: unknown): unknown {
   if (typeof cause !== 'object' || cause === null) return undefined;
   return (cause as { details?: unknown }).details;

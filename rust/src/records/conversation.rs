@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
 
-/// Current persisted session schema version (`v0.8.0`).
-pub const SESSION_SCHEMA_VERSION: u64 = 5;
+/// Current persisted session schema version (`v0.9.0`).
+pub const SESSION_SCHEMA_VERSION: u64 = 6;
 
 pub(crate) const SESSION_META_KEY: &str = "session:meta";
 pub(crate) const SESSION_OVERRIDES_KEY: &str = "session:overrides";

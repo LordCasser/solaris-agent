@@ -29,6 +29,7 @@ use crate::runtime::tools::arguments::reference_prepared;
 use crate::runtime::tools::records::{call_change, error_content, next_schedule_terminal_order};
 use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::runtime::tools::submit_turn_output::{SUBMIT_TURN_OUTPUT_NAME, evaluate_turn_output};
+use crate::surface::skills::LoadedSkillSnapshot;
 use crate::surface::{EffectiveSurface, HostSurfaceSnapshot};
 use crate::util::time::now;
 
@@ -78,6 +79,7 @@ pub(super) struct BatchDispatchCtx {
     pub scheduling_enabled: bool,
     pub profile: ProfileDefinition,
     pub pinned_core: Arc<HostSurfaceSnapshot>,
+    pub pinned_skill_snapshot: Arc<LoadedSkillSnapshot>,
     pub limits: ProfileLimits,
     pub serial_set: HashSet<String>,
     pub batch_abort_rx: watch::Receiver<bool>,
@@ -110,6 +112,7 @@ impl ConversationTurnDriver {
         &self,
         st: &crate::runtime::host::SessionState,
         pinned_core: &Arc<HostSurfaceSnapshot>,
+        pinned_skill_snapshot: &LoadedSkillSnapshot,
         tool_name: &str,
         expected_fingerprint: Option<&str>,
     ) -> DispatchCheckResult {
@@ -135,6 +138,7 @@ impl ConversationTurnDriver {
             &sess_ov,
             &st.memory_overrides,
             &st.journal,
+            pinned_skill_snapshot,
             has_comp,
             has_bg,
         );
@@ -163,6 +167,7 @@ impl ConversationTurnDriver {
     }
 
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_tool_batch(
         self: &Arc<Self>,
         turn_id: &str,
@@ -173,6 +178,7 @@ impl ConversationTurnDriver {
         profile: &ProfileDefinition,
         sched_turn: &Arc<SchedulingTurn>,
         pinned_core: &Arc<HostSurfaceSnapshot>,
+        pinned_skill_snapshot: &Arc<LoadedSkillSnapshot>,
     ) -> Result<()> {
         self.set_phase("BatchAdmit");
         let (batch_abort_tx, batch_abort_rx) = watch::channel(false);
@@ -288,7 +294,11 @@ impl ConversationTurnDriver {
                         if let Some(iid) = eff_inter {
                             next_rec["interactionId"] = json!(iid);
                         }
-                        if scheduling_enabled {
+                        let is_non_ack_system = entry
+                            .def
+                            .as_ref()
+                            .is_some_and(|d| d.system.is_some() && entry.name != "conversation_ask");
+                        if scheduling_enabled && !is_non_ack_system {
                             let mut prev_sched = existing
                                 .as_ref()
                                 .and_then(|e| e.get("schedule").cloned())
@@ -354,6 +364,7 @@ impl ConversationTurnDriver {
             scheduling_enabled,
             profile: profile.clone(),
             pinned_core: Arc::clone(pinned_core),
+            pinned_skill_snapshot: Arc::clone(pinned_skill_snapshot),
             limits,
             serial_set,
             batch_abort_rx: batch_abort_rx.clone(),

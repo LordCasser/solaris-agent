@@ -12,7 +12,7 @@ use crate::runtime::context::request::{
 };
 use crate::runtime::context::selection::{lookup_catalog_model, resolve_context_budget};
 use crate::surface::skills::{
-    LoadedSkillSnapshot, load_active_skills, render_skill_catalog,
+    LoadedSkillSnapshot, evaluate_skill_disclosure, load_active_skills,
 };
 use crate::runtime::tools::evidence::load_evidence_value;
 use crate::runtime::tools::image_artifact::model_supports_image;
@@ -79,6 +79,14 @@ pub(crate) fn project_tool_facts(
             }
             if let Some(aref) = ev.get("artifactRef") {
                 fact["artifactRef"] = aref.clone();
+            }
+        }
+        if let Some(cont) = val.get("continuation").filter(|v| v.is_object()) {
+            fact["continuation"] = cont.clone();
+            if fact.get("artifactRef").is_none()
+                && let Some(p1) = cont.get("p1")
+            {
+                fact["artifactRef"] = p1.clone();
             }
         }
         items.push(fact);
@@ -268,6 +276,7 @@ pub(crate) fn project_context_budget(
     memory_overrides: &OverridesLayer,
     skill_snapshot: &LoadedSkillSnapshot,
     has_active_bg_task: bool,
+    data_dir: &Path,
     artifacts_dir: &Path,
 ) -> Result<Value> {
     let records = journal.records();
@@ -280,7 +289,7 @@ pub(crate) fn project_context_budget(
         })?;
     let profile_key = conv["profileKey"].as_str().unwrap_or_default();
     let profile = surface.profiles().get(profile_key).ok_or_else(|| {
-        Error::new("unknown-profile", 404).with_details(json!({"profileId": profile_key}))
+        Error::new("profile-not-found", 404).with_details(json!({"profileId": profile_key}))
     })?;
     let active_binding = &conv["activeBinding"];
     let model_key = active_binding["model"]
@@ -314,6 +323,7 @@ pub(crate) fn project_context_budget(
         session_overrides,
         memory_overrides,
         journal,
+        skill_snapshot,
         has_compact,
         has_active_bg_task,
     );
@@ -324,15 +334,15 @@ pub(crate) fn project_context_budget(
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
-    let loaded_skills = load_active_skills(profile, &loaded_ids, skill_snapshot);
-    let catalog_text = render_skill_catalog(profile, skill_snapshot);
+    let loaded_skills = load_active_skills(&loaded_ids, skill_snapshot, data_dir)?;
+    let skill_disc = evaluate_skill_disclosure(&profile.id, &loaded_ids, skill_snapshot);
     let sys_prompt = assemble_system_prompt(
         profile,
         surface.workspace_instructions(),
         active_binding,
         &assembled.tools,
         &loaded_skills,
-        catalog_text.as_deref(),
+        skill_disc.catalog_text.as_deref(),
         assembled.can_spawn,
         assembled.can_comm,
         assembled.has_submit_output,
@@ -407,6 +417,7 @@ pub(crate) fn project_conversation_context_full(
     memory_overrides: &OverridesLayer,
     skill_snapshot: &LoadedSkillSnapshot,
     has_active_bg_task: bool,
+    data_dir: &Path,
     artifacts_dir: &Path,
 ) -> Result<Value> {
     let budget = project_context_budget(
@@ -417,6 +428,7 @@ pub(crate) fn project_conversation_context_full(
         memory_overrides,
         skill_snapshot,
         has_active_bg_task,
+        data_dir,
         artifacts_dir,
     )?;
     let records = journal.records();

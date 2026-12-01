@@ -39,12 +39,17 @@ import {
   createAgentServer,
   defineProfile,
   defineTool,
+  discoverSkills,
   intersectGroupPatterns,
+  parseSkillMarkdown,
 } from 'solaris-agent';
 
-assert.equal(SESSION_SCHEMA_VERSION, 5);
+assert.equal(SESSION_SCHEMA_VERSION, 6);
 assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
 assert.deepEqual(intersectGroupPatterns(['mcp:*'], ['mcp:gh*']), ['mcp:gh*']);
+const parsedSkill = parseSkillMarkdown('---\\nname: smoke\\ndescription: Smoke test skill.\\n---\\n# Smoke\\nBody.');
+assert.equal(parsedSkill.skill?.name, 'smoke');
+assert.equal(typeof discoverSkills, 'function');
 
 const installed = new URL('./node_modules/solaris-agent/', import.meta.url).href;
 assert.ok(import.meta.resolve('solaris-agent').startsWith(installed), 'must resolve from installed tarball');
@@ -174,10 +179,12 @@ const server = await createAgentServer({
   profiles: [mainProfile, workerProfile],
   providers,
   registeredTools: [riskyTool, safeTool],
+  skills: [{ id: 'ops/smoke', description: 'Smoke skill.', body: '# Smoke\\nSteps.' }],
   resolveCredential: () => 'secret',
-  resolveSpawnMetadata: ({ childConversationId }) => ({ sandbox: childConversationId }),
+  resolveSpawn: ({ childConversationId }) => ({ metadata: { sandbox: childConversationId } }),
   protocol,
 });
+assert.deepEqual(server.listSkills({ prefix: 'ops/' }).map(s => s.id), ['ops/smoke']);
 
 const session = await server.createSession({
   sessionId: randomUUID(),
@@ -317,23 +324,29 @@ const CONSUMER_TS = `import {
   defaultProtocol,
   defineProfile,
   defineTool,
+  discoverSkills,
   intersectGroupPatterns,
   isValidGroupPattern,
+  isValidSkillId,
   openaiResponses,
+  parseSkillDir,
+  parseSkillMarkdown,
   type AgentServer,
   type CompactionOutcome,
   type ConversationHandle,
   type ConversationToolPool,
   type DirectiveBehavior,
+  type DiscoveredSkill,
   type ForkSessionOptions,
   type InputContentPart,
   type InteractionChannel,
+  type ListSkillsFilter,
   type ListToolsFilter,
   type OverrideScope,
   type PostEventOptions,
   type PostEventResult,
   type ProbeResult,
-  type ResolveSpawnMetadata,
+  type ResolveSpawn,
   type ServerToolView,
   type SessionOverridesPatch,
   type SessionOverridesView,
@@ -341,6 +354,11 @@ const CONSUMER_TS = `import {
   type SessionToolView,
   type SidebandSpec,
   type SidebandToolsMode,
+  type SkillDefinition,
+  type SkillInheritancePolicy,
+  type SkillSummary,
+  type SpawnResolution,
+  type SpawnResolveContext,
   type StorageLayoutMode,
   type StorageLockScope,
   type StorageOptions,
@@ -356,7 +374,23 @@ const CONSUMER_TS = `import {
 } from 'solaris-agent';
 
 export async function typeCheck(server: AgentServer): Promise<void> {
-  const spawnHook: ResolveSpawnMetadata = ({ childConversationId }) => ({ cid: childConversationId });
+  const spawnHook: ResolveSpawn = (ctx: SpawnResolveContext): SpawnResolution => ({
+    metadata: { cid: ctx.childConversationId },
+    skills: [],
+  });
+  const skillDef: SkillDefinition = { id: 'ops/smoke', description: 'Smoke', body: '# Smoke' };
+  const skillFilter: ListSkillsFilter = { prefix: 'ops/' };
+  const skills: SkillSummary[] = server.listSkills(skillFilter);
+  const inherit: SkillInheritancePolicy = 'intersect';
+  void discoverSkills;
+  void parseSkillDir;
+  void parseSkillMarkdown;
+  void isValidSkillId;
+  void skillDef;
+  void skills;
+  void inherit;
+  let _discovered: DiscoveredSkill | undefined;
+  void _discovered;
   const storageScope: StorageLockScope = 'session';
   const storageLayout: StorageLayoutMode = 'per-session-dir';
   const storageOpts: StorageOptions = { lockScope: storageScope, layout: storageLayout, lockFile: '.app.lock', sessionsDir: '', journalFile: 'events.jsonl' };

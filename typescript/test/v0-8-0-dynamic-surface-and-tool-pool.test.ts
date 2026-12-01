@@ -291,8 +291,8 @@ test('v0.8.0 P0-1: tool taxonomy, core/dynamic strict partition, kind inference,
 // 2. Schema v5 & 409 session-schema-unsupported (NEVER 503 corrupt-session)
 // ============================================================================
 
-test('v0.8.0 P0-2: schema v5 rejects v4 and v6 journals with 409 session-schema-unsupported on openSession, cold forkSession, and unopened deleteSession', async t => {
-  assert.equal(SESSION_SCHEMA_VERSION, 5);
+test('v0.8.0 P0-2: schema v6 rejects v4, v5, and v7 journals with 409 session-schema-unsupported on openSession, cold forkSession, and unopened deleteSession', async t => {
+  assert.equal(SESSION_SCHEMA_VERSION, 6);
   const dataDir = tempDataDir(t, 'solaris-v080-schema-');
   const server = await createAgentServer({
     dataDir,
@@ -303,11 +303,11 @@ test('v0.8.0 P0-2: schema v5 rejects v4 and v6 journals with 409 session-schema-
   });
   t.after(() => server.close());
 
-  const session = await server.createSession({ sessionId: 'v5-seed' });
-  assert.equal(session.view().schemaVersion, 5);
+  const session = await server.createSession({ sessionId: 'v6-seed' });
+  assert.equal(session.view().schemaVersion, 6);
   await session.close();
 
-  const seedJournalPath = join(dataDir, 'sessions', 'v5-seed', 'journal.jsonl');
+  const seedJournalPath = join(dataDir, 'sessions', 'v6-seed', 'journal.jsonl');
   const seedRaw = readFileSync(seedJournalPath, 'utf8');
 
   const writeMutatedJournal = (sid: string, targetVersion: number, useLegacyBirthTools: boolean): void => {
@@ -331,15 +331,16 @@ test('v0.8.0 P0-2: schema v5 rejects v4 and v6 journals with 409 session-schema-
   };
 
   writeMutatedJournal('legacy-v4', 4, true);
-  writeMutatedJournal('future-v6', 6, false);
+  writeMutatedJournal('legacy-v5', 5, false);
+  writeMutatedJournal('future-v7', 7, false);
 
-  for (const [sid, expectedFound] of [['legacy-v4', 4], ['future-v6', 6]] as const) {
+  for (const [sid, expectedFound] of [['legacy-v4', 4], ['legacy-v5', 5], ['future-v7', 7]] as const) {
     const checkErr = (e: unknown): boolean =>
       e instanceof ServiceError
       && e.code === 'session-schema-unsupported'
       && e.status === 409
       && (e.details as Record<string, unknown>)?.found === expectedFound
-      && (e.details as Record<string, unknown>)?.supported === 5;
+      && (e.details as Record<string, unknown>)?.supported === 6;
 
     await assert.rejects(() => server.openSession(sid), checkErr);
     await assert.rejects(() => server.forkSession(sid, { newSessionId: `${sid}-fork` }), checkErr);
@@ -599,12 +600,12 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
     profiles: [mainProf, workerProf],
     providers: [DEFAULT_PROVIDER],
     registeredTools: [coreA],
-    resolveSpawnMetadata: async () => {
+    resolveSpawn: async () => {
       if (blockSpawnHook) {
         spawnHookEntered.resolve();
         await spawnHookGate;
       }
-      return { ok: true };
+      return { metadata: { ok: true } };
     },
     resolveCredential: () => 'k',
     protocol,
@@ -774,11 +775,16 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
 
 test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never washing cold drift), deleted profile rebind 404, and two-phase skill refresh', async t => {
   const dataDir = tempDataDir(t, 'solaris-v080-skills-');
-  const skillsDir = join(dataDir, 'skills-src');
-  mkdirSync(join(skillsDir, 'guide'), { recursive: true });
-  writeFileSync(join(skillsDir, 'guide', 'SKILL.md'), 'SKILL_BODY_V1', 'utf8');
+  const skillV1 = { id: 'guide', description: 'Guide v1', body: 'SKILL_BODY_V1' };
+  const skillV2 = { id: 'guide', description: 'Guide v2', body: 'SKILL_BODY_V2' };
 
-  const coreA = makeSimpleTool('core_a');
+  const coreAV1 = makeSimpleTool('core_a');
+  const coreAV2 = defineTool({
+    name: 'core_a',
+    description: 'Tool core_a v2',
+    parameters: { type: 'object', properties: { mode: { type: 'string' } } },
+    execute: () => ({ ok: true }),
+  });
   const ghTool = makeSimpleTool('gh_pr', { kind: 'mcp' });
 
   const makeProfWithSkill = (withSkill: boolean, skillId = 'guide') =>
@@ -787,7 +793,7 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
       tools: ['core_a'],
       toolPool: { mode: 'dynamic', groups: ['mcp:*'] },
       ...(withSkill
-        ? { knowledge: { skillsDirectory: skillsDir, defaultSkills: [skillId] } }
+        ? { knowledge: { defaultSkills: [skillId] } }
         : {}),
     });
 
@@ -798,8 +804,9 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
     dataDir,
     profiles: [makeProfWithSkill(true), extraProf],
     providers: [DEFAULT_PROVIDER],
-    registeredTools: [coreA],
+    registeredTools: [coreAV1],
     toolGroups: { 'mcp:github': { tools: [ghTool] } },
+    skills: [skillV1],
     workspaceInstructions: 'WS_V1',
     resolveCredential: () => 'k',
     protocol: new MockProtocol(),
@@ -819,12 +826,13 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
   await s4.close();
   await server1.close();
 
-  // Boot Server 2 WITHOUT `mcp:github` (same core WS_V1): S1 MUST stay `compatible: true`!
+  // Boot Server 2 WITHOUT `mcp:github` (same core schema): S1 MUST stay `compatible: true`!
   const server2 = await createAgentServer({
     dataDir,
     profiles: [makeProfWithSkill(true)], // `disposable` deleted!
     providers: [DEFAULT_PROVIDER],
-    registeredTools: [coreA],
+    registeredTools: [coreAV1],
+    skills: [skillV1],
     workspaceInstructions: 'WS_V1',
     resolveCredential: () => 'k',
     protocol: new MockProtocol(),
@@ -844,13 +852,14 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
   await s4Cold.close();
   await server2.close();
 
-  // Boot Server 3 with DIFFERENT core `WS_V2` so S3 cold-opens as `compatible: false`, while fresh S2 is `compatible: true`!
+  // Boot Server 3 with DIFFERENT core tool parameters schema (`coreAV2`) so S3 cold-opens as `compatible: false`, while fresh S2 is `compatible: true`!
   const protocol3 = new MockProtocol();
   const server3 = await createAgentServer({
     dataDir,
     profiles: [makeProfWithSkill(true)],
     providers: [DEFAULT_PROVIDER],
-    registeredTools: [coreA],
+    registeredTools: [coreAV2],
+    skills: [skillV1],
     workspaceInstructions: 'WS_V2',
     resolveCredential: () => 'k',
     protocol: protocol3,
@@ -862,14 +871,14 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
   assert.equal(s2.view().implementation?.compatible, true);
   assert.equal(s3Cold.view().implementation?.compatible, false);
 
-  // Two-phase skill refresh FAILURE test: missing skill aborts Phase 1 BEFORE swapping surface!
+  // Two-phase skill refresh FAILURE test: unregistered skill aborts Phase 1 BEFORE swapping surface!
   await assert.rejects(
     () => server3.updateSurface({
       profiles: [makeProfWithSkill(true, 'missing_skill')],
       workspaceInstructions: 'WS_ABORTED',
       refreshOpenSessionSkills: true,
     }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'skill-not-found' && e.status === 404,
+    (e: unknown) => e instanceof ServiceError && e.code === 'skill-not-registered' && e.status === 400,
   );
   // Confirm surface was NOT mutated on abort!
   await s2.submit('still v2');
@@ -877,9 +886,16 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
   assert.ok(protocol3.requests.at(-1)!.payload.messages[0]!.content.includes('WS_V2'));
   assert.ok(!protocol3.requests.at(-1)!.payload.messages[0]!.content.includes('WS_ABORTED'));
 
-  // Update skill on disk to V2 + update core `workspaceInstructions: 'WS_V3'` + `refreshOpenSessionSkills: true`
-  writeFileSync(join(skillsDir, 'guide', 'SKILL.md'), 'SKILL_BODY_V2', 'utf8');
+  // Update skill to V2 + update core tool schema + `workspaceInstructions: 'WS_V3'` + `refreshOpenSessionSkills: true`
+  const coreAV3 = defineTool({
+    name: 'core_a',
+    description: 'Tool core_a v3',
+    parameters: { type: 'object', properties: { mode: { type: 'string' }, strict: { type: 'boolean' } } },
+    execute: () => ({ ok: true }),
+  });
   const upRes = await server3.updateSurface({
+    registeredTools: [coreAV3],
+    skills: [skillV2],
     workspaceInstructions: 'WS_V3',
     refreshOpenSessionSkills: true,
   });
@@ -899,29 +915,42 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
   assert.ok(sysPromptV3.includes('WS_V3'));
   assert.ok(sysPromptV3.includes('SKILL_BODY_V2'));
 
-  // Delete original disk skills directory -> S2 cold reopen STILL loads SKILL_BODY_V2 from frozen skills.json AND stays compatible: true!
-  rmSync(skillsDir, { recursive: true, force: true });
+  // Cold reopen S2 STILL loads SKILL_BODY_V2 from frozen skills.json + CAS `.skill-blobs/` AND stays compatible: true!
   await s2.close();
   await s3Cold.close();
 
   const s2Reopened = await server3.openSession('S2-compat');
   assert.equal(s2Reopened.view().implementation?.compatible, true);
-  await s2Reopened.submit('after delete dir');
+  await s2Reopened.submit('after reopen');
   await s2Reopened.whenIdle();
   assert.ok(protocol3.requests.at(-1)!.payload.messages[0]!.content.includes('SKILL_BODY_V2'));
 
-  // Empty skill refresh overwrites old skills.json so old skills do NOT resurrect on cold reopen!
+  // Removing a skill pinned in any branch's `loadedSkills` MUST be rejected with `409 skill-in-use`!
+  await assert.rejects(
+    () => server3.updateSurface({
+      profiles: [makeProfWithSkill(false)],
+      skills: [],
+      refreshOpenSessionSkills: true,
+    }),
+    (e: unknown) => e instanceof ServiceError && e.code === 'skill-in-use' && e.status === 409,
+  );
+  await s2Reopened.close();
+
+  // For a session whose skills are unpinned (`skills: []` at birth, on-demand only), empty skill refresh
+  // overwrites old `skills.json` so old skills do NOT resurrect on cold reopen!
+  const s2OnDemand = await server3.createSession({ sessionId: 'S2-ondemand', profileId: 'main', skills: [] });
   const clearSkillsRes = await server3.updateSurface({
     profiles: [makeProfWithSkill(false)],
+    skills: [],
     refreshOpenSessionSkills: true,
   });
   assert.equal(clearSkillsRes.skillsRefreshed, true);
-  await s2Reopened.close();
+  await s2OnDemand.close();
 
-  const s2Cleared = await server3.openSession('S2-compat');
+  const s2Cleared = await server3.openSession('S2-ondemand');
   await s2Cleared.submit('after clear skills');
   await s2Cleared.whenIdle();
-  assert.ok(!protocol3.requests.at(-1)!.payload.messages[0]!.content.includes('SKILL_BODY_V2'));
+  assert.ok(!protocol3.requests.at(-1)!.payload.messages[0]!.content.includes('guide'));
   await s2Cleared.close();
 });
 
@@ -2013,18 +2042,18 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
 
   await assert.rejects(
     () => server.openSession('S_ZERO_SIDE_EFFECT_V4'),
-    (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 4 && e.details?.supported === 5,
+    (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 4 && e.details?.supported === 6,
   );
   // Zero disk side effects: `index/manifest.json` MUST NOT have been created!
   assert.equal(existsSync(manifestPath), false);
 
-  // 2) Synthetic v6 journal with an extended future `request.result` record shape (which Journal's
+  // 2) Synthetic v7 journal with an extended future `request.result` record shape (which Journal's
   //    `response.ts` codec would otherwise reject as `503 corrupt-session`!).
-  const v6Dir = join(dataDir, 'sessions', 'S_FUTURE_V6_EXT');
-  mkdirSync(v6Dir, { recursive: true });
-  const v6JournalPath = join(v6Dir, 'journal.jsonl');
-  const v6ManifestPath = join(v6Dir, 'index', 'manifest.json');
-  const v6Lines = [
+  const v7Dir = join(dataDir, 'sessions', 'S_FUTURE_V7_EXT');
+  mkdirSync(v7Dir, { recursive: true });
+  const v7JournalPath = join(v7Dir, 'journal.jsonl');
+  const v7ManifestPath = join(v7Dir, 'index', 'manifest.json');
+  const v7Lines = [
     JSON.stringify({
       version: 1,
       seq: 1,
@@ -2032,8 +2061,8 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
         {
           id: 'session:meta',
           value: {
-            sessionId: 'S_FUTURE_V6_EXT',
-            schemaVersion: 6,
+            sessionId: 'S_FUTURE_V7_EXT',
+            schemaVersion: 7,
             rootConversationId: 'main',
             foregroundConversationId: 'main',
             createdAt: new Date().toISOString(),
@@ -2050,8 +2079,8 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
           value: {
             id: 'req_future_1',
             result: {
-              // Future v6 responseRef format unrecognized by v5 `response.ts` codec
-              responseRef: 'future_v6_non_hex_codec_ref',
+              // Future v7 responseRef format unrecognized by v6 `response.ts` codec
+              responseRef: 'future_v7_non_hex_codec_ref',
               futureExtraField: { nested: true },
             },
           },
@@ -2059,19 +2088,19 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
       ],
     }),
   ];
-  writeFileSync(v6JournalPath, `${v6Lines.join('\n')}\n`, 'utf8');
+  writeFileSync(v7JournalPath, `${v7Lines.join('\n')}\n`, 'utf8');
 
   for (const op of [
-    () => server.openSession('S_FUTURE_V6_EXT'),
-    () => server.forkSession('S_FUTURE_V6_EXT'),
-    () => server.deleteSession('S_FUTURE_V6_EXT'),
+    () => server.openSession('S_FUTURE_V7_EXT'),
+    () => server.forkSession('S_FUTURE_V7_EXT'),
+    () => server.deleteSession('S_FUTURE_V7_EXT'),
   ]) {
     await assert.rejects(
       op,
-      (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 6 && e.details?.supported === 5,
+      (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 7 && e.details?.supported === 6,
     );
   }
-  assert.equal(existsSync(v6ManifestPath), false);
+  assert.equal(existsSync(v7ManifestPath), false);
 });
 
 test('v0.8.0 Review R1-5 (P2-3, P2-5c, streaming schema-change): sideband.onComplete allows updateSurface/setOverrides without deadlock, mid-stream schema change fails tool-changed with zero parse execution, and hot-swapped parse closure runs after Point 1', async t => {

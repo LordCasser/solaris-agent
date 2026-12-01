@@ -60,10 +60,22 @@ pub(crate) fn assemble_system_prompt(
         parts.push(ws.trim().to_owned());
     }
 
-    // Layer 2: Profile instructions
-    let inst = active_binding["instructions"]
+    // Layer 2: Profile instructions — resolved live from `instructionPreset` or `profile.instructions`
+    // unless an explicit custom-text `activeBinding.instructions` override was applied via Directive.
+    let inst = if let Some(preset_key) = active_binding["instructionPreset"]
         .as_str()
-        .unwrap_or(profile.instructions.as_str());
+        .filter(|s| !s.is_empty())
+    {
+        profile
+            .instruction_presets
+            .get(preset_key)
+            .map(String::as_str)
+            .unwrap_or(profile.instructions.as_str())
+    } else if let Some(custom) = active_binding["instructions"].as_str() {
+        custom
+    } else {
+        profile.instructions.as_str()
+    };
     if !inst.trim().is_empty() {
         parts.push(inst.trim().to_owned());
     }

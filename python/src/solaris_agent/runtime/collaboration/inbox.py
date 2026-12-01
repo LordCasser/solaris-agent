@@ -30,6 +30,7 @@ def build_inbox_record(
     target_id: str,
     content: str,
     artifact_refs: list[str] | None = None,
+    artifact_producers: dict[str, str] | None = None,
     call_ref: str | None = None,
 ) -> dict[str, Any]:
     msg_id = new_ref()
@@ -43,6 +44,8 @@ def build_inbox_record(
     }
     if artifact_refs:
         rec["artifactRefs"] = list(artifact_refs)
+    if artifact_producers:
+        rec["artifactProducers"] = dict(artifact_producers)
     if call_ref:
         rec["callRef"] = call_ref
     return rec

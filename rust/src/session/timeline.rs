@@ -19,7 +19,10 @@ use crate::records::timeline::{
 use crate::runtime::context::units::trim_compaction_view_to_messages;
 use crate::session::session::Session;
 use crate::storage::Journal;
-use crate::surface::implementation::compute_session_implementation_hash;
+use crate::surface::implementation::{
+    check_active_branch_referential_integrity, compute_session_implementation_hash,
+    extract_active_branch_seeds,
+};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
 
@@ -101,7 +104,7 @@ pub(crate) fn rewind_to_safe_point<F>(
     reconcile_binding: Option<F>,
 ) -> Result<Value>
 where
-    F: FnOnce(&str, &[String]) -> Option<Value>,
+    F: FnOnce(&BTreeMap<String, Value>) -> Result<Option<Value>>,
 {
     // 1. Check idempotent operationId replay BEFORE CAS!
     if let Some(op_id) = operation_id {
@@ -238,25 +241,11 @@ where
         }
     }
 
-    // R3-P1-1: Reconcile session implementation binding atomically with post-rewind live profile set!
-    if let Some(reconcile) = reconcile_binding {
-        let root_pid = snap
-            .get(SESSION_META_KEY)
-            .filter(|v| v.is_object())
-            .or_else(|| live_records.get(SESSION_META_KEY))
-            .and_then(|m| m["rootProfileId"].as_str())
-            .unwrap_or_default();
-        let mut post_profiles: Vec<String> = snap
-            .iter()
-            .filter(|(k, v)| k.starts_with(CONVERSATION_PREFIX) && v.is_object())
-            .filter_map(|(_, v)| v["profileKey"].as_str().map(str::to_owned))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        post_profiles.sort();
-        if let Some(b_change) = reconcile(root_pid, &post_profiles) {
-            changes.push(b_change);
-        }
+    // Reconcile session implementation binding atomically with post-rewind active branch (and validate target branch BEFORE committing)!
+    if let Some(reconcile) = reconcile_binding
+        && let Some(b_change) = reconcile(&snap)?
+    {
+        changes.push(b_change);
     }
 
     if let Some(op_id) = operation_id {
@@ -316,25 +305,13 @@ impl Session {
             }
             let snap = self.surface_snapshot();
             let records = st.journal.records();
-            if let Some(root_pid) = records
-                .get(SESSION_META_KEY)
-                .and_then(|m| m["rootProfileId"].as_str())
-                && !root_pid.is_empty()
-                && !snap.profiles.contains_key(root_pid)
-            {
-                return Err(Error::new("profile-not-found", 404)
-                    .with_details(json!({"profileId": root_pid})));
-            }
-            for (k, v) in records {
-                if k.starts_with(CONVERSATION_PREFIX)
-                    && v.is_object()
-                    && let Some(pk) = v["profileKey"].as_str()
-                    && !pk.is_empty()
-                    && !snap.profiles.contains_key(pk)
-                {
-                    return Err(Error::new("profile-not-found", 404)
-                        .with_details(json!({"profileId": pk})));
-                }
+            let integrity = check_active_branch_referential_integrity(
+                records,
+                &snap.profiles,
+                &snap.providers,
+            );
+            if let Some(err) = integrity.first_error() {
+                return Err(err);
             }
             let info = self.implementation_info_for_surface_locked(st, &snap);
             let avail = info["availableHash"].as_str().unwrap_or_default().to_owned();
@@ -375,38 +352,83 @@ impl Session {
                     point_id,
                     expected_head,
                     Some(op_id),
-                    None::<fn(&str, &[String]) -> Option<Value>>,
+                    None::<fn(&BTreeMap<String, Value>) -> Result<Option<Value>>>,
                 );
             }
             if self.is_busy_locked(st) {
                 return Err(Error::new("rewind-busy", 409));
             }
-            let cur_bound = st
-                .journal
-                .records()
+            let live_records = st.journal.records();
+            let cur_bound = live_records
                 .get(BINDING_KEY)
                 .and_then(|b| b["boundHash"].as_str())
                 .map(str::to_owned);
-            let snap = self.surface_snapshot();
-            let reconcile = |root_pid: &str, post_profiles: &[String]| -> Option<Value> {
-                if !root_pid.is_empty() && !snap.profiles.contains_key(root_pid) {
-                    return None;
+            let live_root_pid = live_records
+                .get(SESSION_META_KEY)
+                .and_then(|m| m["rootProfileId"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let (live_seeds_vec, live_models_vec) =
+                extract_active_branch_seeds(live_records, &live_root_pid);
+            let live_seeds: HashSet<String> = live_seeds_vec.into_iter().collect();
+            let surface = self.surface_snapshot();
+            let mut live_models: HashSet<String> = live_models_vec.into_iter().collect();
+            for pid in &live_seeds {
+                if let Some(prof) = surface.profiles.get(pid) {
+                    live_models.insert(prof.models.default.clone());
                 }
-                if post_profiles.iter().any(|p| !snap.profiles.contains_key(p)) {
-                    return None;
-                }
-                let new_hash = compute_session_implementation_hash(
-                    root_pid,
-                    &snap.profiles,
-                    &snap.providers,
-                    &snap.core_tools,
-                    snap.workspace_instructions.as_deref(),
-                    post_profiles,
+            }
+            let reconcile = |target_snap: &BTreeMap<String, Value>| -> Result<Option<Value>> {
+                // 1. Validate active-branch referential integrity on target snapshot BEFORE appending!
+                let integrity = check_active_branch_referential_integrity(
+                    target_snap,
+                    &surface.profiles,
+                    &surface.providers,
                 );
-                if cur_bound.as_deref() == Some(new_hash.as_str()) {
-                    return None;
+                if let Some(err) = integrity.first_error() {
+                    return Err(err);
                 }
-                Some(json!({"id": BINDING_KEY, "value": binding_record(&new_hash, &now())}))
+                let target_root_pid = target_snap
+                    .get(SESSION_META_KEY)
+                    .filter(|v| v.is_object())
+                    .and_then(|m| m["rootProfileId"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&live_root_pid);
+                let (target_seeds, target_models) =
+                    extract_active_branch_seeds(target_snap, target_root_pid);
+                let new_hash = compute_session_implementation_hash(
+                    target_root_pid,
+                    &surface.profiles,
+                    &surface.providers,
+                    &surface.core_tools,
+                    &target_seeds,
+                    &target_models,
+                );
+
+                // 2. Stateless guard against rewinding into a frozen branch whose reintroduced
+                // profiles/models drifted structurally (never gated by `surface.generation == 1`,
+                // so unrelated soft `update_surface` calls cannot bypass offline drift detection).
+                let reintroduces_entity = target_seeds.iter().any(|p| !live_seeds.contains(p))
+                    || target_models.iter().any(|m| !live_models.contains(m));
+                if reintroduces_entity
+                    && let Some(target_bound) = target_snap
+                        .get(BINDING_KEY)
+                        .and_then(|b| b["boundHash"].as_str())
+                    && target_bound != new_hash
+                {
+                    return Err(Error::new("implementation-incompatible", 409).with_details(json!({
+                        "boundHash": target_bound,
+                        "availableHash": new_hash,
+                    })));
+                }
+
+                if cur_bound.as_deref() == Some(new_hash.as_str()) {
+                    return Ok(None);
+                }
+                Ok(Some(json!({
+                    "id": BINDING_KEY,
+                    "value": binding_record(&new_hash, &now()),
+                })))
             };
             rewind_to_safe_point(
                 &mut st.journal,

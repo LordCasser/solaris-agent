@@ -9,12 +9,16 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::definitions::provider::{lookup_catalog_model, validate_provider};
+use crate::definitions::skill::{
+    SkillDefinition, SkillSummary, is_valid_skill_id, is_valid_skill_pattern,
+};
 use crate::definitions::{
     ApprovalPolicy, BoxFuture, CompletionPolicy, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND,
     ProfileDefinition, RESERVED_TOOL_NAMES, ToolDefinition, ToolDelivery,
     valid_tool_group, valid_tool_group_pattern, valid_tool_kind,
 };
 use crate::errors::{Error, Result};
+use crate::surface::skills::{NormalizedSkill, normalize_skill_definition};
 
 tokio::task_local! {
     /// Task-local flag checked alongside [`IN_COMMIT_THREAD_DEPTH`]; callers that explicitly scope
@@ -117,6 +121,8 @@ pub struct UpdateSurfacePatch {
     pub registered_tools: Option<Vec<ToolDefinition>>,
     /// Incremental per-group upsert (`Some(update)`) or removal (`None`).
     pub tool_groups: Option<BTreeMap<String, Option<ToolGroupUpdate>>>,
+    /// Full replacement of server-level registered skills.
+    pub skills: Option<Vec<SkillDefinition>>,
     /// `None` = unchanged; `Some(None)` = clear; `Some(Some(text))` = set workspace instructions.
     pub workspace_instructions: Option<Option<String>>,
     /// When `true`, strictly validate & atomically refresh `skills.json` and in-memory skill snapshots
@@ -175,6 +181,11 @@ impl UpdateSurfacePatch {
         self
     }
 
+    pub fn with_skills(mut self, skills: Vec<SkillDefinition>) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+
     pub fn with_workspace_instructions(mut self, instructions: Option<String>) -> Self {
         self.workspace_instructions = Some(instructions);
         self
@@ -223,6 +234,8 @@ pub(crate) struct HostSurfaceSnapshot {
     pub tool_groups: BTreeMap<String, NormalizedToolGroup>,
     /// Flat index of all registered tools (`core_tools ∪ union(tool_groups[*].tools)`).
     pub all_tools: BTreeMap<String, ToolDefinition>,
+    /// Server-level registered skills (host paths stripped, sorted by `SKILL_ID`).
+    pub skills: BTreeMap<String, NormalizedSkill>,
     /// Global workspace instructions (placed after Layer 1 and before Layer 2).
     pub workspace_instructions: Option<String>,
 }
@@ -283,6 +296,7 @@ impl EffectiveSurface {
 
 /// Exact pattern matching for `Profile.tool_pool.groups` (`"*"`, exact `group_id`, or `<prefix>*`).
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_surface_snapshot(
     generation: u64,
     raw_providers: &[Value],
@@ -291,6 +305,7 @@ pub(crate) fn build_surface_snapshot(
     startup_mcp_tools: BTreeMap<String, ToolDefinition>,
     static_registered_tools_list: Vec<ToolDefinition>,
     raw_tool_groups: BTreeMap<String, ToolGroupUpdate>,
+    raw_skills: Vec<SkillDefinition>,
     workspace_instructions: Option<String>,
 ) -> Result<HostSurfaceSnapshot> {
     if profiles.is_empty() {
@@ -495,6 +510,18 @@ pub(crate) fn build_surface_snapshot(
         );
     }
 
+    // 3.5. Validate & index server-level registered skills (host paths stripped, unique SKILL_ID)
+    let mut skills_map: BTreeMap<String, NormalizedSkill> = BTreeMap::new();
+    for raw_skill in raw_skills {
+        let norm = normalize_skill_definition(raw_skill)?;
+        if skills_map.contains_key(&norm.id) {
+            return Err(Error::new("invalid-skill", 400).with_details(json!({
+                "duplicate": norm.id,
+            })));
+        }
+        skills_map.insert(norm.id.clone(), norm);
+    }
+
     // 4. Index & cross-validate profiles (strictly referencing CORE tools only!)
     let mut profile_map: BTreeMap<String, ProfileDefinition> = BTreeMap::new();
     for prof in profiles {
@@ -590,6 +617,46 @@ pub(crate) fn build_surface_snapshot(
                 }
             }
         }
+        if let Some(ref k) = prof.knowledge {
+            if k.catalog_budget_tokens == Some(0) {
+                return Err(Error::new("invalid-profile", 400).with_details(json!({
+                    "profile": prof.id,
+                    "field": "knowledge.catalogBudgetTokens",
+                })));
+            }
+            for sid in &k.default_skills {
+                if !is_valid_skill_id(sid) {
+                    return Err(Error::new("invalid-profile", 400).with_details(json!({
+                        "profile": prof.id,
+                        "field": "knowledge.defaultSkills",
+                        "skillId": sid,
+                    })));
+                }
+                if !skills_map.contains_key(sid) {
+                    return Err(Error::new("skill-not-registered", 400).with_details(json!({
+                        "profile": prof.id,
+                        "field": "knowledge.defaultSkills",
+                        "skillId": sid,
+                    })));
+                }
+            }
+            for pat in &k.allowed_skills {
+                if !is_valid_skill_pattern(pat) {
+                    return Err(Error::new("invalid-profile", 400).with_details(json!({
+                        "profile": prof.id,
+                        "field": "knowledge.allowedSkills",
+                        "pattern": pat,
+                    })));
+                }
+                if !pat.contains('*') && !skills_map.contains_key(pat) {
+                    return Err(Error::new("skill-not-registered", 400).with_details(json!({
+                        "profile": prof.id,
+                        "field": "knowledge.allowedSkills",
+                        "skillId": pat,
+                    })));
+                }
+            }
+        }
     }
 
     Ok(HostSurfaceSnapshot {
@@ -602,8 +669,24 @@ pub(crate) fn build_surface_snapshot(
         core_tools,
         tool_groups: norm_groups,
         all_tools,
+        skills: skills_map,
         workspace_instructions,
     })
+}
+
+/// Read-only list of server-registered skills sorted by `id`, optionally filtered by `prefix`.
+pub(crate) fn server_list_skills(
+    snap: &HostSurfaceSnapshot,
+    prefix: Option<&str>,
+) -> Vec<SkillSummary> {
+    snap.skills
+        .values()
+        .filter(|ns| match prefix {
+            Some(p) if !p.is_empty() => ns.id.starts_with(p),
+            _ => true,
+        })
+        .map(NormalizedSkill::to_summary)
+        .collect()
 }
 
 fn approval_policy_tag(pol: Option<&ApprovalPolicy>) -> &'static str {
@@ -675,30 +758,12 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
     };
     let effective_pool = profile.effective_tool_pool();
     let knowledge = profile.knowledge.as_ref().map(|k| {
-        let disc = k.discoverable_skills.as_ref().map(|d| {
-            let entries: Vec<Value> = d
-                .entries
-                .iter()
-                .map(|e| {
-                    json!({
-                        "id": e.id,
-                        "description": e.description,
-                        "whenToUse": e.when_to_use,
-                    })
-                })
-                .collect();
-            json!({
-                "directory": d.directory,
-                "entries": entries,
-                "catalogBudgetTokens": d.catalog_budget_tokens,
-            })
-        });
         json!({
             "staticText": k.static_text,
-            "skillsDirectory": k.skills_directory,
             "defaultSkills": k.default_skills,
-            "onDemandSkills": k.on_demand_skills,
-            "discoverableSkills": disc,
+            "allowedSkills": k.allowed_skills,
+            "disclosure": k.disclosure.as_str(),
+            "catalogBudgetTokens": k.catalog_budget_tokens,
         })
     });
     let context = profile.context.as_ref().map(|c| {
@@ -743,6 +808,7 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
             "maxActiveChildren": d.max_active_children,
             "defaultRetention": d.default_retention.map(|r| r.as_str()),
             "allowCommunication": d.allow_communication,
+            "inheritSkills": d.inherit_skills.as_str(),
         })),
         "toolScheduling": profile.tool_scheduling.as_ref().map(|s| json!({
             "maxConcurrentTools": s.max_concurrent_tools,
@@ -806,6 +872,10 @@ pub(crate) fn canonical_surface_descriptor(snap: &HostSurfaceSnapshot) -> Value 
             }),
         );
     }
+    let mut skills_obj = serde_json::Map::new();
+    for (id, ns) in &snap.skills {
+        skills_obj.insert(id.clone(), ns.to_descriptor_json());
+    }
     let mut canonical = json!({
         "providers": snap.providers,
         "profiles": profiles_obj,
@@ -813,6 +883,7 @@ pub(crate) fn canonical_surface_descriptor(snap: &HostSurfaceSnapshot) -> Value 
         "workspaceInstructions": snap.workspace_instructions,
         "coreTools": core_obj,
         "toolGroups": groups_obj,
+        "skills": skills_obj,
     });
     canonical.sort_all_objects();
     canonical
@@ -1116,6 +1187,7 @@ mod tests {
             startup_mcp.clone(),
             vec![make_t("static_v2", None)],
             BTreeMap::new(),
+            Vec::new(),
             None,
         )
         .unwrap();
@@ -1133,6 +1205,7 @@ mod tests {
             startup_mcp,
             vec![make_t("mcp_startup", None)],
             BTreeMap::new(),
+            Vec::new(),
             None,
         )
         .err()

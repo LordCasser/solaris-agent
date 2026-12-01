@@ -19,8 +19,8 @@ pub use crate::storage::{
     StorageLockScope, StorageOptions,
 };
 pub use agent_server::{
-    AgentServer, AgentServerOptions, CreateSessionOptions, ForkSessionOptions,
-    ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, create_agent_server,
+    AgentServer, AgentServerOptions, CreateSessionOptions, ForkSessionOptions, MetadataOverride,
+    ResolveSpawnFn, SpawnResolution, SpawnResolveContext, create_agent_server,
 };
 pub use surface::{
     EffectiveOverrideScope, OverrideScope, OverridesLayer, ServerToolEntry,

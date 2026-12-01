@@ -1,16 +1,19 @@
 //! Layer 3: Unified dynamic HostSurface — immutable versioned snapshots, ToolPool & 3-layer
-//! override algebra, frozen per-session skill snapshots, and reachable-profile implementation hash.
+//! override algebra, independent `agentskills.io` parser/discovery, volume CAS skill store &
+//! `skills.json` v2 snapshots, and structural `implementationHash` v6.
 
 pub(crate) mod implementation;
+pub mod skill_parser;
 pub(crate) mod skills;
 pub(crate) mod snapshot;
 pub(crate) mod tool_pool;
 
+pub use skill_parser::{discover_skills, parse_skill_dir, parse_skill_markdown};
 pub use snapshot::{ToolGroupUpdate, UpdateSurfacePatch, UpdateSurfaceResult};
 pub(crate) use snapshot::{
-    CommitReentrancyGuard, EffectiveSurface, HostSurfaceSnapshot,
-    InFlightToolTracker, build_surface_snapshot, canonical_surface_descriptor, check_not_reentrant,
-    collect_retired_tool_targets, surface_handlers_equal, tool_exec_addr,
+    CommitReentrancyGuard, EffectiveSurface, HostSurfaceSnapshot, InFlightToolTracker,
+    build_surface_snapshot, canonical_surface_descriptor, check_not_reentrant,
+    collect_retired_tool_targets, server_list_skills, surface_handlers_equal, tool_exec_addr,
 };
 pub use tool_pool::{
     EffectiveOverrideScope, OverrideScope, OverridesLayer, ServerToolEntry,

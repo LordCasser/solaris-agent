@@ -1,6 +1,6 @@
 # `runtime/scheduler/` — 五泳道异步工具调度与后台任务平面（L4 叶子层）
 
-本目录位于 L4 执行内核叶子层（父模块 [../scheduler.rs](../scheduler.rs)，crate 私有），零依赖其他 `runtime/*` 兄弟模块（内置 `background_task` Schema 与 `project_scheduling_schema` 位于 [../tools/builtin_catalog.rs](../tools/builtin_catalog.rs)），基于 Tokio 实现单轮内工具并发调度、自适应迟到结果合并窗口以及前台超时转后台任务生命周期。
+本目录位于 L4 执行内核叶子层（父模块 [../scheduler.rs](../scheduler.rs)，crate 私有），零依赖其他 `runtime/*` 兄弟模块（内置 `background_task` Schema 位于 [../tools/builtin_catalog.rs](../tools/builtin_catalog.rs)），基于 Tokio 实现单轮内工具并发调度、自适应迟到结果合并窗口以及前台超时转后台任务生命周期。
 
 ## 文件说明
 

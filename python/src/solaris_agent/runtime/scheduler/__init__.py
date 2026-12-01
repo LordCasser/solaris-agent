@@ -10,8 +10,6 @@ from .scheduling_turn import SchedulingTurn
 from .turn_scheduler import (
     ScheduledCall,
     TurnScheduler,
-    project_scheduling_schema,
-    split_scheduling_arguments,
 )
 
 __all__ = [
@@ -22,6 +20,4 @@ __all__ = [
     "TurnScheduler",
     "build_background_task_tool",
     "execute_background_task_tool",
-    "project_scheduling_schema",
-    "split_scheduling_arguments",
 ]

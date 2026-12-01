@@ -13,6 +13,7 @@ use crate::records::conversation::{conversation_change, inbox_change, turn_chang
 use crate::records::interaction::load_interactions;
 use crate::runtime::collaboration::inbox::build_or_coalesce_external_inbox_record;
 use crate::runtime::execution::turn_driver::ConversationTurnDriver;
+use crate::runtime::tools::evidence::{is_closed_artifact_producer, is_valid_artifact_ref};
 use crate::session::Session;
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -102,21 +103,13 @@ impl Session {
             return Err(Error::new("invalid-input", 400).with_details(json!({"field": "data"})));
         }
 
-        // P0-4 Stage 1: Validate `artifactRefs` format and deduplicate in order.
+        // Validate `artifactRefs` format (`p1.<sha256>` or `<sha256>`, rejecting bare UUIDs) and deduplicate.
         let clean_artifact_refs: Option<Vec<String>> = if let Some(ref raw_refs) = opts.artifact_refs {
             let mut seen = HashSet::new();
             let mut dedup = Vec::with_capacity(raw_refs.len());
             for r in raw_refs {
                 let trimmed = r.trim();
-                let is_lower_hex = |s: &str, len: usize| {
-                    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                };
-                let valid_fmt = is_lower_hex(trimmed, 64)
-                    || crate::util::ids::is_uuid(trimmed)
-                    || trimmed
-                        .strip_prefix("p1.")
-                        .is_some_and(|rest| is_lower_hex(rest, 64));
-                if !valid_fmt {
+                if !is_valid_artifact_ref(trimmed) {
                     return Err(Error::new("invalid-input", 400)
                         .with_details(json!({"field": "artifactRefs", "artifactRef": r})));
                 }
@@ -191,37 +184,58 @@ impl Session {
                         .with_details(json!({"conversationId": cid})));
                 }
 
-                // P0-4 Stage 2: Verify every `artifactRef` exists & is reachable on this session's active branch!
+                // Verify every `artifactRef` exists & is reachable on this session's active branch,
+                // and capture original producer `callRef`s (`sourceCallRef` + `artifactOrigins`).
+                let mut artifact_origins: std::collections::BTreeMap<String, String> =
+                    std::collections::BTreeMap::new();
                 if let Some(ref refs) = clean_artifact_refs {
                     let recs = st.journal.records();
                     for r in refs {
-                        let stripped_p1 = r.strip_prefix("p1.").unwrap_or(r.as_str());
+                        let is_p1 = r.starts_with("p1.");
                         let mut found = false;
-                        if let Some(direct) = recs.get(&format!("call:{r}")).filter(|v| v.is_object())
-                            && direct["status"].as_str() == Some("succeeded")
-                            && direct.get("evidence").is_some_and(|e| !e.is_null())
-                        {
-                            found = true;
+                        let mut origin_call_ref: Option<String> = None;
+                        // Prefer continuation matches first (exact display bytes), then evidence.artifactRef.
+                        for (k, v) in recs {
+                            if k.starts_with("call:") && v.is_object() && is_closed_artifact_producer(v) {
+                                let matched = if is_p1 {
+                                    v["continuation"]["p1"].as_str() == Some(r.as_str())
+                                } else {
+                                    v["continuation"]["digest"].as_str() == Some(r.as_str())
+                                };
+                                if matched {
+                                    found = true;
+                                    origin_call_ref = v["callRef"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
+                                    break;
+                                }
+                            }
                         }
-                        if !found {
+                        if !found && !is_p1 {
                             for (k, v) in recs {
-                                if k.starts_with("call:") && v.is_object() {
-                                    if v["status"].as_str() == Some("succeeded")
-                                        && (v["evidence"]["artifactRef"].as_str() == Some(r.as_str())
-                                            || v["evidence"]["artifactRef"].as_str()
-                                                == Some(stripped_p1)
-                                            || v["continuation"]["p1"].as_str() == Some(r.as_str())
-                                            || v["continuation"]["digest"].as_str()
-                                                == Some(r.as_str()))
-                                    {
-                                        found = true;
-                                        break;
-                                    }
-                                } else if k.contains(":msg:") && v.is_object()
+                                if k.starts_with("call:")
+                                    && v.is_object()
+                                    && is_closed_artifact_producer(v)
+                                    && v["evidence"]["artifactRef"].as_str() == Some(r.as_str())
+                                {
+                                    found = true;
+                                    origin_call_ref = v["callRef"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
+                                    break;
+                                }
+                            }
+                        }
+                        if !found && !is_p1 {
+                            for (k, v) in recs {
+                                if k.contains(":msg:")
+                                    && v.is_object()
                                     && let Some(parts) = v["parts"].as_array()
                                     && parts.iter().any(|p| {
-                                        p["artifactRef"].as_str() == Some(stripped_p1)
-                                            || p["sha256"].as_str() == Some(stripped_p1)
+                                        p["artifactRef"].as_str() == Some(r.as_str())
+                                            || p["sha256"].as_str() == Some(r.as_str())
                                     })
                                 {
                                     found = true;
@@ -233,8 +247,15 @@ impl Session {
                             return Err(Error::new("artifact-not-found", 404)
                                 .with_details(json!({"artifactRef": r})));
                         }
+                        if let Some(orig_cr) = origin_call_ref {
+                            artifact_origins.insert(r.clone(), orig_cr);
+                        }
                     }
                 }
+                let origin_source_call_ref: Option<String> = clean_artifact_refs
+                    .as_ref()
+                    .and_then(|refs| refs.iter().find_map(|r| artifact_origins.get(r)))
+                    .cloned();
 
                 let lc = conv["lifecycle"].as_str().unwrap_or("idle");
                 let drv_running = self.is_driver_running(&cid);
@@ -251,6 +272,12 @@ impl Session {
                         &opts.content,
                         opts.data.as_ref(),
                         clean_artifact_refs.as_deref(),
+                        origin_source_call_ref.as_deref(),
+                        if artifact_origins.is_empty() {
+                            None
+                        } else {
+                            Some(&artifact_origins)
+                        },
                         clean_coalesce_key.as_deref(),
                         wake,
                     );

@@ -4,28 +4,28 @@
 
 ## 架构位置与职责边界
 
-本模块处于零依赖的基础契约层：
+本模块处于零依赖的基础契约层（L0）：
 
 - **统一错误码与状态提示**：`ServiceError` 携带跨语言一致的稳定字符串错误码 `code`、与传输层无关的 HTTP 状态提示值 `status`（如 `400`、`403`、`404`、`409`、`413`、`503`）以及可选的受限诊断字典 `details`。
 - **模型协议错误分离**：`ModelError` 由 [llm/](../llm/README.md) 在模型调用失败时抛出，携带归一化错误码 `code`、是否可重试标志 `retryable`、可选退避提示 `retryAfterMs` 及受限上游诊断 `details`；由 [runtime/execution/](../runtime/execution/README.md) 根据重试策略和轮次状态决定继续重试或收敛为业务失败。
-- **零敏感数据外泄**：`details` 仅允许包含调用方有权获知的结构化定位字段（如 `constraint`、`limit`、`actual`、`conversationId` 或经严格过滤的上游错误 `type` token），原始异常可挂载在标准 `Error.cause` 上供宿主内部日志诊断，绝不将工具参数正文、模型密钥或本地路径拼入公开 `details`。
+- **零敏感数据外泄**：`details` 仅允许包含调用方有权获知的结构化定位字段（如 `constraint`、`limit`、`actual`、`conversationId`、`profileId`、`skillId`、`toolName` 或经严格过滤的上游错误 `type` token），原始异常可挂载在标准 `Error.cause` 上供宿主内部日志诊断，绝不将工具参数正文、模型密钥或本地路径拼入公开 `details`。
 
-## 核心错误码分类
+## 核心错误码分类（v0.9.0）
 
 | 领域 | 代表性 `code` | 默认 `status` | 触发场景 |
 |---|---|---|---|
-| 授权与访问控制 | `forbidden`、`conversation-forbidden` | `403` | 宿主 `authorize` 返回 `false`，或跨对话材料读取被明确拒绝 |
-| 授权不可用 | `authorization-unavailable` | `503` | 宿主 `authorize` 返回非布尔值（暂不可确认） |
-| 会话生命周期与并发冲突 | `session-not-found` / `session-busy`、`volume-already-open`、`input-limit`、`nothing-to-cancel`、`loop-stopped`、`submitter-conflict` | `404` / `409` | 打开或删除不存在的会话；删除忙碌会话；数据卷被另一进程占用；超出单输入限制或无可取消目标；重试声明的提交者与首次绑定缺失或不符 |
-| 时间线分支与 `rewind` | `rewind-busy`、`rewind-id-conflict`、`stale-branch`、`rewind-point-not-found`、`invalid-branch-id`、`invalid-head` | `409` / `404` / `400` | 会话忙碌时发起 `rewind`；同 `operationId` 参数冲突；`expectedHead` 已过期；安全点不存在或分支参数非法 |
-| 实现绑定与配置 | `implementation-incompatible`、`implementation-mismatch`、`invalid-configuration`、`unsupported-capability` | `409` / `400` | 恢复时绑定指纹与当前部署不一致；`rebind` 目标哈希不匹配；配置项越界或当前通道不支持该能力 |
-| 存储、凭证与大小限制 | `corrupt-session`、`storage-failed`、`invalid-credential`、`session-closed`、`record-too-large` | `503` / `413` | JSONL 日志损坏或引用失配；磁盘写入/`fsync` 失败；凭证解析失败；单批记录或附件超过上限 |
-| 装配与输入校验 | `invalid-*`（含 `invalid-submitter`）、`unknown-provider`、`unknown-channel` | `400` / `404` | 声明参数非法、提交者不是两个非空字符串、未知模型服务商或未知通道 |
-| MCP 提交者断言 | `submitter-required`、`submitter-attestation-failed` | `400` | 受保护 MCP 工具没有唯一可信提交者；签发失败、派发门缺失或调用已失去出站资格。公开错误不附带身份或签发异常 |
+| 服务器装配与表面校验 | `invalid-server-config`、`invalid-provider`、`invalid-provider-id`、`invalid-provider-url`、`invalid-endpoint`、`invalid-auth`、`invalid-model`、`invalid-models`、`invalid-output-limit-field`、`unsupported-provider`、`duplicate-provider`、`invalid-profile`、`duplicate-profile`、`invalid-tool`、`reserved-tool-name`、`tool-name-conflict`、`tool-not-registered`、`invalid-skill`、`invalid-skill-id`、`skill-not-registered` | `400` / `409` | 构造 `AgentServer`、`defineProfile`、`defineTool`、技能解析/发现或 `updateSurface` 时声明非法、冲突或引用未注册资源 |
+| 运行期表面热更新与重入 | `surface-in-use`、`model-in-use`、`skill-in-use`、`reentrant-surface-update`、`tool-group-not-found` | `409` / `404` | 试图移除或破坏性替换正在被活动/暂停/排队分支引用的 Profile、模型、工具或技能；在 `CommitMutex` 临界区内重入调用表面变更；未知工具组 |
+| 会话生命周期、锁与分叉 | `session-not-found`、`session-already-open`、`volume-already-open`、`session-busy`、`session-closed`、`session-schema-unsupported`、`session-token-quota-reached`、`safe-point-not-found` | `404` / `409` / `503` | 打开或删除不存在的会话；数据卷或会话已被其他进程/实例占用；会话忙碌时删除或全量操作；旧 Schema 版本不兼容；达到会话 Token 配额或分叉安全点不存在 |
+| 时间线分支、`rewind` 与 `rebind` | `branch-not-found`、`point-not-found`、`stale-branch`、`request-id-conflict`、`implementation-incompatible`、`implementation-mismatch`、`profile-not-found`、`invalid-instruction-preset`、`invalid-settle-preset` | `404` / `409` / `400` | 分支或安全点不存在；`expectedHead` 已过期；同 `operationId` / `requestId` 参数冲突；冷打开结构指纹 v6 不兼容或 `rebind()` 目标不匹配/引用缺失 |
+| 对话、指令与工具/技能策略 | `conversation-not-found`、`conversation-closed`、`target-closed`、`invalid-directive`、`conflicting-behaviors`、`model-not-allowed`、`modality-not-supported`、`invalid-effort`、`effort-not-supported`、`max-output-tokens-exceeded`、`tool-outside-pool`、`tool-not-allowed`、`skill-not-allowed`、`skill-not-found`、`invalid-spawn-resolution`、`profile-not-allowed`、`max-depth-exceeded`、`reparent-disabled`、`reparent-cycle`、`not-descendant`、`deadlock-detected` | `400` / `403` / `404` / `409` | 对话不存在或已关闭；指令槽位冲突或非法；模型/模态/思考强度/技能/工具超出当前对话边界；`resolveSpawn` 返回非法；子对话委派、重挂或同步观测触发环路/深度/权限限制 |
+| 工具执行、审批、证据与后台任务 | `invalid-arguments`、`invalid-tool-result`、`artifact-not-found`、`artifact-unavailable`、`background-task-not-found`、`result-unknown`、`interaction-not-found`、`interaction-already-settled`、`cancelled`、`deadline`、`stream-idle-timeout` | `400` / `404` / `409` / `503` | 工具参数或返回值非法；证据附件不存在或校验损坏；后台任务不可见或结果未知；HITL 交互项不存在或已以不同载荷终结；轮次取消、超时或流空闲超时 |
+| 存储、观测与内部故障 | `corrupt-session`、`storage-failed`、`invalid-change`、`invalid-json`、`record-too-large`、`call-not-found`、`response-not-found`、`usage-overflow`、`slow-observer`、`internal-error` | `400` / `404` / `413` / `503` | JSONL/技能快照/附件损坏或摘要失配；磁盘写入/`fsync`/锁故障；单批记录超过 1 MiB；观测流消费过慢触发背压断开 |
+| 模型协议错误（`ModelError`） | `context-overflow`、`rate-limit`、`model-auth`、`invalid-request`、`model-error`、`transport`、`invalid-stream`、`incomplete-stream`、`invalid-usage`、`unsupported-finish-reason`、`model-output-too-large`、`model-stream-too-large` | —（`retryable` 标志） | 上游 OpenAI/Anthropic 协议返回认证、限流、上下文溢出、传输中断、畸形流帧或超出语义/流字节上限 |
 
 ## 文件说明
 
 | 文件 | 功能说明 |
 |---|---|
-| [serviceError.ts](serviceError.ts) | 定义并导出 `ServiceError` 类（继承自 `Error`，包含 `code`、`status`、可选非空对象 `details` 与可选 `cause`） |
-| [modelError.ts](modelError.ts) | 定义并导出 `ModelError` 类（继承自 `Error`，包含 `code`、`retryable`、可选 `retryAfterMs` 与可选 `details`） |
+| [serviceError.ts](serviceError.ts) | 定义并导出 `ServiceError` 类（继承自 `Error`，包含 `code`、`status` 与可选 `details`） |
+| [modelError.ts](modelError.ts) | 定义并导出 `ModelError` 类（继承自 `Error`，包含 `code`、`retryable`、`retryAfterMs` 与可选受限上游诊断 `details`） |

@@ -5,14 +5,17 @@ import json
 from typing import Any, Callable
 
 from ...definitions.profile import DEFAULT_ASK_TIMEOUT_MS
+from ...definitions.skill import SKILL_INLINE_RECEIPT_BYTES, is_valid_skill_id
 from ...definitions.tool import DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND
 from ...errors import ServiceError
-from ...records.conversation import conversation_change, load_session_overrides
-from ...surface.skills import load_skill_body, search_discoverable_skills
+from ...records.conversation import load_session_overrides
+from ...surface.skills import (
+    DEFAULT_SEARCH_SKILLS_LIMIT,
+    search_snapshot_skills,
+)
 from ...surface.snapshot import HostSurfaceSnapshot, compose_turn_surface
 from ...surface.tool_pool import resolve_conversation_tool_states
 from ...util.json_copy import clone
-from ...util.time import now
 from ..collaboration.ask import parse_ask_arguments, run_conversation_ask
 from ..collaboration.cancel import parse_cancel_arguments, run_conversation_cancel
 from ..collaboration.inbox import load_queued_inbox
@@ -30,7 +33,13 @@ from ..scheduler.background import execute_background_task_tool
 from ..scheduler.turn_scheduler import ScheduledCall
 from ..taskboard import execute_task_board_tool
 from ..tools.arguments import reference_prepared
-from ..tools.evidence import read_artifact_slice
+from ..tools.evidence import (
+    DEFAULT_READ_ARTIFACT_LIMIT,
+    address_display,
+    read_artifact_page,
+    store_evidence,
+)
+from ..tools.projection import build_skill_overflow_preview
 from ..tools.records import call_change, error_content
 from ..tools.submit_turn_output import evaluate_turn_output
 from .boundary import CallbackContext, conv_meta_pair
@@ -646,11 +655,12 @@ def schedule_builtin_call(batch_ctx: Any, entry: dict[str, Any], tdef: Any, raw_
                     dispatch_started=False,
                 )
                 return
-            out_content, out_ev, out_disc = await execute_builtin_tool(
+            out_content, out_ev, out_disc, out_cont = await execute_builtin_tool(
                 driver,
                 _sys,
                 _rp,
                 batch_ctx.profile,
+                call_ref=_e["callRef"],
                 pinned_core=batch_ctx.pinned_core,
             )
             await batch_ctx.commit_call_terminal(
@@ -659,6 +669,7 @@ def schedule_builtin_call(batch_ctx: Any, entry: dict[str, Any], tdef: Any, raw_
                 content=out_content,
                 is_error=False,
                 evidence=out_ev,
+                continuation=out_cont,
                 discovery=out_disc,
                 prepared=_rp,
                 dispatch_started=True,
@@ -710,32 +721,42 @@ async def execute_builtin_tool(
     raw_parsed: Any,
     profile: Any,
     *,
+    call_ref: str = "",
     pinned_core: HostSurfaceSnapshot | None = None,
-) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+) -> tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
     host = driver.host
     cid = driver.cid
 
     if system_role == "read-artifact":
-        if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("callRef"), str):
-            raise ServiceError("invalid-arguments")
-        offset = raw_parsed.get("offset", 0)
-        limit = raw_parsed.get("limit", 8_000)
-        if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
-            raise ServiceError("invalid-arguments")
-        res = read_artifact_slice(
+        if not isinstance(raw_parsed, dict):
+            raise ServiceError("invalid-arguments", 400)
+        extra = set(raw_parsed) - {"artifactRef", "offset", "limit"}
+        if extra:
+            raise ServiceError("invalid-arguments", 400, {"unknownFields": sorted(extra)})
+        artifact_ref = raw_parsed.get("artifactRef")
+        if not isinstance(artifact_ref, str) or not artifact_ref:
+            raise ServiceError("invalid-arguments", 400, {"field": "artifactRef"})
+        offset = raw_parsed["offset"] if "offset" in raw_parsed else 0
+        limit = raw_parsed["limit"] if "limit" in raw_parsed else DEFAULT_READ_ARTIFACT_LIMIT
+        if type(offset) is not int or offset < 0:
+            raise ServiceError("invalid-arguments", 400, {"field": "offset"})
+        if type(limit) is not int or limit < 1:
+            raise ServiceError("invalid-arguments", 400, {"field": "limit"})
+        page, encoded = read_artifact_page(
             records=host.records,
             artifacts_dir=host.artifacts_dir,
             caller_cid=cid,
-            call_ref=raw_parsed["callRef"],
+            artifact_ref=artifact_ref,
             offset=offset,
             limit=limit,
         )
-        return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None
+        # Terminal self-capping bypass: inline <= 8192 UTF-8 JSON bytes, NEVER re-truncated, NO continuation!
+        return encoded, {"value": page}, None, None
 
     if system_role == "recall":
         parsed = parse_recall_arguments(raw_parsed)
         res = await run_recall_context(parsed, host=host, conversation_id=cid)
-        return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None, None
 
     if system_role == "search-tools":
         if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("query"), str):
@@ -779,58 +800,116 @@ async def execute_builtin_tool(
             json.dumps(res, ensure_ascii=False, separators=(",", ":")),
             {"value": res},
             {"admitted": admitted_names},
+            None,
         )
 
     if system_role == "skill-search":
-        if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("query"), str):
-            raise ServiceError("invalid-arguments")
-        limit = int(raw_parsed.get("limit", 8))
-        hits = search_discoverable_skills(profile, raw_parsed["query"], limit=limit)
-        res = {"skills": hits}
-        return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None
+        if not isinstance(raw_parsed, dict):
+            raise ServiceError("invalid-arguments", 400)
+        extra = set(raw_parsed) - {"query", "prefix", "limit"}
+        if extra:
+            raise ServiceError("invalid-arguments", 400, {"unknownFields": sorted(extra)})
+        query_val = raw_parsed.get("query")
+        prefix_val = raw_parsed.get("prefix") if "prefix" in raw_parsed else None
+        limit_val = raw_parsed["limit"] if "limit" in raw_parsed else DEFAULT_SEARCH_SKILLS_LIMIT
+        conv = host.get_conversation(cid)
+        loaded_skills = list((conv or {}).get("activeBinding", {}).get("loadedSkills") or ())
+        skill_snap = (
+            driver._pinned_skill_snapshot
+            if getattr(driver, "_pinned_skill_snapshot", None) is not None
+            else host.skill_snapshot
+        )
+        res = search_snapshot_skills(
+            profile_id=profile.id,
+            loaded_skill_ids=loaded_skills,
+            skill_snapshot=skill_snap,
+            query=query_val,
+            prefix=prefix_val,
+            limit=limit_val,
+        )
+        return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None, None
 
     if system_role == "skill-load":
-        if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("skillId"), str):
-            raise ServiceError("invalid-arguments")
-        sid = raw_parsed["skillId"]
-        knowledge = profile.knowledge or {}
-        allowed_ids = set(knowledge.get("onDemandSkills") or [])
-        disc = knowledge.get("discoverableSkills") or {}
-        for e in disc.get("entries") or []:
-            allowed_ids.add(e["id"])
-        if sid not in allowed_ids:
-            raise ServiceError("invalid-arguments", 404, {"skillId": sid})
-        content = load_skill_body(profile, sid, host.skill_snapshot)
-        if content is None:
-            raise ServiceError("invalid-arguments", 404, {"skillId": sid})
+        if not isinstance(raw_parsed, dict):
+            raise ServiceError("invalid-arguments", 400)
+        extra = set(raw_parsed) - {"id"}
+        if extra or "id" not in raw_parsed:
+            raise ServiceError("invalid-arguments", 400)
+        sid = raw_parsed.get("id")
+        if not is_valid_skill_id(sid):
+            raise ServiceError("invalid-arguments", 400, {"field": "id"})
+        assert isinstance(sid, str)
 
-        def _record_skill() -> None:
-            live = host.get_conversation(cid)
-            if live is None:
-                return
-            upd = clone(live)
-            loaded = list(upd["activeBinding"].get("loadedSkills") or [])
-            if sid not in loaded:
-                loaded.append(sid)
-                upd["activeBinding"]["loadedSkills"] = loaded
-                upd["updatedAt"] = now()
-                host.commit_changes([conversation_change(upd)])
+        skill_snap = (
+            driver._pinned_skill_snapshot
+            if getattr(driver, "_pinned_skill_snapshot", None) is not None
+            else host.skill_snapshot
+        )
+        allowed_ids = set(skill_snap.profile_allowed_skill_ids(profile.id)) if skill_snap is not None else set()
+        if skill_snap is None or sid not in allowed_ids or sid not in skill_snap.skills:
+            raise ServiceError("skill-not-found", 404, {"skillId": sid})
 
-        await host.run_with_commit_lock(_record_skill)
-        res = {"skillId": sid, "loaded": True, "length": len(content)}
-        return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None
+        # Verify CAS blob & SHA-256 (missing/symlink/tampered -> 503 corrupt-session)
+        body = skill_snap.read_body(sid)
+        meta_entry = skill_snap.skills[sid]
+        skill_name = meta_entry.get("name") or sid.rsplit("/", 1)[-1]
+        skill_desc = meta_entry["description"]
+        compatibility = meta_entry.get("compatibility")
+        raw_res = meta_entry.get("resources")
+        res_paths = (
+            [r["path"] for r in raw_res if isinstance(r, dict) and isinstance(r.get("path"), str)]
+            if isinstance(raw_res, list)
+            else []
+        )
+
+        # KV-Cache-Safe tail tool receipt: NEVER mutates activeBinding["loadedSkills"] or System Prompt Layer 3!
+        receipt_obj: dict[str, Any] = {
+            "id": sid,
+            "name": skill_name,
+            "description": skill_desc,
+        }
+        if compatibility:
+            receipt_obj["compatibility"] = compatibility
+        if res_paths:
+            receipt_obj["resources"] = res_paths
+        receipt_obj["content"] = body
+
+        encoded = json.dumps(receipt_obj, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) <= SKILL_INLINE_RECEIPT_BYTES:
+            ev = store_evidence(receipt_obj, host.artifacts_dir)
+            return encoded, ev, None, None
+
+        # Overflow (> 32 KiB): persist raw UTF-8 body via address_display as p1. artifact + <= 8192 B preview JSON!
+        continuation, body_bytes = address_display(
+            body,
+            host.artifacts_dir,
+            session_id=host.session_id,
+            call_ref=call_ref,
+            kind="projection",
+        )
+        preview_obj, preview_encoded = build_skill_overflow_preview(
+            skill_id=sid,
+            name=skill_name,
+            description=skill_desc,
+            compatibility=compatibility,
+            resources=res_paths or None,
+            body_bytes=body_bytes,
+            artifact_ref=continuation["p1"],
+        )
+        return preview_encoded, {"value": preview_obj}, None, continuation
 
     if system_role == "background-task":
         out_str = await execute_background_task_tool(host.background_tasks, cid, raw_parsed)
-        return out_str, {"value": json.loads(out_str)}, None
+        return out_str, {"value": json.loads(out_str)}, None, None
 
     if system_role == "task-board":
-        return await execute_task_board_tool(
+        tb_content, tb_ev, tb_disc = await execute_task_board_tool(
             host=host,
             conversation_id=cid,
             profile=profile,
             raw_parsed=raw_parsed,
             current_step=driver.quota_tracker.steps,
         )
+        return tb_content, tb_ev, tb_disc, None
 
     raise ServiceError("unknown-tool", 400)

@@ -965,7 +965,7 @@ def test_multimodal_images_inline_vs_artifact_bin_tool_parts_tile_budget_and_mod
 
             # P0-1: ChatCompletions wire encoding injects image_url on real user ONLY and NEVER fabricates role: "user"
             # after role: "tool" — instead appends deterministic placeholder in-place inside role: "tool"!
-            from solaris_agent.runtime.tools.projection import MAX_MODEL_TOOL_RECEIPT_CHARS, projected_content
+            from solaris_agent.runtime.tools.projection import MODEL_OUTPUT_BYTES, projected_content
             from solaris_agent.llm.chat_completions import _wire_input as chat_wire
 
             step2_wire = chat_wire(captured_payloads[1])
@@ -976,22 +976,25 @@ def test_multimodal_images_inline_vs_artifact_bin_tool_parts_tile_budget_and_mod
                 in step2_wire["messages"][-1]["content"]
             )
 
-            # P1-2(2): to_model_parts text blocks MUST also obey MAX_MODEL_TOOL_RECEIPT_CHARS truncation!
+            # P1-2(2): to_model_parts text blocks MUST also obey MODEL_OUTPUT_BYTES (8192 UTF-8 bytes) truncation!
             trunc_proj = projected_content(
                 big_text_tool,
                 {"value": {"ok": True}},
                 {"ok": True},
                 call_ref="cref_big_parts",
                 artifacts_dir=sess.artifacts_dir,
+                session_id=sess.session_id,
             )
             assert trunc_proj["continuation"] is not None
-            assert trunc_proj["continuation"]["truncated"] is True
             assert trunc_proj["continuation"]["p1"].startswith("p1.")
+            assert trunc_proj["continuation"]["bytes"] > MODEL_OUTPUT_BYTES
             text_parts_after = [p for p in trunc_proj["parts"] if p["type"] == "text"]
             assert len(text_parts_after) == 1
+            assert len(text_parts_after[0]["text"].encode("utf-8")) <= MODEL_OUTPUT_BYTES
             env_parsed = json.loads(text_parts_after[0]["text"])
             assert env_parsed["truncated"] is True
-            assert len(env_parsed["preview"]) == MAX_MODEL_TOOL_RECEIPT_CHARS
+            assert env_parsed["nextOffset"] == len(env_parsed["preview"].encode("utf-8"))
+            assert env_parsed["nextOffset"] > 0
 
             # 4. Visual tile token estimation: 32 KiB 1024x1024 PNG == 4*170+85 = 765 tokens (NOT ~15,000 Base64 tokens!),
             # unknown-dimension image == 1600 tokens!
@@ -1678,7 +1681,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
                             "toolCalls": [{
                                 "id": "ra_ev_1",
                                 "name": "read_artifact",
-                                "arguments": json.dumps({"callRef": parsed_inb["artifactRefs"][0], "offset": 0, "limit": 40}),
+                                "arguments": json.dumps({"artifactRef": parsed_inb["artifactRefs"][0], "offset": 0, "limit": 40}),
                             }],
                             "usage": {"input": 20, "output": 5},
                         }
@@ -1785,7 +1788,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             await sess.when_idle(timeout_s=5.0)
             ra_fact = [f for f in sess.tool_facts("c_reader") if f["name"] == "read_artifact"][0]
             assert ra_fact["status"] == "succeeded"
-            assert "LARGE_ARTIFACT_PAYLOAD_" in sess.tool_value(ra_fact["callRef"])["content"]
+            assert "LARGE_ARTIFACT_PAYLOAD_" in sess.tool_value(ra_fact["callRef"])["text"]
 
             # 2. High-frequency ticks coalesce by coalesce_key WITHOUT cancelling pending ask_user!
             await main_h.submit("ask-first")

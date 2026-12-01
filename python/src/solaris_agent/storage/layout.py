@@ -14,10 +14,17 @@ StorageLayoutMode = Literal["per-session-dir", "flat"]
 DEFAULT_LOCK_FILE = ".lock"
 DEFAULT_SESSIONS_DIR = "sessions"
 DEFAULT_JOURNAL_FILE = "journal.jsonl"
+SKILL_BLOBS_DIR = ".skill-blobs"
 
 _SESSION_ID_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _RESERVED_PER_SESSION_NAMES = frozenset({"artifacts", "index", "skills.json"})
 _RESERVED_FLAT_LOCK_SUFFIXES = (".jsonl", ".artifacts", ".index", ".skills.json")
+_SKILL_BLOBS_LOCK_COLLISIONS = frozenset({
+    SKILL_BLOBS_DIR,
+    f"{SKILL_BLOBS_DIR}-journal",
+    f"{SKILL_BLOBS_DIR}-wal",
+    f"{SKILL_BLOBS_DIR}-shm",
+})
 _WINDOWS_ILLEGAL_CHARS = frozenset('<>:"|?*')
 _WINDOWS_RESERVED_DEVICES = frozenset({
     "con",
@@ -66,7 +73,6 @@ class SessionPaths:
     session_dir: Path | None
     journal_path: Path
     artifacts_dir: Path
-    response_artifacts_dir: Path
     index_dir: Path
     skills_path: Path
     lock_dir: Path
@@ -200,6 +206,19 @@ def resolve_storage_options(raw: StorageOptions | dict[str, Any] | None) -> Stor
     lock_lower = lock_file.lower()
     journal_lower = journal_file.lower()
 
+    # Reject collisions with volume-level CAS skill blob store `.skill-blobs` and SQLite sidecars
+    # under BOTH `volume` and `session` lock scopes.
+    if sessions_dir and sessions_dir.split("/", 1)[0].lower() == SKILL_BLOBS_DIR:
+        raise _invalid_config("storage.sessionsDir", "conflicts-with-skill-blobs")
+    if lock_lower in _SKILL_BLOBS_LOCK_COLLISIONS:
+        raise _invalid_config("storage.lockFile", "conflicts-with-skill-blobs")
+    if (
+        f"{lock_lower}-journal" == SKILL_BLOBS_DIR
+        or f"{lock_lower}-wal" == SKILL_BLOBS_DIR
+        or f"{lock_lower}-shm" == SKILL_BLOBS_DIR
+    ):
+        raise _invalid_config("storage.lockFile", "conflicts-with-skill-blobs")
+
     # Reject case-insensitive lock_file collisions with session data layout entries.
     if layout == "per-session-dir":
         if journal_lower in _RESERVED_PER_SESSION_NAMES:
@@ -242,6 +261,11 @@ def resolve_storage_options(raw: StorageOptions | dict[str, Any] | None) -> Stor
     )
 
 
+def skill_blobs_dir_of(data_dir: str | Path) -> Path:
+    """Volume-level lock-free content-addressed skill blob directory ``<dataDir>/.skill-blobs``."""
+    return Path(data_dir) / SKILL_BLOBS_DIR
+
+
 def sessions_root_of(data_dir: str | Path, storage: StorageOptions) -> Path:
     """Root directory where sessions are stored under ``data_dir``."""
     base = Path(data_dir)
@@ -266,7 +290,6 @@ def session_paths_of(
             session_dir=session_dir,
             journal_path=session_dir / storage.journal_file,
             artifacts_dir=artifacts_dir,
-            response_artifacts_dir=artifacts_dir,
             index_dir=session_dir / "index",
             skills_path=session_dir / "skills.json",
             lock_dir=session_dir,
@@ -286,7 +309,6 @@ def session_paths_of(
         session_dir=None,
         journal_path=root / f"{session_id}.jsonl",
         artifacts_dir=artifacts_dir,
-        response_artifacts_dir=artifacts_dir,
         index_dir=root / f"{session_id}.index",
         skills_path=root / f"{session_id}.skills.json",
         lock_dir=root,

@@ -28,12 +28,9 @@ export type CallContinuation = {
 export type CallSchedule = {
   batchRef: string;
   callId: string;
-  queueId?: number;
-  forceSerial?: boolean;
   ack?: 'queued' | 'running';
   content?: string;
   terminalOrder?: number;
-  awaitingSend?: true;
   originRefs?: readonly string[];
   deliveredRef?: string;
   askRequestRef?: string;
@@ -60,7 +57,6 @@ export type CallRecord = {
   receiptIsError?: boolean;
   error?: { code: string; message?: string; details?: Record<string, unknown> };
   discovery?: { requestRef: string; candidates: readonly { name: string; fingerprint: string }[] };
-  skillHits?: readonly { id: string; description: string; whenToUse: string }[];
   backgroundOriginRefs?: readonly string[];
   turnId: string;
   requestId: string;
@@ -94,7 +90,6 @@ export function parseCall(callRef: string, value: unknown): CallRecord {
   if (value.receiptParts !== undefined && !Array.isArray(value.receiptParts)) throw corrupt();
   if (value.receiptIsError !== undefined && typeof value.receiptIsError !== 'boolean') throw corrupt();
   if (value.discovery !== undefined) parseDiscovery(value.discovery, value.name, value.status);
-  if (value.skillHits !== undefined) parseSkillHits(value.skillHits, value.name, value.status);
   if (value.backgroundOriginRefs !== undefined) parseBackgroundOriginRefs(value.backgroundOriginRefs, callRef, value.name, value.status);
   if (value.schedule !== undefined) parseCallSchedule(value.schedule, callRef, value.name, value.status);
   const call = value as CallRecord;
@@ -107,29 +102,19 @@ export function isCallResultProducer(call: CallRecord): boolean {
   return call.status === 'succeeded' || (call.status === 'backgrounded' && call.schedule?.content !== undefined && call.evidence != null);
 }
 
-export function mayAwaitToolReceipt(callRef: string, value: unknown): boolean {
-  if (!isJsonObject(value)) return false;
-  if (value.schedule === undefined) return value.status === 'running';
-  const record = parseCall(callRef, value);
-  return record.schedule?.ack === undefined && (record.status === 'running' || record.schedule?.content !== undefined);
-}
-
 function parseCallSchedule(value: unknown, callRef: string, name: string, status: string): void {
   if (!isJsonObject(value) || typeof value.batchRef !== 'string' || value.batchRef === ''
     || typeof value.callId !== 'string' || value.callId === '') throw corrupt();
-  if (value.queueId !== undefined && !positiveInteger(value.queueId)) throw corrupt();
-  if (value.forceSerial !== undefined && typeof value.forceSerial !== 'boolean') throw corrupt();
   if (value.ack !== undefined && value.ack !== 'queued' && value.ack !== 'running') throw corrupt();
   if (value.content !== undefined && (status === 'running' || typeof value.content !== 'string'
     || Buffer.byteLength(value.content, 'utf8') > MODEL_OUTPUT_BYTES || !canPersist(value.content))) throw corrupt();
   if (value.terminalOrder !== undefined && (status === 'running' || !positiveInteger(value.terminalOrder))) throw corrupt();
-  if (value.awaitingSend !== undefined && (status === 'running' || value.awaitingSend !== true || value.forceSerial !== true)) throw corrupt();
   if (value.originRefs !== undefined) {
     if (name !== 'background_task' || status !== 'succeeded') throw corrupt();
     parseOriginRefs(value.originRefs, callRef, SCHEDULE_ORIGIN_REFS_MAX);
   }
   if (value.deliveredRef !== undefined && (!Array.isArray(value.originRefs) || !value.originRefs.includes(value.deliveredRef))) throw corrupt();
-  if (value.askRequestRef !== undefined && ((name !== 'conversation_ask' && name !== 'conversation_message') || status !== 'succeeded' || !isUuid(value.askRequestRef))) throw corrupt();
+  if (value.askRequestRef !== undefined && (name !== 'conversation_ask' || status !== 'succeeded' || !isUuid(value.askRequestRef))) throw corrupt();
 }
 
 function positiveInteger(value: unknown): boolean {
@@ -180,42 +165,7 @@ function parseDiscovery(value: unknown, name: string, status: string): void {
   }
 }
 
-function parseSkillHits(value: unknown, name: string, status: string): void {
-  if (name !== 'search_skills' || status !== 'succeeded' || !Array.isArray(value)) throw corrupt();
-  for (const item of value) {
-    if (!isJsonObject(item) || Object.keys(item).length !== 3) throw corrupt();
-    if (typeof item.id !== 'string' || item.id === '' || typeof item.description !== 'string' || typeof item.whenToUse !== 'string') throw corrupt();
-  }
-}
-
 function parseRecallRequestRef(value: unknown, name: string): void {
   if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) throw corrupt();
-  if (name !== 'recall_context' && name !== 'recall') throw corrupt();
-}
-
-export function loadCalls(records: ReadonlyMap<string, unknown>): Map<string, CallRecord> {
-  const calls = new Map<string, CallRecord>();
-  for (const [key, value] of records) {
-    if (!key.startsWith('call:')) continue;
-    const record = parseCall(key.slice('call:'.length), value);
-    calls.set(record.callRef, record);
-  }
-  return calls;
-}
-
-export function countTurnCalls(records: ReadonlyMap<string, unknown>, turnId: string): number {
-  let used = 0;
-  for (const [id, value] of records) {
-    if (id.startsWith('call:') && isJsonObject(value) && value.turnId === turnId) used += 1;
-  }
-  return used;
-}
-
-export function callsAlreadyClosed(records: ReadonlyMap<string, unknown>, changes: readonly Change[]): boolean {
-  for (const change of changes) {
-    if (!change.id.startsWith('call:')) continue;
-    const committed = records.get(change.id);
-    if (isJsonObject(committed) && committed.status !== 'running') return true;
-  }
-  return false;
+  if (name !== 'recall_context') throw corrupt();
 }

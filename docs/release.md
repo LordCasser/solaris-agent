@@ -4,9 +4,9 @@
 
 ## 当前发布概览
 
-- **当前本地发布基线（`0.8.0`）**　三语言包与锁文件统一升至 `0.8.0`，交付单一原子热更新 `server.updateSurface(patch)`、中性 `toolPool`（默认 `'locked'` / 可选 `'dynamic'`，取代 `birthTools`）、统一工具分类（`owner`/`kind`/`group`/`delivery`）、三层会话覆盖栈 `session.setOverrides`（`memory > session > HostSurface`）与 6 态 `session.listTools`、保 KV Cache 的 Layer 7 `<tool_changes>` 差量通知与按需 `search_tools`、3 点执行前复检（`tool-disabled`/`tool-changed`）、第 14 类 `tools_changed` 事件、双模式 `sideband.toolsMode: 'inherit' | 'disabled'` 以及 `SESSION_SCHEMA_VERSION = 5` 零副作用 `409 session-schema-unsupported` 预检，涉及 6 项共同 Schema 升版（`conversation-runtime@0.4.0`、`session-configuration@0.5.0`、`tool-conversations@0.7.0`、`conversation-delegation@0.6.0`、`sideband-and-collaboration@0.2.0`、`session-service@0.8.0`）。[变更与升级说明](../CHANGELOG.md)
-- **最近带附注 tag 的发布基线**：`0.2.0`（附注 tag `v0.2.0` 指向提交 `ffc4342`）。在该基线中，三语言包版本统一为 `0.2.0`，`workflow-channel` 与 `session-configuration` schema 为 `0.2.0`，其余 9 项为 `0.1.0`。
-- **首个发布基线**：`0.1.0`（附注 tag `v0.1.0` 指向提交 `4a8f68f`）。
+- **当前本地发布基线（`0.9.0`）**　三语言包与锁文件统一升至 `0.9.0`（核心零新增第三方依赖），交付独立 `agentskills.io` 磁盘发现与解析器（`discoverSkills`/`parseSkillDir`/`parseSkillMarkdown`）、服务器级 `HostSurface.skills` 与卷级无锁 CAS `.skill-blobs/<sha256>.md` + 轻量 `skills.json` v2、统一两阶段子对话派生解析钩子 `resolveSpawn`（移除 `resolveSpawnMetadata`）与 `inheritSkills`、保 KV Cache 的 `load_skill({ id })`（32 KiB 内联 + `> 32 KiB` `p1.` 溢出，永不改写 Layer 3）与非静默两阶段披露、三语言统一终态自封顶 `read_artifact({ artifactRef, offset?, limit? })`（严格 `<= 8192` UTF-8 JSON 字节）、结构化 `implementation_hash`（Descriptor v6，软内容/技能热更零 `409`）与 `SESSION_SCHEMA_VERSION = 6`，并完成全仓 pre-v0.4–v0.8 遗留死代码与旧规格清理；涉及 5 项共同 Schema 升版（`session-configuration@0.6.0`、`conversation-runtime@0.5.0`、`conversation-delegation@0.7.0`、`tool-conversations@0.8.0`、`session-service@0.9.0`）。[变更与升级说明](../CHANGELOG.md)
+- **历史基线（`0.8.0`）**　动态 Host Surface（`updateSurface`）、中性 `toolPool`、统一工具分类、三层会话覆盖栈、Layer 7 `<tool_changes>`、`sideband.toolsMode` 与 `SESSION_SCHEMA_VERSION = 5`（tag `v0.8.0`）。
+- **最近带附注 tag 的早期基线**：`0.2.0`（附注 tag `v0.2.0` 指向提交 `ffc4342`）；**首个发布基线**：`0.1.0`（附注 tag `v0.1.0` 指向提交 `4a8f68f`）。
 - **许可证与分发范围**：本项目采用 **Proprietary / All rights reserved** 许可（见 [LICENSE](../LICENSE)）。三个语言包仅允许上传至私有 registry 或在书面许可下交付，不得发布到公共 npm、PyPI 或 crates.io。
 
 ## 版本递增规则
@@ -23,7 +23,7 @@
 
 - 已发布的版本号、tag 与归档记录不得原地修改。发现问题需要修正时，必须递增版本号发布新版本，并在 [CHANGELOG](../CHANGELOG.md) 中说明受影响的公开接口、schema、执行语义与升级步骤。
 - 开发过程中允许存在未发布的提交；正式发布前需一次性同步三语言清单文件（`package.json`、`pyproject.toml`、`Cargo.toml`）、锁文件（`package-lock.json`、`uv.lock`、`Cargo.lock`）、根 `README.md` 版本映射表及 `CHANGELOG.md`。
-- 应用声明的 `channel.version`（`contentVersion`）、`implementationHash` 以及单语言内部 JSONL 的 `version` 字段均与包版本和共同 schema 版本相互独立。
+- 应用声明的业务内容版本（`contentVersion`）、`implementationHash` 以及单语言内部 JSONL 的 `version` 字段均与包版本和共同 schema 版本相互独立。
 
 ## 发布前检查清单
 
@@ -74,6 +74,22 @@ shasum -a 256 dist/sdk/*
 构建核验结束后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本地编译产物。
 
 ## 发布记录
+
+### v0.9.0 本地发布基线（2026-12-01）
+
+| 项目 | 记录 |
+|---|---|
+| 整体与语言包版本 | 整体、TypeScript、Python、Rust 均为 `0.9.0`（核心零新增第三方依赖） |
+| 升版的 5 项共同 schema | `session-configuration@0.6.0`、`conversation-runtime@0.5.0`、`conversation-delegation@0.7.0`、`tool-conversations@0.8.0`、`session-service@0.9.0` |
+| 维持原版的 7 项共同 schema | `async-execution-engine@0.3.0`、`sideband-and-collaboration@0.2.0`、`context-compaction@0.2.0`、`human-interaction@0.1.0`、`timeline-branches@0.3.0`、`model-catalog@0.4.0`、`usage-statistics@0.3.0` |
+| 规格与代码独立审查 | 根规格经独立 `software-architect` 2 轮对抗审查并修补全部 5 P0 / 6 P1 / 4 P2 / R2-P1；三语言功能实现与全仓 pre-v0.4–v0.8 遗留清理（TS `-1,115L`、Python `-1,033L`、Rust `-2,537L`）各经 2–3 轮独立架构师代码审查全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，三语言 6 层 DAG 均保持 `0` 向上依赖、`0` SCC |
+| 交付状态 | 附注 tag `v0.9.0`（归档 [2026-12-01-v0-9-0-agent-skills-and-spawn-resolution](../openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/proposal.md)）；私有 registry 上传待执行 |
+
+| 语言验证 | 单元测试 / 集成测试 | 源码外分发产物消费验证 |
+|---|---|---|
+| TypeScript（Node >= 24） | `npm run check` + `npm test`：360 / 360 通过（108 文件 0 向上/0 SCC） | `npm run test:package`：PASS（`0.9.0`, 233 entries, 8 prompts） |
+| Python | `.venv/bin/python -m pytest -q tests`：205 passed, 249 subtests passed（105 文件 0 向上/0 SCC，`dependencies = []`） | `.venv/bin/python scripts/check-package.py`：OK（`solaris_agent-0.9.0-py3-none-any.whl`, 124 entries, 8 prompts） |
+| Rust | `cargo test --locked --all-targets --all-features`：255 passed, 0 failed（0 warnings）；`--all-targets`：253 passed, 0 failed（0 warnings；0 新增 crate；0 向上/0 SCC） | `python3 scripts/check-package.py`：OK（`solaris-agent-0.9.0.crate`, 181 entries, 8 prompts；已清理 `rust/target`） |
 
 ### v0.8.0 本地发布基线（2026-11-30）
 

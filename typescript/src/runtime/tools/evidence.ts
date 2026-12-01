@@ -19,7 +19,7 @@ export const CONTINUATION_REF = /^p1\.[0-9a-f]{64}$/;
 export const MAX_READ_BYTES = 8192;
 
 /** One bounded artifact page handed back to the model. */
-export type ArtifactPage = { artifactRef: string; text: string; nextOffset: number; done: boolean };
+export type ArtifactPage = { artifactRef: string; text: string; nextOffset: number; totalBytes: number; done: boolean };
 
 /** One complete, bounded JSON page and its exact final receipt encoding. */
 export type EncodedArtifactPage = { page: ArtifactPage; content: string };
@@ -28,7 +28,7 @@ export type EncodedArtifactPage = { page: ArtifactPage; content: string };
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function notFound(): ServiceError {
-  return new ServiceError('artifact-not-found', 503);
+  return new ServiceError('artifact-not-found', 404);
 }
 
 function unavailable(): ServiceError {
@@ -229,9 +229,9 @@ export function artifactBytes(artifactsDir: string, artifactRef: string): Buffer
 
 /** Read one continuation target's bytes back, verifying both digest and declared length.
 
-    Only called after `p1.` ownership resolved and both read gates passed. A
-    missing file, digest mismatch, or length mismatch is `artifact-unavailable`
-    (503), never conflated with an unaddressable reference (`artifact-not-found`). */
+    Only called after `p1.` ownership resolved. A missing file, digest
+    mismatch, or length mismatch is `artifact-unavailable` (503), never
+    conflated with an unaddressable reference (`artifact-not-found`). */
 export function continuationBytes(artifactsDir: string, continuation: CallContinuation): Buffer {
   let data: Buffer;
   try {
@@ -243,49 +243,63 @@ export function continuationBytes(artifactsDir: string, continuation: CallContin
   return data;
 }
 
-/** One bounded artifact read, always aligned to whole UTF-8 characters. */
-export function readArtifact(artifactsDir: string, artifactRef: string, offset: number, limit: number): ArtifactPage {
-  return encodeArtifactPage(artifactBytes(artifactsDir, artifactRef), artifactRef, offset, limit).page;
-}
-
-/** Read and encode one final bounded `read_artifact` page for either bare or `p1.` references. */
+/** Read and encode one final bounded `read_artifact` page for either owned bare or `p1.` references.
+ *  Ownership is verified by the caller prior to entry; missing or tampered backing files fail with `503 artifact-unavailable`. */
 export function readArtifactPage(artifactsDir: string, artifactRef: string, offset: number, limit: number, continuation?: CallContinuation): EncodedArtifactPage {
   if (!Number.isSafeInteger(offset) || offset < 0) throw invalidArguments();
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_READ_BYTES) throw invalidArguments();
-  const data = continuation === undefined ? artifactBytes(artifactsDir, artifactRef) : continuationBytes(artifactsDir, continuation);
-  return encodeArtifactPage(data, artifactRef, offset, limit);
+  if (!Number.isSafeInteger(limit) || limit < 1) throw invalidArguments();
+  const effectiveLimit = Math.min(MAX_READ_BYTES, limit);
+  let data: Buffer;
+  if (continuation === undefined) {
+    try {
+      data = artifactBytes(artifactsDir, artifactRef);
+    } catch {
+      throw unavailable();
+    }
+  } else {
+    data = continuationBytes(artifactsDir, continuation);
+  }
+  return encodeArtifactPage(data, artifactRef, offset, effectiveLimit);
 }
 
 /** Build one complete, bounded JSON page from raw UTF-8 bytes.
 
-    The slice satisfies both `limit` (raw UTF-8 byte ceiling, 1..8192) and
-    `maxJsonBytes` (final JSON tool-receipt UTF-8 byte ceiling, 8192). Starts
+    The slice satisfies both `effectiveLimit` (clamped to `1..8192`) and
+    `maxJsonBytes` (final JSON tool-receipt UTF-8 byte ceiling, `8192`). Starts
     align forward to a complete code point; ends align backward to a complete
-    code point. Starting at EOF returns an empty final page; any non-EOF page
-    must advance by at least one complete code point or fail `invalid-arguments`. */
+    code point. Starting at EOF returns an empty final page; when `start < totalBytes`
+    and `limit` (e.g. `1..3`) is smaller than the first code point width, `maxEnd`
+    advances to include that single complete UTF-8 code point so paging never stalls. */
 export function encodeArtifactPage(data: Buffer, artifactRef: string, offset: number, limit: number, maxJsonBytes = MAX_READ_BYTES): EncodedArtifactPage {
   if (!Number.isSafeInteger(offset) || offset < 0) throw invalidArguments();
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_READ_BYTES) throw invalidArguments();
+  if (!Number.isSafeInteger(limit) || limit < 1) throw invalidArguments();
+  const effectiveLimit = Math.min(MAX_READ_BYTES, limit);
   const start = alignStart(data, offset);
   if (start === data.length) {
     const empty = buildPage(data, artifactRef, start, start);
     if (empty.bytes > maxJsonBytes) throw invalidArguments();
     return { page: empty.page, content: empty.content };
   }
-  const maxEnd = alignEnd(data, start, limit);
-  if (maxEnd === start) throw invalidArguments();
+  let maxEnd = alignEnd(data, start, effectiveLimit);
+  if (maxEnd === start) {
+    // Advance past one complete UTF-8 code point (1..4 bytes) to guarantee forward progress.
+    maxEnd = start + 1;
+    while (maxEnd < data.length && (data[maxEnd]! & 0xc0) === 0x80) {
+      maxEnd += 1;
+    }
+  }
   const full = buildPage(data, artifactRef, start, maxEnd);
   if (full.bytes <= maxJsonBytes) return { page: full.page, content: full.content };
   const boundaries: number[] = [];
   for (let pos = start + 1; pos < maxEnd; pos += 1) {
-    if ((data[pos] & 0xc0) !== 0x80) boundaries.push(pos);
+    if ((data[pos]! & 0xc0) !== 0x80) boundaries.push(pos);
   }
   let lo = 0;
   let hi = boundaries.length - 1;
   let best: { page: ArtifactPage; content: string; bytes: number } | null = null;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const candidate = buildPage(data, artifactRef, start, boundaries[mid]);
+    const candidate = buildPage(data, artifactRef, start, boundaries[mid]!);
     if (candidate.bytes <= maxJsonBytes) {
       best = candidate;
       lo = mid + 1;
@@ -299,7 +313,7 @@ export function encodeArtifactPage(data: Buffer, artifactRef: string, offset: nu
 
 function buildPage(data: Buffer, artifactRef: string, start: number, end: number): { page: ArtifactPage; content: string; bytes: number } {
   const text = UTF8_DECODER.decode(data.subarray(start, end));
-  const page: ArtifactPage = { artifactRef, text, nextOffset: end, done: end >= data.length };
+  const page: ArtifactPage = { artifactRef, text, nextOffset: end, totalBytes: data.length, done: end >= data.length };
   const content = JSON.stringify(page);
   return { page, content, bytes: Buffer.byteLength(content, 'utf8') };
 }

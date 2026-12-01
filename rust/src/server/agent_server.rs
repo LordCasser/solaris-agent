@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
+use crate::definitions::skill::{SkillDefinition, SkillSummary, is_valid_skill_id};
 use crate::definitions::{
     DEFAULT_TOOL_GROUP, McpToolSource, ProfileDefinition, ToolDefinition, ToolPoolMode,
 };
@@ -18,7 +19,7 @@ use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, ConversationToolPool, SESSION_META_KEY, SESSION_SCHEMA_VERSION,
+    ConversationToolPool, SESSION_META_KEY, SESSION_SCHEMA_VERSION,
     conversation_change, session_meta_change, validate_session_schema_version,
 };
 use crate::records::task_board::{build_initial_task_board, task_board_change};
@@ -33,11 +34,16 @@ use crate::storage::{
     locked_cleanup_session_paths, sessions_root_of, validate_storage_options,
     verify_readonly_meta_from_bytes, verify_readonly_meta_from_path,
 };
-use crate::surface::implementation::compute_session_implementation_hash;
-use crate::surface::skills::{collect_skill_snapshot_strict, write_skill_snapshot_atomic};
+use crate::surface::implementation::{
+    check_active_branch_referential_integrity, compute_session_implementation_hash,
+    extract_active_branch_seeds,
+};
+use crate::surface::skills::{
+    collect_skill_snapshot_for_profiles, write_skill_blobs, write_skill_snapshot_atomic,
+};
 use crate::surface::{
     EffectiveSurface, HostSurfaceSnapshot, InFlightToolTracker, ServerToolEntry, ToolGroupUpdate,
-    ToolListFilter, build_surface_snapshot, server_list_tools,
+    ToolListFilter, build_surface_snapshot, server_list_skills, server_list_tools,
 };
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -46,7 +52,9 @@ use super::lifecycle::{
     ServerLifecycle, ServerOpGuard,
 };
 
-pub use crate::definitions::{ResolveSpawnMetadataContext, ResolveSpawnMetadataFn};
+pub use crate::definitions::{
+    MetadataOverride, ResolveSpawnFn, SpawnResolution, SpawnResolveContext,
+};
 
 /// Options for cloning a quiescent session or historical safePoint via [`AgentServer::fork_session`].
 #[derive(Clone, Debug, Default)]
@@ -65,9 +73,12 @@ pub struct AgentServerOptions {
     pub registered_tools: Vec<ToolDefinition>,
     pub tool_groups: BTreeMap<String, ToolGroupUpdate>,
     pub mcp_sources: Vec<McpToolSource>,
+    /// Server-level registered skills (pure data, host paths stripped).
+    pub skills: Vec<SkillDefinition>,
     pub workspace_instructions: Option<String>,
     pub resolve_credential: Option<CredentialResolverFn>,
-    pub resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
+    /// Unified child spawn resolution hook (replaces removed `resolve_spawn_metadata`).
+    pub resolve_spawn: Option<ResolveSpawnFn>,
     pub protocol: Option<Arc<dyn Protocol>>,
     pub on_interaction: Option<InteractionCallbackFn>,
 }
@@ -87,12 +98,23 @@ impl AgentServerOptions {
             registered_tools: Vec::new(),
             tool_groups: BTreeMap::new(),
             mcp_sources: Vec::new(),
+            skills: Vec::new(),
             workspace_instructions: None,
             resolve_credential: None,
-            resolve_spawn_metadata: None,
+            resolve_spawn: None,
             protocol: None,
             on_interaction: None,
         }
+    }
+
+    pub fn with_skills(mut self, skills: Vec<SkillDefinition>) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    pub fn with_resolve_spawn(mut self, resolve_spawn: ResolveSpawnFn) -> Self {
+        self.resolve_spawn = Some(resolve_spawn);
+        self
     }
 
     pub fn with_default_profile_id(mut self, id: impl Into<String>) -> Self {
@@ -156,6 +178,10 @@ pub struct CreateSessionOptions {
     pub session_id: Option<String>,
     pub metadata: Option<Value>,
     pub initial_tasks: Option<Vec<Value>>,
+    /// Optional initial Layer 3 pinned skill IDs (`None` -> `profile.knowledge.default_skills`; `Some(vec![])` clears all).
+    pub skills: Option<Vec<String>>,
+    /// Optional named preset key in `profile.instruction_presets` (persisted as `activeBinding.instructionPreset`).
+    pub instruction_preset: Option<String>,
 }
 
 impl CreateSessionOptions {
@@ -165,7 +191,19 @@ impl CreateSessionOptions {
             session_id: None,
             metadata: None,
             initial_tasks: None,
+            skills: None,
+            instruction_preset: None,
         }
+    }
+
+    pub fn with_skills(mut self, skills: Vec<String>) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+
+    pub fn with_instruction_preset(mut self, preset: impl Into<String>) -> Self {
+        self.instruction_preset = Some(preset.into());
+        self
     }
 }
 
@@ -182,7 +220,7 @@ pub struct AgentServer {
     pub(super) update_mutex: tokio::sync::Mutex<()>,
     pub(super) in_flight_tools: Arc<InFlightToolTracker>,
     pub(super) resolve_credential: CredentialResolverFn,
-    pub(super) resolve_spawn_metadata: Option<ResolveSpawnMetadataFn>,
+    pub(super) resolve_spawn: Option<ResolveSpawnFn>,
     pub(super) protocol: Option<Arc<dyn Protocol>>,
     pub(super) on_interaction: Option<InteractionCallbackFn>,
     pub(super) open_sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
@@ -209,6 +247,13 @@ impl AgentServer {
         self.ensure_open()?;
         let snap = self.surface_snapshot();
         Ok(server_list_tools(&snap, filter.as_ref()))
+    }
+
+    /// Read-only list of server-registered skills sorted by `id`, optionally filtered by `prefix`.
+    pub fn list_skills(&self, prefix: Option<&str>) -> Result<Vec<SkillSummary>> {
+        self.ensure_open()?;
+        let snap = self.surface_snapshot();
+        Ok(server_list_skills(&snap, prefix))
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -288,13 +333,13 @@ impl AgentServer {
                 .default_profile_id
                 .clone()
                 .ok_or_else(|| {
-                    Error::new("unknown-profile", 404).with_details(json!({"profileId": ""}))
+                    Error::new("profile-not-found", 404).with_details(json!({"profileId": ""}))
                 })?
         } else {
             opts.profile_id.clone()
         };
         let profile = surface.profiles.get(&resolved_profile_id).ok_or_else(|| {
-            Error::new("unknown-profile", 404)
+            Error::new("profile-not-found", 404)
                 .with_details(json!({"profileId": resolved_profile_id}))
         })?;
         if profile.task_board.is_none()
@@ -303,6 +348,14 @@ impl AgentServer {
             return Err(Error::new("invalid-input", 400).with_details(json!({
                 "field": "initialTasks",
                 "reason": "task-board-disabled",
+            })));
+        }
+        if let Some(ref preset) = opts.instruction_preset
+            && !profile.instruction_presets.contains_key(preset)
+        {
+            return Err(Error::new("invalid-instruction-preset", 400).with_details(json!({
+                "profileId": resolved_profile_id,
+                "preset": preset,
             })));
         }
         let stamp = now();
@@ -316,10 +369,43 @@ impl AgentServer {
             )?,
             None => None,
         };
-        let skill_snapshot = collect_skill_snapshot_strict(
+        let (skill_snapshot, skill_blobs) = collect_skill_snapshot_for_profiles(
             &surface.profiles,
+            &surface.skills,
             std::slice::from_ref(&resolved_profile_id),
-        )?;
+        );
+        let allowed_in_snap = skill_snapshot.allowed_skill_set_for(&resolved_profile_id);
+        let resolved_skills: Vec<String> = match &opts.skills {
+            Some(requested) => {
+                let mut seen = HashSet::new();
+                let mut dedup = Vec::with_capacity(requested.len());
+                for s in requested {
+                    if !is_valid_skill_id(s)
+                        || !allowed_in_snap.contains(s.as_str())
+                        || !skill_snapshot.skills.contains_key(s)
+                    {
+                        return Err(Error::new("skill-not-allowed", 400).with_details(json!({
+                            "profileId": resolved_profile_id,
+                            "skillId": s,
+                        })));
+                    }
+                    if seen.insert(s.clone()) {
+                        dedup.push(s.clone());
+                    }
+                }
+                dedup
+            }
+            None => skill_snapshot
+                .default_skills_for(&resolved_profile_id)
+                .into_iter()
+                .filter(|s| skill_snapshot.skills.contains_key(s))
+                .collect(),
+        };
+
+        // Write shared CAS skill blobs to `<dataDir>/.skill-blobs/` BEFORE opening session journal.
+        if !skill_blobs.is_empty() {
+            write_skill_blobs(&self.data_dir, &skill_blobs)?;
+        }
 
         let (acquired_lock, dir_created) =
             if self.storage.lock_scope == StorageLockScope::Session {
@@ -334,7 +420,7 @@ impl AgentServer {
             &paths.journal_path,
             JournalOpenOptions {
                 session_id: Some(sid.clone()),
-                response_artifacts_dir: Some(paths.response_artifacts_dir.clone()),
+                response_artifacts_dir: Some(paths.artifacts_dir.clone()),
                 index_dir: Some(paths.index_dir.clone()),
                 read_only: false,
                 initial_data: None,
@@ -347,7 +433,7 @@ impl AgentServer {
             }
         };
 
-        if !skill_snapshot.is_empty()
+        if !skill_snapshot.has_no_skills()
             && let Err(err) = write_skill_snapshot_atomic(&paths.skills_path, &skill_snapshot)
         {
             journal.close();
@@ -360,8 +446,8 @@ impl AgentServer {
             &surface.profiles,
             &surface.providers,
             &surface.core_tools,
-            surface.workspace_instructions.as_deref(),
             std::slice::from_ref(&resolved_profile_id),
+            std::slice::from_ref(&profile.models.default),
         );
         let mut meta_rec = json!({
             "schemaVersion": SESSION_SCHEMA_VERSION,
@@ -380,13 +466,16 @@ impl AgentServer {
             .human_interaction
             .as_ref()
             .is_some_and(|h| h.allow_ask_user);
-        // `activeBinding.tools` is omitted by default (follow `toolPool`).
+        // Canonical v0.9.0 ActiveBinding: omit `instructions` at birth so Layer 2 resolves
+        // `profile.instructions` or `profile.instruction_presets[instructionPreset]` live.
         let mut active_binding = json!({
             "model": profile.models.default,
-            "instructions": profile.instructions,
             "allowAskUser": allow_ask,
-            "loadedSkills": [],
+            "loadedSkills": resolved_skills,
         });
+        if let Some(ref preset) = opts.instruction_preset {
+            active_binding["instructionPreset"] = json!(preset);
+        }
         if let Some(ref eff) = profile.models.default_effort {
             active_binding["effort"] = json!(eff);
         }
@@ -459,13 +548,14 @@ impl AgentServer {
         let session = Session::new(
             sid.clone(),
             journal,
+            self.data_dir.clone(),
             paths.artifacts_dir.clone(),
             paths.skills_path.clone(),
             skill_snapshot,
             Arc::clone(&self.surface),
             Arc::clone(&self.in_flight_tools),
             Arc::clone(&self.resolve_credential),
-            self.resolve_spawn_metadata.clone(),
+            self.resolve_spawn.clone(),
             self.protocol.clone(),
             self.on_interaction.clone(),
             Some(on_closing),
@@ -678,33 +768,46 @@ impl AgentServer {
         };
 
         let surface_for_fork = self.surface_snapshot();
-        let src_compatible = |records: &BTreeMap<String, Value>| -> bool {
-            let src_root_pid = records
-                .get(SESSION_META_KEY)
-                .and_then(|m| m["rootProfileId"].as_str())
-                .unwrap_or_default();
-            let mut src_extra: Vec<String> = records
-                .iter()
-                .filter(|(k, v)| k.starts_with(CONVERSATION_PREFIX) && v.is_object())
-                .filter_map(|(_, v)| v["profileKey"].as_str().map(str::to_owned))
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            src_extra.sort();
-            let src_avail_hash = compute_session_implementation_hash(
-                src_root_pid,
-                &surface_for_fork.profiles,
-                &surface_for_fork.providers,
-                &surface_for_fork.core_tools,
-                surface_for_fork.workspace_instructions.as_deref(),
-                &src_extra,
-            );
-            let src_bound_hash = records
-                .get(BINDING_KEY)
-                .and_then(|b| b["boundHash"].as_str())
-                .unwrap_or(&src_avail_hash);
-            src_bound_hash == src_avail_hash
-        };
+        let src_compat_and_coverage =
+            |records: &BTreeMap<String, Value>| -> (bool, HashSet<String>, HashSet<String>) {
+                let src_root_pid = records
+                    .get(SESSION_META_KEY)
+                    .and_then(|m| m["rootProfileId"].as_str())
+                    .unwrap_or_default();
+                let (src_seeds, src_models) = extract_active_branch_seeds(records, src_root_pid);
+                let src_avail_hash = compute_session_implementation_hash(
+                    src_root_pid,
+                    &surface_for_fork.profiles,
+                    &surface_for_fork.providers,
+                    &surface_for_fork.core_tools,
+                    &src_seeds,
+                    &src_models,
+                );
+                let src_bound_hash = records
+                    .get(BINDING_KEY)
+                    .and_then(|b| b["boundHash"].as_str())
+                    .unwrap_or(&src_avail_hash);
+                let integrity = check_active_branch_referential_integrity(
+                    records,
+                    &surface_for_fork.profiles,
+                    &surface_for_fork.providers,
+                );
+                let mut covered_seeds: HashSet<String> = src_seeds.into_iter().collect();
+                if !src_root_pid.is_empty() {
+                    covered_seeds.insert(src_root_pid.to_owned());
+                }
+                let mut covered_models: HashSet<String> = src_models.into_iter().collect();
+                for pid in &covered_seeds {
+                    if let Some(prof) = surface_for_fork.profiles.get(pid) {
+                        covered_models.insert(prof.models.default.clone());
+                    }
+                }
+                (
+                    src_bound_hash == src_avail_hash && integrity.is_ok(),
+                    covered_seeds,
+                    covered_models,
+                )
+            };
 
         let mut source_lock: Option<VolumeLock> = None;
         let (cut, raw_bytes) = if let Some(sess) = existing_source {
@@ -713,13 +816,16 @@ impl AgentServer {
                 let live_busy =
                     comp_busy || sess.is_busy_locked(st) || !st.pending_spawn_ids.is_empty();
                 let recs = st.journal.records();
+                let (src_ok, src_seeds, src_models) = src_compat_and_coverage(recs);
                 let cut = resolve_fork_cut(
                     source_session_id,
                     opts.point_id.as_deref(),
                     recs,
                     st.journal.seq(),
                     live_busy,
-                    src_compatible(recs),
+                    src_ok,
+                    src_seeds,
+                    src_models,
                 )?;
                 let bytes = fs::read(&source_paths.journal_path)
                     .map_err(|_| Error::new("storage-failed", 503))?;
@@ -742,7 +848,7 @@ impl AgentServer {
                 &source_paths.journal_path,
                 JournalOpenOptions {
                     session_id: Some(source_session_id.to_owned()),
-                    response_artifacts_dir: Some(source_paths.response_artifacts_dir.clone()),
+                    response_artifacts_dir: Some(source_paths.artifacts_dir.clone()),
                     index_dir: Some(source_paths.index_dir.clone()),
                     read_only: true,
                     initial_data: Some(bytes.clone()),
@@ -757,13 +863,16 @@ impl AgentServer {
             }
             validate_session_schema_version(tmp_journal.records())?;
             let recs = tmp_journal.records();
+            let (src_ok, src_seeds, src_models) = src_compat_and_coverage(recs);
             let cut = resolve_fork_cut(
                 source_session_id,
                 opts.point_id.as_deref(),
                 recs,
                 tmp_journal.seq(),
                 false,
-                src_compatible(recs),
+                src_ok,
+                src_seeds,
+                src_models,
             )?;
             (cut, bytes)
         };
@@ -774,14 +883,32 @@ impl AgentServer {
             &new_sid,
             opts.point_id.as_deref(),
             opts.metadata.as_ref(),
-            |f_root_pid, f_extra| {
+            |f_root_pid, f_convs| {
+                let mut f_seeds: Vec<String> = f_convs
+                    .values()
+                    .filter_map(|v| v["profileKey"].as_str().map(str::to_owned))
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                f_seeds.sort();
+                let mut f_models: Vec<String> = f_convs
+                    .values()
+                    .filter_map(|v| {
+                        v.pointer("/activeBinding/model")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                f_models.sort();
                 let f_hash = compute_session_implementation_hash(
                     f_root_pid,
                     &surface_for_fork.profiles,
                     &surface_for_fork.providers,
                     &surface_for_fork.core_tools,
-                    surface_for_fork.workspace_instructions.as_deref(),
-                    f_extra,
+                    &f_seeds,
+                    &f_models,
                 );
                 binding_record(&f_hash, &now())
             },
@@ -831,13 +958,16 @@ impl AgentServer {
         if let Some(mut slk) = source_lock.take() {
             slk.close();
         }
-        if write_res.is_err() {
+        if let Err(io_err) = write_res {
             locked_cleanup_session_paths(
                 &self.sessions_root,
                 &dest_paths,
                 dest_lock,
                 dest_dir_created,
             );
+            if io_err.kind() == io::ErrorKind::NotFound {
+                return Err(Error::new("artifact-unavailable", 503));
+            }
             return Err(Error::new("storage-failed", 503));
         }
 
@@ -915,6 +1045,7 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         startup_mcp_tools,
         opts.registered_tools,
         opts.tool_groups,
+        opts.skills,
         opts.workspace_instructions,
     )?;
 
@@ -965,7 +1096,7 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         update_mutex: tokio::sync::Mutex::new(()),
         in_flight_tools: Arc::new(InFlightToolTracker::new()),
         resolve_credential,
-        resolve_spawn_metadata: opts.resolve_spawn_metadata,
+        resolve_spawn: opts.resolve_spawn,
         protocol: opts.protocol,
         on_interaction: opts.on_interaction,
         open_sessions: Arc::new(Mutex::new(HashMap::new())),

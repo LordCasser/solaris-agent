@@ -6,16 +6,6 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Coroutine
 
 
-def project_scheduling_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Return the host tool JSON Schema verbatim with ZERO injected scheduling properties."""
-    return schema
-
-
-def split_scheduling_arguments(raw_arguments: str) -> str:
-    """Preserve raw argument bytes verbatim, keeping any host-owned ``queue_id`` / ``force_serial``."""
-    return raw_arguments
-
-
 @dataclass
 class ScheduledCall:
     call_ref: str

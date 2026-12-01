@@ -32,6 +32,8 @@ pub(crate) struct ForkCutInfo {
     pub live_limit_overrides: Option<Value>,
     pub live_binding: Option<Value>,
     pub src_is_compatible: bool,
+    pub src_active_seeds: HashSet<String>,
+    pub src_active_models: HashSet<String>,
 }
 
 pub(crate) struct ForkPayload {
@@ -64,6 +66,8 @@ pub(crate) fn resolve_fork_cut(
     latest_seq: u64,
     live_busy: bool,
     src_is_compatible: bool,
+    src_active_seeds: HashSet<String>,
+    src_active_models: HashSet<String>,
 ) -> Result<ForkCutInfo> {
     let live_limit_overrides = records
         .get(SESSION_META_KEY)
@@ -94,6 +98,8 @@ pub(crate) fn resolve_fork_cut(
             live_limit_overrides: None,
             live_binding,
             src_is_compatible,
+            src_active_seeds,
+            src_active_models,
         })
     } else {
         // Unified quiescence check for both open & closed sessions when point_id is omitted.
@@ -121,6 +127,8 @@ pub(crate) fn resolve_fork_cut(
             live_limit_overrides,
             live_binding,
             src_is_compatible,
+            src_active_seeds,
+            src_active_models,
         })
     }
 }
@@ -133,7 +141,7 @@ pub(crate) fn rewrite_fork_journal(
     new_sid: &str,
     point_id: Option<&str>,
     metadata: Option<&Value>,
-    compute_point_binding: impl FnOnce(&str, &[String]) -> Value,
+    compute_point_binding: impl FnOnce(&str, &BTreeMap<String, Value>) -> Value,
 ) -> Result<ForkPayload> {
     let (path_nodes, path_node_seqs, upper_seq) = (cut.nodes, cut.seqs, cut.upper_seq);
 
@@ -523,14 +531,32 @@ pub(crate) fn rewrite_fork_journal(
                 .as_ref()
                 .and_then(|m| m["rootProfileId"].as_str())
                 .unwrap_or_default();
-            let mut f_extra: Vec<String> = effective_convs
+            let mut f_seeds: HashSet<String> = effective_convs
                 .values()
-                .filter_map(|v| v["profileKey"].as_str().map(str::to_owned))
-                .collect::<HashSet<_>>()
-                .into_iter()
+                .filter_map(|v| v["profileKey"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
                 .collect();
-            f_extra.sort();
-            Some(compute_point_binding(f_root_pid, &f_extra))
+            if !f_root_pid.is_empty() {
+                f_seeds.insert(f_root_pid.to_owned());
+            }
+            let f_models: HashSet<String> = effective_convs
+                .values()
+                .filter_map(|v| v.pointer("/activeBinding/model").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let all_covered = f_seeds.iter().all(|p| cut.src_active_seeds.contains(p))
+                && f_models.iter().all(|m| cut.src_active_models.contains(m));
+            // Only overwrite historical `BINDING_KEY` when EVERY profile and model on the forked
+            // point is already covered by the source session's compatible active branch; otherwise
+            // keep the point's persisted `effective_binding` so offline structural drift on frozen
+            // branches is never laundered into `compatible: true`.
+            if all_covered {
+                Some(compute_point_binding(f_root_pid, &effective_convs))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -850,14 +876,6 @@ fn copy_fork_artifacts(
             link_or_atomic_copy(&primary_src, &dst_paths.artifacts_dir, fname)?;
             continue;
         }
-        if src_paths.response_artifacts_dir != src_paths.artifacts_dir {
-            let alt_src = src_paths.response_artifacts_dir.join(fname);
-            if alt_src.is_file() {
-                ensure_dir(&dst_paths.response_artifacts_dir)?;
-                link_or_atomic_copy(&alt_src, &dst_paths.response_artifacts_dir, fname)?;
-                continue;
-            }
-        }
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("missing required source artifact: {fname}"),
@@ -898,13 +916,6 @@ fn copy_fork_artifacts(
         &dst_paths.artifacts_dir,
         &mut ensure_dir,
     )?;
-    if src_paths.response_artifacts_dir != src_paths.artifacts_dir {
-        copy_dir_matches(
-            &src_paths.response_artifacts_dir,
-            &dst_paths.response_artifacts_dir,
-            &mut ensure_dir,
-        )?;
-    }
 
     #[cfg(unix)]
     for dir in created_dirs {

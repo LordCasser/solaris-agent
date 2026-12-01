@@ -26,7 +26,9 @@ use crate::runtime::tools::arguments::{is_oversized_raw_arguments, persist_raw_a
 use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::records::call_change;
 use crate::runtime::tools::registry::{AnnouncedToolPool, evaluate_conversation_tools};
-use crate::surface::skills::{load_active_skills, render_skill_catalog};
+use crate::surface::skills::{
+    LoadedSkillSnapshot, evaluate_skill_disclosure, load_active_skills,
+};
 use crate::surface::{EffectiveSurface, HostSurfaceSnapshot};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -48,6 +50,7 @@ pub(super) enum StepSamplingOutcome {
 }
 
 impl ConversationTurnDriver {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_sampling_step(
         self: &Arc<Self>,
         turn_id: &str,
@@ -56,6 +59,7 @@ impl ConversationTurnDriver {
         profile: &ProfileDefinition,
         scheduling_enabled: bool,
         pinned_core: &Arc<HostSurfaceSnapshot>,
+        pinned_skill_snapshot: &Arc<LoadedSkillSnapshot>,
     ) -> Result<StepSamplingOutcome> {
         let active_binding = conv["activeBinding"].clone();
         let limits = self
@@ -125,6 +129,7 @@ impl ConversationTurnDriver {
                     &sess_ov,
                     &st.memory_overrides,
                     &st.journal,
+                    pinned_skill_snapshot,
                     has_compact,
                     has_bg,
                 );
@@ -135,16 +140,23 @@ impl ConversationTurnDriver {
                     .flatten()
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect();
-                let loaded_skills =
-                    load_active_skills(&profile, &loaded_ids, &st.skill_snapshot);
-                let catalog_text = render_skill_catalog(&profile, &st.skill_snapshot);
+                let loaded_skills = load_active_skills(
+                    &loaded_ids,
+                    pinned_skill_snapshot,
+                    self.core.data_dir(),
+                )?;
+                let skill_disc = evaluate_skill_disclosure(
+                    &profile.id,
+                    &loaded_ids,
+                    pinned_skill_snapshot,
+                );
                 let sys_prompt = assemble_system_prompt(
                     &profile,
                     eff_surface.workspace_instructions(),
                     &active_binding,
                     &assembled.tools,
                     &loaded_skills,
-                    catalog_text.as_deref(),
+                    skill_disc.catalog_text.as_deref(),
                     assembled.can_spawn,
                     assembled.can_comm,
                     assembled.has_submit_output,

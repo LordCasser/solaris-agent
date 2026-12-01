@@ -12,8 +12,8 @@
 | 文件 | 功能说明 |
 |---|---|
 | [../execution.rs](../execution.rs) | 父模块声明 |
-| [turn_driver.rs](turn_driver.rs) | `ExecutionHost` trait 与精简 `ConversationTurnDriver` 编排器：状态守卫、两阶段边界/打断信号、`start_turn`、`run_turn_loop`、主循环 `run_turn_body`、轮次终态提交与通道等待辅助 |
-| [boundary.rs](boundary.rs) | Phase 1 `BoundaryCommit` 漏斗与 `apply_binding_behaviors`：集中落地 steer/interrupt、收件箱、迟到调度结果、回填、会话级 Token 配额校验（调用 L1 `records::attempt::project_usage`）与动态工具池变更 |
+| [turn_driver.rs](turn_driver.rs) | `ExecutionHost` trait 与精简 `ConversationTurnDriver` 编排器：状态守卫、Turn-Start 同步锁定 `pinned_core` 与 `pinned_skill_snapshot`、两阶段边界/打断信号、`start_turn`、`run_turn_loop`、主循环 `run_turn_body`、轮次终态提交与通道等待辅助 |
+| [boundary.rs](boundary.rs) | Phase 1 `BoundaryCommit` 漏斗与 `apply_binding_behaviors`：集中落地 steer/interrupt（含 `instructionPreset`/`loadedSkills` 与任意 `model` 切换同步对账 `BINDING_KEY`）、收件箱、迟到调度结果、回填、会话级 Token 配额校验（调用 L1 `records::attempt::project_usage`）与动态工具池变更 |
 | [sampling.rs](sampling.rs) | Phase 2–3：Tier 1 配额校验、冻结请求与 Layer 7 通知组装、压缩水位（背景/阻塞补压）、调用 L2 [../../llm/attempt.rs](../../llm/attempt.rs) `run_model_attempt` 流式采样及 Commit 1 落盘 |
 | [dispatch.rs](dispatch.rs) | Phase 4–7：`BatchDispatchCtx`、3 处派发前 `check_tool_dispatch_allowed_locked`、Lane 5 `submit_turn_output` 独占执行、分泳道准入调度（委托 [dispatch/](dispatch/README.md)）、Coalescing/Wait 与 `PairReceipts` |
 | [settle.rs](settle.rs) | Phase 8 通用 `CompletionGate`：异步工具与子对话排空、`strict`/`task_board` 清理护栏、统一 `settle_presets`/`on_before_settle` + `SettleProbeFn` 评估与 `Paused(host_pause)` 结算 |

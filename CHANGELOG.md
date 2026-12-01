@@ -2,6 +2,37 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 0.9.0 — 独立 Agent Skills 磁盘发现解析器、卷级 CAS 技能库、统一 `resolveSpawn`、保 KV Cache `load_skill`、终态自限页 `read_artifact` 与结构化实现指纹（2026-12-01）
+
+- **独立 `agentskills.io` 磁盘发现与解析器（零新增第三方依赖，`session-configuration@0.6.0`）**：
+  - 新增独立于 `AgentServer` 的纯同步解析与磁盘发现原语：`parseSkillMarkdown`、`parseSkillDir` 与 `discoverSkills(roots, options?)`（Python/Rust 按语言惯例命名，核心零新增依赖：`python/pyproject.toml` 保持 `dependencies = []`、`rust/Cargo.toml` 零新增 crate）；
+  - 完整遵循 [Agent Skills Specification](https://agentskills.io/specification) 目录规范（UTF-8 BOM 剥离、CRLF 归一化、YAML 1.2 块标量 `|`/`>` 内安全保留 `---`、零缩进块序列、引号与转义感知 flow 集合、括号感知 `allowed-tools`、严格拒绝 `metadata` Tab 缩进、无符号链接跟随遍历、精确 `"SKILL.md"` 检测后停止子目录递归、`scripts/`/`references/`/`assets/` 相对资源清单枚举且绝不预读正文），支持 `idStrategy`、`idPrefix`、`onDuplicate`、`ignoreDirs` 与 `lenient`/`strict` 两档结构化 `diagnostics`；
+  - 宿主在内存中自由筛选、分组或改写 `DiscoveredSkill[]` 后通过 `AgentServerOptions.skills` 或 `server.updateSurface({ skills })` 注入运行时；服务端自动剥离 `rootDir`/`skillDir`/`filePath`，公开接口、`skills.json` 与模型回执零宿主路径泄漏。[v0.9.0 归档](openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/proposal.md)
+- **BREAKING · 服务器级 `HostSurface.skills`、声明式 `Profile.knowledge` 与卷级 CAS 技能库（`session-configuration@0.6.0`、`session-service@0.9.0`）**：
+  - 移除 `Profile.knowledge.{skillsDirectory, onDemandSkills, discoverableSkills}`，收敛为纯声明式选择器 `{ staticText?, defaultSkills?, allowedSkills?, disclosure?: 'auto' | 'inline' | 'search_only', catalogBudgetTokens?: number | null }`；新增 `server.listSkills(filter?)`；
+  - 三语言统一 ASCII `SKILL_ID`（`1..=8` `/`-分段、UTF-8 `<= 128` 字节）与 `SKILL_PATTERN`（`*`、精确 ID、单尾通配如 `domain/*`/`domain-*`）；
+  - 数据卷级无锁内容寻址不可变仓库 `<dataDir>/.skill-blobs/<sha256>.md`（`lstat` 防符号链接 + `O_EXCL` 临时文件 + `fsync` + 原子 `rename`，`deleteSession` 不删共享 Blob；`storage.sessionsDir` 首段与 `storage.lockFile` 严格拦截 `.skill-blobs` 碰撞）配轻量 `skills.json` v2 清单（零技能不写文件；损坏/非 v2/缺失/篡改统一报 `503 corrupt-session`；`conversations.create`/`conversation_spawn` 增量物化且保留既有冻结条目）；`updateSurface({ refreshOpenSessionSkills: true })` 执行全分支 `prev -> candidate` 增量校验（在用技能消失报 `409 skill-in-use`）与两阶段预写替换。
+- **BREAKING · 统一子对话派生解析钩子 `resolveSpawn`、`inheritSkills` 与三入口对称化（`conversation-runtime@0.5.0`、`conversation-delegation@0.7.0`）**：
+  - **彻底移除 `resolveSpawnMetadata`**（不保留兼容别名，传入即报配置错误），替换为 `AgentServerOptions.resolveSpawn(ctx) -> SpawnResolution | null | undefined`，保持两阶段短锁槽位预留并发协议（Phase-1 预占 ID 与 `maxActiveChildren` → 锁外异步调用并与调用/批次/会话取消信号竞态、`finally` 锁内原子释放 → Phase-2 按实时 `HostSurfaceSnapshot` 与实时 `skills.json` 二次核验与提交，支持 `metadata`/`skills`/`instructionPreset`/`initialTasks`，非法返回报 `400 invalid-spawn-resolution`）；
+  - `Profile.delegation` 新增 `inheritSkills?: 'none' | 'intersect'`（默认 `'none'`）；`createSession` 与 `conversations.create` 对称新增可选 `skills?` 与 `instructionPreset?`；`conversation_spawn` 新增受控可选 `skills?`（受限于 `parentVisibleSkills ∩ childAllowedSkills`，仍严禁模型传入 `metadata`）；
+  - 三语言统一以 `activeBinding.loadedSkills` 为 Layer 3 固定技能唯一事实源、以 `activeBinding.instructionPreset` 持久化指令预设键名（Python/Rust 不再在出生期静态拷贝 `profile.instructions`，`Directive({ type: 'instructions', preset: null })` 统一清空回归实时 `profile.instructions`）。
+- **BREAKING · 保 KV Cache 的 `load_skill({ id })`、非静默两阶段披露与三语言统一终态自限页 `read_artifact`（`tool-conversations@0.8.0`）**：
+  - `TurnDriver` 在轮次接纳（Turn Start）原子锁定 `(pinnedCore, pinnedSkillSnapshot)`，活跃轮次 `steer`/`interrupt` `{ type: 'skills' }` 严格取 `pinned ∩ live`；
+  - 三语言统一 `load_skill` 参数为 `{ id }`，且 **永不改写 `activeBinding.loadedSkills` 或 System Prompt Layer 3**（Prefix KV Cache 0% 失效）：序列化 JSON `<= 32 KiB`（32,768 UTF-8 字节）直接作为 `role: 'tool'` 尾部回执一次完整内联返回（跳过 8 KiB `schedule.content`）；`> 32 KiB` 自动经 `addressDisplay` 持久化原始 UTF-8 正文为 `p1.<sha256>` 并返回无条件 `<= 8192` UTF-8 JSON 字节的确定性截断预览（`resources -> compatibility -> description -> name` 逐级 UTF-8 码点边界收缩）与 `nextOffset = previewUtf8Bytes`；
+  - 默认目录预算升至 `2048` tokens（支持 `null` 不限）；超预算或 `disclosure: 'search_only'` 时**严禁静默截断**，输出含命名空间计数的 `<available_skills mode="search" total="N">` 摘要并从首轮恒定挂载 `search_skills({ query, prefix?, limit? })` 与 `load_skill({ id })`；
+  - **三语言统一终态自封顶 `read_artifact({ artifactRef, offset?, limit? })`**：彻底移除 Python/Rust 历史 `callRef` 参数与 32,000 字符切片；默认 `offset = 0` / `limit = 8192`、超限 `limit > 8192` 自动限幅至 `8192`、`limit = 1..3` 在多字节字符起点强制推进至少 1 个完整 UTF-8 码点；经二分编码器 `encodeArtifactPage` 无条件封顶完整序列化 JSON 回执 `<= 8192` UTF-8 字节返回 `{ artifactRef, text, nextOffset, totalBytes, done }` 并终态绕过通用截断管线（绝不二次截断、绝不生成二次产物）；`p1.` 按字面 `call.continuation.p1` 匹配跨 `forkSession` 无缝续读（`forkSession` 同步复制 `continuation.digest + ".json"`），`toModelParts` 统一 `"\n"` 拼接并挂接 `p1.` 续读，完整 8 条挂载谓词覆盖 `load_skill`/`postEvent` 交接场景。
+- **BREAKING · 结构化 `implementation_hash`（Descriptor v6）与 `SESSION_SCHEMA_VERSION = 6`（`session-service@0.9.0`）**：
+  - Descriptor v6 仅哈希活动分支 `seedProfileIds` + `boundModels`（不含未生效排队指令模型）的结构契约不变量，彻底剔除 `workspaceInstructions`、`instructions`、`instructionPresets`、`knowledge`、`limits`、`context`、未使用 `models.allowed`/`delegation.allowedProfiles`/`settlePresets`、核心工具 `description`/`usagePrompt` 与 `humanInteraction` 软超时，日常新增技能卡或微调提示词零 `409`；
+  - 在新 `profileKey` 引入、任意变更 `activeBinding.model` 的原子提交（含暂停出口与 `M1 <-> M2` 切回）及 `rewind(pointId)` 同步原子对账 `BINDING_KEY`（严格守卫冷冻分支离线结构漂移，`rewind` 与 `forkSession(pointId)` 绝不洗白离线漂移）；`compatible = (boundHash === availableHash) && referentialIntegrityOk`；
+  - `SESSION_SCHEMA_VERSION` 升至 **`6`**（打开非 v6 卷零副作用返回 `409 session-schema-unsupported { found, supported: 6 }`）。
+- **全仓历史死代码与旧规格清理**：
+  - 系统性清理 TypeScript（净减 1,115 行）、Python（净减 1,033 行）、Rust（净减 2,537 行并补齐 `storage/response.rs:payload_original` `conv:<cid>:msg:` 齐平）中的 pre-v0.4 四通道 / IAM `authorize` / `sources` / 队列调度 v1–v4 / 冗余分支死代码，并同步清除根 `openspec/specs/` 中的历史 pre-v0.4 鉴权与四通道措辞残留。
+- **从 `0.8.0` 升级至 `0.9.0` 须知**：
+  - **数据卷格式不向下兼容**：`0.9.0` 仅支持 `SESSION_SCHEMA_VERSION = 6`，尝试打开 `0.8.0`（`schemaVersion = 5`）会话卷将以 `409 session-schema-unsupported` 零副作用拒绝；升级前须归档或清理历史 `0.8.0` 会话数据；
+  - 将 `AgentServerOptions.resolveSpawnMetadata` 迁移为 `resolveSpawn`；将 `Profile.knowledge.{skillsDirectory, onDemandSkills, discoverableSkills}` 迁移为 `discoverSkills(...)` + `AgentServerOptions.skills` + `Profile.knowledge.{defaultSkills, allowedSkills, disclosure, catalogBudgetTokens}`；
+  - Python / Rust 宿主或测试若曾直接构造 `load_skill({ skillId })` 或 `read_artifact({ callRef })` 模拟调用，请统一迁移至 `load_skill({ id })` 与 `read_artifact({ artifactRef, offset?, limit? })`。
+- **版本与共同 Schema**：整体与三语言包统一升至 `0.9.0`；升版 `session-configuration@0.6.0`、`conversation-runtime@0.5.0`、`conversation-delegation@0.7.0`、`tool-conversations@0.8.0`、`session-service@0.9.0`，其余 7 项共同 Schema 维持原版。根规格经独立 `software-architect` 2 轮对抗审查，三语言实现各经 2–3 轮独立架构师代码审查全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**（TS `360/360` + `test:package` 233 entries；Python `205 passed + 249 subtests` + `check-package.py` 124 entries；Rust `255/255` `--all-features` / `253/253` default / 0 warnings + `check-package.py` 181 entries）。
+
 ## 0.8.0 — 动态 Host Surface、中性工具池、统一工具分类、三层会话覆盖栈与双模式 Sideband（2026-11-30）
 
 - **BREAKING · 存储格式升至 `SESSION_SCHEMA_VERSION = 5` 与零副作用预检（`session-service@0.8.0`）**：

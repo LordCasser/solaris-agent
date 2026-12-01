@@ -7,16 +7,19 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::definitions::profile::valid_conversation_id;
+use crate::definitions::profile::{
+    InheritSkillsMode, MetadataOverride, SpawnResolveContext, SpawnResolution,
+    valid_conversation_id,
+};
+use crate::definitions::skill::is_valid_skill_id;
 use crate::definitions::{
-    RESERVED_TOOL_NAMES, ToolPoolMode,
-    valid_tool_group_pattern, valid_tool_name,
+    ProfileDefinition, RESERVED_TOOL_NAMES, ToolPoolMode, valid_tool_group_pattern,
+    valid_tool_name,
 };
 use crate::errors::{Error, Result};
-use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, ConversationToolPool, SESSION_META_KEY, conversation_change, load_conversation_turns, message_change, session_meta_change,
-    turn_change,
+    CONVERSATION_PREFIX, ConversationToolPool, SESSION_META_KEY, conversation_change,
+    load_conversation_turns, message_change, session_meta_change, turn_change,
 };
 use crate::records::task_board::{build_initial_task_board, load_task_board, task_board_change};
 use crate::runtime::context::selection::validate_model_for_profile;
@@ -25,8 +28,11 @@ use crate::runtime::tools::registry::{
     child_cap_tools, conversation_pool_boundary_tools, parent_group_patterns,
     parent_static_boundary, parse_conversation_tool_pool,
 };
-use crate::definitions::ResolveSpawnMetadataContext;
 use crate::session::session::{Session, SessionState};
+use crate::surface::skills::{
+    LoadedSkillSnapshot, NormalizedSkill, materialize_profile_into_snapshot,
+    resolve_profile_skill_scope,
+};
 use crate::surface::{EffectiveSurface, intersect_group_patterns};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -132,6 +138,7 @@ impl ConversationRegistry {
         &self,
         st: &crate::session::session::SessionState,
         opts: &CreateConversationOptions,
+        skill_snapshot: &LoadedSkillSnapshot,
         from_delegation: bool,
         remaining_depth_cap: Option<u64>,
         allow_ask_user_override: Option<bool>,
@@ -144,7 +151,7 @@ impl ConversationRegistry {
         let surface_snap = self.session.surface_snapshot();
         let surface = EffectiveSurface::from_single(Arc::clone(&surface_snap));
         let profile = surface_snap.profiles.get(&opts.profile_id).ok_or_else(|| {
-            Error::new("unknown-profile", 404).with_details(json!({"profileId": opts.profile_id}))
+            Error::new("profile-not-found", 404).with_details(json!({"profileId": opts.profile_id}))
         })?;
         if profile.task_board.is_none()
             && opts.initial_tasks.as_ref().is_some_and(|t| !t.is_empty())
@@ -154,6 +161,41 @@ impl ConversationRegistry {
                 "reason": "task-board-disabled",
             })));
         }
+        if let Some(ref preset) = opts.instruction_preset
+            && !profile.instruction_presets.contains_key(preset)
+        {
+            return Err(Error::new("invalid-instruction-preset", 400).with_details(json!({
+                "profileId": opts.profile_id,
+                "preset": preset,
+            })));
+        }
+        let allowed_in_snap = skill_snapshot.allowed_skill_set_for(&opts.profile_id);
+        let resolved_skills: Vec<String> = match &opts.skills {
+            Some(requested) => {
+                let mut seen = HashSet::new();
+                let mut dedup = Vec::with_capacity(requested.len());
+                for s in requested {
+                    if !is_valid_skill_id(s)
+                        || !allowed_in_snap.contains(s.as_str())
+                        || !skill_snapshot.skills.contains_key(s)
+                    {
+                        return Err(Error::new("skill-not-allowed", 400).with_details(json!({
+                            "profileId": opts.profile_id,
+                            "skillId": s,
+                        })));
+                    }
+                    if seen.insert(s.clone()) {
+                        dedup.push(s.clone());
+                    }
+                }
+                dedup
+            }
+            None => skill_snapshot
+                .default_skills_for(&opts.profile_id)
+                .into_iter()
+                .filter(|s| skill_snapshot.skills.contains_key(s))
+                .collect(),
+        };
         let cid = opts
             .conversation_id
             .clone()
@@ -197,7 +239,7 @@ impl ConversationRegistry {
             }
             let parent_pk = parent["profileKey"].as_str().unwrap_or_default();
             let parent_profile = surface_snap.profiles.get(parent_pk).ok_or_else(|| {
-                Error::new("unknown-profile", 404).with_details(json!({"profileId": parent_pk}))
+                Error::new("profile-not-found", 404).with_details(json!({"profileId": parent_pk}))
             })?;
             let parent_deleg = parent_profile.delegation.as_ref();
 
@@ -358,13 +400,20 @@ impl ConversationRegistry {
             Some(req) => profile_allow_ask && req,
             None => profile_allow_ask,
         };
-        // `activeBinding.tools` is omitted by default (follows `toolPool`).
+        // Canonical v0.9.0 ActiveBinding:
+        // - NEVER copy `profile.instructions` into `activeBinding.instructions` at birth;
+        // - Persist `instructionPreset` when selected (or custom `instructions` ONLY if explicitly provided);
+        // - Persist `loadedSkills` as the single source of truth for Layer 3 pinned skills.
         let mut active_binding = json!({
             "model": chosen_model,
-            "instructions": opts.instructions.clone().unwrap_or_else(|| profile.instructions.clone()),
             "allowAskUser": allow_ask,
-            "loadedSkills": [],
+            "loadedSkills": resolved_skills,
         });
+        if let Some(ref preset) = opts.instruction_preset {
+            active_binding["instructionPreset"] = json!(preset);
+        } else if let Some(ref custom_inst) = opts.instructions {
+            active_binding["instructions"] = json!(custom_inst);
+        }
         if let Some(ref eff) = profile.models.default_effort {
             active_binding["effort"] = json!(eff);
         }
@@ -405,35 +454,6 @@ impl ConversationRegistry {
         Ok(conv_rec)
     }
 
-    pub(crate) fn append_expanded_binding_if_needed(
-        &self,
-        st: &crate::session::session::SessionState,
-        new_profile_id: &str,
-        stamp: &str,
-        changes: &mut Vec<Value>,
-    ) {
-        let root_pid = st
-            .journal
-            .records()
-            .get(SESSION_META_KEY)
-            .and_then(|m| m["rootProfileId"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let mut existing_profiles: HashSet<String> = st
-            .journal
-            .records()
-            .iter()
-            .filter(|(k, v)| k.starts_with(CONVERSATION_PREFIX) && v.is_object())
-            .filter_map(|(_, v)| v["profileKey"].as_str().map(str::to_owned))
-            .collect();
-        if existing_profiles.insert(new_profile_id.to_owned()) {
-            let mut sorted: Vec<String> = existing_profiles.into_iter().collect();
-            sorted.sort();
-            let new_hash = self.session.compute_impl_hash(&root_pid, &sorted);
-            changes.push(json!({"id": BINDING_KEY, "value": binding_record(&new_hash, stamp)}));
-        }
-    }
-
     pub(crate) async fn create_internal(
         &self,
         opts: CreateConversationOptions,
@@ -442,8 +462,21 @@ impl ConversationRegistry {
         self.session.ensure_compatible()?;
 
         let cid = self.session.with_state(|st| -> Result<String> {
-            let conv_rec =
-                self.prepare_conversation_locked(st, &opts, from_delegation, None, None)?;
+            let surface_snap = self.session.surface_snapshot();
+            let profile = surface_snap.profiles.get(&opts.profile_id).ok_or_else(|| {
+                Error::new("profile-not-found", 404)
+                    .with_details(json!({"profileId": opts.profile_id}))
+            })?;
+            let preview_snap =
+                preview_materialize_profile(&st.skill_snapshot, profile, &surface_snap.skills);
+            let conv_rec = self.prepare_conversation_locked(
+                st,
+                &opts,
+                &preview_snap,
+                from_delegation,
+                None,
+                None,
+            )?;
             let cid = conv_rec["conversationId"]
                 .as_str()
                 .unwrap_or_default()
@@ -452,7 +485,6 @@ impl ConversationRegistry {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            let profile = self.session.get_profile(&opts.profile_id)?;
             let initial_board = match profile.task_board.as_ref() {
                 Some(tb_cfg) => build_initial_task_board(
                     &cid,
@@ -463,11 +495,23 @@ impl ConversationRegistry {
                 )?,
                 None => None,
             };
+            // Validation succeeded: incrementally materialize profile into `.skill-blobs/` + `skills.json` if missing.
+            if let Some(next_snap) = materialize_profile_into_snapshot(
+                &st.skill_snapshot,
+                profile,
+                &surface_snap.skills,
+                self.session.data_dir(),
+                self.session.skills_path(),
+            )? {
+                st.skill_snapshot = next_snap;
+            }
             let mut changes = vec![conversation_change(conv_rec)];
             if let Some(board_rec) = initial_board {
                 changes.push(task_board_change(board_rec));
             }
-            self.append_expanded_binding_if_needed(st, &opts.profile_id, &stamp, &mut changes);
+            self.session
+                .core
+                .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
             st.commit_changes(&changes)?;
             Ok(cid)
         })?;
@@ -648,6 +692,27 @@ impl ConversationRegistry {
     }
 }
 
+fn preview_materialize_profile(
+    current: &LoadedSkillSnapshot,
+    profile: &ProfileDefinition,
+    server_skills: &std::collections::BTreeMap<String, NormalizedSkill>,
+) -> LoadedSkillSnapshot {
+    if current.profiles.contains_key(&profile.id) {
+        return current.clone();
+    }
+    let mut next = current.clone();
+    let p_scope = resolve_profile_skill_scope(profile, server_skills);
+    for sid in &p_scope.allowed_skill_ids {
+        if let Some(ns) = server_skills.get(sid) {
+            next.skills
+                .entry(sid.clone())
+                .or_insert_with(|| ns.to_snapshot_entry());
+        }
+    }
+    next.profiles.insert(profile.id.clone(), p_scope);
+    next
+}
+
 fn validate_host_custom_tool_pool(custom_tp: &ConversationToolPool) -> Result<()> {
     match custom_tp {
         ConversationToolPool::Locked { tools } => {
@@ -743,12 +808,19 @@ impl Session {
         });
         opts.model = args["model"].as_str().map(str::to_owned);
         opts.instructions = args["instructions"].as_str().map(str::to_owned);
+        let requested_skills: Option<Vec<String>> = args["skills"].as_array().map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        });
         let rem_cap = args["remainingDepth"].as_u64();
         let allow_ask_override = args["allowAskUser"].as_bool();
 
-        // Phase 1 (short commit lock, ZERO .await): dry-run validate topology & delegation + reserve ID & child slot!
-        let (parent_profile_id, parent_metadata) =
-            self.with_state(|st| -> Result<(String, Option<Value>)> {
+        // Phase 1 (short commit lock, ZERO .await):
+        // Dry-run validate topology, delegation & model `skills` (bounded by `parentVisible ∩ childAllowedInSnapshot`)
+        // BEFORE calling `resolve_spawn`, and reserve ID, profile & active child slot!
+        let (parent_profile_id, parent_metadata, parent_pinned_skills, parent_instruction_preset) =
+            self.with_state(|st| -> Result<(String, Option<Value>, Vec<String>, Option<String>)> {
                 if *call_cancel.borrow() || *batch_abort.borrow() {
                     return Err(Error::new("cancelled", 499));
                 }
@@ -766,9 +838,52 @@ impl Session {
                 {
                     return Err(Error::new("cancelled", 499));
                 }
+
+                let surface_snap = self.surface_snapshot();
+                let child_profile = surface_snap.profiles.get(&opts.profile_id).ok_or_else(|| {
+                    Error::new("profile-not-found", 404)
+                        .with_details(json!({"profileId": opts.profile_id}))
+                })?;
+                let ppid = parent["profileKey"].as_str().unwrap_or_default().to_owned();
+                let parent_pinned: Vec<String> = parent["activeBinding"]["loadedSkills"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+
+                let preview_snap =
+                    preview_materialize_profile(&st.skill_snapshot, child_profile, &surface_snap.skills);
+
+                // Model `requested_skills` MUST be a subset of `parentVisibleSkills ∩ childAllowedSkillsInSnapshot`!
+                if let Some(ref req) = requested_skills {
+                    let mut parent_visible: HashSet<String> = st
+                        .skill_snapshot
+                        .allowed_skill_set_for(&ppid)
+                        .into_iter()
+                        .collect();
+                    for s in &parent_pinned {
+                        parent_visible.insert(s.clone());
+                    }
+                    let child_allowed = preview_snap.allowed_skill_set_for(&opts.profile_id);
+                    for s in req {
+                        if !is_valid_skill_id(s)
+                            || !parent_visible.contains(s)
+                            || !child_allowed.contains(s.as_str())
+                            || !preview_snap.skills.contains_key(s)
+                        {
+                            return Err(Error::new("skill-not-allowed", 400).with_details(json!({
+                                "skillId": s,
+                                "profileId": opts.profile_id,
+                            })));
+                        }
+                    }
+                }
+
                 self.conversations().prepare_conversation_locked(
                     st,
                     &opts,
+                    &preview_snap,
                     true,
                     rem_cap,
                     allow_ask_override,
@@ -779,9 +894,12 @@ impl Session {
                 *st.pending_spawn_counts_by_parent
                     .entry(parent_cid.to_owned())
                     .or_insert(0) += 1;
-                let ppid = parent["profileKey"].as_str().unwrap_or_default().to_owned();
                 let pmeta = parent.get("metadata").filter(|v| v.is_object()).cloned();
-                Ok((ppid, pmeta))
+                let ppreset = parent["activeBinding"]["instructionPreset"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Ok((ppid, pmeta, parent_pinned, ppreset))
             })?;
 
         let mut guard = SpawnReservationGuard {
@@ -791,20 +909,47 @@ impl Session {
             active: true,
         };
 
-        // Outside commit lock: invoke optional host `resolve_spawn_metadata` hook racing with cancellation!
-        if let Some(hook) = self.core.resolve_spawn_metadata() {
+        // Outside commit lock: invoke optional host `resolve_spawn` hook racing with call/batch/session cancel!
+        // Because no session lock is held here, host callbacks may safely call `server.update_surface(...)`!
+        let mut host_skills_override: Option<Vec<String>> = None;
+        if let Some(hook) = self.core.resolve_spawn() {
             let mut cc_rx = call_cancel.clone();
             let mut ba_rx = batch_abort.clone();
-            if *cc_rx.borrow() || *ba_rx.borrow() {
+            let mut close_rx = self.close_done_tx.subscribe();
+            if *cc_rx.borrow() || *ba_rx.borrow() || self.is_closing() {
                 return Err(Error::new("cancelled", 499));
             }
-            let ctx = ResolveSpawnMetadataContext {
+            let (sig_tx, sig_rx) = watch::channel(false);
+            let mut cc_fwd = call_cancel.clone();
+            let mut ba_fwd = batch_abort.clone();
+            let mut cl_fwd = self.close_done_tx.subscribe();
+            let sig_fwd = tokio::spawn(async move {
+                async fn wait_watch(rx: &mut watch::Receiver<bool>) {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = wait_watch(&mut cc_fwd) => {}
+                    _ = wait_watch(&mut ba_fwd) => {}
+                    _ = wait_watch(&mut cl_fwd) => {}
+                }
+                let _ = sig_tx.send(true);
+            });
+
+            let ctx = SpawnResolveContext {
                 session_id: self.session_id().to_owned(),
                 parent_conversation_id: parent_cid.to_owned(),
                 parent_profile_id,
-                parent_metadata,
+                parent_metadata: parent_metadata.clone(),
+                parent_pinned_skills,
+                parent_instruction_preset,
                 child_conversation_id: child_cid.clone(),
                 profile_id: opts.profile_id.clone(),
+                requested_skills: requested_skills.clone(),
+                signal: sig_rx,
             };
             let hook_res = tokio::select! {
                 res = hook(ctx) => res,
@@ -814,32 +959,65 @@ impl Session {
                             std::future::pending::<()>().await;
                         }
                     }
-                } => return Err(Error::new("cancelled", 499)),
+                } => {
+                    sig_fwd.abort();
+                    return Err(Error::new("cancelled", 499));
+                }
                 _ = async {
                     while !*ba_rx.borrow_and_update() {
                         if ba_rx.changed().await.is_err() {
                             std::future::pending::<()>().await;
                         }
                     }
-                } => return Err(Error::new("cancelled", 499)),
-            }?;
-            match hook_res {
-                Some(m) => {
-                    if !m.is_object() || m.to_string().len() > 16_384 {
-                        return Err(Error::new("invalid-input", 400)
-                            .with_details(json!({"field": "metadata"})));
-                    }
-                    opts.metadata = Some(m);
+                } => {
+                    sig_fwd.abort();
+                    return Err(Error::new("cancelled", 499));
                 }
+                _ = async {
+                    while !*close_rx.borrow_and_update() {
+                        if close_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => {
+                    sig_fwd.abort();
+                    return Err(Error::new("cancelled", 499));
+                }
+            };
+            sig_fwd.abort();
+            let resolved_opt: Option<SpawnResolution> = hook_res?;
+            match resolved_opt {
                 None => {
-                    opts.metadata = None;
+                    // Top-level None => all defaults (inherit parent metadata, base skills, no preset, no tasks)
+                    opts.metadata = parent_metadata;
+                }
+                Some(res) => {
+                    match res.metadata {
+                        MetadataOverride::Inherit => opts.metadata = parent_metadata,
+                        MetadataOverride::Clear => opts.metadata = None,
+                        MetadataOverride::Set(m) => {
+                            if !m.is_object() || m.to_string().len() > 16_384 {
+                                return Err(Error::new("invalid-spawn-resolution", 400)
+                                    .with_details(json!({"field": "metadata"})));
+                            }
+                            opts.metadata = Some(m);
+                        }
+                    }
+                    host_skills_override = res.skills;
+                    if let Some(preset) = res.instruction_preset {
+                        opts.instruction_preset = Some(preset);
+                        opts.instructions = None;
+                    }
+                    opts.initial_tasks = res.initial_tasks;
                 }
             }
         } else {
             opts.metadata = parent_metadata;
         }
 
-        // Phase 2 (short commit lock, ZERO .await): re-verify parent still active on same turn, commit child + optional initial turn!
+        // Phase 2 (short commit lock, ZERO .await):
+        // Re-verify parent & live surface/skills.json, incrementally materialize child profile,
+        // recompute live base skills or validate host skills override, write initial TaskBoard + commit!
         let (rec, launch_child) =
             self.with_state(|st| -> Result<(Value, Option<(String, String)>)> {
                 if *call_cancel.borrow() || *batch_abort.borrow() {
@@ -869,9 +1047,114 @@ impl Session {
                 }
                 guard.active = false;
 
+                let surface_snap = self.surface_snapshot();
+                let child_profile = surface_snap.profiles.get(&opts.profile_id).ok_or_else(|| {
+                    Error::new("profile-not-found", 404)
+                        .with_details(json!({"profileId": opts.profile_id}))
+                })?;
+                let parent_pk = parent["profileKey"].as_str().unwrap_or_default();
+                let parent_profile = surface_snap.profiles.get(parent_pk).ok_or_else(|| {
+                    Error::new("profile-not-found", 404).with_details(json!({"profileId": parent_pk}))
+                })?;
+
+                // Preview materialization on LIVE `st.skill_snapshot` & LIVE `surface_snap.skills`
+                let candidate_snap = preview_materialize_profile(
+                    &st.skill_snapshot,
+                    child_profile,
+                    &surface_snap.skills,
+                );
+                let child_allowed_live = candidate_snap.allowed_skill_set_for(&opts.profile_id);
+                let live_parent_pinned: Vec<String> = parent["activeBinding"]["loadedSkills"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+
+                let final_skills: Vec<String> = if let Some(ref host_skills) = host_skills_override {
+                    let mut seen = HashSet::new();
+                    let mut out = Vec::with_capacity(host_skills.len());
+                    for s in host_skills {
+                        if !is_valid_skill_id(s)
+                            || !child_allowed_live.contains(s.as_str())
+                            || !candidate_snap.skills.contains_key(s)
+                        {
+                            return Err(Error::new("skill-not-allowed", 400).with_details(json!({
+                                "skillId": s,
+                                "profileId": opts.profile_id,
+                            })));
+                        }
+                        if seen.insert(s.clone()) {
+                            out.push(s.clone());
+                        }
+                    }
+                    out
+                } else {
+                    // Re-validate `requested_skills` against LIVE `parentVisible ∩ childAllowedInSnapshot`
+                    if let Some(ref req) = requested_skills {
+                        let mut parent_visible_live: HashSet<String> = candidate_snap
+                            .allowed_skill_set_for(parent_pk)
+                            .into_iter()
+                            .collect();
+                        for s in &live_parent_pinned {
+                            parent_visible_live.insert(s.clone());
+                        }
+                        for s in req {
+                            if !is_valid_skill_id(s)
+                                || !parent_visible_live.contains(s)
+                                || !child_allowed_live.contains(s.as_str())
+                                || !candidate_snap.skills.contains_key(s)
+                            {
+                                return Err(Error::new("skill-not-allowed", 400).with_details(json!({
+                                    "skillId": s,
+                                    "profileId": opts.profile_id,
+                                })));
+                            }
+                        }
+                    }
+                    let mut seen = HashSet::new();
+                    let mut base = Vec::new();
+                    // 1. child default_skills (in live snapshot)
+                    for s in candidate_snap.default_skills_for(&opts.profile_id) {
+                        if child_allowed_live.contains(s.as_str())
+                            && candidate_snap.skills.contains_key(&s)
+                            && seen.insert(s.clone())
+                        {
+                            base.push(s);
+                        }
+                    }
+                    // 2. inherit_skills == Intersect => parentPinnedSkills ∩ childAllowedLive
+                    if parent_profile
+                        .delegation
+                        .as_ref()
+                        .is_some_and(|d| d.inherit_skills == InheritSkillsMode::Intersect)
+                    {
+                        for s in &live_parent_pinned {
+                            if child_allowed_live.contains(s.as_str())
+                                && candidate_snap.skills.contains_key(s)
+                                && seen.insert(s.clone())
+                            {
+                                base.push(s.clone());
+                            }
+                        }
+                    }
+                    // 3. model requested_skills
+                    if let Some(ref req) = requested_skills {
+                        for s in req {
+                            if seen.insert(s.clone()) {
+                                base.push(s.clone());
+                            }
+                        }
+                    }
+                    base
+                };
+
+                opts.skills = Some(final_skills);
+
                 let mut conv_rec = self.conversations().prepare_conversation_locked(
                     st,
                     &opts,
+                    &candidate_snap,
                     true,
                     rem_cap,
                     allow_ask_override,
@@ -887,7 +1170,32 @@ impl Session {
                     "callRef": call_ref,
                 });
 
+                let initial_board = match child_profile.task_board.as_ref() {
+                    Some(tb_cfg) => build_initial_task_board(
+                        &child_cid,
+                        opts.initial_tasks.as_deref(),
+                        tb_cfg.max_items,
+                        st.journal.seq() + 1,
+                        &stamp,
+                    )?,
+                    None => None,
+                };
+
+                // All validations passed: materialize child profile on disk if missing from snapshot!
+                if let Some(next_snap) = materialize_profile_into_snapshot(
+                    &st.skill_snapshot,
+                    child_profile,
+                    &surface_snap.skills,
+                    self.data_dir(),
+                    self.skills_path(),
+                )? {
+                    st.skill_snapshot = next_snap;
+                }
+
                 let mut changes = Vec::new();
+                if let Some(board_rec) = initial_board {
+                    changes.push(task_board_change(board_rec));
+                }
                 let mut child_launch = None;
                 if let Some(init_msg) = args["initialMessage"]
                     .as_str()
@@ -919,12 +1227,8 @@ impl Session {
                     child_launch = Some((child_tid, child_rid));
                 }
                 changes.push(conversation_change(conv_rec.clone()));
-                self.conversations().append_expanded_binding_if_needed(
-                    st,
-                    &opts.profile_id,
-                    &stamp,
-                    &mut changes,
-                );
+                self.core
+                    .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
                 st.commit_changes(&changes)?;
                 Ok((conv_rec, child_launch))
             })?;

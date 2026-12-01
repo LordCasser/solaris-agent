@@ -1,4 +1,4 @@
-"""Explicit main turn references at the real Journal boundary, without Session."""
+"""Explicit orthogonal turn references at the real Journal boundary, without Session."""
 
 import copy
 import json
@@ -13,21 +13,23 @@ from solaris_agent.storage.journal import Journal, MAX_RECORD_BYTES
 from .test_response_codec import changes_for, large_changes, serialized
 
 
-def terminal_changes(large=False):
+def terminal_changes(large=False, stop="stop"):
     changes = large_changes() if large else changes_for()
     request = changes[0]["value"]
     request.update(
-        purpose="answer",
-        owner={"turnId": "original", "submissionId": "input-original",
-               "conversationKey": "conversation:main"},
-        historySource={"branchId": None, "head": None, "untilCommit": 0,
-                       "conversationKey": "conversation:main",
-                       "conversationId": "original-cid"},
+        purpose="turn",
+        owner={"conversationId": "main", "turnId": "original"},
     )
-    changes.append({"id": "turn:original", "value": {
-        "turnId": "original", "requestId": "input-original",
-        "status": "completed", "responseRef": request["requestRef"],
-        "output": request["result"]["text"], "startedAt": 1, "finishedAt": 2,
+    request["result"]["stop"] = stop
+    changes[1]["value"]["stop"] = stop
+    changes.append({"id": "conv:main:turn:original", "value": {
+        "turnId": "original",
+        "conversationId": "main",
+        "status": "completed",
+        "responseRef": request["requestRef"],
+        "output": request["result"]["text"],
+        "startedAt": 1,
+        "finishedAt": 2,
         "metadata": {"empty": [], "nested": {"retained": True}},
     }})
     return changes
@@ -74,11 +76,11 @@ class ResponseTerminalCodecTests(unittest.TestCase):
                         journal.append(changes if mode == "forward"
                                        else list(reversed(changes)))
                     self.assertEqual(changes, expected)
-                    self.assertIs(journal.records["turn:original"], changes[2]["value"])
+                    self.assertIs(journal.records["conv:main:turn:original"], changes[2]["value"])
                     physical = [c for row in self.path.read_bytes().splitlines()
                                 for c in json.loads(row)["changes"]]
                     turn = next(c["value"] for c in physical
-                                if c["id"] == "turn:original")
+                                if c["id"] == "conv:main:turn:original")
                     self.assertEqual(turn, {k: v for k, v in expected[2]["value"].items()
                                             if k != "output"})
                     canonical = next(c["value"] for c in physical
@@ -107,29 +109,30 @@ class ResponseTerminalCodecTests(unittest.TestCase):
                     self.assertEqual(list(cold.records), order)
                     with mock.patch.object(response, "_read_body", side_effect=AssertionError("query IO")):
                         self.assertEqual(cold.snapshot(until_seq=seq), saved)
-                        versions = cold.versions("turn:original")
+                        versions = cold.versions("conv:main:turn:original")
                         self.assertEqual(versions, [(seq, expected[2]["value"]),
                                                     (seq + 1, revised["value"])])
                         versions[0][1]["metadata"]["nested"].clear()
                         snapshot = cold.snapshot()
-                        snapshot["turn:original"]["metadata"]["empty"].append(1)
+                        snapshot["conv:main:turn:original"]["metadata"]["empty"].append(1)
                         self.assertEqual(cold.snapshot(), latest)
-                        self.assertEqual(cold.versions("turn:original")[0][1], expected[2]["value"])
+                        self.assertEqual(cold.versions("conv:main:turn:original")[0][1], expected[2]["value"])
 
-    def test_saved_source_identity_survives_latest_main_cid(self):
-        changes = terminal_changes()
-        self.journal.append(changes[:2])
-        self.journal.append([{"id": "conversation:main", "value": {
-            "conversationId": "replacement-cid"}}, changes[2]])
+    def test_stop_length_is_valid_terminal_turn_result(self):
+        changes = terminal_changes(stop="length")
+        self.journal.append(changes)
         saved = self.journal.snapshot()
         self.journal.close()
         self.assertEqual(self.open_journal().records, saved)
 
     def test_invalid_reference_or_body_rejects_whole_batch_before_body_io(self):
         mutations = [
-            lambda c: c[2].update(id="turn:wrong"),
+            lambda c: c[2].update(id="conv:main:turn:wrong"),
+            lambda c: c[2].update(id="conv:other:turn:original"),
             lambda c: c[2]["value"].update(turnId=""),
             lambda c: c[2]["value"].update(turnId=[]),
+            lambda c: c[2]["value"].update(conversationId=""),
+            lambda c: c[2]["value"].update(conversationId="other"),
             lambda c: c[2]["value"].update(status="running"),
             lambda c: c[2]["value"].update(responseRef="missing"),
             lambda c: c[2]["value"].update(responseRef=""),
@@ -140,26 +143,20 @@ class ResponseTerminalCodecTests(unittest.TestCase):
             lambda c: c[0]["value"].update(result=None),
             lambda c: c[0]["value"].update(owner=[]),
             lambda c: c[0]["value"]["owner"].update(turnId=""),
-            lambda c: c[0]["value"]["owner"].update(submissionId=""),
-            lambda c: c[0]["value"]["owner"].update(conversationKey=""),
             lambda c: c[0]["value"]["owner"].update(turnId="wrong"),
-            lambda c: c[0]["value"]["owner"].update(submissionId="wrong"),
-            lambda c: c[2]["value"].pop("requestId"),
-            lambda c: c[0]["value"]["owner"].update(conversationKey="conversation:child"),
-            lambda c: c[0]["value"]["historySource"].update(conversationKey="conversation:child"),
-            lambda c: c[0]["value"]["historySource"].update(conversationId=""),
-            lambda c: c[0]["value"].pop("historySource"),
+            lambda c: c[0]["value"]["owner"].update(conversationId=""),
+            lambda c: c[0]["value"]["owner"].update(conversationId="other"),
             lambda c: c[2]["value"].update(output="wrong"),
             lambda c: c[2]["value"].update(output={"text": "wrong"}),
             lambda c: c[2]["value"].pop("output"),
         ]
-        for purpose in ("ask", "generation", "direct", "summary"):
-            mutations.append(lambda c, p=purpose: c[0]["value"].update(purpose=p))
-        for stop in ("tools", "length"):
-            def change_stop(c, s=stop):
-                c[0]["value"]["result"]["stop"] = s
-                c[1]["value"]["stop"] = s
-            mutations.append(change_stop)
+
+        def change_stop_tools(c):
+            c[0]["value"]["result"]["stop"] = "tools"
+            c[1]["value"]["stop"] = "tools"
+
+        mutations.append(change_stop_tools)
+
         def other_owner(c):
             other = copy.deepcopy(c[0])
             other["id"] = "request:other"
@@ -167,6 +164,7 @@ class ResponseTerminalCodecTests(unittest.TestCase):
             other["value"]["owner"]["turnId"] = "other"
             c[2]["value"]["responseRef"] = "other"
             c.append(other)
+
         mutations.append(other_owner)
         self.journal.append([{"id": "existing", "value": {"keep": True}}])
         for index, mutate in enumerate(mutations):
@@ -185,7 +183,7 @@ class ResponseTerminalCodecTests(unittest.TestCase):
         changes = terminal_changes()
         self.journal.append(changes[:2])
         revised = copy.deepcopy(changes[0])
-        revised["value"]["owner"]["submissionId"] = "other-input"
+        revised["value"]["owner"]["turnId"] = "other-turn"
         before = self.state()
         for batch in ([changes[2], revised], [revised, changes[2]]):
             self.assert_corrupt(lambda: self.journal.append(batch))
@@ -200,7 +198,7 @@ class ResponseTerminalCodecTests(unittest.TestCase):
             lambda v: v.update(output=""),
             lambda v: v.update(output=None),
             lambda v: v.update(turnId="wrong"),
-            lambda v: v.update(requestId="wrong"),
+            lambda v: v.update(conversationId="wrong"),
             lambda v: v.update(status="failed"),
         ]
         for index, mutate in enumerate(mutations):
@@ -229,18 +227,17 @@ class ResponseTerminalCodecTests(unittest.TestCase):
         self.journal.close()
         self.assertEqual(self.open_journal().records, saved)
 
-    def test_opaque_old_turn_and_other_business_outputs_keep_all_metadata(self):
+    def test_opaque_unreferenced_turns_and_other_records_keep_all_metadata(self):
         text = changes_for()[0]["value"]["result"]["text"]
         values = [
             {"output": text, "status": "completed", "turnId": "legacy",
              "metadata": {"responseRef": "missing", "output": text}},
             {"output": {"end": text, "readOutput": text}, "responseRef": "missing"},
         ]
-        changes = [{"id": "turn:legacy", "value": values[0]}]
+        changes = [{"id": "conv:main:turn:legacy", "value": values[0]}]
         changes += [{"id": key, "value": copy.deepcopy(values[1])}
-                    for key in ("input:legacy", "workflow:legacy", "business:output",
-                                "conversation:child", "cache:legacy")]
-        changes.append({"id": "turn:opaque", "value": [values[1]]})
+                    for key in ("business:output", "custom:child", "turn:non-orthogonal")]
+        changes.append({"id": "conv:main:turn:opaque", "value": [values[1]]})
         self.journal.append(changes_for())
         with mock.patch.object(response, "_write_body", side_effect=AssertionError("IO")), \
                 mock.patch.object(response, "_read_body", side_effect=AssertionError("IO")):

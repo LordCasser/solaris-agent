@@ -1,17 +1,15 @@
 export interface ScheduledCall {
   callRef: string;
-  queueId?: number;
-  mode: 'parallel' | 'serial' | 'force' | 'control' | 'suspend';
+  mode: 'parallel' | 'serial' | 'control' | 'suspend';
   /** Resolve only after committing the outcome and confirming exit or service readiness. */
-  start: (queueId: number | undefined, signal: AbortSignal) => Promise<void>;
+  start: (signal: AbortSignal) => Promise<void>;
   /** Commit the cancellation synchronously before dispatch can resume. */
   cancelQueued?(): void;
 }
 
 export interface ScheduledCallSnapshot {
   callRef: string;
-  queueId?: number;
-  state: 'queued' | 'running' | 'awaiting-send' | 'awaiting-approval';
+  state: 'queued' | 'running' | 'awaiting-approval';
 }
 
 export type TurnSchedulerError =
@@ -19,7 +17,7 @@ export type TurnSchedulerError =
   | { phase: 'subscribe'; error: unknown };
 
 type CallStatus =
-  | { state: 'queued' | 'awaiting-send' | 'awaiting-approval' }
+  | { state: 'queued' | 'awaiting-approval' }
   | { state: 'running'; controller: AbortController };
 
 interface CallEntry extends ScheduledCall {
@@ -27,9 +25,7 @@ interface CallEntry extends ScheduledCall {
   priority?: boolean;
 }
 
-type Dispatch = { entry: CallEntry; queueId: number | undefined };
-
-/** An event-driven scheduler for the accepted calls of one Turn. */
+/** An event-driven five-lane scheduler for the accepted calls of one Turn. */
 export class TurnScheduler {
   private readonly calls = new Map<string, CallEntry>();
   private readonly admittedRefs = new Set<string>();
@@ -48,19 +44,16 @@ export class TurnScheduler {
 
   /** Register the entire batch before entering any callback. Call refs are unique for this Turn. */
   admit(calls: readonly ScheduledCall[]): void {
-    const batch: CallEntry[] = Array.from(calls, ({ callRef, queueId, mode, start, cancelQueued }) => ({
-      callRef, queueId, mode, start, cancelQueued, status: { state: 'queued' },
+    const batch: CallEntry[] = Array.from(calls, ({ callRef, mode, start, cancelQueued }) => ({
+      callRef, mode, start, cancelQueued, status: { state: 'queued' },
     }));
     if (batch.length === 0) return;
     if (this.stopped) throw new Error('Turn scheduler is stopped');
 
     const batchRefs = new Set<string>();
-    for (const { callRef, queueId } of batch) {
+    for (const { callRef } of batch) {
       if (batchRefs.has(callRef) || this.admittedRefs.has(callRef)) {
         throw new Error(`Call already admitted: ${callRef}`);
-      }
-      if (queueId !== undefined && (!Number.isSafeInteger(queueId) || queueId < 1 || queueId > this.limit)) {
-        throw new RangeError(`Queue ID must be an integer between 1 and ${this.limit}`);
       }
       batchRefs.add(callRef);
     }
@@ -75,9 +68,8 @@ export class TurnScheduler {
   }
 
   snapshot(): ScheduledCallSnapshot[] {
-    return Array.from(this.calls.values(), ({ callRef, queueId, status }) => ({
+    return Array.from(this.calls.values(), ({ callRef, status }) => ({
       callRef,
-      ...(queueId === undefined ? {} : { queueId }),
       state: status.state,
     }));
   }
@@ -97,7 +89,7 @@ export class TurnScheduler {
   cancel(callRef: string): boolean {
     if (this.stopped) return false;
     const entry = this.calls.get(callRef);
-    if (entry === undefined || entry.status.state === 'awaiting-send') return false;
+    if (entry === undefined) return false;
     const status = entry.status;
     if (status.state === 'running') {
       if (status.controller.signal.aborted) return false;
@@ -118,7 +110,6 @@ export class TurnScheduler {
     const entry = this.calls.get(callRef);
     if (entry === undefined || entry.status.state !== 'running') return false;
     this.advance(() => {
-      entry.queueId = undefined;
       entry.status = { state: 'awaiting-approval' };
       this.changed = true;
     });
@@ -126,7 +117,7 @@ export class TurnScheduler {
   }
 
   /** Re-enqueue an approved call at high priority so it acquires the next free slot and executes. */
-  resumeApproved(callRef: string, runApproved: (queueId: number | undefined, signal: AbortSignal) => Promise<void>): boolean {
+  resumeApproved(callRef: string, runApproved: (signal: AbortSignal) => Promise<void>): boolean {
     if (this.stopped) return false;
     const entry = this.calls.get(callRef);
     if (entry === undefined || entry.status.state !== 'awaiting-approval') return false;
@@ -143,15 +134,6 @@ export class TurnScheduler {
   finishWithoutSlot(callRef: string): boolean {
     const entry = this.calls.get(callRef);
     if (entry === undefined || entry.status.state !== 'awaiting-approval') return false;
-    this.advance(() => this.remove(entry));
-    return true;
-  }
-
-  /** Release the completed force call after the owner commits its transport confirmation. */
-  release(callRef: string): boolean {
-    if (this.stopped) return false;
-    const entry = this.calls.get(callRef);
-    if (entry?.status.state !== 'awaiting-send') return false;
     this.advance(() => this.remove(entry));
     return true;
   }
@@ -198,89 +180,62 @@ export class TurnScheduler {
     }
   }
 
-  private next(): Dispatch | undefined {
-    const namedQueues = new Set<number>();
-    const unavailableQueues = new Set<number>();
-    for (const { queueId, mode, status } of this.calls.values()) {
-      if (queueId === undefined) continue;
-      namedQueues.add(queueId);
-      if (mode !== 'control' && mode !== 'suspend' && status.state === 'running') unavailableQueues.add(queueId);
+  private next(): CallEntry | undefined {
+    let runningSlots = 0;
+    for (const { mode, status } of this.calls.values()) {
+      if (mode !== 'control' && mode !== 'suspend' && status.state === 'running') {
+        runningSlots += 1;
+      }
     }
-    const emptyQueue = this.firstAvailableQueue(namedQueues);
     // High-priority approved calls reclaim the first free slot ahead of normal queued calls.
-    for (const entry of this.calls.values()) {
-      if (entry.priority === true && entry.status.state === 'queued' && entry.mode === 'parallel') {
-        const availableQueue = emptyQueue ?? this.firstAvailableQueue(unavailableQueues);
-        if (availableQueue !== undefined) {
+    if (runningSlots < this.limit) {
+      for (const entry of this.calls.values()) {
+        if (entry.priority === true && entry.status.state === 'queued' && entry.mode === 'parallel') {
           entry.priority = false;
-          return { entry, queueId: availableQueue };
+          return entry;
         }
       }
     }
-    // Zero-slot SuspendWait (L2) can enter immediately alongside running control/serial/full pool!
+    // Zero-slot SuspendWait (L2) enters immediately alongside running control/serial/full pool.
     for (const entry of this.calls.values()) {
       if (entry.mode === 'suspend' && entry.status.state === 'queued') {
-        return { entry, queueId: undefined };
+        return entry;
       }
     }
     let hasEarlierWork = false;
     let hasEarlierSerial = false;
     for (const entry of this.calls.values()) {
-      const { queueId, mode, status } = entry;
+      const { mode, status } = entry;
       if (status.state === 'awaiting-approval') continue;
       if (mode === 'suspend') continue;
       const canEnter = mode === 'parallel' || mode === 'control'
         ? !hasEarlierSerial
         : !hasEarlierWork && !hasEarlierSerial;
       if (status.state === 'queued' && canEnter) {
-        if (queueId !== undefined) {
-          if (!unavailableQueues.has(queueId)) return { entry, queueId };
-        } else if (mode === 'control') {
-          return { entry, queueId: undefined };
-        } else {
-          // Later explicit calls affect the empty-queue preference, but only
-          // running work and earlier queue entries can make a queue unavailable.
-          const availableQueue = emptyQueue ?? this.firstAvailableQueue(unavailableQueues);
-          if (availableQueue !== undefined) return { entry, queueId: availableQueue };
-        }
+        if (mode === 'control') return entry;
+        if (runningSlots < this.limit) return entry;
       }
-      // Force and control hold their tail until completion (or release).
-      // Serial (L4) drains earlier work and holds later ordinary/control calls.
-      if (mode === 'force' || mode === 'control') break;
+      // Control holds its tail until completion; serial (L4) drains earlier work and holds later ordinary/control calls.
+      if (mode === 'control') break;
       if (mode === 'serial') {
         hasEarlierSerial = true;
         hasEarlierWork = true;
-        if (queueId !== undefined) unavailableQueues.add(queueId);
         continue;
       }
-      if (queueId !== undefined) unavailableQueues.add(queueId);
       hasEarlierWork = true;
     }
     return undefined;
   }
 
-  private firstAvailableQueue(used: ReadonlySet<number>): number | undefined {
-    for (let queueId = 1; queueId <= this.limit; queueId++) {
-      if (!used.has(queueId)) return queueId;
-    }
-    return undefined;
-  }
-
-  private dispatch({ entry, queueId }: Dispatch): void {
+  private dispatch(entry: CallEntry): void {
     const controller = new AbortController();
-    entry.queueId = queueId;
     entry.status = { state: 'running', controller };
     this.changed = true;
     try {
-      Promise.resolve(entry.start(queueId, controller.signal)).then(
+      Promise.resolve(entry.start(controller.signal)).then(
         () => this.advance(() => {
           if (entry.status.state === 'awaiting-approval') return;
-          if (entry.mode === 'force' && !this.stopped) {
-            entry.status = { state: 'awaiting-send' };
-            this.changed = true;
-          } else {
-            this.remove(entry);
-          }
+          this.remove(entry);
         }),
         (error: unknown) => this.advance(() => this.failStart(entry, error)),
       );

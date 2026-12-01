@@ -41,8 +41,6 @@ _MAX_LINE_BYTES = 256
 
 _SOURCES = frozenset(TRANSPORT_SOURCES)
 
-_built = 0
-
 
 def _elapsed_ms(started: float) -> int:
     delta = (time.monotonic() - started) * 1000
@@ -105,14 +103,8 @@ def install_transport_diagnostics(next: Callable[[dict], None] | None) -> None:
     _sink = _write_stderr if next is None else next
 
 
-def transport_diagnostics_built() -> int:
-    """Events actually handed to the sink. A rejected source does not count."""
-    return _built
-
-
 def emit_transport_diagnostic(source: str, started: float, extra: dict | None = None) -> None:
     """Notify the current sink. ``source`` must already be one of the seven labels."""
-    global _built
     event = _bound(source, started, extra)
     if event is None:
         return
@@ -122,7 +114,6 @@ def emit_transport_diagnostic(source: str, started: float, extra: dict | None = 
         return
     if len(encoded.encode("utf-8")) > _MAX_LINE_BYTES or "\n" in encoded or "\r" in encoded:
         return
-    _built += 1
     current = _sink
     try:
         current(event)

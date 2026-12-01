@@ -4,7 +4,7 @@
     conversion, then the same schema over its result. A result that cannot be
     persisted fails instead of being spelled as a JSON stand-in, so execution
     only ever sees a schema-conforming, independent snapshot. That snapshot is
-    what the authorization decision and the dispatch both receive.
+    what the approval/policy hook and the dispatch both receive.
 
     Oversized arguments (serialized >64KB) never enter a journal batch more
     than once: their only full copy is the content-addressed artifact beside
@@ -14,7 +14,7 @@
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { canPersist, clone, isJsonObject, persistableReplacer } from '../../util/json.js';
-import { CONTINUATION_REF, artifactBytes, digestOf, refFor, serialize, writeArtifact } from './evidence.js';
+import { artifactBytes, digestOf, serialize, writeArtifact } from './evidence.js';
 import type { Schema } from './schema.js';
 import { argumentViolation } from './schema.js';
 
@@ -24,8 +24,7 @@ export const ARGUMENTS_INLINE_BYTES = 64 * 1024;
 /** The pre-dispatch bound: larger arguments are refused, never dispatched. */
 export const ARGUMENTS_MAX_BYTES = 1024 * 1024;
 
-/** The exact key set of one persisted reference marker. */
-const RAW_KEYS = ['argumentsRef', 'bytes'];
+/** The exact key set of one persisted prepared reference marker. */
 const PREPARED_KEYS = ['preparedRef', 'bytes'];
 
 /** One argument failure: the existing diagnostic sentence plus its public field. */
@@ -101,62 +100,6 @@ export function oversizedPrepared(prepared: unknown): boolean {
   return Buffer.byteLength(serialize(prepared), 'utf8') > ARGUMENTS_MAX_BYTES;
 }
 
-/** The persisted form of one raw string: itself, or its reference marker.
-
-    Used where the artifact already exists (an attempt record), so nothing is
-    written here; `referenceArguments` is the persisting form. */
-export function argumentsMarker(rawArguments: string): string {
-  const text = serialize(rawArguments);
-  if (Buffer.byteLength(text, 'utf8') <= ARGUMENTS_INLINE_BYTES) return rawArguments;
-  return markerText('argumentsRef', digestOf(text), Buffer.byteLength(text, 'utf8'));
-}
-
-/** The model argument string one persisted `rawArguments` value still names.
-
-    Inline text is returned unchanged, including arguments that merely carry
-    an `argumentsRef` key beside another key. The exact `{"argumentsRef",
-    "bytes"}` marker is read back from its content-addressed artifact and
-    decoded as the original string. A marker with an illegal field type, or
-    one whose file is missing, whose digest or declared length disagrees, or
-    whose content is not a string, is `corrupt-session`: the marker text is
-    never a substitute for the arguments it replaced. */
-export function originalArguments(rawArguments: string, artifactsDir: string): string {
-  const parsed = markerFields(rawArguments);
-  if (parsed === null) return rawArguments;
-  const ref = parsed.argumentsRef;
-  const bytes = parsed.bytes;
-  if (typeof ref !== 'string' || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) {
-    throw new ServiceError('corrupt-session', 503);
-  }
-  let data: Buffer;
-  try {
-    data = artifactBytes(artifactsDir, ref);
-  } catch {
-    throw new ServiceError('corrupt-session', 503);
-  }
-  if (data.byteLength !== bytes) throw new ServiceError('corrupt-session', 503);
-  let value: unknown;
-  try {
-    value = JSON.parse(data.toString('utf8'));
-  } catch {
-    throw new ServiceError('corrupt-session', 503);
-  }
-  if (typeof value !== 'string') throw new ServiceError('corrupt-session', 503);
-  return value;
-}
-
-/** The exact two fields of one arguments marker, or null when this is not one. */
-function markerFields(rawArguments: string): { argumentsRef: unknown; bytes: unknown } | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawArguments);
-  } catch {
-    return null;
-  }
-  if (!hasMarkerFields(parsed, RAW_KEYS)) return null;
-  return { argumentsRef: parsed.argumentsRef, bytes: parsed.bytes };
-}
-
 /** Persist one raw argument string inline, or as an artifact plus its marker. */
 export function referenceArguments(rawArguments: string, artifactsDir: string): string {
   const text = serialize(rawArguments);
@@ -200,53 +143,8 @@ function markerText(key: string, artifactRef: string, bytes: number): string {
   return JSON.stringify({ [key]: artifactRef, bytes });
 }
 
-/** Every artifact reference one committed call may expose for reading.
-
-    Arguments, prepared snapshots and evidence are the three places a call
-    stores content by reference; an inline value's address is its digest, so a
-    projection artifact materialized later resolves to the same call. A marker
-    only counts when it *is* the reference form the runtime wrote — ordinary
-    arguments that merely carry an `argumentsRef` key do not make their target
-    readable. */
-export function ownedRefs(record: unknown): string[] {
-  if (!isJsonObject(record)) return [];
-  const refs: string[] = [];
-  const raw = record.rawArguments;
-  if (typeof raw === 'string') pushRef(refs, markerRef(raw, RAW_KEYS));
-  if (isJsonObject(record.prepared)) pushRef(refs, markerRef(record.prepared, PREPARED_KEYS));
-  const evidence = record.evidence;
-  if (isJsonObject(evidence)) {
-    if (typeof evidence.artifactRef === 'string') pushRef(refs, evidence.artifactRef);
-    if ('value' in evidence) pushRef(refs, refFor(evidence.value));
-  }
-  const continuation = record.continuation;
-  if (isJsonObject(continuation) && typeof continuation.p1 === 'string' && CONTINUATION_REF.test(continuation.p1)) {
-    pushRef(refs, continuation.p1);
-  }
-  return refs;
-}
-
-/** The content address of one persisted marker, when it is that exact shape. */
-function markerRef(value: unknown, keys: readonly string[]): string | null {
-  let parsed: unknown = value;
-  if (typeof value === 'string') {
-    try {
-      parsed = JSON.parse(value);
-    } catch {
-      return null;
-    }
-  }
-  if (!hasMarkerFields(parsed, keys)) return null;
-  const ref = parsed[keys[0]];
-  return typeof ref === 'string' ? ref : null;
-}
-
 function hasMarkerFields(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
   if (!isJsonObject(value)) return false;
   const fields = Object.keys(value);
   return fields.length === keys.length && fields.every(key => keys.includes(key));
-}
-
-function pushRef(refs: string[], ref: string | null): void {
-  if (ref !== null && !refs.includes(ref)) refs.push(ref);
 }

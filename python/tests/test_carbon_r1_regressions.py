@@ -534,7 +534,7 @@ def test_p0_7_p1_7_p1_9_send_artifact_auth_autowake_false_and_leaf_gating(tmp_pa
                     "toolCalls": [{
                         "id": "ra1",
                         "name": "read_artifact",
-                        "arguments": json.dumps({"callRef": secret_ref_box[0], "offset": 0, "limit": 20}),
+                        "arguments": json.dumps({"artifactRef": secret_ref_box[0], "offset": 0, "limit": 20}),
                     }],
                 }
             return {"text": "leaf-done", "stop": "stop"}
@@ -550,7 +550,7 @@ def test_p0_7_p1_7_p1_9_send_artifact_auth_autowake_false_and_leaf_gating(tmp_pa
             sess = await srv.create_session(profile_id="root")
             await sess.submit("make secret")
             await sess.when_idle(timeout_s=5.0)
-            secret_ref_box.append(sess.tool_facts("main")[0]["callRef"])
+            secret_ref_box.append(sess.tool_facts("main")[0]["artifactRef"])
 
             c1 = await sess.conversations.create(profile_id="leaf", parent_id="main", conversation_id="c1")
             c2 = await sess.conversations.create(profile_id="leaf", parent_id="main", conversation_id="c2")
@@ -577,7 +577,7 @@ def test_p0_7_p1_7_p1_9_send_artifact_auth_autowake_false_and_leaf_gating(tmp_pa
             await sess.when_idle(timeout_s=5.0)
             ra_fact = [f for f in sess.tool_facts("c2") if f["name"] == "read_artifact"][0]
             assert ra_fact["status"] == "succeeded"
-            assert "TOP_SECRET_DATA_" in sess.tool_value(ra_fact["callRef"])["content"]
+            assert "TOP_SECRET_DATA_" in sess.tool_value(ra_fact["callRef"])["text"]
             await sess.close()
         finally:
             await srv.close()
@@ -765,7 +765,7 @@ def test_p1_4_p1_5_p1_8_p1_11_directives_compaction_model_hash_and_usage(tmp_pat
             assert exc_c2.value.code == "invalid-directive"
             with pytest.raises(ServiceError) as exc_sk:
                 await sess.directive("followUp", [{"type": "skills", "skills": ["../escape"]}])
-            assert exc_sk.value.code == "invalid-directive"
+            assert exc_sk.value.code == "skill-not-allowed"
 
             await sess.when_idle(timeout_s=5.0)
             assert hb_calls == 3
@@ -832,6 +832,7 @@ def test_p1_10_drifted_recover_no_split_brain_and_double_recover_idempotent(tmp_
             id="main",
             instructions="V2-DRIFTED",
             models={"default": "prov/fast"},
+            retention="ephemeral",
             human_interaction={"allowAskUser": True, "askTimeoutMs": 30_000},
         )
         srv1 = create_agent_server(
@@ -1251,8 +1252,13 @@ def test_r3_p1_1_rewind_reconciles_non_delegated_child_profile_and_preserves_reb
         finally:
             await srv.close()
 
-        # Case (b): Upgrade p_main -> open -> rebind() -> rewind(p0) -> MUST NOT revert binding to pre-rebind hash!
-        p_main_v2 = define_profile(id="main", instructions="Main v2 upgraded", models={"default": "prov/fast"})
+        # Case (b): Upgrade p_main structurally -> open -> rebind() -> rewind(p0) -> MUST NOT revert binding to pre-rebind hash!
+        p_main_v2 = define_profile(
+            id="main",
+            instructions="Main v2 upgraded",
+            models={"default": "prov/fast"},
+            task_board=True,
+        )
         srv2 = create_agent_server(
             data_dir=tmp_path,
             profiles=[p_main_v2, p_extra],

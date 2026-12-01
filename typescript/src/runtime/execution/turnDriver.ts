@@ -17,6 +17,7 @@ import {
   type TurnRecord,
 } from '../../records/conversation.js';
 import type { Change } from '../../storage/journal.js';
+import type { LoadedSkillSnapshot } from '../../surface/skills.js';
 import {
   runDetachedFromCommitLock,
   type HostSurfaceSnapshot,
@@ -93,9 +94,9 @@ export class ConversationTurnDriver implements DriverExecutionContext {
   lastCancelledInteractions = 0;
   private readonly boundaryListeners = new Set<() => void>();
   private readonly idleWaiters = new Set<() => void>();
-  readonly searchSkillHitIds = new Set<string>();
   readonly activeToolCallRefs = new Set<string>();
   pinnedCoreSurface: HostSurfaceSnapshot | null = null;
+  pinnedSkillSnapshot: LoadedSkillSnapshot | null = null;
   acceptedContractOutput: { hasOutput: boolean; value: unknown } = { hasOutput: false, value: undefined };
   pendingReplyCandidate: ReplyCandidate | null = null;
   settleBounceCount = 0;
@@ -130,6 +131,10 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     return resolveEffectiveTurnSurface(this.pinnedCoreSurface, this.host.getSurface());
   }
 
+  effectiveSkillSnapshot(): LoadedSkillSnapshot {
+    return this.pinnedSkillSnapshot ?? this.host.getSkillSnapshot();
+  }
+
   activeProfile(surface?: HostSurfaceSnapshot): ProfileDefinition {
     const effective = surface ?? this.effectiveTurnSurface();
     const conv = this.host.getConversation(this.host.conversationId);
@@ -162,17 +167,6 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     else if (conv.lifecycle === 'paused') this.phaseValue = 'Paused';
     else if (conv.lifecycle === 'active') this.phaseValue = this.loopPromise !== null ? this.phaseValue : 'Idle';
     else this.phaseValue = 'Idle';
-
-    this.searchSkillHitIds.clear();
-    for (const [key, value] of this.host.records) {
-      if (!key.startsWith('call:') || !isJsonObject(value)) continue;
-      if (value.conversationId !== this.host.conversationId || value.status !== 'succeeded') continue;
-      if (value.name === 'search_skills' && Array.isArray(value.skillHits)) {
-        for (const item of value.skillHits) {
-          if (isJsonObject(item) && typeof item.id === 'string') this.searchSkillHitIds.add(item.id);
-        }
-      }
-    }
 
     const durableQueued = loadQueuedPendingDirectives(this.host.records, this.host.conversationId);
     for (const rec of durableQueued) {
@@ -669,6 +663,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
       this.turnAbort = null;
       this.streamAbort = null;
       this.pinnedCoreSurface = null;
+      this.pinnedSkillSnapshot = null;
       this.schedulingTurn?.stop();
       this.schedulingTurn = null;
     }
@@ -720,6 +715,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     const isResuming = options?.resumeExistingTurn === true || conv.lifecycle === 'paused';
     const turnId = (isResuming && conv.activeTurnId !== null) ? conv.activeTurnId : newRef();
     this.pinnedCoreSurface = this.host.getSurface();
+    this.pinnedSkillSnapshot = this.host.getSkillSnapshot();
     this.activeTurnId = turnId;
     this.activeRequestId = requestId;
     this.turnAbort = new AbortController();
@@ -834,9 +830,6 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     const schedulingTurn = new SchedulingTurn(concurrencyLimit, serialTools, {
       turnId,
       records: this.host.records,
-      commit: changes => {
-        this.host.commitChanges(changes);
-      },
       get deadlineAt() {
         const ms = self.quotaTracker.remainingTurnDurationMs(self.host.getConversation(cid)?.activeBinding.turnDurationMs);
         return ms === undefined ? undefined : deadlineAfter(ms);

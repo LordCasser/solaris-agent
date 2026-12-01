@@ -387,6 +387,7 @@ async def commit_recovered_call_terminal(
     parts: list[dict[str, Any]] | None = None,
     error: dict[str, Any] | None = None,
     evidence: dict[str, Any] | None = None,
+    continuation: dict[str, Any] | None = None,
     dispatch_started: bool | None = None,
 ) -> None:
     host = driver.host
@@ -406,6 +407,8 @@ async def commit_recovered_call_terminal(
             upd["error"] = error
         if evidence is not None:
             upd["evidence"] = evidence
+        if continuation is not None:
+            upd["continuation"] = continuation
         host.commit_changes([call_change(upd)])
 
     await host.run_with_commit_lock(_write)
@@ -668,6 +671,7 @@ async def resume_recovered_interactions(
                                 live_tdef,
                                 ev,
                                 val,
+                                session_id=host.session_id,
                                 call_ref=_call["callRef"],
                                 artifacts_dir=host.artifacts_dir,
                             )
@@ -679,6 +683,7 @@ async def resume_recovered_interactions(
                                 is_error=False,
                                 parts=proj["parts"],
                                 evidence=ev,
+                                continuation=proj["continuation"],
                                 dispatch_started=True,
                             )
                         except asyncio.CancelledError:

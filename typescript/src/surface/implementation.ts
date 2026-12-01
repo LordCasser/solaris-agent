@@ -1,19 +1,73 @@
-/** Deterministic per-session implementation descriptor & SHA-256 hash over reachable Profiles, Providers, and Core Tools (v5). */
+/** Deterministic per-session structural implementation descriptor & SHA-256 hash (`version: 6`) + active-branch referential integrity checks. */
 import { createHash } from 'node:crypto';
 import type { ProfileDefinition } from '../definitions/profile.js';
-import { splitModel, type Provider } from '../definitions/provider.js';
+import { modelBindingHash } from '../definitions/provider.js';
 import { DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND, type ToolDefinition } from '../definitions/tool.js';
-import { canonicalJson } from '../util/json.js';
-import { declaredToolBackground } from './snapshot.js';
+import {
+  CONVERSATION_PREFIX,
+  parseConversationRecord,
+  parseSessionMeta,
+  SESSION_META_KEY,
+  type PendingDirectiveRecord,
+} from '../records/conversation.js';
+import { canonicalJson, isJsonObject } from '../util/json.js';
+import { declaredToolBackground, type HostSurfaceSnapshot, type ModelBinding } from './snapshot.js';
 
-function profileDescriptor(profile: ProfileDefinition): Record<string, unknown> {
+function asciiCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Active-branch seeds used to compute structural implementation hash (`version: 6`). */
+export type ActiveBranchImplementationSeeds = {
+  readonly rootProfileId: string;
+  readonly seedProfileIds: readonly string[];
+  readonly boundModelKeys: readonly string[];
+};
+
+/** Extract active-branch `rootProfileId`, `seedProfileIds` (`{ rootProfileId } ∪ active-branch conv profileKeys`),
+ *  and `boundModelKeys` (active-branch conv `activeBinding.model`, excluding queued directives!). */
+export function extractActiveBranchImplementationSeeds(
+  branchRecords: ReadonlyMap<string, unknown>,
+  fallbackRootProfileId: string,
+): ActiveBranchImplementationSeeds {
+  let rootConvId = 'main';
+  const rawMeta = branchRecords.get(SESSION_META_KEY);
+  if (rawMeta !== undefined) {
+    rootConvId = parseSessionMeta(rawMeta).rootConversationId;
+  }
+
+  let rootProfileId: string | undefined;
+  const profileIds = new Set<string>();
+  const boundModels = new Set<string>();
+
+  for (const [key, val] of branchRecords) {
+    if (!key.startsWith(CONVERSATION_PREFIX) || !isJsonObject(val)) continue;
+    const cid = key.slice(CONVERSATION_PREFIX.length);
+    const rec = parseConversationRecord(cid, val);
+    profileIds.add(rec.profileKey);
+    boundModels.add(rec.activeBinding.model);
+    if (cid === rootConvId) {
+      rootProfileId = rec.profileKey;
+    }
+  }
+
+  const effectiveRoot = rootProfileId ?? fallbackRootProfileId;
+  profileIds.add(effectiveRoot);
+
+  return {
+    rootProfileId: effectiveRoot,
+    seedProfileIds: [...profileIds].sort(asciiCompare),
+    boundModelKeys: [...boundModels].sort(asciiCompare),
+  };
+}
+
+/** Structural-only profile descriptor (v6): strips soft text, knowledge, limits, context, unused allowed models/profiles,
+ *  instructionPresets, settlePresets/maxSettleBounces, and humanInteraction soft timeouts. */
+function structuralProfileDescriptor(profile: ProfileDefinition): Record<string, unknown> {
   return {
     id: profile.id,
-    instructions: profile.instructions,
-    ...(profile.instructionPresets === undefined ? {} : { instructionPresets: profile.instructionPresets }),
-    models: profile.models,
-    tools: [...profile.tools].sort(),
-    ...(profile.deferredTools === undefined ? {} : { deferredTools: [...profile.deferredTools].sort() }),
+    tools: [...profile.tools].sort(asciiCompare),
+    ...(profile.deferredTools === undefined ? {} : { deferredTools: [...profile.deferredTools].sort(asciiCompare) }),
     toolPool: {
       mode: profile.toolPool?.mode ?? 'locked',
       groups: [...(profile.toolPool?.groups ?? [])],
@@ -26,96 +80,79 @@ function profileDescriptor(profile: ProfileDefinition): Record<string, unknown> 
         : {
             mode: profile.completion.mode,
             outputSchema: profile.completion.outputSchema,
-            hasValidator: profile.completion.validate !== undefined,
+            hasValidate: profile.completion.validate !== undefined,
           }),
       ...(profile.completion.onBeforeSettle === undefined ? {} : { hasSettlePolicy: true }),
-      ...(profile.completion.settlePresets === undefined
-        ? {}
-        : { settlePresetNames: Object.keys(profile.completion.settlePresets).sort() }),
-      ...(profile.completion.maxSettleBounces === undefined
-        ? {}
-        : { maxSettleBounces: profile.completion.maxSettleBounces }),
     },
     retention: profile.retention,
-    ...(profile.delegation === undefined ? {} : { delegation: profile.delegation }),
-    ...(profile.toolScheduling === undefined ? {} : { toolScheduling: profile.toolScheduling }),
+    ...(profile.delegation === undefined
+      ? {}
+      : {
+          delegation: {
+            maxDepth: profile.delegation.maxDepth,
+            maxActiveChildren: profile.delegation.maxActiveChildren,
+            ...(profile.delegation.defaultRetention === undefined
+              ? {}
+              : { defaultRetention: profile.delegation.defaultRetention }),
+            ...(profile.delegation.allowCommunication === undefined
+              ? {}
+              : { allowCommunication: profile.delegation.allowCommunication }),
+            ...(profile.delegation.inheritSkills === undefined
+              ? {}
+              : { inheritSkills: profile.delegation.inheritSkills }),
+          },
+        }),
+    ...(profile.toolScheduling === undefined
+      ? {}
+      : {
+          toolScheduling: {
+            ...(profile.toolScheduling.maxConcurrentTools === undefined
+              ? {}
+              : { maxConcurrentTools: profile.toolScheduling.maxConcurrentTools }),
+            ...(profile.toolScheduling.serialTools === undefined
+              ? {}
+              : { serialTools: [...profile.toolScheduling.serialTools].sort(asciiCompare) }),
+          },
+        }),
     ...(profile.background === undefined ? {} : { background: profile.background }),
-    ...(profile.taskBoard === undefined ? {} : { taskBoard: profile.taskBoard }),
     ...(profile.humanInteraction === undefined
       ? {}
       : {
           humanInteraction: {
-            ...profile.humanInteraction,
-            ...(profile.humanInteraction.approvalPolicy !== undefined
-              ? {
+            ...(profile.humanInteraction.allowAskUser === undefined
+              ? {}
+              : { allowAskUser: profile.humanInteraction.allowAskUser }),
+            ...(profile.humanInteraction.onAskTimeout === undefined
+              ? {}
+              : { onAskTimeout: profile.humanInteraction.onAskTimeout }),
+            ...(profile.humanInteraction.onApprovalTimeout === undefined
+              ? {}
+              : { onApprovalTimeout: profile.humanInteraction.onApprovalTimeout }),
+            ...(profile.humanInteraction.approvalPolicy === undefined
+              ? {}
+              : {
                   approvalPolicy: typeof profile.humanInteraction.approvalPolicy === 'function'
                     ? 'predicate'
                     : profile.humanInteraction.approvalPolicy,
-                }
-              : {}),
+                }),
           },
         }),
-    ...(profile.context === undefined ? {} : { context: profile.context }),
-    limits: {
-      ...(profile.limits.maxTurnSteps === undefined ? {} : { maxTurnSteps: profile.limits.maxTurnSteps }),
-      ...(profile.limits.maxTurnModelCalls === undefined ? {} : { maxTurnModelCalls: profile.limits.maxTurnModelCalls }),
-      ...(profile.limits.maxTurnToolCalls === undefined ? {} : { maxTurnToolCalls: profile.limits.maxTurnToolCalls }),
-    },
+    ...(profile.taskBoard === undefined ? {} : { taskBoard: profile.taskBoard }),
   };
 }
 
-function providerDescriptor(provider: Provider, referencedModels?: ReadonlySet<string>): Record<string, unknown> {
-  const models = referencedModels === undefined
-    ? provider.models
-    : provider.models.filter(m => referencedModels.has(`${provider.id}/${m.id}`));
-  const effectiveType = provider.type ?? 'chat-completions';
-  const defaultOutputLimitField = effectiveType === 'openai-responses'
-    ? 'max_output_tokens'
-    : effectiveType === 'anthropic-messages'
-      ? 'max_tokens'
-      : 'max_completion_tokens';
-  const normalizedEndpoint = provider.endpoint === undefined
-    ? undefined
-    : {
-        ...(provider.endpoint.url === undefined ? {} : { url: provider.endpoint.url }),
-        ...(provider.endpoint.query === undefined ? {} : { query: provider.endpoint.query }),
-        ...(provider.endpoint.headers === undefined
-          ? {}
-          : {
-              headers: Object.fromEntries(
-                Object.entries(provider.endpoint.headers)
-                  .map(([k, v]) => [k.toLowerCase(), v])
-                  .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-              ),
-            }),
-      };
-  return {
-    id: provider.id,
-    type: effectiveType,
-    models,
-    ...(provider.baseUrl === undefined ? {} : { baseUrl: provider.baseUrl }),
-    ...(normalizedEndpoint === undefined ? {} : { endpoint: normalizedEndpoint }),
-    outputLimitField: provider.outputLimitField ?? defaultOutputLimitField,
-    auth: {
-      scheme: provider.auth.scheme,
-      header: provider.auth.header?.toLowerCase() ?? (provider.auth.scheme === 'bearer' ? 'authorization' : 'x-api-key'),
-      credentialRef: provider.auth.credentialRef,
-    },
-  };
-}
-
-function toolDescriptor(tool: ToolDefinition): Record<string, unknown> {
+/** Structural-only core tool descriptor (v6): strips soft `description` and `usagePrompt`. */
+function structuralToolDescriptor(tool: ToolDefinition): Record<string, unknown> {
   const bg = declaredToolBackground(tool.background);
   return {
     name: tool.name,
-    description: tool.description,
     parameters: tool.parameters,
     kind: tool.kind ?? DEFAULT_TOOL_KIND,
     group: tool.group ?? DEFAULT_TOOL_GROUP,
     ...(tool.delivery === undefined ? {} : { delivery: tool.delivery }),
-    ...(tool.usagePrompt === undefined ? {} : { usagePrompt: tool.usagePrompt }),
-    ...(tool.toModelParts === undefined ? {} : { multimodal: true }),
+    replay: tool.replay,
     ...(tool.idempotent === true ? { idempotent: true } : {}),
+    ...(tool.toModelParts === undefined ? {} : { multimodal: true }),
     ...(tool.approvalPolicy === undefined
       ? {}
       : { approvalPolicy: typeof tool.approvalPolicy === 'function' ? 'predicate' : tool.approvalPolicy }),
@@ -123,104 +160,177 @@ function toolDescriptor(tool: ToolDefinition): Record<string, unknown> {
   };
 }
 
-/** Compute the implementation descriptor (`version: 5`) scoped strictly to `seedProfileIds` and their reachable delegation graph.
- *  Includes core tools (`group === 'default'`) only; dynamic `toolGroups` are strictly excluded! */
-export function sessionImplementationDescriptor(
-  seedProfileIds: string | Iterable<string>,
-  profiles: ReadonlyMap<string, ProfileDefinition>,
-  providers: readonly Provider[],
-  coreTools: ReadonlyMap<string, ToolDefinition>,
-  workspaceInstructions?: string,
-): Record<string, unknown> {
-  const reachableProfiles = new Map<string, ProfileDefinition>();
-  const missingProfiles = new Set<string>();
-  const queue: string[] = typeof seedProfileIds === 'string' ? [seedProfileIds] : [...seedProfileIds];
-  while (queue.length > 0) {
-    const pid = queue.shift()!;
-    if (reachableProfiles.has(pid) || missingProfiles.has(pid)) continue;
-    const p = profiles.get(pid);
-    if (p === undefined) {
-      missingProfiles.add(pid);
+/** Compute structural implementation descriptor (`version: 6`) strictly over active-branch `seedProfileIds` and `boundModels`.
+ *  Excludes soft text, knowledge/skills, limits, context, unused models/profiles/presets, and dynamic `toolGroups`. */
+export function sessionImplementationDescriptor(params: {
+  readonly rootProfileId: string;
+  readonly seedProfileIds: Iterable<string>;
+  readonly boundModelKeys?: Iterable<string>;
+  readonly profiles: ReadonlyMap<string, ProfileDefinition>;
+  readonly modelCatalog: ReadonlyMap<string, ModelBinding>;
+  readonly coreTools: ReadonlyMap<string, ToolDefinition>;
+}): Record<string, unknown> {
+  const { rootProfileId, profiles, modelCatalog, coreTools } = params;
+  const seedSet = new Set<string>([rootProfileId, ...params.seedProfileIds]);
+
+  const foundProfiles: ProfileDefinition[] = [];
+  const missingProfiles: string[] = [];
+  const referencedToolNames = new Set<string>();
+  const boundModelSet = new Set<string>(params.boundModelKeys ?? []);
+
+  for (const pid of [...seedSet].sort(asciiCompare)) {
+    const profile = profiles.get(pid);
+    if (profile === undefined) {
+      missingProfiles.push(pid);
       continue;
     }
-    reachableProfiles.set(pid, p);
-    if (p.delegation !== undefined) {
-      const nextIds = p.delegation.allowedProfiles ?? [...profiles.keys()];
-      for (const targetId of nextIds) {
-        if (!reachableProfiles.has(targetId) && !missingProfiles.has(targetId)) queue.push(targetId);
-      }
-    }
+    foundProfiles.push(profile);
+    boundModelSet.add(profile.models.default);
+    for (const name of profile.tools) referencedToolNames.add(name);
+    for (const name of profile.deferredTools ?? []) referencedToolNames.add(name);
   }
 
-  const referencedModels = new Set<string>();
-  const referencedProviderIds = new Set<string>();
-  const referencedToolNames = new Set<string>();
-
-  for (const p of reachableProfiles.values()) {
-    const models = [
-      p.models.default,
-      ...(p.models.allowed ?? []),
-      ...(p.context?.compaction?.model !== undefined ? [p.context.compaction.model] : []),
-    ];
-    for (const modelKey of models) {
-      referencedModels.add(modelKey);
-      const split = splitModel(modelKey);
-      if (split !== null) referencedProviderIds.add(split[0]);
-    }
-    for (const name of p.tools) referencedToolNames.add(name);
-    for (const name of p.deferredTools ?? []) referencedToolNames.add(name);
+  const boundModels: Record<string, string | null> = {};
+  for (const modelKey of [...boundModelSet].sort(asciiCompare)) {
+    const binding = modelCatalog.get(modelKey);
+    boundModels[modelKey] = binding === undefined
+      ? null
+      : modelBindingHash(binding.model, binding.provider, binding.entry);
   }
 
-  const sortedProfiles = [...reachableProfiles.values()]
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map(profileDescriptor);
-  const sortedProviders = providers
-    .filter(p => referencedProviderIds.has(p.id))
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map(p => providerDescriptor(p, referencedModels));
   const sortedTools = [...referencedToolNames]
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .sort(asciiCompare)
     .map(name => coreTools.get(name))
     .filter((t): t is ToolDefinition => t !== undefined && (t.group ?? DEFAULT_TOOL_GROUP) === DEFAULT_TOOL_GROUP)
-    .map(toolDescriptor);
-  const sortedMissing = [...missingProfiles].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    .map(structuralToolDescriptor);
 
   return {
-    version: 5,
-    profiles: sortedProfiles,
-    providers: sortedProviders,
+    version: 6,
+    rootProfileId,
+    ...(missingProfiles.length === 0 ? {} : { missingProfiles }),
+    boundModels,
+    profiles: foundProfiles.map(structuralProfileDescriptor),
     tools: sortedTools,
-    ...(sortedMissing.length === 0 ? {} : { missingProfiles: sortedMissing }),
-    ...(workspaceInstructions === undefined ? {} : { workspaceInstructions }),
-  };
-}
-
-/** Global server-wide implementation descriptor (`version: 5`, core tools only). */
-export function implementationDescriptor(
-  profiles: readonly ProfileDefinition[],
-  providers: readonly Provider[],
-  coreTools: readonly ToolDefinition[],
-  workspaceInstructions?: string,
-): Record<string, unknown> {
-  const sortedProfiles = [...profiles]
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map(profileDescriptor);
-  const sortedProviders = [...providers]
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map(p => providerDescriptor(p));
-  const sortedTools = [...coreTools]
-    .filter(t => (t.group ?? DEFAULT_TOOL_GROUP) === DEFAULT_TOOL_GROUP)
-    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    .map(toolDescriptor);
-  return {
-    version: 5,
-    profiles: sortedProfiles,
-    providers: sortedProviders,
-    tools: sortedTools,
-    ...(workspaceInstructions === undefined ? {} : { workspaceInstructions }),
   };
 }
 
 export function implementationHash(descriptor: Record<string, unknown>): string {
   return createHash('sha256').update(canonicalJson(descriptor), 'utf8').digest('hex');
+}
+
+export type ModelReferenceIssue = {
+  readonly conversationId: string;
+  readonly profileId: string;
+  readonly model: string;
+};
+
+export type PresetReferenceIssue = {
+  readonly conversationId: string;
+  readonly profileId: string;
+  readonly preset: string;
+};
+
+export type ReferentialIntegrityResult = {
+  readonly ok: boolean;
+  readonly missingProfiles: readonly string[];
+  readonly invalidModels: readonly ModelReferenceIssue[];
+  readonly missingInstructionPresets: readonly PresetReferenceIssue[];
+  readonly missingSettlePresets: readonly PresetReferenceIssue[];
+};
+
+/** Verify active-branch referential integrity across all visible conversations AND queued directives. */
+export function checkSessionReferentialIntegrity(
+  branchRecords: ReadonlyMap<string, unknown>,
+  surface: HostSurfaceSnapshot,
+): ReferentialIntegrityResult {
+  const missingProfilesSet = new Set<string>();
+  const invalidModels: ModelReferenceIssue[] = [];
+  const invalidModelSeen = new Set<string>();
+  const missingInstructionPresets: PresetReferenceIssue[] = [];
+  const missingInstSeen = new Set<string>();
+  const missingSettlePresets: PresetReferenceIssue[] = [];
+  const missingSettleSeen = new Set<string>();
+
+  const convProfileById = new Map<string, string>();
+
+  const recordInvalidModel = (conversationId: string, profileId: string, model: string): void => {
+    const key = `${conversationId}\0${profileId}\0${model}`;
+    if (!invalidModelSeen.has(key)) {
+      invalidModelSeen.add(key);
+      invalidModels.push({ conversationId, profileId, model });
+    }
+  };
+
+  const recordMissingInst = (conversationId: string, profileId: string, preset: string): void => {
+    const key = `${conversationId}\0${profileId}\0${preset}`;
+    if (!missingInstSeen.has(key)) {
+      missingInstSeen.add(key);
+      missingInstructionPresets.push({ conversationId, profileId, preset });
+    }
+  };
+
+  const recordMissingSettle = (conversationId: string, profileId: string, preset: string): void => {
+    const key = `${conversationId}\0${profileId}\0${preset}`;
+    if (!missingSettleSeen.has(key)) {
+      missingSettleSeen.add(key);
+      missingSettlePresets.push({ conversationId, profileId, preset });
+    }
+  };
+
+  const checkBinding = (
+    conversationId: string,
+    profileId: string,
+    binding: { readonly model: string; readonly instructionPreset?: string; readonly settlePreset?: string | null },
+  ): void => {
+    const profile = surface.profiles.get(profileId);
+    if (profile === undefined) {
+      missingProfilesSet.add(profileId);
+      return;
+    }
+    const allowedModels = new Set(profile.models.allowed ?? [profile.models.default]);
+    if (!surface.modelCatalog.has(binding.model) || !allowedModels.has(binding.model)) {
+      recordInvalidModel(conversationId, profileId, binding.model);
+    }
+    if (binding.instructionPreset !== undefined) {
+      const presets = profile.instructionPresets;
+      if (presets === undefined || !Object.hasOwn(presets, binding.instructionPreset)) {
+        recordMissingInst(conversationId, profileId, binding.instructionPreset);
+      }
+    }
+    if (typeof binding.settlePreset === 'string') {
+      const presets = profile.completion.settlePresets;
+      if (presets === undefined || !Object.hasOwn(presets, binding.settlePreset)) {
+        recordMissingSettle(conversationId, profileId, binding.settlePreset);
+      }
+    }
+  };
+
+  for (const [key, val] of branchRecords) {
+    if (!key.startsWith(CONVERSATION_PREFIX) || !isJsonObject(val)) continue;
+    const cid = key.slice(CONVERSATION_PREFIX.length);
+    const rec = parseConversationRecord(cid, val);
+    convProfileById.set(cid, rec.profileKey);
+    checkBinding(cid, rec.profileKey, rec.activeBinding);
+  }
+
+  for (const [key, raw] of branchRecords) {
+    if (!key.includes(':pending-directive:') || !isJsonObject(raw) || raw.status !== 'queued') continue;
+    const rec = raw as unknown as PendingDirectiveRecord;
+    const profileId = convProfileById.get(rec.conversationId);
+    if (profileId === undefined || rec.nextBinding === undefined) continue;
+    checkBinding(rec.conversationId, profileId, rec.nextBinding);
+  }
+
+  const missingProfiles = [...missingProfilesSet].sort(asciiCompare);
+  return {
+    ok:
+      missingProfiles.length === 0
+      && invalidModels.length === 0
+      && missingInstructionPresets.length === 0
+      && missingSettlePresets.length === 0,
+    missingProfiles,
+    invalidModels,
+    missingInstructionPresets,
+    missingSettlePresets,
+  };
 }

@@ -1,6 +1,6 @@
 /** Built-in Anthropic Messages API (`POST /messages`) streaming adapter with <=4 `cache_control` breakpoints and total Usage normalization. */
 import type { ReasoningEffort } from '../definitions/configOptions.js';
-import type { Provider, ProviderModel } from '../definitions/provider.js';
+import type { ProviderModel } from '../definitions/provider.js';
 import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
 import { ModelError } from '../errors/modelError.js';
 import {

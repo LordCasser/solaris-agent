@@ -16,6 +16,7 @@ use crate::runtime::scheduler::background::ForegroundOutcome;
 use crate::runtime::tools::evidence::store_evidence;
 use crate::runtime::tools::projection::projected_content;
 use crate::runtime::tools::records::{call_change, error_content};
+use crate::surface::skills::LoadedSkillSnapshot;
 use crate::surface::{HostSurfaceSnapshot, tool_exec_addr};
 
 use crate::runtime::execution::turn_driver::{
@@ -32,6 +33,7 @@ impl ConversationTurnDriver {
         persisted_prepared: &Value,
         profile: &ProfileDefinition,
         pinned_core: &Arc<HostSurfaceSnapshot>,
+        pinned_skill_snapshot: &Arc<LoadedSkillSnapshot>,
         turn_id: &str,
         request_id: &str,
         tool_timeout_ms: Option<u64>,
@@ -78,6 +80,7 @@ impl ConversationTurnDriver {
             match self.check_tool_dispatch_allowed_locked(
                 st,
                 pinned_core,
+                pinned_skill_snapshot,
                 &entry.name,
                 entry.tool_fingerprint.as_deref(),
             ) {
@@ -295,6 +298,7 @@ impl ConversationTurnDriver {
                             match projected_content(
                                 tdef,
                                 &val,
+                                self.core.session_id(),
                                 &entry.call_ref,
                                 self.core.artifacts_dir(),
                             ) {
@@ -368,6 +372,7 @@ impl ConversationTurnDriver {
                             match projected_content(
                                 tdef,
                                 &val,
+                                self.core.session_id(),
                                 &entry.call_ref,
                                 self.core.artifacts_dir(),
                             ) {
@@ -502,6 +507,7 @@ impl ConversationTurnDriver {
                     match projected_content(
                         tdef,
                         &raw_val,
+                        self.core.session_id(),
                         &entry.call_ref,
                         self.core.artifacts_dir(),
                     ) {

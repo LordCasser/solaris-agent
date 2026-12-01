@@ -1,6 +1,6 @@
 # 02 · 服务装配、动态 Host Surface 与三协议模型目录
 
-> 对应共同合同：[model-catalog@0.4.0](../../openspec/specs/model-catalog/spec.md) · [tool-conversations@0.7.0](../../openspec/specs/tool-conversations/spec.md) · [session-configuration@0.5.0](../../openspec/specs/session-configuration/spec.md)
+> 对应共同合同：[model-catalog@0.4.0](../../openspec/specs/model-catalog/spec.md) · [tool-conversations@0.8.0](../../openspec/specs/tool-conversations/spec.md) · [session-configuration@0.6.0](../../openspec/specs/session-configuration/spec.md)
 
 本层规范 `AgentServer` 的启动装配流水线、不可变版本化 `HostSurfaceSnapshot` 与单一原子热更新入口 `updateSurface(patch)`、统一工具分类体系、三套内置模型线协议、多模态图片管线，以及实现兼容性指纹（`implementationHash`）与显式重绑定（`rebind`）。
 
@@ -172,27 +172,35 @@ const auditedProtocol: ProviderProtocol = {
 | `defaultProfileId` | 替换默认 Profile ID（须存在于更新后的 `profiles` 中） |
 | `registeredTools` | 全量替换非 `mcpSources` 的宿主核心工具（固定归属 `'default'` 组，保留装配期已连接 `mcpSources` 工具） |
 | `toolGroups` | **按组键局部合并**：`{ [groupKey]: ToolGroupUpdate \| null }`；传 `ToolGroupUpdate`（`{ tools, kind?, delivery?, enabled? }`）原子 upsert 该组，传 `null` 删除整组，未提及的既有组保持不变（支持多个后台 MCP 协程并发增量注入零丢更新） |
+| `skills` | 全量替换服务器级 `HostSurface.skills` 技能目录（自动剥离宿主磁盘路径并完整纳入 `canonicalSurfaceDescriptor`；搭配 `server.listSkills(filter?)` 只读查询） |
 | `workspaceInstructions` | 替换工作区级共享系统指令（传 `null` 清除） |
-| `refreshOpenSessionSkills` | 布尔开关（默认 `false`）：显式刷新全部已打开且绑定兼容会话的磁盘 `skills.json` 快照（两阶段原子预写） |
+| `refreshOpenSessionSkills` | 布尔开关（默认 `false`）：显式刷新全部已打开非孤儿会话的磁盘 `skills.json` v2 清单与卷级 `.skill-blobs/`（两阶段原子预写 + 全分支 `prev -> candidate` `409 skill-in-use` 预检） |
 
 ### 5.2 锁序、防重入与引用完整性预检
 
 1. **严格全局锁序**：`update_mutex → 全部已打开及正在打开会话的 commitMutex（按 sessionId 字典序升序）→ 短暂快照写锁`，彻底杜绝死锁与 TOCTOU；由任务级重入守卫（TS `AsyncLocalStorage` / Python `ContextVar` / Rust `task_local!`）拦截回调内重入 `updateSurface` 并直接抛出 **`409 reentrant-surface-update`**。
 2. **副本全量预检（失败零副作用）**：
    - 保留名冲突 → `400 reserved-tool-name`；跨组或同组重名 → `409 tool-name-conflict`；
-   - 删除被任意已打开会话全分支 `conversation:*` 或在途 `pendingSpawn` 引用的 Profile → **`409 surface-in-use`**；
-   - 删除被任意已打开会话全分支 `activeBinding.model` 或已排队 `PendingDirective.nextBinding.model` 引用的模型，或使 `activeBinding.model` 脱离新 `models.allowed` → **`409 model-in-use`**。
+   - 删除被任意已打开会话全分支 `conversation:*` 或在途 `pendingSpawn` 引用的 Profile，或删除被全分支对话/排队指令引用的 `instructionPreset`/`settlePreset` → **`409 surface-in-use`**；
+   - 删除被任意已打开会话全分支 `activeBinding.model` 或已排队 `PendingDirective.nextBinding.model` 引用的模型，或使 `activeBinding.model` 脱离新 `models.allowed` → **`409 model-in-use`**；
+   - `refreshOpenSessionSkills: true` 时移除原快照有效但仍被任一已打开会话全分支 `activeBinding.loadedSkills` 或排队技能指令引用的技能 → **`409 skill-in-use`**。
 3. **规范等价与闭包同一性解耦**：
-   - 若候选快照规范描述符完全等价**且**所有可执行函数引用同一（TS `===` / Python `is` / Rust `Arc::ptr_eq`）且未请求技能刷新 → 真正 no-op，返回 `{ generation, changed: false, retired: resolved }`；
+   - 若候选快照规范描述符（含排序后的 `skills` 元数据与 `sha256`）完全等价**且**所有可执行函数引用同一（TS `===` / Python `is` / Rust `Arc::ptr_eq`）且未请求技能刷新 → 真正 no-op，返回 `{ generation, changed: false, retired: resolved }`；
    - 若规范描述符等价但执行闭包已更新（如 MCP 断线后以相同 Schema 重连新客户端）→ **仍原子安装新快照并返回 `retired` 排空 Promise**，使后续调用立即走新连接，同时返回 `changed: false`、**不递增 `generation`、不发 `tools_changed` 事件、不注入 `<tool_changes>` 噪音通知**。
 4. **两档生效粒度与 `retired` 排空**：
-   - **Turn Start 锁定核心面**：`providers`、`profiles`、`registeredTools`、`workspaceInstructions` 在轮次接纳时锁定贯穿全轮（避免在途轮次中途突变）；
+   - **Turn Start 锁定核心面与技能快照**：`providers`、`profiles`、`registeredTools`、`skills`、`workspaceInstructions` 与 `pinnedSkillSnapshot` 在轮次接纳时原子锁定贯穿全轮（避免在途轮次中途突变）；活跃轮次 `steer`/`interrupt` `{ type: 'skills' }` 严格取 `pinned ∩ live`；
    - **步级 `BoundaryCommit` 生效动态面**：`toolGroups` 增删启停与会话覆盖层在下一步 `BoundaryCommit` 生效；
    - 返回值 **`retired: Promise<void>`**（Python `Awaitable[None]` / Rust `oneshot` future）在所有被替换/删除旧组工具无在途执行且无已批准待派发调用时 resolve，宿主可据此安全关闭旧 MCP 进程或连接池。
-5. **两阶段原子 `refreshOpenSessionSkills: true`**：先严格校验全部声明技能文件存在可读并为所有已打开会话预写 `.skills-<ref>.tmp` + `fsync`（空技能集亦写空 JSON 覆盖旧文件），任一失败中止并清理全部临时文件且不发布新快照；全部预写成功后再发布快照并在各会话 `commitMutex` 下原子 `rename` 切换内存快照（发布后单会话 `rename` 异常记入 `skillRefreshFailures`）。冷打开 `openSession` 与 `recover` 严禁隐式重读原技能目录。
+5. **独立 `agentskills.io` 磁盘发现解析器与两阶段原子 `refreshOpenSessionSkills: true`**：
+   - 宿主通过零依赖原语 `discoverSkills(roots, options?)` / `parseSkillDir` / `parseSkillMarkdown` 在磁盘扫描标准 `<skill-dir>/SKILL.md` 及相对资源清单（不预读正文、严禁跟随符号链接、提供 `lenient`/`strict` 结构化 `diagnostics`），筛选改写后将纯数据 `SkillDefinition[]` 传入 `AgentServerOptions.skills` 或 `updateSurface({ skills })`；`AgentServer` 彻底剥离宿主路径且永不隐式扫描磁盘。
+   - 开启 `refreshOpenSessionSkills: true` 时，先对所有已打开非孤儿会话执行全分支增量 `409 skill-in-use` 校验，再将新技能正文无锁幂等写入 `<dataDir>/.skill-blobs/<sha256>.md` 并为所有已打开会话预写 `.skills-<ref>.tmp` + `fsync`，全部预写成功后再发布快照并在各会话 `commitMutex` 下原子 `rename` 切换内存快照（在途轮次继续持用 Turn-Start `pinnedSkillSnapshot` 直至轮次结束；单会话 `rename` 失败记入 `skillRefreshFailures`）。冷打开 `openSession` 与 `recover` 严格只读 `skills.json` v2 与 `.skill-blobs/` 并校验 SHA-256（损坏/篡改报 `503 corrupt-session`）。
 
 ```ts
-// TypeScript：后台 MCP 协程异步连接后增量热注入工具组，并在断线重连后等待旧连接排空
+// TypeScript：独立发现筛选 Agent Skills，与后台 MCP 协程异步热注入工具组协同工作
+const discovered = discoverSkills(['./skills', '~/.agents/skills']);
+const productionSkills = discovered.skills.filter(s => s.metadata?.tier !== 'draft');
+await server.updateSurface({ skills: productionSkills, refreshOpenSessionSkills: true });
+
 const update = await server.updateSurface({
   toolGroups: {
     'mcp:github': {
@@ -209,10 +217,13 @@ await update.retired;
 
 ---
 
-## 6. `implementationHash` 与显式 `session.rebind()`
+## 6. 结构化 `implementationHash`（Descriptor v6）与显式 `session.rebind()`
 
-每个 `Session` 持久化其**按根 Profile 及委派可达子图裁剪**的确定性 SHA-256 指纹 `implementationHash`（覆盖可达 `Profile` 声明、引用 Provider/Model 绑定、工具参数 Schema / `usagePrompt` / `idempotent` / `approvalPolicy` / `background`、`workspaceInstructions`；**新增无关全局 Profile 不引起漂移**）：
+每个 `Session` 持久化其**基于活动分支结构契约不变量**的确定性 SHA-256 指纹 `implementationHash`（Descriptor `version: 6`）：
+- **仅哈希活动分支结构面**：`seedProfileIds = { rootProfileId } ∪ { 当前活动分支可见对话的 profileKey }` 与 `boundModels = { p.models.default } ∪ { 当前活动分支对话的 activeBinding.model }`（不含未生效的排队指令模型），仅涵盖可达 Profile 的结构字段（静态核心工具结构定义［不含 `description`/`usagePrompt`］、`toolPool`、`completion` 结构、`retention`、`delegation` 结构开关［不含 `allowedProfiles`］、`toolScheduling`、`background`、`humanInteraction` 结构开关［不含软超时］、`taskBoard`）。
+- **明确剔除软文本与增量项（冷开零 `409`）**：修改 `workspaceInstructions`、`profile.instructions`、`profile.instructionPresets`、`profile.knowledge`、`profile.limits`、`profile.context`、`server.skills`、`toolGroups` 或新增未使用的 `models.allowed`/`delegation.allowedProfiles`/`settlePresets` **绝不改变指纹、绝不触发 `409 implementation-incompatible`**。
+- **精确引用完整性守卫与原子对账**：`compatible = (boundHash === availableHash) && referentialIntegrityOk`；在首次引入新 `profileKey`、任意变更 `activeBinding.model` 的提交（含 `M1 <-> M2` 切回与暂停出口）及 `rewind(pointId)` 同步原子对账 `BINDING_KEY`（严禁洗白离线漂移的冷冻分支）。
 
-1. **指纹漂移保护**：重启部署后若指纹变化，`openSession()` 仍允许全部只读查询与 `cancel` 收尾，但拒绝直接继续新轮次或未绑定恢复（报 `409 implementation-incompatible`）。
-2. **`updateSurface` 协同推进与冷漂移隔离**：运行期调用 `server.updateSurface(patch)` 时，对**已打开且原本绑定兼容的会话**同步更新其绑定记录（不误杀运行中会话）；但对**冷打开时本身已漂移的只读旧会话**绝不静默“洗白”，仍严格要求宿主显式 `rebind()`。
-3. **显式静止重绑定**：宿主确认全会话静止（无活跃对话/未决回调）后调用 `session.rebind({ expectedCommitSeq?, expectedHash? })`，以 CAS 原子追加新绑定记录；**历史已冻结模型请求保留原绑定，新绑定仅作用于其后新轮次**。
+1. **指纹或引用漂移保护**：重启部署后若结构指纹变化或已绑定 Profile/模型/在用预设缺失，`openSession()` 仍允许全部只读查询与 `cancel` 收尾，但拒绝直接继续新轮次或未绑定恢复（报 `409 implementation-incompatible`）。
+2. **`updateSurface` 协同推进与冷漂移隔离**：运行期调用 `server.updateSurface(patch)` 导致结构指纹变化时，仅对**更新前已处于 `compatible === true` 的已打开会话**同步更新其绑定记录（软变更零写入）；对**冷打开时本身已漂移的旧会话**绝不静默“洗白”，仍严格要求宿主显式 `rebind()`。
+3. **显式静止重绑定**：宿主确认全会话静止（无活跃对话/未决回调）后调用 `session.rebind({ expectedCommitSeq?, expectedHash? })`，完成引用完整性核验（缺 Profile/模型/指令预设/结算预设分别报 `404`/`400`）并以 CAS 原子追加新绑定记录；**历史已冻结模型请求保留原绑定，新绑定仅作用于其后新轮次**。

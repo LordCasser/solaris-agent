@@ -35,6 +35,7 @@ async fn adversarial_r2_p0_1_multi_branch_undo_cross_branch_foreground_and_cold_
         max_active_children: 4,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
     let p_child = ProfileOptions::new("child", "Child", "prov/fast");
 
@@ -282,8 +283,12 @@ async fn adversarial_r3_p1_1_rewind_reconciles_non_delegated_child_and_preserves
     sess.close().await;
     srv.close().await;
 
-    // (b) Upgrade main -> rebind() -> rewind(p0) -> MUST NOT revert binding!
-    let p_main_v2 = ProfileOptions::new("main", "Main v2 upgraded", "prov/fast");
+    // (b) Structural upgrade on main -> rebind() -> rewind(p0) -> MUST NOT revert binding!
+    let mut p_main_v2 = ProfileOptions::new("main", "Main v2 upgraded", "prov/fast");
+    p_main_v2.human_interaction = Some(HumanInteractionOptions {
+        allow_ask_user: true,
+        ..Default::default()
+    });
     let p_extra_2 = ProfileOptions::new("extra", "Extra non-delegated", "prov/fast");
     let mut s_opts2 = AgentServerOptions::new(
         dir.path(),

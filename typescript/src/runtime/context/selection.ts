@@ -3,7 +3,13 @@ import type { ReasoningEffort } from '../../definitions/configOptions.js';
 import type { ProfileDefinition } from '../../definitions/profile.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import type { ConversationRecord } from '../../records/conversation.js';
-import type { SkillDisclosureMode } from '../../surface/skills.js';
+import {
+  chooseSkillDisclosure,
+  formatSkillCatalogLine,
+  onDemandSkillEntriesFor,
+  readSkillBody,
+  type LoadedSkillSnapshot,
+} from '../../surface/skills.js';
 import { toolFingerprint, type HostSurfaceSnapshot } from '../../surface/snapshot.js';
 import {
   resolveConversationToolStates,
@@ -70,9 +76,9 @@ export type AssemblyInputs = {
   readonly hasCompactedHistory: boolean;
   readonly hasTreePeers: boolean;
   readonly hasActiveBackgroundTasks?: boolean;
-  readonly skillSnapshot: Readonly<Record<string, string>>;
-  readonly skillDisclosure: SkillDisclosureMode;
-  readonly defaultSkillIds?: readonly string[];
+  readonly hasInboxArtifacts?: boolean;
+  readonly hasOwnPersistedArtifacts?: boolean;
+  readonly skillSnapshot: LoadedSkillSnapshot;
   readonly effort?: ReasoningEffort;
 };
 
@@ -88,9 +94,9 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     hasCompactedHistory,
     hasTreePeers,
     hasActiveBackgroundTasks = false,
+    hasInboxArtifacts = false,
+    hasOwnPersistedArtifacts = false,
     skillSnapshot,
-    skillDisclosure,
-    defaultSkillIds,
   } = inputs;
 
   const resolved = resolveConversationToolStates({
@@ -176,35 +182,57 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     systemTools.push(BACKGROUND_TASK_TOOL);
   }
 
-  // 2.7 Skills discovery & loading (`search_skills` / `load_skill`)
+  // 2.7 Skills pinned prefix (`activeBinding.loadedSkills` is single source of truth!) & non-silent two-stage disclosure
   const layer5Sections: string[] = [];
   if (profile.knowledge?.staticText) {
     layer5Sections.push(`<workspace_knowledge>\n${profile.knowledge.staticText}\n</workspace_knowledge>`);
   }
-  for (const skillId of defaultSkillIds ?? profile.knowledge?.defaultSkills ?? []) {
-    const body = skillSnapshot[skillId];
-    if (body !== undefined) {
+  const pinnedSkillIds = conversation.activeBinding.loadedSkills;
+  for (const skillId of pinnedSkillIds) {
+    if (Object.hasOwn(skillSnapshot.manifest.skills, skillId)) {
+      const body = readSkillBody(skillSnapshot, skillId);
       layer5Sections.push(`<skill id="${skillId}">\n${body}\n</skill>`);
     }
   }
+  const onDemand = onDemandSkillEntriesFor(skillSnapshot, profile.id, pinnedSkillIds);
+  const skillDisclosure = chooseSkillDisclosure(onDemand.entries, onDemand.disclosure, onDemand.catalogBudgetTokens);
+  let hasLoadSkill = false;
   if (skillDisclosure.kind === 'inline-index' && skillDisclosure.entries.length > 0) {
     systemTools.push(LOAD_SKILL_TOOL);
-    const lines = skillDisclosure.entries.map(e => `- ${e.id}: ${e.description} (when: ${e.whenToUse})`).join('\n');
+    hasLoadSkill = true;
+    const lines = skillDisclosure.entries.map(formatSkillCatalogLine).join('\n');
     layer5Sections.push(`<available_skills>\nUse load_skill({ id }) to read a skill:\n${lines}\n</available_skills>`);
   } else if (skillDisclosure.kind === 'search' && skillDisclosure.entries.length > 0) {
+    // Non-silent search mode: ALWAYS mount BOTH `search_skills` AND `load_skill` from Turn 1!
     systemTools.push(SEARCH_SKILLS_TOOL);
-    if (skillDisclosure.searchHitIds.size > 0) {
-      systemTools.push(LOAD_SKILL_TOOL);
-    }
-    layer5Sections.push('<available_skills>\nUse search_skills({ query }) to discover relevant skills, then load_skill({ id }) to read matched entries.\n</available_skills>');
+    systemTools.push(LOAD_SKILL_TOOL);
+    hasLoadSkill = true;
+    const nsSummary = Object.entries(skillDisclosure.namespaceCounts)
+      .map(([ns, count]) => `${ns} (${count})`)
+      .join(', ');
+    layer5Sections.push(
+      `<available_skills mode="search" total="${skillDisclosure.entries.length}">\n`
+      + `Namespaces: ${nsSummary}\n`
+      + 'Use search_skills({ query, prefix?, limit? }) to find relevant skills, then load_skill({ id }) to read them.\n'
+      + '</available_skills>',
+    );
   }
 
-  // 2.8 `recall_context` and `read_artifact`
-  const hasAnyOtherTool = activeDomainTools.length > 0 || systemTools.length > 0;
+  // 2.8 `recall_context` and `read_artifact` (unified cross-language mounting predicate)
+  const hasSearchTools = discoveryMode === 'always' || deferredPool.length > 0;
+  const shouldMountReadArtifact =
+    activeDomainTools.length > 0
+    || deferredPool.length > 0
+    || hasSearchTools
+    || canCommunicate
+    || hasLoadSkill
+    || hasCompactedHistory
+    || hasInboxArtifacts
+    || hasOwnPersistedArtifacts;
   if (hasCompactedHistory) {
     systemTools.push(RECALL_CONTEXT_TOOL);
-    systemTools.push(READ_ARTIFACT_TOOL);
-  } else if (hasAnyOtherTool) {
+  }
+  if (shouldMountReadArtifact) {
     systemTools.push(READ_ARTIFACT_TOOL);
   }
 
@@ -238,9 +266,10 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
 
   // Assemble deterministic 5-layer static system prefix (L1 -> L2 -> L3 -> L4a -> L4b -> L5).
   const hasAnyTools = tools.size > 0;
-  const roleInstructions = conversation.activeBinding.instructionsPreset !== undefined
-    && profile.instructionPresets?.[conversation.activeBinding.instructionsPreset] !== undefined
-    ? profile.instructionPresets[conversation.activeBinding.instructionsPreset]!
+  const roleInstructions = conversation.activeBinding.instructionPreset !== undefined
+    && profile.instructionPresets !== undefined
+    && Object.hasOwn(profile.instructionPresets, conversation.activeBinding.instructionPreset)
+    ? profile.instructionPresets[conversation.activeBinding.instructionPreset]!
     : profile.instructions;
 
   const prefixParts: string[] = [hasAnyTools ? loadGuard() : loadFence()];

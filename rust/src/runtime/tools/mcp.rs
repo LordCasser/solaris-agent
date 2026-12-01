@@ -1,21 +1,16 @@
 //! Optional stdio MCP client runtime boundary (zero business IAM / submitter attestations).
-
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+//!
+//! Only compiled when the `mcp` cargo feature is enabled (`runtime/tools.rs`).
 
 use serde_json::json;
 
 use crate::errors::{Error, Result};
-
-pub(crate) const MCP_INSTALL: &str = "cargo feature mcp (depend on rmcp 3.9.0)";
 
 pub use crate::definitions::mcp_tool::{
     McpCallResult, McpClient, McpConnection, McpContent, McpDeclaredSource, McpToolListing,
     McpToolPage,
 };
 
-#[cfg(feature = "mcp")]
 pub async fn connect_stdio_mcp(
     source: &crate::definitions::McpToolSource,
 ) -> Result<McpConnection> {
@@ -30,65 +25,9 @@ pub async fn connect_stdio_mcp(
     connect(&decl).await
 }
 
-#[cfg(feature = "mcp")]
-pub type RequireHook = Arc<dyn Fn() -> Result<()> + Send + Sync>;
-#[cfg(not(feature = "mcp"))]
-type RequireHook = Arc<dyn Fn() -> Result<()> + Send + Sync>;
-
-fn require_hook() -> &'static Mutex<Option<RequireHook>> {
-    static HOOK: OnceLock<Mutex<Option<RequireHook>>> = OnceLock::new();
-    HOOK.get_or_init(|| Mutex::new(None))
-}
-
-#[allow(dead_code)]
-pub(crate) fn require_mcp() -> Result<()> {
-    if let Some(hook) = require_hook()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-    {
-        return hook();
-    }
-    #[cfg(not(feature = "mcp"))]
-    {
-        return Err(
-            Error::new("unsupported-capability", 400).with_details(json!({
-                "capability": "mcp",
-                "install": MCP_INSTALL,
-            })),
-        );
-    }
-    #[cfg(feature = "mcp")]
-    {
-        let _ = MCP_INSTALL;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "mcp")]
-pub type TransportFactory = Arc<
-    dyn Fn(&McpDeclaredSource) -> Pin<Box<dyn Future<Output = Result<Arc<dyn McpClient>>> + Send>>
-        + Send
-        + Sync,
->;
-#[cfg(not(feature = "mcp"))]
-type TransportFactory = Arc<
-    dyn Fn(&McpDeclaredSource) -> Pin<Box<dyn Future<Output = Result<Arc<dyn McpClient>>> + Send>>
-        + Send
-        + Sync,
->;
-
-fn transport_slot() -> &'static Mutex<Option<TransportFactory>> {
-    static SLOT: OnceLock<Mutex<Option<TransportFactory>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
-}
-
-#[derive(Clone, Copy)]
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Stage {
-    Unsupported,
     Connect,
-    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     Handshake,
     List,
 }
@@ -96,26 +35,16 @@ enum Stage {
 impl Stage {
     fn reason(self) -> &'static str {
         match self {
-            Stage::Unsupported => "unsupported-capability",
             Stage::Connect => "connect-failed",
             Stage::Handshake => "handshake-failed",
             Stage::List => "list-failed",
         }
     }
-
-    fn code(self) -> &'static str {
-        match self {
-            Stage::Unsupported => "unsupported-capability",
-            Stage::Connect | Stage::Handshake | Stage::List => "invalid-tool",
-        }
-    }
 }
 
-#[allow(dead_code)]
-pub(crate) async fn connect(source: &McpDeclaredSource) -> Result<McpConnection> {
+async fn connect(source: &McpDeclaredSource) -> Result<McpConnection> {
     let prefix = source.name_prefix.as_str();
-    require_mcp().map_err(|_| assembly_failure(prefix, Stage::Unsupported))?;
-    let client = open_client(source)
+    let client = stdio::open(&source.command, source.env.as_deref())
         .await
         .map_err(|stage| assembly_failure(prefix, stage))?;
     let tools = match list_all(&*client).await {
@@ -137,25 +66,6 @@ pub(crate) async fn connect(source: &McpDeclaredSource) -> Result<McpConnection>
     })
 }
 
-async fn open_client(source: &McpDeclaredSource) -> std::result::Result<Arc<dyn McpClient>, Stage> {
-    let factory = transport_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    if let Some(factory) = factory {
-        return factory(source).await.map_err(|_| Stage::Connect);
-    }
-    #[cfg(feature = "mcp")]
-    {
-        return open_stdio(source).await;
-    }
-    #[cfg(not(feature = "mcp"))]
-    {
-        let _ = source;
-        Err(Stage::Unsupported)
-    }
-}
-
 async fn list_all(client: &dyn McpClient) -> Result<Vec<McpToolListing>> {
     let mut tools = Vec::new();
     let mut cursor = None;
@@ -170,22 +80,12 @@ async fn list_all(client: &dyn McpClient) -> Result<Vec<McpToolListing>> {
 }
 
 fn assembly_failure(name_prefix: &str, stage: Stage) -> Error {
-    Error::new(stage.code(), 400).with_details(json!({
+    Error::new("invalid-tool", 400).with_details(json!({
         "toolSource": name_prefix,
         "reason": stage.reason(),
     }))
 }
 
-#[cfg(feature = "mcp")]
-fn open_stdio(
-    source: &McpDeclaredSource,
-) -> Pin<Box<dyn Future<Output = std::result::Result<Arc<dyn McpClient>, Stage>> + Send>> {
-    let command = source.command.clone();
-    let env = source.env.clone();
-    Box::pin(async move { stdio::open(&command, env.as_deref()).await })
-}
-
-#[cfg(feature = "mcp")]
 mod stdio {
     use std::future::Future;
     use std::pin::Pin;

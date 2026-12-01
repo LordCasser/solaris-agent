@@ -10,12 +10,12 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [registry.ts](registry.ts) | 汇总全部内置系统工具定义（`READ_ARTIFACT_TOOL`、`RECALL_CONTEXT_TOOL`、`SEARCH_TOOLS_TOOL`、`SEARCH_SKILLS_TOOL`、`LOAD_SKILL_TOOL`、`CONVERSATION_*_TOOL`，并重导出 `ASK_USER_TOOL`、`BACKGROUND_TASK_TOOL`、`TASK_BOARD_TOOL`）及 `buildRegistry` / `modelTools` |
+| [registry.ts](registry.ts) | 汇总全部内置系统工具定义（统一 `READ_ARTIFACT_TOOL` `{ artifactRef, offset?, limit? }`、`RECALL_CONTEXT_TOOL`、`SEARCH_TOOLS_TOOL`、`SEARCH_SKILLS_TOOL` `{ query, prefix?, limit? }`、`LOAD_SKILL_TOOL` `{ id }`、含 `skills` 的 `CONVERSATION_SPAWN_TOOL` 及其他 `CONVERSATION_*_TOOL`）及 `buildRegistry` / `modelTools` |
 | [messages.ts](messages.ts) | 组装静态系统前缀（加载 `prompts/{foundation,runtime,interaction}`）与 `CompactionView + RawTail` 消息序列，并提供面向 `sideband.toolsMode: 'disabled'` 的 `foldToolHistoryToPlainText` 折叠器 |
 | [units.ts](units.ts) | 从分支原始消息与当前 `CompactionView` 派生不可分割闭合单元 `ContextUnit`（`u_1..u_N`）并输出有效模型消息投影 |
 | [compactionPlan.ts](compactionPlan.ts) | 加载 `prompts/compaction/selective-plan.md`，定义 `COMPACTION_PLAN_SCHEMA`，确定性校验连续完整 `keep`/`compact` 分区计划与净 Token 收益 |
 | [request.ts](request.ts) | 定义 `FrozenRequest`、`ContextBudgetSnapshot`、`AnnouncedToolPool`、`Layer7Notice`，实现 `<tool_changes>` 差量渲染/截断、预算计算与出站 `providerRequest` 构造 |
-| [selection.ts](selection.ts) | 同源组装单对话能力集（Layer 4a/4b 提示词、系统与领域工具四段出站序、6 态 `listSessionToolsFromCapabilities`） |
-| [discovery.ts](discovery.ts) | 实现延迟工具发现（`search_tools` 与评分检索）以及按需技能检索与正文加载（`search_skills`、`load_skill`） |
+| [selection.ts](selection.ts) | 同源组装单对话能力集（Layer 3 单一真相 `activeBinding.loadedSkills` 与非静默两阶段 `<available_skills mode="search" total="N">` 披露、首轮恒定挂载 `search_skills`+`load_skill`、全谓词同源挂载 `read_artifact`、Layer 4a/4b 提示词、系统与领域工具四段出站序、6 态 `listSessionToolsFromCapabilities`） |
+| [discovery.ts](discovery.ts) | 实现延迟工具发现（`search_tools`）、按需技能检索（`search_skills`：`onDemandEntries` 范围、`limit` 限幅 50、`(score DESC, id ASC)`）与保 KV Cache 技能加载（`buildLoadSkillReceipt`：`<= 32 KiB` 内联，`> 32 KiB` 原始 UTF-8 `body` 经 `addressDisplay` + `p1.` `continuation` + `<= 8192` 预览及 `resourcesTruncated`） |
 | [recall.ts](recall.ts) | 实现 0 模型调用的 `[startUnitId, endUnitId]` 闭合单元坐标精读与词法片段召回（`recall_context`） |
 | [synthesis.ts](synthesis.ts) | 实现可选的召回辅助结果合成（为大段召回内容构造单次摘要提示与引用校验） |

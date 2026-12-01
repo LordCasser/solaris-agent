@@ -32,6 +32,7 @@ async fn layer_3_sideband_kv_parity_meta_and_closed_ask() {
         max_active_children: 4,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let mut p_peer = ProfileOptions::new("peer", "Peer", "prov/fast");
@@ -41,6 +42,7 @@ async fn layer_3_sideband_kv_parity_meta_and_closed_ask() {
         max_active_children: 0,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -169,6 +171,7 @@ async fn layer_3_send_artifact_auth_autowake_false_observe_and_descendant_cancel
         max_active_children: 4,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let mut p_leaf = ProfileOptions::new("leaf", "Leaf", "prov/fast");
@@ -178,6 +181,7 @@ async fn layer_3_send_artifact_auth_autowake_false_observe_and_descendant_cancel
         max_active_children: 0,
         default_retention: None,
         allow_communication: Some(true),
+        ..Default::default()
     });
 
     let secret_ref: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -251,7 +255,7 @@ async fn layer_3_send_artifact_auth_autowake_false_observe_and_descendant_cancel
             return Ok(tool_reply(vec![json!({
                 "id": "ra1",
                 "name": "read_artifact",
-                "arguments": json!({"callRef": sref, "offset": 0, "limit": 30}).to_string()
+                "arguments": json!({"artifactRef": sref, "offset": 0, "limit": 30}).to_string()
             })]));
         }
         Ok(text_reply("leaf-ok"))
@@ -273,10 +277,12 @@ async fn layer_3_send_artifact_auth_autowake_false_observe_and_descendant_cancel
 
     sess.submit("make secret", None, None).await.unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
-    let sref = sess.tool_facts(Some("main"), None, None, 0).unwrap()[0]["callRef"]
+    let secret_fact = sess.tool_facts(Some("main"), None, None, 0).unwrap()[0].clone();
+    let sref = secret_fact["continuation"]["p1"]
         .as_str()
         .unwrap()
         .to_owned();
+    assert!(sref.starts_with("p1."));
     *secret_ref.lock().unwrap() = sref;
 
     let mut c1_o = CreateConversationOptions::new("leaf");
@@ -327,7 +333,7 @@ async fn layer_3_send_artifact_auth_autowake_false_observe_and_descendant_cancel
         .tool_value(ra_fact["callRef"].as_str().unwrap())
         .unwrap()
         .unwrap();
-    assert!(ra_val["content"].as_str().unwrap().contains("SECRET_BLOB_"));
+    assert!(ra_val["text"].as_str().unwrap().contains("SECRET_BLOB_"));
 
     sess.close().await;
     srv.close().await;

@@ -16,25 +16,11 @@ CURRENT_KEY = "current"
 POINT_KINDS = (
     "conversation-start",
     "conversation-turn",
-    "interactive-start",
-    "interactive-turn",
-    "workflow-start",
-    "workflow-checkpoint",
 )
 _NODE_FIELDS = {"nodeId", "parent", "seq", "depth"}
 _BRANCH_FIELDS = {"branchId", "head", "baseHead", "createdSeq"}
 _POINT_FIELDS = {"pointId", "nodeId", "kind"}
 _CURRENT_FIELDS = {"branchId", "head"}
-_START_KINDS = {
-    "conversation": "conversation-start",
-    "interactive": "interactive-start",
-    "workflow": "workflow-start",
-}
-_LATER_KINDS = {
-    "conversation": "conversation-turn",
-    "interactive": "interactive-turn",
-    "workflow": "workflow-checkpoint",
-}
 
 
 def _corrupt() -> ServiceError:
@@ -94,31 +80,6 @@ def new_point(point_id: str, node_id: str, kind: str) -> dict:
 def new_current(branch_id: str, head: str) -> dict:
     """The selected branch marker; writing it is the atomic switch."""
     return {"branchId": branch_id, "head": head}
-
-
-def point_kind(channel: str, first: bool) -> str:
-    """The kind one node's commit carries: the start or a later boundary."""
-    kinds = _START_KINDS if first else _LATER_KINDS
-    if channel not in kinds:
-        raise ServiceError("invalid-change")
-    return kinds[channel]
-
-
-def safe_point(point_id: str, node_id: str, kind: str, *, settled: bool,
-               unpaired_calls: int = 0, queued_inputs: int = 0,
-               open_children: int = 0) -> dict | None:
-    """The point record for a node whose committed work is fully closed.
-
-    `settled` says the turn or checkpoint reached its terminal state in this
-    commit; the counts are what the commit still leaves open: calls without a
-    paired receipt, queued inputs, and children or parent callbacks that have
-    not settled. Anything open yields None: the caller persists no point, and a
-    blocked or closed connection is not closure. These facts come from
-    committed records; this layer never reads session state.
-    """
-    if not settled or unpaired_calls or queued_inputs or open_children:
-        return None
-    return new_point(point_id, node_id, kind)
 
 
 def _checked_node(key, value) -> dict:

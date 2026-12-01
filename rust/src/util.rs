@@ -5,13 +5,10 @@
 
 pub mod base64;
 pub(crate) mod ids;
-mod json_copy;
 pub mod time;
 
 #[allow(unused_imports)]
-pub(crate) use ids::{is_uuid, new_ref};
-#[allow(unused_imports)]
-pub(crate) use json_copy::clone;
+pub(crate) use ids::new_ref;
 
 #[allow(unused_imports)]
 pub(crate) use time::{

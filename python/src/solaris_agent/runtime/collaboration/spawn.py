@@ -2,6 +2,7 @@
 
 from typing import Any, Callable, Coroutine
 
+from ...definitions.skill import MAX_SPAWN_SKILLS, is_valid_skill_id
 from ...errors import ServiceError
 
 _ALLOWED_SPAWN_KEYS = frozenset({
@@ -12,6 +13,7 @@ _ALLOWED_SPAWN_KEYS = frozenset({
     "tools",
     "model",
     "instructions",
+    "skills",
 })
 
 
@@ -46,6 +48,21 @@ def parse_spawn_arguments(raw: Any) -> dict[str, Any]:
         if not isinstance(raw["instructions"], str):
             raise ServiceError("invalid-arguments")
         out["instructions"] = raw["instructions"]
+    if "skills" in raw and raw["skills"] is not None:
+        raw_skills = raw["skills"]
+        if not isinstance(raw_skills, list) or len(raw_skills) > MAX_SPAWN_SKILLS:
+            raise ServiceError("invalid-arguments", 400, {"field": "skills"})
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for sid in raw_skills:
+            if not isinstance(sid, str):
+                raise ServiceError("invalid-arguments", 400, {"field": "skills"})
+            if not is_valid_skill_id(sid):
+                raise ServiceError("skill-not-allowed", 400, {"field": "skills", "skillId": sid})
+            if sid not in seen:
+                seen.add(sid)
+                deduped.append(sid)
+        out["skills"] = deduped
     return out
 
 

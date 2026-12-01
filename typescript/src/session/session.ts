@@ -1,5 +1,6 @@
 /** Unified Session coordinator integrating Layers 1–5 (delegates subsystems to cohesive siblings). */
 import type { RetentionPolicy } from '../definitions/profile.js';
+import { isValidSkillId } from '../definitions/skill.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, ProviderProtocol } from '../llm/types.js';
 import { projectActivityView, type ActivityView } from '../observation/activity.js';
@@ -12,6 +13,7 @@ import { projectMessagePage, projectSessionView, type ImplementationView, type M
 import { SessionWatchObserver, type WatchOptions, type WatchStream } from '../observation/watch.js';
 import { BINDING_KEY, bindingRecord, checkedBinding, type BindingRecord } from '../records/binding.js';
 import {
+  CONVERSATION_PREFIX,
   loadConversationMessages,
   loadQueuedPendingDirectives,
   loadSessionOverrides,
@@ -48,9 +50,16 @@ import { runConversationSideband, type SidebandOutcome, type SidebandPort, type 
 import { artifactsDirOf } from '../runtime/tools/evidence.js';
 import { Journal, type Change } from '../storage/journal.js';
 import {
-  captureSkillSnapshot,
-  chooseSkillDisclosure,
+  checkSessionReferentialIntegrity,
+  extractActiveBranchImplementationSeeds,
+  type ActiveBranchImplementationSeeds,
+} from '../surface/implementation.js';
+import {
+  captureSessionSkillSnapshot,
+  emptySkillSnapshot,
   loadSkillSnapshot,
+  materializeProfileIntoSkillSnapshot,
+  resolveProfileAllowedSkillIds,
   snapshotFilePath,
   type LoadedSkillSnapshot,
 } from '../surface/skills.js';
@@ -76,8 +85,9 @@ import {
   spawnChildConversation,
   wakePeerConversation,
   type ConversationHandle,
-  type ResolveSpawnMetadata,
-  type ResolveSpawnMetadataContext,
+  type ResolveSpawn,
+  type SpawnResolution,
+  type SpawnResolveContext,
 } from './conversation.js';
 import {
   executeSessionDirective,
@@ -115,6 +125,8 @@ import {
   allCompactionViewsOnBranch,
   collectPersistedProfileIdsAllBranches,
   collectReferencedModelsAllBranches,
+  collectReferencedPresetsAllBranches,
+  collectReferencedSkillsAllBranches,
   computeSessionOpenWork,
   decorateTimeline,
   executeSessionRebind,
@@ -132,13 +144,14 @@ export type {
   ConversationToolWatchSnapshot,
   RebindOptions,
   RecoveryReport,
-  ResolveSpawnMetadata,
-  ResolveSpawnMetadataContext,
+  ResolveSpawn,
   RewindOptions,
   RewindResult,
   SafePointsPage,
   SessionPostEventOptions,
   SetOverridesOptions,
+  SpawnResolution,
+  SpawnResolveContext,
 };
 
 export type ResolveCredential = (credentialRef: string) => string | Promise<string>;
@@ -153,6 +166,8 @@ export type CreateChildConversationInput = {
   readonly allowAskUser?: boolean;
   readonly remainingDepth?: number;
   readonly metadata?: Record<string, unknown>;
+  readonly skills?: readonly string[];
+  readonly instructionPreset?: string;
   readonly initialTasks?: readonly TaskBoardItemInput[];
 };
 
@@ -171,6 +186,7 @@ export type ConversationRegistryHandle = {
 
 export type SessionRuntimeDeps = {
   readonly sessionId: string;
+  readonly dataDir: string;
   readonly journal: Journal;
   readonly getSurface: () => HostSurfaceSnapshot;
   readonly serverToken: object;
@@ -178,9 +194,9 @@ export type SessionRuntimeDeps = {
   readonly protocol: ProviderProtocol;
   readonly resolveCredential: ResolveCredential;
   readonly availableHash: string;
-  readonly computeAvailableHash?: (profileIds: Iterable<string>) => string;
+  readonly computeAvailableHash: (seeds: ActiveBranchImplementationSeeds) => string;
   readonly onInteraction?: InteractionHook;
-  readonly resolveSpawnMetadata?: ResolveSpawnMetadata;
+  readonly resolveSpawn?: ResolveSpawn;
   readonly topologyPolicy?: TopologyPolicy;
   readonly artifactsDir?: string;
   readonly skillsPath?: string;
@@ -193,10 +209,18 @@ export type SessionServerControl = {
   isCompatible(): boolean;
   updateAvailableHash(hash: string): void;
   advanceBindingRecordLocked(newHash: string): void;
+  activeBranchImplementationSeeds(): ActiveBranchImplementationSeeds;
+  rootProfileId(): string;
   persistedProfileIdsAllBranches(): Set<string>;
   referencedModelsAllBranches(): Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }>;
+  referencedPresetsAllBranches(): {
+    readonly instructionPresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }>;
+    readonly settlePresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }>;
+  };
+  referencedSkillsAllBranches(): Array<{ readonly conversationId: string; readonly profileKey: string; readonly skillId: string }>;
   pendingSpawnProfileIds(): Set<string>;
   skillsSnapshotPath(): string;
+  currentSkillSnapshot(): LoadedSkillSnapshot;
   adoptSkillSnapshot(snapshot: LoadedSkillSnapshot): void;
   captureToolWatchStates(): Map<string, ConversationToolWatchSnapshot>;
   emitToolsChangedDiff(before: ReadonlyMap<string, ConversationToolWatchSnapshot>, generation: number): void;
@@ -236,7 +260,7 @@ export class Session {
   private memoryOverrides: MutableOverridesLayer = { toolGroups: {}, tools: {} };
   private sessionOverrides: MutableOverridesLayer = { toolGroups: {}, tools: {} };
   private overridesRev = 0;
-  private skillSnapshot: LoadedSkillSnapshot = { bodies: {}, entries: [], catalogBudgetTokens: 1024 };
+  private skillSnapshot: LoadedSkillSnapshot;
   private branchRecords = new Map<string, unknown>();
   private currentAvailableHash: string;
   private closed = false;
@@ -247,6 +271,7 @@ export class Session {
     this.journal = deps.journal;
     this.artifactsDir = deps.artifactsDir ?? artifactsDirOf(deps.journal.path);
     this.currentAvailableHash = deps.availableHash;
+    this.skillSnapshot = emptySkillSnapshot(deps.dataDir);
     this.commitMutex = new CommitMutex(deps.serverToken);
 
     const surface = deps.getSurface();
@@ -273,10 +298,17 @@ export class Session {
         this.currentAvailableHash = newHash;
         this.commitInternal([{ id: BINDING_KEY, value: bindingRecord(newHash, now()) }]);
       },
+      activeBranchImplementationSeeds: () =>
+        extractActiveBranchImplementationSeeds(this.branchRecords, this.deps.getSurface().defaultProfileId),
+      rootProfileId: () =>
+        this.registry.peek(this.registry.rootConversationId)?.profileKey ?? this.deps.getSurface().defaultProfileId,
       persistedProfileIdsAllBranches: () => collectPersistedProfileIdsAllBranches(this.journal, this.registry),
       referencedModelsAllBranches: () => collectReferencedModelsAllBranches(this.journal, this.branchRecords, this.registry),
+      referencedPresetsAllBranches: () => collectReferencedPresetsAllBranches(this.journal, this.branchRecords, this.registry),
+      referencedSkillsAllBranches: () => collectReferencedSkillsAllBranches(this.journal, this.branchRecords, this.registry),
       pendingSpawnProfileIds: () => new Set(this.pendingSpawnProfiles.values()),
       skillsSnapshotPath: () => snapshotFilePath(this.journal.path, this.deps.skillsPath),
+      currentSkillSnapshot: () => this.skillSnapshot,
       adoptSkillSnapshot: snapshot => {
         this.skillSnapshot = snapshot;
       },
@@ -295,6 +327,8 @@ export class Session {
     options: {
       readonly profileId: string;
       readonly metadata?: Record<string, unknown>;
+      readonly skills?: readonly string[];
+      readonly instructionPreset?: string;
       readonly initialTasks?: readonly TaskBoardItemInput[];
       readonly maxSessionTokens?: number | null;
     },
@@ -304,6 +338,34 @@ export class Session {
     if (profile === undefined) {
       throw new ServiceError('profile-not-found', 404, { profileId: options.profileId });
     }
+    const allowedSet = new Set(resolveProfileAllowedSkillIds(profile, surface.skills));
+    let loadedSkills: string[];
+    if (options.skills !== undefined) {
+      if (!Array.isArray(options.skills)) {
+        throw new ServiceError('invalid-input', 400, { field: 'skills' });
+      }
+      const seen = new Set<string>();
+      loadedSkills = [];
+      for (const rawId of options.skills) {
+        if (typeof rawId !== 'string' || !isValidSkillId(rawId) || !allowedSet.has(rawId)) {
+          throw new ServiceError('skill-not-allowed', 400, { skillId: rawId, profileId: profile.id });
+        }
+        if (!seen.has(rawId)) {
+          seen.add(rawId);
+          loadedSkills.push(rawId);
+        }
+      }
+    } else {
+      const seen = new Set<string>();
+      loadedSkills = [];
+      for (const id of profile.knowledge?.defaultSkills ?? []) {
+        if (allowedSet.has(id) && !seen.has(id)) {
+          seen.add(id);
+          loadedSkills.push(id);
+        }
+      }
+    }
+
     const branchId = newRef();
     const createdAt = now();
     const tempReg = new ConversationRegistry(deps.getSurface, deps.topologyPolicy);
@@ -313,6 +375,8 @@ export class Session {
       profileId: options.profileId,
       branchId,
       metadata: options.metadata,
+      loadedSkills,
+      instructionPreset: options.instructionPreset,
       initialTasks: options.initialTasks,
       commitSeq: deps.journal.seq + 1,
       workspaceInstructions: surface.workspaceInstructions,
@@ -320,7 +384,14 @@ export class Session {
       createdAt,
     });
 
-    captureSkillSnapshot(deps.journal.path, surface.profiles.values(), deps.skillsPath);
+    captureSessionSkillSnapshot({
+      dataDir: deps.dataDir,
+      journalPath: deps.journal.path,
+      skillsPath: deps.skillsPath,
+      rootProfileId: options.profileId,
+      profiles: surface.profiles,
+      serverSkills: surface.skills,
+    });
 
     const initChanges: Change[] = [
       ...changes,
@@ -397,27 +468,60 @@ export class Session {
     const created = await this.commitMutex.run(async () => {
       this.requireOpen();
       this.requireCompatible();
+      const surface = this.deps.getSurface();
+      const profile = surface.profiles.get(options.profileId);
+      if (profile === undefined) {
+        throw new ServiceError('profile-not-found', 404, { profileId: options.profileId });
+      }
+
+      let prospectiveAllowed: Set<string>;
+      let prospectiveDefaults: readonly string[];
+      if (Object.hasOwn(this.skillSnapshot.manifest.profiles, options.profileId)) {
+        const profSnap = this.skillSnapshot.manifest.profiles[options.profileId]!;
+        prospectiveAllowed = new Set(profSnap.allowedSkillIds);
+        prospectiveDefaults = profSnap.defaultSkills;
+      } else if (this.registry.all().some(c => c.profileKey === options.profileId)) {
+        prospectiveAllowed = new Set<string>();
+        prospectiveDefaults = [];
+      } else {
+        prospectiveAllowed = new Set(resolveProfileAllowedSkillIds(profile, surface.skills));
+        prospectiveDefaults = (profile.knowledge?.defaultSkills ?? []).filter(id => prospectiveAllowed.has(id));
+      }
+
+      let loadedSkills: string[];
+      if (options.skills !== undefined) {
+        if (!Array.isArray(options.skills)) {
+          throw new ServiceError('invalid-input', 400, { field: 'skills' });
+        }
+        const seen = new Set<string>();
+        loadedSkills = [];
+        for (const rawId of options.skills) {
+          if (typeof rawId !== 'string' || !isValidSkillId(rawId) || !prospectiveAllowed.has(rawId)) {
+            throw new ServiceError('skill-not-allowed', 400, { skillId: rawId, profileId: profile.id });
+          }
+          if (!seen.has(rawId)) {
+            seen.add(rawId);
+            loadedSkills.push(rawId);
+          }
+        }
+      } else {
+        loadedSkills = [...prospectiveDefaults];
+      }
+
       const branchId = this.currentBranchId();
       const targetParentId = options.parentId ?? this.registry.meta.rootConversationId;
       const prepared = this.registry.prepareCreate({
         ...options,
+        loadedSkills,
+        instructionPreset: options.instructionPreset,
         reservedIds: this.pendingSpawnIds,
         reservedChildCount: this.pendingSpawnCountsByParent.get(targetParentId) ?? 0,
         commitSeq: this.journal.seq + 1,
         createdBy: { kind: 'host' },
         branchId,
       });
-      const changes: Change[] = [...prepared.changes];
-      if (this.deps.computeAvailableHash !== undefined) {
-        const profileIds = new Set(this.registry.all().map(c => c.profileKey));
-        profileIds.add(prepared.record.profileKey);
-        const expandedHash = this.deps.computeAvailableHash(profileIds);
-        if (expandedHash !== this.currentAvailableHash) {
-          this.currentAvailableHash = expandedHash;
-          changes.push({ id: BINDING_KEY, value: bindingRecord(expandedHash, now()) });
-        }
-      }
-      this.commitInternal(changes);
+      this.ensureProfileSkillSnapshot(options.profileId);
+      this.commitInternal(prepared.changes);
       this.registry.adoptConversation(prepared.record);
       return prepared.record;
     });
@@ -777,7 +881,29 @@ export class Session {
       toolGroups: { ...loadedOverrides.toolGroups },
       tools: { ...loadedOverrides.tools },
     };
-    this.skillSnapshot = loadSkillSnapshot(this.journal.path, this.deps.skillsPath);
+    this.skillSnapshot = loadSkillSnapshot(this.deps.dataDir, this.journal.path, this.deps.skillsPath);
+  }
+
+  private ensureProfileSkillSnapshot(profileId: string): LoadedSkillSnapshot {
+    if (Object.hasOwn(this.skillSnapshot.manifest.profiles, profileId)) {
+      return this.skillSnapshot;
+    }
+    if (this.registry.all().some(c => c.profileKey === profileId)) {
+      return this.skillSnapshot;
+    }
+    const surface = this.deps.getSurface();
+    const profile = surface.profiles.get(profileId);
+    if (profile === undefined) {
+      return this.skillSnapshot;
+    }
+    this.skillSnapshot = materializeProfileIntoSkillSnapshot({
+      current: this.skillSnapshot,
+      journalPath: this.journal.path,
+      skillsPath: this.deps.skillsPath,
+      profile,
+      serverSkills: surface.skills,
+    });
+    return this.skillSnapshot;
   }
 
   private currentOverridesPair(): SessionOverridesPair {
@@ -822,8 +948,13 @@ export class Session {
       registry: this.registry,
       requireOpen: () => this.requireOpen(),
       computeOpenWork: () => this.computeOpenWork(),
+      getBranchRecords: () => this.branchRecords,
       getSurface: () => this.deps.getSurface(),
       getAvailableHash: () => this.currentAvailableHash,
+      setAvailableHash: hash => {
+        this.currentAvailableHash = hash;
+      },
+      computeAvailableHash: seeds => this.deps.computeAvailableHash(seeds),
       implementationStatus: () => this.implementationStatus(),
       commitInternal: changes => this.commitInternal(changes),
       resetAndHydrateBranch: () => {
@@ -838,10 +969,15 @@ export class Session {
     const raw = this.journal.records.get(BINDING_KEY);
     if (raw === undefined) return null;
     const binding: BindingRecord = checkedBinding(raw);
+    const integrity = checkSessionReferentialIntegrity(this.branchRecords, this.deps.getSurface());
     return {
       boundHash: binding.boundHash,
       availableHash: this.currentAvailableHash,
-      compatible: binding.boundHash === this.currentAvailableHash,
+      compatible: binding.boundHash === this.currentAvailableHash && integrity.ok,
+      ...(integrity.missingProfiles.length === 0 ? {} : { missingProfiles: integrity.missingProfiles }),
+      ...(integrity.invalidModels.length === 0 ? {} : { invalidModels: integrity.invalidModels }),
+      ...(integrity.missingInstructionPresets.length === 0 ? {} : { missingInstructionPresets: integrity.missingInstructionPresets }),
+      ...(integrity.missingSettlePresets.length === 0 ? {} : { missingSettlePresets: integrity.missingSettlePresets }),
     };
   }
 
@@ -866,17 +1002,35 @@ export class Session {
 
   private commitInternal(changes: readonly Change[], options?: { readonly safePoint?: boolean }): number {
     if (this.closed) throw new ServiceError('session-closed', 503);
+    let effectiveChanges: readonly Change[] = changes;
+    let pendingNextAvailableHash: string | undefined;
+    const touchesConversation = changes.some(c => c.id.startsWith(CONVERSATION_PREFIX));
+    const hasExplicitBinding = changes.some(c => c.id === BINDING_KEY);
+    if (touchesConversation && !hasExplicitBinding && this.implementationStatus()?.compatible === true) {
+      const candRecords = new Map(this.branchRecords);
+      for (const change of changes) candRecords.set(change.id, change.value);
+      const seeds = extractActiveBranchImplementationSeeds(candRecords, this.deps.getSurface().defaultProfileId);
+      const nextHash = this.deps.computeAvailableHash(seeds);
+      if (nextHash !== this.currentAvailableHash) {
+        effectiveChanges = [...changes, { id: BINDING_KEY, value: bindingRecord(nextHash, now()) }];
+        pendingNextAvailableHash = nextHash;
+      }
+    }
+
     const decorated = decorateTimeline(
       this.journal.records,
       this.branchRecords,
       this.journal.seq + 1,
-      changes,
+      effectiveChanges,
       options?.safePoint ? 'quiescent-turn' : undefined,
     );
     let seq = this.journal.seq;
     this.observations.append(decorated.changes, batch => {
       seq = this.journal.append(batch);
     });
+    if (pendingNextAvailableHash !== undefined) {
+      this.currentAvailableHash = pendingNextAvailableHash;
+    }
     for (const change of decorated.changes) {
       this.branchRecords.set(change.id, clone(change.value));
     }
@@ -917,10 +1071,9 @@ export class Session {
       records: this.branchRecords,
       firstCommitSeq: id => this.journal.firstCommitSeq(id),
       getSurface: () => this.deps.getSurface(),
-      getSkillSnapshot: () => this.skillSnapshot.bodies,
+      getSkillSnapshot: () => this.skillSnapshot,
       getOverrides: () => this.currentOverridesPair(),
       acquireToolLease: def => this.deps.retirementTracker.acquire(def),
-      skillDisclosure: hits => chooseSkillDisclosure(this.skillSnapshot.entries, this.skillSnapshot.catalogBudgetTokens, hits),
       hasTreePeers: () => this.registry.hasTreePeers(conversationId),
       getConversation: cid => this.registry.get(cid ?? conversationId),
       currentSeq: () => this.journal.seq,
@@ -939,20 +1092,19 @@ export class Session {
         spawnChildConversation(
           {
             sessionId: this.sessionId,
+            sessionSignal: this.sessionAbort.signal,
             commitMutex: this.commitMutex,
             registry: this.registry,
             pendingSpawnIds: this.pendingSpawnIds,
             pendingSpawnProfiles: this.pendingSpawnProfiles,
             pendingSpawnCountsByParent: this.pendingSpawnCountsByParent,
-            resolveSpawnMetadata: this.deps.resolveSpawnMetadata,
-            computeAvailableHash: this.deps.computeAvailableHash,
+            resolveSpawn: this.deps.resolveSpawn,
             requireOpen: () => this.requireOpen(),
+            getSurface: () => this.deps.getSurface(),
+            getSkillSnapshot: () => this.skillSnapshot,
+            ensureProfileSkillSnapshot: pid => this.ensureProfileSkillSnapshot(pid),
             currentBranchId: () => this.currentBranchId(),
             currentSeq: () => this.journal.seq,
-            getAvailableHash: () => this.currentAvailableHash,
-            setAvailableHash: h => {
-              this.currentAvailableHash = h;
-            },
             commitInternal: changes => this.commitInternal(changes),
             ensureDriver: cid => this.ensureDriver(cid),
           },

@@ -1,12 +1,13 @@
 //! 追加式 JSONL 日志:打开即冷重放,损坏分级,每批落盘后序号递增。
 
-use std::cell::{Cell, RefCell, UnsafeCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::cell::{Cell, UnsafeCell};
+#[cfg(test)]
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 #[cfg(test)]
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -25,53 +26,6 @@ use codec::{
 };
 #[cfg(test)]
 use codec::{MAX_RECORD_BYTES, decode, valid_id};
-
-/// 活日志里保留的派生序号上界数。
-///
-/// 正在读的一页,加上一次提交前发出的游标。再老的上界换出后由 session 重算。
-const DERIVED_SEQ_BOUND_CAPACITY: usize = 2;
-
-/// session 按已发布上界记下的序号列表。Journal 不解释内容。
-///
-/// `order` 的队首最久未用,队尾最近使用。命中只克隆 `Arc`,不克隆 `Vec`。
-struct DerivedSeqCache {
-    order: VecDeque<u64>,
-    lists: HashMap<u64, Arc<Vec<u64>>>,
-}
-
-impl DerivedSeqCache {
-    fn new() -> Self {
-        Self {
-            order: VecDeque::new(),
-            lists: HashMap::new(),
-        }
-    }
-
-    fn hit(&mut self, until: u64) -> Option<Arc<Vec<u64>>> {
-        let seqs = Arc::clone(self.lists.get(&until)?);
-        self.touch(until);
-        Some(seqs)
-    }
-
-    fn remember(&mut self, until: u64, seqs: Arc<Vec<u64>>) {
-        if self.lists.insert(until, seqs).is_some() {
-            self.touch(until);
-            return;
-        }
-        self.order.push_back(until);
-        while self.lists.len() > DERIVED_SEQ_BOUND_CAPACITY {
-            let oldest = self.order.pop_front().expect("order tracks every bound");
-            self.lists.remove(&oldest);
-        }
-    }
-
-    fn touch(&mut self, until: u64) {
-        if let Some(index) = self.order.iter().position(|bound| *bound == until) {
-            self.order.remove(index);
-        }
-        self.order.push_back(until);
-    }
-}
 
 /// 写侧未发布记账。前沿来自上次接受的 manifest；没有 sidecar 时从 0 起算。
 struct Derived {
@@ -149,9 +103,6 @@ pub struct Journal {
     batches: UnsafeCell<Vec<Vec<(String, Value)>>>,
     /// id → 已发布版本槽,按 commit seq 升序。
     versions_by_id: HashMap<String, Vec<VersionSlot>>,
-    /// session 按某个已发布上界填入的序号列表。Journal 不解释、不填充;
-    /// 只留最近使用的两个上界。冷开是新的 Journal,列表为空,由 session 重算。
-    derived_seqs: RefCell<DerivedSeqCache>,
     handle: Option<Box<dyn Sink>>,
     faulted: bool,
     size: u64,
@@ -211,19 +162,10 @@ impl Journal {
         }));
     }
 
-    /// A thread-local body fault guard, used only by Session's current-thread tests.
-    #[cfg(test)]
-    pub(crate) fn fail_response_body(on_sync: bool) -> impl Drop {
-        response::fail_body(if on_sync {
-            response::BodyFailure::Sync
-        } else {
-            response::BodyFailure::Write
-        })
-    }
-
     /// 打开日志:重放完整行、修复或丢弃不完整尾行,再持有追加句柄。
     ///
     /// 路径不存在即空日志;完整区域内的坏行是 `corrupt-session`,不改文件。
+    #[cfg(test)]
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         Self::open_with(path, JournalOpenOptions::default())
     }
@@ -251,7 +193,6 @@ impl Journal {
             order: Vec::new(),
             batches: UnsafeCell::new(Vec::new()),
             versions_by_id: HashMap::new(),
-            derived_seqs: RefCell::new(DerivedSeqCache::new()),
             handle: None,
             faulted: false,
             size: 0,
@@ -272,17 +213,9 @@ impl Journal {
         self.seq
     }
 
-    /// 日志文件路径。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
     /// 重放重建的记录快照:变更 id → 最新 value。
     ///
     /// hydrate 前缀在第一次要整份投影时解码成与 dense 相同的逻辑值。
-    /// 冷开恢复不要走这里:整份投影会读已闭合历史正文。用 [`record_keys`]
-    /// 与 [`materialize`]。
     pub fn records(&self) -> &BTreeMap<String, Value> {
         if !self.in_materialization.get() {
             if let Err(error) = self.ensure_logical() {
@@ -297,31 +230,22 @@ impl Journal {
     }
 
     /// 首插键序。不解码值,hydrate 前缀也不把物理行换成逻辑值。
+    #[cfg(test)]
     pub(crate) fn record_keys(&self) -> &[String] {
         &self.order
     }
 
     /// 已发布前缀是否仍有未整份解码的物理值。
-    ///
-    /// interactive/workflow 不装快速路径,恒为 false,恢复继续克隆整份投影。
+    #[cfg(test)]
     pub(crate) fn prefix_lazy(&self) -> bool {
         self.fast.as_ref().is_some_and(|fast| !fast.logical.get())
-    }
-
-    /// 当前内存里的值,不解码。物理前缀记录仍是日志原文。
-    pub(crate) fn peek_record(&self, id: &str) -> Option<&Value> {
-        self.records_raw().get(id)
-    }
-
-    /// 键是否存在。不解码值。
-    pub(crate) fn contains_record(&self, id: &str) -> bool {
-        self.records_raw().contains_key(id)
     }
 
     /// 按 id 取一份逻辑值。
     ///
     /// hydrate 前缀只解码这一条及其同行引用闭包,其余已发布值保持物理惰性。
     /// 值摘要不符则整份回退 dense,与 [`ensure_logical`] 相同。
+    #[cfg(test)]
     pub(crate) fn materialize(&mut self, id: &str) -> Result<Option<Value>> {
         if self.prefix_lazy()
             && !self.logical_ids.contains(id)
@@ -455,6 +379,7 @@ impl Journal {
     /// 只走该 id 的版本槽,成本随版本数而不是批次数。`None` 捕获当前 seq;
     /// 缺失 id、或上界早于首版,为空。关闭追加句柄不影响读取。返回值和
     /// `snapshot` 一样是克隆,不与 `batches` 共享可变 JSON。
+    #[cfg(test)]
     pub(crate) fn versions(&self, identifier: &str, until_seq: Option<u64>) -> Vec<(u64, Value)> {
         if !self.in_materialization.get() {
             if let Err(error) = self.ensure_logical() {
@@ -491,6 +416,7 @@ impl Journal {
     /// 未知 id,以及出生晚于上界,返回 `None`。`None` 上界表示当前 seq。
     /// 不认识 `input:`、round 或 workflow,也不从包入口导出;要 value 的
     /// 调用方继续用 `versions`。
+    #[cfg(test)]
     pub(crate) fn first_commit_seq(&self, identifier: &str, until_seq: Option<u64>) -> Option<u64> {
         #[cfg(test)]
         self.trace_id(true, identifier);
@@ -544,28 +470,6 @@ impl Journal {
             }
         }
         None
-    }
-
-    /// session 先前为这个上界记下的序号列表。Journal 不解释内容。
-    ///
-    /// 命中把该上界标成最近使用,并交回同一份 `Arc`。调用方拿到的是共享
-    /// 所有权,不是 `RefCell` 借用,因此可以接着调用其它 `&self` 方法。
-    /// 没有记下、或已被换出,返回 `None`。
-    pub(crate) fn cached_seqs(&self, until: u64) -> Option<Arc<Vec<u64>>> {
-        self.derived_seqs.borrow_mut().hit(until)
-    }
-
-    /// 当前缓存的上界条目数。测试观察,不是存储合同。
-    #[cfg(test)]
-    pub(crate) fn derived_seq_entries(&self) -> usize {
-        self.derived_seqs.borrow().lists.len()
-    }
-
-    /// 记下 session 从已发布提交导出的序号列表。同键覆盖;Journal 不校验语义。
-    ///
-    /// 超过两个上界时丢掉最久未用的一个。传入的 `Arc` 被原样保存,不复制 `Vec`。
-    pub(crate) fn remember_seqs(&self, until: u64, seqs: Arc<Vec<u64>>) {
-        self.derived_seqs.borrow_mut().remember(until, seqs);
     }
 
     #[cfg(test)]
@@ -660,7 +564,6 @@ impl Journal {
             self.records(),
             &self.path,
             self.response_artifacts_dir_override.as_deref(),
-            |seqs, upper| self.snapshot_from(seqs, upper),
         )?;
         let mut line = encode_line(self.seq + 1, &physical)?;
         line.push('\n');
@@ -728,11 +631,6 @@ impl Journal {
                 self.logical_ids.insert(id);
             }
         }
-    }
-
-    /// Whether the append handle has been closed; reading this never changes the journal.
-    pub(crate) fn closed(&self) -> bool {
-        self.handle.is_none()
     }
 
     /// 关闭追加句柄;之后追加返回 `session-closed`。

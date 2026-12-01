@@ -13,11 +13,11 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [session.ts](session.ts) | 精简 `Session` 协调类（含 `SessionServerControl` 内部桥接、会话开关/排空、`ConversationTurnDriver` 装配以及 `recover`/`resume`/`updateLimits`/`watch` 顶层入口）与公共会话选项类型重导出 |
-| [conversation.ts](conversation.ts) | 实现 `ConversationHandle` 工厂（`createConversationHandle`）、`conversation_observe` 快照构建（`buildObserveItem`）、`SidebandPort` 接线（`createSidebandPort`）与含槽位预留及 `resolveSpawnMetadata` 的子对话派生（`spawnChildConversation`） |
-| [registry.ts](registry.ts) | 实现 `ConversationRegistry`：根/子对话管理（含在途并发派生槽位预留与 Schema v5 前置校验）、`setForeground`、`reparent` 四不变量同步预检、`nonClosedChildCount` 槽位约束、中性 `toolPool` 单调收敛与后代拓扑查询 |
-| [directive.ts](directive.ts) | 定义 `DirectiveBehavior`/`DirectiveOptions`/`DirectiveResult`/`DirectiveSubmission`（重导出 `DirectiveControl`/`ReducedBehaviorSet`），实现无序属性槽归约、控制约束校验、基于 `toolPool` 的绑定联合预检与单飞幂等指令执行（`executeSessionDirective`） |
+| [session.ts](session.ts) | 精简 `Session` 协调类（含 `SessionServerControl` 内部桥接、会话开关/排空、对称 `skills`/`instructionPreset` 出生与增量 Profile 技能物化、原子 `BINDING_KEY` 对账、`ConversationTurnDriver` 装配以及 `recover`/`resume`/`updateLimits`/`watch` 顶层入口）与公共会话选项类型重导出 |
+| [conversation.ts](conversation.ts) | 实现 `ConversationHandle` 工厂（`createConversationHandle`）、`conversation_observe` 快照构建（`buildObserveItem`）、`SidebandPort` 接线（`createSidebandPort`）与统一两阶段短锁 `resolveSpawn` 子对话派生（`spawnChildConversation`：含取消信号竞态、`inheritSkills`、锁外安全 `updateSurface`、Phase-2 实时复核与增量物化） |
+| [registry.ts](registry.ts) | 实现 `ConversationRegistry`：根/子对话管理（含在途并发派生槽位预留、Schema v6 前置校验与规范 `loadedSkills`/`instructionPreset` 绑定）、`setForeground`、`reparent` 四不变量同步预检、`nonClosedChildCount` 槽位约束、中性 `toolPool` 单调收敛与后代拓扑查询 |
+| [directive.ts](directive.ts) | 定义 `DirectiveBehavior`/`DirectiveOptions`/`DirectiveResult`/`DirectiveSubmission`，实现无序属性槽归约、控制约束校验、基于 `toolPool` 与实时技能快照的联合预检（统一 `invalid-instruction-preset`/`invalid-settle-preset`/`skill-not-allowed`）与单飞幂等指令执行 |
 | [overrides.ts](overrides.ts) | 实现 `setOverrides` 参数校验与层合并、只读三层视图构建（`buildOverridesView`）、6 态 `listSessionTools`、`captureConversationToolWatchStates` 与 `tools_changed` 差量广播（`emitToolsChangedDiff`） |
-| [timeline.ts](timeline.ts) | 实现时间线节点与安全点提交装饰（`decorateTimeline`，重导出 `pointReady`）、分页 `listSessionSafePoints`、带 CAS 与 `operationId` 幂等的 `executeSessionRewind`、`executeSessionRebind` 及全分支 Profile/Model 引用扫描 |
+| [timeline.ts](timeline.ts) | 实现时间线节点与安全点提交装饰（`decorateTimeline`，重导出 `pointReady`）、分页 `listSessionSafePoints`、带离线漂移防洗白 `BINDING_KEY` 对账与 CAS/`operationId` 幂等的 `executeSessionRewind`、精确引用校验 `executeSessionRebind` 及全分支 Profile/Model/Preset/Skill 引用扫描 |
 | [events.ts](events.ts) | 实现非人类外部事件投递 `executeSessionPostEvent`（`coalesceKey` 原地合并与三态唤醒）、变更涉及对话收集及已提交 `WatchEvent` 扇出推送（`publishSessionWatchEvents`） |
 | [attempts.ts](attempts.ts) | 跟踪会话内活跃 `AttemptObservation` 句柄集合、追加前合并精确用量并生成恢复期未完成 `pending` 尝试的 `stop-unknown` 结算变更 |

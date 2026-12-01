@@ -1,5 +1,5 @@
 /** Built-in stateless OpenAI Responses API (`POST /responses`, `store: false`) streaming adapter. */
-import type { Provider, ProviderModel } from '../definitions/provider.js';
+import type { ProviderModel } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
 import {
   boundedBody,

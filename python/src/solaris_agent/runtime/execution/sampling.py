@@ -15,7 +15,7 @@ from ...records.conversation import (
     load_session_overrides,
     message_change,
 )
-from ...surface.skills import load_active_skills, render_skill_catalog
+from ...surface.skills import load_active_skills
 from ...surface.snapshot import HostSurfaceSnapshot, compose_turn_surface
 from ...util.ids import new_ref
 from ...util.json_copy import clone
@@ -29,7 +29,7 @@ from ..context.request import (
 )
 from ..context.schedule_projection import build_scheduling_delivery_messages
 from ..tools.arguments import is_oversized_raw_arguments, persist_raw_arguments
-from ..tools.evidence import has_delivered_inbox_artifacts
+from ..tools.evidence import has_delivered_inbox_artifacts, has_own_persisted_artifacts
 from ..tools.records import call_change
 from ...llm.attempt import run_model_attempt
 from ..context.tool_assembly import assemble_conversation_tools
@@ -59,24 +59,30 @@ def build_step_payload(
         and any(e.get("kind") == "compact" for e in live_comp.get("entries") or ())
     )
     step_surface = compose_turn_surface(pinned_core, host.surface)
+    pinned_skill_snap = (
+        driver._pinned_skill_snapshot
+        if getattr(driver, "_pinned_skill_snapshot", None) is not None
+        else host.skill_snapshot
+    )
     step_assembled = assemble_conversation_tools(
         profile=profile,
         conv_record=live_conv,
         surface=step_surface,
+        skill_snapshot=pinned_skill_snap,
         memory_overrides=host._memory_overrides,
         session_overrides=load_session_overrides(host.records),
         journal=host.journal,
         has_compaction_view=has_compacted_span,
         has_inbox_artifacts=has_delivered_inbox_artifacts(host.records, cid),
+        has_own_persisted_artifacts=has_own_persisted_artifacts(host.records, cid),
         has_active_background_tasks=host.background_tasks.has_active_for_conversation(cid),
     )
     raw_msgs = load_conversation_messages(host.records, cid)
     loaded_skills = load_active_skills(
-        profile,
         active_binding.get("loadedSkills") or [],
-        skill_snapshot=host.skill_snapshot,
+        skill_snapshot=pinned_skill_snap,
     )
-    catalog_text = render_skill_catalog(profile)
+    catalog_text = step_assembled["skill_disclosure"]["catalog_text"]
     sys_prompt = assemble_system_prompt(
         profile=profile,
         active_binding=active_binding,

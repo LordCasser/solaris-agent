@@ -12,6 +12,11 @@ import {
 } from './configOptions.js';
 import { splitModel } from './provider.js';
 import {
+  isValidSkillId,
+  isValidSkillPattern,
+  type SkillDisclosurePolicy,
+} from './skill.js';
+import {
   isValidGroupPattern,
   readDeferredNames,
   RESERVED_TOOL_NAMES,
@@ -177,6 +182,8 @@ export type BackgroundOptions = {
   readonly allowDetach?: boolean;
 };
 
+export type SkillInheritancePolicy = 'none' | 'intersect';
+
 /** Sub-conversation delegation and tree-communication options. */
 export type DelegationOptions = {
   readonly allowedProfiles?: readonly string[];
@@ -184,25 +191,16 @@ export type DelegationOptions = {
   readonly maxActiveChildren: number;
   readonly defaultRetention?: RetentionPolicy;
   readonly allowCommunication?: boolean;
+  readonly inheritSkills?: SkillInheritancePolicy;
 };
 
-/** Static knowledge and skill catalog options. */
-export type SkillCatalogEntryDeclaration = {
-  readonly id: string;
-  readonly description: string;
-  readonly whenToUse: string;
-};
-
+/** Pure declarative knowledge and skill selector options (references server-level `HostSurface.skills`). */
 export type KnowledgeOptions = {
   readonly staticText?: string;
-  readonly skillsDirectory?: string;
   readonly defaultSkills?: readonly string[];
-  readonly onDemandSkills?: readonly string[];
-  readonly discoverableSkills?: {
-    readonly directory: string;
-    readonly entries: readonly SkillCatalogEntryDeclaration[];
-    readonly catalogBudgetTokens?: number;
-  };
+  readonly allowedSkills?: readonly string[];
+  readonly disclosure?: SkillDisclosurePolicy;
+  readonly catalogBudgetTokens?: number | null;
 };
 
 /** Context compaction options (Layer 4). */
@@ -486,7 +484,11 @@ function readTaskBoard(value: unknown): NormalizedTaskBoardConfig | undefined {
 function readDelegation(value: unknown): DelegationOptions | undefined {
   if (value === undefined) return undefined;
   if (!isJsonObject(value)) throw invalidProfile({ field: 'delegation' });
-  onlyKeys(value, ['allowedProfiles', 'maxDepth', 'maxActiveChildren', 'defaultRetention', 'allowCommunication'], 'invalid-profile');
+  onlyKeys(
+    value,
+    ['allowedProfiles', 'maxDepth', 'maxActiveChildren', 'defaultRetention', 'allowCommunication', 'inheritSkills'],
+    'invalid-profile',
+  );
   const maxDepth = optionalNonNegativeInt(value.maxDepth, 'invalid-profile');
   const maxActiveChildren = optionalNonNegativeInt(value.maxActiveChildren, 'invalid-profile');
   if (maxDepth === undefined || maxActiveChildren === undefined) throw invalidProfile({ field: 'delegation' });
@@ -508,12 +510,16 @@ function readDelegation(value: unknown): DelegationOptions | undefined {
   if (value.allowCommunication !== undefined && typeof value.allowCommunication !== 'boolean') {
     throw invalidProfile({ field: 'delegation.allowCommunication' });
   }
+  if (value.inheritSkills !== undefined && value.inheritSkills !== 'none' && value.inheritSkills !== 'intersect') {
+    throw invalidProfile({ field: 'delegation.inheritSkills' });
+  }
   return clone({
     ...(allowedProfiles === undefined ? {} : { allowedProfiles }),
     maxDepth,
     maxActiveChildren,
     ...(value.defaultRetention === undefined ? {} : { defaultRetention: value.defaultRetention as RetentionPolicy }),
     ...(value.allowCommunication === undefined ? {} : { allowCommunication: value.allowCommunication as boolean }),
+    ...(value.inheritSkills === undefined ? {} : { inheritSkills: value.inheritSkills as SkillInheritancePolicy }),
   });
 }
 
@@ -586,51 +592,65 @@ function readHumanInteraction(value: unknown): HumanInteractionOptions | undefin
 function readKnowledge(value: unknown): KnowledgeOptions | undefined {
   if (value === undefined) return undefined;
   if (!isJsonObject(value)) throw invalidProfile({ field: 'knowledge' });
-  onlyKeys(value, ['staticText', 'skillsDirectory', 'defaultSkills', 'onDemandSkills', 'discoverableSkills'], 'invalid-profile');
-  if (value.staticText !== undefined && typeof value.staticText !== 'string') throw invalidProfile({ field: 'knowledge.staticText' });
-  if (value.skillsDirectory !== undefined && (typeof value.skillsDirectory !== 'string' || value.skillsDirectory === '')) {
-    throw invalidProfile({ field: 'knowledge.skillsDirectory' });
+  // Explicitly reject removed v0.8 disk-scanning keys (`skillsDirectory`, `onDemandSkills`, `discoverableSkills`).
+  onlyKeys(value, ['staticText', 'defaultSkills', 'allowedSkills', 'disclosure', 'catalogBudgetTokens'], 'invalid-profile');
+  if (value.staticText !== undefined && typeof value.staticText !== 'string') {
+    throw invalidProfile({ field: 'knowledge.staticText' });
   }
-  const readSkillIds = (raw: unknown): readonly string[] | undefined => {
-    if (raw === undefined) return undefined;
-    if (!Array.isArray(raw) || raw.some(item => typeof item !== 'string' || item === '')) throw invalidProfile({ field: 'knowledge' });
-    return clone(raw as string[]);
-  };
-  const defaultSkills = readSkillIds(value.defaultSkills);
-  const onDemandSkills = readSkillIds(value.onDemandSkills);
-  let discoverableSkills: KnowledgeOptions['discoverableSkills'];
-  if (value.discoverableSkills !== undefined) {
-    const raw = value.discoverableSkills;
-    if (!isJsonObject(raw)) throw invalidProfile({ field: 'knowledge.discoverableSkills' });
-    onlyKeys(raw, ['directory', 'entries', 'catalogBudgetTokens'], 'invalid-profile');
-    if (typeof raw.directory !== 'string' || raw.directory === '' || !Array.isArray(raw.entries)) {
-      throw invalidProfile({ field: 'knowledge.discoverableSkills' });
-    }
-    const entries: SkillCatalogEntryDeclaration[] = [];
+
+  let defaultSkills: readonly string[] | undefined;
+  if (value.defaultSkills !== undefined) {
+    if (!Array.isArray(value.defaultSkills)) throw invalidProfile({ field: 'knowledge.defaultSkills' });
     const seen = new Set<string>();
-    for (const item of raw.entries) {
-      if (!isJsonObject(item)) throw invalidProfile({ field: 'knowledge.discoverableSkills.entries' });
-      onlyKeys(item, ['id', 'description', 'whenToUse'], 'invalid-profile');
-      if (typeof item.id !== 'string' || item.id === '' || seen.has(item.id)
-        || typeof item.description !== 'string' || typeof item.whenToUse !== 'string') {
-        throw invalidProfile({ field: 'knowledge.discoverableSkills.entries' });
+    const list: string[] = [];
+    for (const item of value.defaultSkills) {
+      if (!isValidSkillId(item)) throw invalidProfile({ field: 'knowledge.defaultSkills', skillId: item });
+      if (!seen.has(item)) {
+        seen.add(item);
+        list.push(item);
       }
-      seen.add(item.id);
-      entries.push({ id: item.id, description: item.description, whenToUse: item.whenToUse });
     }
-    const catalogBudgetTokens = optionalPositiveInt(raw.catalogBudgetTokens, 'invalid-profile');
-    discoverableSkills = {
-      directory: raw.directory,
-      entries,
-      ...(catalogBudgetTokens === undefined ? {} : { catalogBudgetTokens }),
-    };
+    defaultSkills = list;
   }
+
+  let allowedSkills: readonly string[] | undefined;
+  if (value.allowedSkills !== undefined) {
+    if (!Array.isArray(value.allowedSkills)) throw invalidProfile({ field: 'knowledge.allowedSkills' });
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const item of value.allowedSkills) {
+      if (!isValidSkillPattern(item)) throw invalidProfile({ field: 'knowledge.allowedSkills', pattern: item });
+      if (!seen.has(item)) {
+        seen.add(item);
+        list.push(item);
+      }
+    }
+    allowedSkills = list;
+  }
+
+  let disclosure: SkillDisclosurePolicy | undefined;
+  if (value.disclosure !== undefined) {
+    if (value.disclosure !== 'auto' && value.disclosure !== 'inline' && value.disclosure !== 'search_only') {
+      throw invalidProfile({ field: 'knowledge.disclosure' });
+    }
+    disclosure = value.disclosure;
+  }
+
+  let catalogBudgetTokens: number | null | undefined;
+  if (value.catalogBudgetTokens !== undefined) {
+    if (value.catalogBudgetTokens === null) {
+      catalogBudgetTokens = null;
+    } else {
+      catalogBudgetTokens = optionalPositiveInt(value.catalogBudgetTokens, 'invalid-profile');
+    }
+  }
+
   return clone({
     ...(value.staticText === undefined ? {} : { staticText: value.staticText as string }),
-    ...(value.skillsDirectory === undefined ? {} : { skillsDirectory: value.skillsDirectory as string }),
     ...(defaultSkills === undefined ? {} : { defaultSkills }),
-    ...(onDemandSkills === undefined ? {} : { onDemandSkills }),
-    ...(discoverableSkills === undefined ? {} : { discoverableSkills }),
+    ...(allowedSkills === undefined ? {} : { allowedSkills }),
+    ...(disclosure === undefined ? {} : { disclosure }),
+    ...(catalogBudgetTokens === undefined ? {} : { catalogBudgetTokens }),
   });
 }
 

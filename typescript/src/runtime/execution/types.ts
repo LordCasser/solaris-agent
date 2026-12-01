@@ -16,7 +16,7 @@ import type {
   ReActPhase,
   SessionMetaRecord,
 } from '../../records/conversation.js';
-import type { SkillDisclosureMode } from '../../surface/skills.js';
+import type { LoadedSkillSnapshot } from '../../surface/skills.js';
 import type { HostSurfaceSnapshot, ModelBinding } from '../../surface/snapshot.js';
 import type { SessionOverridesPair } from '../../surface/toolPool.js';
 import type { ObserveItem } from '../collaboration/observe.js';
@@ -43,7 +43,7 @@ export type ReducedBehaviorSet = {
   readonly model?: string;
   readonly effort?: ReasoningEffort;
   readonly maxOutputTokens?: number;
-  readonly instructionsPreset?: string | null;
+  readonly instructionPreset?: string | null;
   readonly settlePreset?: string | null;
   readonly tools?: readonly string[] | null;
   readonly allowAskUser?: boolean;
@@ -112,7 +112,6 @@ export type CallTerminalUpdate = {
   readonly continuation?: CallRecord['continuation'];
   readonly error?: CallRecord['error'];
   readonly discovery?: CallRecord['discovery'];
-  readonly skillHits?: CallRecord['skillHits'];
   readonly producerCallRef?: string;
   readonly recallRequestRef?: string;
   readonly interactionId?: string;
@@ -122,8 +121,8 @@ export type CallTerminalUpdate = {
 export type BuiltinToolOutcome = {
   readonly content: string;
   readonly evidence?: CallRecord['evidence'];
+  readonly continuation?: CallRecord['continuation'];
   readonly discovery?: CallRecord['discovery'];
-  readonly skillHits?: CallRecord['skillHits'];
   readonly producerCallRef?: string;
   readonly recallRequestRef?: string;
 };
@@ -149,10 +148,9 @@ export type TurnDriverHost = {
   readonly records: ReadonlyMap<string, unknown>;
   readonly firstCommitSeq: (recordId: string) => number | undefined;
   readonly getSurface: () => HostSurfaceSnapshot;
-  readonly getSkillSnapshot: () => Readonly<Record<string, string>>;
+  readonly getSkillSnapshot: () => LoadedSkillSnapshot;
   readonly getOverrides: () => SessionOverridesPair;
   readonly acquireToolLease: (def: ToolDefinition) => () => void;
-  readonly skillDisclosure: (searchHitIds: ReadonlySet<string>) => SkillDisclosureMode;
   readonly hasTreePeers: () => boolean;
   readonly getConversation: (cid?: string) => ConversationRecord | undefined;
   readonly currentSeq: () => number;
@@ -193,7 +191,6 @@ export interface DriverExecutionContext {
   readonly compaction: CompactionCoordinator;
   readonly followUpQueue: PendingDirectiveItem[];
   readonly steerQueue: PendingDirectiveItem[];
-  readonly searchSkillHitIds: Set<string>;
   readonly activeToolCallRefs: Set<string>;
 
   phaseValue: ReActPhase;
@@ -210,6 +207,7 @@ export interface DriverExecutionContext {
   activeSuspendCount: number;
   lastCancelledInteractions: number;
   pinnedCoreSurface: HostSurfaceSnapshot | null;
+  pinnedSkillSnapshot: LoadedSkillSnapshot | null;
   acceptedContractOutput: { hasOutput: boolean; value: unknown };
   pendingReplyCandidate: ReplyCandidate | null;
   settleBounceCount: number;
@@ -217,6 +215,7 @@ export interface DriverExecutionContext {
   interruptedStreamRef: { requestRef: string; attempt: number } | null;
 
   effectiveTurnSurface(): HostSurfaceSnapshot;
+  effectiveSkillSnapshot(): LoadedSkillSnapshot;
   activeProfile(surface?: HostSurfaceSnapshot): ProfileDefinition;
   assembleCapabilities(conv?: ConversationRecord, surfaceOverride?: HostSurfaceSnapshot): AssembledCapabilities;
   compactionOptions(signal?: AbortSignal): CompactionRunOptions;
@@ -233,7 +232,10 @@ export interface DriverExecutionContext {
 
 /** Race `promise` against an `AbortSignal`, returning `'aborted'` if the signal fires first. */
 export async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | 'aborted'> {
-  if (signal.aborted) return 'aborted';
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return 'aborted';
+  }
   return await new Promise<T | 'aborted'>((resolve, reject) => {
     const onAbort = (): void => resolve('aborted');
     signal.addEventListener('abort', onAbort, { once: true });

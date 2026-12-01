@@ -1,4 +1,4 @@
-"""Explicit assistant references through Journal's persistence boundary."""
+"""Explicit assistant message and frozen-payload references through Journal's persistence boundary."""
 
 import copy
 import json
@@ -17,25 +17,25 @@ def message_changes(large=False):
     changes = large_changes() if large else changes_for()
     request = changes[0]["value"]
     request.update(
-        purpose="answer",
-        owner={"turnId": "turn:original", "submissionId": "input:original",
-               "conversationKey": "conversation:main"},
-        historySource={"branchId": None, "head": None, "untilCommit": 0,
-                       "conversationKey": "conversation:main",
-                       "conversationId": "old:root"},
+        purpose="turn",
+        owner={"conversationId": "root", "turnId": "turn:original"},
     )
     result = request["result"]
     changes.append({
-        "id": "message:old:root:3",
-        "value": {"role": "assistant", "index": 3,
-                  "turnId": "turn:original", "requestId": "input:original",
-                  "responseRef": request["requestRef"],
-                  "content": result["text"],
-                  "blocks": copy.deepcopy(result["blocks"]),
-                  "toolCalls": [{"id": "call:1", "name": "original",
-                                 "arguments": {"value": "保留"}}],
-                  "callRef": "call:original", "createdAt": 123,
-                  "metadata": {"empty": [], "null": None}},
+        "id": "conv:root:msg:3",
+        "value": {
+            "role": "assistant",
+            "index": 3,
+            "turnId": "turn:original",
+            "responseRef": request["requestRef"],
+            "content": result["text"],
+            "blocks": copy.deepcopy(result["blocks"]),
+            "toolCalls": [{"id": "call:1", "name": "original",
+                           "arguments": {"value": "保留"}}],
+            "callRef": "call:original",
+            "createdAt": 123,
+            "metadata": {"empty": [], "null": None},
+        },
     })
     return changes
 
@@ -70,7 +70,7 @@ class ResponseMessageCodecTests(unittest.TestCase):
                 physical = [c for row in path.read_bytes().splitlines()
                             for c in json.loads(row)["changes"]]
                 message = next(c["value"] for c in physical
-                               if c["id"].startswith("message:"))
+                               if c["id"] == "conv:root:msg:3")
                 self.assertEqual(message, {k: v for k, v in before[2]["value"].items()
                                            if k not in ("content", "blocks")})
                 canonical = [c for c in physical
@@ -114,19 +114,39 @@ class ResponseMessageCodecTests(unittest.TestCase):
                 self.assertIsNot(cold.records[before[0]["id"]]["result"]["blocks"],
                                  cold.records[before[1]["id"]]["blocks"])
 
-    def test_saved_lifecycle_survives_latest_conversation_replacement(self):
+    def test_frozen_request_payload_reference_roundtrip_and_isolation(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "session.jsonl"
             journal = self.open_journal(path)
-            request, attempt, message = message_changes()
-            journal.append([request, attempt, {
-                "id": "conversation:main", "value": {"conversationId": "old:root"}}])
-            journal.append([{"id": "conversation:main",
-                             "value": {"conversationId": "new:root"}}, message])
+            changes = message_changes(large=True)
+            request, attempt, message = changes
+            journal.append([request, attempt, message])
+            followup = {
+                "id": "request:followup",
+                "value": {
+                    "requestRef": "followup",
+                    "purpose": "turn",
+                    "owner": {"conversationId": "root", "turnId": "turn:next"},
+                    "messages": [
+                        {"role": "user", "index": 0, "content": "hi"},
+                        copy.deepcopy(message["value"]),
+                    ],
+                },
+            }
+            journal.append([followup])
+            physical_rows = [json.loads(line)["changes"] for line in path.read_bytes().splitlines()]
+            stored_msg = physical_rows[-1][0]["value"]["messages"][1]
+            self.assertNotIn("content", stored_msg)
+            self.assertNotIn("blocks", stored_msg)
+            self.assertEqual(stored_msg["responseRef"], request["value"]["requestRef"])
+            expected = journal.snapshot()
             journal.close()
             cold = self.open_journal(path)
-            self.assertEqual(cold.records[message["id"]], message["value"])
-            self.assertEqual(cold.records["conversation:main"]["conversationId"], "new:root")
+            self.assertEqual(cold.records, expected)
+            self.assertIsNot(
+                cold.records["request:followup"]["messages"][1],
+                cold.records[message["id"]],
+            )
 
     def test_candidate_uses_whole_batch_and_identical_text_cannot_fix_owner(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -139,11 +159,11 @@ class ResponseMessageCodecTests(unittest.TestCase):
             other = copy.deepcopy(request)
             other["id"] = "request:other:ref"
             other["value"]["requestRef"] = "other:ref"
-            other["value"]["owner"]["submissionId"] = "other:input"
+            other["value"]["owner"]["conversationId"] = "other-conv"
             wrong_message = copy.deepcopy(message)
             wrong_message["value"]["responseRef"] = "other:ref"
             revised = copy.deepcopy(request)
-            revised["value"]["owner"]["turnId"] = "other:turn"
+            revised["value"]["owner"]["conversationId"] = "other-conv"
             for batch in ([wrong_message, other], [message, revised]):
                 self.assert_corrupt(lambda: journal.append(batch))
                 self.assertEqual(journal.seq, 1)
@@ -153,7 +173,7 @@ class ResponseMessageCodecTests(unittest.TestCase):
             journal.close()
             self.assertEqual(self.open_journal(path).records[message["id"]], message["value"])
 
-    def test_empty_blocks_and_optional_request_id(self):
+    def test_empty_blocks_and_reasoning_only(self):
         for blocks in ([], [{"type": "text", "text": ""},
                             {"type": "reasoning", "text": ""},
                             {"type": "text", "text": ""}]):
@@ -165,7 +185,6 @@ class ResponseMessageCodecTests(unittest.TestCase):
                     result = change["value"].get("result", change["value"])
                     result.update(text="", blocks=copy.deepcopy(blocks))
                 changes[2]["value"].update(content="", blocks=copy.deepcopy(blocks))
-                changes[2]["value"].pop("requestId")
                 journal.append(changes)
                 expected = journal.snapshot()
                 journal.close()
@@ -173,13 +192,8 @@ class ResponseMessageCodecTests(unittest.TestCase):
 
     def test_invalid_batch_rejected_before_any_body_write(self):
         mutations = [
-            lambda c: c[2].update(id="message:other:3"),
-            lambda c: c[2].update(id="message:old:root:03"),
-            lambda c: c[2].update(id="message:old:root"),
-            lambda c: c[2].update(id="message::3"),
-            lambda c: c[2]["value"].update(turnId="other"),
-            lambda c: c[2]["value"].update(turnId=""),
-            lambda c: c[2]["value"].update(requestId="other"),
+            lambda c: c[2].update(id="conv:other:msg:3"),
+            lambda c: c[2].update(id="conv:root:msg:4"),
             lambda c: c[2]["value"].update(responseRef="other"),
             lambda c: c[2]["value"].update(responseRef=""),
             lambda c: c[2]["value"].update(responseRef=None),
@@ -187,15 +201,11 @@ class ResponseMessageCodecTests(unittest.TestCase):
             lambda c: c[2]["value"].update(blocks=[]),
             lambda c: c[2]["value"].pop("blocks"),
             lambda c: c[2]["value"].pop("content"),
-            lambda c: c[0]["value"]["historySource"].update(conversationKey="other"),
-            lambda c: c[0]["value"]["historySource"].update(conversationId="other"),
-            lambda c: c[0]["value"].pop("historySource"),
+            lambda c: c[0]["value"].pop("owner"),
+            lambda c: c[0]["value"].update(owner=[]),
         ]
-        for field in ("turnId", "submissionId", "conversationKey"):
-            for value in (None, "", 7):
-                mutations.append(lambda c, f=field, v=value: c[0]["value"]["owner"].update({f: v}))
-        for purpose in ("ask", "summary", "direct", "generation"):
-            mutations.append(lambda c, p=purpose: c[0]["value"].update(purpose=p))
+        for value in (None, "", "other", 7):
+            mutations.append(lambda c, v=value: c[0]["value"]["owner"].update(conversationId=v))
         for role in ("user", "tool", "system"):
             mutations.append(lambda c, r=role: c[2]["value"].update(role=r))
         for index in (True, -1, 1.0, "3", 9007199254740992, 4):
@@ -217,17 +227,12 @@ class ResponseMessageCodecTests(unittest.TestCase):
     def test_corrupt_complete_lines_and_tails_preserve_bytes(self):
         mutations = [
             lambda c: c[2]["value"].update(responseRef="other"),
-            lambda c: c[2]["value"].update(turnId="other"),
-            lambda c: c[2]["value"].update(requestId="other"),
             lambda c: c[2]["value"].update(index=True),
-            lambda c: c[2].update(id="message:other:3"),
+            lambda c: c[2].update(id="conv:other:msg:3"),
             lambda c: c[2]["value"].update(role="user"),
             lambda c: c[2]["value"].update(content=""),
             lambda c: c[2]["value"].update(blocks=[]),
-            lambda c: c[0]["value"]["owner"].update(submissionId="other"),
-            lambda c: c[0]["value"]["historySource"].update(conversationId="other"),
-            lambda c: c[0]["value"]["historySource"].update(conversationKey="other"),
-            lambda c: c[0]["value"].update(purpose="ask"),
+            lambda c: c[0]["value"]["owner"].update(conversationId="other"),
         ]
         for number, mutate in enumerate(mutations):
             for tail in (False, True):
@@ -247,10 +252,11 @@ class ResponseMessageCodecTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "session.jsonl"
             journal = self.open_journal(path)
-            legacy = [
-                {"id": "message:legacy:0", "value": {"role": "assistant", "content": {"old": True}}},
-                {"id": "message:legacy:1", "value": {"role": "assistant", "content": "old", "blocks": "opaque"}},
-                {"id": "request:legacy", "value": {
+            opaque = [
+                {"id": "conv:root:msg:0", "value": {"role": "assistant", "content": {"old": True}}},
+                {"id": "conv:root:msg:1", "value": {"role": "assistant", "content": "old", "blocks": "opaque"}},
+                {"id": "request:opaque", "value": {
+                    "owner": {"conversationId": "root", "turnId": "t1"},
                     "messages": [
                         {"role": "user", "content": "old", "metadata": {
                             "responseRef": "unresolved"}},
@@ -261,47 +267,35 @@ class ResponseMessageCodecTests(unittest.TestCase):
                     "content": {"responseRef": "unresolved", "blocks": "opaque"},
                     "summary": "responseRef: unresolved",
                 }},
-                {"id": "input:legacy", "value": {"responseRef": "unresolved", "output": "old"}},
-                {"id": "workflow", "value": {"requests": {"legacy": {
-                    "text": "old", "metadata": {"responseRef": "unresolved"},
-                }}}},
+                {"id": "custom:opaque", "value": {"responseRef": "unresolved", "output": "old"}},
             ]
-            with mock.patch.object(response, "_write_body", side_effect=AssertionError("body I/O")) as write_body, mock.patch.object(response, "_read_body", side_effect=AssertionError("body I/O")) as read_body:
-                before = copy.deepcopy(legacy)
-                journal.append(legacy)
-                self.assertEqual(legacy, before)
-                self.assertEqual(json.loads(path.read_bytes())["changes"], legacy)
+            with mock.patch.object(response, "_write_body", side_effect=AssertionError("body I/O")) as write_body, \
+                    mock.patch.object(response, "_read_body", side_effect=AssertionError("body I/O")) as read_body:
+                before = copy.deepcopy(opaque)
+                journal.append(opaque)
+                self.assertEqual(opaque, before)
+                self.assertEqual(json.loads(path.read_bytes())["changes"], opaque)
                 original_bytes = path.read_bytes()
                 original = journal.snapshot()
                 original_order = list(journal.records)
                 original_versions = {key: journal.versions(key) for key in original}
                 for role in ("user", "tool", "system"):
                     with self.subTest(role=role):
-                        invalid = copy.deepcopy(legacy[2])
+                        invalid = copy.deepcopy(opaque[2])
                         invalid["value"]["messages"][0].update(
-                            role=role, responseRef="unresolved")
+                            role=role, index=0, responseRef="unresolved")
                         self.assert_corrupt(lambda: journal.append([invalid]))
                         self.assertEqual(journal.seq, 1)
+                        self.assertEqual(list(journal.records), original_order)
                         self.assertEqual(journal.records, original)
                         self.assertEqual(journal.snapshot(), original)
+                        self.assertEqual(
+                            {key: journal.versions(key) for key in original},
+                            original_versions,
+                        )
                         self.assertEqual(path.read_bytes(), original_bytes)
                         write_body.assert_not_called()
                         read_body.assert_not_called()
-                invalid = copy.deepcopy(legacy[4])
-                invalid["value"]["requests"]["legacy"]["responseRef"] = "unresolved"
-                self.assert_corrupt(lambda: journal.append([invalid]))
-                self.assertEqual(journal.seq, 1)
-                self.assertEqual(list(journal.records), original_order)
-                self.assertEqual(journal.records, original)
-                self.assertEqual(journal.snapshot(), original)
-                self.assertEqual(list(journal.snapshot()), original_order)
-                self.assertEqual(
-                    {key: journal.versions(key) for key in original},
-                    original_versions,
-                )
-                self.assertEqual(path.read_bytes(), original_bytes)
-                write_body.assert_not_called()
-                read_body.assert_not_called()
                 journal.close()
                 self.assertEqual(self.open_journal(path).snapshot(), original)
                 write_body.assert_not_called()

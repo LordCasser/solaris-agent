@@ -1,6 +1,6 @@
 # 05 · Layer 3：旁路原语、跨对话协作与宿主异步事件
 
-> 对应共同合同：[sideband-and-collaboration@0.2.0](../../openspec/specs/sideband-and-collaboration/spec.md) · [conversation-delegation@0.6.0](../../openspec/specs/conversation-delegation/spec.md)
+> 对应共同合同：[sideband-and-collaboration@0.2.0](../../openspec/specs/sideband-and-collaboration/spec.md) · [conversation-delegation@0.7.0](../../openspec/specs/conversation-delegation/spec.md)
 
 Layer 3 解决多智能体系统最棘手的三个工程难题：**可配置双模式的非侵入旁路分析**、**绝不伪造人类用户消息的跨对话注入**，以及**无死锁多对话协作与外部异步事件收敛**。
 
@@ -81,14 +81,14 @@ Solaris Agent 强制执行一条铁律：**`role: 'user'` 专属于真实外部�
 
 | 工具名 | 调度车道 | 核心语义、权限与边界 |
 |---|---|---|
-| **`conversation_spawn`** | `ConcurrentPool` | 派生指定 `profileId`（须在 `allowedProfiles` 内）的子对话；**严禁模型传入 `metadata`**（自动由 `resolveSpawnMetadata` 或继承父对话生成）；子对话 `toolPool` 基于父边界严格单调求交（`'locked'` 父对话或显式 `tools` 强制 `'locked'`；`'dynamic'` 子对话物化 `allowedTools` 与 `allowedGroups`）；受 `maxActiveChildren`、`maxDepth`/`remainingDepth` 守卫约束；支持同父轮幂等 `key`（`spawn-key:<parentTurnId>:<key>`）防止重试重复创建 |
+| **`conversation_spawn`** | `ConcurrentPool` | 派生指定 `profileId`（须在 `allowedProfiles` 内）的子对话；**严禁模型传入 `metadata`**（自动由统一 `resolveSpawn` 或继承父对话生成）；支持受控可选 `skills?: string[]`（受限于 `parentVisibleSkills ∩ childAllowedSkills`，且可结合 `delegation.inheritSkills: 'intersect'` 与宿主 `resolveSpawn` 覆写）；子对话 `toolPool` 基于父边界严格单调求交（`'locked'` 父对话或显式 `tools` 强制 `'locked'`；`'dynamic'` 子对话物化 `allowedTools` 与 `allowedGroups`）；受 `maxActiveChildren`、`maxDepth`/`remainingDepth` 守卫约束；支持同父轮幂等 `key`（`spawn-key:<parentTurnId>:<key>`）防止重试重复创建 |
 | **`conversation_observe`** | `ImmediateControl`（`wait=false`）或 **`SuspendWait`**（`wait=true`） | 零模型采样读取同树目标对话状态（`lifecycle`、`phase`、最近输出、`activeHeadline` 及按 `TaskBoard.visibility` 过滤的黑板摘要，越权读黑板返 `403 board-access-denied`）。`wait: true` 挂起零槽位等待，**由全部四源唤醒**（目标终态、目标新收件、外部宿主 `steer`/`interrupt`/`cancel`、超时）；挂起前经 `DependencyWaitGraph` 同步检测环路，成环（含自等、双边环、多跳祖先环）立即返回 **`400 deadlock-detected`** 普通工具回执 |
 | **`conversation_ask`** | `ConcurrentPool` | 向同树目标对话（禁止自问 `400 self-target-forbidden`；允许只读咨询已关闭的 `'ephemeral'` 子对话）发起基于 `sideband` 的闭合快照问答，双端通过 `conversation_consulted` 留痕；占用发送方调用配额并经过 `DependencyWaitGraph` 检环 |
 | **`conversation_send`** | `ConcurrentPool` | 向同树目标对话异步投递线索（支持可选 `artifactRef` 同树附件交接）：写入目标持久化 `Inbox`（四态零丢弃），若目标处于 `idle` 自动唤醒其开启新轮次，若目标 `active` 则在下一步 `BoundaryCommit` 消费 |
 | **`conversation_cancel`** | `ImmediateControl` | 仅允许取消调用方的**直接后代**对话（越权取消兄弟/祖先/自身立即返回 `403 not-descendant`） |
 
 ### 同树附件显式交接（`p1.`）
-当上游对话 `A` 产出超过 `8 KiB` 的大工具附件（引用如 `p1.<callRef>...`），并通过 `conversation_send` 或 `postEvent` 的 `artifactRefs` 将该引用显式交接给同树对话 `B` 后，`B` 可直接调用内置 `read_artifact` 按 UTF-8 字符安全边界分页续读原附件，无需将几百 KiB 原始文本复制进提示词。
+当上游对话 `A` 产出超过 `8 KiB` 的大工具附件（引用形如 `p1.<sha256>`，由 `sha256("p1\0" + sessionId + "\0" + callRef + "\0" + kind)` 生成），并通过 `conversation_send` 或 `postEvent` 的 `artifactRefs` 将该引用显式交接给同树对话 `B` 后（投递记录持久绑定最初真实原生产者的 `callRef`），`B` 可直接调用统一终态自限页内置工具 `read_artifact({ artifactRef, offset?, limit? })` 按 UTF-8 码点边界分页续读原附件，每页完整 JSON 严格 `<= 8192` UTF-8 字节且永不二次截断，无需将几百 KiB 原始文本复制进提示词。
 
 ---
 

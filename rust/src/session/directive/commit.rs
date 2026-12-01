@@ -57,9 +57,15 @@ impl Session {
                     .with_details(json!({"conversationId": cid}))
             })?;
             let eff_surface = self.effective_surface_for_directive_locked(&cid, &conv, control);
+            let eff_skills = self.effective_skill_snapshot_for_directive_locked(
+                &cid,
+                &conv,
+                control,
+                &st.skill_snapshot,
+            );
             let pk = conv["profileKey"].as_str().unwrap_or_default();
             let prof = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
-                Error::new("unknown-profile", 404).with_details(json!({"profileId": pk}))
+                Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
             })?;
             normalize_and_validate_directive(
                 control,
@@ -67,6 +73,7 @@ impl Session {
                 &conv,
                 &prof,
                 &eff_surface,
+                &eff_skills,
                 options.cancel_running_tools,
                 options.cascade_children,
                 reclaim,
@@ -235,9 +242,15 @@ impl Session {
                         .with_details(json!({"conversationId": cid}))
                 })?;
                 let eff_surface = self.effective_surface_for_directive_locked(cid, &conv, control);
+                let eff_skills = self.effective_skill_snapshot_for_directive_locked(
+                    cid,
+                    &conv,
+                    control,
+                    &st.skill_snapshot,
+                );
                 let pk = conv["profileKey"].as_str().unwrap_or_default();
                 let profile = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
-                    Error::new("unknown-profile", 404).with_details(json!({"profileId": pk}))
+                    Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
                 })?;
                 let mut parsed = normalize_and_validate_directive(
                     control,
@@ -245,6 +258,7 @@ impl Session {
                     &conv,
                     &profile,
                     &eff_surface,
+                    &eff_skills,
                     cancel_running_tools,
                     cascade_children,
                     reclaim_queued_inputs,
@@ -341,9 +355,12 @@ impl Session {
                         )));
                     }
 
+                    let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
                     let mut upd_conv = conv.clone();
                     upd_conv["activeBinding"] =
                         apply_binding_behaviors(&upd_conv["activeBinding"], &parsed.behaviors);
+                    let model_changed =
+                        upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
                     let mut changes = Vec::new();
                     let mut cursor = upd_conv["messageCount"].as_u64().unwrap_or(0);
                     let turn_id = parsed.has_message.then(new_ref);
@@ -405,6 +422,10 @@ impl Session {
                     }
                     changes.push(conversation_change(upd_conv));
                     changes.push(directive_change(d_rec));
+                    if model_changed {
+                        self.core
+                            .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                    }
                     let seq = st.commit_changes(&changes)?;
                     let mut out = json!({
                         "requestId": req_id,
@@ -420,9 +441,12 @@ impl Session {
 
                 // Case 2: PAUSED -> resume with new behaviors/message in ONE atomic batch!
                 if lc == Some("paused") && !drv_running {
+                    let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
                     let mut upd_conv = conv.clone();
                     upd_conv["activeBinding"] =
                         apply_binding_behaviors(&upd_conv["activeBinding"], &parsed.behaviors);
+                    let model_changed =
+                        upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
                     let mut changes = Vec::new();
                     let mut cursor = upd_conv["messageCount"].as_u64().unwrap_or(0);
                     let turns = load_conversation_turns(st.journal.records(), cid);
@@ -494,6 +518,10 @@ impl Session {
                     });
                     changes.push(conversation_change(upd_conv));
                     changes.push(directive_change(d_rec));
+                    if model_changed {
+                        self.core
+                            .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                    }
                     let seq = st.commit_changes(&changes)?;
                     return Ok(Some((
                         json!({

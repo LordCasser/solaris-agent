@@ -54,11 +54,16 @@ def assemble_system_prompt(
     # Layer 1: Foundation conduct
     parts.append(guard_prompt() if active_tool_defs else baseline_prompt())
 
-    # Layer 2: Profile instructions (+ optional active preset / custom override + workspaceInstructions)
-    inst = active_binding.get("instructions")
-    if not isinstance(inst, str):
+    # Layer 2: Live Profile instructions (instructionPreset -> custom instructions -> profile.instructions) + workspaceInstructions
+    preset_key = active_binding.get("instructionPreset")
+    if isinstance(preset_key, str) and preset_key:
+        presets = profile.instruction_presets or {}
+        inst = presets.get(preset_key, profile.instructions)
+    elif isinstance(active_binding.get("instructions"), str):
+        inst = active_binding["instructions"]
+    else:
         inst = profile.instructions
-    if inst.strip():
+    if isinstance(inst, str) and inst.strip():
         parts.append(inst.strip())
     if isinstance(workspace_instructions, str) and workspace_instructions.strip():
         parts.append(workspace_instructions.strip())

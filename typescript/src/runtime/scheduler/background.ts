@@ -1,12 +1,12 @@
 /** In-memory background work for one Session.
 
     Owns capacity, clocks, exit confirmation, and the staged snapshot only.
-    It does not pair receipts, authorize, touch the journal, or format model
-    text. `toModel` is kept for the batch that already passed the tool read
-    gate; this module never calls it. Task lifetime (`expiresAt`) and the
-    owning turn's deadline are separate wake-ups on the shared clock — not
-    the batch's short group timer. The first of expiry, that owner deadline,
-    or an owner abort to be applied wins; a result observed after that is
+    It does not pair receipts, touch the journal, or format model text.
+    `toModel` is kept for the batch that already owns the tool invocation;
+    this module never calls it. Task lifetime (`expiresAt`) and the owning
+    turn's deadline are separate wake-ups on the shared clock — not the
+    batch's short group timer. The first of expiry, that owner deadline, or
+    an owner abort to be applied wins; a result observed after that is
     dropped. */
 import { ServiceError } from '../../errors/serviceError.js';
 import { callLater, deadlineAfter, epochMs, expired, millisecondsUntil } from '../../util/time.js';

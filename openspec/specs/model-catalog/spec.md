@@ -1,7 +1,7 @@
 # model-catalog Specification
 
 ## Purpose
-定义唯一 provider/model 目录身份、wire 映射、当前授权及冻结请求。
+定义唯一 provider/model 目录身份、wire 映射、内置协议适配与冻结请求。
 
 共同 Schema：`model-catalog@0.4.0`。当前增量见 [v0.5.0 多协议与多模态接入](../../changes/archive/2026-11-30-v0-5-0-multimodal-protocols-and-watch/proposal.md)。
 
@@ -13,7 +13,7 @@
 
 #### Scenario: 不同 provider 有同名模型
 - **WHEN** provider-a/analysis 与 provider-b/analysis 同时注册
-- **THEN** 两者独立选择、授权和统计，analysis 不能作为无歧义替代名
+- **THEN** 两者独立选择、路由和统计，analysis 不能作为无歧义替代名
 
 #### Scenario: 模型名包含路径
 - **WHEN** 注册 gateway/org/model-v1 并以该完整 key 选择
@@ -66,16 +66,16 @@ provider SHALL 承担已注册接入的协议、地址、BYOK 凭证引用和模
 - **THEN** 打开与历史读取不产生模型调用；显式恢复拒绝派发，沿现有 `implementation-incompatible` 路径处理。
 
 #### Scenario: 同一认证引用轮换值
-- **WHEN** 对应网关配置保持原样，同一 `credentialRef` 按当前主体解析出新值
-- **THEN** 可恢复的工作沿原接入配置派发，使用新凭证值，并继续检查当前授权、停止和期限。
+- **WHEN** 对应网关配置保持原样，同一 `credentialRef` 解析出新密钥值
+- **THEN** 可恢复的工作沿原接入配置派发，使用新凭证值，并继续检查停止和期限。
 
 ### Requirement: 目录身份与 wire model 分离
 
-目录项 SHALL 可声明 wireModelId，省略时使用目录 modelId。实际传输 SHALL 使用锁定 wireModelId；模型选择、当前授权和统计 SHALL 使用选中的完整 provider/model key。响应中的模型名或别名 MUST NOT 覆盖该身份。
+目录项 SHALL 可声明 wireModelId，省略时使用目录 modelId。实际传输 SHALL 使用锁定 wireModelId；模型选择、配置绑定和统计 SHALL 使用选中的完整 provider/model key。响应中的模型名或别名 MUST NOT 覆盖该身份。
 
 #### Scenario: 两个目录项发送相同 wire model
 - **WHEN** a/analysis 和 b/analysis 都发送 same-wire-model，响应也返回该 wire 名
-- **THEN** 调用仍分别属于 a/analysis 和 b/analysis，不建立 same-wire-model 统计组，也不合并两者权限
+- **THEN** 调用仍分别属于 a/analysis 和 b/analysis，不建立 same-wire-model 统计组，也不合并两者配置绑定
 
 #### Scenario: 同一 Provider 内两个目录项共用 wire 名
 - **WHEN** 已选中的目录项与同一 Provider 内的另一目录项有相同 wireModelId 和不同流上限

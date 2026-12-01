@@ -30,6 +30,22 @@ export type ImplementationView = {
   readonly boundHash: string;
   readonly availableHash: string;
   readonly compatible: boolean;
+  readonly missingProfiles?: readonly string[];
+  readonly invalidModels?: readonly {
+    readonly conversationId: string;
+    readonly profileId: string;
+    readonly model: string;
+  }[];
+  readonly missingInstructionPresets?: readonly {
+    readonly conversationId: string;
+    readonly profileId: string;
+    readonly preset: string;
+  }[];
+  readonly missingSettlePresets?: readonly {
+    readonly conversationId: string;
+    readonly profileId: string;
+    readonly preset: string;
+  }[];
 };
 
 export type SessionView = {

@@ -20,6 +20,10 @@ from ..records.conversation import (
 )
 from ..records.task_board import parse_task_board_key
 from ..runtime.context.units import trim_compaction_view_to_messages
+from ..surface.implementation import (
+    check_active_branch_referential_integrity,
+    extract_active_branch_seeds,
+)
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
@@ -155,6 +159,7 @@ def rewind_to_safe_point(
     point_id: str,
     expected_head: dict[str, str] | None = None,
     operation_id: str | None = None,
+    validate_target_snapshot: Any = None,
     reconcile_binding: Any = None,
 ) -> dict[str, Any]:
     """Fork a new writable branch at ``point_id`` with expectedHead CAS, operationId idempotency, and CompactionView inheritance."""
@@ -196,6 +201,9 @@ def rewind_to_safe_point(
     path_nodes = timeline.chain(idx, target_node_id)
     path_seqs = {idx["nodes"][nid]["seq"] for nid in path_nodes}
     snap = journal.snapshot(seqs=path_seqs, until_seq=target_node["seq"])
+
+    if validate_target_snapshot is not None:
+        validate_target_snapshot(snap)
 
     next_seq = journal.seq + 1
     new_branch_id = new_ref()
@@ -255,18 +263,7 @@ def rewind_to_safe_point(
             changes.append({"id": key, "value": None})
 
     if reconcile_binding is not None:
-        meta_for_root = snap.get(SESSION_META_KEY)
-        if not isinstance(meta_for_root, dict):
-            meta_for_root = journal.records.get(SESSION_META_KEY) or {}
-        root_pid = meta_for_root.get("rootProfileId", "") if isinstance(meta_for_root, dict) else ""
-        post_profiles = sorted({
-            val["profileKey"]
-            for key, val in snap.items()
-            if key.startswith(CONVERSATION_PREFIX)
-            and isinstance(val, dict)
-            and isinstance(val.get("profileKey"), str)
-        })
-        binding_change = reconcile_binding(root_pid, post_profiles)
+        binding_change = reconcile_binding(snap)
         if binding_change is not None:
             changes.append(binding_change)
 
@@ -297,7 +294,7 @@ async def rebind_session(
     expected_commit_seq: int | None = None,
     expected_hash: str | None = None,
 ) -> dict[str, Any]:
-    """Rebind session implementation fingerprint with optional CAS checks."""
+    """Rebind session implementation fingerprint with optional CAS checks and strict referential checks."""
     session._ensure_open()
 
     def _commit() -> dict[str, Any]:
@@ -313,6 +310,15 @@ async def rebind_session(
         missing = info.get("missingProfiles")
         if missing:
             raise ServiceError("profile-not-found", 404, {"profileId": missing[0]})
+        invalid_models = info.get("invalidModels")
+        if invalid_models:
+            raise ServiceError("invalid-model", 400, {"model": invalid_models[0]})
+        missing_inst = info.get("missingInstructionPresets")
+        if missing_inst:
+            raise ServiceError("invalid-instruction-preset", 400, {"preset": missing_inst[0]})
+        missing_settle = info.get("missingSettlePresets")
+        if missing_settle:
+            raise ServiceError("invalid-settle-preset", 400, {"preset": missing_settle[0]})
         if expected_hash is not None and info["availableHash"] != expected_hash:
             raise ServiceError(
                 "implementation-mismatch",
@@ -333,15 +339,30 @@ async def rewind_session(
     expected_head: dict[str, str] | None = None,
     operation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Rewind session timeline to a quiescent safe point with CAS and operationId idempotency."""
+    """Rewind session timeline to a quiescent safe point with CAS, referential/structural guard, and BINDING_KEY reconciliation."""
     session.ensure_compatible()
 
-    def _reconcile_binding(root_pid: str, post_profiles: list[str]) -> dict[str, Any] | None:
-        if root_pid and root_pid not in session.profiles:
-            return None
-        if any(pid not in session.profiles for pid in post_profiles):
-            return None
-        new_hash = session._compute_impl_hash(root_pid, post_profiles)
+    def _validate_target(snap: dict[str, Any]) -> None:
+        ref_check = check_active_branch_referential_integrity(snap, session.surface)
+        if not ref_check["ok"]:
+            details = {k: v for k, v in ref_check.items() if k != "ok" and v}
+            raise ServiceError("implementation-incompatible", 409, details)
+
+        cur_root, cur_profiles, cur_models = extract_active_branch_seeds(session.journal.records)
+        snap_root, snap_profiles, snap_models = extract_active_branch_seeds(snap)
+        if (set(snap_profiles) - set(cur_profiles)) or (set(snap_models) - set(cur_models)):
+            target_hash = session._compute_impl_hash(snap_root, snap_profiles, snap_models)
+            snap_bind = snap.get(binding_rec.BINDING_KEY)
+            if isinstance(snap_bind, dict) and snap_bind.get("boundHash") != target_hash:
+                raise ServiceError(
+                    "implementation-incompatible",
+                    409,
+                    {"boundHash": snap_bind.get("boundHash"), "availableHash": target_hash},
+                )
+
+    def _reconcile_binding(snap: dict[str, Any]) -> dict[str, Any] | None:
+        snap_root, snap_profiles, snap_models = extract_active_branch_seeds(snap)
+        new_hash = session._compute_impl_hash(snap_root, snap_profiles, snap_models)
         cur_bind = session.journal.records.get(binding_rec.BINDING_KEY)
         if isinstance(cur_bind, dict) and cur_bind.get("boundHash") == new_hash:
             return None
@@ -365,6 +386,7 @@ async def rewind_session(
             point_id=point_id,
             expected_head=expected_head,
             operation_id=operation_id,
+            validate_target_snapshot=_validate_target,
             reconcile_binding=_reconcile_binding,
         )
         after_sess_ov = load_session_overrides(session.journal.records)

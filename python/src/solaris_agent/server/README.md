@@ -5,5 +5,5 @@
 ## 文件说明
 
 - `__init__.py`：导出本模块自身符号 `AgentServer` 与 `create_agent_server`（`HostSurfaceSnapshot`、`ToolGroupState`、`intersect_group_patterns` 由包根 `__init__.py` 直接从 L3 `surface/` 导出）。
-- `agent_server.py`：`create_agent_server` 同步校验入口与精简 `AgentServer` 生命周期管理（卷/会话排他锁、`_open_by_identity` / `_deleting_by_identity` 文件身份反查、Schema v5 前置检查、`list_tools`、`create_session`、`open_session`、`fork_session` 编排、`list_sessions`、`delete_session` 与单飞 `close()`）。
-- `surface_update.py`：单一原子热更新 `execute_update_surface`（`_update_lock -> AsyncExitStack 升序 _commit_lock -> 快照切换`、`IN_COMMIT_LOCK_SESSIONS` 重入防护、全分支引用完整性校验 `validate_open_sessions_referential_integrity`、基于 `asyncio.Future` 的闭包刷新租约排空器 `ToolLeaseTracker` 及两阶段原子技能刷新）。
+- `agent_server.py`：`create_agent_server` 同步校验入口（支持服务器级 `skills` 与统一 `resolve_spawn`，显式拒绝已移除的 `resolve_spawn_metadata`）与精简 `AgentServer` 生命周期管理（卷/会话排他锁、卷级 CAS `.skill-blobs/` 目录、`_open_by_identity` / `_deleting_by_identity` 文件身份反查、Schema v6 前置检查、`list_tools`、`list_skills`、带 `skills`/`instruction_preset` 的 `create_session`、`open_session`、`fork_session` 编排、`list_sessions`、`delete_session`［保留 `.skill-blobs/`］与单飞 `close()`）。
+- `surface_update.py`：单一原子热更新 `execute_update_surface`（`_update_lock -> AsyncExitStack 升序 _commit_lock -> 快照切换`、`IN_COMMIT_LOCK_SESSIONS` 重入防护、全分支引用完整性校验 `validate_open_sessions_referential_integrity`［含 `instructionPreset`/`settlePreset`］、基于 `asyncio.Future` 的闭包刷新租约排空器 `ToolLeaseTracker` 及全分支 `prev -> candidate` `409 skill-in-use` 守卫的卷级 CAS 两阶段原子技能刷新）。

@@ -277,7 +277,12 @@ def schedule_domain_tool_call(
             if fg["kind"] == "finished":
                 ev = store_evidence(fg["value"], host.artifacts_dir)
                 proj = projected_content(
-                    _def, ev, fg["value"], call_ref=_e["callRef"], artifacts_dir=host.artifacts_dir
+                    _def,
+                    ev,
+                    fg["value"],
+                    session_id=host.session_id,
+                    call_ref=_e["callRef"],
+                    artifacts_dir=host.artifacts_dir,
                 )
                 await batch_ctx.commit_call_terminal(
                     _e,
@@ -305,7 +310,12 @@ def schedule_domain_tool_call(
                 started_bg["publish"]()
                 ev = store_evidence(fg["value"], host.artifacts_dir)
                 proj = projected_content(
-                    _def, ev, fg["value"], call_ref=_e["callRef"], artifacts_dir=host.artifacts_dir
+                    _def,
+                    ev,
+                    fg["value"],
+                    session_id=host.session_id,
+                    call_ref=_e["callRef"],
+                    artifacts_dir=host.artifacts_dir,
                 )
                 await batch_ctx.commit_call_terminal(
                     _e,
@@ -394,7 +404,12 @@ def schedule_domain_tool_call(
             finished_std = True
             ev = store_evidence(raw_val, host.artifacts_dir)
             proj = projected_content(
-                _def, ev, raw_val, call_ref=_e["callRef"], artifacts_dir=host.artifacts_dir
+                _def,
+                ev,
+                raw_val,
+                session_id=host.session_id,
+                call_ref=_e["callRef"],
+                artifacts_dir=host.artifacts_dir,
             )
             await batch_ctx.commit_call_terminal(
                 _e,

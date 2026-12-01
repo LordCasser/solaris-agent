@@ -332,12 +332,6 @@ def atomic_cleanup_session_files(
             lambda: paths.journal_path.unlink(missing_ok=True),
             lambda: paths.skills_path.unlink(missing_ok=True),
             lambda: shutil.rmtree(paths.artifacts_dir) if paths.artifacts_dir.exists() else None,
-            lambda: (
-                shutil.rmtree(paths.response_artifacts_dir)
-                if paths.response_artifacts_dir != paths.artifacts_dir
-                and paths.response_artifacts_dir.exists()
-                else None
-            ),
             lambda: shutil.rmtree(paths.index_dir) if paths.index_dir.exists() else None,
         ):
             try:

@@ -42,16 +42,6 @@ export function loadAskUserGuidance(): string {
   return cachedRead(join(INTERACTION_PROMPTS, 'ask-user.md'));
 }
 
-export function fencePrefix(instructions: string): string {
-  const fence = loadFence();
-  return instructions ? `${fence}\n\n${instructions}` : fence;
-}
-
-export function guardPrefix(instructions: string): string {
-  const guard = loadGuard();
-  return instructions ? `${guard}\n\n${instructions}` : guard;
-}
-
 export type HistoryMessage = {
   readonly role: 'system' | 'user' | 'assistant' | 'tool';
   readonly content: string;
@@ -70,22 +60,6 @@ export type HistoryMessage = {
   readonly callId?: string;
   readonly isError?: boolean;
 };
-
-export type FactTable = ReadonlyMap<string, unknown>;
-
-const STOP_NOTE = /^停止说明 turnId=(\S+) code=(.+) stopReceipts=(\d+)$/;
-
-function stopNote(turnId: string, code: string, receipts: number): ModelMessage {
-  return { role: 'system', content: `停止说明 turnId=${turnId} code=${code} stopReceipts=${receipts}` };
-}
-
-export function isStopExplanation(message: { readonly role?: unknown; readonly content?: unknown }): boolean {
-  if (message.role !== 'system' || typeof message.content !== 'string') return false;
-  const matched = STOP_NOTE.exec(message.content);
-  if (matched === null) return false;
-  const receipts = Number(matched[3]);
-  return Number.isSafeInteger(receipts) && message.content === stopNote(matched[1]!, matched[2]!, receipts).content;
-}
 
 export function isInterruptNote(message: { readonly kind?: unknown }): boolean {
   return message.kind === 'interrupt';
@@ -181,11 +155,9 @@ export function providerToolReceiptMessages(messages: LogicalModelMessage[]): Mo
   return projected;
 }
 
-/** Project stored conversation history messages into logical model messages (with optional cancelled-turn transition note). */
+/** Project stored conversation history messages into logical model messages. */
 export function buildConversationMessages(
   history: readonly HistoryMessage[],
-  turns?: FactTable,
-  calls?: FactTable,
 ): LogicalModelMessage[] {
   const visible = withoutInterruptNotes(history);
   const providerIds = new Map<string, string>();
@@ -196,65 +168,7 @@ export function buildConversationMessages(
     }
     messages.push(projectMessage(message, providerIds));
   }
-  const note = adjacentStopNote(visible, turns, calls);
-  if (note === undefined) return messages;
-  const current = turnIds(visible).at(-1);
-  const index = current === undefined ? -1 : visible.findIndex(message => message.turnId === current);
-  if (index < 0) return messages;
-  messages.splice(index, 0, note);
   return messages;
-}
-
-function turnIds(history: readonly HistoryMessage[]): string[] {
-  const found: string[] = [];
-  for (const message of history) {
-    const turnId = message.turnId;
-    if (typeof turnId === 'string' && turnId !== '' && found.at(-1) !== turnId) found.push(turnId);
-  }
-  return found;
-}
-
-function adjacentStopNote(history: readonly HistoryMessage[], turns: FactTable | undefined, calls: FactTable | undefined): ModelMessage | undefined {
-  if (turns === undefined) return undefined;
-  const ids = turnIds(history);
-  if (ids.length < 2) return undefined;
-  const previous = ids.at(-2);
-  if (previous === undefined) return undefined;
-  const record = isJsonObject(turns.get(previous)) ? turns.get(previous) as Record<string, unknown> : undefined;
-  if (record === undefined || record.status !== 'cancelled' || record.turnId !== previous || !callsPaired(history, previous)) return undefined;
-  const named = isJsonObject(record.error) ? record.error.code : record.code;
-  const code = typeof named === 'string' && named !== '' ? named : 'cancelled';
-  const count = stopReceipts(history, previous, code, calls);
-  return stopNote(previous, code, count);
-}
-
-function callsPaired(history: readonly HistoryMessage[], turnId: string): boolean {
-  const receipts = new Set<string>();
-  const calls: string[] = [];
-  for (const message of history) {
-    if (message.turnId !== turnId) continue;
-    if (message.role === 'tool') {
-      const ref = message.callRef || message.callId;
-      if (ref) receipts.add(ref);
-    } else if (message.role === 'assistant' && message.toolCalls) {
-      for (const call of message.toolCalls) calls.push(call.callRef || call.id);
-    }
-  }
-  return calls.every(ref => receipts.has(ref));
-}
-
-function stopReceipts(history: readonly HistoryMessage[], turnId: string, code: string, calls: FactTable | undefined): number {
-  if (calls === undefined) return 0;
-  const counted = new Set<string>();
-  for (const message of history) {
-    if (message.turnId !== turnId || message.role !== 'tool' || message.isError !== true) continue;
-    const ref = message.callRef;
-    if (typeof ref !== 'string' || ref === '' || counted.has(ref)) continue;
-    const call = isJsonObject(calls.get(ref)) ? calls.get(ref) as Record<string, unknown> : undefined;
-    const error = call !== undefined && isJsonObject(call.error) ? call.error : undefined;
-    if (error?.code === code) counted.add(ref);
-  }
-  return counted.size;
 }
 
 /** Deterministically fold historical `toolCalls` and `role: 'tool'` receipts into plain text messages

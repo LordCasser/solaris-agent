@@ -20,8 +20,6 @@ CONNECT_FAILED = "connect-failed"
 HANDSHAKE_FAILED = "handshake-failed"
 LIST_FAILED = "list-failed"
 
-FAILURE_REASONS = frozenset({CONNECT_FAILED, HANDSHAKE_FAILED, LIST_FAILED})
-
 
 def require_mcp() -> None:
     """Refuse with an explicit install hint when the optional group is absent."""

@@ -245,7 +245,7 @@ def collect_required_artifacts(
                     if _is_hex64(cont.get("artifactRef")):
                         required_artifacts.add(f"{cont['artifactRef']}.json")
                     if _is_hex64(cont.get("digest")):
-                        optional_digests.add(cont["digest"])
+                        required_artifacts.add(f"{cont['digest']}.json")
                 _walk_parts(val.get("receiptParts"))
                 continue
 
@@ -284,7 +284,7 @@ def extract_fork_cut(
     point_id: str | None,
     live_is_busy: bool,
     profiles: dict[str, Any],
-    compute_hash: Callable[[str, list[str]], str],
+    compute_hash: Callable[[str, list[str], list[str]], str],
 ) -> dict[str, Any]:
     """Validate schema/quiescence and extract the visible branch cut from ``src_journal``."""
     check_session_schema_version(src_journal.records)
@@ -345,6 +345,14 @@ def extract_fork_cut(
         for k, v in src_journal.records.items()
         if k.startswith(CONVERSATION_PREFIX) and isinstance(v, dict) and isinstance(v.get("profileKey"), str)
     })
+    src_models = sorted({
+        v["activeBinding"]["model"]
+        for k, v in src_journal.records.items()
+        if k.startswith(CONVERSATION_PREFIX)
+        and isinstance(v, dict)
+        and isinstance(v.get("activeBinding"), dict)
+        and isinstance(v["activeBinding"].get("model"), str)
+    })
     src_bind = src_journal.records.get(binding_rec.BINDING_KEY)
     src_is_compatible = False
     if (
@@ -352,7 +360,7 @@ def extract_fork_cut(
         and src_root_pid in profiles
         and all(pid in profiles for pid in src_profiles)
     ):
-        src_is_compatible = src_bind.get("boundHash") == compute_hash(src_root_pid, src_profiles)
+        src_is_compatible = src_bind.get("boundHash") == compute_hash(src_root_pid, src_profiles, src_models)
 
     fork_meta = branch_snap.get(SESSION_META_KEY)
     if not isinstance(fork_meta, dict):
@@ -363,6 +371,14 @@ def extract_fork_cut(
         for k, v in branch_snap.items()
         if k.startswith(CONVERSATION_PREFIX) and isinstance(v, dict) and isinstance(v.get("profileKey"), str)
     })
+    fork_models = sorted({
+        v["activeBinding"]["model"]
+        for k, v in branch_snap.items()
+        if k.startswith(CONVERSATION_PREFIX)
+        and isinstance(v, dict)
+        and isinstance(v.get("activeBinding"), dict)
+        and isinstance(v["activeBinding"].get("model"), str)
+    })
 
     effective_binding_rec: dict[str, Any] | None = None
     if point_id is None and isinstance(src_bind, dict):
@@ -372,10 +388,20 @@ def extract_fork_cut(
         and fork_root_pid in profiles
         and all(pid in profiles for pid in fork_profiles)
     ):
-        effective_binding_rec = binding_rec.record(
-            compute_hash(fork_root_pid, fork_profiles),
-            now(),
+        target_hash = compute_hash(fork_root_pid, fork_profiles, fork_models)
+        branch_bind = branch_snap.get(binding_rec.BINDING_KEY)
+        introduces_unverified = bool(
+            (set(fork_profiles) - set(src_profiles))
+            or (set(fork_models) - set(src_models))
         )
+        if (
+            introduces_unverified
+            and isinstance(branch_bind, dict)
+            and branch_bind.get("boundHash") != target_hash
+        ):
+            effective_binding_rec = clone(branch_bind)
+        else:
+            effective_binding_rec = binding_rec.record(target_hash, now())
     elif isinstance(branch_snap.get(binding_rec.BINDING_KEY), dict):
         effective_binding_rec = clone(branch_snap[binding_rec.BINDING_KEY])
     elif isinstance(src_bind, dict):
@@ -399,7 +425,7 @@ def read_cold_fork_cut(
     source_session_id: str,
     point_id: str | None,
     profiles: dict[str, Any],
-    compute_hash: Callable[[str, list[str]], str],
+    compute_hash: Callable[[str, list[str], list[str]], str],
 ) -> dict[str, Any]:
     """Read-only zero-side-effect snapshot read and fork cut extraction for a closed/external session."""
     temp_journal: Journal | None = None
@@ -414,7 +440,7 @@ def read_cold_fork_cut(
         temp_journal = Journal(
             source_paths.journal_path,
             session_id=source_session_id,
-            response_artifacts_dir=source_paths.response_artifacts_dir,
+            response_artifacts_dir=source_paths.artifacts_dir,
             index_dir=source_paths.index_dir,
             read_only=True,
             initial_data=raw_bytes,
@@ -759,26 +785,12 @@ def copy_fork_bundle_and_write_journal(
     except OSError:
         raise ServiceError("storage-failed", 503) from None
 
-    if source_paths.response_artifacts_dir == source_paths.artifacts_dir:
-        copy_fork_artifacts(
-            source_paths.artifacts_dir,
-            dest_paths.artifacts_dir,
-            required_artifact_files | required_response_files,
-            optional_artifact_digests,
-        )
-    else:
-        copy_fork_artifacts(
-            source_paths.artifacts_dir,
-            dest_paths.artifacts_dir,
-            required_artifact_files,
-            optional_artifact_digests,
-        )
-        copy_fork_artifacts(
-            source_paths.response_artifacts_dir,
-            dest_paths.response_artifacts_dir,
-            required_response_files,
-            set(),
-        )
+    copy_fork_artifacts(
+        source_paths.artifacts_dir,
+        dest_paths.artifacts_dir,
+        required_artifact_files | required_response_files,
+        optional_artifact_digests,
+    )
 
     try:
         src_has_skills = source_paths.skills_path.is_file()

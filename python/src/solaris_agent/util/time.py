@@ -3,8 +3,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
-_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-
 
 class SystemClock:
     """The real clock: wall time plus in-process asyncio wake-ups."""
@@ -40,17 +38,6 @@ def now() -> str:
 def parse(instant: str) -> datetime:
     """Read one persisted ISO-8601 instant back as a datetime."""
     return datetime.fromisoformat(instant)
-
-
-def epoch_ms(instant: str) -> int:
-    """Return the epoch milliseconds of one persisted ISO-8601 instant."""
-    delta = parse(instant) - _EPOCH
-    return delta.days * 86400000 + delta.seconds * 1000 + delta.microseconds // 1000
-
-
-def iso_at(milliseconds: int) -> str:
-    """Return the persisted ISO-8601 instant of one epoch-millisecond value."""
-    return (_EPOCH + timedelta(milliseconds=milliseconds)).isoformat()
 
 
 def deadline_after(milliseconds: int) -> str:

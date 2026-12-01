@@ -29,6 +29,8 @@ REQUIRED_ENTRIES = (
     "README.md",
     "LICENSE",
     "src/lib.rs",
+    "src/definitions/skill.rs",
+    "src/surface/skill_parser.rs",
     "src/surface/snapshot.rs",
     "src/storage/layout.rs",
     "src/runtime/prompts/compaction/selective-plan.md",
@@ -44,6 +46,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_6_0_settle_gate_task_board_and_fork.rs",
     "tests/v0_7_0_storage_layout_and_session_locks.rs",
     "tests/v0_8_0_dynamic_host_surface_and_tool_pool.rs",
+    "tests/v0_9_0_agent_skills_and_spawn_resolution.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -94,14 +97,16 @@ use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, CompletionPolicy, CreateSessionOptions, DEFAULT_JOURNAL_FILE,
     DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DefaultProtocol,
-    DirectiveBehavior, EffectiveOverrideScope, Error, ForkSessionOptions, HumanInteractionOptions,
-    ModelStream, OverrideScope, ProbeOptions, ProfileOptions, Protocol,
-    ResolveSpawnMetadataContext, ResolveSpawnMetadataFn, SESSION_SCHEMA_VERSION, Session,
-    SessionOverridesPatch, SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode,
-    StorageLayout, StorageLockScope, StorageOptions, TaskBoardConfig, TaskBoardVisibility,
-    ToolDelivery, ToolDiscoveryMode, ToolGroupUpdate, ToolListFilter, ToolOptions,
-    ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
-    TurnSettleContext, UpdateSurfacePatch, create_agent_server, define_profile, define_tool,
+    DirectiveBehavior, DiscoverSkillsOptions, EffectiveOverrideScope, Error, ForkSessionOptions,
+    HumanInteractionOptions, InheritSkillsMode, KnowledgeOptions, MetadataOverride, ModelStream,
+    OverrideScope, ParseSkillOptions, ProbeOptions, ProfileOptions, Protocol, ResolveSpawnFn,
+    SESSION_SCHEMA_VERSION, Session, SessionOverridesPatch, SettleCandidate, SettleDecision,
+    SettleProbeOptions, SidebandToolsMode, SkillDefinition, SkillDisclosureMode, SpawnResolution,
+    SpawnResolveContext, StorageLayout, StorageLockScope, StorageOptions, TaskBoardConfig,
+    TaskBoardVisibility, ToolDelivery, ToolDiscoveryMode, ToolGroupUpdate, ToolListFilter,
+    ToolOptions, ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions,
+    ToolStatus, TurnSettleContext, UpdateSurfacePatch, create_agent_server, define_profile,
+    define_tool, discover_skills, parse_skill_dir, parse_skill_markdown,
 };
 
 struct ScriptedProtocol {
@@ -182,8 +187,22 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         })
     }));
     let _default_proto = DefaultProtocol;
-    let _spawn_hook: ResolveSpawnMetadataFn =
-        Arc::new(|_ctx: ResolveSpawnMetadataContext| Box::pin(async { Ok(None) }));
+    let _spawn_hook: ResolveSpawnFn = Arc::new(|_ctx: SpawnResolveContext| {
+        Box::pin(async {
+            let mut r = SpawnResolution::new();
+            r.metadata = MetadataOverride::Inherit;
+            Ok(Some(r))
+        })
+    });
+    let _ = InheritSkillsMode::Intersect;
+    let empty_roots: [&str; 0] = [];
+    assert!(discover_skills(&empty_roots, &DiscoverSkillsOptions::default()).unwrap().skills.is_empty());
+    assert!(parse_skill_dir(dir.path().join("nonexistent-skill"), &ParseSkillOptions::default()).is_err());
+    let parsed = parse_skill_markdown(
+        "---\nname: pkg-check\ndescription: Packaged skill check\n---\nBody text.\n",
+        &ParseSkillOptions::default(),
+    );
+    assert!(parsed.skill.is_some());
     let profile = define_profile(prof).unwrap();
 
     let proto = Arc::new(ScriptedProtocol {
@@ -320,22 +339,32 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     srv_a.close().await;
     srv_b.close().await;
 
-    // v0.8.0 dynamic host surface, ToolPool, 3-layer overrides, list_tools, and sideband toolsMode
-    assert_eq!(SESSION_SCHEMA_VERSION, 5);
+    // v0.8.0 + v0.9.0 dynamic host surface, ToolPool, skills, 3-layer overrides, list_tools, and sideband toolsMode
+    assert_eq!(SESSION_SCHEMA_VERSION, 6);
     let dyn_dir = tempfile::tempdir().unwrap();
     let mut p_dyn = ProfileOptions::new("dyn", "Dynamic consumer", "prov/fast");
+    let mut kn = KnowledgeOptions::new();
+    kn.allowed_skills = vec!["pkg/*".into()];
+    kn.disclosure = SkillDisclosureMode::Auto;
+    p_dyn.knowledge = Some(kn);
     p_dyn.tool_pool = Some(ToolPoolConfig {
         mode: ToolPoolMode::Dynamic,
         groups: vec!["mcp:*".into()],
         dynamic_delivery: ToolDelivery::Deferred,
         discovery: ToolDiscoveryMode::Always,
     });
-    let dyn_srv = create_agent_server(AgentServerOptions::new(
+    let mut dyn_opts = AgentServerOptions::new(
         dyn_dir.path(),
         vec![define_profile(p_dyn).unwrap()],
         vec![provider()],
-    ))
-    .unwrap();
+    );
+    dyn_opts.skills = vec![SkillDefinition::new(
+        "pkg/demo",
+        "Package demo skill",
+        "# Demo\nUse demo rules.",
+    )];
+    let dyn_srv = create_agent_server(dyn_opts).unwrap();
+    assert_eq!(dyn_srv.list_skills(Some("pkg/")).unwrap().len(), 1);
     let dyn_sess = dyn_srv
         .create_session(CreateSessionOptions::new("dyn"))
         .await
