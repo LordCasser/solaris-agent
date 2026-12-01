@@ -212,7 +212,7 @@ impl Manifest {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&json!({
+        crate::util::canonical_json_bytes(&json!({
             "indexVersion": self.index_version,
             "session": {
                 "sessionId": self.session.session_id,
@@ -238,7 +238,6 @@ impl Manifest {
             },
             "summary": self.summary.to_json(),
         }))
-        .unwrap_or_default()
     }
 }
 
@@ -436,11 +435,11 @@ pub(crate) fn expected_session_id(
 }
 
 pub(crate) fn canonical_json(value: &Value) -> Result<String> {
-    serde_json::to_string(value).map_err(|_| Error::new("invalid-json", 400))
+    Ok(crate::util::canonical_json_string(value))
 }
 
 pub(crate) fn value_digest(value: &Value) -> Result<String> {
-    Ok(sha256_hex(canonical_json(value)?.as_bytes()))
+    Ok(sha256_hex(&crate::util::canonical_json_bytes(value)))
 }
 
 pub(crate) fn fold_state_digest(mut entries: Vec<(String, String)>) -> String {
@@ -511,8 +510,7 @@ pub(crate) fn serialize_generation(rows: &[IndexRow], working_set: &GenerationWo
             "ids": ids_json,
             "meta": row.meta.to_json(),
         });
-        let text = serde_json::to_string(&line).unwrap_or_default();
-        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(&crate::util::canonical_json_bytes(&line));
         out.push(b'\n');
     }
     let ws_line = json!({
@@ -520,8 +518,7 @@ pub(crate) fn serialize_generation(rows: &[IndexRow], working_set: &GenerationWo
         "maxPendingDirectiveSeq": working_set.max_pending_directive_seq,
         "maxScheduleTerminalOrderByTurn": working_set.max_schedule_terminal_order_by_turn,
     });
-    let ws_text = serde_json::to_string(&ws_line).unwrap_or_default();
-    out.extend_from_slice(ws_text.as_bytes());
+    out.extend_from_slice(&crate::util::canonical_json_bytes(&ws_line));
     out.push(b'\n');
     out
 }

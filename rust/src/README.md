@@ -8,7 +8,7 @@
 |---|---|---|---|
 | 入口 | `pub` | [lib.rs](lib.rs) | Crate 根公开导出面：声明 6 个 `pub mod` 与 5 个 crate 私有 `mod`，集中 re-export 稳定公开 API |
 | L0 基础 | `pub mod` | [errors.rs](errors.rs) | 统一 `Error`（稳定 `code`、HTTP 中性 `status`、`retryable`、`retry_after_ms`、`details`）与 `Result<T>` |
-| L0 基础 | `pub mod` | [util.rs](util.rs) / [util/](util/README.md) | 零状态叶子工具：RFC 4648 Base64、ID 生成与可注入测试时钟 `Clock`/`Timer` |
+| L0 基础 | `pub mod` | [util.rs](util.rs) / [util/](util/README.md) | 零状态叶子工具：RFC 4648 Base64、ID 生成、键序无关规范 JSON 序列化（免疫 `serde_json/preserve_order`）与可注入测试时钟 `Clock`/`Timer` |
 | L1 声明与记录 | `pub mod` | [definitions.rs](definitions.rs) / [definitions/](definitions/README.md) | 不可变配置声明（`ProfileDefinition`、`ToolDefinition`、Agent Skills 类型与校验原语 `skill.rs`、Provider 目录、`CredentialResolverFn`、`ResolveSpawnFn`、`SpawnResolution`、`MetadataOverride`、`InheritSkillsMode`、纯 MCP 客户端契约类型与 `McpToolSource`） |
 | L1 声明与记录 | `mod`（私有） | [records.rs](records.rs) / [records/](records/README.md) | 持久化 JSONL 记录契约与纯投影（Schema v6、对话树查询、任务板、时间线、`attempt` 零 `pread` 用量聚合、下沉 L1 中性 `summary` Unicode 摘要/工作集分类/四类二级元数据结构体、交互与合成配对） |
 | L2 存储与协议 | `mod`（私有） | [storage.rs](storage.rs) / [storage/](storage/README.md) | 声明式布局 `layout`（含 `.skill-blobs` 碰撞守卫与有界首行预检）、排他锁 `lock`（`VolumeLock` 与 `DEFAULT_LOCK_FILE`）、O(working_set) 惰性前缀 `Journal`（`SecondaryMetaIndex`、复用只读 `File` 句柄、`journal/{codec,replay}.rs`）、v6 派生读索引 `journal_index`（含 `manifest.summary` 与最近 2 代保留）、大响应浅水合 `response` 与存储层单分支 `fork`（含 `skills.json` 与 `continuation.digest` 必填校验） |

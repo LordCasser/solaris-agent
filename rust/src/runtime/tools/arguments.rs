@@ -45,9 +45,7 @@ pub(crate) fn persist_raw_arguments(raw: &str, artifacts_dir: &Path) -> Result<V
 }
 
 pub(crate) fn reference_prepared(prepared: &Value, artifacts_dir: &Path) -> Value {
-    let Ok(bytes) = serde_json::to_vec(prepared) else {
-        return Value::Null;
-    };
+    let bytes = crate::util::canonical_json_bytes(prepared);
     if bytes.len() <= INLINE_ARGUMENT_BYTES {
         return prepared.clone();
     }

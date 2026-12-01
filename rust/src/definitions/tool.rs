@@ -322,7 +322,7 @@ pub(crate) fn tool_fingerprint(tool: &ToolDefinition) -> String {
             "allowDetach": b.allow_detach,
         })
     });
-    let mut descriptor = json!({
+    let descriptor = json!({
         "name": tool.name,
         "description": tool.description,
         "parameters": tool.parameters,
@@ -335,8 +335,10 @@ pub(crate) fn tool_fingerprint(tool: &ToolDefinition) -> String {
         "background": bg,
         "approvalPolicy": approval_tag,
     });
-    descriptor.sort_all_objects();
-    format!("{:x}", Sha256::digest(descriptor.to_string().as_bytes()))
+    format!(
+        "{:x}",
+        Sha256::digest(&crate::util::canonical_json_bytes(&descriptor))
+    )
 }
 
 pub struct ToolOptions {

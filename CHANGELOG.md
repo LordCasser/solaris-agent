@@ -2,6 +2,15 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 0.10.1 — Rust 键序无关规范 JSON 修复（免疫 Cargo `serde_json/preserve_order` 特性统一）（2026-12-01）
+
+- **COMPATIBLE · Rust 键序无关规范 JSON 序列化（`rust/src/util/json.rs`，零新增 crate，零共同 Schema 变更）**：
+  - 修复下游 Cargo workspace 任意 crate 启用 `serde_json/preserve_order`（经特性统一使 `serde_json::Map` 从有序 `BTreeMap` 切换为插入序 `IndexMap`）时，`storage/journal_index.rs` `canonical_json` / `value_digest` 直接调用 `serde_json::to_string` 导致带 `responseRef` 的助手消息/轮次/尝试在首次浅水合（追加 `content`/`blocks`/`output`/`text` 到末尾）后与写入期摘要失配、进而触发 `503 corrupt-session` 的 P0 缺陷；
+  - 在 L0 `rust/src/util/json.rs` 引入零克隆、无 `unsafe`、递归按键排序的 `canonical_json_bytes` / `canonical_json_string`，统一替换全 crate 所有确定性哈希、指纹与 CAS 附件序列化入口（`journal_index::{canonical_json, value_digest, Manifest::to_bytes, serialize_generation}`、`tool_fingerprint`、`model_binding_hash`、`canonical_directive_fingerprint`、`post_event` 幂等指纹、`implementation_hash`、`storage/response.rs` 外置 `resultBody`、`runtime/tools/{evidence,arguments}.rs` CAS 附件）；
+  - 核查确认 TypeScript（`util/json.ts` `canonicalJson`）与 Python（`canonical_json` / `sort_keys=True`）均已递归按键排序，不受此问题影响；
+  - 在 `rust/scripts/check-package.py` 增加 `default` + `serde_json/preserve_order` 双模式源码外消费测试（覆盖多轮 `responseRef` 活跃会话 `messages_page`、Turn 2 `BoundaryCommit`、`post_event` 乱序键幂等、暖重开与 `SessionInspector`），并实测在统一启用 `serde_json/preserve_order` 的临时 Cargo workspace 下全量通过 `solaris-agent` 全部单元测试与集成测试。
+- **版本与共同 Schema**：按补丁版本规则将整体与三语言包及锁文件统一递增至 `0.10.1`，全部 12 项共同 Schema 与 `SESSION_SCHEMA_VERSION = 6` 保持不变，与 `0.9.0` / `0.10.0` 会话数据卷 100% 兼容。
+
 ## 0.10.0 — O(working_set) 惰性前缀冷开、索引化分页与摘要读路径、非阻塞异步冷开与无锁只读检视（2026-12-01）
 
 - **O(working_set) 惰性前缀冷开与可重算 v6 派生索引（沿用 `SESSION_SCHEMA_VERSION = 6`，零破坏性卷升级，`session-service@0.10.0`）**：

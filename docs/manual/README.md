@@ -72,8 +72,8 @@ Solaris Agent 是进程内运行的**多对话异步执行内核**。业务宿�
 
 | 语言 | 包名 / 版本 | 运行时最低要求 | 公开入口 | 并发与 I/O 模型 |
 |---|---|---|---|---|
-| **TypeScript** | `solaris-agent@0.10.0` | Node.js `>= 24.0.0`（需内置 `node:sqlite`），ESM | `import { createAgentServer, discoverSkills, ... } from 'solaris-agent'` | 单事件循环 + `Promise`；`openSession`/`forkSession`/`inspectSession`/`listSessionSummaries` 使用非阻塞 `fs/promises`；`Journal` 原子提交同步 `writeSync`/`fsyncSync` |
-| **Python** | `solaris-agent@0.10.0` | Python `>= 3.12`，核心零必选第三方依赖 | `from solaris_agent import create_agent_server, discover_skills, ...` | `asyncio` 事件循环 + `asyncio.to_thread` 卸载阻塞磁盘冷开/分叉/检视/扫描与细粒度 `asyncio.Condition` 取消安全门控；可选 `[aiohttp]`、`[mcp]` extra |
-| **Rust** | `solaris-agent@0.10.0` | Rust Edition 2024，MSRV `1.89`（`File::try_lock`） | `use solaris_agent::{create_agent_server, discover_skills, ...};` | `tokio` 多线程异步运行时 + `spawn_blocking` 卸载冷开/分叉/检视/扫描与 Drop 安全 RAII 守卫；短 `std::sync::Mutex` 状态转换、零持锁 I/O；可选 `mcp` feature |
+| **TypeScript** | `solaris-agent@0.10.1` | Node.js `>= 24.0.0`（需内置 `node:sqlite`），ESM | `import { createAgentServer, discoverSkills, ... } from 'solaris-agent'` | 单事件循环 + `Promise`；`openSession`/`forkSession`/`inspectSession`/`listSessionSummaries` 使用非阻塞 `fs/promises`；`Journal` 原子提交同步 `writeSync`/`fsyncSync` |
+| **Python** | `solaris-agent@0.10.1` | Python `>= 3.12`，核心零必选第三方依赖 | `from solaris_agent import create_agent_server, discover_skills, ...` | `asyncio` 事件循环 + `asyncio.to_thread` 卸载阻塞磁盘冷开/分叉/检视/扫描与细粒度 `asyncio.Condition` 取消安全门控；可选 `[aiohttp]`、`[mcp]` extra |
+| **Rust** | `solaris-agent@0.10.1` | Rust Edition 2024，MSRV `1.89`（`File::try_lock`） | `use solaris_agent::{create_agent_server, discover_skills, ...};` | `tokio` 多线程异步运行时 + `spawn_blocking` 卸载冷开/分叉/检视/扫描与 Drop 安全 RAII 守卫；短 `std::sync::Mutex` 状态转换、零持锁 I/O；可选 `mcp` feature |
 
 > **包消费硬约束**：业务项目只能从上述公开包入口导入符号，严禁依赖 `src/storage/*`、`src/records/*` 等内部路径或直接解析/修改内部 JSONL 文件与派生索引格式。

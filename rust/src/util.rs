@@ -5,10 +5,14 @@
 
 pub mod base64;
 pub(crate) mod ids;
+pub(crate) mod json;
 pub mod time;
 
 #[allow(unused_imports)]
 pub(crate) use ids::new_ref;
+
+#[allow(unused_imports)]
+pub(crate) use json::{canonical_json_bytes, canonical_json_string};
 
 #[allow(unused_imports)]
 pub(crate) use time::{

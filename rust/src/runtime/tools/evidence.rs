@@ -113,7 +113,7 @@ pub(crate) fn address_display(
 }
 
 pub(crate) fn store_evidence(value: &Value, artifacts_dir: &Path) -> Result<Value> {
-    let raw = serde_json::to_vec(value).map_err(|_| Error::new("invalid-json", 400))?;
+    let raw = crate::util::canonical_json_bytes(value);
     if raw.len() <= INLINE_EVIDENCE_BYTES {
         return Ok(json!({"value": value, "bytes": raw.len()}));
     }

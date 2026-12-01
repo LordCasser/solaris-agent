@@ -109,7 +109,7 @@ pub(crate) fn model_binding_hash(model: &str, provider: &Value, entry: &Value) -
         "anthropic-messages" => "max_tokens",
         _ => "max_completion_tokens",
     };
-    let mut descriptor = json!({
+    let descriptor = json!({
         "model": model,
         "entry": selected_entry,
         "address": address,
@@ -119,9 +119,10 @@ pub(crate) fn model_binding_hash(model: &str, provider: &Value, entry: &Value) -
         "outputLimitField": provider["outputLimitField"].as_str().unwrap_or(default_limit_field),
         "auth": {"scheme": scheme, "header": header, "credentialRef": auth["credentialRef"].as_str()},
     });
-    // 下游 crate 可以统一启用 serde_json 的 preserve_order 特性。
-    descriptor.sort_all_objects();
-    format!("{:x}", Sha256::digest(descriptor.to_string().as_bytes()))
+    format!(
+        "{:x}",
+        Sha256::digest(&crate::util::canonical_json_bytes(&descriptor))
+    )
 }
 
 /// 校验一份 provider 声明并返回独立副本。

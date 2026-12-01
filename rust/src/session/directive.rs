@@ -205,7 +205,7 @@ pub(crate) fn canonical_directive_fingerprint(
         }
     }
 
-    let mut doc = json!({
+    let doc = json!({
         "control": control,
         "messages": messages,
         "slots": slots,
@@ -213,8 +213,10 @@ pub(crate) fn canonical_directive_fingerprint(
         "cascadeChildren": cascade_children,
         "reclaimQueuedInputs": reclaim_queued_inputs,
     });
-    doc.sort_all_objects();
-    format!("{:x}", Sha256::digest(doc.to_string().as_bytes()))
+    format!(
+        "{:x}",
+        Sha256::digest(&crate::util::canonical_json_bytes(&doc))
+    )
 }
 
 /// Persist `> 8 KiB` validated images in normalized behaviors to `<session>.artifacts/<sha256>.bin`

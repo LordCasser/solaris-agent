@@ -16,11 +16,12 @@ Solaris Agent 是面向云端 AI 服务的进程内 Agent SDK。业务应用负�
 
 ## 版本与兼容性
 
-当前整体版本为 **`0.10.0`**，TypeScript、Python、Rust 三个语言包版本均为 `0.10.0`（继续沿用 `SESSION_SCHEMA_VERSION = 6`，与 `0.9.0` 会话数据卷完全兼容，零新增第三方依赖）。本版交付**O(working_set) 惰性前缀冷开与可重算 v6 派生索引、`messagesPage` / `toolFactsByRefs` / `messageSummaries` 索引化读原语、全链路非阻塞异步冷开/分叉与取消安全、容错 `listSessionSummaries()` 以及 100% 无锁只读 `inspectSession(sessionId)`**：三语言统一将派生 `index/` 升级为 v6 逻辑二级元数据索引（`manifest.summary` 含 `conversationMessageCounts`、有序 `ids`、`messages`/`attempts`/`calls`/`requests` 四类逻辑二级元数据、保留最近 2 代索引防并发轮换读空、跨平台 Windows 时间戳校验、钉死复用只读句柄 + `snapshotLimitOffset`、浅结果水合 `readRequestResult` 零 `request.messages` 级联与 Overlay 零全表拷贝提交），同时彻底消除 Rust 历史整文件 `fs::read`、`panic!` 与 `unsafe`；新增四模式紧凑 UTF-8 字节上限无洞分页 `messagesPage`、批量去重与 `includeValues` 严格验签 `toolFactsByRefs` 及零正文 `pread` 的 `messageSummaries`，并将热路径（`usage`/`pointReady`/`activity`/`recover`/冷 `deleteSession`/`postEvent`/`deriveAdmittedDeferredTools` 等）全面接入 `SecondaryMetaIndex`；新增不加锁容错目录扫描 `listSessionSummaries()` 与独立无锁只读句柄 `inspectSession(sessionId)`（11 字段 `InspectorSessionView`、半尾行容忍、并发代际轮换自动重试与同步只读接口），并实现非阻塞异步 `openSession`/`forkSession` 及取消零锁/句柄泄漏。[变更与升级说明](CHANGELOG.md) · [发布记录](docs/release.md#发布记录)
+当前整体版本为 **`0.10.1`**，TypeScript、Python、Rust 三个语言包版本均为 `0.10.1`（12 项共同 Schema 与 `SESSION_SCHEMA_VERSION = 6` 均与 `0.10.0` 完全一致，兼容 `0.9.0`/`0.10.0` 数据卷，零新增第三方依赖）。`0.10.1` 在 `0.10.0`（O(working_set) 惰性前缀冷开与可重算 v6 派生索引、`messagesPage` / `toolFactsByRefs` / `messageSummaries`、非阻塞异步冷开/分叉与取消安全、容错 `listSessionSummaries()` 及 100% 无锁只读 `inspectSession(sessionId)`）基础上，修复 Rust 实现中在下游 Cargo workspace 统一启用 `serde_json/preserve_order`（`IndexMap`）时因 `journal_index::value_digest` 依赖有序 `BTreeMap` 导致带 `responseRef` 消息浅水合后报 `503 corrupt-session` 的缺陷，将全 crate 规范 JSON 摘要、指纹与 CAS 附件序列化统一收口至递归按键排序的 `util::json`，并在 `rust/scripts/check-package.py` 增加 `default + preserve_order` 双模式源码外消费门禁。[变更与升级说明](CHANGELOG.md) · [发布记录](docs/release.md#发布记录)
 
 | 整体版本 | TypeScript 包 | Python 包 | Rust crate | 状态 |
 |---|---|---|---|---|
-| `0.10.0` | `0.10.0` | `0.10.0` | `0.10.0` | 本地发布基线，O(working_set) 惰性前缀冷开与 v6 派生索引、`messagesPage`/`toolFactsByRefs`/`messageSummaries`、非阻塞异步冷开/分叉、容错 `listSessionSummaries` 与无锁只读 `inspectSession`（沿用 `SESSION_SCHEMA_VERSION=6`）归档 |
+| `0.10.1` | `0.10.1` | `0.10.1` | `0.10.1` | 本地发布基线（补丁修复）：Rust 统一递归按键排序规范 JSON（免疫下游 Cargo `serde_json/preserve_order` 特性统一，修复 `responseRef` 浅水合 `503 corrupt-session`），三语言共同 Schema 与 `SESSION_SCHEMA_VERSION=6` 不变 |
+| `0.10.0` | `0.10.0` | `0.10.0` | `0.10.0` | 历史基线（tag `v0.10.0`），O(working_set) 惰性前缀冷开与 v6 派生索引、`messagesPage`/`toolFactsByRefs`/`messageSummaries`、非阻塞异步冷开/分叉、容错 `listSessionSummaries` 与无锁只读 `inspectSession`（沿用 `SESSION_SCHEMA_VERSION=6`）归档 |
 | `0.9.0` | `0.9.0` | `0.9.0` | `0.9.0` | 历史基线，独立 `agentskills.io` 解析器、卷级 CAS `.skill-blobs/`、`resolveSpawn` + `inheritSkills`、保 KV Cache `load_skill`、统一终态 `read_artifact`、结构化 `implementation_hash` v6 与 `SESSION_SCHEMA_VERSION=6` 归档 |
 | `0.8.0` | `0.8.0` | `0.8.0` | `0.8.0` | 历史基线，动态 Host Surface（`updateSurface`）、中性 `toolPool`（默认 `locked`/可选 `dynamic`）、统一工具分类、三层会话覆盖栈、`Layer 7 <tool_changes>`、`sideband.toolsMode` 与 `SESSION_SCHEMA_VERSION=5` 归档 |
 | `0.7.0` | `0.7.0` | `0.7.0` | `0.7.0` | 历史基线，声明式 `storage` 布局（默认 `'per-session-dir'` + 中性 `.lock`）、`lockScope: 'session'` 多进程并发锁、跨进程只读安全点分叉与 `409 storage-layout-mismatch` 防护归档 |
@@ -38,22 +39,39 @@ Solaris Agent 是面向云端 AI 服务的进程内 Agent SDK。业务应用负�
 - **`1.0.0` 及之后**：同一大版本内默认保持兼容，常规破坏性变更延期至下一个大版本边界。无法延期的例外必须记录原因、影响范围、升级路径与验证证据。
 - **统一发包与独立 schema**：正式发布时整体版本与三语言包版本同步递增，已发布版本及 tag 不得原地修改。跨语言共同数据契约使用独立的 schema 版本，仅在共同结构或语义变化时递增。
 
-下表列出 `0.10.0` 的全部 12 项共同 schema（历史四通道 `generation-channel`、`workflow-channel`、`interactive-channel`、`loop-channel` 已由 Layer 1 退役并归档）。此前各版的映射见下方历史表及[发布记录](docs/release.md)。
+下表列出 `0.10.1` 的全部 12 项共同 schema（与 `0.10.0` 完全一致，未发生 schema 升版；历史四通道 `generation-channel`、`workflow-channel`、`interactive-channel`、`loop-channel` 已由 Layer 1 退役并归档）。此前各版的映射见下方历史表及[发布记录](docs/release.md)。
 
 | 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
 |---|---|---|---|
-| `0.10.0` | `conversation-runtime` | `0.5.0` | [统一 Session / ConversationRegistry、中性 `toolPool`（默认 `locked`/可选 `dynamic`）、统一工具分类、四回调透传 `Conversation.metadata`、统一 `resolveSpawn`（移除 `resolveSpawnMetadata`）与三入口对称 `skills`/`instructionPreset`、全模式 `onBeforeSettle`/`settlePresets` 与三维配额](openspec/specs/conversation-runtime/spec.md) |
-| `0.10.0` | `async-execution-engine` | `0.3.0` | [11 相位 ReActLoop、BoundaryCommit 单一漏斗、五车道 ToolScheduler、`CompletionGate` 结算裁决/防悬空守卫/`Paused(host_pause)`、宿主 `postEvent` 与含 `settlePolicy` 槽的正交 Directive](openspec/specs/async-execution-engine/spec.md) |
-| `0.10.0` | `sideband-and-collaboration` | `0.2.0` | [Conversation 级非侵入 `sideband`（支持 `toolsMode: 'inherit' \| 'disabled'`、确定性历史工具折叠与锁外 `onComplete`）、`SidebandCommit` 受控写回、成对合成工具记录与只读 `probe`](openspec/specs/sideband-and-collaboration/spec.md) |
-| `0.10.0` | `context-compaction` | `0.2.0` | [闭合 ContextUnit 寻址、聚焦 `compact({ focus?, model? })` 抢占、紧凑 `maxOutputTokens <= 4096`、`replaced_history_only` 作用域锚点与无锁尾部拼接](openspec/specs/context-compaction/spec.md) |
-| `0.10.0` | `human-interaction` | `0.1.0` | [持久化非破坏性 InteractionChannel、`ask_user`、`tool_approval` 释放槽位审批门控与有界超时默认降级](openspec/specs/human-interaction/spec.md) |
-| `0.10.0` | `session-service` | `0.10.0` | [会话生命周期、声明式 `storage` 布局与双粒度排他锁、`SESSION_SCHEMA_VERSION=6`、O(working_set) 惰性前缀冷开与可重算 v6 派生索引、非阻塞异步冷开/分叉与取消安全、容错 `listSessionSummaries`、100% 无锁只读 `inspectSession`、索引化分页 `messagesPage` / `messageSummaries`、结构化 `implementation_hash` v6、三层覆盖栈、`forkSession`、显式 `recover` 与 14 事件有界 `watch`](openspec/specs/session-service/spec.md) |
-| `0.10.0` | `session-configuration` | `0.6.0` | [独立 `agentskills.io` 磁盘发现解析器（`discoverSkills`/`parseSkillDir`/`parseSkillMarkdown`）、服务器级 `HostSurface.skills` 与 `server.listSkills`、声明式 `Profile.knowledge` 与卷级 CAS `.skill-blobs/` + `skills.json` v2、单一原子热更新 `updateSurface(patch)`（含 `409 skill-in-use` 全分支校验）与三层配置覆盖栈](openspec/specs/session-configuration/spec.md) |
-| `0.10.0` | `tool-conversations` | `0.9.0` | [本机与 MCP 工具、按引用批量读取与元数据补齐 `toolFactsByRefs`（含 `includeValues` `503 artifact-unavailable` 严检）、保 KV Cache 的 `load_skill({ id })`（32 KiB 内联 + `> 32 KiB` `p1.` 溢出，永不改写 Layer 3）、非静默两阶段技能披露（默认 2048 tokens / `search_skills`）、统一终态自封顶 `read_artifact({ artifactRef, offset?, limit? })`（严格 `<= 8192` UTF-8 JSON 字节）、Layer 7 `<tool_changes>`、3 点执行前复检、可选 `TaskBoard`、多模态 `image` 块与历史召回](openspec/specs/tool-conversations/spec.md) |
-| `0.10.0` | `timeline-branches` | `0.4.0` | [同文件多分支时间线、安全截点、空闲 rewind、冻结分支索引化分页/摘要/工具事实查询与 `404 branch-not-found` 统一语义、CompactionView 分支继承与附件归属](openspec/specs/timeline-branches/spec.md) |
-| `0.10.0` | `model-catalog` | `0.4.0` | [providerId/modelId 身份、`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 三内置协议与 `DefaultProtocol` 公开装饰基元、源模型签名隔离](openspec/specs/model-catalog/spec.md) |
-| `0.10.0` | `usage-statistics` | `0.3.0` | [逐字段确认的五维总量语义 token 与缓存用量、按 Conversation/Turn/用途只读统计与旁路/压缩计量](openspec/specs/usage-statistics/spec.md) |
-| `0.10.0` | `conversation-delegation` | `0.7.0` | [五正交跨对话工具、`toolPool` 单调求交委派衰减、统一两阶段 `resolveSpawn`（支持 `metadata`/`skills`/`instructionPreset`/`initialTasks`）与 `inheritSkills`、`conversation_spawn` 受控 `skills` 传递、`TaskBoard` 拓扑可见性、`reparent` 与无环等待图](openspec/specs/conversation-delegation/spec.md) |
+| `0.10.1` | `conversation-runtime` | `0.5.0` | [统一 Session / ConversationRegistry、中性 `toolPool`（默认 `locked`/可选 `dynamic`）、统一工具分类、四回调透传 `Conversation.metadata`、统一 `resolveSpawn`（移除 `resolveSpawnMetadata`）与三入口对称 `skills`/`instructionPreset`、全模式 `onBeforeSettle`/`settlePresets` 与三维配额](openspec/specs/conversation-runtime/spec.md) |
+| `0.10.1` | `async-execution-engine` | `0.3.0` | [11 相位 ReActLoop、BoundaryCommit 单一漏斗、五车道 ToolScheduler、`CompletionGate` 结算裁决/防悬空守卫/`Paused(host_pause)`、宿主 `postEvent` 与含 `settlePolicy` 槽的正交 Directive](openspec/specs/async-execution-engine/spec.md) |
+| `0.10.1` | `sideband-and-collaboration` | `0.2.0` | [Conversation 级非侵入 `sideband`（支持 `toolsMode: 'inherit' \| 'disabled'`、确定性历史工具折叠与锁外 `onComplete`）、`SidebandCommit` 受控写回、成对合成工具记录与只读 `probe`](openspec/specs/sideband-and-collaboration/spec.md) |
+| `0.10.1` | `context-compaction` | `0.2.0` | [闭合 ContextUnit 寻址、聚焦 `compact({ focus?, model? })` 抢占、紧凑 `maxOutputTokens <= 4096`、`replaced_history_only` 作用域锚点与无锁尾部拼接](openspec/specs/context-compaction/spec.md) |
+| `0.10.1` | `human-interaction` | `0.1.0` | [持久化非破坏性 InteractionChannel、`ask_user`、`tool_approval` 释放槽位审批门控与有界超时默认降级](openspec/specs/human-interaction/spec.md) |
+| `0.10.1` | `session-service` | `0.10.0` | [会话生命周期、声明式 `storage` 布局与双粒度排他锁、`SESSION_SCHEMA_VERSION=6`、O(working_set) 惰性前缀冷开与可重算 v6 派生索引、非阻塞异步冷开/分叉与取消安全、容错 `listSessionSummaries`、100% 无锁只读 `inspectSession`、索引化分页 `messagesPage` / `messageSummaries`、结构化 `implementation_hash` v6、三层覆盖栈、`forkSession`、显式 `recover` 与 14 事件有界 `watch`](openspec/specs/session-service/spec.md) |
+| `0.10.1` | `session-configuration` | `0.6.0` | [独立 `agentskills.io` 磁盘发现解析器（`discoverSkills`/`parseSkillDir`/`parseSkillMarkdown`）、服务器级 `HostSurface.skills` 与 `server.listSkills`、声明式 `Profile.knowledge` 与卷级 CAS `.skill-blobs/` + `skills.json` v2、单一原子热更新 `updateSurface(patch)`（含 `409 skill-in-use` 全分支校验）与三层配置覆盖栈](openspec/specs/session-configuration/spec.md) |
+| `0.10.1` | `tool-conversations` | `0.9.0` | [本机与 MCP 工具、按引用批量读取与元数据补齐 `toolFactsByRefs`（含 `includeValues` `503 artifact-unavailable` 严检）、保 KV Cache 的 `load_skill({ id })`（32 KiB 内联 + `> 32 KiB` `p1.` 溢出，永不改写 Layer 3）、非静默两阶段技能披露（默认 2048 tokens / `search_skills`）、统一终态自封顶 `read_artifact({ artifactRef, offset?, limit? })`（严格 `<= 8192` UTF-8 JSON 字节）、Layer 7 `<tool_changes>`、3 点执行前复检、可选 `TaskBoard`、多模态 `image` 块与历史召回](openspec/specs/tool-conversations/spec.md) |
+| `0.10.1` | `timeline-branches` | `0.4.0` | [同文件多分支时间线、安全截点、空闲 rewind、冻结分支索引化分页/摘要/工具事实查询与 `404 branch-not-found` 统一语义、CompactionView 分支继承与附件归属](openspec/specs/timeline-branches/spec.md) |
+| `0.10.1` | `model-catalog` | `0.4.0` | [providerId/modelId 身份、`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 三内置协议与 `DefaultProtocol` 公开装饰基元、源模型签名隔离](openspec/specs/model-catalog/spec.md) |
+| `0.10.1` | `usage-statistics` | `0.3.0` | [逐字段确认的五维总量语义 token 与缓存用量、按 Conversation/Turn/用途只读统计与旁路/压缩计量](openspec/specs/usage-statistics/spec.md) |
+| `0.10.1` | `conversation-delegation` | `0.7.0` | [五正交跨对话工具、`toolPool` 单调求交委派衰减、统一两阶段 `resolveSpawn`（支持 `metadata`/`skills`/`instructionPreset`/`initialTasks`）与 `inheritSkills`、`conversation_spawn` 受控 `skills` 传递、`TaskBoard` 拓扑可见性、`reparent` 与无环等待图](openspec/specs/conversation-delegation/spec.md) |
+
+**历史映射（`0.10.0` O(working_set) 惰性前缀冷开、索引化读原语与无锁只读检视本地发布基线）**
+
+| 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
+|---|---|---|---|
+| `0.10.0` | `conversation-runtime` | `0.5.0` | 统一 Session / ConversationRegistry、中性 `toolPool`（默认 `locked`/可选 `dynamic`）、统一工具分类、四回调透传 `Conversation.metadata`、统一 `resolveSpawn` 与三入口对称 `skills`/`instructionPreset`、全模式 `onBeforeSettle`/`settlePresets` 与三维配额 |
+| `0.10.0` | `async-execution-engine` | `0.3.0` | 11 相位 ReActLoop、BoundaryCommit 单一漏斗、五车道 ToolScheduler、`CompletionGate` 结算裁决/防悬空守卫/`Paused(host_pause)`、宿主 `postEvent` 与含 `settlePolicy` 槽的正交 Directive |
+| `0.10.0` | `sideband-and-collaboration` | `0.2.0` | Conversation 级非侵入 `sideband`（支持 `toolsMode: 'inherit' \| 'disabled'`、确定性历史工具折叠与锁外 `onComplete`）、`SidebandCommit` 受控写回、成对合成工具记录与只读 `probe` |
+| `0.10.0` | `context-compaction` | `0.2.0` | 闭合 ContextUnit 寻址、聚焦 `compact({ focus?, model? })` 抢占、紧凑 `maxOutputTokens <= 4096`、`replaced_history_only` 作用域锚点与无锁尾部拼接 |
+| `0.10.0` | `human-interaction` | `0.1.0` | 持久化非破坏性 InteractionChannel、`ask_user`、`tool_approval` 释放槽位审批门控与有界超时默认降级 |
+| `0.10.0` | `session-service` | `0.10.0` | 会话生命周期、声明式 `storage` 布局与双粒度排他锁、`SESSION_SCHEMA_VERSION=6`、O(working_set) 惰性前缀冷开与可重算 v6 派生索引、非阻塞异步冷开/分叉与取消安全、容错 `listSessionSummaries`、100% 无锁只读 `inspectSession`、索引化分页 `messagesPage` / `messageSummaries`、结构化 `implementation_hash` v6、三层覆盖栈、`forkSession`、显式 `recover` 与 14 事件有界 `watch` |
+| `0.10.0` | `session-configuration` | `0.6.0` | 独立 `agentskills.io` 磁盘发现解析器、服务器级 `HostSurface.skills` 与 `server.listSkills`、声明式 `Profile.knowledge` 与卷级 CAS `.skill-blobs/` + `skills.json` v2、单一原子热更新 `updateSurface(patch)` 与三层配置覆盖栈 |
+| `0.10.0` | `tool-conversations` | `0.9.0` | 本机与 MCP 工具、按引用批量读取与元数据补齐 `toolFactsByRefs`（含 `includeValues` `503 artifact-unavailable` 严检）、保 KV Cache 的 `load_skill({ id })`、非静默两阶段技能披露、统一终态自封顶 `read_artifact`、Layer 7 `<tool_changes>`、3 点执行前复检、可选 `TaskBoard`、多模态 `image` 块与历史召回 |
+| `0.10.0` | `timeline-branches` | `0.4.0` | 同文件多分支时间线、安全截点、空闲 rewind、冻结分支索引化分页/摘要/工具事实查询与 `404 branch-not-found` 统一语义、CompactionView 分支继承与附件归属 |
+| `0.10.0` | `model-catalog` | `0.4.0` | providerId/modelId 身份、`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 三内置协议与 `DefaultProtocol` 公开装饰基元、源模型签名隔离 |
+| `0.10.0` | `usage-statistics` | `0.3.0` | 逐字段确认的五维总量语义 token 与缓存用量、按 Conversation/Turn/用途只读统计与旁路/压缩计量 |
+| `0.10.0` | `conversation-delegation` | `0.7.0` | 五正交跨对话工具、`toolPool` 单调求交委派衰减、统一两阶段 `resolveSpawn` 与 `inheritSkills`、`conversation_spawn` 受控 `skills` 传递、`TaskBoard` 拓扑可见性、`reparent` 与无环等待图 |
 
 **历史映射（`0.9.0` 独立 Agent Skills 解析器、卷级 CAS 技能库、统一 `resolveSpawn` 与终态 `read_artifact` 本地发布基线）**
 

@@ -456,7 +456,7 @@ fn response_existing_hash_file_is_verified_and_body_directory_failure_does_not_f
     let path = directory.path().join("session.jsonl");
     let mut journal = Journal::open(&path).unwrap();
     let response = large_result();
-    let body = serde_json::to_vec(&json!({"blocks": response["blocks"]})).unwrap();
+    let body = crate::util::canonical_json_bytes(&json!({"blocks": response["blocks"]}));
     let target = body_path(&path, &digest(&body));
     fs::create_dir_all(target.parent().unwrap()).unwrap();
     fs::write(&target, b"wrong").unwrap();

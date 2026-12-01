@@ -4,8 +4,12 @@
 
 阅读说明：
 
-- **当前验收基线（v0.10.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.10.1）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-01 Rust `serde_json/preserve_order` 特性统一兼容补丁（v0.10.1）
+
+针对 Grow v3 下游 Cargo workspace 启用 `serde_json/preserve_order`（使 `serde_json::Map` 变为 `IndexMap`）引发的 `journal_index::value_digest` 摘要漂移，Rust 在 L0 `util/json.rs` 引入递归按键排序 `canonical_json_bytes`/`canonical_json_string` 并统一替换全 crate 摘要、指纹与 CAS 附件序列化入口，同步核查确认 TS 与 Python 无同类问题；整体与三语言包统一递进补丁版 `0.10.1`（12 项共同 Schema 与 `SESSION_SCHEMA_VERSION = 6` 不变）。Rust 通过默认特性（`--all-features` **268/268**、默认 **266/266**，0 warnings）、临时 workspace 统一启用 `serde_json/preserve_order` 全量测试（**266/266**）及 `rust/scripts/check-package.py`（`default + preserve_order` 双模式 out-of-tree `.crate` 消费，185 entries），TS（`378/378` + `test:package`）与 Python（`225 passed + 249 subtests` + `check-package.py`）同步通过。
 
 ## 2026-12-01 O(working_set) 惰性前缀冷开、索引化分页与摘要读路径、非阻塞异步冷开与无锁只读检视（v0.10.0 三语言齐平归档）
 

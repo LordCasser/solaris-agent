@@ -251,15 +251,17 @@ pub(crate) fn compute_session_implementation_hash(
         bound_models.insert(mkey, hash_val);
     }
 
-    let mut canonical = json!({
+    let canonical = json!({
         "version": 6,
         "rootProfileId": root_profile_id,
         "missingProfiles": missing_profiles,
         "boundModels": bound_models,
         "profiles": descriptors,
     });
-    canonical.sort_all_objects();
-    format!("{:x}", Sha256::digest(canonical.to_string().as_bytes()))
+    format!(
+        "{:x}",
+        Sha256::digest(&crate::util::canonical_json_bytes(&canonical))
+    )
 }
 
 /// Active-branch referential integrity diagnostics for `implementationInfo()`, `open_session`,

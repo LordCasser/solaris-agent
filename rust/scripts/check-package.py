@@ -29,6 +29,7 @@ REQUIRED_ENTRIES = (
     "README.md",
     "LICENSE",
     "src/lib.rs",
+    "src/util/json.rs",
     "src/definitions/skill.rs",
     "src/records/summary.rs",
     "src/observation/indexed.rs",
@@ -76,11 +77,11 @@ edition = "2024"
 
 [dependencies]
 solaris-agent = {{ path = "{crate}" }}
-
+{extra_deps}
 [dev-dependencies]
 async-trait = "0.1"
 futures-util = "0.3"
-serde_json = "1"
+serde_json = {serde_json_spec}
 tempfile = "3"
 tokio = {{ version = "1", features = ["macros", "rt-multi-thread", "time"] }}
 
@@ -106,7 +107,7 @@ use solaris_agent::{
     HumanInteractionOptions, InheritSkillsMode, InspectorSessionView, KnowledgeOptions,
     MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage, MessagesPageOptions,
     MessagesPageQuery, MetadataOverride, ModelStream, OverrideScope, ParseSkillOptions,
-    ProbeOptions, ProfileOptions, Protocol, ResolveSpawnFn, SESSION_SCHEMA_VERSION, Session,
+    PostEventOptions, ProbeOptions, ProfileOptions, Protocol, ResolveSpawnFn, SESSION_SCHEMA_VERSION, Session,
     SessionInspector, SessionOverridesPatch, SessionSummary, SessionSummaryStatus,
     SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode, SkillDefinition,
     SkillDisclosureMode, SpawnResolution, SpawnResolveContext, StorageLayout, StorageLockScope,
@@ -270,6 +271,11 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     sess.submit("run end-to-end", None, Some("req-1")).await.unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
     assert_eq!(sess.turns(Some("main")).unwrap().last().unwrap()["output"], json!({"result": "PASS"}));
+    // Active-session indexed read immediately after Turn 1 (exercises responseRef hydration + value_digest)
+    let live_page: MessagesPage = sess
+        .messages_page(MessagesPageOptions::latest(20))
+        .unwrap();
+    assert!(live_page.items.len() >= 2);
 
     let pr = sess
         .conversations()
@@ -478,6 +484,85 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     dyn_sess.close().await;
     dyn_srv.close().await;
 
+    // v0.10.1 multi-turn open reply (responseRef) + live messages_page + Turn 2 BoundaryCommit + post_event key-order idempotency
+    // Critically catches Cargo workspace feature unification of `serde_json/preserve_order`.
+    let mt_dir = tempfile::tempdir().unwrap();
+    let mt_proto = Arc::new(ScriptedProtocol {
+        script: vec![
+            json!({
+                "type": "result",
+                "text": "assistant turn one reply",
+                "stop": "stop",
+                "usage": {"input": 12, "output": 8},
+            }),
+            json!({
+                "type": "result",
+                "text": "assistant turn two reply",
+                "stop": "stop",
+                "usage": {"input": 20, "output": 9},
+            }),
+        ],
+        idx: AtomicUsize::new(0),
+    });
+    let mt_prof = define_profile(ProfileOptions::new("chat", "Open chat", "prov/fast")).unwrap();
+    let mut mt_opts = AgentServerOptions::new(mt_dir.path(), vec![mt_prof], vec![provider()]);
+    mt_opts.protocol = Some(Arc::clone(&mt_proto) as Arc<dyn Protocol>);
+    let mt_srv = create_agent_server(mt_opts).unwrap();
+    let mut mt_create = CreateSessionOptions::new("chat");
+    mt_create.session_id = Some("mt-s1".into());
+    let mt_sess = mt_srv.create_session(mt_create).await.unwrap();
+    mt_sess.submit("hello turn 1", None, Some("mt-req-1")).await.unwrap();
+    mt_sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+    // Turn 1 active-session messages_page MUST read msg:1 (with responseRef) without 503 corrupt-session
+    let mt_page_1 = mt_sess.messages_page(MessagesPageOptions::latest(10)).unwrap();
+    assert_eq!(mt_page_1.items.len(), 2);
+    assert_eq!(mt_page_1.items[1]["role"], json!("assistant"));
+    assert_eq!(mt_page_1.items[1]["content"], json!("assistant turn one reply"));
+    // Turn 2 BoundaryCommit loads msg:1 into active window (MUST NOT fail with corrupt-session)
+    mt_sess.submit("hello turn 2", None, Some("mt-req-2")).await.unwrap();
+    mt_sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+    let mt_turns = mt_sess.turns(Some("main")).unwrap();
+    assert_eq!(mt_turns.len(), 2);
+    assert_eq!(mt_turns[1]["status"], json!("completed"));
+    assert_eq!(mt_turns[1]["output"], json!("assistant turn two reply"));
+    let mt_page_2 = mt_sess.messages_page(MessagesPageOptions::latest(10)).unwrap();
+    assert_eq!(mt_page_2.items.len(), 4);
+    assert_eq!(mt_page_2.items[3]["content"], json!("assistant turn two reply"));
+    // post_event idempotency with reversed JSON object key insertion order
+    let mut inner_a = serde_json::Map::new();
+    inner_a.insert("b".into(), json!(2));
+    inner_a.insert("a".into(), json!(1));
+    let mut data_a = serde_json::Map::new();
+    data_a.insert("z".into(), json!("end"));
+    data_a.insert("nested".into(), serde_json::Value::Object(inner_a));
+    let mut inner_b = serde_json::Map::new();
+    inner_b.insert("a".into(), json!(1));
+    inner_b.insert("b".into(), json!(2));
+    let mut data_b = serde_json::Map::new();
+    data_b.insert("nested".into(), serde_json::Value::Object(inner_b));
+    data_b.insert("z".into(), json!("end"));
+    let mut ev1 = PostEventOptions::new("ci", "check");
+    ev1.request_id = Some("ev-order-1".into());
+    ev1.wake = Some("never".into());
+    ev1.data = Some(serde_json::Value::Object(data_a));
+    let mut ev2 = PostEventOptions::new("ci", "check");
+    ev2.request_id = Some("ev-order-1".into());
+    ev2.wake = Some("never".into());
+    ev2.data = Some(serde_json::Value::Object(data_b));
+    let r1 = mt_sess.post_event(ev1).await.unwrap();
+    let r2 = mt_sess.post_event(ev2).await.unwrap();
+    assert_eq!(r1["replayed"], json!(false));
+    assert_eq!(r2["replayed"], json!(true));
+    mt_sess.close().await;
+    // Warm reopen + lock-free inspect_session after index publish
+    let mt_reopened = mt_srv.open_session("mt-s1").await.unwrap();
+    assert_eq!(mt_reopened.messages_page(MessagesPageOptions::latest(10)).unwrap().items.len(), 4);
+    let mt_insp = mt_srv.inspect_session("mt-s1").await.unwrap();
+    assert_eq!(mt_insp.messages_page(MessagesPageOptions::latest(10)).unwrap().items.len(), 4);
+    mt_insp.close();
+    mt_reopened.close().await;
+    mt_srv.close().await;
+
     println!("CONSUMER_OK calls={calls_before_reopen} replay_calls=0");
 }
 '''
@@ -557,27 +642,42 @@ def verify() -> int:
         require(meta.get("readme") == "README.md" and meta.get("license_file") == "LICENSE", "missing readme/license-file")
         require(meta.get("license") is None, "SPDX license must not be set alongside license-file")
 
-        consumer = workdir / "consumer"
-        (consumer / "src").mkdir(parents=True)
-        (consumer / "tests").mkdir(parents=True)
-        (consumer / "Cargo.toml").write_text(CONSUMER_MANIFEST.format(crate=crate_dir.as_posix()), encoding="utf-8")
-        (consumer / "src" / "lib.rs").write_text(CONSUMER_LIBRS, encoding="utf-8")
-        (consumer / "tests" / "consumer.rs").write_text(CONSUMER_TEST, encoding="utf-8")
+        for label, extra_deps, serde_json_spec in (
+            ("default", "", '"1"'),
+            (
+                "preserve_order",
+                'serde_json = { version = "1", features = ["preserve_order"] }\n',
+                '{ version = "1", features = ["preserve_order"] }',
+            ),
+        ):
+            consumer = workdir / f"consumer-{label}"
+            (consumer / "src").mkdir(parents=True)
+            (consumer / "tests").mkdir(parents=True)
+            (consumer / "Cargo.toml").write_text(
+                CONSUMER_MANIFEST.format(
+                    crate=crate_dir.as_posix(),
+                    extra_deps=extra_deps,
+                    serde_json_spec=serde_json_spec,
+                ),
+                encoding="utf-8",
+            )
+            (consumer / "src" / "lib.rs").write_text(CONSUMER_LIBRS, encoding="utf-8")
+            (consumer / "tests" / "consumer.rs").write_text(CONSUMER_TEST, encoding="utf-8")
 
-        c_env = dict(os.environ)
-        c_env["CARGO_TARGET_DIR"] = str(workdir / "consumer-target")
-        c_res = run(["cargo", "test", "--test", "consumer", "--", "--nocapture"], consumer, c_env)
-        require(
-            c_res.returncode == 0 and "CONSUMER_OK" in c_res.stdout,
-            f"consumer test failed:\n{c_res.stdout}\n{c_res.stderr}",
-        )
+            c_env = dict(os.environ)
+            c_env["CARGO_TARGET_DIR"] = str(workdir / f"consumer-target-{label}")
+            c_res = run(["cargo", "test", "--test", "consumer", "--", "--nocapture"], consumer, c_env)
+            require(
+                c_res.returncode == 0 and "CONSUMER_OK" in c_res.stdout,
+                f"consumer ({label}) test failed:\n{c_res.stdout}\n{c_res.stderr}",
+            )
         prompts = sum(
             1 for p in present
             if p.startswith("src/runtime/prompts/") and p.endswith(".md") and not p.endswith("/README.md")
         )
         print(
             f"package-check: OK {crate_file.name} version={version} "
-            f"entries={len(members)} prompts={prompts} out-of-tree consumer verified"
+            f"entries={len(members)} prompts={prompts} out-of-tree consumer (default + preserve_order) verified"
         )
         return 0
     finally:

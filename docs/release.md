@@ -4,7 +4,8 @@
 
 ## 当前发布概览
 
-- **当前本地发布基线（`0.10.0`）**　三语言包与锁文件统一升至 `0.10.0`（继续沿用 `SESSION_SCHEMA_VERSION = 6`，兼容 `0.9.0` 会话数据卷，核心零新增第三方依赖），交付 O(working_set) 惰性前缀冷开与可重算 v6 派生索引（`manifest.summary`、有序 `ids`、四类逻辑二级元数据、保留最近 2 代索引、浅结果水合 `readRequestResult`、钉死复用只读句柄、`SecondaryMetaIndex`、Overlay 零全表拷贝提交与 Rust 零整文件读/零 `panic!`/零 `unsafe`）、三处一致索引化读原语（`messagesPage` 四模式字节上限无洞分页、`toolFactsByRefs` 批量元数据与严格验签、`messageSummaries` 零正文 `pread` 轻量摘要）、非阻塞异步冷开/分叉与取消安全（Rust `spawn_blocking` + RAII 守卫、Python `to_thread` + `asyncio.Condition`、TS 非阻塞 `fs/promises` + 同步原子发布）、容错无锁 `listSessionSummaries()` 以及 100% 无锁只读 `inspectSession(sessionId)`；涉及 3 项共同 Schema 升版（`session-service@0.10.0`、`tool-conversations@0.9.0`、`timeline-branches@0.4.0`）。[变更与升级说明](../CHANGELOG.md)
+- **当前本地发布基线（`0.10.1`）**　补丁修复发布：三语言包与锁文件统一升至 `0.10.1`（全部 12 项共同 Schema 与 `SESSION_SCHEMA_VERSION = 6` 保持不变，兼容 `0.9.0`/`0.10.0` 会话卷，零新增第三方依赖），修复 Rust 在下游 Cargo workspace 统一启用 `serde_json/preserve_order` 时 `journal_index::value_digest` 依赖有序 `BTreeMap` 导致带 `responseRef` 消息浅水合报 `503 corrupt-session` 的问题，统一收口全 crate 规范 JSON 摘要/指纹/CAS 序列化至 L0 `util/json.rs`，并在 `rust/scripts/check-package.py` 固化 `default + preserve_order` 双模式源码外消费门禁。[变更与升级说明](../CHANGELOG.md)
+- **历史基线（`0.10.0`）**　O(working_set) 惰性前缀冷开与可重算 v6 派生索引、`messagesPage`/`toolFactsByRefs`/`messageSummaries`、非阻塞异步冷开/分叉与取消安全、容错 `listSessionSummaries()` 及无锁只读 `inspectSession(sessionId)`（tag `v0.10.0`，沿用 `SESSION_SCHEMA_VERSION = 6`）。
 - **历史基线（`0.9.0`）**　独立 `agentskills.io` 解析器、卷级 CAS `.skill-blobs/`、`resolveSpawn` + `inheritSkills`、保 KV Cache `load_skill`、统一终态 `read_artifact`、结构化 `implementation_hash` v6 与 `SESSION_SCHEMA_VERSION = 6`（tag `v0.9.0`）。
 - **历史基线（`0.8.0`）**　动态 Host Surface（`updateSurface`）、中性 `toolPool`、统一工具分类、三层会话覆盖栈、Layer 7 `<tool_changes>`、`sideband.toolsMode` 与 `SESSION_SCHEMA_VERSION = 5`（tag `v0.8.0`）。
 - **最近带附注 tag 的早期基线**：`0.2.0`（附注 tag `v0.2.0` 指向提交 `ffc4342`）；**首个发布基线**：`0.1.0`（附注 tag `v0.1.0` 指向提交 `4a8f68f`）。
@@ -75,6 +76,21 @@ shasum -a 256 dist/sdk/*
 构建核验结束后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本地编译产物。
 
 ## 发布记录
+
+### v0.10.1 本地发布基线（2026-12-01，补丁修复）
+
+| 项目 | 记录 |
+|---|---|
+| 整体与语言包版本 | 整体、TypeScript、Python、Rust 均为 `0.10.1`（沿用 `SESSION_SCHEMA_VERSION = 6`，核心零新增第三方依赖） |
+| 共同 Schema 变化 | 无（全部 12 项共同 Schema 维持 `0.10.0` 版本） |
+| 修复范围 | Rust 新增 L0 `util/json.rs`（`canonical_json_bytes`/`canonical_json_string`），全 crate 统一替代依赖有序 `BTreeMap` 的规范 JSON 序列化，彻底免疫下游 Cargo `serde_json/preserve_order` 特性统一；验证 TypeScript 与 Python 已递归按键排序不受影响 |
+| 交付状态 | 附注 tag `v0.10.1`；私有 registry 上传待执行 |
+
+| 语言验证 | 单元测试 / 集成测试 | 源码外分发产物消费验证 |
+|---|---|---|
+| TypeScript（Node >= 24） | `npm run check` + `npm test`：378 / 378 通过 | `npm run test:package`：PASS（`0.10.1`, 243 entries, 8 prompts） |
+| Python | `.venv/bin/python -m pytest -q tests`：225 passed, 249 subtests passed | `.venv/bin/python scripts/check-package.py`：OK（`solaris_agent-0.10.1-py3-none-any.whl`, 129 entries, 8 prompts） |
+| Rust | `cargo test --locked --all-targets --all-features`：268 passed, 0 failed（0 warnings）；`--all-targets`：266 passed（0 warnings）；**统一启用 `serde_json/preserve_order` 临时 workspace 全量通过 266/266** | `python3 scripts/check-package.py`：OK（`solaris-agent-0.10.1.crate`, 185 entries, 8 prompts，**`default + preserve_order` 双模式源码外消费通过**；已清理 `rust/target`） |
 
 ### v0.10.0 本地发布基线（2026-12-01）
 

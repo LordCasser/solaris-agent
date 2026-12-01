@@ -135,7 +135,7 @@ impl Session {
         let clean_request_id = opts.request_id.as_ref().map(|s| s.trim().to_owned());
 
         let fp_doc = {
-            let mut d = json!({
+            let d = json!({
                 "source": source,
                 "content": opts.content,
                 "data": opts.data,
@@ -143,9 +143,8 @@ impl Session {
                 "coalesceKey": clean_coalesce_key,
                 "wake": wake,
             });
-            d.sort_all_objects();
             use sha2::{Digest, Sha256};
-            format!("{:x}", Sha256::digest(d.to_string().as_bytes()))
+            format!("{:x}", Sha256::digest(&crate::util::canonical_json_bytes(&d)))
         };
 
         let mut launch_turn: Option<(String, String)> = None;

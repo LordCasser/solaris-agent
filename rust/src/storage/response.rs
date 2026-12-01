@@ -224,8 +224,7 @@ pub(super) fn encode_with_dir(
         if id.starts_with("request:") && value.get("result").is_some_and(|result| !result.is_null())
         {
             let result = &value["result"];
-            let body =
-                serde_json::to_vec(&json!({"blocks": result["blocks"]})).map_err(|_| corrupt())?;
+            let body = crate::util::canonical_json_bytes(&json!({"blocks": result["blocks"]}));
             let mut encoded = json!({"stop": result["stop"]});
             if body.len() <= INLINE_BODY_BYTES {
                 encoded["blocks"] = result["blocks"].clone();
